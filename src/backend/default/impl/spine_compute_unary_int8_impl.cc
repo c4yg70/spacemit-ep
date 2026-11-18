@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_physical_row_schedule.h"
+#include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_pointwise_quant_utils.h"
+#include "backend/default/impl/spine_unary_utils.h"
+
+namespace spacemit::operator_impl {
+namespace {
+namespace sk = mlir::speir::spekernel;
+
+class SpineUnaryInt8Dispatch final : public ComputeDispatch {
+  public:
+    SpineUnaryInt8Dispatch(const OperatorItem &            item,
+                           const std::vector<TensorSpec> & inputs,
+                           const TensorSpec &              output,
+                           const NativeKernelOptions &     options) :
+        kind_(item.OpType()),
+        arch_(options.arch),
+        compute_dtype_(detail::PointwiseComputeDtype(item)),
+        quantize_dtype_(detail::QuantizeDivisionDtype(item)),
+        compute_bytes_(core::SpineDTypeToBytes(compute_dtype_)),
+        encoding_specs_(inputs) {
+        encoding_ = detail::ReadPointwiseEncoding(item, inputs, output, false);
+        config_   = detail::UnaryConfig(item, true);
+        if (kind_ == "pd_op.clip") {
+            detail::NormalizeClipBounds(config_);
+        }
+        // Native integer arithmetic cannot elide the source FP16 DQ/op roundings.
+        if (compute_dtype_ == core::SpineDType::kFloat32 && quantize_dtype_ == core::SpineDType::kUndefined &&
+            detail::NativePointwiseEncodingSupported(item, encoding_)) {
+            function_ = detail::SelectUnaryInt8_2D(arch_, config_.op);
+        }
+        if (!function_) {
+            config_ = detail::UnaryConfig(item, false);
+            if (kind_ == "pd_op.clip") {
+                detail::NormalizeClipBounds(config_);
+            }
+            floating_ = detail::SelectUnary2D(arch_, compute_dtype_, config_.op);
+            decode_   = detail::SelectDequantize2D(arch_, core::SpineDType::kInt8, compute_dtype_);
+            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::SpineDType::kInt8, quantize_dtype_);
+        }
+        ReDispatch(item, inputs, output, options);
+    }
+
+    std::string_view Name() const override { return "unary_int8"; }
+
+    size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
+
+    void ReDispatch(const OperatorItem &            item,
+                    const std::vector<TensorSpec> & inputs,
+                    const TensorSpec &              output,
+                    const NativeKernelOptions &     options) override {
+        detail::ValidateOptions(options);
+        if (inputs.size() != encoding_specs_.size() || item.OpType() != kind_ || options.arch != arch_ ||
+            detail::PointwiseComputeDtype(item) != compute_dtype_ ||
+            detail::QuantizeDivisionDtype(item) != quantize_dtype_ || !item.HasInput(0) ||
+            inputs[0].dtype != core::SpineDType::kInt8 || output.dtype != core::SpineDType::kInt8 ||
+            inputs[0].shape != output.shape) {
+            SPINE_THROW_INVALID_ARGUMENT("INT8 unary redispatch cannot change operation, kernel architecture or dtype");
+        }
+        // Initialization owns the encoding values. Shape changes validate only
+        // metadata and must not read the original constant buffers again.
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (!item.HasInput(i) || !item.IsConstantInput(i) || inputs[i].dtype != encoding_specs_[i].dtype ||
+                inputs[i].shape != encoding_specs_[i].shape) {
+                SPINE_THROW_INVALID_ARGUMENT("INT8 unary redispatch cannot change encoding metadata");
+            }
+        }
+        for (const auto * suffix : { "0", "out" }) {
+            if (item.GetStringAttribute(std::string("quantize_type_") + suffix, "pertensor") != "pertensor") {
+                SPINE_THROW_INVALID_ARGUMENT("INT8 unary redispatch requires per-tensor encoding");
+            }
+        }
+        input_layout_  = detail::Layout(inputs[0]);
+        output_layout_ = detail::Layout(output);
+        rows_.Schedule(input_layout_, output_layout_);
+        count_   = TensorBytes(output);
+        workers_ = options.workers;
+        if (!function_) {
+            scratch_.Schedule(count_, options, 2, compute_bytes_);
+        }
+    }
+
+    void Run(const std::vector<core::SpineMemref *> & inputs,
+             std::vector<core::SpineMemref *> &       outputs,
+             void *                                   workspace,
+             int64_t                                  worker_id,
+             int64_t                                  worker_num,
+             spert::Context *                         context) const override {
+        void * output = detail::BufferData(outputs[0]);
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        const int64_t begin = detail::PartitionStart(count_, worker_id, worker_num),
+                      end   = detail::PartitionStart(count_, worker_id + 1, worker_num);
+        if (begin == end) {
+            return;
+        }
+        if (!detail::BufferData(inputs[0]) || !output) {
+            SPINE_THROW_INVALID_ARGUMENT("missing INT8 unary binding");
+        }
+        if (!bindings_validated_) {
+            detail::ValidateElementwiseAlias(detail::BufferData(inputs[0]), input_layout_, output, output_layout_,
+                                             core::SpineDType::kInt8);
+        }
+        auto config = config_;
+        if (function_) {
+            for (auto pos = begin; pos < end;) {
+                const auto rectangle = rows_.Slice(input_layout_, output_layout_, pos, end);
+                function_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, output,
+                          rectangle.output_offset, rectangle.output_pitch, rectangle.rows, rectangle.columns, &config,
+                          encoding_.lhs_scale, encoding_.lhs_zero, encoding_.output_scale, encoding_.output_zero);
+                pos += rectangle.Count();
+            }
+            return;
+        }
+        auto * storage  = scratch_.Storage(workspace, worker_id, context);
+        auto * decoded  = scratch_.Buffer(storage, 0);
+        auto * computed = scratch_.Buffer(storage, 1);
+        for (int64_t pos = begin; pos < end;) {
+            const auto rectangle = rows_.Slice(input_layout_, output_layout_, pos, end, scratch_.Capacity());
+            const auto length    = rectangle.Count();
+            const auto bytes     = length * compute_bytes_;
+            const auto pitch     = rectangle.columns * compute_bytes_;
+            decode_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, decoded, 0, pitch,
+                    rectangle.rows, rectangle.columns, encoding_.lhs_scale, encoding_.lhs_zero);
+            floating_(decoded, 0, bytes, computed, 0, bytes, 1, length, &config);
+            encode_(computed, 0, pitch, output, rectangle.output_offset, rectangle.output_pitch, rectangle.rows,
+                    rectangle.columns, encoding_.output_scale, encoding_.output_zero);
+            pos += length;
+        }
+    }
+
+  private:
+    TensorLayout                  input_layout_, output_layout_;
+    detail::PhysicalRowSchedule   rows_;
+    const std::string             kind_;
+    const uint64_t                arch_;
+    const core::SpineDType        compute_dtype_;
+    const core::SpineDType        quantize_dtype_;
+    const int64_t                 compute_bytes_;
+    const std::vector<TensorSpec> encoding_specs_;
+    sk::spe_unary_config          config_{};
+    detail::PointwiseEncoding     encoding_;
+    int64_t                       count_{ 0 }, workers_{ 1 };
+    detail::UnaryInt8_2DFunction  function_{ nullptr };
+    detail::Unary2DFunction       floating_{ nullptr };
+    detail::Dequantize2DFunction  decode_{ nullptr };
+    detail::Quantize2DFunction    encode_{ nullptr };
+    detail::PointwiseQdqScratch   scratch_;
+};
+}  // namespace
+
+std::unique_ptr<ComputeDispatch> CreateUnaryInt8Dispatch(const OperatorItem &            item,
+                                                         const std::vector<TensorSpec> & inputs,
+                                                         const TensorSpec &              output,
+                                                         const NativeKernelOptions &     options) {
+    return std::make_unique<SpineUnaryInt8Dispatch>(item, inputs, output, options);
+}
+}  // namespace spacemit::operator_impl

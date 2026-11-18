@@ -1,0 +1,217 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_algorithm_common.h"
+#include "spe_kernel_ext.h"
+#include "spine_kernel_artifacts.h"
+
+namespace spacemit::operator_impl {
+namespace {
+namespace ext       = mlir::speir::spekernel_ext;
+namespace artifacts = cinn::backends;
+using D             = core::SpineDType;
+
+template <typename T> constexpr int DwEpilogue() {
+    return std::is_same_v<T, int8_t> ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+}
+
+template <typename T>
+using DwKernel = decltype(&ext::scalar::spe_conv2d_dw_nc<T, 32, 3, 3, 1, 1, 1, 1, DwEpilogue<T>()>);
+
+template <typename T, int NB, int K, int S, int Dil> DwKernel<T> DwArtifact(artifacts::SpeKernelArch arch) {
+#ifdef __riscv_v
+    if (arch == artifacts::SpeKernelArch::kRvv) {
+        return ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
+    }
+#endif
+    SPINE_EXPECT(arch == artifacts::SpeKernelArch::kScalar, "depthwise artifact unavailable");
+    return ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
+}
+
+template <typename T, int NB> DwKernel<T> SelectDw(artifacts::SpeKernelArch arch, const ConvKernelConfig & config) {
+    const auto k = config.kernel[0], s = config.strides[0], d = config.dilations[0];
+    if (config.kernel[1] != k || config.strides[1] != s || config.dilations[1] != d) {
+        SPINE_THROW_INVALID_ARGUMENT("unsupported asymmetric depthwise geometry");
+    }
+    if (k == 3 && s == 1 && d == 1) {
+        return DwArtifact<T, NB, 3, 1, 1>(arch);
+    }
+    if (k == 3 && s == 2 && d == 1) {
+        return DwArtifact<T, NB, 3, 2, 1>(arch);
+    }
+    if (k == 5 && s == 1 && d == 1) {
+        return DwArtifact<T, NB, 5, 1, 1>(arch);
+    }
+    if (k == 5 && s == 2 && d == 1) {
+        return DwArtifact<T, NB, 5, 2, 1>(arch);
+    }
+    if (k == 7 && s == 1 && d == 1) {
+        return DwArtifact<T, NB, 7, 1, 1>(arch);
+    }
+    if (k == 3 && s == 1 && d == 2) {
+        return DwArtifact<T, NB, 3, 1, 2>(arch);
+    }
+    SPINE_THROW_INVALID_ARGUMENT("unsupported depthwise geometry");
+}
+
+template <typename T> class SpineAlgorithmDepthwiseDispatch final : public ComputeDispatch {
+  public:
+    SpineAlgorithmDepthwiseDispatch(const OperatorItem &            item,
+                                    const std::vector<TensorSpec> & inputs,
+                                    const TensorSpec &              output,
+                                    const NativeKernelOptions &     options) :
+        specs_(inputs),
+        output_(output),
+        options_(options),
+        config_(detail::AlgorithmConfigForShape(item, inputs.at(0))),
+        padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")) {
+        detail::ValidateOptions(options);
+        if (inputs.size() < 6 || inputs[0].shape.size() != 4 || output.shape.size() != 4 ||
+            inputs[0].dtype != inputs[1].dtype || output.dtype != inputs[0].dtype || config_.kernel.size() != 2 ||
+            (config_.nb != 32 && config_.nb != 64) || item.GetIntAttribute("epilogue") != DwEpilogue<T>()) {
+            SPINE_THROW_INVALID_ARGUMENT("invalid Stage2 depthwise contract");
+        }
+        channels_ = inputs[0].shape[3];
+        if (channels_ <= 0 || inputs[1].shape != core::SpineDims{ detail::CeilDivide(channels_, config_.nb),
+                                                                  config_.kernel[0], config_.kernel[1], config_.nb }) {
+            SPINE_THROW_INVALID_ARGUMENT("depthwise weight must retain NC/KH/KW/NB packing");
+        }
+        if (item.HasInput(5) && (inputs[5].dtype != inputs[0].dtype ||
+                                 detail::Product(inputs[5].shape) <
+                                     detail::Multiply(detail::CeilDivide(channels_, config_.nb), config_.nb))) {
+            SPINE_THROW_INVALID_ARGUMENT("depthwise pad must cover padded channels");
+        }
+        epilogue_.Initialize(item, inputs, channels_, 1, config_.nb);
+        const auto dtype = std::is_same_v<T, float>  ? artifacts::SpeKernelDType::kFloat32 :
+                           std::is_same_v<T, int8_t> ? artifacts::SpeKernelDType::kInt8 :
+                                                       artifacts::SpeKernelDType::kFloat16;
+        const auto ns    = artifacts::SelectSpeConv2dDwNcV2Ns(options.arch, int(dtype), config_.nb, config_.kernel[0],
+                                                              config_.kernel[1], config_.strides[0], config_.strides[1],
+                                                              config_.dilations[0], config_.dilations[1], DwEpilogue<T>());
+        kernel_          = config_.nb == 32 ? SelectDw<T, 32>(ns.arch, config_) : SelectDw<T, 64>(ns.arch, config_);
+        ReDispatch(item, inputs, output, options);
+    }
+
+    std::string_view Name() const override { return std::is_same_v<T, int8_t> ? "conv_dw_int8" : "conv_dw"; }
+
+    size_t WorkspaceBytes() const override { return size_t(detail::Multiply(worker_bytes_, options_.workers)); }
+
+    void ReDispatch(const OperatorItem &            item,
+                    const std::vector<TensorSpec> & inputs,
+                    const TensorSpec &              output,
+                    const NativeKernelOptions &     options) override {
+        detail::ValidateOptions(options);
+        const auto config = detail::AlgorithmConfigForShape(item, inputs.at(0));
+        if (inputs.size() != specs_.size() || inputs[0].dtype != specs_[0].dtype || output.dtype != output_.dtype ||
+            inputs[0].shape.size() != 4 || output.shape.size() != 4 || inputs[0].shape[3] != channels_ ||
+            output.shape[3] != channels_ || inputs[0].shape[0] != output.shape[0] || options.arch != options_.arch ||
+            options.vector_bits != options_.vector_bits || item.GetIntAttribute("epilogue") != epilogue_.flags ||
+            padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
+            !detail::SameAlgorithmConfig(config_, config, detail::AlgorithmRuntimePadding(item))) {
+            SPINE_THROW_INVALID_ARGUMENT("depthwise redispatch changes immutable selection");
+        }
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (inputs[i].shape != specs_[i].shape || inputs[i].dtype != specs_[i].dtype) {
+                SPINE_THROW_INVALID_ARGUMENT("depthwise redispatch changes prepared operand");
+            }
+        }
+        TensorBytes(inputs[0]);
+        TensorBytes(output);
+        for (size_t d = 0; d < 2; ++d) {
+            const auto effective = detail::Add(detail::Multiply(config.kernel[d] - 1, config.dilations[d]), 1);
+            const auto padded =
+                detail::Add(detail::Add(inputs[0].shape[d + 1], config.paddings[d]), config.paddings[d + 2]);
+            const auto expected = padded < effective ? 0 : (padded - effective) / config.strides[d] + 1;
+            if (output.shape[d + 1] != expected) {
+                SPINE_THROW_INVALID_ARGUMENT("depthwise output shape mismatch");
+            }
+        }
+        input_layout_  = detail::Layout(inputs[0]);
+        output_layout_ = detail::Layout(output);
+        config_        = config;
+        specs_[0]      = inputs[0];
+        output_        = output;
+        options_       = options;
+        row_count_     = detail::Add(detail::Multiply(config_.kernel[0] - 1, config_.dilations[0]), 1);
+        rows_bytes_    = detail::Align(detail::Multiply(row_count_, sizeof(void *)));
+        worker_bytes_  = detail::Align(detail::Add(rows_bytes_, epilogue_.MetadataBytes()));
+    }
+
+    void Run(const std::vector<core::SpineMemref *> & inputs,
+             std::vector<core::SpineMemref *> &       outputs,
+             void *                                   workspace,
+             int64_t                                  worker_id,
+             int64_t                                  worker_num,
+             spert::Context *                         context) const override {
+        UNUSED_PARAMETER(context);
+        detail::ValidateWorker(worker_id, worker_num, options_.workers);
+        const auto & in     = specs_[0].shape;
+        const auto & out    = output_.shape;
+        const auto   blocks = detail::CeilDivide(channels_, config_.nb);
+        const auto   tasks  = detail::Multiply(detail::Multiply(in[0], out[1]), blocks);
+        const auto   begin  = detail::PartitionStart(tasks, worker_id, worker_num),
+                   end      = detail::PartitionStart(tasks, worker_id + 1, worker_num);
+        if (begin == end || out[2] == 0) {
+            return;
+        }
+        SPINE_EXPECT(workspace && detail::BufferData(inputs[0]) && detail::BufferData(outputs[0]) &&
+                         detail::BufferData(inputs[1]) && detail::BufferData(inputs[5]),
+                     "missing depthwise binding/preparation");
+        auto *  scratch  = static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
+        auto ** rows     = reinterpret_cast<const T **>(scratch);
+        void *  metadata = scratch + rows_bytes_;
+        epilogue_.CopyGroup(metadata, 0, inputs);
+        for (auto task = begin; task < end; ++task) {
+            const auto block = task % blocks, channel = block * config_.nb;
+            const auto row = task / blocks % out[1], batch = task / blocks / out[1];
+            const auto top = row * config_.strides[0] - config_.paddings[0];
+            for (int64_t h = 0; h < row_count_; ++h) {
+                const auto y = top + h;
+                rows[h]      = y >= 0 && y < in[1] ?
+                                   static_cast<const T *>(detail::BufferData(inputs[0])) +
+                                  (batch * input_layout_.strides[0] + y * input_layout_.strides[1]) / sizeof(T) +
+                                  channel :
+                                   nullptr;
+            }
+            auto ep = epilogue_.Bind(inputs, channel, config_.nb, metadata);
+            kernel_(rows,
+                    static_cast<T *>(detail::BufferData(inputs[1])) +
+                        block * config_.kernel[0] * config_.kernel[1] * config_.nb,
+                    static_cast<T *>(detail::BufferData(outputs[0])) +
+                        (batch * output_layout_.strides[0] + row * output_layout_.strides[1]) / sizeof(T) + channel,
+                    row_count_, config_.paddings[1], config_.paddings[1] + in[2], input_layout_.strides[2] / sizeof(T),
+                    std::min(config_.nb, channels_ - channel), 1, out[2], output_layout_.strides[1] / sizeof(T),
+                    output_layout_.strides[2] / sizeof(T), &ep,
+                    static_cast<T *>(detail::BufferData(inputs[5])) + channel);
+        }
+    }
+
+  private:
+    TensorLayout              input_layout_, output_layout_;
+    std::vector<TensorSpec>   specs_;
+    TensorSpec                output_;
+    NativeKernelOptions       options_;
+    ConvKernelConfig          config_;
+    std::string               padding_algorithm_;
+    detail::AlgorithmEpilogue epilogue_;
+    DwKernel<T>               kernel_{};
+    int64_t                   channels_{}, row_count_{}, rows_bytes_{}, worker_bytes_{};
+};
+}  // namespace
+
+std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const OperatorItem &            item,
+                                                                  const std::vector<TensorSpec> & inputs,
+                                                                  const TensorSpec &              output,
+                                                                  const NativeKernelOptions &     options) {
+    switch (inputs.at(0).dtype) {
+        case D::kFloat32:
+            return std::make_unique<SpineAlgorithmDepthwiseDispatch<float>>(item, inputs, output, options);
+        case D::kFloat16:
+            return std::make_unique<SpineAlgorithmDepthwiseDispatch<_spe_fp16_>>(item, inputs, output, options);
+        case D::kInt8:
+            return std::make_unique<SpineAlgorithmDepthwiseDispatch<int8_t>>(item, inputs, output, options);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unsupported Stage2 depthwise dtype");
+    }
+}
+}  // namespace spacemit::operator_impl

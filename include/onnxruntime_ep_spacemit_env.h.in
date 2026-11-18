@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+// Register the library once per Ort::Env, then append its device to each session's
+// options through ONNX Runtime's public plugin execution provider APIs.
+
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+#include <onnxruntime_cxx_api.h>
+#include <onnxruntime_session_options_config_keys.h>
+
+// clang-format off
+#ifndef @PROVIDER_EXPORT_API@PROVIDER_VERSION
+#define @PROVIDER_EXPORT_API@PROVIDER_VERSION "@PROVIDER_VERSION@"
+#define @PROVIDER_EXPORT_API@PROVIDER_BUILD_DATE "@PROVIDER_BUILD_DATE@"
+#endif
+// clang-format on
+
+namespace spacemit {
+
+inline constexpr const char * kSpacemiTEpRegistrationName = "spacemit_ep";
+inline constexpr const char * kSpacemiTEpName             = "SpacemiTExecutionProvider";
+
+/// Register the provider library once per environment, before appending its device.
+/// All ORT errors, including duplicate registrations, are propagated to the caller.
+///
+/// `library_path` defaults to SPACEMIT_EP_LIB or "libonnxruntime_ep_spacemit.so". Pass an explicit
+/// path when the library is not in ONNX Runtime's library search path.
+inline void RegisterSpacemiTEpLibrary(Ort::Env & env, const char * library_path = nullptr) {
+    if (library_path == nullptr) {
+        const char * from_env = std::getenv("SPACEMIT_EP_LIB");
+        library_path          = from_env != nullptr ? from_env : "libonnxruntime_ep_spacemit.so";
+    }
+    env.RegisterExecutionProviderLibrary(kSpacemiTEpRegistrationName, library_path);
+}
+
+/// Append one registered SpacemiT device to `session_options`.
+/// RegisterSpacemiTEpLibrary must have succeeded for `env` before this call. Reuse
+/// that registration when configuring additional sessions with the same environment.
+///
+/// Missing ORT session settings default to int8 QDQ enabled and inter/intra-op
+/// spinning disabled. Existing settings are preserved; callers may override them
+/// with AddConfigEntry before creating the session. `provider_options` contains
+/// EP options only, including overrides for the device's default thread counts.
+/// Returns `session_options` so further ORT configuration can be chained.
+inline Ort::SessionOptions & AppendSpacemiTEpToSessionOptions(
+    Ort::Env &                                           env,
+    Ort::SessionOptions &                                session_options,
+    const std::unordered_map<std::string, std::string> & provider_options = {}) {
+    for (const auto & device : env.GetEpDevices()) {
+        const char * name = device.EpName();
+        if (name != nullptr && std::strcmp(name, kSpacemiTEpName) == 0) {
+            const auto set_default = [&session_options](const char * key, const char * value) {
+                if (!session_options.HasConfigEntry(key)) {
+                    session_options.AddConfigEntry(key, value);
+                }
+            };
+            set_default(kOrtSessionOptionsQDQIsInt8Allowed, "1");
+            set_default(kOrtSessionOptionsConfigAllowInterOpSpinning, "0");
+            set_default(kOrtSessionOptionsConfigAllowIntraOpSpinning, "0");
+
+            // The factory accepts exactly one hardware device per EP instance.
+            session_options.AppendExecutionProvider_V2(env, { device }, provider_options);
+            return session_options;
+        }
+    }
+    throw std::runtime_error("No registered SpacemiTExecutionProvider device is available");
+}
+
+}  // namespace spacemit

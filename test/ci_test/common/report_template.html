@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>SpacemiT 整模型测试报告</title>
+<style>
+:root { color-scheme: light; --ink: #172b3a; --muted: #5c6f7b; --line: #dce4e8; --green: #147253; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f3f6f8; color: var(--ink); font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1500px; margin: auto; padding: 36px 32px; }
+a { color: #165a92; text-underline-offset: 3px; }
+a:hover { color: #0b3559; }
+.brand { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 25px; }
+.wordmark { font-size: 17px; font-weight: 750; letter-spacing: .05em; }
+.wordmark span { color: var(--muted); font-size: 12px; margin-left: 14px; letter-spacing: .12em; }
+.exports { display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px; }
+.panel { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 24px; margin: 20px 0; }
+.hero { margin-top: 0; padding: 30px; border-top: 4px solid #2d657c; }
+.hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
+h1 { margin: 0 0 5px; font-size: 28px; letter-spacing: -.03em; }
+h2 { margin: 0; font-size: 19px; }
+h4 { margin: 15px 0 6px; }
+p { margin: 6px 0; }
+.muted, .sub, .section-note, .context { color: var(--muted); }
+.run-id { font: 12px/1.8 ui-monospace, monospace; overflow-wrap: anywhere; }
+.conclusion { margin-top: 20px; font-size: 16px; font-weight: 600; }
+.context { margin: 4px 0 22px; font-size: 13px; }
+.stats { display: grid; grid-template-columns: repeat(5, 1fr); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+.stat { padding: 12px 20px; border-right: 1px solid var(--line); }
+.stat:last-child { border-right: 0; }
+.stat span { font-size: 12px; color: var(--muted); }
+.stat strong { display: block; font-size: 30px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.stat.pass strong { color: var(--green); }
+.stat.warn strong { color: #896300; }
+.stat.fail strong { color: #b02b3b; }
+.stat.error strong { color: #9e5715; }
+.stat.skip strong { color: #647684; }
+.badge { display: inline-block; border-radius: 5px; padding: 4px 9px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.badge.pass { color: #116044; background: #e6f4ee; }
+.badge.warn { color: #775700; background: #fff4cc; }
+.badge.fail { color: #a52236; background: #fdebed; }
+.badge.error { color: #894910; background: #fff0dd; }
+.badge.skip, .badge.skipped { color: #536575; background: #edf1f4; }
+.toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 25px 0 8px; }
+label { font-size: 12px; color: var(--muted); }
+input, select { color: var(--ink); background: white; border: 1px solid #c7d3dc; border-radius: 6px; padding: 8px 10px; margin-left: 6px; font: inherit; }
+input { width: 260px; }
+input:focus, select:focus { outline: 2px solid #5c9cca; outline-offset: 2px; }
+.visible-count { margin-left: auto; font-size: 12px; color: var(--muted); }
+.legend { font-size: 12px; color: var(--muted); margin-bottom: 22px; }
+.section-head { display: flex; gap: 14px; align-items: center; }
+.section-count { color: var(--muted); background: #f2f5f7; border-radius: 5px; padding: 2px 8px; font-size: 12px; }
+.section-note { font-size: 12px; margin: 7px 0 18px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+th { background: #f4f7f9; color: #506574; font-weight: 600; white-space: nowrap; }
+th, td { padding: 14px 10px; border-bottom: 1px solid #e6ecf0; vertical-align: top; }
+td { font-variant-numeric: tabular-nums; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: #fafcfd; }
+.model { display: block; min-width: 150px; font-size: 13px; overflow-wrap: anywhere; }
+.sub { display: block; font-size: 11px; margin-top: 3px; }
+.reason { max-width: 300px; min-width: 130px; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 12px; }
+details { min-width: 85px; }
+summary { cursor: pointer; color: #165a92; font-size: 12px; white-space: nowrap; }
+details[open] { min-width: 290px; max-width: 600px; }
+details p, code, pre { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; background: #f4f7f9; border-radius: 6px; padding: 12px; font: 11px/1.7 ui-monospace, monospace; max-height: 350px; overflow: auto; }
+.run-errors { border-left: 4px solid #c88032; }
+.run-errors li { overflow-wrap: anywhere; white-space: pre-wrap; }
+.empty { text-align: center; padding: 30px; color: var(--muted); }
+[hidden] { display: none !important; }
+footer { color: var(--muted); font-size: 11px; text-align: center; margin: 25px 0 0; }
+@media (max-width: 720px) {
+  main { padding: 20px 12px; }
+  .panel, .hero { padding: 18px 14px; border-radius: 8px; }
+  .brand, .hero-top { align-items: flex-start; flex-direction: column; gap: 12px; }
+  h1 { font-size: 24px; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+  .stat { padding: 10px 14px; }
+  .stat:nth-child(even) { border-right: 0; }
+  .stat:not(:last-child) { border-bottom: 1px solid var(--line); }
+  .stat:last-child { grid-column: 1 / -1; }
+  .stat strong { font-size: 26px; }
+  .stat span { font-size: 10px; }
+  input { width: 200px; }
+  .visible-count { margin-left: 0; }
+}
+@media print {
+  body { background: white; }
+  main { max-width: none; padding: 0; }
+  .toolbar, .exports { display: none; }
+  .table-wrap { overflow: visible; }
+  .panel { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<main data-overall-status="$status">
+  <nav class="brand" aria-label="报告文件">
+    <div class="wordmark">SpacemiT<span>MODEL CI</span></div>
+    <div class="exports"><a href="results.json">完整 JSON</a><a href="metrics.csv">指标 CSV</a><a href="junit.xml">JUnit XML</a><a href="summary.md">Markdown</a></div>
+  </nav>
+  <header class="panel hero">
+    <div class="hero-top"><div><h1>整模型测试报告</h1><p class="run-id">$run_id<br>$time</p></div>$badge</div>
+    <p class="conclusion">$conclusion</p>
+    <p class="context">$context</p>
+    <div class="stats">$cards</div>
+  </header>
+  $errors
+  <div class="toolbar" id="filters" hidden>
+    <label>搜索<input id="search" type="search" placeholder="模型、用例 ID 或原因"></label>
+    <label>结果<select id="status"><option value="">全部结果</option><option>PASS</option><option>WARN</option><option>FAIL</option><option>ERROR</option><option>SKIP</option></select></label>
+    <label>平台<select id="target"><option value="">全部平台</option><option value="k1">K1</option><option value="k3">K3</option></select></label>
+    <span class="visible-count" id="visible-count" aria-live="polite"></span>
+  </div>
+  <p class="legend">T = EP 内部线程数 · C = 并发请求数 · E = EP 执行器数。— 表示无可用指标。顶部数量始终代表完整运行，筛选仅影响下方展示。</p>
+  <p id="no-matches" class="empty" hidden>没有符合当前筛选条件的用例。</p>
+  $sections
+  <section class="panel"><details><summary>运行信息、设备与配置来源</summary>$metadata</details></section>
+  <footer>SpacemiT · 整模型正确性与性能测试 · PASS 通过 / WARN 相似度警告 / FAIL 精度不匹配 / ERROR 执行或报告错误 / SKIP 跳过</footer>
+</main>
+<script>
+(function () {
+  const rows = Array.from(document.querySelectorAll('tr.case'));
+  const search = document.getElementById('search');
+  const status = document.getElementById('status');
+  const target = document.getElementById('target');
+  function filter() {
+    let visible = 0;
+    const query = search.value.trim().toLowerCase();
+    rows.forEach(function (row) {
+      row.hidden = !((!status.value || row.dataset.status === status.value) &&
+        (!target.value || row.dataset.target === target.value) && row.dataset.search.includes(query));
+      if (!row.hidden) visible += 1;
+    });
+    document.getElementById('visible-count').textContent = '显示 ' + visible + ' / ' + rows.length + ' 个用例';
+    document.getElementById('no-matches').hidden = visible > 0;
+  }
+  search.addEventListener('input', filter);
+  status.addEventListener('change', filter);
+  target.addEventListener('change', filter);
+  document.getElementById('filters').hidden = false;
+  filter();
+}());
+</script>
+</body>
+</html>

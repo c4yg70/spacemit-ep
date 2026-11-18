@@ -1,0 +1,273 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "operator_test_utils.h"
+#include <gtest/gtest.h>
+
+namespace spacemit::test {
+namespace {
+struct AttentionCase {
+    Precision precision;
+    bool      packed, mask, scales;
+};
+
+float RoundAttention(float value, DType dtype) {
+    return dtype == DType::kFloat16 ? static_cast<float>(static_cast<_Float16>(value)) : value;
+}
+
+std::vector<double> AttentionReference(const std::vector<double> &  q,
+                                       const std::vector<double> &  k,
+                                       const std::vector<double> &  v,
+                                       const std::vector<double> &  mask,
+                                       DType                        dtype,
+                                       bool                         packed,
+                                       int64_t                      batch,
+                                       int64_t                      heads,
+                                       int64_t                      sequence,
+                                       int64_t                      depth,
+                                       int64_t                      value_depth,
+                                       const std::array<float, 4> & scales) {
+    const auto offset = [&](int64_t b, int64_t h, int64_t s, int64_t d, int64_t width) {
+        return packed ? ((b * sequence + s) * heads + h) * width + d : ((b * heads + h) * sequence + s) * width + d;
+    };
+    const auto rounded = [dtype](float value) {
+        return RoundAttention(value, dtype);
+    };
+    std::vector<double> output(v.size());
+    std::vector<float>  scores(sequence), probabilities(sequence);
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t h = 0; h < heads; ++h) {
+            for (int64_t row = 0; row < sequence; ++row) {
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int64_t col = 0; col < sequence; ++col) {
+                    float dot = 0;
+                    for (int64_t d = 0; d < depth; ++d) {
+                        const float a = rounded(rounded(q[offset(b, h, row, d, depth)]) * scales[0]);
+                        const float c = rounded(rounded(k[offset(b, h, col, d, depth)]) * scales[1]);
+                        dot += a * c;
+                    }
+                    scores[col] = rounded(rounded(dot) * scales[3]);
+                    if (!mask.empty()) {
+                        scores[col] = rounded(scores[col] + mask[col]);
+                    }
+                    maximum = std::max(maximum, scores[col]);
+                }
+                float sum = 0;
+                for (int64_t col = 0; col < sequence; ++col) {
+                    probabilities[col] = std::exp(scores[col] - maximum);
+                    sum += probabilities[col];
+                }
+                for (auto & value : probabilities) {
+                    value = rounded(value / sum);
+                }
+                for (int64_t d = 0; d < value_depth; ++d) {
+                    float dot = 0;
+                    for (int64_t col = 0; col < sequence; ++col) {
+                        dot += probabilities[col] * rounded(rounded(v[offset(b, h, col, d, value_depth)]) * scales[2]);
+                    }
+                    output[offset(b, h, row, d, value_depth)] = rounded(dot);
+                }
+            }
+        }
+    }
+    return output;
+}
+
+class OperatorAttention : public ::testing::TestWithParam<AttentionCase> {};
+
+TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings) {
+    const auto                 test      = GetParam();
+    const bool                 quantized = test.precision == Precision::StaticInt8;
+    const DType                dtype     = StorageType(test.precision);
+    const DType                real      = quantized ? DType::kFloat32 : dtype;
+    const DType                compute   = quantized ? DType::kFloat16 : dtype;
+    constexpr int64_t          B = 2, H = 3, S = 19, D = 5;
+    const int64_t              V      = test.packed ? D : 11;
+    const Dims                 qshape = test.packed ? Dims{ B, S, H * D } : Dims{ B, H, S, D };
+    const Dims                 vshape = test.packed ? Dims{ B, S, H * V } : Dims{ B, H, S, V };
+    const Dims                 heads{ B, H, S, D }, values{ B, H, S, V }, kt{ B, H, D, S }, score{ B, H, S, S };
+    const std::array<float, 4> scales =
+        test.scales ? std::array<float, 4>{ .125f, -.75f, 1.25f, -.5f } : std::array<float, 4>{ 1, 1, 1, 1 };
+    GraphBuilder builder("operator_attention");
+    TensorMap    initializers;
+    builder.AddOutput("y", vshape, dtype);
+    if (quantized) {
+        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { .0625 });
+        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { -3 });
+        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { .03125 });
+        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { 7 });
+    }
+    std::array<std::string, 3> names;
+    size_t                     index = 0;
+    for (const std::string name : { "q", "k", "v" }) {
+        const auto & shape = name == "v" ? vshape : qshape;
+        builder.AddInput(name, shape, dtype);
+        std::string input = name;
+        if (quantized) {
+            input = name + "_dq";
+            builder.AddTensor(input, shape, real);
+            builder.AddNode(input, "DequantizeLinear", { name, "xs", "xz" }, { input });
+        }
+        if (test.packed) {
+            const auto split = name + "_split";
+            const auto head  = name + "_head";
+            builder.AddTensor(split, { B, S, H, D }, real);
+            builder.AddNode(split, "Reshape", { input }, { split }).AddAttribute("shape", Dims{ B, S, H, D });
+            builder.AddTensor(head, name == "k" ? kt : heads, real);
+            builder.AddNode(head, "Transpose", { split }, { head })
+                .AddAttribute("perm", name == "k" ? Dims{ 0, 2, 3, 1 } : Dims{ 0, 2, 1, 3 });
+            input = head;
+        }
+        if (test.scales) {
+            const auto factor = name + "_factor";
+            AddInitializer(builder, initializers, factor, real, {}, { name == "q" ? 8. : scales[index] });
+            const auto scaled = name + "_scaled";
+            builder.AddTensor(scaled, test.packed && name == "k" ? kt : name == "v" ? values : heads, real);
+            builder.AddNode(scaled, name == "q" ? "Div" : "Mul", { input, factor }, { scaled });
+            input = scaled;
+        }
+        if (name == "k" && !test.packed) {
+            builder.AddTensor("k_transposed", kt, real);
+            builder.AddNode("k_transposed", "Transpose", { input }, { "k_transposed" })
+                .AddAttribute("perm", Dims{ 0, 1, 3, 2 });
+            input = "k_transposed";
+        }
+        names[index++] = input;
+    }
+    builder.AddTensor("scores", score, real);
+    builder.AddNode("qk", "MatMul", { names[0], names[1] }, { "scores" });
+    std::string logits = "scores";
+    if (test.scales) {
+        AddInitializer(builder, initializers, "qk_factor", real, {}, { scales[3] });
+        builder.AddTensor("scaled_scores", score, real);
+        builder.AddNode("scale_scores", "Mul", { logits, "qk_factor" }, { "scaled_scores" });
+        logits = "scaled_scores";
+    }
+    if (test.mask) {
+        builder.AddInput("mask", { 1, 1, 1, S }, real);
+        builder.AddTensor("masked", score, real);
+        builder.AddNode("add_mask", "Add", { logits, "mask" }, { "masked" });
+        logits = "masked";
+    }
+    builder.AddTensor("prob", score, real);
+    builder.AddNode("softmax", "Softmax", { logits }, { "prob" }).AddAttribute("axis", -1);
+    const std::string out = test.packed ? "head_out" : quantized ? "real_y" : "y";
+    if (out != "y") {
+        builder.AddTensor(out, values, real);
+    }
+    builder.AddNode("pv", "MatMul", { "prob", names[2] }, { out });
+    if (test.packed) {
+        builder.AddTensor("merged", { B, S, H, D }, real);
+        builder.AddNode("merged", "Transpose", { out }, { "merged" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+        builder.AddNode("merge", "Reshape", { "merged" }, { "y" }).AddAttribute("shape", vshape);
+    }
+    if (quantized) {
+        builder.AddNode("y_q", "QuantizeLinear", { out, "ys", "yz" }, { "y" });
+    }
+    std::vector<TensorMap>           frames;
+    std::vector<std::vector<double>> references;
+    for (int frame = 0; frame < 2; ++frame) {
+        TensorMap                          inputs;
+        std::array<std::vector<double>, 3> decoded;
+        index = 0;
+        for (const std::string name : { "q", "k", "v" }) {
+            const auto &        shape = name == "v" ? vshape : qshape;
+            std::vector<double> data(core::ShapeSize(shape));
+            for (size_t i = 0; i < data.size(); ++i) {
+                data[i] =
+                    (static_cast<int>((i * 7 + i / 11 + frame * 13 + index * 3) % 31) - 15) * (quantized ? 1 : .0625) +
+                    (quantized ? -3 : 0);
+            }
+            inputs.emplace(name, MakeTensor(dtype, shape, data));
+            decoded[index] = Values(inputs.at(name));
+            if (quantized) {
+                for (auto & value : decoded[index]) {
+                    value = (value + 3) * .0625;
+                }
+            }
+            ++index;
+        }
+        std::vector<double> mask;
+        if (test.mask) {
+            mask.resize(S);
+            for (int64_t s = 0; s < S; ++s) {
+                mask[s] = (s % 5 - 2) * .25;
+            }
+            inputs.emplace("mask", MakeTensor(real, { 1, 1, 1, S }, mask));
+        }
+        auto expected =
+            AttentionReference(decoded[0], decoded[1], decoded[2], mask, compute, test.packed, B, H, S, D, V, scales);
+        if (quantized) {
+            for (auto & value : expected) {
+                value = std::clamp(std::nearbyint(value * 32) + 7, -128., 127.);
+            }
+        }
+        references.push_back(std::move(expected));
+        frames.push_back(std::move(inputs));
+    }
+    const auto actual = RunGraphSequence(builder.Build(), frames, initializers, 3, "attention");
+    // Match the existing contrib Attention absolute gate: the public RVV
+    // Softmax uses an exp approximation, including near signed-V cancellation.
+    for (size_t frame = 0; frame < actual.size(); ++frame) {
+        ExpectTensorNear(actual[frame].at("y"), dtype, vshape, references[frame],
+                         quantized                  ? 1 :
+                         compute == DType::kFloat16 ? .002 :
+                                                      2e-4);
+    }
+}
+
+TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
+    // This graph carries the already normalized shared Attention schema. The
+    // separate primitive cases above prove static frontend fusion itself.
+    GraphBuilder builder("operator_attention_dynamic");
+    for (const std::string name : { "q", "k", "v" }) {
+        builder.AddInput(name, { -1, 3, -1, -1 }, DType::kFloat32);
+    }
+    builder.AddOutput("y", { -1, 3, -1, -1 }, DType::kFloat32);
+    auto & attention = builder.AddNode("attention", "Attention", { "q", "k", "v" }, { "y" });
+    attention.AddAttribute("q_num_heads", 3);
+    attention.AddAttribute("kv_num_heads", 3);
+    const std::array<float, 4> scales{ .5f, -.75f, 1.25f, .125f };
+    size_t                     i = 0;
+    for (const char * key : { "q_scale", "k_scale", "v_scale", "qk_scale" }) {
+        attention.AddAttribute(key, scales[i++]);
+    }
+    std::vector<TensorMap> frames;
+    std::vector<Tensor>    references;
+    for (int frame = 0; frame < 2; ++frame) {
+        const int64_t                      B = frame + 1, S = frame ? 11 : 7, D = frame ? 9 : 5, V = frame ? 6 : 3;
+        TensorMap                          inputs;
+        std::array<std::vector<double>, 3> decoded;
+        i = 0;
+        for (const std::string name : { "q", "k", "v" }) {
+            const Dims          shape{ B, 3, S, name == "v" ? V : D };
+            std::vector<double> data(core::ShapeSize(shape));
+            for (size_t j = 0; j < data.size(); ++j) {
+                data[j] = (static_cast<int>((j * 13 + j / 7 + frame * 3 + i * 5) % 23) - 11) * .0625;
+            }
+            inputs.emplace(name, MakeTensor(DType::kFloat32, shape, data));
+            decoded[i++] = Values(inputs.at(name));
+        }
+        references.push_back(MakeTensor(
+            DType::kFloat32, { B, 3, S, V },
+            AttentionReference(decoded[0], decoded[1], decoded[2], {}, DType::kFloat32, false, B, 3, S, D, V, scales)));
+        frames.push_back(std::move(inputs));
+    }
+    const auto actual = RunGraphSequence(builder.Build(), frames, {}, 3, "attention");
+    ASSERT_EQ(actual.size(), references.size());
+    for (size_t frame = 0; frame < actual.size(); ++frame) {
+        ExpectTensorNear(actual[frame].at("y"), DType::kFloat32, references[frame].shape, Values(references[frame]),
+                         2e-4);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(FusedGraphs,
+                         OperatorAttention,
+                         ::testing::Values(AttentionCase{ Precision::F32, false, false, false },
+                                           AttentionCase{ Precision::F16, false, false, false },
+                                           AttentionCase{ Precision::F32, true, false, true },
+                                           AttentionCase{ Precision::F16, true, false, true },
+                                           AttentionCase{ Precision::F32, false, true, false },
+                                           AttentionCase{ Precision::F16, false, true, false },
+                                           AttentionCase{ Precision::StaticInt8, false, false, false }));
+}  // namespace
+}  // namespace spacemit::test

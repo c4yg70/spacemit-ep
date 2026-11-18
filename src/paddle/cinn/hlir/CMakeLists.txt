@@ -1,0 +1,6 @@
+add_subdirectory(framework)
+add_subdirectory(spe)
+add_subdirectory(pe)
+add_subdirectory(op)
+add_subdirectory(kernels)
+add_subdirectory(dialect)

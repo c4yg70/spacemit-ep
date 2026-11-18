@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/native_kernel_utils.h"
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_item.h"
+#include "contrib_ops/attention_impl.h"
+
+namespace spacemit::operator_impl {
+namespace {
+namespace whole = mlir::speir::speoperator;
+
+std::string AttentionAttributes(const OperatorItem & item) {
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text.precision(std::numeric_limits<float>::max_digits10);
+    text << "q_num_heads=" << item.GetIntAttribute("q_num_heads");
+    if (item.HasAttribute("kv_num_heads")) {
+        text << ";kv_num_heads=" << item.GetIntAttribute("kv_num_heads");
+    }
+    for (const char * key : { "q_scale", "k_scale", "v_scale", "qk_scale" }) {
+        const float scale = item.GetFloatAttribute(key, 1);
+        SPINE_EXPECT(std::isfinite(scale), "Default Attention scales must be finite");
+        text << ';' << key << '=' << scale;
+    }
+    return text.str();
+}
+
+class SpineAttentionDispatch final : public ComputeDispatch {
+  public:
+    SpineAttentionDispatch(const OperatorItem &            item,
+                           const std::vector<TensorSpec> & inputs,
+                           const TensorSpec &              output,
+                           const NativeKernelOptions &     options) :
+        dtype_(output.dtype),
+        arch_(options.arch),
+        vector_bits_(options.vector_bits),
+        input_count_(inputs.size()),
+        attributes_(AttentionAttributes(item)) {
+        SPINE_EXPECT(input_count_ == 3 || input_count_ == 4, "Default Attention requires Q/K/V and optional mask");
+        SPINE_EXPECT(dtype_ == core::SpineDType::kFloat32 || dtype_ == core::SpineDType::kFloat16,
+                     "Default Attention requires floating-point operands");
+        for (size_t i = 0; i < input_count_; ++i) {
+            ranks_[i] = inputs[i].shape.size();
+        }
+        ranks_[4] = output.shape.size();
+    }
+
+    std::string_view Name() const override { return "attention"; }
+
+    size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
+
+    void ReDispatch(const OperatorItem &            item,
+                    const std::vector<TensorSpec> & inputs,
+                    const TensorSpec &              output,
+                    const NativeKernelOptions &     options) override {
+        detail::ValidateOptions(options);
+        SPINE_EXPECT(options.arch == arch_ && options.vector_bits == vector_bits_ && vector_bits_ > 0 &&
+                         inputs.size() == input_count_ && item.OutputCount() == 1 &&
+                         AttentionAttributes(item) == attributes_,
+                     "Default Attention redispatch must preserve its kernel contract");
+        for (size_t i = 0; i < input_count_; ++i) {
+            SPINE_EXPECT(item.HasInput(i), "Default Attention has an empty operand");
+            SetDescriptor(i, inputs[i]);
+        }
+        SetDescriptor(4, output);
+        workers_ = options.workers;
+        whole::detail::AttentionContext candidate{};
+        const char *                    error =
+            whole::detail::ConfigureAttention(descriptors_.data(), input_count_, &descriptors_[4], 1,
+                                              attributes_.c_str(), false, arch_, vector_bits_, &candidate);
+        SPINE_EXPECT(!error, "Default Attention metadata preparation failed: {}", error ? error : "");
+        const size_t bytes = whole::detail::AttentionWorkspaceBytes(candidate);
+        SPINE_EXPECT(bytes > 0 && bytes <= size_t(INT64_MAX), "Default Attention workspace overflow");
+        geometry_     = candidate;
+        worker_bytes_ = static_cast<int64_t>(bytes);
+    }
+
+    void Run(const std::vector<core::SpineMemref *> & inputs,
+             std::vector<core::SpineMemref *> &       outputs,
+             void *                                   workspace,
+             int64_t                                  worker_id,
+             int64_t                                  worker_num,
+             spert::Context *                         context) const override {
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        SPINE_EXPECT(workspace, "Default Attention requires externally planned workspace");
+        auto descriptors    = descriptors_;
+        descriptors[4].base = detail::BufferData(outputs[0]);
+        SPINE_EXPECT(descriptors[4].base, "Default Attention output is unbound");
+        const auto dst = reinterpret_cast<uintptr_t>(descriptors[4].base);
+        for (size_t i = 0; i < input_count_; ++i) {
+            descriptors[i].base = detail::BufferData(inputs[i]);
+            SPINE_EXPECT(descriptors[i].base, "Default Attention input is unbound");
+            const auto src = reinterpret_cast<uintptr_t>(descriptors[i].base);
+            SPINE_EXPECT(bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[4]),
+                         "Default Attention input/output must not overlap");
+        }
+        whole::detail::ExecuteAttention(
+            geometry_, descriptors.data(), input_count_, &descriptors[4], 1, worker_id, worker_num,
+            context ? context->shared_buffer() : spert::SharedBufferView{},
+            { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) }, false);
+    }
+
+  private:
+    void SetDescriptor(size_t index, const TensorSpec & spec) {
+        SPINE_EXPECT(spec.dtype == dtype_ && spec.shape.size() == ranks_[index],
+                     "Default Attention redispatch cannot change dtype/rank");
+        shapes_[index]      = spec.shape;
+        const auto layout   = detail::Layout(spec);
+        bytes_[index]       = layout.span;
+        strides_[index]     = layout.strides;
+        descriptors_[index] = { nullptr, shapes_[index].data(), strides_[index].data(),
+                                static_cast<int64_t>(spec.shape.size()), dtype_ };
+    }
+
+    const core::SpineDType           dtype_;
+    const uint64_t                   arch_;
+    const int64_t                    vector_bits_;
+    const size_t                     input_count_;
+    const std::string                attributes_;
+    std::array<size_t, 5>            ranks_{}, bytes_{};
+    std::array<core::SpineDims, 5>   shapes_, strides_;
+    std::array<core::SpineMemref, 5> descriptors_{};
+    whole::detail::AttentionContext  geometry_{};
+    int64_t                          worker_bytes_{ 0 };
+    int64_t                          workers_{ 1 };
+};
+}  // namespace
+
+std::unique_ptr<ComputeDispatch> CreateAttentionDispatch(const OperatorItem &            item,
+                                                         const std::vector<TensorSpec> & inputs,
+                                                         const TensorSpec &              output,
+                                                         const NativeKernelOptions &     options) {
+    return std::make_unique<SpineAttentionDispatch>(item, inputs, output, options);
+}
+}  // namespace spacemit::operator_impl

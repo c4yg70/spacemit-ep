@@ -1,0 +1,694 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+// Arithmetic migrated from thirdparty/spine-kernel; see pointwise_2d.md.
+
+#include "pointwise_2d_geometry.h"
+#include "spe_kernel_common_inner.h"
+#include "spe_kernel_ext.h"
+
+namespace mlir::speir::spekernel_ext::scalar {
+using namespace mlir::speir::spekernel;
+
+template <typename in_type, typename out_type, spekernel::spe_unary_op op>
+void spe_unary_2d(void *  in,
+                  int64_t in_offset,
+                  int64_t in_stride,
+                  void *  out,
+                  int64_t out_offset,
+                  int64_t out_stride,
+                  int64_t x0,
+                  int64_t x1,
+                  void *  config) {
+    if (pointwise_detail::Empty(x0, x1)) {
+        return;
+    }
+    const auto * unary_cfg = static_cast<const spe_unary_config *>(config);
+    for (int64_t row = 0; row < x0; ++row) {
+        auto * in_ptr  = pointwise_detail::Row<in_type>(in, in_offset, in_stride, row);
+        auto * out_ptr = pointwise_detail::Row<out_type>(out, out_offset, out_stride, row);
+        for (int64_t i = 0; i < x1; i++) {
+            double out_val, in_val;
+
+            in_val = static_cast<double>(in_ptr[i]);
+            if constexpr (op == spe_unary_op::Relu) {
+                out_val = std::max(0.0, in_val);
+            } else if constexpr (op == spe_unary_op::LeakyRelu) {
+                const float alpha = unary_cfg->parameters.LeakyRelu.alpha;
+
+                out_val = (in_val >= 0.0) ? in_val : in_val * alpha;
+            } else if constexpr (op == spe_unary_op::Tanh) {
+                out_val = std::tanh(in_val);
+            } else if constexpr (op == spe_unary_op::Sigmoid) {
+                out_val = 1.0 / (1.0 + std::exp(-in_val));
+
+            } else if constexpr (op == spe_unary_op::Clip) {
+                const float minimum = unary_cfg->parameters.Clip.minimum;
+                const float maximum = unary_cfg->parameters.Clip.maximum;
+
+                out_val = std::clamp(in_val, (double) minimum, (double) maximum);
+
+            } else if constexpr (op == spe_unary_op::HardSigmoid) {
+                const float alpha = unary_cfg->parameters.HardSigmoid.alpha;
+                const float beta  = unary_cfg->parameters.HardSigmoid.beta;
+
+                out_val = std::max(0.0, std::min(1.0, alpha * in_val + beta));
+
+            } else if constexpr (op == spe_unary_op::Swish) {
+                const float alpha = unary_cfg->parameters.Swish.alpha;
+
+                out_val = 1.0 / (1.0 + std::exp(-(alpha * in_val))) * in_val;
+
+            } else if constexpr (op == spe_unary_op::HardSwish) {
+                const float alpha = unary_cfg->parameters.HardSigmoid.alpha;
+                const float beta  = unary_cfg->parameters.HardSigmoid.beta;
+
+                double temp_ = in_val * alpha + beta;
+                temp_        = temp_ >= 0.0f ? temp_ : 0.0f;
+                temp_        = temp_ <= 1.0f ? temp_ : 1.0f;
+                out_val      = temp_ * in_val;
+
+            } else if constexpr (op == spe_unary_op::Elu) {
+                const float alpha = unary_cfg->parameters.Elu.alpha;
+
+                out_val = in_val;
+                if ((float) in_ptr[i] < 0.0f) {
+                    out_val = alpha * (std::exp(in_val) - 1);
+                }
+
+            } else if constexpr (op == spe_unary_op::GeluTanh) {
+                out_val =
+                    0.5 * in_val *
+                    (1 + std::tanh(SpeGeluTanhConstants.SQRT_2_OVER_PI * (in_val + 0.044715 * std::pow(in_val, 3))));
+
+            } else if constexpr (op == spe_unary_op::GeluErf) {
+                const int64_t precision_mode = unary_cfg ? unary_cfg->precision_mode : 1;
+                if (precision_mode == 1) {
+                    out_val = in_val / (1.0 + std::exp(-1.702 * in_val));
+                } else {
+                    out_val = 0.5f * in_val * (1.0f + std::erff(in_val / std::sqrt(2.0)));
+                }
+
+            } else if constexpr (op == spe_unary_op::Celu) {
+                const float alpha = unary_cfg->parameters.Celu.alpha;
+
+                out_val = std::max(0.0, in_val) + std::min(0.0, alpha * (std::exp(in_val / alpha) - 1.0));
+
+            } else if constexpr (op == spe_unary_op::Selu) {
+                const float alpha = unary_cfg->parameters.Selu.alpha;
+                const float gamma = unary_cfg->parameters.Selu.gamma;
+
+                out_val = in_val > 0.0 ? gamma * in_val : gamma * alpha * (std::exp(in_val) - 1.0);
+
+            } else if constexpr (op == spe_unary_op::Exp) {
+                out_val = std::exp(in_val);
+            } else if constexpr (op == spe_unary_op::Sqrt) {
+                out_val = std::sqrt(in_val);
+            } else if constexpr (op == spe_unary_op::Reciprocal) {
+                out_val = 1.0 / in_val;
+            } else if constexpr (op == spe_unary_op::RSqrt) {
+                out_val = 1.0 / std::sqrt(in_val);
+            } else if constexpr (op == spe_unary_op::Abs) {
+                out_val = std::abs(in_val);
+            } else if constexpr (op == spe_unary_op::Neg) {
+                out_val = -1.0 * (in_val);
+            } else if constexpr (op == spe_unary_op::Log) {
+                out_val = std::log(in_val);
+            } else if constexpr (op == spe_unary_op::Erf) {
+                out_val = std::erff(in_val);
+            } else if constexpr (op == spe_unary_op::Softplus) {
+                out_val = std::max(in_val, 0.0) + std::log1p(std::exp(-std::abs(in_val)));
+            } else if constexpr (op == spe_unary_op::Softsign) {
+                out_val = in_val / (1.0 + std::abs(in_val));
+            } else if constexpr (op == spe_unary_op::Sin) {
+                out_val = std::sin(in_val);
+            } else if constexpr (op == spe_unary_op::Cos) {
+                out_val = std::cos(in_val);
+            } else if constexpr (op == spe_unary_op::Tan) {
+                out_val = std::tan(in_val);
+            } else if constexpr (op == spe_unary_op::Sinh) {
+                out_val = std::sinh(in_val);
+            } else if constexpr (op == spe_unary_op::Cosh) {
+                out_val = std::cosh(in_val);
+            } else if constexpr (op == spe_unary_op::Tanh) {
+                out_val = std::tanh(in_val);
+            } else if constexpr (op == spe_unary_op::Floor) {
+                out_val = std::floor(in_val);
+            } else if constexpr (op == spe_unary_op::Ceil) {
+                out_val = std::ceil(in_val);
+            }
+            out_ptr[i] = static_cast<out_type>(out_val);
+        }
+    }
+}
+
+template void spe_unary_2d<float, float, spe_unary_op::Relu>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::LeakyRelu>(void *,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  void *,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  void *);
+template void spe_unary_2d<float, float, spe_unary_op::Sigmoid>(void *,
+                                                                int64_t,
+                                                                int64_t,
+                                                                void *,
+                                                                int64_t,
+                                                                int64_t,
+                                                                int64_t,
+                                                                int64_t,
+                                                                void *);
+template void spe_unary_2d<float, float, spe_unary_op::Clip>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::HardSigmoid>(void *,
+                                                                    int64_t,
+                                                                    int64_t,
+                                                                    void *,
+                                                                    int64_t,
+                                                                    int64_t,
+                                                                    int64_t,
+                                                                    int64_t,
+                                                                    void *);
+template void spe_unary_2d<float, float, spe_unary_op::Swish>(void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *);
+template void spe_unary_2d<float, float, spe_unary_op::HardSwish>(void *,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  void *,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  int64_t,
+                                                                  void *);
+template void spe_unary_2d<float, float, spe_unary_op::Elu>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Selu>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::Celu>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::GeluTanh>(void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *);
+template void spe_unary_2d<float, float, spe_unary_op::GeluErf>(void *,
+                                                                int64_t,
+                                                                int64_t,
+                                                                void *,
+                                                                int64_t,
+                                                                int64_t,
+                                                                int64_t,
+                                                                int64_t,
+                                                                void *);
+template void spe_unary_2d<float, float, spe_unary_op::Exp>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Sqrt>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::Reciprocal>(void *,
+                                                                   int64_t,
+                                                                   int64_t,
+                                                                   void *,
+                                                                   int64_t,
+                                                                   int64_t,
+                                                                   int64_t,
+                                                                   int64_t,
+                                                                   void *);
+template void spe_unary_2d<float, float, spe_unary_op::RSqrt>(void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *);
+template void spe_unary_2d<float, float, spe_unary_op::Abs>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Neg>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Log>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Erf>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Softplus>(void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *);
+template void spe_unary_2d<float, float, spe_unary_op::Softsign>(void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *);
+template void spe_unary_2d<float, float, spe_unary_op::Sin>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Cos>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Tan>(void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            int64_t,
+                                                            void *);
+template void spe_unary_2d<float, float, spe_unary_op::Sinh>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::Cosh>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::Tanh>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<float, float, spe_unary_op::Floor>(void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              int64_t,
+                                                              void *);
+template void spe_unary_2d<float, float, spe_unary_op::Ceil>(void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             int64_t,
+                                                             void *);
+template void spe_unary_2d<_spe_fp16_, float, spe_unary_op::Exp>(void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu>(void *,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            void *,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>(void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Clip>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>(void *,
+                                                                              int64_t,
+                                                                              int64_t,
+                                                                              void *,
+                                                                              int64_t,
+                                                                              int64_t,
+                                                                              int64_t,
+                                                                              int64_t,
+                                                                              void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish>(void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish>(void *,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            void *,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            int64_t,
+                                                                            void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Celu>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh>(void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>(void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal>(void *,
+                                                                             int64_t,
+                                                                             int64_t,
+                                                                             void *,
+                                                                             int64_t,
+                                                                             int64_t,
+                                                                             int64_t,
+                                                                             int64_t,
+                                                                             void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt>(void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softplus>(void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softsign>(void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tan>(void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sinh>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cosh>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Floor>(void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *);
+template void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Ceil>(void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       int64_t,
+                                                                       void *);
+
+}  // namespace mlir::speir::spekernel_ext::scalar

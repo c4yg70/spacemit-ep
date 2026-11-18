@@ -1,0 +1,552 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+// Bridge from the pd_op IR to phi_meta shape inference. InferMetaForOp reads the
+// op name + operand types + attributes, dispatches to phi_meta/infermeta, and
+// returns the recomputed result types. RunInferMeta is the thin operation-level
+// wrapper that writes those types back via Value::set_type.
+
+#include "core/spine_exception.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
+
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "paddle/common/ddim.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
+#include "paddle/phi_meta/core/meta_tensor.h"
+#include "paddle/phi_meta/core/tensor_meta.h"
+#include "paddle/phi_meta/infermeta/infermeta.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
+#include "paddle/pir/include/core/builtin_type.h"
+#include "paddle/pir/include/core/ir_context.h"
+
+namespace paddle {
+namespace dialect {
+
+namespace {
+
+// --- type bridge: pir <-> phi -------------------------------------------------
+
+phi::DataType PirToPhiDtype(::pir::Type t) {
+    if (t.isa<::pir::Float32Type>()) {
+        return phi::DataType::FLOAT32;
+    }
+    if (t.isa<::pir::Float16Type>()) {
+        return phi::DataType::FLOAT16;
+    }
+    if (t.isa<::pir::Float64Type>()) {
+        return phi::DataType::FLOAT64;
+    }
+    if (t.isa<::pir::Int8Type>()) {
+        return phi::DataType::INT8;
+    }
+    if (t.isa<::pir::UInt8Type>()) {
+        return phi::DataType::UINT8;
+    }
+    if (t.isa<::pir::Int16Type>()) {
+        return phi::DataType::INT16;
+    }
+    if (t.isa<::pir::Int32Type>()) {
+        return phi::DataType::INT32;
+    }
+    if (t.isa<::pir::Int64Type>()) {
+        return phi::DataType::INT64;
+    }
+    if (t.isa<::pir::BoolType>()) {
+        return phi::DataType::BOOL;
+    }
+    return phi::DataType::UNDEFINED;
+}
+
+::pir::Type PhiToPirDtype(phi::DataType dt, ::pir::IrContext * ctx) {
+    switch (dt) {
+        case phi::DataType::FLOAT32:
+            return ::pir::Float32Type::get(ctx);
+        case phi::DataType::FLOAT16:
+            return ::pir::Float16Type::get(ctx);
+        case phi::DataType::FLOAT64:
+            return ::pir::Float64Type::get(ctx);
+        case phi::DataType::INT8:
+            return ::pir::Int8Type::get(ctx);
+        case phi::DataType::UINT8:
+            return ::pir::UInt8Type::get(ctx);
+        case phi::DataType::INT16:
+            return ::pir::Int16Type::get(ctx);
+        case phi::DataType::INT32:
+            return ::pir::Int32Type::get(ctx);
+        case phi::DataType::INT64:
+            return ::pir::Int64Type::get(ctx);
+        case phi::DataType::BOOL:
+            return ::pir::BoolType::get(ctx);
+        default:
+            return ::pir::Type();
+    }
+}
+
+// --- attribute readers -------------------------------------------------------
+
+std::vector<int64_t> IntArrayAttr(const ::pir::AttributeMap & attrs, const std::string & key) {
+    auto it = attrs.find(key);
+    if (it == attrs.end()) {
+        return {};
+    }
+    if (auto values = it->second.dyn_cast<paddle::dialect::IntArrayAttribute>()) return values.data().GetData();
+    auto arr = it->second.dyn_cast<::pir::ArrayAttribute>();
+    if (!arr) {
+        throw std::invalid_argument("PIR shape attribute requires an integer array");
+    }
+    std::vector<int64_t> out;
+    out.reserve(arr.size());
+    for (size_t i = 0; i < arr.size(); ++i) {
+        if (auto value = arr.at(i).dyn_cast<::pir::Int64Attribute>()) out.push_back(value.data());
+        else if (auto value = arr.at(i).dyn_cast<::pir::Int32Attribute>()) out.push_back(value.data());
+        else throw std::invalid_argument("PIR shape attribute requires integer elements");
+    }
+    return out;
+}
+
+std::optional<std::vector<int64_t>> ViewParameter(const std::vector<::pir::Value> & inputs,
+                                                 const ::pir::AttributeMap & attrs, const std::string & name) {
+    if (attrs.count(name)) return IntArrayAttr(attrs, name);
+    if (inputs.size() > 1 && inputs[1]) {
+        const auto * producer = inputs[1].defining_op();
+        if (producer && producer->name() == "pd_op.full_int_array")
+            return IntArrayAttr(producer->attributes(), "value");
+    }
+    return std::nullopt;
+}
+
+int64_t IntAttr(const ::pir::AttributeMap & attrs, const std::string & key, int64_t def = 0) {
+    auto it = attrs.find(key);
+    if (it == attrs.end()) {
+        return def;
+    }
+    if (auto value = it->second.dyn_cast<::pir::Int64Attribute>()) return value.data();
+    if (auto value = it->second.dyn_cast<::pir::Int32Attribute>()) return value.data();
+    throw std::invalid_argument("PIR shape attribute requires an integer");
+}
+
+std::string StrAttr(const ::pir::AttributeMap & attrs, const std::string & key, const std::string & def = "") {
+    auto it = attrs.find(key);
+    if (it == attrs.end()) {
+        return def;
+    }
+    return it->second.dyn_cast<::pir::StrAttribute>().AsString();
+}
+
+bool BoolAttr(const ::pir::AttributeMap & attrs, const std::string & key, bool def = false) {
+    auto it = attrs.find(key);
+    if (it == attrs.end()) {
+        return def;
+    }
+    if (auto value = it->second.dyn_cast<::pir::BoolAttribute>()) return value.data();
+    const auto integer = IntAttr(attrs, key);
+    if (integer != 0 && integer != 1) throw std::invalid_argument("PIR boolean shape attribute must be zero or one");
+    return integer != 0;
+}
+
+// --- meta tensor helpers -----------------------------------------------------
+
+phi::MetaTensor MakeMeta(::pir::Value v) {
+    auto            dt = v.type().dyn_cast<::pir::DenseTensorType>();
+    phi::TensorMeta meta(common::make_ddim(common::vectorize(dt.dims())), PirToPhiDtype(dt.dtype()));
+    return phi::MetaTensor(meta);
+}
+
+::pir::Type MakeType(const phi::MetaTensor & m, ::pir::IrContext * ctx) {
+    auto dt = PhiToPirDtype(m.dtype(), ctx);
+    if (!dt) {
+        return ::pir::Type();
+    }
+    return ::pir::DenseTensorType::get(ctx, dt, m.dims());
+}
+
+bool IsUnary(const std::string & n) {
+    static const std::unordered_set<std::string> ops = {
+        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.log",
+        "pd_op.sqrt",     "pd_op.rsqrt",         "pd_op.abs",        "pd_op.neg",        "pd_op.reciprocal",
+        "pd_op.sin",      "pd_op.cos",           "pd_op.tan",        "pd_op.sinh",       "pd_op.cosh",
+        "pd_op.erf",      "pd_op.floor",         "pd_op.ceil",       "pd_op.gelu",       "pd_op.leaky_relu",
+        "pd_op.swish",    "pd_op.hard_sigmoid",  "pd_op.hard_swish", "pd_op.elu",        "pd_op.celu",
+        "pd_op.selu",     "pd_op.softplus",      "pd_op.softsign",   "pd_op.is_nan",     "pd_op.clip",
+        "pd_op.softmax",  "pd_op.log_softmax",   "pd_op.layer_norm", "pd_op.batch_norm", "pd_op.group_norm",
+        "pd_op.rms_norm", "pd_op.instance_norm", "pd_op.scatter_nd", "pd_op.assign",
+    };
+    return ops.count(n) > 0;
+}
+
+bool IsBinary(const std::string & n) {
+    static const std::unordered_set<std::string> ops = {
+        "pd_op.add", "pd_op.subtract",        "pd_op.multiply", "pd_op.divide",
+        "pd_op.pow", "pd_op.elementwise_pow", "pd_op.add_n", "pd_op.prelu",
+    };
+    return ops.count(n) > 0;
+}
+
+}  // namespace
+
+std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
+                                        const std::vector<::pir::Value> & inputs,
+                                        const ::pir::AttributeMap &       attrs) {
+    auto * ctx         = ::pir::IrContext::Instance();
+    auto   make_single = [&](const phi::MetaTensor & m) -> std::vector<::pir::Type> {
+        return { MakeType(m, ctx) };
+    };
+
+    if (IsExtendedNormalization(name)) {
+        std::vector<::pir::Type> types;
+        for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
+        return InferExtendedNormalization(name, types, attrs);
+    }
+
+    if (name == "pd_op.layer_norm") {
+        std::vector<::pir::Type> types;
+        for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
+        const auto dims = ValidateLayerNorm(types, attrs);
+        return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
+                                           ::common::make_ddim(dims))};
+    }
+
+    if (name == "pd_op.rotary_embedding") {
+        std::vector<::pir::Type> types;
+        for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
+        auto dims = ValidateRotaryEmbedding(types, attrs, false);
+        return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
+                                           ::common::make_ddim(dims))};
+    }
+
+    if (name == "pd_op.attention" || name == "pd_op.swin_attention") {
+        std::vector<::pir::Type> types;
+        for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
+        auto dims = name == "pd_op.swin_attention" ? ValidateSwinAttention(types, attrs, false) : ValidateAttention(types, attrs, false);
+        return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
+                                           ::common::make_ddim(dims))};
+    }
+
+    if (name == "pd_op.yolo_decode") {
+        std::vector<::pir::Type> types;
+        for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
+        auto dims = ValidateYoloDecode(types, attrs, false);
+        return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
+                                           ::common::make_ddim(dims))};
+    }
+
+    if ((name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear") && inputs.size() >= 3) {
+        const auto data = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        const auto parameter =
+            inputs[name == "pd_op.quantize_linear" ? 2 : 1].type().dyn_cast<::pir::DenseTensorType>();
+        if (data && parameter) {
+            const auto dtype = name == "pd_op.dequantize_linear" ?
+                DequantizeResultDtype(attrs, parameter.dtype()) : parameter.dtype();
+            return { ::pir::DenseTensorType::get(ctx, dtype, data.dims(), data.data_layout(), data.lod(),
+                                                 data.offset()) };
+        }
+        return {};
+    }
+
+    if (IsUnary(name) && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::UnaryInferMeta(x, &out);
+        return make_single(out);
+    }
+
+    if (IsBinary(name) && inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor y = MakeMeta(inputs[1]);
+        phi::MetaTensor out;
+        phi::BinaryInferMeta(x, y, &out);
+        return make_single(out);
+    }
+
+    if ((name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min") &&
+        inputs.size() >= 1) {
+        const auto parameter = ViewParameter(inputs, attrs, "axis");
+        if (!parameter && inputs.size() > 1 && inputs[1])
+            SPINE_THROW_INVALID_ARGUMENT("Reduction axes must be a constant integer array");
+        const auto axis = parameter.value_or(std::vector<int64_t>{});
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::ReduceInferMeta(x, axis, BoolAttr(attrs, "keepdim"), axis.empty(), &out);
+        if (name == "pd_op.sum") {
+            if (const auto it = attrs.find("dtype"); it != attrs.end()) {
+                const auto dtype = it->second.dyn_cast<DataTypeAttribute>();
+                if (!dtype) SPINE_THROW_INVALID_ARGUMENT("Sum dtype must be DataTypeAttribute");
+                if (dtype.data() != phi::DataType::UNDEFINED) out.set_dtype(dtype.data());
+            }
+        }
+        return make_single(out);
+    }
+
+    if (name == "pd_op.dynamic_quantize_linear") {
+        if (inputs.size() != 1 || !inputs[0]) SPINE_THROW_INVALID_ARGUMENT("DynamicQuantizeLinear requires one input");
+        const auto input = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        auto dtype = phi::DataType::UINT8;
+        if (const auto it = attrs.find("dtype"); it != attrs.end()) {
+            const auto value = it->second.dyn_cast<DataTypeAttribute>();
+            if (!value) SPINE_THROW_INVALID_ARGUMENT("DynamicQuantizeLinear dtype must be DataTypeAttribute");
+            dtype = value.data();
+        }
+        if (!input || (!input.dtype().isa<::pir::Float32Type>() && !input.dtype().isa<::pir::Float16Type>()) ||
+            (dtype != phi::DataType::UINT8 && dtype != phi::DataType::INT8))
+            SPINE_THROW_INVALID_ARGUMENT("DynamicQuantizeLinear requires F16/F32 to U8 or I8");
+        auto * ctx = inputs[0].type().ir_context();
+        const auto quantized = PhiToPirDtype(dtype, ctx);
+        return {::pir::DenseTensorType::get(ctx, quantized, input.dims()),
+                ::pir::DenseTensorType::get(ctx, ::pir::Float32Type::get(ctx), common::make_ddim({})),
+                ::pir::DenseTensorType::get(ctx, quantized, common::make_ddim({}))};
+    }
+
+    if ((name == "pd_op.argmax" || name == "pd_op.argmin") && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::ArgReduceInferMeta(x, IntAttr(attrs, "axis", 0), BoolAttr(attrs, "keepdims", false), &out);
+        if (const auto it = attrs.find("dtype"); it != attrs.end()) {
+            const auto dtype = it->second.dyn_cast<DataTypeAttribute>();
+            if (!dtype || (dtype.data() != phi::DataType::INT32 && dtype.data() != phi::DataType::INT64))
+                SPINE_THROW_INVALID_ARGUMENT("Arg output dtype must be I32 or I64");
+            out.set_dtype(dtype.data());
+        }
+        return make_single(out);
+    }
+
+    if (name == "pd_op.where" && inputs.size() >= 3) {
+        phi::MetaTensor cond = MakeMeta(inputs[0]);
+        phi::MetaTensor x    = MakeMeta(inputs[1]);
+        phi::MetaTensor y    = MakeMeta(inputs[2]);
+        phi::MetaTensor out;
+        phi::WhereInferMeta(cond, x, y, &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.pad" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::PadInferMeta(x, IntArrayAttr(attrs, "paddings"), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.tile" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::TileInferMeta(x, IntArrayAttr(attrs, "repeat_times"), &out);
+        return make_single(out);
+    }
+
+    if (((name == "pd_op.resize1d" || name == "pd_op.resize2d" || name == "pd_op.resize3d") || name == "pd_op.depth_to_space") && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::ResizeInferMeta(x, IntArrayAttr(attrs, "out_shape"), &out);
+        return make_single(out);
+    }
+
+    if ((name == "pd_op.conv1d_transpose" || name == "pd_op.conv2d_transpose" || name == "pd_op.conv3d_transpose") && inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor w = MakeMeta(inputs[1]);
+        phi::MetaTensor out;
+        phi::ConvTransposeInferMeta(x, w, IntArrayAttr(attrs, "strides"), IntArrayAttr(attrs, "paddings"),
+                                    IntArrayAttr(attrs, "output_padding"),
+                                    IntAttr(attrs, "groups", 1), IntArrayAttr(attrs, "dilations"),
+                                    IntArrayAttr(attrs, "output_size"), StrAttr(attrs, "data_format", "NCHW"),
+                                    StrAttr(attrs, "padding_algorithm", "NOTSET"), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.gather") {
+        if (inputs.size() != 2) throw std::invalid_argument("Gather requires data and index operands");
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        const auto index_type = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
+        if (!index_type || (!index_type.dtype().isa<::pir::Int32Type>() &&
+                            !index_type.dtype().isa<::pir::Int64Type>())) {
+            throw std::invalid_argument("Gather indices must be an INT32 or INT64 tensor");
+        }
+        auto index_shape = ::common::vectorize<int64_t>(index_type.dims());
+        if (GatherIndexIsScalar(attrs, index_shape)) index_shape.clear();
+        phi::TensorMeta index_meta(common::make_ddim(index_shape), PirToPhiDtype(index_type.dtype()));
+        phi::MetaTensor index(index_meta), out;
+        phi::GatherInferMeta(x, index, GatherAxis(attrs, static_cast<int64_t>(x.dims().size())), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.slice" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::SliceInferMeta(x, IntArrayAttr(attrs, "starts"), IntArrayAttr(attrs, "ends"), IntArrayAttr(attrs, "axes"),
+                            IntArrayAttr(attrs, "strides"), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.squeeze" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        const auto argument = ViewParameter(inputs, attrs, "axis");
+        if (!argument && inputs.size() > 1 && inputs[1]) return {};
+        const auto axes = argument.value_or(std::vector<int64_t>{});
+        // Omitted axes can change rank when a symbolic extent later becomes one.
+        // Keep the declared result until current runtime extents are available.
+        const auto dims = ::common::vectorize(x.dims());
+        if (axes.empty() && std::any_of(dims.begin(), dims.end(), [](int64_t d) { return d < 0; })) return {};
+        phi::SqueezeInferMeta(x, axes, &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.unsqueeze" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        const auto argument = ViewParameter(inputs, attrs, "axis");
+        if (!argument) return {};
+        phi::UnsqueezeInferMeta(x, *argument, &out);
+        return make_single(out);
+    }
+
+    if ((name == "pd_op.matmul" || name == "pd_op.quantized_matmul") && inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor y = MakeMeta(inputs[1]);
+        phi::MetaTensor out;
+        // InferMeta and InferSymbolicShape share the canonical transpose flags;
+        // RHS logical N is its free axis, not always the trailing physical dim.
+        phi::MatMulInferMeta(x, y, BoolAttr(attrs, "transA", false), BoolAttr(attrs, "transB", false), &out);
+        if (name == "pd_op.matmul") out.set_dtype(PirToPhiDtype(MatmulResultDtype(inputs, attrs)));
+        return make_single(out);
+    }
+
+    if ((name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.conv3d" || name == "pd_op.quantized_conv2d") && inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor w = MakeMeta(inputs[1]);
+        const int expected_rank = name == "pd_op.conv1d" ? 3 : name == "pd_op.conv3d" ? 5 : 4;
+        if (x.dims().size() != expected_rank || w.dims().size() != expected_rank)
+            throw std::invalid_argument("Conv operand ranks must match the semantic op's spatial rank");
+        phi::MetaTensor out;
+        phi::ConvInferMeta(x, w, IntArrayAttr(attrs, "strides"), IntArrayAttr(attrs, attrs.count("paddings") ? "paddings" : "pads"),
+                             IntArrayAttr(attrs, "dilations"), static_cast<int>(IntAttr(attrs, "groups", IntAttr(attrs, "group", 1))),
+                             StrAttr(attrs, "data_format", "NCHW"), &out, StrAttr(attrs, "padding_algorithm", "NOTSET"));
+        out.set_dtype(PirToPhiDtype(QuantizedDenseResultDtype(inputs, attrs)));
+        return make_single(out);
+    }
+
+    if ((IsLocalAveragePool(name) || IsLocalMaxPool(name) ||
+         name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max") && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        const auto ceil_mode = IntAttr(attrs, "ceil_mode", 0);
+        if (ceil_mode != 0 && ceil_mode != 1) throw std::invalid_argument("Pool ceil_mode must be zero or one");
+        phi::PoolNdInferMeta(x, IntArrayAttr(attrs, "kernel_size"), IntArrayAttr(attrs, "strides"),
+                             IntArrayAttr(attrs, "paddings"), name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max",
+                             StrAttr(attrs, "data_format", "NCHW"), &out, IntArrayAttr(attrs, "dilations"), ceil_mode != 0,
+                             StrAttr(attrs, "padding_algorithm", "NOTSET"));
+        return make_single(out);
+    }
+
+    if (name == "pd_op.concat" && !inputs.empty()) {
+        std::vector<const phi::MetaTensor *> xs;
+        std::vector<phi::MetaTensor>         storage;
+        storage.reserve(inputs.size());
+        for (auto v : inputs) {
+            storage.push_back(MakeMeta(v));
+            xs.push_back(&storage.back());
+        }
+        phi::MetaTensor out;
+        phi::ConcatInferMeta(xs, IntAttr(attrs, "axis", 0), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.split" && inputs.size() >= 1) {
+        phi::MetaTensor              x = MakeMeta(inputs[0]);
+        auto sections = IntArrayAttr(attrs, "split");
+        if (sections.empty()) sections = IntArrayAttr(attrs, "sections");
+        // A symbolic-only import can retain its unloaded section operand.
+        if (sections.empty() && inputs.size() > 1 && inputs[1]) return {};
+        const auto count = sections.empty() ? IntAttr(attrs, "num_outputs", IntAttr(attrs, "num", 0)) :
+                                             static_cast<int64_t>(sections.size());
+        if (count <= 0) return {};
+        std::vector<phi::TensorMeta> outs(static_cast<size_t>(count));
+        phi::SplitInferMeta(x, sections, IntAttr(attrs, "axis", 0), &outs, attrs.count("num_outputs") != 0);
+        std::vector<::pir::Type> types;
+        types.reserve(outs.size());
+        for (auto & m : outs) {
+            types.push_back(MakeType(phi::MetaTensor(m), ctx));
+        }
+        return types;
+    }
+
+    if (name == "pd_op.transpose" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::TransposeInferMeta(x, IntArrayAttr(attrs, "perm"), &out);
+        return make_single(out);
+    }
+
+    if (name == "pd_op.shape64" && inputs.size() == 1) {
+        const auto source = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        return {::pir::DenseTensorType::get(ctx, ::pir::Int64Type::get(ctx),
+                                           common::make_ddim({static_cast<int64_t>(source.dims().size())}))};
+    }
+
+    if (name == "pd_op.reshape" && inputs.size() >= 1) {
+        if (!attrs.count("shape") && inputs.size() == 2 && inputs[1]) {
+            auto * source = inputs[1].defining_op();
+            if (source && source->name() == "pd_op.shape64" && source->num_operands() == 1) {
+                const auto shape = source->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+                const auto input = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+                // Unknown source dimensions are values, not multiple inferred
+                // reshape slots. Preserve their rank until runtime inference.
+                auto dims = common::vectorize(shape.dims());
+                if (!BoolAttr(attrs, "allowzero", false)) {
+                    for (size_t i = 0; i < dims.size(); ++i) {
+                        if (dims[i] == 0) {
+                            if (i >= static_cast<size_t>(input.dims().size()))
+                                throw std::invalid_argument("Reshape zero axis exceeds input rank");
+                            dims[i] = input.dims()[i];
+                        }
+                    }
+                }
+                const auto type = ::pir::DenseTensorType::get(ctx, input.dtype(), common::make_ddim(dims));
+                (void)GetReshapeResultRoles(attrs, type);
+                return {type};
+            }
+        }
+        // A runtime shape operand does not describe a scalar reshape. Keep
+        // the imported result type until that operand's values are known.
+        const auto shape = ViewParameter(inputs, attrs, "shape");
+        if (!shape) {
+            return {};
+        }
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::ReshapeInferMeta(x, *shape, &out, BoolAttr(attrs, "allowzero", false));
+        auto types = make_single(out);
+        (void)GetReshapeResultRoles(attrs, types.front());
+        return types;
+    }
+
+    if (name == "pd_op.flatten" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::FlattenInferMeta(x, IntAttr(attrs, "start_axis", 0), IntAttr(attrs, "stop_axis", -1), &out);
+        return make_single(out);
+    }
+
+    // TODO(shape-infer): the following pd_op have no static InferMeta yet —
+    //   - cast: needs the output dtype,
+    //     which the frontend does not yet emit as a `dtype` attribute.
+    //   - grid_sample / gather_nd.
+    //   - SpacemiT custom: multi_head_matmul /
+    //     window_partition / window_reverse /
+    //     dynamic_quantize_linear / dynamic_quantize_matmul / matmul_integer.
+    return {};
+}
+
+}  // namespace dialect
+}  // namespace paddle
+
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::InferMetaInterface)

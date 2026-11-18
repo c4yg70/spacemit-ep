@@ -1,0 +1,102 @@
+variables:
+  PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+  PIP_TRUSTED_HOST: mirrors.aliyun.com
+  PIP_NO_SSL_VERIFY: "1"
+  PYTHONHTTPSVERIFY: "0"
+  REQUESTS_CA_BUNDLE: ""
+  CURL_CA_BUNDLE: ""
+  GIT_DEPTH: "0"
+
+
+include:
+  - project: 'ai/gitlab-ci-templates'
+    file:
+      - 'gitlab-review.yml'
+  - project: 'ai/gitlab-ci-templates'
+    file:
+      - 'x86-host-env.yml'
+  - local: '.gitlab/ci-build-package-test.yml'
+
+stages:
+  - build
+  - test
+
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: &lint_paths
+        - .gitlab-ci.yml
+        - .pre-commit-config.yaml
+        - .clang-format
+        - CMakeLists.txt
+        - cmake/**/*
+        - docker/**/*
+        - include/**/*
+        - python/**/*
+        - samples/**/*
+        - scripts/**/*
+        - src/**/*
+        - test/**/*
+        - .gitlab/**
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "pipeline"
+
+
+pre-commit:
+  stage: .pre
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS
+  tags:
+    - 92_13_host
+  cache:
+    - key:
+        files:
+          - .pre-commit-config.yaml
+      paths:
+        - ~/.cache/pre-commit
+    - key:
+        files:
+          - .pre-commit-config.yaml
+      paths:
+        - ~/.cache/pip
+  before_script:
+    - |
+      if ! command -v shellcheck >/dev/null 2>&1; then
+        if ! command -v apt-get >/dev/null 2>&1; then
+          echo "shellcheck is required for pre-commit lint, but apt-get is unavailable"
+          exit 1
+        fi
+        if [ "$(id -u)" -eq 0 ]; then
+          apt-get update
+          apt-get install -y shellcheck
+        elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+        else
+          echo "shellcheck is required for pre-commit lint, but the runner cannot install packages non-interactively"
+          exit 1
+        fi
+      fi
+  script:
+    - python -m pre_commit run --all-files --show-diff-on-failure --color always
+
+mr-preflight:
+  stage: build
+  needs:
+    - job: pre-commit
+      optional: true
+    - job: code-review
+      optional: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS
+  tags:
+    - 92_13_host
+  script:
+    - echo "MR preflight checks completed."

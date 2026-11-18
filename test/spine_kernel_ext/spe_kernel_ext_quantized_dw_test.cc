@@ -1,0 +1,184 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "spe_kernel_ext.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <gtest/gtest.h>
+#include <limits>
+#include <vector>
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#include "spert.hpp"
+#endif
+namespace {
+namespace ext  = mlir::speir::spekernel_ext;
+using Epilogue = mlir::speir::spekernel::spe_epilogue_params_t<float>;
+
+template <typename F> void RunKernel(F fn) {
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { fn(); });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+#else
+    fn();
+#endif
+}
+
+int8_t Encode(float normalized, int zp, int lower, int upper) {
+    float rounded = std::isnan(normalized) ? 0.0f : std::nearbyint(normalized);
+    return static_cast<int8_t>(std::clamp(rounded + zp, float(lower), float(upper)));
+}
+
+template <int NB, int KH, int KW, int SH, int SW, int DH, int DW> void CheckGeometry() {
+    constexpr int nb = NB, oh = 3;
+    for (int cin : { 1, 7, NB / 2 + 1, NB - 1, NB }) {
+        for (int ow : { 1, 2, 5, 11 }) {
+            for (int mode : { 0, 1, 2, 3 }) {
+                SCOPED_TRACE(::testing::Message()
+                             << KH << "/" << SH << "/" << DH << " cin=" << cin << " ow=" << ow << " mode=" << mode);
+                const int            row_count = (oh - 1) * SH + (KH - 1) * DH + 1;
+                const int            width     = (ow - 1) * SW + (KW - 1) * DW + 1;
+                const int            pitch = cin + 5, out_pitch = cin + 3, out_row_pitch = ow * out_pitch + 7;
+                const bool           edge = mode != 0, with_pad = mode == 1 || mode == 3, with_epilogue = mode != 2;
+                const int            begin = edge ? 2 : 0, end = edge ? width - 1 : width;
+                std::vector<int8_t>  input(row_count * width * pitch + cin, 99), weights(KH * KW * nb, 117), pad(cin);
+                std::vector<int32_t> correction(cin, 0);
+                std::vector<float>   scale(cin), bias(cin);
+                std::vector<const int8_t *> rows(row_count);
+                for (int i = 0; i < row_count; ++i) {
+                    rows[i] = edge && (i == 0 || i == row_count - 1) ? nullptr : input.data() + 1 + i * width * pitch;
+                }
+                for (size_t i = 0; i < input.size(); ++i) {
+                    input[i] = static_cast<int8_t>((i * 37 + 3) % 256 - 128);
+                }
+                for (int c = 0; c < cin; ++c) {
+                    pad[c]   = static_cast<int8_t>(c % 2 ? 127 : -128);
+                    scale[c] = mode == 3 ? (0.00011f * (c + 1)) : (1.0f / 4096) * (c % 4 + 1);
+                    bias[c]  = mode == 3 ? (0.3f * c - 2.1f) : (0.5f * (c % 7) - 2);
+                    for (int tap = 0; tap < KH * KW; ++tap) {
+                        // Maximal products on one channel require i32 accumulation;
+                        // other channels distinguish tap pitch NB from live cin.
+                        int8_t weight         = c == 0 ? -128 : static_cast<int8_t>((tap * 13 + c * 29) % 256 - 128);
+                        weights[tap * nb + c] = weight;
+                        correction[c] -= int32_t(pad[c]) * weight;
+                    }
+                }
+                Epilogue epi{};
+                epi.parameters.MMT4D.cols_sum               = with_epilogue ? correction.data() : nullptr;
+                epi.parameters.ReQuantAndDeQuant.scale      = scale.data();
+                epi.parameters.ReQuantAndDeQuant.zero_point = 3;
+                epi.parameters.AddBias.bias                 = with_epilogue ? bias.data() : nullptr;
+                epi.parameters.MinMaxClip.min_value         = -101;
+                epi.parameters.MinMaxClip.max_value         = 109;
+                std::vector<int8_t> expected(oh * out_row_pitch + 2, 77), actual(expected);
+                for (int h = 0; h < oh; ++h) {
+                    for (int w = 0; w < ow; ++w) {
+                        for (int c = 0; c < cin; ++c) {
+                            int64_t dot = with_epilogue ? correction[c] : 0;
+                            for (int y = 0; y < KH; ++y) {
+                                for (int x = 0; x < KW; ++x) {
+                                    const int      col = w * SW + x * DW;
+                                    const int8_t * row = rows[h * SH + y * DH];
+                                    int value = row && col >= begin && col < end ? row[(col - begin) * pitch + c] :
+                                                                                   (with_pad ? pad[c] : 0);
+                                    dot += int64_t(value) * weights[(y * KW + x) * nb + c];
+                                }
+                            }
+                            const float normalized = std::fma(float(dot), scale[c], with_epilogue ? bias[c] : 0.0f);
+                            expected[1 + h * out_row_pitch + w * out_pitch + c] = Encode(normalized, 3, -101, 109);
+                        }
+                    }
+                }
+                auto check = [&](auto kernel) {
+                    std::fill(actual.begin(), actual.end(), 77);
+                    RunKernel([&] {
+                        kernel(rows.data(), weights.data(), actual.data() + 1, row_count, begin, end, pitch, cin, oh,
+                               ow, out_row_pitch, out_pitch, &epi, with_pad ? pad.data() : nullptr);
+                    });
+                    EXPECT_EQ(expected, actual);
+                };
+                check(ext::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+                check(ext::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#endif
+            }
+        }
+    }
+}
+
+TEST(QuantizedDepthwiseTest, K3S1D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 3, 3, 1, 1, 1, 1>();
+    CheckGeometry<64, 3, 3, 1, 1, 1, 1>();
+}
+
+TEST(QuantizedDepthwiseTest, K3S2D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 3, 3, 2, 2, 1, 1>();
+    CheckGeometry<64, 3, 3, 2, 2, 1, 1>();
+}
+
+TEST(QuantizedDepthwiseTest, K5S1D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 5, 5, 1, 1, 1, 1>();
+    CheckGeometry<64, 5, 5, 1, 1, 1, 1>();
+}
+
+TEST(QuantizedDepthwiseTest, K5S2D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 5, 5, 2, 2, 1, 1>();
+    CheckGeometry<64, 5, 5, 2, 2, 1, 1>();
+}
+
+TEST(QuantizedDepthwiseTest, K7S1D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 7, 7, 1, 1, 1, 1>();
+    CheckGeometry<64, 7, 7, 1, 1, 1, 1>();
+}
+
+TEST(QuantizedDepthwiseTest, K3S1D2PackedTailPaddingAndRequantization) {
+    CheckGeometry<32, 3, 3, 1, 1, 2, 2>();
+    CheckGeometry<64, 3, 3, 1, 1, 2, 2>();
+}
+
+TEST(QuantizedDepthwiseTest, HalfTiesNonfiniteBiasAndWideCorrection) {
+    constexpr int       cin     = 7;
+    const int8_t *      rows[3] = { nullptr, nullptr, nullptr };
+    std::vector<int8_t> weights(9 * 32, 0), actual(cin + 2, 77);
+    int32_t             correction[cin] = {
+        1, 3, -1, 0, 0, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min()
+    };
+    float scale[cin] = { 0.5f, 0.5f, 0.5f, 1, 1, 1, 1 };
+    float bias[cin]  = {
+        0, 0, 0, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 0, 0
+    };
+    Epilogue epi{};
+    epi.parameters.MMT4D.cols_sum               = correction;
+    epi.parameters.ReQuantAndDeQuant.scale      = scale;
+    epi.parameters.ReQuantAndDeQuant.zero_point = 3;
+    epi.parameters.AddBias.bias                 = bias;
+    epi.parameters.MinMaxClip.min_value         = -128;
+    epi.parameters.MinMaxClip.max_value         = 127;
+    for (bool wide : { false, true }) {
+        // The non-wide case exercises the RVV epilogue, not its fallback.
+        const int count = wide ? cin : cin - 2;
+        auto      check = [&](auto kernel) {
+            std::fill(actual.begin(), actual.end(), 77);
+            RunKernel([&] {
+                kernel(rows, weights.data(), actual.data() + 1, 3, 0, 3, cin, count, 1, 1, cin, cin, &epi, nullptr);
+            });
+            EXPECT_EQ(actual.front(), 77);
+            for (int c = 0; c < count; ++c) {
+                EXPECT_EQ(actual[c + 1], Encode(std::fma(float(correction[c]), scale[c], bias[c]), 3, -128, 127)) << c;
+            }
+            for (int c = count + 1; c < cin + 2; ++c) {
+                EXPECT_EQ(actual[c], 77);
+            }
+        };
+        check(ext::scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+        check(ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#endif
+    }
+}
+}  // namespace

@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "optimizer_test_utils.h"
+#include "paddle/frontend/passes_infer_shape.h"
+
+namespace spacemit::optimizer_test {
+TEST(OptimizerConvSpecialization, Conv1dGroupedWeightsBecomeOnePrerunPack) {
+    SpineGraphTestBuilder builder("optimizer_grouped_conv1d");
+    builder.AddInput("x", { 1, 9, 6 }, SpineDType::kFloat32);
+    builder.AddInitializer("w", { 10, 3, 3 }, SpineDType::kFloat32);
+    builder.AddInitializer("b", { 10 }, SpineDType::kFloat32);
+    builder.AddOutput("y", { 1, 7, 10 }, SpineDType::kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" }).AddAttribute("group", 2);
+    OptimizedGraph optimized(builder.Build(), {
+                                                  { "w", Bytes(std::vector<float>(90, .25f)) },
+                                                  { "b", Bytes(std::vector<float>(10, 1.f))  }
+    });
+    const auto     convs = optimized.Forward("pd_op.conv1d_im2col_mmt4d");
+    ASSERT_EQ(convs.size(), 1u);
+    auto * conv = convs.front();
+    EXPECT_EQ(conv->attribute<pir::StrAttribute>("data_format").AsString(), "NWC");
+    EXPECT_EQ(pir::IntAttr(conv, "group"), 2);
+    EXPECT_EQ(pir::IntArrayAttr(conv, "kernel_size"), (SpineDims{ 3 }));
+    EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), (SpineDims{ 10, 3, 3 }));
+    EXPECT_GT(pir::IntAttr(conv, "mb"), 0);
+    EXPECT_GT(pir::IntAttr(conv, "nb"), 0);
+    EXPECT_GT(pir::IntAttr(conv, "kb"), 0);
+    ASSERT_EQ(optimized.Prepared("pd_op.conv1d_mmt4d_pack_weight").size(), 1u);
+    EXPECT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(1)));
+    EXPECT_TRUE(optimized.Forward("pd_op.conv1d").empty());
+    EXPECT_TRUE(optimized.Forward("pd_op.conv1d_mmt4d_pack_weight").empty());
+    EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
+    EXPECT_EQ(pir::ValueDims(optimized.imported.outputs[0]), (SpineDims{ 1, 7, 10 }));
+    optimized.ExpectInitIndependentOfInputs();
+}
+
+TEST(OptimizerConvSpecialization, Conv2dDepthwiseUsesChannelwiseAlgorithmAndPack) {
+    SpineGraphTestBuilder builder("optimizer_depthwise_conv2d");
+    builder.AddInput("x", { 1, 7, 7, 5 }, SpineDType::kFloat32);
+    builder.AddInitializer("w", { 5, 1, 3, 3 }, SpineDType::kFloat32);
+    builder.AddOutput("y", { 1, 5, 5, 5 }, SpineDType::kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "w" }, { "y" }).AddAttribute("group", 5);
+    OptimizedGraph optimized(builder.Build(), {
+                                                  { "w", Bytes(std::vector<float>(45, .25f)) }
+    });
+    const auto     convs = optimized.Forward("pd_op.conv2d_dw");
+    ASSERT_EQ(convs.size(), 1u);
+    auto * conv = convs.front();
+    EXPECT_EQ(conv->attribute<pir::StrAttribute>("data_format").AsString(), "NHWC");
+    EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), (SpineDims{ 5, 1, 3, 3 }));
+    ASSERT_EQ(optimized.Prepared("pd_op.conv2d_dw_pack_weight").size(), 1u);
+    EXPECT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(1)));
+    EXPECT_TRUE(optimized.Forward("pd_op.conv2d_im2col_mmt4d").empty());
+    EXPECT_TRUE(optimized.Forward("pd_op.conv2d_direct").empty());
+    EXPECT_TRUE(optimized.Forward("pd_op.conv2d").empty());
+    EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
+    EXPECT_EQ(pir::ValueDims(optimized.imported.outputs[0]), (SpineDims{ 1, 5, 5, 5 }));
+    optimized.ExpectInitIndependentOfInputs();
+}
+
+TEST(OptimizerConvSpecialization, Conv3dKeepsSymbolicSpatialExtentsWithFixedReduction) {
+    SpineGraphTestBuilder builder("optimizer_symbolic_conv3d");
+    constexpr auto        dynamic = core::kSpineDynamicDim;
+    builder.AddInput("x", { dynamic, dynamic, dynamic, dynamic, 4 }, SpineDType::kFloat32);
+    builder.AddInitializer("w", { 6, 4, 3, 2, 1 }, SpineDType::kFloat32);
+    builder.AddInitializer("b", { 6 }, SpineDType::kFloat32);
+    builder.AddOutput("y", { dynamic, dynamic, dynamic, dynamic, 6 }, SpineDType::kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+    auto source = builder.Build();
+    ASSERT_TRUE(source->GetGraphInputs()[0]->IsDynamic());
+    OptimizedGraph optimized(std::move(source), {
+                                                    { "w", Bytes(std::vector<float>(144, .25f)) },
+                                                    { "b", Bytes(std::vector<float>(6,   .5f))  }
+    });
+    const auto     convs = optimized.Forward("pd_op.conv3d_im2col_mmt4d");
+    ASSERT_EQ(convs.size(), 1u);
+    auto * conv = convs.front();
+    EXPECT_EQ(conv->attribute<pir::StrAttribute>("data_format").AsString(), "NDHWC");
+    EXPECT_EQ(pir::IntArrayAttr(conv, "kernel_size"), (SpineDims{ 3, 2, 1 }));
+    EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), (SpineDims{ 6, 4, 3, 2, 1 }));
+    ASSERT_EQ(optimized.Prepared("pd_op.conv3d_mmt4d_pack_weight").size(), 1u);
+    EXPECT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(1)));
+    EXPECT_TRUE(optimized.Forward("pd_op.conv3d").empty());
+    EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
+    const auto shape = pir::ValueDims(optimized.imported.outputs[0]);
+    ASSERT_EQ(shape.size(), 5u);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_LT(shape[i], 0);
+    }
+    EXPECT_EQ(shape.back(), 6);
+    optimized.ExpectInitIndependentOfInputs();
+}
+
+TEST(OptimizerConvSpecialization, ExpandedConvKeepsTargetBlockingAndReductionWidth) {
+    for (const int64_t kernel : { 3, 6, 7 }) {
+        SCOPED_TRACE(kernel);
+        const int64_t         pad           = kernel == 6 ? 0 : (kernel - 1) / 2;
+        const int64_t         output_extent = (16 + 2 * pad - kernel) / 2 + 1;
+        SpineGraphTestBuilder builder("optimizer_expanded_conv_target");
+        InitializerData       data;
+        builder.AddInput("x", { 1, 3, 16, 16 }, SpineDType::kInt8);
+        builder.AddInitializer("w", { 17, 3, kernel, kernel }, SpineDType::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(17 * 3 * kernel * kernel, 1));
+        for (const auto * name : { "x", "w", "y" }) {
+            const auto prefix = std::string(name);
+            builder.AddInitializer(prefix + "s", {}, SpineDType::kFloat32);
+            builder.AddInitializer(prefix + "z", {}, SpineDType::kInt8);
+            data[prefix + "s"] = Bytes<float>({ .125f });
+            data[prefix + "z"] = Bytes<int8_t>({ 0 });
+        }
+        builder.AddTensor("decoded", { 1, 3, 16, 16 }, SpineDType::kFloat32);
+        builder.AddTensor("nhwc", { 1, 16, 16, 3 }, SpineDType::kFloat32);
+        builder.AddTensor("weight", { 17, 3, kernel, kernel }, SpineDType::kFloat32);
+        builder.AddTensor("real", { 1, output_extent, output_extent, 17 }, SpineDType::kFloat32);
+        builder.AddOutput("y", { 1, output_extent, output_extent, 17 }, SpineDType::kInt8);
+        builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
+        builder.AddNode("layout", "Transpose", { "decoded" }, { "nhwc" })
+            .AddAttribute("perm", std::vector<int>{ 0, 2, 3, 1 });
+        builder.AddNode("weight_decode", "DequantizeLinear", { "w", "ws", "wz" }, { "weight" });
+        auto & conv     = builder.AddNode("conv", "Conv", { "nhwc", "weight" }, { "real" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kernel, kernel });
+        conv.AddAttribute("pads", std::vector<int64_t>{ pad, pad, pad, pad });
+        conv.AddAttribute("strides", std::vector<int>{ 2, 2 });
+        builder.AddNode("encode", "QuantizeLinear", { "real", "ys", "yz" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), data);
+        const auto     convs = optimized.Forward("pd_op.conv2d_expand_im2col_mmt4d");
+        ASSERT_EQ(convs.size(), 1u);
+        auto *        op     = convs.front();
+        const auto    caps   = DefaultTestCapabilities();
+        const bool    narrow = caps.VlenBits() == 256;
+        const bool    hp     = (pir::IntAttr(op, "epilogue") & paddle::dialect::SpineEpilogue::kHpAddBias) != 0;
+        const int64_t mb = narrow ? 8 : hp ? 32 : 16, nb = narrow ? 16 : 32, kb = narrow ? 8 : 16;
+        // Legacy selection uses the target's MMT4D block even for expansion.
+        EXPECT_EQ(pir::IntAttr(op, "mb"), mb);
+        EXPECT_EQ(pir::IntAttr(op, "nb"), nb);
+        EXPECT_EQ(pir::IntAttr(op, "kb"), kb);
+        const int64_t width_alignment = kb / 4;
+        const int64_t width           = (kernel + width_alignment - 1) / width_alignment * width_alignment;
+        EXPECT_EQ(pir::IntArrayAttr(op, "kernel_size"), (SpineDims{ kernel, width }));
+        const auto packs = optimized.Prepared("pd_op.conv2d_mmt4d_pack_weight");
+        ASSERT_EQ(packs.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(packs.front(), "nb"), nb);
+        EXPECT_EQ(pir::IntAttr(packs.front(), "kb"), kb);
+        EXPECT_EQ(pir::IntAttr(packs.front(), "kw_expand"), width);
+        optimized.ExpectInitIndependentOfInputs();
+        if (kernel == 6) {
+            const auto permutes = optimized.Forward("pd_op.permute_expand_single_axis");
+            ASSERT_EQ(permutes.size(), 1u);
+            auto       input = optimized.imported.inputs.front();
+            const auto type  = input.type().cast<pir::DenseTensorType>();
+            for (const int64_t input_width : { 16, 17, 16 }) {
+                SCOPED_TRACE(input_width);
+                input.set_type(pir::DenseTensorType::get(op->ir_context(), type.dtype(),
+                                                         ::common::make_ddim(SpineDims{ 1, 3, 16, input_width }),
+                                                         type.data_layout(), type.lod(), type.offset()));
+                cinn::tile_compiler::RunPassesInferShape(optimized.imported.program.get());
+                // A stride tail is unused input, not permission to crop it via negative padding.
+                const auto pads = pir::IntArrayAttr(permutes.front(), "paddings");
+                EXPECT_GE(pads[3], 0);
+                EXPECT_EQ(pir::ValueDims(op->result(0)), (SpineDims{ 1, output_extent, output_extent, 17 }));
+                EXPECT_EQ(pir::IntAttr(op, "kb"), kb);
+                EXPECT_EQ(optimized.Prepared("pd_op.conv2d_mmt4d_pack_weight").front(), packs.front());
+            }
+        }
+    }
+}
+
+TEST(OptimizerConvSpecialization, SingleOutputPointwiseUsesDefaultOnlyReductionTuple) {
+    constexpr auto dynamic = core::kSpineDynamicDim;
+    for (int rank : { 1, 2, 3 }) {
+        for (bool default_consumer : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << rank << " default=" << default_consumer);
+            const int64_t channels = rank == 1 ? 3 : rank == 2 ? 5 : 17;
+            SpineDims     input(rank + 2, dynamic), output(rank + 2, dynamic), weight(rank + 2, 1);
+            input.back()  = channels;
+            output.back() = 1;
+            weight[1]     = channels;
+            SpineGraphTestBuilder builder("optimizer_single_output_pointwise");
+            builder.AddInput("x", input, SpineDType::kFloat32);
+            builder.AddInitializer("w", weight, SpineDType::kFloat32);
+            builder.AddOutput("y", output, SpineDType::kFloat32);
+            auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            OptimizedGraph optimized(builder.Build(),
+                                     {
+                                         { "w", Bytes(std::vector<float>(channels, .25f)) }
+            },
+                                     default_consumer);
+            const auto     prefix = "pd_op.conv" + std::to_string(rank) + "d";
+            const auto     convs  = optimized.Forward(prefix + "_im2col_mmt4d");
+            ASSERT_EQ(convs.size(), 1u);
+            auto * algorithm = convs.front();
+            EXPECT_EQ(pir::IntAttr(algorithm, "nb") == 1, default_consumer);
+            if (!default_consumer) {
+                continue;
+            }
+            EXPECT_EQ(pir::IntAttr(algorithm, "mb"), 1);
+            EXPECT_EQ(pir::IntAttr(algorithm, "kb"), 1);
+            EXPECT_FALSE(algorithm->attribute<pir::BoolAttribute>("perm_inner").data());
+            EXPECT_EQ(pir::IntArrayAttr(algorithm, "logical_weight_shape"), weight);
+            EXPECT_EQ(pir::ValueDims(algorithm->operand_source(1)), (SpineDims{ 1, 1, channels, 1, 1 }));
+            EXPECT_TRUE(OptimizedGraph::OwnedByInit(algorithm->operand_source(1)));
+            const auto packs = optimized.Prepared(prefix + "_mmt4d_pack_weight");
+            ASSERT_EQ(packs.size(), 1u);
+            const auto packed_weight = algorithm->operand_source(1);
+            auto       current       = optimized.imported.inputs.front();
+            const auto type          = current.type().cast<pir::DenseTensorType>();
+            for (int64_t extent : { 2, 7, 3 }) {
+                SpineDims concrete(rank + 2, extent);
+                concrete[0]     = 2;
+                concrete.back() = channels;
+                current.set_type(pir::DenseTensorType::get(algorithm->ir_context(), type.dtype(),
+                                                           ::common::make_ddim(concrete), type.data_layout(),
+                                                           type.lod(), type.offset()));
+                cinn::tile_compiler::RunPassesInferShape(optimized.imported.program.get());
+                concrete.back() = 1;
+                EXPECT_EQ(pir::ValueDims(algorithm->result(0)), concrete);
+                EXPECT_EQ(algorithm->operand_source(1), packed_weight);
+                EXPECT_EQ(optimized.Prepared(prefix + "_mmt4d_pack_weight").front(), packs.front());
+            }
+            optimized.ExpectInitIndependentOfInputs();
+        }
+    }
+}
+
+TEST(OptimizerConvSpecialization, ReductionTupleRejectsIneligibleNeighboringConvolutions) {
+    for (const std::string kind : { "nonpointwise", "stride", "padding", "grouped", "fp16", "runtime_weight" }) {
+        SCOPED_TRACE(kind);
+        const auto            dtype  = kind == "fp16" ? SpineDType::kFloat16 : SpineDType::kFloat32;
+        const int64_t         kernel = kind == "nonpointwise" ? 3 : 1;
+        const int64_t         group  = kind == "grouped" ? 2 : 1;
+        const int64_t         oc     = group == 2 ? 2 : 1;
+        const int64_t         pad    = kind == "padding" ? 1 : 0;
+        const int64_t         stride = kind == "stride" ? 2 : 1;
+        const int64_t         extent = (7 + 2 * pad - kernel) / stride + 1;
+        SpineGraphTestBuilder builder("optimizer_pointwise_neighbors");
+        builder.AddInput("x", { 1, 7, 7, 6 }, dtype);
+        const SpineDims shape{ oc, 6 / group, kernel, kernel };
+        if (kind == "runtime_weight") {
+            builder.AddInput("w", shape, dtype);
+        } else {
+            builder.AddInitializer("w", shape, dtype);
+        }
+        builder.AddOutput("y", { 1, extent, extent, oc }, dtype);
+        auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", static_cast<int>(group));
+        conv.AddAttribute("strides", std::vector<int64_t>{ stride, stride });
+        conv.AddAttribute("pads", std::vector<int64_t>{ pad, pad, pad, pad });
+        InitializerData data;
+        if (kind != "runtime_weight") {
+            const auto count = oc * (6 / group) * kernel * kernel;
+            data["w"]        = dtype == SpineDType::kFloat16 ? Bytes(std::vector<uint16_t>(count, 0x3400)) :
+                                                               Bytes(std::vector<float>(count, .25f));
+        }
+        OptimizedGraph optimized(builder.Build(), data, true);
+        const auto     algorithms = optimized.Forward("pd_op.conv2d_im2col_mmt4d");
+        ASSERT_EQ(algorithms.size(), 1u);
+        auto * output = optimized.imported.outputs.at(0).defining_op();
+        EXPECT_EQ(output, algorithms.front());
+        EXPECT_NE(pir::IntAttr(output, "nb"), 1);
+    }
+}
+
+TEST(OptimizerConvSpecialization, ReductionRejectsConflictingExplicitPaddingAliasInSymbolicPir) {
+    constexpr auto        dynamic = core::kSpineDynamicDim;
+    SpineGraphTestBuilder builder("optimizer_pointwise_padding_alias");
+    builder.AddInput("x", { 1, dynamic, dynamic, 5 }, SpineDType::kFloat32);
+    builder.AddInitializer("w", { 1, 5, 1, 1 }, SpineDType::kFloat32);
+    builder.AddOutput("y", { 1, dynamic, dynamic, 1 }, SpineDType::kFloat32);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    auto graph      = builder.Build();
+    auto imported =
+        cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
+                                                                    { "w", Bytes(std::vector<float>(5, .25f)) }
+    });
+    cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    for (auto & op : *imported.program->block()) {
+        if (op.name() != "pd_op.conv2d") {
+            continue;
+        }
+        std::vector<pir::Attribute> values(4, pir::Int64Attribute::get(op.ir_context(), 1));
+        op.set_attribute("paddings", pir::ArrayAttribute::get(op.ir_context(), values));
+    }
+    cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), {}, false, false, true);
+    size_t algorithms = 0;
+    for (auto & op : *imported.program->block()) {
+        if (op.name() == "pd_op.conv2d_im2col_mmt4d") {
+            ++algorithms;
+            EXPECT_NE(pir::IntAttr(&op, "nb"), 1);
+        }
+    }
+    EXPECT_EQ(algorithms, 1u);
+}
+}  // namespace spacemit::optimizer_test

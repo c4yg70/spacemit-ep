@@ -1,0 +1,176 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "paddle/cinn/common/target.h"
+#include "paddle/pir/include/core/operation.h"
+#include "spine_arch_info.h"
+
+namespace cinn::hlir::framework {
+
+/// Compile-time capability bundle for the tile-decision layer.
+///
+/// The decision code (inner-tile size, algorithm family) depends only on this
+/// narrow surface and never on the concrete backend type, so the same decision
+/// logic runs against real hardware and the x86 simulator alike. Keeping it a
+/// value bundle instead of a polymorphic handle avoids forcing a heap
+/// allocation into the per-op decision path while still isolating the decision
+/// from the backend ABI.
+///
+/// The backend-exposed fields (per-core TCM size, arch info) are populated by
+/// MakeTargetCapabilities from `spert::backend_info`. The bandwidth / FLOPs /
+/// cost-weight fields are DECLARATION-DEFAULT constants: `spert::BackendInfo`
+/// carries only shared_mem_size / vlen / num_cores / core_arch_id and has no
+/// memory-bandwidth or throughput model, so those defaults stand until the
+/// backend ABI grows a bandwidth query. They are never re-derived (or silently
+/// defaulted) inside MakeTargetCapabilities — the default lives here, in the
+/// definition.
+struct TargetCapabilities {
+    int64_t          per_core_tcm_bytes{ 384 * 1024 };  // per-core TCM scratch budget
+    // Bandwidth / throughput / weight defaults below are phase-1 constants (see
+    // the header note above); populated from the backend ABI when it exists.
+    double           ddr_bandwidth_bytes_per_sec{ 30.0e9 };   // per SoC
+    double           tcm_bandwidth_bytes_per_sec{ 100.0e9 };  // per core
+    double           per_core_flops_per_sec{ 20.0e9 };
+    // Calibrated K3 IME2 matrix estimates, not hardware peak throughput.
+    // Other dtype/implementation families keep the generic FP32 estimate.
+    double           per_core_int8_matrix_flops_per_sec{ 600.0e9 };
+    double           per_core_fp16_matrix_flops_per_sec{ 400.0e9 };
+    double           group_cost_ddr_weight{ 1.0 };
+    double           group_cost_tcm_weight{ 1.0 };
+    double           group_cost_compute_weight{ 1.0 };
+    double           group_cost_imbalance_weight{ 1.0 };
+    double           group_cost_halo_weight{ 1.0 };
+    int64_t          max_parallel_loop_size{ 4 };
+    SpineArchInfoDef arch_info{ 0 };
+    uint32_t kernel_capabilities{ backends::NativeSpeKernelCapabilities() };
+
+    backends::SpeKernelTarget KernelTarget() const { return {arch_info.value, kernel_capabilities}; }
+
+    int64_t VlenBits() const { return VlenBytes() * 8; }
+
+    int64_t VlenBytes() const { return arch_info.fields.vector_info; }
+
+    int64_t PerCoreTcmBytes() const { return per_core_tcm_bytes; }
+
+    bool HasRvv() const { return arch_info.fields.core_ext_info.fields.rvv >= 1; }
+
+    bool HasIme1() const { return arch_info.fields.core_ext_info.fields.ime >= 1; }
+
+    bool HasIme2() const { return arch_info.fields.core_ext_info.fields.ime >= 2; }
+
+    double ComputeFlopsPerSecond(const ::pir::Operation & op) const;
+
+    bool HasVme() const { return arch_info.fields.core_ext_info.fields.vme >= 1; }
+
+    bool HasAme() const { return arch_info.fields.core_ext_info.fields.ame >= 1; }
+};
+
+/// The mmt4d blocking and epilogue mode are one kernel decision. Consumers
+/// materialize mb/nb/kb and the epilogue on the specialized op without
+/// overriding this result or independently deciding HP eligibility.
+struct InnerTile {
+    int64_t mb{ 8 };
+    int64_t nb{ 8 };
+    int64_t kb{ 8 };
+    // nb kb or kb nb; mb kb or kb mb
+    bool    perm_inner{ false };
+    // nc kc or kc nc; mc kc or kc mc
+    bool    transpose_outer{ false };
+    bool    hp_epilogue{ false };
+};
+
+// Freeze the matrix family, physical weights and pack contract together before
+// constant preparation. Dtype fixes the public matrix layout; artifacts select
+// its architecture, while the shared schedule checks aligned scratch capacity.
+struct ConvTransposeMmt4dConfig {
+    InnerTile tile{8, 32, 8, true};
+    std::string matrix_kernel{"spe_mmt4d_transb"};
+    bool pack_pad_row{false};
+};
+ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(::pir::Type dtype);
+
+enum class Mmt4dAlgorithm { kStandard, kExpandedConv };
+
+/// Select blocking and HP mode together from target, dtype and original op.
+/// Conv HP uses total input channels before any physical expansion. Constant
+/// INT8 requant MatMul uses its logical K in the scale proof, without the Conv
+/// channel limit; other MatMul forms retain ordinary epilogues.
+/// Real-output INT8 never uses HP; its result dtype also selects the available
+/// DEQUANT matrix block before packing. FP16 DEQUANT uses m16n32k16, including
+/// the existing scalar fallback on K1.
+/// Direct/depthwise use separate decisions.
+/// INT8 HP additionally requires a proved safe constant-scale range; missing
+/// proof conservatively selects ordinary precision. For MatMul this proof
+/// also establishes constant RHS and INT8 requant output. Expanded Conv retains its
+/// fused-pack geometry even on scalar fallback.
+InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation * op,
+                               Mmt4dAlgorithm algorithm = Mmt4dAlgorithm::kStandard,
+                               bool int8_hp_scale_safe = false, bool disable_float16_epilogue = false);
+
+// Existing INT8 inplace-add artifacts. K1 has HP only; K3 keeps ordinary/HP
+// blocking coupled to the final Add encoding's legacy HP-scale admission.
+std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
+                                                  int64_t                    input_channels,
+                                                  bool                       hp_scale_safe,
+                                                  bool                       disable_float16_epilogue);
+
+/// Direct-convolution Stage-5 algorithm support. Tile and storage width are
+/// selected together so the residency check uses the same dtype as the op.
+/// Int8 support here describes specialization; it does not enable int8 lower.
+struct DirectConvCapability {
+    InnerTile tile;
+    int64_t   element_bytes;
+};
+
+std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabilities & caps,
+                                                              ::pir::Type dtype,
+                                                              ::pir::Type output_dtype,
+                                                              const std::vector<int64_t> & kernel_size,
+                                                              const std::vector<int64_t> & strides,
+                                                              const std::vector<int64_t> & dilations,
+                                                              int64_t group,
+                                                              int64_t group_input_channels);
+
+/// The channel/space blocking for the NC (depthwise / pooling) kernels: `mb`
+/// tiles the output-W axis and `nb` is the channel block. The generic policy
+/// uses one vector of elements; algorithm-specific packing/ABI rules can
+/// constrain the final block selected by specialization.
+struct InnerTileNC {
+    int64_t mb{ 8 };
+    int64_t nb{ 32 };
+};
+
+/// Derive the NC (dwconv / pooling) blocking from target capabilities.
+InnerTileNC DecideInnerTileNC(const TargetCapabilities & caps, ::pir::Operation * op);
+
+/// Select window-pool blocking constrained by the exported kernel geometry.
+InnerTileNC DecideInnerTilePool2d(const TargetCapabilities & caps, ::pir::Operation * op,
+                                  bool average, const std::vector<int64_t> & kernel,
+                                  const std::vector<int64_t> & strides,
+                                  const std::vector<int64_t> & dilations);
+
+/// Depthwise packs use NB32 through 48 logical channels and NB64 above it,
+/// for fp32/fp16/i8 alike.
+InnerTileNC DecideInnerTileDepthwise(const TargetCapabilities & caps, ::pir::Operation * op, int64_t channels);
+// Geometry admission shares the published artifact inventory with dispatch.
+bool SupportsDepthwiseKernel(const TargetCapabilities & caps, ::pir::Operation * op, int64_t channels,
+                              const std::vector<int64_t> & kernel, const std::vector<int64_t> & strides,
+                              const std::vector<int64_t> & dilations);
+
+/// Freeze a capacity-bounded CN column block using the shared Softmax /
+/// LogSoftmax float workspace contract for both budget analysis and lower.
+int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns);
+
+/// Build capabilities for a compile-time target. Currently returns the x86
+/// simulator mock; wiring `spert::BackendHandle` lands with the real-target
+/// plumbing.
+TargetCapabilities MakeTargetCapabilities(const common::Target & target);
+
+}  // namespace cinn::hlir::framework

@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/native_kernel_utils.h"
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_item.h"
+#include "spe_kernel_ext.h"
+#include "spine_kernel_artifacts.h"
+
+namespace spacemit::operator_impl {
+namespace {
+namespace ext = mlir::speir::spekernel_ext::scalar;
+namespace sk  = mlir::speir::spekernel;
+using D       = core::SpineDType;
+using core::SpineDims;
+
+class SpinePreparationPackDispatch final : public ComputeDispatch {
+  public:
+    explicit SpinePreparationPackDispatch(std::string kind) : kind_(std::move(kind)), name_(kind_.substr(6)) {}
+
+    std::string_view Name() const override { return name_; }
+
+    void ReDispatch(const OperatorItem &            item,
+                    const std::vector<TensorSpec> & inputs,
+                    const std::vector<TensorSpec> & outputs,
+                    const NativeKernelOptions &     options) override {
+        detail::ValidateOptions(options);
+        SPINE_EXPECT(inputs.size() == 1 && outputs.size() == 1 && item.HasInput(0),
+                     "Default weight packing requires one input/output");
+        const auto & weight = inputs.front();
+        const auto & output = outputs.front();
+        input_bytes_        = TensorBytes(weight);
+        output_bytes_       = TensorBytes(output);
+        SPINE_EXPECT(weight.dtype == output.dtype &&
+                         (weight.dtype == D::kFloat32 || weight.dtype == D::kFloat16 || weight.dtype == D::kInt8),
+                     "Default weight packing dtype is unsupported");
+        for (auto extent : weight.shape) {
+            SPINE_EXPECT(extent > 0, "Default weight packing requires positive extents");
+        }
+        const int64_t nb = item.GetIntAttribute("nb"), kb = item.GetIntAttribute("kb", 1);
+        const bool    perm  = item.GetBoolAttribute("perm_inner", false);
+        const bool    trans = item.GetBoolAttribute("transB", false);
+        SPINE_EXPECT(nb > 0 && kb > 0, "Default pack tile dimensions must be positive");
+        const uint64_t arch = detail::PreparationArch(options.arch);
+        if (initialized_) {
+            SPINE_EXPECT(
+                dtype_ == weight.dtype && nb_ == nb && kb_ == kb && perm_ == perm && trans_ == trans && arch_ == arch,
+                "Default weight packing redispatch changes kernel identity");
+        }
+        dtype_   = weight.dtype;
+        nb_      = nb;
+        kb_      = kb;
+        perm_    = perm;
+        trans_   = trans;
+        arch_    = arch;
+        bytes_   = core::SpineDTypeToBytes(dtype_);
+        workers_ = options.workers;
+        SpineDims expected;
+        if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
+            SPINE_EXPECT(weight.shape.size() == 2, "Default matmul pack requires a rank-two rhs");
+            n_       = weight.shape[trans_ ? 0 : 1];
+            k_       = weight.shape[trans_ ? 1 : 0];
+            nc_      = detail::CeilDivide(n_, nb_);
+            kc_      = detail::CeilDivide(k_, kb_);
+            expected = { nc_, kc_, perm_ ? kb_ : nb_, perm_ ? nb_ : kb_ };
+        } else if (IsTranspose()) {
+            const size_t spatial = kind_ == "pd_op.conv1d_transpose_mmt4d_pack_weight" ? 1 :
+                                   kind_ == "pd_op.conv3d_transpose_mmt4d_pack_weight" ? 3 :
+                                                                                         2;
+            SPINE_EXPECT(weight.shape.size() == spatial + 2, "ConvTranspose pack requires IO[spatial]");
+            groups_ = item.GetIntAttribute("group", 1);
+            ic_     = weight.shape[0];
+            oc_     = detail::Multiply(weight.shape[1], groups_);
+            SPINE_EXPECT(groups_ > 0 && ic_ % groups_ == 0, "ConvTranspose packed groups are invalid");
+            kh_      = detail::Product(SpineDims(weight.shape.begin() + 2, weight.shape.end() - 1));
+            kw_      = weight.shape.back();
+            nc_      = detail::CeilDivide(weight.shape[1], nb_);
+            kc_      = detail::CeilDivide(ic_ / groups_, kb_);
+            expected = { groups_, detail::Multiply(kh_, kw_), nc_, kc_, perm_ ? kb_ : nb_, perm_ ? nb_ : kb_ };
+        } else if (kind_ == "pd_op.conv2d_dw_pack_weight") {
+            SPINE_EXPECT(weight.shape.size() == 3 || (weight.shape.size() == 4 && weight.shape[1] == 1),
+                         "Default depthwise pack requires [C,KH,KW] or [C,1,KH,KW]");
+            oc_      = weight.shape[0];
+            kh_      = weight.shape[weight.shape.size() - 2];
+            kw_      = weight.shape.back();
+            expected = { detail::CeilDivide(oc_, nb_), kh_, kw_, nb_ };
+        } else {
+            const size_t spatial =
+                (kind_ == "pd_op.conv1d_mmt4d_pack_weight" || kind_ == "pd_op.conv1d_direct_pack_weight") ? 1 :
+                kind_ == "pd_op.conv3d_mmt4d_pack_weight"                                                 ? 3 :
+                                                                                                            2;
+            SPINE_EXPECT(weight.shape.size() == spatial + 2, "Default conv pack requires OI[spatial]");
+            oc_     = weight.shape[0];
+            ic_     = weight.shape[1];
+            // Flatten the spatial prefix only. The existing OIHW pack then
+            // preserves exactly the ND reduction order [spatial..., IC].
+            kh_     = detail::Product(SpineDims(weight.shape.begin() + 2, weight.shape.end() - 1));
+            kw_     = weight.shape.back();
+            groups_ = item.GetIntAttribute("group", 1);
+            SPINE_EXPECT(groups_ > 0 && oc_ % groups_ == 0, "Default invalid packed weight groups");
+            nc_ = detail::CeilDivide(oc_ / groups_, nb_);
+            if (kind_ == "pd_op.conv1d_direct_pack_weight" || kind_ == "pd_op.conv2d_direct_pack_weight") {
+                SPINE_EXPECT(!perm_, "Default direct pack has fixed NB/KB order");
+                kc_      = detail::CeilDivide(ic_, kb_);
+                expected = spatial == 1 ? SpineDims{ groups_, nc_, kc_, kw_, nb_, kb_ } :
+                                          SpineDims{ groups_, nc_, kc_, kh_, kw_, nb_, kb_ };
+            } else {
+                SPINE_EXPECT(kind_ == "pd_op.conv1d_mmt4d_pack_weight" || kind_ == "pd_op.conv2d_mmt4d_pack_weight" ||
+                                 kind_ == "pd_op.conv3d_mmt4d_pack_weight",
+                             "Default unknown weight packing operation");
+                ic_expand_ = item.GetIntAttribute("ic_expand", 0);
+                kw_expand_ = item.GetIntAttribute("kw_expand", 0);
+                SPINE_EXPECT(
+                    (ic_expand_ == 0 && kw_expand_ == 0) ||
+                        (spatial == 2 && groups_ == 1 && ic_expand_ >= ic_ && ic_expand_ <= 64 && kw_expand_ >= kw_),
+                    "Default invalid expanded weight geometry");
+                kc_      = detail::CeilDivide(detail::Multiply(detail::Multiply(ic_expand_ ? ic_expand_ : ic_, kh_),
+                                                          kw_expand_ ? kw_expand_ : kw_),
+                                              kb_);
+                expected = { groups_, nc_, kc_, perm_ ? kb_ : nb_, perm_ ? nb_ : kb_ };
+            }
+        }
+        SPINE_EXPECT(output.shape == expected, "Default packed weight shape disagrees with its algorithm");
+        if (!initialized_) {
+            SelectKernel();
+            initialized_ = true;
+        }
+    }
+
+    void Run(const std::vector<core::SpineMemref *> & inputs,
+             std::vector<core::SpineMemref *> &       outputs,
+             void *                                   workspace,
+             int64_t                                  worker_id,
+             int64_t                                  worker_num,
+             spert::Context *                         context) const override {
+        UNUSED_PARAMETER(workspace);
+        UNUSED_PARAMETER(context);
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        if (worker_id != 0) {
+            return;
+        }
+        SPINE_EXPECT(detail::BufferData(inputs[0]) && detail::BufferData(outputs[0]) &&
+                         detail::BufferData(inputs[0]) != detail::BufferData(outputs[0]),
+                     "Default weight packing requires distinct input/output buffers");
+        const auto src = reinterpret_cast<uintptr_t>(detail::BufferData(inputs[0])),
+                   dst = reinterpret_cast<uintptr_t>(detail::BufferData(outputs[0]));
+        SPINE_EXPECT(src <= dst ? dst - src >= input_bytes_ : src - dst >= output_bytes_,
+                     "Default packed weight destination overlaps source");
+        function_(detail::BufferData(inputs[0]), detail::BufferData(outputs[0]));
+    }
+
+  private:
+    bool IsTranspose() const {
+        return kind_ == "pd_op.conv1d_transpose_mmt4d_pack_weight" ||
+               kind_ == "pd_op.conv2d_transpose_mmt4d_pack_weight" ||
+               kind_ == "pd_op.conv3d_transpose_mmt4d_pack_weight";
+    }
+
+    template <typename T, size_t KB, bool Perm> void SelectTranspose() {
+        using namespace cinn::backends;
+        const int  dtype  = static_cast<int>(std::is_same_v<T, float>  ? SpeKernelDType::kFloat32 :
+                                             std::is_same_v<T, int8_t> ? SpeKernelDType::kInt8 :
+                                                                         SpeKernelDType::kFloat16);
+        const auto ns     = SelectSpeConv2dTransposeMmt4dPackWeightNs(arch_, dtype, 32, KB, Perm);
+        auto       kernel = mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, KB, Perm>;
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+        if (ns.arch == SpeKernelArch::kRvv) {
+            kernel = mlir::speir::spekernel_ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, KB, Perm>;
+        }
+#endif
+        SPINE_EXPECT(ns.arch == SpeKernelArch::kScalar || ns.arch == SpeKernelArch::kRvv,
+                     "ConvTranspose preparation artifact unavailable");
+        function_ = [this, kernel](void * input, void * output) {
+            kernel(static_cast<const T *>(input), static_cast<T *>(output), ic_, oc_, kh_, kw_, groups_);
+        };
+    }
+
+    template <typename T, size_t NB, size_t KB, bool Perm> void SelectConv() {
+        function_ = [this](void * input, void * output) {
+            ext::spe_conv2d_mmt4d_pack_weight<T, NB, KB, Perm>(input, output, ic_, kh_, kw_, oc_, groups_, 0, nc_,
+                                                               nullptr);
+        };
+    }
+
+    template <typename T, size_t NB, size_t KB> void SelectDirect() {
+        function_ = [this](void * input, void * output) {
+            ext::spe_conv2d_direct_pack_weight<T, NB, KB>(input, output, oc_, ic_, kh_, kw_, groups_, 0, nc_, nullptr);
+        };
+    }
+
+    template <typename T> void SelectDepthwise() {
+        function_ = [this](void * input, void * output) {
+            ext::spe_conv2d_dw_pack_weight<T>(input, output, oc_, kh_, kw_, nb_);
+        };
+    }
+
+    void SelectKernel() {
+        if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
+            auto pack = sk::get_spe_pack_function(trans_ ? arch_ : 0, bytes_, bytes_, nb_, kb_, perm_, false);
+            SPINE_EXPECT(pack, "Default matmul weight pack kernel unavailable");
+            function_ = [this, pack](void * input, void * output) {
+                const uint64_t pad         = 0;
+                const int64_t  block_bytes = detail::Multiply(detail::Multiply(nb_, kb_), bytes_);
+                pack(input, 0,
+                     trans_ ? std::array<int64_t, 2>{ detail::Multiply(k_, bytes_), bytes_ } :
+                              std::array<int64_t, 2>{ bytes_, detail::Multiply(n_, bytes_) },
+                     output, 0, { detail::Multiply(kc_, block_bytes), block_bytes }, { n_, k_ }, { nc_, kc_, nb_, kb_ },
+                     const_cast<uint64_t *>(&pad));
+            };
+        } else if (IsTranspose()) {
+            if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat32 && perm_) {
+                SelectTranspose<float, 8, true>();
+            } else if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat16 && !perm_) {
+                SelectTranspose<_spe_fp16_, 8, false>();
+            } else if (nb_ == 32 && kb_ == 16 && dtype_ == D::kInt8 && !perm_) {
+                SelectTranspose<int8_t, 16, false>();
+            }
+        } else if (kind_ == "pd_op.conv2d_dw_pack_weight") {
+            if (dtype_ == D::kFloat32) {
+                SelectDepthwise<float>();
+            } else if (dtype_ == D::kFloat16) {
+                SelectDepthwise<_spe_fp16_>();
+            } else {
+                SelectDepthwise<int8_t>();
+            }
+        } else if (kind_ == "pd_op.conv1d_direct_pack_weight" || kind_ == "pd_op.conv2d_direct_pack_weight") {
+            if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat16) {
+                SelectDirect<_spe_fp16_, 32, 8>();
+            } else if (nb_ == 32 && kb_ == 16 && dtype_ == D::kInt8) {
+                SelectDirect<int8_t, 32, 16>();
+            } else if (nb_ == 16 && kb_ == 8 && dtype_ == D::kInt8) {
+                SelectDirect<int8_t, 16, 8>();
+            }
+        } else if (ic_expand_) {
+            if (dtype_ == D::kInt8 && nb_ == 16 && kb_ == 8 && !perm_) {
+                function_ = [this](void * input, void * output) {
+                    ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>(
+                        input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
+                };
+            } else if (dtype_ == D::kInt8 && nb_ == 32 && kb_ == 16 && !perm_) {
+                function_ = [this](void * input, void * output) {
+                    ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 32, 16, false>(
+                        input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
+                };
+            }
+        } else if (nb_ == 1 && kb_ == 1 && dtype_ == D::kFloat32 && !perm_) {
+            SelectConv<float, 1, 1, false>();
+        } else if (nb_ == 16 && kb_ == 8) {
+            if (dtype_ == D::kFloat32 && perm_) {
+                SelectConv<float, 16, 8, true>();
+            } else if (dtype_ == D::kFloat16 && perm_) {
+                SelectConv<_spe_fp16_, 16, 8, true>();
+            } else if (dtype_ == D::kInt8 && !perm_) {
+                SelectConv<int8_t, 16, 8, false>();
+            }
+        } else if (nb_ == 32) {
+            if (dtype_ == D::kFloat32 && kb_ == 8 && perm_) {
+                SelectConv<float, 32, 8, true>();
+            } else if (dtype_ == D::kFloat16 && kb_ == 8 && perm_) {
+                SelectConv<_spe_fp16_, 32, 8, true>();
+            } else if (dtype_ == D::kFloat16 && kb_ == 8 && !perm_) {
+                SelectConv<_spe_fp16_, 32, 8, false>();
+            } else if (dtype_ == D::kInt8 && kb_ == 8 && perm_) {
+                SelectConv<int8_t, 32, 8, true>();
+            } else if (dtype_ == D::kInt8 && kb_ == 8 && !perm_) {
+                SelectConv<int8_t, 32, 8, false>();
+            } else if (dtype_ == D::kInt8 && kb_ == 16 && perm_) {
+                SelectConv<int8_t, 32, 16, true>();
+            } else if (dtype_ == D::kInt8 && kb_ == 16 && !perm_) {
+                SelectConv<int8_t, 32, 16, false>();
+            }
+        }
+        SPINE_EXPECT(function_, "Default weight packing tuple has no registered common-core kernel");
+    }
+
+    std::string                         kind_, name_;
+    std::function<void(void *, void *)> function_;
+    D                                   dtype_{ D::kFloat32 };
+    uint64_t                            arch_{ 0 };
+    int64_t nb_{ 0 }, kb_{ 0 }, bytes_{ 0 }, workers_{ 1 }, oc_{ 0 }, ic_{ 0 }, kh_{ 0 }, kw_{ 0 }, groups_{ 1 },
+        nc_{ 0 }, kc_{ 0 }, n_{ 0 }, k_{ 0 };
+    int64_t ic_expand_{ 0 }, kw_expand_{ 0 };
+    size_t  input_bytes_{ 0 }, output_bytes_{ 0 };
+    bool    initialized_{ false }, perm_{ false }, trans_{ false };
+};
+}  // namespace
+
+std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const std::string & kind) {
+    return std::make_unique<SpinePreparationPackDispatch>(kind);
+}
+}  // namespace spacemit::operator_impl

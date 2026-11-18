@@ -1,0 +1,327 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpacemiT EPC bundle manifest v2",
+  "$comment": "Structural schema. The runtime additionally validates numeric bounds, generated ABI, compact geometry, index coverage and file contents. Duplicate JSON object keys are forbidden before schema validation.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "spacemit-aot-bundle"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "runtime_abi": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "producer": {
+      "type": "object",
+      "properties": {
+        "ep_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ep_version"
+      ],
+      "additionalProperties": false
+    },
+    "region": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uint64"
+        },
+        "symbol_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]+$"
+        }
+      },
+      "required": [
+        "id",
+        "symbol_hex"
+      ],
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "core_arch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch_info": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{1,16}$"
+        },
+        "grid_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "scratch_bytes": {
+          "$ref": "#/$defs/size"
+        },
+        "kernel_caps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^,]+$"
+          }
+        },
+        "march": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "core_arch",
+        "arch_info",
+        "grid_size",
+        "scratch_bytes",
+        "kernel_caps",
+        "march"
+      ],
+      "additionalProperties": false
+    },
+    "instrumentation": {
+      "type": "object",
+      "properties": {
+        "profiling": {
+          "type": "boolean"
+        },
+        "dump": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "profiling",
+        "dump"
+      ],
+      "additionalProperties": false
+    },
+    "io": {
+      "type": "object",
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tensor"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tensor"
+          }
+        }
+      },
+      "required": [
+        "inputs",
+        "outputs"
+      ],
+      "additionalProperties": false
+    },
+    "weights": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "const": "weights.safetensors"
+        },
+        "tensor": {
+          "const": "spine.constant_arena"
+        },
+        "bytes": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/size"
+            },
+            {
+              "not": {
+                "const": "0"
+              }
+            }
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "file",
+        "tensor",
+        "bytes",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "constants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "$ref": "#/$defs/size"
+          },
+          "offset": {
+            "$ref": "#/$defs/size"
+          },
+          "bytes": {
+            "$ref": "#/$defs/size"
+          }
+        },
+        "required": [
+          "index",
+          "offset",
+          "bytes"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "code": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "const": "model.so"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "file",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "arenas": {
+      "type": "object",
+      "properties": {
+        "forward_bytes": {
+          "$ref": "#/$defs/size"
+        },
+        "site_count": {
+          "$ref": "#/$defs/size"
+        }
+      },
+      "required": [
+        "forward_bytes",
+        "site_count"
+      ],
+      "additionalProperties": false
+    },
+    "extensions": {
+      "type": "object",
+      "description": "Non-semantic annotations. Accepted and ignored; runtime does not retain or rewrite them."
+    }
+  },
+  "required": [
+    "schema",
+    "schema_version",
+    "runtime_abi",
+    "producer",
+    "region",
+    "target",
+    "instrumentation",
+    "io",
+    "constants",
+    "code",
+    "arenas"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "constants": {
+            "maxItems": 0
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "weights"
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "weights"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "uint64": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "maxLength": 20,
+      "description": "Canonical decimal uint64; runtime checks <= UINT64_MAX."
+    },
+    "size": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "maxLength": 19,
+      "description": "Canonical non-negative decimal; runtime checks int64/size_t limits and derived allocation sizes."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tensor": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "dtype": {
+          "enum": [
+            "f16",
+            "f32",
+            "f64",
+            "i8",
+            "u8",
+            "i16",
+            "i32",
+            "i64"
+          ]
+        },
+        "shape": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/size"
+              },
+              {
+                "not": {
+                  "const": "0"
+                }
+              }
+            ]
+          }
+        },
+        "strides_bytes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/size"
+          }
+        },
+        "bytes": {
+          "$ref": "#/$defs/size"
+        }
+      },
+      "required": [
+        "name",
+        "dtype",
+        "shape",
+        "strides_bytes",
+        "bytes"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

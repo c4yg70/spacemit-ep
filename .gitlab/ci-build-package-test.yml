@@ -1,0 +1,330 @@
+.release_riscv64_rules:
+  rules: &release_riscv64_rules
+    - if: &release_riscv64_if '$CI_PIPELINE_SOURCE == "web" && $BUILD_COMMIT != null && $BUILD_COMMIT != ""'
+
+.test_riscv64_rules:
+  rules: &test_riscv64_rules
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: *release_riscv64_if
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+.build_ort_sdk:
+  script: &build_ort_sdk |
+    if [[ -z "${ONNXRUNTIME_INSTALL_DIR:-}" ]]; then
+      ORT_BUILD_ROOT="$CI_PROJECT_DIR/build/onnxruntime/${ORT_TARGET_OS:-Linux}/rv64"
+      if ! ORT_BUILD_ROOT="$ORT_BUILD_ROOT" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-10}" \
+        bash thirdparty/onnxruntime/tools/scripts/build_riscv64.spacemit.sh \
+        "$CI_PROJECT_DIR/thirdparty/onnxruntime" rv64 "$BUILD_TYPE" "${ORT_TARGET_OS:-Linux}" >ort-build.log 2>&1; then
+        tail -n 100 ort-build.log
+        exit 1
+      fi
+      export ONNXRUNTIME_INSTALL_DIR="$ORT_BUILD_ROOT/$BUILD_TYPE/installed"
+    fi
+
+.rv64_vars: &rv64_vars
+  BUILD_TYPE: Release
+  LOG_DIR: "build_dist"
+
+# ============================================================
+# Stage: build
+# ============================================================
+
+build-riscv64:
+  extends: .x86-host-ci-env
+  stage: build
+  rules: *test_riscv64_rules
+  needs: []
+  tags:
+    - 92_13_host
+  variables:
+    <<: *rv64_vars
+    GIT_STRATEGY: fetch
+    GIT_SUBMODULE_STRATEGY: none
+    BUILD_TYPE: Release
+    RISCV_ROOT_PATH: "$DEFAULT_RISCV_ROOT_PATH"
+    CMAKE_TLS_VERIFY: 0
+  script:
+    - set -euo pipefail
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync --recursive thirdparty/spine-runtime
+    - git submodule update --init --recursive thirdparty/spine-runtime
+    - *build_ort_sdk
+    - bash scripts/build.sh riscv64 "$BUILD_TYPE" 2>&1 | tee build.log
+    - |
+      if [ -d "build/rv64/Release/installed" ]; then
+        echo "riscv64 build successful"
+        cp -r build/rv64/Release/installed ${SHARE_INSTALL_DIR}/build-riscv64
+        cp "build/rv64/$BUILD_TYPE/test/backend/default/spacemit_ep_test_backend_default" "${SHARE_INSTALL_DIR}/build-riscv64/bin/"
+        cp -r "$ONNXRUNTIME_INSTALL_DIR" "${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime"
+        bash scripts/release-package-spacemit-ort.sh riscv64 "$BUILD_TYPE" 2>&1 | tee -a build.log
+        cp -r release/spacemit-ort.riscv64.*.tar.gz ${SHARE_INSTALL_DIR}/build-riscv64/
+      else
+        echo "riscv64 build failed"
+        exit 1
+      fi
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build.log
+      - ort-build.log
+      - release/spacemit-ort.riscv64.*.tar.gz
+
+# ============================================================
+# Stage: test
+# ============================================================
+
+test-riscv64:
+  extends: .x86-host-ci-env
+  stage: test
+  rules:
+    - if: *release_riscv64_if
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($ENABLE_UNIT_TEST == "1" || $ENABLE_UNIT_TEST == "true")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($ENABLE_UNIT_TEST == "1" || $ENABLE_UNIT_TEST == "true")'
+  tags:
+    - 92_13_host
+  variables:
+    <<: *rv64_vars
+    GIT_STRATEGY: fetch
+    RISCV_QEMU_ROOT_PATH: "$DEFAULT_RISCV_QEMU_PATH"
+    RISCV_ROOT_PATH: "$DEFAULT_RISCV_ROOT_PATH"
+  parallel:
+    matrix:
+      - QEMU_ARCH: [a60, a100]
+  needs:
+    - job: build-riscv64
+  script:
+    - set -euo pipefail
+    - mkdir -p "$LOG_DIR"
+    - export LD_LIBRARY_PATH="${SHARE_INSTALL_DIR}/build-riscv64/lib:${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime/lib:${LD_LIBRARY_PATH:-}"
+    - SPACEMIT_EP_TEST="${SHARE_INSTALL_DIR}/build-riscv64/bin/spacemit_ep_test_backend_default"
+    - test -x "$SPACEMIT_EP_TEST"
+    - |
+      bash "scripts/qemu_eval_${QEMU_ARCH}.sh" "$SPACEMIT_EP_TEST" \
+        --gtest_output="json:$LOG_DIR/ci_op_accuracy_${QEMU_ARCH}.json" 2>&1 |
+        tee "$LOG_DIR/ci_op_accuracy_${QEMU_ARCH}.log"
+    - python3 scripts/check_gtest_results.py "$LOG_DIR" > "$LOG_DIR/test.log"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - $LOG_DIR/
+# ============================================================
+# Whole-model accuracy and performance on K1/K3
+# ============================================================
+
+.model-test-riscv64:
+  extends: .x86-host-ci-env
+  stage: test
+  tags:
+    - 92_13_host
+  variables:
+    <<: *rv64_vars
+    GIT_STRATEGY: fetch
+    SPACEMIT_CI_K1_DEVICE: "10.3.90.242"
+    SPACEMIT_CI_K3_DEVICE: "10.3.91.178"
+    SPACEMIT_CI_SSH_USER: "root"
+    SPACEMIT_CI_CASES: "/home/share/nfs_share/spacemit-ai-testcases/ci_test_spacemit_ort_cases.json"
+    SPACEMIT_CI_MODEL_ROOT: "/home/share/nfs_share/modelzoo"
+    SPACEMIT_CI_NFS_MAP: "/home/share/nfs_share=/mnt_ai_ws3"
+    SPACEMIT_CI_REMOTE_WORK_ROOT: "/mnt_ai_ws3/spacemit-ep-ci-test-${CI_PIPELINE_ID}-${MODEL_TARGET}"
+  parallel:
+    matrix:
+      - MODEL_TARGET: [k1, k3]
+  # Each target has one configured board; serialize both suites on that board.
+  resource_group: "spacemit-model-${MODEL_TARGET}"
+  needs:
+    - job: build-riscv64
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      case "$MODEL_TARGET" in
+        k1) MODEL_DEVICE="${SPACEMIT_CI_K1_DEVICE:?Set the K1 SSH destination}" ;;
+        k3) MODEL_DEVICE="${SPACEMIT_CI_K3_DEVICE:?Set the K3 SSH destination}" ;;
+      esac
+      if [[ "$MODEL_DEVICE" != *@* && -n "${SPACEMIT_CI_SSH_USER:-}" ]]; then
+        MODEL_DEVICE="${SPACEMIT_CI_SSH_USER}@${MODEL_DEVICE}"
+      fi
+      MODEL_OUTPUT="$LOG_DIR/models-${MODEL_TARGET}-${MODEL_SUITE}"
+      MODEL_ARGS=(
+        --cases "${SPACEMIT_CI_CASES:?Set the model case JSON path}"
+        --target "$MODEL_TARGET"
+        --device "${MODEL_TARGET}=${MODEL_DEVICE}"
+        --remote-work-root "${SPACEMIT_CI_REMOTE_WORK_ROOT:?Set the board work directory}"
+        --cleanup-work-dir
+        --modelzoo-root "${SPACEMIT_CI_MODEL_ROOT:?Set the server model root}"
+        --execute-pkg "$(ls release/spacemit-ort.riscv64.*.tar.gz | head -n 1)"
+        --case-filter "${SPACEMIT_CI_CASE_FILTER:-*}"
+        --output-dir "$MODEL_OUTPUT"
+      )
+      if [[ -n "${SPACEMIT_CI_NFS_MAP:-}" ]]; then
+        MODEL_ARGS+=(--nfs-map "$SPACEMIT_CI_NFS_MAP")
+      fi
+      if [[ -n "${SPACEMIT_CI_SSH_CONFIG:-}" ]]; then
+        MODEL_ARGS+=(--ssh-config "$SPACEMIT_CI_SSH_CONFIG")
+      fi
+      if [[ -n "${SPACEMIT_CI_RUNTIME_PKG:-}" ]]; then
+        MODEL_ARGS+=(--runtime-pkg "$SPACEMIT_CI_RUNTIME_PKG")
+      fi
+      if [[ "$MODEL_SUITE" == accuracy ]]; then
+        MODEL_ENTRY=ci_accuracy_test.py
+      else
+        MODEL_ENTRY=ci_perf_test.py
+      fi
+      python3 "test/ci_test/$MODEL_ENTRY" "${MODEL_ARGS[@]}"
+  after_script:
+    - python3 test/ci_test/common/cleanup.py --output-dir "$LOG_DIR/models-${MODEL_TARGET}-${MODEL_SUITE}"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - $LOG_DIR/models-*/
+    reports:
+      junit: $LOG_DIR/models-*/junit.xml
+
+test-accuracy-riscv64:
+  extends: .model-test-riscv64
+  variables:
+    MODEL_SUITE: accuracy
+  rules:
+    - if: *release_riscv64_if
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($ENABLE_ACC_TEST == "1" || $ENABLE_ACC_TEST == "true")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($ENABLE_ACC_TEST == "1" || $ENABLE_ACC_TEST == "true")'
+
+test-performance-riscv64:
+  extends: .model-test-riscv64
+  variables:
+    MODEL_SUITE: performance
+  rules:
+    - if: *release_riscv64_if
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($ENABLE_PERF_TEST == "1" || $ENABLE_PERF_TEST == "true")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($ENABLE_PERF_TEST == "1" || $ENABLE_PERF_TEST == "true")'
+
+# ============================================================
+# Stage: release build (web trigger + BUILD_COMMIT)
+# ============================================================
+
+release-riscv64-linux:
+  extends: .x86-host-ci-env
+  stage: build
+  rules: *release_riscv64_rules
+  needs: []
+  tags:
+    - 92_13_host
+  variables:
+    GIT_STRATEGY: fetch
+    GIT_SUBMODULE_STRATEGY: none
+    BUILD_TYPE: Release
+    RISCV_ROOT_PATH: "$DEFAULT_RISCV_ROOT_PATH"
+    CMAKE_TLS_VERIFY: 0
+  script:
+    - set -euo pipefail
+    - git fetch --all --tags
+    - git checkout "$BUILD_COMMIT"
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync --recursive thirdparty/spine-runtime
+    - git submodule update --init --recursive thirdparty/spine-runtime
+    - *build_ort_sdk
+    - rm -rf release
+    - |
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release >build.log 2>&1; then
+        echo "===== last 200 lines of build.log ====="
+        tail -n 200 build.log
+        exit 1
+      fi
+    - |
+      if [ -d "build/rv64/Release/installed" ]; then
+        bash scripts/release-package-spacemit-ort.sh riscv64 Release >>build.log 2>&1
+        tail -n 80 build.log
+      else
+        echo "riscv64 linux release build failed"
+        tail -n 200 build.log
+        exit 1
+      fi
+    - &upload_ort_nexus |
+      if [ -n "${NEXUS_USER:-}" ]; then
+        NEXUS_BASE="https://nexus.bianbu.xyz/repository/ai/onnxruntime"
+        for archive in release/*.tar.gz; do
+          if [ ! -f "$archive" ] || [ ! -f "${archive}.sha256" ]; then
+            echo "ERROR: Release archive or checksum is missing: $archive"
+            exit 1
+          fi
+          for file in "$archive" "${archive}.sha256"; do
+            filename=$(basename "$file")
+            echo "Uploading $filename ..."
+            http_code=$(curl -k -sS -u "${NEXUS_USER}" --upload-file "$file" \
+              "${NEXUS_BASE}/${filename}" -w "%{http_code}" -o /dev/null)
+            if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
+              echo "ERROR: Upload failed for $filename (HTTP $http_code)"
+              exit 1
+            fi
+            echo "Uploaded $filename (HTTP $http_code)"
+          done
+        done
+      else
+        echo "NEXUS_USER not set, skipping Nexus upload"
+      fi
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build.log
+      - ort-build.log
+      - release/spacemit-ort.riscv64.*.tar.gz
+      - release/spacemit-ort.riscv64.*.tar.gz.sha256
+
+release-riscv64-ohos:
+  extends: .x86-host-ci-env
+  stage: build
+  rules: *release_riscv64_rules
+  needs: []
+  tags:
+    - 92_13_host
+  variables:
+    GIT_STRATEGY: fetch
+    GIT_SUBMODULE_STRATEGY: none
+    BUILD_TYPE: Release
+    RISCV_ROOT_PATH: "$DEFAULT_OHOS_RISCV_ROOT_PATH"
+    ORT_TARGET_OS: OHOS
+    CMAKE_TLS_VERIFY: 0
+  script:
+    - set -euo pipefail
+    - git fetch --all --tags
+    - git checkout "$BUILD_COMMIT"
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync --recursive thirdparty/spine-runtime
+    - git submodule update --init --recursive thirdparty/spine-runtime
+    - *build_ort_sdk
+    - rm -rf release
+    - |
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release >build.log 2>&1; then
+        echo "===== last 200 lines of build.log ====="
+        tail -n 200 build.log
+        exit 1
+      fi
+    - |
+      if [ -d "build/rv64-ohos/Release/installed" ]; then
+        bash scripts/release-package-spacemit-ort.sh riscv64.ohos Release >>build.log 2>&1
+        tail -n 80 build.log
+      else
+        echo "riscv64 ohos release build failed"
+        tail -n 200 build.log
+        exit 1
+      fi
+    - *upload_ort_nexus
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build.log
+      - ort-build.log
+      - release/spacemit-ort.riscv64.ohos.*.tar.gz
+      - release/spacemit-ort.riscv64.ohos.*.tar.gz.sha256

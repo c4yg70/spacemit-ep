@@ -1,0 +1,482 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include <gtest/gtest.h>
+
+#include "frontend/onnxruntime/ort_graph_importer.h"
+#include "frontend/onnxruntime/spacemit_ep.h"
+
+namespace onnxruntime::spacemit {
+namespace {
+
+const OrtApi & Api() {
+    return *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+}
+
+void CheckApi(OrtStatus * status) {
+    if (status) {
+        const std::string error = Api().GetErrorMessage(status);
+        Api().ReleaseStatus(status);
+        throw std::runtime_error(error);
+    }
+}
+
+// Only the public graph accessors are controlled here. Tensor/type decoding
+// uses real ORT objects so ownership and scalar metadata exercise the SDK.
+struct ImportValue {
+    std::string   name;
+    OrtTypeInfo * type{ nullptr };
+    OrtValue *    initializer{ nullptr };
+    bool          constant{ false };
+
+    ~ImportValue() {
+        Api().ReleaseTypeInfo(type);
+        Api().ReleaseValue(initializer);
+    }
+};
+
+struct ImportNode {
+    size_t                     id{ 0 };
+    std::string                name, op{ "Add" }, domain;
+    int                        version{ 13 };
+    std::vector<ImportValue *> inputs, outputs;
+};
+
+struct ImportGraph {
+    std::vector<ImportValue *> inputs, outputs, initializers;
+    std::vector<ImportNode *>  nodes;
+};
+
+template <typename Source, typename Target>
+OrtStatus * CopyHandles(const std::vector<Source *> & values, const Target ** out, size_t count) {
+    if (count != values.size()) {
+        return Api().CreateStatus(ORT_INVALID_ARGUMENT, "Wrong handle array size");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = reinterpret_cast<const Target *>(values[i]);
+    }
+    return nullptr;
+}
+
+class OrtGraphImportTest : public testing::Test {
+  protected:
+    OrtApi                                    api{ Api() };
+    ImportGraph                               graph;
+    std::vector<std::unique_ptr<ImportValue>> values;
+    std::vector<std::unique_ptr<ImportNode>>  nodes;
+
+    void SetUp() override {
+        api.Graph_GetName = [](const OrtGraph *, const char ** name) noexcept -> OrtStatus * {
+            *name = "import";
+            return nullptr;
+        };
+        api.Graph_GetOnnxIRVersion = [](const OrtGraph *, int64_t * value) noexcept -> OrtStatus * {
+            *value = 8;
+            return nullptr;
+        };
+        api.Graph_GetNumOperatorSets = [](const OrtGraph *, size_t * count) noexcept -> OrtStatus * {
+            *count = 1;
+            return nullptr;
+        };
+        api.Graph_GetOperatorSets = [](const OrtGraph *, const char ** domains, int64_t * versions,
+                                       size_t) noexcept -> OrtStatus * {
+            domains[0]  = "";
+            versions[0] = 18;
+            return nullptr;
+        };
+        api.Graph_GetNumInputs = [](const OrtGraph * g, size_t * n) noexcept -> OrtStatus * {
+            *n = reinterpret_cast<const ImportGraph *>(g)->inputs.size();
+            return nullptr;
+        };
+        api.Graph_GetInputs = [](const OrtGraph * g, const OrtValueInfo ** v, size_t n) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportGraph *>(g)->inputs, v, n);
+        };
+        api.Graph_GetNumOutputs = [](const OrtGraph * g, size_t * n) noexcept -> OrtStatus * {
+            *n = reinterpret_cast<const ImportGraph *>(g)->outputs.size();
+            return nullptr;
+        };
+        api.Graph_GetOutputs = [](const OrtGraph * g, const OrtValueInfo ** v, size_t n) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportGraph *>(g)->outputs, v, n);
+        };
+        api.Graph_GetNumInitializers = [](const OrtGraph * g, size_t * n) noexcept -> OrtStatus * {
+            *n = reinterpret_cast<const ImportGraph *>(g)->initializers.size();
+            return nullptr;
+        };
+        api.Graph_GetInitializers = [](const OrtGraph * g, const OrtValueInfo ** v, size_t n) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportGraph *>(g)->initializers, v, n);
+        };
+        api.Graph_GetNumNodes = [](const OrtGraph * g, size_t * n) noexcept -> OrtStatus * {
+            *n = reinterpret_cast<const ImportGraph *>(g)->nodes.size();
+            return nullptr;
+        };
+        api.Graph_GetNodes = [](const OrtGraph * g, const OrtNode ** v, size_t n) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportGraph *>(g)->nodes, v, n);
+        };
+        api.GetValueInfoName = [](const OrtValueInfo * v, const char ** name) noexcept -> OrtStatus * {
+            *name = reinterpret_cast<const ImportValue *>(v)->name.c_str();
+            return nullptr;
+        };
+        api.GetValueInfoTypeInfo = [](const OrtValueInfo * v, const OrtTypeInfo ** type) noexcept -> OrtStatus * {
+            *type = reinterpret_cast<const ImportValue *>(v)->type;
+            return nullptr;
+        };
+        api.ValueInfo_GetInitializerValue = [](const OrtValueInfo * v,
+                                               const OrtValue **    value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportValue *>(v)->initializer;
+            return nullptr;
+        };
+        api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo * v, bool * value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportValue *>(v)->constant;
+            return nullptr;
+        };
+        api.Node_GetName = [](const OrtNode * n, const char ** value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportNode *>(n)->name.c_str();
+            return nullptr;
+        };
+        api.Node_GetOperatorType = [](const OrtNode * n, const char ** value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportNode *>(n)->op.c_str();
+            return nullptr;
+        };
+        api.Node_GetDomain = [](const OrtNode * n, const char ** value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportNode *>(n)->domain.c_str();
+            return nullptr;
+        };
+        api.Node_GetSinceVersion = [](const OrtNode * n, int * value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportNode *>(n)->version;
+            return nullptr;
+        };
+        api.Node_GetId = [](const OrtNode * n, size_t * value) noexcept -> OrtStatus * {
+            *value = reinterpret_cast<const ImportNode *>(n)->id;
+            return nullptr;
+        };
+        api.Node_GetNumInputs = [](const OrtNode * n, size_t * count) noexcept -> OrtStatus * {
+            *count = reinterpret_cast<const ImportNode *>(n)->inputs.size();
+            return nullptr;
+        };
+        api.Node_GetNumImplicitInputs = [](const OrtNode *, size_t * count) noexcept -> OrtStatus * {
+            *count = 0;
+            return nullptr;
+        };
+        api.Node_GetInputs = [](const OrtNode * n, const OrtValueInfo ** v, size_t count) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportNode *>(n)->inputs, v, count);
+        };
+        api.Node_GetNumOutputs = [](const OrtNode * n, size_t * count) noexcept -> OrtStatus * {
+            *count = reinterpret_cast<const ImportNode *>(n)->outputs.size();
+            return nullptr;
+        };
+        api.Node_GetOutputs = [](const OrtNode * n, const OrtValueInfo ** v, size_t count) noexcept {
+            return CopyHandles(reinterpret_cast<const ImportNode *>(n)->outputs, v, count);
+        };
+        api.Node_GetNumAttributes = [](const OrtNode *, size_t * count) noexcept -> OrtStatus * {
+            *count = 0;
+            return nullptr;
+        };
+    }
+
+    ImportValue * Value(std::string                  name,
+                        const std::vector<int64_t> & dims    = { 1 },
+                        std::vector<const char *>    symbols = {},
+                        ONNXTensorElementDataType    dtype   = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        auto value                       = std::make_unique<ImportValue>();
+        value->name                      = std::move(name);
+        OrtTensorTypeAndShapeInfo * info = nullptr;
+        CheckApi(Api().CreateTensorTypeAndShapeInfo(&info));
+        CheckApi(Api().SetTensorElementType(info, dtype));
+        CheckApi(Api().SetDimensions(info, dims.data(), dims.size()));
+        if (!symbols.empty()) {
+            CheckApi(Api().SetSymbolicDimensions(info, symbols.data(), symbols.size()));
+        }
+        CheckApi(Api().GetModelEditorApi()->CreateTensorTypeInfo(info, &value->type));
+        Api().ReleaseTensorTypeAndShapeInfo(info);
+        auto * raw = value.get();
+        values.push_back(std::move(value));
+        return raw;
+    }
+
+    void Initializer(ImportValue & value, bool constant) {
+        OrtAllocator * allocator = nullptr;
+        CheckApi(Api().GetAllocatorWithDefaultOptions(&allocator));
+        const int64_t one = 1;
+        CheckApi(
+            Api().CreateTensorAsOrtValue(allocator, &one, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &value.initializer));
+        void * data = nullptr;
+        CheckApi(Api().GetTensorMutableData(value.initializer, &data));
+        *static_cast<float *>(data) = 2.0f;
+        value.constant              = constant;
+    }
+
+    ImportNode * Node(size_t id, std::vector<ImportValue *> inputs, std::vector<ImportValue *> outputs) {
+        auto node     = std::make_unique<ImportNode>();
+        node->id      = id;
+        node->inputs  = std::move(inputs);
+        node->outputs = std::move(outputs);
+        auto * raw    = node.get();
+        nodes.push_back(std::move(node));
+        graph.nodes.push_back(raw);
+        return raw;
+    }
+
+    frontend::OrtGraphImportResult Import() {
+        frontend::OrtGraphImportResult result;
+        CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result));
+        return result;
+    }
+};
+
+TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
+    auto * x      = Value("x", { 2, 3 });
+    auto * y      = Value("y", { 2, 3 });
+    auto * result = Value("result", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+    graph.inputs  = { x, y };
+    graph.outputs = { result };
+    auto * equal  = Node(0, { x, y }, { result });
+    equal->op     = "Equal";
+    equal->name   = "equal";
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    for (const auto * backend : { "default", "tile_compiler", "default_legacy" }) {
+        SCOPED_TRACE(backend);
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+        });
+        SpacemitEp                    provider(api, ep_api, info);
+        std::vector<const OrtNode *>  claimed;
+        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+        EXPECT_EQ(claimed, std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(equal) });
+    }
+}
+
+TEST_F(OrtGraphImportTest, UnionNodeUnsupportedByBackendFailsDuringCompile) {
+    auto * x      = Value("x", { 2, 3 });
+    auto * y      = Value("y", { 2, 3 });
+    auto * result = Value("result", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+    graph.inputs  = { x, y };
+    graph.outputs = { result };
+    auto * equal  = Node(0, { x, y }, { result });
+    equal->op     = "Equal";
+    equal->name   = "equal";
+    ImportNode fused;
+    fused.name    = "fused_equal";
+    fused.inputs  = graph.inputs;
+    fused.outputs = graph.outputs;
+    const OrtGraph * graphs[]{ reinterpret_cast<const OrtGraph *>(&graph) };
+    const OrtNode *  fused_nodes[]{ reinterpret_cast<const OrtNode *>(&fused) };
+    for (const auto * backend : { "default", "tile_compiler" }) {
+        SCOPED_TRACE(backend);
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+        });
+        OrtEpApi                      ep_api{};
+        SpacemitEp                    provider(api, ep_api, info);
+        OrtNodeComputeInfo *          compute_info = nullptr;
+        auto * status = provider.Compile(&provider, graphs, fused_nodes, 1, &compute_info, nullptr);
+        ASSERT_NE(status, nullptr);
+        const auto        code    = Api().GetErrorCode(status);
+        const std::string message = Api().GetErrorMessage(status);
+        Api().ReleaseStatus(status);
+        EXPECT_EQ(code, ORT_EP_FAIL);
+        EXPECT_NE(message.find(backend), std::string::npos);
+        EXPECT_NE(message.find("equal"), std::string::npos);
+        EXPECT_NE(message.find("Equal"), std::string::npos);
+        EXPECT_EQ(compute_info, nullptr);
+    }
+}
+
+TEST_F(OrtGraphImportTest, SparseIdsAndOptionalPortsKeepExactEdges) {
+    auto * x        = Value("x");
+    auto * a        = Value("a");
+    auto * b        = Value("b");
+    auto * y        = Value("y");
+    graph.inputs    = { x };
+    graph.outputs   = { y };
+    auto * split    = Node(97, { x }, { nullptr, a, b });
+    auto * add      = Node(4, { b, nullptr, b }, { y });
+    auto   imported = Import();
+    EXPECT_EQ(imported.nodes_by_spine_index[0], reinterpret_cast<const OrtNode *>(split));
+    EXPECT_EQ(imported.nodes_by_spine_index[1], reinterpret_cast<const OrtNode *>(add));
+    EXPECT_EQ(imported.graph->GetSpineNode(0)->Outputs()[0], nullptr);
+    EXPECT_EQ(imported.graph->GetSpineNode(1)->Inputs()[1], nullptr);
+    const auto * tensor = imported.graph->GetSpineTensor("b");
+    EXPECT_EQ(tensor->GetProducer().GetIndex(), 2U);
+    auto consumers = imported.graph->GetSpineTensor("b")->GetConsumers();
+    ASSERT_EQ(consumers.size(), 2U);
+    EXPECT_EQ(consumers[0].GetIndex(), 0U);
+    EXPECT_EQ(consumers[1].GetIndex(), 2U);
+    EXPECT_EQ(imported.graph->GetSpineNode(0)->SinceVersion(), 13);
+    EXPECT_EQ(imported.graph->GetSpineNode(0)->Name(), "node_0");
+    EXPECT_EQ(imported.graph->GetSpineNode(1)->Name(), "node_1");
+    EXPECT_EQ(imported.graph->Source().operator_sets.at(""), 18);
+}
+
+TEST_F(OrtGraphImportTest, UnknownRankIsNotScalarAndMetadataIsOwned) {
+    graph.inputs                    = { Value("x", {}), Value("dims", { 0, -1 }, { "", "batch" }) };
+    api.TensorTypeAndShape_HasShape = [](const OrtTensorTypeAndShapeInfo *) noexcept {
+        return false;
+    };
+    auto unknown = Import();
+    EXPECT_EQ(unknown.graph->GetSpineTensor("x")->GetShape(), nullptr);
+    api.TensorTypeAndShape_HasShape = Api().TensorTypeAndShape_HasShape;
+    auto scalar                     = Import();
+    values.clear();
+    ASSERT_NE(scalar.graph->GetSpineTensor("x")->GetShape(), nullptr);
+    EXPECT_EQ(scalar.graph->GetSpineTensor("x")->GetShape()->dim_size(), 0);
+    EXPECT_EQ(scalar.graph->GetSpineTensor("x")->Name(), "x");
+    const auto & dims = *scalar.graph->GetSpineTensor("dims")->GetShape();
+    EXPECT_EQ(dims.dim(0).dim_value(), 0);
+    EXPECT_EQ(dims.dim(1).dim_param(), "batch");
+}
+
+TEST_F(OrtGraphImportTest, OuterWeightsAreOwnedButDefaultsStayMutable) {
+    auto * input  = Value("input", { -1 });
+    auto * weight = Value("outer_weight");
+    auto * y      = Value("y");
+    Initializer(*input, false);
+    Initializer(*weight, true);
+    graph.inputs  = { input };
+    graph.outputs = { y };
+    // The outer weight is intentionally absent from Graph_GetInitializers.
+    Node(0, { input, weight }, { y });
+    auto imported = Import();
+    values.clear();
+    EXPECT_TRUE(imported.graph->HasInitializer("input"));
+    EXPECT_FALSE(imported.graph->IsConstantInitializer("input"));
+    // The default's stored shape must not specialize the overridable input.
+    EXPECT_FALSE(imported.graph->GetSpineTensor("input")->GetShape()->dim(0).has_dim_value());
+    ASSERT_TRUE(imported.graph->IsConstantInitializer("outer_weight"));
+    const auto &                                     entry    = imported.graph->Initializers().at("outer_weight");
+    std::weak_ptr<const ONNX_NAMESPACE::TensorProto> lifetime = entry.data;
+    ::spacemit::framework::SpineGraph                clone(*imported.graph);
+    EXPECT_EQ(clone.GetConstantInitializer("outer_weight"), entry.data.get());
+    imported.graph->ReleaseCompileTimeInitializerData();
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_TRUE(imported.graph->IsConstantInitializer("outer_weight"));
+    clone.ReleaseCompileTimeInitializerData();
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST_F(OrtGraphImportTest, MissingPayloadFailsWithoutPublishingPartialGraph) {
+    auto * weight = Value("weight");
+    Initializer(*weight, true);
+    graph.initializers = { weight };
+    api.GetTensorData  = [](const OrtValue *, const void ** out) noexcept -> OrtStatus * {
+        *out = nullptr;
+        return nullptr;
+    };
+    frontend::OrtGraphImportResult result;
+    result.graph = std::make_unique<::spacemit::framework::SpineGraph>();
+    result.graph->SetName("keep");
+    auto * status = frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result);
+    ASSERT_NE(status, nullptr);
+    EXPECT_NE(std::string(Api().GetErrorMessage(status)).find("no tensor data"), std::string::npos);
+    Api().ReleaseStatus(status);
+    EXPECT_EQ(result.graph->Name(), "keep");
+}
+
+TEST_F(OrtGraphImportTest, TensorAttributesOwnScalarAndEmptyPayloads) {
+    Node(0, {}, { Value("scalar", {}) });
+    Node(1, {}, { Value("empty", { 0 }) });
+    api.Node_GetNumAttributes = [](const OrtNode *, size_t * count) noexcept -> OrtStatus * {
+        *count = 1;
+        return nullptr;
+    };
+    api.Node_GetAttributes = [](const OrtNode * n, const OrtOpAttr ** attrs, size_t) noexcept -> OrtStatus * {
+        attrs[0] = reinterpret_cast<const OrtOpAttr *>(n);
+        return nullptr;
+    };
+    api.OpAttr_GetName = [](const OrtOpAttr *, const char ** name) noexcept -> OrtStatus * {
+        *name = "value";
+        return nullptr;
+    };
+    api.OpAttr_GetType = [](const OrtOpAttr *, OrtOpAttrType * type) noexcept -> OrtStatus * {
+        *type = ORT_OP_ATTR_TENSOR;
+        return nullptr;
+    };
+    api.OpAttr_GetTensorAttributeAsOrtValue = [](const OrtOpAttr * attr, OrtValue ** value) noexcept -> OrtStatus * {
+        OrtAllocator * allocator = nullptr;
+        if (auto * status = Api().GetAllocatorWithDefaultOptions(&allocator)) {
+            return status;
+        }
+        const int64_t zero   = 0;
+        const bool    scalar = reinterpret_cast<const ImportNode *>(attr)->id == 0;
+        if (auto * status = Api().CreateTensorAsOrtValue(allocator, &zero, scalar ? 0 : 1,
+                                                         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, value)) {
+            return status;
+        }
+        if (scalar) {
+            void * data = nullptr;
+            if (auto * status = Api().GetTensorMutableData(*value, &data)) {
+                return status;
+            }
+            *static_cast<float *>(data) = 3.25f;
+        }
+        return nullptr;
+    };
+    auto imported = Import();
+    nodes.clear();
+    values.clear();
+    const auto & scalar = imported.graph->GetSpineNode(0)->Attributes().at("value").t();
+    EXPECT_EQ(scalar.data_type(), ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    EXPECT_EQ(scalar.dims_size(), 0);
+    const float expected = 3.25f;
+    EXPECT_EQ(scalar.raw_data(), std::string(reinterpret_cast<const char *>(&expected), sizeof(expected)));
+    const auto & empty = imported.graph->GetSpineNode(1)->Attributes().at("value").t();
+    ASSERT_EQ(empty.dims_size(), 1);
+    EXPECT_EQ(empty.dims(0), 0);
+    EXPECT_TRUE(empty.raw_data().empty());
+}
+
+TEST_F(OrtGraphImportTest, OriginalQuantizationFactOutlivesGraphRewrites) {
+    auto * x                                  = Value("x");
+    auto * y                                  = Value("y");
+    graph.inputs                              = { x };
+    graph.outputs                             = { y };
+    Node(0, { x }, { y })->op                 = "DynamicQuantizeMatMul";
+    auto imported                             = Import();
+    imported.graph->GetSpineNode(0)->OpType() = "MatMul";
+    EXPECT_TRUE(imported.graph->Source().has_activation_quant);
+}
+
+TEST_F(OrtGraphImportTest, BindingOrderComesFromTheFusedNode) {
+    auto * a      = Value("a");
+    auto * b      = Value("b");
+    auto * y      = Value("y");
+    graph.inputs  = { a, b };
+    graph.outputs = { y };
+    Node(0, { a, b }, { y });
+    auto       imported = Import();
+    ImportNode fused;
+    fused.inputs  = { b, a };
+    fused.outputs = { y };
+    frontend::OrtGraphBindings bindings;
+    CheckApi(frontend::OrtGraphImporter::ReadBindings(api, *reinterpret_cast<const OrtNode *>(&fused), *imported.graph,
+                                                      bindings));
+    EXPECT_EQ(bindings.inputs, (std::vector<std::string>{ "b", "a" }));
+    EXPECT_EQ(bindings.outputs, (std::vector<std::string>{ "y" }));
+}
+
+TEST_F(OrtGraphImportTest, ImplicitDependenciesCannotProduceAnIncompletePartitionGraph) {
+    auto * x      = Value("x");
+    auto * a      = Value("a");
+    auto * y      = Value("y");
+    graph.inputs  = { x };
+    graph.outputs = { y };
+    Node(0, { x }, { a });
+    Node(1, { a }, { y });
+    api.Node_GetNumImplicitInputs = [](const OrtNode * n, size_t * count) noexcept -> OrtStatus * {
+        *count = reinterpret_cast<const ImportNode *>(n)->id == 1 ? 1 : 0;
+        return nullptr;
+    };
+    auto imported = Import();
+    // Until the engine represents capture edges, claiming even the adjacent
+    // ordinary node could introduce a cycle across an ORT control-flow node.
+    EXPECT_EQ(imported.unsupported_nodes.size(), 2U);
+}
+
+}  // namespace
+}  // namespace onnxruntime::spacemit

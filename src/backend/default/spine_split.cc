@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_def.h"
+
+namespace spacemit::operator_impl {
+namespace {
+class SplitItem final : public OperatorItem {
+  public:
+    using OperatorItem::OperatorItem;
+
+  protected:
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
+                                                    const std::vector<TensorSpec> & outputs,
+                                                    const NativeKernelOptions &     options) override {
+        return CreateSplitDispatch(*this, inputs, outputs, options);
+    }
+};
+}  // namespace
+
+std::unique_ptr<OperatorItem> CreateSplitItem(void * handle, IRHandleType type) {
+    return std::make_unique<SplitItem>(handle, type);
+}
+}  // namespace spacemit::operator_impl

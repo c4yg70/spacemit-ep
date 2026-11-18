@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "operator_test_utils.h"
+
+#include <gtest/gtest.h>
+
+namespace spacemit::test {
+namespace {
+struct RuntimeMatmulCase {
+    Precision   precision;
+    std::string name;
+    Dims        lhs_batch, rhs_batch;
+    int64_t     m, n, k;
+    bool        trans_a{ false }, trans_b{ false };
+};
+
+class OperatorMatmulRuntime : public ::testing::TestWithParam<RuntimeMatmulCase> {};
+
+TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
+    const auto   test      = GetParam();
+    const auto   dtype     = StorageType(test.precision);
+    const bool   quantized = test.precision == Precision::StaticInt8;
+    const int    az = 7, bz = -5, yz = 3;
+    const double as = 0.125, bs = 0.0625, ys = 0.25;
+    Dims         lhs = test.lhs_batch, rhs = test.rhs_batch;
+    lhs.push_back(test.trans_a ? test.k : test.m);
+    lhs.push_back(test.trans_a ? test.m : test.k);
+    rhs.push_back(test.trans_b ? test.n : test.k);
+    rhs.push_back(test.trans_b ? test.k : test.n);
+    const size_t rank = std::max(test.lhs_batch.size(), test.rhs_batch.size());
+    Dims         output(rank, 1);
+    for (size_t axis = 0; axis < rank; ++axis) {
+        const auto a = axis + test.lhs_batch.size() >= rank ? test.lhs_batch[axis + test.lhs_batch.size() - rank] : 1;
+        const auto b = axis + test.rhs_batch.size() >= rank ? test.rhs_batch[axis + test.rhs_batch.size() - rank] : 1;
+        output[axis] = a == 1 ? b : a;
+    }
+    output.insert(output.end(), { test.m, test.n });
+    const auto count = [](const Dims & dims) {
+        return std::accumulate(dims.begin(), dims.end(), int64_t(1), std::multiplies<>());
+    };
+    GraphBuilder builder("operator_matmul_runtime");
+    TensorMap    initializers;
+    builder.AddInput("a", lhs, dtype);
+    builder.AddInput("b", rhs, dtype);
+    builder.AddOutput("y", output, dtype);
+    std::string a = "a", b = "b", y = "y";
+    if (quantized) {
+        for (const auto & entry : std::vector<std::pair<std::string, double>>{
+                 { "as", as },
+                 { "bs", bs },
+                 { "ys", ys }
+        }) {
+            AddInitializer(builder, initializers, entry.first, DType::kFloat32, { 1 }, { entry.second });
+        }
+        for (const auto & entry : std::vector<std::pair<std::string, double>>{
+                 { "az", az },
+                 { "bz", bz },
+                 { "yz", yz }
+        }) {
+            AddInitializer(builder, initializers, entry.first, DType::kInt8, { 1 }, { entry.second });
+        }
+        builder.AddTensor("ar", lhs, DType::kFloat32);
+        builder.AddTensor("br", rhs, DType::kFloat32);
+        builder.AddTensor("yr", output, DType::kFloat32);
+        builder.AddNode("a_dq", "DequantizeLinear", { "a", "as", "az" }, { "ar" });
+        builder.AddNode("b_dq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
+        a = "ar";
+        b = "br";
+        y = "yr";
+    }
+    if (test.trans_a) {
+        builder.AddTensor("at", { test.m, test.k }, dtype);
+        auto & transpose = builder.AddNode("transpose_a", "Transpose", { a }, { "at" });
+        transpose.AddAttribute("perm", Dims{ 1, 0 });
+        a = "at";
+    }
+    if (test.trans_b) {
+        builder.AddTensor("bt", { test.k, test.n }, dtype);
+        auto & transpose = builder.AddNode("transpose_b", "Transpose", { b }, { "bt" });
+        transpose.AddAttribute("perm", Dims{ 1, 0 });
+        b = "bt";
+    }
+    builder.AddNode("matmul", "MatMul", { a, b }, { y });
+    if (quantized) {
+        builder.AddNode("y_q", "QuantizeLinear", { y, "ys", "yz" }, { "y" });
+    }
+    std::vector<TensorMap>           frames;
+    std::vector<std::vector<double>> expected_frames;
+    for (int frame = 0; frame < 2; ++frame) {
+        std::vector<double> av(count(lhs)), bv(count(rhs));
+        for (size_t i = 0; i < av.size(); ++i) {
+            av[i] = ((int64_t(i) * 7 + int64_t(i / 13) + frame * 3) % 17 - 8) * (quantized ? 1 : 0.125) +
+                    (quantized ? az : 0);
+        }
+        for (size_t i = 0; i < bv.size(); ++i) {
+            bv[i] = ((int64_t(i) * 11 + int64_t(i / 7) + frame * 5) % 13 - 6) * (quantized ? 1 : 0.0625) +
+                    (quantized ? bz : 0);
+        }
+        frames.push_back({
+            { "a", MakeTensor(dtype, lhs, av) },
+            { "b", MakeTensor(dtype, rhs, bv) }
+        });
+        av = Values(frames.back().at("a"));
+        bv = Values(frames.back().at("b"));
+        std::vector<double> expected(count(output));
+        const auto          batch_index = [&](int64_t batch, const Dims & shape) {
+            int64_t index = 0, stride = 1;
+            for (size_t rev = 0; rev < rank; ++rev) {
+                const auto dim = output[rank - 1 - rev], coordinate = batch % dim;
+                batch /= dim;
+                if (rev < shape.size()) {
+                    const auto extent = shape[shape.size() - 1 - rev];
+                    index += (extent == 1 ? 0 : coordinate) * stride;
+                    stride *= extent;
+                }
+            }
+            return index;
+        };
+        for (int64_t batch = 0; batch < count(output) / (test.m * test.n); ++batch) {
+            const auto ai = batch_index(batch, test.lhs_batch), bi = batch_index(batch, test.rhs_batch);
+            for (int64_t row = 0; row < test.m; ++row) {
+                for (int64_t column = 0; column < test.n; ++column) {
+                    double sum = 0;
+                    for (int64_t k = 0; k < test.k; ++k) {
+                        sum += (av[ai * test.m * test.k + (test.trans_a ? k * test.m + row : row * test.k + k)] -
+                                (quantized ? az : 0)) *
+                               (bv[bi * test.k * test.n + (test.trans_b ? column * test.k + k : k * test.n + column)] -
+                                (quantized ? bz : 0));
+                    }
+                    if (quantized) {
+                        sum = std::clamp(std::nearbyint(sum * as * bs / ys) + yz, -128.0, 127.0);
+                    }
+                    expected[(batch * test.m + row) * test.n + column] = sum;
+                }
+            }
+        }
+        expected_frames.push_back(Values(MakeTensor(dtype, output, expected)));
+    }
+    const auto actual =
+        RunGraphSequence(builder.Build(), frames, initializers, 3, quantized ? "matmul_mmt4d_int8" : "matmul_mmt4d");
+    ASSERT_EQ(actual.size(), expected_frames.size());
+    for (size_t frame = 0; frame < actual.size(); ++frame) {
+        SCOPED_TRACE(frame);
+        ExpectTensorNear(actual[frame].at("y"), dtype, output, expected_frames[frame],
+                         quantized                        ? 0.0 :
+                         test.precision == Precision::F16 ? 2e-3 :
+                                                            1e-5,
+                         test.precision == Precision::F16 ? 2e-3 : 0.0);
+    }
+}
+
+std::vector<RuntimeMatmulCase> RuntimeMatmulCases() {
+    std::vector<RuntimeMatmulCase> result;
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        result.push_back({ precision, "matrix_aligned", {}, {}, 32, 32, 32 });
+        result.push_back({ precision, "matched_batch", { 2 }, { 2 }, 32, 67, 67 });
+        result.push_back({ precision, "lhs_broadcast", { 1 }, { 3 }, 67, 32, 67 });
+        result.push_back({ precision, "rhs_broadcast", { 3 }, { 1 }, 32, 67, 32 });
+        result.push_back({
+            precision, "unequal_rank", {},
+              { 2, 3 },
+              32, 32, 67
+        });
+        result.push_back({
+            precision, "cross_broadcast", { 2, 1 },
+              { 1, 3 },
+              67, 67, 67
+        });
+        if (precision != Precision::StaticInt8) {
+            result.push_back({ precision, "transposed_lhs", {}, {}, 67, 32, 67, true, false });
+            result.push_back({ precision, "transposed_rhs", {}, {}, 32, 67, 67, false, true });
+            result.push_back({ precision, "transposed_both", {}, {}, 67, 67, 67, true, true });
+        }
+    }
+    return result;
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         OperatorMatmulRuntime,
+                         ::testing::ValuesIn(RuntimeMatmulCases()),
+                         [](const ::testing::TestParamInfo<RuntimeMatmulCase> & info) {
+                             return std::string(PrecisionName(info.param.precision)) + "_" + info.param.name;
+                         });
+
+TEST(OperatorMatmulRuntimeDynamic, ChangedGeometryReusesTheSameExecutor) {
+    GraphBuilder builder("operator_matmul_runtime_dynamic");
+    builder.AddInput("a", { -1, -1, -1 }, DType::kFloat32);
+    builder.AddInput("b", { -1, -1, -1 }, DType::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, DType::kFloat32);
+    builder.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
+    std::vector<TensorMap> frames;
+    std::vector<Tensor>    references;
+    for (int frame = 0; frame < 2; ++frame) {
+        const int64_t       m = frame ? 4 : 3, n = frame ? 11 : 7, k = frame ? 9 : 5;
+        const int64_t       ab = frame ? 2 : 1, bb = frame ? 1 : 2;
+        std::vector<double> a(ab * m * k), b(bb * k * n), expected(2 * m * n);
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = (int64_t(i) % 7 - 3) / 8.0;
+        }
+        for (size_t i = 0; i < b.size(); ++i) {
+            b[i] = (int64_t(i) % 11 - 5) / 16.0;
+        }
+        for (int64_t batch = 0; batch < 2; ++batch) {
+            for (int64_t row = 0; row < m; ++row) {
+                for (int64_t column = 0; column < n; ++column) {
+                    for (int64_t reduction = 0; reduction < k; ++reduction) {
+                        expected[(batch * m + row) * n + column] +=
+                            a[((ab == 1 ? 0 : batch) * m + row) * k + reduction] *
+                            b[((bb == 1 ? 0 : batch) * k + reduction) * n + column];
+                    }
+                }
+            }
+        }
+        frames.push_back({
+            { "a", MakeTensor(DType::kFloat32, { ab, m, k }, a) },
+            { "b", MakeTensor(DType::kFloat32, { bb, k, n }, b) }
+        });
+        references.push_back(MakeTensor(DType::kFloat32, { 2, m, n }, expected));
+    }
+    const auto results = RunGraphSequence(builder.Build(), frames, {}, 3, "matmul_mmt4d");
+    ASSERT_EQ(results.size(), references.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        ExpectTensorNear(results[i].at("y"), DType::kFloat32, references[i].shape, Values(references[i]), 1e-5);
+    }
+}
+
+struct MatmulCase {
+    Precision precision;
+    int64_t   batch, rows, columns, contraction;
+};
+
+class OperatorMatmulConstant : public ::testing::TestWithParam<MatmulCase> {};
+
+class OperatorGemmBias : public ::testing::TestWithParam<Precision> {};
+
+TEST_P(OperatorGemmBias, TransposedConstantWeightPreservesUnclippedColumnBias) {
+    const auto        dtype = StorageType(GetParam());
+    constexpr int64_t k = 13, n = 35;
+    GraphBuilder      builder("operator_gemm_bias");
+    TensorMap         initializers;
+    builder.AddInput("x", { 1, k }, dtype);
+    builder.AddOutput("y", { 1, n }, dtype);
+    std::vector<double> x(k), w(n * k), bias(n), expected(n);
+    for (int64_t i = 0; i < k; ++i) {
+        x[i] = (i % 5 - 2) / 8.0;
+    }
+    for (int64_t j = 0; j < n; ++j) {
+        // Both signs must survive: a pure bias must not become a fused ReLU.
+        bias[j]     = (j % 2 ? -1.0 : 1.0) * (j + 1);
+        expected[j] = bias[j];
+        for (int64_t i = 0; i < k; ++i) {
+            w[j * k + i] = ((j + i) % 7 - 3) / 16.0;
+            expected[j] += x[i] * w[j * k + i];
+        }
+    }
+    AddInitializer(builder, initializers, "w", dtype, { n, k }, w);
+    AddInitializer(builder, initializers, "bias", dtype, { n }, bias);
+    auto & gemm = builder.AddNode("gemm", "Gemm", { "x", "w", "bias" }, { "y" });
+    gemm.AddAttribute("transB", 1);
+    const auto output = RunGraph(builder.Build(),
+                                 {
+                                     { "x", MakeTensor(dtype, { 1, k }, x) }
+    },
+                                 initializers);
+    ASSERT_EQ(output.size(), 1u);
+    ASSERT_TRUE(output.count("y"));
+    expected = Values(MakeTensor(dtype, { 1, n }, expected));
+    ExpectTensorNear(output.at("y"), dtype, { 1, n }, expected, GetParam() == Precision::F16 ? 2e-3 : 1e-5,
+                     GetParam() == Precision::F16 ? 2e-3 : 0.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         OperatorGemmBias,
+                         ::testing::Values(Precision::F32, Precision::F16),
+                         [](const ::testing::TestParamInfo<Precision> & info) { return PrecisionName(info.param); });
+
+TEST_P(OperatorMatmulConstant, ConstantRhsHasNoGroupAxisAndPreservesBatchAndBlockTails) {
+    const auto          test      = GetParam();
+    const auto          precision = test.precision;
+    const auto          dtype     = StorageType(precision);
+    const bool          quantized = precision == Precision::StaticInt8;
+    const auto          batch = test.batch, rows = test.rows, columns = test.columns;
+    const auto          contraction = test.contraction;
+    constexpr double    input_scale = 0.125, weight_scale = 0.0625, output_scale = 0.125;
+    constexpr int       input_zero = 3, output_zero = -9;
+    const Dims          input_shape{ batch, rows, contraction }, weight_shape{ contraction, columns };
+    const Dims          output_shape{ batch, rows, columns };
+    std::vector<double> input_values(batch * rows * contraction), weight_values(contraction * columns);
+    for (int64_t i = 0; i < static_cast<int64_t>(input_values.size()); ++i) {
+        const auto value = (i * 7 + i / 11) % 9 - 4;
+        input_values[i]  = quantized ? input_zero + value : value / 8.0;
+    }
+    for (int64_t i = 0; i < static_cast<int64_t>(weight_values.size()); ++i) {
+        const auto value = (i * 5 + i / 7) % 7 - 3;
+        weight_values[i] = quantized ? value : value / 16.0;
+    }
+    GraphBuilder builder("operator_matmul_constant");
+    TensorMap    initializers;
+    builder.AddInput("x", input_shape, dtype);
+    builder.AddOutput("y", output_shape, dtype);
+    AddInitializer(builder, initializers, "w", dtype, weight_shape, weight_values);
+    std::string x = "x", w = "w", y = "y";
+    if (quantized) {
+        AddInitializer(builder, initializers, "xs", DType::kFloat32, { 1 }, { input_scale });
+        AddInitializer(builder, initializers, "xz", DType::kInt8, { 1 }, { input_zero });
+        AddInitializer(builder, initializers, "ws", DType::kFloat32, { 1 }, { weight_scale });
+        AddInitializer(builder, initializers, "wz", DType::kInt8, { 1 }, { 0 });
+        AddInitializer(builder, initializers, "ys", DType::kFloat32, { 1 }, { output_scale });
+        AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { output_zero });
+        builder.AddTensor("x_real", input_shape, DType::kFloat32);
+        builder.AddTensor("w_real", weight_shape, DType::kFloat32);
+        builder.AddTensor("y_real", output_shape, DType::kFloat32);
+        builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
+        builder.AddNode("weight_dq", "DequantizeLinear", { "w", "ws", "wz" }, { "w_real" });
+        x = "x_real";
+        w = "w_real";
+        y = "y_real";
+    }
+    builder.AddNode("matmul", "MatMul", { x, w }, { y });
+    if (quantized) {
+        builder.AddNode("output_q", "QuantizeLinear", { y, "ys", "yz" }, { "y" });
+    }
+    const auto          input          = MakeTensor(dtype, input_shape, input_values);
+    const auto          decoded_input  = Values(input);
+    const auto          decoded_weight = Values(initializers.at("w"));
+    std::vector<double> expected(batch * rows * columns);
+    for (int64_t row = 0; row < batch * rows; ++row) {
+        for (int64_t column = 0; column < columns; ++column) {
+            double value = 0;
+            for (int64_t k = 0; k < contraction; ++k) {
+                const auto a = decoded_input[row * contraction + k] - (quantized ? input_zero : 0);
+                value += a * decoded_weight[k * columns + column];
+            }
+            if (quantized) {
+                value = std::nearbyint(value * input_scale * weight_scale / output_scale) + output_zero;
+                value = std::clamp(value, -128.0, 127.0);
+            }
+            expected[row * columns + column] = value;
+        }
+    }
+    expected          = Values(MakeTensor(dtype, output_shape, expected));
+    const auto output = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 initializers, 3, quantized ? "matmul_mmt4d_constant_int8" : "matmul_mmt4d_constant");
+    ASSERT_EQ(output.size(), 1u);
+    ASSERT_TRUE(output.count("y"));
+    // As for Conv, HP requant can differ by one code due to its documented
+    // folded-zero-point rounding; keep the ONNX reference unchanged.
+    ExpectTensorNear(output.at("y"), dtype, output_shape, expected,
+                     quantized                   ? 1.0 :
+                     precision == Precision::F16 ? 2e-3 :
+                                                   1e-5,
+                     precision == Precision::F16 ? 2e-3 : 0.0);
+}
+
+std::vector<MatmulCase> MatmulCases() {
+    std::vector<MatmulCase> cases;
+    for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        for (const int64_t batch : { 1, 4, 12 }) {
+            for (const int64_t rows : { 32, 67, 128 }) {
+                for (const int64_t columns : { 32, 67, 128 }) {
+                    for (const int64_t contraction : { 32, 67, 128 }) {
+                        cases.push_back({ precision, batch, rows, columns, contraction });
+                    }
+                }
+            }
+        }
+    }
+    return cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         OperatorMatmulConstant,
+                         ::testing::ValuesIn(MatmulCases()),
+                         [](const ::testing::TestParamInfo<MatmulCase> & info) {
+                             const auto & test = info.param;
+                             return std::string(PrecisionName(test.precision)) + "_B" + std::to_string(test.batch) +
+                                    "_M" + std::to_string(test.rows) + "_N" + std::to_string(test.columns) + "_K" +
+                                    std::to_string(test.contraction);
+                         });
+}  // namespace
+}  // namespace spacemit::test

@@ -1,0 +1,3 @@
+# The runner uses Python 3.12+ standard library and system OpenSSH clients.
+# Install this file only for the runner's development tests.
+pytest

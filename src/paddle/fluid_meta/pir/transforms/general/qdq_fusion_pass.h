@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <memory>
+#include <functional>
+#include <vector>
+
+#include "paddle/pir/include/core/value.h"
+
+#include "paddle/pir/include/pass/pass.h"
+#include "paddle/pir/include/pass/pass_registry.h"
+
+namespace pir {
+
+struct QuantizationContext;
+class Block;
+
+// Validate target support from the real compute and its output QuantizeLinear.
+// Null output denotes a real-output Conv candidate. Otherwise the latter
+// describes the proposed output dtype/encoding; input DQs remain
+// available through compute operands. Called before any candidate mutation.
+using QdqFusionPredicate = std::function<bool(const ::pir::Operation *, const ::pir::Operation *)>;
+
+// Evaluate real-domain dense bias without mutating IR. A direct F32 operand
+// is returned unchanged; constant F16 or integer DQ produces owned F32 values.
+// False leaves unsupported or nonconstant encodings for the consumer to reject.
+// Native Conv additionally folds I16 storage and F16 scales; callers must opt in.
+bool EvaluateBias(::pir::Value bias,
+                  const QuantizationContext & constants,
+                  ::pir::Value * direct,
+                  std::vector<float> * folded,
+                  bool allow_extended_dq = false);
+
+// Consumer-scoped Conv contract: signed integer payloads, fixed encodings,
+// per-tensor activation/output and scalar or symmetric channel weight encoding.
+// A null output retains the real result dtype and leaves output slots empty.
+bool SupportsConvQdq(const ::pir::Operation * compute,
+                     const ::pir::Operation * output,
+                     const QuantizationContext & constants);
+
+// Distinct execution-consumer pointwise contracts. Default covers every
+// registered unary/binary using native quantized kernels or a bounded FP32 QDQ
+// bridge. TileCompiler accepts only its implemented quantized lowering family
+// and native encoding range. Both require immutable per-tensor F32/I8 encoding
+// and F32 real-domain semantics; Clip requires constant bounds.
+bool SupportsDefaultPointwiseQdq(const ::pir::Operation * compute,
+                                 const ::pir::Operation * output,
+                                 const QuantizationContext & constants);
+bool SupportsTileCompilerPointwiseQdq(const ::pir::Operation * compute,
+                                      const ::pir::Operation * output,
+                                      const QuantizationContext & constants);
+
+// Default Mean/Sum use complete centered integer reduction before final Q.
+// Max is encoding-preserving transport and never binds encoding operands.
+bool SupportsDefaultReductionQdq(const ::pir::Operation * compute,
+                                 const ::pir::Operation * output,
+                                 const QuantizationContext & constants);
+
+// Default's runtime-RHS MatMul consumer. Both payloads remain runtime INT8
+// data with immutable per-tensor encodings, including nonzero RHS zero point.
+// The shared unscoped binder deliberately retains its constant-weight rule.
+bool SupportsRuntimeMatmulQdq(const ::pir::Operation * compute,
+                              const ::pir::Operation * output,
+                              const QuantizationContext & constants);
+
+// Binds one output Q using the same rules as QdqFusionPass. False means no
+// graph, output, or initializer mutation. When requested, commit_started marks
+// the point after validation; exceptions before it permit caller rollback,
+// while commit-phase failures terminate compilation and may have mutated IR.
+bool TryFuseQdq(::pir::Operation *          q,
+                ::pir::Block &              block,
+                std::vector<::pir::Value> * outputs,
+                QuantizationContext &       constants,
+                std::vector<::pir::Value> * initializers,
+                bool *                      commit_started = nullptr);
+
+/// Binds QDQ boundaries to ordinary operators with precision=int8 and
+/// explicit scale/zero-point operands, preserving output quantization.
+class QdqFusionPass : public ::pir::Pass {
+  public:
+    explicit QdqFusionPass(QdqFusionPredicate accepts_quantized = {});
+
+  protected:
+    void Run(::pir::Operation * op) override;
+
+  private:
+    QdqFusionPredicate accepts_quantized_;
+};
+
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized = {});
+
+/// Align Concat inputs to its output encoding and Split outputs to its input
+/// encoding using explicit QDQ conversions before ordinary QDQ fusion.
+class QdqLegalizePass : public ::pir::Pass {
+  public:
+    QdqLegalizePass();
+
+  protected:
+    void Run(::pir::Operation * op) override;
+};
+
+std::unique_ptr<::pir::Pass> CreateQdqLegalizePass();
+
+}  // namespace pir

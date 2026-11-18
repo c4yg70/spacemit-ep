@@ -1,0 +1,770 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include "core/spine_exception.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
+#include "paddle/common/conv_transpose_geometry.h"
+#include "paddle/common/ddim.h"
+#include "paddle/common/slice_geometry.h"
+
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
+#include "paddle/pir/include/core/builtin_type.h"
+#include "paddle/pir/include/dialect/shape/utils/dim_expr.h"
+#include "paddle/pir/include/dialect/shape/utils/dim_expr_builder.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_or_data_expr.h"
+
+namespace paddle {
+namespace dialect {
+
+namespace {
+
+using symbol::DimExpr;
+
+DimExpr C(int64_t v) {
+    return DimExpr{ v };
+}
+
+std::vector<DimExpr> GetShape(::pir::InferSymbolicShapeContext * ctx, ::pir::Value v) {
+    if (ctx->HasShapeOrDataForValue(v)) {
+        return ctx->GetShapeOrDataForValue(v).shape();
+    }
+    ctx->SetSymbolForValueByStaticShape(v);
+    return ctx->GetShapeOrDataForValue(v).shape();
+}
+
+void SetShape(::pir::InferSymbolicShapeContext * ctx, ::pir::Value v, const std::vector<DimExpr> & dims) {
+    ctx->SetShapeOrDataForValue(v, symbol::TensorShapeOrDataDimExprs(dims));
+}
+
+bool PreserveDeclaredShape(::pir::Operation * op, ::pir::InferSymbolicShapeContext * ctx) {
+    auto type = op->result(0).type().dyn_cast<::pir::DenseTensorType>();
+    if (!type) {
+        return false;
+    }
+    std::vector<DimExpr> dims;
+    for (int i = 0; i < type.dims().size(); ++i) {
+        const auto dim = type.dims()[i];
+        // Runtime shape values are unavailable: retain known dimensions and
+        // assign independent symbols to unknown ones, without inventing an
+        // equality with the corresponding input axis.
+        dims.push_back(dim >= 0 ? C(dim) : DimExpr{ ctx->GetNextSymName() });
+    }
+    SetShape(ctx, op->result(0), dims);
+    return true;
+}
+
+DimExpr OutputSize(const DimExpr & in, const DimExpr & k, int64_t s, int64_t p, int64_t d) {
+    // `p` is the TOTAL padding along the axis (begin + end). ONNX spells conv /
+    // pool padding as [top, left, bottom, right] (4 entries) or a symmetric
+    // [ph, pw] pair (2 entries). A 224->112 3x3 s2 conv uses the asymmetric
+    // [0,0,1,1] (total 1); reading half the padding ("2 * pads[0]") under-counts
+    // by one and shrinks every downsampled feature map.
+    return (in + C(p) - C(d) * (k - C(1)) - C(1)) / C(s) + C(1);
+}
+
+// Total padding along one spatial axis from an ONNX pads vector.
+// begin/end index the [begin, end] entries of the 4-entry form; a 2-entry
+// vector is symmetric ([ph, pw]) so the total is 2 * the single entry.
+inline int64_t PadTotal(const std::vector<int64_t> & pads, size_t begin, size_t end) {
+    if (pads.size() > end) {
+        return pads[begin] + pads[end];
+    }
+    if (pads.size() > begin) {
+        return 2 * pads[begin];
+    }
+    return 0;
+}
+
+DimExpr MaxDim(const DimExpr & a, const DimExpr & b) {
+    symbol::DimExprBuilder builder;
+    return builder.Max(a, b);
+}
+
+// Right-aligned broadcast of two rank-1 dim lists.
+std::vector<DimExpr> BroadcastDims(const std::vector<DimExpr> & a, const std::vector<DimExpr> & b) {
+    const size_t         n = std::max(a.size(), b.size());
+    std::vector<DimExpr> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const DimExpr & da = (i < a.size()) ? a[a.size() - 1 - i] : C(1);
+        const DimExpr & db = (i < b.size()) ? b[b.size() - 1 - i] : C(1);
+        out[n - 1 - i] = da == C(1) ? db : db == C(1) ? da : MaxDim(da, db);
+    }
+    return out;
+}
+
+std::vector<int64_t> IntArrayAttr(::pir::Operation * op, const std::string & key) {
+    auto attr = op->attribute(key);
+    if (!attr) {
+        return {};
+    }
+    if (auto array = attr.dyn_cast<IntArrayAttribute>()) {
+        return array.data().GetData();
+    }
+    auto arr = attr.dyn_cast<::pir::ArrayAttribute>();
+    if (!arr) {
+        return {};
+    }
+    std::vector<int64_t> out;
+    out.reserve(arr.size());
+    for (size_t i = 0; i < arr.size(); ++i) {
+        if (auto value = arr.at(i).dyn_cast<::pir::Int64Attribute>()) {
+            out.push_back(value.data());
+        } else {
+            out.push_back(arr.at(i).dyn_cast<::pir::Int32Attribute>().data());
+        }
+    }
+    return out;
+}
+
+std::optional<std::vector<int64_t>> ViewArgument(::pir::Operation * op, const std::string & name) {
+    if (op->attribute(name)) {
+        return IntArrayAttr(op, name);
+    }
+    if (op->num_operands() > 1 && op->operand_source(1)) {
+        auto * producer = op->operand_source(1).defining_op();
+        if (producer && producer->name() == "pd_op.full_int_array") {
+            return IntArrayAttr(producer, "value");
+        }
+    }
+    return std::nullopt;
+}
+
+int64_t IntAttr(::pir::Operation * op, const std::string & key, int64_t def = 0) {
+    auto attr = op->attribute(key);
+    if (!attr) {
+        return def;
+    }
+    if (auto value = attr.dyn_cast<::pir::Int64Attribute>()) return value.data();
+    if (auto value = attr.dyn_cast<::pir::Int32Attribute>()) return value.data();
+    throw std::invalid_argument("PIR shape attribute requires an integer");
+}
+
+std::string StrAttr(::pir::Operation * op, const std::string & key, const std::string & def = "") {
+    auto attr = op->attribute(key);
+    if (!attr) {
+        return def;
+    }
+    return attr.dyn_cast<::pir::StrAttribute>().AsString();
+}
+
+bool BoolAttr(::pir::Operation * op, const std::string & key, bool def = false) {
+    auto attr = op->attribute(key);
+    if (!attr) {
+        return def;
+    }
+    return attr.dyn_cast<::pir::BoolAttribute>().data();
+}
+
+bool IsUnary(const std::string & n) {
+    static const std::unordered_set<std::string> ops = {
+        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.log",
+        "pd_op.sqrt",     "pd_op.rsqrt",         "pd_op.abs",        "pd_op.neg",        "pd_op.reciprocal",
+        "pd_op.sin",      "pd_op.cos",           "pd_op.tan",        "pd_op.sinh",       "pd_op.cosh",
+        "pd_op.erf",      "pd_op.floor",         "pd_op.ceil",       "pd_op.gelu",       "pd_op.leaky_relu",
+        "pd_op.swish",    "pd_op.hard_sigmoid",  "pd_op.hard_swish", "pd_op.elu",        "pd_op.celu",
+        "pd_op.selu",     "pd_op.softplus",      "pd_op.softsign",   "pd_op.is_nan",     "pd_op.clip",
+        "pd_op.softmax",  "pd_op.log_softmax",   "pd_op.layer_norm", "pd_op.batch_norm", "pd_op.group_norm",
+        "pd_op.rms_norm", "pd_op.instance_norm", "pd_op.scatter_nd", "pd_op.assign",
+    };
+    return ops.count(n) > 0;
+}
+
+bool IsBinary(const std::string & n) {
+    static const std::unordered_set<std::string> ops = {
+        "pd_op.add", "pd_op.subtract",        "pd_op.multiply", "pd_op.divide",
+        "pd_op.pow", "pd_op.elementwise_pow", "pd_op.add_n",    "pd_op.prelu",
+    };
+    return ops.count(n) > 0;
+}
+
+}  // namespace
+
+bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeContext * ctx) {
+    const std::string & name = op->name();
+
+    if (IsExtendedNormalization(name)) {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        InferExtendedNormalization(name, types, op->attributes());
+        auto shape = GetShape(ctx, op->operand_source(0));
+        SetShape(ctx, op->result(0), shape);
+        int64_t axis = NormalizationInteger(op->attributes(), "axis", -1);
+        if (axis < 0) axis += shape.size();
+        auto stats = shape;
+        for (size_t i = axis; i < stats.size(); ++i) stats[i] = C(1);
+        for (uint32_t i = 1; i < op->num_results(); ++i) SetShape(ctx, op->result(i), i == 3 ? shape : stats);
+        return true;
+    }
+
+    if (name == "pd_op.layer_norm") {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        ValidateLayerNorm(types, op->attributes());
+        SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        return true;
+    }
+
+    if (name == "pd_op.rotary_embedding") {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        ValidateRotaryEmbedding(types, op->attributes(), false);
+        SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        return true;
+    }
+
+    if (name == "pd_op.attention" || name == "pd_op.swin_attention") {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        const auto dims = name == "pd_op.swin_attention" ? ValidateSwinAttention(types, op->attributes(), false) :
+                                                           ValidateAttention(types, op->attributes(), false);
+        auto result = GetShape(ctx, op->operand_source(2));
+        for (size_t i = 0; i < result.size(); ++i) if (dims[i] >= 0) result[i] = C(dims[i]);
+        SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
+    if (name == "pd_op.yolo_decode") {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        auto dims = ValidateYoloDecode(types, op->attributes(), false);
+        auto raw  = GetShape(ctx, op->operand_source(0));
+        // The result is channel major whichever layout the raw declares: its
+        // position axis is raw[2] for NCW and raw[1] for NWC.
+        const size_t position = YoloDecodePositionMajor(op->attributes()) ? 1 : 2;
+        SetShape(ctx, op->result(0), {dims[0] >= 0 ? C(dims[0]) : raw[0], C(dims[1]),
+                                     dims[2] >= 0 ? C(dims[2]) : raw[position]});
+        return true;
+    }
+
+    if (IsUnary(name)) {
+        auto in = GetShape(ctx, op->operand_source(0));
+        SetShape(ctx, op->result(0), in);
+        return true;
+    }
+
+    if (IsBinary(name)) {
+        auto x = GetShape(ctx, op->operand_source(0));
+        auto y = GetShape(ctx, op->operand_source(1));
+        SetShape(ctx, op->result(0), BroadcastDims(x, y));
+        return true;
+    }
+    if (name == "pd_op.where" && op->num_operands() >= 3) {
+        auto x = GetShape(ctx, op->operand_source(1));
+        auto y = GetShape(ctx, op->operand_source(2));
+        SetShape(ctx, op->result(0), BroadcastDims(x, y));
+        return true;
+    }
+
+    if (name == "pd_op.dynamic_quantize_linear") {
+        if (op->num_operands() != 1 || op->num_results() != 3)
+            SPINE_THROW_INVALID_ARGUMENT("DynamicQuantizeLinear requires three results");
+        SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        SetShape(ctx, op->result(1), {});
+        SetShape(ctx, op->result(2), {});
+        return true;
+    }
+    if (name == "pd_op.argmax" || name == "pd_op.argmin") {
+        auto out = GetShape(ctx, op->operand_source(0));
+        auto axis = IntAttr(op, "axis", 0);
+        const auto rank = static_cast<int64_t>(out.size());
+        if (axis < -rank || axis >= rank) SPINE_THROW_INVALID_ARGUMENT("Arg reduction axis out of range");
+        if (axis < 0) axis += rank;
+        if (BoolAttr(op, "keepdims")) out[axis] = C(1);
+        else out.erase(out.begin() + axis);
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+    if (name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min") {
+        auto       in      = GetShape(ctx, op->operand_source(0));
+        const auto parameter = ViewArgument(op, "axis");
+        if (!parameter && op->num_operands() > 1 && op->operand_source(1))
+            SPINE_THROW_INVALID_ARGUMENT("Reduction axes must be a constant integer array");
+        auto axes = parameter.value_or(std::vector<int64_t>{});
+        const bool keepdim = BoolAttr(op, "keepdim");
+        for (auto & a : axes) {
+            if (a < 0) {
+                a += static_cast<int64_t>(in.size());
+            }
+        }
+        std::vector<DimExpr> out = in;
+        if (axes.empty()) {
+            out = keepdim ? std::vector<DimExpr>(in.size(), C(1)) : std::vector<DimExpr>{};
+        } else if (keepdim) {
+            for (auto a : axes) {
+                out[a] = C(1);
+            }
+        } else {
+            std::sort(axes.rbegin(), axes.rend());
+            axes.erase(std::unique(axes.begin(), axes.end()), axes.end());
+            for (auto a : axes) {
+                out.erase(out.begin() + a);
+            }
+        }
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.matmul" || name == "pd_op.quantized_matmul") {
+        auto x = GetShape(ctx, op->operand_source(0));
+        auto y = GetShape(ctx, op->operand_source(1));
+        if (x.size() < 2 || y.size() < 2) {
+            return false;
+        }
+        const size_t         rank = std::max(x.size(), y.size());
+        std::vector<DimExpr> out(rank);
+        // batch dims (broadcast of x[0:-2] and y[0:-2]).
+        std::vector<DimExpr> xb(x.begin(), x.end() - 2);
+        std::vector<DimExpr> yb(y.begin(), y.end() - 2);
+        auto                 batch = BroadcastDims(xb, yb);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            out[i] = batch[i];
+        }
+        out[rank - 2]        = x[x.size() - 2];
+        // transA / transB pick which axis
+        // is contracted, so they decide where M and N live. Ignoring them makes
+        // a transB=true weight ([n,k]) report N = k, which then drives the mmt4d N
+        // loop past the packed rhs and reads out of bounds.
+        const auto read_bool = [op](const char * attr_name) {
+            const auto attribute = op->attribute(attr_name);
+            return static_cast<bool>(attribute) && attribute.dyn_cast<::pir::BoolAttribute>().data();
+        };
+        const bool transA = read_bool("transA");
+        const bool transB = read_bool("transB");
+        out[rank - 2]          = transA ? x[x.size() - 1] : x[x.size() - 2];
+        out[rank - 1]          = transB ? y[y.size() - 2] : y[y.size() - 1];
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if ((name == "pd_op.conv1d_transpose" || name == "pd_op.conv2d_transpose" || name == "pd_op.conv3d_transpose")) {
+        if (op->num_operands() < 2) return false;
+        const auto x_type = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+        const auto w_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
+        if (!x_type || !w_type) return false;
+        auto x = ::common::vectorize<int64_t>(x_type.dims());
+        const auto w = ::common::vectorize<int64_t>(w_type.dims());
+        const auto format = StrAttr(op, "data_format", "NCHW");
+        const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
+        if (!last && x.size() >= 3) {
+            const auto channels = x[1];
+            x.erase(x.begin() + 1);
+            x.push_back(channels);
+        }
+        ::common::ConvTransposeGeometry geometry;
+        if (!::common::ResolveConvTransposeGeometry(x, w, IntArrayAttr(op, "strides"),
+                IntArrayAttr(op, "dilations"), IntArrayAttr(op, "paddings"),
+                IntArrayAttr(op, "output_padding"), IntArrayAttr(op, "output_size"),
+                IntAttr(op, "groups", 1), StrAttr(op, "padding_algorithm", "NOTSET"), &geometry)) return false;
+        auto out = geometry.output_shape;
+        if (!last) {
+            const auto channels = out.back();
+            out.pop_back();
+            out.insert(out.begin() + 1, channels);
+        }
+        std::vector<DimExpr> shape;
+        for (auto dim : out) shape.push_back(C(dim));
+        SetShape(ctx, op->result(0), shape);
+        return true;
+    }
+
+    if (name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.conv3d" || name == "pd_op.quantized_conv2d") {
+        auto x = GetShape(ctx, op->operand_source(0));
+        auto w = GetShape(ctx, op->operand_source(1));
+        const size_t expected_rank = name == "pd_op.conv1d" ? 3 : name == "pd_op.conv3d" ? 5 : 4;
+        if (x.size() != expected_rank || w.size() != expected_rank)
+            throw std::invalid_argument("Conv operand ranks must match the semantic op's spatial rank");
+        const size_t spatial = x.size() - 2;
+        auto strides = IntArrayAttr(op, "strides");
+        auto pads = IntArrayAttr(op, op->HasAttribute("paddings") ? "paddings" : "pads");
+        auto dilations = IntArrayAttr(op, "dilations");
+        const auto format = StrAttr(op, "data_format", "NCHW");
+        const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
+        const auto algorithm = StrAttr(op, "padding_algorithm", "NOTSET");
+        if ((!strides.empty() && strides.size() != spatial) || (!dilations.empty() && dilations.size() != spatial) ||
+            (!pads.empty() && pads.size() != spatial && pads.size() != spatial * 2))
+            throw std::invalid_argument("Conv symbolic shape geometry rank mismatch");
+        auto result = x;
+        result[last ? x.size() - 1 : 1] = w[0];
+        for (size_t i = 0; i < spatial; ++i) {
+            const size_t axis = last ? i + 1 : i + 2;
+            const auto stride = strides.empty() ? 1 : strides[i];
+            const auto dilation = dilations.empty() ? 1 : dilations[i];
+            if (stride <= 0 || dilation <= 0) throw std::invalid_argument("Conv symbolic shape nonpositive stride/dilation");
+            auto pad = pads.empty() ? 0 : pads[i] + pads[pads.size() == spatial ? i : i + spatial];
+            if (algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER" || algorithm == "SAME")
+                result[axis] = (x[axis] + C(stride - 1)) / C(stride);
+            else {
+                if (algorithm == "VALID") pad = 0;
+                result[axis] = OutputSize(x[axis], w[i + 2], stride, pad, dilation);
+            }
+        }
+        SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
+    if (paddle::dialect::IsLocalAveragePool(name) || paddle::dialect::IsLocalMaxPool(name) ||
+        name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max") {
+        auto x = GetShape(ctx, op->operand_source(0));
+        const bool global = name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max";
+        const auto format = StrAttr(op, "data_format", "NCHW");
+        if (global) {
+            if (x.size() < 3 || x.size() > 5) return false;
+            const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
+            const bool first = format == "NCW" || format == "NCHW" || format == "NCDHW";
+            if (!last && !first) return false;
+            for (size_t axis = last ? 1 : 2; axis < x.size() - (last ? 1 : 0); ++axis) x[axis] = C(1);
+            SetShape(ctx, op->result(0), x);
+            return true;
+        }
+        if (x.size() < 3 || x.size() > 5) return false;
+        const size_t spatial = x.size() - 2;
+        auto out_shape = x;
+        auto kernel = IntArrayAttr(op, "kernel_size");
+        auto strides = IntArrayAttr(op, "strides");
+        auto pads = IntArrayAttr(op, "paddings");
+        auto dilations = IntArrayAttr(op, "dilations");
+        const bool nhwc = format == "NWC" || format == "NHWC" || format == "NDHWC";
+        const auto ceil = IntAttr(op, "ceil_mode", 0);
+        const auto algorithm = StrAttr(op, "padding_algorithm", "NOTSET");
+        if (ceil != 0 && ceil != 1) throw std::invalid_argument("Pool ceil_mode must be zero or one");
+        symbol::DimExprBuilder builder;
+        for (size_t i = 0; i < spatial; ++i) {
+            const auto axis = nhwc ? i + 1 : i + 2;
+            const auto k = kernel.empty() ? 1 : kernel[i], stride = strides.empty() ? 1 : strides[i];
+            const auto dilation = dilations.empty() ? 1 : dilations[i];
+            if (algorithm == "SAME" || algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER") {
+                out_shape[axis] = (x[axis] + C(stride - 1)) / C(stride);
+                continue;
+            }
+            const auto total = algorithm == "VALID" ? 0 : (pads.empty() ? 0 : pads[i] + pads[pads.size() == spatial ? i : i + spatial]);
+            const auto begin = algorithm == "VALID" || pads.empty() ? 0 : pads[i];
+            const auto numerator = x[axis] + C(total - (k - 1) * dilation - 1) + C(stride) +
+                                   C(ceil ? stride - 1 : 0);
+            // Clamp before division: negative integer division truncates
+            // toward zero and must not turn an empty floor/ceil window into one.
+            auto size = builder.Max(numerator, C(0)) / C(stride);
+            if (ceil) size = builder.Min(size, (x[axis] + C(begin + stride - 1)) / C(stride));
+            out_shape[axis] = builder.Max(size, C(0));
+        }
+        SetShape(ctx, op->result(0), out_shape);
+        return true;
+    }
+
+    if (name == "pd_op.concat") {
+        std::vector<DimExpr> out = GetShape(ctx, op->operand_source(0));
+        const int64_t axis = IntAttr(op, "axis", 0) < 0 ? IntAttr(op, "axis", 0) + static_cast<int64_t>(out.size()) :
+                                                          IntAttr(op, "axis", 0);
+        if (axis < 0 || axis >= static_cast<int64_t>(out.size())) {
+            return false;
+        }
+        DimExpr sum = C(0);
+        for (uint32_t i = 0; i < op->num_operands(); ++i) {
+            auto dims = GetShape(ctx, op->operand_source(i));
+            sum       = sum + dims[axis];
+        }
+        out[axis] = sum;
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.split") {
+        auto          in   = GetShape(ctx, op->operand_source(0));
+        const int64_t axis = IntAttr(op, "axis", 0) < 0 ? IntAttr(op, "axis", 0) + static_cast<int64_t>(in.size()) :
+                                                          IntAttr(op, "axis", 0);
+        if (axis < 0 || axis >= static_cast<int64_t>(in.size())) {
+            return false;
+        }
+        const uint32_t n = op->num_results();
+        if (n == 0) return false;
+        auto sections = ViewArgument(op, "sections");
+        if (!sections) sections = ViewArgument(op, "split");  // ONNX attribute spelling.
+        if (sections && sections->size() != n) return false;
+        const bool section_operand = op->num_operands() > 1 && op->operand_source(1);
+        for (uint32_t i = 0; i < n; ++i) {
+            auto dims = in;
+            if (sections) {
+                if ((*sections)[i] < 0) return false;
+                dims[axis] = C((*sections)[i]);
+            } else if (section_operand) {
+                // An initializer/runtime section tensor is not necessarily
+                // available to shape analysis. Its presence never implies an
+                // equal split: retain declared lengths (e.g. YOLO's 64/80),
+                // while propagating input symbols on all nonsplit axes.
+                const auto type = op->result(i).type().dyn_cast<::pir::DenseTensorType>();
+                if (!type || type.dims().size() != static_cast<int>(in.size())) return false;
+                const int64_t length = type.dims()[axis];
+                dims[axis] = length >= 0 ? C(length) : DimExpr{ctx->GetNextSymName()};
+            } else {
+                const auto count = static_cast<int64_t>(n);
+                const bool smaller_last = op->HasAttribute("num_outputs");
+                if (in[axis].isa<int64_t>()) {
+                    const auto extent = in[axis].dyn_cast<int64_t>();
+                    if (!smaller_last && extent % count) throw std::invalid_argument("Split equal parts require divisibility");
+                    const auto chunk = extent / count + (smaller_last && extent % count != 0);
+                    if (chunk && count - 1 > extent / chunk) throw std::invalid_argument("Split final section is negative");
+                    dims[axis] = C(i + 1 == n ? extent - chunk * (count - 1) : chunk);
+                } else {
+                    const auto chunk = smaller_last ? (in[axis] + C(count - 1)) / C(count) : in[axis] / C(count);
+                    dims[axis] = smaller_last && i + 1 == n ? in[axis] - chunk * C(count - 1) : chunk;
+                }
+            }
+            SetShape(ctx, op->result(i), dims);
+        }
+        return true;
+    }
+
+    if (name == "pd_op.transpose") {
+        auto in   = GetShape(ctx, op->operand_source(0));
+        auto perm = IntArrayAttr(op, "perm");
+        if (perm.empty()) {
+            for (size_t i = in.size(); i > 0; --i) {
+                perm.push_back(static_cast<int64_t>(i - 1));
+            }
+        }
+        std::vector<DimExpr> out(in.size());
+        for (size_t i = 0; i < perm.size(); ++i) {
+            out[i] = in[perm[i]];
+        }
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.shape64") {
+        const auto shape = GetShape(ctx, op->operand_source(0));
+        ctx->SetShapeOrDataForValue(op->result(0), symbol::TensorShapeOrDataDimExprs(
+            {C(static_cast<int64_t>(shape.size()))}, shape));
+        return true;
+    }
+
+    if (name == "pd_op.reshape") {
+        if (!op->HasAttribute("shape") && op->num_operands() == 2 && op->operand_source(1)) {
+            auto * source = op->operand_source(1).defining_op();
+            if (source && source->name() == "pd_op.shape64" && source->num_operands() == 1) {
+                auto dims = GetShape(ctx, source->operand_source(0));
+                const auto allow_attr = op->attribute("allowzero");
+                const bool allow_zero = allow_attr && (allow_attr.isa<::pir::BoolAttribute>() ?
+                    allow_attr.dyn_cast<::pir::BoolAttribute>().data() : IntAttr(op, "allowzero", 0) != 0);
+                if (!allow_zero) {
+                    const auto input = GetShape(ctx, op->operand_source(0));
+                    for (size_t i = 0; i < dims.size(); ++i) {
+                        // An unknown runtime shape value may become zero;
+                        // only literal-shape mode can propagate its symbol.
+                        if (!dims[i].isa<int64_t>()) return PreserveDeclaredShape(op, ctx);
+                        if (dims[i] == C(0)) {
+                            if (i >= input.size()) return false;
+                            dims[i] = input[i];
+                        }
+                    }
+                }
+                SetShape(ctx, op->result(0), dims);
+                return true;
+            }
+        }
+        (void)GetReshapeResultRoles(op);
+        auto in       = GetShape(ctx, op->operand_source(0));
+        auto argument = ViewArgument(op, "shape");
+        if (!argument) {
+            return PreserveDeclaredShape(op, ctx);
+        }
+        const auto & shape = *argument;
+        const auto allow_attr = op->attribute("allowzero");
+        const bool allow_zero = allow_attr && (allow_attr.isa<::pir::BoolAttribute>() ?
+            allow_attr.dyn_cast<::pir::BoolAttribute>().data() : IntAttr(op, "allowzero", 0) != 0);
+        int64_t infer_idx = -1;
+        DimExpr known = C(1);
+        std::vector<DimExpr> out;
+        for (size_t i = 0; i < shape.size(); ++i) {
+            if (shape[i] < -1) return false;
+            if (shape[i] == -1) {
+                if (infer_idx >= 0) return false;
+                infer_idx = static_cast<int64_t>(i);
+                out.push_back(C(1));
+            } else if (shape[i] == 0 && !allow_zero) {
+                if (i >= in.size()) return false;
+                out.push_back(in[i]);
+                known = known * in[i];
+            } else {
+                out.push_back(C(shape[i]));
+                known = known * C(shape[i]);
+            }
+        }
+        if (infer_idx >= 0) {
+            // Cancel copied axes structurally before constructing a quotient;
+            // otherwise a zero copied extent produces an artificial 0 / 0.
+            known = C(1);
+            for (size_t i = 0; i < shape.size(); ++i) {
+                if (static_cast<int64_t>(i) != infer_idx && (allow_zero || shape[i] != 0)) known = known * out[i];
+            }
+            if (known == C(0)) return false;
+            DimExpr total = C(1);
+            for (size_t i = 0; i < in.size(); ++i) {
+                if (allow_zero || i >= shape.size() || shape[i] != 0) total = total * in[i];
+            }
+            out[infer_idx] = total / known;
+        }
+
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.squeeze" || name == "pd_op.unsqueeze") {
+        auto in       = GetShape(ctx, op->operand_source(0));
+        auto argument = ViewArgument(op, "axis");
+        if (!argument && op->num_operands() > 1 && op->operand_source(1)) {
+            return PreserveDeclaredShape(op, ctx);
+        }
+        auto axes = argument.value_or(std::vector<int64_t>{});
+        if (name == "pd_op.squeeze" && axes.empty()) {
+            for (size_t i = 0; i < in.size(); ++i) {
+                if (!in[i].isa<int64_t>()) {
+                    return PreserveDeclaredShape(op, ctx);
+                }
+                if (in[i] == C(1)) {
+                    axes.push_back(static_cast<int64_t>(i));
+                }
+            }
+        }
+        const int64_t rank = static_cast<int64_t>(in.size() + (name == "pd_op.unsqueeze" ? axes.size() : 0));
+        for (auto & axis : axes) {
+            if (axis < 0) {
+                axis += rank;
+            }
+            if (axis < 0 || axis >= rank) {
+                return false;
+            }
+        }
+        std::sort(axes.begin(), axes.end());
+        if (std::adjacent_find(axes.begin(), axes.end()) != axes.end()) {
+            return false;
+        }
+        auto out = in;
+        if (name == "pd_op.unsqueeze") {
+            for (auto axis : axes) {
+                out.insert(out.begin() + axis, C(1));
+            }
+        } else {
+            for (auto it = axes.rbegin(); it != axes.rend(); ++it) {
+                if (in[*it].isa<int64_t>() && in[*it] != C(1)) {
+                    return false;
+                }
+                ctx->AddEqualCstr(in[*it], C(1));
+                out.erase(out.begin() + *it);
+            }
+        }
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.flatten") {
+        const auto in = GetShape(ctx, op->operand_source(0));
+        auto start = IntAttr(op, "start_axis", 0), stop = IntAttr(op, "stop_axis", -1);
+        const auto rank = static_cast<int64_t>(in.size());
+        if (rank == 0) {
+            if ((start != 0 && start != -1) || (stop != 0 && stop != -1)) return false;
+            SetShape(ctx, op->result(0), {C(1)});
+            return true;
+        }
+        if (start < 0) start += rank;
+        if (stop < 0) stop += rank;
+        if (start < 0 || stop < start || stop >= rank) return false;
+        DimExpr product = C(1);
+        for (auto axis = start; axis <= stop; ++axis) product = product * in[axis];
+        std::vector<DimExpr> out(in.begin(), in.begin() + start);
+        out.push_back(product);
+        out.insert(out.end(), in.begin() + stop + 1, in.end());
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
+    if (name == "pd_op.cast" || name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear" ||
+        name == "pd_op.requantize_linear") {
+        auto in = GetShape(ctx, op->operand_source(0));
+        SetShape(ctx, op->result(0), in);
+        return true;
+    }
+
+    // pd_op.full / full_int_array carry their shape as a static attribute and
+    // produce a constant with no runtime-shaped input — mirror the result's
+    // static type into the symbol table. (The tile-compiler materializes a
+    // [1]-shaped full as the relu/clip min/max scalar, so it must infer here.)
+    if (name == "pd_op.full" || name == "pd_op.full_int_array") {
+        ctx->SetSymbolForValueByStaticShape(op->result(0));
+        return true;
+    }
+
+    if (((name == "pd_op.resize1d" || name == "pd_op.resize2d" || name == "pd_op.resize3d") || name == "pd_op.depth_to_space") && op->HasAttribute("out_shape")) {
+        ctx->SetSymbolForValueByStaticShape(op->result(0));
+        return true;
+    }
+
+    if (name == "pd_op.slice") {
+        auto       shape = GetShape(ctx, op->operand_source(0));
+        const auto axes = IntArrayAttr(op, "axes"), starts = IntArrayAttr(op, "starts"),
+                   ends    = IntArrayAttr(op, "ends");
+        const auto strides = IntArrayAttr(op, "strides");
+        if (axes.size() != starts.size() || axes.size() != ends.size() ||
+            (!strides.empty() && strides.size() != axes.size())) {
+            return false;
+        }
+        std::vector<bool> seen(shape.size());
+        for (size_t i = 0; i < axes.size(); ++i) {
+            const auto axis = axes[i] < 0 ? axes[i] + static_cast<int64_t>(shape.size()) : axes[i];
+            const auto step = strides.empty() ? 1 : strides[i];
+            if (axis < 0 || axis >= static_cast<int64_t>(shape.size()) || seen[axis] || step == 0) return false;
+            seen[axis] = true;
+            shape[axis] = shape[axis].isa<int64_t>() ?
+                C(common::NormalizeSliceRange(shape[axis].dyn_cast<int64_t>(), starts[i], ends[i], step).size) :
+                DimExpr{ctx->GetNextSymName()};
+        }
+        SetShape(ctx, op->result(0), shape);
+        return true;
+    }
+
+    // Native Gather retains all index axes, except an explicitly logical scalar
+    // carried in unit storage. This is independent of unfinished backend support.
+    if (name == "pd_op.gather") {
+        if (op->num_operands() != 2) throw std::invalid_argument("Gather requires data and index operands");
+        const auto index_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
+        if (!index_type || (!index_type.dtype().isa<::pir::Int32Type>() &&
+                            !index_type.dtype().isa<::pir::Int64Type>())) {
+            throw std::invalid_argument("Gather indices must be an INT32 or INT64 tensor");
+        }
+        const bool scalar = GatherIndexIsScalar(op->attributes(), ::common::vectorize<int64_t>(index_type.dims()));
+        auto shape = GetShape(ctx, op->operand_source(0));
+        auto indices = GetShape(ctx, op->operand_source(1));
+        if (scalar) indices.clear();
+        const auto axis = GatherAxis(op->attributes(), static_cast<int64_t>(shape.size()));
+        std::vector<DimExpr> result(shape.begin(), shape.begin() + axis);
+        result.insert(result.end(), indices.begin(), indices.end());
+        result.insert(result.end(), shape.begin() + axis + 1, shape.end());
+        SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
+    // TODO(shape-infer): the following pd_op have no symbolic shape inference yet —
+    //   - pad / tile
+    //     (static InferMeta done; symbolic DimExpr not yet).
+    //   - grid_sample / gather_nd.
+    //   - SpacemiT custom: multi_head_matmul /
+    //     window_partition / window_reverse /
+    //     dynamic_quantize_linear / dynamic_quantize_matmul / matmul_integer.
+    return false;
+}
+
+}  // namespace dialect
+}  // namespace paddle

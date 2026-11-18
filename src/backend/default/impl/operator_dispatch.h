@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "backend/default/native_kernel.h"
+
+namespace spert {
+class Context;
+}
+
+namespace spacemit::operator_impl {
+
+class OperatorItem;
+
+// Dispatches own kernel selection, scalar configuration and scheduling only.
+// Tensor inputs (including packed weights and epilogues) belong to the external
+// prerun/runtime memory plan. Run receives the owning item's stable descriptor vectors directly.
+// Operand/result slots are fixed before dispatch initialization; Run does not
+// repeat arity checks. Redispatch caches physical byte layouts; Run reads current
+// bases from the same read-only descriptors.
+class ComputeDispatch {
+  public:
+    virtual ~ComputeDispatch() = default;
+
+    void SetBindingsValidated(bool validated) { bindings_validated_ = validated; }
+
+    virtual std::string_view Name() const { return "dispatch"; }
+
+    virtual size_t WorkspaceBytes() const { return 0; }
+
+    virtual void ReDispatch(const OperatorItem &,
+                            const std::vector<TensorSpec> &,
+                            const TensorSpec &,
+                            const NativeKernelOptions &) {
+        SPINE_THROW_LOGIC_ERROR("Default dispatch has no single-output implementation");
+    }
+
+    virtual void ReDispatch(const OperatorItem &            item,
+                            const std::vector<TensorSpec> & inputs,
+                            const std::vector<TensorSpec> & outputs,
+                            const NativeKernelOptions &     options) {
+        SPINE_EXPECT(outputs.size() == 1, "Default dispatch requires one output");
+        ReDispatch(item, inputs, outputs.front(), options);
+    }
+
+    virtual void Run(const std::vector<core::SpineMemref *> & inputs,
+                     std::vector<core::SpineMemref *> &       outputs,
+                     void *                                   workspace,
+                     int64_t                                  worker_id,
+                     int64_t                                  worker_num,
+                     spert::Context *                         context) const = 0;
+
+  protected:
+    bool bindings_validated_{ false };
+};
+
+std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &,
+                                                          const std::vector<TensorSpec> &,
+                                                          const TensorSpec &,
+                                                          const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &,
+                                                      const std::vector<TensorSpec> &,
+                                                      const TensorSpec &,
+                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateRmsNormDispatch(const OperatorItem &,
+                                                       const std::vector<TensorSpec> &,
+                                                       const TensorSpec &,
+                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateSimplifiedLayerNormDispatch(const OperatorItem &,
+                                                                   const std::vector<TensorSpec> &,
+                                                                   const std::vector<TensorSpec> &,
+                                                                   const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateSkipSimplifiedLayerNormDispatch(const OperatorItem &,
+                                                                       const std::vector<TensorSpec> &,
+                                                                       const std::vector<TensorSpec> &,
+                                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &,
+                                                            const std::vector<TensorSpec> &,
+                                                            const TensorSpec &,
+                                                            const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateLayerNormDispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGatherDispatch(const OperatorItem &,
+                                                      const std::vector<TensorSpec> &,
+                                                      const TensorSpec &,
+                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateAttentionDispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateInt8BinaryDispatch(const OperatorItem &            item,
+                                                          const std::vector<TensorSpec> & inputs,
+                                                          const TensorSpec &              output,
+                                                          const NativeKernelOptions &     options);
+std::unique_ptr<ComputeDispatch> CreateUnaryInt8Dispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateQuantizeDispatch(const OperatorItem &,
+                                                        const std::vector<TensorSpec> &,
+                                                        const TensorSpec &,
+                                                        const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateDequantizeDispatch(const OperatorItem &,
+                                                          const std::vector<TensorSpec> &,
+                                                          const TensorSpec &,
+                                                          const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &,
+                                                     const std::vector<TensorSpec> &,
+                                                     const TensorSpec &,
+                                                     const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateBinaryDispatch(const std::string &         kind,
+                                                      const TensorSpec &          lhs,
+                                                      const TensorSpec &          rhs,
+                                                      const TensorSpec &          output,
+                                                      const NativeKernelOptions & options);
+void ValidateBinaryGeometry(const OperatorItem &, const std::vector<TensorSpec> &, const TensorSpec &);
+void ValidateDataSlots(const OperatorItem &, size_t count);
+
+std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem &,
+                                                             const std::vector<TensorSpec> &,
+                                                             const TensorSpec &,
+                                                             const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateConvExpandMmt4dDispatch(const OperatorItem &,
+                                                               const std::vector<TensorSpec> &,
+                                                               const TensorSpec &,
+                                                               const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateMatmulMmt4dDispatch(const OperatorItem &,
+                                                           const std::vector<TensorSpec> &,
+                                                           const TensorSpec &,
+                                                           const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateMatmulMmt4dConstantDispatch(const OperatorItem &,
+                                                                   const std::vector<TensorSpec> &,
+                                                                   const TensorSpec &,
+                                                                   const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateConv1dDirectDispatch(const OperatorItem &,
+                                                            const std::vector<TensorSpec> &,
+                                                            const TensorSpec &,
+                                                            const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateConv2dDirectDispatch(const OperatorItem &,
+                                                            const std::vector<TensorSpec> &,
+                                                            const TensorSpec &,
+                                                            const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const OperatorItem &,
+                                                                  const std::vector<TensorSpec> &,
+                                                                  const TensorSpec &,
+                                                                  const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateAlgorithmPoolDispatch(const OperatorItem &,
+                                                             const std::vector<TensorSpec> &,
+                                                             const TensorSpec &,
+                                                             const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateCastDispatch(const OperatorItem &,
+                                                    const std::vector<TensorSpec> &,
+                                                    const TensorSpec &,
+                                                    const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateConcatDispatch(const OperatorItem &            item,
+                                                      const std::vector<TensorSpec> & inputs,
+                                                      const TensorSpec &              output,
+                                                      const NativeKernelOptions &     options);
+
+std::unique_ptr<ComputeDispatch> CreateGlobalPoolDispatch(const OperatorItem &,
+                                                          const std::vector<TensorSpec> &,
+                                                          const TensorSpec &,
+                                                          const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreatePermuteExpandDispatch();
+
+std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem &,
+                                                       const std::vector<TensorSpec> &,
+                                                       const TensorSpec &,
+                                                       const NativeKernelOptions &);
+
+// Concrete row-table implementation; algorithm policy validates eligibility.
+// An unsupported dtype returns null so policy retains the ND fallback.
+std::unique_ptr<ComputeDispatch> CreatePool2DRowTableDispatch(const OperatorItem &,
+                                                              const std::vector<TensorSpec> &,
+                                                              const TensorSpec &,
+                                                              const NativeKernelOptions &);
+
+// Generic local 1D/2D/3D windows; pointer-table workspace remains caller-owned.
+std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &,
+                                                            const std::vector<TensorSpec> &,
+                                                            const TensorSpec &,
+                                                            const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string &);
+std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const std::string &);
+
+std::unique_ptr<ComputeDispatch> CreateRequantizationDispatch(const OperatorItem &,
+                                                              const std::vector<TensorSpec> &,
+                                                              const TensorSpec &,
+                                                              const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateSEModuleDispatch(const OperatorItem &,
+                                                        const std::vector<TensorSpec> &,
+                                                        const TensorSpec &,
+                                                        const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateSliceDispatch(const OperatorItem &            item,
+                                                     const std::vector<TensorSpec> & inputs,
+                                                     const TensorSpec &              output,
+                                                     const NativeKernelOptions &     options);
+
+std::unique_ptr<ComputeDispatch> CreateReduceDispatch(const OperatorItem &,
+                                                      const std::vector<TensorSpec> &,
+                                                      const TensorSpec &,
+                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateArgReduceDispatch(const OperatorItem &,
+                                                         const std::vector<TensorSpec> &,
+                                                         const TensorSpec &,
+                                                         const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateDynamicQuantizeDispatch(const OperatorItem &,
+                                                               const std::vector<TensorSpec> &,
+                                                               const std::vector<TensorSpec> &,
+                                                               const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &,
+                                                            const std::vector<TensorSpec> &,
+                                                            const TensorSpec &,
+                                                            const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateRotaryEmbeddingDispatch(const OperatorItem &,
+                                                               const std::vector<TensorSpec> &,
+                                                               const TensorSpec &,
+                                                               const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateSoftmaxDispatch(const OperatorItem &,
+                                                       const std::vector<TensorSpec> &,
+                                                       const TensorSpec &,
+                                                       const NativeKernelOptions &);
+
+std::unique_ptr<ComputeDispatch> CreateSplitDispatch(const OperatorItem &            item,
+                                                     const std::vector<TensorSpec> & inputs,
+                                                     const std::vector<TensorSpec> & outputs,
+                                                     const NativeKernelOptions &     options);
+
+std::unique_ptr<ComputeDispatch> CreateFlattenDispatch();
+std::unique_ptr<ComputeDispatch> CreateReshapeDispatch();
+std::unique_ptr<ComputeDispatch> CreateShape64Dispatch();
+std::unique_ptr<ComputeDispatch> CreateSqueezeDispatch();
+std::unique_ptr<ComputeDispatch> CreateUnsqueezeDispatch();
+std::unique_ptr<ComputeDispatch> CreateAssignDispatch();
+}  // namespace spacemit::operator_impl

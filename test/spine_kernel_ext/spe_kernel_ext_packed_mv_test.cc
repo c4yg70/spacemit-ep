@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "spe_kernel_ext.h"
+#include <algorithm>
+#include <cmath>
+#include <gtest/gtest.h>
+#include <type_traits>
+#include <vector>
+
+namespace {
+namespace ext = mlir::speir::spekernel_ext;
+using Params  = mlir::speir::spekernel::spe_epilogue_params_t<float>;
+
+template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
+    constexpr int64_t nb = std::is_same_v<T, float> ? 16 : 32, kb = 8;
+    for (int64_t k : { 1, 8, 35, 259 }) {
+        for (int64_t m : { int64_t{ 1 }, nb, nb + 3, 2 * nb + 1 }) {
+            for (bool with_bias : { false, true }) {
+                SCOPED_TRACE(::testing::Message() << k << "x" << m << " bias=" << with_bias);
+                const int64_t  kc = (k + 7) / 8, nc = (m + nb - 1) / nb;
+                // Nonzero poison in padded lanes catches accidental participation
+                // of padded K; exact-sized input/bias and output guards cover tails.
+                std::vector<T> input(k), bias(m), packed(nc * kc * nb * kb, T(17));
+                std::vector<T> output(m + 2, T(19));
+                for (int64_t i = 0; i < k; ++i) {
+                    input[i] = T(float(i % 13 - 6) / 16);
+                }
+                for (int64_t n = 0; n < m; ++n) {
+                    bias[n] = T(float(n % 7 - 3) / 8);
+                    for (int64_t i = 0; i < k; ++i) {
+                        packed[(((n / nb) * kc + i / kb) * kb + i % kb) * nb + n % nb] =
+                            T(float((n * k + i) % 17 - 8) / 16);
+                    }
+                }
+                Params params{};
+                params.parameters.MinMaxClip.f_min_value = -.25f;
+                params.parameters.MinMaxClip.f_max_value = .5f;
+                auto kernel                              = ext::scalar::spe_mv<T, nb, kb, epilogue, true>;
+#ifdef PACKED_MV_TEST_RVV
+                if (rvv) {
+                    kernel = ext::rvv::spe_mv<T, nb, kb, epilogue, true>;
+                }
+#else
+                (void) rvv;
+#endif
+                kernel(input.data(), packed.data(), with_bias ? bias.data() : nullptr, output.data() + 1, k, m,
+                       &params);
+                for (int64_t n = 0; n < m; ++n) {
+                    float expected = 0;
+                    for (int64_t i = 0; i < k; ++i) {
+                        expected += float(input[i]) * float(T(float((n * k + i) % 17 - 8) / 16));
+                    }
+                    if (with_bias) {
+                        expected += float(bias[n]);
+                    }
+                    if constexpr (epilogue == EPILOGUE_TYPE_MINMAXCLIP) {
+                        expected = std::clamp(expected, -.25f, .5f);
+                    }
+                    EXPECT_NEAR(float(output[n + 1]), float(T(expected)), (std::is_same_v<T, float> ? 1e-6 : 1e-3));
+                }
+                EXPECT_EQ(float(output.front()), 19);
+                EXPECT_EQ(float(output.back()), 19);
+            }
+        }
+    }
+}
+
+template <typename T> void CheckAll(bool rvv) {
+    CheckPackedMV<T, EPILOGUE_TYPE_NONE>(rvv);
+    CheckPackedMV<T, EPILOGUE_TYPE_MINMAXCLIP>(rvv);
+}
+
+TEST(PackedMVScalar, F32InnerNLayout) {
+    CheckAll<float>(false);
+}
+
+TEST(PackedMVScalar, F16InnerNLayout) {
+    CheckAll<_spe_fp16_>(false);
+}
+#ifdef PACKED_MV_TEST_RVV
+TEST(PackedMVRvv, F32InnerNLayout) {
+    CheckAll<float>(true);
+}
+
+TEST(PackedMVRvv, F16InnerNLayout) {
+    CheckAll<_spe_fp16_>(true);
+}
+#endif
+}  // namespace

@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <cstddef>
+
+namespace spacemit::core {
+
+constexpr const char * SPERT_BACKEND = "SPERT_BACKEND";
+
+// set intra thread num for EP
+constexpr const char * SPACEMIT_EP_INTRA_THREAD_NUM        = "SPACEMIT_EP_INTRA_THREAD_NUM";
+constexpr const char * SPACEMIT_EP_INTRA_THREAD_AFFINITY   = "SPACEMIT_EP_INTRA_THREAD_AFFINITY";
+// whether to use global thread pool, default to false for better performance,
+// can be set to true for better stability in some cases
+constexpr const char * SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD = "SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD";
+
+constexpr const char * SPACEMIT_EP_DISABLE_OP_TYPE_FILTER        = "SPACEMIT_EP_DISABLE_OP_TYPE_FILTER";
+constexpr const char * SPACEMIT_EP_DISABLE_OP_NAME_FILTER        = "SPACEMIT_EP_DISABLE_OP_NAME_FILTER";
+constexpr const char * SPACEMIT_EP_DISABLE_PASSES_FILTER         = "SPACEMIT_EP_DISABLE_PASSES_FILTER";
+// Provider-only selection, fixed for the lifetime of the EP instance.
+constexpr const char * SPACEMIT_EP_IMPL_BACKEND                  = "SPACEMIT_EP_IMPL_BACKEND";
+// Host-side compile fan-out for the tile compiler's own stages. Unset (or 0)
+// means auto = max(1, hardware_concurrency() / 4); 1 means serial. It affects
+// compile time only -- the compiled result is the same for every value.
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS = "SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS";
+
+// Device Forward toolchain overrides: provider options take precedence over
+// environment settings, then the mode/backend default. CXX/MARCH are legacy
+// aliases; conflicting values at the same priority are rejected.
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX       = "SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX";
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH     = "SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH";
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_CXX              = "SPACEMIT_EP_TILE_COMPILER_CXX";
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_MARCH            = "SPACEMIT_EP_TILE_COMPILER_MARCH";
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR = "SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR";
+
+constexpr const char * SPACEMIT_EP_DUMP_SUBGRAPHS = "SPACEMIT_EP_DUMP_SUBGRAPHS";
+constexpr const char * SPACEMIT_EP_DUMP_TENSORS   = "SPACEMIT_EP_DUMP_TENSORS";
+constexpr const char * SPACEMIT_EP_DUMP_PREFIX    = "SPACEMIT_EP_DUMP_PREFIX";
+constexpr const char * SPACEMIT_EP_DEBUG_PROFILE  = "SPACEMIT_EP_DEBUG_PROFILE";
+
+constexpr const char * SPACEMIT_EP_DISABLE_TLS_RELEASE = "SPACEMIT_EP_DISABLE_TLS_RELEASE";
+constexpr const char * SPACEMIT_EP_PLUGIN_LIB          = "SPACEMIT_EP_PLUGIN_LIB";
+
+// Non-empty switches the EP into EPC export mode: the session must keep the
+// whole model on the TileCompiler region and the artifacts are handed to the
+// registered export sink. The value is the staging directory the bundle is
+// written into; CompileSpineModel() sets it and owns publishing.
+constexpr const char * SPACEMIT_EP_EPC_DIR = "SPACEMIT_EP_EPC_DIR";
+
+constexpr const char * SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE = "SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE";
+constexpr const char * SPACEMIT_EP_ENABLE_BLOCKLAYOUT       = "SPACEMIT_EP_ENABLE_BLOCKLAYOUT";
+constexpr const char * SPACEMIT_EP_DENSE_ACCURACY_LEVEL     = "SPACEMIT_EP_DENSE_ACCURACY_LEVEL";
+constexpr const char * SPACEMIT_EP_INTER_THREAD_NUM         = "SPACEMIT_EP_INTER_THREAD_NUM";
+
+constexpr const char   SPACEMIT_EP_FILTERDELIMETER        = ';';
+constexpr const size_t SPACEMIT_EP_DEFAULT_WORKSPACE_SIZE = 4 * 1024 * 1024;
+
+}  // namespace spacemit::core

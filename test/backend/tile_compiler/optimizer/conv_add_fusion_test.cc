@@ -1,0 +1,338 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "optimizer_test_utils.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
+#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
+#include "paddle/pir/include/pass/pass_manager.h"
+
+namespace spacemit::optimizer_test {
+namespace {
+struct ResidualGraph {
+    std::unique_ptr<framework::SpineGraph> graph;
+    InitializerData                        data;
+};
+
+enum class ResidualUse { Normal, View, Duplicate };
+
+ResidualGraph MakeResidualGraph(bool        reverse         = false,
+                                bool        export_residual = false,
+                                ResidualUse use             = ResidualUse::Normal,
+                                int64_t     kernel          = 1,
+                                bool        dynamic_batch   = false) {
+    SpineGraphTestBuilder b("optimizer_conv_add");
+    InitializerData       data;
+    const int64_t         batch = dynamic_batch ? core::kSpineDynamicDim : 1;
+    const SpineDims       x{ batch, 3, 5, 3 }, y{ batch, 3, 5, 5 };
+    b.AddInput("x", x, SpineDType::kInt8);
+    b.AddInput("residual_real", y, SpineDType::kFloat32);
+    b.AddInitializer("w", { 5, 3, kernel, kernel }, SpineDType::kInt8);
+    b.AddInitializer("bias", { 5 }, SpineDType::kFloat32);
+    data["w"]           = Bytes(std::vector<int8_t>(15 * kernel * kernel, 1));
+    data["bias"]        = Bytes(std::vector<float>(5, .0625f));
+    const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
+        b.AddInitializer(name + "s", {}, SpineDType::kFloat32);
+        b.AddInitializer(name + "z", {}, SpineDType::kInt8);
+        data[name + "s"] = Bytes<float>({ scale });
+        data[name + "z"] = Bytes<int8_t>({ zero });
+    };
+    encoding("x", .125f, 3);
+    encoding("w", .5f, 0);
+    encoding("c", .5f, -3);
+    encoding("r", .125f, 7);
+    encoding("y", .125f, -8);
+    b.AddTensor("xdq", x, SpineDType::kFloat32);
+    b.AddTensor("wdq", { 5, 3, kernel, kernel }, SpineDType::kFloat32);
+    for (const auto * name : { "conv_real", "conv_decoded", "residual_decoded", "sum" }) {
+        b.AddTensor(name, y, SpineDType::kFloat32);
+    }
+    b.AddTensor("conv_q", y, SpineDType::kInt8);
+    b.AddTensor("residual_q", y, SpineDType::kInt8);
+    b.AddOutput("y", y, SpineDType::kInt8);
+    if (use == ResidualUse::View) {
+        b.AddInitializer("view_shape", { 3 }, SpineDType::kInt64);
+        data["view_shape"] = Bytes<int64_t>({ 1, 15, 5 });
+        b.AddTensor("residual_view", { 1, 15, 5 }, SpineDType::kInt8);
+        b.AddOutput("observed", { 1, 15, 5 }, SpineDType::kFloat32);
+    } else if (use == ResidualUse::Duplicate) {
+        b.AddTensor("duplicate_q", y, SpineDType::kInt8);
+        b.AddOutput("observed", y, SpineDType::kFloat32);
+    }
+    b.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
+    b.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
+    auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "conv_real" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kernel, kernel });
+    conv.AddAttribute("pads", std::vector<int64_t>(4, kernel / 2));
+    b.AddNode("encode_conv", "QuantizeLinear", { "conv_real", "cs", "cz" }, { "conv_q" });
+    b.AddNode("decode_conv", "DequantizeLinear", { "conv_q", "cs", "cz" }, { "conv_decoded" });
+    b.AddNode("encode_residual", "QuantizeLinear", { "residual_real", "rs", "rz" }, { "residual_q" });
+    b.AddNode("decode_residual", "DequantizeLinear", { "residual_q", "rs", "rz" }, { "residual_decoded" });
+    b.AddNode("add", "Add",
+              reverse ? std::vector<std::string>{ "residual_decoded", "conv_decoded" } :
+                        std::vector<std::string>{ "conv_decoded", "residual_decoded" },
+              { "sum" });
+    b.AddNode("encode_output", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+    if (use == ResidualUse::Duplicate) {
+        b.AddNode("duplicate", "QuantizeLinear", { "residual_real", "rs", "rz" }, { "duplicate_q" });
+    }
+    if (use == ResidualUse::View) {
+        b.AddNode("view", "Reshape", { "residual_q", "view_shape" }, { "residual_view" });
+        b.AddNode("observe", "Cast", { "residual_view" }, { "observed" }).AddAttribute("to", 1);
+    } else if (use == ResidualUse::Duplicate) {
+        b.AddNode("observe", "Cast", { "duplicate_q" }, { "observed" }).AddAttribute("to", 1);
+    }
+    if (export_residual) {
+        b.MarkOutput("residual_q");
+    }
+    return { b.Build(), std::move(data) };
+}
+
+cinn::tile_compiler::SpineGraphImportResult OptimizeResidual(ResidualGraph & source,
+                                                             bool            native,
+                                                             bool            disable_hp = false) {
+    cinn::tile_compiler::SpineGraphImportOptions options;
+    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
+    auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
+    if (native) {
+        cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget(), disable_hp);
+    } else {
+        cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), {}, disable_hp);
+    }
+    return imported;
+}
+
+std::vector<pir::Operation *> Find(cinn::tile_compiler::SpineGraphImportResult & graph, const std::string & name) {
+    std::vector<pir::Operation *> result;
+    for (auto & op : *graph.program->block()) {
+        if (op.name() == name) {
+            result.push_back(&op);
+        }
+    }
+    return result;
+}
+
+pir::Value Output(const cinn::tile_compiler::SpineGraphImportResult & graph, const std::string & name) {
+    const auto found = std::find(graph.output_names.begin(), graph.output_names.end(), name);
+    return graph.outputs.at(found - graph.output_names.begin());
+}
+
+bool Before(pir::Operation * first, pir::Operation * second) {
+    if (!first || !second || first->GetParent() != second->GetParent()) {
+        return false;
+    }
+    bool seen_first = false;
+    for (auto & op : *first->GetParent()) {
+        if (&op == second) {
+            return seen_first;
+        }
+        if (&op == first) {
+            seen_first = true;
+        }
+    }
+    return false;
+}
+
+void RunResidualPass(cinn::tile_compiler::SpineGraphImportResult & graph, std::unique_ptr<pir::Pass> pass) {
+    pass->SetNotOwned(pir::kGraphOutputsAttr, &graph.outputs);
+    pass->SetNotOwned(pir::kGraphInputsAttr, &graph.inputs);
+    pass->SetNotOwned(pir::kQuantizationInitializersAttr, &graph.initializers);
+    pass->SetNotOwned(pir::kQuantizationContextAttr, &graph.quantization_context);
+    pir::PassManager pm(graph.program->module_op().ir_context());
+    pm.AddPass(std::move(pass));
+    ASSERT_TRUE(pm.Run(graph.program.get()));
+}
+
+// These alias tests exercise one scheduled-IR pass. Import a real source graph
+// and run the actual QDQ/specialization passes, stopping before destructive
+// fusion. Independent source nodes have no guaranteed insertion order.
+cinn::tile_compiler::SpineGraphImportResult PrepareResidual(ResidualGraph & source) {
+    cinn::tile_compiler::SpineGraphImportOptions options;
+    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
+    auto graph                = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
+    cinn::tile_compiler::RunPassesFrontendCommon(graph);
+    RunResidualPass(graph, pir::CreateQdqFusionPass([&](const pir::Operation * op, const pir::Operation * q) {
+                        return pir::SupportsDefaultPointwiseQdq(op, q, graph.quantization_context);
+                    }));
+    RunResidualPass(graph, cinn::dialect::ir::CreateOpSpecializationPass(DefaultTestTarget(), false, true));
+    return graph;
+}
+}  // namespace
+
+TEST(OptimizerConvAddFusion, QuantizedPointwiseConvPreservesBothEncodings) {
+    for (bool reverse : { false, true }) {
+        SCOPED_TRACE(reverse);
+        auto       source   = MakeResidualGraph(reverse);
+        auto       imported = OptimizeResidual(source, true);
+        const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        auto * op = fused.front();
+        EXPECT_EQ(op->num_operands(), 14u);
+        EXPECT_EQ(op->attribute<pir::StrAttribute>("binary_type").AsString(), "add");
+        EXPECT_EQ(op->operand_source(9).defining_op()->name(), "pd_op.quantize_linear");
+        EXPECT_EQ(imported.outputs.front(), op->result(0));
+        EXPECT_TRUE(Find(imported, "pd_op.add").empty());
+        EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d").empty());
+        const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
+        EXPECT_EQ(pir::IntAttr(op, "nb"), narrow ? 16 : 32);
+        EXPECT_EQ(pir::IntAttr(op, "kb"), narrow ? 8 : 16);
+        EXPECT_NE(pir::IntAttr(op, "epilogue") & 256, 0);
+    }
+}
+
+TEST(OptimizerConvAddFusion, TileCompilerKeepsAnExecutableUnfusedGraph) {
+    auto source   = MakeResidualGraph();
+    auto imported = OptimizeResidual(source, false);
+    EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+    EXPECT_EQ(Find(imported, "pd_op.conv2d_im2col_mmt4d").size(), 1u);
+    EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+}
+
+TEST(OptimizerConvAddFusion, ExportedResidualPreventsDestructiveFusion) {
+    auto source   = MakeResidualGraph(false, true);
+    auto imported = OptimizeResidual(source, true);
+    EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+    EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+}
+
+TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite) {
+    SpineGraphTestBuilder b("conv_add_feature_versions");
+    InitializerData       data;
+    const SpineDims       shape{ 1, 2, 3, 3 };
+    b.AddInput("feature_real", shape, SpineDType::kFloat32);
+    b.AddInput("z", shape, SpineDType::kInt8);
+    b.AddInput("residual_real", shape, SpineDType::kFloat32);
+    b.AddInitializer("w", { 3, 3, 1, 1 }, SpineDType::kInt8);
+    b.AddInitializer("bias", { 3 }, SpineDType::kFloat32);
+    data["w"]           = Bytes(std::vector<int8_t>(9, 1));
+    data["bias"]        = Bytes(std::vector<float>(3, .0625f));
+    const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
+        b.AddInitializer(name + "s", {}, SpineDType::kFloat32);
+        b.AddInitializer(name + "z", {}, SpineDType::kInt8);
+        data[name + "s"] = Bytes<float>({ scale });
+        data[name + "z"] = Bytes<int8_t>({ zero });
+    };
+    encoding("x", .125f, 3);
+    encoding("w", .5f, 0);
+    encoding("c", .5f, -3);
+    encoding("r", .125f, 7);
+    encoding("y", .125f, -8);
+    for (const auto * name : { "feature_q", "residual_q", "main_q", "early_q" }) {
+        b.AddTensor(name, shape, SpineDType::kInt8);
+    }
+    for (const auto * name : { "feature_dq", "z_dq", "residual_dq", "main_real", "main_dq", "early_real", "early_dq",
+                               "early_sum", "sum" }) {
+        b.AddTensor(name, shape, SpineDType::kFloat32);
+    }
+    b.AddTensor("weight", { 3, 3, 1, 1 }, SpineDType::kFloat32);
+    b.AddOutput("early_out", shape, SpineDType::kInt8);
+    b.AddOutput("y", shape, SpineDType::kInt8);
+    b.AddNode("feature_encode", "QuantizeLinear", { "feature_real", "xs", "xz" }, { "feature_q" });
+    b.AddNode("feature_decode", "DequantizeLinear", { "feature_q", "xs", "xz" }, { "feature_dq" });
+    b.AddNode("z_decode", "DequantizeLinear", { "z", "xs", "xz" }, { "z_dq" });
+    b.AddNode("weight_decode", "DequantizeLinear", { "w", "ws", "wz" }, { "weight" });
+    auto & main     = b.AddNode("main", "Conv", { "feature_dq", "weight", "bias" }, { "main_real" });
+    main.OpDomain() = framework::kMSInternalNHWCDomain;
+    b.AddNode("main_encode", "QuantizeLinear", { "main_real", "cs", "cz" }, { "main_q" });
+    b.AddNode("main_decode", "DequantizeLinear", { "main_q", "cs", "cz" }, { "main_dq" });
+    auto & early     = b.AddNode("early", "Conv", { "z_dq", "weight", "bias" }, { "early_real" });
+    early.OpDomain() = framework::kMSInternalNHWCDomain;
+    b.AddNode("early_encode", "QuantizeLinear", { "early_real", "cs", "cz" }, { "early_q" });
+    b.AddNode("early_decode", "DequantizeLinear", { "early_q", "cs", "cz" }, { "early_dq" });
+    b.AddNode("early_add", "Add", { "early_dq", "feature_dq" }, { "early_sum" });
+    b.AddNode("early_output", "QuantizeLinear", { "early_sum", "ys", "yz" }, { "early_out" });
+    b.AddNode("residual_encode", "QuantizeLinear", { "residual_real", "rs", "rz" }, { "residual_q" });
+    b.AddNode("residual_decode", "DequantizeLinear", { "residual_q", "rs", "rz" }, { "residual_dq" });
+    b.AddNode("main_add", "Add", { "main_dq", "residual_dq" }, { "sum" });
+    b.AddNode("output", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+    ResidualGraph source{ b.Build(), std::move(data) };
+    auto          imported  = PrepareResidual(source);
+    auto *        early_add = Output(imported, "early_out").defining_op();
+    auto *        main_add  = Output(imported, "y").defining_op();
+    ASSERT_EQ(early_add->name(), "pd_op.add");
+    ASSERT_EQ(main_add->name(), "pd_op.add");
+    auto * main_conv = main_add->operand_source(0).defining_op();
+    ASSERT_EQ(main_conv->name(), "pd_op.conv2d_im2col_mmt4d");
+    ASSERT_EQ(early_add->operand_source(1), main_conv->operand_source(0));
+    const auto main_output = Output(imported, "y");
+    // Establish a valid schedule: main reads the old feature, then early Add
+    // overwrites it. Moving main to its Add would read the overwritten version.
+    early_add->MoveTo(imported.program->block(), *main_add);
+    ASSERT_TRUE(Before(main_conv, early_add));
+    ASSERT_TRUE(Before(early_add, main_add));
+    ASSERT_TRUE(HasValidSsaOrder(*imported.program->block()));
+    RunResidualPass(imported, cinn::dialect::ir::CreateConvAddFusionPass(DefaultTestTarget()));
+    const auto fused = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    ASSERT_EQ(fused.size(), 1u);
+    ASSERT_EQ(Output(imported, "early_out"), fused.front()->result(0));
+    const auto remaining_adds  = Find(imported, "pd_op.add");
+    const auto remaining_convs = Find(imported, "pd_op.conv2d_im2col_mmt4d");
+    ASSERT_EQ(remaining_adds.size(), 1u);
+    ASSERT_EQ(remaining_convs.size(), 1u);
+    ASSERT_EQ(remaining_adds.front(), main_add);
+    ASSERT_EQ(remaining_convs.front(), main_conv);
+    EXPECT_EQ(Output(imported, "y"), main_output);
+    EXPECT_EQ(main_add->operand_source(0).defining_op(), main_conv);
+    EXPECT_EQ(fused.front()->operand_source(9), main_conv->operand_source(0));
+    EXPECT_TRUE(Before(main_conv, fused.front()));
+}
+
+TEST(OptimizerConvAddFusion, DisabledHpKeepsOnlyAvailableTargetEpilogues) {
+    auto       source   = MakeResidualGraph();
+    auto       imported = OptimizeResidual(source, true, true);
+    const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    if (DefaultTestCapabilities().VlenBits() == 256) {
+        EXPECT_TRUE(fused.empty());
+        EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+    } else {
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), 16);
+        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
+    }
+}
+
+TEST(OptimizerConvAddFusion, LateViewReaderPreventsDestructiveFusion) {
+    auto   source   = MakeResidualGraph(false, false, ResidualUse::View);
+    auto   imported = PrepareResidual(source);
+    auto * add      = Output(imported, "y").defining_op();
+    auto * observer = Output(imported, "observed").defining_op();
+    ASSERT_EQ(add->name(), "pd_op.add");
+    ASSERT_EQ(observer->name(), "pd_op.cast");
+    ASSERT_EQ(pir::ExactViewRoot(observer->operand_source(0)), add->operand_source(1));
+    // The view may be formed early; its actual memory reader must run after
+    // Add to make overwriting this old residual version illegal.
+    observer->MoveTo(imported.program->block(), imported.program->block()->end());
+    ASSERT_TRUE(Before(add, observer));
+    ASSERT_TRUE(HasValidSsaOrder(*imported.program->block()));
+    RunResidualPass(imported, cinn::dialect::ir::CreateConvAddFusionPass(DefaultTestTarget()));
+    ASSERT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+    EXPECT_EQ(Output(imported, "y"), add->result(0));
+    EXPECT_EQ(pir::ExactViewRoot(observer->operand_source(0)), add->operand_source(1));
+}
+
+TEST(OptimizerConvAddFusion, UnsupportedGeometryAndUnknownShapesStayUnfused) {
+    for (bool dynamic : { false, true }) {
+        auto source   = MakeResidualGraph(false, false, ResidualUse::Normal, dynamic ? 1 : 3, dynamic);
+        auto imported = OptimizeResidual(source, true);
+        EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+        EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+    }
+}
+
+TEST(OptimizerConvAddFusion, CseKeepsObservedResidualIndependentOfWritableStorage) {
+    auto       source   = MakeResidualGraph(false, false, ResidualUse::Duplicate);
+    auto       imported = OptimizeResidual(source, true);
+    const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    ASSERT_EQ(fused.size(), 1u);
+    auto * observer = Output(imported, "observed").defining_op();
+    ASSERT_EQ(observer->name(), "pd_op.cast");
+    const auto writable = fused.front()->operand_source(9), observed = observer->operand_source(0);
+    ASSERT_EQ(writable.defining_op()->name(), "pd_op.quantize_linear");
+    ASSERT_EQ(observed.defining_op()->name(), "pd_op.quantize_linear");
+    EXPECT_NE(pir::InplaceStorageRoot(writable), pir::InplaceStorageRoot(observed));
+    EXPECT_EQ(writable.defining_op()->operand_source(0), observed.defining_op()->operand_source(0));
+    EXPECT_EQ(Output(imported, "y"), fused.front()->result(0));
+}
+}  // namespace spacemit::optimizer_test

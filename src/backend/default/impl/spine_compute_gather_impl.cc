@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "backend/default/impl/native_kernel_utils.h"
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_item.h"
+#include "spe_kernel_ext.h"
+#include "spine_kernel_artifacts.h"
+
+namespace spacemit::operator_impl {
+namespace ext       = mlir::speir::spekernel_ext;
+namespace artifacts = cinn::backends;
+
+namespace {
+using D            = core::SpineDType;
+using GatherKernel = decltype(&ext::scalar::spe_gather<1, int32_t>);
+
+template <size_t bytes, typename Index> GatherKernel SelectGather(uint64_t arch, artifacts::SpeKernelDType dtype) {
+    const auto ns = artifacts::SelectSpeGatherNs(arch, bytes, static_cast<int>(dtype));
+#ifdef __riscv_v
+    if (ns.arch == artifacts::SpeKernelArch::kRvv) {
+        return ext::rvv::spe_gather<bytes, Index>;
+    }
+#endif
+    SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Gather artifact unavailable");
+    return ext::scalar::spe_gather<bytes, Index>;
+}
+
+template <typename Index> GatherKernel SelectWidth(uint64_t arch, int64_t bytes, artifacts::SpeKernelDType dtype) {
+    switch (bytes) {
+        case 1:
+            return SelectGather<1, Index>(arch, dtype);
+        case 2:
+            return SelectGather<2, Index>(arch, dtype);
+        case 4:
+            return SelectGather<4, Index>(arch, dtype);
+        case 8:
+            return SelectGather<8, Index>(arch, dtype);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("Gather data width must be 1, 2, 4 or 8 bytes");
+    }
+}
+
+class SpineGatherDispatch final : public ComputeDispatch {
+  public:
+    SpineGatherDispatch(const OperatorItem &            item,
+                        const std::vector<TensorSpec> & inputs,
+                        const TensorSpec &              output,
+                        const NativeKernelOptions &     options) :
+        dtype_(output.dtype),
+        index_dtype_(inputs.at(1).dtype),
+        arch_(options.arch),
+        axis_(item.GetIntAttribute("axis", 0)),
+        scalar_(item.GetBoolAttribute("index_is_scalar")),
+        bytes_(core::SpineDTypeToBytes(dtype_)),
+        index_bytes_(core::SpineDTypeToBytes(index_dtype_)) {
+        SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1),
+                     "Gather requires immutable indices");
+        if (index_dtype_ == D::kInt32) {
+            kernel_ = SelectWidth<int32_t>(arch_, bytes_, artifacts::SpeKernelDType::kInt32);
+        } else if (index_dtype_ == D::kInt64) {
+            kernel_ = SelectWidth<int64_t>(arch_, bytes_, artifacts::SpeKernelDType::kInt64);
+        } else {
+            SPINE_THROW_INVALID_ARGUMENT("Gather indices must be INT32 or INT64");
+        }
+        ReDispatch(item, inputs, output, options);
+    }
+
+    std::string_view Name() const override { return "gather"; }
+
+    void ReDispatch(const OperatorItem &            item,
+                    const std::vector<TensorSpec> & inputs,
+                    const TensorSpec &              output,
+                    const NativeKernelOptions &     options) override {
+        detail::ValidateOptions(options);
+        SPINE_EXPECT(options.arch == arch_ && inputs[0].dtype == dtype_ && output.dtype == dtype_ &&
+                         inputs[1].dtype == index_dtype_,
+                     "Gather redispatch must preserve its kernel tuple");
+        for (const auto & input : inputs) {
+            TensorBytes(input);
+        }
+        TensorBytes(output);
+        const auto & shape = inputs[0].shape;
+        const auto   rank  = static_cast<int64_t>(shape.size());
+        const auto   axis  = axis_ < 0 ? axis_ + rank : axis_;
+        SPINE_EXPECT(axis >= 0 && axis < rank, "Gather axis out of range");
+        auto expected = shape;
+        expected.erase(expected.begin() + axis);
+        if (!scalar_) {
+            expected.insert(expected.begin() + axis, inputs[1].shape.begin(), inputs[1].shape.end());
+        }
+        SPINE_EXPECT(!expected.empty() && expected == output.shape, "Gather output must preserve logical index rank");
+        const auto indices = detail::Product(inputs[1].shape);
+        SPINE_EXPECT(!scalar_ || indices == 1, "Gather scalar index requires one element");
+        input_layout_  = detail::Layout(inputs[0]);
+        output_layout_ = detail::Layout(output);
+        axis_pitch_    = input_layout_.strides[axis] / bytes_;
+        axis_extent_   = shape[axis];
+        outer_         = detail::Product(core::SpineDims(shape.begin(), shape.begin() + axis));
+        suffix_        = detail::Product(core::SpineDims(shape.begin() + axis + 1, shape.end()));
+        SPINE_EXPECT(axis_extent_ > 0 && outer_ > 0 && suffix_ > 0 && indices > 0, "Gather requires positive geometry");
+        indices_          = indices;
+        count_            = detail::Multiply(detail::Multiply(outer_, indices_), suffix_);
+        const auto * data = static_cast<const uint8_t *>(item.GetInput(1).base);
+        SPINE_EXPECT(data, "Gather constant indices are unavailable");
+        // Validate immutable controls once for each resolved geometry, before launching workers.
+        for (int64_t i = 0; i < indices_; ++i) {
+            const int64_t index = index_dtype_ == D::kInt64 ? reinterpret_cast<const int64_t *>(data)[i] :
+                                                              reinterpret_cast<const int32_t *>(data)[i];
+            SPINE_EXPECT(index >= -axis_extent_ && index < axis_extent_, "Gather index out of bounds");
+        }
+        workers_ = options.workers;
+    }
+
+    void Run(const std::vector<core::SpineMemref *> & inputs,
+             std::vector<core::SpineMemref *> &       outputs,
+             void *                                   workspace,
+             int64_t                                  worker_id,
+             int64_t                                  worker_num,
+             spert::Context *                         context) const override {
+        UNUSED_PARAMETER(workspace);
+        UNUSED_PARAMETER(context);
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        auto         begin   = detail::PartitionStart(count_, worker_id, worker_num);
+        const auto   end     = detail::PartitionStart(count_, worker_id + 1, worker_num);
+        const auto * data    = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
+        const auto * indices = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
+        auto *       output  = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
+        while (begin < end) {
+            const auto column = begin % suffix_;
+            const auto index  = (begin / suffix_) % indices_;
+            const auto outer  = begin / suffix_ / indices_;
+            const auto source = outer * axis_extent_ * suffix_ + column;
+            const auto width =
+                std::min({ end - begin, suffix_ - column, input_layout_.Run(source, source + suffix_ - column),
+                           output_layout_.Run(begin, end) });
+            kernel_(data + input_layout_.Offset(source), indices + index * index_bytes_,
+                    output + output_layout_.Offset(begin), axis_extent_, axis_pitch_, 1, 0, 1, width);
+            begin += width;
+        }
+    }
+
+  private:
+    TensorLayout   input_layout_, output_layout_;
+    int64_t        axis_pitch_{ 0 };
+    const D        dtype_, index_dtype_;
+    const uint64_t arch_;
+    const int64_t  axis_;
+    const bool     scalar_;
+    const int64_t  bytes_, index_bytes_;
+    GatherKernel   kernel_{ nullptr };
+    int64_t        axis_extent_{ 0 }, outer_{ 0 }, suffix_{ 0 }, indices_{ 0 }, count_{ 0 }, workers_{ 1 };
+};
+}  // namespace
+
+std::unique_ptr<ComputeDispatch> CreateGatherDispatch(const OperatorItem &            item,
+                                                      const std::vector<TensorSpec> & inputs,
+                                                      const TensorSpec &              output,
+                                                      const NativeKernelOptions &     options) {
+    return std::make_unique<SpineGatherDispatch>(item, inputs, output, options);
+}
+}  // namespace spacemit::operator_impl

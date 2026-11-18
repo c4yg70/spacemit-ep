@@ -1,0 +1,19 @@
+build
+build_*/
+/installed/
+.build_debug/*
+.build_release/*
+.venv/
+release
+demo/plugin/build/
+.agents/workspace/
+.agents/history/
+.claude/
+.codegraph/
+src/.tile_compiler/
+.dump/
+# QEMU runs abort by SIGSEGV and drop multi-GB core dumps into the working directory.
+core
+core.*
+# Runtime source headers are not crash dumps.
+!/src/core/

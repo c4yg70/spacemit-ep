@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_weight_copy_pass.h"
+
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/pir/include/core/builder.h"
+#include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/core/ir_context.h"
+#include "paddle/pir/include/core/operation.h"
+
+namespace cinn::dialect::ir {
+namespace {
+
+using ::paddle::dialect::CastOp;
+using ::paddle::dialect::Conv2dDirectPackWeightOp;
+using ::paddle::dialect::Conv2dDwPackWeightOp;
+using ::paddle::dialect::Conv2dMmt4dPackWeightOp;
+using ::paddle::dialect::CopyOp;
+using ::paddle::dialect::MatmulMmt4dPackWeightOp;
+using ::paddle::dialect::ModuleInitOp;
+
+// Ops that already materialize their own constant at init time (the weight
+// packs) or are themselves constant-fed transform ops (the bias cast, a copy) —
+// their initializer operand must NOT get an extra copy. module_init has no
+// initializer operands but is listed defensively.
+bool HasPrepackSemantics(::pir::Operation * op) {
+    return op->isa<::paddle::dialect::Conv1dTransposeMmt4dPackWeightOp>() ||
+           op->isa<::paddle::dialect::Conv3dTransposeMmt4dPackWeightOp>() ||
+           op->isa<::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp>() || op->isa<Conv2dMmt4dPackWeightOp>() || op->isa<::paddle::dialect::Conv1dMmt4dPackWeightOp>() || op->isa<::paddle::dialect::Conv3dMmt4dPackWeightOp>() || op->isa<Conv2dDirectPackWeightOp>() ||
+           op->isa<MatmulMmt4dPackWeightOp>() || op->isa<Conv2dDwPackWeightOp>() || op->isa<CastOp>() ||
+           op->isa<CopyOp>() || op->isa<ModuleInitOp>();
+}
+
+class WeightCopyPass : public ::pir::Pass {
+  public:
+    explicit WeightCopyPass(std::vector<::pir::Value> initializers)
+        : ::pir::Pass("spine_weight_copy_pass", /*opt_level=*/2),
+          initializers_(std::move(initializers)) {}
+
+    bool CanApplyOn(::pir::Operation * op) const override { return op->isa<::pir::ModuleOp>(); }
+
+    void Run(::pir::Operation * op) override {
+        if (initializers_.empty()) {
+            return;
+        }
+        auto * block = &op->dyn_cast<::pir::ModuleOp>().block();
+        const std::unordered_set<::pir::Value> initializer_set(initializers_.begin(), initializers_.end());
+
+        // Snapshot the block before mutating it so an inserted copy is never
+        // revisited as a consumer.
+        std::vector<::pir::Operation *> consumers;
+        for (auto & sub : *block) {
+            consumers.push_back(&sub);
+        }
+
+        std::unordered_set<::pir::Value>       constants = initializer_set;
+        std::unordered_set<::pir::Operation *> constant_preparation;
+        for (auto * consumer : consumers) {
+            if (HasConstantPreparationInputs(consumer, constants)) {
+                constant_preparation.insert(consumer);
+                for (uint32_t i = 0; i < consumer->num_results(); ++i) { constants.insert(consumer->result(i)); }
+            }
+        }
+
+        ::pir::Builder builder(::pir::IrContext::Instance(), block);
+        for (auto * consumer : consumers) {
+            if (HasPrepackSemantics(consumer) || constant_preparation.count(consumer) != 0) {
+                continue;
+            }
+            for (uint32_t i = 0; i < consumer->num_operands(); ++i) {
+                const ::pir::Value operand = consumer->operand_source(i);
+                if (!operand || initializer_set.count(operand) == 0) {
+                    continue;
+                }
+                builder.set_insertion_point(consumer);
+                auto copy = builder.Build<CopyOp>(operand);
+                consumer->operand(i).set_source(copy.result(0));
+            }
+        }
+        // Graph outputs have no SSA consumer. They still need owned storage
+        // before hoisting, because Forward cannot retain an initializer pointer.
+        if (Has(::pir::kGraphOutputsAttr)) {
+            auto & outputs = Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr);
+            std::unordered_map<::pir::Value, ::pir::Value> owned_outputs;
+            builder.SetInsertionPointToBlockEnd(block);
+            for (auto & output : outputs) {
+                if (initializer_set.count(output) == 0) {
+                    continue;
+                }
+                auto found = owned_outputs.find(output);
+                if (found == owned_outputs.end()) {
+                    found = owned_outputs.emplace(output, builder.Build<CopyOp>(output).result(0)).first;
+                }
+                output = found->second;
+            }
+        }
+    }
+
+  private:
+    std::vector<::pir::Value> initializers_;
+};
+
+}  // namespace
+
+std::unique_ptr<::pir::Pass> CreateWeightCopyPass(std::vector<::pir::Value> initializers) {
+    return std::make_unique<WeightCopyPass>(std::move(initializers));
+}
+
+}  // namespace cinn::dialect::ir

@@ -1,0 +1,1053 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+// Semantic tests for the v2 row-table window kernels (dwconv / avg pool / max
+// pool). The reference is an INDEPENDENT naive implementation over an image
+// in GLOBAL coordinates (ONNX pooling/conv semantics, padding excluded from
+// reads); each test slices the image into a row table (dense rows, physically
+// W-strided rows, ring-ordered rows, nullptr padding rows) and checks the
+// kernel reproduces the reference exactly. This pins the ABI contract —
+// semantic validity vs physical readability, dilated taps, the avg
+// include/exclude-pad divisor, and the max all-negative boundary — that the
+// RVV specializations must also honor.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+#include "spe_kernel_ext.h"
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+#include "spert.hpp"
+#endif
+
+namespace {
+
+using mlir::speir::spekernel::spe_epilogue_params_t;
+
+// The kernel under test: the scalar semantic reference by default, the RVV
+// specialization when the RVV cross-check target builds this file (design
+// §10) — both must reproduce the naive reference through the SAME cases.
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+namespace kernel_ns = mlir::speir::spekernel_ext::rvv;
+#else
+namespace kernel_ns = mlir::speir::spekernel_ext::scalar;
+#endif
+
+// The image under test lives in float; every dtype variant converts through
+// float at the boundaries, so the expected values are computed once per case
+// in float and compared with a dtype-scaled tolerance.
+constexpr int64_t kNb = 32;
+
+struct Geometry {
+    int64_t kh{ 3 }, kw{ 3 };
+    int64_t sh{ 1 }, sw{ 1 };
+    int64_t dh{ 1 }, dw{ 1 };
+};
+
+int64_t RequiredRows(const Geometry & g, int64_t oh = 1) {
+    return (oh - 1) * g.sh + (g.kh - 1) * g.dh + 1;
+}
+
+int64_t RequiredW(int64_t ow, const Geometry & g) {
+    return (ow - 1) * g.sw + (g.kw - 1) * g.dw + 1;
+}
+
+// A dense [H, W, C] float image plus the logical window it is viewed through.
+struct WindowCase {
+    std::vector<float> image;             // [H, W, C]
+    int64_t            H{ 0 }, W{ 0 }, C{ 0 };
+    int64_t            h0{ 0 }, w0{ 0 };  // window top-left in IMAGE coords (may be negative)
+    Geometry           g;
+    int64_t            cin{ 0 };          // channel count of this block (<= C)
+};
+
+float ImageAt(const WindowCase & c, int64_t h, int64_t w, int64_t ch) {
+    return c.image[(h * c.W + w) * c.C + ch];
+}
+
+// --- independent naive references (ONNX global-coordinate semantics) --------
+
+std::vector<float> NaiveAvg(const WindowCase & c, int64_t oh, int64_t ow, bool count_include_pad, bool relu = true) {
+    std::vector<float> out(static_cast<std::size_t>(oh * ow * c.cin), 0.0f);
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        for (int64_t owi = 0; owi < ow; ++owi) {
+            for (int64_t ch = 0; ch < c.cin; ++ch) {
+                double  sum     = 0.0;
+                int64_t taps    = 0;
+                int64_t in_taps = 0;
+                for (int64_t khi = 0; khi < c.g.kh; ++khi) {
+                    for (int64_t kwi = 0; kwi < c.g.kw; ++kwi) {
+                        const int64_t ih = c.h0 + ohi * c.g.sh + khi * c.g.dh;
+                        const int64_t iw = c.w0 + owi * c.g.sw + kwi * c.g.dw;
+                        ++taps;
+                        if (ih < 0 || ih >= c.H || iw < 0 || iw >= c.W) {
+                            continue;  // padding tap: contributes 0
+                        }
+                        sum += ImageAt(c, ih, iw, ch);
+                        ++in_taps;
+                    }
+                }
+                const double divisor = count_include_pad ? static_cast<double>(taps) : static_cast<double>(in_taps);
+                float        v       = in_taps == 0 ? 0.0f : static_cast<float>(sum / divisor);
+                // The avg instantiation carries the MINMAXCLIP (ReLU-on-average)
+                // epilogue tag, mirroring the v1 kernel contract.
+                if (relu && v < 0.0f) {
+                    v = 0.0f;
+                }
+                out[(ohi * ow + owi) * c.cin + ch] = v;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> NaiveMax(const WindowCase & c, int64_t oh, int64_t ow) {
+    std::vector<float> out(static_cast<std::size_t>(oh * ow * c.cin));
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        for (int64_t owi = 0; owi < ow; ++owi) {
+            for (int64_t ch = 0; ch < c.cin; ++ch) {
+                float acc = -std::numeric_limits<float>::infinity();
+                for (int64_t khi = 0; khi < c.g.kh; ++khi) {
+                    for (int64_t kwi = 0; kwi < c.g.kw; ++kwi) {
+                        const int64_t ih = c.h0 + ohi * c.g.sh + khi * c.g.dh;
+                        const int64_t iw = c.w0 + owi * c.g.sw + kwi * c.g.dw;
+                        if (ih < 0 || ih >= c.H || iw < 0 || iw >= c.W) {
+                            continue;
+                        }
+                        acc = std::fmax(acc, ImageAt(c, ih, iw, ch));
+                    }
+                }
+                out[(ohi * ow + owi) * c.cin + ch] = acc;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> NaiveDwConv(const WindowCase &         c,
+                               const std::vector<float> & weight,  // [kh, kw, cin]
+                               const std::vector<float> & bias,    // [cin] or empty
+                               int64_t                    oh,
+                               int64_t                    ow,
+                               const float *              clip,             // {min, max} or null
+                               const std::vector<float> * pad = nullptr) {  // [cin] fill value or null
+    std::vector<float> out(static_cast<std::size_t>(oh * ow * c.cin));
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        for (int64_t owi = 0; owi < ow; ++owi) {
+            for (int64_t ch = 0; ch < c.cin; ++ch) {
+                double acc = 0.0;
+                for (int64_t khi = 0; khi < c.g.kh; ++khi) {
+                    for (int64_t kwi = 0; kwi < c.g.kw; ++kwi) {
+                        const int64_t ih = c.h0 + ohi * c.g.sh + khi * c.g.dh;
+                        const int64_t iw = c.w0 + owi * c.g.sw + kwi * c.g.dw;
+                        if (ih < 0 || ih >= c.H || iw < 0 || iw >= c.W) {
+                            if (pad != nullptr) {
+                                // Image-padding tap: the fill value contributes
+                                // like real input data.
+                                acc += static_cast<double>((*pad)[ch]) * weight[(khi * c.g.kw + kwi) * c.cin + ch];
+                            }
+                            continue;
+                        }
+                        acc += static_cast<double>(ImageAt(c, ih, iw, ch)) * weight[(khi * c.g.kw + kwi) * c.cin + ch];
+                    }
+                }
+                if (!bias.empty()) {
+                    acc += bias[ch];
+                }
+                float v = static_cast<float>(acc);
+                if (clip != nullptr) {
+                    v = std::min(std::max(v, clip[0]), clip[1]);
+                }
+                out[(ohi * ow + owi) * c.cin + ch] = v;
+            }
+        }
+    }
+    return out;
+}
+
+// --- row-table construction ----------------------------------------------------
+
+// Physical layout variants the row table must survive.
+enum class RowLayout {
+    kDense,     // rows point into a packed plane, iw_stride == C
+    kWStrided,  // rows point into a padded plane, iw_stride > C
+    kRing,      // rows are permuted through ring slots (order-independent)
+};
+
+// The row table is TYPED: every row pointer points at T elements. The source
+// image stays in float; the builder converts once when T is _spe_fp16_.
+template <typename T> struct RowTable {
+    std::vector<const T *> rows;
+    std::vector<T>         storage;
+    int64_t                valid_w_begin{ 0 };
+    int64_t                valid_w_end{ 0 };
+    int64_t                iw_stride{ 0 };
+    int64_t                row_count{ 0 };
+};
+
+template <typename T> T ToT(float v) {
+    return static_cast<T>(v);
+}
+
+template <typename T> RowTable<T> BuildRows(const WindowCase & c, int64_t oh, int64_t required_w, RowLayout layout) {
+    RowTable<T>   table;
+    const int64_t required_rows = RequiredRows(c.g, oh);
+    table.valid_w_begin         = std::max<int64_t>(-c.w0, 0);
+    table.valid_w_begin         = std::min<int64_t>(table.valid_w_begin, required_w);
+    const int64_t end           = c.W - c.w0;
+    table.valid_w_end           = std::max<int64_t>(end, table.valid_w_begin);
+    table.valid_w_end           = std::min<int64_t>(table.valid_w_end, required_w);
+    const int64_t valid_cols    = table.valid_w_end - table.valid_w_begin;
+
+    table.iw_stride      = (layout == RowLayout::kWStrided) ? 2 * c.C : c.C;
+    const int64_t stride = table.iw_stride;
+
+    // Pack EVERY layout into per-row storage (dense included): the row base is
+    // the logical column `valid_w_begin`, so k < valid_cols is the only
+    // populated region; the ring layout additionally permutes the row bases.
+    const int64_t row_elems = required_w * stride;
+    table.storage.assign(static_cast<std::size_t>(required_rows * row_elems), ToT<T>(-7777.0f));
+    table.rows.resize(static_cast<std::size_t>(required_rows), nullptr);
+    for (int64_t i = 0; i < required_rows; ++i) {
+        const int64_t h = c.h0 + i;
+        if (h < 0 || h >= c.H) {
+            continue;  // image-padding row -> nullptr
+        }
+        const int64_t slot = (layout == RowLayout::kRing) ? ((h % required_rows + required_rows) % required_rows) : i;
+        T *           dst  = table.storage.data() + slot * row_elems;
+        for (int64_t k = 0; k < valid_cols; ++k) {
+            const int64_t w = c.w0 + table.valid_w_begin + k;
+            for (int64_t ch = 0; ch < c.cin; ++ch) {
+                dst[k * stride + ch] = (w < c.W) ? ToT<T>(ImageAt(c, h, w, ch)) : ToT<T>(-7777.0f);
+            }
+        }
+        table.rows[static_cast<std::size_t>(i)] = dst;
+    }
+    table.row_count = required_rows;
+    return table;
+}
+
+// Append poisoned extra rows and raise input_row_count above the required
+// minimum: the kernel must not touch rows its geometry does not reach.
+template <typename T> void AppendPoisonRows(RowTable<T> & table, int64_t extra) {
+    // The poison rows live in a process-stable buffer: resizing the table's
+    // own storage would reallocate it and dangle every existing row pointer.
+    static std::vector<T> poison;
+    const int64_t         row_elems = 2048;
+    const std::size_t     base      = poison.size();
+    poison.resize(base + static_cast<std::size_t>(extra) * row_elems, ToT<T>(66666.0f));
+    for (int64_t i = 0; i < extra; ++i) {
+        table.rows.push_back(poison.data() + base + static_cast<std::size_t>(i) * row_elems);
+    }
+    table.row_count += extra;
+}
+
+WindowCase MakeCase(int64_t H, int64_t W, int64_t C, int64_t h0, int64_t w0, const Geometry & g, int64_t cin) {
+    WindowCase c;
+    c.H   = H;
+    c.W   = W;
+    c.C   = C;
+    c.h0  = h0;
+    c.w0  = w0;
+    c.g   = g;
+    c.cin = cin;
+    c.image.resize(static_cast<std::size_t>(H * W * C));
+    for (std::size_t i = 0; i < c.image.size(); ++i) {
+        // Deterministic mixed-sign values: pooling must not assume non-negative
+        // inputs (the max all-negative case relies on sign diversity).
+        const float v = static_cast<float>((i * 37) % 61) / 7.0f - 4.0f;
+        c.image[i]    = v;
+    }
+    return c;
+}
+
+// --- typed run + compare helpers -----------------------------------------------
+
+template <typename T> void Compare(const std::vector<float> & expected, const std::vector<T> & actual, double tol) {
+    ASSERT_EQ(expected.size(), actual.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const double got = static_cast<double>(static_cast<float>(actual[i]));
+        if (std::isinf(expected[i])) {
+            ASSERT_TRUE(std::isinf(got) && (got < 0) == (expected[i] < 0)) << "element " << i;
+            continue;
+        }
+        ASSERT_NEAR(got, expected[i], tol) << "element " << i;
+    }
+}
+
+template <typename T, size_t epilogue = EPILOGUE_TYPE_MINMAXCLIP>
+void RunAvg(const RowTable<T> &        table,
+            const WindowCase &         c,
+            int64_t                    oh,
+            int64_t                    ow,
+            bool                       count_include_pad,
+            const std::vector<float> & expected,
+            double                     tol) {
+    std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
+    kernel_ns::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>(
+        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, c.cin,
+        oh, ow, ow * c.cin, c.cin, count_include_pad ? 1 : 0);
+    Compare(expected, out, tol);
+}
+
+template <typename T>
+void RunMax(const RowTable<T> &        table,
+            const WindowCase &         c,
+            int64_t                    oh,
+            int64_t                    ow,
+            const std::vector<float> & expected,
+            double                     tol) {
+    std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
+    kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, c.cin,
+        oh, ow, ow * c.cin, c.cin);
+    Compare(expected, out, tol);
+}
+
+template <typename T, int64_t NB = kNb, int KH = 3, int KW = 3, int SH = 1, int SW = 1, int DH = 1, int DW = 1>
+void RunDw(const RowTable<T> &        table,
+           const WindowCase &         c,
+           const std::vector<float> & weight,
+           const std::vector<float> & bias,
+           const float *              clip,
+           int64_t                    oh,
+           int64_t                    ow,
+           const std::vector<float> & expected,
+           double                     tol,
+           const std::vector<float> * pad = nullptr) {
+    std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin + 2), static_cast<T>(-99));
+    // The kernel's weight ABI is ONE packed channel block in the [KH, KW, NB]
+    // layout (zero-padded beyond the real channel count); the naive reference
+    // stays compact [KH, KW, cin] — expand here so both read the same taps.
+    // A tail-block kernel that strided by cin instead of nb would interleave
+    // the taps wrongly (the c_count < nb defect this pins).
+    std::vector<T> w(static_cast<std::size_t>(KH * KW * NB), static_cast<T>(0));
+    for (int64_t tap = 0; tap < KH * KW; ++tap) {
+        for (int64_t ch = 0; ch < c.cin; ++ch) {
+            w[static_cast<std::size_t>(tap * NB + ch)] =
+                static_cast<T>(weight[static_cast<std::size_t>(tap * c.cin + ch)]);
+        }
+    }
+    std::vector<float>           mutable_bias = bias;  // the epilogue struct takes a non-const float*
+    spe_epilogue_params_t<float> epi{};
+    epi.parameters.AddBias.bias           = mutable_bias.empty() ? nullptr : mutable_bias.data();
+    epi.parameters.AddBias.bias_stride_0  = 0;
+    epi.parameters.MinMaxClip.f_min_value = clip ? clip[0] : -std::numeric_limits<float>::infinity();
+    epi.parameters.MinMaxClip.f_max_value = clip ? clip[1] : std::numeric_limits<float>::infinity();
+    // The per-channel pad fill value rides the trailing pointer (nullptr =
+    // literal zero, the state every pad-carrying conv is compiled with today).
+    std::vector<T> pad_typed;
+    if (pad != nullptr) {
+        pad_typed.resize(static_cast<std::size_t>(c.cin));
+        for (int64_t ch = 0; ch < c.cin; ++ch) {
+            pad_typed[static_cast<std::size_t>(ch)] = static_cast<T>((*pad)[ch]);
+        }
+    }
+    auto run = [&] {
+        kernel_ns::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+            table.rows.data(), w.data(), out.data() + 1, table.row_count, table.valid_w_begin, table.valid_w_end,
+            table.iw_stride, c.cin, oh, ow, ow * c.cin, c.cin, &epi, pad_typed.empty() ? nullptr : pad_typed.data());
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run(); });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run();
+#endif
+    EXPECT_EQ(out.front(), static_cast<T>(-99));
+    EXPECT_EQ(out.back(), static_cast<T>(-99));
+    Compare(expected, std::vector<T>(out.begin() + 1, out.end() - 1), tol);
+}
+
+// --- fixtures ------------------------------------------------------------------
+
+struct RowTableDtypeParam {
+    const char * name;
+    double       tol;
+};
+
+const RowTableDtypeParam kF32{ "f32", 1e-5 };
+const RowTableDtypeParam kF16{ "f16", 5e-2 };
+
+class RowTableKernelTest : public ::testing::TestWithParam<RowTableDtypeParam> {};
+
+// Each TEST_P dispatches its typed body once per dtype through these helpers:
+// the table builder and the kernel call must see the SAME element type.
+
+template <typename T> void AvgIncludeExcludePadAcrossLayouts(const RowTableDtypeParam & p) {
+    // 6x8 image, 3x3 s1 window at the top-left corner: left/top padding rows
+    // and columns, right/bottom fully inside.
+    WindowCase    c           = MakeCase(6, 8, 32, -1, -1, Geometry{}, 32);
+    const int64_t ow          = 5;
+    const auto    include_pad = NaiveAvg(c, 4, ow, true);
+    const auto    exclude_pad = NaiveAvg(c, 4, ow, false);
+    ASSERT_NE(include_pad, exclude_pad);  // the two divisors really differ
+
+    for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
+        const auto table = BuildRows<T>(c, 4, RequiredW(ow, c.g), layout);
+        ASSERT_NE(table.valid_w_begin, 0);  // left padding really in play
+        RunAvg<T>(table, c, 4, ow, true, include_pad, p.tol);
+        RunAvg<T>(table, c, 4, ow, false, exclude_pad, p.tol);
+    }
+}
+
+// Both vector paths and channel tails must preserve negative averages when
+// no activation was requested, while the legacy clipped kernel still clips.
+template <typename T> void AvgEpilogueAcrossInteriorAndEdges(const RowTableDtypeParam & p) {
+    for (const int64_t origin : { -1, 0 }) {
+        for (const int64_t channels : { 5, 32 }) {
+            WindowCase c = MakeCase(6, 8, 32, origin, origin, Geometry{}, channels);
+            for (auto & value : c.image) {
+                value = -std::fabs(value) - 0.25f;
+            }
+            for (const bool include_pad : { false, true }) {
+                const auto expected = NaiveAvg(c, 2, 4, include_pad, false);
+                ASSERT_LT(expected.front(), 0.0f);
+                for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
+                    const auto table = BuildRows<T>(c, 2, RequiredW(4, c.g), layout);
+                    RunAvg<T, EPILOGUE_TYPE_NONE>(table, c, 2, 4, include_pad, expected, p.tol);
+                    RunAvg<T>(table, c, 2, 4, include_pad, NaiveAvg(c, 2, 4, include_pad), p.tol);
+                }
+            }
+        }
+    }
+}
+
+// Fast interior unrolling may share loads, but each lane must keep ordered
+// FP32 additions and division before the single output conversion. The width
+// enters Fast8 and its odd tail; channels force complete and partial VL chunks.
+template <typename T> void AvgInteriorOrderedFp32AndChannelTails(const RowTableDtypeParam &) {
+    constexpr int64_t pitch = 37, width = 19, output_width = 17;
+    const float       values[] = { 65504.0f, -65504.0f, 0.03125f, -0.0625f, 1.0f, 0.00006103515625f, -2.0f };
+    std::vector<T>    input(3 * width * pitch);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = T(values[(i * 13 + i / pitch) % 7]);
+    }
+    const T * rows[3] = { input.data(), input.data() + width * pitch, input.data() + 2 * width * pitch };
+    for (int64_t cin : { 5, 31, 32 }) {
+        std::vector<T> out(output_width * pitch + 2, T(-99));
+        kernel_ns::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+            rows, out.data() + 1, 3, 0, width, pitch, cin, 1, output_width, output_width * pitch, pitch, 1);
+        for (int64_t x = 0; x < output_width; ++x) {
+            for (int64_t c = 0; c < cin; ++c) {
+                float sum = 0;
+                for (int64_t y = 0; y < 3; ++y) {
+                    for (int64_t k = 0; k < 3; ++k) {
+                        sum += float(rows[y][(x + k) * pitch + c]);
+                    }
+                }
+                EXPECT_EQ(float(out[1 + x * pitch + c]), float(T(sum / 9.0f))) << x << "/" << c;
+            }
+            for (int64_t c = cin; c < pitch; ++c) {
+                EXPECT_EQ(float(out[1 + x * pitch + c]), -99);
+            }
+        }
+        EXPECT_EQ(float(out.front()), -99);
+        EXPECT_EQ(float(out.back()), -99);
+    }
+}
+
+template <typename T> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam & p) {
+    // All-negative image: a zero-as-padding bug lifts every boundary window
+    // to 0; the correct result stays negative.
+    WindowCase c = MakeCase(5, 5, 32, -1, -1, Geometry{}, 32);
+    for (auto & v : c.image) {
+        v = -std::abs(v) - 1.0f;
+    }
+    const int64_t ow       = 3;
+    const auto    expected = NaiveMax(c, 3, ow);
+    for (float v : expected) {
+        ASSERT_LT(v, 0.0f);
+    }
+    const auto table = BuildRows<T>(c, 3, RequiredW(ow, c.g), RowLayout::kDense);
+    RunMax<T>(table, c, 3, ow, expected, p.tol);
+
+    // A finite negative must win over a -inf tap and never poison the
+    // accumulator through the padding path.
+    WindowCase inf_case = MakeCase(4, 4, 32, 0, 0, Geometry{}, 32);
+    for (auto & v : inf_case.image) {
+        v = -1.0f;
+    }
+    inf_case.image[(1 * 4 + 2) * 32 + 7] = -std::numeric_limits<float>::infinity();
+    const auto inf_expected              = NaiveMax(inf_case, 2, 2);
+    // -inf is the minimum: it must NOT propagate upward through max (the
+    // window's finite -1.0 wins) and must not be replaced by a zero pad.
+    ASSERT_FLOAT_EQ(inf_expected[(0 * 2 + 0) * 32 + 7], -1.0f);
+    const auto inf_table = BuildRows<T>(inf_case, 2, RequiredW(2, inf_case.g), RowLayout::kDense);
+    // fp16 represents -inf; the cast round-trip keeps it.
+    RunMax<T>(inf_table, inf_case, 2, 2, inf_expected, p.tol);
+
+    // An ALL -inf window yields the accumulator seed: -inf itself, never the
+    // float::lowest seed leaking through an fp16 round-trip mismatch.
+    WindowCase all_inf = MakeCase(4, 4, 32, 0, 0, Geometry{}, 32);
+    for (auto & v : all_inf.image) {
+        v = -std::numeric_limits<float>::infinity();
+    }
+    const auto all_inf_expected = NaiveMax(all_inf, 2, 2);
+    const auto all_inf_table    = BuildRows<T>(all_inf, 2, RequiredW(2, all_inf.g), RowLayout::kDense);
+    ASSERT_TRUE(std::isinf(all_inf_expected[0]) && all_inf_expected[0] < 0);
+    RunMax<T>(all_inf_table, all_inf, 2, 2, all_inf_expected, p.tol);
+}
+
+// The row-table fast path must match ND fmax semantics at every boundary:
+// NaN is ignored, +0 wins over -0, and absent/numeric -inf taps stay -inf.
+template <typename T> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &) {
+    constexpr int64_t channels = 32, width = 11;
+    const float       inf = std::numeric_limits<float>::infinity();
+    const float       nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<T>    image(3 * width * channels);
+    for (int64_t i = 0; i < 3 * width; ++i) {
+        for (int64_t c = 0; c < channels; ++c) {
+            const float value       = c % 5 == 0 ? -inf :
+                                      c % 5 == 1 ? nan :
+                                      c % 5 == 2 ? (i % 3 == 2 ? 0.0f : -0.0f) :
+                                      c % 5 == 3 ? (i % 3 == 2 ? -0.0f : 0.0f) :
+                                                   (i % 3 == 2 ? -2.0f : nan);
+            image[i * channels + c] = T(value);
+        }
+    }
+    const T * rows[3] = { image.data(), image.data() + width * channels, image.data() + 2 * width * channels };
+    for (int64_t live : { 5, 32 }) {
+        for (int mode : { 0, 1, 2 }) {
+            SCOPED_TRACE(::testing::Message() << "live=" << live << " mode=" << mode);
+            const T * table[3] = { mode == 2 ? nullptr : rows[0], mode == 1 ? nullptr : rows[1],
+                                   mode == 2 ? nullptr : rows[2] };
+            if (mode == 2) {
+                table[1] = nullptr;
+            }
+            const int64_t  begin = mode == 1 ? 1 : 0;
+            std::vector<T> out(9 * channels + 2, T(-99));
+            kernel_ns::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+                table, out.data() + 1, 3, begin, width, channels, live, 1, 9, 9 * channels, channels);
+            EXPECT_EQ(float(out.front()), -99);
+            EXPECT_EQ(float(out.back()), -99);
+            for (int64_t w = 0; w < 9; ++w) {
+                for (int64_t c = 0; c < live; ++c) {
+                    const float got = float(out[1 + w * channels + c]);
+                    if (mode == 2 || c % 5 <= 1) {
+                        EXPECT_TRUE(std::isinf(got) && got < 0) << w << "/" << c;
+                    } else if (c % 5 <= 3) {
+                        EXPECT_EQ(got, 0.0f) << w << "/" << c;
+                        EXPECT_FALSE(std::signbit(got)) << w << "/" << c;
+                    } else {
+                        EXPECT_EQ(got, -2.0f) << w << "/" << c;
+                    }
+                }
+                for (int64_t c = live; c < channels; ++c) {
+                    EXPECT_EQ(float(out[1 + w * channels + c]), -99);
+                }
+            }
+        }
+    }
+}
+
+template <typename T> void NullTopAndBottomRows(const RowTableDtypeParam & p) {
+    // Window wider than the image vertically: rows -2..-1 are nullptr.
+    WindowCase    c            = MakeCase(4, 8, 32, -2, 0, Geometry{}, 32);
+    const int64_t ow           = 6;
+    const auto    max_expected = NaiveMax(c, 2, ow);
+    const auto    avg_expected = NaiveAvg(c, 2, ow, false);
+    const auto    table        = BuildRows<T>(c, 2, RequiredW(ow, c.g), RowLayout::kDense);
+    ASSERT_EQ(table.rows[0], nullptr);
+    ASSERT_EQ(table.rows[1], nullptr);
+    RunMax<T>(table, c, 2, ow, max_expected, p.tol);
+    RunAvg<T>(table, c, 2, ow, false, avg_expected, p.tol);
+}
+
+template <typename T> void InputRowCountAboveRequiredIgnored(const RowTableDtypeParam & p) {
+    WindowCase    c        = MakeCase(5, 8, 32, 0, 0, Geometry{}, 32);
+    const int64_t ow       = 6;
+    auto          table    = BuildRows<T>(c, 3, RequiredW(ow, c.g), RowLayout::kDense);
+    const auto    expected = NaiveMax(c, 3, ow);
+    AppendPoisonRows(table, 4);
+    ASSERT_GT(table.row_count, RequiredRows(c.g, 3));
+    RunMax<T>(table, c, 3, ow, expected, p.tol);
+}
+
+template <typename T> void ChannelTail(const RowTableDtypeParam & p) {
+    // cin < nb: the kernel computes only the first channels of the block.
+    WindowCase     c        = MakeCase(4, 8, 32, 0, 0, Geometry{}, 5);
+    const int64_t  ow       = 6;
+    const auto     expected = NaiveMax(c, 2, ow);
+    const auto     table    = BuildRows<T>(c, 2, RequiredW(ow, c.g), RowLayout::kDense);
+    std::vector<T> out(static_cast<std::size_t>(2 * ow * 5), ToT<T>(12345.0f));
+    kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 5, 2,
+        ow, ow * 5, 5);
+    Compare(expected, out, p.tol);
+}
+
+template <typename T> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
+    WindowCase         c  = MakeCase(6, 8, 32, -1, -1, Geometry{}, 32);
+    const int64_t      ow = 6;
+    std::vector<float> weight(static_cast<std::size_t>(9 * 32));
+    for (std::size_t i = 0; i < weight.size(); ++i) {
+        // signed tap: (i*13)%7 is size_t, so the -3 must happen in int domain
+        weight[i] = (static_cast<int>(i % 7 * 13 % 7) - 3) * 0.25f;
+    }
+    const std::vector<float> bias(static_cast<std::size_t>(32), 0.5f);
+    const float              clip[2]       = { -1.5f, 2.5f };
+    const auto               expected_bias = NaiveDwConv(c, weight, bias, 4, ow, nullptr);
+    const auto               expected_clip = NaiveDwConv(c, weight, bias, 4, ow, clip);
+    for (auto layout : { RowLayout::kDense, RowLayout::kRing }) {
+        const auto table = BuildRows<T>(c, 4, RequiredW(ow, c.g), layout);
+        RunDw<T>(table, c, weight, bias, nullptr, 4, ow, expected_bias, p.tol);
+        RunDw<T>(table, c, weight, bias, clip, 4, ow, expected_clip, p.tol);
+    }
+}
+
+template <typename T, int KH, int SH, int DH, int64_t nb = 64> void DwWideChannels(const RowTableDtypeParam & p) {
+    constexpr int64_t oh = 3, ow = 9;
+    for (int64_t channels : { nb / 4 + 1, nb / 2 + 1, 3 * nb / 4 + 1, nb - 1, nb }) {
+        for (bool edge : { false, true }) {
+            Geometry geometry;
+            geometry.kh = geometry.kw = KH;
+            geometry.sh = geometry.sw = SH;
+            geometry.dh = geometry.dw = DH;
+            auto               c      = MakeCase(24, 32, channels, edge ? -1 : 0, edge ? -1 : 0, geometry, channels);
+            std::vector<float> weight(KH * KH * channels), bias(channels), pad(channels);
+            for (size_t i = 0; i < weight.size(); ++i) {
+                weight[i] = (static_cast<int>(i % 7) - 3) * 0.25f;
+            }
+            for (int64_t ch = 0; ch < channels; ++ch) {
+                bias[ch] = (ch % 5 - 2) * 0.25f;
+                pad[ch]  = (ch % 3 - 1) * 0.5f;
+            }
+            const float clip[2]  = { -3.0f, 5.0f };
+            const auto  expected = NaiveDwConv(c, weight, bias, oh, ow, clip, &pad);
+            for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
+                const auto table = BuildRows<T>(c, oh, RequiredW(ow, c.g), layout);
+                RunDw<T, nb, KH, KH, SH, SH, DH, DH>(table, c, weight, bias, clip, oh, ow, expected, p.tol, &pad);
+            }
+        }
+    }
+}
+
+template <typename T> void DwNb64GeometriesAndTails(const RowTableDtypeParam & p) {
+    DwWideChannels<T, 3, 1, 1>(p);
+    DwWideChannels<T, 3, 2, 1>(p);
+    DwWideChannels<T, 5, 1, 1>(p);
+    DwWideChannels<T, 5, 2, 1>(p);
+    DwWideChannels<T, 3, 1, 2>(p);
+}
+
+template <typename T> void Dw7x7GeometriesAndTails(const RowTableDtypeParam & p) {
+    DwWideChannels<T, 7, 1, 1, 32>(p);
+    DwWideChannels<T, 7, 1, 1, 64>(p);
+}
+
+#define ROW_TABLE_TYPED_BODY(fn)        \
+    const auto & p = GetParam();        \
+    if (std::string(p.name) == "f32") { \
+        fn<float>(p);                   \
+    } else {                            \
+        fn<_spe_fp16_>(p);              \
+    }
+
+TEST_P(RowTableKernelTest, AvgIncludeExcludePadAcrossLayouts) {
+    ROW_TABLE_TYPED_BODY(AvgIncludeExcludePadAcrossLayouts);
+}
+
+TEST_P(RowTableKernelTest, AvgEpilogueAcrossInteriorAndEdges) {
+    ROW_TABLE_TYPED_BODY(AvgEpilogueAcrossInteriorAndEdges);
+}
+
+TEST_P(RowTableKernelTest, AvgInteriorOrderedFp32AndChannelTails) {
+    ROW_TABLE_TYPED_BODY(AvgInteriorOrderedFp32AndChannelTails);
+}
+
+TEST_P(RowTableKernelTest, MaxAllNegativeAndInfInputs) {
+    ROW_TABLE_TYPED_BODY(MaxAllNegativeAndInfInputs);
+}
+
+TEST_P(RowTableKernelTest, MaxNonfiniteAndSignedZero) {
+    ROW_TABLE_TYPED_BODY(MaxNonfiniteAndSignedZero);
+}
+
+TEST_P(RowTableKernelTest, NullTopAndBottomRows) {
+    ROW_TABLE_TYPED_BODY(NullTopAndBottomRows);
+}
+
+TEST_P(RowTableKernelTest, InputRowCountAboveRequiredIgnored) {
+    ROW_TABLE_TYPED_BODY(InputRowCountAboveRequiredIgnored);
+}
+
+TEST_P(RowTableKernelTest, ChannelTail) {
+    ROW_TABLE_TYPED_BODY(ChannelTail);
+}
+
+TEST_P(RowTableKernelTest, DwNb64GeometriesAndTails) {
+    ROW_TABLE_TYPED_BODY(DwNb64GeometriesAndTails);
+}
+
+TEST_P(RowTableKernelTest, Dw7x7GeometriesAndTails) {
+    ROW_TABLE_TYPED_BODY(Dw7x7GeometriesAndTails);
+}
+
+TEST_P(RowTableKernelTest, DwConvBiasAndClip) {
+    ROW_TABLE_TYPED_BODY(DwConvBiasAndClip);
+}
+
+template <typename T> void StridedAndDilatedGeometryFor(const RowTableDtypeParam & p) {
+    // Stride 2 and dilation 2, each alone and both riding the same
+    // instantiation surface the compiler emits. Every variant cross-checks the
+    // three physical row layouts against the naive reference, in BOTH dtypes —
+    // stride 2 also drives the interior pair-merge (s = sw/dw = 2 < kw), the
+    // shape the ResNet-family strided pool lowers to.
+    struct Variant {
+        int64_t sh, sw, dh, dw;
+        bool    strided;
+        bool    dilated;
+    };
+
+    const std::vector<Variant> variants = {
+        { 2, 2, 1, 1, true,  false },
+        { 1, 1, 2, 2, false, true  }
+    };
+    for (const auto & v : variants) {
+        Geometry g;
+        g.sh                   = v.sh;
+        g.sw                   = v.sw;
+        g.dh                   = v.dh;
+        g.dw                   = v.dw;
+        WindowCase    c        = MakeCase(12, 14, 32, -1, -2, g, 32);
+        const int64_t oh       = 4;
+        const int64_t ow       = 4;
+        const auto    expected = NaiveMax(c, oh, ow);
+        for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
+            const auto     table = BuildRows<T>(c, oh, RequiredW(ow, g), layout);
+            std::vector<T> out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
+            if (v.strided) {
+                kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
+                    table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end,
+                    table.iw_stride, 32, oh, ow, ow * 32, 32);
+            } else {
+                kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>(
+                    table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end,
+                    table.iw_stride, 32, oh, ow, ow * 32, 32);
+            }
+            Compare(expected, out, p.tol);
+        }
+
+        // An all-valid INTERIOR window of the same geometry: the pair-merged
+        // fast path with adjacent output columns sharing tap columns.
+        WindowCase     interior      = MakeCase(12, 14, 32, 2, 1, g, 32);
+        const auto     interior_rect = NaiveMax(interior, oh, ow);
+        const auto     interior_rows = BuildRows<T>(interior, oh, RequiredW(ow, g), RowLayout::kDense);
+        std::vector<T> interior_out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
+        if (v.strided) {
+            kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
+                interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
+                interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
+        } else {
+            kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>(
+                interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
+                interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
+        }
+        Compare(interior_rect, interior_out, p.tol);
+    }
+}
+
+TEST_P(RowTableKernelTest, StridedAndDilatedGeometry) {
+    ROW_TABLE_TYPED_BODY(StridedAndDilatedGeometryFor);
+}
+
+template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
+    // 5x5 s1 window: the interior pair-merge shares s = sw/dw = 1 of the 5 taps
+    // per row between adjacent output columns (4 shared taps), and the edge path
+    // resolves the valid kwi range arithmetically over the 5-tap row.
+    Geometry g;
+    g.kh = 5;
+    g.kw = 5;
+
+    // Edge window: left/top padding in play, right/bottom inside.
+    WindowCase    c        = MakeCase(12, 14, 32, -2, -3, g, 32);
+    const int64_t oh       = 4;
+    const int64_t ow       = 4;
+    const auto    expected = NaiveMax(c, oh, ow);
+    for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
+        const auto     table = BuildRows<T>(c, oh, RequiredW(ow, g), layout);
+        std::vector<T> out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
+        kernel_ns::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+            table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 32,
+            oh, ow, ow * 32, 32);
+        Compare(expected, out, p.tol);
+    }
+
+    // An all-valid INTERIOR window of the same geometry: the pair-merged fast
+    // path with adjacent output columns sharing tap columns.
+    WindowCase     interior      = MakeCase(12, 14, 32, 2, 3, g, 32);
+    const auto     interior_rect = NaiveMax(interior, oh, ow);
+    const auto     interior_rows = BuildRows<T>(interior, oh, RequiredW(ow, g), RowLayout::kDense);
+    std::vector<T> interior_out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
+    kernel_ns::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
+        interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
+    Compare(interior_rect, interior_out, p.tol);
+}
+
+TEST_P(RowTableKernelTest, Max5x5S1) {
+    ROW_TABLE_TYPED_BODY(Max5x5S1For);
+}
+
+TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {
+    // The ABI does not cap oh at 1: a two-output-row call reads rows
+    // [0, (oh-1)*sh + (kh-1)*dh + 1) of the table. The oh/wi macro-stepped
+    // dwconv lowering emits exactly this shape (the row table grows beyond
+    // the kernel height); the contract is pinned independently here.
+    Geometry      g;
+    WindowCase    c        = MakeCase(8, 8, 32, 0, 0, g, 32);
+    const int64_t oh       = 2;
+    const int64_t ow       = 6;
+    const auto    expected = NaiveMax(c, oh, ow);
+    const auto    table    = BuildRows<float>(c, 2, RequiredW(ow, g), RowLayout::kDense);
+    ASSERT_GE(table.row_count, RequiredRows(g, oh));  // the table covers the oh=2 call
+    std::vector<float> out(static_cast<std::size_t>(oh * ow * 32), 0.0f);
+    kernel_ns::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 32, oh,
+        ow, ow * 32, 32);
+    Compare(expected, out, 1e-5);
+}
+
+TEST(RowTableKernelAbiTest, InteriorRowsDeriveFromOh) {
+    // The interior test's ROW requirement derives from the call's output row
+    // count (oh); its column requirement from the output width (ow). The
+    // historical copy derived both from ow, so every oh != ow window — the
+    // compiler's oh==1 wide calls, and every multi-row call with a wider W
+    // block — was misrouted to the edge path (numerically right, several times
+    // slower). An all-valid oh=2/ow=6 window is the smallest shape where the
+    // two derivations disagree: this is the multi-row interior form the
+    // macro-stepped dwconv lowering emits.
+    Geometry           g;
+    WindowCase         c  = MakeCase(12, 14, 32, 2, 3, g, 32);  // window fully inside the image
+    const int64_t      oh = 2;
+    const int64_t      ow = 6;
+    std::vector<float> weight(3 * 3 * 32);
+    for (std::size_t i = 0; i < weight.size(); ++i) {
+        weight[i] = static_cast<float>((i * 13) % 17) / 8.0f - 1.0f;
+    }
+    std::vector<float> bias(32);
+    for (std::size_t i = 0; i < bias.size(); ++i) {
+        bias[i] = static_cast<float>(i) / 32.0f;
+    }
+    const auto expected = NaiveDwConv(c, weight, bias, oh, ow, nullptr);
+    const auto table    = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
+    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+}
+
+TEST(RowTableKernelAbiTest, PaddedWindowSplitsDenseMiddleFromEdgeTails) {
+    // A pad-shifted WIDE window — the compiler's folded full-row call shape
+    // (SAME padding keeps valid_w_begin == 1 while the plane is much wider
+    // than the kernel): only the boundary columns and the pad rows need the
+    // checked path; the wide middle and the interior rows are dense. The
+    // whole-call interior test rejects this call outright — the per-position
+    // split must still reproduce the naive values everywhere (left edge
+    // column, dense middle, right edge column, and the null-row output row).
+    Geometry           g;
+    WindowCase         c  = MakeCase(12, 20, 32, -1, -1, g, 32);
+    const int64_t      oh = 4;
+    const int64_t      ow = 20;
+    std::vector<float> weight(3 * 3 * 32);
+    for (std::size_t i = 0; i < weight.size(); ++i) {
+        weight[i] = static_cast<float>((i * 11) % 19) / 9.0f - 1.0f;
+    }
+    std::vector<float> bias(32);
+    for (std::size_t i = 0; i < bias.size(); ++i) {
+        bias[i] = static_cast<float>(i) / 64.0f;
+    }
+    const auto expected = NaiveDwConv(c, weight, bias, oh, ow, nullptr);
+    const auto table    = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
+    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+}
+
+TEST(RowTableKernelAbiTest, DwPadVectorFillsPaddingTaps) {
+    // The trailing pad vector is the per-input-channel window fill value: a
+    // padding tap contributes pad[c] * w exactly like real input data, while
+    // nullptr keeps the literal-zero padding every compiled conv uses today.
+    // A pad-shifted window exercises BOTH padding forms at once — null rows
+    // (the window starts above the image) and out-of-range columns (the left
+    // edge) — so a kernel that ignored the vector, or broadcast pad[0] across
+    // channels, diverges from the naive reference immediately.
+    Geometry           g;
+    WindowCase         c  = MakeCase(6, 8, 32, -1, -1, g, 32);
+    const int64_t      oh = 2;
+    const int64_t      ow = 7;
+    std::vector<float> weight(3 * 3 * 32);
+    for (std::size_t i = 0; i < weight.size(); ++i) {
+        weight[i] = static_cast<float>((i * 11) % 19) / 9.0f - 1.0f;
+    }
+    std::vector<float> bias(32);
+    for (std::size_t i = 0; i < bias.size(); ++i) {
+        bias[i] = static_cast<float>(i) / 64.0f;
+    }
+    std::vector<float> pad(32);
+    for (std::size_t i = 0; i < pad.size(); ++i) {
+        pad[i] = static_cast<float>(i) / 16.0f - 1.0f;  // per-channel, mixed sign
+    }
+    const auto expected      = NaiveDwConv(c, weight, bias, oh, ow, nullptr, &pad);
+    const auto expected_pad0 = NaiveDwConv(c, weight, bias, oh, ow, nullptr, nullptr);
+    // Sanity: the non-zero pad must actually change the result somewhere.
+    ASSERT_NE(expected, expected_pad0);
+    const auto table = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
+    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5, &pad);
+    // And nullptr keeps the historical zero-fill semantics.
+    RunDw(table, c, weight, bias, nullptr, oh, ow, expected_pad0, 1e-5);
+}
+
+// Integer-only coverage: float oracle seeds, infinities and out-of-range
+// float poison values above must never be converted to int8_t.
+enum class SignedMaxBoundary { kInterior, kEdge, kEmptyWidth, kAllNull };
+
+int8_t SignedMaxInput(int64_t h, int64_t w, int64_t channel, bool all_minimum) {
+    if (all_minimum || channel % 4 == 2) {
+        return std::numeric_limits<int8_t>::lowest();
+    }
+    if (channel % 4 == 1) {
+        return static_cast<int8_t>(-128 + (h * 3 + w * 5 + channel) % 7);
+    }
+    constexpr int8_t extrema[] = { -128, -127, -1, 0, 1, 127 };
+    return extrema[(h * 7 + w * 11 + channel) % 6];
+}
+
+template <size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
+void CheckSignedMaxWindow(int64_t cin, SignedMaxBoundary boundary, bool all_minimum = false) {
+    SCOPED_TRACE(::testing::Message() << "nb=" << nb << " kh=" << kh << " kw=" << kw << " sh=" << sh << " sw=" << sw
+                                      << " dh=" << dh << " dw=" << dw << " cin=" << cin
+                                      << " boundary=" << static_cast<int>(boundary));
+    ASSERT_GT(cin, 0);
+    ASSERT_LE(cin, static_cast<int64_t>(nb));
+    // Odd output width exercises the paired loop's single-column remainder;
+    // oh != ow also covers the rectangular, multi-row ABI.
+    constexpr int64_t           oh = 2, ow = 5;
+    constexpr int64_t           required_rows = (oh - 1) * sh + (kh - 1) * dh + 1;
+    constexpr int64_t           required_cols = (ow - 1) * sw + (kw - 1) * dw + 1;
+    const bool                  edge          = boundary != SignedMaxBoundary::kInterior;
+    const int64_t               h0 = edge ? -1 : 1, w0 = edge ? -1 : 1;
+    const int64_t               height         = edge ? required_rows - 2 : required_rows + 2;
+    const int64_t               width          = edge ? required_cols - 2 : required_cols + 2;
+    const bool                  empty          = boundary == SignedMaxBoundary::kEmptyWidth;
+    const bool                  all_null       = boundary == SignedMaxBoundary::kAllNull;
+    const int64_t               valid_begin    = edge ? 1 : 0;
+    const int64_t               valid_end      = empty ? valid_begin : (edge ? required_cols - 1 : required_cols);
+    const int64_t               iw_stride      = cin + (edge ? 5 : 0);
+    const int64_t               channel_offset = edge ? 2 : 0;
+    constexpr int64_t           guard          = 9;
+    const int64_t               row_elements   = (required_cols + 2) * iw_stride + 2 * guard;
+    // Positive readable poison exposes accidental use of invalid columns or
+    // inactive channels, even when every valid value in a channel is negative.
+    std::vector<int8_t>         storage(required_rows * row_elements, 127);
+    std::vector<const int8_t *> rows(required_rows + 1, nullptr);
+    for (int64_t row = 0; row < required_rows; ++row) {
+        const int64_t h = h0 + row;
+        if (all_null || h < 0 || h >= height) {
+            continue;
+        }
+        const int64_t slot = edge ? (row + 1) % required_rows : row;
+        auto *        dst  = storage.data() + slot * row_elements + guard + iw_stride + channel_offset;
+        rows[row]          = dst;  // Already positioned at valid_begin and this channel block.
+        for (int64_t col = valid_begin; col < valid_end; ++col) {
+            for (int64_t c = 0; c < cin; ++c) {
+                dst[(col - valid_begin) * iw_stride + c] = SignedMaxInput(h, w0 + col, c, all_minimum);
+            }
+        }
+    }
+    // Extra table entries are outside the geometry, regardless of row_count.
+    std::vector<int8_t> poison_row(row_elements, 127);
+    rows.back()                          = poison_row.data();
+    const auto          original_storage = storage;
+    const auto          original_poison  = poison_row;
+    const int64_t       ow_stride = cin + 3, oh_stride = ow * ow_stride + 7;
+    std::vector<int8_t> actual(2 * guard + oh * oh_stride, 77);
+    auto                expected = actual;
+    // Independent global-coordinate oracle: no row-table pointer, tap-list or
+    // edge-range arithmetic from the kernel participates in this computation.
+    for (int64_t h = 0; h < oh; ++h) {
+        for (int64_t w = 0; w < ow; ++w) {
+            for (int64_t c = 0; c < cin; ++c) {
+                int8_t value = std::numeric_limits<int8_t>::lowest();
+                for (int64_t y = 0; y < static_cast<int64_t>(kh); ++y) {
+                    for (int64_t x = 0; x < static_cast<int64_t>(kw); ++x) {
+                        const int64_t ih = h0 + h * static_cast<int64_t>(sh) + y * static_cast<int64_t>(dh);
+                        const int64_t iw = w0 + w * static_cast<int64_t>(sw) + x * static_cast<int64_t>(dw);
+                        if (!empty && !all_null && ih >= 0 && ih < height && iw >= 0 && iw < width) {
+                            value = std::max(value, SignedMaxInput(ih, iw, c, all_minimum));
+                        }
+                    }
+                }
+                expected[guard + h * oh_stride + w * ow_stride + c] = value;
+            }
+        }
+    }
+    kernel_ns::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>(
+        rows.data(), actual.data() + guard, rows.size(), valid_begin, valid_end, iw_stride, cin, oh, ow, oh_stride,
+        ow_stride);
+    EXPECT_EQ(actual, expected);  // Includes prefix/suffix, channel gaps and row gaps.
+    EXPECT_EQ(storage, original_storage);
+    EXPECT_EQ(poison_row, original_poison);
+}
+
+template <size_t nb> void CheckSignedMaxGeometries() {
+    for (const auto boundary : { SignedMaxBoundary::kInterior, SignedMaxBoundary::kEdge }) {
+        CheckSignedMaxWindow<nb, 2, 2, 2, 2, 1, 1>(nb == 32 ? 1 : 33, boundary);
+        CheckSignedMaxWindow<nb, 3, 3, 1, 1, 1, 1>(nb == 32 ? 31 : 64, boundary);
+        CheckSignedMaxWindow<nb, 3, 3, 2, 2, 1, 1>(nb == 32 ? 32 : 127, boundary);
+        CheckSignedMaxWindow<nb, 5, 5, 1, 1, 1, 1>(nb == 32 ? 5 : 128, boundary);
+        CheckSignedMaxWindow<nb, 5, 5, 2, 2, 1, 1>(nb == 32 ? 17 : 65, boundary);
+        CheckSignedMaxWindow<nb, 7, 7, 2, 2, 1, 1>(nb == 32 ? 32 : 1, boundary);
+        CheckSignedMaxWindow<nb, 3, 3, 1, 1, 2, 2>(nb == 32 ? 31 : 32, boundary);
+    }
+}
+
+TEST(RowTableKernelAbiTest, SignedInt8MaxPreservesAllRegisteredWindowContracts) {
+    // cin stays within NB: the ABI does not promise arbitrary cin > NB.
+    // K3 e8m1 can cover 128 lanes; this does not prove multi-VL strip mining.
+    CheckSignedMaxGeometries<32>();
+    CheckSignedMaxGeometries<128>();
+}
+
+TEST(RowTableKernelAbiTest, SignedInt8MaxEmptyAndMinimumWindowsKeepIntegerSeed) {
+    CheckSignedMaxWindow<128, 3, 3, 2, 2, 1, 1>(5, SignedMaxBoundary::kEdge, true);
+    CheckSignedMaxWindow<128, 3, 3, 2, 2, 1, 1>(5, SignedMaxBoundary::kEmptyWidth);
+    CheckSignedMaxWindow<128, 3, 3, 2, 2, 1, 1>(5, SignedMaxBoundary::kAllNull);
+}
+
+TEST(RowTableKernelAbiTest, SignedInt8MaxDoesNotReadOrWritePastTailAllocation) {
+    // Exactly one valid column and 31 channels end at a protected page. A
+    // full-NB load/store or a right-padding read crosses the allocation bound.
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 31);
+    const size_t page    = static_cast<size_t>(page_size);
+    void *       mapping = mmap(nullptr, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    ASSERT_EQ(mprotect(static_cast<char *>(mapping) + page, page, PROT_NONE), 0);
+    ASSERT_EQ(mprotect(static_cast<char *>(mapping) + 3 * page, page, PROT_NONE), 0);
+    auto * input  = reinterpret_cast<int8_t *>(mapping) + page - 31;
+    auto * output = reinterpret_cast<int8_t *>(mapping) + 3 * page - 31;
+    for (int64_t c = 0; c < 31; ++c) {
+        input[c]  = static_cast<int8_t>(-128 + c);
+        output[c] = 77;
+    }
+    output[-1]            = 77;
+    const int8_t * rows[] = { nullptr, input, nullptr };
+    kernel_ns::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(rows, output, 3, 1, 2, 31, 31, 1, 1,
+                                                                                   31, 31);
+    for (int64_t c = 0; c < 31; ++c) {
+        EXPECT_EQ(input[c], -128 + c);
+        EXPECT_EQ(output[c], input[c]);
+    }
+    EXPECT_EQ(output[-1], 77);
+    EXPECT_EQ(munmap(mapping, 4 * page), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(F32, RowTableKernelTest, ::testing::Values(kF32));
+INSTANTIATE_TEST_SUITE_P(F16, RowTableKernelTest, ::testing::Values(kF16));
+
+}  // namespace
