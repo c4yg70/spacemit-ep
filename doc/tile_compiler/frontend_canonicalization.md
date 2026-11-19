@@ -936,7 +936,10 @@ shapes and dtype cannot change after preparation.
 Default handles the existing semantic Conv/Unary/Binary/Pool/MatMul/tensor
 families and the migrated Stage2 algorithms. Requantize and expanded single-axis
 permute have dedicated native dispatches. Swish/Gelu use existing unary
-implementations; LayerNorm, Attention, SE and YoloDecode have native Default consumers.
+implementations. LayerNorm, Attention, SwinAttention, SE and YoloDecode have
+native Default consumers. Default Attention and SwinAttention share the
+strided Attention dispatch. SwinAttention passes five input descriptors in
+PIR operand order and uses a separate output descriptor and per-worker workspace.
 YoloDecode consumes the shared six-input FP32/FP16 fusion result through the
 existing contrib metadata-Prepare/worker-Forward ABI. The optional raw-layout
 rewrite and legacy custom ONNX schema remain unchanged.

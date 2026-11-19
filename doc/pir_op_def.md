@@ -179,6 +179,7 @@
 - 静态 Q/DQ 的入口统一为三个显式操作数。导入器可为省略 zero point 的 DQ 生成零常量，在 `quantize_type` 中记录 `"pertensor"` 或 `"perchannel"`，后者带已规范化的 `axis`。按块量化有 `"perblock"` 和 `block_size` 的属性表示，当前导入只接收逐张量或逐通道。融合后的量化普通算子可用 `quantize_type_0`、`quantize_type_1`、`quantize_type_out` 及对应的 `quant_axis_*` 描述编码，物理数据仍由操作数携带。 [SpineGraph 导入器] [量化操作数] [QDQ 表示]
 - `pd_op.simplified_layer_norm` 的 `output_mask` 位 0、1 对应 `y`、`inverse`，`pd_op.skip_simplified_layer_norm` 的位 0 至 3 对应 `y`、`mean`、`inverse`、`residual`。静态推断要求位 0，按最高有效位保持前缀结果槽位。辅助统计量为 F32，归一化域的各维长度为一，残差与输入同形同类型。量化形式的 mask 为 `1`。这两个操作的通用 `Build` 省略显式结果类型时采用单结果回退。导入器为扩展归一化调用对应的多结果推断。 [通用构造] [归一化校验] [SpineGraph 导入器]
 - `pd_op.attention` 的必需属性为 `q_num_heads`，省略 `kv_num_heads` 时按相同头数校验，显式指定时也必须相等。Q/K/V 支持同类型 F16/F32，三维布局为 `[B,S,H*D]`，四维布局为 `[B,H,S,D]`。加性 mask 使用四维 Q/K/V，mask 张量可广播到分数形状 `[B,H,S,S]`。可选 mask 通过省去第四操作数表示。 [注意力校验]
+- `pd_op.swin_attention` 使用四维 Q/K/V，两个加性 mask 均为必需输入，分别广播到分数形状 `[B,H,S,S]`。Default 通过共享 Attention 派发按操作数顺序执行两次加法，各步保留 Score 的元素类型。 [注意力校验] [Default Attention 派发]
 
 ## 手写通用与控制流算子
 
@@ -305,6 +306,7 @@ PIR 运行时的顶层模块、张量列表和 region 终结操作如下。 [PIR
 [SpineGraph 导入器]: ../src/paddle/frontend/spine_graph_importer.cc
 [归一化校验]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h
 [注意力校验]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h
+[Default Attention 派发]: ../src/backend/default/impl/spine_compute_attention_impl.cc
 [Default 一元算子]: ../src/backend/default/impl/spine_unary_utils.h
 [Reshape 轴角色]: ../src/paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h#L26
 [量化操作数]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h
