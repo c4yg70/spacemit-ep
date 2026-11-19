@@ -111,6 +111,10 @@ is present.
     src/paddle/utils/flat_hash_map.h                skarupke/flat_hash_map
     src/paddle/utils/string/tinyformat/tinyformat.h tinyformat
 
+`tinyformat` is by Chris Foster and distributed under the Boost Software
+License; it is not a Boost project, so its copyright line names the author
+rather than "the Boost authors".
+
 The Boost Software License permits this recombination and requires only that
 the copyright notices and the license statement be retained, which the
 original file headers continue to do.

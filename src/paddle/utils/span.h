@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
 // SPDX-FileCopyrightText: Copyright (c) 2003-2024 the tcbrindle/span authors.
-// SPDX-License-Identifier: MIT AND BSL-1.0
+// SPDX-License-Identifier: Apache-2.0 AND BSL-1.0
 //
 // Derived from https://github.com/tcbrindle/span (Boost Software License 1.0).
 // SpacemiT modifications are listed below. See THIRD-PARTY-NOTICES.md.
