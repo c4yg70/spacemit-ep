@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
@@ -77,7 +78,7 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
   if (op_name == "pd_op.assign_value_")
     return {{"shape", Kind::kInt32Array},
             {"dtype", Kind::kDataType},
-            {"values", Kind::kScalar},
+            {"values", Kind::kScalarArray},
             {"place", Kind::kPlace}};
   if (op_name == "pd_op.cast")
     return {{"dtype", Kind::kDataType}};
@@ -128,21 +129,11 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"shape", Kind::kIntArray, true},
             {"dtype", Kind::kDataType},
             {"place", Kind::kPlace}};
-  if (op_name == "pd_op.flash_attn")
-    return {{"dropout", Kind::kFloat},
-            {"causal", Kind::kBool},
-            {"return_softmax", Kind::kBool},
-            {"is_test", Kind::kBool},
-            {"rng_name", Kind::kString}};
   if (op_name == "pd_op.flatten")
     return {{"start_axis", Kind::kInt32},
             {"stop_axis", Kind::kInt32}};
   if (op_name == "pd_op.flip")
     return {{"axis", Kind::kInt32Array}};
-  if (op_name == "pd_op.full_int_array")
-    return {{"value", Kind::kInt64Array},
-            {"dtype", Kind::kDataType},
-            {"place", Kind::kPlace}};
   if (op_name == "pd_op.full")
     return {{"shape", Kind::kIntArray, true},
             {"value", Kind::kScalar, true},
@@ -161,13 +152,6 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
   if (op_name == "pd_op.max")
     return {{"axis", Kind::kIntArray, true},
             {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.memory_efficient_attention")
-    return {{"max_seqlen_q", Kind::kScalar, true},
-            {"max_seqlen_k", Kind::kScalar, true},
-            {"causal", Kind::kBool},
-            {"dropout_p", Kind::kDouble},
-            {"scale", Kind::kFloat},
-            {"is_test", Kind::kBool}};
   if (op_name == "pd_op.pow")
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.prod")
@@ -378,9 +362,9 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"step", Kind::kScalar, true},
             {"dtype", Kind::kDataType}};
   if (op_name == "pd_op.assign_value")
-    return {{"shape", Kind::kInt32Array},
+    return {{"shape", Kind::kInt64Array},
             {"dtype", Kind::kDataType},
-            {"values", Kind::kScalar},
+            {"values", Kind::kScalarArray},
             {"place", Kind::kPlace}};
   if (op_name == "pd_op.feed")
     return {{"name", Kind::kString},
@@ -584,7 +568,7 @@ inline ::pir::Attribute MakePdAttribute(
     std::vector<::pir::Attribute> attributes;
     attributes.reserve(values.size());
     for (const auto& value : values)
-      attributes.push_back(ScalarAttribute::get(ctx, value));
+      attributes.push_back(MakeAssignValueScalarAttribute(ctx, value));
     return ::pir::ArrayAttribute::get(ctx, std::move(attributes));
   }
   throw std::invalid_argument("array value does not match PD attribute");
@@ -724,7 +708,9 @@ inline void CollectPdBuildArgument(PdBuildState& state, const T& value) {
 inline std::optional<std::vector<int64_t>> GetPdIntegerInput(
     const ::pir::OperationArgument& argument, std::size_t input_index) {
   if (input_index >= argument.inputs.size()) return std::nullopt;
-  const auto* generator = argument.inputs[input_index].defining_op();
+  const auto input = argument.inputs[input_index];
+  if (auto values = ReadAssignValueIntegers(input)) return values;
+  const auto* generator = input ? input.defining_op() : nullptr;
   if (generator == nullptr) return std::nullopt;
   const auto value = generator->attribute("value");
   if (!value) return std::nullopt;
@@ -811,13 +797,7 @@ inline ::pir::Type InferPdOutputType(
     if (const auto shape = GetPdIntegerInput(argument, 1))
       dimensions = ::phi::make_ddim(*shape);
   }
-  if (op_name == "pd_op.full_int_array") {
-    const auto iterator = argument.attributes.find("value");
-    if (iterator != argument.attributes.end()) {
-      dimensions = ::phi::make_ddim(
-          {static_cast<int64_t>(GetPdIntegerArray(iterator->second).size())});
-    }
-  } else if (op_name == "pd_op.shape64") {
+  if (op_name == "pd_op.shape64") {
     const auto tensor = source_type.dyn_cast<::pir::DenseTensorType>();
     dimensions = ::phi::make_ddim(
         {tensor ? static_cast<int64_t>(tensor.dims().size()) : int64_t{0}});
@@ -954,9 +934,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
              op_name == "pd_op.full") {
     add_if_missing("dtype", dtype(::phi::DataType::FLOAT32));
     add_if_missing("place", place());
-  } else if (op_name == "pd_op.full_int_array") {
-    add_if_missing("dtype", dtype(::phi::DataType::FLOAT32));
-    add_if_missing("place", place());
+  } else if (op_name == "pd_op.assign_value") {
+    add_if_missing("place", PlaceAttribute::get(builder.ir_context(), ::phi::Place{}));
   } else if (op_name == "pd_op.scale") {
     if (argument.inputs.size() < 2) argument.AddInput(scalar_input(1.0));
     add_if_missing(
@@ -981,7 +960,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
 inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (!argument.output_types.empty()) return;
   const auto op_name = GetPdOpName(argument);
-  if (op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
+  if (op_name == "pd_op.assign_value" ||
+      op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
@@ -1005,10 +985,6 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
     argument.AddOutput(::pir::VectorType::get(
         ::pir::IrContext::Instance(),
         std::vector<::pir::Type>(result_count, output_type)));
-    return;
-  }
-  if (op_name == "pd_op.flash_attn") {
-    argument.AddOutputs(std::vector<::pir::Type>(4, output_type));
     return;
   }
   argument.AddOutput(output_type);
@@ -1046,10 +1022,13 @@ inline ::pir::Value InsertPdGenerator(
 inline ::pir::Value MaterializePdIntArrayInput(
     ::pir::Builder& builder, const ::pir::Attribute& attribute) {
   const auto values = GetPdIntegerArray(attribute);
+  const std::vector<int64_t> shape{static_cast<int64_t>(values.size())};
   auto* ctx = ::pir::IrContext::Instance();
   ::pir::AttributeMap attributes;
   attributes.emplace(
-      "value", MakePdAttribute(PdAttributeKind::kInt64Array, values));
+      "shape", MakePdAttribute(PdAttributeKind::kInt64Array, shape));
+  attributes.emplace(
+      "values", MakePdAttribute(PdAttributeKind::kScalarArray, values));
   attributes.emplace(
       "dtype",
       DataTypeAttribute::get(ctx, ::phi::DataType::INT64));
@@ -1058,12 +1037,12 @@ inline ::pir::Value MaterializePdIntArrayInput(
       PlaceAttribute::get(ctx, ::phi::CPUPlace()));
   return InsertPdGenerator(
       builder,
-      "pd_op.full_int_array",
+      "pd_op.assign_value",
       std::move(attributes),
       ::pir::DenseTensorType::get(
           ctx,
           ::pir::Int64Type::get(ctx),
-          ::phi::make_ddim({static_cast<int64_t>(values.size())})));
+          ::phi::make_ddim(shape)));
 }
 
 inline ::pir::Value MaterializePdScalarInput(
@@ -1133,8 +1112,6 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.conv3d") return 9;
   if (op_name == "pd_op.data") return 0;
   if (op_name == "pd_op.empty") return 0;
-  if (op_name == "pd_op.flash_attn") return 5;
-  if (op_name == "pd_op.full_int_array") return 0;
   if (op_name == "pd_op.full") return 0;
   if (op_name == "pd_op.gather_nd") return 2;
   if (op_name == "pd_op.gather") return 2;
@@ -1142,7 +1119,6 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.logical_and") return 2;
   if (op_name == "pd_op.logical_or") return 2;
   if (op_name == "pd_op.logical_xor") return 2;
-  if (op_name == "pd_op.memory_efficient_attention") return 8;
   if (op_name == "pd_op.pow") return 8;
   if (op_name == "pd_op.reduce_as") return 2;
   if (op_name == "pd_op.relu") return 5;
@@ -1204,8 +1180,6 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.quantize_linear") return 3;
   if (op_name == "pd_op.requantize_linear") return 5;
   if (op_name == "pd_op.dequantize_linear") return 3;
-  if (op_name == "pd_op.quantized_conv2d") return 7;
-  if (op_name == "pd_op.quantized_matmul") return 6;
   if (op_name == "pd_op.batch_norm") return 5;
   if (op_name == "pd_op.hard_sigmoid") return 5;
   if (op_name == "pd_op.hard_swish") return 5;
@@ -1213,11 +1187,8 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.scatter_nd") return 3;
   if (op_name == "pd_op.attention") return 4;
   if (op_name == "pd_op.swin_attention") return 5;
-  if (op_name == "pd_op.multi_head_matmul") return 2;
   if (op_name == "pd_op.rotary_embedding") return 3;
   if (op_name == "pd_op.yolo_decode") return 6;
-  if (op_name == "pd_op.dynamic_quantize_matmul") return 2;
-  if (op_name == "pd_op.matmul_integer") return 4;
   return 1;
 }
 
@@ -1235,6 +1206,10 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
                       ::pir::OperationArgument& argument,                 \
                       const Args&... args) {                               \
       BuildPdOperation(builder, argument, args...);                       \
+    }                                                                      \
+    void VerifySig() {                                                     \
+      if constexpr (std::string_view(op_name) == "assign_value")            \
+        VerifyAssignValue(*operation());                                   \
     }                                                                      \
     static void InferMeta(::phi::InferMetaContext* infer_meta) {}          \
     static std::vector<::pir::Type> InferMeta(                             \
@@ -1272,10 +1247,8 @@ PD_DEFINE_GENERIC_OP(Conv3dOp, "conv3d");
 PD_DEFINE_GENERIC_OP(DataOp, "data");
 PD_DEFINE_GENERIC_OP(EmptyOp, "empty");
 PD_DEFINE_GENERIC_OP(ExpOp, "exp");
-PD_DEFINE_GENERIC_OP(FlashAttnOp, "flash_attn");
 PD_DEFINE_GENERIC_OP(FlattenOp, "flatten");
 PD_DEFINE_GENERIC_OP(FlipOp, "flip");
-PD_DEFINE_GENERIC_OP(FullIntArrayOp, "full_int_array");
 PD_DEFINE_GENERIC_OP(FullOp, "full");
 PD_DEFINE_GENERIC_OP(FullWithTensorOp, "full_with_tensor");
 PD_DEFINE_GENERIC_OP(GatherNdOp, "gather_nd");
@@ -1285,7 +1258,6 @@ PD_DEFINE_GENERIC_OP(LogicalAndOp, "logical_and");
 PD_DEFINE_GENERIC_OP(LogicalOrOp, "logical_or");
 PD_DEFINE_GENERIC_OP(LogicalXorOp, "logical_xor");
 PD_DEFINE_GENERIC_OP(MaxOp, "max");
-PD_DEFINE_GENERIC_OP(MemoryEfficientAttentionOp, "memory_efficient_attention");
 PD_DEFINE_GENERIC_OP(PowOp, "pow");
 PD_DEFINE_GENERIC_OP(ProdOp, "prod");
 PD_DEFINE_GENERIC_OP(ReduceAsOp, "reduce_as");
@@ -1363,14 +1335,11 @@ PD_DEFINE_GENERIC_OP(ArangeOp, "arange");
 PD_DEFINE_GENERIC_OP(AssignOp, "assign");
 PD_DEFINE_GENERIC_OP(AssignValueOp, "assign_value");
 PD_DEFINE_GENERIC_OP(FeedOp, "feed");
-PD_DEFINE_GENERIC_OP(QkvUnpackMhaOp, "qkv_unpack_mha");
 PD_DEFINE_GENERIC_OP(Reshape_Op, "reshape_");
 PD_DEFINE_GENERIC_OP(ShareData_Op, "share_data_");
 PD_DEFINE_GENERIC_OP(QuantizeLinearOp, "quantize_linear");
 PD_DEFINE_GENERIC_OP(RequantizeLinearOp, "requantize_linear");
 PD_DEFINE_GENERIC_OP(DequantizeLinearOp, "dequantize_linear");
-PD_DEFINE_GENERIC_OP(QuantizedConv2dOp, "quantized_conv2d");
-PD_DEFINE_GENERIC_OP(QuantizedMatmulOp, "quantized_matmul");
 PD_DEFINE_GENERIC_OP(BatchNormOp, "batch_norm");
 PD_DEFINE_GENERIC_OP(HardSigmoidOp, "hard_sigmoid");
 PD_DEFINE_GENERIC_OP(HardSwishOp, "hard_swish");
@@ -1385,14 +1354,11 @@ PD_DEFINE_GENERIC_OP(ScatterNdOp, "scatter_nd");
 PD_DEFINE_GENERIC_OP(IsNanOp, "is_nan");
 PD_DEFINE_GENERIC_OP(AttentionOp, "attention");
 PD_DEFINE_GENERIC_OP(SwinAttentionOp, "swin_attention");
-PD_DEFINE_GENERIC_OP(MultiHeadMatmulOp, "multi_head_matmul");
 PD_DEFINE_GENERIC_OP(RotaryEmbeddingOp, "rotary_embedding");
 PD_DEFINE_GENERIC_OP(WindowPartitionOp, "window_partition");
 PD_DEFINE_GENERIC_OP(WindowReverseOp, "window_reverse");
 PD_DEFINE_GENERIC_OP(YoloDecodeOp, "yolo_decode");
 PD_DEFINE_GENERIC_OP(DynamicQuantizeLinearOp, "dynamic_quantize_linear");
-PD_DEFINE_GENERIC_OP(DynamicQuantizeMatmulOp, "dynamic_quantize_matmul");
-PD_DEFINE_GENERIC_OP(MatmulIntegerOp, "matmul_integer");
 
 #undef PD_DEFINE_GENERIC_OP
 
@@ -1425,10 +1391,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DataOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EmptyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExpOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlashAttnOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlattenOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlipOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullIntArrayOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullWithTensorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GatherNdOp)
@@ -1438,7 +1402,6 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalAndOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalOrOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalXorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaxOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MemoryEfficientAttentionOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PowOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ProdOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ReduceAsOp)
@@ -1516,14 +1479,11 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArangeOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignValueOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FeedOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::QkvUnpackMhaOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Reshape_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ShareData_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::QuantizeLinearOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RequantizeLinearOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DequantizeLinearOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::QuantizedConv2dOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::QuantizedMatmulOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BatchNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::HardSigmoidOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::HardSwishOp)
@@ -1538,14 +1498,11 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ScatterNdOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::IsNanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AttentionOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwinAttentionOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MultiHeadMatmulOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RotaryEmbeddingOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowPartitionOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowReverseOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::YoloDecodeOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeMatmulOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
 
 #define SPACEMIT_PD_OP_LIST(X) \
   X(AccuracyCheckOp) \
@@ -1566,10 +1523,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
   X(DataOp) \
   X(EmptyOp) \
   X(ExpOp) \
-  X(FlashAttnOp) \
   X(FlattenOp) \
   X(FlipOp) \
-  X(FullIntArrayOp) \
   X(FullOp) \
   X(FullWithTensorOp) \
   X(GatherNdOp) \
@@ -1579,7 +1534,6 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
   X(LogicalOrOp) \
   X(LogicalXorOp) \
   X(MaxOp) \
-  X(MemoryEfficientAttentionOp) \
   X(PowOp) \
   X(ProdOp) \
   X(ReduceAsOp) \
@@ -1657,14 +1611,11 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
   X(AssignOp) \
   X(AssignValueOp) \
   X(FeedOp) \
-  X(QkvUnpackMhaOp) \
   X(Reshape_Op) \
   X(ShareData_Op) \
   X(QuantizeLinearOp) \
   X(RequantizeLinearOp) \
   X(DequantizeLinearOp) \
-  X(QuantizedConv2dOp) \
-  X(QuantizedMatmulOp) \
   X(BatchNormOp) \
   X(HardSigmoidOp) \
   X(HardSwishOp) \
@@ -1679,11 +1630,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
   X(IsNanOp) \
   X(AttentionOp) \
   X(SwinAttentionOp) \
-  X(MultiHeadMatmulOp) \
   X(RotaryEmbeddingOp) \
   X(WindowPartitionOp) \
   X(WindowReverseOp) \
   X(YoloDecodeOp) \
-  X(DynamicQuantizeLinearOp) \
-  X(DynamicQuantizeMatmulOp) \
-  X(MatmulIntegerOp)
+  X(DynamicQuantizeLinearOp)

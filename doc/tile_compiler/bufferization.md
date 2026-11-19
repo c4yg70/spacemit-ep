@@ -279,10 +279,9 @@ Init 调用依赖校验仍按实际 lowered statement 的完成顺序；常量�
 
 ## EmitC 生成单元的文件划分
 
-一个 region 的 EmitC 单元落成**三个文件**：一个头文件加两份源文件。它们写在该次编译
-自己的目录 `<stem>.d/` 下——不能平铺：头文件按 region 命名，而 region id 是 subgraph 的
-**模型** hash，同一个模型的多个 region 共享同一个 id、内容却不同，平铺时两个 region 会写
-同一个头文件路径，其中一个就会拿着另一个的声明去编译。
+一个 region 的 EmitC 产物包含一个头文件和两份源文件，写入该次编译的 `<stem>.d/` 目录。
+ORT 在后端合法化前按各 fused subgraph 计算内容指纹，作为 region id 和生成符号的后缀。
+临时文件路径还包含进程 ID 和编译序号，使内容相同的 region 或并行编译的执行器各自使用独立目录。
 
 - `<hex>.h` 装载两份源文件共享的全部定义：kernel 声明、`cinn_min`/`cinn_max`、
   `kSpinePackPadZero`、`kSpineFillVal_*`。两份源都 include 它；头里唯一的**定义**是那两组
@@ -319,10 +318,10 @@ ABI 戳放在 Forward 源里而不是共享头里：它必须在 loader 打开�
 
 ## EmitC runtime context 与内存所有权
 
-宿主与生成代码共同 include `spine_compiler_runtime_context.h`，使用公共的
+宿主与生成代码共同 include `spacemit_epc_core.h`，使用公共的
 `mlir::speir::SpineCompilerRuntimeContext`（ABI 1）；类型不属于 region namespace。
-同一个头文件也是 `SpineDType` / `SpineMemref` 与 `SpineTemp` /
-`MakeSpineUnaryConfig` 的唯一出处，生成源只 include、不再复述这些定义。
+`SpineTemp` 和 `MakeSpineUnaryConfig` 由共享 context 头提供。
+整算子描述符 `DLTensor` 来自 `spacemit_ep_core.h` 引用的 DLPack 头。
 每个 region dispatch 仍持有独立 context 和 `internal_executor`。
 `constant_buffer`、`intermediate_buffer` 是 `void**` 连续指针表，对应的 `int64_t`
 `constant_buffer_count`、`intermediate_buffer_count` 表示视图槽位数，不表示字节数或初始化状态。
@@ -404,7 +403,7 @@ ConcatSplit、YoloV8Block 和预处理输出测试覆盖 FP32、FP16、QDQ int8�
 ## Whole operator 边界
 
 [Whole operator](operator_call.md) 保留完整输入/输出 view，使用 bufferization 的实际
-base offset 和 stride 构造字节步长 descriptor。其输出可以接受已规划的非连续布局，
+base 字节偏移和 stride 构造 `DLTensor`，其 stride 以元素为单位。其输出可以接受已规划的非连续布局，
 lowering 必须验证输出元素无重叠且不覆盖输入；不能套用普通 tile 的容量或 halo 推断。
 
 ## Group execution and synchronization

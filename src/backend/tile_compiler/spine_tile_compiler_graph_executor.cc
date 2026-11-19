@@ -11,57 +11,56 @@
 
 namespace spacemit::backend {
 using core::SpineDims;
-using core::SpineDType;
 using framework::SpineGraph;
 
 namespace {
-::pir::Type ToPirType(::spacemit::core::SpineDType dtype, ::pir::IrContext * context) {
-    switch (dtype) {
-        case ::spacemit::core::SpineDType::kFloat16:
+::pir::Type ToPirType(DLDataType dtype, ::pir::IrContext * context) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat16):
             return ::pir::Float16Type::get(context);
-        case ::spacemit::core::SpineDType::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             return ::pir::Float32Type::get(context);
-        case ::spacemit::core::SpineDType::kFloat64:
+        case core::DTypeKey(core::dtype::kFloat64):
             return ::pir::Float64Type::get(context);
-        case ::spacemit::core::SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return ::pir::Int8Type::get(context);
-        case ::spacemit::core::SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return ::pir::UInt8Type::get(context);
-        case ::spacemit::core::SpineDType::kInt16:
+        case core::DTypeKey(core::dtype::kInt16):
             return ::pir::Int16Type::get(context);
-        case ::spacemit::core::SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return ::pir::Int32Type::get(context);
-        case ::spacemit::core::SpineDType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             return ::pir::Int64Type::get(context);
         default:
-            SPINE_THROW_EX("Unsupported TileCompiler tensor dtype {0}", static_cast<int>(dtype));
+            SPINE_THROW_EX("Unsupported TileCompiler tensor dtype {0}", core::DTypeName(dtype));
     }
 }
 
-::spacemit::core::SpineDType ToSpineType(::pir::Type dtype) {
+DLDataType ToSpineType(::pir::Type dtype) {
     if (dtype.isa<::pir::Float16Type>()) {
-        return ::spacemit::core::SpineDType::kFloat16;
+        return core::dtype::kFloat16;
     }
     if (dtype.isa<::pir::Float32Type>()) {
-        return ::spacemit::core::SpineDType::kFloat32;
+        return core::dtype::kFloat32;
     }
     if (dtype.isa<::pir::Float64Type>()) {
-        return ::spacemit::core::SpineDType::kFloat64;
+        return core::dtype::kFloat64;
     }
     if (dtype.isa<::pir::Int8Type>()) {
-        return ::spacemit::core::SpineDType::kInt8;
+        return core::dtype::kInt8;
     }
     if (dtype.isa<::pir::UInt8Type>()) {
-        return ::spacemit::core::SpineDType::kUInt8;
+        return core::dtype::kUInt8;
     }
     if (dtype.isa<::pir::Int16Type>()) {
-        return ::spacemit::core::SpineDType::kInt16;
+        return core::dtype::kInt16;
     }
     if (dtype.isa<::pir::Int32Type>()) {
-        return ::spacemit::core::SpineDType::kInt32;
+        return core::dtype::kInt32;
     }
     if (dtype.isa<::pir::Int64Type>()) {
-        return ::spacemit::core::SpineDType::kInt64;
+        return core::dtype::kInt64;
     }
     SPINE_THROW_EX("Unsupported TileCompiler PIR output dtype");
 }
@@ -77,9 +76,10 @@ const std::unordered_set<std::string> kScalarParameterOps = {
     std::vector<int64_t> key;
     for (const auto & input : inputs) {
         SPINE_EXPECT(input.tensor != nullptr, "TileCompiler input {0} is not bound", input.name);
-        key.push_back(static_cast<int64_t>(input.tensor->tensor_info.data_type));
-        key.push_back(static_cast<int64_t>(input.tensor->tensor_info.shape.size()));
-        key.insert(key.end(), input.tensor->tensor_info.shape.begin(), input.tensor->tensor_info.shape.end());
+        const auto & info = input.tensor->Info();
+        key.push_back(core::DTypeKey(info.dtype));
+        key.push_back(static_cast<int64_t>(info.shape.size()));
+        key.insert(key.end(), info.shape.begin(), info.shape.end());
     }
     return key;
 }
@@ -123,10 +123,10 @@ void SpineTileCompilerGraphExecutor::CompileProgram() {
         SPINE_EXPECT(type, "TileCompiler initializer has no dense type");
         const auto * payload = session_->imported.quantization_context.Find(value);
         SPINE_EXPECT(payload, "TileCompiler initializer has no immutable payload");
-        auto tensor = std::make_shared<framework::SpineGraphTensor>(
+        auto tensor = std::make_shared<framework::SpineGraphIOTensor>(
             framework::SpineTensorInfo(ToSpineType(type.dtype()), ::common::vectorize<int64_t>(type.dims())),
             const_cast<uint8_t *>(payload->data()));
-        SPINE_EXPECT(tensor->tensor_info.GetMemSize() == static_cast<int64_t>(payload->size()),
+        SPINE_EXPECT(tensor->Info().GetMemSize() == static_cast<int64_t>(payload->size()),
                      "TileCompiler constant payload mismatch");
         const auto name = i < session_->imported.initializer_names.size() ? session_->imported.initializer_names[i] :
                                                                             "folded_" + std::to_string(i);
@@ -200,9 +200,9 @@ void SpineTileCompilerGraphExecutor::InferShape() {
                  "TileCompiler input value count mismatch");
     for (size_t i = 0; i < session_->runtime_inputs.size(); ++i) {
         auto &       input = session_->runtime_inputs[i];
-        const auto & info  = input.tensor->tensor_info;
+        const auto & info  = input.tensor->Info();
         session_->imported.inputs[i].set_type(
-            ::pir::DenseTensorType::get(context, ToPirType(info.data_type, context), ::common::make_ddim(info.shape)));
+            ::pir::DenseTensorType::get(context, ToPirType(info.dtype, context), ::common::make_ddim(info.shape)));
     }
     cinn::tile_compiler::RunPassesInferShape(session_->imported.program.get());
 

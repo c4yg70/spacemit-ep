@@ -11,8 +11,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <QuantMode quant_mode_v>
 void ConcatLastAxisViaTCM(SpineConcatTCMImpl<quant_mode_v> * dispatch,
@@ -136,8 +134,8 @@ void SpineConcatTCMImpl<quant_mode_v>::Dispatch(SpineDefaultLegacyGraphExecutor 
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if constexpr (quant_mode_v == QuantMode::QDQRequant) {
-        switch (operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type) {
-            case SpineDType::kInt8:
+        switch (core::DTypeKey(operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype)) {
+            case core::DTypeKey(core::dtype::kInt8):
                 memcpy_quantize_kernel_function =
                     mlir::speir::spekernel::get_spe_memcpy_quantize_function(core_info_u64, typeid(int8_t));
                 tcm_concat_function_ =
@@ -173,7 +171,7 @@ bool SpineConcatTCMImpl<quant_mode_v>::Support(SpineDefaultLegacyGraphExecutor &
     }
 
     const int64_t output_byte_size =
-        ::spacemit::core::SpineDTypeToBytes(operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type);
+        ::spacemit::core::DTypeBytes(operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype);
     if (output_byte_size != 1) {
         return false;
     }

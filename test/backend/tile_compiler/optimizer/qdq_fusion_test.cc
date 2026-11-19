@@ -11,8 +11,8 @@ void AddEncoding(SpineGraphTestBuilder & builder,
                  const std::string &     name,
                  float                   scale,
                  int8_t                  zero) {
-    builder.AddInitializer(name + "_scale", { 1 }, SpineDType::kFloat32);
-    builder.AddInitializer(name + "_zero", { 1 }, SpineDType::kInt8);
+    builder.AddInitializer(name + "_scale", { 1 }, core::dtype::kFloat32);
+    builder.AddInitializer(name + "_zero", { 1 }, core::dtype::kInt8);
     data[name + "_scale"] = Bytes<float>({ scale });
     data[name + "_zero"]  = Bytes<int8_t>({ zero });
 }
@@ -30,8 +30,8 @@ TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNor
          { int(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16), int(ONNX_NAMESPACE::TensorProto_DataType_DOUBLE) }) {
         SpineGraphTestBuilder builder("qdq_precision");
         InitializerData       data;
-        builder.AddInput("x", { 2, 7 }, SpineDType::kFloat16);
-        builder.AddOutput("y", { 2, 7 }, SpineDType::kInt8);
+        builder.AddInput("x", { 2, 7 }, core::dtype::kFloat16);
+        builder.AddOutput("y", { 2, 7 }, core::dtype::kInt8);
         AddEncoding(builder, data, "out", .125f, 3);
         auto & node = builder.AddNode("quantize", "QuantizeLinear", { "x", "out_scale", "out_zero" }, { "y" });
         node.SetSinceVersion(23);
@@ -44,21 +44,21 @@ TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNor
 // Arithmetic and storage are separate: omitted/zero ONNX23 precision uses
 // the scale dtype; an explicit override survives import as independent metadata.
 TEST(OptimizerQdqImport, ResolvesDivisionPrecisionWithoutOverwritingPirComputationMode) {
-    for (const auto scale_type : { SpineDType::kFloat16, SpineDType::kFloat32 }) {
+    for (const auto scale_type : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
         for (const int version : { 0, 19, 21, 23 }) {
             for (const int precision : { -1, 0, int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT),
                                          int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) }) {
                 if (version < 23 && precision > 0) {
                     continue;  // The attribute did not exist in that schema.
                 }
-                SCOPED_TRACE(::testing::Message() << int(scale_type) << ":" << version << ":" << precision);
+                SCOPED_TRACE(::testing::Message() << core::DTypeName(scale_type) << ":" << version << ":" << precision);
                 SpineGraphTestBuilder builder("qdq_division_import");
                 InitializerData       data;
-                builder.AddInput("x", { 2, 7 }, version >= 19 && version < 23 ? scale_type : SpineDType::kFloat32);
-                builder.AddOutput("y", { 2, 7 }, SpineDType::kInt8);
+                builder.AddInput("x", { 2, 7 }, version >= 19 && version < 23 ? scale_type : core::dtype::kFloat32);
+                builder.AddOutput("y", { 2, 7 }, core::dtype::kInt8);
                 builder.AddInitializer("s", {}, scale_type);
-                builder.AddInitializer("z", {}, SpineDType::kInt8);
-                data["s"] = scale_type == SpineDType::kFloat16 ?
+                builder.AddInitializer("z", {}, core::dtype::kInt8);
+                data["s"] = scale_type == core::dtype::kFloat16 ?
                                 Bytes<phi::dtype::float16>({ phi::dtype::float16(.1f) }) :
                                 Bytes<float>({ .1f });
                 data["z"] = Bytes<int8_t>({ 0 });
@@ -73,12 +73,12 @@ TEST(OptimizerQdqImport, ResolvesDivisionPrecisionWithoutOverwritingPirComputati
                 ASSERT_EQ(op->name(), "pd_op.quantize_linear");
                 EXPECT_FALSE(op->HasAttribute("precision"));
                 const bool legacy =
-                    precision <= 0 && (version < 19 || (version < 23 && scale_type == SpineDType::kFloat32));
+                    precision <= 0 && (version < 19 || (version < 23 && scale_type == core::dtype::kFloat32));
                 if (legacy) {
                     EXPECT_FALSE(op->HasAttribute("quantize_dtype"));
                 } else {
                     const bool half = precision > 0 ? precision == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 :
-                                                      scale_type == SpineDType::kFloat16;
+                                                      scale_type == core::dtype::kFloat16;
                     EXPECT_EQ(op->attribute<pir::StrAttribute>("quantize_dtype").AsString(),
                               half ? "float16" : "float32");
                 }
@@ -91,8 +91,8 @@ TEST(OptimizerQdqImport, DequantizeDefaultOutputTypeMustMatchScaleButExplicitOve
     for (const int output_dtype : { 0, int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) }) {
         SpineGraphTestBuilder builder("dq_output_type");
         InitializerData       data;
-        builder.AddInput("x", { 2, 7 }, SpineDType::kInt8);
-        builder.AddOutput("y", { 2, 7 }, SpineDType::kFloat16);
+        builder.AddInput("x", { 2, 7 }, core::dtype::kInt8);
+        builder.AddOutput("y", { 2, 7 }, core::dtype::kFloat16);
         AddEncoding(builder, data, "in", .125f, 0);
         auto & dq = builder.AddNode("dq", "DequantizeLinear", { "x", "in_scale", "in_zero" }, { "y" });
         dq.SetSinceVersion(23);
@@ -112,12 +112,12 @@ TEST(OptimizerQdqFusion, ExplicitDivisionOnlyFusesIntoSupportingDefaultPointwise
         for (const bool native : { false, true }) {
             SpineGraphTestBuilder builder("quantize_division_consumer");
             InitializerData       data;
-            builder.AddInput("x", { 2, 7 }, SpineDType::kInt8);
-            builder.AddTensor("xr", { 2, 7 }, SpineDType::kFloat32);
+            builder.AddInput("x", { 2, 7 }, core::dtype::kInt8);
+            builder.AddTensor("xr", { 2, 7 }, core::dtype::kFloat32);
             const bool      reduce = std::string(kind) == "ReduceMean", binary = std::string(kind) == "Add";
             const SpineDims shape = reduce ? SpineDims{ 2, 1 } : SpineDims{ 2, 7 };
-            builder.AddTensor("real", shape, SpineDType::kFloat32);
-            builder.AddOutput("y", shape, SpineDType::kInt8);
+            builder.AddTensor("real", shape, core::dtype::kFloat32);
+            builder.AddOutput("y", shape, core::dtype::kInt8);
             AddEncoding(builder, data, "in", .125f, 0);
             AddEncoding(builder, data, "out", .125f, 0);
             builder.AddNode("dq", "DequantizeLinear", { "x", "in_scale", "in_zero" }, { "xr" });
@@ -148,12 +148,12 @@ TEST(OptimizerQdqFusion, DefaultPointwiseConsumesProvenanceWithoutLosingObserved
         SCOPED_TRACE(kind);
         SpineGraphTestBuilder builder("default_pointwise_provenance");
         InitializerData       data;
-        builder.AddInput("x", { 2, 7 }, SpineDType::kInt8);
+        builder.AddInput("x", { 2, 7 }, core::dtype::kInt8);
         AddEncoding(builder, data, "input", .125f, -3);
         AddEncoding(builder, data, "output", .0625f, 7);
-        builder.AddTensor("decoded", { 2, 7 }, SpineDType::kFloat32);
-        builder.AddTensor("real", { 2, 7 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 2, 7 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 2, 7 }, core::dtype::kFloat32);
+        builder.AddTensor("real", { 2, 7 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 7 }, core::dtype::kInt8);
         builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
         auto & node = builder.AddNode("pointwise", kind, { "decoded" }, { "real" });
         node.AddAttribute("source_name", std::string("pointwise"));
@@ -198,15 +198,15 @@ TEST(OptimizerQdqFusion, DefaultPointwiseKeepsUnsupportedBoundariesAndSharedCons
         SCOPED_TRACE(mode);
         SpineGraphTestBuilder builder("default_pointwise_boundary");
         InitializerData       data;
-        builder.AddInput("x", { 3, 5 }, SpineDType::kInt8);
+        builder.AddInput("x", { 3, 5 }, core::dtype::kInt8);
         AddEncoding(builder, data, "input", .125f, 3);
         AddEncoding(builder, data, "output", mode == 1 ? 1.0e-40f : .0625f, -7);
         if (mode == 0) {
-            builder.AddInput("runtime_scale", { 1 }, SpineDType::kFloat32);
+            builder.AddInput("runtime_scale", { 1 }, core::dtype::kFloat32);
         }
-        builder.AddTensor("decoded", { 3, 5 }, SpineDType::kFloat32);
-        builder.AddTensor("real", { 3, 5 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 3, 5 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 3, 5 }, core::dtype::kFloat32);
+        builder.AddTensor("real", { 3, 5 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 3, 5 }, core::dtype::kInt8);
         builder.AddNode("decode", "DequantizeLinear",
                         { "x", mode == 0 ? "runtime_scale" : "input_scale", "input_zero" }, { "decoded" });
         builder.AddNode("pointwise", "Sigmoid", { "decoded" }, { "real" });
@@ -293,18 +293,18 @@ TEST(OptimizerQdqFusion, BackendPointwiseCapabilitiesAreIndependent) {
             SCOPED_TRACE(std::string(test.onnx) + (use_default ? " Default" : " TileCompiler"));
             SpineGraphTestBuilder builder("backend_pointwise_qdq");
             InitializerData       data;
-            builder.AddInput("x", { 2, 7 }, SpineDType::kInt8);
+            builder.AddInput("x", { 2, 7 }, core::dtype::kInt8);
             AddEncoding(builder, data, "input", .125f, -3);
             AddEncoding(builder, data, "output", test.output_scale, 7);
-            builder.AddTensor("decoded", { 2, 7 }, SpineDType::kFloat32);
-            builder.AddTensor("real", { 2, 7 }, SpineDType::kFloat32);
-            builder.AddOutput("y", { 2, 7 }, SpineDType::kInt8);
+            builder.AddTensor("decoded", { 2, 7 }, core::dtype::kFloat32);
+            builder.AddTensor("real", { 2, 7 }, core::dtype::kFloat32);
+            builder.AddOutput("y", { 2, 7 }, core::dtype::kInt8);
             builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
             std::vector<std::string> operands{ "decoded" };
             if (test.binary) {
-                builder.AddInput("rhs", { 2, 7 }, SpineDType::kInt8);
+                builder.AddInput("rhs", { 2, 7 }, core::dtype::kInt8);
                 AddEncoding(builder, data, "rhs", .25f, 5);
-                builder.AddTensor("rhs_real", { 2, 7 }, SpineDType::kFloat32);
+                builder.AddTensor("rhs_real", { 2, 7 }, core::dtype::kFloat32);
                 builder.AddNode("rhs_decode", "DequantizeLinear", { "rhs", "rhs_scale", "rhs_zero" }, { "rhs_real" });
                 operands.push_back("rhs_real");
             }
@@ -339,12 +339,12 @@ TEST(OptimizerQdqFusion, BackendPointwiseCapabilitiesAreIndependent) {
 TEST(OptimizerQdqFusion, UnarySwishConsumesIntegerBoundaryAndPreparedEncoding) {
     SpineGraphTestBuilder builder("optimizer_quantized_swish");
     InitializerData       data;
-    builder.AddInput("x", { 2, 3 }, SpineDType::kInt8);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kInt8);
     AddEncoding(builder, data, "input", .5f, 3);
     AddEncoding(builder, data, "output", .25f, -127);
-    builder.AddTensor("decoded", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddTensor("swish", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kInt8);
+    builder.AddTensor("decoded", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("swish", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kInt8);
     builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
     builder.AddNode("swish", "Swish", { "decoded" }, { "swish" });
     builder.AddNode("encode", "QuantizeLinear", { "swish", "output_scale", "output_zero" }, { "y" });
@@ -368,16 +368,16 @@ TEST(OptimizerQdqFusion, UnarySwishConsumesIntegerBoundaryAndPreparedEncoding) {
 TEST(OptimizerQdqFusion, ConstantBoundClipHasFiveEncodingOperandsAndRealAttributes) {
     SpineGraphTestBuilder builder("optimizer_quantized_clip");
     InitializerData       data;
-    builder.AddInput("x", { 2, 3 }, SpineDType::kInt8);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kInt8);
     AddEncoding(builder, data, "input", .5f, -2);
     AddEncoding(builder, data, "output", 1.0f, 3);
-    builder.AddInitializer("minimum", {}, SpineDType::kFloat32);
-    builder.AddInitializer("maximum", { 1 }, SpineDType::kFloat32);
+    builder.AddInitializer("minimum", {}, core::dtype::kFloat32);
+    builder.AddInitializer("maximum", { 1 }, core::dtype::kFloat32);
     data["minimum"] = Bytes<float>({ -.5f });
     data["maximum"] = Bytes<float>({ 1.5f });
-    builder.AddTensor("decoded", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddTensor("clipped", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kInt8);
+    builder.AddTensor("decoded", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("clipped", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kInt8);
     builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
     auto & clip_node = builder.AddNode("clip", "Clip", { "decoded", "minimum", "maximum" }, { "clipped" });
     clip_node.AddAttribute("min", -10.0f);
@@ -404,14 +404,14 @@ TEST(OptimizerQdqFusion, OptionalClipBoundsPreserveAnObservedSharedDecode) {
         SCOPED_TRACE(mode);
         SpineGraphTestBuilder builder("optimizer_optional_clip_bounds");
         InitializerData       data;
-        builder.AddInput("x", { 2, 3 }, SpineDType::kInt8);
+        builder.AddInput("x", { 2, 3 }, core::dtype::kInt8);
         AddEncoding(builder, data, "input", .5f, -2);
         AddEncoding(builder, data, "output", 1.0f, 3);
-        builder.AddInitializer("bound", {}, SpineDType::kFloat32);
+        builder.AddInitializer("bound", {}, core::dtype::kFloat32);
         data["bound"] = Bytes<float>({ mode == 0 ? -.5f : 1.5f });
-        builder.AddTensor("decoded", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddTensor("clipped", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 2, 3 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddTensor("clipped", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 3 }, core::dtype::kInt8);
         builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
         auto & clip_node = builder.AddNode("clip", "Clip",
                                            mode == 0 ? std::vector<std::string>{ "decoded", "bound" } :
@@ -445,18 +445,18 @@ TEST(OptimizerQdqFusion, ClipRejectsUnsafeReachableConversionAndDynamicBounds) {
         SCOPED_TRACE(dynamic);
         SpineGraphTestBuilder builder("optimizer_unsupported_clip");
         InitializerData       data;
-        builder.AddInput("x", { 2, 3 }, SpineDType::kInt8);
+        builder.AddInput("x", { 2, 3 }, core::dtype::kInt8);
         AddEncoding(builder, data, "input", .5f, 0);
         AddEncoding(builder, data, "output", 1.0f, 3);
         if (dynamic) {
-            builder.AddInput("minimum", {}, SpineDType::kFloat32);
+            builder.AddInput("minimum", {}, core::dtype::kFloat32);
         } else {
-            builder.AddInitializer("minimum", {}, SpineDType::kFloat32);
+            builder.AddInitializer("minimum", {}, core::dtype::kFloat32);
             data["minimum"] = Bytes<float>({ 1.0e30f });
         }
-        builder.AddTensor("decoded", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddTensor("clipped", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 2, 3 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddTensor("clipped", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 3 }, core::dtype::kInt8);
         builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
         builder.AddNode("clip", "Clip", { "decoded", "minimum" }, { "clipped" });
         builder.AddNode("encode", "QuantizeLinear", { "clipped", "output_scale", "output_zero" }, { "y" });
@@ -473,15 +473,15 @@ TEST(OptimizerQdqFusion, BroadcastBinaryRetainsIndependentOperandEncodings) {
             SCOPED_TRACE(::testing::Message() << kind << " output zero=" << int(output_zero));
             SpineGraphTestBuilder builder("optimizer_quantized_broadcast_add");
             InitializerData       data;
-            builder.AddInput("lhs", { 2, 3 }, SpineDType::kInt8);
-            builder.AddInput("rhs", { 1, 3 }, SpineDType::kInt8);
+            builder.AddInput("lhs", { 2, 3 }, core::dtype::kInt8);
+            builder.AddInput("rhs", { 1, 3 }, core::dtype::kInt8);
             AddEncoding(builder, data, "lhs", .5f, 3);
             AddEncoding(builder, data, "rhs", .25f, -2);
             AddEncoding(builder, data, "output", .125f, output_zero);
-            builder.AddTensor("left", { 2, 3 }, SpineDType::kFloat32);
-            builder.AddTensor("right", { 1, 3 }, SpineDType::kFloat32);
-            builder.AddTensor("sum", { 2, 3 }, SpineDType::kFloat32);
-            builder.AddOutput("y", { 2, 3 }, SpineDType::kInt8);
+            builder.AddTensor("left", { 2, 3 }, core::dtype::kFloat32);
+            builder.AddTensor("right", { 1, 3 }, core::dtype::kFloat32);
+            builder.AddTensor("sum", { 2, 3 }, core::dtype::kFloat32);
+            builder.AddOutput("y", { 2, 3 }, core::dtype::kInt8);
             builder.AddNode("decode_left", "DequantizeLinear", { "lhs", "lhs_scale", "lhs_zero" }, { "left" });
             builder.AddNode("decode_right", "DequantizeLinear", { "rhs", "rhs_scale", "rhs_zero" }, { "right" });
             builder.AddNode("binary", kind, { "left", "right" }, { "sum" });
@@ -517,7 +517,7 @@ struct RealOutputConvGraph {
     std::string           algorithm, pack;
 
     RealOutputConvGraph(int        rank,
-                        SpineDType dtype,
+                        DLDataType dtype,
                         int64_t    groups             = 1,
                         bool       symbolic           = false,
                         bool       per_channel_weight = true) {
@@ -531,12 +531,12 @@ struct RealOutputConvGraph {
         weight_shape.insert(weight_shape.end(), rank, 3);
         const auto caps = DefaultTestCapabilities();
         const bool direct =
-            dtype == SpineDType::kFloat32 && ((rank == 1 && caps.HasIme2() && caps.VlenBits() == 1024) ||
-                                              (rank == 2 && caps.HasIme1() && caps.VlenBits() == 256));
+            dtype == core::dtype::kFloat32 && ((rank == 1 && caps.HasIme2() && caps.VlenBits() == 1024) ||
+                                               (rank == 2 && caps.HasIme1() && caps.VlenBits() == 256));
         algorithm = "pd_op.conv" + std::to_string(rank) + (direct ? "d_direct" : "d_im2col_mmt4d");
         pack      = "pd_op.conv" + std::to_string(rank) + (direct ? "d_direct_pack_weight" : "d_mmt4d_pack_weight");
-        builder.AddInput("x", input_shape, SpineDType::kInt8);
-        builder.AddInitializer("w", weight_shape, SpineDType::kInt8);
+        builder.AddInput("x", input_shape, core::dtype::kInt8);
+        builder.AddInitializer("w", weight_shape, core::dtype::kInt8);
         int64_t count = 1;
         for (auto extent : weight_shape) {
             count *= extent;
@@ -548,8 +548,8 @@ struct RealOutputConvGraph {
         data["w"] = Bytes(weight);
         AddEncoding(builder, data, "x", .25f, 3);
         const int64_t parameters = per_channel_weight ? weight_shape[0] : 1;
-        builder.AddInitializer("w_scale", { parameters }, SpineDType::kFloat32);
-        builder.AddInitializer("w_zero", { parameters }, SpineDType::kInt8);
+        builder.AddInitializer("w_scale", { parameters }, core::dtype::kFloat32);
+        builder.AddInitializer("w_zero", { parameters }, core::dtype::kInt8);
         std::vector<float> scales(parameters);
         for (size_t i = 0; i < scales.size(); ++i) {
             scales[i] = .125f * (1 + i % 4);
@@ -566,12 +566,12 @@ struct RealOutputConvGraph {
     }
 };
 
-void ExpectRealOutputConv(const OptimizedGraph & optimized, pir::Operation * conv, SpineDType dtype) {
+void ExpectRealOutputConv(const OptimizedGraph & optimized, pir::Operation * conv, DLDataType dtype) {
     ASSERT_EQ(conv->num_operands(), 9u);
     EXPECT_EQ(conv->attribute<pir::StrAttribute>("precision").AsString(), "int8");
     EXPECT_TRUE(pir::ValueDtype(conv->operand_source(0)).isa<pir::Int8Type>());
     EXPECT_TRUE(pir::ValueDtype(conv->operand_source(1)).isa<pir::Int8Type>());
-    if (dtype == SpineDType::kFloat16) {
+    if (dtype == core::dtype::kFloat16) {
         EXPECT_TRUE(pir::ValueDtype(conv->result(0)).isa<pir::Float16Type>());
     } else {
         EXPECT_TRUE(pir::ValueDtype(conv->result(0)).isa<pir::Float32Type>());
@@ -597,7 +597,7 @@ void ExpectRealOutputConv(const OptimizedGraph & optimized, pir::Operation * con
 
 struct RealOutputConvCase {
     int        rank;
-    SpineDType dtype;
+    DLDataType dtype;
 };
 
 class OptimizerRealOutputConvQdq : public ::testing::TestWithParam<RealOutputConvCase> {};
@@ -622,27 +622,27 @@ TEST_P(OptimizerRealOutputConvQdq, SharedPipelineUsesIntegerDenseWithUnencodedRe
 
 INSTANTIATE_TEST_SUITE_P(AllRanks,
                          OptimizerRealOutputConvQdq,
-                         ::testing::Values(RealOutputConvCase{ 1, SpineDType::kFloat32 },
-                                           RealOutputConvCase{ 1, SpineDType::kFloat16 },
-                                           RealOutputConvCase{ 2, SpineDType::kFloat32 },
-                                           RealOutputConvCase{ 2, SpineDType::kFloat16 },
-                                           RealOutputConvCase{ 3, SpineDType::kFloat32 },
-                                           RealOutputConvCase{ 3, SpineDType::kFloat16 }),
+                         ::testing::Values(RealOutputConvCase{ 1, core::dtype::kFloat32 },
+                                           RealOutputConvCase{ 1, core::dtype::kFloat16 },
+                                           RealOutputConvCase{ 2, core::dtype::kFloat32 },
+                                           RealOutputConvCase{ 2, core::dtype::kFloat16 },
+                                           RealOutputConvCase{ 3, core::dtype::kFloat32 },
+                                           RealOutputConvCase{ 3, core::dtype::kFloat16 }),
                          [](const ::testing::TestParamInfo<RealOutputConvCase> & info) {
                              return "Conv" + std::to_string(info.param.rank) + "D_" +
-                                    (info.param.dtype == SpineDType::kFloat16 ? "F16" : "DefaultF32");
+                                    (info.param.dtype == core::dtype::kFloat16 ? "F16" : "DefaultF32");
                          });
 }  // namespace
 
 TEST(OptimizerQdqFusion, RealOutputConvPreservesExportedDecodeAndSharedResult) {
-    RealOutputConvGraph source(2, SpineDType::kFloat32);
-    source.builder.AddOutput("negative", source.output_shape, SpineDType::kFloat32);
+    RealOutputConvGraph source(2, core::dtype::kFloat32);
+    source.builder.AddOutput("negative", source.output_shape, core::dtype::kFloat32);
     source.builder.AddNode("negate", "Neg", { "y" }, { "negative" });
     source.builder.MarkOutput("x_real");
     OptimizedGraph optimized(source.builder.Build(), source.data);
     const auto     convs = optimized.Forward(source.algorithm);
     ASSERT_EQ(convs.size(), 1u);
-    ExpectRealOutputConv(optimized, convs[0], SpineDType::kFloat32);
+    ExpectRealOutputConv(optimized, convs[0], core::dtype::kFloat32);
     const auto neg = optimized.Forward("pd_op.neg"), dq = optimized.Forward("pd_op.dequantize_linear");
     ASSERT_EQ(neg.size(), 1u);
     ASSERT_EQ(dq.size(), 1u);
@@ -655,12 +655,12 @@ TEST(OptimizerQdqFusion, RealOutputConvPreservesExportedDecodeAndSharedResult) {
 }
 
 TEST(OptimizerQdqFusion, RealOutputConvKeepsSymbolicActivationAndGroupedWeightContract) {
-    RealOutputConvGraph source(3, SpineDType::kFloat32, 2, true);
+    RealOutputConvGraph source(3, core::dtype::kFloat32, 2, true);
     OptimizedGraph      optimized(source.builder.Build(), source.data);
     const auto          convs = optimized.Forward(source.algorithm);
     ASSERT_EQ(convs.size(), 1u);
     auto * conv = convs[0];
-    ExpectRealOutputConv(optimized, conv, SpineDType::kFloat32);
+    ExpectRealOutputConv(optimized, conv, core::dtype::kFloat32);
     EXPECT_EQ(pir::IntAttr(conv, "group"), 2);
     EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), source.weight_shape);
     const auto dims = pir::ValueDims(conv->result(0));
@@ -674,7 +674,7 @@ TEST(OptimizerQdqFusion, RealOutputConvKeepsSymbolicActivationAndGroupedWeightCo
 }
 
 TEST(OptimizerQdqFusion, AsymmetricScalarWeightEncodingRetainsRealComputation) {
-    RealOutputConvGraph source(2, SpineDType::kFloat32, 1, false, false);
+    RealOutputConvGraph source(2, core::dtype::kFloat32, 1, false, false);
     source.data["w_zero"] = Bytes<int8_t>({ 2 });
     OptimizedGraph optimized(source.builder.Build(), source.data);
     const auto     convs = optimized.Forward("pd_op.conv2d_im2col_mmt4d");
@@ -687,9 +687,9 @@ TEST(OptimizerQdqFusion, AsymmetricScalarWeightEncodingRetainsRealComputation) {
 }
 
 TEST(OptimizerQdqFusion, ObservedConvWithOutputQRetainsItsRealBoundary) {
-    RealOutputConvGraph source(2, SpineDType::kFloat32);
+    RealOutputConvGraph source(2, core::dtype::kFloat32);
     AddEncoding(source.builder, source.data, "output", .25f, 0);
-    source.builder.AddOutput("encoded", source.output_shape, SpineDType::kInt8);
+    source.builder.AddOutput("encoded", source.output_shape, core::dtype::kInt8);
     source.builder.AddNode("encode", "QuantizeLinear", { "y", "output_scale", "output_zero" }, { "encoded" });
     OptimizedGraph optimized(source.builder.Build(), source.data);
     const auto     convs = optimized.Forward("pd_op.conv2d_im2col_mmt4d"),
@@ -710,17 +710,17 @@ TEST(OptimizerQdqFusion, PropagatedClipEncodingKeepsConvAndDepthwiseQuantized) {
         SpineGraphTestBuilder builder("conv_clip_quantize_order");
         InitializerData       data;
         const SpineDims       shape{ 1, 7, 7, 16 }, weights{ 16, 16 / groups, 3, 3 };
-        builder.AddInput("x", shape, SpineDType::kInt8);
-        builder.AddInitializer("w", weights, SpineDType::kInt8);
+        builder.AddInput("x", shape, core::dtype::kInt8);
+        builder.AddInitializer("w", weights, core::dtype::kInt8);
         data["w"] = Bytes(std::vector<int8_t>(16 * 16 / groups * 9, 1));
         AddEncoding(builder, data, "input", .25f, -3);
         AddEncoding(builder, data, "weight", .125f, 0);
         AddEncoding(builder, data, "output", .0625f, -127);
-        builder.AddTensor("decoded", shape, SpineDType::kFloat32);
-        builder.AddTensor("weight_real", weights, SpineDType::kFloat32);
-        builder.AddTensor("conv", shape, SpineDType::kFloat32);
-        builder.AddTensor("clip", shape, SpineDType::kFloat32);
-        builder.AddOutput("y", shape, SpineDType::kInt8);
+        builder.AddTensor("decoded", shape, core::dtype::kFloat32);
+        builder.AddTensor("weight_real", weights, core::dtype::kFloat32);
+        builder.AddTensor("conv", shape, core::dtype::kFloat32);
+        builder.AddTensor("clip", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
         builder.AddNode("dq", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
         builder.AddNode("weight_dq", "DequantizeLinear", { "w", "weight_scale", "weight_zero" }, { "weight_real" });
         auto & conv = builder.AddNode("conv", "Conv", { "decoded", "weight_real" }, { "conv" });
@@ -760,21 +760,21 @@ TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBound
             for (auto extent : weight) {
                 count *= extent;
             }
-            builder.AddInput("x", input, SpineDType::kInt8);
-            builder.AddInitializer("w", weight, SpineDType::kInt8);
-            builder.AddInitializer("b", { 6 }, SpineDType::kFloat32);
-            builder.AddInitializer("ws", { 3 }, SpineDType::kFloat32);
-            builder.AddInitializer("wz", { 3 }, SpineDType::kInt8);
+            builder.AddInput("x", input, core::dtype::kInt8);
+            builder.AddInitializer("w", weight, core::dtype::kInt8);
+            builder.AddInitializer("b", { 6 }, core::dtype::kFloat32);
+            builder.AddInitializer("ws", { 3 }, core::dtype::kFloat32);
+            builder.AddInitializer("wz", { 3 }, core::dtype::kInt8);
             data["w"]  = Bytes(std::vector<int8_t>(count, 2));
             data["b"]  = Bytes(std::vector<float>(6, .25f));
             data["ws"] = Bytes<float>({ .0625f, .125f, .25f });
             data["wz"] = Bytes(std::vector<int8_t>(3, weight_zero));
             AddEncoding(builder, data, "input", .125f, 7);
             AddEncoding(builder, data, "output", .25f, -11);
-            builder.AddTensor("xr", input, SpineDType::kFloat32);
-            builder.AddTensor("wr", weight, SpineDType::kFloat32);
-            builder.AddTensor("yr", output, SpineDType::kFloat32);
-            builder.AddOutput("y", output, SpineDType::kInt8);
+            builder.AddTensor("xr", input, core::dtype::kFloat32);
+            builder.AddTensor("wr", weight, core::dtype::kFloat32);
+            builder.AddTensor("yr", output, core::dtype::kFloat32);
+            builder.AddOutput("y", output, core::dtype::kInt8);
             builder.AddNode("xdq", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "xr" });
             builder.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" }).AddAttribute("axis", -rank - 1);
             auto & conv     = builder.AddNode("conv", "ConvTranspose", { "xr", "wr", "b" }, { "yr" });
@@ -820,9 +820,9 @@ TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBound
             input.front() = output.front() = 1;
             input.back() = weight.front() = 4;
             output.back() = weight[1] = 3;
-            builder.AddInput("x", input, SpineDType::kFloat32);
-            builder.AddInitializer("w", weight, SpineDType::kFloat32);
-            builder.AddOutput("y", output, SpineDType::kFloat32);
+            builder.AddInput("x", input, core::dtype::kFloat32);
+            builder.AddInitializer("w", weight, core::dtype::kFloat32);
+            builder.AddOutput("y", output, core::dtype::kFloat32);
             auto & node     = builder.AddNode("conv", "ConvTranspose", { "x", "w" }, { "y" });
             node.OpDomain() = framework::kMSInternalNHWCDomain;
             node.AddAttribute("pads", SpineDims(2 * rank, pad));

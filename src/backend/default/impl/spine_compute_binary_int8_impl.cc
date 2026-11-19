@@ -11,15 +11,15 @@ namespace sk = mlir::speir::spekernel;
 
 class SpineBinaryInt8Dispatch final : public ComputeDispatch {
   public:
-    SpineBinaryInt8Dispatch(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output,
-                            const NativeKernelOptions &     options) :
+    SpineBinaryInt8Dispatch(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output,
+                            const NativeKernelOptions &          options) :
         kind_(item.OpType()),
         arch_(options.arch),
         compute_dtype_(detail::PointwiseComputeDtype(item)),
         quantize_dtype_(detail::QuantizeDivisionDtype(item)),
-        compute_bytes_(core::SpineDTypeToBytes(compute_dtype_)),
+        compute_bytes_(core::DTypeBytes(compute_dtype_)),
         encoding_specs_(inputs),
         prelu_(kind_ == "pd_op.prelu") {
         ValidateBinaryGeometry(item, inputs, output);
@@ -41,14 +41,14 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
             SPINE_THROW_INVALID_ARGUMENT("no SPE INT8 binary kernel for {}", kind_);
         }
         // Native integer arithmetic cannot elide the source FP16 DQ/op roundings.
-        if (compute_dtype_ == core::SpineDType::kFloat32 && quantize_dtype_ == core::SpineDType::kUndefined &&
+        if (compute_dtype_ == core::dtype::kFloat32 && quantize_dtype_ == core::dtype::kUndefined &&
             detail::NativePointwiseEncodingSupported(item, encoding_)) {
             function_ = detail::SelectBinaryInt8_2D(arch_, op);
         }
         if (!function_) {
             floating_ = detail::SelectBinary2D(arch_, compute_dtype_, op);
-            decode_   = detail::SelectDequantize2D(arch_, core::SpineDType::kInt8, compute_dtype_);
-            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::SpineDType::kInt8, quantize_dtype_);
+            decode_   = detail::SelectDequantize2D(arch_, core::dtype::kInt8, compute_dtype_);
+            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::dtype::kInt8, quantize_dtype_);
         }
         Schedule(inputs[0], inputs[1], output, options);
     }
@@ -57,10 +57,10 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         ValidateBinaryGeometry(item, inputs, output);
         if (inputs.size() != encoding_specs_.size() || item.OpType() != kind_ || options.arch != arch_ ||
             detail::PointwiseComputeDtype(item) != compute_dtype_ ||
@@ -83,12 +83,12 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         Schedule(inputs[0], inputs[1], output, options);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         int64_t begin = detail::PartitionStart(schedule_.Count(), worker_id, worker_num),
@@ -102,11 +102,11 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         void * storage = function_ ? nullptr : scratch_.Storage(workspace, worker_id, context);
         if (!bindings_validated_) {
             detail::ValidateElementwiseAlias(detail::BufferData(inputs[0]), lhs_layout_, output, output_layout_,
-                                             core::SpineDType::kInt8);
+                                             core::dtype::kInt8);
         }
         if (!bindings_validated_) {
             detail::ValidateElementwiseAlias(detail::BufferData(inputs[1]), rhs_layout_, output, output_layout_,
-                                             core::SpineDType::kInt8);
+                                             core::dtype::kInt8);
         }
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end, function_ ? INT64_MAX : scratch_.Capacity());
@@ -137,13 +137,12 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
     }
 
   private:
-    void Schedule(const TensorSpec &          lhs,
-                  const TensorSpec &          rhs,
-                  const TensorSpec &          output,
+    void Schedule(const SpineTensorInfo &     lhs,
+                  const SpineTensorInfo &     rhs,
+                  const SpineTensorInfo &     output,
                   const NativeKernelOptions & options) {
         detail::ValidateOptions(options);
-        if (lhs.dtype != core::SpineDType::kInt8 || rhs.dtype != core::SpineDType::kInt8 ||
-            output.dtype != core::SpineDType::kInt8) {
+        if (lhs.dtype != core::dtype::kInt8 || rhs.dtype != core::dtype::kInt8 || output.dtype != core::dtype::kInt8) {
             SPINE_THROW_INVALID_ARGUMENT("INT8 binary dispatch dtype mismatch");
         }
         TensorBytes(lhs);
@@ -162,10 +161,10 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
     std::string                     kind_;
     uint64_t                        arch_;
-    const core::SpineDType          compute_dtype_;
-    const core::SpineDType          quantize_dtype_;
+    const DLDataType                compute_dtype_;
+    const DLDataType                quantize_dtype_;
     const int64_t                   compute_bytes_;
-    std::vector<TensorSpec>         encoding_specs_;
+    std::vector<SpineTensorInfo>    encoding_specs_;
     detail::PointwiseEncoding       encoding_;
     detail::BinaryInt8_2DFunction   function_{ nullptr };
     detail::Binary2DFunction        floating_{ nullptr };
@@ -178,10 +177,10 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateInt8BinaryDispatch(const OperatorItem &            item,
-                                                          const std::vector<TensorSpec> & inputs,
-                                                          const TensorSpec &              output,
-                                                          const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateInt8BinaryDispatch(const OperatorItem &                 item,
+                                                          const std::vector<SpineTensorInfo> & inputs,
+                                                          const SpineTensorInfo &              output,
+                                                          const NativeKernelOptions &          options) {
     return std::make_unique<SpineBinaryInt8Dispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

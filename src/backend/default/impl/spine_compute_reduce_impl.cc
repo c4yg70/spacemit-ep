@@ -58,35 +58,33 @@ template <typename T> Kernel SelectRows(uint64_t arch, const std::string & kind)
 
 class ReductionDispatch final : public ComputeDispatch {
   public:
-    ReductionDispatch(const OperatorItem &            item,
-                      const std::vector<TensorSpec> & inputs,
-                      const TensorSpec &              output,
-                      const NativeKernelOptions &     options) :
+    ReductionDispatch(const OperatorItem &                 item,
+                      const std::vector<SpineTensorInfo> & inputs,
+                      const SpineTensorInfo &              output,
+                      const NativeKernelOptions &          options) :
         kind_(item.OpType()),
         dtype_(output.dtype),
         arch_(options.arch),
         axes_(item.GetIntsAttribute("axis")),
         keep_(item.GetBoolAttribute("keepdim", false)) {
         SPINE_EXPECT(kind_ == "pd_op.mean" || kind_ == "pd_op.max" || kind_ == "pd_op.sum", "unknown reduction kind");
-        SPINE_EXPECT(dtype_ == core::SpineDType::kFloat32 || dtype_ == core::SpineDType::kFloat16 ||
-                         dtype_ == core::SpineDType::kInt8,
+        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 || dtype_ == core::dtype::kInt8,
                      "unsupported reduction dtype");
-        if (dtype_ == core::SpineDType::kInt8) {
+        if (dtype_ == core::dtype::kInt8) {
             if (kind_ == "pd_op.max") {
                 direct_ = gathered_ = SelectRows<int8_t>(arch_, kind_);
             } else {
                 ValidateDataSlots(item, 5);
                 for (size_t slot = 1; slot < 5; ++slot) {
-                    SPINE_EXPECT(
-                        item.IsConstantInput(slot) && item.GetInput(slot).base &&
-                            inputs[slot].dtype == (slot % 2 ? core::SpineDType::kFloat32 : core::SpineDType::kInt8) &&
-                            (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }),
-                        "INT8 reduction requires immutable scalar encodings");
+                    SPINE_EXPECT(item.IsConstantInput(slot) && item.GetInput(slot).data &&
+                                     inputs[slot].dtype == (slot % 2 ? core::dtype::kFloat32 : core::dtype::kInt8) &&
+                                     (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }),
+                                 "INT8 reduction requires immutable scalar encodings");
                 }
-                input_scale_  = *static_cast<const float *>(item.GetInput(1).base);
-                output_scale_ = *static_cast<const float *>(item.GetInput(3).base);
-                input_zero_   = *static_cast<const int8_t *>(item.GetInput(2).base);
-                output_zero_  = *static_cast<const int8_t *>(item.GetInput(4).base);
+                input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
+                output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
+                input_zero_   = *static_cast<const int8_t *>(item.GetInput(2).data);
+                output_zero_  = *static_cast<const int8_t *>(item.GetInput(4).data);
                 SPINE_EXPECT(std::isfinite(input_scale_) && input_scale_ > 0 && std::isfinite(output_scale_) &&
                                  output_scale_ > 0,
                              "INT8 reduction requires positive finite scales");
@@ -113,14 +111,14 @@ class ReductionDispatch final : public ComputeDispatch {
                 }
             }
         } else {
-            direct_   = dtype_ == core::SpineDType::kFloat32 ? SelectRows<float>(arch_, kind_) :
-                                                               SelectRows<_spe_fp16_>(arch_, kind_);
+            direct_   = dtype_ == core::dtype::kFloat32 ? SelectRows<float>(arch_, kind_) :
+                                                          SelectRows<_spe_fp16_>(arch_, kind_);
             gathered_ = SelectRows<float>(arch_, kind_);
         }
         copy_ = sk::get_spe_memcpy_function(arch_);
-        if (dtype_ == core::SpineDType::kFloat16) {
-            decode_ = detail::SelectCast2D(arch_, dtype_, core::SpineDType::kFloat32);
-            encode_ = detail::SelectCast2D(arch_, core::SpineDType::kFloat32, dtype_);
+        if (dtype_ == core::dtype::kFloat16) {
+            decode_ = detail::SelectCast2D(arch_, dtype_, core::dtype::kFloat32);
+            encode_ = detail::SelectCast2D(arch_, core::dtype::kFloat32, dtype_);
         }
         neutral_.parameters.MinMaxClip.f_min_value = -std::numeric_limits<float>::infinity();
         neutral_.parameters.MinMaxClip.f_max_value = std::numeric_limits<float>::infinity();
@@ -128,14 +126,14 @@ class ReductionDispatch final : public ComputeDispatch {
         ReDispatch(item, inputs, output, options);
     }
 
-    std::string_view Name() const override { return dtype_ == core::SpineDType::kInt8 ? "reduce_int8" : "reduce"; }
+    std::string_view Name() const override { return dtype_ == core::dtype::kInt8 ? "reduce_int8" : "reduce"; }
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, quantized_ ? 5 : 1);
         SPINE_EXPECT(output.dtype == dtype_ && inputs[0].dtype == dtype_ && options.arch == arch_ &&
@@ -180,7 +178,7 @@ class ReductionDispatch final : public ComputeDispatch {
                 expected.push_back(input_.shape[axis]);
             }
         }
-        SPINE_EXPECT(dtype_ != core::SpineDType::kInt8 || reduction_count_ <= INT64_MAX / 255,
+        SPINE_EXPECT(dtype_ != core::dtype::kInt8 || reduction_count_ <= INT64_MAX / 255,
                      "INT8 reduction sum overflows int64");
         SPINE_EXPECT(output.shape == expected, "reduction output shape mismatch");
         workers_   = options.workers;
@@ -200,17 +198,17 @@ class ReductionDispatch final : public ComputeDispatch {
                 inner_ = detail::Multiply(inner_, input_.shape[axis]);
             }
         }
-        worker_bytes_ = affine_ || !output_.count ?
-                            0 :
-                            detail::Align(detail::Multiply(reduction_count_,
-                                                           dtype_ == core::SpineDType::kInt8 ? 1 : sizeof(float)));
+        worker_bytes_ =
+            affine_ || !output_.count ?
+                0 :
+                detail::Align(detail::Multiply(reduction_count_, dtype_ == core::dtype::kInt8 ? 1 : sizeof(float)));
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
              spert::Context *) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         auto * input  = detail::BufferData(inputs[0]);
@@ -257,7 +255,7 @@ class ReductionDispatch final : public ComputeDispatch {
                     offset += (coordinate % input_.shape[axis]) * input_.strides[axis];
                     coordinate /= input_.shape[axis];
                 }
-                if (dtype_ == core::SpineDType::kInt8) {
+                if (dtype_ == core::dtype::kInt8) {
                     copy_(scratch + index, static_cast<const uint8_t *>(input) + offset, 1);
                 } else if (decode_) {
                     decode_(input, offset, input_.element_bytes, scratch, index * sizeof(float), sizeof(float), 1, 1);
@@ -265,7 +263,7 @@ class ReductionDispatch final : public ComputeDispatch {
                     copy_(scratch + index * sizeof(float), static_cast<const uint8_t *>(input) + offset, sizeof(float));
                 }
             }
-            if (dtype_ == core::SpineDType::kInt8) {
+            if (dtype_ == core::dtype::kInt8) {
                 if (quantized_) {
                     quantized_(scratch, 0, { 1, 1 }, output, output_.Offset(position), { 1, 1 }, reduction_count_, 1, 0,
                                input_scale_, input_zero_, output_scale_, output_zero_, nullptr);
@@ -298,7 +296,7 @@ class ReductionDispatch final : public ComputeDispatch {
     }
 
     std::string                 kind_;
-    core::SpineDType            dtype_;
+    DLDataType                  dtype_;
     uint64_t                    arch_;
     core::SpineDims             axes_, logical_strides_;
     bool                        keep_, affine_{ false };
@@ -315,10 +313,10 @@ class ReductionDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateReduceDispatch(const OperatorItem &            item,
-                                                      const std::vector<TensorSpec> & inputs,
-                                                      const TensorSpec &              output,
-                                                      const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateReduceDispatch(const OperatorItem &                 item,
+                                                      const std::vector<SpineTensorInfo> & inputs,
+                                                      const SpineTensorInfo &              output,
+                                                      const NativeKernelOptions &          options) {
     return std::make_unique<ReductionDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

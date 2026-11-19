@@ -190,12 +190,12 @@ TEST_P(OperatorPool, PreservesSpatialReductionAndPaddingThroughExecutor) {
     builder.AddOutput("y", output_shape, dtype);
     std::string input_name = "x", output_name = "y";
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, { 1 }, { kInputScale });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, { 1 }, { kInputZero });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, { 1 }, { output_scale });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { static_cast<double>(output_zero) });
-        builder.AddTensor("x_real", shape, DType::kFloat32);
-        builder.AddTensor("y_real", output_shape, DType::kFloat32);
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, { 1 }, { kInputScale });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, { 1 }, { kInputZero });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, { 1 }, { output_scale });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, { 1 }, { static_cast<double>(output_zero) });
+        builder.AddTensor("x_real", shape, core::dtype::kFloat32);
+        builder.AddTensor("y_real", output_shape, core::dtype::kFloat32);
         builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
         input_name  = "x_real";
         output_name = "y_real";
@@ -285,7 +285,8 @@ TEST(OperatorPoolDynamic, RedispatchesLocalRanksWithNewSpatialAndChannelExtents)
             auto         expected = PoolReference(test, Values(inputs[frame].at("x")));
             expected              = Values(MakeTensor(dtype, OutputShape(test), expected));
             ExpectTensorNear(outputs[frame].at("y"), dtype, OutputShape(test), expected,
-                             dtype == DType::kFloat16 ? 2e-3 : 1e-5, dtype == DType::kFloat16 ? 2e-3 : 1e-4);
+                             dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5,
+                             dtype == core::dtype::kFloat16 ? 2e-3 : 1e-4);
         }
     }
 }

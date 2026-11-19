@@ -11,8 +11,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 template <bool with_skip, bool is_nc_layout>
@@ -168,8 +166,8 @@ template <bool with_skip>
 void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                              SpineOperator *                   operator_impl_raw) {
     auto * operator_impl = static_cast<SpineLayerNormOperator<with_skip> *>(operator_impl_raw);
-    auto   input_type    = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto   output_type   = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
+    auto   input_type    = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto   output_type   = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
     simplified_          = operator_impl->Simlified();
     epsilon              = operator_impl->Epsilon();
     is_quantized         = operator_impl->IsStaticQuantized();
@@ -177,8 +175,8 @@ void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & s
     if (is_quantized) {
         auto * internal_input = subgraph_executor.GetMemory(operator_impl->GetNode()->Input(0));
         SPINE_EXPECT(internal_input, "internal LayerNormalization input is missing for QDQ fusion");
-        auto internal_type = internal_input->tensor_info.data_type;
-        SPINE_EXPECT(!with_skip && !simplified_ && internal_type == SpineDType::kFloat32,
+        auto internal_type = internal_input->tensor_info.dtype;
+        SPINE_EXPECT(!with_skip && !simplified_ && internal_type == core::dtype::kFloat32,
                      "quantized LayerNormalization only supports non-skip float32 LayerNormalization");
 
         auto & input_tensor_pkg  = operator_impl->GetInputTensor(0);
@@ -188,13 +186,13 @@ void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & s
 
         SPINE_EXPECT(input_tensor_pkg.per_tensor && output_tensor_pkg.per_tensor,
                      "quantized LayerNormalization only supports per-tensor QDQ");
-        SPINE_EXPECT(gamma_tensor_pkg.tensor && gamma_tensor_pkg.tensor->tensor_info.data_type == internal_type,
+        SPINE_EXPECT(gamma_tensor_pkg.tensor && gamma_tensor_pkg.tensor->tensor_info.dtype == internal_type,
                      "LayerNormalization gamma type must match dequantized activation type");
-        SPINE_EXPECT(!beta_tensor_pkg.tensor || beta_tensor_pkg.tensor->tensor_info.data_type == internal_type,
+        SPINE_EXPECT(!beta_tensor_pkg.tensor || beta_tensor_pkg.tensor->tensor_info.dtype == internal_type,
                      "LayerNormalization beta type must match dequantized activation type");
 
-        input_byte_size        = ::spacemit::core::SpineDTypeToBytes(input_type);
-        output_byte_size       = ::spacemit::core::SpineDTypeToBytes(output_type);
+        input_byte_size        = ::spacemit::core::DTypeBytes(input_type);
+        output_byte_size       = ::spacemit::core::DTypeBytes(output_type);
         internal_byte_size     = sizeof(float);
         input_scale            = input_tensor_pkg.scale_value;
         output_scale           = output_tensor_pkg.scale_value;
@@ -204,20 +202,20 @@ void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & s
         output_zp_byte_size    = output_byte_size;
 
         const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
-        if (input_type == SpineDType::kUInt8) {
+        if (input_type == core::dtype::kUInt8) {
             dq_kernel_function =
                 mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(uint8_t), typeid(float));
-        } else if (input_type == SpineDType::kInt8) {
+        } else if (input_type == core::dtype::kInt8) {
             dq_kernel_function =
                 mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(int8_t), typeid(float));
         } else {
             throw std::invalid_argument("unsupport quantized LayerNormalization input type");
         }
 
-        if (output_type == SpineDType::kUInt8) {
+        if (output_type == core::dtype::kUInt8) {
             q_kernel_function =
                 mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(uint8_t));
-        } else if (output_type == SpineDType::kInt8) {
+        } else if (output_type == core::dtype::kInt8) {
             q_kernel_function =
                 mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(int8_t));
         } else {
@@ -228,12 +226,12 @@ void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & s
         return;
     }
 
-    input_byte_size    = ::spacemit::core::SpineDTypeToBytes(input_type);
+    input_byte_size    = ::spacemit::core::DTypeBytes(input_type);
     output_byte_size   = input_byte_size;
     internal_byte_size = input_byte_size;
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
-    if (input_type == SpineDType::kFloat32) {
+    if (input_type == core::dtype::kFloat32) {
         if constexpr (with_skip) {
             skip_kernel_function =
                 mlir::speir::spekernel::get_spe_skip_layernorm_function(core_info_u64, typeid(float), simplified_);
@@ -243,7 +241,7 @@ void SpineLayerNormImpl<with_skip>::Dispatch(SpineDefaultLegacyGraphExecutor & s
             nc_kernel_function =
                 mlir::speir::spekernel::get_spe_layernorm_nc_function(core_info_u64, typeid(float), simplified_);
         }
-    } else if (input_type == SpineDType::kFloat16) {
+    } else if (input_type == core::dtype::kFloat16) {
         if constexpr (with_skip) {
             skip_kernel_function =
                 mlir::speir::spekernel::get_spe_skip_layernorm_function(core_info_u64, typeid(_spe_fp16_), simplified_);

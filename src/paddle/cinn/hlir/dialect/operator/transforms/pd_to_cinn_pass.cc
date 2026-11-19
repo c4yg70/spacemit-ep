@@ -14,11 +14,17 @@
 
 #include "paddle/cinn/hlir/dialect/operator/transforms/pd_to_cinn_pass.h"
 
+#include <algorithm>
+#include <limits>
+#include <numeric>
+#include <optional>
+
 #include "paddle/cinn/hlir/dialect/operator/ir/cinn_op.h"
 #include "paddle/cinn/hlir/dialect/operator/ir/manual_op.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/group_merge/op_with_group_merge_util.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/refresh_combine_pattern.h"
 #include "paddle/cinn/hlir/framework/pir/utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/utils/utils.h"
 #include "paddle/fluid_meta/pir/drr/include/drr_pattern_base.h"
@@ -36,25 +42,23 @@ namespace cinn {
 namespace dialect {
 namespace ir {
 using CompatibleInfo = cinn::hlir::framework::pir::CompatibleInfo;
-using paddle::dialect::FullIntArrayOp;
 using paddle::dialect::FullOp;
 using ::pir::CastDefinedTo;
 using ::pir::IsDefinedBy;
 
 namespace {
 
-template <typename T = int> std::vector<T> GetVectorFromIntArrayAttribute(const pir::ArrayAttribute & array_attr) {
-    const auto & vector_attr = array_attr.AsVector();
-
-    std::vector<T> result;
-    if (vector_attr.size() > 0) {
-        PADDLE_ENFORCE_EQ(vector_attr[0].isa<::pir::Int64Attribute>(), true,
-                          ::common::errors::Unimplemented("the 0th elementwise MUST be ir::Int64Attribute"));
-        for (size_t i = 0; i < vector_attr.size(); ++i) {
-            result.push_back(vector_attr[i].dyn_cast<::pir::Int64Attribute>().data());
-        }
+std::optional<std::vector<int64_t>> ReadIntegerOperand(const ::pir::Operation * op, uint32_t slot) {
+    if (slot >= op->num_operands()) {
+        return std::nullopt;
     }
-    return result;
+    return paddle::dialect::ReadAssignValueIntegers(op->operand_source(slot));
+}
+
+bool FitsCinnInt32(const std::vector<int64_t> & values) {
+    return std::all_of(values.begin(), values.end(), [](int64_t value) {
+        return value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max();
+    });
 }
 
 template <typename OpT>
@@ -76,15 +80,11 @@ class SumOpPattern : public pir::OpRewritePattern<paddle::dialect::SumOp> {
 
     bool Match(paddle::dialect::SumOp op) const override {
         const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1);
+        return !is_denied && ReadIntegerOperand(op, 1).has_value();
     }
 
     void Rewrite(paddle::dialect::SumOp op, pir::PatternRewriter & rewriter) const override {
-        const FullIntArrayOp axes_full_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-
-        // get attribute value from full_int_array op
-        const std::vector<int64_t> axis =
-            GetVectorFromIntArrayAttribute<int64_t>(axes_full_op.attribute("value").dyn_cast<pir::ArrayAttribute>());
+        const auto   axis    = ReadIntegerOperand(op, 1).value();
         const bool   keepdim = op.attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();
         const auto & dtype   = op.attribute("dtype").dyn_cast<paddle::dialect::DataTypeAttribute>().data();
 
@@ -102,9 +102,6 @@ class SumOpPattern : public pir::OpRewritePattern<paddle::dialect::SumOp> {
 
         rewriter.ReplaceAllUsesWith(op.result(0), cinn_reduce.result(0));
         rewriter.EraseOp(op);
-        if (axes_full_op->use_empty()) {
-            rewriter.EraseOp(axes_full_op);
-        }
     }
 };
 
@@ -115,23 +112,16 @@ class ReduceMinMaxOpPattern : public pir::OpRewritePattern<SOURCE_OP> {
 
     bool Match(SOURCE_OP op) const override {
         const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1);
+        return !is_denied && ReadIntegerOperand(op, 1).has_value();
     }
 
     void Rewrite(SOURCE_OP op, pir::PatternRewriter & rewriter) const override {
-        const FullIntArrayOp axes_full_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-
-        // get attribute value from full_int_array op
-        const std::vector<int64_t> axis = GetVectorFromIntArrayAttribute<int64_t>(
-            axes_full_op.attribute("value").template dyn_cast<pir::ArrayAttribute>());
+        const auto axis = ReadIntegerOperand(op, 1).value();
         const bool keepdim = op.attribute("keepdim").template dyn_cast<::pir::BoolAttribute>().data();
 
         auto cinn_reduce = rewriter.Build<TARGET_OP>(op->operand_source(0), axis, keepdim);
         rewriter.ReplaceAllUsesWith(op.result(0), cinn_reduce.result(0));
         rewriter.EraseOp(op);
-        if (axes_full_op->use_empty()) {
-            rewriter.EraseOp(axes_full_op);
-        }
     }
 };
 
@@ -179,15 +169,11 @@ class ProdOpPattern : public pir::OpRewritePattern<paddle::dialect::ProdOp> {
 
     bool Match(paddle::dialect::ProdOp op) const override {
         const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1);
+        return !is_denied && ReadIntegerOperand(op, 1).has_value();
     }
 
     void Rewrite(paddle::dialect::ProdOp op, pir::PatternRewriter & rewriter) const override {
-        const FullIntArrayOp axes_full_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-
-        // get attribute value from full_int_array op
-        const std::vector<int64_t> axis =
-            GetVectorFromIntArrayAttribute<int64_t>(axes_full_op.attribute("value").dyn_cast<pir::ArrayAttribute>());
+        const auto axis       = ReadIntegerOperand(op, 1).value();
         const bool keepdim    = op.attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();
         const bool reduce_all = op.attribute("reduce_all").dyn_cast<::pir::BoolAttribute>().data();
 
@@ -195,9 +181,6 @@ class ProdOpPattern : public pir::OpRewritePattern<paddle::dialect::ProdOp> {
             rewriter.Build<cinn::dialect::ReduceProdOp>(op->operand_source(0), axis, keepdim, reduce_all);
         rewriter.ReplaceAllUsesWith(op.result(0), cinn_reduce.result(0));
         rewriter.EraseOp(op);
-        if (axes_full_op->use_empty()) {
-            rewriter.EraseOp(axes_full_op);
-        }
     }
 };
 
@@ -260,52 +243,31 @@ class ReshapeOpPattern : public pir::OpRewritePattern<paddle::dialect::ReshapeOp
   public:
     using pir::OpRewritePattern<paddle::dialect::ReshapeOp>::OpRewritePattern;
 
-    bool Match(paddle::dialect::ReshapeOp op) const override {
-        const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1) && CanUseStaticOutputShape(op);
-    }
-
-    void Rewrite(paddle::dialect::ReshapeOp op, pir::PatternRewriter & rewriter) const override {
-        std::vector<int64_t> vec_out_shape = GetOutputShape(op);
-        std::vector<int32_t> vec_int32_shape(vec_out_shape.begin(), vec_out_shape.end());
-
-        ReplaceWithCinnReshapeOp(op, rewriter, vec_int32_shape);
+    bool MatchAndRewrite(paddle::dialect::ReshapeOp op, pir::PatternRewriter & rewriter) const override {
+        if (CompatibleInfo::IsDeniedForCinn(*op.operation())) {
+            return false;
+        }
+        auto output_shape = ReadIntegerOperand(op, 1);
+        if (!output_shape) {
+            return false;
+        }
+        const auto input_shape = op.operand_source(0).type().cast<paddle::dialect::DenseTensorType>().dims();
+        for (size_t i = 0; i < output_shape->size(); ++i) {
+            auto & extent = (*output_shape)[i];
+            if (extent == 0) {
+                if (i >= static_cast<size_t>(input_shape.size())) {
+                    return false;
+                }
+                extent = input_shape[i];
+            }
+        }
+        if (!FitsCinnInt32(*output_shape) || std::count_if(output_shape->begin(), output_shape->end(),
+                                                        [](int64_t extent) { return extent < 0; }) > 1) {
+            return false;
+        }
+        ReplaceWithCinnReshapeOp(op, rewriter, std::vector<int>(output_shape->begin(), output_shape->end()));
         rewriter.EraseOp(op);
-    }
-
-  private:
-    std::vector<int64_t> GetOutputShape(paddle::dialect::ReshapeOp op) const {
-        const FullIntArrayOp scale_full_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-
-        auto out_shape_attr = scale_full_op.attribute("value").dyn_cast<pir::ArrayAttribute>().AsVector();
-        std::vector<int64_t> attr_out_shape = cinn::dialect::ir::GetVectorAttr(scale_full_op, "value");
-
-        std::vector<int64_t> in_shape =
-            phi::vectorize(op.operand_source(0).type().dyn_cast<paddle::dialect::DenseTensorType>().dims());
-
-        std::vector<int64_t> output_shape;
-        for (size_t i = 0; i < attr_out_shape.size(); ++i) {
-            if (attr_out_shape[i] == 0) {
-                output_shape.push_back(in_shape[i]);
-            } else {
-                output_shape.push_back(attr_out_shape[i]);
-            }
-        }
-
-        return output_shape;
-    }
-
-    bool CanUseStaticOutputShape(paddle::dialect::ReshapeOp op) const {
-        std::vector<int64_t> output_shape = GetOutputShape(op);
-
-        int negative_count = 0;
-        for (auto & d : output_shape) {
-            if (d < 0) {
-                negative_count++;
-            }
-        }
-
-        return negative_count <= 1;
+        return true;
     }
 };
 
@@ -365,20 +327,20 @@ class SliceOpPattern : public pir::OpRewritePattern<paddle::dialect::SliceOp> {
     using pir::OpRewritePattern<paddle::dialect::SliceOp>::OpRewritePattern;
 
     bool Match(paddle::dialect::SliceOp op) const override {
-        const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1) && IsDefinedBy<FullIntArrayOp>(op, 2);
+        if (CompatibleInfo::IsDeniedForCinn(*op.operation())) {
+            return false;
+        }
+        const auto starts = ReadIntegerOperand(op, 1);
+        const auto ends   = ReadIntegerOperand(op, 2);
+        return starts && ends && FitsCinnInt32(*starts) && FitsCinnInt32(*ends);
     }
 
     void Rewrite(paddle::dialect::SliceOp op, pir::PatternRewriter & rewriter) const override {
-        const FullIntArrayOp start_gen_op  = CastDefinedTo<FullIntArrayOp>(op, 1);
-        const FullIntArrayOp end_gen_op    = CastDefinedTo<FullIntArrayOp>(op, 2);
-        // scale is generator by full op
-        // get attribute value from full op
-        auto                 start_vec     = cinn::dialect::ir::GetVectorAttr(start_gen_op, "value");
-        auto                 end_vec       = cinn::dialect::ir::GetVectorAttr(end_gen_op, "value");
-        auto                 axes          = cinn::dialect::ir::GetVectorAttr(op, "axes");
-        auto                 decrease_axis = cinn::dialect::ir::GetVectorAttr(op, "decrease_axis");
-        auto                 infer_flags   = cinn::dialect::ir::GetVectorAttr(op, "infer_flags");
+        auto start_vec     = ReadIntegerOperand(op, 1).value();
+        auto end_vec       = ReadIntegerOperand(op, 2).value();
+        auto axes          = cinn::dialect::ir::GetVectorAttr(op, "axes");
+        auto decrease_axis = cinn::dialect::ir::GetVectorAttr(op, "decrease_axis");
+        auto infer_flags   = cinn::dialect::ir::GetVectorAttr(op, "infer_flags");
 
         auto cinn_slice = rewriter.Build<cinn::dialect::SliceOp>(op->operand_source(0), axes, start_vec, end_vec,
                                                                  infer_flags, decrease_axis);
@@ -634,7 +596,8 @@ class SplitOpPattern : public pir::OpRewritePattern<paddle::dialect::SplitOp> {
             return true;
         };
 
-        return IsDefinedBy<FullIntArrayOp>(op, 1) && IsDefinedBy<FullOp>(op, 2) && OnlyUsedBySplitOrSlice() &&
+        return ReadIntegerOperand(op, 1).has_value() && op->num_operands() > 2 && IsDefinedBy<FullOp>(op, 2) &&
+               OnlyUsedBySplitOrSlice() &&
                CanInferNegative();
     }
 
@@ -680,16 +643,7 @@ class SplitOpPattern : public pir::OpRewritePattern<paddle::dialect::SplitOp> {
     }
 
     std::vector<int64_t> GetSections(paddle::dialect::SplitOp op) const {
-        std::vector<int64_t> result;
-        auto sections_gen_op = op->operand_source(1).defining_op()->dyn_cast<paddle::dialect::FullIntArrayOp>();
-        auto section_attr    = sections_gen_op.attribute<pir::ArrayAttribute>("value").AsVector();
-        if (section_attr.size() > 0) {
-            for (size_t i = 0; i < section_attr.size(); ++i) {
-                result.push_back(section_attr[i].dyn_cast<::pir::Int64Attribute>().data());
-            }
-        }
-
-        return result;
+        return ReadIntegerOperand(op, 1).value();
     }
 
     void ReplaceSplitSliceBySlice(paddle::dialect::SplitOp split,
@@ -698,7 +652,7 @@ class SplitOpPattern : public pir::OpRewritePattern<paddle::dialect::SplitOp> {
         const int                    axis         = GetAxis(split);
         const std::vector<int64_t> & sections     = UpdateSectionBySplitDim(GetSections(split), split, axis);
         const int                    index        = slice->attribute<::pir::Int32Attribute>("index").data();
-        int64_t                      start        = std::accumulate(sections.begin(), sections.begin() + index, 0);
+        int64_t                      start        = std::accumulate(sections.begin(), sections.begin() + index, int64_t{ 0 });
         int64_t                      end          = start + sections[index];
         auto                         paddle_slice = rewriter.Build<paddle::dialect::SliceOp>(
             split.x(), std::vector<int64_t>({ axis }), std::vector<int64_t>({ start }), std::vector<int64_t>({ end }),
@@ -811,21 +765,15 @@ class ExpandOpPattern : public pir::OpRewritePattern<paddle::dialect::ExpandOp> 
     using pir::OpRewritePattern<paddle::dialect::ExpandOp>::OpRewritePattern;
 
     bool Match(paddle::dialect::ExpandOp op) const override {
-        const bool is_denied = CompatibleInfo::IsDeniedForCinn(*op.operation());
-        return !is_denied && IsDefinedBy<FullIntArrayOp>(op, 1);
+        if (CompatibleInfo::IsDeniedForCinn(*op.operation())) {
+            return false;
+        }
+        const auto output_shape = ReadIntegerOperand(op, 1);
+        return output_shape && FitsCinnInt32(*output_shape);
     }
 
     void Rewrite(paddle::dialect::ExpandOp op, pir::PatternRewriter & rewriter) const override {
-        const FullIntArrayOp out_shape_gen_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-
-        auto section_attr = out_shape_gen_op.attribute("value").dyn_cast<pir::ArrayAttribute>().AsVector();
-
-        std::vector<int64_t> output_shape;
-        if (section_attr.size() > 0) {
-            for (size_t i = 0; i < section_attr.size(); ++i) {
-                output_shape.push_back(section_attr[i].dyn_cast<::pir::Int64Attribute>().data());
-            }
-        }
+        const auto output_shape = ReadIntegerOperand(op, 1).value();
 
         auto in_dim = op.operand_source(0).type().dyn_cast<paddle::dialect::DenseTensorType>().dims();
 
@@ -842,18 +790,11 @@ class ExpandOpPattern : public pir::OpRewritePattern<paddle::dialect::ExpandOp> 
 
 class UniformOpPattern : public paddle::drr::DrrPatternBase {
   public:
-    std::string name() const override { return "ProdOpPattern"; }
+    std::string name() const override { return "UniformOpPattern"; }
 
     void operator()(paddle::drr::DrrPatternContext * ctx) const override {
         // Source Pattern
         paddle::drr::SourcePattern pattern = ctx->SourcePattern();
-        const auto &               full_int_array =
-            pattern.Op(paddle::dialect::FullIntArrayOp::name(), {
-                                                                    { "value", pattern.Attr("axis_info") },
-                                                                    { "dtype", pattern.Attr("dtype_2")   },
-                                                                    { "place", pattern.Attr("place_2")   }
-        });
-
         const auto & min_full =
             pattern.Op(paddle::dialect::FullOp::name(), {
                                                             { "shape", pattern.Attr("shape1")    },
@@ -876,14 +817,21 @@ class UniformOpPattern : public paddle::drr::DrrPatternBase {
                                                                { "place", pattern.Attr("uniform_place") },
                                                                { "seed",  pattern.Attr("seed")          }
         });
-        pattern.Tensor("ret")          = pd_uniform(full_int_array(), min_full(), max_full());
+        pattern.Tensor("ret") = pd_uniform(pattern.Tensor("shape"), min_full(), max_full());
+        pattern.AddConstraint([](const paddle::drr::MatchContext & match) {
+            const auto shape = paddle::dialect::ReadAssignValueIntegers(match.Tensor("shape"));
+            return shape && FitsCinnInt32(*shape);
+        });
         // int64_t[] shape,  float min, float max, int seed, DataType dtype, int
         // diag_num, int diag_step, float diag_val)
         //  Result patterns
         paddle::drr::ResultPattern res = pattern.ResultPattern();
+        const auto shape = res.ComputeAttr([](const paddle::drr::MatchContext & match) {
+            return paddle::dialect::ReadAssignValueIntegers(match.Tensor("shape")).value();
+        });
         const auto &               cinn_uniform =
             res.Op(cinn::dialect::UniformRandomOp::name(), {
-                                                               { "shape",     pattern.Attr("axis_info")     },
+                                                               { "shape",     shape                        },
                                                                { "min",       pattern.Attr("min_value")     },
                                                                { "max",       pattern.Attr("max_value")     },
                                                                { "seed",      pattern.Attr("seed")          },
@@ -930,90 +878,26 @@ class FullWithTensorOpPattern : public pir::OpRewritePattern<paddle::dialect::Fu
     }
 };
 
-class SqueezeOpPattern : public pir::OpRewritePattern<paddle::dialect::SqueezeOp> {
+template <typename OpT> class StaticAxesViewOpPattern : public pir::OpRewritePattern<OpT> {
   public:
-    using pir::OpRewritePattern<paddle::dialect::SqueezeOp>::OpRewritePattern;
+    using pir::OpRewritePattern<OpT>::OpRewritePattern;
 
-    bool MatchAndRewrite(paddle::dialect::SqueezeOp op, pir::PatternRewriter & rewriter) const override {
-        const bool is_dyshape = op->operand_source(0).type().dyn_cast<pir::ShapedTypeInterface>().IsDynamicShape();
-        if (IsDefinedBy<FullIntArrayOp>(op, 1) && !is_dyshape) {
-            const FullIntArrayOp axis_full_op = CastDefinedTo<FullIntArrayOp>(op, 1);
-            auto                 axis_vec     = cinn::dialect::ir::GetVectorAttr(axis_full_op, "value");
-            auto                 in_shape =
-                phi::vectorize(op.operand_source(0).type().dyn_cast<paddle::dialect::DenseTensorType>().dims());
-            const std::set<int64_t> axis_set = [&] {
-                std::set<int64_t> axis_set;
-                for (int64_t axis : axis_vec) {
-                    axis_set.insert(axis < 0 ? axis + in_shape.size() : axis);
-                }
-                return axis_set;
-            }();
-
-            std::vector<int> output_shape;
-
-            for (size_t i = 0; i < in_shape.size(); ++i) {
-                if (!axis_set.count(i) || in_shape[i] != 1) {
-                    output_shape.push_back(in_shape[i]);
-                } else {
-                    PADDLE_ENFORCE_EQ(in_shape[i], 1,
-                                      ::common::errors::PreconditionNotMet(
-                                          "squeeze dim MUST be 1, but receive axis [%d] is [%d]", i, in_shape[i]));
-                }
-            }
-            ReplaceWithCinnReshapeOp(op, rewriter, output_shape);
-            rewriter.EraseOp(op);
-
-            return true;
+    bool MatchAndRewrite(OpT op, pir::PatternRewriter & rewriter) const override {
+        const auto input = op->operand_source(0).type().template dyn_cast<pir::ShapedTypeInterface>();
+        if (!input || input.IsDynamicShape() || !ReadIntegerOperand(op, 1)) {
+            return false;
         }
-
-        return false;
-    }
-};
-
-class UnsqueezeOpPattern : public pir::OpRewritePattern<paddle::dialect::UnsqueezeOp> {
-  public:
-    using pir::OpRewritePattern<paddle::dialect::UnsqueezeOp>::OpRewritePattern;
-
-    bool MatchAndRewrite(paddle::dialect::UnsqueezeOp op, pir::PatternRewriter & rewriter) const override {
-        bool is_dyshape = op->operand_source(0).type().dyn_cast<pir::ShapedTypeInterface>().IsDynamicShape();
-        if (IsDefinedBy<FullIntArrayOp>(op, 1) && !is_dyshape) {
-            auto in_shape =
-                phi::vectorize(op.operand_source(0).type().dyn_cast<paddle::dialect::DenseTensorType>().dims());
-            const FullIntArrayOp axis_full_op    = CastDefinedTo<FullIntArrayOp>(op, 1);
-            auto                 axis_vec        = cinn::dialect::ir::GetVectorAttr(axis_full_op, "value");
-            int                  output_rank     = in_shape.size() + static_cast<int>(axis_vec.size());
-            int                  cur_output_rank = in_shape.size();
-            std::vector<int>     output_shape(output_rank, 0);
-
-            for (int axis : axis_vec) {
-                int cur = axis < 0 ? axis + cur_output_rank + 1 : axis;
-
-                // Move old axis, and insert new axis
-                for (int i = cur_output_rank; i >= cur; --i) {
-                    if (output_shape[i] == 1) {
-                        // Move axis
-                        output_shape[i + 1] = 1;
-                        output_shape[i]     = 0;
-                    }
-                }
-                output_shape[cur] = 1;
-                // Add the output size.
-                cur_output_rank++;
-            }
-
-            // Make output shape
-            for (int in_idx = 0, out_idx = 0; out_idx < output_rank; ++out_idx) {
-                if (output_shape[out_idx] == 0) {
-                    output_shape[out_idx] = in_shape[in_idx++];
-                }
-            }
-            ReplaceWithCinnReshapeOp(op, rewriter, output_shape);
-            rewriter.EraseOp(op);
-
-            return true;
+        const auto types = paddle::dialect::InferMetaForOp(op->name(), op->operands_source(), op->attributes());
+        if (types.size() != 1) {
+            return false;
         }
-
-        return false;
+        const auto output_shape = phi::vectorize(types.front().template cast<paddle::dialect::DenseTensorType>().dims());
+        if (!FitsCinnInt32(output_shape)) {
+            return false;
+        }
+        ReplaceWithCinnReshapeOp(op, rewriter, std::vector<int>(output_shape.begin(), output_shape.end()));
+        rewriter.EraseOp(op);
+        return true;
     }
 };
 
@@ -1201,8 +1085,8 @@ pir::RewritePatternSet PdOpToCinnOpPass::InitializePatterns(pir::IrContext * con
     ps.Add<ElementwisePowOpPattern>(context);
     ps.Add<FullWithTensorOpPattern>(context);
     ps.Add<RefreshCombineOpPattern>(context);
-    ps.Add<SqueezeOpPattern>(context);
-    ps.Add<UnsqueezeOpPattern>(context);
+    ps.Add<StaticAxesViewOpPattern<paddle::dialect::SqueezeOp>>(context);
+    ps.Add<StaticAxesViewOpPattern<paddle::dialect::UnsqueezeOp>>(context);
     ps.Add<SigmoidOpPattern>(context);
     ps.Add<GatherOpPattern>(context);
     ps.Add<FlattenOpPattern>(context);

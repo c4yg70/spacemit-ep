@@ -84,7 +84,7 @@ void SpineReduceOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exe
 void SpineReduceOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto   input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto & input_shape  = input_memory->tensor_info.shape;
-    auto   output_type  = input_memory->tensor_info.data_type;
+    auto   output_type  = input_memory->tensor_info.dtype;
     auto & format_axes  = axes_;
 
     SpineDims output_dims_expand(input_shape.size());

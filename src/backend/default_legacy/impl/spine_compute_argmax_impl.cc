@@ -12,34 +12,32 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineArgMaxMinImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * argmax_op      = static_cast<SpineArgMaxMinOperator *>(operator_impl);
     auto & in_tensor_pkg  = operator_impl->GetInputTensor(0);
     auto & out_tensor_pkg = operator_impl->GetOutputTensor(0);
-    auto   input_type     = in_tensor_pkg.tensor->tensor_info.data_type;
-    auto   output_type    = out_tensor_pkg.tensor->tensor_info.data_type;
+    auto   input_type     = in_tensor_pkg.tensor->tensor_info.dtype;
+    auto   output_type    = out_tensor_pkg.tensor->tensor_info.dtype;
     auto   reduce_op      = argmax_op->IsArgMin() ? mlir::speir::spekernel::spe_reduce_op::ArgMin :
                                                     mlir::speir::spekernel::spe_reduce_op::ArgMax;
     auto   core_info_u64  = subgraph_executor.GetCoreInfoU64();
 
-    SPINE_EXPECT(output_type == SpineDType::kInt64, "ArgMax/ArgMin output type must be s64");
+    SPINE_EXPECT(output_type == core::dtype::kInt64, "ArgMax/ArgMin output type must be s64");
     SPINE_EXPECT(!argmax_op->SelectLastIndex(),
                  "ArgMax/ArgMin select_last_index is not supported by spine-kernel route");
 
-    input_element_size = ::spacemit::core::SpineDTypeToBytes(input_type);
+    input_element_size = ::spacemit::core::DTypeBytes(input_type);
 
-    switch (input_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             kernel_function = mlir::speir::spekernel::get_spe_reduce_function(core_info_u64, typeid(float),
                                                                               typeid(int64_t), reduce_op);
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             kernel_function = mlir::speir::spekernel::get_spe_reduce_function(core_info_u64, typeid(_spe_fp16_),
                                                                               typeid(int64_t), reduce_op);
             break;
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             kernel_function = mlir::speir::spekernel::get_spe_reduce_function(core_info_u64, typeid(int8_t),
                                                                               typeid(int64_t), reduce_op);
             break;
@@ -49,7 +47,7 @@ void SpineArgMaxMinImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_exe
     }
 
     SPINE_EXPECT(kernel_function, "ArgMax/ArgMin failed to resolve implementation for input type: {}",
-                 ::spacemit::core::SpineDTypeToString(input_type));
+                 ::spacemit::core::DTypeName(input_type));
 }
 
 void SpineArgMaxMinImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
@@ -72,13 +70,14 @@ void SpineArgMaxMinImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_e
 
 bool SpineArgMaxMinImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * argmax_op  = static_cast<SpineArgMaxMinOperator *>(operator_impl);
-    auto   input_type = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
+    auto   input_type = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
     //TODO
     if (argmax_op->SelectLastIndex()) {
         return false;
     }
 
-    return input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16 || input_type == SpineDType::kInt8;
+    return input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16 ||
+           input_type == core::dtype::kInt8;
 }
 
 void SpineArgMaxMinImpl::operator()(SpineComputeContext *       context,

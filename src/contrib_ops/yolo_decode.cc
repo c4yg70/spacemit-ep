@@ -13,6 +13,9 @@
 // staging window into its own shared buffer is computed per call.
 #include "contrib_ops/yolo_decode.h"
 
+#include "contrib_ops/tensor_layout.h"
+#include "contrib_ops/whole_operator_workspace.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -31,8 +34,6 @@
 #include "core/cpu_utils.h"
 
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 
 namespace {
 
@@ -41,28 +42,43 @@ namespace {
     std::abort();
 }
 
-bool ValidDescriptor(const SpineMemref & value, int64_t rank, bool output) {
-    if (value.rank != rank || value.reserved != 0 || value.base == nullptr ||
-        (rank > 0 && (value.shape == nullptr || value.strides == nullptr))) {
+// Byte pitches used by the scalar decoder and SPE row kernels.
+struct YoloOperand {
+    void *          data;
+    const int64_t * shape;
+    int32_t         rank;
+    DLDataType      dtype;
+    int64_t         strides_bytes[4];
+};
+
+constexpr int32_t kYoloDecodeRanks[] = { 3, 4, 3, 3, 1, 2 };
+
+bool ReadOperands(const DLTensor * tensors,
+                  int64_t          input_count,
+                  const DLTensor * result,
+                  int64_t          output_count,
+                  bool             live,
+                  YoloOperand (&inputs)[6],
+                  YoloOperand & output) {
+    if (!tensors || !result || input_count != 6 || output_count != 1) {
         return false;
     }
-    if (value.dtype != SpineDType::kFloat16 && value.dtype != SpineDType::kFloat32) {
+    const auto dtype = tensors[0].dtype;
+    if (dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) {
         return false;
     }
-    // Bound the absolute byte span without constructing unvalidated pointers.
-    uint64_t   span  = value.dtype == SpineDType::kFloat16 ? 2 : 4;
-    const auto limit = static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max());
-    for (int64_t axis = 0; axis < rank; ++axis) {
-        if (value.shape[axis] <= 0 || (output && value.shape[axis] > 1 && value.strides[axis] == 0)) {
+    for (int i = 0; i <= 6; ++i) {
+        const auto &  tensor  = i < 6 ? tensors[i] : *result;
+        const int32_t rank    = i < 6 ? kYoloDecodeRanks[i] : 3;
+        auto &        operand = i < 6 ? inputs[i] : output;
+        if (tensor.ndim != rank || tensor.dtype != dtype || bool(tensor.data) != live ||
+            !tensor_detail::ReadByteStrides(tensor, operand.strides_bytes, i == 6)) {
             return false;
         }
-        const auto stride = value.strides[axis] < 0 ? uint64_t{ 0 } - static_cast<uint64_t>(value.strides[axis]) :
-                                                      static_cast<uint64_t>(value.strides[axis]);
-        const auto count  = static_cast<uint64_t>(value.shape[axis] - 1);
-        if (count > 0 && stride > (limit - span) / count) {
-            return false;
-        }
-        span += count * stride;
+        operand.data  = tensor.data;
+        operand.shape = tensor.shape;
+        operand.rank  = rank;
+        operand.dtype = dtype;
     }
     return true;
 }
@@ -71,19 +87,19 @@ template <typename T> float Round(float value) {
     return static_cast<float>(static_cast<T>(value));
 }
 
-template <typename T> float Load(const SpineMemref & value, int64_t offset) {
+template <typename T> float Load(const YoloOperand & value, int64_t offset) {
     T result;
-    std::memcpy(&result, static_cast<const unsigned char *>(value.base) + offset, sizeof(T));
+    std::memcpy(&result, static_cast<const unsigned char *>(value.data) + offset, sizeof(T));
     return static_cast<float>(result);
 }
 
-template <typename T> void Store(const SpineMemref & value, int64_t offset, float result) {
+template <typename T> void Store(const YoloOperand & value, int64_t offset, float result) {
     const T narrowed = static_cast<T>(result);
-    std::memcpy(static_cast<unsigned char *>(value.base) + offset, &narrowed, sizeof(T));
+    std::memcpy(static_cast<unsigned char *>(value.data) + offset, &narrowed, sizeof(T));
 }
 
 // The op's attributes arrive as `key=value;...` (see the ABI note in
-// spine_compiler_runtime_context.h). Prepare parses them once per region compile,
+// spacemit_epc_core.h). Prepare parses them once per region compile,
 // so the raw's layout is decided from what the compiler bound rather than
 // inferred from descriptor shapes, and anything unrecognized is a hard failure.
 struct YoloDecodeAttributes {
@@ -125,11 +141,11 @@ const char * ParseAttributes(const char * text, YoloDecodeAttributes * attribute
     return nullptr;
 }
 
-int64_t Offset3(const SpineMemref & value, int64_t n, int64_t c, int64_t f) {
-    return n * value.strides[0] + c * value.strides[1] + f * value.strides[2];
+int64_t Offset3(const YoloOperand & value, int64_t n, int64_t c, int64_t f) {
+    return n * value.strides_bytes[0] + c * value.strides_bytes[1] + f * value.strides_bytes[2];
 }
 
-int64_t BroadcastOffset3(const SpineMemref & value, int64_t n, int64_t c, int64_t f) {
+int64_t BroadcastOffset3(const YoloOperand & value, int64_t n, int64_t c, int64_t f) {
     return Offset3(value, value.shape[0] == 1 ? 0 : n, c, value.shape[2] == 1 ? 0 : f);
 }
 
@@ -146,21 +162,22 @@ int64_t PositionAxis(bool position_major) {
 }
 
 // Element (n, channel, position) of the raw, in its declared axis order.
-int64_t RawOffset(const SpineMemref & raw, int64_t n, int64_t channel, int64_t position, bool position_major) {
-    return n * raw.strides[0] + (position_major ? position * raw.strides[1] + channel * raw.strides[2] :
-                                                  channel * raw.strides[1] + position * raw.strides[2]);
+int64_t RawOffset(const YoloOperand & raw, int64_t n, int64_t channel, int64_t position, bool position_major) {
+    return n * raw.strides_bytes[0] + (position_major ?
+                                           position * raw.strides_bytes[1] + channel * raw.strides_bytes[2] :
+                                           channel * raw.strides_bytes[1] + position * raw.strides_bytes[2]);
 }
 
 template <typename T>
-float Project(const SpineMemref & input,
-              const SpineMemref & weight,
+float Project(const YoloOperand & input,
+              const YoloOperand & weight,
               int64_t             n,
               int64_t             side,
               int64_t             f,
               bool                position_major) {
     const int64_t bins       = weight.shape[1];
     const int64_t base       = RawOffset(input, n, side * bins, f, position_major);
-    const int64_t bin_stride = input.strides[ChannelAxis(position_major)];
+    const int64_t bin_stride = input.strides_bytes[ChannelAxis(position_major)];
     float         maximum    = -std::numeric_limits<float>::infinity();
     for (int64_t r = 0; r < bins; ++r) {
         const float value = Load<T>(input, base + r * bin_stride);
@@ -178,13 +195,13 @@ float Project(const SpineMemref & input,
     float result = 0.0f;
     for (int64_t r = 0; r < bins; ++r) {
         const float probability = Round<T>(std::exp(Load<T>(input, base + r * bin_stride) - maximum) / denominator);
-        result += probability * Load<T>(weight, r * weight.strides[1]);
+        result += probability * Load<T>(weight, r * weight.strides_bytes[1]);
     }
     return Round<T>(result);
 }
 
 template <typename T>
-void Run(const SpineMemref * inputs, SpineMemref & output, int64_t begin, int64_t end, bool position_major) {
+void Run(const YoloOperand * inputs, const YoloOperand & output, int64_t begin, int64_t end, bool position_major) {
     const auto &  input       = inputs[0];
     const int64_t half        = inputs[2].shape[1];
     const int64_t grid        = 2 * half;
@@ -195,7 +212,7 @@ void Run(const SpineMemref * inputs, SpineMemref & output, int64_t begin, int64_
     for (int64_t point = begin; point < end; ++point) {
         const int64_t n     = point / fm;
         const int64_t f     = point % fm;
-        const float   scale = Load<T>(inputs[5], (inputs[5].shape[1] == 1 ? 0 : f) * inputs[5].strides[1]);
+        const float   scale = Load<T>(inputs[5], (inputs[5].shape[1] == 1 ? 0 : f) * inputs[5].strides_bytes[1]);
         for (int64_t axis = 0; axis < half; ++axis) {
             const float d_first  = Project<T>(input, inputs[1], n, axis, f, position_major);
             const float d_second = Project<T>(input, inputs[1], n, half + axis, f, position_major);
@@ -217,32 +234,10 @@ void Run(const SpineMemref * inputs, SpineMemref & output, int64_t begin, int64_
     }
 }
 
-// The metadata-only schema both entry points must satisfy: arity, rank, dtype
-// agreement, and every shape relation the kernel depends on. It says nothing
-// about storage, which is what lets Prepare run it before any buffer exists.
-constexpr int64_t kYoloDecodeRanks[] = { 3, 4, 3, 3, 1, 2 };
-
-const char * ValidateYoloShapes(const SpineMemref * inputs,
-                                int64_t             input_size,
-                                const SpineMemref * outputs,
-                                int64_t             output_size,
-                                bool                position_major) {
-    if (inputs == nullptr || outputs == nullptr || input_size != 6 || output_size != 1) {
-        return "expected six inputs and one output";
-    }
-    for (int64_t i = 0; i < input_size; ++i) {
-        if (inputs[i].rank != kYoloDecodeRanks[i] || inputs[i].dtype != inputs[0].dtype || inputs[i].reserved != 0 ||
-            inputs[i].shape == nullptr || inputs[i].strides == nullptr) {
-            return "invalid input descriptor, rank, dtype, or byte strides";
-        }
-    }
-    if (outputs[0].rank != 3 || outputs[0].dtype != inputs[0].dtype || outputs[0].reserved != 0 ||
-        outputs[0].shape == nullptr || outputs[0].strides == nullptr) {
-        return "invalid output descriptor, rank, dtype, or byte strides";
-    }
+// Validate relations between the already checked operand shapes.
+const char * ValidateYoloShapes(const YoloOperand * inputs, const YoloOperand & output, bool position_major) {
     const auto &  input    = inputs[0];
     const auto &  weight   = inputs[1];
-    const auto &  output   = outputs[0];
     const int64_t channels = input.shape[ChannelAxis(position_major)];
     const int64_t features = input.shape[PositionAxis(position_major)];
     if (weight.shape[0] != 1 || weight.shape[2] != 1 || weight.shape[3] != 1 || inputs[4].shape[0] != 1 ||
@@ -269,50 +264,6 @@ const char * ValidateYoloShapes(const SpineMemref * inputs,
             (inputs[i].shape[2] != 1 && inputs[i].shape[2] != features)) {
             return "offset tensors must broadcast to [N, grid/2, F]";
         }
-    }
-    return nullptr;
-}
-
-// The live call's contract: the metadata schema above plus reachable storage and
-// a disjoint output. Runs in Forward only -- Prepare has no storage to check.
-const char * ValidateYoloDecode(const SpineMemref * inputs,
-                                int64_t             input_size,
-                                const SpineMemref * outputs,
-                                int64_t             output_size,
-                                bool                position_major) {
-    if (const char * reason = ValidateYoloShapes(inputs, input_size, outputs, output_size, position_major)) {
-        return reason;
-    }
-    for (int64_t i = 0; i < input_size; ++i) {
-        if (!ValidDescriptor(inputs[i], kYoloDecodeRanks[i], false)) {
-            return "invalid input descriptor, rank, dtype, or byte strides";
-        }
-    }
-    if (!ValidDescriptor(outputs[0], 3, true)) {
-        return "invalid output descriptor, rank, dtype, or byte strides";
-    }
-    return nullptr;
-}
-
-// The Prepare-time counterpart: the same metadata schema, and every base must be
-// ABSENT. Prepare runs before the region's outputs and intermediates exist and its
-// generated caller has no storage expression in scope, so a non-null base there
-// means the caller and the operator disagree about which entry point they are in.
-const char * ValidateYoloPrepareDescriptors(const SpineMemref * inputs,
-                                            int64_t             input_size,
-                                            const SpineMemref * outputs,
-                                            int64_t             output_size,
-                                            bool                position_major) {
-    if (const char * reason = ValidateYoloShapes(inputs, input_size, outputs, output_size, position_major)) {
-        return reason;
-    }
-    for (int64_t i = 0; i < input_size; ++i) {
-        if (inputs[i].base != nullptr) {
-            return "a Prepare descriptor must not carry storage";
-        }
-    }
-    if (outputs[0].base != nullptr) {
-        return "a Prepare descriptor must not carry storage";
     }
     return nullptr;
 }
@@ -360,21 +311,21 @@ struct FusedGeometry {
 
 // Every vectorizable operand needs its innermost axis dense; a one-wide
 // innermost axis needs no stride at all and is applied as a scalar broadcast.
-bool RowDense(const SpineMemref & value, int64_t element_bytes) {
+bool RowDense(const YoloOperand & value, int64_t element_bytes) {
     const int64_t axis = value.rank - 1;
-    return value.shape[axis] == 1 || value.strides[axis] == element_bytes;
+    return value.shape[axis] == 1 || value.strides_bytes[axis] == element_bytes;
 }
 
 // raw, both offset tensors, the scale and the output are read/written along
 // rows; the projection weight and the divisor are scalars.
-bool BuildFusedGeometry(const SpineMemref * inputs,
-                        const SpineMemref & output,
+bool BuildFusedGeometry(const YoloOperand * inputs,
+                        const YoloOperand & output,
                         bool                position_major,
                         FusedGeometry *     geometry) {
     // Recorded before the density checks: the layout identifies the entry point
     // the context was prepared for, whether or not the fused path applies.
     geometry->position_major    = position_major;
-    const int64_t element_bytes = inputs[0].dtype == SpineDType::kFloat16 ? 2 : 4;
+    const int64_t element_bytes = inputs[0].dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     for (int64_t index : { 0, 2, 3, 5 }) {
         if (!RowDense(inputs[index], element_bytes)) {
             return false;
@@ -394,7 +345,7 @@ bool BuildFusedGeometry(const SpineMemref * inputs,
     return true;
 }
 
-const sk::spe_unary_function_def & SigmoidKernel(SpineDType dtype);
+const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype);
 
 // Everything a site can cache that depends only on descriptor METADATA and on
 // process-wide constants, derived once per region compile by
@@ -413,41 +364,26 @@ struct YoloDecodeContext {
     int64_t                            version;
     bool                               row_dense;
     FusedGeometry                      geometry;  // meaningful only when row_dense
+    DLDataType                         dtype;
+    int64_t                            shapes[7][4];
+    int64_t                            strides_bytes[7][4];
     const sk::spe_unary_function_def * sigmoid;
 };
 
 constexpr int64_t kYoloDecodeContextVersion = 1;
 
-// The cached fused geometry is valid only for the views it was derived from.
-// Both generated descriptor chains are emitted from the SAME memref nodes, so a
-// disagreement means the two emissions diverged -- and for this operator a
-// stale "row_dense" would silently run the vectorised path over a strided view.
-// The guard re-checks the innermost-axis density and the shape scalars, which is
-// a handful of compares in place of the derivation.
-bool CacheMatches(const SpineMemref * inputs, const SpineMemref & output, const YoloDecodeContext & context) {
-    if (context.version != kYoloDecodeContextVersion || context.sigmoid == nullptr) {
+bool CacheMatches(const YoloOperand * inputs, const YoloOperand & output, const YoloDecodeContext & context) {
+    if (context.version != kYoloDecodeContextVersion || !context.sigmoid || inputs[0].dtype != context.dtype) {
         return false;
     }
-    // Note that the pointed-to kernel may be EMPTY: that only selects the scalar
-    // reference inside DecodeRowDense, so it needs no rejection here.
-    if (!context.row_dense) {
-        // The scalar reference assumes nothing about the cache, so a stale
-        // "not dense" can only cost speed, never correctness.
-        return true;
-    }
-    const int64_t element_bytes = context.geometry.element_bytes;
-    for (int64_t index : { 0, 2, 3, 5 }) {
-        if (!RowDense(inputs[index], element_bytes)) {
+    for (int i = 0; i <= 6; ++i) {
+        const auto & operand = i < 6 ? inputs[i] : output;
+        if (!std::equal(operand.shape, operand.shape + operand.rank, context.shapes[i]) ||
+            !std::equal(operand.strides_bytes, operand.strides_bytes + operand.rank, context.strides_bytes[i])) {
             return false;
         }
     }
-    if (!RowDense(output, element_bytes)) {
-        return false;
-    }
-    return inputs[0].shape[0] == context.geometry.batch &&
-           inputs[0].shape[PositionAxis(context.geometry.position_major)] == context.geometry.features &&
-           inputs[2].shape[1] == context.geometry.half && inputs[1].shape[1] == context.geometry.bins &&
-           output.shape[1] == context.geometry.classes + context.geometry.grid;
+    return true;
 }
 
 #if defined(__riscv_v)
@@ -585,21 +521,22 @@ struct RowAccess {
     int64_t               column_stride  = 0;
 };
 
-RowAccess MakeRowAccess(const SpineMemref & value, int64_t batch, int64_t element_bytes) {
-    return RowAccess{ static_cast<const unsigned char *>(value.base),
-                      (value.shape[0] == 1 ? 0 : batch) * value.strides[0], value.strides[1],
+RowAccess MakeRowAccess(const YoloOperand & value, int64_t batch, int64_t element_bytes) {
+    return RowAccess{ static_cast<const unsigned char *>(value.data),
+                      (value.shape[0] == 1 ? 0 : batch) * value.strides_bytes[0], value.strides_bytes[1],
                       value.shape[value.rank - 1] == 1 ? 0 : element_bytes };
 }
 
 // The raw's lane axis is the position axis and its bin axis is the channel one.
 // A position-major raw swaps which trailing axis plays which role, so its lanes
 // are reached with the channel stride instead of the element size.
-inline RowAccess MakeRawRowAccess(const SpineMemref & raw, int64_t batch, int64_t element_bytes, bool position_major) {
+inline RowAccess MakeRawRowAccess(const YoloOperand & raw, int64_t batch, int64_t element_bytes, bool position_major) {
     if (!position_major) {
         return MakeRowAccess(raw, batch, element_bytes);
     }
-    return RowAccess{ static_cast<const unsigned char *>(raw.base), (raw.shape[0] == 1 ? 0 : batch) * raw.strides[0],
-                      raw.strides[2], raw.shape[1] == 1 ? 0 : raw.strides[1] };
+    return RowAccess{ static_cast<const unsigned char *>(raw.data),
+                      (raw.shape[0] == 1 ? 0 : batch) * raw.strides_bytes[0], raw.strides_bytes[2],
+                      raw.shape[1] == 1 ? 0 : raw.strides_bytes[1] };
 }
 
 // The address of `channel`'s row. `column` is only folded in when the tensor has
@@ -724,8 +661,8 @@ __attribute__((always_inline)) inline vfloat32m4_t Project(const unsigned char *
 // the scale and the output stay indexed by the absolute position.
 template <typename T, bool kPositionMajor>
 __attribute__((always_inline)) inline void Boxes(const FusedGeometry & g,
-                                                 const SpineMemref *   inputs,
-                                                 SpineMemref &         output,
+                                                 const YoloOperand *   inputs,
+                                                 const YoloOperand &   output,
                                                  int64_t               batch,
                                                  int64_t               column,
                                                  int64_t               output_column,
@@ -738,10 +675,10 @@ __attribute__((always_inline)) inline void Boxes(const FusedGeometry & g,
     const RowAccess right         = MakeRowAccess(inputs[3], batch, g.element_bytes);
     const RowAccess scale         = MakeRowAccess(inputs[5], batch, g.element_bytes);
     const RowAccess out           = MakeRowAccess(output, batch, g.element_bytes);
-    const auto *    weight        = static_cast<const unsigned char *>(inputs[1].base);
-    const int64_t   weight_stride = inputs[1].strides[1];
+    const auto *    weight        = static_cast<const unsigned char *>(inputs[1].data);
+    const int64_t   weight_stride = inputs[1].strides_bytes[1];
     const auto      divisor =
-        static_cast<float>(*reinterpret_cast<const T *>(static_cast<const unsigned char *>(inputs[4].base)));
+        static_cast<float>(*reinterpret_cast<const T *>(static_cast<const unsigned char *>(inputs[4].data)));
     const vfloat32m4_t scale_row = LoadRow<T>(scale, 0, output_column, vl);
 
     // Both offset tensors are indexed by the coordinate; the right one only
@@ -769,8 +706,8 @@ __attribute__((always_inline)) inline void Boxes(const FusedGeometry & g,
 // workspace, so the registered kernel handles it.
 template <typename T>
 __attribute__((always_inline)) inline void Classes(const FusedGeometry &              g,
-                                                   const SpineMemref *                inputs,
-                                                   SpineMemref &                      output,
+                                                   const YoloOperand *                inputs,
+                                                   const YoloOperand &                output,
                                                    const sk::spe_unary_function_def & sigmoid,
                                                    int64_t                            batch,
                                                    int64_t                            column_begin,
@@ -790,22 +727,23 @@ __attribute__((always_inline)) inline void Classes(const FusedGeometry &        
 // reads DDR a whole row at a time, sequentially, and pays the reordering on the
 // scratch write, which is L1.
 template <typename T>
-__attribute__((always_inline)) inline void StageWindow(const SpineMemref & raw,
+__attribute__((always_inline)) inline void StageWindow(const YoloOperand & raw,
                                                        int64_t             batch,
                                                        int64_t             first,
                                                        int64_t             lanes,
                                                        int64_t             channels,
                                                        T *                 rows) {
-    const auto * base = static_cast<const unsigned char *>(raw.base) + (raw.shape[0] == 1 ? 0 : batch) * raw.strides[0];
+    const auto * base =
+        static_cast<const unsigned char *>(raw.data) + (raw.shape[0] == 1 ? 0 : batch) * raw.strides_bytes[0];
     const int64_t row_bytes = lanes * static_cast<int64_t>(sizeof(T));
     for (int64_t lane = 0; lane < lanes; ++lane) {
-        const auto * source      = base + (first + lane) * raw.strides[1];
+        const auto * source      = base + (first + lane) * raw.strides_bytes[1];
         auto *       destination = reinterpret_cast<unsigned char *>(rows) + lane * sizeof(T);
         for (int64_t channel = 0; channel < channels;) {
             const size_t block = Vec<T>::Lanes(static_cast<size_t>(channels - channel));
-            Vec<T>::StoreStrided(destination + channel * row_bytes, row_bytes,
-                                 Vec<T>::Load(reinterpret_cast<const T *>(source + channel * raw.strides[2]), block),
-                                 block);
+            Vec<T>::StoreStrided(
+                destination + channel * row_bytes, row_bytes,
+                Vec<T>::Load(reinterpret_cast<const T *>(source + channel * raw.strides_bytes[2]), block), block);
             channel += static_cast<int64_t>(block);
         }
     }
@@ -814,26 +752,20 @@ __attribute__((always_inline)) inline void StageWindow(const SpineMemref & raw,
 // The channel-major window as a descriptor the kernel already knows how to read:
 // `channels` rows of `lanes` elements, with a zero batch stride because the window
 // holds exactly one batch row's slice.
-inline SpineMemref WindowDescriptor(const SpineMemref & raw,
-                                    void *              rows,
-                                    int64_t             channels,
+inline YoloOperand WindowDescriptor(void *              rows,
+                                    const YoloOperand & raw,
                                     int64_t             lanes,
                                     int64_t             element_bytes,
-                                    int64_t *           shape,
-                                    int64_t *           strides) {
-    shape[0]   = 1;
-    shape[1]   = channels;
-    shape[2]   = lanes;
-    strides[0] = 0;
-    strides[1] = lanes * element_bytes;
-    strides[2] = element_bytes;
-    return SpineMemref{ rows, shape, strides, 3, raw.dtype, 0 };
+                                    const int64_t (&shape)[3]) {
+    return {
+        rows, shape, 3, raw.dtype, { 0, lanes * element_bytes, element_bytes, 0 }
+    };
 }
 
 template <typename T>
 __attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeometry &              g,
-                                                               const SpineMemref *                inputs,
-                                                               SpineMemref &                      output,
+                                                               const YoloOperand *                inputs,
+                                                               const YoloOperand &                output,
                                                                const sk::spe_unary_function_def & sigmoid,
                                                                float *                            scratch,
                                                                int64_t                            window_lanes,
@@ -853,12 +785,12 @@ __attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeomet
         for (int64_t first = column_begin; first < column_end; first += window_lanes) {
             const int64_t lanes = std::min(window_lanes, column_end - first);
             StageWindow<T>(inputs[0], batch, first, lanes, channels, rows);
-            int64_t     shape[3], strides[3];
-            SpineMemref window[6];
+            const int64_t shape[]{ 1, channels, lanes };
+            YoloOperand   window[6];
             for (int64_t i = 0; i < 6; ++i) {
                 window[i] = inputs[i];
             }
-            window[0] = WindowDescriptor(inputs[0], rows, channels, lanes, g.element_bytes, shape, strides);
+            window[0] = WindowDescriptor(rows, inputs[0], lanes, g.element_bytes, shape);
             Classes<T>(g, window, output, sigmoid, batch, 0, first, lanes);
             for (int64_t column = 0; column < lanes;) {
                 const size_t block = Vec<T>::Lanes(static_cast<size_t>(lanes - column));
@@ -885,8 +817,8 @@ __attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeomet
 //     window first and runs the same kernel over the window.
 template <typename T, bool kPositionMajor>
 __attribute__((always_inline)) inline void DecodeFused(const FusedGeometry &              g,
-                                                       const SpineMemref *                inputs,
-                                                       SpineMemref &                      output,
+                                                       const YoloOperand *                inputs,
+                                                       const YoloOperand &                output,
                                                        const sk::spe_unary_function_def & sigmoid,
                                                        float *                            stage,
                                                        int64_t                            window_lanes,
@@ -921,10 +853,10 @@ __attribute__((always_inline)) inline void DecodeFused(const FusedGeometry &    
 // to the register-only path, which is correct but re-reads the bins from DDR. The
 // position-major driver stages a block of positions whole and is refused outright
 // when not even one position fits.
-int64_t StagingBytes(const FusedGeometry & g, SpineDType dtype) {
+int64_t StagingBytes(const FusedGeometry & g, DLDataType dtype) {
 #if defined(__riscv_v)
-    const int64_t lanes = dtype == SpineDType::kFloat16 ? static_cast<int64_t>(rvv::MaxLanes<_Float16>()) :
-                                                          static_cast<int64_t>(rvv::MaxLanes<float>());
+    const int64_t lanes = dtype == ::spacemit::core::dtype::kFloat16 ? static_cast<int64_t>(rvv::MaxLanes<_Float16>()) :
+                                                                       static_cast<int64_t>(rvv::MaxLanes<float>());
     return g.bins * lanes * static_cast<int64_t>(sizeof(float));
 #else
     (void) g;
@@ -950,11 +882,12 @@ struct StagingPlan {
     int64_t bytes{ 0 };
 };
 
-StagingPlan PlanStaging(const FusedGeometry & g, SpineDType dtype, int64_t shared_bytes) {
+StagingPlan PlanStaging(const FusedGeometry & g, DLDataType dtype, int64_t shared_bytes) {
 #if defined(__riscv_v)
-    const int64_t widest        = dtype == SpineDType::kFloat16 ? static_cast<int64_t>(rvv::MaxLanes<_Float16>()) :
-                                                                  static_cast<int64_t>(rvv::MaxLanes<float>());
-    const int64_t element_bytes = dtype == SpineDType::kFloat16 ? 2 : 4;
+    const int64_t widest        = dtype == ::spacemit::core::dtype::kFloat16 ?
+                                      static_cast<int64_t>(rvv::MaxLanes<_Float16>()) :
+                                      static_cast<int64_t>(rvv::MaxLanes<float>());
+    const int64_t element_bytes = dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
 #else
     const int64_t widest        = 1;
     const int64_t element_bytes = 4;
@@ -992,8 +925,8 @@ float * StagingRegion(const StagingPlan & plan, const spert::SharedBufferView & 
 // Dispatch for the row-dense case. Without RVV, or without a sigmoid kernel for
 // this dtype, the scalar reference answers -- it is the same math, just slower.
 void DecodeRowDense(const FusedGeometry &              g,
-                    const SpineMemref *                inputs,
-                    SpineMemref &                      output,
+                    const YoloOperand *                inputs,
+                    const YoloOperand &                output,
                     const sk::spe_unary_function_def & sigmoid,
                     const StagingPlan &                plan,
                     float *                            stage,
@@ -1004,7 +937,7 @@ void DecodeRowDense(const FusedGeometry &              g,
     // it has nothing to run on without it.
     const bool stageable = !g.position_major || (stage != nullptr && plan.lanes > 0);
     if (sigmoid != nullptr && stageable) {
-        const bool fp16 = inputs[0].dtype == SpineDType::kFloat16;
+        const bool fp16 = inputs[0].dtype == ::spacemit::core::dtype::kFloat16;
         if (g.position_major) {
             if (fp16) {
                 DecodeFused<_Float16, true>(g, inputs, output, sigmoid, stage, plan.lanes, begin, end);
@@ -1022,7 +955,7 @@ void DecodeRowDense(const FusedGeometry &              g,
     (void) plan;
     (void) stage;
 #endif
-    if (inputs[0].dtype == SpineDType::kFloat16) {
+    if (inputs[0].dtype == ::spacemit::core::dtype::kFloat16) {
         Run<_Float16>(inputs, output, begin, end, g.position_major);
     } else {
         Run<float>(inputs, output, begin, end, g.position_major);
@@ -1031,29 +964,30 @@ void DecodeRowDense(const FusedGeometry &              g,
 
 // The kernel registry lookup is a process-wide constant (arch and dtype never
 // change), so it happens once rather than once per operator call.
-const sk::spe_unary_function_def & SigmoidKernel(SpineDType dtype) {
-    const auto resolve = [](SpineDType wanted) {
+const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype) {
+    const auto resolve = [](DLDataType wanted) {
         SpineArchInfoDef arch{};
         SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(spert::backend_info().core_arch_id));
-        const std::type_info & type = wanted == SpineDType::kFloat16 ? typeid(_Float16) : typeid(float);
+        const std::type_info & type = wanted == ::spacemit::core::dtype::kFloat16 ? typeid(_Float16) : typeid(float);
         return sk::get_spe_unary_function(arch.value, type, type, sk::spe_unary_op::Sigmoid);
     };
-    static const sk::spe_unary_function_def fp32 = resolve(SpineDType::kFloat32);
-    static const sk::spe_unary_function_def fp16 = resolve(SpineDType::kFloat16);
-    return dtype == SpineDType::kFloat16 ? fp16 : fp32;
+    static const sk::spe_unary_function_def fp32 = resolve(::spacemit::core::dtype::kFloat32);
+    static const sk::spe_unary_function_def fp16 = resolve(::spacemit::core::dtype::kFloat16);
+    return dtype == ::spacemit::core::dtype::kFloat16 ? fp16 : fp32;
 }
 
-void YoloDecodeWorker(const SpineMemref *             inputs,
+void YoloDecodeWorker(const DLTensor *                input_tensors,
                       int64_t                         input_size,
-                      SpineMemref *                   outputs,
+                      const DLTensor *                output_tensor,
                       int64_t                         output_size,
                       const YoloDecodeContext &       context,
                       int64_t                         worker_id,
                       int64_t                         worker_count,
                       const spert::SharedBufferView & shared) {
-    if (const char * error =
-            ValidateYoloDecode(inputs, input_size, outputs, output_size, context.geometry.position_major)) {
-        Fail(error);
+    YoloOperand inputs[6]{}, output{};
+    if (!ReadOperands(input_tensors, input_size, output_tensor, output_size, true, inputs, output) ||
+        !CacheMatches(inputs, output, context)) {
+        Fail("the live descriptors do not match the prepared geometry");
     }
     if (worker_count <= 0 || worker_id < 0 || worker_id >= worker_count) {
         Fail("invalid worker ordinal or worker count");
@@ -1064,23 +998,20 @@ void YoloDecodeWorker(const SpineMemref *             inputs,
     const int64_t begin     = worker_id * quotient + std::min(worker_id, remainder);
     const int64_t end       = begin + quotient + (worker_id < remainder ? 1 : 0);
 
-    if (!CacheMatches(inputs, outputs[0], context)) {
-        Fail("the live descriptors do not match the prepared geometry");
-    }
     if (context.row_dense) {
         // Geometry and kernel come from the site's context; the staging view does
         // not, because it is a window into this worker's own shared buffer.
         const StagingPlan plan = PlanStaging(context.geometry, inputs[0].dtype, static_cast<int64_t>(shared.size));
-        DecodeRowDense(context.geometry, inputs, outputs[0], *context.sigmoid, plan, StagingRegion(plan, shared), begin,
+        DecodeRowDense(context.geometry, inputs, output, *context.sigmoid, plan, StagingRegion(plan, shared), begin,
                        end);
         return;
     }
     // A general-strided view still owes the caller a result, and only the
     // normative scalar reference accepts every descriptor the ABI allows.
-    if (inputs[0].dtype == SpineDType::kFloat16) {
-        Run<_Float16>(inputs, outputs[0], begin, end, context.geometry.position_major);
+    if (inputs[0].dtype == ::spacemit::core::dtype::kFloat16) {
+        Run<_Float16>(inputs, output, begin, end, context.geometry.position_major);
     } else {
-        Run<float>(inputs, outputs[0], begin, end, context.geometry.position_major);
+        Run<float>(inputs, output, begin, end, context.geometry.position_major);
     }
 }
 
@@ -1098,9 +1029,9 @@ void YoloDecodeWorker(const SpineMemref *             inputs,
 // has to understand the text.
 int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
                           int64_t                       site,
-                          const SpineMemref *           inputs,
+                          const DLTensor *              inputs,
                           int64_t                       input_size,
-                          const SpineMemref *           outputs,
+                          const DLTensor *              outputs,
                           int64_t                       output_size,
                           const char *                  attributes) {
     if (rt_ctx == nullptr || rt_ctx->contrib_operator_ctx == nullptr || rt_ctx->alloc_fn == nullptr ||
@@ -1112,30 +1043,26 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
         std::fprintf(stderr, "YoloDecodePrepare: %s\n", reason);
         return -1;
     }
-    const bool position_major = parsed.position_major;
-    if (const char * reason =
-            ValidateYoloPrepareDescriptors(inputs, input_size, outputs, output_size, position_major)) {
+    YoloOperand operands[6]{}, result{};
+    if (!ReadOperands(inputs, input_size, outputs, output_size, false, operands, result)) {
+        std::fprintf(stderr, "YoloDecodePrepare: invalid metadata-only descriptor\n");
+        return -1;
+    }
+    if (const char * reason = ValidateYoloShapes(operands, result, parsed.position_major)) {
         std::fprintf(stderr, "YoloDecodePrepare: %s\n", reason);
         return -1;
     }
-    auto ** slot = &rt_ctx->contrib_operator_ctx[site];
-    if (*slot == nullptr) {
-        void * cell = rt_ctx->alloc_fn(rt_ctx->executor_handle, sizeof(YoloDecodeContext), 0);
-        if (cell == nullptr) {
-            return -2;
-        }
-        *slot = cell;
+    YoloDecodeContext context{};
+    context.version   = kYoloDecodeContextVersion;
+    context.dtype     = operands[0].dtype;
+    context.row_dense = BuildFusedGeometry(operands, result, parsed.position_major, &context.geometry);
+    context.sigmoid   = &SigmoidKernel(context.dtype);
+    for (int i = 0; i <= 6; ++i) {
+        const auto & operand = i < 6 ? operands[i] : result;
+        std::copy_n(operand.shape, operand.rank, context.shapes[i]);
+        std::copy_n(operand.strides_bytes, operand.rank, context.strides_bytes[i]);
     }
-    // The kernel is cached even when the registry has none for this dtype and
-    // target: an empty std::function is the signal DecodeRowDense uses to take
-    // the scalar reference, so it is a state to record, not a failure to report.
-    FusedGeometry geometry{};
-    auto *        context = static_cast<YoloDecodeContext *>(*slot);
-    context->version      = kYoloDecodeContextVersion;
-    context->row_dense    = BuildFusedGeometry(inputs, outputs[0], position_major, &geometry);
-    context->geometry     = geometry;
-    context->sigmoid      = &SigmoidKernel(inputs[0].dtype);
-    return 0;
+    return workspace_detail::Prepare(rt_ctx, site, context, 0);
 }
 
 // NCW ABI: raw, projection, left offset, right offset, divisor, scale.
@@ -1147,15 +1074,16 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
 // it.
 void YoloDecodeForward(spert::Context * ctx,
                        void *           operator_ctx,
-                       SpineMemref *    inputs,
+                       const DLTensor * inputs,
                        int64_t          input_size,
-                       SpineMemref *    outputs,
+                       const DLTensor * outputs,
                        int64_t          output_size) {
     if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || operator_ctx == nullptr) {
         Fail("a real Spert Context, a prepared site context and a one-dimensional worker grid are required");
     }
-    YoloDecodeWorker(inputs, input_size, outputs, output_size, *static_cast<const YoloDecodeContext *>(operator_ctx),
-                     ctx->program_id(0), ctx->grid_dim(0), ctx->shared_buffer());
+    const auto & site = *static_cast<const workspace_detail::Site<YoloDecodeContext> *>(operator_ctx);
+    YoloDecodeWorker(inputs, input_size, outputs, output_size, site.context, ctx->program_id(0), ctx->grid_dim(0),
+                     ctx->shared_buffer());
 }
 
 }  // namespace mlir::speir::speoperator

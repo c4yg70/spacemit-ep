@@ -11,8 +11,6 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 bool IsZeroInitializer(const SpineGraph & subgraph, SpineTensor & tensor) {
@@ -20,10 +18,10 @@ bool IsZeroInitializer(const SpineGraph & subgraph, SpineTensor & tensor) {
         return false;
     }
 
-    if (tensor.Type() == SpineDType::kFloat32) {
+    if (tensor.Type() == core::dtype::kFloat32) {
         return std::fabs(SpineGraphTransformer::GetTensorValue<float>(subgraph, tensor.Name())) == 0.0f;
     }
-    if (tensor.Type() == SpineDType::kFloat16) {
+    if (tensor.Type() == core::dtype::kFloat16) {
         return static_cast<float>(SpineGraphTransformer::GetTensorValue<_spe_fp16_>(subgraph, tensor.Name())) == 0.0f;
     }
     return false;

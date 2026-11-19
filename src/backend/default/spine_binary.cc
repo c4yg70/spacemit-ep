@@ -4,9 +4,9 @@
 #include "backend/default/operator_def.h"
 
 namespace spacemit::operator_impl {
-void ValidateBinaryGeometry(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output) {
+void ValidateBinaryGeometry(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output) {
     // Canonical PRelu broadcasts slope into X, never X into slope. Validate
     // the concrete geometry again when previously symbolic dimensions bind.
     if (item.OpType() == "pd_op.prelu" &&
@@ -21,9 +21,9 @@ class BinaryItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         ValidateBinaryGeometry(*this, inputs, output);
         if (GetStringAttribute("precision") == "int8" || HasInput(2)) {
             return CreateInt8BinaryDispatch(*this, inputs, output, options);

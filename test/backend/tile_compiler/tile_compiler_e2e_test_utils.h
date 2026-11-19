@@ -79,18 +79,18 @@ inline DenseHpArithmetic SelectedDenseHpArithmetic() {
 #endif
 }
 
-inline std::vector<uint8_t> PatternBuffer(size_t                       count,
-                                          ::spacemit::core::SpineDType dtype,
-                                          float                        minimum = -0.7f,
-                                          float                        maximum = -0.2f,
-                                          size_t                       phase   = 0) {
-    if (dtype != ::spacemit::core::SpineDType::kFloat32 && dtype != ::spacemit::core::SpineDType::kFloat16) {
+inline std::vector<uint8_t> PatternBuffer(size_t     count,
+                                          DLDataType dtype,
+                                          float      minimum = -0.7f,
+                                          float      maximum = -0.2f,
+                                          size_t     phase   = 0) {
+    if (dtype != ::spacemit::core::dtype::kFloat32 && dtype != ::spacemit::core::dtype::kFloat16) {
         throw std::invalid_argument("Integer fixture data requires typed initializer payloads");
     }
-    std::vector<uint8_t> bytes(count * ::spacemit::core::SpineDTypeToBytes(dtype));
+    std::vector<uint8_t> bytes(count * ::spacemit::core::DTypeBytes(dtype));
     for (size_t i = 0; i < count; ++i) {
         const float value = minimum + (maximum - minimum) * static_cast<float>((i + phase) % 17) / 16.f;
-        if (dtype == ::spacemit::core::SpineDType::kFloat16) {
+        if (dtype == ::spacemit::core::dtype::kFloat16) {
             const uint16_t half = Ort::Float16_t(value).val;
             std::memcpy(bytes.data() + i * sizeof(half), &half, sizeof(half));
         } else {
@@ -100,19 +100,19 @@ inline std::vector<uint8_t> PatternBuffer(size_t                       count,
     return bytes;
 }
 
-inline std::vector<float> BufferToFloat(const std::vector<uint8_t> & bytes, ::spacemit::core::SpineDType dtype) {
-    if (dtype != ::spacemit::core::SpineDType::kFloat32 && dtype != ::spacemit::core::SpineDType::kFloat16 &&
-        dtype != ::spacemit::core::SpineDType::kInt8) {
+inline std::vector<float> BufferToFloat(const std::vector<uint8_t> & bytes, DLDataType dtype) {
+    if (dtype != ::spacemit::core::dtype::kFloat32 && dtype != ::spacemit::core::dtype::kFloat16 &&
+        dtype != ::spacemit::core::dtype::kInt8) {
         throw std::invalid_argument("Unsupported model boundary type");
     }
-    std::vector<float> values(bytes.size() / ::spacemit::core::SpineDTypeToBytes(dtype));
+    std::vector<float> values(bytes.size() / ::spacemit::core::DTypeBytes(dtype));
     for (size_t i = 0; i < values.size(); ++i) {
-        if (dtype == ::spacemit::core::SpineDType::kInt8) {
+        if (dtype == ::spacemit::core::dtype::kInt8) {
             // Preserve signed codes for exact comparisons; this is not DQ.
             int8_t code;
             std::memcpy(&code, bytes.data() + i, sizeof(code));
             values[i] = static_cast<float>(code);
-        } else if (dtype == ::spacemit::core::SpineDType::kFloat16) {
+        } else if (dtype == ::spacemit::core::dtype::kFloat16) {
             uint16_t half;
             std::memcpy(&half, bytes.data() + i * sizeof(half), sizeof(half));
             values[i] = Ort::Float16_t::FromBits(half).ToFloat();
@@ -154,7 +154,7 @@ class E2EModelData {
             if (override_data != overrides.end()) {
                 initializers[tensor->Name()] = override_data->second;
             } else if (precision != ModelPrecision::kQdqInt8) {
-                if (tensor->Type() == ::spacemit::core::SpineDType::kInt8) {
+                if (tensor->Type() == ::spacemit::core::dtype::kInt8) {
                     auto & bytes = initializers[tensor->Name()];
                     bytes.resize(::spacemit::core::ShapeSize(tensor->Dim()));
                     for (size_t i = 0; i < bytes.size(); ++i) {
@@ -204,10 +204,10 @@ inline void DumpModel(::spacemit::framework::SpineGraph & graph,
         auto * initializer = model.mutable_graph()->add_initializer();
         initializer->set_name(tensor->Name());
         initializer->set_data_type(
-            tensor->Type() == ::spacemit::core::SpineDType::kInt8    ? ONNX_NAMESPACE::TensorProto_DataType_INT8 :
-            tensor->Type() == ::spacemit::core::SpineDType::kInt64   ? ONNX_NAMESPACE::TensorProto_DataType_INT64 :
-            tensor->Type() == ::spacemit::core::SpineDType::kFloat16 ? ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 :
-                                                                       ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+            tensor->Type() == ::spacemit::core::dtype::kInt8    ? ONNX_NAMESPACE::TensorProto_DataType_INT8 :
+            tensor->Type() == ::spacemit::core::dtype::kInt64   ? ONNX_NAMESPACE::TensorProto_DataType_INT64 :
+            tensor->Type() == ::spacemit::core::dtype::kFloat16 ? ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 :
+                                                                  ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
         for (auto dim : tensor->Dim()) {
             initializer->add_dims(dim);
         }
@@ -335,7 +335,7 @@ class E2EModelRunner {
             if (!output) {
                 throw std::runtime_error("Compiled model has no output");
             }
-            output_dtypes_.push_back(output->tensor_info.data_type);
+            output_dtypes_.push_back(output->Info().dtype);
         }
         RebindOutputBuffers(0);
     }
@@ -352,7 +352,7 @@ class E2EModelRunner {
         std::vector<std::vector<uint8_t>> fresh;
         for (const auto * tensor : graph_->GetGraphOutputs()) {
             auto * output = executor_->GetOutput(tensor->Name());
-            fresh.emplace_back(output->tensor_info.GetMemSize(), poison);
+            fresh.emplace_back(output->Info().GetMemSize(), poison);
             output->SetBufferRaw(fresh.back().data(), fresh.back().size());
         }
         output_ = std::move(fresh);
@@ -371,7 +371,7 @@ class E2EModelRunner {
     // directly; OutputBytes/OutputFloats continue to expose runner-owned data.
     void RebindOutputBuffer(size_t index, void * buffer, size_t logical_bytes) {
         auto * output = executor_->GetOutput(graph_->GetGraphOutputs().at(index)->Name());
-        if (!buffer || logical_bytes != static_cast<size_t>(output->tensor_info.GetMemSize())) {
+        if (!buffer || logical_bytes != static_cast<size_t>(output->Info().GetMemSize())) {
             throw std::invalid_argument("Rebound output byte count mismatch");
         }
         output->SetBufferRaw(buffer, logical_bytes);
@@ -385,7 +385,7 @@ class E2EModelRunner {
         return BufferToFloat(output_.at(index), output_dtypes_.at(index));
     }
 
-    ::spacemit::core::SpineDType OutputDtype(size_t index = 0) const { return output_dtypes_.at(index); }
+    DLDataType OutputDtype(size_t index = 0) const { return output_dtypes_.at(index); }
 
     bool HasOnlyCinnRegions(size_t expected_count) const {
         const auto nodes = graph_->GetSpineNodes();
@@ -417,7 +417,7 @@ class E2EModelRunner {
     ::spacemit::backend::TileCompilerBackend                       tile_backend_;
     std::unique_ptr<E2EModelData>                                  data_;
     std::vector<std::vector<uint8_t>>                              output_;
-    std::vector<::spacemit::core::SpineDType>                      output_dtypes_;
+    std::vector<DLDataType>                                        output_dtypes_;
     std::unique_ptr<::spacemit::framework::SpineONNXGraphExecutor> executor_;
 };
 

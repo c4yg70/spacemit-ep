@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "contrib_ops/rotary_embedding_internal.h"
-#include "spine_compiler_runtime_context.h"
+#include "contrib_ops/tensor_layout.h"
+#include "spacemit_epc_core.h"
 #include "whole_operator_workspace.h"
 
 #include <algorithm>
@@ -18,8 +19,6 @@
 #include "spert.hpp"
 
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 
 namespace {
 namespace sk = mlir::speir::spekernel;
@@ -71,69 +70,30 @@ const char * Parse(const char * text, Attributes * attributes) {
     return attributes->interleaved > 1 ? "interleaved must be zero or one" : nullptr;
 }
 
-uint64_t Magnitude(int64_t stride) {
-    return stride < 0 ? uint64_t{ 0 } - uint64_t(stride) : uint64_t(stride);
-}
-
-const char * Validate(const SpineMemref * inputs,
-                      int64_t             input_size,
-                      const SpineMemref * outputs,
-                      int64_t             output_size,
-                      const Attributes &  attributes,
-                      Geometry *          geometry) {
+const char * Validate(const DLTensor *   inputs,
+                      int64_t            input_size,
+                      const DLTensor *   outputs,
+                      int64_t            output_size,
+                      const Attributes & attributes,
+                      Geometry *         geometry,
+                      int64_t (&pitches)[4][4]) {
     if (!inputs || !outputs || input_size != 3 || output_size != 1) {
         return "expected three inputs and one output";
     }
-    const int64_t rank = inputs[0].rank;
+    const int64_t rank = inputs[0].ndim;
     if (rank != 3 && rank != 4) {
         return "expected rank three or four data";
     }
     const auto dtype = inputs[0].dtype;
-    if (dtype != SpineDType::kFloat16 && dtype != SpineDType::kFloat32) {
+    if (dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) {
         return "unsupported dtype";
     }
-    const uint64_t     bytes = dtype == SpineDType::kFloat16 ? 2 : 4;
-    constexpr uint64_t limit = std::numeric_limits<ptrdiff_t>::max();
     for (int operand = 0; operand < 4; ++operand) {
-        const auto &  value         = operand < 3 ? inputs[operand] : outputs[0];
-        const int64_t expected_rank = operand == 1 || operand == 2 ? 3 : rank;
-        if (value.rank != expected_rank || value.dtype != dtype || value.reserved || !value.shape || !value.strides ||
-            value.base != nullptr) {
-            return "invalid descriptor";
-        }
-        uint64_t span = bytes, elements = 1;
-        for (int64_t axis = 0; axis < value.rank; ++axis) {
-            if (value.shape[axis] <= 0) {
-                return "dimensions must be positive";
-            }
-            const uint64_t size = value.shape[axis], stride = Magnitude(value.strides[axis]);
-            if (elements > limit / bytes / size) {
-                return "element count overflows";
-            }
-            elements *= size;
-            if (size > 1 && stride > (limit - span) / (size - 1)) {
-                return "byte span overflows";
-            }
-            span += (size - 1) * stride;
-        }
-        // Negative and transposed output views are legal if their occupied cells
-        // remain disjoint. Input/output allocation disjointness is the caller contract.
-        if (operand == 3) {
-            std::array<int, 4> axes{ 0, 1, 2, 3 };
-            std::sort(axes.begin(), axes.begin() + rank,
-                      [&](int a, int b) { return Magnitude(value.strides[a]) < Magnitude(value.strides[b]); });
-            uint64_t occupied = bytes;
-            for (int64_t i = 0; i < rank; ++i) {
-                const int axis = axes[i];
-                if (value.shape[axis] == 1) {
-                    continue;
-                }
-                const uint64_t stride = Magnitude(value.strides[axis]);
-                if (stride < occupied) {
-                    return "overlapping output elements";
-                }
-                occupied += (value.shape[axis] - 1) * stride;
-            }
+        const auto & value         = operand < 3 ? inputs[operand] : outputs[0];
+        const auto   expected_rank = operand == 1 || operand == 2 ? 3 : rank;
+        if (value.ndim != expected_rank || value.dtype != dtype || value.data ||
+            !tensor_detail::ReadByteStrides(value, pitches[operand], operand == 3)) {
+            return "invalid descriptor or byte span";
         }
     }
     const auto * shape = inputs[0].shape;
@@ -163,39 +123,40 @@ const char * Validate(const SpineMemref * inputs,
 
 // Registry function objects live for the process; allocator-owned site state
 // contains only a pointer, so releasing it never requires a C++ destructor.
-const Kernels & ResolveKernels(SpineDType dtype) {
+const Kernels & ResolveKernels(DLDataType dtype) {
     const auto resolve = [](bool half) {
         SpineArchInfoDef arch{};
         SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(spert::backend_info().core_arch_id));
-        return rotary_detail::SelectKernels(half ? SpineDType::kFloat16 : SpineDType::kFloat32, arch.value);
+        return rotary_detail::SelectKernels(
+            half ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32, arch.value);
     };
     static const Kernels half = resolve(true), single = resolve(false);
-    return dtype == SpineDType::kFloat16 ? half : single;
+    return dtype == ::spacemit::core::dtype::kFloat16 ? half : single;
 }
 
 static_assert(std::is_trivially_copyable_v<RotaryContext>);
 constexpr uint64_t kVersion = 2;
 
 int64_t DataOffset(const RotaryContext & context, int operand, int64_t b, int64_t h, int64_t s, int64_t d) {
-    const auto * stride = context.strides[operand];
+    const auto * stride = context.strides_bytes[operand];
     return context.ranks[operand] == 3 ?
                b * stride[0] + s * stride[1] + (h * context.geometry.dimension + d) * stride[2] :
                b * stride[0] + h * stride[1] + s * stride[2] + d * stride[3];
 }
 
 int64_t CacheOffset(const RotaryContext & context, int operand, int64_t b, int64_t s, int64_t p) {
-    const auto * stride = context.strides[operand];
+    const auto * stride = context.strides_bytes[operand];
     return b * stride[0] + s * stride[1] + p * stride[2];
 }
 
-template <typename T> T Load(const SpineMemref & tensor, int64_t offset) {
+template <typename T> T Load(const DLTensor & tensor, int64_t offset) {
     T result;
-    sk::scalar::spe_memcpy(&result, static_cast<const char *>(tensor.base) + offset, sizeof(T));
+    sk::scalar::spe_memcpy(&result, static_cast<const char *>(tensor.data) + offset, sizeof(T));
     return result;
 }
 
-template <typename T> void Store(SpineMemref & tensor, int64_t offset, T value) {
-    sk::scalar::spe_memcpy(static_cast<char *>(tensor.base) + offset, &value, sizeof(T));
+template <typename T> void Store(const DLTensor & tensor, int64_t offset, T value) {
+    sk::scalar::spe_memcpy(static_cast<char *>(tensor.data) + offset, &value, sizeof(T));
 }
 
 // Volatile enforces the same materialized product boundary as separate MUL and
@@ -206,11 +167,11 @@ template <typename T> T Product(T a, T b) {
 }
 
 template <typename T>
-void ExecuteScalar(const RotaryContext & context,
-                   SpineMemref * const * inputs,
-                   SpineMemref &         output,
-                   int64_t               begin,
-                   int64_t               end) {
+void ExecuteScalar(const RotaryContext &    context,
+                   const DLTensor * const * inputs,
+                   const DLTensor &         output,
+                   int64_t                  begin,
+                   int64_t                  end) {
     const auto &  g    = context.geometry;
     const int64_t half = g.rotary / 2;
     for (int64_t row = begin; row < end; ++row) {
@@ -233,12 +194,12 @@ void ExecuteScalar(const RotaryContext & context,
 }
 
 template <typename T>
-void Execute(const RotaryContext &   context,
-             SpineMemref * const *   inputs,
-             SpineMemref &           output,
-             int64_t                 begin,
-             int64_t                 end,
-             spert::SharedBufferView shared) {
+void Execute(const RotaryContext &    context,
+             const DLTensor * const * inputs,
+             const DLTensor &         output,
+             int64_t                  begin,
+             int64_t                  end,
+             spert::SharedBufferView  shared) {
     if (begin == end) {
         return;
     }
@@ -248,8 +209,8 @@ void Execute(const RotaryContext &   context,
     constexpr size_t  alignment     = ::spacemit::core::kSpineMemoryAlignment;
     const int64_t     half          = g.rotary / 2;
     const int64_t     half_bytes    = half * element_bytes;
-    const bool        dense_cache   = context.strides[1][1] == half_bytes && context.strides[2][1] == half_bytes;
-    const size_t      padding =
+    const bool   dense_cache = context.strides_bytes[1][1] == half_bytes && context.strides_bytes[2][1] == half_bytes;
+    const size_t padding =
         shared.data ? (alignment - reinterpret_cast<uintptr_t>(shared.data) % alignment) % alignment : 0;
     bool packed = shared.data && padding <= shared.size && kernels.multiply && kernels.add && kernels.subtract &&
                   kernels.copy && (!context.attributes.interleaved || kernels.permute);
@@ -258,13 +219,10 @@ void Execute(const RotaryContext &   context,
     // strides are valid for the packed path as well.
     for (int operand = 0; packed && operand < 4; ++operand) {
         const auto & value = operand < 3 ? *inputs[operand] : output;
-        packed &= reinterpret_cast<uintptr_t>(value.base) % element_bytes == 0;
+        packed &= reinterpret_cast<uintptr_t>(value.data) % element_bytes == 0;
         // The prepared snapshot is also used for addressing. Native callers
         // normalize irrelevant unit-axis pitches when validating the layout.
-        packed &= context.strides[operand][context.ranks[operand] - 1] == element_bytes;
-        for (int64_t axis = 0; axis < context.ranks[operand]; ++axis) {
-            packed &= context.strides[operand][axis] % element_bytes == 0;
-        }
+        packed &= context.strides_bytes[operand][context.ranks[operand] - 1] == element_bytes;
     }
     WorkspacePlan plan{};
     if (packed && shared.size > padding) {
@@ -284,17 +242,17 @@ void Execute(const RotaryContext &   context,
     auto *        tmp1                   = tmp0 + plane_bytes;
     // Pack spans real -> imag with a two-plane stride; unpack spans result_real
     // -> imag with a one-plane stride. No real-result copy back is necessary.
-    const int64_t input_sequence_stride  = context.strides[0][context.ranks[0] - 2];
-    const int64_t output_sequence_stride = context.strides[3][context.ranks[3] - 2];
+    const int64_t input_sequence_stride  = context.strides_bytes[0][context.ranks[0] - 2];
+    const int64_t output_sequence_stride = context.strides_bytes[3][context.ranks[3] - 2];
     const int64_t tail_bytes             = (g.dimension - g.rotary) * element_bytes;
     for (int64_t row = begin; row < end;) {
         const int64_t s = row % g.sequence, h = (row / g.sequence) % g.heads, b = row / g.sequence / g.heads;
         const int64_t rows     = std::min({ capacity, end - row, g.sequence - s });
         const int64_t elements = rows * half;
-        auto *        src      = static_cast<char *>(inputs[0]->base) + DataOffset(context, 0, b, h, s, 0);
-        auto *        dst      = static_cast<char *>(output.base) + DataOffset(context, 3, b, h, s, 0);
-        auto *        cos      = static_cast<char *>(inputs[1]->base) + CacheOffset(context, 1, b, s, 0);
-        auto *        sin      = static_cast<char *>(inputs[2]->base) + CacheOffset(context, 2, b, s, 0);
+        auto *        src      = static_cast<char *>(inputs[0]->data) + DataOffset(context, 0, b, h, s, 0);
+        auto *        dst      = static_cast<char *>(output.data) + DataOffset(context, 3, b, h, s, 0);
+        auto *        cos      = static_cast<char *>(inputs[1]->data) + CacheOffset(context, 1, b, s, 0);
+        auto *        sin      = static_cast<char *>(inputs[2]->data) + CacheOffset(context, 2, b, s, 0);
         if (context.attributes.interleaved) {
             kernels.permute(src, 0, { input_sequence_stride, 2 * element_bytes, element_bytes }, real, 0,
                             { 2 * plane_bytes, half_bytes, element_bytes }, { rows, half, 2 }, { 2, rows, half },
@@ -309,8 +267,8 @@ void Execute(const RotaryContext &   context,
             auto * packed_cos = tmp1 + plane_bytes;
             auto * packed_sin = packed_cos + plane_bytes;
             for (int64_t i = 0; i < rows; ++i) {
-                kernels.copy(packed_cos + i * half_bytes, cos + i * context.strides[1][1], half_bytes);
-                kernels.copy(packed_sin + i * half_bytes, sin + i * context.strides[2][1], half_bytes);
+                kernels.copy(packed_cos + i * half_bytes, cos + i * context.strides_bytes[1][1], half_bytes);
+                kernels.copy(packed_sin + i * half_bytes, sin + i * context.strides_bytes[2][1], half_bytes);
             }
             cos = packed_cos;
             sin = packed_sin;
@@ -346,8 +304,8 @@ void Execute(const RotaryContext &   context,
 }  // namespace
 
 namespace rotary_detail {
-Kernels SelectKernels(SpineDType dtype, uint64_t arch) {
-    const bool   half = dtype == SpineDType::kFloat16;
+Kernels SelectKernels(DLDataType dtype, uint64_t arch) {
+    const bool   half = dtype == ::spacemit::core::dtype::kFloat16;
     // The SPE registry uses its software FP16 type on hosts and native half on devices.
     const auto & type = half ? typeid(_spe_fp16_) : typeid(float);
     return Kernels{ sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::MUL, false),
@@ -357,13 +315,14 @@ Kernels SelectKernels(SpineDType dtype, uint64_t arch) {
                     sk::get_spe_memcpy_function(arch) };
 }
 
-const char * Configure(const SpineMemref * inputs,
-                       int64_t             input_size,
-                       const SpineMemref * outputs,
-                       int64_t             output_size,
-                       const Attributes &  attributes,
-                       RotaryContext *     context) {
-    if (const auto * error = Validate(inputs, input_size, outputs, output_size, attributes, &context->geometry)) {
+const char * Configure(const DLTensor *   inputs,
+                       int64_t            input_size,
+                       const DLTensor *   outputs,
+                       int64_t            output_size,
+                       const Attributes & attributes,
+                       RotaryContext *    context) {
+    if (const auto * error = Validate(inputs, input_size, outputs, output_size, attributes, &context->geometry,
+                                      context->strides_bytes)) {
         return error;
     }
     context->version    = kVersion;
@@ -371,16 +330,15 @@ const char * Configure(const SpineMemref * inputs,
     context->attributes = attributes;
     for (int operand = 0; operand < 4; ++operand) {
         const auto & value      = operand < 3 ? inputs[operand] : outputs[0];
-        context->ranks[operand] = value.rank;
-        std::copy_n(value.shape, value.rank, context->shapes[operand]);
-        std::copy_n(value.strides, value.rank, context->strides[operand]);
+        context->ranks[operand] = value.ndim;
+        std::copy_n(value.shape, value.ndim, context->shapes[operand]);
     }
     return nullptr;
 }
 
 WorkspacePlan PlanWorkspace(const RotaryContext & context, int64_t row_limit, size_t byte_budget) {
     WorkspacePlan  plan{};
-    const uint64_t element = context.dtype == SpineDType::kFloat16 ? 2 : 4;
+    const uint64_t element = context.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     if (row_limit <= 0 || context.geometry.sequence <= 0 || context.geometry.rotary <= 0 ||
         uint64_t(context.geometry.rotary / 2) > workspace_detail::kLimit / element) {
         return plan;
@@ -388,7 +346,8 @@ WorkspacePlan PlanWorkspace(const RotaryContext & context, int64_t row_limit, si
     const uint64_t half_bytes = uint64_t(context.geometry.rotary / 2) * element;
     const size_t   alignment  = workspace_detail::kAlignment;
     const size_t   planes =
-        context.strides[1][1] == int64_t(half_bytes) && context.strides[2][1] == int64_t(half_bytes) ? 5 : 7;
+        context.strides_bytes[1][1] == int64_t(half_bytes) && context.strides_bytes[2][1] == int64_t(half_bytes) ? 5 :
+                                                                                                                     7;
     if (!half_bytes) {
         return plan;
     }
@@ -410,13 +369,13 @@ size_t WorkspaceBytes(const RotaryContext & context, int64_t row_limit, size_t p
     return plan.bytes;
 }
 
-void ExecuteRows(const RotaryContext &   context,
-                 SpineMemref * const *   inputs,
-                 SpineMemref &           output,
-                 int64_t                 begin,
-                 int64_t                 end,
-                 spert::SharedBufferView scratch) {
-    if (context.dtype == SpineDType::kFloat16) {
+void ExecuteRows(const RotaryContext &    context,
+                 const DLTensor * const * inputs,
+                 const DLTensor &         output,
+                 int64_t                  begin,
+                 int64_t                  end,
+                 spert::SharedBufferView  scratch) {
+    if (context.dtype == ::spacemit::core::dtype::kFloat16) {
         Execute<_Float16>(context, inputs, output, begin, end, scratch);
     } else {
         Execute<float>(context, inputs, output, begin, end, scratch);
@@ -426,9 +385,9 @@ void ExecuteRows(const RotaryContext &   context,
 
 int32_t RotaryEmbeddingPrepare(SpineCompilerRuntimeContext * runtime,
                                int64_t                       site,
-                               const SpineMemref *           inputs,
+                               const DLTensor *              inputs,
                                int64_t                       input_size,
-                               const SpineMemref *           outputs,
+                               const DLTensor *              outputs,
                                int64_t                       output_size,
                                const char *                  attributes) {
     if (!runtime || !runtime->contrib_operator_ctx || !runtime->alloc_fn || !runtime->free_fn || site < 0 ||
@@ -458,9 +417,9 @@ int32_t RotaryEmbeddingPrepare(SpineCompilerRuntimeContext * runtime,
 
 void RotaryEmbeddingForward(spert::Context * worker,
                             void *           operator_ctx,
-                            SpineMemref *    inputs,
+                            const DLTensor * inputs,
                             int64_t          input_size,
-                            SpineMemref *    outputs,
+                            const DLTensor * outputs,
                             int64_t          output_size) {
     if (!worker || !operator_ctx || worker->grid_dim(1) != 1 || worker->grid_dim(2) != 1) {
         Fail("a prepared context and one-dimensional worker grid are required");
@@ -477,10 +436,11 @@ void RotaryEmbeddingForward(spert::Context * worker,
     // live bases may change; require the complete prepared metadata here.
     for (int operand = 0; operand < 4; ++operand) {
         const auto & value = operand < 3 ? inputs[operand] : outputs[0];
-        if (!value.base || value.reserved || !value.shape || !value.strides || value.rank != context.ranks[operand] ||
-            value.dtype != context.dtype ||
-            !std::equal(value.shape, value.shape + value.rank, context.shapes[operand]) ||
-            !std::equal(value.strides, value.strides + value.rank, context.strides[operand])) {
+        int64_t      pitches[4]{};
+        if (!value.data || value.ndim != context.ranks[operand] || value.dtype != context.dtype ||
+            !tensor_detail::ReadByteStrides(value, pitches) ||
+            !std::equal(value.shape, value.shape + value.ndim, context.shapes[operand]) ||
+            !std::equal(pitches, pitches + value.ndim, context.strides_bytes[operand])) {
             Fail("live metadata differs from Prepare");
         }
     }
@@ -488,20 +448,20 @@ void RotaryEmbeddingForward(spert::Context * worker,
     if (workers <= 0 || id < 0 || id >= workers || (site.workers && uint64_t(workers) > site.workers)) {
         Fail("worker grid exceeds prepared capacity");
     }
-    const auto &  geometry = context.geometry;
-    const int64_t total    = geometry.batch * geometry.heads * geometry.sequence;
-    const int64_t quotient = total / workers, remainder = total % workers;
-    const int64_t begin = id * quotient + std::min(id, remainder), end = begin + quotient + (id < remainder);
-    SpineMemref * views[]{ &inputs[0], &inputs[1], &inputs[2] };
-    auto          shared   = worker->shared_buffer();
-    const auto    external = workspace_detail::Worker(site, id);
+    const auto &     geometry = context.geometry;
+    const int64_t    total    = geometry.batch * geometry.heads * geometry.sequence;
+    const int64_t    quotient = total / workers, remainder = total % workers;
+    const int64_t    begin = id * quotient + std::min(id, remainder), end = begin + quotient + (id < remainder);
+    const DLTensor * views[]{ &inputs[0], &inputs[1], &inputs[2] };
+    auto             shared   = worker->shared_buffer();
+    const auto       external = workspace_detail::Worker(site, id);
     // Both choices use the same exact plane planner. Prefer actual TCM whenever
     // it holds a complete row; otherwise borrow this worker's external slice.
-    const size_t  padding =
+    const size_t     padding =
         shared.data ?
-             (workspace_detail::kAlignment - reinterpret_cast<uintptr_t>(shared.data) % workspace_detail::kAlignment) %
+                (workspace_detail::kAlignment - reinterpret_cast<uintptr_t>(shared.data) % workspace_detail::kAlignment) %
                 workspace_detail::kAlignment :
-             0;
+                0;
     if ((!shared.data || padding >= shared.size ||
          !rotary_detail::PlanWorkspace(context, 1, shared.size - padding).rows) &&
         external.data) {

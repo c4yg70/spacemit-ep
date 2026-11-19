@@ -38,6 +38,7 @@ target_include_directories(
   ${TARGET_NAME}
   PUBLIC ${CMAKE_CURRENT_LIST_DIR}/inc ${SPINE_KERNEL_SRC_DIR}/inc
          ${SPERT_INCLUDE_DIR} ${CMAKE_CURRENT_LIST_DIR}/..
+         $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${SPINE_KERNEL_SRC_DIR}/src
           ${SPINE_KERNEL_SRC_DIR}/utils ${SPINE_ARCH_INCLUDE_DIR})
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)

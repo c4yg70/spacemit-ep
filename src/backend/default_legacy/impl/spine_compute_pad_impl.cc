@@ -14,7 +14,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -220,22 +219,22 @@ void SpinePadImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
     pads                = pad_operator->Pads();
     value               = pad_operator->Value();
     mode                = pad_operator->Mode();
-    auto input_type     = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
+    auto input_type     = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
 
-    switch (input_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             kernel_function = &RunPadKernel<float>;
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             kernel_function = &RunPadKernel<_spe_fp16_>;
             break;
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             kernel_function = &RunPadKernel<int32_t>;
             break;
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             kernel_function = &RunPadKernel<int8_t>;
             break;
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             kernel_function = &RunPadKernel<uint8_t>;
             break;
         default:
@@ -244,7 +243,7 @@ void SpinePadImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
     }
 
     SPINE_EXPECT(kernel_function, "can not find kernel function for cast, in: {}",
-                 ::spacemit::core::SpineDTypeToString(input_type));
+                 ::spacemit::core::DTypeName(input_type));
 }
 
 void SpinePadImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
@@ -295,12 +294,12 @@ bool SpinePadImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, 
         }
     }
 
-    switch (input_tensor->tensor_info.data_type) {
-        case SpineDType::kFloat32:
-        case SpineDType::kFloat16:
-        case SpineDType::kInt32:
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
+    switch (core::DTypeKey(input_tensor->tensor_info.dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+        case core::DTypeKey(core::dtype::kFloat16):
+        case core::DTypeKey(core::dtype::kInt32):
+        case core::DTypeKey(core::dtype::kInt8):
+        case core::DTypeKey(core::dtype::kUInt8):
             break;
         default:
             return false;

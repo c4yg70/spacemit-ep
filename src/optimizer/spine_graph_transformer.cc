@@ -12,8 +12,6 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGraphTransformer::Apply(SpineGraph & subgraph) {
     DecomposeDynamicQuantizeMatMul(subgraph);
     DecomposeDynamicQuantizeLSTM(subgraph);
@@ -396,25 +394,25 @@ bool SpineGraphTransformer::AddQDQPreMinmaxParams(SpineGraph &                su
 
     float   q_out_scale      = GetTensorValue<float>(subgraph, qlinear_node->Input(1).Name());
     int32_t q_out_zero_point = 0;
-    auto    zp_data_type     = SpineDType::kInt8;
+    auto    zp_data_type     = core::dtype::kInt8;
     if (qlinear_num_inputs == 3) {
         if (!subgraph.IsConstantInitializer(qlinear_node->Input(2).Name())) {
             return false;
         }
         zp_data_type = qlinear_node->Input(2).Type();
-        if (zp_data_type == SpineDType::kInt8) {
+        if (zp_data_type == core::dtype::kInt8) {
             q_out_zero_point = GetTensorValue<int8_t>(subgraph, qlinear_node->Input(2).Name());
-        } else if (zp_data_type == SpineDType::kUInt8) {
+        } else if (zp_data_type == core::dtype::kUInt8) {
             q_out_zero_point = GetTensorValue<uint8_t>(subgraph, qlinear_node->Input(2).Name());
         }
     }
 
     float temp_min = -INFINITY;
     float temp_max = INFINITY;
-    if (zp_data_type == SpineDType::kInt8) {
+    if (zp_data_type == core::dtype::kInt8) {
         temp_min = std::numeric_limits<int8_t>::min();
         temp_max = std::numeric_limits<int8_t>::max();
-    } else if (zp_data_type == SpineDType::kUInt8) {
+    } else if (zp_data_type == core::dtype::kUInt8) {
         temp_min = std::numeric_limits<uint8_t>::min();
         temp_max = std::numeric_limits<uint8_t>::max();
     }

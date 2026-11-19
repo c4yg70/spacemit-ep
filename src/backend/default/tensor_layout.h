@@ -15,9 +15,9 @@ class TensorLayout {
 
     TensorLayout() = default;
 
-    TensorLayout(const core::SpineDims & dims, core::SpineDType dtype, const int64_t * pitches = nullptr) :
+    TensorLayout(const core::SpineDims & dims, DLDataType dtype, const int64_t * pitches = nullptr) :
         shape(dims),
-        element_bytes(core::SpineDTypeToBytes(dtype)) {
+        element_bytes(core::DTypeBytes(dtype)) {
         SPINE_EXPECT(element_bytes > 0, "tensor requires a byte-addressable dtype");
         bool empty = false;
         for (auto dim : shape) {
@@ -122,7 +122,7 @@ class TensorLayout {
                      "invalid tensor storage span");
     }
 
-    bool TryReshape(const core::SpineDims & dims, core::SpineDType dtype, TensorLayout & result) const {
+    bool TryReshape(const core::SpineDims & dims, DLDataType dtype, TensorLayout & result) const {
         TensorLayout compact(dims, dtype);
         if (compact.count != count || compact.element_bytes != element_bytes) {
             return false;
@@ -171,7 +171,7 @@ class TensorLayout {
         return true;
     }
 
-    bool SameMapping(const TensorLayout & other, core::SpineDType dtype) const {
+    bool SameMapping(const TensorLayout & other, DLDataType dtype) const {
         if (count != other.count || element_bytes != other.element_bytes) {
             return false;
         }

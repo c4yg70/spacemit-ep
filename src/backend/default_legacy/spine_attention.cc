@@ -10,20 +10,19 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
-static SpineDType ConvertOnnxQuantDTypeOrUndef(int64_t onnx_dtype) {
+static DLDataType ConvertOnnxQuantDTypeOrUndef(int64_t onnx_dtype) {
     switch (onnx_dtype) {
         case ONNX_NAMESPACE::TensorProto_DataType_INT8:
-            return SpineDType::kInt8;
+            return core::dtype::kInt8;
         case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
-            return SpineDType::kUInt8;
+            return core::dtype::kUInt8;
         case ONNX_NAMESPACE::TensorProto_DataType_INT32:
-            return SpineDType::kInt32;
+            return core::dtype::kInt32;
         default:
-            return SpineDType::kUndefined;
+            return core::dtype::kUndefined;
     }
 }
 
@@ -38,10 +37,9 @@ void SpineAttentionOperator::ValidateQKVOrThrow(SpineDefaultLegacyGraphExecutor 
     auto * v = ex.GetMemory(GetNode()->Input(2));
     SPINE_EXPECT(q && k && v, "Attention input memory is null");
 
-    const auto dt = q->tensor_info.data_type;
-    SPINE_EXPECT((dt == SpineDType::kFloat32 || dt == SpineDType::kFloat16), "Attention only supports f32/f16");
-    SPINE_EXPECT(k->tensor_info.data_type == dt && v->tensor_info.data_type == dt,
-                 "Attention requires Q/K/V dtype一致");
+    const auto dt = q->tensor_info.dtype;
+    SPINE_EXPECT((dt == core::dtype::kFloat32 || dt == core::dtype::kFloat16), "Attention only supports f32/f16");
+    SPINE_EXPECT(k->tensor_info.dtype == dt && v->tensor_info.dtype == dt, "Attention requires Q/K/V dtype一致");
 
     const auto & qs = q->tensor_info.shape;
     const auto & ks = k->tensor_info.shape;
@@ -287,7 +285,7 @@ void SpineAttentionOperator::ReCompile(SpineDefaultLegacyGraphExecutor & ex) {
     ValidateQKVOrThrow(ex);
 
     auto * q = ex.GetMemory(GetNode()->Input(0));
-    ex.SetMemory(GetNode()->Output(0), OnnxTensorInfo(q->tensor_info.data_type, output_shape_), nullptr);
+    ex.SetMemory(GetNode()->Output(0), OnnxTensorInfo(q->tensor_info.dtype, output_shape_), nullptr);
 }
 
 void SpineAttentionOperator::KernelDispatch(SpineDefaultLegacyGraphExecutor & ex) {

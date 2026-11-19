@@ -15,19 +15,19 @@ NormGraph NormalizationQdq(bool observed) {
     SpineGraphTestBuilder builder("norm_qdq");
     InitializerData       data;
     const SpineDims       shape{ 2, 3, 7 };
-    builder.AddInput("x", shape, SpineDType::kInt8);
-    builder.AddInput("gamma", { 3, 7 }, SpineDType::kFloat16);
-    builder.AddTensor("real_x", shape, SpineDType::kFloat16);
-    builder.AddTensor("real_y", shape, SpineDType::kFloat16);
-    builder.AddTensor("inverse", { 2, 1, 1 }, SpineDType::kFloat32);
-    builder.AddOutput("y", shape, SpineDType::kInt8);
+    builder.AddInput("x", shape, core::dtype::kInt8);
+    builder.AddInput("gamma", { 3, 7 }, core::dtype::kFloat16);
+    builder.AddTensor("real_x", shape, core::dtype::kFloat16);
+    builder.AddTensor("real_y", shape, core::dtype::kFloat16);
+    builder.AddTensor("inverse", { 2, 1, 1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", shape, core::dtype::kInt8);
     for (const auto * name : { "xs", "ys" }) {
-        builder.AddInitializer(name, {}, SpineDType::kFloat16);
+        builder.AddInitializer(name, {}, core::dtype::kFloat16);
         data[name] = Bytes(
             std::vector<phi::dtype::float16>{ phi::dtype::float16(std::string(name) == "xs" ? .0625f : .03125f) });
     }
     for (const auto * name : { "xz", "yz" }) {
-        builder.AddInitializer(name, {}, SpineDType::kInt8);
+        builder.AddInitializer(name, {}, core::dtype::kInt8);
         data[name] = Bytes(std::vector<int8_t>{ int8_t(std::string(name) == "xz" ? 3 : -7) });
     }
     auto & dq = builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
@@ -57,17 +57,17 @@ TEST(OptimizerNormalizationQdq, SingleOutputFamiliesDoNotCarryAuxiliaryOutputCon
             InitializerData       data;
             const SpineDims       shape{ 2, 4, 7 };
             const bool            rms = std::string(name) == "RMSNormalization";
-            builder.AddInput("x", shape, quantized ? SpineDType::kInt8 : SpineDType::kFloat32);
-            builder.AddInput("gamma", { rms ? 7 : 4 }, SpineDType::kFloat32);
+            builder.AddInput("x", shape, quantized ? core::dtype::kInt8 : core::dtype::kFloat32);
+            builder.AddInput("gamma", { rms ? 7 : 4 }, core::dtype::kFloat32);
             if (!rms) {
-                builder.AddInput("beta", { 4 }, SpineDType::kFloat32);
+                builder.AddInput("beta", { 4 }, core::dtype::kFloat32);
             }
-            builder.AddOutput("y", shape, quantized ? SpineDType::kInt8 : SpineDType::kFloat32);
+            builder.AddOutput("y", shape, quantized ? core::dtype::kInt8 : core::dtype::kFloat32);
             if (quantized) {
-                builder.AddTensor("real_x", shape, SpineDType::kFloat32);
-                builder.AddTensor("real_y", shape, SpineDType::kFloat32);
-                builder.AddInitializer("s", {}, SpineDType::kFloat32);
-                builder.AddInitializer("z", {}, SpineDType::kInt8);
+                builder.AddTensor("real_x", shape, core::dtype::kFloat32);
+                builder.AddTensor("real_y", shape, core::dtype::kFloat32);
+                builder.AddInitializer("s", {}, core::dtype::kFloat32);
+                builder.AddInitializer("z", {}, core::dtype::kInt8);
                 data["s"] = Bytes(std::vector<float>{ .0625f });
                 data["z"] = Bytes(std::vector<int8_t>{ 3 });
                 builder.AddNode("dq", "DequantizeLinear", { "x", "s", "z" }, { "real_x" });

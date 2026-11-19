@@ -38,9 +38,9 @@ class GeluDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     // the EP keep its built-in dispatch instead of this overlay — so the RVV
     // GELU path below only claims FLOAT32 tensors and declines everything else.
     bool Support(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor = ctx.GetInputTensor(0);
-        dtype_                    = input_tensor.GetDataType();
-        return dtype_ == ::spacemit::core::SpineDType::kFloat32;
+        const auto input_tensor = ctx.GetInputTensor(0);
+        dtype_                  = input_tensor.DataType();
+        return dtype_ == ::spacemit::core::dtype::kFloat32;
     }
 
     // ReDispatch: invoked by the EP on shape changes (dynamic shapes). Recompute
@@ -48,16 +48,16 @@ class GeluDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     // the EP-internal ReDispatch() convention (e.g. SpineCastImpl::ReDispatch,
     // which recomputes its element count from the new output shape).
     void ReDispatch(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor = ctx.GetInputTensor(0);
-        dtype_                    = input_tensor.GetDataType();
-        total_elems_              = ElementCount(input_tensor.GetShape());
+        const auto input_tensor = ctx.GetInputTensor(0);
+        dtype_                  = input_tensor.DataType();
+        total_elems_            = input_tensor.ElementCount();
     }
 
     void operator()(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor  = ctx.GetInputTensor(0);
-        auto &       output_tensor = ctx.GetOutputTensor(0);
+        const auto input_tensor  = ctx.GetInputTensor(0);
+        auto       output_tensor = ctx.GetOutputTensor(0);
 
-        auto   dtype       = input_tensor.GetDataType();
+        auto   dtype       = input_tensor.DataType();
         // Use the cached element count populated by KernelDispatch/ReDispatch.
         size_t total_elems = total_elems_;
         if (total_elems == 0) {
@@ -70,9 +70,9 @@ class GeluDispatch : public ::spacemit::plugin::SpineCustomDispatch {
         size_t    start      = static_cast<size_t>(tid) * per_thread;
         size_t    end        = std::min(start + per_thread, total_elems);
 
-        if (dtype == ::spacemit::core::SpineDType::kFloat32) {
-            const float * src = static_cast<const float *>(input_tensor.GetData());
-            float *       dst = static_cast<float *>(output_tensor.GetMutableData());
+        if (dtype == ::spacemit::core::dtype::kFloat32) {
+            const float * src = static_cast<const float *>(input_tensor.Data());
+            float *       dst = static_cast<float *>(output_tensor.Data());
 #if defined(__riscv_v)
             gelu_rvv(src, dst, start, end);
 #else
@@ -83,23 +83,12 @@ class GeluDispatch : public ::spacemit::plugin::SpineCustomDispatch {
             if (byte_size == 0) {
                 byte_size = total_elems * 4;
             }
-            std::memcpy(output_tensor.GetMutableData(), input_tensor.GetData(), byte_size);
+            std::memcpy(output_tensor.Data(), input_tensor.Data(), byte_size);
         }
     }
 
   private:
-    static size_t ElementCount(const std::vector<int64_t> & shape) {
-        size_t total = 1;
-        for (auto d : shape) {
-            if (d <= 0) {
-                return 0;
-            }
-            total *= static_cast<size_t>(d);
-        }
-        return total;
-    }
-
-    ::spacemit::core::SpineDType dtype_;
+    DLDataType                   dtype_;
     size_t                       total_elems_;
 
     static void gelu_scalar(const float * src, float * dst, size_t start, size_t end) {

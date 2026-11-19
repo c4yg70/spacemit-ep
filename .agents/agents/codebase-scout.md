@@ -15,16 +15,16 @@ tools: read, grep, find, ls, bash
 
 ## 关键地图（按需先读）
 - 总体架构：`doc/architecture.md`
-- 算子四步开发：`doc/operator_development_guide.md`
-- 图优化 Pass：`doc/graph_optimization_passes.md`
-- 算子支持清单：`doc/supported_operators.md`
+- Default 算子开发：`doc/operator_development_guide.md`
+- PIR 定义和前端规范化：`doc/pir_op_def.md`、`doc/tile_compiler/frontend_canonicalization.md`
+- ONNX 算子后端支持表：`doc/supported_operators.md`
 - tile_compiler 设计：`doc/tile_compiler/`（`spe_kernel.md` 是 kernel ABI 总入口）
 - CINN 编译器：`doc/tile_compiler/README.md`
 - spine-kernel / spine-kernel-ext 接口：`doc/okf-helper/SKILL.md`（先读 `references/INDEX.md`）
 
 ## 源码地图（与文档交叉核对）
-- 算子 / capability / dispatch：`src/backend/default/`、`src/backend/default_legacy/`、`src/frontend/spacemit_node_capability.cc`、`src/frontend/spacemit_op_manager.cc`
-- 图优化 Pass 与 partition：`src/optimizer/`、`src/framework/`、`src/framework/spine_graph_partitioning.cc`
+- 算子 / capability / dispatch：`src/backend/default/`、`src/frontend/spacemit_node_capability.cc`、`src/frontend/spacemit_op_manager.cc`
+- PIR 优化与 partition：`src/paddle/frontend/`、`src/paddle/pir/`、`src/framework/spine_graph_partitioning.cc`
 - tile_compiler：前端 `src/paddle/frontend/`（SpineGraph→PIR 导入、前端优化 pass）、lowering/loop schedule
   `src/paddle/cinn/hlir/spe/`、EmitC 发射 `src/paddle/cinn/backends/codegen_c_spine_ir.cc`
 - 内核：扩展内核 `src/spine_kernel_ext/`，公共内核 `thirdparty/spine-kernel/`

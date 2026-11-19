@@ -4,6 +4,7 @@
 #include "contrib_ops/rotary_embedding_internal.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "sched/internal.h"
+#include "spacemit_ep_core.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,30 +18,20 @@
 namespace mlir::speir::speoperator {
 int32_t SwinAttentionPrepare(SpineCompilerRuntimeContext *,
                              int64_t,
-                             const spacemit::core::SpineMemref *,
+                             const DLTensor *,
                              int64_t,
-                             const spacemit::core::SpineMemref *,
+                             const DLTensor *,
                              int64_t,
                              const char *);
-void    SwinAttentionForward(spert::Context *,
-                             void *,
-                             spacemit::core::SpineMemref *,
-                             int64_t,
-                             spacemit::core::SpineMemref *,
-                             int64_t);
+void    SwinAttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 int32_t RotaryEmbeddingPrepare(SpineCompilerRuntimeContext *,
                                int64_t,
-                               const spacemit::core::SpineMemref *,
+                               const DLTensor *,
                                int64_t,
-                               const spacemit::core::SpineMemref *,
+                               const DLTensor *,
                                int64_t,
                                const char *);
-void    RotaryEmbeddingForward(spert::Context *,
-                               void *,
-                               spacemit::core::SpineMemref *,
-                               int64_t,
-                               spacemit::core::SpineMemref *,
-                               int64_t);
+void    RotaryEmbeddingForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator
 
 namespace {
@@ -48,8 +39,6 @@ namespace whole     = mlir::speir::speoperator;
 namespace attention = whole::detail;
 namespace rotary    = whole::rotary_detail;
 namespace workspace = whole::workspace_detail;
-using spacemit::core::SpineDType;
-using spacemit::core::SpineMemref;
 
 // Deliberately only naturally aligned hooks prove that the owned site's slack
 // aligns scratch independently of malloc's stronger incidental alignment.
@@ -129,8 +118,8 @@ template <typename Function> bool LaunchWorkers(spert::Stream & stream, uint32_t
     return future.valid() && future.sync() == spert::Status::Ok;
 }
 
-template <typename T> constexpr SpineDType Dtype() {
-    return sizeof(T) == 2 ? SpineDType::kFloat16 : SpineDType::kFloat32;
+template <typename T> constexpr DLDataType Dtype() {
+    return sizeof(T) == 2 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
 }
 
 std::string Inventory(const attention::AttentionContext & context) {
@@ -144,9 +133,9 @@ std::string Inventory(const attention::AttentionContext & context) {
 TEST(SharedAttentionWorkspace, KernelBlockPlanKeepsLargeKvPackedWithoutQuadraticScores) {
     for (int64_t vector_bits : { 128, 1024 }) {
         SCOPED_TRACE(vector_bits);
-        int64_t                     shape[]{ 2, 4, 512, 64 }, strides[]{ 4 * 512 * 64 * 2, 512 * 64 * 2, 64 * 2, 2 };
-        SpineMemref                 view{ nullptr, shape, strides, 4, SpineDType::kFloat16, 0 };
-        SpineMemref                 inputs[]{ view, view, view };
+        int64_t  shape[]{ 2, 4, 512, 64 }, strides[]{ 4 * 512 * 64, 512 * 64, 64, 1 };
+        DLTensor view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 4, shape, strides);
+        DLTensor inputs[]{ view, view, view };
         attention::AttentionContext context{};
         ASSERT_EQ(attention::ConfigureAttention(inputs, 3, &view, 1, "q_num_heads=4", false, 0, vector_bits, &context),
                   nullptr);
@@ -174,8 +163,9 @@ TEST(SharedAttentionWorkspace, KernelBlockPlanKeepsLargeKvPackedWithoutQuadratic
 
 TEST(SharedAttentionWorkspace, PackedExtentOverflowFailsInsteadOfSilentlyUsingReference) {
     const int64_t sequence = std::numeric_limits<ptrdiff_t>::max() / 128;
-    int64_t       shape[]{ 1, 1, sequence, 64 }, strides[]{ sequence * 128, sequence * 128, 128, 2 };
-    SpineMemref   view{ nullptr, shape, strides, 4, SpineDType::kFloat16, 0 }, inputs[]{ view, view, view };
+    int64_t       shape[]{ 1, 1, sequence, 64 }, strides[]{ sequence * 64, sequence * 64, 64, 1 };
+    DLTensor      view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 4, shape, strides),
+             inputs[]{ view, view, view };
     attention::AttentionContext context{};
     ASSERT_EQ(attention::ConfigureAttention(inputs, 3, &view, 1, "q_num_heads=1", false, 0, 128, &context), nullptr);
     EXPECT_TRUE(attention::PlanAttention(context, context.kernels->mb).overflow);
@@ -187,9 +177,9 @@ TEST(SharedAttentionWorkspace, PackedExtentOverflowFailsInsteadOfSilentlyUsingRe
 }
 
 template <typename T> void CheckAttention(uint32_t capacity) {
-    constexpr int64_t B = 2, H = 2, S = 17, D = 5;
-    int64_t shape[]{ B, H, S, D }, strides[]{ H * S * D * sizeof(T), S * D * sizeof(T), D * sizeof(T), sizeof(T) };
-    int64_t mask_shape[]{ S, S }, mask_strides[]{ S * sizeof(T), sizeof(T) };
+    constexpr int64_t             B = 2, H = 2, S = 17, D = 5;
+    int64_t                       shape[]{ B, H, S, D }, strides[]{ H * S * D, S * D, D, 1 };
+    int64_t                       mask_shape[]{ S, S }, mask_strides[]{ S, 1 };
     std::array<std::vector<T>, 3> data;
     for (int operand = 0; operand < 3; ++operand) {
         data[operand].resize(B * H * S * D);
@@ -203,15 +193,15 @@ template <typename T> void CheckAttention(uint32_t capacity) {
             masks[q * S + k] = T(-2048.f + float((q + k) % 3));
         }
     }
-    T                          scalar = T(2048);
-    std::array<SpineMemref, 5> inputs;
+    T                       scalar = T(2048);
+    std::array<DLTensor, 5> inputs;
     for (int i = 0; i < 3; ++i) {
-        inputs[i] = { nullptr, shape, strides, 4, Dtype<T>(), 0 };
+        inputs[i] = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides);
     }
-    inputs[3] = { nullptr, nullptr, nullptr, 0, Dtype<T>(), 0 };
-    inputs[4] = { nullptr, mask_shape, mask_strides, 2, Dtype<T>(), 0 };
-    SpineMemref result{ nullptr, shape, strides, 4, Dtype<T>(), 0 };
-    Owner       owner(capacity);
+    inputs[3]       = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 0, nullptr, nullptr);
+    inputs[4]       = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 2, mask_shape, mask_strides);
+    DLTensor result = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides);
+    Owner    owner(capacity);
     ASSERT_EQ(whole::SwinAttentionPrepare(&owner.runtime, 0, inputs.data(), 5, &result, 1,
                                           "q_num_heads=2;q_scale=0.75;k_scale=1.25;v_scale=-0.5;qk_scale=0.25"),
               0);
@@ -223,11 +213,11 @@ template <typename T> void CheckAttention(uint32_t capacity) {
         EXPECT_LE(site.scratch_offset + site.worker_bytes * capacity, site.allocation_bytes);
     }
     for (int i = 0; i < 3; ++i) {
-        inputs[i].base = data[i].data();
+        inputs[i].data = data[i].data();
     }
-    inputs[3].base                 = &scalar;
-    inputs[4].base                 = masks.data();
-    result.base                    = output.data() + 1;
+    inputs[3].data                 = &scalar;
+    inputs[4].data                 = masks.data();
+    result.data                    = output.data() + 1;
     const auto         original    = data;
     const int          allocations = owner.allocations, frees = owner.frees;
     constexpr uint32_t workers = 3;
@@ -321,16 +311,17 @@ TEST(SharedAttentionWorkspace, UnspecifiedWorkerCapacityRetainsLegacyReference) 
 }
 
 TEST(SharedAttentionWorkspace, FailedGrowthPreservesPublishedMetadataAndSuccessfulGrowthReleasesOldBlock) {
-    int64_t     shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8 * 4, 17 * 8 * 4, 8 * 4, 4 };
-    SpineMemref view{ nullptr, shape, strides, 4, SpineDType::kFloat32, 0 }, inputs[]{ view, view, view };
-    Owner       owner(2);
-    auto        prepare = [&] {
+    int64_t  shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8, 17 * 8, 8, 1 };
+    DLTensor view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides),
+             inputs[]{ view, view, view };
+    Owner owner(2);
+    auto  prepare = [&] {
         return whole::AttentionPrepare(&owner.runtime, 0, inputs, 3, &view, 1, "q_num_heads=1");
     };
     ASSERT_EQ(prepare(), 0);
     void * old = owner.slot;
     shape[2]   = 129;
-    strides[0] = strides[1] = 129 * 8 * 4;
+    strides[0] = strides[1] = 129 * 8;
     owner.fail              = true;
     EXPECT_EQ(prepare(), -2);
     EXPECT_EQ(owner.slot, old);
@@ -343,7 +334,7 @@ TEST(SharedAttentionWorkspace, FailedGrowthPreservesPublishedMetadataAndSuccessf
     EXPECT_EQ(owner.blocks.size(), 1u);
     old        = owner.slot;
     shape[2]   = 1;
-    strides[0] = strides[1] = 8 * 4;
+    strides[0] = strides[1] = 8;
     ASSERT_EQ(prepare(), 0);
     EXPECT_EQ(owner.slot, old);
     EXPECT_EQ(owner.frees, 1);
@@ -354,11 +345,12 @@ TEST(SharedAttentionWorkspace, FailedGrowthPreservesPublishedMetadataAndSuccessf
 }
 
 TEST(SharedRotaryWorkspace, PlannerUsesBoundedMultipleRowsAndAllCachePlanes) {
-    int64_t     shape[]{ 2, 2, 19, 64 }, strides[]{ 2 * 19 * 64 * 2, 19 * 64 * 2, 64 * 2, 2 };
-    int64_t     cache_shape[]{ 2, 19, 32 }, cache_strides[]{ 19 * 32 * 2, 32 * 2, 2 };
-    SpineMemref data{ nullptr, shape, strides, 4, SpineDType::kFloat16, 0 };
-    SpineMemref cache{ nullptr, cache_shape, cache_strides, 3, SpineDType::kFloat16, 0 },
-        inputs[]{ data, cache, cache };
+    int64_t  shape[]{ 2, 2, 19, 64 }, strides[]{ 2 * 19 * 64, 19 * 64, 64, 1 };
+    int64_t  cache_shape[]{ 2, 19, 32 }, cache_strides[]{ 19 * 32, 32, 1 };
+    DLTensor data  = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 4, shape, strides);
+    DLTensor cache = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 3, cache_shape,
+                                                  cache_strides),
+             inputs[]{ data, cache, cache };
     rotary::RotaryContext context{};
     ASSERT_EQ(rotary::Configure(inputs, 3, &data, 1, { 2, 1, 0 }, &context), nullptr);
     const auto dense = rotary::PlanWorkspace(context, 13);
@@ -369,7 +361,7 @@ TEST(SharedRotaryWorkspace, PlannerUsesBoundedMultipleRowsAndAllCachePlanes) {
     EXPECT_LT(limited.rows, dense.rows);
     EXPECT_EQ(rotary::PlanWorkspace(context, 13, 1).rows, 0);
     EXPECT_GT(rotary::WorkspaceBytes(context, 13, 1), 0u) << "preferred budget retains one complete row";
-    cache_strides[1] += 16;
+    cache_strides[1] += 8;
     cache_strides[0] = 19 * cache_strides[1];
     ASSERT_EQ(rotary::Configure(inputs, 3, &data, 1, { 2, 1, 0 }, &context), nullptr);
     const auto gathered = rotary::PlanWorkspace(context, 13);
@@ -379,9 +371,9 @@ TEST(SharedRotaryWorkspace, PlannerUsesBoundedMultipleRowsAndAllCachePlanes) {
 
 template <typename T> void CheckRotaryExternal(uint32_t capacity) {
     constexpr int64_t B = 2, H = 2, S = 7, D = 12, R = 8;
-    int64_t shape[]{ B, H, S, D }, strides[]{ H * S * D * sizeof(T), S * D * sizeof(T), D * sizeof(T), sizeof(T) };
-    int64_t cache_shape[]{ B, S, R / 2 }, cache_strides[]{ S * 8 * sizeof(T), 8 * sizeof(T), sizeof(T) };
-    std::vector<T> x(B * H * S * D), cos(B * S * 8, T(-999)), sin(cos), y(x.size() + 2, T(-999));
+    int64_t           shape[]{ B, H, S, D }, strides[]{ H * S * D, S * D, D, 1 };
+    int64_t           cache_shape[]{ B, S, R / 2 }, cache_strides[]{ S * 8, 8, 1 };
+    std::vector<T>    x(B * H * S * D), cos(B * S * 8, T(-999)), sin(cos), y(x.size() + 2, T(-999));
     for (size_t i = 0; i < x.size(); ++i) {
         x[i] = T(float(int(i % 37) - 18) * .125f);
     }
@@ -393,13 +385,11 @@ template <typename T> void CheckRotaryExternal(uint32_t capacity) {
             }
         }
     }
-    SpineMemref inputs[]{
-        { nullptr, shape,       strides,       4, Dtype<T>(), 0 },
-        { nullptr, cache_shape, cache_strides, 3, Dtype<T>(), 0 },
-        { nullptr, cache_shape, cache_strides, 3, Dtype<T>(), 0 }
-    };
-    SpineMemref output{ nullptr, shape, strides, 4, Dtype<T>(), 0 };
-    Owner       owner(capacity);
+    DLTensor inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides),
+                       ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 3, cache_shape, cache_strides),
+                       ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 3, cache_shape, cache_strides) };
+    DLTensor output = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides);
+    Owner    owner(capacity);
     ASSERT_EQ(whole::RotaryEmbeddingPrepare(&owner.runtime, 0, inputs, 3, &output, 1,
                                             "num_heads=2;interleaved=1;rotary_embedding_dim=8"),
               0);
@@ -411,10 +401,10 @@ template <typename T> void CheckRotaryExternal(uint32_t capacity) {
     if (capacity) {
         EXPECT_GT(rotary::PlanWorkspace(site.context, S, site.worker_bytes).rows, 1);
     }
-    inputs[0].base                 = x.data();
-    inputs[1].base                 = cos.data();
-    inputs[2].base                 = sin.data();
-    output.base                    = y.data() + 1;
+    inputs[0].data                 = x.data();
+    inputs[1].data                 = cos.data();
+    inputs[2].data                 = sin.data();
+    output.data                    = y.data() + 1;
     const int          allocations = owner.allocations, frees = owner.frees;
     constexpr uint32_t workers = 3;
     spert::Stream      stream(spert::default_backend(), workers);
@@ -430,7 +420,7 @@ template <typename T> void CheckRotaryExternal(uint32_t capacity) {
                 const int64_t quotient = total / workers, remainder = total % workers;
                 const int64_t begin = id * quotient + std::min(id, remainder);
                 const int64_t end   = begin + quotient + (id < remainder);
-                SpineMemref * views[]{ &inputs[0], &inputs[1], &inputs[2] };
+                DLTensor *    views[]{ &inputs[0], &inputs[1], &inputs[2] };
                 rotary::ExecuteRows(site.context, views, output, begin, end, workspace::Worker(site, id));
             }
         }));

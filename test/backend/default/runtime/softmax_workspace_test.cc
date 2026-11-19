@@ -7,7 +7,7 @@
 
 namespace spacemit::operator_impl {
 namespace {
-template <typename T> void CheckSoftmaxWorkspace(core::SpineDType dtype, float tolerance) {
+template <typename T> void CheckSoftmaxWorkspace(DLDataType dtype, float tolerance) {
     onnxruntime::spacemit::SpineGraphTestBuilder builder("softmax_workspace");
     const core::SpineDims                        shape{ 2, 5, 19 };
     builder.AddInput("x", shape, dtype);
@@ -19,16 +19,16 @@ template <typename T> void CheckSoftmaxWorkspace(core::SpineDType dtype, float t
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = T(float(int(i % 17) - 8) * .25f);
     }
-    core::SpineMemref x{}, y{};
-    x.base                   = input.data();
-    y.base                   = output.data() + 1;
+    DLTensor x{}, y{};
+    x.data                   = input.data();
+    y.data                   = output.data() + 1;
     item.GetInputs()         = { &x };
     item.GetConstantInputs() = { false };
-    const std::vector<TensorSpec> specs{
+    const std::vector<SpineTensorInfo> specs{
         { dtype, shape }
     };
-    const TensorSpec                 result{ dtype, shape };
-    std::vector<core::SpineMemref *> inputs{ &x }, outputs{ &y };
+    const SpineTensorInfo   result{ dtype, shape };
+    std::vector<DLTensor *> inputs{ &x }, outputs{ &y };
     // Missing TCM and budgets below a complete CN column must retain planned
     // private scratch. Three workers also split inside an outer row.
     for (size_t capacity : { size_t(0), size_t(8), size_t(65), size_t(160) }) {
@@ -67,10 +67,10 @@ template <typename T> void CheckSoftmaxWorkspace(core::SpineDType dtype, float t
 }  // namespace
 
 TEST(SoftmaxWorkspace, CnFp32UsesPlannedFallbackWithoutSharedMemory) {
-    CheckSoftmaxWorkspace<float>(core::SpineDType::kFloat32, 1e-6f);
+    CheckSoftmaxWorkspace<float>(core::dtype::kFloat32, 1e-6f);
 }
 
 TEST(SoftmaxWorkspace, CnFp16UsesPlannedFallbackWithoutSharedMemory) {
-    CheckSoftmaxWorkspace<_spe_fp16_>(core::SpineDType::kFloat16, 5e-4f);
+    CheckSoftmaxWorkspace<_spe_fp16_>(core::dtype::kFloat16, 5e-4f);
 }
 }  // namespace spacemit::operator_impl

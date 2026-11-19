@@ -12,11 +12,9 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGatherNDImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * output          = operator_impl->GetOutputTensor(0).tensor;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output->tensor_info.data_type);
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output->tensor_info.dtype);
 
     auto * gather_nd_op = static_cast<SpineGatherNDOperator *>(operator_impl);
     batch_dims          = gather_nd_op->BatchDims();

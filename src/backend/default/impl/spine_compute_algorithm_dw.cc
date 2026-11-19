@@ -9,7 +9,6 @@ namespace spacemit::operator_impl {
 namespace {
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
-using D             = core::SpineDType;
 
 template <typename T> constexpr int DwEpilogue() {
     return std::is_same_v<T, int8_t> ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
@@ -56,10 +55,10 @@ template <typename T, int NB> DwKernel<T> SelectDw(artifacts::SpeKernelArch arch
 
 template <typename T> class SpineAlgorithmDepthwiseDispatch final : public ComputeDispatch {
   public:
-    SpineAlgorithmDepthwiseDispatch(const OperatorItem &            item,
-                                    const std::vector<TensorSpec> & inputs,
-                                    const TensorSpec &              output,
-                                    const NativeKernelOptions &     options) :
+    SpineAlgorithmDepthwiseDispatch(const OperatorItem &                 item,
+                                    const std::vector<SpineTensorInfo> & inputs,
+                                    const SpineTensorInfo &              output,
+                                    const NativeKernelOptions &          options) :
         specs_(inputs),
         output_(output),
         options_(options),
@@ -96,10 +95,10 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
 
     size_t WorkspaceBytes() const override { return size_t(detail::Multiply(worker_bytes_, options_.workers)); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto config = detail::AlgorithmConfigForShape(item, inputs.at(0));
         if (inputs.size() != specs_.size() || inputs[0].dtype != specs_[0].dtype || output.dtype != output_.dtype ||
@@ -137,12 +136,12 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
         worker_bytes_  = detail::Align(detail::Add(rows_bytes_, epilogue_.MetadataBytes()));
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         const auto & in     = specs_[0].shape;
@@ -187,28 +186,28 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
     }
 
   private:
-    TensorLayout              input_layout_, output_layout_;
-    std::vector<TensorSpec>   specs_;
-    TensorSpec                output_;
-    NativeKernelOptions       options_;
-    ConvKernelConfig          config_;
-    std::string               padding_algorithm_;
-    detail::AlgorithmEpilogue epilogue_;
-    DwKernel<T>               kernel_{};
-    int64_t                   channels_{}, row_count_{}, rows_bytes_{}, worker_bytes_{};
+    TensorLayout                 input_layout_, output_layout_;
+    std::vector<SpineTensorInfo> specs_;
+    SpineTensorInfo              output_;
+    NativeKernelOptions          options_;
+    ConvKernelConfig             config_;
+    std::string                  padding_algorithm_;
+    detail::AlgorithmEpilogue    epilogue_;
+    DwKernel<T>                  kernel_{};
+    int64_t                      channels_{}, row_count_{}, rows_bytes_{}, worker_bytes_{};
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const OperatorItem &            item,
-                                                                  const std::vector<TensorSpec> & inputs,
-                                                                  const TensorSpec &              output,
-                                                                  const NativeKernelOptions &     options) {
-    switch (inputs.at(0).dtype) {
-        case D::kFloat32:
+std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const OperatorItem &                 item,
+                                                                  const std::vector<SpineTensorInfo> & inputs,
+                                                                  const SpineTensorInfo &              output,
+                                                                  const NativeKernelOptions &          options) {
+    switch (core::DTypeKey(inputs.at(0).dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return std::make_unique<SpineAlgorithmDepthwiseDispatch<float>>(item, inputs, output, options);
-        case D::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return std::make_unique<SpineAlgorithmDepthwiseDispatch<_spe_fp16_>>(item, inputs, output, options);
-        case D::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return std::make_unique<SpineAlgorithmDepthwiseDispatch<int8_t>>(item, inputs, output, options);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unsupported Stage2 depthwise dtype");

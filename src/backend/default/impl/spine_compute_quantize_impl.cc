@@ -6,18 +6,17 @@
 
 namespace spacemit::operator_impl {
 namespace {
-using core::SpineDType;
 
 class SpineQuantizeDispatch final : public ComputeDispatch {
   public:
-    SpineQuantizeDispatch(const OperatorItem &            item,
-                          const std::vector<TensorSpec> & inputs,
-                          const TensorSpec &              output,
-                          const NativeKernelOptions &     options) :
+    SpineQuantizeDispatch(const OperatorItem &                 item,
+                          const std::vector<SpineTensorInfo> & inputs,
+                          const SpineTensorInfo &              output,
+                          const NativeKernelOptions &          options) :
         encoding_(item, inputs, output, options, output.dtype, "pd_op.quantize_linear"),
         division_(detail::QuantizeDivisionDtype(item)) {
-        if ((encoding_.InputType() != SpineDType::kFloat32 && encoding_.InputType() != SpineDType::kFloat16) ||
-            (output.dtype != SpineDType::kInt8 && output.dtype != SpineDType::kUInt8)) {
+        if ((encoding_.InputType() != core::dtype::kFloat32 && encoding_.InputType() != core::dtype::kFloat16) ||
+            (output.dtype != core::dtype::kInt8 && output.dtype != core::dtype::kUInt8)) {
             SPINE_THROW_INVALID_ARGUMENT("unsupported Quantize data dtype");
         }
         kernel_ = detail::SelectQuantize2D(options.arch, encoding_.InputType(), output.dtype, division_);
@@ -25,32 +24,32 @@ class SpineQuantizeDispatch final : public ComputeDispatch {
             SPINE_THROW_INVALID_ARGUMENT("Quantize kernel is unavailable");
         }
         encoding_.ValidateScales(item, [&](float scale) {
-            if (division_ == SpineDType::kFloat16) {
+            if (division_ == core::dtype::kFloat16) {
                 const float half_scale = static_cast<float>(static_cast<_spe_fp16_>(scale));
                 return std::isfinite(half_scale) && half_scale > 0;
             }
-            return division_ == SpineDType::kFloat32 || std::isfinite(1.0f / scale);
+            return division_ == core::dtype::kFloat32 || std::isfinite(1.0f / scale);
         });
         ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "quantize"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         SPINE_EXPECT(detail::QuantizeDivisionDtype(item) == division_,
                      "Quantize redispatch cannot change division dtype");
         encoding_.Schedule(item, inputs, output, options);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, encoding_.Workers());
@@ -75,15 +74,15 @@ class SpineQuantizeDispatch final : public ComputeDispatch {
 
   private:
     detail::QuantizationEncoding encoding_;
-    const SpineDType             division_;
+    const DLDataType             division_;
     detail::Quantize2DFunction   kernel_;
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateQuantizeDispatch(const OperatorItem &            item,
-                                                        const std::vector<TensorSpec> & inputs,
-                                                        const TensorSpec &              output,
-                                                        const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateQuantizeDispatch(const OperatorItem &                 item,
+                                                        const std::vector<SpineTensorInfo> & inputs,
+                                                        const SpineTensorInfo &              output,
+                                                        const NativeKernelOptions &          options) {
     return std::make_unique<SpineQuantizeDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

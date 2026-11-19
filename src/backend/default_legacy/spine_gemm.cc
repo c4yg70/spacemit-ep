@@ -12,7 +12,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -72,11 +71,11 @@ void SpineGemmOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_execu
         SPINE_EXPECT(input_tensors_[3].tensor != nullptr, "{0}: residual tensor is missing", node_type);
         SPINE_EXPECT(output_tensors_[0].tensor != nullptr, "{0}: output tensor is missing", node_type);
         SPINE_EXPECT(subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA100 &&
-                         input_tensors_[0].tensor->tensor_info.data_type == SpineDType::kFloat16 &&
-                         input_tensors_[1].tensor->tensor_info.data_type == SpineDType::kFloat16 &&
-                         input_tensors_[2].tensor->tensor_info.data_type == SpineDType::kFloat16 &&
-                         input_tensors_[3].tensor->tensor_info.data_type == SpineDType::kFloat16 &&
-                         output_tensors_[0].tensor->tensor_info.data_type == SpineDType::kFloat16,
+                         input_tensors_[0].tensor->tensor_info.dtype == core::dtype::kFloat16 &&
+                         input_tensors_[1].tensor->tensor_info.dtype == core::dtype::kFloat16 &&
+                         input_tensors_[2].tensor->tensor_info.dtype == core::dtype::kFloat16 &&
+                         input_tensors_[3].tensor->tensor_info.dtype == core::dtype::kFloat16 &&
+                         output_tensors_[0].tensor->tensor_info.dtype == core::dtype::kFloat16,
                      "{0} requires the A100 fp16 custom MMT4D path", node_type);
         SPINE_EXPECT(GetNode()->Input(1).IsConstant() && GetNode()->Input(2).IsConstant(),
                      "{0} requires constant weight and bias", node_type);
@@ -173,7 +172,7 @@ void SpineGemmOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_exe
         }
     }
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.data_type, dst_dims),
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.dtype, dst_dims),
                                 nullptr);
 
     ic_ = cur_ic;

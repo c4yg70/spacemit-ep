@@ -14,6 +14,8 @@
 
 #include "paddle/cinn/hlir/dialect/operator/transforms/fold_output_data_derivable_ops_pass.h"
 
+#include <algorithm>
+#include <limits>
 #include <queue>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
@@ -63,12 +65,13 @@ class FoldFullAssignValueOpsPattern : public pir::OpRewritePattern<paddle::diale
 
     bool MatchAndRewrite(paddle::dialect::AssignValue_Op op, pir::PatternRewriter & rewriter) const override {
         auto * pre_op = op.operand_source(0).defining_op();
-        if (pre_op->result(0).use_count() > 1) {
+        if (!pre_op || !pre_op->isa<paddle::dialect::FullOp>() || !op.operand_source(0).HasOneUse()) {
             return false;
         }
         auto new_assign_value_op = rewriter.Build<paddle::dialect::AssignValueOp>(op.attributes());
         rewriter.ReplaceAllUsesWith(op.result(0), new_assign_value_op->result(0));
-        EraseOpRecursively(op, rewriter);
+        rewriter.EraseOp(op);
+        rewriter.EraseOp(pre_op);
         return true;
     }
 };
@@ -82,28 +85,16 @@ class FoldAssignValueCastOpsPattern : public pir::OpRewritePattern<AssignValueOp
         if (op.result(0).use_count() != 1) {
             return false;
         }
-        pir::Operation * next_op = op.result(0).first_use().owner();
-        if (!(next_op->isa<paddle::dialect::CastOp>())) {
+        if (op.num_operands() == 1 && op.operand_source(0).use_count() > 1) {
             return false;
         }
-
-        auto              cast_op    = next_op->dyn_cast<paddle::dialect::CastOp>();
-        pir::AttributeMap attributes = op.attributes();
-        attributes["dtype"]          = cast_op.attribute("dtype");
-
-        bool             is_inplace_op = op.num_operands() == 1;
-        pir::Operation * new_assign_value_op;
-        if (is_inplace_op) {
-            if (op.operand_source(0).use_count() > 1) {
-                return false;
-            }
-            new_assign_value_op = rewriter.Build<paddle::dialect::AssignValue_Op>(op->operand_source(0), attributes);
-        } else {
-            new_assign_value_op = rewriter.Build<paddle::dialect::AssignValueOp>(attributes);
+        auto cast_op = op.result(0).first_use().owner()->template dyn_cast<paddle::dialect::CastOp>();
+        // Replacing the literal's dtype can remove a required conversion before the cast.
+        if (!cast_op || cast_op.result(0).type() != op.result(0).type()) {
+            return false;
         }
-        rewriter.ReplaceAllUsesWith(cast_op->result(0), new_assign_value_op->result(0));
+        rewriter.ReplaceAllUsesWith(cast_op.result(0), op.result(0));
         rewriter.EraseOp(cast_op);
-        rewriter.EraseOp(op);
         return true;
     }
 };
@@ -111,8 +102,7 @@ class FoldAssignValueCastOpsPattern : public pir::OpRewritePattern<AssignValueOp
 class FoldOutputDataDerivableOps : public pir::RewritePattern {
   private:
     static inline const std::unordered_set<std::string> special_ops = {
-        "pd_op.full",           "pd_op.assign_value", "pd_op.assign_value_",
-        "pd_op.full_int_array", "pd_op.assign",       "pd_op.memcpy",
+        "pd_op.full", "pd_op.assign_value", "pd_op.assign_value_", "pd_op.assign", "pd_op.memcpy",
     };
 
   public:
@@ -123,81 +113,58 @@ class FoldOutputDataDerivableOps : public pir::RewritePattern {
         if (special_ops.count(op->name()) || op->num_results() == 0) {
             return false;
         }
-        bool                                         non_result_used = true;
-        std::vector<std::optional<pir::Operation *>> new_ops;
+        struct ConstantResult {
+            pir::Value           result;
+            std::vector<int64_t> shape, values;
+        };
+        std::vector<ConstantResult> constants;
         for (pir::Value result : op->results()) {
             if (result.use_count() == 0) {
-                new_ops.emplace_back(std::nullopt);
                 continue;
             }
-            non_result_used = false;
             if (!result.type().isa<pir::DenseTensorType>()) {
                 return false;
             }
-            auto             dtype          = pir::GetValueDtype(result);
-            auto &           shape_analysis = pir::ShapeAnalysisManager::Instance().Get(op->GetParentProgram());
-            // Get result shape
-            auto             result_shape   = shape_analysis.GetShapeOrDataForValue(result).shape();
-            std::vector<int> result_int_shape;
-            std::vector<std::int64_t> result_int64_shape;
-            int                       shape_product = 1;
-            for (const auto & dim : result_shape) {
-                if (dim.isa<std::int64_t>()) {
-                    auto dim_value = dim.dyn_cast<std::int64_t>();
-                    result_int_shape.push_back(dim_value);
-                    result_int64_shape.push_back(dim_value);
-                    shape_product *= dim_value;
-                } else {
+            auto & analysis = pir::ShapeAnalysisManager::Instance().Get(op->GetParentProgram());
+            const auto & shape_or_data = analysis.GetShapeOrDataForValue(result);
+            ConstantResult constant{ result, {}, {} };
+            int64_t count = 1;
+            for (const auto & dim : shape_or_data.shape()) {
+                if (!dim.isa<int64_t>()) {
                     return false;
                 }
-            }
-            // Get result data
-            auto opt_result_data = shape_analysis.GetShapeOrDataForValue(result).data();
-            if (opt_result_data == std::nullopt) {
-                return false;
-            }
-            std::vector<symbol::DimExpr> & result_data = opt_result_data.value();
-            std::vector<std::int64_t>      result_int_data;
-            for (const auto & item : result_data) {
-                if (item.isa<std::int64_t>()) {
-                    result_int_data.push_back(item.dyn_cast<std::int64_t>());
-                } else {
+                const auto extent = dim.dyn_cast<int64_t>();
+                if (extent < 0 || (extent > 0 && count > std::numeric_limits<int64_t>::max() / extent)) {
                     return false;
                 }
+                constant.shape.push_back(extent);
+                count *= extent;
             }
-            if (result_int_data.size() != shape_product) {
+            const auto & data = shape_or_data.data();
+            if (!data || data->size() != static_cast<uint64_t>(count)) {
                 return false;
             }
-            // Check whether all elements are same
-            bool is_all_data_same = true;
-            for (int i = 0; i < shape_product; i++) {
-                if (result_int_data[i] != result_int_data[0]) {
-                    is_all_data_same = false;
-                    break;
+            constant.values.reserve(data->size());
+            for (const auto & item : *data) {
+                if (!item.isa<int64_t>()) {
+                    return false;
                 }
+                constant.values.push_back(item.dyn_cast<int64_t>());
             }
-            pir::Operation * new_op;
-            if (is_all_data_same && result_int_data.size() > 0) {
-                // Build a new full op
-                double fill_value = result_int_data[0];
-                new_op = rewriter.Build<paddle::dialect::FullOp>(result_int64_shape, fill_value, dtype, phi::Place());
-            } else {
-                // Build a new assign_value op
-                std::vector<phi::Scalar> values;
-                for (const auto & item : result_int_data) {
-                    values.emplace_back(item);
-                }
-                new_op = rewriter.Build<paddle::dialect::AssignValueOp>(result_int_shape, dtype, values, phi::Place());
+            if (!constant.values.empty() &&
+                std::all_of(constant.values.begin(), constant.values.end(),
+                            [value = constant.values.front()](int64_t item) { return item == value; })) {
+                constant.values.resize(1);
             }
-            new_ops.push_back(new_op);
+            constants.push_back(std::move(constant));
         }
-        if (non_result_used) {
+        if (constants.empty()) {
             return false;
         }
-        for (size_t i = 0; i < new_ops.size(); i++) {
-            if (new_ops[i].has_value()) {
-                rewriter.ReplaceAllUsesWith(op->result(i), new_ops[i].value()->result(0));
-            }
+        for (const auto & constant : constants) {
+            const auto replacement = rewriter.Build<paddle::dialect::AssignValueOp>(
+                constant.shape, pir::GetValueDtype(constant.result), constant.values, phi::CPUPlace());
+            rewriter.ReplaceAllUsesWith(constant.result, replacement.out());
         }
         EraseOpRecursively(op, rewriter);
         return true;

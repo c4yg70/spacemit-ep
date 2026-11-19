@@ -29,8 +29,8 @@ void SpineDequantizeLinearOperator::Compile(SpineDefaultLegacyGraphExecutor & su
     is_fold_constant_ =
         GetNode()->IsFoldConstantCandidate() && input_desc.IsConstant() && input_scale_desc.IsConstant();
 
-    auto output_type = input_scale_memory->tensor_info.data_type;
-    auto input_type  = input_memory->tensor_info.data_type;
+    auto output_type = input_scale_memory->tensor_info.dtype;
+    auto input_type  = input_memory->tensor_info.dtype;
 
     if (GetNode()->InputCount() == 3) {
         auto & input_zp_desc         = GetNode()->Input(2);
@@ -74,7 +74,7 @@ void SpineDequantizeLinearOperator::DoFoldConstant(SpineDefaultLegacyGraphExecut
 
 void SpineDequantizeLinearOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto output_dims = input_tensors_[0].tensor->tensor_info.shape;
-    auto output_type = input_tensors_[0].scale->tensor_info.data_type;
+    auto output_type = input_tensors_[0].scale->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
 }
 

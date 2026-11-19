@@ -157,14 +157,14 @@ class LayerNormDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     // statically-shaped FLOAT32 tensor. Returning false leaves the node on the
     // EP built-in LayerNormalization dispatch. Mirrors EP-internal Support().
     bool Support(::spacemit::plugin::SpinePluginContext & ctx) override {
-        dtype_ = ctx.GetInputTensor(0).GetDataType();
-        return dtype_ == ::spacemit::core::SpineDType::kFloat32;
+        dtype_ = ctx.GetInputTensor(0).DataType();
+        return dtype_ == ::spacemit::core::dtype::kFloat32;
     }
 
 
     void Dispatch(::spacemit::plugin::SpinePluginContext & ctx) override {
-        dtype_ = ctx.GetInputTensor(0).GetDataType();
-        if (dtype_ != ::spacemit::core::SpineDType::kFloat32) {
+        dtype_ = ctx.GetInputTensor(0).DataType();
+        if (dtype_ != ::spacemit::core::dtype::kFloat32) {
             throw std::invalid_argument("unsupported data type for LayerNormDispatch");
         }
 #if defined(__riscv_v)
@@ -179,19 +179,23 @@ class LayerNormDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     // they must be recomputed here rather than per inference. Mirrors the
     // EP-internal ReDispatch() convention (e.g. SpineGatherImpl::ReDispatch).
     void ReDispatch(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor = ctx.GetInputTensor(0);
-        const auto & shape        = input_tensor.GetShape();
-
-        const auto axis = axis_ < 0 ? static_cast<int64_t>(shape.size()) + axis_ : axis_;
-        batch_ = std::accumulate(shape.begin(), shape.begin() + axis, 1, std::multiplies<int64_t>());
-        last_  = std::accumulate(shape.begin() + axis, shape.end(), 1, std::multiplies<int64_t>());
+        const auto   input_tensor = ctx.GetInputTensor(0);
+        const auto   rank         = input_tensor.Rank();
+        const auto * shape        = input_tensor.Shape();
+        const auto   axis         = axis_ < 0 ? rank + axis_ : axis_;
+        if (!shape || axis < 0 || axis >= rank) {
+            batch_ = last_ = 0;
+            return;
+        }
+        batch_ = std::accumulate(shape, shape + axis, int64_t{ 1 }, std::multiplies<int64_t>());
+        last_  = std::accumulate(shape + axis, shape + rank, int64_t{ 1 }, std::multiplies<int64_t>());
     }
 
     void operator()(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor  = ctx.GetInputTensor(0);
-        auto &       output_tensor = ctx.GetOutputTensor(0);
+        const auto input_tensor  = ctx.GetInputTensor(0);
+        auto       output_tensor = ctx.GetOutputTensor(0);
 
-        auto dtype = input_tensor.GetDataType();
+        auto dtype = input_tensor.DataType();
         if (batch_ <= 0 || last_ <= 0) {
             return;
         }
@@ -203,15 +207,15 @@ class LayerNormDispatch : public ::spacemit::plugin::SpineCustomDispatch {
         int64_t   batch_start = static_cast<int64_t>(tid) * per_thread;
         int64_t   batch_end   = std::min(batch_start + per_thread, batch_);
 
-        const float * src = static_cast<const float *>(input_tensor.GetData());
-        float *       dst = static_cast<float *>(output_tensor.GetMutableData());
+        const float * src = static_cast<const float *>(input_tensor.Data());
+        float *       dst = static_cast<float *>(output_tensor.Data());
         compute_func_(src, dst, epsilon_, batch_start, batch_end, last_);
     }
 
   private:
     float                        epsilon_;
     int64_t                      axis_;
-    ::spacemit::core::SpineDType dtype_;
+    DLDataType                   dtype_;
     int64_t                     batch_ = 0;
     int64_t                     last_  = 0;
 

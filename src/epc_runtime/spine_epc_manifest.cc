@@ -8,6 +8,7 @@
 
 #include "epc_runtime/spine_epc_format.h"
 #include "epc_runtime/spine_epc_json.h"
+#include "spacemit_ep_core.h"
 
 namespace spacemit::epc {
 namespace {
@@ -19,34 +20,34 @@ uint64_t Size(const Json & value, const std::string & path) {
     return UIntString(value, path, kMaxSize);
 }
 
-SpineTensorDesc Tensor(const Json & value, const std::string & path) {
-    Keys(value, path, { "name", "dtype", "shape", "strides_bytes", "bytes" });
-    SpineTensorDesc desc;
-    desc.name = String(value.at("name"), path + ".name");
-    Require(ParseSpineDType(String(value.at("dtype"), path + ".dtype"), &desc.dtype), path, "unknown dtype");
+SpineTensorDesc ParseTensor(const Json &        value,
+                            const std::string & path,
+                            std::string &       name,
+                            core::SpineDims &   dims,
+                            core::SpineDims &   element_strides) {
+    Keys(value, path, { "name", "dtype", "shape", "strides", "bytes" });
+    name = String(value.at("name"), path + ".name");
+    Require(name.find(char{ 0 }) == std::string::npos, path + ".name", "contains a NUL character");
+    DLDataType dtype{};
+    Require(ParseEpcDType(String(value.at("dtype"), path + ".dtype"), &dtype), path, "unknown dtype");
     const auto & shape   = value.at("shape");
-    const auto & strides = value.at("strides_bytes");
-    Require(shape.is_array() && !shape.empty(), path, "shape must have rank >= 1");
+    const auto & strides = value.at("strides");
+    Require(shape.is_array() && !shape.empty() && shape.size() <= INT32_MAX, path, "shape rank is outside int32 range");
     Require(strides.is_array() && strides.size() == shape.size(), path, "shape/stride rank mismatch");
+    dims.reserve(shape.size());
+    element_strides.reserve(strides.size());
     for (const auto & dim : shape) {
-        const auto n = Size(dim, path + ".shape");
-        Require(n > 0, path, "dimensions must be positive");
-        desc.shape.push_back(static_cast<int64_t>(n));
+        dims.push_back(static_cast<int64_t>(Size(dim, path + ".shape")));
     }
     for (const auto & stride : strides) {
-        desc.strides_bytes.push_back(static_cast<int64_t>(Size(stride, path + ".strides_bytes")));
+        element_strides.push_back(static_cast<int64_t>(Size(stride, path + ".strides")));
     }
-    desc.rank         = static_cast<int64_t>(desc.shape.size());
-    uint64_t expected = static_cast<uint64_t>(SpineDTypeWidthBytes(desc.dtype));
-    for (size_t i = desc.shape.size(); i-- > 0;) {
-        Require(static_cast<uint64_t>(desc.strides_bytes[i]) == expected, path,
-                "strides must be compact row-major bytes");
-        Require(static_cast<uint64_t>(desc.shape[i]) <= kMaxSize / expected, path, "tensor byte size overflows");
-        expected *= static_cast<uint64_t>(desc.shape[i]);
-    }
-    desc.bytes = static_cast<size_t>(Size(value.at("bytes"), path + ".bytes"));
-    Require(desc.bytes == expected, path, "bytes does not match shape/dtype");
-    return desc;
+    const auto view     = core::MakeTensor(nullptr, dtype, dims.size(), dims.data(), element_strides.data());
+    const auto expected = EpcCompactTensorBytes(view);
+    Require(expected != 0, path, "expected positive compact row-major tensor geometry within byte size limits");
+    const auto bytes = static_cast<size_t>(Size(value.at("bytes"), path + ".bytes"));
+    Require(bytes == expected, path, "bytes does not match shape/dtype");
+    return { name.c_str(), bytes, core::kSpineMemoryAlignment, view };
 }
 }  // namespace
 
@@ -75,7 +76,7 @@ SpineEpcManifest ParseSpineEpcManifest(const std::string & text) {
     m.format_version = kManifestFormatVersion;
     m.runtime_abi    = static_cast<uint32_t>(UIntNumber(root.at("runtime_abi"), "runtime_abi", UINT32_MAX));
     Require(m.runtime_abi == mlir::speir::kSpineCompilerRuntimeABIVersion, "runtime_abi",
-            "unsupported generated runtime ABI");
+            "unsupported generated runtime ABI; regenerate the bundle");
     if (root.contains("extensions")) {
         Require(root.at("extensions").is_object(), "extensions", "expected object");
     }
@@ -112,14 +113,21 @@ SpineEpcManifest ParseSpineEpcManifest(const std::string & text) {
     m.instrumentation_dump      = Flag(instrumentation.at("dump"), "instrumentation.dump");
     const auto & io             = root.at("io");
     Keys(io, "io", { "inputs", "outputs" });
-    for (const auto * kind : { "inputs", "outputs" }) {
+    const auto parse_io = [&io](const char * kind, std::vector<SpineEpcManifest::TensorStorage> & storage,
+                                std::vector<SpineTensorDesc> & out) {
         const auto & array = io.at(kind);
-        Require(array.is_array(), std::string("io.") + kind, "expected array");
-        auto & out = std::string_view(kind) == "inputs" ? m.inputs : m.outputs;
+        const auto   path  = std::string("io.") + kind;
+        Require(array.is_array(), path, "expected array");
+        storage.resize(array.size());
+        out.reserve(array.size());
         for (size_t i = 0; i < array.size(); ++i) {
-            out.push_back(Tensor(array[i], std::string("io.") + kind + "[" + std::to_string(i) + "]"));
+            auto & entry = storage[i];
+            out.push_back(ParseTensor(array[i], path + "[" + std::to_string(i) + "]", entry.name, entry.shape,
+                                      entry.element_strides));
         }
-    }
+    };
+    parse_io("inputs", m.input_storage_, m.inputs);
+    parse_io("outputs", m.output_storage_, m.outputs);
     const auto & code = root.at("code");
     Keys(code, "code", { "file", "sha256" });
     m.dso_file = String(code.at("file"), "code.file");

@@ -11,7 +11,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 static SpineDims ComputeContiguousStrides(const SpineDims & shape) {
@@ -28,7 +27,7 @@ static SpineDims ComputeContiguousStrides(const SpineDims & shape) {
 
 void SpineScatterNDImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * data_tensor = operator_impl->GetInputTensor(0).tensor;
-    data_type_size     = ::spacemit::core::SpineDTypeToBytes(data_tensor->tensor_info.data_type);
+    data_type_size     = ::spacemit::core::DTypeBytes(data_tensor->tensor_info.dtype);
     // update output type is same as data type.
     // indices type is fixed to int64_t.
 }

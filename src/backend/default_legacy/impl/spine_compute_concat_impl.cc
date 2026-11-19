@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <QuantMode quant_mode_v>
 void ComputeConcatPerThread(SpineComputeDispatch *                dispatch_raw,
@@ -106,8 +104,8 @@ void SpineConcatImpl<quant_mode_v>::Dispatch(SpineDefaultLegacyGraphExecutor & s
     auto *       concat_operator    = static_cast<SpineConcatOperator *>(operator_impl);
     auto &       output_tensor_pkg  = operator_impl->GetOutputTensor(0);
     const auto & output_tensor_info = output_tensor_pkg.tensor->tensor_info;
-    const auto   input_data_type    = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    const auto   output_data_type   = output_tensor_info.data_type;
+    const auto   input_data_type    = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    const auto   output_data_type   = output_tensor_info.dtype;
     axis                            = concat_operator->Axis();
     if (axis < 0) {
         axis += output_tensor_info.shape.size();
@@ -119,14 +117,14 @@ void SpineConcatImpl<quant_mode_v>::Dispatch(SpineDefaultLegacyGraphExecutor & s
     input_scales.resize(input_count);
     input_zero_points.resize(input_count);
 
-    input_byte_size        = ::spacemit::core::SpineDTypeToBytes(input_data_type);
-    output_byte_size       = ::spacemit::core::SpineDTypeToBytes(output_data_type);
+    input_byte_size        = ::spacemit::core::DTypeBytes(input_data_type);
+    output_byte_size       = ::spacemit::core::DTypeBytes(output_data_type);
     input_output_byte_size = output_byte_size;
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if constexpr (quant_mode_v == QuantMode::QDQRequant) {
-        switch (output_data_type) {
-            case SpineDType::kInt8:
+        switch (core::DTypeKey(output_data_type)) {
+            case core::DTypeKey(core::dtype::kInt8):
                 kernel_quantize_function =
                     mlir::speir::spekernel::get_spe_memcpy2d_quantize_function(core_info_u64, typeid(int8_t));
                 break;
@@ -134,13 +132,13 @@ void SpineConcatImpl<quant_mode_v>::Dispatch(SpineDefaultLegacyGraphExecutor & s
                 SPINE_THROW_EX("not support dtype for SpineConcatImpl");
         }
     } else if constexpr (quant_mode_v == QuantMode::DQOnly) {
-        SPINE_EXPECT(output_data_type == SpineDType::kFloat32, "dq-only concat only supports float output");
-        switch (input_data_type) {
-            case SpineDType::kUInt8:
+        SPINE_EXPECT(output_data_type == core::dtype::kFloat32, "dq-only concat only supports float output");
+        switch (core::DTypeKey(input_data_type)) {
+            case core::DTypeKey(core::dtype::kUInt8):
                 kernel_dequantize_function =
                     mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(uint8_t), typeid(float));
                 break;
-            case SpineDType::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 kernel_dequantize_function =
                     mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(int8_t), typeid(float));
                 break;
@@ -176,9 +174,9 @@ void SpineConcatImpl<quant_mode_v>::ReDispatch(SpineDefaultLegacyGraphExecutor &
             input_tensor.tensor->SetDominator(output_tensor);
             input_tensor.tensor->SetBufferOffset(curr_input_mem_offset);
 
-            const auto data_type   = input_tensor.tensor->tensor_info.data_type;
-            size_t     byte_stride = ::spacemit::core::SpineDTypeToBytes(data_type);
-            size_t     buffer_size = input_tensor.tensor->tensor_info.numel * byte_stride;
+            const auto data_type   = input_tensor.tensor->tensor_info.dtype;
+            size_t     byte_stride = ::spacemit::core::DTypeBytes(data_type);
+            size_t     buffer_size = input_tensor.tensor->tensor_info.ElementCount() * byte_stride;
             curr_input_mem_offset += buffer_size;
         }
         return;
@@ -215,7 +213,7 @@ template <QuantMode quant_mode_v>
 bool SpineConcatImpl<quant_mode_v>::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                             SpineOperator *                   operator_impl) {
     if constexpr (quant_mode_v == QuantMode::DQOnly) {
-        return operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type == SpineDType::kFloat32;
+        return operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype == core::dtype::kFloat32;
     }
     return true;
 }

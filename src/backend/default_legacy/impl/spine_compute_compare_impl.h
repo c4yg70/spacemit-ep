@@ -14,7 +14,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 struct SpineCompareImpl : SpineComputeDispatch {
     using SpineComputeDispatch::SpineComputeDispatch;
@@ -31,7 +30,7 @@ struct SpineCompareImpl : SpineComputeDispatch {
 
     int64_t type_size{ 0 };
 
-    SpineDType input_data_type{};
+    DLDataType input_data_type{};
 
     std::vector<SpineDims> input_dims;
     std::vector<SpineDims> output_dims;

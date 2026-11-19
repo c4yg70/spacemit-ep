@@ -10,11 +10,11 @@ template <auto factory> class NormItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const std::vector<TensorSpec> & outputs,
-                                                    const NativeKernelOptions &     options) override {
-        if constexpr (std::is_invocable_v<decltype(factory), const OperatorItem &, const std::vector<TensorSpec> &,
-                                          const std::vector<TensorSpec> &, const NativeKernelOptions &>) {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const std::vector<SpineTensorInfo> & outputs,
+                                                    const NativeKernelOptions &          options) override {
+        if constexpr (std::is_invocable_v<decltype(factory), const OperatorItem &, const std::vector<SpineTensorInfo> &,
+                                          const std::vector<SpineTensorInfo> &, const NativeKernelOptions &>) {
             return factory(*this, inputs, outputs, options);
         } else {
             SPINE_EXPECT(outputs.size() == 1, "Normalization requires one output");

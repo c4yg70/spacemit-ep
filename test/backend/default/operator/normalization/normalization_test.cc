@@ -18,15 +18,15 @@ std::vector<NormalizationCase> Cases() {
     std::vector<NormalizationCase> result;
     for (const auto * op : { "RMSNormalization", "SimplifiedLayerNormalization", "SkipSimplifiedLayerNormalization",
                              "InstanceNormalization", "GroupNormalization" }) {
-        for (auto dtype : { DType::kFloat32, DType::kFloat16 }) {
+        for (auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
             result.push_back({ op, dtype });
         }
-        result.push_back({ op, DType::kFloat32, true });
-        result.push_back({ op, DType::kFloat16, true });
+        result.push_back({ op, core::dtype::kFloat32, true });
+        result.push_back({ op, core::dtype::kFloat16, true });
     }
-    result.push_back({ "GroupNormalization", DType::kFloat16, false, 18 });
-    result.push_back({ "GroupNormalization", DType::kFloat32, false, 18, false });
-    result.push_back({ "InstanceNormalization", DType::kFloat16, false, 21, false });
+    result.push_back({ "GroupNormalization", core::dtype::kFloat16, false, 18 });
+    result.push_back({ "GroupNormalization", core::dtype::kFloat32, false, 18, false });
+    result.push_back({ "InstanceNormalization", core::dtype::kFloat16, false, 21, false });
     return result;
 }
 
@@ -37,7 +37,7 @@ TEST_P(OperatorNormalization, PreservesNormalizationRegionsAndAffineSemantics) {
     const bool spatial      = test.op == "InstanceNormalization" || test.op == "GroupNormalization";
     const bool skip         = test.op == "SkipSimplifiedLayerNormalization";
     const bool group_legacy = test.op == "GroupNormalization" && test.version < 21;
-    const bool half         = test.quantized || test.dtype == DType::kFloat16;
+    const bool half         = test.quantized || test.dtype == core::dtype::kFloat16;
     const auto round        = [&](float v) {
         return half ? float(_spe_fp16_(v)) : v;
     };
@@ -45,7 +45,7 @@ TEST_P(OperatorNormalization, PreservesNormalizationRegionsAndAffineSemantics) {
     const int64_t groups   = spatial ? (test.op == "InstanceNormalization" ? 8 : 4) : 1;
     const int64_t channels = spatial ? 8 / groups * 35 : skip ? 7 : 21;
     const int64_t rows     = core::ShapeSize(shape) / channels;
-    const auto    storage  = test.quantized ? DType::kInt8 : test.dtype;
+    const auto    storage  = test.quantized ? core::dtype::kInt8 : test.dtype;
     const Dims    affine_shape = spatial                                   ? Dims{ group_legacy ? groups : 8 } :
                                  test.op == "SimplifiedLayerNormalization" ? Dims{ 3, 7 } :
                                                                              Dims{ 7 };
@@ -95,11 +95,11 @@ TEST_P(OperatorNormalization, PreservesNormalizationRegionsAndAffineSemantics) {
                  { "ss", .03125 },
                  { "ys", .03125 }
         }) {
-            AddInitializer(builder, initializers, pair.first, DType::kFloat32, {}, { pair.second });
+            AddInitializer(builder, initializers, pair.first, core::dtype::kFloat32, {}, { pair.second });
         }
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { 3 });
-        AddInitializer(builder, initializers, "sz", DType::kInt8, {}, { -5 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { -7 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "sz", core::dtype::kInt8, {}, { -5 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -7 });
         builder.AddTensor("real_x", shape, test.dtype);
         builder.AddTensor("real_y", shape, test.dtype);
         builder.AddNode("dq_x", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
@@ -227,15 +227,16 @@ TEST(OperatorNormalizationQuantization, HonorsDeclaredDivisionPrecisionAtRoundin
         GraphBuilder builder("normalization_division_precision");
         TensorMap    initializers;
         const Dims   shape{ 2, 3, 7 };
-        builder.AddInput("x", shape, DType::kInt8);
-        builder.AddTensor("decoded", shape, DType::kFloat32);
-        builder.AddTensor("normalized", shape, DType::kFloat32);
-        builder.AddOutput("y", shape, DType::kInt8);
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { 1 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { 0 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { .029998779296875 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { -7 });
-        AddInitializer(builder, initializers, "gamma", DType::kFloat32, { 7 }, std::vector<double>(7, .07501220703125));
+        builder.AddInput("x", shape, core::dtype::kInt8);
+        builder.AddTensor("decoded", shape, core::dtype::kFloat32);
+        builder.AddTensor("normalized", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { 1 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { 0 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { .029998779296875 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -7 });
+        AddInitializer(builder, initializers, "gamma", core::dtype::kFloat32, { 7 },
+                       std::vector<double>(7, .07501220703125));
         builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
         auto & norm = builder.AddNode("norm", "RMSNormalization", { "decoded", "gamma" }, { "normalized" });
         norm.SetSinceVersion(23);
@@ -245,10 +246,10 @@ TEST(OperatorNormalizationQuantization, HonorsDeclaredDivisionPrecisionAtRoundin
         q.AddAttribute("precision", int(precision));
         const auto actual = RunGraph(builder.Build(),
                                      {
-                                         { "x", MakeTensor(DType::kInt8, shape, std::vector<double>(42, 1)) }
+                                         { "x", MakeTensor(core::dtype::kInt8, shape, std::vector<double>(42, 1)) }
         },
                                      initializers, 3, "rms_norm_int8");
-        ExpectTensorNear(actual.at("y"), DType::kInt8, shape,
+        ExpectTensorNear(actual.at("y"), core::dtype::kInt8, shape,
                          std::vector<double>(42, precision == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? -5 : -4),
                          0);
     }
@@ -265,16 +266,16 @@ TEST(OperatorNormalizationOutputs, KeepsSkipStatisticsAndResidualWithOptionalHol
             skip[i]     = (int(i % 5) - 2) / 16.;
             residual[i] = x[i] + skip[i] + .125;
         }
-        builder.AddInput("x", shape, DType::kFloat16);
-        builder.AddInput("skip", shape, DType::kFloat16);
-        builder.AddOutput("y", shape, DType::kFloat16);
-        builder.AddOutput("residual", shape, DType::kFloat16);
+        builder.AddInput("x", shape, core::dtype::kFloat16);
+        builder.AddInput("skip", shape, core::dtype::kFloat16);
+        builder.AddOutput("y", shape, core::dtype::kFloat16);
+        builder.AddOutput("residual", shape, core::dtype::kFloat16);
         if (statistics) {
-            builder.AddOutput("mean", stats, DType::kFloat32);
-            builder.AddOutput("inverse", stats, DType::kFloat32);
+            builder.AddOutput("mean", stats, core::dtype::kFloat32);
+            builder.AddOutput("inverse", stats, core::dtype::kFloat32);
         }
-        AddInitializer(builder, initializers, "gamma", DType::kFloat16, { 7 }, std::vector<double>(7, 1));
-        AddInitializer(builder, initializers, "bias", DType::kFloat16, { 7 }, std::vector<double>(7, .125));
+        AddInitializer(builder, initializers, "gamma", core::dtype::kFloat16, { 7 }, std::vector<double>(7, 1));
+        AddInitializer(builder, initializers, "bias", core::dtype::kFloat16, { 7 }, std::vector<double>(7, .125));
         auto & op = builder.AddNode("skipnorm", "SkipSimplifiedLayerNormalization", { "x", "skip", "gamma", "bias" },
                                     { "y", statistics ? "mean" : "", statistics ? "inverse" : "", "residual" });
         op.OpDomain() = "com.microsoft";
@@ -289,18 +290,17 @@ TEST(OperatorNormalizationOutputs, KeepsSkipStatisticsAndResidualWithOptionalHol
                 expected[row * 7 + c] = residual[row * 7 + c] * inverse[row];
             }
         }
-        const auto actual = RunGraph(
-            builder.Build(),
-            {
-                { "x",    MakeTensor(DType::kFloat16, shape, x)    },
-                { "skip", MakeTensor(DType::kFloat16, shape, skip) }
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x",    MakeTensor(core::dtype::kFloat16, shape, x)    },
+                                         { "skip", MakeTensor(core::dtype::kFloat16, shape, skip) }
         },
-            initializers, 3, "skip_simplified_layer_norm");
-        ExpectTensorNear(actual.at("y"), DType::kFloat16, shape, expected, .002);
-        ExpectTensorNear(actual.at("residual"), DType::kFloat16, shape, residual, 0);
+                                     initializers, 3, "skip_simplified_layer_norm");
+        ExpectTensorNear(actual.at("y"), core::dtype::kFloat16, shape, expected, .002);
+        ExpectTensorNear(actual.at("residual"), core::dtype::kFloat16, shape, residual, 0);
         if (statistics) {
-            ExpectTensorNear(actual.at("mean"), DType::kFloat32, stats, std::vector<double>(6, 0), 0);
-            ExpectTensorNear(actual.at("inverse"), DType::kFloat32, stats, inverse, 2e-6);
+            ExpectTensorNear(actual.at("mean"), core::dtype::kFloat32, stats, std::vector<double>(6, 0), 0);
+            ExpectTensorNear(actual.at("inverse"), core::dtype::kFloat32, stats, inverse, 2e-6);
         }
     }
 }
@@ -313,10 +313,10 @@ TEST(OperatorNormalizationOutputs, SimplifiedMixedScaleTypeAndSuffixStatistics) 
     for (size_t i = 0; i < x.size(); ++i) {
         x[i] = (int(i % 17) - 8) / 16.;
     }
-    builder.AddInput("x", shape, DType::kFloat16);
-    builder.AddOutput("y", shape, DType::kFloat32);
-    builder.AddOutput("inverse", stats, DType::kFloat32);
-    AddInitializer(builder, initializers, "gamma", DType::kFloat32, { 3, 7 }, std::vector<double>(21, 1.25));
+    builder.AddInput("x", shape, core::dtype::kFloat16);
+    builder.AddOutput("y", shape, core::dtype::kFloat32);
+    builder.AddOutput("inverse", stats, core::dtype::kFloat32);
+    AddInitializer(builder, initializers, "gamma", core::dtype::kFloat32, { 3, 7 }, std::vector<double>(21, 1.25));
     auto & op = builder.AddNode("rms", "SimplifiedLayerNormalization", { "x", "gamma" }, { "y", "inverse" });
     op.AddAttribute("axis", 1);
     op.AddAttribute("epsilon", 1e-5f);
@@ -332,11 +332,11 @@ TEST(OperatorNormalizationOutputs, SimplifiedMixedScaleTypeAndSuffixStatistics) 
     }
     const auto actual = RunGraph(builder.Build(),
                                  {
-                                     { "x", MakeTensor(DType::kFloat16, shape, x) }
+                                     { "x", MakeTensor(core::dtype::kFloat16, shape, x) }
     },
                                  initializers, 3, "simplified_layer_norm");
-    ExpectTensorNear(actual.at("y"), DType::kFloat32, shape, expected, 2e-6);
-    ExpectTensorNear(actual.at("inverse"), DType::kFloat32, stats, inverse, 2e-6);
+    ExpectTensorNear(actual.at("y"), core::dtype::kFloat32, shape, expected, 2e-6);
+    ExpectTensorNear(actual.at("inverse"), core::dtype::kFloat32, stats, inverse, 2e-6);
 }
 }  // namespace
 }  // namespace spacemit::test

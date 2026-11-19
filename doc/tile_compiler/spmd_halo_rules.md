@@ -78,8 +78,9 @@ GAP 与 gate；两个 access ID 和用途仍然保留。packed matmul RHS 和 bi
 backing 包络；N tail 的准备步骤会复制完整 bias，不能仅声明当前输出 N 片。精确 packed
 分块读取继续由冻结 schedule 的 access ledger 计价和发射。
 
-`ModuleInit` 中的 pack、col_sum 和 constant_fill 使用专属准备接口：完整读取原始
-runtime operand，fill 的读取集合为空；没有独立 worker tiled lowering，init 外查询拒绝。
+`ModuleInit` 中的 pack、col_sum 和 `pd_op.assign_value` 使用专属准备接口。pack 和
+col_sum 完整读取原始 runtime operand，`assign_value` 直接从属性取得字面量，没有
+张量读取。这些算子的准备接口只在 init 环境可用。
 同时可用于 runtime 的 copy、cast、算术、col_scale 与 DQ 保留各自的显式描述，init
 以完整输出域实例化。准备闭包由 `IsConstantPreparationOp` 决定，注册访问描述不会
 扩大该闭包或允许 init-only 算子进入 group search。

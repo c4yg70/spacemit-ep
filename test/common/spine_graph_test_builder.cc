@@ -10,7 +10,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 SpineGraphTestBuilder::SpineGraphTestBuilder(std::string graph_name) {
     graph_ = std::make_unique<::spacemit::framework::SpineGraph>();
@@ -89,7 +88,7 @@ SpineGraphTestBuilder::SpineGraphTestBuilder(const ONNX_NAMESPACE::ModelProto & 
 
 ::spacemit::framework::SpineTensor & SpineGraphTestBuilder::AddOrCreateTensor(std::string name,
                                                                               SpineDims   dims,
-                                                                              SpineDType  dtype) {
+                                                                              DLDataType  dtype) {
     auto * existing = graph_->GetSpineTensor(name);
     if (existing) {
         existing->SetDim(dims);
@@ -107,7 +106,7 @@ SpineGraphTestBuilder::SpineGraphTestBuilder(const ONNX_NAMESPACE::ModelProto & 
 
 ::spacemit::framework::SpineTensor & SpineGraphTestBuilder::AddInput(std::string name,
                                                                      SpineDims   dims,
-                                                                     SpineDType  dtype) {
+                                                                     DLDataType  dtype) {
     auto & tensor = AddOrCreateTensor(name, dims, dtype);
     graph_->AddGraphInputs(graph_->GetSpineTensor(name));
     return tensor;
@@ -115,7 +114,7 @@ SpineGraphTestBuilder::SpineGraphTestBuilder(const ONNX_NAMESPACE::ModelProto & 
 
 ::spacemit::framework::SpineTensor & SpineGraphTestBuilder::AddInitializer(std::string name,
                                                                            SpineDims   dims,
-                                                                           SpineDType  dtype) {
+                                                                           DLDataType  dtype) {
     auto & tensor = AddOrCreateTensor(name, dims, dtype);
     tensor.SetConstant();
     graph_->AddGraphInitializers(graph_->GetSpineTensor(name));
@@ -124,7 +123,7 @@ SpineGraphTestBuilder::SpineGraphTestBuilder(const ONNX_NAMESPACE::ModelProto & 
 
 ::spacemit::framework::SpineTensor & SpineGraphTestBuilder::AddOutput(std::string name,
                                                                       SpineDims   dims,
-                                                                      SpineDType  dtype) {
+                                                                      DLDataType  dtype) {
     auto & tensor = AddOrCreateTensor(name, dims, dtype);
     graph_->AddGraphOutputs(graph_->GetSpineTensor(name));
     return tensor;
@@ -132,7 +131,7 @@ SpineGraphTestBuilder::SpineGraphTestBuilder(const ONNX_NAMESPACE::ModelProto & 
 
 ::spacemit::framework::SpineTensor & SpineGraphTestBuilder::AddTensor(std::string name,
                                                                       SpineDims   dims,
-                                                                      SpineDType  dtype) {
+                                                                      DLDataType  dtype) {
     return AddOrCreateTensor(name, dims, dtype);
 }
 

@@ -99,9 +99,9 @@ TEST_P(OperatorBinary, PreservesBroadcastAndOperandOrderThroughExecutor) {
     // Exercise asymmetric output encodings through the existing geometry matrix.
     const int    output_zero  = !quantized ? 0 : test.geometry == Geometry::SameShape ? -128 : 7;
     const auto   dtype        = StorageType(test.precision);
-    const auto   real_dtype   = quantized ? (test.half_qdq ? DType::kFloat16 : DType::kFloat32) : dtype;
-    const double lhs_scale    = test.half_qdq ? Values(MakeTensor(DType::kFloat16, {}, { .1 }))[0] : kLhsScale;
-    const double rhs_scale    = test.half_qdq ? Values(MakeTensor(DType::kFloat16, {}, { .2 }))[0] : kRhsScale;
+    const auto   real_dtype   = quantized ? (test.half_qdq ? core::dtype::kFloat16 : core::dtype::kFloat32) : dtype;
+    const double lhs_scale    = test.half_qdq ? Values(MakeTensor(core::dtype::kFloat16, {}, { .1 }))[0] : kLhsScale;
+    const double rhs_scale    = test.half_qdq ? Values(MakeTensor(core::dtype::kFloat16, {}, { .2 }))[0] : kRhsScale;
     const auto & output_shape = test.shape;
     Dims         lhs_shape = output_shape, rhs_shape = output_shape;
     if (test.geometry == Geometry::RightBroadcast) {
@@ -149,11 +149,11 @@ TEST_P(OperatorBinary, PreservesBroadcastAndOperandOrderThroughExecutor) {
     std::string lhs_name = "a", rhs_name = "b", result = "y";
     if (quantized) {
         AddInitializer(builder, initializers, "as", real_dtype, { 1 }, { lhs_scale });
-        AddInitializer(builder, initializers, "az", DType::kInt8, { 1 }, { kLhsZero });
+        AddInitializer(builder, initializers, "az", core::dtype::kInt8, { 1 }, { kLhsZero });
         AddInitializer(builder, initializers, "bs", real_dtype, { 1 }, { rhs_scale });
-        AddInitializer(builder, initializers, "bz", DType::kInt8, { 1 }, { kRhsZero });
+        AddInitializer(builder, initializers, "bz", core::dtype::kInt8, { 1 }, { kRhsZero });
         AddInitializer(builder, initializers, "ys", real_dtype, { 1 }, { kOutputScale });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { output_zero });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, { 1 }, { output_zero });
         builder.AddTensor("a_real", lhs_shape, real_dtype);
         builder.AddTensor("b_real", rhs_shape, real_dtype);
         builder.AddTensor("y_real", output_shape, real_dtype);
@@ -214,17 +214,17 @@ TEST(OperatorBinaryQdq, PreservesCancellationAndSaturationOutsideNativeScaleRang
     constexpr int   output_zero  = 7;
     GraphBuilder    builder("binary_qdq_large_ratio");
     TensorMap       inputs, initializers;
-    builder.AddInput("a", shape, DType::kInt8);
-    builder.AddInput("b", shape, DType::kInt8);
-    builder.AddOutput("y", shape, DType::kInt8);
-    AddInitializer(builder, initializers, "as", DType::kFloat32, { 1 }, { 1 });
-    AddInitializer(builder, initializers, "az", DType::kInt8, { 1 }, { kLhsZero });
-    AddInitializer(builder, initializers, "bs", DType::kFloat32, { 1 }, { 1 });
-    AddInitializer(builder, initializers, "bz", DType::kInt8, { 1 }, { kRhsZero });
-    AddInitializer(builder, initializers, "ys", DType::kFloat32, { 1 }, { output_scale });
-    AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { output_zero });
+    builder.AddInput("a", shape, core::dtype::kInt8);
+    builder.AddInput("b", shape, core::dtype::kInt8);
+    builder.AddOutput("y", shape, core::dtype::kInt8);
+    AddInitializer(builder, initializers, "as", core::dtype::kFloat32, { 1 }, { 1 });
+    AddInitializer(builder, initializers, "az", core::dtype::kInt8, { 1 }, { kLhsZero });
+    AddInitializer(builder, initializers, "bs", core::dtype::kFloat32, { 1 }, { 1 });
+    AddInitializer(builder, initializers, "bz", core::dtype::kInt8, { 1 }, { kRhsZero });
+    AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, { 1 }, { output_scale });
+    AddInitializer(builder, initializers, "yz", core::dtype::kInt8, { 1 }, { output_zero });
     for (const auto * name : { "a_real", "b_real", "y_real" }) {
-        builder.AddTensor(name, shape, DType::kFloat32);
+        builder.AddTensor(name, shape, core::dtype::kFloat32);
     }
     builder.AddNode("lhs_decode", "DequantizeLinear", { "a", "as", "az" }, { "a_real" });
     builder.AddNode("rhs_decode", "DequantizeLinear", { "b", "bs", "bz" }, { "b_real" });
@@ -239,10 +239,10 @@ TEST(OperatorBinaryQdq, PreservesCancellationAndSaturationOutsideNativeScaleRang
         expected[i] = std::clamp(std::nearbyint((lhs[i] - kLhsZero + rhs[i] - kRhsZero) / output_scale) + output_zero,
                                  -128.0, 127.0);
     }
-    inputs.emplace("a", MakeTensor(DType::kInt8, shape, lhs));
-    inputs.emplace("b", MakeTensor(DType::kInt8, shape, rhs));
+    inputs.emplace("a", MakeTensor(core::dtype::kInt8, shape, lhs));
+    inputs.emplace("b", MakeTensor(core::dtype::kInt8, shape, rhs));
     const auto output = RunGraph(builder.Build(), inputs, initializers);
-    ExpectTensorNear(output.at("y"), DType::kInt8, shape, expected, 0);
+    ExpectTensorNear(output.at("y"), core::dtype::kInt8, shape, expected, 0);
 }
 
 std::vector<BinaryCase> BinaryCases() {

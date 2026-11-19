@@ -6,7 +6,7 @@
 #include "utils/utils.h"
 
 namespace spacemit::test {
-using DType        = core::SpineDType;
+using DType        = DLDataType;
 using Dims         = core::SpineDims;
 using GraphBuilder = ::onnxruntime::spacemit::SpineGraphTestBuilder;
 
@@ -14,7 +14,7 @@ using GraphBuilder = ::onnxruntime::spacemit::SpineGraphTestBuilder;
 enum class Precision { F32, F16, StaticInt8, DynamicInt8 };
 const char * PrecisionName(Precision precision);
 DType        StorageType(Precision precision);
-DType        OutputType(Precision precision, DType dynamic_output = DType::kFloat32);
+DType        OutputType(Precision precision, DType dynamic_output = core::dtype::kFloat32);
 
 struct Tensor {
     DType                dtype;
@@ -25,8 +25,10 @@ struct Tensor {
 using TensorMap = std::map<std::string, Tensor>;
 
 // Common storage matrix for byte-preserving tensor movement operators.
-inline constexpr std::array<DType, 7> kDataMovementTypes{ DType::kInt8,    DType::kUInt8, DType::kBool,   DType::kInt16,
-                                                          DType::kFloat16, DType::kInt32, DType::kFloat32 };
+inline constexpr std::array<DType, 7> kDataMovementTypes{ core::dtype::kInt8,    core::dtype::kUInt8,
+                                                          core::dtype::kBool,    core::dtype::kInt16,
+                                                          core::dtype::kFloat16, core::dtype::kInt32,
+                                                          core::dtype::kFloat32 };
 Tensor                                MakeBytePatternTensor(DType dtype, const Dims & shape, uint8_t seed = 0);
 
 Tensor              MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & values);

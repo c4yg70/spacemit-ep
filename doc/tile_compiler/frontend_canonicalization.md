@@ -14,8 +14,8 @@ byte count and rank. A constant flag alone is insufficient. Negative axes are
 normalized, duplicates/out-of-range axes rejected, and empty axes mean all axes
 unless noop is requested. This path does not call SpineGraphTransformer.
 Known-rank symbolic extents are retained; concrete and symbolic inference agree
-on logical scalar outputs. Generic PIR builders may materialize a constant
-FullIntArray axis operand, which both inference paths decode as well.
+on logical scalar outputs. Generic PIR builders may materialize the axis as a
+rank-one INT64 `pd_op.assign_value` operand, which both inference paths decode.
 
 ArgMax/ArgMin use one fixed `int64_t axis` attribute, Boolean `keepdims` and
 `select_last_index`. Import materializes ONNX defaults axis=0, keepdims=true,
@@ -326,7 +326,9 @@ matching element counts, or assume that equal-sized axes are interchangeable.
 A genuine `[B,S,C] -> [S,B,C]` permutation with both B and S greater than one
 remains a transpose.
 
-Shape operands must be `full_int_array` or readable integer initializers.
+Shape operands must be rank-one integer `pd_op.assign_value` results or readable
+integer initializers. The literal reader expands a single value to the declared
+length and reads INT64 values directly.
 `allowzero` and `-1` are resolved against the immediate input before composition;
 the replacement records final positive dimensions. Runtime shape inputs,
 empty/dynamic extents, invalid permutations and overflowing products do not
@@ -880,6 +882,9 @@ using `CastBiasToF32`, then selects the ordinary or HP epilogue representation.
 There is no separate frontend bias-preparation pass. Constant casts hoist into
 init; casts of runtime bias remain in forward.
 
+Resolvable `reshape`, `squeeze`, and `unsqueeze` literal operands are folded into
+`shape` or `axis` attributes before execution planning. A literal used only for
+these operands can be erased once no SSA use or graph output refers to it.
 Prepack hoisting partitions a pure, constant-fed closure into `pd_op.module_init`
 and exports persistent results through `cf.yield`. This includes constant bias
 DQ, F16-to-F32 bias conversion, literals, weight packs and epilogue parameter
@@ -896,17 +901,16 @@ planned output memory. Runtime dispatches have no Prepare/key phase or private
 packed payload allocation. Runtime OperatorItems consume the prepared Values,
 including multiple-output HP parameters, without copying them into a second
 owned buffer or reconstructing a semantic weight layout.
-Current preparation consumers include copy, constant_fill, full_int_array,
+Current preparation consumers include copy, `pd_op.assign_value`,
 Conv/MatMul weight packing, col_sum, col_scale, colsum_colscale_hp and Concat;
 arbitrary new preparation ops require a registered consumer. ConvTranspose
 packing is not yet migrated to Default.
 
-Default owns stable SpineMemref records shared by every consumer item.
-KernelDispatch assigns immutable constant storage; KernelReDispatch assigns
-intermediate storage before item scheduling. BindRuntimeBuffers updates graph
-port addresses and metadata before worker launch. Dispatch receives the item's
-original memref pointer lists and currently reads only base pointers, without
-stride staging. Forwarded or duplicate graph ports are materialized by explicit
+Default owns stable DLTensor records shared by consumer items. Each record
+publishes element strides and retains its checked byte layout for storage
+planning. Redispatch derives kernel byte pitches from the descriptor geometry.
+BindRuntimeBuffers updates data addresses before launch. Workers read the
+current data pointers through the item's original descriptor lists. Forwarded or duplicate graph ports are materialized by explicit
 CopyOp results where shared Stage2 has not already produced distinct outputs;
 Predict has no implicit final copy.
 

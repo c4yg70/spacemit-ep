@@ -11,6 +11,16 @@
 namespace spacemit {
 namespace plugin {
 
+// Compute dispatches may expose a different packed slot set than the graph.
+struct PluginCallContext {
+    PluginOperatorBridge &                       bridge;
+    const operators::SpineComputeContext *       thread       = nullptr;
+    const operators::SpineOperatorPackedTensor * inputs       = nullptr;
+    size_t                                       input_count  = 0;
+    const operators::SpineOperatorPackedTensor * outputs      = nullptr;
+    size_t                                       output_count = 0;
+};
+
 // ============================================================================
 // PluginPredictDispatch — adapter that calls user_operator_->Predict().
 // Used when a plugin provides computation via Predict() instead of a
@@ -67,22 +77,7 @@ class PluginOperatorBridge : public ::spacemit::operators::SpineOperator {
     // Accessors for C API wrappers
     SpinePluginNode & GetPluginNode() { return plugin_node_; }
 
-    SpinePluginTensor & GetInputTensorWrapper(size_t index) { return input_tensors_wrapper_[index]; }
-
-    SpinePluginTensor & GetOutputTensorWrapper(size_t index) { return output_tensors_wrapper_[index]; }
-
-    size_t GetInputTensorCount() const { return input_tensors_wrapper_.size(); }
-
-    size_t GetOutputTensorCount() const { return output_tensors_wrapper_.size(); }
-
-    ::spacemit::operators::SpineDefaultLegacyGraphExecutor * GetCurrentExecutor() const { return current_executor_; }
-
-    // Thread-context accessors for SpinePluginContext
-    ptrdiff_t GetCurrentTid() const { return current_tid_; }
-
-    ptrdiff_t GetCurrentTnum() const { return current_tnum_; }
-
-    ptrdiff_t GetCurrentTidOffset() const { return current_tid_offset_; }
+    operators::SpineDefaultLegacyGraphExecutor * GetCurrentExecutor() const { return current_executor_; }
 
     void Compile(::spacemit::operators::SpineDefaultLegacyGraphExecutor & subgraph_executor) override;
     void ReCompile(::spacemit::operators::SpineDefaultLegacyGraphExecutor & subgraph_executor) override;
@@ -101,20 +96,7 @@ class PluginOperatorBridge : public ::spacemit::operators::SpineOperator {
     /// Access the plugin context (for dispatch adapters bridging to SpineCustomDispatch).
     SpinePluginContext & GetPluginContext() { return plugin_context_; }
 
-    /// Refresh the thread-context fields (tid/tnum/offset) from a compute context.
-    /// Called by dispatch adapters before invoking user compute code.
-    void UpdateThreadContext(::spacemit::operators::SpineComputeContext * context);
-
-    /// Re-point the bridge's packed input/output tensors at the live tensors the
-    /// EP passes into compute. For Track 2 overlays the native operator owns the
-    /// memory-planned tensors, so the bridge's own bindings (captured at overlay
-    /// creation, before final memory planning) can be stale. The plugin wrappers
-    /// hold pointers into input_tensors_/output_tensors_, so updating those in
-    /// place keeps the wrappers valid without re-resizing.
-    void SyncTensorsFromCompute(::spacemit::operators::SpineOperatorPackedTensor * input_tensors,
-                                int64_t                                            input_tensor_size,
-                                ::spacemit::operators::SpineOperatorPackedTensor * output_tensors,
-                                int64_t                                            output_tensor_size);
+    void Compute(PluginCallContext call);
 
     /// Custom dispatch installed by the user via SpinePluginContext::SetCustomDispatch().
     /// When set, PluginPredictDispatch calls custom_dispatch_->operator()() instead of Predict().
@@ -123,6 +105,8 @@ class PluginOperatorBridge : public ::spacemit::operators::SpineOperator {
     std::unique_ptr<SpineCustomDispatch> custom_dispatch_;
 
   private:
+    friend class PluginPredictDispatch;
+
     /// Bind existing input/output tensors from the executor (no shape inference, no SetMemory).
     /// Used for DispatchOnly plugins after the native operator has set up output memory.
     void BindExistingTensors(::spacemit::operators::SpineDefaultLegacyGraphExecutor & subgraph_executor);
@@ -130,14 +114,10 @@ class PluginOperatorBridge : public ::spacemit::operators::SpineOperator {
     std::unique_ptr<SpineCustomOperator>                     user_operator_;
     SpinePluginContext                                       plugin_context_;
     SpinePluginNode                                          plugin_node_;
-    std::vector<SpinePluginTensor>                           input_tensors_wrapper_;
-    std::vector<SpinePluginTensor>                           output_tensors_wrapper_;
-    ptrdiff_t                                                current_tid_        = 0;
-    ptrdiff_t                                                current_tnum_       = 1;
-    ptrdiff_t                                                current_tid_offset_ = 0;
-    ::spacemit::operators::SpineDefaultLegacyGraphExecutor * current_executor_   = nullptr;
-    bool                                                     has_user_dispatch_  = false;
-    PluginOperatorKind                                       kind_               = PluginOperatorKind::FullOperator;
+    PluginCallContext                                        setup_context_{ *this };
+    ::spacemit::operators::SpineDefaultLegacyGraphExecutor * current_executor_  = nullptr;
+    bool                                                     has_user_dispatch_ = false;
+    PluginOperatorKind                                       kind_              = PluginOperatorKind::FullOperator;
 };
 
 }  // namespace plugin

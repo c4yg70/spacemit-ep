@@ -182,7 +182,7 @@ The registered access envelopes preserve these preparation and execution rules:
   worker and one tile. Every result uses its own complete logical shape and
   capacity, including unequal Split sections.
 - Initialization-only pack and preparation registrations describe full runtime
-  reads. Literal `constant_fill` has zero tensor accesses. Shared runtime/init
+  reads. A `pd_op.assign_value` literal has zero tensor accesses. Shared runtime/init
   operations retain their explicit ordinary mappings over a full init output;
   initialization does not receive an invented worker tiling path.
 

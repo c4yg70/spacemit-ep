@@ -29,7 +29,7 @@ namespace backends {
 namespace {
 
 // Call-site names of the helpers defined by the shared runtime context header
-// (spine_compiler_runtime_context.h). Keeping the qualified names here, in
+// (spacemit_epc_core.h). Keeping the qualified names here, in
 // one place, is what ties the emitted calls to that definition: the generated
 // unit includes the header, it does not redeclare the helpers.
 constexpr const char * kSpineTemp        = "mlir::speir::SpineTemp";
@@ -1037,7 +1037,7 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
         "<cstring>\n"
         "#include <type_traits>\n#include <limits>\n#include <vector>\n"
         "#include \"spe_kernel_data_types.h\"\n#include \"spe_kernel_op_types.h\"\n#include \"spert.hpp\"\n"
-        "#include \"spine_compiler_runtime_context.h\"\n"
+        "#include \"spacemit_epc_core.h\"\n"
         "using namespace mlir::speir::spekernel;\n\n";
     // Kernel declarations are emitted on demand (see spe_kernel_emitc_prologue):
     // only the kernels this region dispatches to, in the namespace the selector
@@ -1045,7 +1045,7 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     // the kernel/Spert type headers and the shared runtime context header.
     str_ += SpeKernelEmitCDecls(uses);
     if (!operator_uses.empty()) {
-        // SpineDType / SpineMemref come from spacemit_ep_core.h via the shared context header
+        // DLDataType / DLTensor come from spacemit_ep_core.h via the shared context header
         // the generated unit includes, exactly as spacemit_core's own
         // translation units do. Only the declarations of the operators this
         // region actually calls are inlined, each in its registered namespace.
@@ -1054,9 +1054,10 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
         // launch worker runs with the prepared context.
         for (const auto & [symbol, spec] : operator_uses) {
             str_ += std::string("namespace ") + spec->name_space + " {\nint32_t " + spec->prepare_name +
-                    "(mlir::speir::SpineCompilerRuntimeContext*, int64_t, const spacemit::core::SpineMemref*, int64_t, const "
-                    "spacemit::core::SpineMemref*, int64_t, const char*);\nvoid " +
-                    spec->func_name + "(spert::Context*, void*, spacemit::core::SpineMemref*, int64_t, spacemit::core::SpineMemref*, int64_t);\n}\n";
+                    "(mlir::speir::SpineCompilerRuntimeContext*, int64_t, const DLTensor*, int64_t, const "
+                    "DLTensor*, int64_t, const char*);\nvoid " +
+                    spec->func_name +
+                    "(spert::Context*, void*, const DLTensor*, int64_t, const DLTensor*, int64_t);\n}\n";
         }
     }
     str_ += "\n";
@@ -1524,8 +1525,6 @@ void CodeGenCSpine::Visit(const ir::Call * op) {
         PADDLE_ENFORCE_EQ(std::holds_alternative<std::string>(type_it->second), true,
                           ::common::errors::InvalidArgument("spe_array element type must be a string"));
         const std::string element_type = std::get<std::string>(type_it->second);
-        PADDLE_ENFORCE_EQ(element_type == std::string("int64_t") || SpeDtypeNameIsValid(element_type), true,
-                          ::common::errors::InvalidArgument("unsupported spe_array element type %s", element_type));
         // Three renderings, all materialising the array temporary and letting
         // it live to the end of the full-expression containing the kernel call
         // (so the pointer is valid for exactly that call):
@@ -1540,10 +1539,25 @@ void CodeGenCSpine::Visit(const ir::Call * op) {
         //                                                 input_rows)
         const bool as_pointer = op->attrs.count("spe.array_pointer") != 0;
         const bool as_decay   = op->attrs.count("spe.array_decay") != 0;
+        const bool as_static  = op->attrs.count("spe.array_static") != 0;
         PADDLE_ENFORCE_EQ(as_pointer && as_decay, false,
                           ::common::errors::InvalidArgument("a spe_array cannot be both decayed and a pointer array"));
+        if (as_static) {
+            PADDLE_ENFORCE_EQ(as_decay && (element_type == "uint8_t" || element_type == "uint16_t" ||
+                                           element_type == "uint32_t" || element_type == "uint64_t"), true,
+                              ::common::errors::InvalidArgument("a static spe_array requires a decayed unsigned word array"));
+            for (const auto & element : op->read_args) {
+                PADDLE_ENFORCE_EQ(element.As<ir::UIntImm>() &&
+                                      element_type == "uint" + std::to_string(element.type().bits()) + "_t", true,
+                                  ::common::errors::InvalidArgument("static spe_array element differs from its word type"));
+            }
+            str_ += "[] { static constexpr ";
+        } else {
+            PADDLE_ENFORCE_EQ(SpeDtypeNameIsValid(element_type), true,
+                              ::common::errors::InvalidArgument("unsupported spe_array element type %s", element_type));
+        }
         str_ += "std::array<" + (as_pointer ? "const " + element_type + "*" : element_type) + ", " +
-                std::to_string(op->read_args.size()) + ">{";
+                std::to_string(op->read_args.size()) + (as_static ? "> values{" : ">{");
         for (std::size_t i = 0; i < op->read_args.size(); ++i) {
             if (i != 0) {
                 str_ += ", ";
@@ -1551,7 +1565,9 @@ void CodeGenCSpine::Visit(const ir::Call * op) {
             IrPrinter::Visit(op->read_args[i]);
         }
         str_ += "}";
-        if (as_pointer || as_decay) {
+        if (as_static) {
+            str_ += "; return values.data(); }()";
+        } else if (as_pointer || as_decay) {
             str_ += ".data()";
         }
         return;
@@ -1756,6 +1772,53 @@ void CodeGenCSpine::ValidateMemrefReference(const ir::Call * op) const {
     }
 }
 
+void CodeGenCSpine::EmitMemrefMetadata(const ir::Expr & value) {
+    const auto * array = value.As<ir::Call>();
+    PADDLE_ENFORCE_EQ(array && array->name == "spine.metadata_array", true,
+                      ::common::errors::InvalidArgument("invalid memref metadata array"));
+    str_ += "{";
+    for (size_t i = 0; i < array->read_args.size(); ++i) {
+        if (i) {
+            str_ += ", ";
+        }
+        IrPrinter::Visit(array->read_args[i]);
+    }
+    str_ += "}";
+}
+
+void CodeGenCSpine::EmitTensorDescriptor(const ir::Call * op, const std::string & name, bool metadata_only) {
+    PADDLE_ENFORCE_EQ(op->read_args.size(), 5UL,
+                      ::common::errors::InvalidArgument("make_memref expects five operands"));
+    const auto * rank_value = op->read_args[3].As<ir::IntImm>();
+    PADDLE_ENFORCE_EQ(rank_value && rank_value->value >= 0 && rank_value->value <= INT32_MAX, true,
+                      ::common::errors::InvalidArgument("invalid memref rank"));
+    const auto        rank = std::to_string(rank_value->value);
+    const std::string fields[]{ "_shape", "_strides" };
+    for (size_t i = 0; i < 2; ++i) {
+        const auto & metadata = op->read_args[1 + i];
+        const auto * array    = metadata.As<ir::Call>();
+        PADDLE_ENFORCE_EQ(array && array->read_args.size() == static_cast<size_t>(rank_value->value), true,
+                          ::common::errors::InvalidArgument("memref metadata rank mismatch"));
+        str_ += "std::array<int64_t, " + rank + "> " + name + fields[i];
+        EmitMemrefMetadata(metadata);
+        str_ += ";\n";
+        DoIndent();
+    }
+    str_ += "DLTensor " + name + "{";
+    if (metadata_only) {
+        str_ += "nullptr";
+    } else {
+        str_ += "static_cast<void*>(";
+        IrPrinter::Visit(op->read_args[0]);
+        str_ += ")";
+    }
+    const auto dtype = hlir::framework::DecodeOperatorDType(op->read_args[4]);
+    str_ += ", DLDevice{kDLCPU, 0}, " + rank + ", DLDataType{" + std::to_string(dtype.code) + ", " +
+            std::to_string(dtype.bits) + ", " + std::to_string(dtype.lanes) + "}, ";
+    str_ += rank_value->value ? name + "_shape.data(), " + name + "_strides.data()" : "nullptr, nullptr";
+    str_ += ", 0}";
+}
+
 void CodeGenCSpine::EmitMemrefStatement(const ir::Call * op) {
     const auto name = SpeStringAttr(op, "contrib.local_name", "");
     PADDLE_ENFORCE_EQ(!name.empty(), true, ::common::errors::InvalidArgument("memref statement requires a local name"));
@@ -1767,45 +1830,15 @@ void CodeGenCSpine::EmitMemrefStatement(const ir::Call * op) {
         str_ += ";\n";
         DoIndent();
     };
-    const auto metadata = [&](const ir::Expr & value) {
-        const auto * array = value.As<ir::Call>();
-        PADDLE_ENFORCE_EQ(array && array->name == "spine.metadata_array", true,
-                          ::common::errors::InvalidArgument("invalid memref metadata array"));
-        str_ += "{";
-        for (size_t i = 0; i < array->read_args.size(); ++i) {
-            if (i) {
-                str_ += ", ";
-            }
-            IrPrinter::Visit(array->read_args[i]);
-        }
-        str_ += "}";
-    };
     if (op->name == "spine.make_memref") {
         if (emitted_memrefs_.count(name)) {
             ValidateMemrefReference(op);
             return;
         }
-        PADDLE_ENFORCE_EQ(op->read_args.size(), 5UL,
-                          ::common::errors::InvalidArgument("make_memref expects five operands"));
         declare(name);
         declare(name + "_shape");
         declare(name + "_strides");
-        const auto * shape = op->read_args[1].As<ir::Call>();
-        PADDLE_ENFORCE_NOT_NULL(shape, ::common::errors::InvalidArgument("memref shape is not an array"));
-        const auto rank = std::to_string(shape->read_args.size());
-        str_ += "std::array<int64_t, " + rank + "> " + name + "_shape";
-        metadata(op->read_args[1]);
-        line();
-        str_ += "std::array<int64_t, " + rank + "> " + name + "_strides";
-        metadata(op->read_args[2]);
-        line();
-        str_ += "spacemit::core::SpineMemref " + name + "{static_cast<void*>(";
-        IrPrinter::Visit(op->read_args[0]);
-        str_ += "), " + name + "_shape.data(), " + name + "_strides.data(), ";
-        IrPrinter::Visit(op->read_args[3]);
-        str_ += ", static_cast<spacemit::core::SpineDType>(";
-        IrPrinter::Visit(op->read_args[4]);
-        str_ += "), 0}";
+        EmitTensorDescriptor(op, name, false);
     } else if (op->name == "spine.memref_update") {
         PADDLE_ENFORCE_EQ(op->read_args.size(), 2UL,
                           ::common::errors::InvalidArgument("memref_update expects two operands"));
@@ -1825,23 +1858,19 @@ void CodeGenCSpine::EmitMemrefStatement(const ir::Call * op) {
         const auto field = SpeStringAttr(op, "contrib.field", "");
         if (field == "shape" || field == "strides") {
             str_ += name + "_" + field + " = ";
-            metadata(op->read_args[1]);
+            EmitMemrefMetadata(op->read_args[1]);
         } else if (field == "base") {
-            str_ += name + ".base = static_cast<void*>(";
+            str_ += name + ".data = static_cast<void*>(";
             IrPrinter::Visit(op->read_args[1]);
             str_ += ")";
         } else {
-            PADDLE_ENFORCE_EQ(field, std::string("dtype"), ::common::errors::InvalidArgument("unknown memref field"));
-            str_ += name + ".dtype = static_cast<spacemit::core::SpineDType>(";
-            IrPrinter::Visit(op->read_args[1]);
-            str_ += ")";
+            PADDLE_THROW(::common::errors::InvalidArgument("unknown memref field: %s", field));
         }
     } else {
         PADDLE_ENFORCE_EQ(op->name, std::string("spine.memref_array"),
                           ::common::errors::InvalidArgument("unknown memref statement"));
         declare(name);
-        str_ += "std::array<spacemit::core::SpineMemref, " + std::to_string(op->read_args.size()) + "> " +
-                name + "{";
+        str_ += "std::array<DLTensor, " + std::to_string(op->read_args.size()) + "> " + name + "{";
         for (size_t i = 0; i < op->read_args.size(); ++i) {
             if (i) {
                 str_ += ", ";
@@ -1855,55 +1884,17 @@ void CodeGenCSpine::EmitMemrefStatement(const ir::Call * op) {
     emitted_memrefs_[name] = { op, memref_scope_depth_ };
 }
 
-// A prepare descriptor's geometry is read off the very ir::Call the Forward
-// chain renders, so the two views of one buffer can never disagree about rank,
-// dimensions, byte strides or dtype. The base is pinned to nullptr: the Prepare
-// entry point runs before the region's outputs and intermediates are bound and
-// the generated function has no storage expression in scope, so a prepare
-// descriptor is metadata by construction rather than by convention.
+// Prepare and Forward emit the same root geometry. Only Forward binds data.
 void CodeGenCSpine::EmitPrepareMemref(const ir::Call * memref, const std::string & local_name) {
     PADDLE_ENFORCE_NOT_NULL(memref, ::common::errors::InvalidArgument("missing prepare descriptor"));
     PADDLE_ENFORCE_EQ(memref->name, std::string("spine.make_memref"),
                       ::common::errors::InvalidArgument("prepare descriptor must be a make_memref"));
     PADDLE_ENFORCE_EQ(memref->write_args.empty(), true,
                       ::common::errors::InvalidArgument("prepare descriptor cannot carry writes"));
-    PADDLE_ENFORCE_EQ(memref->read_args.size(), 5UL,
-                      ::common::errors::InvalidArgument("make_memref expects five operands"));
     PADDLE_ENFORCE_EQ(prepare_memref_names_.insert(local_name).second, true,
                       ::common::errors::InvalidArgument("duplicate prepare descriptor: %s", local_name));
-    const auto * rank_value = memref->read_args[3].As<ir::IntImm>();
-    PADDLE_ENFORCE_NOT_NULL(rank_value, ::common::errors::InvalidArgument("prepare descriptor rank is not an imm"));
-    PADDLE_ENFORCE_GE(rank_value->value, 0, ::common::errors::InvalidArgument("prepare descriptor rank is negative"));
-    const auto * shape = memref->read_args[1].As<ir::Call>();
-    PADDLE_ENFORCE_EQ(shape != nullptr && shape->name == std::string("spine.metadata_array") &&
-                          shape->read_args.size() == static_cast<size_t>(rank_value->value),
-                      true, ::common::errors::InvalidArgument("prepare descriptor shape/stride rank mismatch"));
-    const auto * strides = memref->read_args[2].As<ir::Call>();
-    PADDLE_ENFORCE_EQ(strides != nullptr && strides->name == std::string("spine.metadata_array") &&
-                          strides->read_args.size() == static_cast<size_t>(rank_value->value),
-                      true, ::common::errors::InvalidArgument("prepare descriptor shape/stride rank mismatch"));
-    const auto metadata = [&](const ir::Expr & value) {
-        const auto * array = value.As<ir::Call>();
-        str_ += "{";
-        for (size_t i = 0; i < array->read_args.size(); ++i) {
-            if (i) {
-                str_ += ", ";
-            }
-            IrPrinter::Visit(array->read_args[i]);
-        }
-        str_ += "}";
-    };
-    const std::string rank = std::to_string(rank_value->value);
-    str_ += "std::array<int64_t, " + rank + "> " + local_name + "_shape";
-    metadata(memref->read_args[1]);
-    str_ += ";\nstd::array<int64_t, " + rank + "> " + local_name + "_strides";
-    metadata(memref->read_args[2]);
-    str_ += ";\nspacemit::core::SpineMemref " + local_name + "{nullptr, " + local_name + "_shape.data(), " +
-            local_name + "_strides.data(), ";
-    IrPrinter::Visit(memref->read_args[3]);
-    str_ += ", static_cast<spacemit::core::SpineDType>(";
-    IrPrinter::Visit(memref->read_args[4]);
-    str_ += "), 0};\n";
+    EmitTensorDescriptor(memref, local_name, true);
+    str_ += ";\n";
 }
 
 void CodeGenCSpine::EmitOperatorPrepare(const ir::Call * op) {
@@ -1936,8 +1927,8 @@ void CodeGenCSpine::EmitOperatorPrepare(const ir::Call * op) {
     emit_array(inputs_array, &input_names);
     emit_array(outputs_array, &output_names);
     const auto array_declaration = [&](const char * kind, size_t count, const std::string & names) {
-        str_ += "std::array<spacemit::core::SpineMemref, " + std::to_string(count) + "> prepare_site_" +
-                site + "_" + kind + "{" + names + "};\n";
+        str_ += "std::array<DLTensor, " + std::to_string(count) + "> prepare_site_" + site + "_" + kind + "{" + names +
+                "};\n";
     };
     array_declaration("inputs", inputs_array->read_args.size(), input_names);
     array_declaration("outputs", outputs_array->read_args.size(), output_names);

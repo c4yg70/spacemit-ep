@@ -68,9 +68,10 @@ with their artifact identities, rather than adding dated reports here.
 
 Select `SPACEMIT_EP_IMPL_BACKEND=tile_compiler` as a provider option.
 `SpineTileCompilerGraphExecutor` imports the entire fused SpineGraph and owns
-its PIR session, JIT artifact and `SpineTileCompilerRuntime`. Immutable source
-constants are borrowed from the owned SpineGraph; frontend/init passes own their
-prepared derivatives. No legacy operator or nested executor participates.
+its PIR session, JIT artifact and `SpineTileCompilerRuntime`. PIR import copies
+immutable initializer bytes from SpineGraph into the session's quantization
+context. Constant views borrow those bytes, and Init packs the prepared weights
+into the constant arena.
 
 The first concrete shape compiles and prepares once; changing addresses reuses
 the artifact, while a subsequent shape change is rejected. Each synchronous

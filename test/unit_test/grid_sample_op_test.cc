@@ -11,7 +11,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -23,7 +22,7 @@ template <typename ActType> class SpineGridSampleOpTester : public SpineOptester
 
     void SetAlignCorners(int64_t align_corners) { align_corners_ = align_corners; }
 
-    void SetGridDataType(SpineDType grid_dtype) { grid_dtype_ = grid_dtype; }
+    void SetGridDataType(DLDataType grid_dtype) { grid_dtype_ = grid_dtype; }
 
     void SetInput(const SpineDims & shape, const std::vector<float> & values) {
         input_shape_ = shape;
@@ -60,11 +59,12 @@ template <typename ActType> class SpineGridSampleOpTester : public SpineOptester
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
 
-        auto input_dtype = std::is_same_v<ActType, float> ? SpineDType::kFloat32 : SpineDType::kFloat16;
+        auto input_dtype =
+            std::is_same_v<ActType, float> ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kFloat16;
         input_data.emplace(input_tensors_[0]->Name(),
                            ::spacemit::framework::OnnxTensorData(
                                ::spacemit::framework::OnnxTensorInfo(input_dtype, input_shape_), input_values_.data()));
-        if (grid_dtype_ == SpineDType::kFloat16) {
+        if (grid_dtype_ == ::spacemit::core::dtype::kFloat16) {
             grid_values_f16_.resize(grid_values_.size());
             for (size_t i = 0; i < grid_values_.size(); ++i) {
                 grid_values_f16_[i] = static_cast<_spe_fp16_>(grid_values_[i]);
@@ -167,7 +167,7 @@ template <typename ActType> class SpineGridSampleOpTester : public SpineOptester
     std::string                                       op_type_;
     std::string                                       mode_{ "bilinear" };
     int64_t                                           align_corners_{ 0 };
-    SpineDType                                        grid_dtype_{ SpineDType::kFloat32 };
+    DLDataType                                        grid_dtype_{ ::spacemit::core::dtype::kFloat32 };
     SpineDims                                         input_shape_;
     SpineDims                                         grid_shape_;
     std::vector<ActType>                              input_values_;
@@ -196,7 +196,7 @@ TEST(GridSampleTest, Float32ZeroPadding) {
 TEST(GridSampleTest, Float16MultiChannel) {
     SpineGridSampleOpTester<_spe_fp16_> tester;
     tester.SetAlignCorners(1);
-    tester.SetGridDataType(SpineDType::kFloat16);
+    tester.SetGridDataType(::spacemit::core::dtype::kFloat16);
     tester.SetInput({ 1, 2, 2, 2 }, { 1.0f, 10.0f, 2.0f, 20.0f, 3.0f, 30.0f, 4.0f, 40.0f });
     tester.SetGrid({ 1, 1, 2, 2 }, { -1.0f, -1.0f, 0.5f, 0.5f });
     tester.Run();

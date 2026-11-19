@@ -27,8 +27,6 @@
 
 namespace spacemit::epc {
 
-using spacemit::core::SpineMemref;
-
 namespace {
 
 std::string JoinPath(const std::string & dir, std::string_view name) {
@@ -140,17 +138,6 @@ template <typename Fn> Fn Resolve(void * handle, const std::string & name) {
 
 }  // namespace
 
-SpineMemref SpineTensorDesc::View(void * base) const {
-    SpineMemref memref{};
-    memref.base     = base;
-    memref.shape    = shape.empty() ? nullptr : shape.data();
-    memref.strides  = strides_bytes.empty() ? nullptr : strides_bytes.data();
-    memref.rank     = rank;
-    memref.dtype    = dtype;
-    memref.reserved = 0;
-    return memref;
-}
-
 SpineModel::SpineModel(std::shared_ptr<detail::SpineModelState> state) : state_(std::move(state)) {}
 
 SpineModel::~SpineModel() = default;
@@ -179,14 +166,7 @@ size_t SpineModel::ForwardArenaBytes() const {
     return static_cast<size_t>(state_->manifest.forward_arena_bytes);
 }
 
-bool SpineModel::ConcurrencySupported(std::string * reason) const {
-    if (reason != nullptr) {
-        *reason = state_->concurrency_reason;
-    }
-    return state_->concurrency_supported;
-}
-
-std::string SpineModel::TargetSummary() const {
+std::string SpineModel::Info() const {
     const auto &       manifest = state_->manifest;
     std::ostringstream summary;
     summary << "bundle arch=" << manifest.target_core_arch << " arch_info=0x" << std::hex << manifest.target_arch_info
@@ -330,28 +310,9 @@ std::shared_ptr<SpineModel> SpineModel::Load(const std::string & bundle_dir, con
             const_cast<unsigned char *>(state->weights_base) + view.offset;
     }
 
-    // Concurrency admission, decided once. Whether two grants to this process
-    // can be assumed disjoint is not observable through spert's public API, so
-    // the runtime admits concurrency only when the facts that make it likely are
-    // all present, and enforces serialization otherwise.
-    std::string forbid_reason;
-    if (!detail::SpacemitSocPresent()) {
-        state->concurrency_supported = false;
-        state->concurrency_reason =
-            "no SpacemiT SoC is visible in this process, so spert would use the generic backend, whose grants "
-            "overlap";
-    } else if (detail::ArbiterForbidsConcurrency(&forbid_reason)) {
-        state->concurrency_supported = false;
-        state->concurrency_reason    = forbid_reason;
-    } else if (backend_info.num_cores < manifest.grid_size) {
-        state->concurrency_supported = false;
-        state->concurrency_reason =
-            "the backend exposes " + std::to_string(backend_info.num_cores) + " cores, fewer than the bundle's grid";
-    } else {
-        state->concurrency_supported = true;
-        state->concurrency_reason    = "strict arbiter on a " + std::to_string(backend_info.num_cores) +
-                                    "-core SpacemiT backend with an exclusive grant";
-    }
+    // Overlapping runs in this process need exclusive access to worker scratch.
+    state->allow_overlapping_runs =
+        detail::SpacemitSocPresent() && detail::UsesStrictArbiter() && backend_info.num_cores >= manifest.grid_size;
 
     return std::shared_ptr<SpineModel>(new SpineModel(std::move(state)));
 }

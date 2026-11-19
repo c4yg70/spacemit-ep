@@ -12,7 +12,7 @@ single 委派 `qa-inspector` 做证据化评审，task 包含改动范围（文�
 1. capability ↔ dispatch ↔ kernel 注册三者一致
 2. 布局（NHWC）、dtype、stride 单位（字节/元素）、对齐/alias/pad/epilogue 内存安全
 3. 是否遵循 SpineOperator 三步法 / Pass 固定顺序 / 现有命名与命名空间约定
-4. 文档同步（Rule 3）：tile_compiler → `doc/tile_compiler/`，spine-kernel → `doc/okf-helper/`；新算子 → `doc/supported_operators.md`
+4. 按 Rule 3 核对文档。TileCompiler 更新 `doc/tile_compiler/`，内核更新 `doc/okf-helper/`，ONNX 支持更新 `doc/supported_operators.md`，PIR schema 更新 `doc/pir_op_def.md`
 5. 测试意图（Rule 9）：用例是否编码了「为什么」，而非只测行为
 
 ## 输出

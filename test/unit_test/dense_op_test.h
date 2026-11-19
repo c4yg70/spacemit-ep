@@ -8,7 +8,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -140,9 +139,9 @@ class SpineDenseOpTester : public SpineOptester {
             if constexpr (QType == QTypeEnum::DYNAMIC_QLINEAR_ENUM) {
                 if (use_dynamic_quantize_input_) {
                     auto * dynamic_q_input_tensor = MakeTensor("dynamic_q_in", true, false);
-                    auto   dynamic_q_input_type   = SpineDType::kFloat32;
+                    auto   dynamic_q_input_type   = ::spacemit::core::dtype::kFloat32;
                     if constexpr (std::is_same_v<OutputType, _spe_fp16_>) {
-                        dynamic_q_input_type = SpineDType::kFloat16;
+                        dynamic_q_input_type = ::spacemit::core::dtype::kFloat16;
                     }
                     dynamic_q_input_tensor->SetType(dynamic_q_input_type);
 
@@ -240,7 +239,7 @@ class SpineDenseOpTester : public SpineOptester {
             auto * dense_node    = MakeNode(op_type_, "dense_node", dense_input, 1);
             auto & dq_out_tensor = dense_node->Output(0);
             if constexpr (QType == QTypeEnum::DYNAMIC_QLINEAR_ENUM && std::is_same_v<OutputType, _spe_fp16_>) {
-                dq_out_tensor.SetType(SpineDType::kFloat16);
+                dq_out_tensor.SetType(::spacemit::core::dtype::kFloat16);
             }
 
             SetNodeAttributes(dense_node);
@@ -358,9 +357,9 @@ class SpineDenseOpTester : public SpineOptester {
         size_t input_index = 0;
         if constexpr (QType == QTypeEnum::DYNAMIC_QLINEAR_ENUM) {
             if (use_dynamic_quantize_input_) {
-                auto data_type = SpineDType::kFloat32;
+                auto data_type = ::spacemit::core::dtype::kFloat32;
                 if constexpr (std::is_same_v<OutputType, _spe_fp16_>) {
-                    data_type = SpineDType::kFloat16;
+                    data_type = ::spacemit::core::dtype::kFloat16;
                 }
                 input_data.emplace(input_tensors[input_index]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
@@ -368,19 +367,19 @@ class SpineDenseOpTester : public SpineOptester {
                                        dynamic_q_input_.data_.get()));
                 input_index += 1;
             } else {
-                auto data_type = SpineDType::kInt8;
+                auto data_type = ::spacemit::core::dtype::kInt8;
                 if constexpr (std::is_same_v<ActType, uint8_t>) {
-                    data_type = SpineDType::kUInt8;
+                    data_type = ::spacemit::core::dtype::kUInt8;
                 }
 
                 input_data.emplace(input_tensors[input_index]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
                                        ::spacemit::framework::OnnxTensorInfo(data_type, X_.shape_), X_.data_.get()));
-                input_data.emplace(
-                    input_tensors[input_index + 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, X_.quantize_parameter_shape_),
-                        X_.scale_.get()));
+                input_data.emplace(input_tensors[input_index + 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                             X_.quantize_parameter_shape_),
+                                       X_.scale_.get()));
                 input_data.emplace(input_tensors[input_index + 2]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
                                        ::spacemit::framework::OnnxTensorInfo(data_type, X_.quantize_parameter_shape_),
@@ -388,28 +387,28 @@ class SpineDenseOpTester : public SpineOptester {
                 input_index += 3;
             }
         } else if constexpr (QType == QTypeEnum::QLINEAR_ENUM) {
-            auto data_type = SpineDType::kInt8;
+            auto data_type = ::spacemit::core::dtype::kInt8;
             if constexpr (std::is_same_v<ActType, uint8_t>) {
-                data_type = SpineDType::kUInt8;
+                data_type = ::spacemit::core::dtype::kUInt8;
             }
 
             input_data.emplace(input_tensors[input_index]->Name(),
                                ::spacemit::framework::OnnxTensorData(
                                    ::spacemit::framework::OnnxTensorInfo(data_type, X_.shape_), X_.data_.get()));
-            input_data.emplace(
-                input_tensors[input_index + 1]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, X_.quantize_parameter_shape_),
-                    X_.scale_.get()));
+            input_data.emplace(input_tensors[input_index + 1]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                         X_.quantize_parameter_shape_),
+                                   X_.scale_.get()));
             input_data.emplace(input_tensors[input_index + 2]->Name(),
                                ::spacemit::framework::OnnxTensorData(
                                    ::spacemit::framework::OnnxTensorInfo(data_type, X_.quantize_parameter_shape_),
                                    X_.zero_point_.get()));
             input_index += 3;
         } else {
-            auto data_type = SpineDType::kFloat32;
+            auto data_type = ::spacemit::core::dtype::kFloat32;
             if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-                data_type = SpineDType::kFloat16;
+                data_type = ::spacemit::core::dtype::kFloat16;
             }
             input_data.emplace(input_tensors[input_index]->Name(),
                                ::spacemit::framework::OnnxTensorData(
@@ -419,28 +418,28 @@ class SpineDenseOpTester : public SpineOptester {
 
         // weight
         if constexpr (QType == QTypeEnum::QLINEAR_ENUM || QType == QTypeEnum::DYNAMIC_QLINEAR_ENUM) {
-            auto data_type = SpineDType::kInt8;
+            auto data_type = ::spacemit::core::dtype::kInt8;
             if constexpr (std::is_same_v<FilterType, uint8_t>) {
-                data_type = SpineDType::kUInt8;
+                data_type = ::spacemit::core::dtype::kUInt8;
             }
 
             input_data.emplace(input_tensors[input_index]->Name(),
                                ::spacemit::framework::OnnxTensorData(
                                    ::spacemit::framework::OnnxTensorInfo(data_type, W_.shape_), W_.data_.get()));
-            input_data.emplace(
-                input_tensors[input_index + 1]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, W_.quantize_parameter_shape_),
-                    W_.scale_.get()));
+            input_data.emplace(input_tensors[input_index + 1]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                         W_.quantize_parameter_shape_),
+                                   W_.scale_.get()));
             input_data.emplace(input_tensors[input_index + 2]->Name(),
                                ::spacemit::framework::OnnxTensorData(
                                    ::spacemit::framework::OnnxTensorInfo(data_type, W_.quantize_parameter_shape_),
                                    W_.zero_point_.get()));
             input_index += 3;
         } else {
-            auto data_type = SpineDType::kFloat32;
+            auto data_type = ::spacemit::core::dtype::kFloat32;
             if constexpr (std::is_same_v<FilterType, _spe_fp16_>) {
-                data_type = SpineDType::kFloat16;
+                data_type = ::spacemit::core::dtype::kFloat16;
             }
             input_data.emplace(input_tensors[input_index]->Name(),
                                ::spacemit::framework::OnnxTensorData(
@@ -451,14 +450,14 @@ class SpineDenseOpTester : public SpineOptester {
         // bias
         if (bias_tensors.size()) {
             if constexpr (QType == QTypeEnum::QLINEAR_ENUM || QType == QTypeEnum::DYNAMIC_QLINEAR_ENUM) {
-                input_data.emplace(
-                    bias_tensors[0]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, B_.shape_), B_.data_.get()));
+                input_data.emplace(bias_tensors[0]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                                ::spacemit::framework::OnnxTensorInfo(
+                                                                    ::spacemit::core::dtype::kFloat32, B_.shape_),
+                                                                B_.data_.get()));
             } else {
-                auto data_type = SpineDType::kFloat32;
+                auto data_type = ::spacemit::core::dtype::kFloat32;
                 if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-                    data_type = SpineDType::kFloat16;
+                    data_type = ::spacemit::core::dtype::kFloat16;
                 }
                 input_data.emplace(bias_tensors[0]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
@@ -468,13 +467,14 @@ class SpineDenseOpTester : public SpineOptester {
 
         // output
         if constexpr (QType == QTypeEnum::QLINEAR_ENUM) {
-            auto data_type = SpineDType::kInt8;
+            auto data_type = ::spacemit::core::dtype::kInt8;
             if constexpr (std::is_same_v<OutputType, uint8_t>) {
-                data_type = SpineDType::kUInt8;
+                data_type = ::spacemit::core::dtype::kUInt8;
             }
-            input_data.emplace(input_tensors[input_index]->Name(),
-                               ::spacemit::framework::OnnxTensorData(
-                                   ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_scale_));
+            input_data.emplace(
+                input_tensors[input_index]->Name(),
+                ::spacemit::framework::OnnxTensorData(
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &output_scale_));
             input_data.emplace(input_tensors[input_index + 1]->Name(),
                                ::spacemit::framework::OnnxTensorData(
                                    ::spacemit::framework::OnnxTensorInfo(data_type, { 1 }), &output_zero_point_));

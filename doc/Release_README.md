@@ -238,6 +238,10 @@ Source `cc_env.sh` from the extracted package or pass its `ccpkg/` directory to
 the EPC compiler with `--ccpkg-dir`. The x86_64 kit includes both x86_64 and
 riscv64 core libraries; the riscv64 kit includes the riscv64 libraries. Their
 SONAME links and `target.txt` capability records are preserved.
+Both the SDK and kit include the pinned DLPack header and license in their
+`include/dlpack/` directory. The EPC C/C++ SDK is `spacemit_epc.h`.
+Regenerate bundles for schema version 1 and rebuild clients and plugins
+with the headers from the matching release.
 
 The C++ toolchain is a separate dependency. SpeRT is included in the packaged
 core library. Configure the

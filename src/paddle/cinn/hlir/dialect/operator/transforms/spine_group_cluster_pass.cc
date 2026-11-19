@@ -90,9 +90,7 @@ std::vector<Operation *> CollectTopLevelOps(::pir::Program * program) {
         // parallel region, and scalar-constant pd_op.full ops (relu/clip min/max
         // bounds). A full never participates in grouping: it carries no tile
         // ownership and is folded into its consumer at lowering via its "value"
-        // attribute. pd_op.full_int_array is the same kind of constant shape
-        // metadata (a reshape's target-shape operand); it carries no tile
-        // ownership either. The imported Spine program is normally a flat op list.
+        // attribute. View shape literals already reside in the consumer attributes.
         if (op->name() != "cf.yield" && op->name() != "pd_op.module_init" &&
             op->name() != "pd_op.parallel_dispatch" && !::cinn::hlir::framework::pir::CompatibleInfo::IsMetadataOnlyOp(*op)) {
             ops.push_back(op);
@@ -1640,8 +1638,7 @@ void RunGroupCluster(::pir::Program *                      program,
                 }
                 // A pd_op.full operand is a scalar constant (relu/clip bound), not
                 // a DDR input: it is never extracted/inserted and is folded into
-                // its consumer at lowering. A reshape's pd_op.full_int_array shape
-                // operand is the same kind of constant metadata.
+                // its consumer at lowering.
                 if (operand.defining_op() != nullptr &&
                     IsConstantOperand(*operand.defining_op())) {
                     continue;

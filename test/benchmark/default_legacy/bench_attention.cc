@@ -11,7 +11,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -51,15 +50,18 @@ class SpineAttentionPacked3DBench : public SpineOptester {
 
         input_data_.clear();
         output_data_.clear();
-        input_data_.emplace(input_tensors_[0]->Name(),
-                            ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape_), q_.data_.get()));
-        input_data_.emplace(input_tensors_[1]->Name(),
-                            ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape_), k_.data_.get()));
-        input_data_.emplace(input_tensors_[2]->Name(),
-                            ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape_), v_.data_.get()));
+        input_data_.emplace(
+            input_tensors_[0]->Name(),
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape_), q_.data_.get()));
+        input_data_.emplace(
+            input_tensors_[1]->Name(),
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape_), k_.data_.get()));
+        input_data_.emplace(
+            input_tensors_[2]->Name(),
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape_), v_.data_.get()));
         PrepareForPredict(input_data_, output_data_);
     }
 

@@ -14,7 +14,6 @@ namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
 namespace {
-using D = core::SpineDType;
 
 template <typename T, bool average>
 using WindowKernel = std::conditional_t<
@@ -147,10 +146,10 @@ WindowKernel<T, average> SelectWindow(uint64_t arch, int64_t nb, int64_t k, int6
 
 template <typename T, bool average> class SpinePool2DDispatch final : public ComputeDispatch {
   public:
-    SpinePool2DDispatch(const OperatorItem &            item,
-                        const std::vector<TensorSpec> & inputs,
-                        const TensorSpec &              output,
-                        const NativeKernelOptions &     options) :
+    SpinePool2DDispatch(const OperatorItem &                 item,
+                        const std::vector<SpineTensorInfo> & inputs,
+                        const SpineTensorInfo &              output,
+                        const NativeKernelOptions &          options) :
         mb_(item.GetIntAttribute("mb")),
         nb_(item.GetIntAttribute("nb")),
         dtype_(output.dtype),
@@ -173,15 +172,15 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
                 SPINE_THROW_INVALID_ARGUMENT("quantized pool requires four boundary scalars");
             }
             for (size_t i = 2; i < 6; ++i) {
-                if (!item.IsConstantInput(i) || !item.GetInput(i).base || detail::Product(inputs[i].shape) != 1 ||
-                    inputs[i].dtype != (i % 2 ? D::kInt8 : D::kFloat32)) {
+                if (!item.IsConstantInput(i) || !item.GetInput(i).data || detail::Product(inputs[i].shape) != 1 ||
+                    inputs[i].dtype != (i % 2 ? core::dtype::kInt8 : core::dtype::kFloat32)) {
                     SPINE_THROW_INVALID_ARGUMENT("pool2d quantization encodings must be immutable scalars");
                 }
             }
-            input_scale_  = *static_cast<const float *>(item.GetInput(2).base);
-            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).base);
-            output_scale_ = *static_cast<const float *>(item.GetInput(4).base);
-            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).base);
+            input_scale_  = *static_cast<const float *>(item.GetInput(2).data);
+            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).data);
+            output_scale_ = *static_cast<const float *>(item.GetInput(4).data);
+            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).data);
             if (!std::isfinite(input_scale_) || input_scale_ <= 0 || !std::isfinite(output_scale_) ||
                 output_scale_ <= 0 || (!average && (input_scale_ != output_scale_ || input_zp_ != output_zp_))) {
                 SPINE_THROW_INVALID_ARGUMENT("invalid pool2d quantization encoding");
@@ -204,10 +203,10 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
 
     size_t WorkspaceBytes() const override { return size_t(detail::Multiply(worker_bytes_, options_.workers)); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         if (item.OpType() != (average ? "pd_op.pool2d_avg" : "pd_op.pool2d_max") || options.arch != options_.arch ||
             options.vector_bits != options_.vector_bits || inputs.size() != specs_.size() || inputs.empty() ||
@@ -267,12 +266,12 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
         interior_w_   = detail::PoolInterior(in[2], out[2], kernel_[1], strides_[1], dilations_[1], pads_[1]);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         if (!output_bytes_) {
             return;
@@ -392,43 +391,43 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
     }
 
   private:
-    TensorLayout                  input_layout_, output_layout_;
-    const int64_t                 mb_, nb_;
-    const D                       dtype_;
-    const core::SpineDims         kernel_, strides_, declared_pads_, dilations_;
-    const std::string             padding_algorithm_;
-    core::SpineDims               pads_;
-    const bool                    include_;
-    const std::vector<TensorSpec> specs_;
-    NativeKernelOptions           options_;
-    core::SpineDims               shape_, output_;
-    WindowKernel<T, average>      pool_{};
-    detail::Pool2DSchedule        schedule_;
-    std::pair<int64_t, int64_t>   interior_h_, interior_w_;
-    int64_t                       row_span_{}, row_count_{}, worker_bytes_{};
-    size_t                        input_bytes_{}, output_bytes_{};
-    float                         input_scale_{}, output_scale_{};
-    int32_t                       input_zp_{}, output_zp_{};
+    TensorLayout                       input_layout_, output_layout_;
+    const int64_t                      mb_, nb_;
+    const DLDataType                   dtype_;
+    const core::SpineDims              kernel_, strides_, declared_pads_, dilations_;
+    const std::string                  padding_algorithm_;
+    core::SpineDims                    pads_;
+    const bool                         include_;
+    const std::vector<SpineTensorInfo> specs_;
+    NativeKernelOptions                options_;
+    core::SpineDims                    shape_, output_;
+    WindowKernel<T, average>           pool_{};
+    detail::Pool2DSchedule             schedule_;
+    std::pair<int64_t, int64_t>        interior_h_, interior_w_;
+    int64_t                            row_span_{}, row_count_{}, worker_bytes_{};
+    size_t                             input_bytes_{}, output_bytes_{};
+    float                              input_scale_{}, output_scale_{};
+    int32_t                            input_zp_{}, output_zp_{};
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreatePool2DRowTableDispatch(const OperatorItem &            item,
-                                                              const std::vector<TensorSpec> & inputs,
-                                                              const TensorSpec &              output,
-                                                              const NativeKernelOptions &     options) {
-    if (output.dtype == D::kInt8) {
+std::unique_ptr<ComputeDispatch> CreatePool2DRowTableDispatch(const OperatorItem &                 item,
+                                                              const std::vector<SpineTensorInfo> & inputs,
+                                                              const SpineTensorInfo &              output,
+                                                              const NativeKernelOptions &          options) {
+    if (output.dtype == core::dtype::kInt8) {
         if (item.OpType() == "pd_op.pool2d_avg") {
             return std::make_unique<SpinePool2DDispatch<int8_t, true>>(item, inputs, output, options);
         }
         return std::make_unique<SpinePool2DDispatch<int8_t, false>>(item, inputs, output, options);
     }
-    if (output.dtype == D::kFloat32) {
+    if (output.dtype == core::dtype::kFloat32) {
         if (item.OpType() == "pd_op.pool2d_max") {
             return std::make_unique<SpinePool2DDispatch<float, false>>(item, inputs, output, options);
         }
         return std::make_unique<SpinePool2DDispatch<float, true>>(item, inputs, output, options);
     }
-    if (output.dtype == D::kFloat16) {
+    if (output.dtype == core::dtype::kFloat16) {
         if (item.OpType() == "pd_op.pool2d_max") {
             return std::make_unique<SpinePool2DDispatch<_spe_fp16_, false>>(item, inputs, output, options);
         }

@@ -6,7 +6,7 @@
 // The CLI's private compile interface: turn a static ONNX model into a bundle a
 // process without onnxruntime can load and run.
 //
-// This header deliberately does NOT include spacemit_epc_runtime.h. It needs no
+// This header deliberately does NOT include spacemit_epc.h. It needs no
 // runtime type -- the bundle's layout is described by the format, not by the
 // loader's classes -- and keeping the two apart is what lets the runtime header
 // stay free of onnxruntime in the other direction.

@@ -6,7 +6,7 @@ dataset and exit-status contracts here; model measurements belong in
 
 ## Compiler
 
-`epc_cli` compiles a static ONNX model into an EPC bundle. Build target: `epc_cli`;
+`epc_cli` compiles a static ONNX model into a schema-version-1 EPC bundle. Build target: `epc_cli`;
 build-tree executable: `<build-dir>/tools/epc_cli/epc_cli`; installed executable:
 `<install-prefix>/bin/epc_cli`. Enable `SPACEMIT_EP_BUILD_TOOLS`; CINN, EP and EPC runtime are always built.
 
@@ -61,14 +61,11 @@ the compiled grid/thread count of an EPC bundle. `--spacemit` requires ONNX.
 
 Load selected data before execution. Each context owns its session and runs one
 contiguous range of samples in a separate thread. Ranges differ by at most one
-sample; when contexts exceed samples, extra sessions are idle. No session is
-used concurrently. EPC concurrency is subject to runtime admission: the generic
-x86 backend rejects overlapping runs; use `--context 1` there. K3 requires a
-backend/arbiter configuration that supports exclusive concurrent grants.
-Admission failures are reported as exit 2, without silently reducing concurrency.
-All workers are joined before errors are reported. Each
-model processes the complete selected dataset; paired checker models run in
-separate phases. `mean_run_ms` includes session wrapper IO copies and allocation,
+sample. Extra sessions are idle when contexts exceed the number of samples.
+Each session has a single caller. The checker joins all workers before reporting
+execution failures with exit code 2. Each model processes the complete selected
+dataset. Paired checker models run in separate phases. `mean_run_ms` includes
+session wrapper IO copies and allocation,
 excludes session creation and dataset disk IO, and is diagnostic rather than a
 kernel benchmark.
 

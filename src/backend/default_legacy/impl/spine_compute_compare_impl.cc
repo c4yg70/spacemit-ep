@@ -14,7 +14,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -260,15 +259,15 @@ void SpineCompareImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_execu
     auto * x_memory = operator_impl->GetInputTensor(0).tensor;
     auto * y_memory = operator_impl->GetInputTensor(1).tensor;
 
-    auto x_type = x_memory->tensor_info.data_type;
-    auto y_type = y_memory->tensor_info.data_type;
+    auto x_type = x_memory->tensor_info.dtype;
+    auto y_type = y_memory->tensor_info.dtype;
 
     if (x_type != y_type) {
         throw std::invalid_argument("compare operator: type of x is inconsistent with the type y");
     }
 
     input_data_type = x_type;
-    type_size       = ::spacemit::core::SpineDTypeToBytes(x_type);
+    type_size       = ::spacemit::core::DTypeBytes(x_type);
     kind            = OpTypeToKind(operator_impl->GetNode()->OpType());
 
     schedule_function = ScheduleBroadcast;
@@ -294,25 +293,25 @@ void SpineCompareImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_exe
 
     ComputeStrides(x_real_dims, y_real_dims, out_dims, input_strides[0], input_strides[1], output_strides[0]);
 
-    const auto dt = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
+    const auto dt = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
 
-    switch (dt) {
-        case SpineDType::kUInt8:
+    switch (core::DTypeKey(dt)) {
+        case core::DTypeKey(core::dtype::kUInt8):
             BindCompareKernel<uint8_t>(kind, kernel_function);
             break;
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             BindCompareKernel<int8_t>(kind, kernel_function);
             break;
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             BindCompareKernel<int32_t>(kind, kernel_function);
             break;
-        case SpineDType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             BindCompareKernel<int64_t>(kind, kernel_function);
             break;
-        case SpineDType::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             BindCompareKernel<float>(kind, kernel_function);
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             BindCompareKernel<_spe_fp16_>(kind, kernel_function);
             break;
         default:

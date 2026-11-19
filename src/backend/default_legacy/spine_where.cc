@@ -91,7 +91,7 @@ void SpineWhereOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exec
 void SpineWhereOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto x_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
 
-    auto output_type = x_memory->tensor_info.data_type;
+    auto output_type = x_memory->tensor_info.dtype;
     auto output_dims = InferOutputShape(
         GetNode(), input_tensors_[0].tensor->tensor_info.shape, input_tensors_[1].tensor->tensor_info.shape,
         input_tensors_[2].tensor->tensor_info.shape, condition_expand_dims_, x_expand_dims_, y_expand_dims_);

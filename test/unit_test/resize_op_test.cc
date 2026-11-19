@@ -8,7 +8,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -72,29 +71,31 @@ template <typename ActType, QTypeEnum QType> class SpineResizeOpTester : public 
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
         if constexpr (std::is_same_v<ActType, float>) {
+            input_data.emplace(input_tensors[0]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, InputF_.shape_),
+                                                             InputF_.data_.get()));
             input_data.emplace(
-                input_tensors[0]->Name(),
+                input_tensors[1]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, InputF_.shape_), InputF_.data_.get()));
-            input_data.emplace(input_tensors[1]->Name(),
-                               ::spacemit::framework::OnnxTensorData(
-                                   ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, {}), nullptr));
-            input_data.emplace(
-                input_tensors[2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, scales_.shape_), scales_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, {}), nullptr));
+            input_data.emplace(input_tensors[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, scales_.shape_),
+                                                             scales_.data_.get()));
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
+            input_data.emplace(input_tensors[0]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat16, InputF_.shape_),
+                                                             InputF_.data_.get()));
             input_data.emplace(
-                input_tensors[0]->Name(),
+                input_tensors[1]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, InputF_.shape_), InputF_.data_.get()));
-            input_data.emplace(input_tensors[1]->Name(),
-                               ::spacemit::framework::OnnxTensorData(
-                                   ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, {}), nullptr));
-            input_data.emplace(
-                input_tensors[2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, scales_.shape_), scales_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, {}), nullptr));
+            input_data.emplace(input_tensors[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, scales_.shape_),
+                                                             scales_.data_.get()));
         }
 
         SpineDims Y_shape;

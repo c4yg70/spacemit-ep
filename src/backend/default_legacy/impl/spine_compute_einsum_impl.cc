@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 template <typename T>
@@ -38,19 +36,19 @@ void SpineEinsumImpl::ReDispatch(SpineDefaultLegacyGraphExecutor &, SpineOperato
     lhs_len = out->tensor_info.shape[0];
     rhs_len = out->tensor_info.shape[1];
 
-    const auto dt = out->tensor_info.data_type;
-    if (dt == SpineDType::kFloat32) {
+    const auto dt = out->tensor_info.dtype;
+    if (dt == core::dtype::kFloat32) {
         kernel_function = [this](void * a, void * b, void * o, int64_t i0, int64_t i1) {
             OuterProduct(reinterpret_cast<const float *>(a), reinterpret_cast<const float *>(b),
                          reinterpret_cast<float *>(o), i0, i1, rhs_len);
         };
-    } else if (dt == SpineDType::kFloat16) {
+    } else if (dt == core::dtype::kFloat16) {
         kernel_function = [this](void * a, void * b, void * o, int64_t i0, int64_t i1) {
             OuterProduct(reinterpret_cast<const _spe_fp16_ *>(a), reinterpret_cast<const _spe_fp16_ *>(b),
                          reinterpret_cast<_spe_fp16_ *>(o), i0, i1, rhs_len);
         };
     } else {
-        SPINE_THROW_EX("Einsum outer product does not support dtype {0}", ::spacemit::core::SpineDTypeToString(dt));
+        SPINE_THROW_EX("Einsum outer product does not support dtype {0}", ::spacemit::core::DTypeName(dt));
     }
 }
 

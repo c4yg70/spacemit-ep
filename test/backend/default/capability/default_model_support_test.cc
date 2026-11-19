@@ -6,6 +6,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/utils.h"
+#include "spacemit_ep_core.h"
 #include "spe_kernel_data_types.h"
 #include "spine_arch_info.h"
 #include "spine_graph_test_builder.h"
@@ -14,14 +15,13 @@
 namespace spacemit::test {
 namespace {
 using core::SpineDims;
-using core::SpineDType;
 using onnxruntime::spacemit::SpineGraphTestBuilder;
 
 // Logical elements have independently pitched outer dimensions. Guard bytes
 // catch writes into padding; rebinding preserves the descriptor object itself.
 template <typename T> class PitchedBuffer {
   public:
-    PitchedBuffer(SpineDType type, SpineDims shape, int64_t gap) : dtype_(type) { Reset(std::move(shape), gap); }
+    PitchedBuffer(DLDataType type, SpineDims shape, int64_t gap) : dtype_(type) { Reset(std::move(shape), gap); }
 
     void Reset(SpineDims shape, int64_t gap) {
         shape_ = std::move(shape);
@@ -32,7 +32,10 @@ template <typename T> class PitchedBuffer {
             span += (shape_[axis] - 1) * strides_[axis];
         }
         storage_.assign(32 + span + 32, 0xa5);
-        view = { storage_.data() + 32, shape_.data(), strides_.data(), int64_t(shape_.size()), dtype_, 0 };
+        strides_elements_.resize(strides_.size());
+        std::transform(strides_.begin(), strides_.end(), strides_elements_.begin(),
+                       [](auto pitch) { return pitch / sizeof(T); });
+        view = core::MakeTensor(storage_.data() + 32, dtype_, shape_.size(), shape_.data(), strides_elements_.data());
     }
 
     int64_t Count() const { return core::ShapeSize(shape_); }
@@ -59,7 +62,7 @@ template <typename T> class PitchedBuffer {
         }
     }
 
-    core::SpineMemref view{};
+    DLTensor view{};
 
   private:
     int64_t Offset(int64_t index) const {
@@ -71,8 +74,8 @@ template <typename T> class PitchedBuffer {
         return offset;
     }
 
-    SpineDType           dtype_;
-    SpineDims            shape_, strides_;
+    DLDataType           dtype_;
+    SpineDims            shape_, strides_, strides_elements_;
     std::vector<uint8_t> storage_;
 };
 
@@ -83,9 +86,9 @@ operator_impl::NativeKernelOptions NativeOptions(int64_t workers = 4) {
     return { arch.value, std::max<int64_t>(256, info.vlen * 8), workers, info.shared_mem_size };
 }
 
-std::unique_ptr<operator_impl::OperatorItem> WireItem(framework::SpineNode &           node,
-                                                      std::vector<core::SpineMemref *> inputs,
-                                                      std::vector<core::SpineMemref *> outputs) {
+std::unique_ptr<operator_impl::OperatorItem> WireItem(framework::SpineNode &  node,
+                                                      std::vector<DLTensor *> inputs,
+                                                      std::vector<DLTensor *> outputs) {
     auto item          = operator_impl::OperatorManager::CreateOperator(&node, operator_impl::IRHandleType::kSpineNode);
     item->GetInputs()  = std::move(inputs);
     item->GetOutputs() = std::move(outputs);
@@ -104,12 +107,12 @@ void RunItem(operator_impl::OperatorItem & item, int64_t workers) {
 
 TEST(DefaultQdqCapability, AdmitsHalfStorageOnlyForImplementedDefaultPairsAndPrecision) {
     for (const bool quantize : { false, true }) {
-        for (const auto integer : { SpineDType::kInt8, SpineDType::kUInt8, SpineDType::kInt32 }) {
+        for (const auto integer : { core::dtype::kInt8, core::dtype::kUInt8, core::dtype::kInt32 }) {
             SpineGraphTestBuilder builder("qdq_half_admission");
-            builder.AddInput("x", { 2, 7 }, quantize ? SpineDType::kFloat16 : integer);
-            builder.AddInitializer("scale", {}, SpineDType::kFloat16);
+            builder.AddInput("x", { 2, 7 }, quantize ? core::dtype::kFloat16 : integer);
+            builder.AddInitializer("scale", {}, core::dtype::kFloat16);
             builder.AddInitializer("zero", {}, integer);
-            builder.AddOutput("y", { 2, 7 }, quantize ? integer : SpineDType::kFloat16);
+            builder.AddOutput("y", { 2, 7 }, quantize ? integer : core::dtype::kFloat16);
             auto & node = builder.AddNode("qdq", quantize ? "QuantizeLinear" : "DequantizeLinear",
                                           { "x", "scale", "zero" }, { "y" });
             node.SetSinceVersion(23);
@@ -119,9 +122,9 @@ TEST(DefaultQdqCapability, AdmitsHalfStorageOnlyForImplementedDefaultPairsAndPre
                 node.AddAttribute("precision", 0);
             }
             auto graph = builder.Build();
-            EXPECT_EQ(operator_impl::IsDefaultNodeSupported(node, *graph), integer != SpineDType::kInt32);
+            EXPECT_EQ(operator_impl::IsDefaultNodeSupported(node, *graph), integer != core::dtype::kInt32);
             EXPECT_FALSE(onnxruntime::spacemit::SupportsQdq(node));
-            if (quantize && integer == SpineDType::kInt8) {
+            if (quantize && integer == core::dtype::kInt8) {
                 for (const int precision : { int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT),
                                              int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) }) {
                     node.Attributes().erase("precision");
@@ -146,10 +149,10 @@ TEST(DefaultQdqCapability, AdmitsHalfStorageOnlyForImplementedDefaultPairsAndPre
 TEST(DefaultNormalizationCapability, InfersUnknownResultRankButRejectsConflictingDeclaredShape) {
     for (const int mode : { 0, 1, 2, 3 }) {
         SpineGraphTestBuilder builder("group_shape_admission");
-        builder.AddInput("x", { 2, 4, 7 }, SpineDType::kFloat32);
-        builder.AddInitializer("scale", { 4 }, SpineDType::kFloat32);
-        builder.AddInitializer("bias", { 4 }, SpineDType::kFloat32);
-        auto &                    output = builder.AddOutput("y", {}, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 4, 7 }, core::dtype::kFloat32);
+        builder.AddInitializer("scale", { 4 }, core::dtype::kFloat32);
+        builder.AddInitializer("bias", { 4 }, core::dtype::kFloat32);
+        auto &                    output = builder.AddOutput("y", {}, core::dtype::kFloat32);
         ONNX_NAMESPACE::TypeProto type;
         auto *                    tensor = type.mutable_tensor_type();
         tensor->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
@@ -180,9 +183,9 @@ TEST(DefaultReductionCapability, AcceptsKnownRankAndReadsImmutableAxesPayload) {
             for (const bool duplicate : { false, true }) {
                 SCOPED_TRACE(kind + (dynamic ? " dynamic" : " static"));
                 SpineGraphTestBuilder builder("reduce_admission");
-                builder.AddInput("x", { dynamic ? core::kSpineDynamicDim : 2, 3, 4 }, SpineDType::kFloat32);
-                builder.AddInitializer("axes", { 2 }, SpineDType::kInt64);
-                builder.AddOutput("y", { 3 }, SpineDType::kFloat32);
+                builder.AddInput("x", { dynamic ? core::kSpineDynamicDim : 2, 3, 4 }, core::dtype::kFloat32);
+                builder.AddInitializer("axes", { 2 }, core::dtype::kInt64);
+                builder.AddOutput("y", { 3 }, core::dtype::kFloat32);
                 auto & node = builder.AddNode("reduce", kind, { "x", "axes" }, { "y" });
                 node.SetSinceVersion(kind == "ReduceSum" ? 13 : 18);
                 node.AddAttribute("keepdims", 0);
@@ -205,14 +208,14 @@ TEST(DefaultReductionCapability, AcceptsKnownRankAndReadsImmutableAxesPayload) {
 TEST(DefaultReductionCapability, DistinguishesLogicalScalarFromUnknownRank) {
     for (const bool known_rank : { false, true }) {
         SpineGraphTestBuilder     builder("reduce_rank");
-        auto &                    input = builder.AddInput("x", {}, SpineDType::kFloat32);
+        auto &                    input = builder.AddInput("x", {}, core::dtype::kFloat32);
         ONNX_NAMESPACE::TypeProto type;
         type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
         if (known_rank) {
             type.mutable_tensor_type()->mutable_shape();
         }
         input.SetDeclaredType(std::move(type));
-        builder.AddOutput("y", {}, SpineDType::kFloat32);
+        builder.AddOutput("y", {}, core::dtype::kFloat32);
         auto & node = builder.AddNode("reduce", "ReduceMean", { "x" }, { "y" });
         node.AddAttribute("keepdims", 0);
         auto graph = builder.Build();
@@ -224,11 +227,11 @@ TEST(DefaultRotaryCapability, RejectsPositionIdsAndInvalidMicrosoftThreeInputSch
     for (const bool microsoft : { false, true }) {
         for (const bool positions : { false, true }) {
             SpineGraphTestBuilder builder("rotary_schema");
-            builder.AddInput("x", { 1, 2, 4 }, SpineDType::kFloat32);
-            builder.AddInput("cos", { 1, 2, 2 }, SpineDType::kFloat32);
-            builder.AddInput("sin", { 1, 2, 2 }, SpineDType::kFloat32);
-            builder.AddInput("positions", { 1, 2 }, SpineDType::kInt64);
-            builder.AddOutput("y", { 1, 2, 4 }, SpineDType::kFloat32);
+            builder.AddInput("x", { 1, 2, 4 }, core::dtype::kFloat32);
+            builder.AddInput("cos", { 1, 2, 2 }, core::dtype::kFloat32);
+            builder.AddInput("sin", { 1, 2, 2 }, core::dtype::kFloat32);
+            builder.AddInput("positions", { 1, 2 }, core::dtype::kInt64);
+            builder.AddOutput("y", { 1, 2, 4 }, core::dtype::kFloat32);
             std::vector<std::string> inputs{ "x", "cos", "sin" };
             if (positions) {
                 inputs.insert(inputs.begin() + (microsoft ? 1 : 3), "positions");
@@ -244,13 +247,13 @@ TEST(DefaultRotaryCapability, RejectsPositionIdsAndInvalidMicrosoftThreeInputSch
 
 TEST(DefaultModelSupport, ReductionRefreshesPitchesAndShapeWithoutReplacingDescriptors) {
     SpineGraphTestBuilder builder("reduce_layout");
-    builder.AddInput("x", { 2, 3, 4, 5 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 3, 5 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 4, 5 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 3, 5 }, core::dtype::kFloat32);
     auto & node = builder.AddNode("reduce", "pd_op.sum", { "x" }, { "y" });
     node.AddAttribute("axis", std::vector<int64_t>{ 0, 2 });
     node.AddAttribute("keepdim", 0);
-    PitchedBuffer<float> x(SpineDType::kFloat32, { 2, 3, 4, 5 }, 3);
-    PitchedBuffer<float> y(SpineDType::kFloat32, { 3, 5 }, 5);
+    PitchedBuffer<float> x(core::dtype::kFloat32, { 2, 3, 4, 5 }, 3);
+    PitchedBuffer<float> y(core::dtype::kFloat32, { 3, 5 }, 5);
     auto                 item    = WireItem(node, { &x.view }, { &y.view });
     const auto           options = NativeOptions();
     for (int frame = 0; frame < 2; ++frame) {
@@ -285,29 +288,29 @@ TEST(DefaultModelSupport, ReductionRefreshesPitchesAndShapeWithoutReplacingDescr
 TEST(DefaultModelSupport, QuantizedReductionKeepsCompleteDomainAcrossPitchedRedispatch) {
     for (const std::string kind : { "pd_op.mean", "pd_op.sum", "pd_op.max" }) {
         SpineGraphTestBuilder builder("reduce_int8_layout");
-        builder.AddInput("x", { 2, 3, 4, 5 }, SpineDType::kInt8);
-        builder.AddOutput("y", { 3, 5 }, SpineDType::kInt8);
+        builder.AddInput("x", { 2, 3, 4, 5 }, core::dtype::kInt8);
+        builder.AddOutput("y", { 3, 5 }, core::dtype::kInt8);
         std::vector<std::string> names{ "x" };
         if (kind != "pd_op.max") {
             for (const auto name : { "xs", "ys" }) {
-                builder.AddInitializer(name, { 1 }, SpineDType::kFloat32);
+                builder.AddInitializer(name, { 1 }, core::dtype::kFloat32);
             }
             for (const auto name : { "xz", "yz" }) {
-                builder.AddInitializer(name, { 1 }, SpineDType::kInt8);
+                builder.AddInitializer(name, { 1 }, core::dtype::kInt8);
             }
             names = { "x", "xs", "xz", "ys", "yz" };
         }
         auto & node = builder.AddNode("reduce", kind, names, { "y" });
         node.AddAttribute("axis", std::vector<int64_t>{ 0, 2 });
         node.AddAttribute("keepdim", 0);
-        PitchedBuffer<int8_t> x(SpineDType::kInt8, { 2, 3, 4, 5 }, 3), y(SpineDType::kInt8, { 3, 5 }, 5);
-        PitchedBuffer<float>  xs(SpineDType::kFloat32, { 1 }, 0), ys(SpineDType::kFloat32, { 1 }, 0);
-        PitchedBuffer<int8_t> xz(SpineDType::kInt8, { 1 }, 0), yz(SpineDType::kInt8, { 1 }, 0);
+        PitchedBuffer<int8_t> x(core::dtype::kInt8, { 2, 3, 4, 5 }, 3), y(core::dtype::kInt8, { 3, 5 }, 5);
+        PitchedBuffer<float>  xs(core::dtype::kFloat32, { 1 }, 0), ys(core::dtype::kFloat32, { 1 }, 0);
+        PitchedBuffer<int8_t> xz(core::dtype::kInt8, { 1 }, 0), yz(core::dtype::kInt8, { 1 }, 0);
         xs.Set(0, .125f);
         ys.Set(0, .25f);
         xz.Set(0, -3);
         yz.Set(0, 7);
-        std::vector<core::SpineMemref *> inputs{ &x.view };
+        std::vector<DLTensor *> inputs{ &x.view };
         if (kind != "pd_op.max") {
             inputs.insert(inputs.end(), { &xs.view, &xz.view, &ys.view, &yz.view });
         }
@@ -355,14 +358,14 @@ TEST(DefaultModelSupport, QuantizedReductionKeepsCompleteDomainAcrossPitchedRedi
 
 TEST(DefaultModelSupport, ArgLastTieHonorsPitchedInputAndInt64Output) {
     SpineGraphTestBuilder builder("arg_layout");
-    builder.AddInput("x", { 2, 3, 5 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 5 }, SpineDType::kInt64);
+    builder.AddInput("x", { 2, 3, 5 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 5 }, core::dtype::kInt64);
     auto & node = builder.AddNode("arg", "pd_op.argmax", { "x" }, { "y" });
     node.AddAttribute("axis", 1);
     node.AddAttribute("keepdims", 0);
     node.AddAttribute("select_last_index", 1);
-    PitchedBuffer<float>   x(SpineDType::kFloat32, { 2, 3, 5 }, 3);
-    PitchedBuffer<int64_t> y(SpineDType::kInt64, { 2, 5 }, 7);
+    PitchedBuffer<float>   x(core::dtype::kFloat32, { 2, 3, 5 }, 3);
+    PitchedBuffer<int64_t> y(core::dtype::kInt64, { 2, 5 }, 7);
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, (i / 5) % 3 == 0 ? -1 : 2);
     }
@@ -378,16 +381,16 @@ TEST(DefaultModelSupport, ArgLastTieHonorsPitchedInputAndInt64Output) {
 }
 
 template <typename T> void DynamicQuantizePitched() {
-    const auto            dtype = std::is_same_v<T, float> ? SpineDType::kFloat32 : SpineDType::kFloat16;
+    const auto            dtype = std::is_same_v<T, float> ? core::dtype::kFloat32 : core::dtype::kFloat16;
     SpineGraphTestBuilder builder("dynamic_quantize_layout");
     builder.AddInput("x", { 2, 3 }, dtype);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kUInt8);
-    builder.AddOutput("scale", {}, SpineDType::kFloat32);
-    builder.AddOutput("zp", {}, SpineDType::kUInt8);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kUInt8);
+    builder.AddOutput("scale", {}, core::dtype::kFloat32);
+    builder.AddOutput("zp", {}, core::dtype::kUInt8);
     auto & node = builder.AddNode("quantize", "pd_op.dynamic_quantize_linear", { "x" }, { "y", "scale", "zp" });
     PitchedBuffer<T>       x(dtype, { 2, 3 }, 5);
-    PitchedBuffer<float>   scale(SpineDType::kFloat32, {}, 0);
-    PitchedBuffer<uint8_t> y(SpineDType::kUInt8, { 2, 3 }, 7), zp(SpineDType::kUInt8, {}, 0);
+    PitchedBuffer<float>   scale(core::dtype::kFloat32, {}, 0);
+    PitchedBuffer<uint8_t> y(core::dtype::kUInt8, { 2, 3 }, 7), zp(core::dtype::kUInt8, {}, 0);
     auto                   item    = WireItem(node, { &x.view }, { &y.view, &scale.view, &zp.view });
     const auto             options = NativeOptions();
     item->KernelDispatch(options);
@@ -416,13 +419,13 @@ TEST(DefaultModelSupport, DynamicQuantizePublishesEncodingAcrossWorkersWithPitch
 
 TEST(DefaultModelSupport, DynamicQuantizePrerunNeedsNoRuntimeContext) {
     SpineGraphTestBuilder builder("dynamic_quantize_prerun");
-    builder.AddInitializer("x", { 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 3 }, SpineDType::kUInt8);
-    builder.AddOutput("scale", {}, SpineDType::kFloat32);
-    builder.AddOutput("zp", {}, SpineDType::kUInt8);
+    builder.AddInitializer("x", { 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 3 }, core::dtype::kUInt8);
+    builder.AddOutput("scale", {}, core::dtype::kFloat32);
+    builder.AddOutput("zp", {}, core::dtype::kUInt8);
     auto & node = builder.AddNode("quantize", "pd_op.dynamic_quantize_linear", { "x" }, { "y", "scale", "zp" });
-    PitchedBuffer<float>   x(SpineDType::kFloat32, { 3 }, 0), scale(SpineDType::kFloat32, {}, 0);
-    PitchedBuffer<uint8_t> y(SpineDType::kUInt8, { 3 }, 0), zp(SpineDType::kUInt8, {}, 0);
+    PitchedBuffer<float>   x(core::dtype::kFloat32, { 3 }, 0), scale(core::dtype::kFloat32, {}, 0);
+    PitchedBuffer<uint8_t> y(core::dtype::kUInt8, { 3 }, 0), zp(core::dtype::kUInt8, {}, 0);
     x.Set(0, 0);
     x.Set(1, 0.5f);
     x.Set(2, 255);
@@ -442,13 +445,13 @@ TEST(DefaultModelSupport, DynamicQuantizePrerunNeedsNoRuntimeContext) {
 
 TEST(DefaultModelSupport, DynamicQuantizeReportsInvalidEncodingToEveryWorker) {
     SpineGraphTestBuilder builder("dynamic_quantize_invalid_encoding");
-    builder.AddInput("x", { 2 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2 }, SpineDType::kUInt8);
-    builder.AddOutput("scale", {}, SpineDType::kFloat32);
-    builder.AddOutput("zp", {}, SpineDType::kUInt8);
+    builder.AddInput("x", { 2 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2 }, core::dtype::kUInt8);
+    builder.AddOutput("scale", {}, core::dtype::kFloat32);
+    builder.AddOutput("zp", {}, core::dtype::kUInt8);
     auto & node = builder.AddNode("quantize", "pd_op.dynamic_quantize_linear", { "x" }, { "y", "scale", "zp" });
-    PitchedBuffer<float>   x(SpineDType::kFloat32, { 2 }, 0), scale(SpineDType::kFloat32, {}, 0);
-    PitchedBuffer<uint8_t> y(SpineDType::kUInt8, { 2 }, 0), zp(SpineDType::kUInt8, {}, 0);
+    PitchedBuffer<float>   x(core::dtype::kFloat32, { 2 }, 0), scale(core::dtype::kFloat32, {}, 0);
+    PitchedBuffer<uint8_t> y(core::dtype::kUInt8, { 2 }, 0), zp(core::dtype::kUInt8, {}, 0);
     x.Set(0, -std::numeric_limits<float>::max());
     x.Set(1, std::numeric_limits<float>::max());
     auto       item    = WireItem(node, { &x.view }, { &y.view, &scale.view, &zp.view });
@@ -477,18 +480,18 @@ TEST(DefaultModelSupport, DynamicQuantizeReportsInvalidEncodingToEveryWorker) {
 TEST(DefaultModelSupport, RotaryUsesIndependentCacheAndOutputPitchesAndCanPrerun) {
     for (bool prerun : { false, true }) {
         SpineGraphTestBuilder builder("rotary_layout");
-        builder.AddInput("x", { 2, 3, 8 }, SpineDType::kFloat32);
-        builder.AddInput("cos", { 2, 3, 1 }, SpineDType::kFloat32);
-        builder.AddInput("sin", { 2, 3, 1 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 2, 3, 8 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3, 8 }, core::dtype::kFloat32);
+        builder.AddInput("cos", { 2, 3, 1 }, core::dtype::kFloat32);
+        builder.AddInput("sin", { 2, 3, 1 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 3, 8 }, core::dtype::kFloat32);
         auto & node = builder.AddNode("rotary", "pd_op.rotary_embedding", { "x", "cos", "sin" }, { "y" });
         node.AddAttribute("num_heads", 2);
         node.AddAttribute("rotary_embedding_dim", 2);
         node.AddAttribute("interleaved", 0);
-        PitchedBuffer<float> x(SpineDType::kFloat32, { 2, 3, 8 }, prerun ? 0 : 3);
-        PitchedBuffer<float> cos(SpineDType::kFloat32, { 2, 3, 1 }, prerun ? 0 : 5);
-        PitchedBuffer<float> sin(SpineDType::kFloat32, { 2, 3, 1 }, prerun ? 0 : 7);
-        PitchedBuffer<float> y(SpineDType::kFloat32, { 2, 3, 8 }, 9);
+        PitchedBuffer<float> x(core::dtype::kFloat32, { 2, 3, 8 }, prerun ? 0 : 3);
+        PitchedBuffer<float> cos(core::dtype::kFloat32, { 2, 3, 1 }, prerun ? 0 : 5);
+        PitchedBuffer<float> sin(core::dtype::kFloat32, { 2, 3, 1 }, prerun ? 0 : 7);
+        PitchedBuffer<float> y(core::dtype::kFloat32, { 2, 3, 8 }, 9);
         for (int64_t i = 0; i < x.Count(); ++i) {
             x.Set(i, float(i - 24));
         }
@@ -523,14 +526,14 @@ TEST(DefaultModelSupport, RotaryUsesIndependentCacheAndOutputPitchesAndCanPrerun
 
 TEST(DefaultModelSupport, DepthToSpaceCopiesOnlyLogicalElementsBetweenPitchedRows) {
     SpineGraphTestBuilder builder("depth_layout");
-    builder.AddInput("x", { 2, 2, 3, 12 }, SpineDType::kInt32);
-    builder.AddOutput("y", { 2, 4, 6, 3 }, SpineDType::kInt32);
+    builder.AddInput("x", { 2, 2, 3, 12 }, core::dtype::kInt32);
+    builder.AddOutput("y", { 2, 4, 6, 3 }, core::dtype::kInt32);
     auto & node = builder.AddNode("depth", "pd_op.depth_to_space", { "x" }, { "y" });
     node.AddAttribute("blocksize", 2);
     node.AddAttribute("mode", std::string("DCR"));
     node.AddAttribute("data_format", std::string("NHWC"));
-    PitchedBuffer<int32_t> x(SpineDType::kInt32, { 2, 2, 3, 12 }, 3);
-    PitchedBuffer<int32_t> y(SpineDType::kInt32, { 2, 4, 6, 3 }, 5);
+    PitchedBuffer<int32_t> x(core::dtype::kInt32, { 2, 2, 3, 12 }, 3);
+    PitchedBuffer<int32_t> y(core::dtype::kInt32, { 2, 4, 6, 3 }, 5);
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, int32_t(0x7f000001u + uint32_t(i)));
     }

@@ -84,12 +84,12 @@ fp16 模型的 golden 与任意单一后端之间天然存在 **0.3%~1% 相对�
 ```bash
 WS=/mnt_ai_ws3/<username>/tile_compiler      # 板端工作目录（运行树 + 公共测试数据集都在这）
 
-# DefaultLegacy（无 JIT 依赖，正确性 triage 首选）
+# Default（正确性 triage）
 cd "$WS" && export LD_LIBRARY_PATH=.
 ./onnx_test_runner \
     ./onnx_runner_testcases_fp16 \
     -j 1 -e SpacemiTExecutionProvider -l ./libonnxruntime_ep_spacemit.so \
-    -i "SPACEMIT_EP_IMPL_BACKEND|default_legacy SPACEMIT_EP_INTRA_THREAD_NUM|1" -n <case> -t 0.01 -a 0.01
+    -i "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|1" -n <case> -t 0.01 -a 0.01
 
 # TileCompilerBackend（板端 g++ JIT，须 source cc_env.sh 并给足 TMPDIR）
 # CINN 始终编入；实现后端仅由 provider option 固定选择
@@ -100,7 +100,7 @@ export TMPDIR="$WS/<feature>/tmp"
     -i "SPACEMIT_EP_IMPL_BACKEND|tile_compiler SPACEMIT_EP_INTRA_THREAD_NUM|1"
 ```
 
-其他常用环境变量（`src/core/env.h`）：`SPACEMIT_EP_INTRA_THREAD_NUM`（EP worker 线程，推荐用 `-i` 传以便回显确认）、`SPACEMIT_EP_INTER_THREAD_NUM`（并发 session 间）、`SPACEMIT_EP_DUMP_PREFIX`/`SPACEMIT_EP_DUMP_TENSORS`（dump JIT 产物/张量）、`SPACEMIT_EP_ENABLE_BLOCKLAYOUT`。
+用 `-i` 设置 EP worker 数和每分区的执行器副本数。其余 Provider Options 及环境变量见 `doc/configuration_reference.md`。
 
 ## 原则
 

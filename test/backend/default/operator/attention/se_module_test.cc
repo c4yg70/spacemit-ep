@@ -113,13 +113,13 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
                                      { "x", x }
     },
                                  initializers, 3, "se_module");
-    ExpectTensorNear(actual.at("y"), test.dtype, shape, expected, test.dtype == DType::kFloat16 ? 2e-3 : 3e-6,
-                     test.dtype == DType::kFloat16 ? 3e-3 : 2e-5);
+    ExpectTensorNear(actual.at("y"), test.dtype, shape, expected, test.dtype == core::dtype::kFloat16 ? 2e-3 : 3e-6,
+                     test.dtype == core::dtype::kFloat16 ? 3e-3 : 2e-5);
 }
 
 std::vector<SECase> SECases() {
     std::vector<SECase> cases;
-    for (const auto dtype : { DType::kFloat32, DType::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const auto & activation : { "swish", "relu", "sigmoid" }) {
             cases.push_back({ dtype, 1, 35, 9, activation, "sigmoid" });
             cases.push_back({ dtype, 4, 64, 16, "swish", activation });
@@ -145,7 +145,7 @@ TEST(OperatorSEModuleInt8, HalfInteriorUsesRealWeightsAndPreservesBoundaryEncodi
             x[i] = (i * 13 + 5) % 151 - 72.;
         }
         const auto half = [](double value) {
-            return Values(MakeTensor(DType::kFloat16, {}, { value }))[0];
+            return Values(MakeTensor(core::dtype::kFloat16, {}, { value }))[0];
         };
         const auto quantize = [](double value, float scale, int8_t zero) {
             return std::clamp(double(std::nearbyint(float(value) / scale)) + zero, -128., 127.);
@@ -185,11 +185,11 @@ TEST(OperatorSEModuleInt8, HalfInteriorUsesRealWeightsAndPreservesBoundaryEncodi
         }
         const auto actual = RunGraph(std::move(source.graph),
                                      {
-                                         { "x", MakeTensor(DType::kInt8, shape, x) }
+                                         { "x", MakeTensor(core::dtype::kInt8, shape, x) }
         },
                                      initializers, 3, "se_module");
         // Half activation implementations may choose adjacent gate bins.
-        ExpectTensorNear(actual.at("y"), DType::kInt8, shape, expected, 1);
+        ExpectTensorNear(actual.at("y"), core::dtype::kInt8, shape, expected, 1);
     }
 }
 }  // namespace

@@ -13,7 +13,7 @@ TEST_P(OperatorReduce, ReducesNonconsecutiveAxesWithoutConfusingSurvivingCoordin
     TensorMap    initializers;
     builder.AddInput("x", { core::kSpineDynamicDim, 3, 4 }, dtype);
     builder.AddOutput("y", { 3 }, dtype);
-    AddInitializer(builder, initializers, "axes", DType::kInt64, { 2 }, { 0, -1 });
+    AddInitializer(builder, initializers, "axes", core::dtype::kInt64, { 2 }, { 0, -1 });
     auto & node = builder.AddNode("reduce", kind, { "x", "axes" }, { "y" });
     node.SetSinceVersion(kind == "ReduceSum" ? 13 : 18);
     node.AddAttribute("keepdims", 0);
@@ -66,12 +66,12 @@ TEST_P(OperatorReduce, KeepsFullReductionAsLogicalScalar) {
 INSTANTIATE_TEST_SUITE_P(SourceGraphs,
                          OperatorReduce,
                          ::testing::Combine(::testing::Values("ReduceMean", "ReduceMax", "ReduceSum"),
-                                            ::testing::Values(DType::kFloat32, DType::kFloat16)));
+                                            ::testing::Values(core::dtype::kFloat32, core::dtype::kFloat16)));
 
 TEST(OperatorReduceHalf, MeanDoesNotRoundAnOverflowingPartialSumToHalf) {
     GraphBuilder builder("reduce_half_mean");
-    builder.AddInput("x", { 128, 3 }, DType::kFloat16);
-    builder.AddOutput("y", { 3 }, DType::kFloat16);
+    builder.AddInput("x", { 128, 3 }, core::dtype::kFloat16);
+    builder.AddOutput("y", { 3 }, core::dtype::kFloat16);
     auto & node = builder.AddNode("reduce", "ReduceMean", { "x" }, { "y" });
     node.AddAttribute("axes", Dims{ 0 });
     node.AddAttribute("keepdims", 0);
@@ -81,14 +81,14 @@ TEST(OperatorReduceHalf, MeanDoesNotRoundAnOverflowingPartialSumToHalf) {
     }
     const auto actual = RunGraph(builder.Build(),
                                  {
-                                     { "x", MakeTensor(DType::kFloat16, { 128, 3 }, values) }
+                                     { "x", MakeTensor(core::dtype::kFloat16, { 128, 3 }, values) }
     },
                                  {});
-    ExpectTensorNear(actual.at("y"), DType::kFloat16, { 3 }, { 1024, 1026, 1028 }, 0);
+    ExpectTensorNear(actual.at("y"), core::dtype::kFloat16, { 3 }, { 1024, 1026, 1028 }, 0);
 }
 
 TEST(OperatorReduceMax, AllNegativeInfinityIsNotReplacedByFiniteLowest) {
-    for (auto dtype : { DType::kFloat32, DType::kFloat16 }) {
+    for (auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         GraphBuilder builder("reduce_infinity");
         builder.AddInput("x", { 3, 2 }, dtype);
         builder.AddOutput("y", { 2 }, dtype);
@@ -107,7 +107,7 @@ TEST(OperatorReduceMax, AllNegativeInfinityIsNotReplacedByFiniteLowest) {
 
 TEST(OperatorReduceMeanFusion, MatchesStagedHalfReferenceWithinDeclaredRoundingTolerance) {
     const auto round = [](double value) {
-        return Values(MakeTensor(DType::kFloat16, {}, { value })).front();
+        return Values(MakeTensor(core::dtype::kFloat16, {}, { value })).front();
     };
     std::vector<double> input(60), staged(3), fused(3);
     for (size_t i = 0; i < input.size(); ++i) {
@@ -128,9 +128,9 @@ TEST(OperatorReduceMeanFusion, MatchesStagedHalfReferenceWithinDeclaredRoundingT
     }
     ASSERT_NE(staged, fused) << "the fixture must observe the removed intermediate half rounding";
     GraphBuilder builder("mean_chain_half_rounding");
-    builder.AddInput("x", { 1, 3, 4, 5 }, DType::kFloat16);
-    builder.AddTensor("mid", { 1, 3, 4 }, DType::kFloat16);
-    builder.AddOutput("y", { 1, 3 }, DType::kFloat16);
+    builder.AddInput("x", { 1, 3, 4, 5 }, core::dtype::kFloat16);
+    builder.AddTensor("mid", { 1, 3, 4 }, core::dtype::kFloat16);
+    builder.AddOutput("y", { 1, 3 }, core::dtype::kFloat16);
     auto & first = builder.AddNode("first", "ReduceMean", { "x" }, { "mid" });
     first.AddAttribute("axes", Dims{ 3 });
     first.AddAttribute("keepdims", 0);
@@ -139,27 +139,27 @@ TEST(OperatorReduceMeanFusion, MatchesStagedHalfReferenceWithinDeclaredRoundingT
     second.AddAttribute("keepdims", 0);
     const auto actual = RunGraph(builder.Build(),
                                  {
-                                     { "x", MakeTensor(DType::kFloat16, { 1, 3, 4, 5 }, input) }
+                                     { "x", MakeTensor(core::dtype::kFloat16, { 1, 3, 4, 5 }, input) }
     },
                                  {});
     // This is a numerical reassociation contract, not bitwise equivalence to
     // two independently rounded half means. Structural tests prove fusion.
-    ExpectTensorNear(actual.at("y"), DType::kFloat16, { 1, 3 }, staged, 2e-4);
+    ExpectTensorNear(actual.at("y"), core::dtype::kFloat16, { 1, 3 }, staged, 2e-4);
 }
 
 TEST(OperatorReduceMax, SignedInt8NeedsNoEncodingOperands) {
     GraphBuilder builder("integer_max");
-    builder.AddInput("x", { 2, 3 }, DType::kInt8);
-    builder.AddOutput("y", { 3 }, DType::kInt8);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kInt8);
+    builder.AddOutput("y", { 3 }, core::dtype::kInt8);
     auto & reduce = builder.AddNode("max", "ReduceMax", { "x" }, { "y" });
     reduce.AddAttribute("axes", Dims{ 0 });
     reduce.AddAttribute("keepdims", 0);
     const auto actual = RunGraph(builder.Build(),
                                  {
-                                     { "x", MakeTensor(DType::kInt8, { 2, 3 }, { -128, 7, 0, -11, 2, 99 }) }
+                                     { "x", MakeTensor(core::dtype::kInt8, { 2, 3 }, { -128, 7, 0, -11, 2, 99 }) }
     },
                                  {}, 3, "reduce_int8");
-    ExpectTensorNear(actual.at("y"), DType::kInt8, { 3 }, { -11, 7, 99 }, 0);
+    ExpectTensorNear(actual.at("y"), core::dtype::kInt8, { 3 }, { -11, 7, 99 }, 0);
 }
 
 TEST(OperatorReduceInt8, FusesEncodingsWithoutRequantizingPartialSums) {
@@ -181,14 +181,15 @@ TEST(OperatorReduceInt8, FusesEncodingsWithoutRequantizingPartialSums) {
                         out_shape.push_back(1);
                     }
                 }
-                builder.AddInput("x", shape, DType::kInt8);
-                builder.AddTensor("real_x", shape, DType::kFloat32);
-                builder.AddTensor("real_y", out_shape, DType::kFloat32);
-                builder.AddOutput("y", out_shape, DType::kInt8);
-                AddInitializer(builder, constants, "xs", DType::kFloat32, {}, { .125 });
-                AddInitializer(builder, constants, "xz", DType::kInt8, {}, { -3 });
-                AddInitializer(builder, constants, "ys", DType::kFloat32, {}, { kind == "ReduceSum" ? .5 : .0625 });
-                AddInitializer(builder, constants, "yz", DType::kInt8, {}, { 7 });
+                builder.AddInput("x", shape, core::dtype::kInt8);
+                builder.AddTensor("real_x", shape, core::dtype::kFloat32);
+                builder.AddTensor("real_y", out_shape, core::dtype::kFloat32);
+                builder.AddOutput("y", out_shape, core::dtype::kInt8);
+                AddInitializer(builder, constants, "xs", core::dtype::kFloat32, {}, { .125 });
+                AddInitializer(builder, constants, "xz", core::dtype::kInt8, {}, { -3 });
+                AddInitializer(builder, constants, "ys", core::dtype::kFloat32, {},
+                               { kind == "ReduceSum" ? .5 : .0625 });
+                AddInitializer(builder, constants, "yz", core::dtype::kInt8, {}, { 7 });
                 builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
                 auto & reduce = builder.AddNode("reduce", kind, { "real_x" }, { "real_y" });
                 reduce.AddAttribute("axes", axes);
@@ -220,10 +221,10 @@ TEST(OperatorReduceInt8, FusesEncodingsWithoutRequantizingPartialSums) {
                 }
                 const auto actual = RunGraph(builder.Build(),
                                              {
-                                                 { "x", MakeTensor(DType::kInt8, shape, values) }
+                                                 { "x", MakeTensor(core::dtype::kInt8, shape, values) }
                 },
                                              constants, 3, "reduce_int8");
-                ExpectTensorNear(actual.at("y"), DType::kInt8, out_shape, real, 1);
+                ExpectTensorNear(actual.at("y"), core::dtype::kInt8, out_shape, real, 1);
             }
         }
     }

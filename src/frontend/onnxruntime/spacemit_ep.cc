@@ -7,6 +7,7 @@
 #include "epc_cli/spine_epc_sink.h"
 #include "framework/spine_graph_partitioning.h"
 #include "frontend/onnxruntime/ort_graph_importer.h"
+#include "spacemit_ep_core.h"
 
 #include "backend/default_legacy/plugin/spacemit_plugin_registration.h"
 #include "backend/spine_executor_factory.h"
@@ -554,9 +555,9 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
 
         SPINE_EXPECT(context_num_inputs == subgraph_executor_t->GetOrderedInputs().size(),
                      "ORT input binding count mismatch");
-        std::vector<SpineDims>                             input_shapes(context_num_inputs);
-        std::vector<::spacemit::core::SpineMemref>         input_views(context_num_inputs);
-        std::vector<const ::spacemit::core::SpineMemref *> input_bindings(context_num_inputs, nullptr);
+        std::vector<SpineDims>        input_shapes(context_num_inputs);
+        std::vector<DLTensor>         input_views(context_num_inputs);
+        std::vector<const DLTensor *> input_bindings(context_num_inputs, nullptr);
         for (const auto & binding : subgraph_executor_t->GetRuntimeInputs()) {
             const auto i = binding.index;
 
@@ -569,12 +570,9 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
             if (!present) {
                 continue;
             }
-            input_views[i]    = { buffer,
-                                  input_shapes[i].data(),
-                                  nullptr,
-                                  static_cast<int64_t>(input_shapes[i].size()),
-                                  ::spacemit::framework::SpineTensor::ConvertToSpineDType(data_type),
-                                  0 };
+            input_views[i] =
+                ::spacemit::core::MakeTensor(buffer, ::spacemit::framework::SpineTensor::ConvertToDType(data_type),
+                                             input_shapes[i].size(), input_shapes[i].data());
             input_bindings[i] = &input_views[i];
         }
         subgraph_executor_t->BindInputs(input_bindings);
@@ -588,13 +586,13 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
 
         SPINE_EXPECT(context_num_outputs == subgraph_executor_t->GetOrderedOutputs().size(),
                      "ORT output binding count mismatch");
-        std::vector<::spacemit::core::SpineMemref>   output_views(context_num_outputs);
-        std::vector<::spacemit::core::SpineMemref *> output_bindings(context_num_outputs);
+        std::vector<DLTensor>         output_views(context_num_outputs);
+        std::vector<const DLTensor *> output_bindings(context_num_outputs);
         for (size_t i = 0; i < context_num_outputs; ++i) {
             const auto & info         = subgraph_executor_t->GetOutputInfo(i);
             OrtValue *   output_value = nullptr;
             if (auto * status = ep.ort_api_.KernelContext_GetOutput(kernel_context, i, info.shape,
-                                                                    static_cast<size_t>(info.rank), &output_value)) {
+                                                                    static_cast<size_t>(info.ndim), &output_value)) {
                 return status;
             }
             SPINE_EXPECT(output_value, "ORT did not allocate a required graph output");
@@ -603,7 +601,7 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
                 return status;
             }
             output_views[i]      = info;
-            output_views[i].base = buffer;
+            output_views[i].data = buffer;
             output_bindings[i]   = &output_views[i];
         }
         subgraph_executor_t->BindOutputs(output_bindings);

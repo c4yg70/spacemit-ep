@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "paddle/cinn/hlir/framework/spmd_temp_buffer_interface.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 
 #include <algorithm>
@@ -89,9 +90,7 @@ class IdentitySpmdTempBufferInterface : public SpmdTempBufferInterface {
     }
 };
 
-// Whether the operand's producer is a scalar constant (pd_op.full /
-// full_int_array) — an immediate folded into its consumer, never a buffer:
-// not level-A traffic and never a prepare candidate (§3.3).
+// Immediate metadata folded into the consumer carries no buffer traffic.
 bool IsConstantProducer(const ::pir::Value & operand) {
     const auto * producer = operand.defining_op();
     return producer != nullptr && pir::CompatibleInfo::IsMetadataOnlyOp(*producer);
@@ -144,8 +143,7 @@ std::vector<SpmdPrepareCandidate> ConvPrepareCandidates(const std::string &     
         if (IsConvEpilogueScalar(i) || !operands[i] || input_tiles[i].empty() || IsConstantProducer(operands[i])) {
             continue;
         }
-        // A constant-fill buffer (the window pad fill vector, the hoisted
-        // epilogue clip bounds) is a shared read-only constant owned by init:
+        // Broadcast data (for example a pad vector) is shared init storage:
         // a per-worker TCM copy buys nothing, so it never prepares. The
         // operand arrives through an extract_tensor subview marker (the group
         // cluster wraps group inputs), so peel to the ultimate source first.
@@ -163,7 +161,7 @@ std::vector<SpmdPrepareCandidate> ConvPrepareCandidates(const std::string &     
             // buffer contract even when init produces a uniform fill.
             const bool block_parameter = i == 2 || i == 6 || i == 7;
             if (!block_parameter && def != nullptr && def->isa<::paddle::dialect::ModuleInitOp>() &&
-                def->dyn_cast<::paddle::dialect::ModuleInitOp>().ProducesConstantFill(fill_source)) {
+                ::paddle::dialect::ReadAssignValueSplat(fill_source)) {
                 continue;
             }
         }

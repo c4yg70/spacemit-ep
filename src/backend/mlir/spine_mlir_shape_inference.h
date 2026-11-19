@@ -3,7 +3,6 @@
 #pragma once
 
 #include "framework/spine_graph.h"
-#include "framework/spine_tensor_info.h"
 
 namespace spacemit::backend {
 struct MlirShapeInput {

@@ -91,7 +91,7 @@ void SpineConcatOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     }
 
     // 推测输出shape
-    auto      output_type = subgraph_executor.GetMemory(GetNode()->Input(0))->tensor_info.data_type;
+    auto      output_type = subgraph_executor.GetMemory(GetNode()->Input(0))->tensor_info.dtype;
     SpineDims output_dims(rank);
     for (size_t i = 0; i < rank; ++i) {
         output_dims[i] = input_dims[0][i];

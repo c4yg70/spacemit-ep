@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include <algorithm>
@@ -22,9 +23,9 @@ bool IsOne(::pir::Value value, const ::pir::QuantizationContext & constants) {
     if (data.size() == 1) {
         return data[0] == 1;
     }
-    auto * producer = value ? value.defining_op() : nullptr;
-    return producer && producer->isa<SpineConstantFillOp>() && producer->dyn_cast<SpineConstantFillOp>().value() == 1 &&
-           Scalar(value, ::pir::Float32Type::get(producer->ir_context()));
+    const auto literal = ReadAssignValueSplat(value);
+    return literal && literal->to<double>() == 1.0 && ::pir::ValueDtype(value).isa<::pir::Float32Type>() &&
+           Scalar(value, ::pir::ValueDtype(value));
 }
 
 ::pir::Operation * HpPreparation(::pir::Operation * op) {
@@ -121,7 +122,8 @@ std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *  
             bias->operand_source(2) == recipe.output_scale && IsOne(bias->operand_source(0), constants) &&
             ::pir::IntAttr(bias, "channels") == recipe.channels) {
             recipe.bias = bias->operand_source(1);
-        } else if (bias && bias->isa<SpineConstantFillOp>() && bias->dyn_cast<SpineConstantFillOp>().value() == 0) {
+        } else if (const auto literal = ReadAssignValueSplat(op->operand_source(2));
+                   literal && literal->to<double>() == 0.0) {
             recipe.bias = op->operand_source(2);
         } else {
             return {};
@@ -157,10 +159,7 @@ PreparedDenseParameters BuildDenseQuantization(::pir::Builder &             buil
             builder.Build<ColScaleOp>(recipe.feature_scale, recipe.weight_scale, recipe.output_scale, recipe.channels)
                 .result(0);
         if (normalize_bias && recipe.bias) {
-            auto one = builder
-                           .Build<SpineConstantFillOp>(1., std::vector<int64_t>{ 1 },
-                                                       ::pir::Float32Type::get(builder.ir_context()))
-                           .result(0);
+            auto one = BuildAssignValue(builder, 1.0, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
             result.bias = builder.Build<ColScaleOp>(one, recipe.bias, recipe.output_scale, recipe.channels).result(0);
         }
         result.output_zero = recipe.output_zero;

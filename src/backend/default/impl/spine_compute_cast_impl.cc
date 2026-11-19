@@ -10,10 +10,10 @@ namespace spacemit::operator_impl {
 namespace {
 class SpineCastDispatch final : public ComputeDispatch {
   public:
-    SpineCastDispatch(const OperatorItem &            item,
-                      const std::vector<TensorSpec> & inputs,
-                      const TensorSpec &              output,
-                      const NativeKernelOptions &     options) :
+    SpineCastDispatch(const OperatorItem &                 item,
+                      const std::vector<SpineTensorInfo> & inputs,
+                      const SpineTensorInfo &              output,
+                      const NativeKernelOptions &          options) :
         arch_(options.arch) {
         ValidateDataSlots(item, 1);
         if (inputs.size() != 1) {
@@ -30,10 +30,10 @@ class SpineCastDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "cast"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         ValidateDataSlots(item, 1);
         detail::ValidateOptions(options);
         if (inputs.size() != 1 || inputs[0].shape != output.shape) {
@@ -44,20 +44,20 @@ class SpineCastDispatch final : public ComputeDispatch {
         }
         TensorBytes(inputs[0]);
         TensorBytes(output);
-        input_bytes_   = core::SpineDTypeToBytes(input_dtype_);
-        output_bytes_  = core::SpineDTypeToBytes(output_dtype_);
+        input_bytes_   = core::DTypeBytes(input_dtype_);
+        output_bytes_  = core::DTypeBytes(output_dtype_);
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         count_         = detail::Product(output.shape);
         workers_       = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -86,16 +86,16 @@ class SpineCastDispatch final : public ComputeDispatch {
   private:
     TensorLayout           input_layout_, output_layout_;
     detail::Cast2DFunction function_{ nullptr };
-    core::SpineDType       input_dtype_{ core::SpineDType::kFloat32 }, output_dtype_{ core::SpineDType::kFloat16 };
+    DLDataType             input_dtype_{ core::dtype::kFloat32 }, output_dtype_{ core::dtype::kFloat16 };
     uint64_t               arch_{ 0 };
     int64_t                input_bytes_{ 0 }, output_bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateCastDispatch(const OperatorItem &            item,
-                                                    const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateCastDispatch(const OperatorItem &                 item,
+                                                    const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) {
     return std::make_unique<SpineCastDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

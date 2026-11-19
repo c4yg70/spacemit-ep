@@ -5,8 +5,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <string>
 #include <vector>
 
 #include <dlfcn.h>
@@ -19,29 +17,6 @@ namespace spacemit::epc::detail {
 namespace {
 
 std::atomic<int> g_process_in_flight_runs{ 0 };
-
-// The arbiter mode is an environment string with three spellings spert
-// understands; anything that is not "try" or "off" means strict, which is the
-// default and the only mode in which a grant carries a cross-process lease.
-bool ArbiterForbidsExclusiveGrants(std::string * reason) {
-    const char * mode = std::getenv("SPERT_ARBITER");
-    if (mode == nullptr || mode[0] == '\0') {
-        return false;
-    }
-    if (std::strcmp(mode, "off") == 0) {
-        if (reason != nullptr) {
-            *reason = "SPERT_ARBITER=off: grants are trust-kernel and carry no lease";
-        }
-        return true;
-    }
-    if (std::strcmp(mode, "try") == 0) {
-        if (reason != nullptr) {
-            *reason = "SPERT_ARBITER=try: the lease is skipped when /dev/shm is unavailable";
-        }
-        return true;
-    }
-    return false;
-}
 
 }  // namespace
 
@@ -57,8 +32,9 @@ bool SpacemitSocPresent() {
     return !cores.empty();
 }
 
-bool ArbiterForbidsConcurrency(std::string * reason) {
-    return ArbiterForbidsExclusiveGrants(reason);
+bool UsesStrictArbiter() {
+    const char * mode = std::getenv("SPERT_ARBITER");
+    return mode == nullptr || (std::strcmp(mode, "try") != 0 && std::strcmp(mode, "off") != 0);
 }
 
 std::atomic<int> & ProcessInFlightRuns() {

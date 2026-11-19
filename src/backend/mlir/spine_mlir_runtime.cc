@@ -4,10 +4,11 @@
 #include "spert_abi.h"
 
 namespace spacemit::backend {
-MlirMemref::MlirMemref(const framework::SpineGraphTensor & tensor) {
-    SPINE_EXPECT(tensor.present, "MLIR runtime tensor is absent");
-    const auto & shape = tensor.tensor_info.shape;
-    SPINE_EXPECT(tensor.tensor_info.numel == 0 || tensor.GetBufferRaw(), "MLIR runtime tensor has no storage");
+MlirMemref::MlirMemref(const framework::SpineGraphIOTensor & tensor) {
+    SPINE_EXPECT(tensor.IsPresent(), "MLIR runtime tensor is absent");
+    const auto & info  = tensor.Info();
+    const auto & shape = info.shape;
+    SPINE_EXPECT(info.ElementCount() == 0 || tensor.GetBufferRaw(), "MLIR runtime tensor has no storage");
     strides.resize(shape.size(), 1);
     for (size_t i = shape.size(); i > 1; --i) {
         strides[i - 2] = strides[i - 1] * shape[i - 1];

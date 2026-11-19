@@ -82,7 +82,8 @@ struct CachedDimExprToValueConverter {
     std::unordered_map<pir::Value /*input tensor*/, pir::Value /*input shape tensor*/> tensor2shape_;
 
     pir::Value ConvertToValueImpl(int64_t dim_expr) {
-        return rewriter->Build<paddle::dialect::FullIntArrayOp>(std::vector{ dim_expr }, phi::DataType::INT64).out();
+        return rewriter->Build<paddle::dialect::AssignValueOp>(
+            std::vector<int64_t>{ 1 }, phi::DataType::INT64, std::vector<int64_t>{ dim_expr }, phi::CPUPlace()).out();
     }
 
     pir::Value ConvertToValueImpl(const std::string & symbol_name) {

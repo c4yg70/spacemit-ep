@@ -11,18 +11,17 @@
 namespace spacemit::test {
 namespace {
 using core::SpineDims;
-using core::SpineDType;
 using onnxruntime::spacemit::SpineGraphTestBuilder;
 
 TEST(DefaultFlattenCapability, RejectsUnknownRankBeforeImport) {
     for (const int axis : { 0, 2 }) {
         SCOPED_TRACE(axis);
         SpineGraphTestBuilder     builder("flatten_unknown_rank");
-        auto &                    input = builder.AddInput("x", {}, SpineDType::kFloat32);
+        auto &                    input = builder.AddInput("x", {}, core::dtype::kFloat32);
         ONNX_NAMESPACE::TypeProto type;
         type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
         input.SetDeclaredType(std::move(type));  // No shape: this is not a declared scalar.
-        builder.AddOutput("y", { 1, 1 }, SpineDType::kFloat32);
+        builder.AddOutput("y", { 1, 1 }, core::dtype::kFloat32);
         auto & node = builder.AddNode("flatten", "Flatten", { "x" }, { "y" });
         node.AddAttribute("axis", axis);
         auto graph = builder.Build();
@@ -62,14 +61,14 @@ TEST(DefaultFlattenCapability, SharesAxisBoundsWithoutRequiringConcreteExtents) 
         SCOPED_TRACE(index);
         const auto &          test = cases[index];
         SpineGraphTestBuilder builder("flatten_known_rank");
-        auto &                input = builder.AddInput("x", test.input, SpineDType::kFloat32);
+        auto &                input = builder.AddInput("x", test.input, core::dtype::kFloat32);
         if (test.declared_scalar) {
             ONNX_NAMESPACE::TypeProto type;
             type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
             type.mutable_tensor_type()->mutable_shape();
             input.SetDeclaredType(std::move(type));
         }
-        builder.AddOutput("y", test.output, SpineDType::kFloat32);
+        builder.AddOutput("y", test.output, core::dtype::kFloat32);
         auto & node = builder.AddNode("flatten", "Flatten", { "x" }, { "y" });
         if (test.axis) {
             auto & attribute = node.Attributes()["axis"];

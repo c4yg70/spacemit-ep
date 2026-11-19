@@ -94,6 +94,7 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/op_dialect.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/op_type.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/op_attribute.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/assign_value.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/manual_op.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/spine_op.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/pd_op_type_ids.cc

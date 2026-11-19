@@ -11,7 +11,6 @@
 namespace spacemit {
 namespace {
 TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
-    using D       = core::SpineDType;
     using Dims    = core::SpineDims;
     using Builder = ::onnxruntime::spacemit::SpineGraphTestBuilder;
 
@@ -36,20 +35,21 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
 
     Builder    b("inplace_residual_storage");
     const Dims xs{ 1, 3, 5, 3 }, ys{ 1, 3, 5, 5 };
-    b.AddInput("x", xs, D::kInt8);
-    b.AddInput("r", ys, D::kFloat32);
+    b.AddInput("x", xs, core::dtype::kInt8);
+    b.AddInput("r", ys, core::dtype::kFloat32);
     // A mixed static/dynamic graph exercises executor redispatch while the
     // Conv and residual have enough initial shape facts for fusion.
-    b.AddInput("side", { core::kSpineDynamicDim }, D::kFloat32);
+    b.AddInput("side", { core::kSpineDynamicDim }, core::dtype::kFloat32);
 
     struct Constant {
-        D                    type;
+        DLDataType           type;
         Dims                 shape;
         std::vector<uint8_t> data;
     };
 
     std::map<std::string, Constant> constants;
-    const auto constant = [&](const std::string & name, D type, const Dims & shape, const void * data, size_t bytes) {
+    const auto constant = [&](const std::string & name, DLDataType type, const Dims & shape, const void * data,
+                              size_t bytes) {
         b.AddInitializer(name, shape, type);
         auto * raw = static_cast<const uint8_t *>(data);
         constants.emplace(name, Constant{
@@ -61,27 +61,27 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
         weight[i * 3] = 1;
     }
     const std::vector<float> bias(5, .0625f);
-    constant("w", D::kInt8, { 5, 3, 1, 1 }, weight.data(), weight.size());
-    constant("bias", D::kFloat32, { 5 }, bias.data(), bias.size() * sizeof(float));
+    constant("w", core::dtype::kInt8, { 5, 3, 1, 1 }, weight.data(), weight.size());
+    constant("bias", core::dtype::kFloat32, { 5 }, bias.data(), bias.size() * sizeof(float));
     const auto encoding = [&](std::string name, float scale, int8_t zero) {
-        constant(name + "s", D::kFloat32, {}, &scale, sizeof(scale));
-        constant(name + "z", D::kInt8, {}, &zero, sizeof(zero));
+        constant(name + "s", core::dtype::kFloat32, {}, &scale, sizeof(scale));
+        constant(name + "z", core::dtype::kInt8, {}, &zero, sizeof(zero));
     };
     encoding("x", .125f, 3);
     encoding("w", .5f, 0);
     encoding("c", .5f, -3);
     encoding("r", .125f, 7);
     encoding("y", .125f, -8);
-    b.AddTensor("xdq", xs, D::kFloat32);
-    b.AddTensor("wdq", { 5, 3, 1, 1 }, D::kFloat32);
+    b.AddTensor("xdq", xs, core::dtype::kFloat32);
+    b.AddTensor("wdq", { 5, 3, 1, 1 }, core::dtype::kFloat32);
     for (const char * name : { "conv", "cdq", "rdq", "sum" }) {
-        b.AddTensor(name, ys, D::kFloat32);
+        b.AddTensor(name, ys, core::dtype::kFloat32);
     }
     for (const char * name : { "cq", "rq" }) {
-        b.AddTensor(name, ys, D::kInt8);
+        b.AddTensor(name, ys, core::dtype::kInt8);
     }
-    b.AddOutput("y", ys, D::kInt8);
-    b.AddOutput("side_output", { core::kSpineDynamicDim }, D::kFloat32);
+    b.AddOutput("y", ys, core::dtype::kInt8);
+    b.AddOutput("side_output", { core::kSpineDynamicDim }, core::dtype::kFloat32);
     b.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
     b.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
     auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "conv" });
@@ -112,13 +112,13 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
     SpineCoreInfo::GetSpineCoreArchInfo(options.core_arch_info,
                                         SpineCoreArchID(spert::backend_info(options.backend_handle).core_arch_id));
     executor.SetCompileOptions(options);
-    std::array<std::vector<int8_t>, 3>     features, outputs;
-    std::array<std::vector<float>, 3>      residuals;
-    std::array<std::vector<float>, 3>      sides;
-    std::array<std::vector<float>, 3>      side_outputs;
-    const operator_impl::OperatorItem *    initial_item     = nullptr;
-    const core::SpineMemref *              initial_residual = nullptr;
-    std::vector<const core::SpineMemref *> prepared;
+    std::array<std::vector<int8_t>, 3>  features, outputs;
+    std::array<std::vector<float>, 3>   residuals;
+    std::array<std::vector<float>, 3>   sides;
+    std::array<std::vector<float>, 3>   side_outputs;
+    const operator_impl::OperatorItem * initial_item     = nullptr;
+    const DLTensor *                    initial_residual = nullptr;
+    std::vector<const DLTensor *>       prepared;
     for (size_t run = 0; run < 3; ++run) {
         SCOPED_TRACE(run);
         const int64_t batch = run == 1 ? 2 : 1;
@@ -129,12 +129,12 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
         sides[run].assign(batch, 11.f);
         side_outputs[run].assign(batch, -1.f);
         utils::spine_hash_map<std::string, framework::OnnxTensorData> bindings;
-        bindings.emplace("x",
-                         framework::OnnxTensorData(framework::OnnxTensorInfo(D::kInt8, xshape), features[run].data()));
-        bindings.emplace(
-            "r", framework::OnnxTensorData(framework::OnnxTensorInfo(D::kFloat32, yshape), residuals[run].data()));
-        bindings.emplace(
-            "side", framework::OnnxTensorData(framework::OnnxTensorInfo(D::kFloat32, { batch }), sides[run].data()));
+        bindings.emplace("x", framework::OnnxTensorData(framework::OnnxTensorInfo(core::dtype::kInt8, xshape),
+                                                        features[run].data()));
+        bindings.emplace("r", framework::OnnxTensorData(framework::OnnxTensorInfo(core::dtype::kFloat32, yshape),
+                                                        residuals[run].data()));
+        bindings.emplace("side", framework::OnnxTensorData(framework::OnnxTensorInfo(core::dtype::kFloat32, { batch }),
+                                                           sides[run].data()));
         if (run) {
             executor.SetInputShape("x", xshape);
             executor.SetInputBuffer("x", features[run].data());
@@ -165,7 +165,7 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
         } else {
             EXPECT_EQ(fused, initial_item);
             EXPECT_EQ(&fused->GetInput(9), initial_residual);
-            std::vector<const core::SpineMemref *> current;
+            std::vector<const DLTensor *> current;
             for (size_t i = 0; i < region->PreparationOperatorCount(); ++i) {
                 for (auto * output : region->PreparationOperatorAt(i).GetOutputs()) {
                     current.push_back(output);
@@ -176,8 +176,8 @@ TEST(RuntimeMemoryPlan, InplaceResidualFollowsCallerOutputAcrossRedispatch) {
         executor.GetOutput("y")->SetBufferRaw(outputs[run].data(), outputs[run].size());
         executor.GetOutput("side_output")->SetBufferRaw(side_outputs[run].data(), batch * sizeof(float));
         ASSERT_TRUE(executor.Predict().ok());
-        EXPECT_EQ(fused->GetInput(9).base, outputs[run].data());
-        EXPECT_EQ(fused->GetOutput(0).base, outputs[run].data());
+        EXPECT_EQ(fused->GetInput(9).data, outputs[run].data());
+        EXPECT_EQ(fused->GetOutput(0).data, outputs[run].data());
         EXPECT_EQ(region->TemporaryBytes(), 0u);
         EXPECT_TRUE(std::all_of(outputs[run].begin(), outputs[run].end(), [](int8_t x) { return x == -6; }));
         EXPECT_TRUE(std::all_of(features[run].begin(), features[run].end(), [](int8_t x) { return x == 5; }));

@@ -82,7 +82,7 @@ void SpineTileOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_execu
 void SpineTileOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto * input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto & input_shape  = input_memory->tensor_info.shape;
-    auto   out_type     = input_memory->tensor_info.data_type;
+    auto   out_type     = input_memory->tensor_info.dtype;
 
     SpineDims output_dims;
     if (GetNode()->OpType() == "Expand") {

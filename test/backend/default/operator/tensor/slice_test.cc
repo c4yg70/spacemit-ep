@@ -48,7 +48,7 @@ TEST_P(OperatorSlice, PreservesSelectedCoordinatesAndStorageBits) {
     for (const auto & selected : indices) {
         shape.push_back(selected.size());
     }
-    const auto bytes = core::SpineDTypeToBytes(test.dtype);
+    const auto bytes = core::DTypeBytes(test.dtype);
     Tensor     expected{ test.dtype, shape, std::vector<uint8_t>(core::ShapeSize(shape) * bytes) };
     for (int64_t linear = 0; linear < core::ShapeSize(shape); ++linear) {
         auto    remaining = linear;
@@ -71,8 +71,8 @@ TEST_P(OperatorSlice, PreservesSelectedCoordinatesAndStorageBits) {
     std::vector<std::string> operands{ "x" };
     if (!test.attributes) {
         const auto add = [&](const char * name, const Dims & values) {
-            builder.AddInitializer(name, { static_cast<int64_t>(values.size()) }, DType::kInt64);
-            Tensor tensor{ DType::kInt64,
+            builder.AddInitializer(name, { static_cast<int64_t>(values.size()) }, core::dtype::kInt64);
+            Tensor tensor{ core::dtype::kInt64,
                            { static_cast<int64_t>(values.size()) },
                            std::vector<uint8_t>(values.size() * 8) };
             std::memcpy(tensor.bytes.data(), values.data(), tensor.bytes.size());
@@ -174,7 +174,7 @@ INSTANTIATE_TEST_SUITE_P(StorageWidths,
                          OperatorSlice,
                          ::testing::ValuesIn(SliceCases()),
                          [](const ::testing::TestParamInfo<SliceCase> & info) {
-                             return core::SpineDTypeToString(info.param.dtype) + "_" + info.param.name;
+                             return core::DTypeName(info.param.dtype) + "_" + info.param.name;
                          });
 }  // namespace
 }  // namespace spacemit::test

@@ -15,11 +15,9 @@
 #include <spert.hpp>
 
 #include "epc_runtime/spine_epc_manifest.h"
-#include "spacemit_epc_runtime.h"
+#include "spacemit_epc.h"
 
 namespace spacemit::epc::detail {
-
-using spacemit::core::SpineMemref;
 
 // The three generated entry points the runtime drives. Init is deliberately
 // absent: the bundle carries prepacked weights, so the entry point that would
@@ -30,24 +28,19 @@ struct SpineRuntimeSymbols {
     int32_t (*forward)(void *, const void * const *, int64_t, void * const *, int64_t) = nullptr;
 };
 
-// Whether this process has a real SpacemiT SoC under it. This is the same probe
-// spert's own backend selection uses to choose between the SpacemiT platform
-// backend and the generic simulation backend, so it answers exactly the question
-// the concurrency decision turns on.
+// Matches spert's platform detection for exclusive worker grants.
 bool SpacemitSocPresent();
 
-// The arbiter mode in force *now*. Read per run rather than cached at load:
-// SPERT_ARBITER is read from the environment at each authorization, so a value
-// cached at load time could describe a process that no longer exists.
-bool ArbiterForbidsConcurrency(std::string * reason);
+// spert consults the current arbiter mode when authorizing a stream.
+bool UsesStrictArbiter();
 
 // Runs in flight across every model in this process.
 //
 // It is deliberately process-wide rather than per-model. Two models loaded from
 // the same bundle are two objects but one spert runtime with one set of worker
 // scratch buffers, so a per-model counter would let both proceed and both
-// believe they were alone. This is the serialization backstop for an
-// environment where exclusive grants cannot be assumed.
+// believe they were alone. The counter protects worker scratch when grants may
+// overlap.
 std::atomic<int> & ProcessInFlightRuns();
 
 struct SpineModelState {
@@ -71,8 +64,7 @@ struct SpineModelState {
 
     SpineRuntimeSymbols symbols;
 
-    bool        concurrency_supported{ false };
-    std::string concurrency_reason;
+    bool allow_overlapping_runs{ false };
 
     // Run contexts are numbered per model so that concurrent dump directories do
     // not collide.

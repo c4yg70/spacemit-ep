@@ -14,8 +14,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <typename zero_point_type> bool IsAllZeroPoint(const SpineOperatorPackedTensor & tensor_pkg) {
     auto * zero_point_data = tensor_pkg.zero_point->GetBuffer<zero_point_type>();
@@ -29,12 +27,12 @@ bool HasOnlyZeroWeightZeroPoint(const SpineOperatorPackedTensor & tensor_pkg) {
         return tensor_pkg.zero_point_value == 0;
     }
 
-    switch (tensor_pkg.zero_point->tensor_info.data_type) {
-        case SpineDType::kInt8:
+    switch (core::DTypeKey(tensor_pkg.zero_point->tensor_info.dtype)) {
+        case core::DTypeKey(core::dtype::kInt8):
             return IsAllZeroPoint<int8_t>(tensor_pkg);
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return IsAllZeroPoint<uint8_t>(tensor_pkg);
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return IsAllZeroPoint<int32_t>(tensor_pkg);
         default:
             return false;
@@ -61,13 +59,13 @@ bool IsDirectDepthwiseDynS8F32(SpineDenseOperator * operator_impl) {
     const auto out_channels       = output_shape.back();
     const auto group_in_channels  = weight_shape[1];
     const auto group_out_channels = weight_shape[0] / group;
-    const auto feature_type       = feature_tensor_pkg.tensor->tensor_info.data_type;
-    const auto weight_type        = weight_tensor_pkg.tensor->tensor_info.data_type;
-    const auto output_type        = output_tensor_pkg.tensor->tensor_info.data_type;
+    const auto feature_type       = feature_tensor_pkg.tensor->tensor_info.dtype;
+    const auto weight_type        = weight_tensor_pkg.tensor->tensor_info.dtype;
+    const auto output_type        = output_tensor_pkg.tensor->tensor_info.dtype;
 
     return kernel_rank == 2 && group_in_channels == 1 && group_out_channels == 1 && group == in_channels &&
-           group == out_channels && feature_type == SpineDType::kInt8 && weight_type == SpineDType::kInt8 &&
-           output_type == SpineDType::kFloat32 && operator_impl->IsDynamicQuantized() &&
+           group == out_channels && feature_type == core::dtype::kInt8 && weight_type == core::dtype::kInt8 &&
+           output_type == core::dtype::kFloat32 && operator_impl->IsDynamicQuantized() &&
            HasOnlyZeroWeightZeroPoint(weight_tensor_pkg) && operator_impl->FusedWithBinary() == 0;
 }
 }  // namespace

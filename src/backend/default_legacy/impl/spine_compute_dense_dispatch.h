@@ -54,7 +54,7 @@ struct SpineDenseDispatch : SpineComputeDispatch {
     int64_t extra_tcm_offset{ 0 };
 
     // [nc, kc]
-    BlockPtr<2> b_block_ptr{ 0, nullptr };
+    BlockPtr<2> b_block_ptr{};
 
     void CopyEpilogueToTCM(SpineComputeContext * context, void * epilogue);
 

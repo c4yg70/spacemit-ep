@@ -28,10 +28,10 @@ class PluginCapabilityBridge;
 // Utility functions (provided by the plugin framework)
 // ============================================================================
 
-/// Return the byte size for a given ::spacemit::core::SpineDType.
+/// Return the byte size for a given DLDataType.
 /// Unknown types return 0; callers should handle that case.
-inline size_t DataTypeByteSize(::spacemit::core::SpineDType dt) noexcept {
-    return ::spacemit::core::SpineDTypeByteSize(dt);
+inline size_t DataTypeByteSize(DLDataType dt) noexcept {
+    return ::spacemit::core::DTypeByteSize(dt);
 }
 
 // ============================================================================
@@ -40,25 +40,8 @@ inline size_t DataTypeByteSize(::spacemit::core::SpineDType dt) noexcept {
 
 class SpinePluginNode;
 class SpinePluginContext;
-class SpinePluginTensor;
 class SpinePluginGraphViewer;
 class SpineCustomDispatch;
-
-// ============================================================================
-// SpinePluginTensor — tensor wrapper for plugin I/O
-// ============================================================================
-
-class SpinePluginTensor {
-  public:
-    ::spacemit::core::SpineDType        GetDataType() const;
-    const ::spacemit::core::SpineDims & GetShape() const;
-    const void *                        GetData() const;
-    void *                              GetMutableData();
-    size_t                              GetElementCount() const;
-    size_t                              GetByteSize() const;
-
-    void * internal_ptr_ = nullptr;
-};
 
 // ============================================================================
 // SpinePluginNode — node info (op type, domain, attributes, shapes)
@@ -73,11 +56,11 @@ class SpinePluginNode {
     size_t GetInputCount() const;
     size_t GetOutputCount() const;
 
-    ::spacemit::core::SpineDType GetInputType(size_t index) const;
-    ::spacemit::core::SpineDType GetOutputType(size_t index) const;
+    DLDataType GetInputType(size_t index) const;
+    DLDataType GetOutputType(size_t index) const;
 
-    ::spacemit::core::SpineDims GetInputShape(size_t index) const;
-    ::spacemit::core::SpineDims GetOutputShape(size_t index) const;
+    std::vector<int64_t> GetInputShape(size_t index) const;
+    std::vector<int64_t> GetOutputShape(size_t index) const;
 
     // Attribute readers
     float                GetAttributeFloat(const std::string & name, float default_value = 0.0f) const;
@@ -109,12 +92,12 @@ class SpinePluginContext {
   public:
     const SpinePluginNode & GetNode() const;
 
-    const SpinePluginTensor & GetInputTensor(size_t index) const;
-    SpinePluginTensor &       GetOutputTensor(size_t index);
+    // Descriptor metadata is borrowed for the current callback. Fetch the
+    // output again after SetOutputTensorInfo changes its binding.
+    SpineTensorDesc GetInputTensor(size_t index) const;
+    SpineTensorDesc GetOutputTensor(size_t index);
 
-    void SetOutputTensorInfo(size_t                              index,
-                             ::spacemit::core::SpineDType        dtype,
-                             const ::spacemit::core::SpineDims & shape);
+    void SetOutputTensorInfo(size_t index, DLDataType dtype, const std::vector<int64_t> & shape);
 
     size_t GetInputCount() const;
     size_t GetOutputCount() const;
@@ -353,7 +336,7 @@ inline void AddEach(PluginRegistrar &, const std::string &, OpList<>) {}
 // Plugin metadata and version declaration
 // ============================================================================
 
-#define SPACEMIT_PLUGIN_ABI_VERSION 2u
+#define SPACEMIT_PLUGIN_ABI_VERSION 3u
 
 struct PluginMetadata {
     const char * name;

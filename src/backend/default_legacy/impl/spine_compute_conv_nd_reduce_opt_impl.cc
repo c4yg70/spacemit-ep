@@ -15,7 +15,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -29,8 +28,8 @@ void SpineConvNDReduceOptDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & su
                                             SpineOperator *                   operator_impl_raw) {
     auto & input_shape     = operator_impl_raw->GetInputTensor(0).tensor->tensor_info.shape;
     auto & output_shape    = operator_impl_raw->GetOutputTensor(0).tensor->tensor_info.shape;
-    auto   output_type     = operator_impl_raw->GetOutputTensor(0).tensor->tensor_info.data_type;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto   output_type     = operator_impl_raw->GetOutputTensor(0).tensor->tensor_info.dtype;
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     input_channels_  = input_shape.back();
     output_channels_ = output_shape.back();
@@ -84,11 +83,11 @@ bool SpineConvNDReduceOptDispatch::Support(SpineDefaultLegacyGraphExecutor & sub
         return false;
     }
 
-    auto input_type  = input_tensor->tensor_info.data_type;
-    auto weight_type = weight_tensor->tensor_info.data_type;
-    auto output_type = output_tensor->tensor_info.data_type;
+    auto input_type  = input_tensor->tensor_info.dtype;
+    auto weight_type = weight_tensor->tensor_info.dtype;
+    auto output_type = output_tensor->tensor_info.dtype;
 
-    bool fp_supported = input_type == SpineDType::kFloat32 && weight_type == input_type && output_type == input_type;
+    bool fp_supported = input_type == core::dtype::kFloat32 && weight_type == input_type && output_type == input_type;
     if (!fp_supported) {
         return false;
     }
@@ -142,7 +141,7 @@ void SpineConvNDReduceOptDispatch::operator()(SpineComputeContext *       contex
     auto * output_tensor = output_tensors[0].tensor;
 
     auto &        output_shape = output_tensor->tensor_info.shape;
-    auto          input_type   = input_tensor->tensor_info.data_type;
+    auto          input_type   = input_tensor->tensor_info.dtype;
     const int64_t batch_size   = output_shape[0];
     const int64_t spatial_size = ::spacemit::core::ShapeSize(output_shape.begin() + 1, output_shape.end() - 1);
     auto *        input_data   = input_tensor->GetBuffer<int8_t>();
@@ -150,7 +149,7 @@ void SpineConvNDReduceOptDispatch::operator()(SpineComputeContext *       contex
     auto *        output_data  = output_tensor->GetBuffer<int8_t>();
     int64_t       zero_value{ 0 };
 
-    SPINE_EXPECT(input_type == SpineDType::kFloat32, "SpineConvNDReduceOptDispatch only supports f32 fast path");
+    SPINE_EXPECT(input_type == core::dtype::kFloat32, "SpineConvNDReduceOptDispatch only supports f32 fast path");
 
     auto *        tcm_buffer            = reinterpret_cast<int8_t *>(context->GetTCMBuffer(ith));
     int64_t       tcm_size              = tcm_buffer ? static_cast<int64_t>(context->GetSharedMemSize()) : 0;

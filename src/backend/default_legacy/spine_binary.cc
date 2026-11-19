@@ -85,7 +85,7 @@ void SpineBinaryOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto lhs_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto rhs_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
 
-    auto output_type = lhs_memory->tensor_info.data_type;
+    auto output_type = lhs_memory->tensor_info.dtype;
     auto output_dims = InferOutputShape(GetNode(), lhs_memory->tensor_info.shape, rhs_memory->tensor_info.shape,
                                         lhs_expand_dims_, rhs_expand_dims_);
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);

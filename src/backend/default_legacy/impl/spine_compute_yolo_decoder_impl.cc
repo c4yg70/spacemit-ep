@@ -14,8 +14,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 constexpr int64_t kBboxSideCount = 4;
@@ -36,8 +34,8 @@ bool IsFloatTensor(const SpineOperatorPackedTensor & tensor_pkg) {
     if (tensor_pkg.tensor == nullptr) {
         return false;
     }
-    const auto data_type = tensor_pkg.tensor->tensor_info.data_type;
-    return data_type == SpineDType::kFloat32 || data_type == SpineDType::kFloat16;
+    const auto data_type = tensor_pkg.tensor->tensor_info.dtype;
+    return data_type == core::dtype::kFloat32 || data_type == core::dtype::kFloat16;
 }
 
 bool IsPlainTensor(const SpineOperatorPackedTensor & tensor_pkg) {
@@ -96,12 +94,12 @@ int64_t AllocateYoloDecoderTcm(SpineYoloDecoderImpl * dispatch,
     return offset;
 }
 
-mlir::speir::spekernel::spe_unary_function_def GetSigmoidKernelFunction(uint64_t core_info_u64, SpineDType data_type) {
-    switch (data_type) {
-        case SpineDType::kFloat32:
+mlir::speir::spekernel::spe_unary_function_def GetSigmoidKernelFunction(uint64_t core_info_u64, DLDataType data_type) {
+    switch (core::DTypeKey(data_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return mlir::speir::spekernel::get_spe_unary_function(core_info_u64, typeid(float), typeid(float),
                                                                   mlir::speir::spekernel::spe_unary_op::Sigmoid);
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return mlir::speir::spekernel::get_spe_unary_function(core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_),
                                                                   mlir::speir::spekernel::spe_unary_op::Sigmoid);
         default:
@@ -110,11 +108,11 @@ mlir::speir::spekernel::spe_unary_function_def GetSigmoidKernelFunction(uint64_t
 }
 
 mlir::speir::spekernel::spe_softmax_function_def GetSoftmaxCnKernelFunction(uint64_t   core_info_u64,
-                                                                            SpineDType data_type) {
-    switch (data_type) {
-        case SpineDType::kFloat32:
+                                                                            DLDataType data_type) {
+    switch (core::DTypeKey(data_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return mlir::speir::spekernel::get_spe_softmax_cn_function(core_info_u64, typeid(float));
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return mlir::speir::spekernel::get_spe_softmax_cn_function(core_info_u64, typeid(_spe_fp16_));
         default:
             return nullptr;
@@ -122,14 +120,14 @@ mlir::speir::spekernel::spe_softmax_function_def GetSoftmaxCnKernelFunction(uint
 }
 
 mlir::speir::spekernel::spe_binary_function_def GetBinaryKernelFunction(uint64_t   core_info_u64,
-                                                                        SpineDType data_type,
+                                                                        DLDataType data_type,
                                                                         mlir::speir::spekernel::spe_binary_op op_type,
                                                                         bool rhs_is_scalar) {
-    switch (data_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(data_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return mlir::speir::spekernel::get_spe_binary_function(core_info_u64, typeid(float), typeid(float),
                                                                    typeid(float), op_type, rhs_is_scalar);
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_), op_type, rhs_is_scalar);
         default:
@@ -144,17 +142,17 @@ void SpineYoloDecoderImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto & input_tensor_pkg  = operator_impl->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
 
-    auto input_type  = input_tensor_pkg.tensor->tensor_info.data_type;
-    auto output_type = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto input_type  = input_tensor_pkg.tensor->tensor_info.dtype;
+    auto output_type = output_tensor_pkg.tensor->tensor_info.dtype;
 
-    input_byte_size  = ::spacemit::core::SpineDTypeToBytes(input_type);
-    output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    input_byte_size  = ::spacemit::core::DTypeBytes(input_type);
+    output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
-    half_scale_data = (output_type == SpineDType::kFloat16) ? reinterpret_cast<int8_t *>(&half_scale_fp16) :
-                                                              reinterpret_cast<int8_t *>(&half_scale);
+    half_scale_data = (output_type == core::dtype::kFloat16) ? reinterpret_cast<int8_t *>(&half_scale_fp16) :
+                                                               reinterpret_cast<int8_t *>(&half_scale);
 
-    if ((input_type == SpineDType::kFloat32 && output_type == SpineDType::kFloat32) ||
-        (input_type == SpineDType::kFloat16 && output_type == SpineDType::kFloat16)) {
+    if ((input_type == core::dtype::kFloat32 && output_type == core::dtype::kFloat32) ||
+        (input_type == core::dtype::kFloat16 && output_type == core::dtype::kFloat16)) {
         const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
 
         sigmoid_kernel_function    = GetSigmoidKernelFunction(core_info_u64, output_type);
@@ -180,7 +178,7 @@ void SpineYoloDecoderImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_e
     } else {
         SPINE_THROW_EX(
             "YoloDecoder dtype pair input {0} output {1} not implemented, only f32/f32 and f16/f16 are supported.",
-            ::spacemit::core::SpineDTypeToString(input_type), ::spacemit::core::SpineDTypeToString(output_type));
+            ::spacemit::core::DTypeName(input_type), ::spacemit::core::DTypeName(output_type));
     }
 }
 
@@ -197,7 +195,7 @@ void SpineYoloDecoderImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph
     width           = input_shape[2];
     input_channels  = input_shape[1];
     output_channels = output_shape[1];
-    output_numel    = operator_impl->GetOutputTensor(0).tensor->tensor_info.numel;
+    output_numel    = operator_impl->GetOutputTensor(0).tensor->tensor_info.ElementCount();
     tcm_capacity    = static_cast<int64_t>(subgraph_executor.GetSharedMemSize());
 
     const int64_t per_w_bytes =
@@ -236,16 +234,16 @@ bool SpineYoloDecoderImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_ex
     if (!IsFloatTensor(input0_pkg) || !IsPlainTensor(input0_pkg)) {
         return false;
     }
-    const auto data_type = input0_pkg.tensor->tensor_info.data_type;
+    const auto data_type = input0_pkg.tensor->tensor_info.dtype;
     for (int64_t i = 1; i < operator_impl->InputTensorCount(); ++i) {
         auto & input_pkg = operator_impl->GetInputTensor(i);
-        if (input_pkg.tensor == nullptr || input_pkg.tensor->tensor_info.data_type != data_type ||
+        if (input_pkg.tensor == nullptr || input_pkg.tensor->tensor_info.dtype != data_type ||
             !IsPlainTensor(input_pkg)) {
             return false;
         }
     }
     auto & output_pkg = operator_impl->GetOutputTensor(0);
-    if (output_pkg.tensor == nullptr || output_pkg.tensor->tensor_info.data_type != data_type ||
+    if (output_pkg.tensor == nullptr || output_pkg.tensor->tensor_info.dtype != data_type ||
         !IsPlainTensor(output_pkg)) {
         return false;
     }
@@ -281,7 +279,7 @@ bool SpineYoloDecoderImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_ex
 
     const int64_t tcm_size = static_cast<int64_t>(subgraph_executor.GetSharedMemSize());
     const int64_t local_output_byte_size =
-        ::spacemit::core::SpineDTypeToBytes(operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type);
+        ::spacemit::core::DTypeBytes(operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype);
     const int64_t local_vlen_elems = ComputeVlenElems(vlen, local_output_byte_size);
     const int64_t aligned_tile_w   = std::min<int64_t>(local_width, local_vlen_elems);
     const int64_t aligned_required =

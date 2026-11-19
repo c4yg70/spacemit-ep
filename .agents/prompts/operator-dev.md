@@ -22,7 +22,7 @@ single 委派 `operator-developer` 产出 `<run-dir>/design.md`：改动点、�
 **把设计摘要展示给用户并等待确认后再实现**（涉及内核 ABI 与内存布局，回退成本高）。
 
 ## Phase 2: 实现
-single 委派 `operator-developer`，task 附带 scout 结论、`design.md`（substantial）与产物路径：按 `doc/operator_development_guide.md` 四步实现（定义/实现/注册/测试），同步 `doc/supported_operators.md` 与 Rule 3 文档。产物 `<run-dir>/impl.md`。
+single 委派 `operator-developer`，task 附带 scout 结论、`design.md`（substantial）与产物路径。按 `doc/operator_development_guide.md` 实现 Default 算子，按变更同步 `doc/supported_operators.md`、`doc/pir_op_def.md` 与 Rule 3 文档。产物 `<run-dir>/impl.md`。
 
 ## Phase 3: 验证
 single 委派 `qa-inspector`：按 `.agents/skills/build-verify/SKILL.md` 构建 + 跑测试，交叉核对 capability/dispatch/注册一致性，判定 PASS/FAIL。产物 `<run-dir>/review.md`。FAIL 时把 issue 作为 task 回交 `operator-developer` 修复（最多 2 轮，范围不扩大）。

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
@@ -14,7 +15,6 @@ namespace cinn::dialect::ir {
 namespace {
 using ::paddle::dialect::Conv2dIm2colMmt4dOp;
 using ::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp;
-using ::paddle::dialect::SpineConstantFillOp;
 using ::paddle::dialect::SpineEpilogue;
 
 std::optional<double> ReadScalar(::pir::Value value, const ::pir::QuantizationContext & constants) {
@@ -29,9 +29,8 @@ std::optional<double> ReadScalar(::pir::Value value, const ::pir::QuantizationCo
     if (data.size() == 1) {
         return data[0];
     }
-    auto * producer = value.defining_op();
-    if (producer && producer->isa<SpineConstantFillOp>()) {
-        return producer->dyn_cast<SpineConstantFillOp>().value();
+    if (const auto literal = ::paddle::dialect::ReadAssignValueSplat(value)) {
+        return literal->to<double>();
     }
     return {};
 }
@@ -206,7 +205,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
         ::pir::Builder builder(add->ir_context(), &block);
         builder.set_insertion_point(add);
         const auto scalar = [&](double value, ::pir::Type dtype) {
-            return builder.Build<SpineConstantFillOp>(value, std::vector<int64_t>{ 1 }, dtype).result(0);
+            return ::paddle::dialect::BuildAssignValue(builder, value, { 1 }, dtype);
         };
         const auto f32       = ::pir::Float32Type::get(add->ir_context());
         const auto i8        = ::pir::Int8Type::get(add->ir_context());

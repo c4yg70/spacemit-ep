@@ -10,8 +10,8 @@ class Shape64Item final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateShape64Dispatch();
     }

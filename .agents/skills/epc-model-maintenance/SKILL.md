@@ -1,6 +1,6 @@
 ---
 name: epc-model-maintenance
-description: Use when adding or refreshing EPC model catalog entries, DefaultLegacy/EPC performance measurements, published EPC bundles, or model test cases in the modelzoo checker datasets.
+description: Use when adding or refreshing EPC model catalog entries, Default/EPC performance measurements, published EPC bundles, or model test cases in the modelzoo checker datasets.
 ---
 
 # EPC Model Maintenance
@@ -56,7 +56,7 @@ backend; user-specified changes take precedence and must be recorded.
 
 Build each requested static EPC grid independently. Use identical input bytes
 and matching fresh dependencies. Select the native baseline with provider option
-`SPACEMIT_EP_IMPL_BACKEND=default_legacy` and EPC with `tile_compiler`.
+`SPACEMIT_EP_IMPL_BACKEND=default` and EPC with `tile_compiler`.
 Retain separate backend profiles and report ORT CPU fallback. Keep model loading, compilation and file IO
 outside the declared timing boundaries. A compile failure is a recorded result,
 not permission to remove unsupported nodes or alter the model.
@@ -73,7 +73,7 @@ If no clean run is possible, mark that configuration unverified and continue
 unaffected work; do not select only faster or successful retries.
 
 Aggregate only compatible identities/protocols. Do not mix runtime hashes or
-borrow an older-release DefaultLegacy result to fill a missing current comparison.
+borrow a historical backend result to fill a missing current comparison.
 Keep every planned configuration visible, including compile/runtime failures,
 missing samples and unchecked outputs. Valid timing from a numerically failing
 configuration may be recorded as diagnostic, with its failure beside the value;

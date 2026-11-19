@@ -14,8 +14,8 @@ core::SpineDims Shape(pir::Value value) {
     return common::vectorize<int64_t>(value.type().dyn_cast<pir::DenseTensorType>().dims());
 }
 
-core::SpineDType DType(pir::Value value) {
-    return cinn::tile_compiler::PirTypeToSpineDType(value.type().dyn_cast<pir::DenseTensorType>().dtype());
+DLDataType DType(pir::Value value) {
+    return cinn::tile_compiler::PirTypeToDType(value.type().dyn_cast<pir::DenseTensorType>().dtype());
 }
 
 bool Concrete(pir::Value value) {

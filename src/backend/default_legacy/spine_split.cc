@@ -64,7 +64,7 @@ void SpineSplitOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_ex
 
     auto format_axis = axis_ < 0 ? axis_ + intput_dims.size() : axis_;
 
-    auto output_type = subgraph_executor.GetMemory(GetNode()->Input(0))->tensor_info.data_type;
+    auto output_type = subgraph_executor.GetMemory(GetNode()->Input(0))->tensor_info.dtype;
 
     std::vector<SpineDims> output_dims(output_tensors_.size());
     std::vector<int64_t>   split(output_tensors_.size());

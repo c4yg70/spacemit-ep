@@ -9,6 +9,10 @@
 #include "paddle/cinn/hlir/spe/conv_group.h"
 #include "paddle/cinn/hlir/spe/tile_access_lowering.h"
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
+
+#include <cstring>
+#include <limits>
 #include "paddle/common/conv_transpose_storage.h"
 
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
@@ -1090,21 +1094,53 @@ ir::stmt::BlockRef LowerCopy(const OpTileInvocation & invocation, const TileLowe
     return CopyRegion(*operand.tensor, RequireOutput(invocation, 0), RequireOperandAccess(operand, 0), &invocation, 0);
 }
 
-ir::stmt::BlockRef LowerPadFullConstant(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
+namespace {
+template <typename Word> std::vector<ir::Expr> LiteralWords(const std::vector<uint8_t> & bytes) {
+    std::vector<ir::Expr> words;
+    words.reserve(bytes.size() / sizeof(Word));
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(Word)) {
+        Word word;
+        std::memcpy(&word, bytes.data() + offset, sizeof(word));
+        words.emplace_back(word);
+    }
+    return words;
+}
+
+ir::Expr LiteralArrayPointer(const ::paddle::dialect::AssignValueData & literal) {
+    std::vector<ir::Expr> words;
+    switch (literal.element_bytes) {
+        case 1: words = LiteralWords<uint8_t>(literal.bytes); break;
+        case 2: words = LiteralWords<uint16_t>(literal.bytes); break;
+        case 4: words = LiteralWords<uint32_t>(literal.bytes); break;
+        case 8: words = LiteralWords<uint64_t>(literal.bytes); break;
+        default: PADDLE_THROW(::common::errors::InvalidArgument("Unsupported assign_value element width"));
+    }
+    return ir::Call::Make(common::Void(), "spe_array", std::move(words), {}, ir::CallType::CINN,
+                          ir::FunctionRef(), 0,
+                          { { "spe.array_element_type", "uint" + std::to_string(literal.element_bytes * 8) + "_t" },
+                            { "spe.array_decay", true }, { "spe.array_static", true } });
+}
+}  // namespace
+
+ir::stmt::BlockRef LowerAssignValue(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     (void) ctx;
+    const auto literal = ::paddle::dialect::ReadAssignValueData(*invocation.op);
+    PADDLE_ENFORCE_GT(literal.count, 0,
+                      ::common::errors::InvalidArgument("TileCompiler assign_value requires positive tensor extents"));
     const auto & output = WholeOutput(invocation);
-    const auto   fill   = invocation.op->dyn_cast<::paddle::dialect::SpineConstantFillOp>();
-    PADDLE_ENFORCE_EQ(static_cast<bool>(fill), true,
-                      ::common::errors::InvalidArgument("constant_fill lowering got a non-fill operation"));
-    const auto dtype = SpeDtypeName(output.tensor->type());
-    const auto call  = MakeSpeCall("spe_fill_n",
-                                   {
-                                      WholeBase(output), DomainCount(output), MakeSpeFillValue(fill.value(), dtype)
-    },
-                                   { ir::Expr(output.tensor) },
-                                   { { "spe.name_space", "spekernel" },
-                                     { "spe.dtype", dtype },
-                                     { "spe.element_bytes", static_cast<int>(output.tensor->type().bytes()) } });
+    PADDLE_ENFORCE_EQ(literal.element_bytes, static_cast<size_t>(output.tensor->type().bytes()),
+                      ::common::errors::InvalidArgument("assign_value lowering changed the literal's element width"));
+    const auto values = LiteralArrayPointer(literal);
+    if (literal.bytes.size() == literal.element_bytes) {
+        return WrapWholeOutput(invocation,
+            MakeSpeCall("spe_fill_n", { WholeBase(output), DomainCount(output), values }, { ir::Expr(output.tensor) },
+                        { { "spe.name_space", "spekernel" },
+                          { "spe.element_bytes", static_cast<int>(literal.element_bytes) } }));
+    }
+    PADDLE_ENFORCE_LE(literal.bytes.size(), static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+                      ::common::errors::InvalidArgument("assign_value payload exceeds SPE byte count"));
+    const auto call = MakeSpeCall("spe_memcpy", { WholeBase(output), values, ir::Expr(static_cast<int64_t>(literal.bytes.size())) },
+                                  { ir::Expr(output.tensor) }, { { "spe.name_space", "spekernel" } });
     return WrapWholeOutput(invocation, call);
 }
 

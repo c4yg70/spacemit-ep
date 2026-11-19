@@ -9,17 +9,16 @@
 namespace spacemit::operator_impl {
 namespace {
 namespace sk = mlir::speir::spekernel;
-using D      = core::SpineDType;
 using core::SpineDims;
 
 // Rank-one scheduling keeps M on output width. The K1 static path reuses the
 // existing 1xKW Direct2D kernel; K3 dequant uses the genuine Direct1D kernel.
 class SpineConv1dDirectDispatch final : public ComputeDispatch {
   public:
-    SpineConv1dDirectDispatch(const OperatorItem &            item,
-                              const std::vector<TensorSpec> & inputs,
-                              const TensorSpec &              output,
-                              const NativeKernelOptions &     options) :
+    SpineConv1dDirectDispatch(const OperatorItem &                 item,
+                              const std::vector<SpineTensorInfo> & inputs,
+                              const SpineTensorInfo &              output,
+                              const NativeKernelOptions &          options) :
         specs_(inputs),
         output_(output),
         options_(options),
@@ -29,8 +28,9 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                      "Conv1D Direct requires rank-three activations and nine operand slots");
         config_        = detail::AlgorithmConfigForShape(item, inputs[0]);
         const auto & c = config_;
-        SPINE_EXPECT(c.kernel.size() == 1 && !c.perm_inner && c.strides[0] == 1 && inputs[0].dtype == D::kInt8 &&
-                         inputs[1].dtype == D::kInt8 && inputs[0].shape.back() > 0 && output.shape.back() > 0 &&
+        SPINE_EXPECT(c.kernel.size() == 1 && !c.perm_inner && c.strides[0] == 1 &&
+                         inputs[0].dtype == core::dtype::kInt8 && inputs[1].dtype == core::dtype::kInt8 &&
+                         inputs[0].shape.back() > 0 && output.shape.back() > 0 &&
                          inputs[0].shape.back() % c.groups == 0 && output.shape.back() % c.groups == 0,
                      "Conv1D Direct geometry/dtype is unsupported");
         const SpineArchInfoDef arch{ options.arch };
@@ -40,9 +40,9 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         const bool wide  = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
         const auto flags = item.GetIntAttribute("epilogue");
         const auto kw = c.kernel[0], dilation = c.dilations[0];
-        dequant_ = output.dtype == D::kFloat32;
+        dequant_ = output.dtype == core::dtype::kFloat32;
         SPINE_EXPECT(
-            (narrow && output.dtype == D::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT &&
+            (narrow && output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT &&
              (kw == 3 || kw == 5 || kw == 7 || kw == 11) && dilation == 1 && c.mb == 8 && c.nb == 16 && c.kb == 8) ||
                 (wide && dequant_ && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT &&
                  (kw == 3 || kw == 7 || kw == 11) && (dilation == 1 || dilation == 3 || dilation == 5) && c.mb == 16 &&
@@ -55,7 +55,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         kc_  = detail::CeilDivide(icg_, c.kb);
         const SpineDims packed{ c.groups, detail::CeilDivide(n_, c.nb), kc_, kw, c.nb, c.kb };
         SPINE_EXPECT(inputs[1].shape == packed, "Conv1D Direct packed weight must be [G,NC,KC,KW,NB,KB]");
-        SPINE_EXPECT(item.HasInput(5) && inputs[5].dtype == D::kInt8 &&
+        SPINE_EXPECT(item.HasInput(5) && inputs[5].dtype == core::dtype::kInt8 &&
                          TensorBytes(inputs[5]) >= size_t(detail::Multiply(kc_, c.kb)),
                      "Conv1D Direct requires an explicit aligned-channel padding row");
         SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv1D Direct requires prepared scale and correction");
@@ -91,10 +91,10 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return size_t(schedule_.workspace_bytes); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == specs_.size() && inputs[0].shape.size() == 3 && output.shape.size() == 3,
                      "Conv1D Direct redispatch changes rank/arity");
@@ -125,12 +125,12 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         MakeSchedule();
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         SPINE_EXPECT(worker_num == options_.workers, "Conv1D Direct runtime worker count mismatch");
         const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
@@ -149,7 +149,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         auto *       a         = tcm && p.tcm.a_offset >= 0 ? shared + p.tcm.a_offset : scratch;
         auto *       b         = tcm && p.tcm.b_offset >= 0 ? shared + p.tcm.b_offset : nullptr;
         auto *       metadata  = tcm && p.tcm.bias_offset >= 0 ? shared + p.tcm.bias_offset : scratch + p.bias_offset;
-        const auto   out_bytes = core::SpineDTypeToBytes(output_.dtype);
+        const auto   out_bytes = core::DTypeBytes(output_.dtype);
         const auto   width     = output_.shape[1];
         for (int64_t group = range.group_begin; group < c.groups; group += range.group_step) {
             epilogue_.CopyGroup(metadata, group, inputs);
@@ -270,14 +270,14 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         p.workspace_bytes = detail::Multiply(p.worker_bytes, p.workers);
     }
 
-    void PackA(const std::vector<core::SpineMemref *> & inputs,
-               int64_t                                  batch,
-               int64_t                                  group,
-               int64_t                                  m,
-               int64_t                                  count,
-               int64_t                                  mc,
-               int64_t                                  residue_bytes,
-               uint8_t *                                output) const {
+    void PackA(const std::vector<DLTensor *> & inputs,
+               int64_t                         batch,
+               int64_t                         group,
+               int64_t                         m,
+               int64_t                         count,
+               int64_t                         mc,
+               int64_t                         residue_bytes,
+               uint8_t *                       output) const {
         const auto & c         = config_;
         const auto   dilation  = c.dilations[0];
         const auto   start     = m - c.paddings[0];
@@ -315,15 +315,15 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         }
     }
 
-    TensorLayout              input_layout_, output_layout_;
-    std::vector<TensorSpec>   specs_;
-    TensorSpec                output_;
-    NativeKernelOptions       options_;
-    ConvKernelConfig          config_;
-    detail::AlgorithmEpilogue epilogue_;
-    detail::DenseSchedule     schedule_;
-    std::string               padding_algorithm_;
-    bool                      dequant_{ false }, has_bias_{ false };
+    TensorLayout                 input_layout_, output_layout_;
+    std::vector<SpineTensorInfo> specs_;
+    SpineTensorInfo              output_;
+    NativeKernelOptions          options_;
+    ConvKernelConfig             config_;
+    detail::AlgorithmEpilogue    epilogue_;
+    detail::DenseSchedule        schedule_;
+    std::string                  padding_algorithm_;
+    bool                         dequant_{ false }, has_bias_{ false };
     int64_t ic_{ 0 }, oc_{ 0 }, icg_{ 0 }, n_{ 0 }, kc_{ 0 }, b_block_{ 0 }, b_row_{ 0 }, b_group_{ 0 };
     sk::spe_direct_conv1d_quantize_channel_function_def kernel1d_;
     sk::spe_direct_conv2d_function_def                  kernel2d_;
@@ -333,10 +333,10 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConv1dDirectDispatch(const OperatorItem &            item,
-                                                            const std::vector<TensorSpec> & inputs,
-                                                            const TensorSpec &              output,
-                                                            const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateConv1dDirectDispatch(const OperatorItem &                 item,
+                                                            const std::vector<SpineTensorInfo> & inputs,
+                                                            const SpineTensorInfo &              output,
+                                                            const NativeKernelOptions &          options) {
     return std::make_unique<SpineConv1dDirectDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

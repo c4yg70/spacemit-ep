@@ -11,8 +11,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 bool SupportUnaryQDQ(const std::string & unary_op_type) {
@@ -70,20 +68,20 @@ void SpineUnaryOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exec
         SPINE_EXPECT(input_min_memory->GetBufferRaw() != nullptr && input_max_memory->GetBufferRaw() != nullptr,
                      "clip operator must have input_min and input_max");
 
-        switch (input_min_memory->tensor_info.data_type) {
-            case SpineDType::kFloat32:
+        switch (core::DTypeKey(input_min_memory->tensor_info.dtype)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 min_ = input_min_memory->GetData<float>();
                 max_ = input_max_memory->GetData<float>();
                 break;
-            case SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 min_ = static_cast<float>(input_min_memory->GetData<_spe_fp16_>());
                 max_ = static_cast<float>(input_max_memory->GetData<_spe_fp16_>());
                 break;
-            case SpineDType::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 min_ = input_min_memory->GetData<int8_t>();
                 max_ = input_max_memory->GetData<int8_t>();
                 break;
-            case SpineDType::kUInt8:
+            case core::DTypeKey(core::dtype::kUInt8):
                 min_ = input_min_memory->GetData<uint8_t>();
                 max_ = input_max_memory->GetData<uint8_t>();
                 break;
@@ -102,7 +100,7 @@ void SpineUnaryOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exec
 void SpineUnaryOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto in_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto output_dims = in_memory->tensor_info.shape;
-    auto output_type = in_memory->tensor_info.data_type;
+    auto output_type = in_memory->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
 }
 

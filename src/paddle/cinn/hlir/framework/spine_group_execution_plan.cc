@@ -260,7 +260,7 @@ class EffectAnalysis {
                 effects_.has_work   = true;
                 const auto * inputs = call->read_args[2].As<ir::Call>();
                 for (const auto & descriptor : inputs->read_args) {
-                    Expression(ResolveSpineMemrefBase(descriptor), AccessMode::kRead);
+                    Expression(ResolveTensorDescriptorBase(descriptor), AccessMode::kRead);
                 }
                 // The output descriptors are addresses, not data reads.
                 for (const auto & arg : call->read_args) {

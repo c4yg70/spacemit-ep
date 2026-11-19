@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "spacemit_epc_runtime.h"
+#include "epc_runtime/spine_epc_format.h"
 
 namespace spacemit::epc {
 
@@ -57,7 +57,8 @@ struct SpineEpcArtifacts {
     int64_t                           site_count{ 0 };
     // Sorted by slot index: entry i is constant pointer-table slot i.
     std::vector<SpineEpcConstantView> constants;
-    // In Forward inputs[] / outputs[] order.
+    // In Forward inputs[] / outputs[] order. The descriptor metadata is
+    // borrowed from the session for the synchronous Export call.
     std::vector<SpineTensorDesc>      inputs;
     std::vector<SpineTensorDesc>      outputs;
 };

@@ -13,8 +13,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 void decompose_permutation(const std::vector<int64_t> &          perm,
                            std::vector<std::array<int64_t, 2>> & from_to_pairs,
@@ -69,8 +67,8 @@ void SpinePermuteImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_execu
         return;
     }
     auto * operator_impl   = static_cast<SpineTransposeOperator *>(operator_impl_raw);
-    auto   output_type     = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto   output_type     = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     auto & perm = operator_impl->Perm();
 
@@ -398,8 +396,8 @@ void SpinePermuteExpandImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph
     auto * operator_impl     = static_cast<SpineTransposeOperator *>(operator_impl_raw);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
     auto & output_shape      = output_tensor_pkg.tensor->tensor_info.shape;
-    auto   output_type       = output_tensor_pkg.tensor->tensor_info.data_type;
-    input_output_byte_size   = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto   output_type       = output_tensor_pkg.tensor->tensor_info.dtype;
+    input_output_byte_size   = ::spacemit::core::DTypeBytes(output_type);
     auto &  perm             = operator_impl->Perm();
     int64_t from, to;
 
@@ -412,10 +410,10 @@ void SpinePermuteExpandImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph
         SPINE_THROW_EX("not support transpose moving multiple axes for SpinePermuteExpandImpl");
     }
 
-    if (output_type == SpineDType::kInt8) {
+    if (output_type == core::dtype::kInt8) {
         auto * pad_value_s8 = reinterpret_cast<int8_t *>(&pad_value);
         *pad_value_s8       = output_tensor_pkg.zero_point_value;
-    } else if (output_type == SpineDType::kUInt8) {
+    } else if (output_type == core::dtype::kUInt8) {
         auto * pad_value_u8 = reinterpret_cast<uint8_t *>(&pad_value);
         *pad_value_u8       = output_tensor_pkg.zero_point_value;
     } else {
@@ -451,7 +449,7 @@ void SpinePermuteExpandImpl::operator()(SpineComputeContext *       context,
     auto         output_shape       = output_tensor_info.shape;
     auto *       input_data         = input_pkg.tensor->GetBuffer<int8_t>();
     auto *       output_data        = output_pkg.tensor->GetBuffer<int8_t>();
-    auto         output_dtype       = output_tensor_info.data_type;
+    auto         output_dtype       = output_tensor_info.dtype;
     int64_t      batch_size         = 1;
     int64_t      m_size = 1, n_size = 1;
     int64_t      output_m_size = 1, output_n_size = 1;
@@ -484,7 +482,7 @@ void SpinePermuteExpandImpl::operator()(SpineComputeContext *       context,
     [[maybe_unused]] auto left_pad_size         = left_pad * output_c;
     [[maybe_unused]] auto left_right_pad_stride = output_w * output_c * input_output_byte_size;
 
-    if (output_dtype == SpineDType::kInt8) {
+    if (output_dtype == core::dtype::kInt8) {
         auto fill_n_func = spe_fill_n<1>;
         for (int64_t bi = 0; bi < batch_size; bi += 1) {
             auto * cur_batch_output_data = output_data + bi * output_n_stride * output_n_size;

@@ -26,20 +26,20 @@ TEST_P(OperatorDequantizeLinear, PreservesDeclaredPrecisionAndAxisEncodingThroug
     const std::vector<double> scale_pattern{ .125, .25, .5, 1 };
     for (int channel = 0; channel < channels; ++channel) {
         scales[channel] = scale_pattern[channel % scale_pattern.size()];
-        zeros[channel]  = (test.input == DType::kUInt8 ? 128 : 0) + (scalar ? 3 : channel % 9 - 4);
+        zeros[channel]  = (test.input == core::dtype::kUInt8 ? 128 : 0) + (scalar ? 3 : channel % 9 - 4);
     }
     std::vector<double> codes;
-    switch (test.input) {
-        case DType::kInt8:
+    switch (core::DTypeKey(test.input)) {
+        case core::DTypeKey(core::dtype::kInt8):
             codes = { -128, -127, -81, -33, -7, -1, 0, 1, 3, 7, 31, 63, 95, 126, 127 };
             break;
-        case DType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             codes = { 0, 1, 47, 95, 121, 127, 128, 129, 131, 135, 159, 191, 223, 254, 255 };
             break;
-        case DType::kInt16:
+        case core::DTypeKey(core::dtype::kInt16):
             codes = { -32768, -32767, -1025, -257, -128, -1, 0, 1, 127, 255, 1025, 32766, 32767 };
             break;
-        case DType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             codes = { -16777215, -65537, -32769, -257, -1, 0, 1, 255, 32768, 65537, 16777215 };
             break;
         default:
@@ -62,8 +62,9 @@ TEST_P(OperatorDequantizeLinear, PreservesDeclaredPrecisionAndAxisEncodingThroug
     // Cover half scalar/vector scale storage and F32 scales with half results.
     // The result precision is always explicit, independently of scale dtype.
     builder.AddOutput("y", shape, test.output);
-    const auto scale_dtype =
-        test.output == DType::kFloat16 && (!scalar || shape[0] == 2) ? DType::kFloat16 : DType::kFloat32;
+    const auto scale_dtype = test.output == core::dtype::kFloat16 && (!scalar || shape[0] == 2) ?
+                                 core::dtype::kFloat16 :
+                                 core::dtype::kFloat32;
     AddInitializer(builder, initializers, "scale", scale_dtype, encoding_shape, scales);
     AddInitializer(builder, initializers, "zero", test.input, encoding_shape, zeros);
     auto & dequantize = builder.AddNode("dequantize", "DequantizeLinear", { "x", "scale", "zero" }, { "y" });
@@ -71,7 +72,7 @@ TEST_P(OperatorDequantizeLinear, PreservesDeclaredPrecisionAndAxisEncodingThroug
         dequantize.AddAttribute("axis", test.axis);
     }
     dequantize.SetSinceVersion(23);
-    dequantize.AddAttribute("output_dtype", test.output == DType::kFloat16 ?
+    dequantize.AddAttribute("output_dtype", test.output == core::dtype::kFloat16 ?
                                                 int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) :
                                                 int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
     dequantize.AddAttribute("block_size", 0);
@@ -88,12 +89,12 @@ TEST_P(OperatorDequantizeLinear, PreservesDeclaredPrecisionAndAxisEncodingThroug
 
 std::vector<DequantizeCase> DequantizeCases() {
     const std::vector<std::pair<DType, DType>> pairs{
-        { DType::kInt8,  DType::kFloat32 },
-        { DType::kInt8,  DType::kFloat16 },
-        { DType::kUInt8, DType::kFloat32 },
-        { DType::kUInt8, DType::kFloat16 },
-        { DType::kInt16, DType::kFloat32 },
-        { DType::kInt32, DType::kFloat32 },
+        { core::dtype::kInt8,  core::dtype::kFloat32 },
+        { core::dtype::kInt8,  core::dtype::kFloat16 },
+        { core::dtype::kUInt8, core::dtype::kFloat32 },
+        { core::dtype::kUInt8, core::dtype::kFloat16 },
+        { core::dtype::kInt16, core::dtype::kFloat32 },
+        { core::dtype::kInt32, core::dtype::kFloat32 },
     };
     std::vector<DequantizeCase> cases;
     for (const auto & shape : {
@@ -114,8 +115,7 @@ INSTANTIATE_TEST_SUITE_P(Encodings,
                          ::testing::ValuesIn(DequantizeCases()),
                          [](const ::testing::TestParamInfo<DequantizeCase> & info) {
                              const auto & test = info.param;
-                             return core::SpineDTypeToString(test.input) + "_to_" +
-                                    core::SpineDTypeToString(test.output) + "_" +
+                             return core::DTypeName(test.input) + "_to_" + core::DTypeName(test.output) + "_" +
                                     (test.axis == -2 ? "PerTensor" :
                                      test.axis == -1 ? "LastAxis" :
                                                        "MiddleAxis") +

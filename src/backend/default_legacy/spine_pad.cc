@@ -14,7 +14,6 @@ using ::spacemit::operators::OnnxTensorData;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -39,12 +38,12 @@ std::vector<int64_t> ReadPadValues(OnnxTensorData * pads_memory) {
         pads_count *= dim;
     }
 
-    if (pads_memory->tensor_info.data_type == SpineDType::kInt64) {
+    if (pads_memory->tensor_info.dtype == core::dtype::kInt64) {
         auto * pads_ptr = pads_memory->GetBuffer<int64_t>();
         return std::vector<int64_t>(pads_ptr, pads_ptr + pads_count);
     }
 
-    if (pads_memory->tensor_info.data_type == SpineDType::kInt32) {
+    if (pads_memory->tensor_info.dtype == core::dtype::kInt32) {
         auto *               pads_ptr = pads_memory->GetBuffer<int32_t>();
         std::vector<int64_t> pads(pads_count);
         for (int64_t i = 0; i < pads_count; ++i) {
@@ -53,7 +52,7 @@ std::vector<int64_t> ReadPadValues(OnnxTensorData * pads_memory) {
         return pads;
     }
 
-    SPINE_THROW_EX("Unsupported Pad pads dtype: {}", static_cast<int>(pads_memory->tensor_info.data_type));
+    SPINE_THROW_EX("Unsupported Pad pads dtype: {}", core::DTypeName(pads_memory->tensor_info.dtype));
 }
 
 float ReadPadConstantValue(OnnxTensorData * value_memory) {
@@ -61,20 +60,20 @@ float ReadPadConstantValue(OnnxTensorData * value_memory) {
         return 0.0f;
     }
 
-    switch (value_memory->tensor_info.data_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(value_memory->tensor_info.dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return value_memory->GetData<float>();
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return static_cast<float>(value_memory->GetData<_spe_fp16_>());
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return static_cast<float>(value_memory->GetData<int32_t>());
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return static_cast<float>(value_memory->GetData<int8_t>());
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return static_cast<float>(value_memory->GetData<uint8_t>());
         default:
             SPINE_THROW_EX("Unsupported Pad constant value dtype: {}",
-                           static_cast<int>(value_memory->tensor_info.data_type));
+                           core::DTypeName(value_memory->tensor_info.dtype));
     }
 }
 
@@ -125,7 +124,7 @@ void SpinePadOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_exec
     auto input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto output_shape = InferPadOutputShape(input_memory->tensor_info.shape, pads_, GetNode()->Name());
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.data_type, output_shape),
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.dtype, output_shape),
                                 nullptr);
 }
 

@@ -14,8 +14,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorData;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 static std::vector<int64_t> ReadIntTensorToI64(OnnxTensorData * t) {
@@ -26,15 +24,15 @@ static std::vector<int64_t> ReadIntTensorToI64(OnnxTensorData * t) {
     const int64_t        n     = ::spacemit::core::ShapeSize(shape);
     std::vector<int64_t> v(n);
 
-    const auto dt = t->tensor_info.data_type;
-    if (dt == SpineDType::kInt64) {
+    const auto dt = t->tensor_info.dtype;
+    if (dt == core::dtype::kInt64) {
         const auto * p = reinterpret_cast<const int64_t *>(t->GetBufferRaw());
         for (int64_t i = 0; i < n; ++i) {
             v[i] = p[i];
         }
         return v;
     }
-    if (dt == SpineDType::kInt32) {
+    if (dt == core::dtype::kInt32) {
         const auto * p = reinterpret_cast<const int32_t *>(t->GetBufferRaw());
         for (int64_t i = 0; i < n; ++i) {
             v[i] = static_cast<int64_t>(p[i]);
@@ -141,7 +139,7 @@ void SpineSliceOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_ex
         steps_mem = subgraph_executor.GetMemory(GetNode()->Input(4));
     }
 
-    const auto    data_type  = data_mem->tensor_info.data_type;
+    const auto    data_type  = data_mem->tensor_info.dtype;
     const auto &  data_shape = data_mem->tensor_info.shape;
     const int64_t rank       = static_cast<int64_t>(data_shape.size());
 

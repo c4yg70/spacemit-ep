@@ -11,19 +11,19 @@ namespace test {
 
 namespace {
 
-template <typename ActType>::spacemit::core::SpineDType GetGatherDataType() {
+template <typename ActType> DLDataType GetGatherDataType() {
     if constexpr (std::is_same_v<ActType, float>) {
-        return ::spacemit::core::SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-        return ::spacemit::core::SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     } else if constexpr (std::is_same_v<ActType, int32_t>) {
-        return ::spacemit::core::SpineDType::kInt32;
+        return ::spacemit::core::dtype::kInt32;
     } else if constexpr (std::is_same_v<ActType, int8_t>) {
-        return ::spacemit::core::SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     } else if constexpr (std::is_same_v<ActType, uint8_t> || std::is_same_v<ActType, bool>) {
-        return ::spacemit::core::SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     } else {
-        return ::spacemit::core::SpineDType::kUndefined;
+        return ::spacemit::core::dtype::kUndefined;
     }
 }
 
@@ -144,10 +144,10 @@ template <typename ActType> class SpineGatherOpTester : public SpineOptester {
         input_data.emplace("data", ::spacemit::framework::OnnxTensorData(
                                        ::spacemit::framework::OnnxTensorInfo(GetGatherDataType<ActType>(), data_shape_),
                                        data_.data_.get()));
-        input_data.emplace(
-            "indices", ::spacemit::framework::OnnxTensorData(
-                           ::spacemit::framework::OnnxTensorInfo(::spacemit::core::SpineDType::kInt64, indices_shape_),
-                           indices_data_.get()));
+        input_data.emplace("indices",
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, indices_shape_),
+                               indices_data_.get()));
 
         Execute(input_data, output_data);
 

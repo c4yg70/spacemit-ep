@@ -73,25 +73,24 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 namespace le = ::mlir::speir::midend::linalg_ext;
 namespace te = ::mlir::speir::frontend::tensor_ext;
 
-int64_t ElementTypeSizeBytes(SpineDType dtype) {
-    switch (dtype) {
-        case SpineDType::kFloat16:
-        case SpineDType::kInt16:
+int64_t ElementTypeSizeBytes(DLDataType dtype) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat16):
+        case core::DTypeKey(core::dtype::kInt16):
             return 2;
-        case SpineDType::kFloat32:
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kFloat32):
+        case core::DTypeKey(core::dtype::kInt32):
             return 4;
-        case SpineDType::kFloat64:
-        case SpineDType::kInt64:
+        case core::DTypeKey(core::dtype::kFloat64):
+        case core::DTypeKey(core::dtype::kInt64):
             return 8;
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kInt8):
+        case core::DTypeKey(core::dtype::kUInt8):
             return 1;
         default:
             return 0;
@@ -219,31 +218,31 @@ mlir::ArrayAttr SpineMlirBuilder::StringArrayAttr(const std::vector<std::string>
     return builder_->getArrayAttr(attrs);
 }
 
-mlir::Type SpineMlirBuilder::ElementType(SpineDType dtype) {
+mlir::Type SpineMlirBuilder::ElementType(DLDataType dtype) {
     mlir::Builder b(context_.get());
-    switch (dtype) {
-        case SpineDType::kFloat16:
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat16):
             return b.getF16Type();
-        case SpineDType::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             return b.getF32Type();
-        case SpineDType::kFloat64:
+        case core::DTypeKey(core::dtype::kFloat64):
             return b.getF64Type();
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return b.getIntegerType(32);
-        case SpineDType::kInt16:
+        case core::DTypeKey(core::dtype::kInt16):
             return b.getIntegerType(16);
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return b.getIntegerType(8);
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return b.getIntegerType(8, /*isSigned=*/false);
-        case SpineDType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             return b.getIntegerType(64);
         default:
             return {};  // signals unsupported
     }
 }
 
-mlir::RankedTensorType SpineMlirBuilder::TensorType(const SpineDims & dims, SpineDType dtype) {
+mlir::RankedTensorType SpineMlirBuilder::TensorType(const SpineDims & dims, DLDataType dtype) {
     mlir::Type et = ElementType(dtype);
     if (!et) {
         return {};

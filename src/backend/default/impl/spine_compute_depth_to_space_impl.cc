@@ -8,19 +8,18 @@ namespace spacemit::operator_impl {
 namespace {
 class DepthToSpaceDispatch final : public ComputeDispatch {
   public:
-    DepthToSpaceDispatch(const OperatorItem &            item,
-                         const std::vector<TensorSpec> & inputs,
-                         const TensorSpec &              output,
-                         const NativeKernelOptions &     options) :
+    DepthToSpaceDispatch(const OperatorItem &                 item,
+                         const std::vector<SpineTensorInfo> & inputs,
+                         const SpineTensorInfo &              output,
+                         const NativeKernelOptions &          options) :
         dtype_(output.dtype),
         arch_(options.arch),
         block_(item.GetIntAttribute("blocksize")),
         mode_(item.GetStringAttribute("mode", "DCR")),
         format_(item.GetStringAttribute("data_format")),
         copy_(detail::SelectTensorCopy(dtype_, arch_)) {
-        using D = core::SpineDType;
-        SPINE_EXPECT(dtype_ == D::kFloat32 || dtype_ == D::kFloat16 || dtype_ == D::kInt8 || dtype_ == D::kUInt8 ||
-                         dtype_ == D::kInt32,
+        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 ||
+                         dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8 || dtype_ == core::dtype::kInt32,
                      "DepthToSpace dtype unsupported");
         SPINE_EXPECT(block_ > 0 && (mode_ == "DCR" || mode_ == "CRD") && (format_ == "NHWC" || format_ == "NCHW"),
                      "DepthToSpace requires positive block and explicit NCHW/NHWC DCR/CRD layout");
@@ -32,10 +31,10 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "depth_to_space"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
         SPINE_EXPECT(inputs[0].dtype == dtype_ && output.dtype == dtype_ && options.arch == arch_ &&
@@ -57,8 +56,8 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
         workers_            = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
              void *,
              int64_t worker_id,
              int64_t worker_num,
@@ -95,7 +94,7 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
     }
 
   private:
-    core::SpineDType                                  dtype_;
+    DLDataType                                        dtype_;
     uint64_t                                          arch_;
     int64_t                                           block_;
     std::string                                       mode_, format_;
@@ -106,10 +105,10 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &            item,
-                                                            const std::vector<TensorSpec> & inputs,
-                                                            const TensorSpec &              output,
-                                                            const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &                 item,
+                                                            const std::vector<SpineTensorInfo> & inputs,
+                                                            const SpineTensorInfo &              output,
+                                                            const NativeKernelOptions &          options) {
     return std::make_unique<DepthToSpaceDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

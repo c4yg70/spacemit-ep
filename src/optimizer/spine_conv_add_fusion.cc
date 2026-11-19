@@ -12,8 +12,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineTensor;
 using ::spacemit::utils::SpineNodeAttributes;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 bool SingleConsumerIs(SpineTensor & tensor, SpineNode * node, size_t input_index) {
@@ -22,7 +20,7 @@ bool SingleConsumerIs(SpineTensor & tensor, SpineNode * node, size_t input_index
 }
 
 bool IsStaticF16Tensor(SpineTensor & tensor) {
-    return tensor.Exists() && !tensor.IsDynamic() && tensor.Type() == SpineDType::kFloat16;
+    return tensor.Exists() && !tensor.IsDynamic() && tensor.Type() == core::dtype::kFloat16;
 }
 
 bool HasSupportedGemmAttributes(SpineNode * gemm) {

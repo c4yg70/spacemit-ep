@@ -3,14 +3,13 @@
 #pragma once
 #include "framework/spine_executor_options.h"
 #include "framework/spine_graph.h"
-#include "framework/spine_graph_io.h"
 
 namespace spacemit::framework {
 class SpineGraphExecutor {
   public:
     struct RuntimeInputBinding {
-        size_t             index;
-        SpineGraphTensor * tensor;
+        size_t               index;
+        SpineGraphIOTensor * tensor;
     };
 
     SpineGraphExecutor(std::unique_ptr<SpineGraph> graph, const SpineExecutorOptions & options);
@@ -19,8 +18,8 @@ class SpineGraphExecutor {
     SpineGraphExecutor & operator=(const SpineGraphExecutor &) = delete;
     virtual void         Compile()                             = 0;
     virtual absl::Status Predict()                             = 0;
-    void                 BindInputs(const std::vector<const core::SpineMemref *> & inputs);
-    void                 BindOutputs(const std::vector<core::SpineMemref *> & outputs);
+    void                 BindInputs(const std::vector<const DLTensor *> & inputs);
+    void                 BindOutputs(const std::vector<const DLTensor *> & outputs);
     void                 SetOrderedInputs(std::vector<std::string> names);
     void                 SetOrderedOutputs(std::vector<std::string> names);
 
@@ -30,12 +29,12 @@ class SpineGraphExecutor {
 
     const std::vector<RuntimeInputBinding> & GetRuntimeInputs() const { return runtime_input_bindings_; }
 
-    bool                      IsInitializerTensor(const std::string & name) const;
-    const core::SpineMemref & GetOutputInfo(size_t index) const;
-    const SpineTensorInfo &   GetOutputInfo(const std::string & name) const;
-    SpineGraphTensor *        GetOutput(const std::string & name) const;
-    SpineGraphTensor &        Input(const std::string & name) const;
-    SpineGraphTensor &        Output(const std::string & name) const;
+    bool                    IsInitializerTensor(const std::string & name) const;
+    const DLTensor &        GetOutputInfo(size_t index) const;
+    const SpineTensorInfo & GetOutputInfo(const std::string & name) const;
+    SpineGraphIOTensor *    GetOutput(const std::string & name) const;
+    SpineGraphIOTensor &    Input(const std::string & name) const;
+    SpineGraphIOTensor &    Output(const std::string & name) const;
 
     const SpineGraph & GetGraph() const { return *subgraph_; }
 
@@ -56,12 +55,12 @@ class SpineGraphExecutor {
     void SetProfileThreadOffset(ptrdiff_t offset) { options_.profile_thread_offset = offset; }
 
   protected:
-    std::vector<int64_t>                                     InputSignature() const;
-    void                                                     MaybeDumpSubgraph() const;
-    std::unique_ptr<SpineGraph>                              subgraph_;
-    SpineExecutorOptions                                     options_;
-    std::vector<std::string>                                 ordered_inputs_, ordered_outputs_;
-    std::map<std::string, std::unique_ptr<SpineGraphTensor>> graph_inputs_, graph_outputs_;
+    std::vector<int64_t>                                       InputSignature() const;
+    void                                                       MaybeDumpSubgraph() const;
+    std::unique_ptr<SpineGraph>                                subgraph_;
+    SpineExecutorOptions                                       options_;
+    std::vector<std::string>                                   ordered_inputs_, ordered_outputs_;
+    std::map<std::string, std::unique_ptr<SpineGraphIOTensor>> graph_inputs_, graph_outputs_;
 
   private:
     std::vector<RuntimeInputBinding> runtime_input_bindings_;

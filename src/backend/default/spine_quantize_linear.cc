@@ -10,9 +10,9 @@ class QuantizeLinearItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateQuantizeDispatch(*this, inputs, output, options);
     }
 };
@@ -22,9 +22,9 @@ class DequantizeLinearItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateDequantizeDispatch(*this, inputs, output, options);
     }
 };
@@ -34,9 +34,9 @@ class RequantizeLinearItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateRequantizationDispatch(*this, inputs, output, options);
     }
 };

@@ -8,15 +8,15 @@
 namespace spacemit::operator_impl::detail {
 class StridedIm2col {
   public:
-    void Initialize(core::SpineDType dtype, uint64_t arch, const ConvKernelConfig & config) {
-        switch (dtype) {
-            case core::SpineDType::kFloat32:
+    void Initialize(DLDataType dtype, uint64_t arch, const ConvKernelConfig & config) {
+        switch (core::DTypeKey(dtype)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 Initialize<float>(arch, config);
                 break;
-            case core::SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 Initialize<_spe_fp16_>(arch, config);
                 break;
-            case core::SpineDType::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 Initialize<int8_t>(arch, config);
                 break;
             default:

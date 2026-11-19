@@ -35,7 +35,6 @@
 #include "paddle/ap/include/paddle/pass/put_ap_trivial_ops_in_range_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/fuse_shape_ops_into_generate_shape_op_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/group_merge/move_generate_shape_ops_to_prologue_pass.h"
-#include "paddle/cinn/hlir/dialect/operator/transforms/remove_redundant_full_int_array_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/split_generate_shape_into_shape_ops_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/common_subexpression_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/dead_code_elimination_pass.h"

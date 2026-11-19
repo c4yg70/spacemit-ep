@@ -11,8 +11,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineSplitImpl::operator()(SpineComputeContext *       context,
                                 SpineOperatorPackedTensor * input_tensors,
                                 int64_t                     input_tensor_size,
@@ -25,7 +23,7 @@ void SpineSplitImpl::operator()(SpineComputeContext *       context,
 
     void * input_ptr   = input_tensors[0].tensor->GetBuffer<int8_t>();
     auto & input_shape = input_tensors[0].tensor->tensor_info.shape;
-    auto   output_type = input_tensors[0].tensor->tensor_info.data_type;
+    auto   output_type = input_tensors[0].tensor->tensor_info.dtype;
 
     auto size_to_axis   = ::spacemit::core::ShapeSize(input_shape.begin(), input_shape.begin() + axis);
     auto size_axis      = input_shape[axis];
@@ -65,8 +63,8 @@ void SpineSplitImpl::operator()(SpineComputeContext *       context,
 void SpineSplitImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl_raw) {
     auto * operator_impl   = static_cast<SpineSplitOperator *>(operator_impl_raw);
     auto * input_tensor    = operator_impl->GetInputTensor(0).tensor;
-    auto   output_type     = input_tensor->tensor_info.data_type;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto   output_type     = input_tensor->tensor_info.dtype;
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
     axis                   = operator_impl->Axis();
     if (axis < 0) {
         axis += input_tensor->tensor_info.shape.size();
@@ -99,9 +97,9 @@ void SpineSplitImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_execu
             auto & output_tensor = operator_impl->GetOutputTensor(idx);
 
             output_tensor.tensor->SetBufferOffset(curr_dominator_offset);
-            const auto data_type   = output_tensor.tensor->tensor_info.data_type;
-            size_t     byte_stride = ::spacemit::core::SpineDTypeToBytes(data_type);
-            size_t     buffer_size = output_tensor.tensor->tensor_info.numel * byte_stride;
+            const auto data_type   = output_tensor.tensor->tensor_info.dtype;
+            size_t     byte_stride = ::spacemit::core::DTypeBytes(data_type);
+            size_t     buffer_size = output_tensor.tensor->tensor_info.ElementCount() * byte_stride;
             curr_dominator_offset += buffer_size;
         }
     }
@@ -119,7 +117,7 @@ void SpineSplitOptImpl::operator()(SpineComputeContext *       context,
 
     auto * input_ptr   = input_tensors[0].tensor->GetBuffer<int8_t>();
     auto & input_shape = input_tensors[0].tensor->tensor_info.shape;
-    auto   output_type = input_tensors[0].tensor->tensor_info.data_type;
+    auto   output_type = input_tensors[0].tensor->tensor_info.dtype;
 
     auto size_to_axis   = ::spacemit::core::ShapeSize(input_shape.begin(), input_shape.begin() + axis);
     auto size_axis      = input_shape[axis];
@@ -165,8 +163,8 @@ bool SpineSplitOptImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_execu
         return false;
     }
 
-    auto output_type      = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
-    auto output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto output_type      = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
+    auto output_byte_size = ::spacemit::core::DTypeBytes(output_type);
     if (output_byte_size != 1) {
         return false;
     }

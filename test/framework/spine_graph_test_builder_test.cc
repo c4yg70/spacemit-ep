@@ -17,33 +17,31 @@
 namespace onnxruntime {
 namespace spacemit {
 
-using ::spacemit::core::SpineDType;
-
 // Test: a 12-node fork/join graph returns all 12 node indices from
 // GetSpineNodesInTopologicalOrder().
 TEST(SpineGraphTestBuilderTest, TwelveNodeForkJoin) {
     SpineGraphTestBuilder builder("test_fork_join");
 
     // Inputs
-    builder.AddInput("x", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 32, 32 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 32, 32 }, ::spacemit::core::dtype::kFloat32);
 
     // Intermediate tensors
-    builder.AddTensor("t0", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t2", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t3", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t4", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t5", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t6", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t7", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t8", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t9", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("t10", { 1, 32 }, SpineDType::kFloat32);
+    builder.AddTensor("t0", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t2", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t3", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t4", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t5", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t6", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t7", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t8", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t9", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t10", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
 
     // Output
-    builder.AddOutput("out", { 1, 32 }, SpineDType::kFloat32);
+    builder.AddOutput("out", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
 
     // Nodes (12 total)
     builder.AddNode("N0", "Add", { "x", "y" }, { "t0" });
@@ -78,10 +76,10 @@ TEST(SpineGraphTestBuilderTest, TwelveNodeForkJoin) {
 TEST(SpineGraphTestBuilderTest, ProducerConsumerEndpoints) {
     SpineGraphTestBuilder builder("test_pc");
 
-    builder.AddInput("a", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("b", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("c", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("d", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("a", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("b", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("d", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "Add", { "a", "b" }, { "c" });
     builder.AddNode("N1", "Relu", { "c" }, { "d" });
@@ -130,8 +128,8 @@ TEST(SpineGraphTestBuilderTest, ProducerConsumerEndpoints) {
 TEST(SpineGraphTestBuilderTest, UnknownInputTensorRejected) {
     SpineGraphTestBuilder builder("test_negative");
 
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("out", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("out", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     // "ghost" does not exist in the graph.
     EXPECT_THROW(builder.AddNode("N0", "Add", { "x", "ghost" }, { "out" }), std::invalid_argument);
@@ -141,9 +139,9 @@ TEST(SpineGraphTestBuilderTest, UnknownInputTensorRejected) {
 TEST(SpineGraphTestBuilderTest, InitializerIsConstant) {
     SpineGraphTestBuilder builder("test_init");
 
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 8, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 8, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "MatMul", { "x", "w" }, { "y" });
 
@@ -163,8 +161,8 @@ TEST(SpineGraphTestBuilderTest, InitializerIsConstant) {
 TEST(SpineGraphTestBuilderTest, MarkOutputOnExistingTensor) {
     SpineGraphTestBuilder builder("test_mark_output");
 
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "Relu", { "x" }, { "t" });
     builder.MarkOutput("t");
@@ -182,8 +180,8 @@ TEST(SpineGraphTestBuilderTest, MarkOutputOnExistingTensor) {
 TEST(SpineGraphTestBuilderTest, OptionalEmptyInput) {
     SpineGraphTestBuilder builder("test_optional");
 
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     // Empty string means optional/missing input.
     builder.AddNode("N0", "Add", { "x", "" }, { "y" });
@@ -200,9 +198,9 @@ TEST(SpineGraphTestBuilderTest, OptionalEmptyInput) {
 
 TEST(SpineGraphTestBuilderTest, OptionalOutputsPreserveSlotsWithoutMaskingMissingTensors) {
     SpineGraphTestBuilder builder("optional_lstm_outputs");
-    builder.AddInput("x", { 1, 1, 2 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 1, 1, 2 }, SpineDType::kFloat32);
-    builder.AddOutput("cell", { 1, 1, 2 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 1, 2 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 1, 1, 2 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("cell", { 1, 1, 2 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("lstm", "LSTM", { "x" }, { "y", "", "cell" });
     auto   graph = builder.Build();
     auto * node  = graph->GetSpineNodes().front();

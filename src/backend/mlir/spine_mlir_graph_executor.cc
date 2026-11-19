@@ -213,14 +213,14 @@ void SpineMlirGraphExecutor::Compile() {
         for (const auto & binding : GetRuntimeInputs()) {
             const auto & name   = ordered_inputs_[binding.index];
             const auto & tensor = *binding.tensor;
-            SPINE_EXPECT(tensor.present, "MLIR missing runtime input {}", name);
-            inputs.emplace(name, MlirShapeInput{ tensor.tensor_info, tensor.GetBufferRaw() });
+            SPINE_EXPECT(tensor.IsPresent(), "MLIR missing runtime input {}", name);
+            inputs.emplace(name, MlirShapeInput{ tensor.Info(), tensor.GetBufferRaw() });
             input_names.push_back(name);
         }
         auto       signature = InputSignature();
         const auto infos     = InferMlirGraphShapes(*subgraph_, inputs);
         for (const auto & [name, info] : infos) {
-            signature.push_back(static_cast<int64_t>(info.data_type));
+            signature.push_back(core::DTypeKey(info.dtype));
             signature.push_back(static_cast<int64_t>(info.shape.size()));
             signature.insert(signature.end(), info.shape.begin(), info.shape.end());
         }
@@ -429,7 +429,7 @@ absl::Status SpineMlirGraphExecutor::Predict() {
         return absl::FailedPreconditionError("MLIR graph inputs have not been bound");
     }
     for (const auto & name : runtime_inputs_) {
-        if (!Input(name).present) {
+        if (!Input(name).IsPresent()) {
             return absl::FailedPreconditionError("MLIR graph input is absent: " + name);
         }
     }

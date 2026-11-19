@@ -7,7 +7,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -236,63 +235,65 @@ template <typename ActType> class SpineSplitOpTester : public SpineOptester {
         if (is_quantized_) {
             // 量化输入
             if constexpr (std::is_same_v<ActType, float>) {
-                input_data.emplace(
-                    quantize_input_tensors[0]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, QuantizedInput_.shape_),
-                        QuantizedInput_.data_.get()));
-                input_data.emplace(quantize_input_tensors[1]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32,
-                                                                             QuantizedInput_.quantize_parameter_shape_),
-                                       QuantizedInput_.scale_.get()));
-                input_data.emplace(quantize_input_tensors[2]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32,
-                                                                             QuantizedInput_.quantize_parameter_shape_),
-                                       QuantizedInput_.zero_point_.get()));
-            } else if constexpr (std::is_same_v<ActType, int8_t>) {
                 input_data.emplace(quantize_input_tensors[0]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, QuantizedInput_.shape_),
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                             QuantizedInput_.shape_),
                                        QuantizedInput_.data_.get()));
                 input_data.emplace(quantize_input_tensors[1]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32,
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
                                                                              QuantizedInput_.quantize_parameter_shape_),
                                        QuantizedInput_.scale_.get()));
                 input_data.emplace(quantize_input_tensors[2]->Name(),
                                    ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8,
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                             QuantizedInput_.quantize_parameter_shape_),
+                                       QuantizedInput_.zero_point_.get()));
+            } else if constexpr (std::is_same_v<ActType, int8_t>) {
+                input_data.emplace(
+                    quantize_input_tensors[0]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, QuantizedInput_.shape_),
+                        QuantizedInput_.data_.get()));
+                input_data.emplace(quantize_input_tensors[1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                             QuantizedInput_.quantize_parameter_shape_),
+                                       QuantizedInput_.scale_.get()));
+                input_data.emplace(quantize_input_tensors[2]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8,
                                                                              QuantizedInput_.quantize_parameter_shape_),
                                        QuantizedInput_.zero_point_.get()));
             }
 
             // 自定义拆分列表
             if (Split_.data_ != nullptr) {
-                input_data.emplace(
-                    input_tensors[0]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Split_.shape_), Split_.data_.get()));
+                input_data.emplace(input_tensors[0]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                                 ::spacemit::framework::OnnxTensorInfo(
+                                                                     ::spacemit::core::dtype::kInt64, Split_.shape_),
+                                                                 Split_.data_.get()));
             }
 
             // 输出量化参数
             auto output_count = Output_Refs_.size();
             for (size_t i = 0; i < output_count; i++) {
-                input_data.emplace(
-                    quantize_output_tensors[i * 2]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_ref_scales_[i]));
+                input_data.emplace(quantize_output_tensors[i * 2]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       &output_ref_scales_[i]));
 
                 if constexpr (std::is_same_v<ActType, float>) {
-                    input_data.emplace(quantize_output_tensors[i * 2 + 1]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }),
-                                           &output_ref_zero_points_[i]));
+                    input_data.emplace(
+                        quantize_output_tensors[i * 2 + 1]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                            &output_ref_zero_points_[i]));
                 } else if constexpr (std::is_same_v<ActType, int8_t>) {
                     input_data.emplace(quantize_output_tensors[i * 2 + 1]->Name(),
                                        ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }),
+                                           ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }),
                                            &output_ref_zero_points_[i]));
                 }
             }
@@ -304,10 +305,10 @@ template <typename ActType> class SpineSplitOpTester : public SpineOptester {
                     ::spacemit::framework::OnnxTensorInfo(GetDataType(), Input_.shape_), Input_.data_.get()));
             // 自定义拆分存放
             if (Split_.data_ != nullptr) {
-                input_data.emplace(
-                    input_tensors[1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Split_.shape_), Split_.data_.get()));
+                input_data.emplace(input_tensors[1]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                                 ::spacemit::framework::OnnxTensorInfo(
+                                                                     ::spacemit::core::dtype::kInt64, Split_.shape_),
+                                                                 Split_.data_.get()));
             }
         }
 
@@ -338,28 +339,28 @@ template <typename ActType> class SpineSplitOpTester : public SpineOptester {
     }
 
   private:
-    SpineDType GetDataType() const {
+    DLDataType GetDataType() const {
         if constexpr (std::is_same_v<ActType, float>) {
-            return SpineDType::kFloat32;
+            return ::spacemit::core::dtype::kFloat32;
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            return SpineDType::kFloat16;
+            return ::spacemit::core::dtype::kFloat16;
         } else if constexpr (std::is_same_v<ActType, int32_t>) {
-            return SpineDType::kInt32;
+            return ::spacemit::core::dtype::kInt32;
         } else if constexpr (std::is_same_v<ActType, uint32_t>) {
             // Use signed storage of the same width for the raw u32 payload.
             // Keep uint32_t coverage limited to Split byte-copy tests; downstream
             // signedness-sensitive ops need a real u32 type before accepting uint32_t.
-            return SpineDType::kInt32;
+            return ::spacemit::core::dtype::kInt32;
         } else if constexpr (std::is_same_v<ActType, int8_t>) {
-            return SpineDType::kInt8;
+            return ::spacemit::core::dtype::kInt8;
         } else if constexpr (std::is_same_v<ActType, uint8_t>) {
-            return SpineDType::kUInt8;
+            return ::spacemit::core::dtype::kUInt8;
         } else if constexpr (std::is_same_v<ActType, bool>) {
             // Bool tensors are stored as 0/1 bytes in the u8 backing type.
-            return SpineDType::kUInt8;
+            return ::spacemit::core::dtype::kUInt8;
         } else {
             static_assert(sizeof(ActType) == 0, "Unsupported ActType in Split GetDataType()");
-            return SpineDType::kUndefined;
+            return ::spacemit::core::dtype::kUndefined;
         }
     }
 
@@ -713,10 +714,12 @@ TEST(SplitF32RegressionTest, LegacyUnevenSplitFeedsReshape) {
     std::vector<float> values{ 0, 1, 2, 3, 4, 5, 6, 7 };
     SpineDims          output_shape{ 4 };
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 2, 4 }), values.data()));
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 2, 4 }), values.data()));
     inputs.emplace("shape", ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, { 1 }), output_shape.data()));
+                                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, { 1 }),
+                                output_shape.data()));
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> outputs;
     ASSERT_NO_THROW(test.Execute(inputs, outputs));
 

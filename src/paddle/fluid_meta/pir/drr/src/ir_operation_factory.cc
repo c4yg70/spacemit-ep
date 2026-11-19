@@ -16,7 +16,6 @@
 
 #include "paddle/common/layout.h"
 
-#include "paddle/fluid_meta/pir/dialect/operator/ir/manual_op.h"
 #ifdef PADDLE_WITH_DNNL
 #include "paddle/fluid_meta/pir/dialect/operator/ir/onednn_op.h"
 #endif
@@ -35,11 +34,6 @@
 namespace paddle::drr {
 
 void OperationFactory::RegisterManualOpCreator() {
-    RegisterOperationCreator(
-        "pd_op.fused_gemm_epilogue",
-        [](const std::vector<pir::Value> & inputs, const pir::AttributeMap & attrs, pir::PatternRewriter & rewriter) {
-            return rewriter.Build<paddle::dialect::FusedGemmEpilogueOp>(inputs[0], inputs[1], inputs[2], attrs);
-        });
     RegisterOperationCreator("builtin.combine",
                              [](const std::vector<pir::Value> & inputs, const pir::AttributeMap & attrs,
                                 pir::PatternRewriter & rewriter) { return rewriter.Build<pir::CombineOp>(inputs); });

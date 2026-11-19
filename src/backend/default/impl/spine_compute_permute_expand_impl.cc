@@ -10,7 +10,6 @@
 namespace spacemit::operator_impl {
 namespace {
 namespace whole = mlir::speir::speoperator;
-using D         = core::SpineDType;
 
 class SpinePermuteExpandDispatch final : public ComputeDispatch {
   public:
@@ -18,18 +17,18 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "permute_expand_single_axis"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(!site_ || arch_ == options.arch,
                      "Default permute-expand redispatch cannot change kernel architecture");
         arch_ = options.arch;
         SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1) &&
-                         inputs[0].dtype == D::kInt8 && inputs[1].dtype == D::kInt8 && output.dtype == D::kInt8 &&
-                         inputs[0].shape.size() == 4 && output.shape.size() == 4 &&
-                         detail::Product(inputs[1].shape) > 0,
+                         inputs[0].dtype == core::dtype::kInt8 && inputs[1].dtype == core::dtype::kInt8 &&
+                         output.dtype == core::dtype::kInt8 && inputs[0].shape.size() == 4 &&
+                         output.shape.size() == 4 && detail::Product(inputs[1].shape) > 0,
                      "Default permute-expand requires rank-four INT8 data and an immutable INT8 fill");
         SPINE_EXPECT(item.GetIntAttribute("from") == 1 && item.GetIntAttribute("to") == 3 &&
                          item.GetStringAttribute("precision", "int8") == "int8",
@@ -50,10 +49,13 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
         SPINE_EXPECT(output.shape == expected && pads[0] == pads[2] && pads[0] == pads[1],
                      "Default permute-expand descriptors must match shared shape-derived padding");
         TensorBytes(inputs[1]);
-        workers_     = options.workers;
-        input_bytes_ = SetDescriptor(0, inputs[0]);
-        SetDescriptor(1, inputs[1]);
-        output_bytes_ = SetDescriptor(2, output);
+        workers_      = options.workers;
+        input_bytes_  = detail::Layout(inputs[0]).span;
+        output_bytes_ = detail::Layout(output).span;
+        std::array<DLTensor, 3> descriptors{ item.GetInput(0), item.GetInput(1), item.GetOutput(0) };
+        for (auto & desc : descriptors) {
+            desc.data = nullptr;
+        }
         mlir::speir::SpineCompilerRuntimeContext runtime{};
         runtime.abi_version                = mlir::speir::kSpineCompilerRuntimeABIVersion;
         runtime.struct_size                = sizeof(runtime);
@@ -69,16 +71,16 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
         // metadata-only descriptors deliberately contain no tensor addresses.
         // The fill operand and every output byte remain externally owned.
         SPINE_EXPECT(
-            whole::PermuteExpandSingleAxisPrepare(&runtime, 0, descriptors_.data(), 2, &descriptors_[2], 1, "") == 0,
+            whole::PermuteExpandSingleAxisPrepare(&runtime, 0, descriptors.data(), 2, &descriptors[2], 1, "") == 0,
             "Default shared permute-expand preparation failed");
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         SPINE_EXPECT(site_ && context && context->program_id(0) == worker_id && context->grid_dim(0) == worker_num &&
@@ -90,32 +92,15 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
                    dst = reinterpret_cast<uintptr_t>(detail::BufferData(outputs[0]));
         SPINE_EXPECT(bindings_validated_ || (src <= dst ? dst - src >= input_bytes_ : src - dst >= output_bytes_),
                      "Default permute-expand input/output must not overlap");
-        auto descriptors    = descriptors_;
-        descriptors[0].base = detail::BufferData(inputs[0]);
-        descriptors[1].base = detail::BufferData(inputs[1]);
-        descriptors[2].base = detail::BufferData(outputs[0]);
+        const std::array<DLTensor, 3> descriptors{ *inputs[0], *inputs[1], *outputs[0] };
         whole::PermuteExpandSingleAxisForward(context, site_, descriptors.data(), 2, &descriptors[2], 1);
     }
 
   private:
-    size_t SetDescriptor(size_t index, const TensorSpec & spec) {
-        shapes_[index]    = spec.shape;
-        const auto layout = detail::Layout(spec);
-        strides_[index]   = layout.strides;
-        for (auto & stride : strides_[index]) {
-            stride /= layout.element_bytes;
-        }
-        descriptors_[index] = { nullptr, shapes_[index].data(), strides_[index].data(),
-                                static_cast<int64_t>(spec.shape.size()), spec.dtype };
-        return layout.span;
-    }
-
-    void *                           site_{ nullptr };
-    uint64_t                         arch_{ 0 };
-    std::array<core::SpineDims, 3>   shapes_, strides_;
-    std::array<core::SpineMemref, 3> descriptors_{};
-    int64_t                          workers_{ 1 };
-    size_t                           input_bytes_{ 0 }, output_bytes_{ 0 };
+    void *   site_{ nullptr };
+    uint64_t arch_{ 0 };
+    int64_t  workers_{ 1 };
+    size_t   input_bytes_{ 0 }, output_bytes_{ 0 };
 };
 }  // namespace
 

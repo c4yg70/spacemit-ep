@@ -10,9 +10,9 @@ class CastItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateCastDispatch(*this, inputs, output, options);
     }
 };
@@ -22,8 +22,8 @@ class FlattenItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateFlattenDispatch();
     }
@@ -34,8 +34,8 @@ class ReshapeItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateReshapeDispatch();
     }
@@ -46,8 +46,8 @@ class SqueezeItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateSqueezeDispatch();
     }
@@ -58,8 +58,8 @@ class UnsqueezeItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateUnsqueezeDispatch();
     }
@@ -70,8 +70,8 @@ class AssignItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreateAssignDispatch();
     }

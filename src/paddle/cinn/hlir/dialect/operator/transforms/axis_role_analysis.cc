@@ -70,16 +70,14 @@ std::vector<AxisRole> DefaultInputRoles(int64_t rank) {
 // carriers, already-materialized parallel regions, and weight-pack ops (their
 // output is a constant weight buffer, not an activation — the prepack-hoist
 // pass normally sinks them into module_init before this analysis runs, but
-// skipping here keeps the analysis robust when called earlier). full_int_array
-// is a shape-metadata operand (a constant int64 array materialized by e.g. a
-// copy-only permute's reshape rewrite); it is never an activation tensor and
-// carries no axis role, so it is skipped rather than resolved.
+// skipping here keeps the analysis robust when called earlier). Literal data
+// is also prepared in module_init and requires no activation axis roles.
 bool IsAnalysisSkipped(const Operation * op) {
     return op->name() == "cf.yield" || op->name() == "pd_op.module_init" ||
            op->name() == "pd_op.parallel_dispatch" || op->name() == "pd_op.conv2d_mmt4d_pack_weight" ||
            (op->name() == "pd_op.conv2d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv1d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv3d_transpose_mmt4d_pack_weight") ||
            op->name() == "pd_op.conv1d_direct_pack_weight" || op->name() == "pd_op.conv2d_direct_pack_weight" || op->name() == "pd_op.conv2d_dw_pack_weight" ||
-           op->name() == "pd_op.matmul_mmt4d_pack_weight" || op->name() == "pd_op.full_int_array";
+           op->name() == "pd_op.matmul_mmt4d_pack_weight" || op->name() == "pd_op.assign_value";
 }
 
 // True when every activation operand of `op` already carries roles, so the

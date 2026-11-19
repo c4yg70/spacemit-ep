@@ -10,9 +10,9 @@ class PermuteItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         ValidateDataSlots(*this, 1);
         return CreatePermuteDispatch(*this, inputs, output, options);
     }
@@ -23,8 +23,8 @@ class PermuteExpandSingleAxisItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const TensorSpec &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
                                                     const NativeKernelOptions &) override {
         return CreatePermuteExpandDispatch();
     }

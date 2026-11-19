@@ -42,9 +42,9 @@ using test_helpers::ModelBuilder;
                                                          ModelPrecision                      precision) {
     const auto inputs  = graph.GetGraphInputs();
     const auto outputs = graph.GetGraphOutputs();
-    if (inputs.size() != 1 || outputs.size() != 1 || inputs[0]->Type() != ::spacemit::core::SpineDType::kFloat32 ||
-        outputs[0]->Type() != (precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kInt8)) {
+    if (inputs.size() != 1 || outputs.size() != 1 || inputs[0]->Type() != ::spacemit::core::dtype::kFloat32 ||
+        outputs[0]->Type() !=
+            (precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kInt8)) {
         throw std::logic_error("stem requires an f32 input and its native precision output");
     }
     auto *     value = inputs[0];
@@ -63,7 +63,7 @@ using test_helpers::ModelBuilder;
     if (precision == ModelPrecision::kF16) {
         cast = next("Cast");
         if (cast->Attributes().at("to").i() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
-            value->Type() != ::spacemit::core::SpineDType::kFloat16 || value->Dim() != inputs[0]->Dim()) {
+            value->Type() != ::spacemit::core::dtype::kFloat16 || value->Dim() != inputs[0]->Dim()) {
             throw std::logic_error("stem input Cast must only convert f32 to f16");
         }
     } else {
@@ -171,7 +171,7 @@ std::vector<uint8_t> ReadBenchmarkBuffer(const std::filesystem::path & path, siz
 
 void CheckStemEncodings(const test_helpers::InitializerData & data) {
     for (const auto * name : { "x_scale", "transposed_scale", "conv_scale", "pool_scale", "w_scale" }) {
-        for (const auto scale : test_helpers::BufferToFloat(data.at(name), ::spacemit::core::SpineDType::kFloat32)) {
+        for (const auto scale : test_helpers::BufferToFloat(data.at(name), ::spacemit::core::dtype::kFloat32)) {
             if (!std::isfinite(scale) || scale <= 0.f) {
                 throw std::invalid_argument("stem quantization scales must be finite and positive");
             }
@@ -251,9 +251,9 @@ void DumpWarmOutput(const E2EModelRunner &              runner,
     if (prefix == nullptr || *prefix == '\0') {
         return;
     }
-    const auto        extension = runner.OutputDtype() == ::spacemit::core::SpineDType::kInt8    ? ".i8" :
-                                  runner.OutputDtype() == ::spacemit::core::SpineDType::kFloat16 ? ".f16" :
-                                                                                                   ".f32";
+    const auto        extension = runner.OutputDtype() == ::spacemit::core::dtype::kInt8    ? ".i8" :
+                                  runner.OutputDtype() == ::spacemit::core::dtype::kFloat16 ? ".f16" :
+                                                                                              ".f32";
     const std::string path =
         std::string(prefix) + "_" + model + "_" + std::to_string(threads) + "_" + backend + extension;
     std::ofstream output(path, std::ios::binary);
@@ -334,9 +334,9 @@ void RunBenchmarkPrecision(const BenchCase & bench, ModelPrecision precision) {
     auto                          graph           = bench.build(precision);
     const auto                    expected_dtype  = graph->GetGraphOutputs().front()->Type();
     const auto                    output_shape    = graph->GetGraphOutputs().front()->Dim();
-    const double                  tolerance       = expected_dtype == ::spacemit::core::SpineDType::kInt8 ? 0.0 :
-                                                    precision == ModelPrecision::kF16                     ? 5e-2 :
-                                                                                                            1e-3;
+    const double                  tolerance       = expected_dtype == ::spacemit::core::dtype::kInt8 ? 0.0 :
+                                                    precision == ModelPrecision::kF16                ? 5e-2 :
+                                                                                                       1e-3;
     test_helpers::InitializerData initializers    = bench.initializers;
     std::vector<uint8_t>          input;
     if (stem) {
@@ -352,10 +352,10 @@ void RunBenchmarkPrecision(const BenchCase & bench, ModelPrecision precision) {
             const auto parameters = root / (precision == ModelPrecision::kF16 ? "f16" : "qdq_int8");
             for (const auto * tensor : graph->GetGraphInitializers()) {
                 const size_t size =
-                    ::spacemit::core::ShapeSize(tensor->Dim()) * ::spacemit::core::SpineDTypeToBytes(tensor->Type());
+                    ::spacemit::core::ShapeSize(tensor->Dim()) * ::spacemit::core::DTypeBytes(tensor->Type());
                 auto bytes = ReadBenchmarkBuffer(parameters / (tensor->Name() + ".bin"), size);
-                if (tensor->Type() == ::spacemit::core::SpineDType::kFloat32 ||
-                    tensor->Type() == ::spacemit::core::SpineDType::kFloat16) {
+                if (tensor->Type() == ::spacemit::core::dtype::kFloat32 ||
+                    tensor->Type() == ::spacemit::core::dtype::kFloat16) {
                     const auto values = test_helpers::BufferToFloat(bytes, tensor->Type());
                     if (!std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); })) {
                         throw std::invalid_argument("stem payload must contain finite values: " + tensor->Name());
@@ -366,7 +366,7 @@ void RunBenchmarkPrecision(const BenchCase & bench, ModelPrecision precision) {
             const auto * tensor = graph->GetGraphInputs().front();
             input =
                 ReadBenchmarkBuffer(root / "input.f32.bin", ::spacemit::core::ShapeSize(tensor->Dim()) * sizeof(float));
-            const auto values = test_helpers::BufferToFloat(input, ::spacemit::core::SpineDType::kFloat32);
+            const auto values = test_helpers::BufferToFloat(input, ::spacemit::core::dtype::kFloat32);
             if (!std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); })) {
                 throw std::invalid_argument("stem input must contain finite values");
             }
@@ -652,11 +652,11 @@ TEST(TileCompilerE2EBenchTest, BatchSwapGather) {
         encoded.resize(sizeof(indices));
         std::memcpy(encoded.data(), indices, sizeof(indices));
         const auto elements = ::spacemit::core::ShapeSize(shape);
-        bench.inputs["x"]   = test_helpers::PatternBuffer(elements, ::spacemit::core::SpineDType::kFloat16, -1.f, 2.f);
+        bench.inputs["x"]   = test_helpers::PatternBuffer(elements, ::spacemit::core::dtype::kFloat16, -1.f, 2.f);
         bench.replacement_inputs["x"] =
-            test_helpers::PatternBuffer(elements, ::spacemit::core::SpineDType::kFloat16, 2.f, 5.f);
+            test_helpers::PatternBuffer(elements, ::spacemit::core::dtype::kFloat16, 2.f, 5.f);
         bench.oracle = [](const test_helpers::InitializerData & inputs) {
-            auto values = test_helpers::BufferToFloat(inputs.at("x"), ::spacemit::core::SpineDType::kFloat16);
+            auto values = test_helpers::BufferToFloat(inputs.at("x"), ::spacemit::core::dtype::kFloat16);
             std::rotate(values.begin(), values.begin() + values.size() / 2, values.end());
             return values;
         };
@@ -684,8 +684,8 @@ TEST(TileCompilerE2EBenchTest, NativeSingleAxisTranspose) {
         ASSERT_EQ(graph->GetSpineNodes().front()->OpType(), "Transpose");
         ASSERT_EQ(graph->GetGraphInputs().size(), 1U);
         ASSERT_EQ(graph->GetGraphOutputs().size(), 1U);
-        ASSERT_EQ(graph->GetGraphInputs().front()->Type(), ::spacemit::core::SpineDType::kInt8);
-        ASSERT_EQ(graph->GetGraphOutputs().front()->Type(), ::spacemit::core::SpineDType::kInt8);
+        ASSERT_EQ(graph->GetGraphInputs().front()->Type(), ::spacemit::core::dtype::kInt8);
+        ASSERT_EQ(graph->GetGraphOutputs().front()->Type(), ::spacemit::core::dtype::kInt8);
         ASSERT_EQ(graph->GetGraphOutputs().front()->Dim(),
                   (::spacemit::core::SpineDims{ shape[0], shape[3], shape[1], shape[2] }));
         const std::string name = "NativeSingleAxisTranspose_" + std::to_string(shape[0]) + "x" +
@@ -770,7 +770,7 @@ TEST(TileCompilerE2EBenchTest, QuantizedResidualSectionStaging) {
                          { ModelPrecision::kQdqInt8 } };
         for (const std::string name : { "x", "rhs", "left", "right", "result", "joined" }) {
             bench.initializers[name + "_scale"] =
-                test_helpers::PatternBuffer(1, ::spacemit::core::SpineDType::kFloat32, .125f, .125f);
+                test_helpers::PatternBuffer(1, ::spacemit::core::dtype::kFloat32, .125f, .125f);
             bench.initializers[name + "_zp"] = { 0 };
         }
         bench.inputs = NativeInt8Inputs(*bench.build(ModelPrecision::kQdqInt8), 0);
@@ -822,9 +822,9 @@ TEST(TileCompilerE2EBenchTest, ConvTranspose) {
 
 void RunConvTransposeDiagnostic(const std::string & name, const ConvTransposeSpec & spec, ModelPrecision precision) {
     BenchCase  bench{ name.c_str(), [spec](ModelPrecision p) { return BuildConvTranspose(p, spec); }, { precision } };
-    const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                           ::spacemit::core::SpineDType::kFloat32;
-    auto       graph = BuildConvTranspose(precision, spec);
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    auto graph = BuildConvTranspose(precision, spec);
     for (auto * tensor : graph->GetGraphInitializers()) {
         bench.initializers[tensor->Name()] =
             test_helpers::PatternBuffer(::spacemit::core::ShapeSize(tensor->Dim()), tensor->Type(), -0.125f, 0.125f, 7);
@@ -920,16 +920,16 @@ TEST(TileCompilerE2EBenchTest, NormalizedGeluProjection) {
             BuildNormalizedGeluProjectionInitializerData(ModelPrecision::kF16, input_shape.back(), columns);
         const auto rows = input_shape[0] * input_shape[1];
         bench.inputs    = {
-            { "x", test_helpers::PatternBuffer(rows * input_shape.back(), ::spacemit::core::SpineDType::kFloat16,
-             -1.25f, 1.5f) },
+            { "x",
+             test_helpers::PatternBuffer(rows * input_shape.back(), ::spacemit::core::dtype::kFloat16, -1.25f, 1.5f) },
             { "residual",
-             test_helpers::PatternBuffer(rows * columns, ::spacemit::core::SpineDType::kFloat16, -.375f, .625f, 6) }
+             test_helpers::PatternBuffer(rows * columns, ::spacemit::core::dtype::kFloat16, -.375f, .625f, 6) }
         };
         bench.replacement_inputs = {
-            { "x",        test_helpers::PatternBuffer(rows * input_shape.back(), ::spacemit::core::SpineDType::kFloat16,
-             -.875f,                                                                                                             1.25f, 4)  },
+            { "x",        test_helpers::PatternBuffer(rows * input_shape.back(), ::spacemit::core::dtype::kFloat16, -.875f,
+             1.25f,                                                                                                              4)  },
             { "residual",
-             test_helpers::PatternBuffer(rows * columns,                         ::spacemit::core::SpineDType::kFloat16, -.625f, .5f,   11) }
+             test_helpers::PatternBuffer(rows * columns,                         ::spacemit::core::dtype::kFloat16, -.625f, .5f, 11) }
         };
         RunBenchmarkCase(bench);
     }

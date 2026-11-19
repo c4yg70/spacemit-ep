@@ -8,8 +8,8 @@
 #include "backend/tile_compiler/spine_tile_compiler_session.h"
 #include "epc_cli/spine_epc_sink.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
+#include "spacemit_epc_core.h"
 #include "spert.hpp"
-#include "spine_compiler_runtime_context.h"
 
 namespace spacemit::backend {
 

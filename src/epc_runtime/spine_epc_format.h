@@ -9,20 +9,18 @@
 // include, so the runtime including it is not a reverse dependency -- it is the
 // one definition of the format both ends agree on.
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
-#include "spine_compiler_runtime_context.h"
+#include "spacemit_epc_core.h"
 
 namespace spacemit::epc {
 
-// Bump when a field's meaning changes or a required record is added. The parser
-// rejects any version it does not know rather than guessing, and rejects unknown
-// keys outright, so an old reader can never silently mis-read a new bundle.
-inline constexpr int32_t kManifestFormatVersion = 2;
+inline constexpr int32_t  kManifestFormatVersion = 1;
+inline constexpr uint64_t kMaxTensorBytes        = std::min<uint64_t>(SIZE_MAX, INT64_MAX);
 
-// Preserve the wire identifier so existing published bundles remain readable.
 inline constexpr std::string_view kManifestMagic              = "spacemit-aot-bundle";
 inline constexpr std::string_view kManifestFileName           = "model.json";
 inline constexpr std::string_view kWeightsFileName            = "weights.safetensors";
@@ -34,29 +32,39 @@ inline constexpr std::string_view kDsoFileName                 = "model.so";
 inline constexpr std::string_view kGeneratedSourceFileName     = "model.so.cc";
 inline constexpr std::string_view kGeneratedInitSourceFileName = "model.init.cc";
 
+// One view inside the prepacked constant arena. index is the slot in the
+// generated constant pointer table, so the manifest's list is exactly the
+// serialized form of that table.
+struct SpineEpcConstantView {
+    int64_t     index{ 0 };
+    int64_t     offset{ 0 };  // relative to the arena base
+    int64_t     bytes{ 0 };
+    std::string name;
+};
+
 // The element type vocabulary of the manifest and of the graph-boundary
 // descriptors. This is deliberately wider than what any kernel executes: it is
 // the set of dtypes a static ONNX model may present at its boundary. The
-// producer and consumer share SpineDType but admit only this manifest vocabulary;
+// producer and consumer share DLDataType but admit only this manifest vocabulary;
 // values outside it fail rather than defaulting to f32.
-struct SpineDTypeLexicon {
-    spacemit::core::SpineDType dtype;
-    const char *               name;
+struct EpcDTypeEntry {
+    DLDataType   dtype;
+    const char * name;
 };
 
-inline constexpr SpineDTypeLexicon kSpineDTypeLexicon[] = {
-    { spacemit::core::SpineDType::kFloat16, "f16" },
-    { spacemit::core::SpineDType::kFloat32, "f32" },
-    { spacemit::core::SpineDType::kFloat64, "f64" },
-    { spacemit::core::SpineDType::kInt8,    "i8"  },
-    { spacemit::core::SpineDType::kUInt8,   "u8"  },
-    { spacemit::core::SpineDType::kInt16,   "i16" },
-    { spacemit::core::SpineDType::kInt32,   "i32" },
-    { spacemit::core::SpineDType::kInt64,   "i64" },
+inline constexpr EpcDTypeEntry kEpcDTypes[] = {
+    { core::dtype::kFloat16, "float16" },
+    { core::dtype::kFloat32, "float32" },
+    { core::dtype::kFloat64, "float64" },
+    { core::dtype::kInt8,    "int8"    },
+    { core::dtype::kUInt8,   "uint8"   },
+    { core::dtype::kInt16,   "int16"   },
+    { core::dtype::kInt32,   "int32"   },
+    { core::dtype::kInt64,   "int64"   },
 };
 
-inline const char * SpineDTypeName(spacemit::core::SpineDType dtype) {
-    for (const auto & entry : kSpineDTypeLexicon) {
+inline const char * EpcDTypeName(DLDataType dtype) {
+    for (const auto & entry : kEpcDTypes) {
         if (entry.dtype == dtype) {
             return entry.name;
         }
@@ -64,8 +72,8 @@ inline const char * SpineDTypeName(spacemit::core::SpineDType dtype) {
     return nullptr;
 }
 
-inline bool ParseSpineDType(std::string_view name, spacemit::core::SpineDType * out) {
-    for (const auto & entry : kSpineDTypeLexicon) {
+inline bool ParseEpcDType(std::string_view name, DLDataType * out) {
+    for (const auto & entry : kEpcDTypes) {
         if (name == entry.name) {
             *out = entry.dtype;
             return true;
@@ -77,13 +85,33 @@ inline bool ParseSpineDType(std::string_view name, spacemit::core::SpineDType * 
 // Bytes per element, or -1 when the dtype is outside the vocabulary. Callers
 // must treat -1 as an error: a size computed from an unknown width would be a
 // silently wrong bound check.
-inline int64_t SpineDTypeWidthBytes(spacemit::core::SpineDType dtype) {
-    for (const auto & entry : kSpineDTypeLexicon) {
+inline int64_t EpcDTypeBytes(DLDataType dtype) {
+    for (const auto & entry : kEpcDTypes) {
         if (entry.dtype == dtype) {
-            return static_cast<int64_t>(spacemit::core::SpineDTypeByteSize(dtype));
+            return static_cast<int64_t>(spacemit::core::DTypeByteSize(dtype));
         }
     }
     return -1;
+}
+
+// Returns logical bytes for positive, canonical row-major geometry or zero
+// when the geometry or dtype is outside the format. A null stride pointer
+// denotes implicit compact layout for a tensor supplied by the producer.
+inline size_t EpcCompactTensorBytes(const DLTensor & tensor) {
+    const auto width = EpcDTypeBytes(tensor.dtype);
+    if (width <= 0 || tensor.ndim <= 0 || !tensor.shape) {
+        return 0;
+    }
+    uint64_t elements = 1;
+    for (int32_t axis = tensor.ndim; axis-- > 0;) {
+        const auto extent = tensor.shape[axis];
+        if (extent <= 0 || (tensor.strides && tensor.strides[axis] != static_cast<int64_t>(elements)) ||
+            uint64_t(extent) > kMaxTensorBytes / uint64_t(width) / elements) {
+            return 0;
+        }
+        elements *= uint64_t(extent);
+    }
+    return static_cast<size_t>(elements * uint64_t(width));
 }
 
 }  // namespace spacemit::epc

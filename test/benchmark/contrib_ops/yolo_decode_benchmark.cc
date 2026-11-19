@@ -20,6 +20,7 @@
 // is timed, so a vector-path regression at production shapes fails here rather
 // than silently reporting a fast wrong answer.
 
+#include "spacemit_ep_core.h"
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -34,35 +35,30 @@
 #include <string>
 #include <vector>
 
+#include "spacemit_epc_core.h"
 #include "spert.hpp"
-#include "spine_compiler_runtime_context.h"
 
 // The ABI the tile compiler emits calls to (namespace and all). It has no shared
 // header by design -- codegen inlines the declarations into each generated unit --
 // so the benchmark restates both entry points; getting either wrong is a link
 // error, not a silent divergence.
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 int32_t YoloDecodePrepare(mlir::speir::SpineCompilerRuntimeContext * rt_ctx,
                           int64_t                                    site,
-                          const SpineMemref *                        inputs,
+                          const DLTensor *                           inputs,
                           int64_t                                    input_size,
-                          const SpineMemref *                        outputs,
+                          const DLTensor *                           outputs,
                           int64_t                                    output_size,
                           const char *                               attributes);
 void    YoloDecodeForward(spert::Context * ctx,
                           void *           operator_ctx,
-                          SpineMemref *    inputs,
+                          const DLTensor * inputs,
                           int64_t          input_size,
-                          SpineMemref *    outputs,
+                          const DLTensor * outputs,
                           int64_t          output_size);
 }  // namespace mlir::speir::speoperator
 
 namespace {
-
-using spacemit::core::SpineDType;
-using spacemit::core::SpineMemref;
 
 constexpr int64_t kCacheLine = 64;
 
@@ -70,7 +66,7 @@ constexpr int64_t kCacheLine = 64;
 // Host tensors
 // ------------------------------------------------------------------------- //
 
-// Owns one cache-line aligned DDR allocation addressed by the NCW byte strides
+// Owns one cache-line aligned DDR allocation addressed by the NCW element strides
 // the operator ABI uses.
 class Tensor {
   public:
@@ -78,12 +74,12 @@ class Tensor {
         shape_(std::move(shape)),
         element_bytes_(element_bytes) {
         strides_.resize(shape_.size());
-        int64_t stride = element_bytes_;
+        int64_t stride = 1;
         for (size_t axis = shape_.size(); axis-- > 0;) {
             strides_[axis] = stride;
             stride *= shape_[axis];
         }
-        bytes_      = static_cast<size_t>(stride);
+        bytes_      = static_cast<size_t>(stride) * element_bytes_;
         // The operator never requires alignment, but unaligned DDR reads would
         // measure the host allocator instead of the op.
         void * data = nullptr;
@@ -99,8 +95,8 @@ class Tensor {
     Tensor(const Tensor &)             = delete;
     Tensor & operator=(const Tensor &) = delete;
 
-    SpineMemref Memref(SpineDType dtype) const {
-        return SpineMemref{ data_, shape_.data(), strides_.data(), static_cast<int64_t>(shape_.size()), dtype, 0 };
+    DLTensor Memref(DLDataType dtype) const {
+        return ::spacemit::core::MakeTensor(data_, dtype, shape_.size(), shape_.data(), strides_.data());
     }
 
     size_t Bytes() const { return bytes_; }
@@ -169,8 +165,8 @@ constexpr Case kCases[] = {
     { "small_nwc/f32",  1, 32,   4,  3,  2, false, true  },
 };
 
-SpineDType DTypeOf(const Case & c) {
-    return c.fp16 ? SpineDType::kFloat16 : SpineDType::kFloat32;
+DLDataType DTypeOf(const Case & c) {
+    return c.fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
 }
 
 int64_t ElementBytes(const Case & c) {
@@ -199,27 +195,27 @@ template <typename T> float Round(float value) {
     return static_cast<float>(static_cast<T>(value));
 }
 
-template <typename T> float Load(const SpineMemref & value, int64_t offset) {
+template <typename T> float Load(const DLTensor & value, int64_t offset) {
     T result;
-    std::memcpy(&result, static_cast<const unsigned char *>(value.base) + offset, sizeof(T));
+    std::memcpy(&result, static_cast<const T *>(value.data) + offset, sizeof(T));
     return static_cast<float>(result);
 }
 
-template <typename T> void Store(const SpineMemref & value, int64_t offset, float result) {
+template <typename T> void Store(const DLTensor & value, int64_t offset, float result) {
     const T narrowed = static_cast<T>(result);
-    std::memcpy(static_cast<unsigned char *>(value.base) + offset, &narrowed, sizeof(T));
+    std::memcpy(static_cast<T *>(value.data) + offset, &narrowed, sizeof(T));
 }
 
-int64_t Offset3(const SpineMemref & value, int64_t n, int64_t c, int64_t f) {
+int64_t Offset3(const DLTensor & value, int64_t n, int64_t c, int64_t f) {
     return n * value.strides[0] + c * value.strides[1] + f * value.strides[2];
 }
 
-int64_t BroadcastOffset3(const SpineMemref & value, int64_t n, int64_t c, int64_t f) {
+int64_t BroadcastOffset3(const DLTensor & value, int64_t n, int64_t c, int64_t f) {
     return Offset3(value, value.shape[0] == 1 ? 0 : n, c, value.shape[2] == 1 ? 0 : f);
 }
 
 template <typename T>
-float Project(const SpineMemref & input, const SpineMemref & weight, int64_t n, int64_t side, int64_t f) {
+float Project(const DLTensor & input, const DLTensor & weight, int64_t n, int64_t side, int64_t f) {
     const int64_t bins    = weight.shape[1];
     const int64_t base    = Offset3(input, n, side * bins, f);
     float         maximum = -std::numeric_limits<float>::infinity();
@@ -243,7 +239,7 @@ float Project(const SpineMemref & input, const SpineMemref & weight, int64_t n, 
     return Round<T>(result);
 }
 
-template <typename T> void Run(const SpineMemref * inputs, SpineMemref & output, int64_t begin, int64_t end) {
+template <typename T> void Run(const DLTensor * inputs, DLTensor & output, int64_t begin, int64_t end) {
     const auto &  input       = inputs[0];
     const int64_t half        = inputs[2].shape[1];
     const int64_t grid        = 2 * half;
@@ -275,8 +271,8 @@ template <typename T> void Run(const SpineMemref * inputs, SpineMemref & output,
     }
 }
 
-void Decode(const SpineMemref * inputs, SpineMemref & output, int64_t begin, int64_t end, SpineDType dtype) {
-    if (dtype == SpineDType::kFloat16) {
+void Decode(const DLTensor * inputs, DLTensor & output, int64_t begin, int64_t end, DLDataType dtype) {
+    if (dtype == ::spacemit::core::dtype::kFloat16) {
         Run<_Float16>(inputs, output, begin, end);
     } else {
         Run<float>(inputs, output, begin, end);
@@ -346,13 +342,13 @@ class Fixture {
                                      std::vector<int64_t>{ spec.batch, channels, spec.features };
     }
 
-    SpineMemref * Inputs() { return inputs_.data(); }
+    DLTensor * Inputs() { return inputs_.data(); }
 
     // The descriptors the element-wise reference reads. Only the raw differs:
     // the reference is channel-major, so a position-major case hands it the copy.
-    SpineMemref * OracleInputs() { return oracle_inputs_.data(); }
+    DLTensor * OracleInputs() { return oracle_inputs_.data(); }
 
-    SpineMemref Output() { return output_.Memref(DTypeOf(spec_)); }
+    DLTensor Output() { return output_.Memref(DTypeOf(spec_)); }
 
     size_t OutputBytes() const { return output_.Bytes(); }
 
@@ -403,10 +399,10 @@ class Fixture {
                     from.Raw() + static_cast<size_t>(index) * element_bytes, static_cast<size_t>(element_bytes));
     }
 
-    Case                     spec_;
-    Tensor                   raw_, weight_, left_, right_, divisor_, scale_, output_;
-    std::unique_ptr<Tensor>  oracle_raw_;
-    std::vector<SpineMemref> inputs_, oracle_inputs_;
+    Case                    spec_;
+    Tensor                  raw_, weight_, left_, right_, divisor_, scale_, output_;
+    std::unique_ptr<Tensor> oracle_raw_;
+    std::vector<DLTensor>   inputs_, oracle_inputs_;
 };
 
 // The region executor normally supplies the allocation hooks and owns the site
@@ -419,10 +415,10 @@ class PreparedSite {
     explicit PreparedSite(Fixture & fixture) {
         for (int64_t i = 0; i < kInputCount; ++i) {
             metadata_[i]      = fixture.Inputs()[i];
-            metadata_[i].base = nullptr;
+            metadata_[i].data = nullptr;
         }
         metadata_output_                    = fixture.Output();
-        metadata_output_.base               = nullptr;
+        metadata_output_.data               = nullptr;
         slots_[0]                           = nullptr;
         runtime_                            = {};
         runtime_.abi_version                = mlir::speir::kSpineCompilerRuntimeABIVersion;
@@ -458,8 +454,8 @@ class PreparedSite {
 
     static void Release(int64_t, void * buffer, int64_t) noexcept { std::free(buffer); }
 
-    SpineMemref                              metadata_[kInputCount];
-    SpineMemref                              metadata_output_;
+    DLTensor                                 metadata_[kInputCount];
+    DLTensor                                 metadata_output_;
     void *                                   slots_[1];
     mlir::speir::SpineCompilerRuntimeContext runtime_;
     bool                                     prepared_{ false };

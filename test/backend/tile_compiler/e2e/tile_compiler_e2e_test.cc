@@ -32,7 +32,8 @@
 #include "paddle/frontend/passes_frontend_common.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "sched/internal.h"
-#include "spine_compiler_runtime_context.h"
+#include "spacemit_ep_core.h"
+#include "spacemit_epc_core.h"
 #include "spine_graph_test_builder.h"
 #include "tile_compiler_e2e_test_utils.h"
 #include "tile_compiler_qdq_reference.h"
@@ -41,30 +42,20 @@
 namespace mlir::speir::speoperator {
 int32_t AttentionPrepare(SpineCompilerRuntimeContext *,
                          int64_t,
-                         const ::spacemit::core::SpineMemref *,
+                         const DLTensor *,
                          int64_t,
-                         const ::spacemit::core::SpineMemref *,
+                         const DLTensor *,
                          int64_t,
                          const char *);
-void    AttentionForward(spert::Context *,
-                         void *,
-                         ::spacemit::core::SpineMemref *,
-                         int64_t,
-                         ::spacemit::core::SpineMemref *,
-                         int64_t);
+void    AttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 int32_t SwinAttentionPrepare(SpineCompilerRuntimeContext *,
                              int64_t,
-                             const ::spacemit::core::SpineMemref *,
+                             const DLTensor *,
                              int64_t,
-                             const ::spacemit::core::SpineMemref *,
+                             const DLTensor *,
                              int64_t,
                              const char *);
-void    SwinAttentionForward(spert::Context *,
-                             void *,
-                             ::spacemit::core::SpineMemref *,
-                             int64_t,
-                             ::spacemit::core::SpineMemref *,
-                             int64_t);
+void    SwinAttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator
 
 namespace onnxruntime::spacemit {
@@ -155,8 +146,8 @@ TEST(TileCompilerE2EPoolCanonicalizationTest, FullCoverageUsesRealElementsForAve
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         for (const std::string kind : { "AveragePool", "MaxPool" }) {
             SCOPED_TRACE(::testing::Message() << kind << " precision=" << int(precision));
-            const auto            dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                              ::spacemit::core::SpineDType::kFloat32;
+            const auto            dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 :
+                                                                              ::spacemit::core::dtype::kFloat32;
             SpineGraphTestBuilder builder("full_domain_pool");
             builder.AddInput("x", { 2, 3, 4, 5 }, dtype);
             builder.AddOutput("y", { 2, 1, 1, 5 }, dtype);
@@ -192,8 +183,8 @@ TEST(TileCompilerE2EPoolCanonicalizationTest, FullCoverageUsesRealElementsForAve
 TEST(TileCompilerE2EGatherTest, ConstantVectorsPreserveOrderAndRank) {
     const ::spacemit::core::SpineDims shape{ 2, 3, 5 };
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         for (int64_t axis = 0; axis < 3; ++axis) {
             for (const auto & indices : {
                      std::vector<int64_t>{ -1, 0, -1 },
@@ -203,7 +194,7 @@ TEST(TileCompilerE2EGatherTest, ConstantVectorsPreserveOrderAndRank) {
                 SpineGraphTestBuilder builder("constant_vector_gather");
                 builder.AddInput("x", shape, dtype);
                 builder.AddInitializer("indices", { static_cast<int64_t>(indices.size()) },
-                                       ::spacemit::core::SpineDType::kInt64);
+                                       ::spacemit::core::dtype::kInt64);
                 auto out  = shape;
                 out[axis] = indices.size();
                 builder.AddOutput("y", out, dtype);
@@ -245,11 +236,11 @@ TEST(TileCompilerE2EGatherTest, ConstantVectorsPreserveOrderAndRank) {
 
 TEST(TileCompilerE2EGatherTest, InternalProducerKeepsRepeatedSections) {
     SpineGraphTestBuilder builder("internal_vector_gather");
-    const auto            dtype = ::spacemit::core::SpineDType::kFloat16;
+    const auto            dtype = ::spacemit::core::dtype::kFloat16;
     builder.AddInput("x", { 3, 5 }, dtype);
     builder.AddTensor("source", { 3, 5 }, dtype);
     builder.AddNode("producer", "Relu", { "x" }, { "source" });
-    builder.AddInitializer("indices", { 3 }, ::spacemit::core::SpineDType::kInt32);
+    builder.AddInitializer("indices", { 3 }, ::spacemit::core::dtype::kInt32);
     builder.AddOutput("y", { 3, 3 }, dtype);
     auto & gather = builder.AddNode("gather", "Gather", { "source", "indices" }, { "y" });
     gather.AddAttribute("axis", 1);
@@ -284,13 +275,13 @@ TEST(TileCompilerE2EGatherTest, StridedSourceSupportsLogicalScalarAndNdIndicesAc
         for (int workers : { 3, 4 }) {
             SCOPED_TRACE(::testing::Message() << "scalar=" << scalar << " workers=" << workers);
             SpineGraphTestBuilder builder("strided_nd_gather");
-            const auto            dtype = ::spacemit::core::SpineDType::kFloat32;
+            const auto            dtype = ::spacemit::core::dtype::kFloat32;
             builder.AddInput("x", { 3, 4, 6 }, dtype);
             builder.AddTensor("slice", { 3, 4, 3 }, dtype);
             test_helpers::InitializerData constants;
             const auto                    constant = [&](const std::string & name, ::spacemit::core::SpineDims shape,
                                       std::vector<int64_t> values) {
-                builder.AddInitializer(name, shape, ::spacemit::core::SpineDType::kInt64);
+                builder.AddInitializer(name, shape, ::spacemit::core::dtype::kInt64);
                 auto & bytes = constants[name];
                 bytes.resize(values.size() * sizeof(int64_t));
                 std::memcpy(bytes.data(), values.data(), bytes.size());
@@ -343,20 +334,20 @@ TEST(TileCompilerGatherCapabilityTest, RejectsUnsupportedIndexSchemasAndPayloads
     for (const std::string kind : { "runtime", "index_output_shape", "empty", "dtype", "output", "axis" }) {
         SCOPED_TRACE(kind);
         SpineGraphTestBuilder builder("invalid_gather");
-        builder.AddInput("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
         if (kind == "runtime") {
-            builder.AddInput("indices", { 2 }, ::spacemit::core::SpineDType::kInt64);
+            builder.AddInput("indices", { 2 }, ::spacemit::core::dtype::kInt64);
         } else {
             builder.AddInitializer(
                 "indices",
                 kind == "index_output_shape" ? ::spacemit::core::SpineDims{ 1, 2 } :
                 kind == "empty"              ? ::spacemit::core::SpineDims{ 0 } :
                                                ::spacemit::core::SpineDims{ 2 },
-                kind == "dtype" ? ::spacemit::core::SpineDType::kFloat32 : ::spacemit::core::SpineDType::kInt64);
+                kind == "dtype" ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kInt64);
         }
         builder.AddOutput("y",
                           kind == "output" ? ::spacemit::core::SpineDims{ 3, 2 } : ::spacemit::core::SpineDims{ 2, 3 },
-                          ::spacemit::core::SpineDType::kFloat32);
+                          ::spacemit::core::dtype::kFloat32);
         auto & node = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
         node.AddAttribute("axis", kind == "axis" ? 2 : 0);
         EXPECT_FALSE(::spacemit::backend::TileCompilerBackend().Support(node));
@@ -365,9 +356,9 @@ TEST(TileCompilerGatherCapabilityTest, RejectsUnsupportedIndexSchemasAndPayloads
         // Index storage can overflow even when the f32 output byte size fits.
         SpineGraphTestBuilder builder("gather_index_byte_overflow");
         const auto            count = std::numeric_limits<int64_t>::max() / sizeof(int64_t) + 1;
-        builder.AddInput("x", { 1 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInitializer("indices", { static_cast<int64_t>(count) }, ::spacemit::core::SpineDType::kInt64);
-        builder.AddOutput("y", { static_cast<int64_t>(count) }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("indices", { static_cast<int64_t>(count) }, ::spacemit::core::dtype::kInt64);
+        builder.AddOutput("y", { static_cast<int64_t>(count) }, ::spacemit::core::dtype::kFloat32);
         auto & node = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
         EXPECT_FALSE(::spacemit::backend::TileCompilerBackend().Support(node));
     }
@@ -378,9 +369,9 @@ TEST(TileCompilerGatherCapabilityTest, RejectsUnsupportedIndexSchemasAndPayloads
              std::vector<int64_t>{ -3, 0 }
     }) {
         SpineGraphTestBuilder builder("invalid_gather_payload");
-        builder.AddInput("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInitializer("indices", { 2 }, ::spacemit::core::SpineDType::kInt64);
-        builder.AddOutput("y", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("indices", { 2 }, ::spacemit::core::dtype::kInt64);
+        builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
         auto                 graph = builder.Build();
         std::vector<uint8_t> bytes(indices.size() * sizeof(int64_t));
@@ -400,8 +391,8 @@ TEST(TileCompilerGatherCapabilityTest, RejectsUnsupportedIndexSchemasAndPayloads
 TEST(TileCompilerE2EMatmulTest, MultipleRowBlocksPreserveBatchesAndTails) {
     constexpr int64_t B = 2, M = 19, K = 13, N = 35;
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         for (bool constant_rhs : { false, true }) {
             SCOPED_TRACE(::testing::Message()
                          << "precision=" << static_cast<int>(precision) << " constant=" << constant_rhs);
@@ -450,7 +441,7 @@ TEST(TileCompilerE2ERuntimeMatmulTest, ColumnTilesPreserveRuntimeBiasAndTranspos
         for (bool with_bias : { false, true }) {
             SCOPED_TRACE(::testing::Message() << "transB=" << ty << " bias=" << with_bias);
             SpineGraphTestBuilder builder("runtime_matmul_column_tail");
-            const auto            dtype = ::spacemit::core::SpineDType::kFloat16;
+            const auto            dtype = ::spacemit::core::dtype::kFloat16;
             builder.AddInput("lhs", { M, K }, dtype);
             builder.AddInput("rhs", ty ? ::spacemit::core::SpineDims{ N, K } : ::spacemit::core::SpineDims{ K, N },
                              dtype);
@@ -519,7 +510,7 @@ TEST(TileCompilerE2ERuntimeMatmulTest, ColumnTilesPreserveRuntimeBiasAndTranspos
 // final worker and macro call must clamp tails while bias keeps global indexing.
 TEST(TileCompilerE2EMatmulTest, StagedWeightsPreserveColumnTailAndBias) {
     constexpr int64_t     M = 129, K = 513, N = 1003;
-    const auto            dtype = ::spacemit::core::SpineDType::kFloat16;
+    const auto            dtype = ::spacemit::core::dtype::kFloat16;
     SpineGraphTestBuilder builder("staged_matmul_column_tail");
     builder.AddInput("lhs", { M, K }, dtype);
     builder.AddInitializer("rhs", { K, N }, dtype);
@@ -561,8 +552,8 @@ TEST(TileCompilerE2EMatmulTest, StagedWeightsPreserveColumnTailAndBias) {
 TEST(TileCompilerE2EMatmulTest, RowViewsPreserveBatchPitchAndResidualSemantics) {
     constexpr int64_t B = 2, M = 19, K = 13, N = 35;
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype     = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         const auto weights   = test_helpers::PatternBuffer(K * N, dtype, -0.25f, 0.25f);
         const auto rhs_bytes = test_helpers::PatternBuffer(B * K * N, dtype, -0.5f, 0.5f);
         const auto w         = test_helpers::BufferToFloat(weights, dtype);
@@ -611,12 +602,12 @@ TEST(TileCompilerE2EMatmulTest, RowViewsPreserveBatchPitchAndResidualSemantics) 
 
 TEST(TileCompilerE2EMatmulTest, FrontendCanonicalViewsAndSplitBiasPreserveValues) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype   = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                 ::spacemit::core::SpineDType::kFloat32;
-        const auto input   = test_helpers::PatternBuffer(15 * 7, dtype, -0.75f, 0.75f);
-        const auto weights = test_helpers::PatternBuffer(7 * 9, dtype, -0.25f, 0.25f, 3);
-        const auto x       = test_helpers::BufferToFloat(input, dtype);
-        const auto w       = test_helpers::BufferToFloat(weights, dtype);
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const auto                    input   = test_helpers::PatternBuffer(15 * 7, dtype, -0.75f, 0.75f);
+        const auto                    weights = test_helpers::PatternBuffer(7 * 9, dtype, -0.25f, 0.25f, 3);
+        const auto                    x       = test_helpers::BufferToFloat(input, dtype);
+        const auto                    w       = test_helpers::BufferToFloat(weights, dtype);
         test_helpers::InitializerData initializers{
             { "w", weights }
         };
@@ -667,7 +658,7 @@ TEST(TileCompilerE2EMatmulTest, ConstantConcatPreparationCopiesStridedSectionsOn
     // Nonzero concat axis requires row-strided copies into a wider output.
     // This exercises the generic init path beyond one-dimensional bias vectors.
     SpineGraphTestBuilder b("constant_concat_preparation");
-    const auto            dtype = ::spacemit::core::SpineDType::kFloat32;
+    const auto            dtype = ::spacemit::core::dtype::kFloat32;
     b.AddInput("x", { 2, 5 }, dtype);
     b.AddInitializer("a", { 2, 3 }, dtype);
     b.AddInitializer("b", { 2, 2 }, dtype);
@@ -703,11 +694,11 @@ TEST(TileCompilerE2EMatmulTest, ConstantConcatPreparationCopiesStridedSectionsOn
 
 TEST(TileCompilerE2EViewTest, HeadPermutationPreservesContiguousFeatures) {
     SpineGraphTestBuilder builder("head_permute");
-    builder.AddInput("x", { 7, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("out", { 3, 7, 5 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 7, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 3, 7, 5 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("transpose", "Transpose", { "x" }, { "out" }).AddAttribute("perm", std::vector<int64_t>{ 1, 0, 2 });
-    auto               input  = test_helpers::PatternBuffer(7 * 3 * 5, ::spacemit::core::SpineDType::kFloat32);
-    const auto         values = test_helpers::BufferToFloat(input, ::spacemit::core::SpineDType::kFloat32);
+    auto               input  = test_helpers::PatternBuffer(7 * 3 * 5, ::spacemit::core::dtype::kFloat32);
+    const auto         values = test_helpers::BufferToFloat(input, ::spacemit::core::dtype::kFloat32);
     std::vector<float> expected(values.size());
     for (int h = 0; h < 3; ++h) {
         for (int s = 0; s < 7; ++s) {
@@ -732,10 +723,10 @@ void CheckAttentionWholeOperator(bool packed, bool sequence_major, bool exporter
     constexpr int64_t S = 19, H = 3, D = 5;
     const int64_t     B = sequence_major ? 1 : 2;
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype  = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         const auto narrow = [&](float value) {
-            return dtype == ::spacemit::core::SpineDType::kFloat16 ? Ort::Float16_t(value).ToFloat() : value;
+            return dtype == ::spacemit::core::dtype::kFloat16 ? Ort::Float16_t(value).ToFloat() : value;
         };
         const auto index = [&](int64_t b, int64_t h, int64_t s, int64_t d) {
             return packed ? ((b * S + s) * H + h) * D + d : ((b * H + h) * S + s) * D + d;
@@ -842,8 +833,8 @@ TEST(TileCompilerE2EAttentionTest, IndependentValueWidthFusedGraphsPreserveShare
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         for (bool packed : { false, true }) {
             SCOPED_TRACE(::testing::Message() << "precision=" << int(precision) << " packed=" << packed);
-            const auto dtype  = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                    ::spacemit::core::SpineDType::kFloat32;
+            const auto dtype  = precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 :
+                                                                    ::spacemit::core::dtype::kFloat32;
             const auto narrow = [&](float x) {
                 return precision == ModelPrecision::kF16 ? Ort::Float16_t(x).ToFloat() : x;
             };
@@ -927,8 +918,8 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
     const auto                    precision = ModelPrecision::kQdqInt8;
     const auto                    payloads  = BuildAttentionValueWidthInitializerData(precision, Dq, Dv);
     test_helpers::InitializerData inputs;
-    inputs["qkv"] = test_helpers::PatternBuffer(B * S * H * W, ::spacemit::core::SpineDType::kFloat32, -9.0f, 11.0f, 7);
-    const auto data   = test_helpers::BufferToFloat(inputs.at("qkv"), ::spacemit::core::SpineDType::kFloat32);
+    inputs["qkv"]     = test_helpers::PatternBuffer(B * S * H * W, ::spacemit::core::dtype::kFloat32, -9.0f, 11.0f, 7);
+    const auto data   = test_helpers::BufferToFloat(inputs.at("qkv"), ::spacemit::core::dtype::kFloat32);
     const auto scalar = [&](const std::string & name) {
         float value;
         std::memcpy(&value, payloads.at(name).data(), sizeof(value));
@@ -1033,18 +1024,17 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
     // tolerance; a later Q can amplify that into an entire integer code.
     // These packed inputs come only from the independent encoding reference,
     // never from the compiled graph being checked below.
-    using ::spacemit::core::SpineDType;
-    using ::spacemit::core::SpineMemref;
     std::array<std::array<int64_t, 3>, 4> shapes, strides;
     std::array<std::vector<_Float16>, 4>  core_data;
-    std::array<SpineMemref, 3>            core_inputs;
-    SpineMemref                           core_output;
+    std::array<DLTensor, 3>               core_inputs;
+    DLTensor                              core_output;
     for (int operand = 0; operand < 4; ++operand) {
         const int64_t depth = operand < 2 ? Dq : Dv;
         shapes[operand]     = { B, S, H * depth };
-        strides[operand]    = { S * H * depth * 2, H * depth * 2, 2 };
+        strides[operand]    = { S * H * depth, H * depth, 1 };
         core_data[operand].resize(B * S * H * depth);
-        SpineMemref descriptor{ nullptr, shapes[operand].data(), strides[operand].data(), 3, SpineDType::kFloat16, 0 };
+        auto descriptor = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 3,
+                                                       shapes[operand].data(), strides[operand].data());
         if (operand < 3) {
             core_inputs[operand] = descriptor;
         } else {
@@ -1084,9 +1074,9 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
     std::unique_ptr<void, decltype(&std::free)> context(slot, &std::free);
     ASSERT_EQ(prepare, 0);
     for (int operand = 0; operand < 3; ++operand) {
-        core_inputs[operand].base = core_data[operand].data();
+        core_inputs[operand].data = core_data[operand].data();
     }
-    core_output.base = core_data[3].data();
+    core_output.data = core_data[3].data();
     for (int threads : { 1, 3 }) {
         // Release the native core grant before the graph executor creates its
         // own stream on the same backend.
@@ -1115,9 +1105,7 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
 
 template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, bool no_scratch = false) {
     constexpr int64_t B = 2, H = 2, S = 7;
-    using ::spacemit::core::SpineDType;
-    using ::spacemit::core::SpineMemref;
-    const auto narrow = [](float x) {
+    const auto        narrow = [](float x) {
         return float(T(x));
     };
     spert::Stream stream{ 0 };
@@ -1136,8 +1124,8 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                 const int64_t                       Dq = widths.first, Dv = widths.second, step = strided ? 2 : 1;
                 std::array<std::vector<int64_t>, 4> shapes, strides;
                 std::array<std::vector<T>, 4>       data;
-                std::vector<SpineMemref>            inputs(3 + mask_count);
-                SpineMemref                         output;
+                std::vector<DLTensor>               inputs(3 + mask_count);
+                DLTensor                            output;
                 const auto index = [&](int operand, int64_t b, int64_t h, int64_t s, int64_t d) {
                     const int64_t depth = operand < 2 ? Dq : Dv;
                     return (packed ? ((b * S + s) * H + h) * depth + d : ((b * H + h) * S + s) * depth + d) * step;
@@ -1147,7 +1135,7 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                     shapes[operand] =
                         packed ? std::vector<int64_t>{ B, S, H * depth } : std::vector<int64_t>{ B, H, S, depth };
                     strides[operand].resize(shapes[operand].size());
-                    int64_t stride = step * sizeof(T);
+                    int64_t stride = step;
                     for (int axis = int(shapes[operand].size()) - 1; axis >= 0; --axis) {
                         strides[operand][axis] = stride;
                         stride *= shapes[operand][axis];
@@ -1166,12 +1154,9 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                             }
                         }
                     }
-                    SpineMemref descriptor{ nullptr,
-                                            shapes[operand].data(),
-                                            strides[operand].data(),
-                                            int64_t(shapes[operand].size()),
-                                            sizeof(T) == 2 ? SpineDType::kFloat16 : SpineDType::kFloat32,
-                                            0 };
+                    auto descriptor = ::spacemit::core::MakeTensor(
+                        nullptr, sizeof(T) == 2 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32,
+                        int64_t(shapes[operand].size()), shapes[operand].data(), strides[operand].data());
                     if (operand < 3) {
                         inputs[operand] = descriptor;
                     } else {
@@ -1185,12 +1170,9 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                     return (row * S + (strided ? S - 1 - k : k)) * step;
                 };
                 for (int m = 0; m < mask_count; ++m) {
-                    mask_shapes[m] = m == 0 ? std::vector<int64_t>{ S, S } : std::vector<int64_t>{ B, H, S, S };
-                    mask_strides[m] =
-                        m == 0 ? std::vector<int64_t>{ S * step * int64_t(sizeof(T)), step * int64_t(sizeof(T)) } :
-                                 std::vector<int64_t>{ H * S * S * step * int64_t(sizeof(T)),
-                                                       S * S * step * int64_t(sizeof(T)), S * step * int64_t(sizeof(T)),
-                                                       step * int64_t(sizeof(T)) };
+                    mask_shapes[m]  = m == 0 ? std::vector<int64_t>{ S, S } : std::vector<int64_t>{ B, H, S, S };
+                    mask_strides[m] = m == 0 ? std::vector<int64_t>{ S * step, step } :
+                                               std::vector<int64_t>{ H * S * S * step, S * S * step, S * step, step };
                     if (strided) {
                         mask_strides[m].back() *= -1;
                     }
@@ -1208,12 +1190,9 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                             }
                         }
                     }
-                    inputs[3 + m] = { nullptr,
-                                      mask_shapes[m].data(),
-                                      mask_strides[m].data(),
-                                      int64_t(mask_shapes[m].size()),
-                                      inputs[0].dtype,
-                                      0 };
+                    inputs[3 + m] =
+                        ::spacemit::core::MakeTensor(nullptr, inputs[0].dtype, int64_t(mask_shapes[m].size()),
+                                                     mask_shapes[m].data(), mask_strides[m].data());
                 }
                 const auto original_masks = mask_data;
                 const auto prepare        = mask_count == 2 ? mlir::speir::speoperator::SwinAttentionPrepare :
@@ -1251,12 +1230,12 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
                     << "output width must follow V, not Q";
                 output.shape = valid_shape;
                 for (int i = 0; i < 3; ++i) {
-                    inputs[i].base = data[i].data();
+                    inputs[i].data = data[i].data();
                 }
                 for (int m = 0; m < mask_count; ++m) {
-                    inputs[3 + m].base = mask_data[m].data() + (strided ? (S - 1) * step : 0);
+                    inputs[3 + m].data = mask_data[m].data() + (strided ? (S - 1) * step : 0);
                 }
-                output.base = data[3].data();
+                output.data = data[3].data();
                 std::vector<float> expected(B * H * S * Dv);
                 for (int64_t b = 0; b < B; ++b) {
                     for (int64_t h = 0; h < H; ++h) {
@@ -1334,16 +1313,14 @@ template <typename T> void CheckAttentionValueWidthRuntime(int mask_count = 0, b
 
 // A fourth descriptor is an observable score operand, not optional metadata.
 TEST(TileCompilerE2ESwinAttentionTest, MaskedPreparePreservesActualDescriptorArity) {
-    using ::spacemit::core::SpineDType;
-    using ::spacemit::core::SpineMemref;
-    const int64_t              shape[]{ 1, 1, 2, 1 }, strides[]{ 8, 8, 4, 4 };
-    const int64_t              mask_shape[]{ 2, 2 }, mask_strides[]{ 8, 4 };
-    std::array<SpineMemref, 4> inputs;
+    const int64_t           shape[]{ 1, 1, 2, 1 }, strides[]{ 2, 2, 1, 1 };
+    const int64_t           mask_shape[]{ 2, 2 }, mask_strides[]{ 2, 1 };
+    std::array<DLTensor, 4> inputs;
     for (int i = 0; i < 3; ++i) {
-        inputs[i] = { nullptr, shape, strides, 4, SpineDType::kFloat32, 0 };
+        inputs[i] = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides);
     }
-    inputs[3] = { nullptr, mask_shape, mask_strides, 2, SpineDType::kFloat32, 0 };
-    SpineMemref                              output{ nullptr, shape, strides, 4, SpineDType::kFloat32, 0 };
+    inputs[3]   = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 2, mask_shape, mask_strides);
+    auto output = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides);
     mlir::speir::SpineCompilerRuntimeContext runtime{};
     runtime.abi_version = mlir::speir::kSpineCompilerRuntimeABIVersion;
     runtime.struct_size = sizeof(runtime);
@@ -1362,11 +1339,11 @@ TEST(TileCompilerE2ESwinAttentionTest, MaskedPreparePreservesActualDescriptorAri
     ASSERT_EQ(status, 0) << "the mask must be admitted and retained by Prepare";
     float q[]{ 0, 0 }, k[]{ 0, 0 }, v[]{ 1, 3 }, mask[]{ 0, std::log(3.f), std::log(3.f), 0 };
     float result[]{ -123, -123, 999 };
-    inputs[0].base = q;
-    inputs[1].base = k;
-    inputs[2].base = v;
-    inputs[3].base = mask;
-    output.base    = result;
+    inputs[0].data = q;
+    inputs[1].data = k;
+    inputs[2].data = v;
+    inputs[3].data = mask;
+    output.data    = result;
     spert::Stream stream{ 0 };
     ASSERT_TRUE(stream.valid());
     for (int workers : { 1, 3, 4 }) {
@@ -1382,16 +1359,14 @@ TEST(TileCompilerE2ESwinAttentionTest, MaskedPreparePreservesActualDescriptorAri
 }
 
 TEST(TileCompilerE2ESwinAttentionTest, MaskMetadataValidationKeepsScalarAndPreparedViewContracts) {
-    using ::spacemit::core::SpineDType;
-    using ::spacemit::core::SpineMemref;
-    const int64_t              shape[]{ 1, 1, 2, 1 }, strides[]{ 8, 8, 4, 4 };
-    int64_t                    mask_shape[]{ 1, 2, 2 }, mask_strides[]{ 16, 8, 4 };
-    std::array<SpineMemref, 4> inputs;
+    const int64_t           shape[]{ 1, 1, 2, 1 }, strides[]{ 2, 2, 1, 1 };
+    int64_t                 mask_shape[]{ 1, 2, 2 }, mask_strides[]{ 4, 2, 1 };
+    std::array<DLTensor, 4> inputs;
     for (int i = 0; i < 3; ++i) {
-        inputs[i] = { nullptr, shape, strides, 4, SpineDType::kFloat32, 0 };
+        inputs[i] = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides);
     }
-    inputs[3] = { nullptr, mask_shape, mask_strides, 3, SpineDType::kFloat32, 0 };
-    SpineMemref                              output{ nullptr, shape, strides, 4, SpineDType::kFloat32, 0 };
+    inputs[3]   = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 3, mask_shape, mask_strides);
+    auto output = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides);
     mlir::speir::SpineCompilerRuntimeContext runtime{};
     runtime.abi_version = mlir::speir::kSpineCompilerRuntimeABIVersion;
     runtime.struct_size = sizeof(runtime);
@@ -1407,11 +1382,11 @@ TEST(TileCompilerE2ESwinAttentionTest, MaskMetadataValidationKeepsScalarAndPrepa
     const auto prepare                 = [&] {
         return mlir::speir::speoperator::AttentionPrepare(&runtime, 0, inputs.data(), 4, &output, 1, "q_num_heads=1");
     };
-    for (const std::string kind : { "dtype", "broadcast", "overflow", "rank", "reserved" }) {
+    for (const std::string kind : { "dtype", "broadcast", "overflow", "rank", "offset" }) {
         SCOPED_TRACE(kind);
         const auto saved = inputs[3];
         if (kind == "dtype") {
-            inputs[3].dtype = SpineDType::kFloat16;
+            inputs[3].dtype = ::spacemit::core::dtype::kFloat16;
         }
         if (kind == "broadcast") {
             mask_shape[0] = 2;
@@ -1420,43 +1395,43 @@ TEST(TileCompilerE2ESwinAttentionTest, MaskMetadataValidationKeepsScalarAndPrepa
             mask_strides[2] = std::numeric_limits<int64_t>::min();
         }
         if (kind == "rank") {
-            inputs[3].rank = 5;
+            inputs[3].ndim = 5;
         }
         if (kind == "reserved") {
-            inputs[3].reserved = 1;
+            inputs[3].byte_offset = 1;
         }
         EXPECT_NE(prepare(), 0);
         EXPECT_EQ(slot, nullptr);
         inputs[3]       = saved;
         mask_shape[0]   = 1;
-        mask_strides[2] = 4;
+        mask_strides[2] = 1;
     }
     ASSERT_EQ(prepare(), 0);
     std::unique_ptr<void, decltype(&std::free)> owner(slot, &std::free);
     float q[]{ 0, 0 }, k[]{ 0, 0 }, v[]{ 1, 3 }, mask[]{ 0, 1, 1, 0 }, result[2]{};
-    inputs[0].base = q;
-    inputs[1].base = k;
-    inputs[2].base = v;
-    inputs[3].base = mask;
-    output.base    = result;
+    inputs[0].data = q;
+    inputs[1].data = k;
+    inputs[2].data = v;
+    inputs[3].data = mask;
+    output.data    = result;
     spert::detail::Tile tile{};
     auto *              worker = reinterpret_cast<spert::Context *>(&tile);
     mask_strides[2]            = 0;  // Still a valid broadcast view, but not the prepared view.
     EXPECT_DEATH(mlir::speir::speoperator::AttentionForward(worker, owner.get(), inputs.data(), 4, &output, 1),
                  "live mask metadata differs");
-    mask_strides[2] = 4;
+    mask_strides[2] = 1;
     for (auto & input : inputs) {
-        input.base = nullptr;
+        input.data = nullptr;
     }
-    output.base = nullptr;
-    inputs[3]   = { nullptr, nullptr, nullptr, 0, SpineDType::kFloat32, 0 };
+    output.data = nullptr;
+    inputs[3]   = { nullptr, nullptr, nullptr, 0, ::spacemit::core::dtype::kFloat32, 0 };
     ASSERT_EQ(prepare(), 0) << "scalar mask metadata may have null shape/stride pointers";
     float scalar_mask = 2;
-    inputs[0].base    = q;
-    inputs[1].base    = k;
-    inputs[2].base    = v;
-    inputs[3].base    = &scalar_mask;
-    output.base       = result;
+    inputs[0].data    = q;
+    inputs[1].data    = k;
+    inputs[2].data    = v;
+    inputs[3].data    = &scalar_mask;
+    output.data       = result;
     ASSERT_EQ(worker->shared_buffer().data, nullptr);
     mlir::speir::speoperator::AttentionForward(worker, owner.get(), inputs.data(), 4, &output, 1);
     EXPECT_FLOAT_EQ(result[0], 2);
@@ -1472,7 +1447,7 @@ TEST(TileCompilerE2ESwinAttentionTest, OrderedMasksPreserveScaleRoundingAndStrid
 
 TEST(TileCompilerE2ESwinAttentionTest, CompiledMaskedCallsRetainEveryScoreOperand) {
     for (bool twice : { false, true }) {
-        const auto dtype = ::spacemit::core::SpineDType::kFloat16;
+        const auto dtype = ::spacemit::core::dtype::kFloat16;
         const auto build = [&] {
             SpineGraphTestBuilder b("masked_attention_compiled");
             b.AddInput("q", { 2, 2, 3, 4 }, dtype);
@@ -1539,9 +1514,9 @@ TEST(TileCompilerE2EAttentionTest, TransposedOutputKeepsBatchesSharedValueAndQua
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16, ModelPrecision::kQdqInt8 }) {
         SCOPED_TRACE(int(precision));
         const bool quantized = precision == ModelPrecision::kQdqInt8;
-        const auto dtype     = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kFloat32;
-        const auto narrow    = [&](float x) {
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const auto narrow = [&](float x) {
             return precision == ModelPrecision::kF16 ? Ort::Float16_t(x).ToFloat() : x;
         };
         const auto decode = [&](float x) {
@@ -1685,9 +1660,9 @@ void CheckAcrossThreads(const std::string &                   name,
                         const test_helpers::InitializerData & initializer_overrides = {}) {
     const test_helpers::ScopedDumpPrefix dump("tile_compiler_e2e_" + name);
     const auto                           expected_dtype = build()->GetGraphOutputs().front()->Type();
-    const double                         tolerance      = expected_dtype == ::spacemit::core::SpineDType::kInt8 ? 0.0 :
-                                                          precision == ModelPrecision::kF16                     ? 5e-2 :
-                                                                                                                  1e-3;
+    const double                         tolerance      = expected_dtype == ::spacemit::core::dtype::kInt8 ? 0.0 :
+                                                          precision == ModelPrecision::kF16                ? 5e-2 :
+                                                                                                             1e-3;
     if (precision != ModelPrecision::kQdqInt8) {
         ASSERT_FALSE(reference.empty());
         const auto [minimum, maximum] = std::minmax_element(reference.begin(), reference.end());
@@ -1887,10 +1862,9 @@ TEST(TileCompilerE2EQuantizationTest, ImplicitI32BiasZeroPointKeepsPreparationIn
         };
         // Use the equivalent f32-initializer graph as the oracle, so default
         // DQ handling cannot hide an importer zero-point/binding regression.
-        const auto payloads = BuildQdqModelInitializerData(*build());
-        const auto scales =
-            test_helpers::BufferToFloat(payloads.at("bias_scale"), ::spacemit::core::SpineDType::kFloat32);
-        const auto &         raw = payloads.at("bias_q");
+        const auto   payloads = BuildQdqModelInitializerData(*build());
+        const auto   scales = test_helpers::BufferToFloat(payloads.at("bias_scale"), ::spacemit::core::dtype::kFloat32);
+        const auto & raw    = payloads.at("bias_q");
         std::vector<uint8_t> bias(raw.size());
         for (size_t i = 0; i < raw.size() / sizeof(int32_t); ++i) {
             int32_t value;
@@ -1920,8 +1894,8 @@ TEST(TileCompilerE2EQuantizationTest, RuntimeBiasRebindingChangesDenseDepthwiseA
     auto       control  = BuildEfficientNetBlock(ModelPrecision::kQdqInt8);
     const auto baseline = BuildQdqModelInitializerData(*control);
     const auto input =
-        test_helpers::BufferToFloat(test_helpers::PatternBuffer(14 * 14 * 16, ::spacemit::core::SpineDType::kFloat32),
-                                    ::spacemit::core::SpineDType::kFloat32);
+        test_helpers::BufferToFloat(test_helpers::PatternBuffer(14 * 14 * 16, ::spacemit::core::dtype::kFloat32),
+                                    ::spacemit::core::dtype::kFloat32);
     using test_helpers::PublicMulRounding;
     const auto selected_rounding = test_helpers::SelectedPublicMulRounding();
     const auto dense_hp          = test_helpers::SelectedDenseHpArithmetic();
@@ -1944,9 +1918,8 @@ TEST(TileCompilerE2EQuantizationTest, RuntimeBiasRebindingChangesDenseDepthwiseA
     for (const auto & name : bias_names) {
         auto         payloads = baseline;
         const size_t count    = baseline.at(name).size() / sizeof(float);
-        changed_buffers[name] =
-            test_helpers::PatternBuffer(count, ::spacemit::core::SpineDType::kFloat32, -32.f, -32.f);
-        payloads[name] = changed_buffers.at(name);
+        changed_buffers[name] = test_helpers::PatternBuffer(count, ::spacemit::core::dtype::kFloat32, -32.f, -32.f);
+        payloads[name]        = changed_buffers.at(name);
         const auto scalar_b =
             test_helpers::ReferenceEfficientNetQdq(input, payloads, PublicMulRounding::kScalarRne, dense_hp);
         const auto rvv_b =
@@ -2034,10 +2007,10 @@ TEST(TileCompilerE2EChannelTailTest, ConvClassifierPreservesLogicalBiasExtent) {
     }
 }
 
-std::vector<uint8_t> EncodeRealValues(const std::vector<float> & values, ::spacemit::core::SpineDType dtype) {
-    std::vector<uint8_t> bytes(values.size() * ::spacemit::core::SpineDTypeToBytes(dtype));
+std::vector<uint8_t> EncodeRealValues(const std::vector<float> & values, DLDataType dtype) {
+    std::vector<uint8_t> bytes(values.size() * ::spacemit::core::DTypeBytes(dtype));
     for (size_t i = 0; i < values.size(); ++i) {
-        if (dtype == ::spacemit::core::SpineDType::kFloat16) {
+        if (dtype == ::spacemit::core::dtype::kFloat16) {
             const auto half = Ort::Float16_t(values[i]).val;
             std::memcpy(bytes.data() + i * sizeof(half), &half, sizeof(half));
         } else {
@@ -2051,8 +2024,8 @@ std::vector<uint8_t> EncodeRealValues(const std::vector<float> & values, ::space
 // accumulation error independently of the Default backend's implementation.
 TEST(TileCompilerMeanTest, SpatialWindowsAndChannelTailsMatchDoubleReference) {
     for (const auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         for (const ::spacemit::core::SpineDims shape : {
                  ::spacemit::core::SpineDims{ 1, 56, 56, 256 },
                  ::spacemit::core::SpineDims{ 2, 17, 19, 13  }
@@ -2094,8 +2067,8 @@ TEST(TileCompilerMeanTest, SpatialWindowsAndChannelTailsMatchDoubleReference) {
 
 TEST(TileCompilerMeanTest, ExtensionPreservesNonfiniteValues) {
     for (const auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto     dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         const float    inf   = std::numeric_limits<float>::infinity();
         const float    nan   = std::numeric_limits<float>::quiet_NaN();
         const float    large = precision == ModelPrecision::kF16 ? 65504.f : std::numeric_limits<float>::max();
@@ -2125,8 +2098,8 @@ TEST(TileCompilerMeanTest, ExtensionPreservesNonfiniteValues) {
 
 TEST(TileCompilerE2EGeluTest, FloatingGeluRequestsErfPrecision) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto            dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                          ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         SpineGraphTestBuilder builder("gelu_precision");
         builder.AddInput("x", { 2, 19 }, dtype);
         builder.AddOutput("out", { 2, 19 }, dtype);
@@ -2185,8 +2158,8 @@ TEST(TileCompilerE2EGeluTest, FloatingGeluRequestsErfPrecision) {
 TEST(TileCompilerE2ENormalizationTest, LayerNormGeluPreservesWorkerRowSlices) {
     constexpr int64_t B = 2, S = 7, C = 13;
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto            dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                          ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         SpineGraphTestBuilder builder("layernorm_gelu_rows");
         builder.AddInput("x", { B, S, C }, dtype);
         builder.AddInitializer("gamma", { C }, dtype);
@@ -2265,8 +2238,8 @@ TEST(TileCompilerE2EGroupedConvTest, PerGroupChannelsPairOnlyWithTheirOwnGroup) 
     };
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         for (const auto & spec : specs) {
-            const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kFloat32;
+            const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 :
+                                                                   ::spacemit::core::dtype::kFloat32;
             const auto name  = std::string("GroupedConv_") + (precision == ModelPrecision::kF16 ? "F16_" : "F32_") +
                               "G" + std::to_string(spec.groups) + "_ICg" + std::to_string(spec.group_input_channels) +
                               "_OCg" + std::to_string(spec.group_output_channels) + "_K" + std::to_string(spec.kernel) +
@@ -2344,10 +2317,10 @@ TEST_P(TileCompilerE2EHpConvTest, PreparedHalfParametersMatchIndependentArithmet
     // The pointwise and k5 geometries both avoid the direct-convolution path.
     const GroupedConvSpec spec =
         grouped ? GroupedConvSpec{ 8, 4, 4, 5, 1, 2, 7, 7, 1 } : GroupedConvSpec{ 1, 16, 35, 1, 1, 0, 4, 5, 1, true };
-    const int64_t   ic        = spec.groups * spec.group_input_channels;
-    const int64_t   oc        = spec.groups * spec.group_output_channels;
-    const int64_t   reduction = spec.group_input_channels * spec.kernel * spec.kernel;
-    const auto      dtype = quantized ? ::spacemit::core::SpineDType::kFloat32 : ::spacemit::core::SpineDType::kFloat16;
+    const int64_t   ic          = spec.groups * spec.group_input_channels;
+    const int64_t   oc          = spec.groups * spec.group_output_channels;
+    const int64_t   reduction   = spec.group_input_channels * spec.kernel * spec.kernel;
+    const auto      dtype       = quantized ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kFloat16;
     constexpr float input_scale = 0.125f, output_scale = 0.125f;
     constexpr int   input_zp = 3, output_zp = -5;
     const auto      half = [](float value) {
@@ -2389,9 +2362,9 @@ TEST_P(TileCompilerE2EHpConvTest, PreparedHalfParametersMatchIndependentArithmet
             weight_bytes[i] = static_cast<uint8_t>(static_cast<int8_t>(raw_weights[i]));
         }
         constants["w_q"]        = std::move(weight_bytes);
-        constants["w_scale"]    = EncodeRealValues(scales, ::spacemit::core::SpineDType::kFloat32);
-        constants["x_scale"]    = EncodeRealValues({ input_scale }, ::spacemit::core::SpineDType::kFloat32);
-        constants["conv_scale"] = EncodeRealValues({ output_scale }, ::spacemit::core::SpineDType::kFloat32);
+        constants["w_scale"]    = EncodeRealValues(scales, ::spacemit::core::dtype::kFloat32);
+        constants["x_scale"]    = EncodeRealValues({ input_scale }, ::spacemit::core::dtype::kFloat32);
+        constants["conv_scale"] = EncodeRealValues({ output_scale }, ::spacemit::core::dtype::kFloat32);
         constants["x_zp"]       = { static_cast<uint8_t>(input_zp) };
         constants["conv_zp"]    = { static_cast<uint8_t>(static_cast<int8_t>(output_zp)) };
     } else {
@@ -2550,8 +2523,8 @@ TEST(TileCompilerE2EInputWindowTest, TrailingPointwisePaddingWritesBiasAtEveryLo
     const std::vector<float> weights{ 1.0f, 0.5f, -0.5f, 2.0f, 0.25f, -1.0f };
     const std::vector<float> bias{ 0.75f, -1.25f, 2.5f };
     for (const auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         for (const auto & pads :
              { std::make_pair(false, false), std::make_pair(true, false), std::make_pair(false, true) }) {
             const auto name = std::string("TrailingPointwisePadding_") +
@@ -2620,7 +2593,7 @@ test_helpers::InitializerData PerAxisEncoding(const std::string & prefix, size_t
         zero_points[i] = static_cast<uint8_t>(static_cast<int>(i * 2) - 3);
     }
     return {
-        { prefix + "_scale", EncodeRealValues(scales, ::spacemit::core::SpineDType::kFloat32) },
+        { prefix + "_scale", EncodeRealValues(scales, ::spacemit::core::dtype::kFloat32) },
         { prefix + "_zp", zero_points }
     };
 }
@@ -2632,7 +2605,7 @@ void CheckResidualSectionOutputs(int64_t rows, int64_t cols, bool live_producer)
     };
     test_helpers::InitializerData encoding;
     for (const std::string name : { "x", "rhs", "left", "right", "result", "joined" }) {
-        encoding[name + "_scale"] = EncodeRealValues({ 0.125f }, ::spacemit::core::SpineDType::kFloat32);
+        encoding[name + "_scale"] = EncodeRealValues({ 0.125f }, ::spacemit::core::dtype::kFloat32);
         encoding[name + "_zp"]    = { 0 };
     }
     test_helpers::InitializerData inputs;
@@ -2761,9 +2734,9 @@ TEST(TileCompilerE2EQuantizedBinaryTest, PublicArithmeticPreservesPerRowBroadcas
             const float                   output_scale = operation == "Mul" ? 0.015625f : 0.125f;
             test_helpers::InitializerData encoding;
             for (const std::string input : { "lhs", "rhs", "result" }) {
-                encoding[input + "_scale"] = EncodeRealValues({ input == "result" ? output_scale : 0.125f },
-                                                              ::spacemit::core::SpineDType::kFloat32);
-                encoding[input + "_zp"]    = { 0 };
+                encoding[input + "_scale"] =
+                    EncodeRealValues({ input == "result" ? output_scale : 0.125f }, ::spacemit::core::dtype::kFloat32);
+                encoding[input + "_zp"] = { 0 };
             }
             const auto build = [&] {
                 return BuildQdqBinaryBlock(operation, broadcast, scalar_left);
@@ -2795,17 +2768,16 @@ TEST(TileCompilerE2EQuantizedBinaryTest, PublicArithmeticPreservesPerRowBroadcas
 // pitch. Explicit Q and DQ must each observe every row and f16 Q keeps f32 scale.
 TEST(TileCompilerE2EPreparedOutputTest, PerTensorQdqReadsChannelSections) {
     for (int mode = 0; mode < 3; ++mode) {
-        const bool quantize    = mode != 2;
-        const auto input_dtype = mode == 0 ? ::spacemit::core::SpineDType::kFloat32 :
-                                 mode == 1 ? ::spacemit::core::SpineDType::kFloat16 :
-                                             ::spacemit::core::SpineDType::kInt8;
-        const auto output_dtype =
-            quantize ? ::spacemit::core::SpineDType::kInt8 : ::spacemit::core::SpineDType::kFloat32;
-        const auto build = [&] {
+        const bool quantize     = mode != 2;
+        const auto input_dtype  = mode == 0 ? ::spacemit::core::dtype::kFloat32 :
+                                  mode == 1 ? ::spacemit::core::dtype::kFloat16 :
+                                              ::spacemit::core::dtype::kInt8;
+        const auto output_dtype = quantize ? ::spacemit::core::dtype::kInt8 : ::spacemit::core::dtype::kFloat32;
+        const auto build        = [&] {
             SpineGraphTestBuilder builder("pointwise_2d_qdq_section");
             builder.AddInput("x", { 1, 3, 5, 17 }, input_dtype);
-            builder.AddInitializer("scale", { 1 }, ::spacemit::core::SpineDType::kFloat32);
-            builder.AddInitializer("zp", { 1 }, ::spacemit::core::SpineDType::kInt8);
+            builder.AddInitializer("scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddInitializer("zp", { 1 }, ::spacemit::core::dtype::kInt8);
             builder.AddTensor("prefix", { 1, 3, 5, 3 }, input_dtype);
             builder.AddTensor("section", { 1, 3, 5, 7 }, input_dtype);
             builder.AddTensor("suffix", { 1, 3, 5, 7 }, input_dtype);
@@ -2814,11 +2786,11 @@ TEST(TileCompilerE2EPreparedOutputTest, PerTensorQdqReadsChannelSections) {
             split.AddAttribute("split", std::vector<int>{ 3, 7, 7 });
             builder.AddOutput("out", { 1, 3, 5, 7 }, output_dtype);
             builder.AddNode("boundary", quantize ? "QuantizeLinear" : "DequantizeLinear", { "section", "scale", "zp" },
-                            { "out" });
+                                   { "out" });
             return builder.Build();
         };
         test_helpers::InitializerData parameters{
-            { "scale", EncodeRealValues({ 0.125f }, ::spacemit::core::SpineDType::kFloat32) },
+            { "scale", EncodeRealValues({ 0.125f }, ::spacemit::core::dtype::kFloat32) },
             { "zp", { 3 } }
         };
         std::vector<float>   values(3 * 5 * 17);
@@ -2860,7 +2832,7 @@ TEST(TileCompilerE2EPreparedOutputTest, PerTensorQdqReadsChannelSections) {
                     if (op->name() == (quantize ? "pd_op.quantize_linear" : "pd_op.dequantize_linear")) {
                         const auto & view =
                             lowered.bufferization.View(lowered.bufferization.ViewId(op->operand_source(0)));
-                        EXPECT_EQ(view.offset_bytes, 3 * ::spacemit::core::SpineDTypeToBytes(input_dtype));
+                        EXPECT_EQ(view.offset_bytes, 3 * ::spacemit::core::DTypeBytes(input_dtype));
                         has_offset_section = true;
                     }
                 }
@@ -2876,7 +2848,7 @@ TEST(TileCompilerE2EPreparedOutputTest, PerTensorQdqReadsChannelSections) {
                     const auto * call = expression.As<::cinn::ir::Call>();
                     ++boundaries;
                     ASSERT_EQ(call->read_args.size(), 10U);
-                    EXPECT_EQ(call->read_args[2].as_int64(), 17 * ::spacemit::core::SpineDTypeToBytes(input_dtype));
+                    EXPECT_EQ(call->read_args[2].as_int64(), 17 * ::spacemit::core::DTypeBytes(input_dtype));
                     EXPECT_FALSE(call->read_args[6].is_constant() && call->read_args[6].as_int64() == 1)
                         << "the channel gap must be represented by a multirow boundary call";
                     EXPECT_EQ(call->read_args[8].type(), ::cinn::common::F32())
@@ -2913,7 +2885,7 @@ TEST(TileCompilerE2EViewTest, NativeDequantizeWritesConcatSections) {
     test_helpers::InitializerData parameters, inputs;
     for (size_t branch = 0; branch < widths.size(); ++branch) {
         const auto suffix            = std::to_string(branch);
-        parameters["scale" + suffix] = EncodeRealValues({ scales[branch] }, ::spacemit::core::SpineDType::kFloat32);
+        parameters["scale" + suffix] = EncodeRealValues({ scales[branch] }, ::spacemit::core::dtype::kFloat32);
         parameters["zp" + suffix]    = { static_cast<uint8_t>(zero_points[branch]) };
         inputs["x" + suffix].resize(batch * channels * widths[branch]);
     }
@@ -2983,27 +2955,27 @@ TEST(TileCompilerE2EViewTest, DequantizeConcatPreservesOutputAnchorsAndConsumerL
     for (const bool exported : { false, true }) {
         SCOPED_TRACE(exported);
         SpineGraphTestBuilder builder("dq_concat_guard");
-        builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::SpineDType::kInt8);
-        builder.AddInput("prefix", { 2, 3, 2 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInitializer("scale", { 1 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInitializer("zp", { 1 }, ::spacemit::core::SpineDType::kInt8);
-        builder.AddTensor("dq", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::dtype::kInt8);
+        builder.AddInput("prefix", { 2, 3, 2 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor("dq", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("dq", "DequantizeLinear", { "x", "scale", "zp" }, { "dq" });
-        builder.AddOutput("concat", { 2, 3, 7 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddOutput("concat", { 2, 3, 7 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("concat", "Concat", { "prefix", "dq" }, { "concat" }).AddAttribute("axis", 2);
         if (exported) {
-            builder.AddOutput("dq", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
+            builder.AddOutput("dq", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
         } else {
             // Axis 1 requires the entire CW suffix to be contiguous. A concat
             // section has a gap after W=5, so the side reader vetoes redirect.
-            builder.AddOutput("side", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
+            builder.AddOutput("side", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("side", "Softmax", { "dq" }, { "side" }).AddAttribute("axis", 1);
         }
         auto                       graph = builder.Build();
         test_helpers::E2EModelData data(
             *graph, ModelPrecision::kF32,
             {
-                { "scale", EncodeRealValues({ 0.125f }, ::spacemit::core::SpineDType::kFloat32) },
+                { "scale", EncodeRealValues({ 0.125f }, ::spacemit::core::dtype::kFloat32) },
                 { "zp", { 3 } }
         },
             { { "x", std::vector<uint8_t>(30) } });
@@ -3046,8 +3018,8 @@ TEST(TileCompilerE2EViewTest, SliceRetainsOffsetsAndMaterializesIncompatibleSpat
             const auto   build = [&] {
                 return BuildViewBlock(precision, scenario);
             };
-            const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                   ::spacemit::core::SpineDType::kFloat32;
+            const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 :
+                                                                   ::spacemit::core::dtype::kFloat32;
             const auto probe = build();
             const auto data  = BuildViewBlockInitializerData(*probe);
             const auto input = test_helpers::BufferToFloat(
@@ -3075,8 +3047,8 @@ TEST(TileCompilerE2EViewTest, SliceRetainsOffsetsAndMaterializesIncompatibleSpat
 
 TEST(TileCompilerE2EViewTest, DetectionTransposePreservesBothOuterCoordinates) {
     for (const auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         const auto input = test_helpers::BufferToFloat(test_helpers::PatternBuffer(2 * 3 * 5 * 7, dtype), dtype);
         std::vector<float> expected(input.size());
         // The independent row-major oracle distinguishes both outer axes and
@@ -3103,22 +3075,22 @@ TEST(TileCompilerE2EViewTest, DetectionTransposePreservesBothOuterCoordinates) {
 
 TEST(TileCompilerE2EDepthToSpaceTest, PermutationIsBitExactWithMultipleWorkers) {
     struct Scenario {
-        ::spacemit::core::SpineDType dtype;
-        bool                         nhwc;
-        int64_t                      block;
-        const char *                 mode;
+        DLDataType   dtype;
+        bool         nhwc;
+        int64_t      block;
+        const char * mode;
     };
 
     // Four semantic mappings plus each additional ABI payload width/type. Avoid
     // a redundant Cartesian product: all cases retain N=2, Cout=3 and four workers.
     const Scenario cases[] = {
-        { ::spacemit::core::SpineDType::kFloat32, false, 2, "DCR" },
-        { ::spacemit::core::SpineDType::kFloat16, false, 3, "CRD" },
-        { ::spacemit::core::SpineDType::kFloat16, true,  3, "DCR" },
-        { ::spacemit::core::SpineDType::kFloat32, true,  2, "CRD" },
-        { ::spacemit::core::SpineDType::kInt8,    true,  2, "CRD" },
-        { ::spacemit::core::SpineDType::kUInt8,   false, 2, "DCR" },
-        { ::spacemit::core::SpineDType::kInt32,   true,  2, "DCR" },
+        { ::spacemit::core::dtype::kFloat32, false, 2, "DCR" },
+        { ::spacemit::core::dtype::kFloat16, false, 3, "CRD" },
+        { ::spacemit::core::dtype::kFloat16, true,  3, "DCR" },
+        { ::spacemit::core::dtype::kFloat32, true,  2, "CRD" },
+        { ::spacemit::core::dtype::kInt8,    true,  2, "CRD" },
+        { ::spacemit::core::dtype::kUInt8,   false, 2, "DCR" },
+        { ::spacemit::core::dtype::kInt32,   true,  2, "DCR" },
     };
     for (const auto & scenario : cases) {
         const auto        dtype = scenario.dtype;
@@ -3126,7 +3098,7 @@ TEST(TileCompilerE2EDepthToSpaceTest, PermutationIsBitExactWithMultipleWorkers) 
         const int64_t     block = scenario.block;
         const std::string mode  = scenario.mode;
         SCOPED_TRACE(mode + (nhwc ? " NHWC " : " NCHW ") + std::to_string(block));
-        const size_t         bytes = ::spacemit::core::SpineDTypeToBytes(dtype);
+        const size_t         bytes = ::spacemit::core::DTypeBytes(dtype);
         const int64_t        ci    = 3 * block * block;
         std::vector<uint8_t> input(2 * ci * 3 * 5 * bytes), expected(input.size());
         for (size_t i = 0; i < input.size(); ++i) {
@@ -3169,8 +3141,8 @@ TEST(TileCompilerE2ETest, SoftmaxColumnBlocksPreserveOuterSlicesAndTail) {
         }) {
             const int     axis  = shape.size() == 4 ? 2 : 0;
             const int64_t outer = shape.size() == 4 ? 6 : 1, c = 16, inner = shape.back();
-            const auto    dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                                      ::spacemit::core::SpineDType::kFloat32;
+            const auto    dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 :
+                                                                      ::spacemit::core::dtype::kFloat32;
             const auto    input = test_helpers::BufferToFloat(
                 test_helpers::PatternBuffer(::spacemit::core::ShapeSize(shape), dtype), dtype);
             std::vector<float> expected(input.size());
@@ -3209,8 +3181,8 @@ void CheckYoloDecodeWholeOperator(bool concat_input) {
     // batch and worker tails without requiring a detector-sized fixture.
     constexpr int64_t n = 2, g = 4, x = 4, c = 3, f = 7;
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         const auto build = [&] {
             return BuildYoloDecodeBlock(precision, concat_input);
         };
@@ -3240,7 +3212,7 @@ void CheckYoloDecodeWholeOperator(bool concat_input) {
         // this oracle. Keep the test independent of that legacy reuse path and
         // preserve rounding at each original operator's output boundary.
         const auto narrow        = [&](float value) {
-            return dtype == ::spacemit::core::SpineDType::kFloat16 ? Ort::Float16_t(value).ToFloat() : value;
+            return dtype == ::spacemit::core::dtype::kFloat16 ? Ort::Float16_t(value).ToFloat() : value;
         };
         const auto values = [&](const char * name) {
             return test_helpers::BufferToFloat(payloads.at(name), dtype);
@@ -3399,9 +3371,9 @@ void CheckYoloDecodeWholeOperator(bool concat_input) {
             // The descriptor types and the call-site helpers have exactly one
             // definition -- the shared runtime context header -- so the
             // generated header includes it and the sources declare none of it.
-            EXPECT_NE(unit.header.find("#include \"spine_compiler_runtime_context.h\""), std::string::npos);
-            for (const auto * definition : { "enum class SpineDType :", "struct SpineMemref {", "SpineTemp(T&& value)",
-                                             "MakeSpineUnaryConfig(spe_unary_op op" }) {
+            EXPECT_NE(unit.header.find("#include \"spacemit_epc_core.h\""), std::string::npos);
+            for (const auto * definition :
+                 { "struct DLTensor {", "SpineTemp(T&& value)", "MakeSpineUnaryConfig(spe_unary_op op" }) {
                 EXPECT_EQ(source.find(definition), std::string::npos) << "redefined: " << definition;
             }
             // Both entry points are declared once, called once, and only inside
@@ -3465,8 +3437,8 @@ void CheckYoloDecodeRestoredTranspose(int64_t branches) {
     constexpr int64_t          n = 2, g = 4, x = 4, c = 3, f = 7;
     const std::vector<int64_t> widths = branches == 1 ? std::vector<int64_t>{ f } : std::vector<int64_t>{ 3, 2, 2 };
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         // Both graphs take the same initializer payloads, so the comparison does
         // not depend on which values these are -- only on the layouts differing.
         test_helpers::InitializerData payloads = BuildYoloDecodeShapeData();
@@ -3483,7 +3455,7 @@ void CheckYoloDecodeRestoredTranspose(int64_t branches) {
 
         // The branch inputs hold their slice of the raw in the rank-four NHWC
         // order the restore transpose reads: [N, 1, W_i, C].
-        const auto          element = dtype == ::spacemit::core::SpineDType::kFloat16 ? 2 : 4;
+        const auto          element = dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
         std::vector<size_t> prefix(widths.size(), 0);
         for (size_t i = 1; i < widths.size(); ++i) {
             prefix[i] = prefix[i - 1] + static_cast<size_t>(widths[i - 1]);
@@ -3627,29 +3599,29 @@ TEST(TileCompilerE2EUnaryConfigTest, QuantizedSitesAskForTheTableImplementation)
 }
 
 TEST(TileCompilerE2EUnaryConfigTest, QuantizedClipKeepsRealBoundsSeparateFromEncodingSlots) {
-    using DType = ::spacemit::core::SpineDType;
+    using DType = DLDataType;
     SpineGraphTestBuilder builder("quantized_clip_config");
-    builder.AddInput("x", { 2, 19 }, DType::kInt8);
+    builder.AddInput("x", { 2, 19 }, ::spacemit::core::dtype::kInt8);
     for (const auto * name : { "xs", "ys", "minimum", "maximum" }) {
-        builder.AddInitializer(name, { 1 }, DType::kFloat32);
+        builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kFloat32);
     }
     for (const auto * name : { "xz", "yz" }) {
-        builder.AddInitializer(name, { 1 }, DType::kInt8);
+        builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt8);
     }
-    builder.AddTensor("decoded", { 2, 19 }, DType::kFloat32);
-    builder.AddTensor("clipped", { 2, 19 }, DType::kFloat32);
-    builder.AddOutput("y", { 2, 19 }, DType::kInt8);
+    builder.AddTensor("decoded", { 2, 19 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("clipped", { 2, 19 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 19 }, ::spacemit::core::dtype::kInt8);
     builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
     builder.AddNode("clip", "Clip", { "decoded", "minimum", "maximum" }, { "clipped" });
     builder.AddNode("encode", "QuantizeLinear", { "clipped", "ys", "yz" }, { "y" });
     auto                          graph = builder.Build();
     test_helpers::InitializerData data{
-        { "xs", EncodeRealValues({ .5f }, DType::kFloat32) },
-        { "ys", EncodeRealValues({ 1.f }, DType::kFloat32) },
+        { "xs", EncodeRealValues({ .5f }, ::spacemit::core::dtype::kFloat32) },
+        { "ys", EncodeRealValues({ 1.f }, ::spacemit::core::dtype::kFloat32) },
         { "xz", { static_cast<uint8_t>(int8_t{ -2 }) } },
         { "yz", { 3 } },
-        { "minimum", EncodeRealValues({ -.5f }, DType::kFloat32) },
-        { "maximum", EncodeRealValues({ 1.5f }, DType::kFloat32) }
+        { "minimum", EncodeRealValues({ -.5f }, ::spacemit::core::dtype::kFloat32) },
+        { "maximum", EncodeRealValues({ 1.5f }, ::spacemit::core::dtype::kFloat32) }
     };
     auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
@@ -3724,7 +3696,7 @@ TEST(TileCompilerE2ECompileThreadsTest, CompileFanoutDoesNotChangeTheCompiledRes
 
 TEST(TileCompilerE2EViewTest, RedirectedSectionsPreserveTailsAndOverlappingReaders) {
     const auto         precision    = ModelPrecision::kF16;
-    const auto         dtype        = ::spacemit::core::SpineDType::kFloat16;
+    const auto         dtype        = ::spacemit::core::dtype::kFloat16;
     const auto         x_bytes      = test_helpers::PatternBuffer(12 * 21, dtype, -0.7f, -0.2f);
     const auto         prefix_bytes = test_helpers::PatternBuffer(12 * 5, dtype, 0.1f, 0.4f);
     const auto         x            = test_helpers::BufferToFloat(x_bytes, dtype);
@@ -3777,7 +3749,7 @@ TEST(TileCompilerE2EViewTest, RedirectedSectionsPreserveTailsAndOverlappingReade
 TEST(TileCompilerE2EViewTest, SoftmaxReadsRedirectedOuterRows) {
     const auto         precision    = ModelPrecision::kF16;
     const auto         scenario     = SectionViewCase::kSoftmaxReader;
-    const auto         dtype        = ::spacemit::core::SpineDType::kFloat16;
+    const auto         dtype        = ::spacemit::core::dtype::kFloat16;
     const auto         x_bytes      = test_helpers::PatternBuffer(12 * 21, dtype, -0.7f, 0.5f);
     const auto         prefix_bytes = test_helpers::PatternBuffer(12 * 5, dtype, 0.1f, 0.4f);
     const auto         x            = test_helpers::BufferToFloat(x_bytes, dtype);
@@ -3810,7 +3782,7 @@ TEST(TileCompilerE2EViewTest, SoftmaxReadsRedirectedOuterRows) {
 TEST(TileCompilerE2EViewTest, SoftmaxIgnoresSingletonInnerStrides) {
     const auto                           precision = ModelPrecision::kF16;
     const auto                           scenario  = SectionViewCase::kSoftmaxSingletonReader;
-    const auto                           dtype     = ::spacemit::core::SpineDType::kFloat16;
+    const auto                           dtype     = ::spacemit::core::dtype::kFloat16;
     const test_helpers::ScopedDumpPrefix dump("section_alias_softmax_singleton");
     E2EModelRunner                       runner(BuildViewBlock(precision, scenario), precision, true, 1, dump.Path(),
                                                 BuildViewBlockInitializerData(precision, scenario),
@@ -3826,7 +3798,7 @@ TEST(TileCompilerE2EViewTest, SoftmaxIgnoresSingletonInnerStrides) {
 TEST(TileCompilerE2EViewTest, TanhReadsRedirectedSectionRows) {
     const auto         precision    = ModelPrecision::kF16;
     const auto         scenario     = SectionViewCase::kTanhReader;
-    const auto         dtype        = ::spacemit::core::SpineDType::kFloat16;
+    const auto         dtype        = ::spacemit::core::dtype::kFloat16;
     const auto         x_bytes      = test_helpers::PatternBuffer(12 * 21, dtype, -0.7f, -0.2f);
     const auto         prefix_bytes = test_helpers::PatternBuffer(12 * 5, dtype, 0.1f, 0.4f);
     const auto         x            = test_helpers::BufferToFloat(x_bytes, dtype);
@@ -3854,8 +3826,8 @@ TEST(TileCompilerE2EViewTest, TanhReadsRedirectedSectionRows) {
 
 TEST(TileCompilerE2EViewTest, ExternalBuffersAnchorSplitConcatAndStridedReshape) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
-        const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                               ::spacemit::core::SpineDType::kFloat32;
+        const auto dtype =
+            precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
         for (auto variant : { ViewCase::kOutputConcat, ViewCase::kMixedOutputConcat, ViewCase::kSplitReshape,
                               ViewCase::kSplitConcat, ViewCase::kBatchGap }) {
             const auto name = "BufferViews_" + std::to_string(static_cast<int>(precision)) + "_" +
@@ -3967,8 +3939,8 @@ TEST(TileCompilerE2EInputWindowTest, ConvPoolStemPreservesItsNativeOutputBoundar
             reference.Predict();
             const auto expected = reference.OutputFloats();
             ASSERT_EQ(reference.OutputDtype(), precision == ModelPrecision::kQdqInt8 ?
-                                                   ::spacemit::core::SpineDType::kInt8 :
-                                                   ::spacemit::core::SpineDType::kFloat16);
+                                                   ::spacemit::core::dtype::kInt8 :
+                                                   ::spacemit::core::dtype::kFloat16);
             if (precision == ModelPrecision::kQdqInt8) {
                 const auto [minimum, maximum] = std::minmax_element(expected.begin(), expected.end());
                 ASSERT_LT(*minimum, 0.f) << "native signed codes must not be read as uint8 or dequantized";

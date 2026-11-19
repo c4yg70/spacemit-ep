@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 // Whole-operator Attention, using the same prepared ABI and worker grid as EPC.
+#include "spacemit_ep_core.h"
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -19,21 +20,19 @@
 #include <string>
 #include <vector>
 
+#include "spacemit_epc_core.h"
 #include "spert.hpp"
-#include "spine_compiler_runtime_context.h"
 
 // Contrib declarations are also emitted inline by the tile compiler.
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 int32_t AttentionPrepare(SpineCompilerRuntimeContext *,
                          int64_t,
-                         const SpineMemref *,
+                         const DLTensor *,
                          int64_t,
-                         const SpineMemref *,
+                         const DLTensor *,
                          int64_t,
                          const char *);
-void    AttentionForward(spert::Context *, void *, SpineMemref *, int64_t, SpineMemref *, int64_t);
+void    AttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator
 
 namespace {
@@ -61,9 +60,8 @@ void Release(int64_t, void * pointer, int64_t) noexcept {
 template <typename T> class Fixture {
   public:
     explicit Fixture(Shape shape, uint32_t workers) : spec(shape), shape_{ shape.batch, shape.sequence, shape.hidden } {
-        const int64_t     count = spec.batch * spec.sequence * spec.hidden;
-        constexpr int64_t bytes = sizeof(T);
-        strides_                = { spec.sequence * spec.hidden * bytes, spec.hidden * bytes, bytes };
+        const int64_t count = spec.batch * spec.sequence * spec.hidden;
+        strides_            = { spec.sequence * spec.hidden, spec.hidden, 1 };
         for (int operand = 0; operand < 4; ++operand) {
             data_[operand].resize(count);
             if (operand < 3) {
@@ -96,9 +94,9 @@ template <typename T> class Fixture {
             throw std::runtime_error("AttentionPrepare rejected benchmark metadata");
         }
         for (int operand = 0; operand < 3; ++operand) {
-            inputs[operand].base = data_[operand].data();
+            inputs[operand].data = data_[operand].data();
         }
-        output.base = data_[3].data();
+        output.data = data_[3].data();
         Reference(static_cast<T>(scale));
     }
 
@@ -125,14 +123,14 @@ template <typename T> class Fixture {
         return {};
     }
 
-    const Shape                spec;
-    std::array<SpineMemref, 3> inputs;
-    SpineMemref                output;
+    const Shape             spec;
+    std::array<DLTensor, 3> inputs;
+    DLTensor                output;
 
   private:
-    SpineMemref Descriptor(void * base) const {
-        return { base, shape_.data(), strides_.data(), 3, sizeof(T) == 2 ? SpineDType::kFloat16 : SpineDType::kFloat32,
-                 0 };
+    DLTensor Descriptor(void * base) const {
+        const auto dtype = sizeof(T) == 2 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        return ::spacemit::core::MakeTensor(base, dtype, shape_.size(), shape_.data(), strides_.data());
     }
 
     void Reference(T scale) {

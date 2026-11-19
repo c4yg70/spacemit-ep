@@ -9,24 +9,24 @@ OptimizedGraph ResizeGraph(int rank, const std::string & mode, bool qdq, bool ro
     input.front() = output.front() = 2;
     input.back() = output.back() = 35;
     SpineGraphTestBuilder builder("optimizer_resize");
-    const auto            dtype = qdq ? SpineDType::kInt8 : SpineDType::kFloat32;
+    const auto            dtype = qdq ? core::dtype::kInt8 : core::dtype::kFloat32;
     builder.AddInput("x", input, dtype);
     builder.AddOutput("y", output, dtype);
-    builder.AddInitializer("scales", { rank + 2 }, SpineDType::kFloat32);
+    builder.AddInitializer("scales", { rank + 2 }, core::dtype::kFloat32);
     std::vector<float> scales(rank + 2, 2);
     scales.front() = scales.back() = 1;
     InitializerData data{
         { "scales", Bytes(scales) }
     };
     if (roi) {
-        builder.AddInitializer("roi", { 2 * (rank + 2) }, SpineDType::kFloat32);
+        builder.AddInitializer("roi", { 2 * (rank + 2) }, core::dtype::kFloat32);
         data.emplace("roi", Bytes<float>(std::vector<float>(2 * (rank + 2), 0.f)));
     }
     if (qdq) {
-        builder.AddTensor("decoded", input, SpineDType::kFloat32);
-        builder.AddTensor("resized", output, SpineDType::kFloat32);
-        builder.AddInitializer("scale", {}, SpineDType::kFloat32);
-        builder.AddInitializer("zero", {}, SpineDType::kInt8);
+        builder.AddTensor("decoded", input, core::dtype::kFloat32);
+        builder.AddTensor("resized", output, core::dtype::kFloat32);
+        builder.AddInitializer("scale", {}, core::dtype::kFloat32);
+        builder.AddInitializer("zero", {}, core::dtype::kInt8);
         data.emplace("scale", Bytes<float>({ .125f }));
         data.emplace("zero", Bytes<int8_t>({ 3 }));
         builder.AddNode("decode", "DequantizeLinear", { "x", "scale", "zero" }, { "decoded" });

@@ -7,7 +7,6 @@ namespace spacemit::test {
 // Shared source graph for frontend-contract and independent numeric SE tests.
 // Every internal activation is quantized so a floating-only match cannot pass.
 struct QuantizedSEGraph {
-    using D                                      = core::SpineDType;
     static constexpr int64_t               batch = 2, channels = 35, hidden = 9, spatial = 15;
     static constexpr float                 input_scale = .0625f, gate_scale = 1.f / 256, output_scale = .03125f;
     static constexpr int8_t                input_zero = 7, gate_zero = -128, output_zero = -3;
@@ -27,37 +26,38 @@ struct QuantizedSEGraph {
         onnxruntime::spacemit::SpineGraphTestBuilder builder("quantized_se");
         const core::SpineDims                        feature{ batch, 3, 5, channels }, pooled{ batch, 1, 1, channels },
             reduced{ batch, 1, 1, hidden };
-        auto constant = [&](const std::string & name, D type, const core::SpineDims & shape, const auto & values) {
+        auto constant = [&](const std::string & name, DLDataType type, const core::SpineDims & shape,
+                            const auto & values) {
             builder.AddInitializer(name, shape, type);
             auto & bytes = data[name];
             bytes.resize(values.size() * sizeof(values[0]));
             std::memcpy(bytes.data(), values.data(), bytes.size());
         };
         auto encoding = [&](const std::string & name, float scale, int8_t zero) {
-            constant(name + "s", D::kFloat32, { 1 }, std::vector<float>{ scale });
-            constant(name + "z", D::kInt8, { 1 }, std::vector<int8_t>{ zero });
+            constant(name + "s", core::dtype::kFloat32, { 1 }, std::vector<float>{ scale });
+            constant(name + "z", core::dtype::kInt8, { 1 }, std::vector<int8_t>{ zero });
         };
         encoding("x", input_scale, input_zero);
         encoding("a", .125f, -5);
         encoding("relu", .125f, -128);
         encoding("gate", gate_scale, gate_zero);
         encoding("y", output_scale, output_zero);
-        builder.AddInput("x", feature, D::kInt8);
-        builder.AddOutput("y", feature, D::kInt8);
+        builder.AddInput("x", feature, core::dtype::kInt8);
+        builder.AddOutput("y", feature, core::dtype::kInt8);
         auto dq = [&](const std::string & in, const std::string & out, const core::SpineDims & shape,
                       const std::string & enc) {
-            builder.AddTensor(out, shape, D::kFloat32);
+            builder.AddTensor(out, shape, core::dtype::kFloat32);
             builder.AddNode(out, "DequantizeLinear", { in, enc + "s", enc + "z" }, { out });
         };
         auto qdq = [&](const std::string & in, const core::SpineDims & shape, const std::string & enc) {
-            builder.AddTensor(in + "q", shape, D::kInt8);
+            builder.AddTensor(in + "q", shape, core::dtype::kInt8);
             builder.AddNode(in + "q", "QuantizeLinear", { in, enc + "s", enc + "z" }, { in + "q" });
             dq(in + "q", in + "dq", shape, enc);
             return in + "dq";
         };
         dq("x", "xdq", feature, "x");
         dq("x", "residual", feature, "x");
-        builder.AddTensor("pool", pooled, D::kFloat32);
+        builder.AddTensor("pool", pooled, core::dtype::kFloat32);
         auto & pool = builder.AddNode("pool", mean ? "ReduceMean" : "GlobalAveragePool", { "xdq" }, { "pool" });
         if (mean) {
             pool.AddAttribute("axes", core::SpineDims{ 1, 2 });
@@ -84,15 +84,15 @@ struct QuantizedSEGraph {
                 b[i]  = (i * 7 + 1) % 31 - 15;
             }
             const auto suffix = std::to_string(stage), wn = "w" + suffix, bn = "b" + suffix;
-            constant(wn, D::kInt8, { m, k, 1, 1 }, w);
-            constant(wn + "s", D::kFloat32, { m }, ws);
-            constant(wn + "z", D::kInt8, { m }, std::vector<int8_t>(m, stage ? 0 : w0_zero));
-            constant(bn, D::kInt32, { m }, b);
-            constant(bn + "s", D::kFloat32, { m }, bs);
-            constant(bn + "z", D::kInt32, { m }, std::vector<int32_t>(m, 0));
+            constant(wn, core::dtype::kInt8, { m, k, 1, 1 }, w);
+            constant(wn + "s", core::dtype::kFloat32, { m }, ws);
+            constant(wn + "z", core::dtype::kInt8, { m }, std::vector<int8_t>(m, stage ? 0 : w0_zero));
+            constant(bn, core::dtype::kInt32, { m }, b);
+            constant(bn + "s", core::dtype::kFloat32, { m }, bs);
+            constant(bn + "z", core::dtype::kInt32, { m }, std::vector<int32_t>(m, 0));
             for (const auto & name : { wn, bn }) {
                 const auto dims = name == wn ? core::SpineDims{ m, k, 1, 1 } : core::SpineDims{ m };
-                builder.AddTensor(name + "dq", dims, D::kFloat32);
+                builder.AddTensor(name + "dq", dims, core::dtype::kFloat32);
                 builder.AddNode(name + "dq", "DequantizeLinear", { name, name + "s", name + "z" }, { name + "dq" })
                     .AddAttribute("axis", 0);
             }
@@ -103,10 +103,10 @@ struct QuantizedSEGraph {
                 for (int64_t i = 0; i < m; ++i) {
                     values[i] = b[i] * bs[i];
                 }
-                constant(bias, D::kFloat32, { m }, values);
+                constant(bias, core::dtype::kFloat32, { m }, values);
             }
             const auto out = "fc" + suffix;
-            builder.AddTensor(out, { batch, 1, 1, m }, D::kFloat32);
+            builder.AddTensor(out, { batch, 1, 1, m }, core::dtype::kFloat32);
             auto & conv     = builder.AddNode(out, "Conv", { in, wn + "dq", bias }, { out });
             conv.OpDomain() = framework::kMSInternalNHWCDomain;
             conv.AddAttribute("kernel_shape", core::SpineDims{ 1, 1 });
@@ -115,9 +115,9 @@ struct QuantizedSEGraph {
         const auto  first        = fc(0, qdq("pool", pooled, "a"));
         std::string hidden_input = first;
         if (!encoded_relu) {
-            builder.AddTensor("act0", reduced, D::kFloat32);
+            builder.AddTensor("act0", reduced, core::dtype::kFloat32);
             if (swish) {
-                builder.AddTensor("sigmoid0", reduced, D::kFloat32);
+                builder.AddTensor("sigmoid0", reduced, core::dtype::kFloat32);
                 builder.AddNode("sigmoid0", "Sigmoid", { first }, { "sigmoid0" });
                 builder.AddNode("act0", "Mul", { first, "sigmoid0" }, { "act0" });
             } else {
@@ -126,9 +126,9 @@ struct QuantizedSEGraph {
             hidden_input = qdq("act0", reduced, "a");
         }
         const auto second = fc(1, hidden_input);
-        builder.AddTensor("gate", pooled, D::kFloat32);
+        builder.AddTensor("gate", pooled, core::dtype::kFloat32);
         builder.AddNode("gate", "Sigmoid", { second }, { "gate" });
-        builder.AddTensor("scaled", feature, D::kFloat32);
+        builder.AddTensor("scaled", feature, core::dtype::kFloat32);
         builder.AddNode("scaled", "Mul", { qdq("gate", pooled, "gate"), "residual" }, { "scaled" });
         builder.AddNode("y", "QuantizeLinear", { "scaled", "ys", "yz" }, { "y" });
         if (observed) {

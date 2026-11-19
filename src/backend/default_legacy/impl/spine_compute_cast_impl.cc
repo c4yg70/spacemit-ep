@@ -10,8 +10,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineCastImpl::operator()(SpineComputeContext *       context,
                                SpineOperatorPackedTensor * input_tensors,
                                int64_t                     input_tensor_size,
@@ -37,79 +35,79 @@ void SpineCastImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor
     auto & in_tensor_pkg  = operator_impl->GetInputTensor(0);
     auto & out_tensor_pkg = operator_impl->GetOutputTensor(0);
 
-    auto input_type  = in_tensor_pkg.tensor->tensor_info.data_type;
-    auto output_type = out_tensor_pkg.tensor->tensor_info.data_type;
+    auto input_type  = in_tensor_pkg.tensor->tensor_info.dtype;
+    auto output_type = out_tensor_pkg.tensor->tensor_info.dtype;
 
-    input_byte_size  = ::spacemit::core::SpineDTypeToBytes(input_type);
-    output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    input_byte_size  = ::spacemit::core::DTypeBytes(input_type);
+    output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
-    switch (input_type) {
-        case SpineDType::kFloat32:
-            if (output_type == SpineDType::kFloat16) {
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+            if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(float), typeid(_spe_fp16_));
-            } else if (output_type == SpineDType::kInt32) {
+            } else if (output_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(float), typeid(int32_t));
-            } else if (output_type == SpineDType::kInt64) {
+            } else if (output_type == core::dtype::kInt64) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(float), typeid(int64_t));
             }
             break;
-        case SpineDType::kFloat16:
-            if (output_type == SpineDType::kFloat32) {
+        case core::DTypeKey(core::dtype::kFloat16):
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(_spe_fp16_), typeid(float));
-            } else if (output_type == SpineDType::kInt32) {
+            } else if (output_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(_spe_fp16_), typeid(int32_t));
-            } else if (output_type == SpineDType::kInt64) {
+            } else if (output_type == core::dtype::kInt64) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(_spe_fp16_), typeid(int64_t));
             }
             break;
-        case SpineDType::kUInt8:
-            if (output_type == SpineDType::kFloat32) {
+        case core::DTypeKey(core::dtype::kUInt8):
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(uint8_t), typeid(float));
-            } else if (output_type == SpineDType::kFloat16) {
+            } else if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(uint8_t), typeid(_spe_fp16_));
-            } else if (output_type == SpineDType::kInt32) {
+            } else if (output_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(uint8_t), typeid(int32_t));
-            } else if (output_type == SpineDType::kInt64) {
+            } else if (output_type == core::dtype::kInt64) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(uint8_t), typeid(int64_t));
             }
             break;
-        case SpineDType::kInt32:
-            if (output_type == SpineDType::kFloat32) {
+        case core::DTypeKey(core::dtype::kInt32):
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int32_t), typeid(float));
-            } else if (output_type == SpineDType::kFloat16) {
+            } else if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int32_t), typeid(_spe_fp16_));
-            } else if (output_type == SpineDType::kInt64) {
+            } else if (output_type == core::dtype::kInt64) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int32_t), typeid(int64_t));
-            } else if (output_type == SpineDType::kUInt8) {
+            } else if (output_type == core::dtype::kUInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int32_t), typeid(uint8_t));
             }
             break;
-        case SpineDType::kInt64:
-            if (output_type == SpineDType::kFloat32) {
+        case core::DTypeKey(core::dtype::kInt64):
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int64_t), typeid(float));
-            } else if (output_type == SpineDType::kFloat16) {
+            } else if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int64_t), typeid(_spe_fp16_));
-            } else if (output_type == SpineDType::kInt32) {
+            } else if (output_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int64_t), typeid(int32_t));
-            } else if (output_type == SpineDType::kUInt8) {
+            } else if (output_type == core::dtype::kUInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_cast_function(core_info_u64, typeid(int64_t), typeid(uint8_t));
             }
@@ -119,7 +117,7 @@ void SpineCastImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor
     }
 
     SPINE_EXPECT(kernel_function, "can not find kernel function for cast, in: {}, out: {}",
-                 ::spacemit::core::SpineDTypeToString(input_type), ::spacemit::core::SpineDTypeToString(output_type));
+                 ::spacemit::core::DTypeName(input_type), ::spacemit::core::DTypeName(output_type));
 }
 
 void SpineCastImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {

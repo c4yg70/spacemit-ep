@@ -24,12 +24,10 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test_helpers {
 
-using DataType = SpineDType;
-using Dims     = SpineDims;
+using Dims = SpineDims;
 
 // ---------------------------------------------------------------------------
 // QDQ helpers (layout-agnostic — no data_format attribute)
@@ -40,10 +38,10 @@ using Dims     = SpineDims;
 /// and `<name>_q` (i8) / `<name>_dq` (f32) tensors. Returns the dequantized
 /// (f32) tensor name.
 inline std::string AddActivationQdq(SpineGraphTestBuilder & builder, const std::string & name, Dims shape) {
-    builder.AddInitializer(name + "_scale", { 1 }, DataType::kFloat32);
-    builder.AddInitializer(name + "_zp", { 1 }, DataType::kInt8);
-    builder.AddTensor(name + "_q", shape, DataType::kInt8);
-    builder.AddTensor(name + "_dq", shape, DataType::kFloat32);
+    builder.AddInitializer(name + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer(name + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor(name + "_q", shape, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor(name + "_dq", shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("q_" + name, "QuantizeLinear", { name, name + "_scale", name + "_zp" }, { name + "_q" });
     builder.AddNode("dq_" + name, "DequantizeLinear", { name + "_q", name + "_scale", name + "_zp" }, { name + "_dq" });
     return name + "_dq";
@@ -58,8 +56,8 @@ inline std::string AddActivationQdq(SpineGraphTestBuilder & builder,
                                     Dims                    shape,
                                     const std::string &     scale_name,
                                     const std::string &     zp_name) {
-    builder.AddTensor(name + "_q", shape, DataType::kInt8);
-    builder.AddTensor(name + "_dq", shape, DataType::kFloat32);
+    builder.AddTensor(name + "_q", shape, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor(name + "_dq", shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("q_" + name, "QuantizeLinear", { name, scale_name, zp_name }, { name + "_q" });
     builder.AddNode("dq_" + name, "DequantizeLinear", { name + "_q", scale_name, zp_name }, { name + "_dq" });
     return name + "_dq";
@@ -73,10 +71,10 @@ inline std::string AddWeightDequantize(SpineGraphTestBuilder & builder,
                                        const std::string &     name,
                                        Dims                    weight_dims,
                                        Dims                    scale_dims) {
-    builder.AddInitializer(name + "_q", weight_dims, DataType::kInt8);
-    builder.AddInitializer(name + "_scale", scale_dims, DataType::kFloat32);
-    builder.AddInitializer(name + "_zp", scale_dims, DataType::kInt8);
-    builder.AddTensor(name + "_dq", weight_dims, DataType::kFloat32);
+    builder.AddInitializer(name + "_q", weight_dims, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer(name + "_scale", scale_dims, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer(name + "_zp", scale_dims, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor(name + "_dq", weight_dims, ::spacemit::core::dtype::kFloat32);
     auto & dq = builder.AddNode("dq_" + name, "DequantizeLinear", { name + "_q", name + "_scale", name + "_zp" },
                                 { name + "_dq" });
     // Logical ONNX weights are [OC, IC/group, KH, KW] (or [N, K]

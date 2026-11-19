@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 
 namespace pir::static_tensor {
@@ -30,13 +31,13 @@ inline bool Private(Value v, const std::vector<Value> * outputs) {
 
 inline bool Integers(Value value, const QuantizationContext * constants, Dims * result) {
     if (!value) return false;
+    if (auto values = ::paddle::dialect::ReadAssignValueIntegers(value)) {
+        *result = std::move(*values);
+        return true;
+    }
     const auto dtype = ValueDtype(value);
     const auto dims = ValueDims(value);
     if (dims.size() != 1 || dims[0] <= 0 || (!dtype.isa<Int64Type>() && !dtype.isa<Int32Type>())) return false;
-    if (IsNamed(value.defining_op(), "pd_op.full_int_array")) {
-        *result = IntArrayAttr(value.defining_op(), "value");
-        return result->size() == static_cast<size_t>(dims[0]);
-    }
     if (!constants || !constants->IsInitializer(value)) return false;
     const auto * bytes = constants->Find(value);
     const size_t width = dtype.isa<Int64Type>() ? 8 : 4;

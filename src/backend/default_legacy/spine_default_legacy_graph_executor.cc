@@ -9,7 +9,6 @@
 
 namespace spacemit::operators {
 using core::SpineDims;
-using core::SpineDType;
 using framework::SpineNode;
 using framework::SpineTensor;
 
@@ -101,10 +100,10 @@ void SpineDefaultLegacyGraphExecutor::Compile() {
         for (const auto & binding : GetRuntimeInputs()) {
             const auto & name  = ordered_inputs_[binding.index];
             const auto & bound = *binding.tensor;
-            if (!bound.present) {
+            if (!bound.IsPresent()) {
                 continue;
             }
-            auto       info   = bound.tensor_info;
+            auto       info   = bound.Info();
             const bool scalar = info.shape.empty();
             if (scalar) {
                 info.shape = { 1 };
@@ -113,7 +112,7 @@ void SpineDefaultLegacyGraphExecutor::Compile() {
             data.SetScalar(scalar);
             inputs.emplace(name, data);
             if (initialized_ && Contains(inputs_, name)) {
-                SPINE_EXPECT(inputs_.at(name).tensor_info.data_type == info.data_type, "input dtype changed");
+                SPINE_EXPECT(inputs_.at(name).tensor_info.dtype == info.dtype, "input dtype changed");
                 inputs_.at(name).tensor_info = info;
                 inputs_.at(name).SetBufferRaw(data.GetBufferRaw(), data.GetBufferRawSize());
             }
@@ -202,7 +201,7 @@ absl::Status SpineDefaultLegacyGraphExecutor::Predict() {
     for (const auto & name : ordered_outputs_) {
         auto *     tensor      = outputs_.at(name);
         auto &     destination = Output(name);
-        const auto size        = destination.tensor_info.GetMemSize();
+        const auto size        = destination.Info().GetMemSize();
         if (size && tensor->GetBufferRaw() != destination.GetBufferRaw()) {
             SPINE_EXPECT(tensor->GetBufferRaw(), "DefaultLegacy output {} has no storage", name);
             spe_memcpy(destination.GetBufferRaw(), tensor->GetBufferRaw(), static_cast<size_t>(size));
@@ -359,7 +358,8 @@ void SpineDefaultLegacyGraphExecutor::AddKernels() {
                 SPINE_EXPECT(output_tensor_pkg_0.tensor->tensor_info.shape.size() > 0,
                              "output tensor shape must be >= 0");
 
-                SPINE_EXPECT(output_tensor_pkg_0.tensor->tensor_info.numel >= 0, "output tensor numel must be >= 0");
+                SPINE_EXPECT(output_tensor_pkg_0.tensor->tensor_info.ElementCount() >= 0,
+                             "output tensor numel must be >= 0");
 
                 // ── Track 2 hook: Check for plugin dispatch overlays (AddDispatch) ──
                 {
@@ -455,13 +455,14 @@ void SpineDefaultLegacyGraphExecutor::AllocateOnnxTensorData(OnnxTensorData & te
         // TODO DEBUG INFO
         return;
     }
-    const auto       data_type      = tensor_memory.tensor_info.data_type;
-    size_t           byte_stride    = ::spacemit::core::SpineDTypeToBytes(data_type);
+    const auto       data_type      = tensor_memory.tensor_info.dtype;
+    size_t           byte_stride    = ::spacemit::core::DTypeBytes(data_type);
     constexpr size_t align_bytes    = size_t{ SPINE_CACHE_LINE };
     size_t           mc_align_bytes = size_t{ 4 };
 
-    size_t buffer_size = ::spacemit::utils::ceil_align(tensor_memory.tensor_info.numel * byte_stride, align_bytes);
-    buffer_size        = std::max<size_t>(buffer_size, align_bytes);  // ensure at least align_bytes byte allocated
+    size_t buffer_size =
+        ::spacemit::utils::ceil_align(tensor_memory.tensor_info.ElementCount() * byte_stride, align_bytes);
+    buffer_size = std::max<size_t>(buffer_size, align_bytes);  // ensure at least align_bytes byte allocated
     size_t packed_buffer_size = 0;
 
     if (tensor_memory.IsPackedLayout()) {
@@ -632,7 +633,7 @@ void SpineDefaultLegacyGraphExecutor::SetMemory(SpineTensor &          tensor,
                                                 void *                 buffer) {
     auto & memory_name = tensor.Name();
     if (!tensor_info.shape.empty()) {
-        tensor.SetRuntimeMeta(tensor_info.shape, tensor_info.data_type);
+        tensor.SetRuntimeMeta(tensor_info.shape, tensor_info.dtype);
     }
 
     if (Contains(intermediates_, memory_name)) {
@@ -641,8 +642,8 @@ void SpineDefaultLegacyGraphExecutor::SetMemory(SpineTensor &          tensor,
             intermediate_tensor.tensor_info = tensor_info;
         } else {
             auto & existing = intermediates_.at(memory_name);
-            if (existing.tensor_info.data_type == tensor_info.data_type &&
-                existing.tensor_info.shape == tensor_info.shape && existing.tensor_info.numel == tensor_info.numel) {
+            if (existing.tensor_info.dtype == tensor_info.dtype && existing.tensor_info.shape == tensor_info.shape &&
+                existing.tensor_info.ElementCount() == tensor_info.ElementCount()) {
                 // An operator may register unchanged metadata again.
                 return;
             }
@@ -710,7 +711,7 @@ void SpineDefaultLegacyGraphExecutor::CompileInputs(
         }
         if (shape_inputs_.count(tensor_name)) {
             const auto & metadata = *binding.tensor;
-            const auto   bytes    = static_cast<size_t>(metadata.tensor_info.GetMemSize());
+            const auto   bytes    = static_cast<size_t>(metadata.Info().GetMemSize());
             key += std::to_string(bytes) + ":";
             if (bytes) {
                 key.append(static_cast<const char *>(metadata.GetBufferRaw()), bytes);

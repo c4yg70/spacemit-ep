@@ -10,9 +10,9 @@ class SplitItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const std::vector<TensorSpec> & outputs,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const std::vector<SpineTensorInfo> & outputs,
+                                                    const NativeKernelOptions &          options) override {
         return CreateSplitDispatch(*this, inputs, outputs, options);
     }
 };

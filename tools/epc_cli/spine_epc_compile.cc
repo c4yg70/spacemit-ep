@@ -58,25 +58,25 @@ void Check(const OrtApi * api, OrtStatus * status, const std::string & what) {
     SPINE_THROW_EX("{}: {}", what, message);
 }
 
-size_t OrtElementSize(ONNXTensorElementDataType type) {
+DLDataType OrtEpcDType(ONNXTensorElementDataType type) {
     switch (type) {
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
-            return 4;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-            return 2;
+            return core::dtype::kFloat16;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+            return core::dtype::kFloat32;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
-            return 8;
+            return core::dtype::kFloat64;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-            return 1;
+            return core::dtype::kUInt8;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+            return core::dtype::kInt8;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+            return core::dtype::kInt16;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
+            return core::dtype::kInt32;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+            return core::dtype::kInt64;
         default:
             SPINE_THROW_EX("unsupported session input element type {}", static_cast<int>(type));
     }
@@ -348,25 +348,15 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
         Check(ort_api, ort_api->GetDimensions(tensor_info, shape.data(), rank), "cannot read dimensions");
         ort_api->ReleaseTypeInfo(type_info);
 
-        int64_t elements = 1;
-        for (const int64_t dim : shape) {
-            if (dim <= 0) {
-                SPINE_THROW_EX(
-                    "input {} ('{}') has a non-static dimension; the EPC format requires a fully static model", i,
-                    input_names.back());
-            }
-            elements *= dim;
-        }
-        // The manifest describes rank >= 1 tensors; a rank-0 input has no shape
-        // to write down, so it is rejected here rather than producing a bundle
-        // the loader would refuse.
-        if (shape.empty()) {
-            SPINE_THROW_EX("input {} ('{}') is a rank-0 scalar, which the EPC format does not describe", i,
+        const auto view  = core::MakeTensor(nullptr, OrtEpcDType(element_type), shape.size(), shape.data());
+        const auto bytes = EpcCompactTensorBytes(view);
+        if (!bytes) {
+            SPINE_THROW_EX("input {} ('{}') requires positive static dimensions and an addressable byte size", i,
                            input_names.back());
         }
         input_shapes.push_back(shape);
         input_types.push_back(element_type);
-        input_buffers.emplace_back(static_cast<size_t>(elements) * OrtElementSize(element_type), 0);
+        input_buffers.emplace_back(bytes, 0);
     }
 
     std::vector<OrtValue *> input_values(input_count, nullptr);

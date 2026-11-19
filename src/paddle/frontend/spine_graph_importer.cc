@@ -40,44 +40,61 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineTensor;
 
-::pir::Type SpineDTypeToPirType(::spacemit::core::SpineDType dtype, ::pir::IrContext * ctx) {
-    switch (dtype) {
-        case ::spacemit::core::SpineDType::kFloat32:
+::pir::Type DTypeToPirType(DLDataType dtype, ::pir::IrContext * ctx) {
+    switch (::spacemit::core::DTypeKey(dtype)) {
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kFloat32):
             return ::pir::Float32Type::get(ctx);
-        case ::spacemit::core::SpineDType::kFloat64:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kFloat64):
             return ::pir::Float64Type::get(ctx);
-        case ::spacemit::core::SpineDType::kFloat16:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kFloat16):
             return ::pir::Float16Type::get(ctx);
-        case ::spacemit::core::SpineDType::kInt32:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt32):
             return ::pir::Int32Type::get(ctx);
-        case ::spacemit::core::SpineDType::kInt8:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt8):
             return ::pir::Int8Type::get(ctx);
-        case ::spacemit::core::SpineDType::kUInt8:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt8):
             return ::pir::UInt8Type::get(ctx);
-        case ::spacemit::core::SpineDType::kInt16:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt16):
             return ::pir::Int16Type::get(ctx);
-        case ::spacemit::core::SpineDType::kInt64:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt64):
             return ::pir::Int64Type::get(ctx);
-        case ::spacemit::core::SpineDType::kBool:
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kBool):
             return ::pir::BoolType::get(ctx);
         default:
             throw std::invalid_argument("SpineGraphImporter: unsupported data type " +
-                                        std::to_string(static_cast<int>(dtype)));
+                                        ::spacemit::core::DTypeName(dtype));
     }
 }
 
-::spacemit::core::SpineDType PirTypeToSpineDType(::pir::Type dtype) {
-    using ::spacemit::core::SpineDType;
-    if (dtype.isa<::pir::Float32Type>()) return SpineDType::kFloat32;
-    if (dtype.isa<::pir::Float64Type>()) return SpineDType::kFloat64;
-    if (dtype.isa<::pir::Float16Type>()) return SpineDType::kFloat16;
-    if (dtype.isa<::pir::Int32Type>()) return SpineDType::kInt32;
-    if (dtype.isa<::pir::Int8Type>()) return SpineDType::kInt8;
-    if (dtype.isa<::pir::UInt8Type>()) return SpineDType::kUInt8;
-    if (dtype.isa<::pir::Int16Type>()) return SpineDType::kInt16;
-    if (dtype.isa<::pir::Int64Type>()) return SpineDType::kInt64;
-    if (dtype.isa<::pir::BoolType>()) return SpineDType::kBool;
-    throw std::invalid_argument("Unsupported PIR element type for SpineDType");
+DLDataType PirTypeToDType(::pir::Type dtype) {
+    if (dtype.isa<::pir::Float32Type>()) {
+        return ::spacemit::core::dtype::kFloat32;
+    }
+    if (dtype.isa<::pir::Float64Type>()) {
+        return ::spacemit::core::dtype::kFloat64;
+    }
+    if (dtype.isa<::pir::Float16Type>()) {
+        return ::spacemit::core::dtype::kFloat16;
+    }
+    if (dtype.isa<::pir::Int32Type>()) {
+        return ::spacemit::core::dtype::kInt32;
+    }
+    if (dtype.isa<::pir::Int8Type>()) {
+        return ::spacemit::core::dtype::kInt8;
+    }
+    if (dtype.isa<::pir::UInt8Type>()) {
+        return ::spacemit::core::dtype::kUInt8;
+    }
+    if (dtype.isa<::pir::Int16Type>()) {
+        return ::spacemit::core::dtype::kInt16;
+    }
+    if (dtype.isa<::pir::Int64Type>()) {
+        return ::spacemit::core::dtype::kInt64;
+    }
+    if (dtype.isa<::pir::BoolType>()) {
+        return ::spacemit::core::dtype::kBool;
+    }
+    throw std::invalid_argument("Unsupported PIR element type for DLDataType");
 }
 
 namespace {
@@ -181,12 +198,9 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "QuantizeLinear",                     "pd_op.quantize_linear"         },
         { "DequantizeLinear",                   "pd_op.dequantize_linear"       },
         { "DynamicQuantizeLinear",              "pd_op.dynamic_quantize_linear" },
-        { "DynamicQuantizeMatMul",              "pd_op.dynamic_quantize_matmul" },
-        { "MatMulInteger",                      "pd_op.matmul_integer"          },
         // Custom
         { "RotaryEmbedding",                    "pd_op.rotary_embedding"        },
         { "Attention",                          "pd_op.attention"               },
-        { "MultiHeadMatMul",                    "pd_op.multi_head_matmul"       },
         { "spacemit_functions.WindowPartition", "pd_op.window_partition"        },
         { "spacemit_functions.WindowReverse",   "pd_op.window_reverse"          },
         { "spacemit_functions.YoloDecode",      "pd_op.yolo_decode"             },
@@ -196,7 +210,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
 
 ::pir::DenseTensorType ConvertTensorType(const ::spacemit::framework::SpineTensor & tensor, ::pir::IrContext * ctx,
                                        bool preserve_logical_scalar) {
-    ::pir::Type    elem_type = SpineDTypeToPirType(tensor.Type(), ctx);
+    ::pir::Type  elem_type      = DTypeToPirType(tensor.Type(), ctx);
     const auto * declared_shape = tensor.GetShape();
     const auto dims = ::common::make_ddim(preserve_logical_scalar && declared_shape && declared_shape->dim_size() == 0
                                             ? std::vector<int64_t>{} : tensor.Dim());
@@ -312,8 +326,8 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
     if (op_type == "DynamicQuantizeLinear") {
         if (!onnxruntime::spacemit::ResolveDynamicQuantizeLinear(node))
             SPINE_THROW_INVALID_ARGUMENT("Unsupported DynamicQuantizeLinear schema");
-        attrs["dtype"] = paddle::dialect::DataTypeAttribute::get(ctx,
-            node.Output(0).Type() == ::spacemit::core::SpineDType::kInt8 ? phi::DataType::INT8 : phi::DataType::UINT8);
+        attrs["dtype"] = paddle::dialect::DataTypeAttribute::get(
+            ctx, node.Output(0).Type() == ::spacemit::core::dtype::kInt8 ? phi::DataType::INT8 : phi::DataType::UINT8);
     }
     // ONNX HardSigmoid spells the parameters alpha/beta, while pd_op uses
     // slope/offset. Materialize the ONNX defaults as well: generic PIR ops do
@@ -366,7 +380,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         if (node.OutputCount() != 1U || node.OutputPtr(0) == nullptr) {
             throw std::invalid_argument("SpineGraphImporter: Cast must have exactly one typed output");
         }
-        const ::pir::Type output_dtype = SpineDTypeToPirType(node.Output(0).Type(), ctx);
+        const ::pir::Type output_dtype = DTypeToPirType(node.Output(0).Type(), ctx);
         attrs["dtype"] =
             paddle::dialect::DataTypeAttribute::get(ctx, paddle::dialect::TransToPhiDataType(output_dtype));
         attrs.erase("to");
@@ -560,7 +574,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
                                       int64_t axis, SpineGraphImportOptions options) {
     const auto * bytes = imported->quantization_context.Find(indices);
     const auto index_shape = onnxruntime::spacemit::OnnxLogicalShape(node.Input(1));
-    const size_t width = node.Input(1).Type() == ::spacemit::core::SpineDType::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
+    const size_t width = node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
     int64_t count = 1;
     for (const auto extent : index_shape) {
         if (extent <= 0 || extent > std::numeric_limits<int64_t>::max() / count) {
@@ -881,7 +895,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
 
     if (node.OpType() == "Resize") {
         SPINE_EXPECT(operands.size() == 3 && operands[0] && operands[2] &&
-                         node.Input(2).Type() == ::spacemit::core::SpineDType::kFloat32 &&
+                         node.Input(2).Type() == ::spacemit::core::dtype::kFloat32 &&
                          imported->quantization_context.IsInitializer(operands[2]),
                      "Resize requires a constant channels-last scales input");
         const auto scales = imported->quantization_context.Read(operands[2]);
@@ -945,8 +959,8 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
     }
 
     if (scalar_view && node.Output(0).Dim().empty()) {
-        result_types[0] = ::pir::DenseTensorType::get(ctx, SpineDTypeToPirType(node.Output(0).Type(), ctx),
-                                                      ::common::make_ddim({1}));
+        result_types[0] =
+            ::pir::DenseTensorType::get(ctx, DTypeToPirType(node.Output(0).Type(), ctx), ::common::make_ddim({ 1 }));
     }
 
     if (pd_op_name == "pd_op.quantize_linear" || pd_op_name == "pd_op.dequantize_linear") {

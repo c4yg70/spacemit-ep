@@ -22,7 +22,7 @@ TEST_P(OperatorQuantizeLinear, RoundsBeforeZeroPointAndSaturatesThroughExecutor)
     const int64_t             channels        = scalar ? 1 : shape[axis];
     const int64_t             channel_stride  = scalar ? 1 : core::ShapeSize(shape.begin() + axis + 1, shape.end());
     const Dims                encoding_shape  = scalar ? Dims{} : Dims{ channels };
-    const bool                unsigned_output = test.output == DType::kUInt8;
+    const bool                unsigned_output = test.output == core::dtype::kUInt8;
     const double              minimum = unsigned_output ? 0 : -128, maximum = unsigned_output ? 255 : 127;
     std::vector<double>       scales(channels), zeros(channels);
     const std::vector<double> scale_pattern{ .125, .25, .5, 1 };
@@ -51,7 +51,8 @@ TEST_P(OperatorQuantizeLinear, RoundsBeforeZeroPointAndSaturatesThroughExecutor)
     TensorMap    initializers;
     builder.AddInput("x", shape, test.input);
     builder.AddOutput("y", shape, test.output);
-    const auto scale_dtype = test.input == DType::kFloat16 && scalar ? DType::kFloat16 : DType::kFloat32;
+    const auto scale_dtype =
+        test.input == core::dtype::kFloat16 && scalar ? core::dtype::kFloat16 : core::dtype::kFloat32;
     AddInitializer(builder, initializers, "scale", scale_dtype, encoding_shape, scales);
     AddInitializer(builder, initializers, "zero", test.output, encoding_shape, zeros);
     auto & quantize = builder.AddNode("quantize", "QuantizeLinear", { "x", "scale", "zero" }, { "y" });
@@ -78,25 +79,25 @@ TEST(OperatorQuantizeLinearPrecision, DividesInDeclaredTypeBeforeRoundingEvenAft
     const Dims shape{ 2, 32, 67 };
     // The first value is half-divide 2.5 -> 2 but float-divide 2.50061 -> 3.
     // The second scale has an FP32 reciprocal/divide disagreement at -28.5.
-    for (const auto real : { DType::kFloat16, DType::kFloat32 }) {
+    for (const auto real : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
         for (const int precision : { 0, int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16),
                                      int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT) }) {
             for (const int version : { 19, 21, 23 }) {
                 // Before ONNX23, data and scale share a type and there is no precision override.
-                if (version < 23 && (real != DType::kFloat16 || precision != 0)) {
+                if (version < 23 && (real != core::dtype::kFloat16 || precision != 0)) {
                     continue;
                 }
                 for (const int producer : { 0, 1, 2 }) {  // standalone, Relu, Add
                     SCOPED_TRACE(::testing::Message()
-                                 << version << ":" << int(real) << ":" << precision << ":" << producer);
+                                 << version << ":" << core::DTypeName(real) << ":" << precision << ":" << producer);
                     const bool   half        = precision != ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
-                    const auto   scale_dtype = half ? DType::kFloat16 : DType::kFloat32;
+                    const auto   scale_dtype = half ? core::dtype::kFloat16 : core::dtype::kFloat32;
                     const double scale       = Values(MakeTensor(scale_dtype, {}, { half ? .1 : .912125289440155 }))[0];
                     GraphBuilder builder("quantize_division");
                     TensorMap    initializers, inputs;
-                    builder.AddOutput("y", shape, DType::kInt8);
+                    builder.AddOutput("y", shape, core::dtype::kInt8);
                     AddInitializer(builder, initializers, "ys", scale_dtype, {}, { scale });
-                    AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { 3 });
+                    AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { 3 });
                     std::string         value = "x";
                     std::vector<double> reference(core::ShapeSize(shape));
                     if (!producer) {
@@ -107,14 +108,14 @@ TEST(OperatorQuantizeLinearPrecision, DividesInDeclaredTypeBeforeRoundingEvenAft
                         inputs["x"] = MakeTensor(real, shape, reference);
                         reference   = Values(inputs["x"]);
                     } else {
-                        builder.AddInput("x", shape, DType::kInt8);
+                        builder.AddInput("x", shape, core::dtype::kInt8);
                         std::vector<double> codes(reference.size());
                         for (size_t i = 0; i < codes.size(); ++i) {
                             codes[i] = int(i % 19) - 9;
                         }
-                        inputs["x"] = MakeTensor(DType::kInt8, shape, codes);
+                        inputs["x"] = MakeTensor(core::dtype::kInt8, shape, codes);
                         AddInitializer(builder, initializers, "xs", real, {}, { .25 });
-                        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { 0 });
+                        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { 0 });
                         builder.AddTensor("decoded", shape, real);
                         builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
                         builder.AddTensor("real", shape, real);
@@ -135,8 +136,8 @@ TEST(OperatorQuantizeLinearPrecision, DividesInDeclaredTypeBeforeRoundingEvenAft
                     }
                     for (auto & x : reference) {
                         if (half) {
-                            x = Values(MakeTensor(DType::kFloat16, {}, { x }))[0];
-                            x = Values(MakeTensor(DType::kFloat16, {}, { x / scale }))[0];
+                            x = Values(MakeTensor(core::dtype::kFloat16, {}, { x }))[0];
+                            x = Values(MakeTensor(core::dtype::kFloat16, {}, { x / scale }))[0];
                         } else {
                             x = static_cast<float>(x) / static_cast<float>(scale);
                         }
@@ -146,7 +147,7 @@ TEST(OperatorQuantizeLinearPrecision, DividesInDeclaredTypeBeforeRoundingEvenAft
                                                   producer == 1 ? "unary_int8" :
                                                   producer == 2 ? "binary_int8" :
                                                                   "quantize");
-                    ExpectTensorNear(outputs.at("y"), DType::kInt8, shape, reference, 0);
+                    ExpectTensorNear(outputs.at("y"), core::dtype::kInt8, shape, reference, 0);
                 }
             }
         }
@@ -159,8 +160,8 @@ std::vector<QuantizeCase> QuantizeCases() {
              Dims{ 2, 32, 67 },
              Dims{ 4, 27, 31 }
     }) {
-        for (const auto input : { DType::kFloat32, DType::kFloat16 }) {
-            for (const auto output : { DType::kInt8, DType::kUInt8 }) {
+        for (const auto input : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+            for (const auto output : { core::dtype::kInt8, core::dtype::kUInt8 }) {
                 for (const auto axis : { -2, -1, 1 }) {
                     cases.push_back({ input, output, axis, shape });
                 }
@@ -175,8 +176,7 @@ INSTANTIATE_TEST_SUITE_P(Encodings,
                          ::testing::ValuesIn(QuantizeCases()),
                          [](const ::testing::TestParamInfo<QuantizeCase> & info) {
                              const auto & test = info.param;
-                             return core::SpineDTypeToString(test.input) + "_to_" +
-                                    core::SpineDTypeToString(test.output) + "_" +
+                             return core::DTypeName(test.input) + "_to_" + core::DTypeName(test.output) + "_" +
                                     (test.axis == -2 ? "PerTensor" :
                                      test.axis == -1 ? "LastAxis" :
                                                        "MiddleAxis") +

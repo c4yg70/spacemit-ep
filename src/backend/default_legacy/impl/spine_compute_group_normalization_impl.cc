@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 // ============================================================================
 // Reduce Kernel: compute partial sum and sum_sq per channel
 // Two-step approach: Step 1 does per-channel reduce (same as InstanceNorm),
@@ -379,9 +377,9 @@ void SpineGroupNormalizationImpl::Dispatch(SpineDefaultLegacyGraphExecutor & sub
     num_groups_ = op->GetNumGroups();
 
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
-    input_byte_size_ = ::spacemit::core::SpineDTypeToBytes(input_type);
+    input_byte_size_ = ::spacemit::core::DTypeBytes(input_type);
 
     // Determine whether scale/bias is per-channel or per-group
     auto &  scale_shape = operator_impl->GetInputTensor(1).tensor->tensor_info.shape;
@@ -391,18 +389,17 @@ void SpineGroupNormalizationImpl::Dispatch(SpineDefaultLegacyGraphExecutor & sub
     scale_per_channel_  = (scale_shape[0] == in_channel);
 
     // Set kernel functions based on data type
-    switch (input_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             reduce_kernel_ = group_normalization_reduce_kernel<float>;
             norm_kernel_   = group_normalization_norm_kernel<float>;
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             reduce_kernel_ = group_normalization_reduce_kernel<_spe_fp16_>;
             norm_kernel_   = group_normalization_norm_kernel<_spe_fp16_>;
             break;
         default:
-            SPINE_THROW_EX("Unsupported data type for GroupNormalization: ",
-                           ::spacemit::core::SpineDTypeToString(input_type));
+            SPINE_THROW_EX("Unsupported data type for GroupNormalization: ", ::spacemit::core::DTypeName(input_type));
     }
 
     SPINE_EXPECT(reduce_kernel_, "Failed to set reduce kernel function for GroupNormalization");
@@ -444,10 +441,10 @@ void SpineGroupNormalizationImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & s
 bool SpineGroupNormalizationImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                           SpineOperator *                   operator_impl) {
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
     // Support float32 and float16
-    return (input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16);
+    return (input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16);
 }
 
 }  // namespace spacemit::operators

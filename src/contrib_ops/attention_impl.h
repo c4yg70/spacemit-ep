@@ -23,13 +23,13 @@ struct AttentionKernels {
 };
 
 struct AttentionContext {
-    uint64_t                   version;
-    AttentionAttributes        attributes;
-    int64_t                    rank, batch, sequence, qk_dimension, value_dimension;
-    spacemit::core::SpineDType dtype;
-    int64_t                    shapes[4][4];
-    int64_t                  mask_count, mask_ranks[2], mask_shapes[2][4], mask_strides[2][4], broadcast_strides[2][4];
-    int64_t                  strides[4][4];
+    uint64_t            version;
+    AttentionAttributes attributes;
+    int64_t             rank, batch, sequence, qk_dimension, value_dimension;
+    DLDataType          dtype;
+    int64_t             shapes[4][4];
+    int64_t mask_count, mask_ranks[2], mask_shapes[2][4], mask_strides_bytes[2][4], broadcast_strides_bytes[2][4];
+    int64_t strides_bytes[4][4];
     const AttentionKernels * kernels;
 };
 
@@ -39,9 +39,9 @@ struct AttentionWorkspace {
     bool    overflow{};
 };
 
-const char *       ConfigureAttention(const spacemit::core::SpineMemref *,
+const char *       ConfigureAttention(const DLTensor *,
                                       int64_t,
-                                      const spacemit::core::SpineMemref *,
+                                      const DLTensor *,
                                       int64_t,
                                       const char *,
                                       bool,
@@ -53,9 +53,9 @@ const char *       ConfigureAttention(const spacemit::core::SpineMemref *,
 AttentionWorkspace PlanAttention(const AttentionContext &, int64_t row_limit, size_t budget = 0);
 size_t             AttentionWorkspaceBytes(const AttentionContext &);
 void               ExecuteAttention(const AttentionContext &,
-                                    spacemit::core::SpineMemref *,
+                                    const DLTensor *,
                                     int64_t,
-                                    spacemit::core::SpineMemref *,
+                                    const DLTensor *,
                                     int64_t,
                                     int64_t                 worker,
                                     int64_t                 workers,
@@ -64,17 +64,11 @@ void               ExecuteAttention(const AttentionContext &,
                                     bool                    swin);
 int32_t            PrepareAttention(SpineCompilerRuntimeContext *,
                                     int64_t,
-                                    const spacemit::core::SpineMemref *,
+                                    const DLTensor *,
                                     int64_t,
-                                    const spacemit::core::SpineMemref *,
+                                    const DLTensor *,
                                     int64_t,
                                     const char *,
                                     bool swin);
-void               ForwardAttention(spert::Context *,
-                                    void *,
-                                    spacemit::core::SpineMemref *,
-                                    int64_t,
-                                    spacemit::core::SpineMemref *,
-                                    int64_t,
-                                    bool swin);
+void ForwardAttention(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t, bool swin);
 }  // namespace mlir::speir::speoperator::detail

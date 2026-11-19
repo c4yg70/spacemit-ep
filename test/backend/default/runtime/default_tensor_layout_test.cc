@@ -7,13 +7,13 @@
 #include "backend/default/tensor_layout.h"
 #include "backend/spine_executor_factory.h"
 #include "core/memory.h"
+#include "spacemit_ep_core.h"
 #include "spine_arch_info.h"
 #include "spine_graph_test_builder.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::test::internal_layout {
 namespace {
-using D       = core::SpineDType;
 using Dims    = core::SpineDims;
 using Builder = onnxruntime::spacemit::SpineGraphTestBuilder;
 using Item    = operator_impl::OperatorItem;
@@ -22,13 +22,13 @@ using Item    = operator_impl::OperatorItem;
 // dispatch; resetting it models redispatch while the memref object stays put.
 class Buffer {
   public:
-    Buffer(D dtype, Dims shape, int64_t gap = 0) : dtype_(dtype), shape_(std::move(shape)) { Reset(gap); }
+    Buffer(DLDataType dtype, Dims shape, int64_t gap = 0) : dtype_(dtype), shape_(std::move(shape)) { Reset(gap); }
 
     Buffer(const Buffer &)             = delete;
     Buffer & operator=(const Buffer &) = delete;
 
     void Reset(int64_t gap) {
-        const auto bytes = core::SpineDTypeToBytes(dtype_);
+        const auto bytes = core::DTypeBytes(dtype_);
         strides_.resize(shape_.size());
         int64_t span = bytes;
         for (size_t axis = shape_.size(); axis-- > 0;) {
@@ -42,9 +42,11 @@ class Buffer {
                 logical_[Offset(i) + byte] = true;
             }
         }
-        view = {
-            storage_.data() + guard, shape_.data(), strides_.data(), static_cast<int64_t>(shape_.size()), dtype_, 0
-        };
+        strides_elements_.resize(strides_.size());
+        std::transform(strides_.begin(), strides_.end(), strides_elements_.begin(),
+                       [bytes](auto pitch) { return pitch / bytes; });
+        view =
+            core::MakeTensor(storage_.data() + guard, dtype_, shape_.size(), shape_.data(), strides_elements_.data());
     }
 
     void Reset(Dims shape, int64_t gap) {
@@ -56,29 +58,29 @@ class Buffer {
 
     const Dims & Shape() const { return shape_; }
 
-    D Type() const { return dtype_; }
+    DLDataType Type() const { return dtype_; }
 
     void Set(int64_t i, double value) {
-        switch (dtype_) {
-            case D::kFloat32:
+        switch (core::DTypeKey(dtype_)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 Store<float>(i, value);
                 break;
-            case D::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 Store<_spe_fp16_>(i, value);
                 break;
-            case D::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 Store<int8_t>(i, value);
                 break;
-            case D::kUInt8:
+            case core::DTypeKey(core::dtype::kUInt8):
                 Store<uint8_t>(i, value);
                 break;
-            case D::kInt16:
+            case core::DTypeKey(core::dtype::kInt16):
                 Store<int16_t>(i, value);
                 break;
-            case D::kInt32:
+            case core::DTypeKey(core::dtype::kInt32):
                 Store<int32_t>(i, value);
                 break;
-            case D::kInt64:
+            case core::DTypeKey(core::dtype::kInt64):
                 Store<int64_t>(i, value);
                 break;
             default:
@@ -87,20 +89,20 @@ class Buffer {
     }
 
     double Get(int64_t i) const {
-        switch (dtype_) {
-            case D::kFloat32:
+        switch (core::DTypeKey(dtype_)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 return Load<float>(i);
-            case D::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 return Load<_spe_fp16_>(i);
-            case D::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 return Load<int8_t>(i);
-            case D::kUInt8:
+            case core::DTypeKey(core::dtype::kUInt8):
                 return Load<uint8_t>(i);
-            case D::kInt16:
+            case core::DTypeKey(core::dtype::kInt16):
                 return Load<int16_t>(i);
-            case D::kInt32:
+            case core::DTypeKey(core::dtype::kInt32):
                 return Load<int32_t>(i);
-            case D::kInt64:
+            case core::DTypeKey(core::dtype::kInt64):
                 return Load<int64_t>(i);
             default:
                 SPINE_THROW_INVALID_ARGUMENT("unsupported internal-layout test dtype");
@@ -119,7 +121,7 @@ class Buffer {
 
     void ExpectUnchanged(const std::vector<uint8_t> & before) const { EXPECT_EQ(storage_, before); }
 
-    core::SpineMemref view{};
+    DLTensor view{};
 
   private:
     int64_t Offset(int64_t i) const {
@@ -144,8 +146,8 @@ class Buffer {
 
     static constexpr size_t  guard  = 64;
     static constexpr uint8_t poison = 0xa5;
-    D                        dtype_;
-    Dims                     shape_, strides_;
+    DLDataType               dtype_;
+    Dims                     shape_, strides_, strides_elements_;
     std::vector<uint8_t>     storage_;
     std::vector<bool>        logical_;
 };
@@ -210,23 +212,23 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileGraph(std::unique_ptr<fram
     for (const auto & [name, buffer] : initializers) {
         auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
         data->set_name(name);
-        switch (buffer->Type()) {
-            case D::kFloat32:
+        switch (core::DTypeKey(buffer->Type())) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
                 break;
-            case D::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
                 break;
-            case D::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
                 break;
-            case D::kUInt8:
+            case core::DTypeKey(core::dtype::kUInt8):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
                 break;
-            case D::kInt32:
+            case core::DTypeKey(core::dtype::kInt32):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
                 break;
-            case D::kInt64:
+            case core::DTypeKey(core::dtype::kInt64):
                 data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
                 break;
             default:
@@ -235,7 +237,7 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileGraph(std::unique_ptr<fram
         for (auto dim : buffer->Shape()) {
             data->add_dims(dim);
         }
-        data->set_raw_data(buffer->view.base, buffer->Count() * core::SpineDTypeToBytes(buffer->Type()));
+        data->set_raw_data(buffer->view.data, buffer->Count() * core::DTypeBytes(buffer->Type()));
         graph->AddInitializerData(std::move(data), true);
     }
     backend::SpineExecutorConfiguration config;
@@ -246,11 +248,11 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileGraph(std::unique_ptr<fram
     config.runtime.release = [](void *, void * data) {
         core::SpineMemoryFree(data);
     };
-    config.runtime.num_threads                      = 3;
-    const auto options                              = Options();
-    config.runtime.core_arch_info.value             = options.arch;
-    auto                                   executor = backend::CreateSpineGraphExecutor(std::move(graph), config);
-    std::vector<const core::SpineMemref *> bindings;
+    config.runtime.num_threads             = 3;
+    const auto options                     = Options();
+    config.runtime.core_arch_info.value    = options.arch;
+    auto                          executor = backend::CreateSpineGraphExecutor(std::move(graph), config);
+    std::vector<const DLTensor *> bindings;
     for (const auto & name : executor->GetOrderedInputs()) {
         const auto found = inputs.find(name);
         bindings.push_back(found == inputs.end() ? nullptr : &found->second->view);
@@ -260,23 +262,23 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileGraph(std::unique_ptr<fram
     return executor;
 }
 
-operator_impl::TensorSpec Spec(const core::SpineMemref * view) {
-    operator_impl::TensorSpec spec;
+operator_impl::SpineTensorInfo Spec(const DLTensor * view) {
     if (!view) {
-        return spec;
+        return {};
     }
-    spec.dtype = view->dtype;
-    if (view->rank) {
-        spec.shape.assign(view->shape, view->shape + view->rank);
-        if (view->strides) {
-            spec.strides.assign(view->strides, view->strides + view->rank);
-        }
+    core::SpineDims shape;
+    if (view->ndim) {
+        shape.assign(view->shape, view->shape + view->ndim);
+    }
+    operator_impl::SpineTensorInfo spec(view->dtype, std::move(shape));
+    if (view->strides) {
+        spec.element_strides.assign(view->strides, view->strides + view->ndim);
     }
     return spec;
 }
 
-std::vector<operator_impl::TensorSpec> Specs(const std::vector<core::SpineMemref *> & views) {
-    std::vector<operator_impl::TensorSpec> specs;
+std::vector<operator_impl::SpineTensorInfo> Specs(const std::vector<DLTensor *> & views) {
+    std::vector<operator_impl::SpineTensorInfo> specs;
     for (const auto * view : views) {
         specs.push_back(Spec(view));
     }
@@ -284,7 +286,7 @@ std::vector<operator_impl::TensorSpec> Specs(const std::vector<core::SpineMemref
 }
 
 void RunDispatch(operator_impl::ComputeDispatch &           dispatch,
-                 const std::vector<core::SpineMemref *> &   inputs,
+                 const std::vector<DLTensor *> &            inputs,
                  Buffer &                                   output,
                  const operator_impl::NativeKernelOptions & options) {
     struct Deleter {
@@ -295,8 +297,8 @@ void RunDispatch(operator_impl::ComputeDispatch &           dispatch,
     const auto                        bytes = dispatch.WorkspaceBytes();
     std::unique_ptr<uint8_t, Deleter> storage(static_cast<uint8_t *>(core::SpineMemoryAlloc(bytes + 2 * guard)));
     std::fill(storage.get(), storage.get() + bytes + 2 * guard, uint8_t(0xa5));
-    std::vector<core::SpineMemref *> outputs{ &output.view };
-    spert::Stream                    stream(spert::default_backend(), static_cast<uint32_t>(options.workers));
+    std::vector<DLTensor *> outputs{ &output.view };
+    spert::Stream           stream(spert::default_backend(), static_cast<uint32_t>(options.workers));
     auto future = stream.launch(spert::Grid(static_cast<uint32_t>(options.workers)), [&](spert::Context * context) {
         dispatch.Run(inputs, outputs, bytes ? storage.get() + guard : nullptr, context->program_id(0), options.workers,
                      context);
@@ -317,10 +319,10 @@ class CompactReference {
     void Check(int frame, std::initializer_list<Buffer *> outputs, double tolerance = -1) {
         size_t slot = 0;
         for (const auto * output : outputs) {
-            const double error = tolerance >= 0                ? tolerance :
-                                 output->Type() == D::kFloat32 ? .0001 :
-                                 output->Type() == D::kFloat16 ? .005 :
-                                                                 1.;
+            const double error = tolerance >= 0                          ? tolerance :
+                                 output->Type() == core::dtype::kFloat32 ? .0001 :
+                                 output->Type() == core::dtype::kFloat16 ? .005 :
+                                                                           1.;
             if (!frame) {
                 values_.emplace_back();
                 for (int64_t i = 0; i < output->Count(); ++i) {
@@ -342,16 +344,16 @@ class CompactReference {
 };
 
 TEST(RuntimeMemoryPlan, RetainedCapacityRemainsOwnedAfterASmallerPlan) {
-    core::SpineMemref                value{};
+    DLTensor                         value{};
     operator_impl::RuntimeMemoryPlan plan;
     plan.Plan({
         { &value, 128, 0, 1 }
     });
-    const auto * base = static_cast<const uint8_t *>(value.base);
+    const auto * base = static_cast<const uint8_t *>(value.data);
     plan.Plan({
         { &value, 1, 0, 1 }
     });
-    ASSERT_EQ(value.base, base);
+    ASSERT_EQ(value.data, base);
     // A future shape can reuse the retained tail; it must not become an
     // independently caller-owned buffer just because the active span shrank.
     EXPECT_TRUE(plan.Overlaps(base + 64, 1));
@@ -361,28 +363,28 @@ TEST(RuntimeMemoryPlan, RetainedCapacityRemainsOwnedAfterASmallerPlan) {
 
 TEST(DefaultTensorLayout, OuterPitchMustCoverThePhysicalInnerSpan) {
     const core::SpineDims shape{ 2, 3, 4 }, valid{ 80, 32, 4 }, overlap{ 64, 32, 4 };
-    EXPECT_EQ(operator_impl::TensorLayout(shape, D::kFloat32, valid.data()).span, 160);
-    EXPECT_THROW(operator_impl::TensorLayout(shape, D::kFloat32, overlap.data()), std::exception);
+    EXPECT_EQ(operator_impl::TensorLayout(shape, core::dtype::kFloat32, valid.data()).span, 160);
+    EXPECT_THROW(operator_impl::TensorLayout(shape, core::dtype::kFloat32, overlap.data()), std::exception);
     const core::SpineDims inner{ 96, 32, 8 }, zero{ 96, 0, 4 };
-    EXPECT_THROW(operator_impl::TensorLayout(shape, D::kFloat32, inner.data()), std::exception);
-    EXPECT_THROW(operator_impl::TensorLayout(shape, D::kFloat32, zero.data()), std::exception);
+    EXPECT_THROW(operator_impl::TensorLayout(shape, core::dtype::kFloat32, inner.data()), std::exception);
+    EXPECT_THROW(operator_impl::TensorLayout(shape, core::dtype::kFloat32, zero.data()), std::exception);
 }
 
 TEST(DefaultTensorLayout, SingletonAndEmptyAxesDoNotAddressUnusedPitches) {
     const core::SpineDims             shape{ 2, 3, 1 }, pitches{ 64, 16, -99 };
-    const operator_impl::TensorLayout layout(shape, D::kFloat32, pitches.data());
+    const operator_impl::TensorLayout layout(shape, core::dtype::kFloat32, pitches.data());
     EXPECT_EQ(layout.strides.back(), 4);
     EXPECT_EQ(layout.Offset(4), 80);
     const core::SpineDims empty{ INT64_MAX, 0, INT64_MAX }, unused{ -1, 0, -7 };
-    EXPECT_EQ(operator_impl::TensorLayout(empty, D::kFloat32, unused.data()).span, 0);
+    EXPECT_EQ(operator_impl::TensorLayout(empty, core::dtype::kFloat32, unused.data()).span, 0);
 }
 
 TEST(DefaultPhysicalViews, SqueezingSingletonChannelsCannotExposeAnInnerGap) {
     const core::SpineDims             shape{ 2, 3, 1 }, pitches{ 64, 16, 4 };
-    const operator_impl::TensorLayout source(shape, D::kFloat32, pitches.data());
+    const operator_impl::TensorLayout source(shape, core::dtype::kFloat32, pitches.data());
     operator_impl::TensorLayout       result;
-    EXPECT_FALSE(source.TryReshape({ 2, 3 }, D::kFloat32, result));
-    EXPECT_TRUE(source.TryReshape({ 2, 3, 1, 1 }, D::kFloat32, result));
+    EXPECT_FALSE(source.TryReshape({ 2, 3 }, core::dtype::kFloat32, result));
+    EXPECT_TRUE(source.TryReshape({ 2, 3, 1, 1 }, core::dtype::kFloat32, result));
     for (int64_t i = 0; i < source.count; ++i) {
         EXPECT_EQ(source.Offset(i), result.Offset(i));
     }
@@ -390,18 +392,18 @@ TEST(DefaultPhysicalViews, SqueezingSingletonChannelsCannotExposeAnInnerGap) {
 
 TEST(DefaultPhysicalViews, ReshapePreservesPhysicalChunksOrRequiresMaterialization) {
     const core::SpineDims             shape{ 2, 3, 4 }, pitches{ 128, 32, 4 };
-    const operator_impl::TensorLayout source(shape, D::kFloat32, pitches.data());
+    const operator_impl::TensorLayout source(shape, core::dtype::kFloat32, pitches.data());
     operator_impl::TensorLayout       result;
-    EXPECT_TRUE(source.TryReshape({ 2, 3, 2, 2 }, D::kFloat32, result));
-    EXPECT_FALSE(source.TryReshape({ 2, 12 }, D::kFloat32, result));
-    EXPECT_FALSE(source.SameMapping(operator_impl::TensorLayout(shape, D::kFloat32), D::kFloat32));
+    EXPECT_TRUE(source.TryReshape({ 2, 3, 2, 2 }, core::dtype::kFloat32, result));
+    EXPECT_FALSE(source.TryReshape({ 2, 12 }, core::dtype::kFloat32, result));
+    EXPECT_FALSE(source.SameMapping(operator_impl::TensorLayout(shape, core::dtype::kFloat32), core::dtype::kFloat32));
 }
 
 TEST(GraphBoundaryLayout, WholeGraphPortsRemainCompact) {
     onnxruntime::spacemit::SpineGraphTestBuilder builder("compact_default_boundary");
-    const core::SpineDims                        shape{ 2, 3, 4 }, pitches{ 96, 32, 4 };
-    builder.AddInput("x", shape, D::kFloat32);
-    builder.AddOutput("y", shape, D::kFloat32);
+    const core::SpineDims                        shape{ 2, 3, 4 }, pitches{ 24, 8, 1 };
+    builder.AddInput("x", shape, core::dtype::kFloat32);
+    builder.AddOutput("y", shape, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "x" }, { "y" });
     backend::SpineExecutorConfiguration config;
     config.kind             = backend::SpineImplBackendKind::kDefaultImpl;
@@ -416,12 +418,12 @@ TEST(GraphBoundaryLayout, WholeGraphPortsRemainCompact) {
     for (size_t i = 0; i < 24; ++i) {
         input[i] = static_cast<float>(static_cast<int>(i) - 12);
     }
-    core::SpineMemref x{ input.data(), shape.data(), pitches.data(), 3, D::kFloat32, 0 };
+    auto x = core::MakeTensor(input.data(), core::dtype::kFloat32, shape.size(), shape.data(), pitches.data());
     EXPECT_THROW(executor->BindInputs({ &x }), std::exception);
     x.strides = nullptr;
     executor->BindInputs({ &x });
     executor->Compile();
-    core::SpineMemref y{ output.data(), shape.data(), pitches.data(), 3, D::kFloat32, 0 };
+    auto y = core::MakeTensor(output.data(), core::dtype::kFloat32, shape.size(), shape.data(), pitches.data());
     EXPECT_THROW(executor->BindOutputs({ &y }), std::exception);
     y.strides = nullptr;
     executor->BindOutputs({ &y });
@@ -443,9 +445,9 @@ const Item & FindItem(const framework::SpineGraphExecutor & executor, const std:
 
 std::unique_ptr<framework::SpineGraphExecutor> CompileArenaBoundaryGraph(Buffer & x) {
     Builder builder("arena_boundary_ownership");
-    builder.AddInput("x", { 2, 4 }, D::kFloat32);
-    builder.AddTensor("a", { 2, 4 }, D::kFloat32);
-    builder.AddOutput("y", { 2, 4 }, D::kFloat32);
+    builder.AddInput("x", { 2, 4 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 2, 4 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 4 }, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "x" }, { "a" });
     builder.AddNode("neg", "Neg", { "a" }, { "y" });
     return CompileGraph(builder.Build(),
@@ -456,13 +458,13 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileArenaBoundaryGraph(Buffer 
 }
 
 TEST(DefaultTensorLayoutPlan, ExternalOutputCannotOverlapInternalArena) {
-    Buffer x(D::kFloat32, { 2, 4 }), y(D::kFloat32, { 2, 4 });
+    Buffer x(core::dtype::kFloat32, { 2, 4 }), y(core::dtype::kFloat32, { 2, 4 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i + 1);
     }
     auto executor = CompileArenaBoundaryGraph(x);
     auto alias    = y.view;
-    alias.base    = static_cast<uint8_t *>(FindItem(*executor, "pd_op.relu").GetOutput(0).base) + sizeof(float);
+    alias.data    = static_cast<uint8_t *>(FindItem(*executor, "pd_op.relu").GetOutput(0).data) + sizeof(float);
     executor->BindOutputs({ &alias });
     EXPECT_THROW(executor->Predict(), std::exception);
     executor->BindOutputs({ &y.view });
@@ -474,7 +476,7 @@ TEST(DefaultTensorLayoutPlan, ExternalOutputCannotOverlapInternalArena) {
 }
 
 TEST(DefaultTensorLayoutPlan, ExternalInputCannotOverlapAnInternalWrite) {
-    Buffer x(D::kFloat32, { 2, 4 }), y(D::kFloat32, { 2, 4 });
+    Buffer x(core::dtype::kFloat32, { 2, 4 }), y(core::dtype::kFloat32, { 2, 4 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i + 1);
     }
@@ -482,7 +484,7 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotOverlapAnInternalWrite) {
     executor->BindOutputs({ &y.view });
     ASSERT_TRUE(executor->Predict().ok());
     auto alias = x.view;
-    alias.base = static_cast<uint8_t *>(FindItem(*executor, "pd_op.relu").GetOutput(0).base) + sizeof(float);
+    alias.data = static_cast<uint8_t *>(FindItem(*executor, "pd_op.relu").GetOutput(0).data) + sizeof(float);
     executor->BindInputs({ &alias });
     EXPECT_THROW(executor->Predict(), std::exception);
     executor->BindInputs({ &x.view });
@@ -495,14 +497,15 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotOverlapAnInternalWrite) {
 
 TEST(DefaultTensorLayoutPlan, ExternalInputCannotBorrowPersistentPreparationStorage) {
     Builder builder("persistent_boundary_ownership");
-    builder.AddInput("x", { 2, 4 }, D::kFloat32);
-    builder.AddInitializer("a", { 2, 2 }, D::kFloat32);
-    builder.AddInitializer("b", { 2, 2 }, D::kFloat32);
-    builder.AddTensor("constant", { 2, 4 }, D::kFloat32);
-    builder.AddOutput("y", { 2, 4 }, D::kFloat32);
+    builder.AddInput("x", { 2, 4 }, core::dtype::kFloat32);
+    builder.AddInitializer("a", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("b", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddTensor("constant", { 2, 4 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 4 }, core::dtype::kFloat32);
     builder.AddNode("concat", "Concat", { "a", "b" }, { "constant" }).AddAttribute("axis", 1);
     builder.AddNode("add", "Add", { "x", "constant" }, { "y" });
-    Buffer x(D::kFloat32, { 2, 4 }), a(D::kFloat32, { 2, 2 }), b(D::kFloat32, { 2, 2 }), y(D::kFloat32, { 2, 4 });
+    Buffer x(core::dtype::kFloat32, { 2, 4 }), a(core::dtype::kFloat32, { 2, 2 }), b(core::dtype::kFloat32, { 2, 2 }),
+        y(core::dtype::kFloat32, { 2, 4 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i + 1);
     }
@@ -518,7 +521,7 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotBorrowPersistentPreparationStor
     const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
     ASSERT_GT(owner.PreparationOperatorCount(), 0u);
     auto alias = x.view;
-    alias.base = owner.PreparationOperatorAt(0).GetOutput(0).base;
+    alias.data = owner.PreparationOperatorAt(0).GetOutput(0).data;
     executor->BindInputs({ &alias });
     executor->BindOutputs({ &y.view });
     EXPECT_THROW(executor->Predict(), std::exception);
@@ -531,17 +534,17 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotBorrowPersistentPreparationStor
 
 TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) {
     Builder builder("split_channel_views");
-    builder.AddInput("x", { 2, 5 }, D::kFloat32);
-    builder.AddTensor("a", { 2, 2 }, D::kFloat32);
-    builder.AddTensor("b", { 2, 3 }, D::kFloat32);
-    builder.AddOutput("y", { 2, 2 }, D::kFloat32);
-    builder.AddOutput("z", { 2, 3 }, D::kFloat32);
+    builder.AddInput("x", { 2, 5 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddTensor("b", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddOutput("z", { 2, 3 }, core::dtype::kFloat32);
     auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
     split.AddAttribute("axis", -1);
     split.AddAttribute("split", Dims{ 2, 3 });
     builder.AddNode("relu", "Relu", { "a" }, { "y" });
     builder.AddNode("neg", "Neg", { "b" }, { "z" });
-    Buffer x(D::kFloat32, { 2, 5 }), y(D::kFloat32, { 2, 2 }), z(D::kFloat32, { 2, 3 });
+    Buffer x(core::dtype::kFloat32, { 2, 5 }), y(core::dtype::kFloat32, { 2, 2 }), z(core::dtype::kFloat32, { 2, 3 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i - 4);
     }
@@ -554,9 +557,9 @@ TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) 
     const auto before = x.Snapshot();
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item = FindItem(*executor, "pd_op.split");
-    EXPECT_EQ(item.GetOutput(0).base, x.view.base);
-    EXPECT_EQ(item.GetOutput(1).base, static_cast<uint8_t *>(x.view.base) + 2 * sizeof(float));
-    EXPECT_EQ(item.GetOutput(0).strides[0], 5 * sizeof(float));
+    EXPECT_EQ(item.GetOutput(0).data, x.view.data);
+    EXPECT_EQ(item.GetOutput(1).data, static_cast<uint8_t *>(x.view.data) + 2 * sizeof(float));
+    EXPECT_EQ(item.GetOutput(0).strides[0], 5);
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), std::max(0., x.Get(i / 2 * 5 + i % 2)));
     }
@@ -570,15 +573,15 @@ TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) 
 
 TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRows) {
     Builder builder("concat_direct_destinations");
-    builder.AddInput("a", { -1, 2 }, D::kFloat32);
-    builder.AddInput("b", { -1, 3 }, D::kFloat32);
-    builder.AddTensor("u", { -1, 2 }, D::kFloat32);
-    builder.AddTensor("v", { -1, 3 }, D::kFloat32);
-    builder.AddOutput("y", { -1, 5 }, D::kFloat32);
+    builder.AddInput("a", { -1, 2 }, core::dtype::kFloat32);
+    builder.AddInput("b", { -1, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("u", { -1, 2 }, core::dtype::kFloat32);
+    builder.AddTensor("v", { -1, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, 5 }, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "a" }, { "u" });
     builder.AddNode("neg", "Neg", { "b" }, { "v" });
     builder.AddNode("concat", "Concat", { "u", "v" }, { "y" }).AddAttribute("axis", -1);
-    Buffer       a(D::kFloat32, { 2, 2 }), b(D::kFloat32, { 2, 3 });
+    Buffer       a(core::dtype::kFloat32, { 2, 2 }), b(core::dtype::kFloat32, { 2, 3 });
     auto         executor = CompileGraph(builder.Build(),
                                          {
                                      { "a", &a },
@@ -588,7 +591,8 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
     const auto & item     = FindItem(*executor, "pd_op.concat");
     const auto * stable   = &item.GetInput(0);
     for (int64_t rows : { 2, 2, 3 }) {
-        Buffer x(D::kFloat32, { rows, 2 }), z(D::kFloat32, { rows, 3 }), y(D::kFloat32, { rows, 5 });
+        Buffer x(core::dtype::kFloat32, { rows, 2 }), z(core::dtype::kFloat32, { rows, 3 }),
+            y(core::dtype::kFloat32, { rows, 5 });
         for (int64_t i = 0; i < x.Count(); ++i) {
             x.Set(i, i - 2);
         }
@@ -600,9 +604,9 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
         executor->BindOutputs({ &y.view });
         ASSERT_TRUE(executor->Predict().ok());
         EXPECT_EQ(&item.GetInput(0), stable);
-        EXPECT_EQ(item.GetInput(0).base, y.view.base);
-        EXPECT_EQ(item.GetInput(1).base, static_cast<uint8_t *>(y.view.base) + 2 * sizeof(float));
-        EXPECT_EQ(item.GetInput(0).strides[0], 5 * sizeof(float));
+        EXPECT_EQ(item.GetInput(0).data, y.view.data);
+        EXPECT_EQ(item.GetInput(1).data, static_cast<uint8_t *>(y.view.data) + 2 * sizeof(float));
+        EXPECT_EQ(item.GetInput(0).strides[0], 5);
         for (int64_t r = 0; r < rows; ++r) {
             for (int64_t c = 0; c < 2; ++c) {
                 EXPECT_EQ(y.Get(r * 5 + c), std::max(0., x.Get(r * 2 + c)));
@@ -617,17 +621,17 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
 
 TEST(DefaultTensorLayoutPlan, BatchSplitUsesOffsetViews) {
     Builder builder("split_batch_views");
-    builder.AddInput("x", { 3, 4 }, D::kFloat32);
-    builder.AddTensor("a", { 1, 4 }, D::kFloat32);
-    builder.AddTensor("b", { 2, 4 }, D::kFloat32);
-    builder.AddOutput("y", { 1, 4 }, D::kFloat32);
-    builder.AddOutput("z", { 2, 4 }, D::kFloat32);
+    builder.AddInput("x", { 3, 4 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, 4 }, core::dtype::kFloat32);
+    builder.AddTensor("b", { 2, 4 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 4 }, core::dtype::kFloat32);
+    builder.AddOutput("z", { 2, 4 }, core::dtype::kFloat32);
     auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
     split.AddAttribute("axis", -2);
     split.AddAttribute("split", Dims{ 1, 2 });
     builder.AddNode("relu", "Relu", { "a" }, { "y" });
     builder.AddNode("neg", "Neg", { "b" }, { "z" });
-    Buffer x(D::kFloat32, { 3, 4 }), y(D::kFloat32, { 1, 4 }), z(D::kFloat32, { 2, 4 });
+    Buffer x(core::dtype::kFloat32, { 3, 4 }), y(core::dtype::kFloat32, { 1, 4 }), z(core::dtype::kFloat32, { 2, 4 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i - 3);
     }
@@ -639,8 +643,8 @@ TEST(DefaultTensorLayoutPlan, BatchSplitUsesOffsetViews) {
     executor->BindOutputs({ &y.view, &z.view });
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item = FindItem(*executor, "pd_op.split");
-    EXPECT_EQ(item.GetOutput(0).base, x.view.base);
-    EXPECT_EQ(item.GetOutput(1).base, static_cast<uint8_t *>(x.view.base) + 4 * sizeof(float));
+    EXPECT_EQ(item.GetOutput(0).data, x.view.data);
+    EXPECT_EQ(item.GetOutput(1).data, static_cast<uint8_t *>(x.view.data) + 4 * sizeof(float));
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), std::max(0., x.Get(i)));
     }
@@ -654,17 +658,17 @@ TEST(DefaultTensorLayoutPlan, ConcatSiblingReadWriteUsesLogicalRegionsRatherThan
         SCOPED_TRACE(copy);
 
         Builder builder("concat_sibling_dependency");
-        builder.AddInput("x", { 3, 3 }, D::kFloat32);
-        builder.AddTensor("a", { 3, 3 }, D::kFloat32);
-        builder.AddTensor("b", { 3, 3 }, D::kFloat32);
-        builder.AddOutput("y", { 3, 6 }, D::kFloat32);
+        builder.AddInput("x", { 3, 3 }, core::dtype::kFloat32);
+        builder.AddTensor("a", { 3, 3 }, core::dtype::kFloat32);
+        builder.AddTensor("b", { 3, 3 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 3, 6 }, core::dtype::kFloat32);
         builder.AddNode("relu", "Relu", { "x" }, { "a" });
         auto & consumer = builder.AddNode("consume", copy ? "ReduceMean" : "Neg", { "a" }, { "b" });
         if (copy) {
             consumer.AddAttribute("noop_with_empty_axes", 1);
         }
         builder.AddNode("concat", "Concat", { "a", "b" }, { "y" }).AddAttribute("axis", 1);
-        Buffer x(D::kFloat32, { 3, 3 }), y(D::kFloat32, { 3, 6 });
+        Buffer x(core::dtype::kFloat32, { 3, 3 }), y(core::dtype::kFloat32, { 3, 6 });
         for (int64_t i = 0; i < x.Count(); ++i) {
             x.Set(i, i - 3);
         }
@@ -676,8 +680,8 @@ TEST(DefaultTensorLayoutPlan, ConcatSiblingReadWriteUsesLogicalRegionsRatherThan
         executor->BindOutputs({ &y.view });
         ASSERT_TRUE(executor->Predict().ok());
         const auto & concat = FindItem(*executor, "pd_op.concat");
-        EXPECT_EQ(concat.GetInput(0).base, y.view.base);
-        EXPECT_EQ(concat.GetInput(1).base, static_cast<uint8_t *>(y.view.base) + 3 * sizeof(float));
+        EXPECT_EQ(concat.GetInput(0).data, y.view.data);
+        EXPECT_EQ(concat.GetInput(1).data, static_cast<uint8_t *>(y.view.data) + 3 * sizeof(float));
         for (int64_t r = 0; r < 3; ++r) {
             for (int64_t c = 0; c < 3; ++c) {
                 EXPECT_EQ(y.Get(r * 6 + c), std::max(0., x.Get(r * 3 + c)));
@@ -693,13 +697,13 @@ TEST(DefaultTensorLayoutPlan, CallerOwnedSplitOutputsKeepCopies) {
         Dims shape{ 2, 2, 2 }, part = shape;
         part[axis] = 1;
         Builder builder("split_copy_boundaries");
-        builder.AddInput("x", shape, D::kFloat32);
-        builder.AddOutput("a", part, D::kFloat32);
-        builder.AddOutput("b", part, D::kFloat32);
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("a", part, core::dtype::kFloat32);
+        builder.AddOutput("b", part, core::dtype::kFloat32);
         auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
         split.AddAttribute("axis", axis);
         split.AddAttribute("split", Dims{ 1, 1 });
-        Buffer x(D::kFloat32, shape), a(D::kFloat32, part), b(D::kFloat32, part);
+        Buffer x(core::dtype::kFloat32, shape), a(core::dtype::kFloat32, part), b(core::dtype::kFloat32, part);
         for (int64_t i = 0; i < x.Count(); ++i) {
             x.Set(i, i + 1);
         }
@@ -714,8 +718,8 @@ TEST(DefaultTensorLayoutPlan, CallerOwnedSplitOutputsKeepCopies) {
         // The shared frontend may already materialize output Copy operations;
         // their distinct caller destinations remain authoritative even if the
         // internal Split itself can share its source.
-        EXPECT_NE(item.GetOutput(0).base, a.view.base);
-        EXPECT_NE(item.GetOutput(1).base, b.view.base);
+        EXPECT_NE(item.GetOutput(0).data, a.view.data);
+        EXPECT_NE(item.GetOutput(1).data, b.view.data);
         const int64_t inner = axis == 0 ? 4 : axis == 1 ? 2 : 1;
         for (int64_t i = 0; i < a.Count(); ++i) {
             EXPECT_EQ(a.Get(i), x.Get(i / inner * 2 * inner + i % inner));
@@ -726,12 +730,12 @@ TEST(DefaultTensorLayoutPlan, CallerOwnedSplitOutputsKeepCopies) {
 
 TEST(DefaultTensorLayoutPlan, RepeatedInternalConcatOperandKeepsCopies) {
     Builder builder("concat_fixed_input");
-    builder.AddInput("x", { 2, 3 }, D::kFloat32);
-    builder.AddOutput("y", { 2, 6 }, D::kFloat32);
-    builder.AddTensor("u", { 2, 3 }, D::kFloat32);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 6 }, core::dtype::kFloat32);
+    builder.AddTensor("u", { 2, 3 }, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "x" }, { "u" });
     builder.AddNode("concat", "Concat", { "u", "u" }, { "y" }).AddAttribute("axis", -1);
-    Buffer x(D::kFloat32, { 2, 3 }), y(D::kFloat32, { 2, 6 });
+    Buffer x(core::dtype::kFloat32, { 2, 3 }), y(core::dtype::kFloat32, { 2, 6 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i + 1);
     }
@@ -743,8 +747,8 @@ TEST(DefaultTensorLayoutPlan, RepeatedInternalConcatOperandKeepsCopies) {
     executor->BindOutputs({ &y.view });
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item = FindItem(*executor, "pd_op.concat");
-    EXPECT_EQ(item.GetInput(0).base, item.GetInput(1).base);
-    EXPECT_NE(item.GetInput(0).base, y.view.base);
+    EXPECT_EQ(item.GetInput(0).data, item.GetInput(1).data);
+    EXPECT_NE(item.GetInput(0).data, y.view.data);
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), x.Get(i / 6 * 3 + i % 3));
     }
@@ -752,19 +756,19 @@ TEST(DefaultTensorLayoutPlan, RepeatedInternalConcatOperandKeepsCopies) {
 
 TEST(DefaultTensorLayoutPlan, SplitGroupLivesThroughLastSiblingReader) {
     Builder builder("split_lifetime_union");
-    builder.AddInput("x", { 3, 6 }, D::kFloat32);
-    builder.AddTensor("u", { 3, 6 }, D::kFloat32);
-    builder.AddTensor("a", { 3, 3 }, D::kFloat32);
-    builder.AddTensor("b", { 3, 3 }, D::kFloat32);
-    builder.AddTensor("n", { 3, 3 }, D::kFloat32);
-    builder.AddOutput("y", { 3, 3 }, D::kFloat32);
+    builder.AddInput("x", { 3, 6 }, core::dtype::kFloat32);
+    builder.AddTensor("u", { 3, 6 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 3, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("b", { 3, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("n", { 3, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 3, 3 }, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "x" }, { "u" });
     auto & split = builder.AddNode("split", "Split", { "u" }, { "a", "b" });
     split.AddAttribute("axis", -1);
     split.AddAttribute("split", Dims{ 3, 3 });
     builder.AddNode("neg", "Neg", { "a" }, { "n" });
     builder.AddNode("sub", "Sub", { "n", "b" }, { "y" });
-    Buffer x(D::kFloat32, { 3, 6 }), y(D::kFloat32, { 3, 3 });
+    Buffer x(core::dtype::kFloat32, { 3, 6 }), y(core::dtype::kFloat32, { 3, 3 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i - 4);
     }
@@ -776,7 +780,7 @@ TEST(DefaultTensorLayoutPlan, SplitGroupLivesThroughLastSiblingReader) {
     executor->BindOutputs({ &y.view });
     ASSERT_TRUE(executor->Predict().ok());
     const auto & split_item = FindItem(*executor, "pd_op.split");
-    EXPECT_EQ(split_item.GetInput(0).base, split_item.GetOutput(0).base);
+    EXPECT_EQ(split_item.GetInput(0).data, split_item.GetOutput(0).data);
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), -std::max(0., x.Get(i / 3 * 6 + i % 3)) - std::max(0., x.Get(i / 3 * 6 + 3 + i % 3)));
     }
@@ -784,15 +788,15 @@ TEST(DefaultTensorLayoutPlan, SplitGroupLivesThroughLastSiblingReader) {
 
 TEST(DefaultTensorLayoutPlan, InternalMiddleAxisSplitRetainsMaterializedStorage) {
     Builder builder("middle_axis_split");
-    builder.AddInput("x", { 2, 4, 3 }, D::kFloat32);
-    builder.AddTensor("a", { 2, 2, 3 }, D::kFloat32);
-    builder.AddTensor("b", { 2, 2, 3 }, D::kFloat32);
-    builder.AddOutput("y", { 2, 2, 3 }, D::kFloat32);
+    builder.AddInput("x", { 2, 4, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 2, 2, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("b", { 2, 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 2, 3 }, core::dtype::kFloat32);
     auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
     split.AddAttribute("axis", 1);
     split.AddAttribute("split", Dims{ 2, 2 });
     builder.AddNode("sub", "Sub", { "a", "b" }, { "y" });
-    Buffer x(D::kFloat32, { 2, 4, 3 }), y(D::kFloat32, { 2, 2, 3 });
+    Buffer x(core::dtype::kFloat32, { 2, 4, 3 }), y(core::dtype::kFloat32, { 2, 2, 3 });
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i);
     }
@@ -804,8 +808,8 @@ TEST(DefaultTensorLayoutPlan, InternalMiddleAxisSplitRetainsMaterializedStorage)
     executor->BindOutputs({ &y.view });
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item = FindItem(*executor, "pd_op.split");
-    EXPECT_NE(item.GetOutput(0).base, x.view.base);
-    EXPECT_EQ(item.GetOutput(0).strides[0], 6 * sizeof(float));
+    EXPECT_NE(item.GetOutput(0).data, x.view.data);
+    EXPECT_EQ(item.GetOutput(0).strides[0], 6);
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), -6);
     }
@@ -814,23 +818,23 @@ TEST(DefaultTensorLayoutPlan, InternalMiddleAxisSplitRetainsMaterializedStorage)
 TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
     const Dims whole{ 1, 1, 2, 6 }, half{ 1, 1, 2, 3 }, weights{ 3, 3, 1, 1 };
     Builder    builder("split_old_version_protection");
-    builder.AddInput("x", whole, D::kFloat32);
-    builder.AddInput("c", half, D::kInt8);
-    builder.AddInitializer("w", weights, D::kInt8);
-    builder.AddInitializer("bias", { 3 }, D::kFloat32);
-    builder.AddInitializer("s", {}, D::kFloat32);
-    builder.AddInitializer("z", {}, D::kInt8);
-    builder.AddTensor("u", whole, D::kInt8);
+    builder.AddInput("x", whole, core::dtype::kFloat32);
+    builder.AddInput("c", half, core::dtype::kInt8);
+    builder.AddInitializer("w", weights, core::dtype::kInt8);
+    builder.AddInitializer("bias", { 3 }, core::dtype::kFloat32);
+    builder.AddInitializer("s", {}, core::dtype::kFloat32);
+    builder.AddInitializer("z", {}, core::dtype::kInt8);
+    builder.AddTensor("u", whole, core::dtype::kInt8);
     for (const auto * name : { "a", "b", "cq" }) {
-        builder.AddTensor(name, half, D::kInt8);
+        builder.AddTensor(name, half, core::dtype::kInt8);
     }
     for (const auto * name : { "cd", "conv", "conv_decoded", "ad", "sum" }) {
-        builder.AddTensor(name, half, D::kFloat32);
+        builder.AddTensor(name, half, core::dtype::kFloat32);
     }
-    builder.AddTensor("wd", weights, D::kFloat32);
-    builder.AddTensor("ud", whole, D::kFloat32);
-    builder.AddOutput("y", half, D::kInt8);
-    builder.AddOutput("old", whole, D::kFloat32);
+    builder.AddTensor("wd", weights, core::dtype::kFloat32);
+    builder.AddTensor("ud", whole, core::dtype::kFloat32);
+    builder.AddOutput("y", half, core::dtype::kInt8);
+    builder.AddOutput("old", whole, core::dtype::kFloat32);
     builder.AddNode("quantize", "QuantizeLinear", { "x", "s", "z" }, { "u" });
     auto & split = builder.AddNode("split", "Split", { "u" }, { "a", "b" });
     split.AddAttribute("axis", -1);
@@ -847,8 +851,10 @@ TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
     builder.AddNode("yq", "QuantizeLinear", { "sum", "s", "z" }, { "y" });
     builder.AddNode("udq", "DequantizeLinear", { "u", "s", "z" }, { "ud" });
     builder.AddNode("old_reader", "Neg", { "ud" }, { "old" });
-    Buffer x(D::kFloat32, whole), c(D::kInt8, half), w(D::kInt8, weights), bias(D::kFloat32, { 3 });
-    Buffer scale(D::kFloat32, {}), zero(D::kInt8, {}), y(D::kInt8, half), old(D::kFloat32, whole);
+    Buffer x(core::dtype::kFloat32, whole), c(core::dtype::kInt8, half), w(core::dtype::kInt8, weights),
+        bias(core::dtype::kFloat32, { 3 });
+    Buffer scale(core::dtype::kFloat32, {}), zero(core::dtype::kInt8, {}), y(core::dtype::kInt8, half),
+        old(core::dtype::kFloat32, whole);
     for (int64_t i = 0; i < x.Count(); ++i) {
         x.Set(i, i + 1);
     }
@@ -863,13 +869,13 @@ TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
     }
     scale.Set(0, 1);
     zero.Set(0, 0);
-    auto                             executor = CompileGraph(builder.Build(),
-                                                             {
+    auto                          executor = CompileGraph(builder.Build(),
+                                                          {
                                      { "x", &x },
                                      { "c", &c }
     },
-                                                             { { "w", &w }, { "bias", &bias }, { "s", &scale }, { "z", &zero } });
-    std::vector<core::SpineMemref *> outputs;
+                                                          { { "w", &w }, { "bias", &bias }, { "s", &scale }, { "z", &zero } });
+    std::vector<const DLTensor *> outputs;
     for (const auto & name : executor->GetOrderedOutputs()) {
         outputs.push_back(name == "y" ? &y.view : &old.view);
     }
@@ -877,8 +883,8 @@ TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item  = FindItem(*executor, "pd_op.split");
     const auto & fused = FindItem(*executor, "pd_op.conv2d_im2col_mmt4d_with_binary");
-    EXPECT_EQ(fused.GetInput(9).base, fused.GetOutput(0).base);
-    EXPECT_NE(item.GetOutput(0).base, item.GetInput(0).base);
+    EXPECT_EQ(fused.GetInput(9).data, fused.GetOutput(0).data);
+    EXPECT_NE(item.GetOutput(0).data, item.GetInput(0).data);
     for (int64_t i = 0; i < old.Count(); ++i) {
         EXPECT_EQ(old.Get(i), -x.Get(i));
     }
@@ -899,13 +905,13 @@ int64_t BroadcastIndex(int64_t flat, const Dims & output, const Dims & input) {
 }
 
 TEST(DefaultInternalLayout, PitchedPointwiseChainKeepsCompactPortsAndIndependentReaders) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const Dims shape : {
                  Dims{ 2, 5, 7 },
                  Dims{ 2, 3, 5, 7 },
                  Dims{ 2, 2, 3, 5, 7 }
         }) {
-            SCOPED_TRACE(core::SpineDTypeToString(dtype));
+            SCOPED_TRACE(core::DTypeName(dtype));
             SCOPED_TRACE(shape.size());
             Dims rhs_shape(shape.size(), 1);
             rhs_shape[1] = shape[1];
@@ -967,19 +973,19 @@ TEST(DefaultInternalLayout, PitchedPointwiseChainKeepsCompactPortsAndIndependent
 
 TEST(DefaultInternalLayout, PitchedPerAxisQuantizeDequantizeKeepsSeparateStorageWidths) {
     const Dims shape{ 2, 5, 7 };
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
-        for (const auto integer : { D::kInt8, D::kUInt8 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const auto integer : { core::dtype::kInt8, core::dtype::kUInt8 }) {
             for (const int axis : { -1, 1 }) {
-                SCOPED_TRACE(core::SpineDTypeToString(dtype));
-                SCOPED_TRACE(core::SpineDTypeToString(integer));
+                SCOPED_TRACE(core::DTypeName(dtype));
+                SCOPED_TRACE(core::DTypeName(integer));
                 SCOPED_TRACE(axis);
                 const int64_t channels = shape[axis < 0 ? 2 : 1];
                 Buffer        input(dtype, shape), output(dtype, shape), x(dtype, shape, 2);
                 Buffer        q(integer, shape, 5), dq(dtype, shape, 11);
-                Buffer        scale(D::kFloat32, { channels }), zero(integer, { channels });
+                Buffer        scale(core::dtype::kFloat32, { channels }), zero(integer, { channels });
                 for (int64_t i = 0; i < channels; ++i) {
                     scale.Set(i, .125 * (1 << (i % 3)));
-                    zero.Set(i, integer == D::kUInt8 ? 127 : 3);
+                    zero.Set(i, integer == core::dtype::kUInt8 ? 127 : 3);
                 }
                 for (int64_t i = 0; i < input.Count(); ++i) {
                     input.Set(i, (i * 7 % 41 - 20) / 8.0);
@@ -989,7 +995,7 @@ TEST(DefaultInternalLayout, PitchedPerAxisQuantizeDequantizeKeepsSeparateStorage
                 builder.AddTensor("x", shape, dtype);
                 builder.AddTensor("q", shape, integer);
                 builder.AddTensor("dq", shape, dtype);
-                builder.AddInitializer("scale", { channels }, D::kFloat32);
+                builder.AddInitializer("scale", { channels }, core::dtype::kFloat32);
                 builder.AddInitializer("zero", { channels }, integer);
                 builder.AddOutput("output", shape, dtype);
                 auto & encode = builder.AddNode("q", "pd_op.quantize_linear", { "x", "scale", "zero" }, { "q" });
@@ -1008,8 +1014,8 @@ TEST(DefaultInternalLayout, PitchedPerAxisQuantizeDequantizeKeepsSeparateStorage
                     const auto   channel = axis == -1 ? i % channels : i / shape.back() % channels;
                     const double s = scale.Get(channel), z = zero.Get(channel);
                     const double code =
-                        std::clamp(std::nearbyint(input.Get(i) / s) + z, integer == D::kUInt8 ? 0.0 : -128.0,
-                                   integer == D::kUInt8 ? 255.0 : 127.0);
+                        std::clamp(std::nearbyint(input.Get(i) / s) + z, integer == core::dtype::kUInt8 ? 0.0 : -128.0,
+                                   integer == core::dtype::kUInt8 ? 255.0 : 127.0);
                     EXPECT_EQ(q.Get(i), code);
                     EXPECT_EQ(output.Get(i), (code - z) * s);
                 }
@@ -1026,15 +1032,15 @@ TEST(DefaultInternalLayout, PitchedPerAxisQuantizeDequantizeKeepsSeparateStorage
 
 TEST(DefaultInternalLayout, PitchedRequantizeRetainsFlatArithmeticAcrossScratchBudgets) {
     const Dims shape{ 2, 19, 17 };
-    for (const auto dtype : { D::kInt8, D::kUInt8 }) {
+    for (const auto dtype : { core::dtype::kInt8, core::dtype::kUInt8 }) {
         Buffer input(dtype, shape), pitched(dtype, shape, 3), expected(dtype, shape), actual(dtype, shape, 7);
-        Buffer xs(D::kFloat32, {}), xz(dtype, {}), ys(D::kFloat32, {}), yz(dtype, {});
+        Buffer xs(core::dtype::kFloat32, {}), xz(dtype, {}), ys(core::dtype::kFloat32, {}), yz(dtype, {});
         xs.Set(0, .1234567);
         ys.Set(0, .0876543);
         xz.Set(0, 17);
-        yz.Set(0, dtype == D::kInt8 ? -23 : 23);
+        yz.Set(0, dtype == core::dtype::kInt8 ? -23 : 23);
         for (int64_t i = 0; i < input.Count(); ++i) {
-            const auto value = dtype == D::kUInt8 ? i % 256 : i % 256 - 128;
+            const auto value = dtype == core::dtype::kUInt8 ? i % 256 : i % 256 - 128;
             input.Set(i, value);
             pitched.Set(i, value);
         }
@@ -1042,7 +1048,7 @@ TEST(DefaultInternalLayout, PitchedRequantizeRetainsFlatArithmeticAcrossScratchB
         builder.AddInput("x", shape, dtype);
         builder.AddOutput("y", shape, dtype);
         for (const auto * name : { "xs", "ys" }) {
-            builder.AddInitializer(name, {}, D::kFloat32);
+            builder.AddInitializer(name, {}, core::dtype::kFloat32);
         }
         for (const auto * name : { "xz", "yz" }) {
             builder.AddInitializer(name, {}, dtype);
@@ -1073,16 +1079,16 @@ TEST(DefaultInternalLayout, PitchedRequantizeRetainsFlatArithmeticAcrossScratchB
 }
 
 TEST(DefaultInternalLayout, PitchedPermuteExpandFillsChannelsWithoutTouchingPixelHoles) {
-    Buffer input(D::kInt8, { 1, 1, 1, 2 }), fill(D::kInt8, { 1 });
-    Buffer internal(D::kInt8, { 1, 1, 2, 4 }, 2), output(D::kInt8, { 1, 1, 2, 4 });
+    Buffer input(core::dtype::kInt8, { 1, 1, 1, 2 }), fill(core::dtype::kInt8, { 1 });
+    Buffer internal(core::dtype::kInt8, { 1, 1, 2, 4 }, 2), output(core::dtype::kInt8, { 1, 1, 2, 4 });
     input.Set(0, 11);
     input.Set(1, -13);
     fill.Set(0, -7);
     Builder builder("internal_permute_expand_pitch");
-    builder.AddInput("x", input.Shape(), D::kInt8);
-    builder.AddInitializer("fill", { 1 }, D::kInt8);
-    builder.AddTensor("expanded", internal.Shape(), D::kInt8);
-    builder.AddOutput("y", output.Shape(), D::kInt8);
+    builder.AddInput("x", input.Shape(), core::dtype::kInt8);
+    builder.AddInitializer("fill", { 1 }, core::dtype::kInt8);
+    builder.AddTensor("expanded", internal.Shape(), core::dtype::kInt8);
+    builder.AddOutput("y", output.Shape(), core::dtype::kInt8);
     auto & expand = builder.AddNode("expand", "pd_op.permute_expand_single_axis", { "x", "fill" }, { "expanded" });
     expand.AddAttribute("from", 1);
     expand.AddAttribute("to", 3);
@@ -1103,9 +1109,10 @@ TEST(DefaultInternalLayout, PitchedInt8NativeAndFloatingBridgesKeepEachOperandMa
     const Dims shape{ 2, 5, 7 }, rhs_shape{ 1, 5, 1 };
     for (const bool nonlinear : { false, true }) {
         SCOPED_TRACE(nonlinear);
-        Buffer input(D::kInt8, shape), rhs(D::kInt8, rhs_shape), output(D::kInt8, shape);
-        Buffer x(D::kInt8, shape, 2), r(D::kInt8, rhs_shape, 5), u(D::kInt8, shape, 7), y(D::kInt8, shape, 11);
-        Buffer scale(D::kFloat32, {}), zero(D::kInt8, {});
+        Buffer input(core::dtype::kInt8, shape), rhs(core::dtype::kInt8, rhs_shape), output(core::dtype::kInt8, shape);
+        Buffer x(core::dtype::kInt8, shape, 2), r(core::dtype::kInt8, rhs_shape, 5), u(core::dtype::kInt8, shape, 7),
+            y(core::dtype::kInt8, shape, 11);
+        Buffer scale(core::dtype::kFloat32, {}), zero(core::dtype::kInt8, {});
         scale.Set(0, .125);
         zero.Set(0, 0);
         for (int64_t i = 0; i < input.Count(); ++i) {
@@ -1115,15 +1122,15 @@ TEST(DefaultInternalLayout, PitchedInt8NativeAndFloatingBridgesKeepEachOperandMa
             rhs.Set(i, nonlinear ? (i % 3 + 2) * 4 : i % 7 - 3);
         }
         Builder builder("internal_pitched_int8_pointwise");
-        builder.AddInput("input", shape, D::kInt8);
-        builder.AddInput("rhs", rhs_shape, D::kInt8);
+        builder.AddInput("input", shape, core::dtype::kInt8);
+        builder.AddInput("rhs", rhs_shape, core::dtype::kInt8);
         for (const auto * name : { "x", "u", "y" }) {
-            builder.AddTensor(name, shape, D::kInt8);
+            builder.AddTensor(name, shape, core::dtype::kInt8);
         }
-        builder.AddTensor("r", rhs_shape, D::kInt8);
-        builder.AddInitializer("s", {}, D::kFloat32);
-        builder.AddInitializer("z", {}, D::kInt8);
-        builder.AddOutput("output", shape, D::kInt8);
+        builder.AddTensor("r", rhs_shape, core::dtype::kInt8);
+        builder.AddInitializer("s", {}, core::dtype::kFloat32);
+        builder.AddInitializer("z", {}, core::dtype::kInt8);
+        builder.AddOutput("output", shape, core::dtype::kInt8);
         auto & unary =
             builder.AddNode("unary", nonlinear ? "pd_op.sin" : "pd_op.relu", { "x", "s", "z", "s", "z" }, { "u" });
         auto &                             binary = builder.AddNode("binary", nonlinear ? "pd_op.pow" : "pd_op.add",
@@ -1155,15 +1162,15 @@ TEST(DefaultInternalLayout, PitchedInt8NativeAndFloatingBridgesKeepEachOperandMa
 
 TEST(DefaultInternalLayout, PitchedCastKeepsIndependentByteWidths) {
     const Dims shape{ 2, 5, 7 };
-    for (const auto & pair : std::vector<std::pair<D, D>>{
-             { D::kFloat32, D::kFloat16 },
-             { D::kFloat16, D::kFloat32 },
-             { D::kInt64,   D::kFloat32 },
-             { D::kInt32,   D::kInt64   },
-             { D::kUInt8,   D::kInt32   }
+    for (const auto & pair : std::vector<std::pair<DLDataType, DLDataType>>{
+             { core::dtype::kFloat32, core::dtype::kFloat16 },
+             { core::dtype::kFloat16, core::dtype::kFloat32 },
+             { core::dtype::kInt64,   core::dtype::kFloat32 },
+             { core::dtype::kInt32,   core::dtype::kInt64   },
+             { core::dtype::kUInt8,   core::dtype::kInt32   }
     }) {
-        SCOPED_TRACE(core::SpineDTypeToString(pair.first));
-        SCOPED_TRACE(core::SpineDTypeToString(pair.second));
+        SCOPED_TRACE(core::DTypeName(pair.first));
+        SCOPED_TRACE(core::DTypeName(pair.second));
         Buffer input(pair.first, shape), x(pair.first, shape, 3), y(pair.second, shape, 11), output(pair.second, shape);
         for (int64_t i = 0; i < input.Count(); ++i) {
             input.Set(i, i % 31);
@@ -1188,7 +1195,7 @@ TEST(DefaultInternalLayout, PitchedCastKeepsIndependentByteWidths) {
 }
 
 using Dispatch = operator_impl::ComputeDispatch;
-using SpecType = operator_impl::TensorSpec;
+using SpecType = operator_impl::SpineTensorInfo;
 
 std::unique_ptr<Dispatch> DenseDispatch(const Item &                               item,
                                         const std::vector<SpecType> &              inputs,
@@ -1237,19 +1244,19 @@ void FillPattern(Buffer & buffer, double factor, int64_t zero = 0) {
 }
 
 TEST(DefaultInternalLayout, PitchedMatmulKeepsIndependentOperandsBroadcastAndPreparedRhs) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
         for (const bool constant_rhs : { false, true }) {
-            SCOPED_TRACE(core::SpineDTypeToString(dtype));
+            SCOPED_TRACE(core::DTypeName(dtype));
             SCOPED_TRACE(constant_rhs);
-            const bool quantized = dtype == D::kInt8;
+            const bool quantized = dtype == core::dtype::kInt8;
             const Dims a_shape   = constant_rhs ? Dims{ 2, 5, 7 } : Dims{ 2, 1, 5, 7 };
             const Dims b_shape   = constant_rhs ? Dims{ 7, 9 } : Dims{ 1, 3, 7, 9 };
             const Dims out_shape = constant_rhs ? Dims{ 2, 5, 9 } : Dims{ 2, 3, 5, 9 };
             Buffer     a(dtype, a_shape), b(dtype, b_shape);
             FillPattern(a, quantized ? 1 : .125, quantized ? 3 : 0);
             FillPattern(b, quantized ? 1 : .0625);
-            Buffer xs(D::kFloat32, { 1 }), xz(D::kInt8, { 1 }), ws(D::kFloat32, { 1 });
-            Buffer wz(D::kInt8, { 1 }), ys(D::kFloat32, { 1 }), yz(D::kInt8, { 1 });
+            Buffer xs(core::dtype::kFloat32, { 1 }), xz(core::dtype::kInt8, { 1 }), ws(core::dtype::kFloat32, { 1 });
+            Buffer wz(core::dtype::kInt8, { 1 }), ys(core::dtype::kFloat32, { 1 }), yz(core::dtype::kInt8, { 1 });
             xs.Set(0, .25);
             xz.Set(0, 3);
             ws.Set(0, .125);
@@ -1281,9 +1288,9 @@ TEST(DefaultInternalLayout, PitchedMatmulKeepsIndependentOperandsBroadcastAndPre
                     builder.AddInitializer(entry.first, { 1 }, entry.second->Type());
                     constants.emplace(entry);
                 }
-                builder.AddTensor("ar", a_shape, D::kFloat32);
-                builder.AddTensor("br", b_shape, D::kFloat32);
-                builder.AddTensor("yr", out_shape, D::kFloat32);
+                builder.AddTensor("ar", a_shape, core::dtype::kFloat32);
+                builder.AddTensor("br", b_shape, core::dtype::kFloat32);
+                builder.AddTensor("yr", out_shape, core::dtype::kFloat32);
                 builder.AddNode("adq", "DequantizeLinear", { "a", "xs", "xz" }, { "ar" });
                 builder.AddNode("bdq", "DequantizeLinear", { "b", "ws", "wz" }, { "br" });
                 left  = "ar";
@@ -1340,16 +1347,16 @@ TEST(DefaultInternalLayout, PitchedMatmulKeepsIndependentOperandsBroadcastAndPre
 
 // Gemm preserves explicit matrix-axis flags through the normal importer and
 // specialization. Both operands remain runtime values, including encoded INT8.
-void CheckTransposedRuntimeMatmul(D dtype) {
+void CheckTransposedRuntimeMatmul(DLDataType dtype) {
     constexpr int64_t m = 5, n = 9, k = 7;
-    const bool        quantized = dtype == D::kInt8;
+    const bool        quantized = dtype == core::dtype::kInt8;
     for (const auto flags : {
              std::pair<bool, bool>{ true,  false },
               { false, true  },
               { true,  true  }
     }) {
         const auto [trans_a, trans_b] = flags;
-        SCOPED_TRACE(core::SpineDTypeToString(dtype));
+        SCOPED_TRACE(core::DTypeName(dtype));
         SCOPED_TRACE(trans_a);
         SCOPED_TRACE(trans_b);
         const Dims a_shape = trans_a ? Dims{ k, m } : Dims{ m, k };
@@ -1358,8 +1365,8 @@ void CheckTransposedRuntimeMatmul(D dtype) {
         Buffer     a(dtype, a_shape), b(dtype, b_shape);
         FillPattern(a, quantized ? 1 : .125, quantized ? 3 : 0);
         FillPattern(b, quantized ? 1 : .0625, quantized ? -2 : 0);
-        Buffer as(D::kFloat32, { 1 }), az(D::kInt8, { 1 }), bs(D::kFloat32, { 1 });
-        Buffer bz(D::kInt8, { 1 }), ys(D::kFloat32, { 1 }), yz(D::kInt8, { 1 });
+        Buffer as(core::dtype::kFloat32, { 1 }), az(core::dtype::kInt8, { 1 }), bs(core::dtype::kFloat32, { 1 });
+        Buffer bz(core::dtype::kInt8, { 1 }), ys(core::dtype::kFloat32, { 1 }), yz(core::dtype::kInt8, { 1 });
         as.Set(0, .125);
         az.Set(0, 3);
         bs.Set(0, .0625);
@@ -1384,9 +1391,9 @@ void CheckTransposedRuntimeMatmul(D dtype) {
                 builder.AddInitializer(entry.first, { 1 }, entry.second->Type());
                 constants.emplace(entry);
             }
-            builder.AddTensor("ar", a_shape, D::kFloat32);
-            builder.AddTensor("br", b_shape, D::kFloat32);
-            builder.AddTensor("yr", result, D::kFloat32);
+            builder.AddTensor("ar", a_shape, core::dtype::kFloat32);
+            builder.AddTensor("br", b_shape, core::dtype::kFloat32);
+            builder.AddTensor("yr", result, core::dtype::kFloat32);
             builder.AddNode("adq", "DequantizeLinear", { "a", "as", "az" }, { "ar" });
             builder.AddNode("bdq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
             lhs = "ar";
@@ -1446,27 +1453,27 @@ void CheckTransposedRuntimeMatmul(D dtype) {
 }
 
 TEST(DefaultInternalLayout, PitchedRuntimeMatmulTransposesPreserveFloatingMatrixCoordinates) {
-    CheckTransposedRuntimeMatmul(D::kFloat32);
-    CheckTransposedRuntimeMatmul(D::kFloat16);
+    CheckTransposedRuntimeMatmul(core::dtype::kFloat32);
+    CheckTransposedRuntimeMatmul(core::dtype::kFloat16);
 }
 
 TEST(DefaultInternalLayout, PitchedRuntimeMatmulTransposesKeepInt8RowAndColumnCorrections) {
-    CheckTransposedRuntimeMatmul(D::kInt8);
+    CheckTransposedRuntimeMatmul(core::dtype::kInt8);
 }
 
 struct SpecializedConvCase {
-    D       dtype, output_type;
-    int     rank;
-    int64_t ic, oc, groups, kernel, stride, pad;
-    bool    expanded{ false };
-    int64_t dilation{ 1 };
+    DLDataType dtype, output_type;
+    int        rank;
+    int64_t    ic, oc, groups, kernel, stride, pad;
+    bool       expanded{ false };
+    int64_t    dilation{ 1 };
 };
 
 // Return false when the current real target selects a different algorithm.
 // No block attributes or target flags are synthesized to force a route.
 bool CheckSpecializedConv(const SpecializedConvCase & test, const std::string & expected_kind) {
-    const bool quantized   = test.dtype == D::kInt8;
-    const bool requantized = quantized && test.output_type == D::kInt8;
+    const bool quantized   = test.dtype == core::dtype::kInt8;
+    const bool requantized = quantized && test.output_type == core::dtype::kInt8;
     const Dims spatial     = test.rank == 1 ? Dims{ 11 } : test.rank == 2 ? Dims{ 7, 9 } : Dims(test.rank, 7);
     Dims       shape{ 2 }, result{ 2 }, weight_shape{ test.oc, test.ic / test.groups };
     shape.insert(shape.end(), spatial.begin(), spatial.end());
@@ -1477,13 +1484,13 @@ bool CheckSpecializedConv(const SpecializedConvCase & test, const std::string & 
     result.push_back(test.oc);
     weight_shape.insert(weight_shape.end(), test.rank, test.kernel);
     const Dims source_shape = test.expanded ? Dims{ 2, test.ic, spatial[0], spatial[1] } : shape;
-    const auto real         = quantized ? D::kFloat32 : test.dtype;
+    const auto real         = quantized ? core::dtype::kFloat32 : test.dtype;
     Buffer     source(test.dtype, source_shape), weight(test.dtype, weight_shape), bias(real, { test.oc });
     FillPattern(source, quantized ? 1 : .125, quantized ? 3 : 0);
     FillPattern(weight, quantized ? 1 : .0625);
     FillPattern(bias, .125);
-    Buffer xs(D::kFloat32, { 1 }), xz(D::kInt8, { 1 }), ws(D::kFloat32, { 1 });
-    Buffer wz(D::kInt8, { 1 }), ys(D::kFloat32, { 1 }), yz(D::kInt8, { 1 });
+    Buffer xs(core::dtype::kFloat32, { 1 }), xz(core::dtype::kInt8, { 1 }), ws(core::dtype::kFloat32, { 1 });
+    Buffer wz(core::dtype::kInt8, { 1 }), ys(core::dtype::kFloat32, { 1 }), yz(core::dtype::kInt8, { 1 });
     xs.Set(0, .25);
     xz.Set(0, 3);
     ws.Set(0, .125);
@@ -1597,7 +1604,7 @@ bool CheckSpecializedConv(const SpecializedConvCase & test, const std::string & 
 }
 
 TEST(DefaultInternalLayout, PitchedConvRanksUseActualSpatialBatchAndOutputPitches) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
         for (const int rank : { 1, 2, 3 }) {
             for (const int kernel : { 1, 3 }) {
                 const int64_t dilation = rank == 2 && kernel == 3 ? 2 : 1;
@@ -1610,15 +1617,15 @@ TEST(DefaultInternalLayout, PitchedConvRanksUseActualSpatialBatchAndOutputPitche
 }
 
 TEST(DefaultInternalLayout, PitchedDepthwisePreservesPixelPitchAndChannelTails) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
-        SCOPED_TRACE(core::SpineDTypeToString(dtype));
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
+        SCOPED_TRACE(core::DTypeName(dtype));
         EXPECT_TRUE(CheckSpecializedConv({ dtype, dtype, 2, 5, 5, 5, 3, 2, 1 }, "pd_op.conv2d_dw"));
     }
 }
 
 TEST(DefaultInternalLayout, PitchedDirect1dUsesActualBatchAndWidthPitches) {
-    for (const auto output_type : { D::kInt8, D::kFloat32 }) {
-        if (CheckSpecializedConv({ D::kInt8, output_type, 1, 6, 9, 1, 3, 1, 1 }, "pd_op.conv1d_direct")) {
+    for (const auto output_type : { core::dtype::kInt8, core::dtype::kFloat32 }) {
+        if (CheckSpecializedConv({ core::dtype::kInt8, output_type, 1, 6, 9, 1, 3, 1, 1 }, "pd_op.conv1d_direct")) {
             return;
         }
     }
@@ -1626,35 +1633,38 @@ TEST(DefaultInternalLayout, PitchedDirect1dUsesActualBatchAndWidthPitches) {
 }
 
 TEST(DefaultInternalLayout, PitchedDirect2dPreservesInputAndOutputSpatialPitches) {
-    if (!CheckSpecializedConv({ D::kInt8, D::kInt8, 2, 6, 9, 1, 3, 2, 1 }, "pd_op.conv2d_direct")) {
+    if (!CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kInt8, 2, 6, 9, 1, 3, 2, 1 }, "pd_op.conv2d_direct")) {
         GTEST_SKIP() << "The current target does not select an INT8 Direct2D tuple";
     }
 }
 
 TEST(DefaultInternalLayout, PitchedDirect2dFp16PreservesInputAndOutputSpatialPitches) {
-    if (!CheckSpecializedConv({ D::kFloat16, D::kFloat16, 2, 6, 9, 1, 3, 2, 1 }, "pd_op.conv2d_direct")) {
+    if (!CheckSpecializedConv({ core::dtype::kFloat16, core::dtype::kFloat16, 2, 6, 9, 1, 3, 2, 1 },
+                              "pd_op.conv2d_direct")) {
         GTEST_SKIP() << "The current target does not select an FP16 Direct2D tuple";
     }
 }
 
 TEST(DefaultInternalLayout, PitchedExpandedConvPreservesCapturedSourceConvolution) {
-    EXPECT_TRUE(
-        CheckSpecializedConv({ D::kInt8, D::kInt8, 2, 3, 9, 1, 3, 2, 1, true }, "pd_op.conv2d_expand_im2col_mmt4d"));
+    EXPECT_TRUE(CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kInt8, 2, 3, 9, 1, 3, 2, 1, true },
+                                     "pd_op.conv2d_expand_im2col_mmt4d"));
 }
 
 TEST(DefaultInternalLayout, PitchedSingleOutputConvRetainsCompleteReductionBeforeBias) {
-    EXPECT_TRUE(CheckSpecializedConv({ D::kFloat32, D::kFloat32, 2, 7, 1, 1, 1, 1, 0 }, "pd_op.conv2d_im2col_mmt4d"));
+    EXPECT_TRUE(CheckSpecializedConv({ core::dtype::kFloat32, core::dtype::kFloat32, 2, 7, 1, 1, 1, 1, 0 },
+                                     "pd_op.conv2d_im2col_mmt4d"));
 }
 
 TEST(DefaultInternalLayout, EmptyConvInputUsesPaddingWithoutComputingAnInputAddress) {
-    Buffer source(D::kFloat32, { 1, 0, 2 }), weight(D::kFloat32, { 3, 2, 3 }), bias(D::kFloat32, { 3 });
+    Buffer source(core::dtype::kFloat32, { 1, 0, 2 }), weight(core::dtype::kFloat32, { 3, 2, 3 }),
+        bias(core::dtype::kFloat32, { 3 });
     FillPattern(weight, .125);
     FillPattern(bias, .25);
     Builder builder("empty_conv_layout");
     builder.AddInput("x", source.Shape(), source.Type());
     builder.AddInitializer("w", weight.Shape(), weight.Type());
     builder.AddInitializer("b", bias.Shape(), bias.Type());
-    builder.AddOutput("y", { 1, 2, 3 }, D::kFloat32);
+    builder.AddOutput("y", { 1, 2, 3 }, core::dtype::kFloat32);
     auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
     conv.OpDomain() = framework::kMSInternalNHWCDomain;
     conv.AddAttribute("kernel_shape", Dims{ 3 });
@@ -1665,7 +1675,7 @@ TEST(DefaultInternalLayout, EmptyConvInputUsesPaddingWithoutComputingAnInputAddr
     },
                                           { { "w", &weight }, { "b", &bias } });
     const auto & prototype = DenseItem(*owner);
-    Buffer       output(D::kFloat32, { 1, 2, 3 }, 7);
+    Buffer       output(core::dtype::kFloat32, { 1, 2, 3 }, 7);
     auto         inputs = prototype.GetInputs();
     inputs[0]           = &source.view;
     const auto options  = Options();
@@ -1684,10 +1694,10 @@ void FillCoordinates(Buffer & buffer) {
 }
 
 TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
         for (int rank : { 1, 2, 3 }) {
             for (const bool average : { false, true }) {
-                SCOPED_TRACE(core::SpineDTypeToString(dtype));
+                SCOPED_TRACE(core::DTypeName(dtype));
                 SCOPED_TRACE(rank);
                 SCOPED_TRACE(average);
                 Dims shape{ 2 };
@@ -1697,7 +1707,7 @@ TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles
                 global_shape.insert(global_shape.end(), rank, 1);
                 global_shape.push_back(7);
                 Buffer input(dtype, shape), x(dtype, shape), local(dtype, shape), global(dtype, global_shape);
-                Buffer scale(D::kFloat32, {}), zero(D::kInt8, {});
+                Buffer scale(core::dtype::kFloat32, {}), zero(core::dtype::kInt8, {});
                 scale.Set(0, .25);
                 zero.Set(0, 0);
                 FillCoordinates(input);
@@ -1706,8 +1716,8 @@ TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles
                 builder.AddTensor("x", shape, dtype);
                 builder.AddTensor("local", shape, dtype);
                 builder.AddOutput("global", global_shape, dtype);
-                builder.AddInitializer("s", {}, D::kFloat32);
-                builder.AddInitializer("z", {}, D::kInt8);
+                builder.AddInitializer("s", {}, core::dtype::kFloat32);
+                builder.AddInitializer("z", {}, core::dtype::kInt8);
                 auto & pool =
                     builder.AddNode("pool", "pd_op.pool" + std::to_string(rank) + "d_" + (average ? "avg" : "max"),
                                     { "x", "", "s", "z", "s", "z" }, { "local" });
@@ -1725,7 +1735,7 @@ TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles
                 reduce.AddAttribute("data_format", std::string(format));
                 std::vector<std::unique_ptr<Item>> items;
                 items.push_back(Wire(builder.AddNode("copy", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-                if (dtype == D::kInt8) {
+                if (dtype == core::dtype::kInt8) {
                     items.push_back(
                         Wire(pool, { &x, nullptr, &scale, &zero, &scale, &zero }, { &local }, { 2, 3, 4, 5 }));
                     items.push_back(Wire(reduce, { &x, &scale, &zero, &scale, &zero }, { &global }, { 1, 2, 3, 4 }));
@@ -1752,9 +1762,9 @@ TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles
 }
 
 TEST(DefaultInternalLayout, PitchedResizeRanksUseSeparateInputAndOutputSpatialPitches) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
         for (int rank : { 1, 2, 3 }) {
-            SCOPED_TRACE(core::SpineDTypeToString(dtype));
+            SCOPED_TRACE(core::DTypeName(dtype));
             SCOPED_TRACE(rank);
             const int64_t channels = rank == 2 ? 35 : 7;
             Dims          shape{ 2 }, result{ 2 };
@@ -1802,8 +1812,8 @@ TEST(DefaultInternalLayout, ShortResizeRowsPreserveChannelTailsAndPixelHoles) {
     // Fewer source-row/channel groups than workers requires splitting width.
     // Each worker must own complete fanout groups without touching a sibling's
     // pixels or the unused bytes between channel-last pixels.
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
-        SCOPED_TRACE(core::SpineDTypeToString(dtype));
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
+        SCOPED_TRACE(core::DTypeName(dtype));
         auto          options  = Options(3);
         const int64_t channels = 35;
         const Dims    shape{ 1, 1, 13, channels }, result{ 1, 2, 26, channels };
@@ -1823,7 +1833,7 @@ TEST(DefaultInternalLayout, ShortResizeRowsPreserveChannelTailsAndPixelHoles) {
         items.push_back(Wire(op, { &x }, { &y }));
         // Capacity edges exercise direct reads, channel splitting and a full
         // source pixel. No task may become empty when a tile cannot be staged.
-        const auto bytes      = core::SpineDTypeToBytes(dtype);
+        const auto bytes      = core::DTypeBytes(dtype);
         const auto capacity   = options.shared_mem_bytes;
         bool       initialize = true;
         for (const size_t budget :
@@ -1848,7 +1858,7 @@ TEST(DefaultInternalLayout, ShortResizeRowsPreserveChannelTailsAndPixelHoles) {
 }
 
 TEST(DefaultInternalLayout, Shape64WritesCurrentRuntimeMetadataAfterRedispatch) {
-    Buffer  input(D::kFloat32, { 2, 3, 7 }), shape(D::kInt64, { 3 });
+    Buffer  input(core::dtype::kFloat32, { 2, 3, 7 }), shape(core::dtype::kInt64, { 3 });
     Builder builder("runtime_shape_metadata");
     builder.AddInput("x", input.Shape(), input.Type());
     builder.AddOutput("shape", shape.Shape(), shape.Type());
@@ -1871,11 +1881,11 @@ TEST(DefaultInternalLayout, Shape64WritesCurrentRuntimeMetadataAfterRedispatch) 
 
 TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductionDomains) {
     const Dims shape{ 2, 5, 7 };
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const int axis : { 0, 1, 2 }) {
             for (const int mode : { 0, 1, 2, 3 }) {
                 const bool layernorm = mode == 1;
-                SCOPED_TRACE(core::SpineDTypeToString(dtype));
+                SCOPED_TRACE(core::DTypeName(dtype));
                 SCOPED_TRACE(axis);
                 SCOPED_TRACE(layernorm);
                 const Dims affine(shape.begin() + axis, shape.end());
@@ -1951,7 +1961,7 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
 }
 
 TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGaps) {
-    for (const auto dtype : { D::kInt8, D::kFloat16, D::kFloat32 }) {
+    for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
         Buffer a(dtype, { 2, 13, 3 }, 3), b(dtype, { 2, 13, 5 }, 7), output(dtype, { 2, 13, 8 }, 11);
         for (int64_t i = 0; i < a.Count(); ++i) {
             a.Set(i, i % 97 - 48);
@@ -1981,8 +1991,8 @@ TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGap
 }
 
 TEST(DefaultInternalLayout, PitchedMatrixPermutePreservesIndependentBatchStridesAndTileTails) {
-    for (const auto dtype : { D::kInt8, D::kFloat16, D::kFloat32 }) {
-        SCOPED_TRACE(core::SpineDTypeToString(dtype));
+    for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        SCOPED_TRACE(core::DTypeName(dtype));
         const Dims input_shape{ 2, 65, 67 }, output_shape{ 2, 67, 65 };
         Builder    builder("pitched_matrix_permute");
         builder.AddInput("x", input_shape, dtype);
@@ -2017,8 +2027,8 @@ TEST(DefaultInternalLayout, PitchedMatrixPermutePreservesIndependentBatchStrides
 }
 
 TEST(DefaultInternalLayout, PitchedSplitConcatReverseSliceAndPermuteKeepLogicalCoordinates) {
-    for (const auto dtype : { D::kInt8, D::kFloat16, D::kFloat32 }) {
-        SCOPED_TRACE(core::SpineDTypeToString(dtype));
+    for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        SCOPED_TRACE(core::DTypeName(dtype));
         const Dims shape{ 2, 5, 7 }, first{ 2, 2, 7 }, second{ 2, 3, 7 }, permuted{ 3, 2, 7 };
         Buffer     input(dtype, shape), x(dtype, shape), a(dtype, first), b(dtype, second), joined(dtype, shape);
         Buffer     sliced(dtype, second), moved(dtype, permuted), output(dtype, permuted);
@@ -2090,7 +2100,7 @@ void SetAdapterValues(Buffer & buffer, double offset = 0) {
 }
 
 TEST(DefaultInternalLayout, PitchedAttentionForwardsAllOperandAndResultDescriptors) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         Buffer  q(dtype, { 2, 2, 5, 3 }), k(dtype, { 2, 2, 5, 3 }), v(dtype, { 2, 2, 5, 4 });
         Buffer  mask(dtype, { 1, 2, 5, 5 }), y(dtype, { 2, 2, 5, 4 });
         Builder builder("internal_attention_pitches");
@@ -2119,7 +2129,7 @@ TEST(DefaultInternalLayout, PitchedAttentionForwardsAllOperandAndResultDescripto
             const auto before_q = q.Snapshot(), before_k = k.Snapshot(), before_v = v.Snapshot(),
                        before_mask = mask.Snapshot();
             RunItems(items, Options(), frame == 0);
-            reference.Check(frame, { &y }, dtype == D::kFloat16 ? .003 : 2e-6);
+            reference.Check(frame, { &y }, dtype == core::dtype::kFloat16 ? .003 : 2e-6);
             q.ExpectUnchanged(before_q);
             k.ExpectUnchanged(before_k);
             v.ExpectUnchanged(before_v);
@@ -2130,7 +2140,7 @@ TEST(DefaultInternalLayout, PitchedAttentionForwardsAllOperandAndResultDescripto
 }
 
 TEST(DefaultInternalLayout, PitchedYoloDecodeForwardsBroadcastOperandsAndResult) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         Buffer raw(dtype, { 2, 19, 7 }), weight(dtype, { 1, 4, 1, 1 });
         Buffer left(dtype, { 2, 2, 1 }), right(dtype, { 1, 2, 7 });
         Buffer divisor(dtype, { 1 }), scale(dtype, { 1, 7 }), y(dtype, { 2, 7, 7 });
@@ -2169,7 +2179,7 @@ TEST(DefaultInternalLayout, PitchedYoloDecodeForwardsBroadcastOperandsAndResult)
             SetAdapterValues(scale, 1);
             const auto before = raw.Snapshot();
             RunItems(items, Options(), frame == 0);
-            reference.Check(frame, { &y }, dtype == D::kFloat16 ? .01 : 2e-6);
+            reference.Check(frame, { &y }, dtype == core::dtype::kFloat16 ? .01 : 2e-6);
             raw.ExpectUnchanged(before);
             weight.ExpectUnchanged(before_weight);
             for (const auto * buffer : { &raw, &left, &right, &scale, &y }) {
@@ -2180,13 +2190,13 @@ TEST(DefaultInternalLayout, PitchedYoloDecodeForwardsBroadcastOperandsAndResult)
 }
 
 TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16, D::kInt8 }) {
-        const auto compute_dtype = dtype == D::kInt8 ? D::kFloat16 : dtype;
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
+        const auto compute_dtype = dtype == core::dtype::kInt8 ? core::dtype::kFloat16 : dtype;
         Buffer     x(dtype, { 2, 3, 5, 7 }), y(dtype, x.Shape());
         Buffer     w0(compute_dtype, { 5, 7, 1, 1 }), b0(compute_dtype, { 5 }), w1(compute_dtype, { 7, 5, 1, 1 }),
             b1(compute_dtype, { 7 });
-        Buffer xs(D::kFloat32, { 1 }), xz(D::kInt8, { 1 }), gs(D::kFloat32, { 1 }), gz(D::kInt8, { 1 }),
-            ys(D::kFloat32, { 1 }), yz(D::kInt8, { 1 });
+        Buffer xs(core::dtype::kFloat32, { 1 }), xz(core::dtype::kInt8, { 1 }), gs(core::dtype::kFloat32, { 1 }),
+            gz(core::dtype::kInt8, { 1 }), ys(core::dtype::kFloat32, { 1 }), yz(core::dtype::kInt8, { 1 });
         xs.Set(0, .0625);
         xz.Set(0, 7);
         gs.Set(0, 1. / 256);
@@ -2208,7 +2218,7 @@ TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating)
             builder.AddTensor(name, buffer->Shape(), buffer->Type());
         }
         std::vector<std::string> names{ "x", "w0", "b0", "w1", "b1" };
-        if (dtype == D::kInt8) {
+        if (dtype == core::dtype::kInt8) {
             for (const auto & [name, buffer] : std::map<std::string, Buffer *>{
                      { "xs", &xs },
                      { "xz", &xz },
@@ -2224,17 +2234,18 @@ TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating)
         auto & node = builder.AddNode("se", "pd_op.se_module", names, { "y" });
         node.AddAttribute("c0", 5);
         node.AddAttribute("c1", 7);
-        node.AddAttribute("precision", dtype == D::kInt8 ? "int8" : "float");
+        node.AddAttribute("precision", dtype == core::dtype::kInt8 ? "int8" : "float");
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(dtype == D::kInt8 ? Wire(node, { &x, &w0, &b0, &w1, &b1, &xs, &xz, &gs, &gz, &ys, &yz }, { &y },
-                                                 { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) :
-                                            Wire(node, { &x, &w0, &b0, &w1, &b1 }, { &y }, { 1, 2, 3, 4 }));
+        items.push_back(dtype == core::dtype::kInt8 ?
+                            Wire(node, { &x, &w0, &b0, &w1, &b1, &xs, &xz, &gs, &gz, &ys, &yz }, { &y },
+                                 { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) :
+                            Wire(node, { &x, &w0, &b0, &w1, &b1 }, { &y }, { 1, 2, 3, 4 }));
         CompactReference reference;
         for (int frame = 0; frame < 4; ++frame) {
             const bool pitched = frame == 1 || frame == 2;
             x.Reset(pitched ? 3 : 0);
             y.Reset(pitched ? 7 + frame : 0);
-            if (dtype == D::kInt8) {
+            if (dtype == core::dtype::kInt8) {
                 for (int64_t i = 0; i < x.Count(); ++i) {
                     x.Set(i, (i * 13 + 5) % 151 - 72);
                 }
@@ -2243,7 +2254,10 @@ TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating)
             }
             const auto before = x.Snapshot();
             RunItems(items, Options(), frame == 0);
-            reference.Check(frame, { &y }, dtype == D::kInt8 ? 0 : dtype == D::kFloat16 ? .003 : 2e-6);
+            reference.Check(frame, { &y },
+                            dtype == core::dtype::kInt8    ? 0 :
+                            dtype == core::dtype::kFloat16 ? .003 :
+                                                             2e-6);
             x.ExpectUnchanged(before);
             y.ExpectGuards();
         }
@@ -2251,8 +2265,9 @@ TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating)
 }
 
 TEST(DefaultInternalLayout, PitchedGatherAndIncompatibleReshapeMaterializeLogicalOrder) {
-    for (const auto dtype : { D::kInt8, D::kFloat16, D::kFloat32, D::kInt64 }) {
-        Buffer x(dtype, { 2, 5, 7 }), indices(D::kInt64, { 3 }), gathered(dtype, { 2, 3, 7 }), y(dtype, { 2, 21 });
+    for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32, core::dtype::kInt64 }) {
+        Buffer x(dtype, { 2, 5, 7 }), indices(core::dtype::kInt64, { 3 }), gathered(dtype, { 2, 3, 7 }),
+            y(dtype, { 2, 21 });
         indices.Set(0, 4);
         indices.Set(1, -4);
         indices.Set(2, 2);
@@ -2292,10 +2307,10 @@ TEST(DefaultInternalLayout, PitchedGatherAndIncompatibleReshapeMaterializeLogica
 // broadcast addressing when the two integer sources have different pitches.
 TEST(DefaultInternalLayout, SkipNormalizationQuantizationPreservesPitchedBroadcastInputs) {
     const Dims original{ 2, 3, 7 }, skip_shape{ 1, 3, 7 }, affine{ 7 };
-    Buffer     x(D::kInt8, original), skip(D::kInt8, skip_shape), y(D::kInt8, original);
-    Buffer     gamma(D::kFloat32, affine), bias(D::kFloat32, affine);
-    Buffer     xs(D::kFloat32, {}), xz(D::kInt8, {}), ss(D::kFloat32, {}), sz(D::kInt8, {}), ys(D::kFloat32, {}),
-        yz(D::kInt8, {});
+    Buffer     x(core::dtype::kInt8, original), skip(core::dtype::kInt8, skip_shape), y(core::dtype::kInt8, original);
+    Buffer     gamma(core::dtype::kFloat32, affine), bias(core::dtype::kFloat32, affine);
+    Buffer     xs(core::dtype::kFloat32, {}), xz(core::dtype::kInt8, {}), ss(core::dtype::kFloat32, {}),
+        sz(core::dtype::kInt8, {}), ys(core::dtype::kFloat32, {}), yz(core::dtype::kInt8, {});
     xs.Set(0, .0625);
     xz.Set(0, 3);
     ss.Set(0, .03125);
@@ -2303,16 +2318,16 @@ TEST(DefaultInternalLayout, SkipNormalizationQuantizationPreservesPitchedBroadca
     ys.Set(0, .03125);
     yz.Set(0, -7);
     Builder builder("skip_norm_quantized_layout");
-    builder.AddInput("x", original, D::kInt8);
-    builder.AddInput("skip", skip_shape, D::kInt8);
-    builder.AddInput("gamma", affine, D::kFloat32);
-    builder.AddInput("bias", affine, D::kFloat32);
-    builder.AddOutput("y", original, D::kInt8);
+    builder.AddInput("x", original, core::dtype::kInt8);
+    builder.AddInput("skip", skip_shape, core::dtype::kInt8);
+    builder.AddInput("gamma", affine, core::dtype::kFloat32);
+    builder.AddInput("bias", affine, core::dtype::kFloat32);
+    builder.AddOutput("y", original, core::dtype::kInt8);
     for (const auto * name : { "xs", "ss", "ys" }) {
-        builder.AddInput(name, {}, D::kFloat32);
+        builder.AddInput(name, {}, core::dtype::kFloat32);
     }
     for (const auto * name : { "xz", "sz", "yz" }) {
-        builder.AddInput(name, {}, D::kInt8);
+        builder.AddInput(name, {}, core::dtype::kInt8);
     }
     auto & node = builder.AddNode("normalize", "pd_op.skip_simplified_layer_norm",
                                   { "x", "skip", "gamma", "bias", "xs", "xz", "ss", "sz", "ys", "yz" }, { "y" });
@@ -2374,25 +2389,26 @@ TEST(DefaultInternalLayout, SkipNormalizationQuantizationPreservesPitchedBroadca
 // direct-to-gather decisions and workspace refresh while descriptors stay fixed.
 TEST(DefaultInternalLayout, ExtendedNormalizationRefreshesPitchedSuffixAndGroupRows) {
     struct Case {
-        bool grouped;
-        D    dtype;
+        bool       grouped;
+        DLDataType dtype;
     };
 
     for (const auto test : {
-             Case{ false, D::kFloat16 },
-             Case{ true,  D::kFloat32 },
-             Case{ true,  D::kInt8    }
+             Case{ false, core::dtype::kFloat16 },
+             Case{ true,  core::dtype::kFloat32 },
+             Case{ true,  core::dtype::kInt8    }
     }) {
         SCOPED_TRACE(test.grouped ? "group" : "rms");
-        SCOPED_TRACE(core::SpineDTypeToString(test.dtype));
-        const bool quantized    = test.dtype == D::kInt8;
-        const bool half         = quantized || test.dtype == D::kFloat16;
-        const D    affine_dtype = quantized ? D::kFloat32 : test.dtype;
-        const Dims original{ 2, 5, 3, 8 }, affine = test.grouped ? Dims{ 8 } : Dims{ 3, 8 };
-        Buffer     input(test.dtype, original), x(test.dtype, original), y(test.dtype, original),
+        SCOPED_TRACE(core::DTypeName(test.dtype));
+        const bool       quantized    = test.dtype == core::dtype::kInt8;
+        const bool       half         = quantized || test.dtype == core::dtype::kFloat16;
+        const DLDataType affine_dtype = quantized ? core::dtype::kFloat32 : test.dtype;
+        const Dims       original{ 2, 5, 3, 8 }, affine = test.grouped ? Dims{ 8 } : Dims{ 3, 8 };
+        Buffer           input(test.dtype, original), x(test.dtype, original), y(test.dtype, original),
             output(test.dtype, original);
         Buffer gamma(affine_dtype, affine), beta(affine_dtype, affine);
-        Buffer xs(D::kFloat32, {}), xz(D::kInt8, {}), ys(D::kFloat32, {}), yz(D::kInt8, {});
+        Buffer xs(core::dtype::kFloat32, {}), xz(core::dtype::kInt8, {}), ys(core::dtype::kFloat32, {}),
+            yz(core::dtype::kInt8, {});
         xs.Set(0, .0625);
         xz.Set(0, 3);
         ys.Set(0, .03125);
@@ -2407,10 +2423,10 @@ TEST(DefaultInternalLayout, ExtendedNormalizationRefreshesPitchedSuffixAndGroupR
         builder.AddInput("gamma", affine, affine_dtype);
         builder.AddInput("beta", affine, affine_dtype);
         for (const auto name : { "xs", "ys" }) {
-            builder.AddInput(name, {}, D::kFloat32);
+            builder.AddInput(name, {}, core::dtype::kFloat32);
         }
         for (const auto name : { "xz", "yz" }) {
-            builder.AddInput(name, {}, D::kInt8);
+            builder.AddInput(name, {}, core::dtype::kInt8);
         }
         const auto operands =
             test.grouped ? (quantized ? std::vector<std::string>{ "x", "gamma", "beta", "xs", "xz", "ys", "yz" } :
@@ -2513,7 +2529,7 @@ TEST(DefaultInternalLayout, ExtendedNormalizationRefreshesPitchedSuffixAndGroupR
 // A stable dispatch must switch between matrix views and gathered ND spatial
 // rows, while runtime affine payloads and the batch extent change each frame.
 TEST(DefaultInternalLayout, SpatialNormalizationRefreshesDirectAndGatherPlans) {
-    for (const auto dtype : { D::kFloat32, D::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const bool channel_last : { false, true }) {
             const Dims original = channel_last ? Dims{ 2, 3, 5, 10 } : Dims{ 2, 10, 3, 5 };
             Buffer     x(dtype, original), y(dtype, original), gamma(dtype, { 10 }), beta(dtype, { 10 });
@@ -2560,8 +2576,9 @@ TEST(DefaultInternalLayout, SpatialNormalizationRefreshesDirectAndGatherPlans) {
                         for (int64_t sp = 0; sp < spatial; ++sp) {
                             const float expected =
                                 (float(x.Get(index(sp))) - mean) * inverse * float(gamma.Get(c)) + float(beta.Get(c));
-                            EXPECT_NEAR(y.Get(index(sp)), dtype == D::kFloat16 ? float(_spe_fp16_(expected)) : expected,
-                                        dtype == D::kFloat16 ? .002 : 3e-6);
+                            EXPECT_NEAR(y.Get(index(sp)),
+                                        dtype == core::dtype::kFloat16 ? float(_spe_fp16_(expected)) : expected,
+                                        dtype == core::dtype::kFloat16 ? .002 : 3e-6);
                         }
                     }
                 }
@@ -2580,9 +2597,10 @@ TEST(DefaultInternalLayout, SpatialNormalizationRefreshesDirectAndGatherPlans) {
 TEST(DefaultInternalLayout, SuffixNormalizationClipsBatchesAtAffineAndStatisticBoundaries) {
     for (const bool pitched : { false, true }) {
         const Dims shape{ 2, 5, 7 }, affine_shape{ 2, 1, 7 }, stat_shape{ 2, 5, 1 };
-        Buffer     x(D::kFloat16, shape), skip(D::kFloat16, shape), gamma(D::kFloat16, affine_shape),
-            bias(D::kFloat16, affine_shape), y(D::kFloat16, shape), mean(D::kFloat32, stat_shape),
-            inverse(D::kFloat32, stat_shape), residual(D::kFloat16, shape);
+        Buffer     x(core::dtype::kFloat16, shape), skip(core::dtype::kFloat16, shape),
+            gamma(core::dtype::kFloat16, affine_shape), bias(core::dtype::kFloat16, affine_shape),
+            y(core::dtype::kFloat16, shape), mean(core::dtype::kFloat32, stat_shape),
+            inverse(core::dtype::kFloat32, stat_shape), residual(core::dtype::kFloat16, shape);
         Builder builder("suffix_affine_reuse");
         for (const auto & entry : std::map<std::string, Buffer *>{
                  { "x",        &x        },

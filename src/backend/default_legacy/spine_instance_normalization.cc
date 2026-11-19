@@ -60,7 +60,7 @@ void SpineInstanceNormalizationOperator::ReCompile(SpineDefaultLegacyGraphExecut
     // Output shape is the same as input shape
     SpineDims dst_dims = input_shape;
 
-    auto output_type = input_memory->tensor_info.data_type;
+    auto output_type = input_memory->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, dst_dims), nullptr);
 }
 

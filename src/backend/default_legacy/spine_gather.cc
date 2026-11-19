@@ -36,7 +36,7 @@ void SpineGatherOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto * input_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto * indices_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
 
-    auto         output_type   = input_memory->tensor_info.data_type;
+    auto         output_type   = input_memory->tensor_info.dtype;
     const auto & input_shape   = input_tensors_[0].tensor->tensor_info.shape;
     const auto & indices_shape = indices_memory->tensor_info.shape;
     SpineDims    dst_dims(input_shape.size() + indices_shape.size() - 1);

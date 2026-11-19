@@ -23,8 +23,7 @@ The internal registry, loader and registration context belong to
 `src/framework/`. The installed header only forward-declares the framework
 registry for internal friendship; it has no engine-header dependency or
 `onnxruntime` declarations. Bridge signatures explicitly qualify framework
-and backend types. The public class layouts, virtual interfaces and C entry
-points retain plugin ABI version 2.
+and backend types. The loader requires plugin ABI version 3.
 
 Capability and operator admission are supplied by the shared `spine_frontend`
 target (`src/frontend/spacemit_node_capability.{h,cc}` and
@@ -44,13 +43,16 @@ attributes and domains belong to `spine_graph.h`, padding types belong to
 `SpineDefaultLegacyGraphExecutor::Predict` returns `absl::Status`; only the ORT adapter
 converts errors into `OrtStatus`.
 
-Engine tensor metadata and plugin signatures share `spacemit::core::SpineDType`
-and `SpineDims` from `spacemit_ep_core.h`; no intermediate dtype conversion or
-memory wrapper is involved. Existing dtype IDs and the vector shape ABI remain
-unchanged. FP8/INT4 names extend the vocabulary, while plugin output allocation
-still validates the supported backend types before touching storage.
-`DataTypeByteSize` delegates to the shared core width helper; packed, variable
-width and unknown types return zero.
+Engine tensor metadata and plugin signatures share `DLDataType`. Node shape
+queries return owned `std::vector<int64_t>` values. Context tensor queries
+return a `SpineTensorDesc` with borrowed metadata for the active callback.
+Full operators can set output metadata before querying the newly bound buffer.
+Dispatch overlays read the native operator's live packed slots and use the
+executor bindings for the other slots. Each worker has its own callback context.
+
+`DataTypeByteSize` returns the width of supported scalar, byte-addressable
+types. Output allocation checks the complete dtype against the backend's
+supported types.
 
 The two registration tracks support these use cases:
 

@@ -364,9 +364,8 @@ template <typename TARGET_OP>
         shape_.push_back(attr_shape.at(i).dyn_cast<::pir::Int64Attribute>().data());
     }
 
-    paddle::dialect::FullIntArrayOp full_shape_op =
-        rewriter.Build<paddle::dialect::FullIntArrayOp>(shape_, phi::DataType::INT64, phi::CPUPlace());
-    ::pir::Value out_shape = full_shape_op->result(0);
+    ::pir::Value out_shape = rewriter.Build<paddle::dialect::AssignValueOp>(
+        std::vector<int64_t>{ static_cast<int64_t>(shape_.size()) }, phi::DataType::INT64, shape_, phi::CPUPlace()).out();
     auto         pd_op = rewriter.Build<paddle::dialect::ExpandOp>(ir_mapping.Lookup(op->operand_source(0)), out_shape);
     for (uint32_t i = 0; i < op->num_results(); ++i) {
         ir_mapping.Add(op->result(i), pd_op->result(i));

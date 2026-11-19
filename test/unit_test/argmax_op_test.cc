@@ -14,7 +14,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -23,19 +22,19 @@ namespace {
 inline constexpr char kArgMax[] = "ArgMax";
 inline constexpr char kArgMin[] = "ArgMin";
 
-template <typename T> SpineDType GetArgInputDataType() {
+template <typename T> DLDataType GetArgInputDataType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     } else if constexpr (std::is_same_v<T, int32_t>) {
-        return SpineDType::kInt32;
+        return ::spacemit::core::dtype::kInt32;
     } else if constexpr (std::is_same_v<T, int8_t>) {
-        return SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     } else if constexpr (std::is_same_v<T, uint8_t>) {
-        return SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     } else {
-        return SpineDType::kUndefined;
+        return ::spacemit::core::dtype::kUndefined;
     }
 }
 

@@ -687,10 +687,8 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
         return LowerCopy(invocation, ctx);
     }
 
-    // Constant fill buffer (pd_op.constant_fill), hoisted into module_init:
-    // one spe_fill_n fills the allocated output buffer.
-    if (op->isa<::paddle::dialect::SpineConstantFillOp>()) {
-        return LowerPadFullConstant(invocation, ctx);
+    if (op->name() == "pd_op.assign_value") {
+        return LowerAssignValue(invocation, ctx);
     }
 
     // Permute single axis (pd_op.permute_single_axis): one elementary axis move

@@ -50,18 +50,18 @@ TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
                  { "bs", bs },
                  { "ys", ys }
         }) {
-            AddInitializer(builder, initializers, entry.first, DType::kFloat32, { 1 }, { entry.second });
+            AddInitializer(builder, initializers, entry.first, core::dtype::kFloat32, { 1 }, { entry.second });
         }
         for (const auto & entry : std::vector<std::pair<std::string, double>>{
                  { "az", az },
                  { "bz", bz },
                  { "yz", yz }
         }) {
-            AddInitializer(builder, initializers, entry.first, DType::kInt8, { 1 }, { entry.second });
+            AddInitializer(builder, initializers, entry.first, core::dtype::kInt8, { 1 }, { entry.second });
         }
-        builder.AddTensor("ar", lhs, DType::kFloat32);
-        builder.AddTensor("br", rhs, DType::kFloat32);
-        builder.AddTensor("yr", output, DType::kFloat32);
+        builder.AddTensor("ar", lhs, core::dtype::kFloat32);
+        builder.AddTensor("br", rhs, core::dtype::kFloat32);
+        builder.AddTensor("yr", output, core::dtype::kFloat32);
         builder.AddNode("a_dq", "DequantizeLinear", { "a", "as", "az" }, { "ar" });
         builder.AddNode("b_dq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
         a = "ar";
@@ -184,9 +184,9 @@ INSTANTIATE_TEST_SUITE_P(All,
 
 TEST(OperatorMatmulRuntimeDynamic, ChangedGeometryReusesTheSameExecutor) {
     GraphBuilder builder("operator_matmul_runtime_dynamic");
-    builder.AddInput("a", { -1, -1, -1 }, DType::kFloat32);
-    builder.AddInput("b", { -1, -1, -1 }, DType::kFloat32);
-    builder.AddOutput("y", { -1, -1, -1 }, DType::kFloat32);
+    builder.AddInput("a", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddInput("b", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
     builder.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
     std::vector<TensorMap> frames;
     std::vector<Tensor>    references;
@@ -212,15 +212,15 @@ TEST(OperatorMatmulRuntimeDynamic, ChangedGeometryReusesTheSameExecutor) {
             }
         }
         frames.push_back({
-            { "a", MakeTensor(DType::kFloat32, { ab, m, k }, a) },
-            { "b", MakeTensor(DType::kFloat32, { bb, k, n }, b) }
+            { "a", MakeTensor(core::dtype::kFloat32, { ab, m, k }, a) },
+            { "b", MakeTensor(core::dtype::kFloat32, { bb, k, n }, b) }
         });
-        references.push_back(MakeTensor(DType::kFloat32, { 2, m, n }, expected));
+        references.push_back(MakeTensor(core::dtype::kFloat32, { 2, m, n }, expected));
     }
     const auto results = RunGraphSequence(builder.Build(), frames, {}, 3, "matmul_mmt4d");
     ASSERT_EQ(results.size(), references.size());
     for (size_t i = 0; i < results.size(); ++i) {
-        ExpectTensorNear(results[i].at("y"), DType::kFloat32, references[i].shape, Values(references[i]), 1e-5);
+        ExpectTensorNear(results[i].at("y"), core::dtype::kFloat32, references[i].shape, Values(references[i]), 1e-5);
     }
 }
 
@@ -301,15 +301,15 @@ TEST_P(OperatorMatmulConstant, ConstantRhsHasNoGroupAxisAndPreservesBatchAndBloc
     AddInitializer(builder, initializers, "w", dtype, weight_shape, weight_values);
     std::string x = "x", w = "w", y = "y";
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, { 1 }, { input_scale });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, { 1 }, { input_zero });
-        AddInitializer(builder, initializers, "ws", DType::kFloat32, { 1 }, { weight_scale });
-        AddInitializer(builder, initializers, "wz", DType::kInt8, { 1 }, { 0 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, { 1 }, { output_scale });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { output_zero });
-        builder.AddTensor("x_real", input_shape, DType::kFloat32);
-        builder.AddTensor("w_real", weight_shape, DType::kFloat32);
-        builder.AddTensor("y_real", output_shape, DType::kFloat32);
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, { 1 }, { input_scale });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, { 1 }, { input_zero });
+        AddInitializer(builder, initializers, "ws", core::dtype::kFloat32, { 1 }, { weight_scale });
+        AddInitializer(builder, initializers, "wz", core::dtype::kInt8, { 1 }, { 0 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, { 1 }, { output_scale });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, { 1 }, { output_zero });
+        builder.AddTensor("x_real", input_shape, core::dtype::kFloat32);
+        builder.AddTensor("w_real", weight_shape, core::dtype::kFloat32);
+        builder.AddTensor("y_real", output_shape, core::dtype::kFloat32);
         builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
         builder.AddNode("weight_dq", "DequantizeLinear", { "w", "ws", "wz" }, { "w_real" });
         x = "x_real";

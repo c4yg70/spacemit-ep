@@ -47,8 +47,8 @@ consecutive-axis and non-scalar-output admission. Its existing graph transformer
 may supply folded axes metadata. Shared import uses `ResolveReduction` for
 Mean/Max/Sum semantics and reads actual immutable initializer bytes directly;
 Default never enables SpineGraphTransformer. Canonical PIR has `axis` and
-Boolean `keepdim`; the generic builder's constant FullIntArray axis operand is
-also understood by concrete and symbolic inference. Missing/empty axes reduce
+Boolean `keepdim`. Concrete and symbolic inference also accept the generic
+builder's rank-one integer `pd_op.assign_value` axis operand. Missing/empty axes reduce
 all dimensions unless `noop_with_empty_axes=1`, which imports `pd_op.copy`.
 Shared inference preserves logical rank-zero results without backend-specific
 shape rules. Default additionally executes nonconsecutive axes and known-rank
@@ -154,17 +154,19 @@ operation or their existing defining constants. `RequireTensorOperand`,
 
 `SpineLoweredOp::operand_argument_indices` maps original slots to the runtime
 input segment with optional indices. `CompatibleInfo::RealOperandIndices`
-reuses the registered mapper's ABI ordering; `RuntimeOperandIndices` excludes
-absent operands and `pd_op.full`/`pd_op.full_int_array` metadata. Collection and
+reuses the registered mapper's ABI ordering. `RuntimeOperandIndices` excludes
+absent operands and `pd_op.full` metadata. Collection and
 prepare lookup use these slots, so a constant clip operand does not shift a
 later pad operand, and a repeated SSA value cannot overwrite another use.
 
 `CompatibleInfo::IsMetadataOnlyOp` is the shared classification for those
 attribute carriers. Group collection and bufferization exclude them before
 building executable operation lists or allocating results. Bufferization's
-ordered `init_ops()` list also owns init lifetime epochs; `LowerInit` consumes
-that list, and `LowerOps` does not silently skip entries. `pd_op.constant_fill`
-is executable, owns storage and reaches SPE fill lowering.
+ordered `init_ops()` list also owns init lifetime epochs and supplies `LowerInit`.
+Literal view parameters have already been folded into attributes at this point.
+Each `pd_op.assign_value` used as a tensor owns storage in `module_init` and
+follows the same positive-extent requirement as other tensors. A single value
+uses `spe_fill_n` and an explicit list uses `spe_memcpy`.
 
 `MakeOpTileInvocation` only assembles already-bound views and validates slot,
 rank, dtype and descriptor identities. It does not infer a storage origin or
@@ -318,7 +320,7 @@ input  X    [N, H, W, C]   （NHWC）或 [N, C, H, W]（NCHW，data_format 决�
 input  Wp   [g, nc, kc, nb, kb] 或 [g, nc, kc, kb, nb]（perm_inner）  已 pack 的权重（PrepackHoist 在 module_init 里 pack 好）
 input  B    [oc]                bias（specialized 路径固定存在）
 input  Pad  [ic]                窗口填充值（逐输入通道；operand 5。specialization 物化全图共享的
-                                dtype 级 [max_ic] 零向量（pd_op.constant_fill），PrepackHoist 搬进
+                                dtype 级 [max_ic] 零向量（单值 pd_op.assign_value），PrepackHoist 搬进
                                 module_init：init 函数 alloc 输出 buffer 并用一条 spe_fill_n 填零，
                                 forward 的 pad 槽引用该 init result、kernel 读真实 buffer 指针。
                                 Stage-2 int8 uses F_zp as the fill value; see qdq_representation.md. Pad geometry uses
@@ -340,7 +342,7 @@ for selection, half-parameter preparation and per-group byte strides.
 `perm_inner` 时的 `[nc,kc,kb,nb]`），conv 体内**不重复 pack 权重**；epilogue（bias/relu/clip）
 **fused 进 mmt4d 调用**，不单独发 elementwise pass。独立的 `pd_op.relu`/`pd_op.clip` 由
 `SpineEpilogueFusionPass` 折叠进 min/max 槽（relu 的 0 bound 与 specialization 解析 activation
-产出的常量 bound 都是 `pd_op.constant_fill`——与 pad 填充向量同一 op、同一 init 路径；clip 的
+产出的常量 bound 都是单值 `pd_op.assign_value`，与 pad 填充向量共用 init 路径。clip 的
 runtime initializer bound 按原值填入。lowering 对非空 min/max 槽一律 `Load(tensor,0)` 运行时
 读取，恒不再有 forward 侧常量折叠形态）。
 

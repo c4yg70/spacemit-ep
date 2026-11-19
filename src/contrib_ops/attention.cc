@@ -4,13 +4,12 @@
 #include "attention_impl.h"
 
 namespace mlir::speir::speoperator {
-using spacemit::core::SpineMemref;
 
 int32_t AttentionPrepare(SpineCompilerRuntimeContext * runtime,
                          int64_t                       site,
-                         const SpineMemref *           inputs,
+                         const DLTensor *              inputs,
                          int64_t                       input_size,
-                         const SpineMemref *           outputs,
+                         const DLTensor *              outputs,
                          int64_t                       output_size,
                          const char *                  attributes) {
     return detail::PrepareAttention(runtime, site, inputs, input_size, outputs, output_size, attributes, false);
@@ -18,9 +17,9 @@ int32_t AttentionPrepare(SpineCompilerRuntimeContext * runtime,
 
 void AttentionForward(spert::Context * worker,
                       void *           context,
-                      SpineMemref *    inputs,
+                      const DLTensor * inputs,
                       int64_t          input_size,
-                      SpineMemref *    outputs,
+                      const DLTensor * outputs,
                       int64_t          output_size) {
     detail::ForwardAttention(worker, context, inputs, input_size, outputs, output_size, false);
 }

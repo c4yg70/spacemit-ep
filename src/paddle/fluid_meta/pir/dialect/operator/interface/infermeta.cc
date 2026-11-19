@@ -7,6 +7,7 @@
 // wrapper that writes those types back via Value::set_type.
 
 #include "core/spine_exception.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
@@ -118,11 +119,7 @@ std::vector<int64_t> IntArrayAttr(const ::pir::AttributeMap & attrs, const std::
 std::optional<std::vector<int64_t>> ViewParameter(const std::vector<::pir::Value> & inputs,
                                                  const ::pir::AttributeMap & attrs, const std::string & name) {
     if (attrs.count(name)) return IntArrayAttr(attrs, name);
-    if (inputs.size() > 1 && inputs[1]) {
-        const auto * producer = inputs[1].defining_op();
-        if (producer && producer->name() == "pd_op.full_int_array")
-            return IntArrayAttr(producer->attributes(), "value");
-    }
+    if (inputs.size() > 1) return ReadAssignValueIntegers(inputs[1]);
     return std::nullopt;
 }
 
@@ -202,6 +199,11 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
     auto   make_single = [&](const phi::MetaTensor & m) -> std::vector<::pir::Type> {
         return { MakeType(m, ctx) };
     };
+
+    if (name == "pd_op.assign_value") {
+        if (!inputs.empty()) throw std::invalid_argument("pd_op.assign_value takes no operands");
+        return { InferAssignValueType(attrs) };
+    }
 
     if (IsExtendedNormalization(name)) {
         std::vector<::pir::Type> types;
@@ -409,18 +411,19 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
-    if ((name == "pd_op.matmul" || name == "pd_op.quantized_matmul") && inputs.size() >= 2) {
+    if (name == "pd_op.matmul" && inputs.size() >= 2) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor y = MakeMeta(inputs[1]);
         phi::MetaTensor out;
         // InferMeta and InferSymbolicShape share the canonical transpose flags;
         // RHS logical N is its free axis, not always the trailing physical dim.
         phi::MatMulInferMeta(x, y, BoolAttr(attrs, "transA", false), BoolAttr(attrs, "transB", false), &out);
-        if (name == "pd_op.matmul") out.set_dtype(PirToPhiDtype(MatmulResultDtype(inputs, attrs)));
+        out.set_dtype(PirToPhiDtype(MatmulResultDtype(inputs, attrs)));
         return make_single(out);
     }
 
-    if ((name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.conv3d" || name == "pd_op.quantized_conv2d") && inputs.size() >= 2) {
+    if ((name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" ||
+         name == "pd_op.conv3d") && inputs.size() >= 2) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor w = MakeMeta(inputs[1]);
         const int expected_rank = name == "pd_op.conv1d" ? 3 : name == "pd_op.conv3d" ? 5 : 4;
@@ -540,9 +543,7 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
     //   - cast: needs the output dtype,
     //     which the frontend does not yet emit as a `dtype` attribute.
     //   - grid_sample / gather_nd.
-    //   - SpacemiT custom: multi_head_matmul /
-    //     window_partition / window_reverse /
-    //     dynamic_quantize_linear / dynamic_quantize_matmul / matmul_integer.
+    //   - SpacemiT custom: window_partition / window_reverse.
     return {};
 }
 

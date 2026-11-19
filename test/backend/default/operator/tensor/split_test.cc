@@ -28,7 +28,7 @@ TEST_P(OperatorSplit, PreservesEveryOutputStorageAndSectionOrder) {
     builder.AddInput("x", declared_input, test.dtype);
     std::vector<std::string> names;
     std::vector<Tensor>      expected;
-    const auto               bytes = core::SpineDTypeToBytes(test.dtype);
+    const auto               bytes = core::DTypeBytes(test.dtype);
     int64_t                  start = 0;
     for (size_t i = 0; i < test.sections.size(); ++i) {
         auto shape  = test.shape;
@@ -58,7 +58,8 @@ TEST_P(OperatorSplit, PreservesEveryOutputStorageAndSectionOrder) {
     TensorMap                initializers;
     std::vector<std::string> operands{ "x" };
     if (test.mode == "Input") {
-        AddInitializer(builder, initializers, "sections", DType::kInt64, { static_cast<int64_t>(test.sections.size()) },
+        AddInitializer(builder, initializers, "sections", core::dtype::kInt64,
+                       { static_cast<int64_t>(test.sections.size()) },
                        std::vector<double>(test.sections.begin(), test.sections.end()));
         operands.push_back("sections");
     }
@@ -118,7 +119,7 @@ INSTANTIATE_TEST_SUITE_P(StorageWidths,
                          OperatorSplit,
                          ::testing::ValuesIn(SplitCases()),
                          [](const ::testing::TestParamInfo<SplitCase> & info) {
-                             return core::SpineDTypeToString(info.param.dtype) + "_" + info.param.mode + "_" +
+                             return core::DTypeName(info.param.dtype) + "_" + info.param.mode + "_" +
                                     std::to_string(info.index);
                          });
 }  // namespace

@@ -36,7 +36,7 @@ function(spine_configure_core_target target_name)
     ${target_name}
     PRIVATE ${SPACEMIT_PUBLIC_INCLUDE_DIRS} ${FMT_INCLUDE_DIR}
             ${MIMALLOC_INCLUDE_DIR} ${SPINE_ARCH_INCLUDE_DIR}
-            ${SPERT_INCLUDE_DIR})
+            ${SPERT_INCLUDE_DIR} ${DLPACK_INCLUDE_DIR})
 endfunction()
 
 function(spine_configure_target target_name)
@@ -48,6 +48,7 @@ function(spine_configure_target target_name)
     ${target_name}
     PRIVATE ${ONNX_PUBLIC_INCLUDE_DIRS}
             ${SPACEMIT_PUBLIC_INCLUDE_DIRS}
+            ${DLPACK_INCLUDE_DIR}
             ${SAFEINT_SOURCE_DIR}
             ${DATE_SOURCE_DIR}/include/
             ${ABSEIL_SOURCE_DIR}/
@@ -87,8 +88,10 @@ endfunction()
 function(spine_install_core_headers)
   install(
     FILES ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
-          ${SPACEMIT_EP_ROOT_DIR}/include/spine_compiler_runtime_context.h
+          ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES ${SPINE_DLPACK_FILES}
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dlpack)
 endfunction()

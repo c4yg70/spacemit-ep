@@ -17,8 +17,6 @@
 namespace onnxruntime {
 namespace spacemit {
 
-using ::spacemit::core::SpineDType;
-
 // --- Fake backends for testing ---
 
 class FakeBackend : public ::spacemit::backend::SpineImplBackend {
@@ -84,8 +82,8 @@ TEST_F(SpineGraphBackendPartitionerTest, TileCompilerRejectsUnsupportedLocalPool
             SCOPED_TRACE(std::string(kind) + std::to_string(rank));
             ::spacemit::core::SpineDims shape(rank, -1);
             SpineGraphTestBuilder       builder("pool_backend_rank");
-            builder.AddInput("x", shape, SpineDType::kFloat32);
-            builder.AddOutput("y", shape, SpineDType::kFloat32);
+            builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat32);
+            builder.AddOutput("y", shape, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("pool", kind, { "x" }, { "y" });
             const auto graph = builder.Build();
             EXPECT_EQ(tile.Support(*graph->GetSpineNodes().front()),
@@ -104,9 +102,9 @@ TEST_F(SpineGraphBackendPartitionerTest, TileWinsOverMLIR) {
     ::spacemit::backend::SpineGraphBackendPartitioner partitioner(backends);
 
     SpineGraphTestBuilder builder("test_tile_wins");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("z", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("z", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "y" }, { "z" });
 
     auto graph = builder.Build();
@@ -129,9 +127,9 @@ TEST_F(SpineGraphBackendPartitionerTest, DisabledTileCannotClaim) {
     ::spacemit::backend::SpineGraphBackendPartitioner partitioner(backends);
 
     SpineGraphTestBuilder builder("test_disabled");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("z", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("z", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "y" }, { "z" });
 
     auto graph = builder.Build();
@@ -151,9 +149,9 @@ TEST_F(SpineGraphBackendPartitionerTest, DefaultBackendFallback) {
     ::spacemit::backend::SpineGraphBackendPartitioner partitioner(backends);
 
     SpineGraphTestBuilder builder("test_default_fallback");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("z", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("z", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "y" }, { "z" });  // Add not in tile's support
 
     auto graph = builder.Build();
@@ -169,9 +167,9 @@ TEST_F(SpineGraphBackendPartitionerTest, DefaultBackendFallback) {
 TEST_F(SpineGraphBackendPartitionerTest, ConstantPreparationRetainsDefaultOwnership) {
     FakeBackend           tile(::spacemit::backend::SpineImplBackendKind::kTileCompiler, 1, "CINN", { "Identity" });
     SpineGraphTestBuilder builder("constant_preparation");
-    builder.AddInitializer("weight", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("prepared", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("compiled", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInitializer("weight", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("prepared", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("compiled", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     auto & preparation = builder.AddNode("prepare", "Identity", { "weight" }, { "prepared" });
     preparation.SetFoldConstantCandidate(true);
     builder.AddNode("ordinary", "Identity", { "weight" }, { "compiled" });
@@ -210,9 +208,9 @@ TEST_F(SpineGraphBackendPartitionerTest, DeepCopyPreservesNestedRegion) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_deepcopy");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "x" }, { "t" });
     builder.AddNode("N1", "Relu", { "t" }, { "y" });
 
@@ -255,8 +253,8 @@ TEST_F(SpineGraphBackendPartitionerTest, ClonedHandleDifferentFromOriginal) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_clone_handle");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "x" }, { "y" });
 
     auto graph = builder.Build();
@@ -285,10 +283,10 @@ TEST_F(SpineGraphBackendPartitionerTest, NonConvexSplitIntoSeparateRegions) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_nonconvex");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t2", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t2", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "TileA", { "x" }, { "t1" });
     builder.AddNode("N1", "Default", { "t1" }, { "t2" });  // default op
@@ -322,10 +320,10 @@ TEST_F(SpineGraphBackendPartitionerTest, BoundaryInputsOutputs) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_boundary");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("z", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("z", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "Add", { "x", "y" }, { "t1" });
     builder.AddNode("N1", "Relu", { "t1" }, { "z" });
@@ -361,10 +359,10 @@ TEST_F(SpineGraphBackendPartitionerTest, RegionExtractionPreservesNodeAttributes
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_attributes");
-    builder.AddInput("x", { 1, 14, 14, 256 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 64, 256, 1, 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("b", { 64 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 14, 14, 64 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 14, 14, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 64, 256, 1, 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("b", { 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 14, 14, 64 }, ::spacemit::core::dtype::kFloat32);
     auto & conv = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
     conv.AddAttribute("data_format", "NHWC");
     conv.AddAttribute("pads", std::vector<int>{ 0, 0, 0, 0 });
@@ -393,10 +391,10 @@ TEST_F(SpineGraphBackendPartitionerTest, SharedInitializer) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_init");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 8, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 8, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "MatMul", { "x", "w" }, { "t" });
     builder.AddNode("N1", "Relu", { "t" }, { "y" });
@@ -435,15 +433,15 @@ TEST_F(SpineGraphBackendPartitionerTest, TwelveNodeDAG) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_12node");
-    builder.AddInput("x", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 32, 32 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 32, 32 }, ::spacemit::core::dtype::kFloat32);
 
     // Intermediate tensors
     for (int i = 0; i <= 11; ++i) {
-        builder.AddTensor("t" + std::to_string(i), { 1, 32 }, SpineDType::kFloat32);
+        builder.AddTensor("t" + std::to_string(i), { 1, 32 }, ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddTensor("t5_out", { 1, 32 }, SpineDType::kFloat32);
-    builder.AddOutput("out", { 1, 32 }, SpineDType::kFloat32);
+    builder.AddTensor("t5_out", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
 
     // N0: x -> t0
     builder.AddNode("N0", "TileA", { "x" }, { "t0" });
@@ -527,13 +525,13 @@ TEST_F(SpineGraphBackendPartitionerTest, TwelveNodeDAG) {
     // Verify deterministic across 100 runs.
     for (int run = 0; run < 100; ++run) {
         SpineGraphTestBuilder b2("test_12node");
-        b2.AddInput("x", { 1, 32 }, SpineDType::kFloat32);
-        b2.AddInitializer("w", { 32, 32 }, SpineDType::kFloat32);
+        b2.AddInput("x", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w", { 32, 32 }, ::spacemit::core::dtype::kFloat32);
         for (int i = 0; i <= 11; ++i) {
-            b2.AddTensor("t" + std::to_string(i), { 1, 32 }, SpineDType::kFloat32);
+            b2.AddTensor("t" + std::to_string(i), { 1, 32 }, ::spacemit::core::dtype::kFloat32);
         }
-        b2.AddTensor("t5_out", { 1, 32 }, SpineDType::kFloat32);
-        b2.AddOutput("out", { 1, 32 }, SpineDType::kFloat32);
+        b2.AddTensor("t5_out", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddOutput("out", { 1, 32 }, ::spacemit::core::dtype::kFloat32);
 
         b2.AddNode("N0", "TileA", { "x" }, { "t0" });
         b2.AddNode("N1", "TileB", { "t0" }, { "t1" });
@@ -563,9 +561,9 @@ TEST_F(SpineGraphBackendPartitionerTest, AllDefaultNoSyntheticNodes) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_all_default");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "x" }, { "t" });
     builder.AddNode("N1", "Relu", { "t" }, { "y" });
 
@@ -585,10 +583,10 @@ TEST_F(SpineGraphBackendPartitionerTest, AllTileOneRegion) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_all_tile");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t2", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t2", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "x" }, { "t1" });
     builder.AddNode("N1", "Relu", { "t1" }, { "t2" });
     builder.AddNode("N2", "Mul", { "t2", "x" }, { "y" });
@@ -611,10 +609,10 @@ TEST_F(SpineGraphBackendPartitionerTest, AlternatingTileDefault) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_alternating");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t2", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t2", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "Tile", { "x" }, { "t1" });
     builder.AddNode("N1", "Default", { "t1" }, { "t2" });
@@ -642,11 +640,11 @@ TEST_F(SpineGraphBackendPartitionerTest, ForkJoinSameBackend) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_fork_join");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t2", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("z", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t2", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("z", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     // x -> Add -> t1 -> Mul -> z
     // y ----/
@@ -675,7 +673,7 @@ TEST_F(SpineGraphBackendPartitionerTest, RepeatedForkJoinsRemainOneRegion) {
     FakeBackend tile(::spacemit::backend::SpineImplBackendKind::kTileCompiler, 1, "CINN", { "Tile" });
     ::spacemit::backend::SpineGraphBackendPartitioner partitioner({ &tile, &default_backend_ });
     SpineGraphTestBuilder                             builder("repeated_fork_joins");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     constexpr size_t blocks = 256;
     std::string      input  = "x";
     for (size_t i = 0; i < blocks; ++i) {
@@ -683,12 +681,12 @@ TEST_F(SpineGraphBackendPartitionerTest, RepeatedForkJoinsRemainOneRegion) {
         const auto lhs    = prefix + "_lhs";
         const auto rhs    = prefix + "_rhs";
         const auto output = prefix + "_out";
-        builder.AddTensor(lhs, { 1, 8 }, SpineDType::kFloat32);
-        builder.AddTensor(rhs, { 1, 8 }, SpineDType::kFloat32);
+        builder.AddTensor(lhs, { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor(rhs, { 1, 8 }, ::spacemit::core::dtype::kFloat32);
         if (i + 1 == blocks) {
-            builder.AddOutput(output, { 1, 8 }, SpineDType::kFloat32);
+            builder.AddOutput(output, { 1, 8 }, ::spacemit::core::dtype::kFloat32);
         } else {
-            builder.AddTensor(output, { 1, 8 }, SpineDType::kFloat32);
+            builder.AddTensor(output, { 1, 8 }, ::spacemit::core::dtype::kFloat32);
         }
         builder.AddNode(lhs, "Tile", { input }, { lhs });
         builder.AddNode(rhs, "Tile", { input }, { rhs });
@@ -710,10 +708,10 @@ TEST_F(SpineGraphBackendPartitionerTest, OutsideBranchReenteringRegionPreventsMe
     FakeBackend tile(::spacemit::backend::SpineImplBackendKind::kTileCompiler, 1, "CINN", { "Tile" });
     ::spacemit::backend::SpineGraphBackendPartitioner partitioner({ &tile, &default_backend_ });
     SpineGraphTestBuilder                             builder("outside_reentry");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("a", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("b", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("b", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("A", "Tile", { "x" }, { "a" });
     builder.AddNode("B", "Default", { "a" }, { "b" });
     builder.AddNode("C", "Tile", { "a", "b" }, { "y" });
@@ -738,11 +736,11 @@ TEST_F(SpineGraphBackendPartitionerTest, MultipleGraphOutputs) {
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("test_multi_output");
-    builder.AddInput("x", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddInput("y", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("t1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("out1", { 1, 8 }, SpineDType::kFloat32);
-    builder.AddOutput("out2", { 1, 8 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out1", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out2", { 1, 8 }, ::spacemit::core::dtype::kFloat32);
 
     builder.AddNode("N0", "Add", { "x", "y" }, { "t1" });
     builder.AddNode("N1", "Mul", { "t1", "x" }, { "out1" });
@@ -810,17 +808,17 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyFourNodeVisionGraphWithSplitConca
 
     SpineGraphTestBuilder b("vision_24");
 
-    b.AddInput("input", { 1, 3, 224, 224 }, SpineDType::kFloat32);
-    b.AddInitializer("init_w", { 16, 3, 3, 3 }, SpineDType::kFloat32);
-    b.AddInitializer("init_w2", { 16, 16, 3, 3 }, SpineDType::kFloat32);
-    b.AddInitializer("init_w3", { 16, 16, 3, 3 }, SpineDType::kFloat32);
+    b.AddInput("input", { 1, 3, 224, 224 }, ::spacemit::core::dtype::kFloat32);
+    b.AddInitializer("init_w", { 16, 3, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+    b.AddInitializer("init_w2", { 16, 16, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+    b.AddInitializer("init_w3", { 16, 16, 3, 3 }, ::spacemit::core::dtype::kFloat32);
 
     // All intermediate tensors
     for (auto * name : tnames) {
-        b.AddTensor(name, { 1, 16, 112, 112 }, SpineDType::kFloat32);
+        b.AddTensor(name, { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
     }
-    b.AddOutput("out", { 1, 16, 112, 112 }, SpineDType::kFloat32);
-    b.AddOutput("out2", { 1, 16, 112, 112 }, SpineDType::kFloat32);
+    b.AddOutput("out", { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
+    b.AddOutput("out2", { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
 
     // Layer 1: Conv -> BN(Default) -> Relu -> Split
     b.AddNode("N0", "Conv", { "input", "init_w" }, { "c1_out" });        // Tile
@@ -916,15 +914,15 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyFourNodeVisionGraphWithSplitConca
     // Determinism check: 50 runs.
     for (int run = 0; run < 50; ++run) {
         SpineGraphTestBuilder b2("vision_24_clean");
-        b2.AddInput("input", { 1, 3, 224, 224 }, SpineDType::kFloat32);
-        b2.AddInitializer("init_w", { 16, 3, 3, 3 }, SpineDType::kFloat32);
-        b2.AddInitializer("init_w2", { 16, 16, 3, 3 }, SpineDType::kFloat32);
-        b2.AddInitializer("init_w3", { 16, 16, 3, 3 }, SpineDType::kFloat32);
+        b2.AddInput("input", { 1, 3, 224, 224 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("init_w", { 16, 3, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("init_w2", { 16, 16, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("init_w3", { 16, 16, 3, 3 }, ::spacemit::core::dtype::kFloat32);
         for (auto * name : tnames) {
-            b2.AddTensor(name, { 1, 16, 112, 112 }, SpineDType::kFloat32);
+            b2.AddTensor(name, { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
         }
-        b2.AddOutput("out", { 1, 16, 112, 112 }, SpineDType::kFloat32);
-        b2.AddOutput("out2", { 1, 16, 112, 112 }, SpineDType::kFloat32);
+        b2.AddOutput("out", { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddOutput("out2", { 1, 16, 112, 112 }, ::spacemit::core::dtype::kFloat32);
 
         b2.AddNode("N0", "Conv", { "input", "init_w" }, { "c1_out" });
         b2.AddNode("N1", "BatchNorm", { "c1_out" }, { "bn1_out" });
@@ -983,13 +981,13 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyTwoNodeAttentionWithSplitConcatCo
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("attn_22");
-    builder.AddInput("input", { 1, 64, 56, 56 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_conv1", { 64, 64, 3, 3 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_conv2", { 64, 64, 1, 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_q", { 64, 64 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_k", { 64, 64 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_v", { 64, 64 }, SpineDType::kFloat32);
-    builder.AddInitializer("w_o", { 64, 64 }, SpineDType::kFloat32);
+    builder.AddInput("input", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_conv1", { 64, 64, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_conv2", { 64, 64, 1, 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_q", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_k", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_v", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w_o", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
 
     // Tensors
     const char * tn[] = { "conv1_out",   "relu1_out",  "split_a",  "split_b", "conv2a_out", "relu2a_out",
@@ -1002,9 +1000,9 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyTwoNodeAttentionWithSplitConcatCo
                           "add1_out",     // Add(o, cat_out)
                           "relu3_out",   "conv3_out",  "final_out" };
     for (auto * name : tn) {
-        builder.AddTensor(name, { 1, 64, 56, 56 }, SpineDType::kFloat32);
+        builder.AddTensor(name, { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddOutput("output", { 1, 64, 56, 56 }, SpineDType::kFloat32);
+    builder.AddOutput("output", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
 
     // N0: input -> Conv -> conv1_out  (Tile)
     builder.AddNode("N0", "Conv", { "input", "w_conv1" }, { "conv1_out" });
@@ -1054,7 +1052,7 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyTwoNodeAttentionWithSplitConcatCo
     builder.AddNode("N19", "Add", { "conv3_out", "relu3_out" }, { "final_out" });
 
     // N20: LayerNorm(final_out) -> ln_out  (Default — breaks region)
-    builder.AddTensor("ln_out", { 1, 64, 56, 56 }, SpineDType::kFloat32);
+    builder.AddTensor("ln_out", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N20", "LayerNorm", { "final_out" }, { "ln_out" });
 
     // N21: Mul(ln_out, input) -> output  (Tile — new region)
@@ -1126,18 +1124,18 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyTwoNodeAttentionWithSplitConcatCo
     for (int run = 0; run < 50; ++run) {
         // Rebuild identical graph.
         SpineGraphTestBuilder b2("attn_22");
-        b2.AddInput("input", { 1, 64, 56, 56 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_conv1", { 64, 64, 3, 3 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_conv2", { 64, 64, 1, 1 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_q", { 64, 64 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_k", { 64, 64 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_v", { 64, 64 }, SpineDType::kFloat32);
-        b2.AddInitializer("w_o", { 64, 64 }, SpineDType::kFloat32);
+        b2.AddInput("input", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_conv1", { 64, 64, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_conv2", { 64, 64, 1, 1 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_q", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_k", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_v", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w_o", { 64, 64 }, ::spacemit::core::dtype::kFloat32);
         for (auto * name : tn) {
-            b2.AddTensor(name, { 1, 64, 56, 56 }, SpineDType::kFloat32);
+            b2.AddTensor(name, { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
         }
-        b2.AddTensor("ln_out", { 1, 64, 56, 56 }, SpineDType::kFloat32);
-        b2.AddOutput("output", { 1, 64, 56, 56 }, SpineDType::kFloat32);
+        b2.AddTensor("ln_out", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddOutput("output", { 1, 64, 56, 56 }, ::spacemit::core::dtype::kFloat32);
 
         b2.AddNode("N0", "Conv", { "input", "w_conv1" }, { "conv1_out" });
         b2.AddNode("N1", "Relu", { "conv1_out" }, { "relu1_out" });
@@ -1186,9 +1184,9 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyEightNodeDiamondWithNestedSplitCo
     ::spacemit::backend::SpineGraphBackendPartitioner    partitioner(backends);
 
     SpineGraphTestBuilder builder("diamond_28");
-    builder.AddInput("x", { 1, 32, 64, 64 }, SpineDType::kFloat32);
-    builder.AddInitializer("w1", { 32, 32, 3, 3 }, SpineDType::kFloat32);
-    builder.AddInitializer("w2", { 32, 32, 1, 1 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w1", { 32, 32, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w2", { 32, 32, 1, 1 }, ::spacemit::core::dtype::kFloat32);
 
     // Create all intermediate tensors.
     const char * tn[] = { // Layer 1
@@ -1211,9 +1209,9 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyEightNodeDiamondWithNestedSplitCo
                           "cat1_out"
     };
     for (auto * name : tn) {
-        builder.AddTensor(name, { 1, 32, 64, 64 }, SpineDType::kFloat32);
+        builder.AddTensor(name, { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddOutput("output", { 1, 32, 64, 64 }, SpineDType::kFloat32);
+    builder.AddOutput("output", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
 
     // N0: x -> Conv -> c0_out  (Tile)
     builder.AddNode("N0", "Conv", { "x", "w1" }, { "c0_out" });
@@ -1260,14 +1258,14 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyEightNodeDiamondWithNestedSplitCo
     builder.AddNode("N23", "Relu", { "c2b_out" }, { "r2b_out" });
 
     // N24: Transpose(MLIR!) on r2b_out  [breaks region]
-    builder.AddTensor("t2b_out", { 1, 32, 64, 64 }, SpineDType::kFloat32);
+    builder.AddTensor("t2b_out", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N24", "Transpose", { "r2b_out" }, { "t2b_out" });  // MLIR
 
     // N25: Concat(r2a_out, t2b_out) -> cat1_out  (Tile — new region)
     builder.AddNode("N25", "Concat", { "r2a_out", "t2b_out" }, { "cat1_out" });
 
     // N26: Add(cat1_out, x) -> residual_out  (Tile)
-    builder.AddTensor("residual_out", { 1, 32, 64, 64 }, SpineDType::kFloat32);
+    builder.AddTensor("residual_out", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N26", "Add", { "cat1_out", "x" }, { "residual_out" });
 
     // N27: Mul(residual_out, w2_scalar) -> output  (Default — Mul is Tile but
@@ -1347,15 +1345,15 @@ TEST_F(SpineGraphBackendPartitionerTest, TwentyEightNodeDiamondWithNestedSplitCo
     // Determinism check.
     for (int run = 0; run < 50; ++run) {
         SpineGraphTestBuilder b2("diamond_28");
-        b2.AddInput("x", { 1, 32, 64, 64 }, SpineDType::kFloat32);
-        b2.AddInitializer("w1", { 32, 32, 3, 3 }, SpineDType::kFloat32);
-        b2.AddInitializer("w2", { 32, 32, 1, 1 }, SpineDType::kFloat32);
+        b2.AddInput("x", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w1", { 32, 32, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddInitializer("w2", { 32, 32, 1, 1 }, ::spacemit::core::dtype::kFloat32);
         for (auto * name : tn) {
-            b2.AddTensor(name, { 1, 32, 64, 64 }, SpineDType::kFloat32);
+            b2.AddTensor(name, { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
         }
-        b2.AddTensor("t2b_out", { 1, 32, 64, 64 }, SpineDType::kFloat32);
-        b2.AddTensor("residual_out", { 1, 32, 64, 64 }, SpineDType::kFloat32);
-        b2.AddOutput("output", { 1, 32, 64, 64 }, SpineDType::kFloat32);
+        b2.AddTensor("t2b_out", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddTensor("residual_out", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
+        b2.AddOutput("output", { 1, 32, 64, 64 }, ::spacemit::core::dtype::kFloat32);
 
         b2.AddNode("N0", "Conv", { "x", "w1" }, { "c0_out" });
         b2.AddNode("N1", "Relu", { "c0_out" }, { "r0_out" });

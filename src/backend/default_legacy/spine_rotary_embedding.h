@@ -12,8 +12,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::framework::SpineNode;
 
-using ::spacemit::core::SpineDType;
-
 enum class SpineRotaryPositionMode : int64_t {
     None   = 0,
     Matrix = 1,
@@ -37,7 +35,7 @@ struct SpineRotaryEmbeddingInputBinding {
 // `input_types` is indexed by input slot. Position_ids is the single int64 slot;
 // the two float slots are the caches, adjacent in both schemas. Returns false
 // when the dtypes do not describe a recognisable RotaryEmbedding.
-bool BindRotaryEmbeddingInputs(const std::vector<SpineDType> & input_types, SpineRotaryEmbeddingInputBinding & binding);
+bool BindRotaryEmbeddingInputs(const std::vector<DLDataType> & input_types, SpineRotaryEmbeddingInputBinding & binding);
 
 struct SpineRotaryEmbeddingRuntimeParams {
     int64_t                 batch_size{ 0 };

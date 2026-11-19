@@ -10,6 +10,7 @@
 
 #include "paddle/common/enforce.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
@@ -21,6 +22,39 @@
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 
 namespace cinn::dialect::ir {
+
+void FoldAssignValueViewParameters(::pir::Block & block, const std::vector<::pir::Value> * graph_outputs) {
+    for (auto & op : block) {
+        const auto & name = op.name();
+        if ((name != "pd_op.reshape" && name != "pd_op.squeeze" && name != "pd_op.unsqueeze") ||
+            op.num_operands() != 2) {
+            continue;
+        }
+        const auto values = ::paddle::dialect::ReadAssignValueIntegers(op.operand_source(1));
+        if (!values) {
+            continue;
+        }
+        const char * attribute = name == "pd_op.reshape" ? "shape" : "axis";
+        const auto previous = op.attribute(attribute);
+        PADDLE_ENFORCE_EQ(!previous || ::paddle::dialect::GetPdIntegerArray(previous) == *values, true,
+                          ::common::errors::InvalidArgument("{} has conflicting literal and attribute values for {}",
+                                                            name, attribute));
+        op.set_attribute(attribute, ::paddle::dialect::MakePdAttribute(
+                                        ::paddle::dialect::PdAttributeKind::kInt64Array, *values));
+        op.operand(1).set_source({});
+    }
+
+    if (graph_outputs) {
+        for (auto it = block.begin(); it != block.end();) {
+            auto & op = *it++;
+            if (op.name() == "pd_op.assign_value" && op.num_results() == 1 && op.result(0).use_empty() &&
+                std::find(graph_outputs->begin(), graph_outputs->end(), op.result(0)) == graph_outputs->end()) {
+                op.Erase();
+            }
+        }
+    }
+}
+
 namespace {
 
 using ::paddle::dialect::ModuleInitOp;
@@ -88,6 +122,7 @@ class PrepackHoistPass : public ::pir::Pass {
             }
             existing_init->Erase();
         }
+        FoldAssignValueViewParameters(*block, outputs);
         std::unordered_set<::pir::Value>       constants = initializer_set_;
         std::unordered_set<::pir::Operation *> candidate_set;
         std::vector<::pir::Operation *>        candidates;

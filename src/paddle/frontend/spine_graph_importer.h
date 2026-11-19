@@ -27,8 +27,8 @@ class SpineNode;
 namespace cinn {
 namespace tile_compiler {
 
-::pir::Type SpineDTypeToPirType(::spacemit::core::SpineDType dtype, ::pir::IrContext * ctx);
-::spacemit::core::SpineDType PirTypeToSpineDType(::pir::Type dtype);
+::pir::Type DTypeToPirType(DLDataType dtype, ::pir::IrContext * ctx);
+DLDataType  PirTypeToDType(::pir::Type dtype);
 
 enum class ActivationLayout { kChannelsFirst, kChannelsLast };
 

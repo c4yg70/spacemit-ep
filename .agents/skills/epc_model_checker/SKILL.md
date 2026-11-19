@@ -57,8 +57,8 @@ Record model, bundle and dataset hashes and validation status in
 至少指定一个模型。ONNX 默认走 CPU；`--spacemit` 才启用 EP，
 `--attr 'KEY|VALUE KEY|VALUE'` 只在启用 EP 时传给 provider。
 `-x` 是 ORT intra-op 线程数；`--context` 是独立会话数，尽量等分样本，
-不是每个样本重复运行次数。先用 `--context 1` 验证；测试并发前确认目标 EPC
-runtime 允许多会话重叠执行，不能把单会话通过说成并发通过。
+每个会话在自己的线程中运行。验证多进程部署时，让每个进程创建自己的会话，
+并分别记录运行结果。
 
 示例（`DATASET`、`MODEL` 和 `BUNDLE` 分别指定）：
 

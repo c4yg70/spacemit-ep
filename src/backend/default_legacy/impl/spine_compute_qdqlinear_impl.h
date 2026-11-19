@@ -11,8 +11,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 #define SpineQDQLinearImplQ        0
 #define SpineQDQLinearImplDQ       1
 #define SpineQDQLinearImplDynamicQ 2
@@ -31,8 +29,8 @@ template <size_t qdq_type> struct SpineQDQLinearImpl : SpineComputeDispatch {
 
     quantize_dequantize_function_def                kernel_function;
     mlir::speir::spekernel::spe_reduce_function_def reduce_minmax_function;
-    SpineDType                                      input_data_type{ SpineDType::kUndefined };
-    SpineDType                                      output_data_type{ SpineDType::kUndefined };
+    DLDataType                                      input_data_type{ core::dtype::kUndefined };
+    DLDataType                                      output_data_type{ core::dtype::kUndefined };
 
     void operator()(SpineComputeContext *       context,
                     SpineOperatorPackedTensor * input_tensors,

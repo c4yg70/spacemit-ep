@@ -43,7 +43,7 @@ void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
         SPINE_EXPECT(allocation.bytes <= static_cast<size_t>(INT64_MAX) - alignment + 1,
                      "runtime allocation size overflow");
         if (!allocation.bytes) {
-            allocation.view->base = nullptr;
+            allocation.view->data = nullptr;
             continue;
         }
         const auto bytes = (allocation.bytes + alignment - 1) / alignment * alignment;
@@ -124,7 +124,7 @@ void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
         }
     }
     for (const auto & slot : slots) {
-        allocations[slot.index].view->base = static_cast<uint8_t *>(blocks_[slot.arena].storage.get()) + slot.offset;
+        allocations[slot.index].view->data = static_cast<uint8_t *>(blocks_[slot.arena].storage.get()) + slot.offset;
     }
 }
 }  // namespace spacemit::operator_impl

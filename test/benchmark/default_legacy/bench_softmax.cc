@@ -10,7 +10,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -86,11 +85,11 @@ template <typename ActType> class SpineSoftmaxOpBench : public SpineOptester {
     void RunPredictOnly() { SpineOptester::RunPredictOnly(input_data_); }
 
   private:
-    static constexpr SpineDType GetDataType() {
+    static constexpr DLDataType GetDataType() {
         if constexpr (std::is_same_v<ActType, float>) {
-            return SpineDType::kFloat32;
+            return ::spacemit::core::dtype::kFloat32;
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            return SpineDType::kFloat16;
+            return ::spacemit::core::dtype::kFloat16;
         } else {
             static_assert(sizeof(ActType) == 0, "Unsupported ActType for GetDataType()");
         }

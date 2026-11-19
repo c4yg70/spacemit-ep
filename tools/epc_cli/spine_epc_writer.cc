@@ -92,24 +92,27 @@ std::string BuildSpineEpcManifestText(const SpineEpcArtifacts & artifacts,
     const auto tensors = [](const std::vector<SpineTensorDesc> & descriptors) {
         auto result = Json::array();
         for (const auto & desc : descriptors) {
-            const auto * dtype = SpineDTypeName(desc.dtype);
+            const auto * dtype = EpcDTypeName(desc.DataType());
             if (dtype == nullptr) {
                 SPINE_THROW_EX("tensor '{}' has a dtype outside the manifest vocabulary", desc.name);
             }
+            if (!desc.name || !desc.bytes || EpcCompactTensorBytes(desc.mem) != desc.bytes) {
+                SPINE_THROW_EX("invalid EPC tensor descriptor");
+            }
             auto shape   = Json::array();
             auto strides = Json::array();
-            for (const auto value : desc.shape) {
-                shape.push_back(std::to_string(value));
-            }
-            for (const auto value : desc.strides_bytes) {
-                strides.push_back(std::to_string(value));
+            auto stride  = desc.ElementCount();
+            for (int32_t axis = 0; axis < desc.Rank(); ++axis) {
+                shape.push_back(std::to_string(desc.Shape()[axis]));
+                stride /= static_cast<size_t>(desc.Shape()[axis]);
+                strides.push_back(std::to_string(stride));
             }
             result.push_back({
-                { "name",          desc.name                  },
-                { "dtype",         dtype                      },
-                { "shape",         shape                      },
-                { "strides_bytes", strides                    },
-                { "bytes",         std::to_string(desc.bytes) }
+                { "name",    desc.name                  },
+                { "dtype",   dtype                      },
+                { "shape",   shape                      },
+                { "strides", strides                    },
+                { "bytes",   std::to_string(desc.bytes) }
             });
         }
         return result;

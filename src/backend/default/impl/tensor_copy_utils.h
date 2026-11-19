@@ -4,8 +4,8 @@
 #include "backend/default/impl/native_kernel_utils.h"
 
 namespace spacemit::operator_impl::detail {
-inline mlir::speir::spekernel::spe_memcpy2d_function_def SelectTensorCopy(core::SpineDType dtype, uint64_t arch) {
-    const auto bytes = core::SpineDTypeToBytes(dtype);
+inline mlir::speir::spekernel::spe_memcpy2d_function_def SelectTensorCopy(DLDataType dtype, uint64_t arch) {
+    const auto bytes = core::DTypeBytes(dtype);
     SPINE_EXPECT(bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8,
                  "tensor movement requires 1/2/4/8-byte elements");
     auto kernel = mlir::speir::spekernel::get_spe_memcpy2d_function(arch, bytes);

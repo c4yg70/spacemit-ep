@@ -13,7 +13,6 @@ using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -53,9 +52,9 @@ struct SpineMemCpyDispatch : public SpineComputeDispatch {
 
     void Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) override {
         auto out_memory  = operator_impl->GetOutputTensor(0).tensor;
-        auto output_type = out_memory->tensor_info.data_type;
+        auto output_type = out_memory->tensor_info.dtype;
 
-        input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+        input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
     }
 
     void ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) override {
@@ -146,7 +145,7 @@ void SpineReshapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
     auto node_type = GetNode()->OpType();
 
     auto input_dims  = in_memory->tensor_info.shape;
-    auto output_type = in_memory->tensor_info.data_type;
+    auto output_type = in_memory->tensor_info.dtype;
 
     auto input_rank = in_memory->IsScalar() ? 0 : input_dims.size();
 
@@ -158,7 +157,7 @@ void SpineReshapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
         auto reshape_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
 
         if (reshape_memory != nullptr && reshape_memory->GetBufferRaw() != nullptr) {
-            SPINE_EXPECT(reshape_memory->tensor_info.data_type == SpineDType::kInt64,
+            SPINE_EXPECT(reshape_memory->tensor_info.dtype == core::dtype::kInt64,
                          "reshape shape data type is not i64");
             auto * reshape_memory_ptr = reshape_memory->GetBuffer<int64_t>();
             auto   num_shape_dims     = reshape_memory->tensor_info.shape[0];
@@ -182,7 +181,7 @@ void SpineReshapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
         bool remove_all_single_dims = false;
 
         if (axes_memory != nullptr && axes_memory->GetBufferRaw() != nullptr) {
-            SPINE_EXPECT(axes_memory->tensor_info.data_type == SpineDType::kInt64, "squeeze axes data type is not i64");
+            SPINE_EXPECT(axes_memory->tensor_info.dtype == core::dtype::kInt64, "squeeze axes data type is not i64");
             auto * axes_memory_ptr = axes_memory->GetBuffer<int64_t>();
             auto   num_axes        = axes_memory->tensor_info.shape[0];
             squeeze_axes.resize(num_axes);
@@ -222,8 +221,7 @@ void SpineReshapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
         auto      axes_memory  = subgraph_executor.GetMemory(GetNode()->Input(1));
 
         if (axes_memory != nullptr && axes_memory->GetBufferRaw() != nullptr) {
-            SPINE_EXPECT(axes_memory->tensor_info.data_type == SpineDType::kInt64,
-                         "unsqueeze axes data type is not i64");
+            SPINE_EXPECT(axes_memory->tensor_info.dtype == core::dtype::kInt64, "unsqueeze axes data type is not i64");
             auto * axes_memory_ptr = axes_memory->GetBuffer<int64_t>();
             auto   num_axes        = axes_memory->tensor_info.shape[0];
             squeeze_axes.resize(num_axes);

@@ -10,8 +10,6 @@
 namespace onnxruntime {
 namespace spacemit {
 
-using ::spacemit::core::SpineDType;
-
 namespace test {
 
 namespace {
@@ -131,7 +129,7 @@ void SpineOptester::PrepareOutputData(
         auto   output_shape       = output_tensor_info.shape;
         size_t shape_numel =
             std::accumulate(output_shape.begin(), output_shape.end(), int64_t{ 1 }, std::multiplies<int64_t>());
-        size_t buffer_size = shape_numel * ::spacemit::core::SpineDTypeToBytes(output_tensor_info.data_type);
+        size_t buffer_size = shape_numel * ::spacemit::core::DTypeBytes(output_tensor_info.dtype);
         if (output_tensor_data->GetBufferRaw() == nullptr || buffer_size > output_tensor_data->GetBufferRawSize()) {
             auto   output_alloc = TestAllocator::MakeUniquePtr<int8_t>(allocator_, buffer_size + remaining_buffer_size);
             void * output_buffer = output_alloc.get();
@@ -145,7 +143,7 @@ void SpineOptester::PrepareOutputData(
         }
         output_data.emplace(output_name,
                             ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(output_tensor_info.data_type, output_shape),
+                                ::spacemit::framework::OnnxTensorInfo(output_tensor_info.dtype, output_shape),
                                 output_tensor_data->GetBufferRaw()));
         if (magic_number_ptr != nullptr) {
             auto * output_buffer    = reinterpret_cast<uint8_t *>(output_tensor_data->GetBufferRaw());

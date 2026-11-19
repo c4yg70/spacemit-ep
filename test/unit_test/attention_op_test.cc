@@ -16,7 +16,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -55,24 +54,24 @@ template <> inline float FromFloat<float>(float v) {
     return v;
 }
 
-template <typename T> inline SpineDType GetDType() {
+template <typename T> inline DLDataType GetDType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     }
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     }
-    return SpineDType::kUndefined;
+    return ::spacemit::core::dtype::kUndefined;
 }
 
-template <typename T> inline SpineDType GetQuantDType() {
+template <typename T> inline DLDataType GetQuantDType() {
     if constexpr (std::is_same_v<T, int8_t>) {
-        return SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     }
     if constexpr (std::is_same_v<T, uint8_t>) {
-        return SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     }
-    return SpineDType::kUndefined;
+    return ::spacemit::core::dtype::kUndefined;
 }
 
 template <typename T> inline int64_t GetOnnxQuantDType() {
@@ -239,8 +238,8 @@ template <typename T> class SpineAttentionOpTester : public SpineOptester {
         const auto    dtype    = GetDType<T>();
         const int64_t qk_numel = ShapeSize(qk_shape_);
         const int64_t v_numel  = ShapeSize(v_shape_);
-        const size_t  qk_bytes = (size_t) qk_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
-        const size_t  v_bytes  = (size_t) v_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
+        const size_t  qk_bytes = (size_t) qk_numel * ::spacemit::core::DTypeBytes(dtype);
+        const size_t  v_bytes  = (size_t) v_numel * ::spacemit::core::DTypeBytes(dtype);
 
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
@@ -266,7 +265,7 @@ template <typename T> class SpineAttentionOpTester : public SpineOptester {
         const T * out_ptr = Y_out.GetBuffer<T>();
         const T * ref_ptr = Y_ref_.data_.get();
 
-        const int64_t out_size = Y_out.tensor_info.numel;
+        const int64_t out_size = Y_out.tensor_info.ElementCount();
         const int64_t ref_size = ShapeSize(Y_ref_.shape_);
 
         CheckOutput<T>(out_ptr, ref_ptr, out_size, ref_size, atol, rtol);
@@ -472,7 +471,7 @@ template <typename T> class SpineAttentionPacked3DOpTester : public SpineOpteste
         ComputeRef();
 
         const auto   dtype         = GetDType<T>();
-        const size_t element_bytes = ::spacemit::core::SpineDTypeToBytes(dtype);
+        const size_t element_bytes = ::spacemit::core::DTypeBytes(dtype);
         const size_t q_bytes       = static_cast<size_t>(ShapeSize(q_shape_)) * element_bytes;
         const size_t k_bytes       = static_cast<size_t>(ShapeSize(k_shape_)) * element_bytes;
         const size_t v_bytes       = static_cast<size_t>(ShapeSize(v_shape_)) * element_bytes;
@@ -502,7 +501,7 @@ template <typename T> class SpineAttentionPacked3DOpTester : public SpineOpteste
         const T * ref_ptr = Y_ref_.data_.get();
 
         EXPECT_EQ(Y_out.tensor_info.shape, output_shape_);
-        CheckOutput<T>(out_ptr, ref_ptr, Y_out.tensor_info.numel, ShapeSize(Y_ref_.shape_), atol, rtol);
+        CheckOutput<T>(out_ptr, ref_ptr, Y_out.tensor_info.ElementCount(), ShapeSize(Y_ref_.shape_), atol, rtol);
 
         if (expected_head_parallel_dispatch_.has_value()) {
             auto * op = static_cast<::spacemit::operators::SpineAttentionOperator *>(node_->GetOperatorHandle());
@@ -736,19 +735,19 @@ template <typename T> class SpineQuantizedAttentionOpTester : public SpineOptest
             ::spacemit::framework::OnnxTensorInfo(q_dtype, v_shape_), V_.data_.get());
 
         input_data[q_scale_name_] = ::spacemit::framework::OnnxTensorData(
-            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &q_scale_);
+            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &q_scale_);
         input_data[q_zp_name_] = ::spacemit::framework::OnnxTensorData(
             ::spacemit::framework::OnnxTensorInfo(q_dtype, { 1 }), &q_zero_point_);
         input_data[k_scale_name_] = ::spacemit::framework::OnnxTensorData(
-            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &k_scale_);
+            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &k_scale_);
         input_data[k_zp_name_] = ::spacemit::framework::OnnxTensorData(
             ::spacemit::framework::OnnxTensorInfo(q_dtype, { 1 }), &k_zero_point_);
         input_data[v_scale_name_] = ::spacemit::framework::OnnxTensorData(
-            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &v_scale_);
+            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &v_scale_);
         input_data[v_zp_name_] = ::spacemit::framework::OnnxTensorData(
             ::spacemit::framework::OnnxTensorInfo(q_dtype, { 1 }), &v_zero_point_);
         input_data[y_scale_name_] = ::spacemit::framework::OnnxTensorData(
-            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &y_scale_);
+            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &y_scale_);
         input_data[y_zp_name_] = ::spacemit::framework::OnnxTensorData(
             ::spacemit::framework::OnnxTensorInfo(q_dtype, { 1 }), &y_zero_point_);
 
@@ -758,7 +757,8 @@ template <typename T> class SpineQuantizedAttentionOpTester : public SpineOptest
         ASSERT_TRUE(it != output_data.end()) << "Output not found: " << output_name_;
 
         auto & out = it->second;
-        CheckOutput<T>(out.GetBuffer<T>(), Y_ref_.data_.get(), out.tensor_info.numel, ShapeSize(Y_ref_.shape_), 1, 0);
+        CheckOutput<T>(out.GetBuffer<T>(), Y_ref_.data_.get(), out.tensor_info.ElementCount(), ShapeSize(Y_ref_.shape_),
+                       1, 0);
     }
 
   private:

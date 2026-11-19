@@ -11,7 +11,7 @@ struct AttentionCase {
 };
 
 float RoundAttention(float value, DType dtype) {
-    return dtype == DType::kFloat16 ? static_cast<float>(static_cast<_Float16>(value)) : value;
+    return dtype == core::dtype::kFloat16 ? static_cast<float>(static_cast<_Float16>(value)) : value;
 }
 
 std::vector<double> AttentionReference(const std::vector<double> &  q,
@@ -78,8 +78,8 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
     const auto                 test      = GetParam();
     const bool                 quantized = test.precision == Precision::StaticInt8;
     const DType                dtype     = StorageType(test.precision);
-    const DType                real      = quantized ? DType::kFloat32 : dtype;
-    const DType                compute   = quantized ? DType::kFloat16 : dtype;
+    const DType                real      = quantized ? core::dtype::kFloat32 : dtype;
+    const DType                compute   = quantized ? core::dtype::kFloat16 : dtype;
     constexpr int64_t          B = 2, H = 3, S = 19, D = 5;
     const int64_t              V      = test.packed ? D : 11;
     const Dims                 qshape = test.packed ? Dims{ B, S, H * D } : Dims{ B, H, S, D };
@@ -91,10 +91,10 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
     TensorMap    initializers;
     builder.AddOutput("y", vshape, dtype);
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { .0625 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { -3 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { .03125 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { 7 });
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .0625 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { -3 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { .03125 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { 7 });
     }
     std::array<std::string, 3> names;
     size_t                     index = 0;
@@ -209,9 +209,9 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
     // Softmax uses an exp approximation, including near signed-V cancellation.
     for (size_t frame = 0; frame < actual.size(); ++frame) {
         ExpectTensorNear(actual[frame].at("y"), dtype, vshape, references[frame],
-                         quantized                  ? 1 :
-                         compute == DType::kFloat16 ? .002 :
-                                                      2e-4);
+                         quantized                        ? 1 :
+                         compute == core::dtype::kFloat16 ? .002 :
+                                                            2e-4);
     }
 }
 
@@ -220,9 +220,9 @@ TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
     // separate primitive cases above prove static frontend fusion itself.
     GraphBuilder builder("operator_attention_dynamic");
     for (const std::string name : { "q", "k", "v" }) {
-        builder.AddInput(name, { -1, 3, -1, -1 }, DType::kFloat32);
+        builder.AddInput(name, { -1, 3, -1, -1 }, core::dtype::kFloat32);
     }
-    builder.AddOutput("y", { -1, 3, -1, -1 }, DType::kFloat32);
+    builder.AddOutput("y", { -1, 3, -1, -1 }, core::dtype::kFloat32);
     auto & attention = builder.AddNode("attention", "Attention", { "q", "k", "v" }, { "y" });
     attention.AddAttribute("q_num_heads", 3);
     attention.AddAttribute("kv_num_heads", 3);
@@ -244,19 +244,19 @@ TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
             for (size_t j = 0; j < data.size(); ++j) {
                 data[j] = (static_cast<int>((j * 13 + j / 7 + frame * 3 + i * 5) % 23) - 11) * .0625;
             }
-            inputs.emplace(name, MakeTensor(DType::kFloat32, shape, data));
+            inputs.emplace(name, MakeTensor(core::dtype::kFloat32, shape, data));
             decoded[i++] = Values(inputs.at(name));
         }
-        references.push_back(MakeTensor(
-            DType::kFloat32, { B, 3, S, V },
-            AttentionReference(decoded[0], decoded[1], decoded[2], {}, DType::kFloat32, false, B, 3, S, D, V, scales)));
+        references.push_back(MakeTensor(core::dtype::kFloat32, { B, 3, S, V },
+                                        AttentionReference(decoded[0], decoded[1], decoded[2], {},
+                                                           core::dtype::kFloat32, false, B, 3, S, D, V, scales)));
         frames.push_back(std::move(inputs));
     }
     const auto actual = RunGraphSequence(builder.Build(), frames, {}, 3, "attention");
     ASSERT_EQ(actual.size(), references.size());
     for (size_t frame = 0; frame < actual.size(); ++frame) {
-        ExpectTensorNear(actual[frame].at("y"), DType::kFloat32, references[frame].shape, Values(references[frame]),
-                         2e-4);
+        ExpectTensorNear(actual[frame].at("y"), core::dtype::kFloat32, references[frame].shape,
+                         Values(references[frame]), 2e-4);
     }
 }
 

@@ -10,15 +10,13 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineUnpackImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto & input_tensor_pkg  = operator_impl->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
 
     mb                     = input_tensor_pkg.tensor->packed_tensor_info.shape[2];
     nb                     = input_tensor_pkg.tensor->packed_tensor_info.shape[3];
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(input_tensor_pkg.tensor->tensor_info.data_type);
+    input_output_byte_size = ::spacemit::core::DTypeBytes(input_tensor_pkg.tensor->tensor_info.dtype);
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
 

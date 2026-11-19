@@ -28,7 +28,7 @@ TEST_P(OperatorConcat, PreservesVariadicOperandStorageAndOrder) {
     builder.AddOutput("y", declared_output, test.dtype);
     TensorMap                inputs, initializers;
     std::vector<std::string> names;
-    const auto               bytes = core::SpineDTypeToBytes(test.dtype);
+    const auto               bytes = core::DTypeBytes(test.dtype);
     Tensor                   expected{ test.dtype, shape, std::vector<uint8_t>(core::ShapeSize(shape) * bytes) };
     int64_t                  start = 0;
     for (size_t i = 0; i < lengths.size(); ++i) {
@@ -98,7 +98,7 @@ INSTANTIATE_TEST_SUITE_P(StorageWidths,
                          OperatorConcat,
                          ::testing::ValuesIn(ConcatCases()),
                          [](const ::testing::TestParamInfo<ConcatCase> & info) {
-                             return core::SpineDTypeToString(info.param.dtype) + "_" +
+                             return core::DTypeName(info.param.dtype) + "_" +
                                     (info.param.constant ? "Prerun_" : "Runtime_") + std::to_string(info.index);
                          });
 }  // namespace

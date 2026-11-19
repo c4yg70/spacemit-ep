@@ -11,10 +11,10 @@ namespace spacemit::operator_impl {
 class RuntimeMemoryPlan {
   public:
     struct Allocation {
-        core::SpineMemref * view;
-        size_t              bytes;
-        size_t              begin;
-        size_t              end;
+        DLTensor * view;
+        size_t     bytes;
+        size_t     begin;
+        size_t     end;
     };
 
     void Plan(const std::vector<Allocation> & allocations);

@@ -11,7 +11,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -114,41 +113,45 @@ template <typename ActType, typename FilterType> class SpineDynamicQLinearConvOp
         input_data.reserve(input_tensors.size() + bias_tensors.size());
 
         // input
-        input_data.emplace(input_tensors[0]->Name(),
-                           ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, X_.shape_), X_.data_.get()));
+        input_data.emplace(
+            input_tensors[0]->Name(),
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, X_.shape_), X_.data_.get()));
 
         // weight
         if constexpr (std::is_same_v<FilterType, int8_t>) {
             input_data.emplace(
                 input_tensors[1]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, W_.shape_), W_.data_.get()));
-            input_data.emplace(input_tensors[3]->Name(), ::spacemit::framework::OnnxTensorData(
-                                                             ::spacemit::framework::OnnxTensorInfo(
-                                                                 SpineDType::kInt8, W_.quantize_parameter_shape_),
-                                                             W_.zero_point_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, W_.shape_), W_.data_.get()));
+            input_data.emplace(
+                input_tensors[3]->Name(),
+                ::spacemit::framework::OnnxTensorData(
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, W_.quantize_parameter_shape_),
+                    W_.zero_point_.get()));
         } else if constexpr (std::is_same_v<FilterType, uint8_t>) {
             input_data.emplace(
                 input_tensors[1]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, W_.shape_), W_.data_.get()));
-            input_data.emplace(input_tensors[3]->Name(), ::spacemit::framework::OnnxTensorData(
-                                                             ::spacemit::framework::OnnxTensorInfo(
-                                                                 SpineDType::kUInt8, W_.quantize_parameter_shape_),
-                                                             W_.zero_point_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, W_.shape_), W_.data_.get()));
+            input_data.emplace(input_tensors[3]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8,
+                                                                         W_.quantize_parameter_shape_),
+                                   W_.zero_point_.get()));
         }
-        input_data.emplace(input_tensors[2]->Name(), ::spacemit::framework::OnnxTensorData(
-                                                         ::spacemit::framework::OnnxTensorInfo(
-                                                             SpineDType::kFloat32, W_.quantize_parameter_shape_),
-                                                         W_.scale_.get()));
+        input_data.emplace(
+            input_tensors[2]->Name(),
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, W_.quantize_parameter_shape_),
+                W_.scale_.get()));
 
         if (bias_tensors.size() > 0) {
             // bias
-            input_data.emplace(
-                bias_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, B_.shape_), B_.data_.get()));
+            input_data.emplace(bias_tensors[0]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, B_.shape_),
+                                   B_.data_.get()));
         }
 
         Execute(input_data, output_data);

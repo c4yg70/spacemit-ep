@@ -6,7 +6,7 @@
 namespace spacemit::test {
 TEST(OperatorLogSoftmax, PreservesSingleAxisAndLegacyFlattenedSuffixSemantics) {
     const Dims shape{ 2, 32, 67 };
-    for (const auto dtype : { DType::kFloat32, DType::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const int version : { 11, 13 }) {
             for (const int requested : { 1, -1, -99 }) {
                 GraphBuilder builder("log_softmax");
@@ -51,7 +51,7 @@ TEST(OperatorLogSoftmax, PreservesSingleAxisAndLegacyFlattenedSuffixSemantics) {
                                                  { "x", input }
                 },
                                              {}, 3, "log_softmax");
-                ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == DType::kFloat16 ? .015 : 1e-5);
+                ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == core::dtype::kFloat16 ? .015 : 1e-5);
             }
         }
     }
@@ -59,8 +59,8 @@ TEST(OperatorLogSoftmax, PreservesSingleAxisAndLegacyFlattenedSuffixSemantics) {
 
 TEST(OperatorLogSoftmax, LegacyReshapesTrackAllLiveDimensionsOnOneExecutor) {
     GraphBuilder builder("dynamic_legacy_log_softmax");
-    builder.AddInput("x", { -1, -1, -1 }, DType::kFloat32);
-    builder.AddOutput("y", { -1, -1, -1 }, DType::kFloat32);
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
     auto & node = builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" });
     node.SetSinceVersion(11);
     node.AddAttribute("axis", -2);
@@ -88,14 +88,15 @@ TEST(OperatorLogSoftmax, LegacyReshapesTrackAllLiveDimensionsOnOneExecutor) {
             }
         }
         batches.push_back({
-            { "x", MakeTensor(DType::kFloat32, shape, values) }
+            { "x", MakeTensor(core::dtype::kFloat32, shape, values) }
         });
         references.push_back(std::move(expected));
     }
     const auto actual = RunGraphSequence(builder.Build(), batches, {}, 3, "shape64");
     ASSERT_EQ(actual.size(), batches.size());
     for (size_t frame = 0; frame < actual.size(); ++frame) {
-        ExpectTensorNear(actual[frame].at("y"), DType::kFloat32, batches[frame].at("x").shape, references[frame], 1e-5);
+        ExpectTensorNear(actual[frame].at("y"), core::dtype::kFloat32, batches[frame].at("x").shape, references[frame],
+                         1e-5);
     }
 }
 
@@ -105,15 +106,15 @@ TEST(OperatorLogSoftmax, LegacyReshapesPreserveEmptyPrefixAndSuffixShapes) {
              Dims{ 2, 0, 7 }
     }) {
         GraphBuilder builder("empty_legacy_log_softmax");
-        builder.AddInput("x", shape, DType::kFloat32);
-        builder.AddOutput("y", shape, DType::kFloat32);
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kFloat32);
         builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" }).SetSinceVersion(11);
         const auto actual = RunGraph(builder.Build(),
                                      {
-                                         { "x", MakeTensor(DType::kFloat32, shape, {}) }
+                                         { "x", MakeTensor(core::dtype::kFloat32, shape, {}) }
         },
                                      {});
-        ExpectTensorNear(actual.at("y"), DType::kFloat32, shape, {}, 0);
+        ExpectTensorNear(actual.at("y"), core::dtype::kFloat32, shape, {}, 0);
     }
 }
 }  // namespace spacemit::test

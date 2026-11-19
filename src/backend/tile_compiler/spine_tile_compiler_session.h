@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "framework/spine_graph_io.h"
+#include "framework/spine_graph.h"
 #include "utils/utils.h"
 
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
@@ -15,14 +15,14 @@ class SpineNode;
 
 namespace spacemit::backend {
 
-using ::spacemit::framework::SpineGraphTensor;
+using ::spacemit::framework::SpineGraphIOTensor;
 using ::spacemit::framework::SpineNode;
 
 class SpineTileCompilerSession {
   public:
     struct Binding {
-        std::string        name;
-        SpineGraphTensor * tensor{ nullptr };
+        std::string          name;
+        SpineGraphIOTensor * tensor{ nullptr };
     };
 
     // The fused subgraph's deterministic content hash (CompileOptions::model_hash). It names
@@ -35,7 +35,7 @@ class SpineTileCompilerSession {
     std::vector<Binding>                                            initializers;
     // Tensor descriptors for frontend-folded constants. Their bytes are owned
     // by imported.quantization_context for the entire compiled session.
-    std::vector<std::shared_ptr<SpineGraphTensor>>                  folded_initializers;
+    std::vector<std::shared_ptr<SpineGraphIOTensor>>                folded_initializers;
     std::vector<Binding>                                            runtime_outputs;
     std::unique_ptr<cinn::hlir::framework::TileCompilerLowerResult> lowered;
     std::vector<int64_t>                                            inferred_shape_key;

@@ -24,7 +24,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -121,7 +120,7 @@ class SpineConvOpBench : public SpineOptester {
 
         // input
         size_t input_index = 0;
-        auto   data_type   = SpineDType::kFloat16;
+        auto   data_type   = ::spacemit::core::dtype::kFloat16;
         input_data.emplace(input_tensors[input_index]->Name(),
                            ::spacemit::framework::OnnxTensorData(
                                ::spacemit::framework::OnnxTensorInfo(data_type, XF_.shape_), XF_.data_.get()));

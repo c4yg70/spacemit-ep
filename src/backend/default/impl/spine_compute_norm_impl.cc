@@ -9,7 +9,6 @@ namespace spacemit::operator_impl {
 namespace {
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
-using D             = core::SpineDType;
 
 enum class NormKind { kLayer, kRms, kSimplified, kSkipSimplified, kInstance, kGroup };
 
@@ -148,9 +147,10 @@ void InvokeNorm(const NormCall & call) {
 }
 
 template <NormKind kind, typename I, typename O, bool input_precision = false>
-NormKernel BindNorm(uint64_t arch, D input, D output) {
-    const auto dtype = [](D d) {
-        return int(d == D::kFloat16 ? artifacts::SpeKernelDType::kFloat16 : artifacts::SpeKernelDType::kFloat32);
+NormKernel BindNorm(uint64_t arch, DLDataType input, DLDataType output) {
+    const auto dtype = [](DLDataType d) {
+        return int(d == core::dtype::kFloat16 ? artifacts::SpeKernelDType::kFloat16 :
+                                                artifacts::SpeKernelDType::kFloat32);
     };
     const auto ns = [&] {
         if constexpr (kind == NormKind::kLayer) {
@@ -177,21 +177,25 @@ NormKernel BindNorm(uint64_t arch, D input, D output) {
     return InvokeNorm<kind, I, O, input_precision, false>;
 }
 
-template <NormKind kind, bool input_precision = false> NormKernel SelectNorm(uint64_t arch, D input, D output) {
-    SPINE_EXPECT((input == D::kFloat16 || input == D::kFloat32) && (output == D::kFloat16 || output == D::kFloat32),
+template <NormKind kind, bool input_precision = false>
+NormKernel SelectNorm(uint64_t arch, DLDataType input, DLDataType output) {
+    SPINE_EXPECT((input == core::dtype::kFloat16 || input == core::dtype::kFloat32) &&
+                     (output == core::dtype::kFloat16 || output == core::dtype::kFloat32),
                  "Normalization floating dtype unsupported");
     if constexpr (kind == NormKind::kRms || kind == NormKind::kSimplified || kind == NormKind::kSkipSimplified) {
-        if (input == D::kFloat16) {
-            return output == D::kFloat16 ?
+        if (input == core::dtype::kFloat16) {
+            return output == core::dtype::kFloat16 ?
                        BindNorm<kind, _spe_fp16_, _spe_fp16_, input_precision>(arch, input, output) :
                        BindNorm<kind, _spe_fp16_, float, input_precision>(arch, input, output);
         }
-        return output == D::kFloat16 ? BindNorm<kind, float, _spe_fp16_, input_precision>(arch, input, output) :
-                                       BindNorm<kind, float, float, input_precision>(arch, input, output);
+        return output == core::dtype::kFloat16 ?
+                   BindNorm<kind, float, _spe_fp16_, input_precision>(arch, input, output) :
+                   BindNorm<kind, float, float, input_precision>(arch, input, output);
     } else {
         SPINE_EXPECT(input == output, "Normalization input/output floating dtypes must match");
-        return input == D::kFloat16 ? BindNorm<kind, _spe_fp16_, _spe_fp16_, input_precision>(arch, input, output) :
-                                      BindNorm<kind, float, float, input_precision>(arch, input, output);
+        return input == core::dtype::kFloat16 ?
+                   BindNorm<kind, _spe_fp16_, _spe_fp16_, input_precision>(arch, input, output) :
+                   BindNorm<kind, float, float, input_precision>(arch, input, output);
     }
 }
 
@@ -232,9 +236,9 @@ void InvokeSpatial(const SpatialCall & call) {
 }
 
 template <NormKind kind, typename T, bool input_precision, bool group_affine>
-SpatialKernel BindSpatial(uint64_t arch, D dtype) {
+SpatialKernel BindSpatial(uint64_t arch, DLDataType dtype) {
     const auto type =
-        int(dtype == D::kFloat16 ? artifacts::SpeKernelDType::kFloat16 : artifacts::SpeKernelDType::kFloat32);
+        int(dtype == core::dtype::kFloat16 ? artifacts::SpeKernelDType::kFloat16 : artifacts::SpeKernelDType::kFloat32);
     const auto ns = kind == NormKind::kInstance ? artifacts::SelectSpeInstanceNormSpatialNs(arch, type) :
                                                   artifacts::SelectSpeGroupNormSpatialNs(arch, type);
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
@@ -247,7 +251,7 @@ SpatialKernel BindSpatial(uint64_t arch, D dtype) {
 }
 
 template <NormKind kind, typename T>
-SpatialKernel SelectSpatialPolicy(uint64_t arch, D dtype, bool precision, bool affine) {
+SpatialKernel SelectSpatialPolicy(uint64_t arch, DLDataType dtype, bool precision, bool affine) {
     if constexpr (kind == NormKind::kInstance) {
         return BindSpatial<kind, T, false, false>(arch, dtype);
     } else if (precision) {
@@ -262,15 +266,15 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
     using Policy = NormPolicy<kind>;
 
   public:
-    SpineNormDispatch(const OperatorItem &            item,
-                      const std::vector<TensorSpec> & inputs,
-                      const std::vector<TensorSpec> & outputs,
-                      const NativeKernelOptions &     options) :
+    SpineNormDispatch(const OperatorItem &                 item,
+                      const std::vector<SpineTensorInfo> & inputs,
+                      const std::vector<SpineTensorInfo> & outputs,
+                      const NativeKernelOptions &          options) :
         arch_(options.arch),
         input_dtype_(inputs[0].dtype),
         output_dtype_(outputs[0].dtype),
         affine_dtype_(inputs[Policy::gamma].dtype),
-        quantized_(input_dtype_ == D::kInt8),
+        quantized_(input_dtype_ == core::dtype::kInt8),
         bias_(Policy::has_bias && item.HasInput(Policy::bias)),
         axis_(item.GetIntAttribute(Policy::spatial ? "channel_axis" : "axis", -1)),
         epsilon_(item.GetFloatAttribute("epsilon", Policy::epsilon)),
@@ -285,10 +289,10 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         if (quantized_) {
             qdq_.Initialize(item, inputs, Policy::base_slots, Policy::data_count, affine_dtype_, arch_);
         }
-        const auto input  = quantized_ ? D::kFloat16 : input_dtype_;
-        const auto output = quantized_ ? D::kFloat16 : output_dtype_;
+        const auto input  = quantized_ ? core::dtype::kFloat16 : input_dtype_;
+        const auto output = quantized_ ? core::dtype::kFloat16 : output_dtype_;
         if constexpr (Policy::spatial) {
-            spatial_kernel_ = input == D::kFloat16 ?
+            spatial_kernel_ = input == core::dtype::kFloat16 ?
                                   SelectSpatialPolicy<kind, _spe_fp16_>(arch_, input, input_precision_, group_affine_) :
                                   SelectSpatialPolicy<kind, float>(arch_, input, input_precision_, group_affine_);
         } else {
@@ -301,17 +305,17 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
 
     size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
-        ReDispatch(item, inputs, std::vector<TensorSpec>{ output }, options);
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
+        ReDispatch(item, inputs, std::vector<SpineTensorInfo>{ output }, options);
     }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const std::vector<TensorSpec> & outputs,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const std::vector<SpineTensorInfo> & outputs,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(!outputs.empty() && outputs.size() <= (kind == NormKind::kSkipSimplified ? 4u :
                                                             kind == NormKind::kSimplified     ? 2u :
@@ -320,14 +324,14 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         SPINE_EXPECT(item.OpType() == Policy::op && options.arch == arch_ && inputs[0].dtype == input_dtype_ &&
                          outputs[0].dtype == output_dtype_ && inputs[0].shape == outputs[0].shape &&
                          inputs[Policy::gamma].dtype == affine_dtype_ &&
-                         (affine_dtype_ == D::kFloat16 || affine_dtype_ == D::kFloat32) &&
+                         (affine_dtype_ == core::dtype::kFloat16 || affine_dtype_ == core::dtype::kFloat32) &&
                          item.GetIntAttribute(Policy::spatial ? "channel_axis" : "axis", -1) == axis_ &&
                          item.GetFloatAttribute("epsilon", Policy::epsilon) == epsilon_,
                      "Normalization redispatch changed its kernel contract");
-        SPINE_EXPECT(quantized_ ? output_dtype_ == D::kInt8 : affine_dtype_ == output_dtype_,
+        SPINE_EXPECT(quantized_ ? output_dtype_ == core::dtype::kInt8 : affine_dtype_ == output_dtype_,
                      "Normalization affine/output dtype mismatch");
         if constexpr (kind == NormKind::kLayer) {
-            SPINE_EXPECT(inputs.size() == 7 && affine_dtype_ == (quantized_ ? D::kFloat32 : input_dtype_) &&
+            SPINE_EXPECT(inputs.size() == 7 && affine_dtype_ == (quantized_ ? core::dtype::kFloat32 : input_dtype_) &&
                              output_dtype_ == input_dtype_,
                          "LayerNorm requires seven normalized slots and matching dtypes");
         }
@@ -416,12 +420,12 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const auto begin = detail::PartitionStart(rows_.Count(), worker_id, worker_num);
         const auto end   = detail::PartitionStart(rows_.Count(), worker_id + 1, worker_num);
@@ -523,11 +527,11 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
   private:
     static uint8_t * At(uint8_t * scratch, int64_t offset) { return scratch ? scratch + offset : nullptr; }
 
-    void RunSpatial(const std::vector<core::SpineMemref *> & inputs,
-                    const std::vector<core::SpineMemref *> & outputs,
-                    uint8_t *                                scratch,
-                    int64_t                                  begin,
-                    int64_t                                  end) const {
+    void RunSpatial(const std::vector<DLTensor *> & inputs,
+                    const std::vector<DLTensor *> & outputs,
+                    uint8_t *                       scratch,
+                    int64_t                         begin,
+                    int64_t                         end) const {
         std::array<void *, 2> affine{ detail::BufferData(inputs[Policy::gamma]),
                                       detail::BufferData(inputs[Policy::bias]) };
         CastAffine(affine, scratch, rows_.AffineCount());
@@ -588,7 +592,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         }
     }
 
-    void ConfigureOutputs(const OperatorItem & item, const std::vector<TensorSpec> & outputs) {
+    void ConfigureOutputs(const OperatorItem & item, const std::vector<SpineTensorInfo> & outputs) {
         if constexpr (Policy::output_bits != 1) {
             SPINE_EXPECT((output_mask_ & 1) && !(output_mask_ & ~Policy::output_bits) &&
                              item.GetIntAttribute("output_mask", 1) == output_mask_,
@@ -597,7 +601,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
             const auto statistics = kind == NormKind::kSimplified ? 1u : 2u;
             for (size_t slot = 1; slot <= statistics; ++slot) {
                 if (output_mask_ & (int64_t(1) << slot)) {
-                    SPINE_EXPECT(outputs.size() > slot && outputs[slot].dtype == D::kFloat32,
+                    SPINE_EXPECT(outputs.size() > slot && outputs[slot].dtype == core::dtype::kFloat32,
                                  "Normalization statistics must be FP32");
                     statistics_[slot - 1] = detail::Layout(outputs[slot]);
                     SPINE_EXPECT(statistics_[slot - 1].count == rows_.Count(),
@@ -615,9 +619,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         }
     }
 
-    std::array<void *, 2> GatherAffine(const std::vector<core::SpineMemref *> & inputs,
-                                       int64_t                                  row,
-                                       uint8_t *                                scratch) const {
+    std::array<void *, 2> GatherAffine(const std::vector<DLTensor *> & inputs, int64_t row, uint8_t * scratch) const {
         const auto gather = [&](size_t slot) {
             auto * source = detail::BufferData(inputs[slot]);
             return rows_.GatherBroadcast(source, operands_[slot], row, At(scratch, stage_offsets_[slot]));
@@ -646,7 +648,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
         return decoded;
     }
 
-    float * Statistic(const std::vector<core::SpineMemref *> & outputs, size_t slot, int64_t row) const {
+    float * Statistic(const std::vector<DLTensor *> & outputs, size_t slot, int64_t row) const {
         return (output_mask_ & (int64_t(1) << slot)) ?
                    reinterpret_cast<float *>(static_cast<uint8_t *>(detail::BufferData(outputs[slot])) +
                                              statistics_[slot - 1].Offset(row)) :
@@ -654,7 +656,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
     }
 
     const uint64_t                         arch_;
-    const D                                input_dtype_, output_dtype_, affine_dtype_;
+    const DLDataType                       input_dtype_, output_dtype_, affine_dtype_;
     const bool                             quantized_, bias_;
     const int64_t                          axis_;
     const float                            epsilon_;
@@ -678,49 +680,49 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateLayerNormDispatch(const OperatorItem &            item,
-                                                         const std::vector<TensorSpec> & inputs,
-                                                         const TensorSpec &              output,
-                                                         const NativeKernelOptions &     options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kLayer>>(item, inputs, std::vector<TensorSpec>{ output },
+std::unique_ptr<ComputeDispatch> CreateLayerNormDispatch(const OperatorItem &                 item,
+                                                         const std::vector<SpineTensorInfo> & inputs,
+                                                         const SpineTensorInfo &              output,
+                                                         const NativeKernelOptions &          options) {
+    return std::make_unique<SpineNormDispatch<NormKind::kLayer>>(item, inputs, std::vector<SpineTensorInfo>{ output },
                                                                  options);
 }
 
-std::unique_ptr<ComputeDispatch> CreateRmsNormDispatch(const OperatorItem &            item,
-                                                       const std::vector<TensorSpec> & inputs,
-                                                       const TensorSpec &              output,
-                                                       const NativeKernelOptions &     options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kRms>>(item, inputs, std::vector<TensorSpec>{ output },
+std::unique_ptr<ComputeDispatch> CreateRmsNormDispatch(const OperatorItem &                 item,
+                                                       const std::vector<SpineTensorInfo> & inputs,
+                                                       const SpineTensorInfo &              output,
+                                                       const NativeKernelOptions &          options) {
+    return std::make_unique<SpineNormDispatch<NormKind::kRms>>(item, inputs, std::vector<SpineTensorInfo>{ output },
                                                                options);
 }
 
-std::unique_ptr<ComputeDispatch> CreateSimplifiedLayerNormDispatch(const OperatorItem &            item,
-                                                                   const std::vector<TensorSpec> & inputs,
-                                                                   const std::vector<TensorSpec> & outputs,
-                                                                   const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSimplifiedLayerNormDispatch(const OperatorItem &                 item,
+                                                                   const std::vector<SpineTensorInfo> & inputs,
+                                                                   const std::vector<SpineTensorInfo> & outputs,
+                                                                   const NativeKernelOptions &          options) {
     return std::make_unique<SpineNormDispatch<NormKind::kSimplified>>(item, inputs, outputs, options);
 }
 
-std::unique_ptr<ComputeDispatch> CreateSkipSimplifiedLayerNormDispatch(const OperatorItem &            item,
-                                                                       const std::vector<TensorSpec> & inputs,
-                                                                       const std::vector<TensorSpec> & outputs,
-                                                                       const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSkipSimplifiedLayerNormDispatch(const OperatorItem &                 item,
+                                                                       const std::vector<SpineTensorInfo> & inputs,
+                                                                       const std::vector<SpineTensorInfo> & outputs,
+                                                                       const NativeKernelOptions &          options) {
     return std::make_unique<SpineNormDispatch<NormKind::kSkipSimplified>>(item, inputs, outputs, options);
 }
 
-std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &            item,
-                                                            const std::vector<TensorSpec> & inputs,
-                                                            const TensorSpec &              output,
-                                                            const NativeKernelOptions &     options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kInstance>>(item, inputs, std::vector<TensorSpec>{ output },
-                                                                    options);
+std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &                 item,
+                                                            const std::vector<SpineTensorInfo> & inputs,
+                                                            const SpineTensorInfo &              output,
+                                                            const NativeKernelOptions &          options) {
+    return std::make_unique<SpineNormDispatch<NormKind::kInstance>>(item, inputs,
+                                                                    std::vector<SpineTensorInfo>{ output }, options);
 }
 
-std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &            item,
-                                                         const std::vector<TensorSpec> & inputs,
-                                                         const TensorSpec &              output,
-                                                         const NativeKernelOptions &     options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kGroup>>(item, inputs, std::vector<TensorSpec>{ output },
+std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &                 item,
+                                                         const std::vector<SpineTensorInfo> & inputs,
+                                                         const SpineTensorInfo &              output,
+                                                         const NativeKernelOptions &          options) {
+    return std::make_unique<SpineNormDispatch<NormKind::kGroup>>(item, inputs, std::vector<SpineTensorInfo>{ output },
                                                                  options);
 }
 }  // namespace spacemit::operator_impl

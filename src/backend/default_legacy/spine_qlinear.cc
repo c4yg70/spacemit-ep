@@ -11,8 +11,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 void SpineQuantizeLinearOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto node_type = GetNode()->OpType();
 
@@ -25,12 +23,12 @@ void SpineQuantizeLinearOperator::Compile(SpineDefaultLegacyGraphExecutor & subg
     input_tensors_[0].tensor = subgraph_executor.GetMemory(input_desc);
     input_tensors_[0].scale  = subgraph_executor.GetMemory(input_scale_desc);
 
-    auto output_type = ::spacemit::core::SpineDType::kUInt8;
+    auto output_type = core::dtype::kUInt8;
     if (GetNode()->InputCount() == 3) {
         auto & input_zp = GetNode()->Input(2);
 
         input_tensors_[0].zero_point = subgraph_executor.GetMemory(input_zp);
-        output_type                  = input_tensors_[0].zero_point->tensor_info.data_type;
+        output_type                  = input_tensors_[0].zero_point->tensor_info.dtype;
     }
 
     axis_           = GetAxis(GetNode(), axis_);
@@ -54,9 +52,9 @@ void SpineQuantizeLinearOperator::KernelDispatch(SpineDefaultLegacyGraphExecutor
 
 void SpineQuantizeLinearOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto output_dims = input_tensors_[0].tensor->tensor_info.shape;
-    auto output_type = ::spacemit::core::SpineDType::kUInt8;
+    auto output_type = core::dtype::kUInt8;
     if (input_tensors_[0].zero_point) {
-        output_type = input_tensors_[0].zero_point->tensor_info.data_type;
+        output_type = input_tensors_[0].zero_point->tensor_info.dtype;
     }
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
 }

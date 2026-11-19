@@ -7,7 +7,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -54,10 +53,10 @@ template <typename ActType> class SpineSqueezeOpTester : public SpineOptester {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
 
-        input_data.emplace(
-            input_tensors[0]->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, Input_.shape_), Input_.data_.get()));
+        input_data.emplace(input_tensors[0]->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, Input_.shape_),
+                               Input_.data_.get()));
 
         SpineDims Y_shape;
         ComputeExpectedOutput(Y_shape);

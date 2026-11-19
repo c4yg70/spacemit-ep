@@ -16,8 +16,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 // [g, ic, oc, k] -> [g, k, oc, ic]
@@ -96,7 +94,7 @@ void SpineConvTransposeNDDispatchMMT4D::InitDenseEpilogue(SpineDefaultLegacyGrap
     // weight
     weight_tensor->SetPackedBufferRaw(packd_buffer_alloc, packed_weight_size);
     auto packed_weight_tensor_info =
-        OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.data_type, { group, nc, kc, nb, kb });
+        OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.dtype, { group, nc, kc, nb, kb });
     weight_tensor->SetPackedLayout(packed_weight_tensor_info);
 
     b_block_ptr.SetAddress(packd_buffer_alloc);
@@ -137,14 +135,14 @@ void SpineConvTransposeNDDispatchMMT4D::SetDenseEpilogue(SpineComputeContext *  
     }
 
     auto * epilogue_args = reinterpret_cast<mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue_raw);
-    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.dtype;
     auto * weight_data   = weight_src_data != nullptr ? weight_src_data : weight_tensor_pkg.tensor->GetBufferRaw();
 
-    auto    bias_type = SpineDType::kUndefined;
+    auto    bias_type = core::dtype::kUndefined;
     void *  bias_ptr  = nullptr;
     int64_t bias_size = 0;
     if (bias_tensor_pkg) {
-        bias_type = bias_tensor_pkg->tensor->tensor_info.data_type;
+        bias_type = bias_tensor_pkg->tensor->tensor_info.dtype;
         bias_ptr  = bias_tensor_pkg->tensor->GetBufferRaw();
         bias_size = ::spacemit::core::ShapeSize(bias_tensor_pkg->tensor->tensor_info.shape);
     }
@@ -192,7 +190,7 @@ void SpineConvTransposeNDDispatchMMT4D::SetDenseEpilogue(SpineComputeContext *  
                 scale[nidx] = feature_scale * weight_scale / output_scale;
             }
             if (bias_ptr && epilogue_args->parameters.AddBias.bias) {
-                if (bias_type == SpineDType::kFloat32) {
+                if (bias_type == core::dtype::kFloat32) {
                     auto * bias_src = reinterpret_cast<float *>(bias_ptr);
                     for (int64_t nidx = 0; nidx < group_out_channels; nidx++) {
                         bias[nidx] = bias_src[nidx + gidx * group_out_channels] / output_scale;
@@ -208,7 +206,7 @@ void SpineConvTransposeNDDispatchMMT4D::SetDenseEpilogue(SpineComputeContext *  
     } else if (bias_ptr && epilogue_args->parameters.AddBias.bias) {
         auto * bias = epilogue_args->parameters.AddBias.bias;
         for (int64_t gidx = 0; gidx < group; gidx++, bias += group_out_channels) {
-            if (bias_type == SpineDType::kFloat32) {
+            if (bias_type == core::dtype::kFloat32) {
                 auto * bias_src = reinterpret_cast<float *>(bias_ptr);
                 for (int64_t nidx = 0; nidx < group_out_channels; nidx++) {
                     bias[nidx] = bias_src[nidx + gidx * group_out_channels];
@@ -235,9 +233,9 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
 
     auto & weight_shape  = weight_tensor_pkg.tensor->tensor_info.shape;
     auto & feature_shape = feature_tensor_pkg.tensor->tensor_info.shape;
-    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto   output_type   = output_tensor_pkg.tensor->tensor_info.data_type;
-    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto   output_type   = output_tensor_pkg.tensor->tensor_info.dtype;
+    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     // Spec ConvTranspose Attrs
     group_in_channels  = weight_shape[0] / group;
@@ -264,13 +262,13 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
     // group group_ic group_oc k -> group k group_oc group_ic
     subgraph_executor.AllocateWorkspaceBuffer(group * gemm_n * gemm_k * b_byte_size);
     auto * weight_src_data_temp = reinterpret_cast<int8_t *>(subgraph_executor.GetWorkspaceBuffer());
-    if (weight_type == SpineDType::kInt8) {
+    if (weight_type == core::dtype::kInt8) {
         SpineReorderConvTransposeFilter<int8_t>(weight_src_data, weight_src_data_temp, group, group_in_channels,
                                                 group_out_channels, kernel_element_size);
-    } else if (weight_type == SpineDType::kFloat16) {
+    } else if (weight_type == core::dtype::kFloat16) {
         SpineReorderConvTransposeFilter<_spe_fp16_>((_spe_fp16_ *) weight_src_data, (_spe_fp16_ *) weight_src_data_temp,
                                                     group, group_in_channels, group_out_channels, kernel_element_size);
-    } else if (weight_type == SpineDType::kFloat32) {
+    } else if (weight_type == core::dtype::kFloat32) {
         SpineReorderConvTransposeFilter<float>((float *) weight_src_data, (float *) weight_src_data_temp, group,
                                                group_in_channels, group_out_channels, kernel_element_size);
     }
@@ -283,11 +281,11 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
 
     uint64_t   pack_zp_temp  = 0;
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
-    if (weight_type == SpineDType::kInt8) {
+    if (weight_type == core::dtype::kInt8) {
         *(reinterpret_cast<int8_t *>(&pack_zp_temp)) = weight_tensor_pkg.zero_point_value;
         pack_b_function = mlir::speir::spekernel::get_spe_pack_function(core_info_u64, b_byte_size, b_byte_size, nb, kb,
                                                                         false, false);
-    } else if (weight_type == SpineDType::kFloat16) {
+    } else if (weight_type == core::dtype::kFloat16) {
         *(reinterpret_cast<_spe_fp16_ *>(&pack_zp_temp)) = (_spe_fp16_) 0.0f;
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
@@ -300,7 +298,7 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
         } else {
             SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
         }
-    } else if (weight_type == SpineDType::kFloat32) {
+    } else if (weight_type == core::dtype::kFloat32) {
         *(reinterpret_cast<float *>(&pack_zp_temp)) = 0.0f;
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
@@ -312,7 +310,7 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
             SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
         }
     } else {
-        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::SpineDTypeToString(weight_type));
+        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::DTypeName(weight_type));
     }
 
     {
@@ -330,9 +328,9 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
         mlir::speir::spekernel::get_spe_pack_function(core_info_u64, a_byte_size, a_byte_size, mb, kb, false, false);
 
     if ((operator_impl->IsStaticQuantized() || operator_impl->IsDynamicQuantized())) {
-        col2im_type      = SpineDType::kInt32;
-        col2im_byte_size = ::spacemit::core::SpineDTypeToBytes(col2im_type);
-        if (feature_type == SpineDType::kInt8 && weight_type == SpineDType::kInt8) {
+        col2im_type      = core::dtype::kInt32;
+        col2im_byte_size = ::spacemit::core::DTypeBytes(col2im_type);
+        if (feature_type == core::dtype::kInt8 && weight_type == core::dtype::kInt8) {
             kernel_function = mlir::speir::spekernel::get_spe_mmt4d_quantize_function(
                 core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int32_t), { mb, nb, kb }, false,
                 EPILOGUE_TYPE_NONE);
@@ -347,11 +345,11 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
             }
         } else {
             SPINE_THROW_EX("feature dtype {0} not implemented for quantize.",
-                           ::spacemit::core::SpineDTypeToString(feature_type));
+                           ::spacemit::core::DTypeName(feature_type));
         }
-    } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
-        col2im_type      = SpineDType::kFloat16;
-        col2im_byte_size = ::spacemit::core::SpineDTypeToBytes(col2im_type);
+    } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
+        col2im_type      = core::dtype::kFloat16;
+        col2im_byte_size = ::spacemit::core::DTypeBytes(col2im_type);
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX100) {
@@ -367,9 +365,9 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
         }
         col2im_nwc_function = mlir::speir::spekernel::get_spe_col2im_nwc_function(
             core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), kernel_rank, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
-    } else if (feature_type == SpineDType::kFloat32 && weight_type == SpineDType::kFloat32) {
-        col2im_type      = SpineDType::kFloat32;
-        col2im_byte_size = ::spacemit::core::SpineDTypeToBytes(col2im_type);
+    } else if (feature_type == core::dtype::kFloat32 && weight_type == core::dtype::kFloat32) {
+        col2im_type      = core::dtype::kFloat32;
+        col2im_byte_size = ::spacemit::core::DTypeBytes(col2im_type);
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX100 ||
@@ -383,8 +381,7 @@ void SpineConvTransposeNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor
             core_info_u64, typeid(float), typeid(float), kernel_rank, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
     } else {
         SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for convtranspose nd.",
-                       ::spacemit::core::SpineDTypeToString(feature_type),
-                       ::spacemit::core::SpineDTypeToString(weight_type));
+                       ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
     }
 }
 
@@ -526,7 +523,7 @@ void SpineConvTransposeNDDispatchMMT4D::operator()(SpineComputeContext *       c
         }
 
         auto threaded_a_block_ptr =
-            makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.data_type, a_ptr + gi * group_in_channels * a_byte_size,
+            makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.dtype, a_ptr + gi * group_in_channels * a_byte_size,
                             input_reduce_size * batch_size, in_channels, in_channels * a_byte_size, a_byte_size);
 
         auto threaded_b_block_ptr = b_block_ptr;

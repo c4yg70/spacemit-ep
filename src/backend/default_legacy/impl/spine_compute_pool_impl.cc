@@ -15,7 +15,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                        SpineOperator *                   operator_impl_raw) {
@@ -28,10 +27,10 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     auto & input_tensor_pkg  = operator_impl_raw->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl_raw->GetOutputTensor(0);
 
-    auto output_type = output_tensor_pkg.tensor->tensor_info.data_type;
-    a_byte_size      = ::spacemit::core::SpineDTypeToBytes(output_type);
-    b_byte_size      = ::spacemit::core::SpineDTypeToBytes(output_type);
-    c_byte_size      = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto output_type = output_tensor_pkg.tensor->tensor_info.dtype;
+    a_byte_size      = ::spacemit::core::DTypeBytes(output_type);
+    b_byte_size      = ::spacemit::core::DTypeBytes(output_type);
+    c_byte_size      = ::spacemit::core::DTypeBytes(output_type);
 
     auto * temp_allocate_buffer = reinterpret_cast<int8_t *>(
         subgraph_executor.AllocateData(sizeof(int32_t) + sizeof(float) + a_byte_size * group));
@@ -48,8 +47,8 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     input_zero_point = input_tensor_pkg.zero_point_value;
     pad_buffer       = temp_allocate_buffer + (sizeof(int32_t) + sizeof(float));
 
-    switch (output_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(output_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             {
                 epilogue_params->parameters.MinMaxClip.f_min_value = mlir::speir::numeric_limits_min<float>();
                 epilogue_params->parameters.MinMaxClip.f_max_value = mlir::speir::numeric_limits_max<float>();
@@ -61,7 +60,7 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                 }
             }
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             {
                 epilogue_params->parameters.MinMaxClip.f_min_value = mlir::speir::numeric_limits_min<_spe_fp16_>();
                 epilogue_params->parameters.MinMaxClip.f_max_value = mlir::speir::numeric_limits_max<_spe_fp16_>();
@@ -73,7 +72,7 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                 }
             }
             break;
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             {
                 epilogue_params->parameters.MinMaxClip.min_value = mlir::speir::numeric_limits_min<uint8_t>();
                 epilogue_params->parameters.MinMaxClip.max_value = mlir::speir::numeric_limits_max<uint8_t>();
@@ -86,7 +85,7 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                 }
             }
             break;
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             {
                 epilogue_params->parameters.MinMaxClip.min_value = mlir::speir::numeric_limits_min<int8_t>();
                 epilogue_params->parameters.MinMaxClip.max_value = mlir::speir::numeric_limits_max<int8_t>();
@@ -103,7 +102,7 @@ void SpineCommonPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
             break;
         default:
             SPINE_THROW_EX("unsupported dtype for SpineCommonPoolDispatch, got: {}",
-                           ::spacemit::core::SpineDTypeToString(output_type));
+                           ::spacemit::core::DTypeName(output_type));
     }
 }
 
@@ -119,7 +118,7 @@ void SpineWindowPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     auto & input_tensor_pkg  = operator_impl_raw->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl_raw->GetOutputTensor(0);
 
-    auto output_type = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto output_type = output_tensor_pkg.tensor->tensor_info.dtype;
 
     kb = 9;
 
@@ -139,20 +138,20 @@ void SpineWindowPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
 
     if (operator_impl->PoolAlgorithm() == SpinePoolAlgorithm::SpinePoolMaxEnum) {
-        switch (output_type) {
-            case SpineDType::kFloat32:
+        switch (core::DTypeKey(output_type)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 kernel_function = mlir::speir::spekernel::get_spe_maxpool_nc_function(
                     core_info_u64, typeid(float), typeid(float), kb, EPILOGUE_TYPE_MINMAXCLIP);
                 break;
-            case SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 kernel_function = mlir::speir::spekernel::get_spe_maxpool_nc_function(
                     core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), kb, EPILOGUE_TYPE_MINMAXCLIP);
                 break;
-            case SpineDType::kUInt8:
+            case core::DTypeKey(core::dtype::kUInt8):
                 kernel_function = mlir::speir::spekernel::get_spe_maxpool_nc_function(
                     core_info_u64, typeid(uint8_t), typeid(uint8_t), kb, EPILOGUE_TYPE_MINMAXCLIP);
                 break;
-            case SpineDType::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 kernel_function = mlir::speir::spekernel::get_spe_maxpool_nc_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), kb, EPILOGUE_TYPE_MINMAXCLIP);
                 break;
@@ -161,12 +160,12 @@ void SpineWindowPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
         }
     } else if (operator_impl->PoolAlgorithm() == SpinePoolAlgorithm::SpinePoolAvgEnum) {
         if (operator_impl->IsStaticQuantized()) {
-            switch (output_type) {
-                case SpineDType::kUInt8:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kUInt8):
                     kernel_function = mlir::speir::spekernel::get_spe_avgpool_nc_quantize_single_function(
                         core_info_u64, typeid(uint8_t), typeid(uint8_t), kb, EPILOGUE_TYPE_MINMAXCLIP);
                     break;
-                case SpineDType::kInt8:
+                case core::DTypeKey(core::dtype::kInt8):
                     kernel_function = mlir::speir::spekernel::get_spe_avgpool_nc_quantize_single_function(
                         core_info_u64, typeid(int8_t), typeid(int8_t), kb, EPILOGUE_TYPE_MINMAXCLIP);
                     break;
@@ -174,12 +173,12 @@ void SpineWindowPoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                     break;
             }
         } else {
-            switch (output_type) {
-                case SpineDType::kFloat32:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kFloat32):
                     kernel_function = mlir::speir::spekernel::get_spe_avgpool_nc_function(
                         core_info_u64, typeid(float), typeid(float), kb, EPILOGUE_TYPE_MINMAXCLIP);
                     break;
-                case SpineDType::kFloat16:
+                case core::DTypeKey(core::dtype::kFloat16):
                     kernel_function = mlir::speir::spekernel::get_spe_avgpool_nc_function(
                         core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), kb, EPILOGUE_TYPE_MINMAXCLIP);
                     break;

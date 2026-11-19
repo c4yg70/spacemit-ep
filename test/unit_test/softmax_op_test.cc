@@ -15,7 +15,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -168,7 +167,7 @@ std::vector<float> RunDefaultLogSoftmax(const SpineDims &          shape,
     }
     tester.AddOutputs(output);
     tester.CreateExecutor();
-    const auto     dtype = std::is_same_v<T, float> ? SpineDType::kFloat32 : SpineDType::kFloat16;
+    const auto dtype = std::is_same_v<T, float> ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kFloat16;
     std::vector<T> data(values.size());
     std::transform(values.begin(), values.end(), data.begin(), [](float value) { return static_cast<T>(value); });
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> feeds, outputs;
@@ -182,8 +181,10 @@ std::vector<float> RunDefaultLogSoftmax(const SpineDims &          shape,
     }
     EXPECT_NE(dynamic_cast<::spacemit::operators::SpineSoftmaxDispatch<false> *>(op->GetComputeDispatch()), nullptr);
     EXPECT_FALSE(op->IsStaticQuantized());
-    EXPECT_EQ(op->GetInputTensor(0).tensor->tensor_info.data_type, cast_boundary ? SpineDType::kFloat32 : dtype);
-    EXPECT_EQ(op->GetOutputTensor(0).tensor->tensor_info.data_type, cast_boundary ? SpineDType::kFloat32 : dtype);
+    EXPECT_EQ(op->GetInputTensor(0).tensor->tensor_info.dtype,
+              cast_boundary ? ::spacemit::core::dtype::kFloat32 : dtype);
+    EXPECT_EQ(op->GetOutputTensor(0).tensor->tensor_info.dtype,
+              cast_boundary ? ::spacemit::core::dtype::kFloat32 : dtype);
     EXPECT_EQ(outputs.at(output->Name()).tensor_info.shape, shape);
     const auto *       actual = static_cast<const T *>(outputs.at(output->Name()).GetBufferRaw());
     std::vector<float> result(data.size());

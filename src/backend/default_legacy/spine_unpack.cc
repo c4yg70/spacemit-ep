@@ -40,7 +40,7 @@ void SpineUnpackOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exe
 void SpineUnpackOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto in_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto output_dims = in_memory->tensor_info.shape;
-    auto output_type = in_memory->tensor_info.data_type;
+    auto output_type = in_memory->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
 }
 

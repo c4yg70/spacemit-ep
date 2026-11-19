@@ -8,16 +8,29 @@
 #include "spine_arch_info.h"
 
 namespace spacemit::operator_impl::detail {
-inline TensorLayout Layout(const TensorSpec & spec) {
-    SPINE_EXPECT(spec.strides.empty() || spec.strides.size() == spec.shape.size(), "tensor stride rank mismatch");
-    return TensorLayout(spec.shape, spec.dtype, spec.strides.empty() ? nullptr : spec.strides.data());
+inline TensorLayout Layout(const SpineTensorInfo & spec) {
+    if (spec.element_strides.empty()) {
+        return TensorLayout(spec.shape, spec.dtype);
+    }
+    SPINE_EXPECT(spec.element_strides.size() == spec.shape.size(), "tensor stride rank mismatch");
+    if (spec.ElementCount() == 0) {
+        return TensorLayout(spec.shape, spec.dtype);
+    }
+    const auto      width = core::DTypeBytes(spec.dtype);
+    core::SpineDims byte_pitches(spec.shape.size());
+    for (size_t axis = 0; axis < spec.shape.size(); ++axis) {
+        if (spec.shape[axis] > 1) {
+            byte_pitches[axis] = core::StrideInBytes(spec.element_strides[axis], width);
+        }
+    }
+    return TensorLayout(spec.shape, spec.dtype, byte_pitches.data());
 }
 
 inline void ValidateElementwiseAlias(const void *         input,
                                      const TensorLayout & source,
                                      const void *         output,
                                      const TensorLayout & destination,
-                                     core::SpineDType     dtype) {
+                                     DLDataType           dtype) {
     source.ValidateBase(input);
     destination.ValidateBase(output);
     SPINE_EXPECT(!LayoutsOverlap(input, source.span, output, destination.span) ||
@@ -27,8 +40,8 @@ inline void ValidateElementwiseAlias(const void *         input,
 
 // Optional IR operands keep null slots. Runtime kernels currently consume
 // actual layouts cached by dispatch from executor-owned descriptor metadata.
-inline void * BufferData(const core::SpineMemref * view) noexcept {
-    return view ? view->base : nullptr;
+inline void * BufferData(const DLTensor * view) noexcept {
+    return view ? view->data : nullptr;
 }
 
 // Preparation runs on the common core. Retain only generic RVV capability;
@@ -84,29 +97,29 @@ inline int64_t Align(int64_t bytes) {
     return Multiply(CeilDivide(bytes, core::kSpineMemoryAlignment), core::kSpineMemoryAlignment);
 }
 
-inline const std::type_info & FloatingType(core::SpineDType dtype) {
-    if (dtype == core::SpineDType::kFloat32) {
+inline const std::type_info & FloatingType(DLDataType dtype) {
+    if (dtype == core::dtype::kFloat32) {
         return typeid(float);
     }
-    if (dtype == core::SpineDType::kFloat16) {
+    if (dtype == core::dtype::kFloat16) {
         return typeid(_spe_fp16_);
     }
     SPINE_THROW_INVALID_ARGUMENT("native PIR kernels support only FP32 and FP16");
 }
 
-inline const std::type_info & PointwiseType(core::SpineDType dtype) {
-    switch (dtype) {
-        case core::SpineDType::kFloat32:
+inline const std::type_info & PointwiseType(DLDataType dtype) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return typeid(float);
-        case core::SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return typeid(_spe_fp16_);
-        case core::SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return typeid(int8_t);
-        case core::SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return typeid(uint8_t);
-        case core::SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return typeid(int32_t);
-        case core::SpineDType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             SPINE_THROW_INVALID_ARGUMENT(
                 "Default int64 binary is unavailable: SPE scalar fallback loses integer precision");
         default:

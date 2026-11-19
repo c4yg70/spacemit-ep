@@ -126,16 +126,16 @@ TEST_P(OperatorConvTranspose, PreservesScatterGeometryAndFinalizesOverlapsOnce) 
     AddInitializer(builder, initializers, "w", dtype, weight_shape, weights);
     std::string x = "x", w = "w", y = "y";
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, { 1 }, { 0.125 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, { 1 }, { 7 });
-        AddInitializer(builder, initializers, "ws", DType::kFloat32, { og }, scales);
-        AddInitializer(builder, initializers, "wz", DType::kInt8, { og }, std::vector<double>(og, 0));
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, { 1 }, { 0.125 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, { 1 }, { -11 });
-        AddInitializer(builder, initializers, "b", DType::kFloat32, { oc }, bias);
-        builder.AddTensor("xr", input_shape, DType::kFloat32);
-        builder.AddTensor("wr", weight_shape, DType::kFloat32);
-        builder.AddTensor("yr", output_shape, DType::kFloat32);
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, { 1 }, { 0.125 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, { 1 }, { 7 });
+        AddInitializer(builder, initializers, "ws", core::dtype::kFloat32, { og }, scales);
+        AddInitializer(builder, initializers, "wz", core::dtype::kInt8, { og }, std::vector<double>(og, 0));
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, { 1 }, { 0.125 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, { 1 }, { -11 });
+        AddInitializer(builder, initializers, "b", core::dtype::kFloat32, { oc }, bias);
+        builder.AddTensor("xr", input_shape, core::dtype::kFloat32);
+        builder.AddTensor("wr", weight_shape, core::dtype::kFloat32);
+        builder.AddTensor("yr", output_shape, core::dtype::kFloat32);
         builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
         builder.AddNode("weight_dq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" })
             .AddAttribute("axis", rank == 3 ? -4 : 1);
@@ -187,10 +187,10 @@ TEST_P(OperatorConvTranspose, PreservesScatterGeometryAndFinalizesOverlapsOnce) 
     for (size_t frame = 0; frame < actual.size(); ++frame) {
         SCOPED_TRACE(frame);
         ExpectTensorNear(actual[frame].at("y"), dtype, output_shape, expected[frame],
-                         quantized                ? 0 :
-                         dtype == DType::kFloat16 ? 0.005 :
-                                                    1e-5,
-                         dtype == DType::kFloat16 ? 0.005 : 0);
+                         quantized                      ? 0 :
+                         dtype == core::dtype::kFloat16 ? 0.005 :
+                                                          1e-5,
+                         dtype == core::dtype::kFloat16 ? 0.005 : 0);
     }
 }
 

@@ -11,8 +11,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 template <bool with_skip>
 void SpineLayerNormOperator<with_skip>::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto node_type = GetNode()->OpType();
@@ -82,7 +80,7 @@ template <bool with_skip>
 void SpineLayerNormOperator<with_skip>::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto output_dims  = input_memory->tensor_info.shape;
-    auto output_type  = input_memory->tensor_info.data_type;
+    auto output_type  = input_memory->tensor_info.dtype;
 
     auto format_axis = axis_ < 0 ? axis_ + output_dims.size() : axis_;
 
@@ -99,8 +97,8 @@ void SpineLayerNormOperator<with_skip>::ReCompile(SpineDefaultLegacyGraphExecuto
             subgraph_executor.SetMemory(GetNode()->Output(output_idx), OnnxTensorInfo(output_type, output_dims),
                                         nullptr);
         } else {
-            subgraph_executor.SetMemory(GetNode()->Output(output_idx),
-                                        OnnxTensorInfo(::spacemit::core::SpineDType::kFloat32, { batch }), nullptr);
+            subgraph_executor.SetMemory(GetNode()->Output(output_idx), OnnxTensorInfo(core::dtype::kFloat32, { batch }),
+                                        nullptr);
         }
     }
 }

@@ -6,9 +6,9 @@ namespace spacemit::optimizer_test {
 
 TEST(FrontendLayerNorm, ImportPreservesSuffixGeometryWithoutSyntheticViews) {
     SpineGraphTestBuilder builder("layernorm_suffix_import");
-    builder.AddInput("x", { 2, 32, 67 }, SpineDType::kFloat32);
-    builder.AddInput("gamma", { 32, 67 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 32, 67 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 32, 67 }, core::dtype::kFloat32);
+    builder.AddInput("gamma", { 32, 67 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 32, 67 }, core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto graph    = builder.Build();
     auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -25,9 +25,9 @@ TEST(FrontendLayerNorm, ImportPreservesSuffixGeometryWithoutSyntheticViews) {
 
 TEST(FrontendLayerNorm, SymbolicSuffixKeepsItsOriginalRank) {
     SpineGraphTestBuilder builder("layernorm_symbolic_suffix");
-    builder.AddInput("x", { -1, -1, -1, 67 }, SpineDType::kFloat32);
-    builder.AddInput("gamma", { -1, 67 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { -1, -1, -1, 67 }, SpineDType::kFloat32);
+    builder.AddInput("x", { -1, -1, -1, 67 }, core::dtype::kFloat32);
+    builder.AddInput("gamma", { -1, 67 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1, 67 }, core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 2);
     auto graph    = builder.Build();
     auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -47,22 +47,22 @@ TEST(FrontendLayerNormQdq, SuffixBindingPreservesClosedPerTensorOutputEncoding) 
         const bool            shared = mode == 1, per_axis = mode == 2;
         SpineGraphTestBuilder builder("layernorm_suffix_qdq");
         InitializerData       data;
-        builder.AddInput("x", { 2, 3, 5 }, SpineDType::kInt8);
-        builder.AddInitializer("gamma", { 3, 5 }, SpineDType::kFloat32);
-        builder.AddInitializer("beta", { 3, 5 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3, 5 }, core::dtype::kInt8);
+        builder.AddInitializer("gamma", { 3, 5 }, core::dtype::kFloat32);
+        builder.AddInitializer("beta", { 3, 5 }, core::dtype::kFloat32);
         data["gamma"] = Bytes(std::vector<float>(15, 1));
         data["beta"]  = Bytes(std::vector<float>(15, .125f));
         for (const auto * name : { "xs", "ys" }) {
-            builder.AddInitializer(name, per_axis ? SpineDims{ 5 } : SpineDims{}, SpineDType::kFloat32);
+            builder.AddInitializer(name, per_axis ? SpineDims{ 5 } : SpineDims{}, core::dtype::kFloat32);
             data[name] = Bytes(std::vector<float>(per_axis ? 5 : 1, std::string(name) == "xs" ? .0625f : .03125f));
         }
         for (const auto * name : { "xz", "yz" }) {
-            builder.AddInitializer(name, per_axis ? SpineDims{ 5 } : SpineDims{}, SpineDType::kInt8);
+            builder.AddInitializer(name, per_axis ? SpineDims{ 5 } : SpineDims{}, core::dtype::kInt8);
             data[name] = Bytes(std::vector<int8_t>(per_axis ? 5 : 1, std::string(name) == "xz" ? 3 : -7));
         }
-        builder.AddTensor("decoded", { 2, 3, 5 }, SpineDType::kFloat32);
-        builder.AddTensor("normalized", { 2, 3, 5 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 2, 3, 5 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 2, 3, 5 }, core::dtype::kFloat32);
+        builder.AddTensor("normalized", { 2, 3, 5 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 3, 5 }, core::dtype::kInt8);
         builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" }).AddAttribute("axis", 2);
         builder.AddNode("normalize", "LayerNormalization", { "decoded", "gamma", "beta" }, { "normalized" })
             .AddAttribute("axis", 1);
@@ -106,24 +106,24 @@ TEST(FrontendLayerNormFusion, PreservesSuffixAndMovedSingleAxisWithPivotOrdering
             first_reduced[axis] = 1;
         }
         SpineGraphTestBuilder builder("layernorm_fusion_suffix_contract");
-        builder.AddInput("x", shape, SpineDType::kFloat32);
-        builder.AddInput("gamma_input", affine, SpineDType::kFloat32);
-        builder.AddInput("beta_input", affine, SpineDType::kFloat32);
-        builder.AddOutput("y", working, SpineDType::kFloat32);
-        builder.AddInitializer("two", {}, SpineDType::kFloat32);
-        builder.AddInitializer("epsilon", {}, SpineDType::kFloat32);
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddInput("gamma_input", affine, core::dtype::kFloat32);
+        builder.AddInput("beta_input", affine, core::dtype::kFloat32);
+        builder.AddOutput("y", working, core::dtype::kFloat32);
+        builder.AddInitializer("two", {}, core::dtype::kFloat32);
+        builder.AddInitializer("epsilon", {}, core::dtype::kFloat32);
         for (const auto * name : { "centered" }) {
-            builder.AddTensor(name, shape, SpineDType::kFloat32);
+            builder.AddTensor(name, shape, core::dtype::kFloat32);
         }
         for (const auto * name : { "square", "normalized", "scaled" }) {
-            builder.AddTensor(name, working, SpineDType::kFloat32);
+            builder.AddTensor(name, working, core::dtype::kFloat32);
         }
         for (const auto * name : { "variance", "stabilized", "root" }) {
-            builder.AddTensor(name, reduced, SpineDType::kFloat32);
+            builder.AddTensor(name, reduced, core::dtype::kFloat32);
         }
-        builder.AddTensor("mean", first_reduced, SpineDType::kFloat32);
-        builder.AddTensor("gamma", affine, SpineDType::kFloat32);
-        builder.AddTensor("beta", affine, SpineDType::kFloat32);
+        builder.AddTensor("mean", first_reduced, core::dtype::kFloat32);
+        builder.AddTensor("gamma", affine, core::dtype::kFloat32);
+        builder.AddTensor("beta", affine, core::dtype::kFloat32);
         const auto mean = [&](const char * name, const char * input, const char * output) {
             auto & op = builder.AddNode(name, "ReduceMean", { input }, { output });
             op.AddAttribute("axes", axes);
@@ -133,7 +133,7 @@ TEST(FrontendLayerNormFusion, PreservesSuffixAndMovedSingleAxisWithPivotOrdering
         builder.AddNode("subtract", "Sub", { "x", "mean" }, { "centered" });
         std::string centered = "centered";
         if (pivot) {
-            builder.AddTensor("pivot", working, SpineDType::kFloat32);
+            builder.AddTensor("pivot", working, core::dtype::kFloat32);
             builder.AddNode("pivot", "Transpose", { "centered" }, { "pivot" })
                 .AddAttribute("perm", SpineDims{ 2, 1, 0 });
             centered = "pivot";

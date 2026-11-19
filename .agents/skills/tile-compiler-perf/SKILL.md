@@ -1,6 +1,6 @@
 ---
 name: tile-compiler-perf
-description: K3 性能回归（完整模型或模型块）的闭环归因与优化：TileCompilerBackend vs DefaultLegacy 分阶段 profile、gap 排名、可对账 loss ledger、通用规则优化与完整模型回配对账。适用「K3 性能回归」「tile 比 default 慢」「模型/算子块性能优化」「perf regression」
+description: K3 性能回归（完整模型或模型块）的闭环归因与优化：TileCompiler 与 Default 的分阶段 profile、gap 排名、可对账 loss ledger、通用规则优化与完整模型回配对账。适用「K3 性能回归」「tile 比 default 慢」「模型/算子块性能优化」「perf regression」
 ---
 
 # Tile Compiler Performance
@@ -13,14 +13,12 @@ below applies when regression diagnosis or optimization is requested.
 `.agents/workspace/perf-<slug>-<yyyymmdd>`（Rule 14）；并发 run 各用独立 `git worktree` 或串行执行，不得共用工作树与 git index。K3 是唯一权威性能环境；x86 只用于构建、正确性和筛选 smoke。构建、部署、设备空闲检查及测试遵循 `.agents/skills/build-verify/SKILL.md`，Block benchmark protocol is defined below; whole-model catalog measurements follow
 `doc/tile_compiler/model_benchmark.md`.
 
-The native comparison baseline is now named `default_legacy`. Select it with
-provider option `SPACEMIT_EP_IMPL_BACKEND=default_legacy`; `default` selects the
-PIR implementation in `src/backend/default/`. Keep the selected identity explicit
-in measurement commands and reports.
+新的对照测量用 Provider Option `SPACEMIT_EP_IMPL_BACKEND` 分别选择 `default` 和 `tile_compiler`。
+命令和报告中保留后端标识。复现历史记录时使用记录中的后端。
 
 ## 工作流与门禁
 
-1. **预声明协议和退出条件，再测完整模型。** 在查看优化结果前固定提交与新鲜构建、输入/数据、亲和性与后端选项、生产线程配置及 benchmark 当前完整的 1/2/4/8 线程集合、暖机/采样/交错顺序、独立重复轮次、统计量、配对置信区间算法与置信水平、实际有意义的最小收益阈值和回归集合；不得事后挑线程、样本、统计量、算法、置信水平或阈值。先在 K3 对完整模型分别运行 `DefaultLegacy` 和 `TileCompilerBackend`，验证输出并保存端到端样本及 profile。DefaultLegacy 的 node 事件与 Tile 的 `tile_group`/per-tile 事件口径并不天然相同；只能用相同边界计时、受控 A/B 或明确映射比较，禁止简单求和后宣称差距来源。
+1. **预声明协议和退出条件，再测完整模型。** 在查看优化结果前固定提交与新鲜构建、输入/数据、亲和性与后端选项、生产线程配置及 benchmark 当前完整的 1/2/4/8 线程集合、暖机/采样/交错顺序、独立重复轮次、统计量、配对置信区间算法与置信水平、实际有意义的最小收益阈值和回归集合。先在 K3 对完整模型分别运行 Default 和 TileCompiler，验证输出并保存端到端样本及 profile。通过相同边界计时、受控 A/B 或明确的事件映射比较两个后端。统计规则和样本集合按预先声明的口径执行。
 2. **排名再选择。** 建立可比较的阶段/模型块表，至少列边界、default/tile 绝对耗时、gap、总 gap 占比、波动、映射方法及证据。未映射部分单列。选择对总差距贡献最大、跨重复运行稳定且能落到可行动层级的块；不得只说“找到一个慢 group”。
 3. **分类后固化真实块。** 优化前先判定最大 gap 是 Tile region 内部问题，还是 partition/capability/fallback 问题；不得为满足测试而丢弃后者。在 `test/common/spine_model_test_builder.{h,cc}` 忠实抽象所选块，保留影响调度或性能的 topology、shape、dtype、layout、attrs、fan-in/fan-out、边界条件和数据模式，并在 `test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc` 建立数值校验及 default-vs-tile K3 baseline。前一类要求 tile path 为单一 `CINN` 区域；后一类必须保留并断言预期 mixed partition/backend 节点结构，必要时扩展 benchmark harness 以接收 expected partition contract。
 4. **建立可对账的 loss ledger。** 定义观测 gap `G = tile_median - default_median`，正值表示 Tile 更慢。可加总账目只放按声明顺序通过受控 A/B 得出的、互斥的 incremental attributed losses；相关或重叠因素另列为 gross effects，不得重复加总。覆盖 fallback/partition、DDR/TCM traffic、kernel compute、同步/worker imbalance、dispatch/runtime，并以 trace/counter、bytes/cycles 模型或受控 A/B 支撑。bytes/cycles 换算时间必须使用 K3 校准的带宽/吞吐，无法校准则给区间。报告绝对值、占比、分配顺序、误差/置信区间和不确定性，避免伪精确，并强制在误差/置信区间内满足 `sum(attributed losses) + residual = G`。没有闭合到可检验根因链的证据，不得优化。

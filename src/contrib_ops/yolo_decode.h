@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "spine_compiler_runtime_context.h"
+#include "spacemit_epc_core.h"
 
 namespace spert {
 class Context;
@@ -12,15 +12,10 @@ namespace mlir::speir::speoperator {
 // and each worker's Spert shared buffer. The caller owns the prepared site.
 int32_t YoloDecodePrepare(SpineCompilerRuntimeContext *,
                           int64_t,
-                          const spacemit::core::SpineMemref *,
+                          const DLTensor *,
                           int64_t,
-                          const spacemit::core::SpineMemref *,
+                          const DLTensor *,
                           int64_t,
                           const char *);
-void    YoloDecodeForward(spert::Context *,
-                          void *,
-                          spacemit::core::SpineMemref *,
-                          int64_t,
-                          spacemit::core::SpineMemref *,
-                          int64_t);
+void    YoloDecodeForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator

@@ -589,7 +589,7 @@ this is not a storage or alias declaration. See
 copy, and preparation hoist, then checks SSA dominance, init yield types/arity,
 and external graph outputs. The full lowering driver calls it before grouping.
 
-Hoist recognizes a bounded pure set (pack, copy, cast, constant fill, col_sum,
+Hoist recognizes a bounded pure set (pack, copy, cast, `pd_op.assign_value`, col_sum,
 and ordinary add/subtract/multiply/divide). Every non-null operand must be in
 the constant closure seeded by initializer bindings. Runtime block arguments do
 not qualify merely because they have no defining operation. Weight copy uses

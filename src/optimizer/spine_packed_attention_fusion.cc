@@ -25,7 +25,6 @@ using ::spacemit::operators::TryGetHeadParallelAttentionKernelConfig;
 using ::spacemit::operators::TryPlanHeadParallelAttentionScratch;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -72,7 +71,7 @@ bool HasDirectQDQEdge(SpineTensor & tensor) {
                        [](SpineNodeArg & consumer) { return IsQDQNode(consumer.GetNode()); });
 }
 
-bool IsStaticTensor(SpineTensor & tensor, size_t rank, SpineDType data_type) {
+bool IsStaticTensor(SpineTensor & tensor, size_t rank, DLDataType data_type) {
     if (!tensor.Exists() || tensor.IsDynamic() || tensor.Type() != data_type) {
         return false;
     }
@@ -176,7 +175,7 @@ bool MatchMulWithReshapeInput(SpineNode *  mul,
     data_input_index = 0;
 
     if (!mul || mul->OpType() != "Mul" || mul->InputCount() != 2 || mul->OutputCount() != 1 ||
-        mul->Output(0).Type() != SpineDType::kFloat16 || mul->Output(0).IsGraphOutput() ||
+        mul->Output(0).Type() != core::dtype::kFloat16 || mul->Output(0).IsGraphOutput() ||
         !SingleConsumerIs(mul->Output(0), consumer, consumer_input_index)) {
         return false;
     }
@@ -309,7 +308,7 @@ bool MatchPackedShapes(PackedAttentionMatch & match) {
     auto & context  = match.pv_matmul->Output(0);
     auto & output   = match.output_reshape->Output(0);
 
-    constexpr auto kDataType = SpineDType::kFloat16;
+    constexpr auto kDataType = core::dtype::kFloat16;
     if (!IsStaticTensor(q, 3, kDataType) || !IsStaticTensor(k, 3, kDataType) || !IsStaticTensor(v, 3, kDataType) ||
         !IsStaticTensor(q4, 4, kDataType) || !IsStaticTensor(k4, 4, kDataType) || !IsStaticTensor(v4, 4, kDataType) ||
         !IsStaticTensor(scaled_q, 4, kDataType) || !IsStaticTensor(scaled_k, 4, kDataType) ||

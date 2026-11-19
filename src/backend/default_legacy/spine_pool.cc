@@ -104,7 +104,7 @@ void SpinePoolOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_execu
 void SpinePoolOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto   input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto & input_shape  = input_memory->tensor_info.shape;
-    auto   output_type  = input_memory->tensor_info.data_type;
+    auto   output_type  = input_memory->tensor_info.dtype;
 
     if (!is_global_pooling_) {
         fake_input_dims_.resize(input_shape.size());

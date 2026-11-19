@@ -100,7 +100,7 @@ struct CompatibleInfo {
   static std::vector<size_t> RealOperandIndices(const ::pir::Operation & op);
 
   // Attribute-backed scalar/shape metadata has no storage or execution step.
-  // Materialized constant_fill is deliberately not metadata.
+  // assign_value literals used as data are prepared by module_init.
   static bool IsMetadataOnlyOp(const ::pir::Operation & op);
 
   // Runtime tensor slots exclude absent optionals and scalar/shape constants

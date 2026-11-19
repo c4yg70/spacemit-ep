@@ -8,9 +8,9 @@ namespace spacemit::optimizer_test {
 namespace {
 std::unique_ptr<framework::SpineGraph> SigmoidMultiply(bool expose_sigmoid) {
     SpineGraphTestBuilder builder("optimizer_swish");
-    builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddTensor("sigmoid", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("sigmoid", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kFloat32);
     builder.AddNode("sigmoid", "Sigmoid", { "x" }, { "sigmoid" });
     builder.AddNode("multiply", "Mul", { "x", "sigmoid" }, { "y" });
     if (expose_sigmoid) {
@@ -52,20 +52,20 @@ struct PointwiseQdqGraph {
     std::unique_ptr<framework::SpineGraph> graph;
     InitializerData                        data;
 
-    PointwiseQdqGraph(bool binary, SpineDType real_dtype, SpineDType scale_dtype, bool observed_decode = false) {
+    PointwiseQdqGraph(bool binary, DLDataType real_dtype, DLDataType scale_dtype, bool observed_decode = false) {
         SpineGraphTestBuilder builder("pointwise_source_precision");
         const SpineDims       shape{ 2, 7 };
         auto                  encoding = [&](const std::string & name, float scale) {
             builder.AddInitializer(name + "s", { 1 }, scale_dtype);
-            builder.AddInitializer(name + "z", { 1 }, SpineDType::kInt8);
-            data[name + "s"] = scale_dtype == SpineDType::kFloat16 ?
+            builder.AddInitializer(name + "z", { 1 }, core::dtype::kInt8);
+            data[name + "s"] = scale_dtype == core::dtype::kFloat16 ?
                                                     Bytes<phi::dtype::float16>({ phi::dtype::float16(scale) }) :
                                                     Bytes<float>({ scale });
             data[name + "z"] = Bytes<int8_t>({ 3 });
         };
         std::vector<std::string> operands;
         for (const auto name : binary ? std::vector<std::string>{ "a", "b" } : std::vector<std::string>{ "a" }) {
-            builder.AddInput(name, shape, SpineDType::kInt8);
+            builder.AddInput(name, shape, core::dtype::kInt8);
             builder.AddTensor(name + "d", shape, real_dtype);
             encoding(name, name == "a" ? .1f : .2f);
             builder.AddNode(name + "dq", "DequantizeLinear", { name, name + "s", name + "z" }, { name + "d" });
@@ -73,7 +73,7 @@ struct PointwiseQdqGraph {
         }
         encoding("y", .03125f);
         builder.AddTensor("real", shape, real_dtype);
-        builder.AddOutput("y", shape, SpineDType::kInt8);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
         builder.AddNode("pointwise", binary ? "Add" : "Floor", operands, { "real" });
         builder.AddNode("encode", "QuantizeLinear", { "real", "ys", "yz" }, { "y" });
         if (observed_decode) {
@@ -86,8 +86,8 @@ struct PointwiseQdqGraph {
 
 TEST(OptimizerPointwiseFusion, DefaultPreservesHalfComputeAndPromotesOnlyEncodingStorage) {
     for (bool binary : { false, true }) {
-        for (const auto scale_dtype : { SpineDType::kFloat16, SpineDType::kFloat32 }) {
-            PointwiseQdqGraph source(binary, SpineDType::kFloat16, scale_dtype, true);
+        for (const auto scale_dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+            PointwiseQdqGraph source(binary, core::dtype::kFloat16, scale_dtype, true);
             OptimizedGraph    optimized(std::move(source.graph), source.data, true);
             const auto        ops = optimized.Forward(binary ? "pd_op.add" : "pd_op.floor");
             ASSERT_EQ(ops.size(), 1u);
@@ -101,7 +101,7 @@ TEST(OptimizerPointwiseFusion, DefaultPreservesHalfComputeAndPromotesOnlyEncodin
                 EXPECT_TRUE(pir::ValueDtype(scale).isa<pir::Float32Type>());
                 const float original = i == count ? .03125f : i == 0 ? .1f : .2f;
                 const float expected =
-                    scale_dtype == SpineDType::kFloat16 ? static_cast<float>(phi::dtype::float16(original)) : original;
+                    scale_dtype == core::dtype::kFloat16 ? static_cast<float>(phi::dtype::float16(original)) : original;
                 EXPECT_EQ(optimized.PreparedData(scale), (std::vector<double>{ expected }));
             }
             ASSERT_EQ(optimized.imported.outputs.size(), 2u);
@@ -112,7 +112,7 @@ TEST(OptimizerPointwiseFusion, DefaultPreservesHalfComputeAndPromotesOnlyEncodin
 }
 
 TEST(OptimizerPointwiseFusion, HalfComputeDoesNotExpandTileCompilerIntegerAdmission) {
-    PointwiseQdqGraph source(true, SpineDType::kFloat16, SpineDType::kFloat16);
+    PointwiseQdqGraph source(true, core::dtype::kFloat16, core::dtype::kFloat16);
     OptimizedGraph    optimized(std::move(source.graph), source.data, false);
     const auto        ops = optimized.Forward("pd_op.add");
     ASSERT_EQ(ops.size(), 1u);
@@ -124,7 +124,7 @@ TEST(OptimizerPointwiseFusion, HalfComputeDoesNotExpandTileCompilerIntegerAdmiss
 TEST(OptimizerPointwiseFusion, RejectedHalfBoundariesDoNotRegisterPromotedScales) {
     for (const std::string variant : { "mixed_real_dtype", "runtime_scale", "perchannel", "observed_compute" }) {
         SCOPED_TRACE(variant);
-        PointwiseQdqGraph                            source(true, SpineDType::kFloat16, SpineDType::kFloat16);
+        PointwiseQdqGraph                            source(true, core::dtype::kFloat16, core::dtype::kFloat16);
         cinn::tile_compiler::SpineGraphImportOptions options;
         options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
         auto imported            = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);

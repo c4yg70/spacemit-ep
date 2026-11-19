@@ -11,7 +11,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -283,42 +282,44 @@ template <typename InType> class SpineSliceOpTester : public SpineOptester {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
 
         if constexpr (std::is_same_v<InType, float>) {
-            input_data.emplace(
-                input_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, Data_.shape_), Data_.data_.get()));
+            input_data.emplace(input_tensors[0]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, Data_.shape_),
+                                                             Data_.data_.get()));
         } else if constexpr (std::is_same_v<InType, int8_t>) {
-            input_data.emplace(
-                input_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, Data_.shape_), Data_.data_.get()));
+            input_data.emplace(input_tensors[0]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, Data_.shape_),
+                                   Data_.data_.get()));
         } else if constexpr (std::is_same_v<InType, uint8_t>) {
-            input_data.emplace(
-                input_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, Data_.shape_), Data_.data_.get()));
+            input_data.emplace(input_tensors[0]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, Data_.shape_),
+                                   Data_.data_.get()));
         } else {
             static_assert(!sizeof(InType), "SpineSliceOpTester: unsupported InType");
         }
 
-        input_data.emplace(
-            input_tensors[1]->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Starts_.shape_), Starts_.data_.get()));
-        input_data.emplace(
-            input_tensors[2]->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Ends_.shape_), Ends_.data_.get()));
+        input_data.emplace(input_tensors[1]->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, Starts_.shape_),
+                               Starts_.data_.get()));
+        input_data.emplace(input_tensors[2]->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, Ends_.shape_),
+                               Ends_.data_.get()));
 
         if (!axes_.empty()) {
-            input_data.emplace("axes", ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Axes_.shape_),
-                                           Axes_.data_.get()));
+            input_data.emplace("axes",
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, Axes_.shape_),
+                                   Axes_.data_.get()));
         }
         if (!steps_.empty()) {
-            input_data.emplace("steps", ::spacemit::framework::OnnxTensorData(
-                                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Steps_.shape_),
-                                            Steps_.data_.get()));
+            input_data.emplace(
+                "steps", ::spacemit::framework::OnnxTensorData(
+                             ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, Steps_.shape_),
+                             Steps_.data_.get()));
         }
 
         Execute(input_data, output_data);

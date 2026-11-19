@@ -15,7 +15,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -130,13 +129,13 @@ bool TryPrepareSingleAxisZeroPad(const SpineDims &            input_shape,
     return true;
 }
 
-bool IsSupportedPadType(SpineDType data_type) {
-    switch (data_type) {
-        case SpineDType::kFloat32:
-        case SpineDType::kFloat16:
-        case SpineDType::kInt32:
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
+bool IsSupportedPadType(DLDataType data_type) {
+    switch (core::DTypeKey(data_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+        case core::DTypeKey(core::dtype::kFloat16):
+        case core::DTypeKey(core::dtype::kInt32):
+        case core::DTypeKey(core::dtype::kInt8):
+        case core::DTypeKey(core::dtype::kUInt8):
             return true;
         default:
             return false;
@@ -151,7 +150,7 @@ void SpinePadSingleAxisZeroImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subg
     auto *        pad_operator  = static_cast<SpinePadOperator *>(operator_impl);
     auto *        input_tensor  = operator_impl->GetInputTensor(0).tensor;
     auto *        output_tensor = operator_impl->GetOutputTensor(0).tensor;
-    const int64_t type_size     = ::spacemit::core::SpineDTypeToBytes(input_tensor->tensor_info.data_type);
+    const int64_t type_size     = ::spacemit::core::DTypeBytes(input_tensor->tensor_info.dtype);
 
     SPINE_EXPECT(TryPrepareSingleAxisZeroPad(input_tensor->tensor_info.shape, output_tensor->tensor_info.shape,
                                              pad_operator->Pads(), pad_operator->Mode(), pad_operator->Value(),
@@ -180,11 +179,11 @@ bool SpinePadSingleAxisZeroImpl::Support(SpineDefaultLegacyGraphExecutor & subgr
         return false;
     }
 
-    if (!IsSupportedPadType(input_tensor->tensor_info.data_type)) {
+    if (!IsSupportedPadType(input_tensor->tensor_info.dtype)) {
         return false;
     }
 
-    const auto type_size                  = ::spacemit::core::SpineDTypeToBytes(input_tensor->tensor_info.data_type);
+    const auto type_size                  = ::spacemit::core::DTypeBytes(input_tensor->tensor_info.dtype);
     int64_t    unused_outer               = 0;
     int64_t    unused_pad_before_bytes    = 0;
     int64_t    unused_input_stride_bytes  = 0;

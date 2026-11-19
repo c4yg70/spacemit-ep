@@ -8,7 +8,7 @@
 #include <utility>
 
 #include "core/spine_exception.h"
-#include "spacemit_epc_runtime.h"
+#include "spacemit_epc.h"
 
 namespace spacemit::epc {
 

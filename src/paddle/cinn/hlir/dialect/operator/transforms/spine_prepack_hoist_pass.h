@@ -17,6 +17,8 @@
 
 namespace cinn::dialect::ir {
 
+void FoldAssignValueViewParameters(::pir::Block & block, const std::vector<::pir::Value> * graph_outputs);
+
 std::unique_ptr<::pir::Pass> CreatePrepackHoistPass(std::vector<::pir::Value> initializers);
 
 }  // namespace cinn::dialect::ir

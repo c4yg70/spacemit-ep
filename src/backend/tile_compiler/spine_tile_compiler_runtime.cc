@@ -12,15 +12,13 @@ extern "C" void spine_dump_tensor(int64_t, int64_t, const char *, const void *, 
 #include "epc_runtime/spine_epc_format.h"
 #include "framework/spine_graph_executor.h"
 
-#include "framework/spine_graph_io.h"
+#include "framework/spine_graph.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
 #include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
 #include "utils/utils.h"
 
 namespace spacemit::backend {
-
-using ::spacemit::core::SpineDType;
 
 namespace {
 constexpr uint32_t kAbiVersion = mlir::speir::kSpineCompilerRuntimeABIVersion;
@@ -60,48 +58,16 @@ void * AllocateRuntimeBuffer(int64_t handle, int64_t id, int64_t size, int64_t t
     }
 }
 
-// The graph-boundary descriptor for one region binding. Shared SpineDType values
-// are checked against the manifest vocabulary; anything outside it fails.
-// Silently defaulting to f32 would put a wrong element width in the
-// manifest and the loader would then accept a mismatched buffer.
-::spacemit::epc::SpineTensorDesc BuildTensorDesc(const SpineTileCompilerSession::Binding & binding) {
+core::SpineTensorDesc BuildTensorDesc(const SpineTileCompilerSession::Binding & binding) {
     SPINE_EXPECT(binding.tensor != nullptr, "TileCompiler binding {0} has no tensor", binding.name);
-    const auto & info = binding.tensor->tensor_info;
-
-    ::spacemit::epc::SpineTensorDesc desc;
-    desc.name = binding.name;
-    switch (info.data_type) {
-        case SpineDType::kFloat16:
-        case SpineDType::kFloat32:
-        case SpineDType::kFloat64:
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
-        case SpineDType::kInt16:
-        case SpineDType::kInt32:
-        case SpineDType::kInt64:
-            desc.dtype = info.data_type;
-            break;
-        default:
-            SPINE_THROW_EX("TileCompiler boundary tensor {0} has dtype {1}, which the EPC manifest cannot express",
-                           binding.name, static_cast<int>(info.data_type));
-    }
-
-    const int64_t width = ::spacemit::epc::SpineDTypeWidthBytes(desc.dtype);
-    SPINE_EXPECT(width > 0, "TileCompiler boundary tensor {0} has no element width", binding.name);
-    SPINE_EXPECT(!info.shape.empty(), "TileCompiler boundary tensor {0} is a rank-0 scalar", binding.name);
-
-    desc.shape = info.shape;
-    desc.rank  = static_cast<int64_t>(info.shape.size());
-    desc.strides_bytes.resize(desc.shape.size());
-    int64_t stride = width;
-    for (int64_t axis = desc.rank - 1; axis >= 0; --axis) {
-        desc.strides_bytes[static_cast<size_t>(axis)] = stride;
-        stride *= desc.shape[static_cast<size_t>(axis)];
-    }
-    desc.bytes = static_cast<size_t>(stride);
-    SPINE_EXPECT(desc.bytes == static_cast<size_t>(info.GetMemSize()),
-                 "TileCompiler boundary tensor {0} does not match its compact geometry", binding.name);
-    return desc;
+    SPINE_EXPECT(binding.name.find(char{ 0 }) == std::string::npos, "TileCompiler EPC tensor name contains a NUL");
+    auto view        = binding.tensor->View();
+    view.data        = nullptr;
+    const auto bytes = ::spacemit::epc::EpcCompactTensorBytes(view);
+    SPINE_EXPECT(bytes && bytes == static_cast<size_t>(binding.tensor->Info().GetMemSize()),
+                 "TileCompiler boundary tensor {0} has invalid EPC geometry or dtype {1}", binding.name,
+                 core::DTypeName(view.dtype));
+    return { binding.name.c_str(), bytes, core::kSpineMemoryAlignment, view };
 }
 
 void FreeRuntimeBuffer(int64_t, int64_t, void *) noexcept {}
@@ -255,7 +221,7 @@ void SpineTileCompilerRuntime::BuildAndCompile() {
     for (const auto & initializer : session_->initializers) {
         SPINE_EXPECT(initializer.tensor != nullptr, "TileCompiler initializer {0} is not bound", initializer.name);
         const void * buffer = initializer.tensor->GetBufferRaw();
-        SPINE_EXPECT(buffer != nullptr || initializer.tensor->tensor_info.GetMemSize() == 0,
+        SPINE_EXPECT(buffer != nullptr || initializer.tensor->Info().GetMemSize() == 0,
                      "TileCompiler initializer {0} has no buffer", initializer.name);
         initializer_ptrs_.push_back(buffer);
     }

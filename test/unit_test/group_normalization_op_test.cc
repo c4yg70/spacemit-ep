@@ -10,7 +10,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -77,31 +76,31 @@ template <typename ActType> class SpineGroupNormalizationTester : public SpineOp
 
         // Prepare input data
         if constexpr (std::is_same_v<ActType, float>) {
-            input_data.emplace(
-                input_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, X_.shape_), X_.data_.get()));
-            input_data.emplace(
-                input_tensors[1]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, scale_.shape_), scale_.data_.get()));
-            input_data.emplace(
-                input_tensors[2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, bias_.shape_), bias_.data_.get()));
+            input_data.emplace(input_tensors[0]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, X_.shape_),
+                                   X_.data_.get()));
+            input_data.emplace(input_tensors[1]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, scale_.shape_),
+                                                             scale_.data_.get()));
+            input_data.emplace(input_tensors[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat32, bias_.shape_),
+                                                             bias_.data_.get()));
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            input_data.emplace(
-                input_tensors[0]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, X_.shape_), X_.data_.get()));
-            input_data.emplace(
-                input_tensors[1]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, scale_.shape_), scale_.data_.get()));
-            input_data.emplace(
-                input_tensors[2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, bias_.shape_), bias_.data_.get()));
+            input_data.emplace(input_tensors[0]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, X_.shape_),
+                                   X_.data_.get()));
+            input_data.emplace(input_tensors[1]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat16, scale_.shape_),
+                                                             scale_.data_.get()));
+            input_data.emplace(input_tensors[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat16, bias_.shape_),
+                                                             bias_.data_.get()));
         } else {
             throw std::invalid_argument("Unsupported data type");
         }

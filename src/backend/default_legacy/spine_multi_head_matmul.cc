@@ -65,7 +65,7 @@ void SpineMultiHeadMatMulOperator::Compile(SpineDefaultLegacyGraphExecutor & sub
 
 void SpineMultiHeadMatMulOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
-    auto output_type  = input_memory->tensor_info.data_type;
+    auto output_type  = input_memory->tensor_info.dtype;
 
     auto input_shape  = InferTransposeShape(input_tensors_[0].tensor->tensor_info.shape, transpose_a_, "transA");
     auto weight_shape = InferTransposeShape(input_tensors_[1].tensor->tensor_info.shape, transpose_b_, "transB");

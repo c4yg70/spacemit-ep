@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_epilogue_fusion_pass.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
 #include "paddle/fluid_meta/pir/transforms/general/clip_utils.h"
 
@@ -40,20 +41,9 @@ std::vector<int64_t> ResultShape(::pir::Operation * op) {
     return ::common::vectorize<int64_t>(t.dims());
 }
 
-// Materialize a [1]-shaped f32 scalar constant (a pd_op.full) at the current
-// insertion point — the "exact min/max var" the epilogue slot expects. Rank-1
-// (not 0-d) so the tile planner / extract machinery — which assumes rank >= 1 —
-// treats it as a normal untiled constant; f32 matches the epilogue's f32 clip.
-// A [1]-shaped f32 constant (the "exact min/max var" the epilogue slot
-// expects), materialized as the shared SpineConstantFillOp: PrepackHoist sinks
-// it into module_init, the init function allocates and fills the buffer, and
-// the epilogue reads it at runtime exactly like an initializer bound.
+// The epilogue consumes a one-element FP32 buffer prepared by module_init.
 ::pir::Value MaterializeScalar(::pir::Builder & builder, float value) {
-    auto *ctx = ::pir::IrContext::Instance();
-    return builder.Build<::paddle::dialect::SpineConstantFillOp>(
-               static_cast<double>(value), std::vector<int64_t>{ 1 },
-               ::paddle::dialect::TransToIrDataType(::phi::DataType::FLOAT32))
-        .result(0);
+    return ::paddle::dialect::BuildAssignValue(builder, value, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
 }
 
 // Fuse a trailing relu into a spine compute epilogue. relu == clip(min=0, max=+inf),

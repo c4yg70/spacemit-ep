@@ -37,15 +37,14 @@ bool IsDefaultLegacyNodeSupported(const SpineNode & node) {
         return false;
     }
     if (node.OpType() == "QuantizeLinear" || node.OpType() == "DynamicQuantizeLinear") {
-        return node.InputCount() && node.InputPtr(0) && node.Input(0).Type() == core::SpineDType::kFloat32;
+        return node.InputCount() && node.InputPtr(0) && node.Input(0).Type() == core::dtype::kFloat32;
     }
     if (node.OpType() == "DequantizeLinear") {
-        return node.OutputCount() && node.OutputPtr(0) && node.Output(0).Type() == core::SpineDType::kFloat32;
+        return node.OutputCount() && node.OutputPtr(0) && node.Output(0).Type() == core::dtype::kFloat32;
     }
     if (node.OpType() == "ReduceMax") {
         return node.InputCount() && node.InputPtr(0) &&
-               (node.Input(0).Type() == core::SpineDType::kFloat32 ||
-                node.Input(0).Type() == core::SpineDType::kFloat16);
+               (node.Input(0).Type() == core::dtype::kFloat32 || node.Input(0).Type() == core::dtype::kFloat16);
     }
     return true;
 }

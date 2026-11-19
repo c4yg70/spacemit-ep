@@ -5,9 +5,8 @@
 
 namespace spacemit::operator_impl {
 namespace {
-using D = core::SpineDType;
 
-bool SupportsRowTable(const OperatorItem & item, D dtype) {
+bool SupportsRowTable(const OperatorItem & item, DLDataType dtype) {
     const bool average = item.OpType() == "pd_op.pool2d_avg";
     const auto k = item.GetIntsAttribute("kernel_size"), s = item.GetIntsAttribute("strides", { 1, 1 }),
                d  = item.GetIntsAttribute("dilations", { 1, 1 });
@@ -16,29 +15,29 @@ bool SupportsRowTable(const OperatorItem & item, D dtype) {
         s[0] != s[1] || d[0] != d[1]) {
         return false;
     }
-    if (dtype == D::kInt8) {
+    if (dtype == core::dtype::kInt8) {
         return (nb == 32 || nb == 128) &&
                ((d[0] == 1 && ((k[0] == 2 && s[0] == 2) || ((k[0] == 3 || k[0] == 5) && (s[0] == 1 || s[0] == 2)) ||
                                (k[0] == 7 && s[0] == 2))) ||
                 (k[0] == 3 && s[0] == 1 && d[0] == 2));
     }
     if (!average) {
-        return (dtype == D::kFloat32 || dtype == D::kFloat16) && nb == 32 &&
+        return (dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16) && nb == 32 &&
                ((d[0] == 1 && ((k[0] == 3 && (s[0] == 1 || s[0] == 2)) || (k[0] == 5 && s[0] == 1))) ||
                 (k[0] == 3 && s[0] == 1 && d[0] == 2));
     }
     return (nb == 32 && k[0] == 3 && s[0] == 1 && (d[0] == 1 || d[0] == 2)) ||
            (d[0] == 1 && s[0] == 2 &&
-            ((dtype == D::kFloat32 && nb == 32 && (k[0] == 2 || k[0] == 3 || k[0] == 7)) ||
-             (dtype == D::kFloat16 && nb == 64 && (k[0] == 3 || k[0] == 7))));
+            ((dtype == core::dtype::kFloat32 && nb == 32 && (k[0] == 2 || k[0] == 3 || k[0] == 7)) ||
+             (dtype == core::dtype::kFloat16 && nb == 64 && (k[0] == 3 || k[0] == 7))));
 }
 
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateAlgorithmPoolDispatch(const OperatorItem &            item,
-                                                             const std::vector<TensorSpec> & inputs,
-                                                             const TensorSpec &              output,
-                                                             const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateAlgorithmPoolDispatch(const OperatorItem &                 item,
+                                                             const std::vector<SpineTensorInfo> & inputs,
+                                                             const SpineTensorInfo &              output,
+                                                             const NativeKernelOptions &          options) {
     if (item.OpType() != "pd_op.pool2d_avg" && item.OpType() != "pd_op.pool2d_max") {
         SPINE_THROW_INVALID_ARGUMENT("expected specialized pool2d operation");
     }

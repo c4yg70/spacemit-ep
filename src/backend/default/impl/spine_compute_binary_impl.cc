@@ -12,9 +12,9 @@ namespace sk = mlir::speir::spekernel;
 class SpineBinaryDispatch final : public ComputeDispatch {
   public:
     SpineBinaryDispatch(const std::string &         kind,
-                        const TensorSpec &          lhs,
-                        const TensorSpec &          rhs,
-                        const TensorSpec &          output,
+                        const SpineTensorInfo &     lhs,
+                        const SpineTensorInfo &     rhs,
+                        const SpineTensorInfo &     output,
                         const NativeKernelOptions & options) :
         kind_(kind),
         dtype_(output.dtype),
@@ -42,10 +42,10 @@ class SpineBinaryDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "binary"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         ValidateBinaryGeometry(item, inputs, output);
         ValidateDataSlots(item, 2);
         if (inputs.size() < 2 || item.OpType() != kind_ || options.arch != arch_) {
@@ -54,12 +54,12 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         Schedule(inputs[0], inputs[1], output, options);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         void * output = detail::BufferData(outputs[0]);
@@ -91,9 +91,9 @@ class SpineBinaryDispatch final : public ComputeDispatch {
     }
 
   private:
-    void Schedule(const TensorSpec &          lhs,
-                  const TensorSpec &          rhs,
-                  const TensorSpec &          output,
+    void Schedule(const SpineTensorInfo &     lhs,
+                  const SpineTensorInfo &     rhs,
+                  const SpineTensorInfo &     output,
                   const NativeKernelOptions & options) {
         detail::ValidateOptions(options);
         if (lhs.dtype != dtype_ || rhs.dtype != dtype_ || output.dtype != dtype_) {
@@ -104,7 +104,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         if (prelu_ && (rhs.shape.size() > lhs.shape.size() || output.shape != lhs.shape)) {
             SPINE_THROW_INVALID_ARGUMENT("pd_op.prelu slope must broadcast into the data shape");
         }
-        bytes_   = core::SpineDTypeToBytes(dtype_);
+        bytes_   = core::DTypeBytes(dtype_);
         workers_ = options.workers;
         TensorBytes(output);
         lhs_layout_    = detail::Layout(lhs);
@@ -118,7 +118,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
 
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
     std::string                     kind_;
-    core::SpineDType                dtype_;
+    DLDataType                      dtype_;
     uint64_t                        arch_;
     detail::Binary2DFunction        function_{ nullptr };
     detail::BinaryBroadcastSchedule schedule_;
@@ -129,9 +129,9 @@ class SpineBinaryDispatch final : public ComputeDispatch {
 }  // namespace
 
 std::unique_ptr<ComputeDispatch> CreateBinaryDispatch(const std::string &         kind,
-                                                      const TensorSpec &          lhs,
-                                                      const TensorSpec &          rhs,
-                                                      const TensorSpec &          output,
+                                                      const SpineTensorInfo &     lhs,
+                                                      const SpineTensorInfo &     rhs,
+                                                      const SpineTensorInfo &     output,
                                                       const NativeKernelOptions & options) {
     return std::make_unique<SpineBinaryDispatch>(kind, lhs, rhs, output, options);
 }

@@ -9,12 +9,12 @@ namespace spacemit::operator_impl {
 namespace {
 class SpineSliceDispatch final : public ComputeDispatch {
   public:
-    SpineSliceDispatch(const OperatorItem &            item,
-                       const std::vector<TensorSpec> & inputs,
-                       const TensorSpec &              output,
-                       const NativeKernelOptions &     options) :
+    SpineSliceDispatch(const OperatorItem &                 item,
+                       const std::vector<SpineTensorInfo> & inputs,
+                       const SpineTensorInfo &              output,
+                       const NativeKernelOptions &          options) :
         dtype_(output.dtype),
-        bytes_(core::SpineDTypeToBytes(dtype_)),
+        bytes_(core::DTypeBytes(dtype_)),
         axes_(item.GetIntsAttribute("axes")),
         starts_(item.GetIntsAttribute("starts")),
         ends_(item.GetIntsAttribute("ends")),
@@ -37,9 +37,9 @@ class SpineSliceDispatch final : public ComputeDispatch {
     std::string_view Name() const override { return "slice"; }
 
     void ReDispatch(const OperatorItem &,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto & input = inputs[0];
         SPINE_EXPECT(input.dtype == dtype_ && output.dtype == dtype_ && input.shape.size() == output.shape.size(),
@@ -85,12 +85,12 @@ class SpineSliceDispatch final : public ComputeDispatch {
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -139,19 +139,19 @@ class SpineSliceDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout     input_layout_, output_layout_;
-    core::SpineDType dtype_;
-    int64_t          bytes_, count_{ 0 }, workers_{ 1 }, columns_{ 1 };
-    size_t           prefix_{ 0 };
-    core::SpineDims  axes_, starts_, ends_, steps_, starts_full_, steps_full_, shape_, strides_;
+    TensorLayout    input_layout_, output_layout_;
+    DLDataType      dtype_;
+    int64_t         bytes_, count_{ 0 }, workers_{ 1 }, columns_{ 1 };
+    size_t          prefix_{ 0 };
+    core::SpineDims axes_, starts_, ends_, steps_, starts_full_, steps_full_, shape_, strides_;
     mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateSliceDispatch(const OperatorItem &            item,
-                                                     const std::vector<TensorSpec> & inputs,
-                                                     const TensorSpec &              output,
-                                                     const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSliceDispatch(const OperatorItem &                 item,
+                                                     const std::vector<SpineTensorInfo> & inputs,
+                                                     const SpineTensorInfo &              output,
+                                                     const NativeKernelOptions &          options) {
     return std::make_unique<SpineSliceDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

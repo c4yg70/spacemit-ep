@@ -12,20 +12,19 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
 namespace {
 
-template <typename T> SpineDType GetDType() {
+template <typename T> DLDataType GetDType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     }
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     }
-    return SpineDType::kUndefined;
+    return ::spacemit::core::dtype::kUndefined;
 }
 
 }  // namespace

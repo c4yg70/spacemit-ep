@@ -176,13 +176,6 @@ class ModuleInitOp : public pir::Op<ModuleInitOp, pir::SideEffectTrait, pir::Inf
     pir::Block * body();
     pir::Block * body() const;
 
-    /// Whether `result` (one of this op's results) is a constant-fill buffer:
-    /// the init function allocates it and fills it from a compile-time
-    /// constant (SpineConstantFillOp in the body). Consumers may read these
-    /// shared constants directly or prepare them when their block ABI needs
-    /// per-worker padded storage (for example bias or quantization vectors).
-    bool ProducesConstantFill(pir::Value result) const;
-
     bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
 
@@ -240,35 +233,6 @@ class ColSumOp : public pir::Op<ColSumOp, pir::InferSymbolicShapeInterface> {
                                     const std::string &      weight_format);
     std::string               weight_format() const;
     bool                      InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
-};
-
-// A constant-filled buffer materialized once at init time. Today this is the
-// window pad fill-value vector the specialization creates; every future
-// per-channel constant (the QDQ zero-point round) is the SAME op with
-// different data — not a new case to special-case by name. The result is
-// fully described by (value, shape, dtype): pure and deterministic, which is
-// what lets the CSE fold equal instances and PrepackHoist move the op into
-// pd_op.module_init, where the init function allocates the output buffer
-// (the LoweredFunc output-arg placeholder) and one spe_fill_n call fills it.
-class SpineConstantFillOp
-    : public pir::Op<SpineConstantFillOp, pir::InferSymbolicShapeInterface> {
-  public:
-    using Op::Op;
-
-    static const char * name() { return "pd_op.constant_fill"; }
-
-    static constexpr uint32_t attributes_num  = 1;
-    static const char *       attributes_name[attributes_num];
-
-    static void Build(pir::Builder &           builder,   // NOLINT
-                      pir::OperationArgument & argument,  // NOLINT
-                      double                   value,
-                      const std::vector<int64_t> & shape,
-                      pir::Type                 dtype);
-
-    double value() const;
-
-    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
 
 // im2col + mmt4d algorithm family for conv2d. The weight is already packed to
@@ -1949,7 +1913,6 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ParallelDispatchOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExtractTensorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::InsertTensorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ModuleInitOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SpineConstantFillOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dIm2colMmt4dOp)

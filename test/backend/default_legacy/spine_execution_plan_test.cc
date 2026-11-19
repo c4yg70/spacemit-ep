@@ -182,7 +182,7 @@ TEST(SpineExecutionPlanTest, DAG_ForkJoinGraph) {
     auto * a = plan.AddItem(MakeLegacy("A", &log));
     auto * b = plan.AddItem(MakeLegacy("B", &log));
     auto * c = plan.AddItem(MakeLegacy("C", &log));
-    auto * d = plan.AddItem(MakeLegacy("D", &log));
+    auto * d = plan.AddItem(MakeLegacy("DLDataType", &log));
 
     a->AddSuccessor(b);
     a->AddSuccessor(c);
@@ -195,8 +195,8 @@ TEST(SpineExecutionPlanTest, DAG_ForkJoinGraph) {
 
     plan.Execute(nullptr, nullptr, 0);
 
-    EXPECT_EQ(log.count("D:launch"), 1u);
-    auto d_pos = std::find(log.events.begin(), log.events.end(), "D:launch");
+    EXPECT_EQ(log.count("DLDataType:launch"), 1u);
+    auto d_pos = std::find(log.events.begin(), log.events.end(), "DLDataType:launch");
     auto b_pos = std::find(log.events.begin(), log.events.end(), "B:complete");
     auto c_pos = std::find(log.events.begin(), log.events.end(), "C:complete");
     ASSERT_NE(d_pos, log.events.end());
@@ -321,7 +321,7 @@ TEST(SpineExecutionPlanIntegrationTest, ForkJoinFiveNodeDAG) {
     auto * a = plan.AddItem(make("A"));
     auto * b = plan.AddItem(make("B"));
     auto * c = plan.AddItem(make("C"));
-    auto * d = plan.AddItem(make("D"));
+    auto * d = plan.AddItem(make("DLDataType"));
     auto * e = plan.AddItem(make("E"));
 
     a->AddSuccessor(b);
@@ -357,7 +357,7 @@ TEST(SpineExecutionPlanIntegrationTest, FailureCascadePreservesIndependents) {
     auto * a = plan.AddItem(make_fail("A"));
     auto * b = plan.AddItem(make_ok("B"));
     auto * c = plan.AddItem(make_ok("C"));
-    auto * d = plan.AddItem(make_ok("D"));
+    auto * d = plan.AddItem(make_ok("DLDataType"));
     a->AddSuccessor(b);
     b->AddPredecessor(a);
     c->AddSuccessor(d);
@@ -372,7 +372,6 @@ TEST(SpineExecutionPlanIntegrationTest, FailureCascadePreservesIndependents) {
 
 void CheckSharedMemrefLifecycle(bool expose_views) {
     namespace engine = ::spacemit;
-    using D          = engine::core::SpineDType;
     using Dims       = engine::core::SpineDims;
 
     struct DefaultScope {
@@ -396,19 +395,20 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
 
     const Dims            symbolic{ engine::core::kSpineDynamicDim, 4 };
     SpineGraphTestBuilder builder("shared_memref_lifecycle");
-    builder.AddInput("x", symbolic, D::kFloat32);
-    builder.AddInitializer("bias", { 4 }, D::kFloat32);
-    builder.AddInitializer("factor", {}, D::kFloat32);
-    builder.AddInitializer("reshape_shape", { 2 }, D::kInt64);
-    builder.AddTensor("sum", symbolic, D::kFloat32);
+    builder.AddInput("x", symbolic, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("bias", { 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("factor", {}, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("reshape_shape", { 2 }, ::spacemit::core::dtype::kInt64);
+    builder.AddTensor("sum", symbolic, ::spacemit::core::dtype::kFloat32);
     const Dims view_shape{ engine::core::kSpineDynamicDim, 2 };
-    builder.AddTensor("view", view_shape, D::kFloat32);
-    builder.AddTensor("scaled", view_shape, D::kFloat32);
-    builder.AddTensor("shifted", view_shape, D::kFloat32);
+    builder.AddTensor("view", view_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("scaled", view_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("shifted", view_shape, ::spacemit::core::dtype::kFloat32);
     for (const auto * name : { "y", "duplicate", "forwarded" }) {
-        builder.AddOutput(name, std::string(name) == "forwarded" ? symbolic : view_shape, D::kFloat32);
+        builder.AddOutput(name, std::string(name) == "forwarded" ? symbolic : view_shape,
+                          ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddOutput("prepared", { 4 }, D::kFloat32);
+    builder.AddOutput("prepared", { 4 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("add", "Add", { "x", "bias" }, { "sum" });
     builder.AddNode("view", "Reshape", { "sum", "reshape_shape" }, { "view" });
     builder.AddNode("mul", "Mul", { "view", "factor" }, { "scaled" });
@@ -418,9 +418,9 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
     builder.AddNode("forward", "Identity", { "x" }, { "forwarded" });
     builder.AddNode("constant", "Identity", { "bias" }, { "prepared" });
     if (expose_views) {
-        builder.AddOutput("viewed", view_shape, D::kFloat32);
-        builder.AddOutput("sum_output", symbolic, D::kFloat32);
-        builder.AddOutput("input_view", view_shape, D::kFloat32);
+        builder.AddOutput("viewed", view_shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("sum_output", symbolic, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("input_view", view_shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("viewed", "Identity", { "view" }, { "viewed" });
         builder.AddNode("sum_output", "Identity", { "sum" }, { "sum_output" });
         builder.AddNode("input_view", "Reshape", { "x", "reshape_shape" }, { "input_view" });
@@ -444,14 +444,16 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
     const float                factor = 2;
     const auto own = [&](const std::string & name, const Dims & shape, const void * data, size_t bytes) {
         const auto * source = static_cast<const uint8_t *>(data);
-        executor.BindOwnedInitializerData(name, engine::framework::OnnxTensorInfo(D::kFloat32, shape),
+        executor.BindOwnedInitializerData(name,
+                                          engine::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, shape),
                                           std::vector<uint8_t>(source, source + bytes));
     };
     own("bias", { 4 }, bias.data(), sizeof(bias));
     own("factor", {}, &factor, sizeof(factor));
     const std::array<int64_t, 2> reshape_shape{ -1, 2 };
     const auto *                 shape_bytes = reinterpret_cast<const uint8_t *>(reshape_shape.data());
-    executor.BindOwnedInitializerData("reshape_shape", engine::framework::OnnxTensorInfo(D::kInt64, { 2 }),
+    executor.BindOwnedInitializerData("reshape_shape",
+                                      engine::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, { 2 }),
                                       std::vector<uint8_t>(shape_bytes, shape_bytes + sizeof(reshape_shape)));
     engine::framework::SpineGraphExecutor::CompileOptions options;
     options.backend_handle = spert::default_backend();
@@ -464,7 +466,7 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
     const std::array<int64_t, 4>                             batches{ 2, 2, 5, 2 };
     std::array<std::vector<float>, 4>                        inputs;
     std::array<std::map<std::string, std::vector<float>>, 4> outputs;
-    std::vector<const engine::core::SpineMemref *>           descriptors;
+    std::vector<const DLTensor *>                            descriptors;
     std::vector<const void *>                                lists;
     for (size_t invocation = 0; invocation < batches.size(); ++invocation) {
         SCOPED_TRACE(invocation);
@@ -475,8 +477,9 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
             input[i] = float(int(i) - 7 + 13 * int(invocation));
         }
         engine::utils::spine_hash_map<std::string, engine::framework::OnnxTensorData> bindings;
-        bindings.emplace("x", engine::framework::OnnxTensorData(engine::framework::OnnxTensorInfo(D::kFloat32, shape),
-                                                                input.data()));
+        bindings.emplace(
+            "x", engine::framework::OnnxTensorData(
+                     engine::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, shape), input.data()));
         if (invocation) {
             executor.SetInputShape("x", shape);
             executor.SetInputBuffer("x", input.data());
@@ -484,8 +487,8 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
         executor.Compile(bindings);
         auto * composite = static_cast<engine::operator_impl::SpineDefaultOperator *>(nodes[0]->GetOperatorHandle());
         ASSERT_NE(composite, nullptr);
-        std::vector<const engine::core::SpineMemref *> current_descriptors;
-        std::vector<const void *>                      current_lists;
+        std::vector<const DLTensor *> current_descriptors;
+        std::vector<const void *>     current_lists;
         for (size_t i = 0; i < composite->OperatorCount(); ++i) {
             const auto & item = composite->OperatorAt(i);
             current_lists.push_back(item.GetInputs().data());
@@ -530,7 +533,7 @@ void CheckSharedMemrefLifecycle(bool expose_views) {
             found_view = true;
             // A view changes metadata, not storage. Rebinding and A->B->A
             // reshaping must preserve both this alias and descriptor identity.
-            EXPECT_EQ(item.GetInput(0).base, item.GetOutput(0).base);
+            EXPECT_EQ(item.GetInput(0).data, item.GetOutput(0).data);
             EXPECT_NE(&item.GetInput(0), &item.GetOutput(0));
             EXPECT_EQ(item.GetInput(0).shape[1], 4);
             EXPECT_EQ(item.GetOutput(0).shape[1], 2);

@@ -48,6 +48,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
@@ -84,7 +85,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -109,8 +109,8 @@ TEST(TileCompilerFrontendGatherTest, NativeScalarAndUnitVectorKeepDistinctRanks)
     for (bool scalar : { true, false }) {
         SCOPED_TRACE(scalar);
         SpineGraphTestBuilder builder("native_gather_rank");
-        builder.AddInput("x", { 2, 3, 4, 5, 7 }, SpineDType::kFloat16);
-        auto & indices = builder.AddInitializer("indices", { 1 }, SpineDType::kInt64);
+        builder.AddInput("x", { 2, 3, 4, 5, 7 }, ::spacemit::core::dtype::kFloat16);
+        auto & indices = builder.AddInitializer("indices", { 1 }, ::spacemit::core::dtype::kInt64);
         if (scalar) {
             ONNX_NAMESPACE::TypeProto scalar_type;
             scalar_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
@@ -118,7 +118,7 @@ TEST(TileCompilerFrontendGatherTest, NativeScalarAndUnitVectorKeepDistinctRanks)
             indices.SetDeclaredType(std::move(scalar_type));
         }
         const SpineDims expected = scalar ? SpineDims{ 2, 3, 5, 7 } : SpineDims{ 2, 3, 1, 5, 7 };
-        builder.AddOutput("y", expected, SpineDType::kFloat16);
+        builder.AddOutput("y", expected, ::spacemit::core::dtype::kFloat16);
         auto & node = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
         node.AddAttribute("axis", -3);
         ASSERT_TRUE(::spacemit::backend::TileCompilerBackend().Support(node));
@@ -332,9 +332,9 @@ TEST(TileCompilerFrontendGatherTest, ScalarViewRefusesUnprovedConstantsAndMetada
 
 TEST(TileCompilerFrontendGatherTest, NativeMultidimensionalIndicesSurviveOptimization) {
     SpineGraphTestBuilder builder("native_nd_gather");
-    builder.AddInput("x", { 2, 4, 3 }, SpineDType::kFloat32);
-    builder.AddInitializer("indices", { 2, 3 }, SpineDType::kInt32);
-    builder.AddOutput("y", { 2, 2, 3, 3 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 4, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("indices", { 2, 3 }, ::spacemit::core::dtype::kInt32);
+    builder.AddOutput("y", { 2, 2, 3, 3 }, ::spacemit::core::dtype::kFloat32);
     auto & node = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
     node.AddAttribute("axis", -2);
     ASSERT_TRUE(::spacemit::backend::TileCompilerBackend().Support(node));
@@ -460,9 +460,9 @@ TEST(TileCompilerFrontendGatherTest, BuilderAndInferenceShareLogicalIndexContrac
 TEST(TileCompilerFrontendGatherTest, Stage2PreservesNativeGatherLogicalRank) {
     for (bool scalar : { true, false }) {
         SpineGraphTestBuilder builder("native_gather_stage_boundary");
-        builder.AddInput("x", { 2, 4, 3 }, SpineDType::kFloat32);
-        builder.AddInitializer("indices", scalar ? SpineDims{} : SpineDims{ 1 }, SpineDType::kInt64);
-        builder.AddOutput("y", scalar ? SpineDims{ 2, 3 } : SpineDims{ 2, 1, 3 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 4, 3 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("indices", scalar ? SpineDims{} : SpineDims{ 1 }, ::spacemit::core::dtype::kInt64);
+        builder.AddOutput("y", scalar ? SpineDims{ 2, 3 } : SpineDims{ 2, 1, 3 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" }).AddAttribute("axis", 1);
         auto                 graph = builder.Build();
         const int64_t        index = -1;
@@ -483,9 +483,9 @@ TEST(TileCompilerFrontendGatherTest, Stage2PreservesNativeGatherLogicalRank) {
 TEST(TileCompilerFrontendGatherTest, Stage2RejectsForgedResultGeometryBeforeMutation) {
     for (const std::string kind : { "dtype", "shape" }) {
         SpineGraphTestBuilder builder("forged_gather_result");
-        builder.AddInput("x", { 2, 4, 3 }, SpineDType::kFloat32);
-        builder.AddInitializer("indices", { 1 }, SpineDType::kInt64);
-        builder.AddOutput("y", { 2, 1, 3 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 4, 3 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("indices", { 1 }, ::spacemit::core::dtype::kInt64);
+        builder.AddOutput("y", { 2, 1, 3 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" }).AddAttribute("axis", 1);
         auto                 graph = builder.Build();
         const int64_t        index = 1;
@@ -600,8 +600,8 @@ TEST(TileCompilerLogicalShapeTest, RetiredSemanticAttributesFailBeforeRewrites) 
     for (const char * key : { "spine.logical_result_shapes", "spine.reshape_result_roles" }) {
         for (bool stage2 : { false, true }) {
             SpineGraphTestBuilder builder("legacy_shape_semantics");
-            builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-            builder.AddOutput("y", { 2, 3 }, SpineDType::kFloat32);
+            builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("relu", "Relu", { "x" }, { "y" });
             auto   graph    = builder.Build();
             auto   imported = SpineGraphImporter::Import(*graph);
@@ -764,8 +764,8 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, ExactDomainRedirectsUsesAndPr
 TEST(TileCompilerFrontendPoolCanonicalizationTest, ImportedPoolKeepsReservedEncodingSlots) {
     for (const std::string kind : { "AveragePool", "MaxPool" }) {
         SpineGraphTestBuilder builder("imported_full_domain_pool");
-        builder.AddInput("x", { 1, 13, 13, 7 }, SpineDType::kFloat16);
-        builder.AddOutput("y", { 1, 1, 1, 7 }, SpineDType::kFloat16);
+        builder.AddInput("x", { 1, 13, 13, 7 }, ::spacemit::core::dtype::kFloat16);
+        builder.AddOutput("y", { 1, 1, 1, 7 }, ::spacemit::core::dtype::kFloat16);
         auto & node = builder.AddNode("pool", kind, { "x" }, { "y" });
         node.AddAttribute("kernel_shape", std::vector<int64_t>{ 13, 13 });
         node.AddAttribute("strides", std::vector<int64_t>{ 13, 13 });
@@ -2974,12 +2974,12 @@ void ExpectTensor(::pir::Value value, const ::spacemit::framework::SpineTensor &
     const auto type = value.type().dyn_cast<::pir::DenseTensorType>();
     ASSERT_TRUE(type);
     EXPECT_EQ(::common::vectorize(type.dims()), tensor.Dim());
-    if (tensor.Type() == SpineDType::kFloat16) {
+    if (tensor.Type() == ::spacemit::core::dtype::kFloat16) {
         EXPECT_TRUE(type.dtype().isa<::pir::Float16Type>());
-    } else if (tensor.Type() == SpineDType::kInt8) {
+    } else if (tensor.Type() == ::spacemit::core::dtype::kInt8) {
         EXPECT_TRUE(type.dtype().isa<::pir::Int8Type>());
     } else {
-        EXPECT_EQ(tensor.Type(), SpineDType::kFloat32);
+        EXPECT_EQ(tensor.Type(), ::spacemit::core::dtype::kFloat32);
         EXPECT_TRUE(type.dtype().isa<::pir::Float32Type>());
     }
 }
@@ -4619,7 +4619,7 @@ class TileCompilerBackendOptimizationTest : public ::testing::Test {
         for (const auto * tensor : graph->GetGraphInitializers()) {
             auto * initializer = proto.mutable_graph()->add_initializer();
             initializer->set_name(tensor->Name());
-            initializer->set_data_type(tensor->Type() == SpineDType::kInt8 ?
+            initializer->set_data_type(tensor->Type() == ::spacemit::core::dtype::kInt8 ?
                                            ONNX_NAMESPACE::TensorProto_DataType_INT8 :
                                            ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
             for (auto dim : tensor->Dim()) {
@@ -4662,7 +4662,7 @@ class TileCompilerBackendOptimizationTest : public ::testing::Test {
 
         const auto                                    original_inputs  = graph->GetGraphInputs();
         const auto                                    original_outputs = graph->GetGraphOutputs();
-        std::vector<std::pair<SpineDims, SpineDType>> boundaries;
+        std::vector<std::pair<SpineDims, DLDataType>> boundaries;
         for (const auto * tensor : original_inputs) {
             boundaries.emplace_back(tensor->Dim(), tensor->Type());
         }
@@ -4706,7 +4706,8 @@ class TileCompilerBackendOptimizationTest : public ::testing::Test {
         if (expect_expand) {
             // Prevent a blanket-disable fix from passing: Default must retain
             // the legal integer kernel and its relocated padding contract.
-            EXPECT_EQ(transposes.front()->Input(0).GetProducer().GetNode()->Input(0).Type(), SpineDType::kInt8);
+            EXPECT_EQ(transposes.front()->Input(0).GetProducer().GetNode()->Input(0).Type(),
+                      ::spacemit::core::dtype::kInt8);
             EXPECT_EQ(transposes.front()->Attributes().at("channel_align").i(), 4);
             EXPECT_EQ(transposes.front()->Attributes().at("pads").ints_size(), 4);
             EXPECT_EQ(convs.front()->Attributes().count("pads"), 0u);
@@ -4762,13 +4763,13 @@ TEST_F(TileCompilerBackendOptimizationTest, LayoutOwnershipAndObservedBoundaries
 }
 
 TEST(TileCompilerFrontendPreparationTest, ConstantDequantizedWeightsStayWithTheirInitPack) {
-    for (auto storage : { SpineDType::kInt8, SpineDType::kInt32 }) {
-        for (auto real : { SpineDType::kFloat32, SpineDType::kFloat16 }) {
+    for (auto storage : { ::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kInt32 }) {
+        for (auto real : { ::spacemit::core::dtype::kFloat32, ::spacemit::core::dtype::kFloat16 }) {
             SCOPED_TRACE(static_cast<int>(storage));
             SCOPED_TRACE(static_cast<int>(real));
             auto graph    = BuildDequantizedWeightConv(storage, real);
             auto imported = SpineGraphImporter::Import(*graph);
-            if (real == SpineDType::kFloat16) {
+            if (real == ::spacemit::core::dtype::kFloat16) {
                 // Direct PIR clients may request fp16 DQ with f32 encoding.
                 // Exercise normalization independently of the ONNX fixture's
                 // explicit DQ-f32 -> Cast-fp16 sequence.
@@ -4783,7 +4784,7 @@ TEST(TileCompilerFrontendPreparationTest, ConstantDequantizedWeightsStayWithThei
             ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
             DumpProgram(*imported.program,
                         "constant_dq_" + std::to_string(static_cast<int>(storage)) +
-                            (real == SpineDType::kFloat32 ? "_f32" : "_f16"),
+                            (real == ::spacemit::core::dtype::kFloat32 ? "_f32" : "_f16"),
                         "stage2");
             EXPECT_TRUE(FindOps(*imported.program, "pd_op.dequantize_linear").empty());
             EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d_mmt4d_pack_weight").empty());
@@ -4810,7 +4811,7 @@ TEST(TileCompilerFrontendPreparationTest, ConstantDequantizedWeightsStayWithThei
                             .isa<::pir::Float32Type>());
             EXPECT_EQ(dequantize->operand_source(0).type().dyn_cast<::pir::DenseTensorType>().dtype(),
                       dequantize->operand_source(2).type().dyn_cast<::pir::DenseTensorType>().dtype());
-            if (real == SpineDType::kFloat16) {
+            if (real == ::spacemit::core::dtype::kFloat16) {
                 // DQ keeps f32 scale; the normal Cast owns the final fp16 rounding.
                 auto * cast = pack->operand_source(0).defining_op();
                 ASSERT_NE(cast, nullptr);
@@ -4900,9 +4901,9 @@ TEST(TileCompilerFrontendPreparationTest, ExplicitActivationRetainsFloatQdqAndPr
                 }
             }
             ASSERT_NE(value.defining_op(), nullptr);
-            const auto bound = value.defining_op()->dyn_cast<::paddle::dialect::SpineConstantFillOp>();
+            const auto bound = ::paddle::dialect::ReadAssignValueSplat(value);
             ASSERT_TRUE(bound);
-            EXPECT_EQ(bound.value(), slot == 3 ? 0.0 : 0.5);
+            EXPECT_EQ(bound->to<double>(), slot == 3 ? 0.0 : 0.5);
         }
         ExpectBoundaries(imported, *graph);
     }
@@ -5044,10 +5045,9 @@ TEST(TileCompilerFrontendPreparationTest, ImplicitBiasZeroPointStaysInsideTheReg
             const auto * prepared = init.body()->back().operand_source(slot).defining_op();
             ASSERT_NE(prepared, nullptr);
             EXPECT_EQ(prepared->name(), "pd_op.col_scale");
-            const auto one =
-                prepared->operand_source(0).defining_op()->dyn_cast<::paddle::dialect::SpineConstantFillOp>();
+            const auto one = ::paddle::dialect::ReadAssignValueSplat(prepared->operand_source(0));
             ASSERT_TRUE(one);
-            EXPECT_EQ(one.value(), 1.0);
+            EXPECT_EQ(one->to<double>(), 1.0);
             found_bias = true;
         }
         EXPECT_TRUE(found_bias);
@@ -5301,7 +5301,7 @@ TEST(TileCompilerFrontendPreparationTest, ColScaleHoistsOnlyWhenEveryInputIsCons
 TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCodegen) {
     {
         // MaxPoolWindowBlockingMatchesExportedKernels
-        for (const auto dtype : { SpineDType::kFloat16, SpineDType::kFloat32 }) {
+        for (const auto dtype : { ::spacemit::core::dtype::kFloat16, ::spacemit::core::dtype::kFloat32 }) {
             auto graph    = BuildYoloV8SppfPool(dtype);
             auto imported = SpineGraphImporter::Import(*graph);
             ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
@@ -5345,10 +5345,9 @@ TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCod
             prepared_bias = cast->operand_source(0);
         }
         EXPECT_TRUE(::pir::ValueDtype(prepared_bias).isa<::pir::Float32Type>());
-        auto * fill = prepared_bias.defining_op();
-        ASSERT_NE(fill, nullptr);
-        ASSERT_EQ(fill->name(), "pd_op.constant_fill");
-        EXPECT_EQ(fill->attribute<::pir::DoubleAttribute>("value").data(), 0.0);
+        const auto fill = ::paddle::dialect::ReadAssignValueSplat(prepared_bias);
+        ASSERT_TRUE(fill);
+        EXPECT_EQ(fill->to<double>(), 0.0);
         DumpProgram(*imported.program, "yolov8_bias_free_projection", "stage2");
     }
     {
@@ -5807,7 +5806,7 @@ TEST(TileCompilerFrontendConvTransposeTest, SmallI32WeightCodesKeepFloatingQdqPr
     // Small values would satisfy the native L1 proof, but I32 storage remains
     // a supported constant floating-DQ path and must not hit an i8 validator.
     for (const char * name : { "w_q", "w_zp" }) {
-        graph->GetSpineTensor(name)->SetType(SpineDType::kInt32);
+        graph->GetSpineTensor(name)->SetType(::spacemit::core::dtype::kInt32);
         const auto           original = constants.at(name);
         std::vector<int32_t> values(original.size());
         for (size_t i = 0; i < values.size(); ++i) {
@@ -6029,7 +6028,7 @@ TEST(TileCompilerFrontendConvTransposeTest, GenericBuilderKeepsBiasAndStaticOutp
 TEST(TileCompilerFrontendDepthToSpaceTest, DomainAndDefaultModeRemainExplicit) {
     ::spacemit::backend::TileCompilerBackend backend;
     for (const bool nhwc : { false, true }) {
-        auto graph = BuildDepthToSpace(SpineDType::kFloat32, 2, "", nhwc);
+        auto graph = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "", nhwc);
         ASSERT_TRUE(backend.Support(*graph->GetSpineNodes().front()));
         auto imported = SpineGraphImporter::Import(*graph);
         auto ops      = FindOps(*imported.program, "pd_op.depth_to_space");
@@ -6045,7 +6044,7 @@ TEST(TileCompilerFrontendDepthToSpaceTest, DomainAndDefaultModeRemainExplicit) {
 TEST(TileCompilerFrontendDepthToSpaceTest, RejectsInvalidAttributesBeforeLowering) {
     ::spacemit::backend::TileCompilerBackend backend;
     for (int scenario = 0; scenario < 11; ++scenario) {
-        auto   graph = BuildDepthToSpace(SpineDType::kFloat32, 2, "CRD", true);
+        auto   graph = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "CRD", true);
         auto * node  = graph->GetSpineNodes().front();
         if (scenario == 0) {
             node->Attributes()["mode"].set_s("unknown");
@@ -6075,7 +6074,7 @@ TEST(TileCompilerFrontendDepthToSpaceTest, RejectsInvalidAttributesBeforeLowerin
             node->Output(0).SetDim({ 2, 6, 9, 3 });
         }
         if (scenario == 9) {
-            node->Input(0).SetType(SpineDType::kInt64);
+            node->Input(0).SetType(::spacemit::core::dtype::kInt64);
         }
         if (scenario == 10) {
             node->Input(0).SetDim({ 2, std::numeric_limits<int64_t>::max(), 5, 12 });
@@ -6201,7 +6200,7 @@ TEST(TileCompilerFrontendResizeTest, QdqPayloadTransportsThroughNearestResizeOnl
 }
 
 TEST(TileCompilerFrontendPreparationTest, RuntimeDequantizationDoesNotBecomeAnInitConstant) {
-    auto graph    = BuildDequantizedWeightConv(SpineDType::kInt8, SpineDType::kFloat32, true);
+    auto graph    = BuildDequantizedWeightConv(::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kFloat32, true);
     auto imported = SpineGraphImporter::Import(*graph);
     ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
     DumpProgram(*imported.program, "runtime_i8_dq", "stage2");
@@ -6216,8 +6215,9 @@ TEST(TileCompilerFrontendPreparationTest, RuntimeDequantizationDoesNotBecomeAnIn
 TEST(TileCompilerFrontendPreparationTest, I32DequantizationRequiresConstantDataAndMatchingZeroPoint) {
     ::spacemit::backend::TileCompilerBackend backend;
     for (const bool runtime : { false, true }) {
-        auto       graph = BuildDequantizedWeightConv(SpineDType::kInt32, SpineDType::kFloat32, runtime, !runtime);
-        const auto dqs   = FindSpineOps(*graph, "DequantizeLinear");
+        auto graph     = BuildDequantizedWeightConv(::spacemit::core::dtype::kInt32, ::spacemit::core::dtype::kFloat32,
+                                                    runtime, !runtime);
+        const auto dqs = FindSpineOps(*graph, "DequantizeLinear");
         ASSERT_EQ(dqs.size(), 1u);
         EXPECT_FALSE(backend.Support(*dqs.front()));
         auto imported = SpineGraphImporter::Import(*graph);
@@ -6236,13 +6236,14 @@ TEST(TileCompilerFrontendPreparationTest, I32DequantizationRequiresConstantDataA
 TEST(TileCompilerFrontendPreparationTest, PreparedOutputsHaveDistinctRuntimeCopies) {
     for (auto variant : { PreparedOutputCase::kCastOnly, PreparedOutputCase::kMixed,
                           PreparedOutputCase::kDirectInitializer, PreparedOutputCase::kDuplicateAlias }) {
-        for (auto dtype : { SpineDType::kFloat16, SpineDType::kFloat32, SpineDType::kInt8 }) {
-            if (dtype == SpineDType::kInt8 &&
+        for (auto dtype :
+             { ::spacemit::core::dtype::kFloat16, ::spacemit::core::dtype::kFloat32, ::spacemit::core::dtype::kInt8 }) {
+            if (dtype == ::spacemit::core::dtype::kInt8 &&
                 (variant == PreparedOutputCase::kCastOnly || variant == PreparedOutputCase::kMixed)) {
                 continue;
             }
             const auto name = "prepared_output_" + std::to_string(static_cast<int>(variant)) + "_" +
-                              std::to_string(static_cast<int>(dtype));
+                              ::spacemit::core::DTypeName(dtype);
             SCOPED_TRACE(name);
             auto graph    = BuildPreparedOutputCase(variant, dtype, { 2, 3, 5, 17 });
             auto imported = SpineGraphImporter::Import(*graph);
@@ -6280,7 +6281,8 @@ TEST(TileCompilerFrontendPreparationTest, PreparedOutputsHaveDistinctRuntimeCopi
     }
     // Corrupt a builder-derived, otherwise valid init boundary: returning an
     // external initializer does not transfer ownership to persistent storage.
-    auto graph    = BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer, SpineDType::kFloat16, { 17 });
+    auto graph =
+        BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer, ::spacemit::core::dtype::kFloat16, { 17 });
     auto imported = SpineGraphImporter::Import(*graph);
     RunPassesFrontendCommon(imported);
     ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
@@ -6330,31 +6332,26 @@ TEST(TileCompilerFrontendPreparationTest, MetadataNeverEntersExecutionPlans) {
     for (auto * block : { init_body, dispatches.front()->dyn_cast<::paddle::dialect::ParallelDispatchOp>().body() }) {
         // Region-local metadata is still an attribute carrier. It must not
         // acquire storage or shift the compute-op / scheduled-op correspondence.
-        for (const auto & name : { "pd_op.full", "pd_op.full_int_array" }) {
-            ::pir::AttributeMap attrs;
-            attrs["value"] =
-                std::string(name) == "pd_op.full" ?
-                    ::pir::Attribute(::pir::DoubleAttribute::get(ctx, 1.0)) :
-                    ::pir::Attribute(::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, 1) }));
-            const auto dtype = std::string(name) == "pd_op.full" ? ::pir::Type(::pir::Float32Type::get(ctx)) :
-                                                                   ::pir::Type(::pir::Int64Type::get(ctx));
-            auto *     op    = ::pir::Operation::Create({}, attrs, { ::pir::MakeTensorType(ctx, dtype, { 1 }) },
-                                                        ctx->GetRegisteredOpInfo(name));
-            block->insert(block->begin(), op);
-            metadata.push_back(op->result(0));
-        }
+        ::pir::AttributeMap attrs{
+            { "value", ::pir::DoubleAttribute::get(ctx, 1.0) }
+        };
+        const auto dtype = ::pir::Float32Type::get(ctx);
+        auto *     op    = ::pir::Operation::Create({}, attrs, { ::pir::MakeTensorType(ctx, dtype, { 1 }) },
+                                                    ctx->GetRegisteredOpInfo("pd_op.full"));
+        block->insert(block->begin(), op);
+        metadata.push_back(op->result(0));
     }
     ::pir::Builder builder(ctx, init_body);
     builder.set_insertion_point(init_body, init_body->begin());
-    const auto fill = builder.Build<::paddle::dialect::SpineConstantFillOp>(3.0, std::vector<int64_t>{ 1 },
-                                                                            ::pir::Float32Type::get(ctx));
+    const auto fill =
+        ::paddle::dialect::BuildAssignValue(builder, phi::Scalar(3.0f), { 1 }, ::pir::Float32Type::get(ctx));
     const auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
                                                        imported.outputs, roles);
     for (auto value : metadata) {
         EXPECT_FALSE(plan.Contains(value));
     }
-    ASSERT_TRUE(plan.Contains(fill.result(0))) << "materialized constants must still execute";
-    EXPECT_NE(std::find(plan.init_ops().begin(), plan.init_ops().end(), fill.operation()), plan.init_ops().end());
+    ASSERT_TRUE(plan.Contains(fill)) << "materialized constants must still execute";
+    EXPECT_NE(std::find(plan.init_ops().begin(), plan.init_ops().end(), fill.defining_op()), plan.init_ops().end());
     const framework::SpineValueNames    names(plan, *imported.program);
     framework::SpineGroupLoweringDriver driver(option.target, option.num_threads);
     driver.SetAxisRoleMap(roles);
@@ -6501,9 +6498,9 @@ TEST(TileCompilerFrontendPreparationTest, InitCallsMayPassButCannotLoadTheirOutp
     namespace ir = ::cinn::ir;
     for (const bool per_axis : { false, true }) {
         SCOPED_TRACE(per_axis ? "per_axis_dq_then_cast" : "initializer_memcpy");
-        auto graph    = per_axis ?
-                            BuildPreparedDequantize(SpineDType::kFloat16, -1) :
-                            BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer, SpineDType::kFloat32, { 17 });
+        auto graph    = per_axis ? BuildPreparedDequantize(::spacemit::core::dtype::kFloat16, -1) :
+                                   BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer,
+                                                           ::spacemit::core::dtype::kFloat32, { 17 });
         auto imported = SpineGraphImporter::Import(*graph);
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
@@ -6677,8 +6674,9 @@ TEST(TileCompilerFrontendPreparationTest, ConstantArenaPreservesLivePacksAndReus
     namespace framework = ::cinn::hlir::framework;
     for (bool dequantized : { false, true }) {
         SCOPED_TRACE(dequantized);
-        auto graph = dequantized ? BuildDequantizedWeightConv(SpineDType::kInt8, SpineDType::kFloat16) :
-                                   BuildResNetHead(ModelPrecision::kQdqInt8);
+        auto graph = dequantized ?
+                         BuildDequantizedWeightConv(::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kFloat16) :
+                         BuildResNetHead(ModelPrecision::kQdqInt8);
         auto imported =
             SpineGraphImporter::Import(*graph, dequantized ? std::unordered_map<std::string, std::vector<uint8_t>>{} :
                                                              BuildQdqModelInitializerData(*graph));
@@ -7971,10 +7969,10 @@ void CheckEmptySliceConcat(const std::string & kind, int64_t axis) {
     auto       output_shape = keep_shape;
     output_shape[axis]      = all_empty ? 0 : keep_shape[axis] * (duplicate ? 2 : 1);
     SpineGraphTestBuilder builder("empty_slice_concat");
-    builder.AddInput("x", source, SpineDType::kFloat32);
-    builder.AddInput("keep", keep_shape, SpineDType::kFloat32);
-    builder.AddTensor("empty", empty_shape, SpineDType::kFloat32);
-    builder.AddOutput("y", output_shape, SpineDType::kFloat32);
+    builder.AddInput("x", source, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("keep", keep_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("empty", empty_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", output_shape, ::spacemit::core::dtype::kFloat32);
     std::vector<std::pair<std::string, int64_t>> values{
         { "starts", -1       },
         { "ends",   -1       },
@@ -8000,9 +7998,9 @@ void CheckEmptySliceConcat(const std::string & kind, int64_t axis) {
     std::vector<std::string> slice_inputs{ "x" };
     for (const auto & [name, value] : values) {
         if (kind == "runtime" && name == "starts") {
-            builder.AddInput(name, { 1 }, SpineDType::kInt64);
+            builder.AddInput(name, { 1 }, ::spacemit::core::dtype::kInt64);
         } else {
-            builder.AddInitializer(name, { 1 }, SpineDType::kInt64);
+            builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
         }
         slice_inputs.push_back(name);
     }
@@ -8025,7 +8023,7 @@ void CheckEmptySliceConcat(const std::string & kind, int64_t axis) {
         builder.MarkOutput("empty");
     }
     if (kind == "observed") {
-        builder.AddOutput("observer", empty_shape, SpineDType::kFloat32);
+        builder.AddOutput("observer", empty_shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("observer", "Relu", { "empty" }, { "observer" });
     }
     if (kind == "bad_output") {

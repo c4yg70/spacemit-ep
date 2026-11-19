@@ -15,7 +15,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -74,7 +73,7 @@ void SpineTileImpl::operator()(SpineComputeContext *       context,
     auto * output_data = reinterpret_cast<uint8_t *>(output_ptr);
 
     if (identity_tile) {
-        auto input_numel = input_tensors[0].tensor->tensor_info.numel;
+        auto input_numel = input_tensors[0].tensor->tensor_info.ElementCount();
         schedule::ParallelScheduleForRange<1>(
             ith, nth, { input_numel },
             [&](std::array<std::tuple<int64_t, int64_t>, 1> & range_index_cur, void *) {
@@ -113,7 +112,7 @@ void SpineTileImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor
     auto & input_tensor  = tile_operator->GetInputTensor(0);
     auto & output_tensor = tile_operator->GetOutputTensor(0);
 
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(input_tensor.tensor->tensor_info.data_type);
+    input_output_byte_size = ::spacemit::core::DTypeBytes(input_tensor.tensor->tensor_info.dtype);
     repeats.reserve(8);
     input_shape.reserve(8);
     output_shape.reserve(8);
@@ -213,19 +212,19 @@ void SpineTileImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_execut
 }
 
 bool SpineTileImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
-    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
+    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
     if (input_type != output_type) {
         return false;
     }
 
-    switch (output_type) {
-        case SpineDType::kFloat32:
-        case SpineDType::kFloat16:
-        case SpineDType::kInt32:
-        case SpineDType::kInt64:
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
+    switch (core::DTypeKey(output_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+        case core::DTypeKey(core::dtype::kFloat16):
+        case core::DTypeKey(core::dtype::kInt32):
+        case core::DTypeKey(core::dtype::kInt64):
+        case core::DTypeKey(core::dtype::kInt8):
+        case core::DTypeKey(core::dtype::kUInt8):
             return true;
         default:
             return false;

@@ -13,7 +13,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -57,8 +56,9 @@ class SpineCastOpTester : public SpineOptester {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
         input_data.emplace(
-            "cast_in", ::spacemit::framework::OnnxTensorData(
-                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, shape_), input_storage_.get()));
+            "cast_in",
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, shape_), input_storage_.get()));
 
         Execute(input_data, output_data);
 
@@ -68,7 +68,7 @@ class SpineCastOpTester : public SpineOptester {
 
         auto & output_tensor = output_data.find(output_name)->second;
         EXPECT_EQ(output_tensor.tensor_info.shape, shape_);
-        EXPECT_EQ(output_tensor.tensor_info.data_type, SpineDType::kFloat16);
+        EXPECT_EQ(output_tensor.tensor_info.dtype, ::spacemit::core::dtype::kFloat16);
 
         auto * output_ptr = reinterpret_cast<_spe_fp16_ *>(output_tensor.GetBufferRaw());
         CheckOutput<_spe_fp16_>(output_ptr, expected.data(), numel, numel);

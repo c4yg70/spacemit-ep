@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "core/memory.h"
+#include "spacemit_epc_core.h"
 #include "spert.hpp"
-#include "spine_compiler_runtime_context.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>

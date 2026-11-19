@@ -22,7 +22,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 /// Precision of a preset model. kQdqInt8 uses QuantizeLinear/DequantizeLinear
 /// around conv weights and activations (per-channel weight scales), the same
@@ -73,8 +72,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedScalarClip();
 
 /// Real-valued Conv with per-channel dequantized weights. The runtime-weight
 /// variant and i32 storage exercise the init preparation boundary.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(SpineDType storage,
-                                                                              SpineDType real,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(DLDataType storage,
+                                                                              DLDataType real,
                                                                               bool       runtime_weight        = false,
                                                                               bool       mismatched_zero_point = false);
 
@@ -168,7 +167,7 @@ std::vector<float> GroupedConvOracle(const GroupedConvSpec &    spec,
                                      const std::vector<float> & bias);
 
 /// DepthToSpace keeps the source ONNX domain explicit; an empty mode tests DCR's default.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildDepthToSpace(SpineDType          dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDepthToSpace(DLDataType          dtype,
                                                                      int64_t             blocksize,
                                                                      const std::string & mode,
                                                                      bool                nhwc);
@@ -317,16 +316,16 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvClassifier(ModelPrec
 /// invocation, including aliases exposed by identity-view elimination.
 enum class PreparedOutputCase { kCastOnly, kMixed, kDirectInitializer, kDuplicateAlias };
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedOutputCase(PreparedOutputCase variant,
-                                                                           SpineDType         output_type,
+                                                                           DLDataType         output_type,
                                                                            const SpineDims &  shape);
 
 /// A constant per-axis i8 DQ exported as a real output. Its rank-three tensor
 /// supports positive/negative axes and requires complete init coordinates.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedDequantize(SpineDType real_type, int64_t axis);
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedDequantize(DLDataType real_type, int64_t axis);
 
 /// Residual Add -> channel expansion -> Swish -> depthwise Conv -> Swish.
 /// Output-channel tiling must not shift the complete input-channel Add window.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResidualExpandDepthwise(SpineDType        dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResidualExpandDepthwise(DLDataType        dtype,
                                                                                 const SpineDims & input_shape,
                                                                                 int               expanded_channels,
                                                                                 int               kernel,
@@ -415,7 +414,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloDecodeTransposeBlock
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8Decode();
 
 /// SPPF window kernel: one NHWC k5s1p2 MaxPool on [1,20,20,128].
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8SppfPool(SpineDType dtype);
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8SppfPool(DLDataType dtype);
 
 /// YOLOv8 detection-head Split [144] -> [64,80], reshape and bias-free projection.
 /// Sections use either an ONNX attribute or an initializer operand.

@@ -6,10 +6,10 @@
 #include <string>
 #include <vector>
 
-#include "spine_compiler_runtime_context.h"
 #include "paddle/cinn/hlir/framework/spine_bufferization.h"
 #include "paddle/cinn/ir/ir.h"
 #include "paddle/cinn/ir/stmt.h"
+#include "spacemit_epc_core.h"
 
 namespace cinn::hlir::framework {
 
@@ -48,23 +48,25 @@ ir::Expr MakeMetadataArray(std::vector<ir::Expr> values);
 // base is the address of logical index zero. The bufferization/slot binding
 // has already applied the view offset. Never add view.offset_bytes again.
 // Descriptor/array declarations must dominate uses in the same worker scope.
-ir::Expr MakeSpineMemref(ir::Expr                             base,
-                         std::vector<ir::Expr>                shape,
-                         std::vector<ir::Expr>                strides_bytes,
-                         spacemit::core::SpineDType dtype,
-                         std::string                          local_name);
-ir::Expr MakeSpineMemrefFromView(const SpineBufferView & view, std::string local_name);
+ir::Expr   MakeTensorDescriptor(ir::Expr              base,
+                                std::vector<ir::Expr> shape,
+                                std::vector<ir::Expr> strides_elements,
+                                DLDataType            dtype,
+                                std::string           local_name);
+DLDataType DecodeOperatorDType(const ir::Expr & expression);
+
+ir::Expr MakeTensorDescriptorFromView(const SpineBufferView & view, std::string local_name);
 
 // Resolve and validate the final base through immutable descriptor updates.
-ir::Expr ResolveSpineMemrefBase(const ir::Expr & descriptor);
+ir::Expr ResolveTensorDescriptorBase(const ir::Expr & descriptor);
 
-enum class MemrefField { kBase, kShape, kStrides, kDtype };
+enum class MemrefField { kBase, kShape, kStrides };
 
 // Immutable IR chain; EmitC materializes ordered mutations of a local value.
 // Shape/stride updates must preserve rank. Metadata arrays own their storage
 // in generated code, never std::array{...}.data() temporaries across statements.
-ir::Expr MakeSpineMemrefUpdate(const ir::Expr & previous, MemrefField field, ir::Expr value);
-ir::Expr MakeSpineMemrefArray(std::vector<ir::Expr> values, std::string local_name);
+ir::Expr MakeTensorDescriptorUpdate(const ir::Expr & previous, MemrefField field, ir::Expr value);
+ir::Expr MakeTensorDescriptorArray(std::vector<ir::Expr> values, std::string local_name);
 ir::Expr MakeOperatorContext();
 
 // The call site's own prepared context, resolved by EmitC to the local holding

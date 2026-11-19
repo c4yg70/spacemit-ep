@@ -56,7 +56,7 @@ TEST_P(OperatorRotary, RotatesEveryBatchCacheAndPreservesUnrotatedSuffix) {
                 }
             }
         }
-        if (dtype == DType::kFloat16) {
+        if (dtype == core::dtype::kFloat16) {
             EXPECT_TRUE(staged_rounding_matters);
         }
         frames.push_back({
@@ -74,7 +74,7 @@ TEST_P(OperatorRotary, RotatesEveryBatchCacheAndPreservesUnrotatedSuffix) {
 
 INSTANTIATE_TEST_SUITE_P(SourceGraphs,
                          OperatorRotary,
-                         ::testing::Combine(::testing::Values(DType::kFloat32, DType::kFloat16),
+                         ::testing::Combine(::testing::Values(core::dtype::kFloat32, core::dtype::kFloat16),
                                             ::testing::Bool(),
                                             ::testing::Bool()));
 }  // namespace
