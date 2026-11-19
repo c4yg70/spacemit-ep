@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 #include "backend/default_legacy/spine_slice.h"
 #include "test_ops.h"
 #include "gtest/gtest.h"

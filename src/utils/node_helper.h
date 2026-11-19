@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //
 // Created by daquexian on 8/3/18.
 //

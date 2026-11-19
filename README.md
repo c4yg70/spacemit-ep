@@ -3,7 +3,7 @@
 **SpacemiT RISC-V ONNX Runtime Execution Provider**
 
 ![Version](https://img.shields.io/badge/version-2.1.0--a0-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-MIT%20%2B%20Apache--2.0-blue)
 ![C++17](https://img.shields.io/badge/C++-17-orange)
 ![ORT](https://img.shields.io/badge/ONNXRuntime-1.31.1-purple)
 
@@ -481,7 +481,19 @@ GitLab CI 的检查范围由流水线配置决定；本地提交前应运行暂�
 
 ## 许可证
 
-[MIT License](LICENSE) — Copyright (c) 2025 SpacemiT
+本项目主要采用 [MIT License](LICENSE) — Copyright (c) 2025 SpacemiT。
+
+`src/paddle/` 目录下包含源自 [PaddlePaddle](https://github.com/PaddlePaddle/Paddle)
+和 [CINN](https://github.com/PaddlePaddle/CINN) 的代码，采用
+[Apache License 2.0](LICENSES/Apache-2.0.txt)；其中部分工具头文件派生自
+Boost 及 Boost 许可的单头库，采用 [Boost Software License 1.0](LICENSES/BSL-1.0.txt)。
+
+每个文件的许可证以其文件头的 SPDX 标识或版权声明为准：带 PaddlePaddle 或 CINN
+版权头的文件为 Apache-2.0，带 Boost 声明的为 `AND BSL-1.0`，无第三方版权头的文件为
+SpacemiT 原创、采用 MIT。
+
+第三方组件的完整清单与许可证全文见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
+与 [LICENSES/](LICENSES/)。
 
 ## 后端选择
 

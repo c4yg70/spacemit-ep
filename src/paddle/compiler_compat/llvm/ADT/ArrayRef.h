@@ -1,3 +1,10 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+// Independent implementation of the LLVM interface subset named below.
+// Not derived from LLVM source code. LLVM itself is Apache-2.0 WITH
+// LLVM-exception; see THIRD-PARTY-NOTICES.md.
+
 // Minimal llvm::ArrayRef replacement for the CINN host (no-LLVM) build.
 //
 // CINN uses llvm::ArrayRef purely as a light non-owning view over a contiguous

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include "backend/default_legacy/spine_attention_route.h"
