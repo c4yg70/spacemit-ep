@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 #include "backend/default_legacy/spine_attention.h"
 
 #include "backend/default_legacy/impl/spine_compute_attention_impl.h"

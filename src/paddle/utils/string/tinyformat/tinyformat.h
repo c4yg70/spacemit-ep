@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-FileCopyrightText: Copyright the Boost authors.
+// SPDX-License-Identifier: MIT AND BSL-1.0
+//
+// Derived from tinyformat (Boost Software License 1.0). See THIRD-PARTY-NOTICES.md.
+
 //   Copyright (c) 2018 PaddlePaddle Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");

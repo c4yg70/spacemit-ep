@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-FileCopyrightText: Copyright the Boost authors.
+// SPDX-License-Identifier: MIT AND BSL-1.0
+//
+// Derived from boost/optional/optional.hpp 1.41.0. See THIRD-PARTY-NOTICES.md.
+
 // This file copy from boost/optional/optional.hpp and boost version: 1.41.0
 // Modified the following points:
 // 1. modify namespace from boost::optional to paddle::optional

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 #include "paddle/cinn/hlir/framework/spine_operation_tile_plan.h"
 
 #include <algorithm>

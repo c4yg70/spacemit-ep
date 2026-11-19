@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
+// SPDX-FileCopyrightText: Copyright the Boost authors.
+// SPDX-License-Identifier: MIT AND BSL-1.0
+//
+// Derived from boost/none_t.hpp, boost/none.hpp 1.41.0. See THIRD-PARTY-NOTICES.md.
+
 // This file copy from boost/none_t.hpp and boost/none.hpp and boost version:
 // 1.41.0
 // Modified the following points:
