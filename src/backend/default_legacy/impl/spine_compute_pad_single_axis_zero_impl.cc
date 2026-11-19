@@ -1,6 +1,5 @@
 // Copyright (c) 2025 SpacemiT. All rights reserved.
 // Licensed under the MIT License
-// TODO: AI
 #include "utils/utils.h"
 
 #include "backend/default_legacy/impl/spine_compute_pad_single_axis_zero_impl.h"

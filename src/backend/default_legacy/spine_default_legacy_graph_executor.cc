@@ -452,7 +452,6 @@ bool SpineDefaultLegacyGraphExecutor::IsOutput(SpineTensor & tensor) {
 
 void SpineDefaultLegacyGraphExecutor::AllocateOnnxTensorData(OnnxTensorData & tensor_memory, bool fake_allocate) {
     if (tensor_memory.IsDominated()) {
-        // TODO DEBUG INFO
         return;
     }
     const auto       data_type      = tensor_memory.tensor_info.dtype;

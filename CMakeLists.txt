@@ -16,6 +16,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_TLS_VERIFY OFF)
 set(FETCHCONTENT_QUIET ON)
 
+# Static analysis: clang-tidy and GCC's -fanalyzer both consume this file, so it
+# is generated unconditionally. It costs one extra file in the build tree and no
+# build time. Consumers must export it from a *native* configure, not a cross
+# compile: clang-tidy rejects a riscv64 sysroot's libstdc++.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_COMPILER_IS_GNUCXX)
   add_compile_options(-Wno-unused-function -Wno-unused-parameter
                       -Wno-pointer-arith -Wno-narrowing -fomit-frame-pointer)

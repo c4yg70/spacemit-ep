@@ -265,7 +265,6 @@ void SpineGraphTransformer::ConvBinaryFusion(  //
             continue;
         }
 
-        // TODO Remove this
         if (node->InputCount() != 3) {
             continue;
         }
