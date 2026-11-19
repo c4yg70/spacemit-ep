@@ -20,6 +20,7 @@ std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
         { "pd_op.gather",                             CreateGatherItem                      },
         { "pd_op.yolo_decode",                        CreateYoloDecodeItem                  },
         { "pd_op.attention",                          CreateAttentionItem                   },
+        { "pd_op.swin_attention",                     CreateAttentionItem                   },
         { "pd_op.mean",                               CreateReduceItem                      },
         { "pd_op.sum",                                CreateReduceItem                      },
         { "pd_op.max",                                CreateReduceItem                      },

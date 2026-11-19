@@ -9,6 +9,8 @@ namespace spacemit::operator_impl {
 namespace {
 namespace whole = mlir::speir::speoperator;
 
+constexpr size_t kOutputPort = 5;
+
 std::string AttentionAttributes(const OperatorItem & item) {
     std::ostringstream text;
     text.imbue(std::locale::classic());
@@ -35,17 +37,19 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         arch_(options.arch),
         vector_bits_(options.vector_bits),
         input_count_(inputs.size()),
+        swin_(item.OpType() == "pd_op.swin_attention"),
         attributes_(AttentionAttributes(item)) {
-        SPINE_EXPECT(input_count_ == 3 || input_count_ == 4, "Default Attention requires Q/K/V and optional mask");
+        SPINE_EXPECT(swin_ ? input_count_ == 5 : (input_count_ == 3 || input_count_ == 4),
+                     "Default Attention requires Q/K/V and an optional mask, or both masks for Swin");
         SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16,
                      "Default Attention requires floating-point operands");
         for (size_t i = 0; i < input_count_; ++i) {
             ranks_[i] = inputs[i].shape.size();
         }
-        ranks_[4] = output.shape.size();
+        ranks_[kOutputPort] = output.shape.size();
     }
 
-    std::string_view Name() const override { return "attention"; }
+    std::string_view Name() const override { return swin_ ? "swin_attention" : "attention"; }
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
@@ -58,17 +62,17 @@ class SpineAttentionDispatch final : public ComputeDispatch {
                          inputs.size() == input_count_ && item.OutputCount() == 1 &&
                          AttentionAttributes(item) == attributes_,
                      "Default Attention redispatch must preserve its kernel contract");
-        std::array<DLTensor, 5> descriptors{};
+        std::array<DLTensor, kOutputPort + 1> descriptors{};
         for (size_t i = 0; i < input_count_; ++i) {
             SPINE_EXPECT(item.HasInput(i), "Default Attention has an empty operand");
             SetDescriptor(i, inputs[i], item.GetInput(i), descriptors[i]);
         }
-        SetDescriptor(4, output, item.GetOutput(0), descriptors[4]);
+        SetDescriptor(kOutputPort, output, item.GetOutput(0), descriptors[kOutputPort]);
         workers_ = options.workers;
         whole::detail::AttentionContext candidate{};
         const char *                    error =
-            whole::detail::ConfigureAttention(descriptors.data(), input_count_, &descriptors[4], 1, attributes_.c_str(),
-                                              false, arch_, vector_bits_, &candidate);
+            whole::detail::ConfigureAttention(descriptors.data(), input_count_, &descriptors[kOutputPort], 1,
+                                              attributes_.c_str(), swin_, arch_, vector_bits_, &candidate);
         SPINE_EXPECT(!error, "Default Attention metadata preparation failed: {}", error ? error : "");
         const size_t bytes = whole::detail::AttentionWorkspaceBytes(candidate);
         SPINE_EXPECT(bytes > 0 && bytes <= size_t(INT64_MAX), "Default Attention workspace overflow");
@@ -84,21 +88,22 @@ class SpineAttentionDispatch final : public ComputeDispatch {
              spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         SPINE_EXPECT(workspace, "Default Attention requires externally planned workspace");
-        std::array<DLTensor, 5> descriptors{};
-        descriptors[4] = *outputs[0];
-        SPINE_EXPECT(descriptors[4].data, "Default Attention output is unbound");
-        const auto dst = reinterpret_cast<uintptr_t>(descriptors[4].data);
+        std::array<DLTensor, kOutputPort + 1> descriptors{};
+        descriptors[kOutputPort] = *outputs[0];
+        SPINE_EXPECT(descriptors[kOutputPort].data, "Default Attention output is unbound");
+        const auto dst = reinterpret_cast<uintptr_t>(descriptors[kOutputPort].data);
         for (size_t i = 0; i < input_count_; ++i) {
             descriptors[i] = *inputs[i];
             SPINE_EXPECT(descriptors[i].data, "Default Attention input is unbound");
             const auto src = reinterpret_cast<uintptr_t>(descriptors[i].data);
-            SPINE_EXPECT(bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[4]),
-                         "Default Attention input/output must not overlap");
+            SPINE_EXPECT(
+                bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[kOutputPort]),
+                "Default Attention input/output must not overlap");
         }
         whole::detail::ExecuteAttention(
-            geometry_, descriptors.data(), input_count_, &descriptors[4], 1, worker_id, worker_num,
+            geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id, worker_num,
             context ? context->shared_buffer() : spert::SharedBufferView{},
-            { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) }, false);
+            { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) }, swin_);
     }
 
   private:
@@ -110,15 +115,16 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         desc.data     = nullptr;
     }
 
-    const DLDataType                dtype_;
-    const uint64_t                  arch_;
-    const int64_t                   vector_bits_;
-    const size_t                    input_count_;
-    const std::string               attributes_;
-    std::array<size_t, 5>           ranks_{}, bytes_{};
-    whole::detail::AttentionContext geometry_{};
-    int64_t                         worker_bytes_{ 0 };
-    int64_t                         workers_{ 1 };
+    const DLDataType                    dtype_;
+    const uint64_t                      arch_;
+    const int64_t                       vector_bits_;
+    const size_t                        input_count_;
+    const bool                          swin_;
+    const std::string                   attributes_;
+    std::array<size_t, kOutputPort + 1> ranks_{}, bytes_{};
+    whole::detail::AttentionContext     geometry_{};
+    int64_t                             worker_bytes_{ 0 };
+    int64_t                             workers_{ 1 };
 };
 }  // namespace
 
