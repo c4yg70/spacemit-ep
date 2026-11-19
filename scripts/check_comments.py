@@ -45,10 +45,15 @@ MIN_WORDS = 2
 # Latin bodies: words of 3+ characters that are not filler.
 LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,}")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# Only words that carry no referent at all belong here. Verbs like "use", "add",
+# "fix" must NOT be filtered: "Use classof" is a complete instruction, and
+# dropping its verb leaves one noun that then trips the threshold. An earlier
+# revision filtered them and reported "TODO(zhangbopd): Use classof" as vague.
 FILLER = {
-    "the", "this", "that", "here", "there", "todo", "fixme", "hack", "xxx",
-    "etc", "for", "and", "but", "not", "some", "all", "info", "debug", "remove",
-    "add", "fix", "use", "need", "should", "must", "when", "what", "why",
+    "the", "this", "that", "these", "those", "here", "there", "with", "from",
+    "into", "onto", "when", "what", "why", "how", "some", "any", "all", "and",
+    "but", "not", "todo", "fixme", "hack", "xxx", "etc", "info", "debug",
 }
 
 # Owner tags: TODO(name), TODO(@handle), TODO(component-name).
@@ -123,7 +128,11 @@ def collect(include_paddle: bool):
                     "text": line.strip(),
                     "owner": owner,
                     "body": body,
-                    "vague": is_vague(body),
+                    # An owner tag is itself actionable: it names a person or
+                    # component to ask. "TODO(zhangbopd): Use classof" is not
+                    # vague even though its body is three words, so ownership
+                    # overrides the body test.
+                    "vague": is_vague(body) and not owner,
                 }
             )
     return markers
