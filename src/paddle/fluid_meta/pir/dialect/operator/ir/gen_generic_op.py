@@ -56,6 +56,8 @@ TYPE_TO_KIND = {
 
 
 def attr_kind(typ):
+    if typ == "Scalar[]":
+        return "kScalarArray"
     if typ.startswith("Scalar"):
         return "kScalar"
     if typ.startswith("IntArray"):
@@ -195,6 +197,7 @@ PD_OP_H_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. A
 #include <string>
 #include <string_view>
 
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
@@ -355,7 +358,7 @@ inline ::pir::Attribute MakePdAttribute(
     std::vector<::pir::Attribute> attributes;
     attributes.reserve(values.size());
     for (const auto& value : values)
-      attributes.push_back(ScalarAttribute::get(ctx, value));
+      attributes.push_back(MakeAssignValueScalarAttribute(ctx, value));
     return ::pir::ArrayAttribute::get(ctx, std::move(attributes));
   }
   throw std::invalid_argument("array value does not match PD attribute");
@@ -495,7 +498,9 @@ inline void CollectPdBuildArgument(PdBuildState& state, const T& value) {
 inline std::optional<std::vector<int64_t>> GetPdIntegerInput(
     const ::pir::OperationArgument& argument, std::size_t input_index) {
   if (input_index >= argument.inputs.size()) return std::nullopt;
-  const auto* generator = argument.inputs[input_index].defining_op();
+  const auto input = argument.inputs[input_index];
+  if (auto values = ReadAssignValueIntegers(input)) return values;
+  const auto* generator = input ? input.defining_op() : nullptr;
   if (generator == nullptr) return std::nullopt;
   const auto value = generator->attribute("value");
   if (!value) return std::nullopt;
@@ -582,13 +587,7 @@ inline ::pir::Type InferPdOutputType(
     if (const auto shape = GetPdIntegerInput(argument, 1))
       dimensions = ::phi::make_ddim(*shape);
   }
-  if (op_name == "pd_op.full_int_array") {
-    const auto iterator = argument.attributes.find("value");
-    if (iterator != argument.attributes.end()) {
-      dimensions = ::phi::make_ddim(
-          {static_cast<int64_t>(GetPdIntegerArray(iterator->second).size())});
-    }
-  } else if (op_name == "pd_op.shape64") {
+  if (op_name == "pd_op.shape64") {
     const auto tensor = source_type.dyn_cast<::pir::DenseTensorType>();
     dimensions = ::phi::make_ddim(
         {tensor ? static_cast<int64_t>(tensor.dims().size()) : int64_t{0}});
@@ -725,9 +724,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
              op_name == "pd_op.full") {
     add_if_missing("dtype", dtype(::phi::DataType::FLOAT32));
     add_if_missing("place", place());
-  } else if (op_name == "pd_op.full_int_array") {
-    add_if_missing("dtype", dtype(::phi::DataType::FLOAT32));
-    add_if_missing("place", place());
+  } else if (op_name == "pd_op.assign_value") {
+    add_if_missing("place", PlaceAttribute::get(builder.ir_context(), ::phi::Place{}));
   } else if (op_name == "pd_op.scale") {
     if (argument.inputs.size() < 2) argument.AddInput(scalar_input(1.0));
     add_if_missing(
@@ -752,7 +750,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
 inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (!argument.output_types.empty()) return;
   const auto op_name = GetPdOpName(argument);
-  if (op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
+  if (op_name == "pd_op.assign_value" ||
+      op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
@@ -776,10 +775,6 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
     argument.AddOutput(::pir::VectorType::get(
         ::pir::IrContext::Instance(),
         std::vector<::pir::Type>(result_count, output_type)));
-    return;
-  }
-  if (op_name == "pd_op.flash_attn") {
-    argument.AddOutputs(std::vector<::pir::Type>(4, output_type));
     return;
   }
   argument.AddOutput(output_type);
@@ -817,10 +812,13 @@ inline ::pir::Value InsertPdGenerator(
 inline ::pir::Value MaterializePdIntArrayInput(
     ::pir::Builder& builder, const ::pir::Attribute& attribute) {
   const auto values = GetPdIntegerArray(attribute);
+  const std::vector<int64_t> shape{static_cast<int64_t>(values.size())};
   auto* ctx = ::pir::IrContext::Instance();
   ::pir::AttributeMap attributes;
   attributes.emplace(
-      "value", MakePdAttribute(PdAttributeKind::kInt64Array, values));
+      "shape", MakePdAttribute(PdAttributeKind::kInt64Array, shape));
+  attributes.emplace(
+      "values", MakePdAttribute(PdAttributeKind::kScalarArray, values));
   attributes.emplace(
       "dtype",
       DataTypeAttribute::get(ctx, ::phi::DataType::INT64));
@@ -829,12 +827,12 @@ inline ::pir::Value MaterializePdIntArrayInput(
       PlaceAttribute::get(ctx, ::phi::CPUPlace()));
   return InsertPdGenerator(
       builder,
-      "pd_op.full_int_array",
+      "pd_op.assign_value",
       std::move(attributes),
       ::pir::DenseTensorType::get(
           ctx,
           ::pir::Int64Type::get(ctx),
-          ::phi::make_ddim({static_cast<int64_t>(values.size())})));
+          ::phi::make_ddim(shape)));
 }
 
 inline ::pir::Value MaterializePdScalarInput(
@@ -911,6 +909,10 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
                       ::pir::OperationArgument& argument,                 \
                       const Args&... args) {                               \
       BuildPdOperation(builder, argument, args...);                       \
+    }                                                                      \
+    void VerifySig() {                                                     \
+      if constexpr (std::string_view(op_name) == "assign_value")            \
+        VerifyAssignValue(*operation());                                   \
     }                                                                      \
     static void InferMeta(::phi::InferMetaContext* infer_meta) {}          \
     static std::vector<::pir::Type> InferMeta(                             \

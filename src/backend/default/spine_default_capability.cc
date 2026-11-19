@@ -7,20 +7,20 @@
 
 namespace spacemit::operator_impl {
 namespace {
-using D = core::SpineDType;
 
-bool SupportsCast(D input, D output) {
-    switch (input) {
-        case D::kUInt8:
-            return output == D::kFloat32 || output == D::kInt32 || output == D::kInt64;
-        case D::kInt32:
-            return output == D::kFloat32 || output == D::kUInt8 || output == D::kInt64;
-        case D::kInt64:
-            return output == D::kFloat32 || output == D::kFloat16 || output == D::kUInt8 || output == D::kInt32;
-        case D::kFloat32:
-            return output == D::kFloat16 || output == D::kInt32 || output == D::kInt64;
-        case D::kFloat16:
-            return output == D::kFloat32 || output == D::kInt32 || output == D::kInt64;
+bool SupportsCast(DLDataType input, DLDataType output) {
+    switch (core::DTypeKey(input)) {
+        case core::DTypeKey(core::dtype::kUInt8):
+            return output == core::dtype::kFloat32 || output == core::dtype::kInt32 || output == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kInt32):
+            return output == core::dtype::kFloat32 || output == core::dtype::kUInt8 || output == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kInt64):
+            return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
+                   output == core::dtype::kUInt8 || output == core::dtype::kInt32;
+        case core::DTypeKey(core::dtype::kFloat32):
+            return output == core::dtype::kFloat16 || output == core::dtype::kInt32 || output == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kFloat16):
+            return output == core::dtype::kFloat32 || output == core::dtype::kInt32 || output == core::dtype::kInt64;
         default:
             return false;
     }
@@ -170,11 +170,11 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         const auto & out  = node.Output(0).Dim();
         const auto   rank = in.size();
         if (rank < 3 || rank > 5 || out.size() != rank || node.InputCount() != 3 || !node.InputPtr(2) ||
-            !graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != D::kFloat32 ||
+            !graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != core::dtype::kFloat32 ||
             node.Input(2).Dim() != core::SpineDims{ int64_t(rank) } || node.OutputCount() != 1 ||
             node.Input(0).Type() != node.Output(0).Type() ||
-            (node.Input(0).Type() != D::kFloat32 && node.Input(0).Type() != D::kFloat16 &&
-             node.Input(0).Type() != D::kInt8) ||
+            (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16 &&
+             node.Input(0).Type() != core::dtype::kInt8) ||
             in.front() != out.front() || in.back() != out.back()) {
             return false;
         }
@@ -223,7 +223,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (op == "LayerNormalization") {
         if (node.InputCount() < 2 || node.InputCount() > 3 || !node.InputPtr(1) || node.OutputCount() != 1 ||
-            (node.Input(0).Type() != D::kFloat32 && node.Input(0).Type() != D::kFloat16) ||
+            (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16) ||
             node.Output(0).Type() != node.Input(0).Type() || node.Input(0).Dim() != node.Output(0).Dim()) {
             return false;
         }
@@ -341,7 +341,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         }
     }
     if (op == "Split" || op == "Slice" || op == "Concat") {
-        const auto width = core::SpineDTypeToBytes(node.Input(0).Type());
+        const auto width = core::DTypeBytes(node.Input(0).Type());
         if (width != 1 && width != 2 && width != 4) {
             return false;
         }

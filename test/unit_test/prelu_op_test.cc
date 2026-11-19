@@ -8,7 +8,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -41,7 +40,8 @@ template <typename ActType> class SpinePReluOpTester : public SpineOptester {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
 
-        SpineDType dtype = std::is_same_v<ActType, float> ? SpineDType::kFloat32 : SpineDType::kFloat16;
+        DLDataType dtype =
+            std::is_same_v<ActType, float> ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kFloat16;
         input_data.emplace(input_tensors_[0]->Name(),
                            ::spacemit::framework::OnnxTensorData(
                                ::spacemit::framework::OnnxTensorInfo(dtype, X_.shape_), X_.data_.get()));

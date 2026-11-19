@@ -16,7 +16,6 @@ using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -25,7 +24,7 @@ OnnxTensorInfo MakePackedBinaryTensorInfo(const SpineOperatorPackedTensor & outp
     auto   rank               = output_shape.size();
     auto   output_reduce_size = ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.begin() + rank - 1);
 
-    return OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.data_type,
+    return OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.dtype,
                           { ::spacemit::utils::ceil_divide(output_reduce_size, PACKED_LAYOUT_M),
                             ::spacemit::utils::ceil_divide(output_shape[output_shape.size() - 1], PACKED_LAYOUT_N),
                             PACKED_LAYOUT_M, PACKED_LAYOUT_N });
@@ -68,7 +67,7 @@ void PackedBroadcastConstant(SpineDefaultLegacyGraphExecutor & subgraph_executor
                              void *&                           packed_constant_buffer) {
     auto   output_reduce_size     = ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.end() - 1);
     auto   output_inner_size      = output_shape.back();
-    auto   output_byte_size       = ::spacemit::core::SpineDTypeToBytes(const_tensor_pkg.tensor->tensor_info.data_type);
+    auto   output_byte_size       = ::spacemit::core::DTypeBytes(const_tensor_pkg.tensor->tensor_info.dtype);
     auto * constant_data          = const_tensor_pkg.tensor->GetBuffer<T>();
     auto   expanded_constant_size = static_cast<size_t>(output_reduce_size * output_inner_size * output_byte_size);
     auto * expanded_constant      = static_cast<uint8_t *>(subgraph_executor.AllocateData(expanded_constant_size));
@@ -79,7 +78,7 @@ void PackedBroadcastConstant(SpineDefaultLegacyGraphExecutor & subgraph_executor
         spe_memcpy(row_ptr, constant_data, constant_row_size);
     }
 
-    auto packed_buffer_size = packed_output_tensor_info.numel * output_byte_size;
+    auto packed_buffer_size = packed_output_tensor_info.ElementCount() * output_byte_size;
     packed_constant_buffer  = subgraph_executor.AllocateData(packed_buffer_size);
 
     auto packed_function =
@@ -122,10 +121,10 @@ bool CanUsePackedConstantBranch(SpineOperator *   operator_impl_raw,
 
     auto & lhs_tensor_pkg = operator_impl_raw->GetInputTensor(0);
     auto & rhs_tensor_pkg = operator_impl_raw->GetInputTensor(1);
-    auto   lhs_type       = lhs_tensor_pkg.tensor->tensor_info.data_type;
-    auto   rhs_type       = rhs_tensor_pkg.tensor->tensor_info.data_type;
+    auto   lhs_type       = lhs_tensor_pkg.tensor->tensor_info.dtype;
+    auto   rhs_type       = rhs_tensor_pkg.tensor->tensor_info.dtype;
 
-    if (lhs_type != SpineDType::kInt8 || rhs_type != SpineDType::kInt8) {
+    if (lhs_type != core::dtype::kInt8 || rhs_type != core::dtype::kInt8) {
         return false;
     }
 
@@ -187,7 +186,7 @@ void ComputeBinaryBroadCast(SpineComputeContext *       context,
                                                      rhs_tensor_pkg->tensor->GetPackedBufferRaw();
         output = output_tensor_pkg->tensor->GetPackedBufferRaw();
 
-        auto packed_numel        = output_tensor_pkg->tensor->packed_tensor_info.numel;
+        auto packed_numel        = output_tensor_pkg->tensor->packed_tensor_info.ElementCount();
         auto numel_per_thread    = ::spacemit::utils::ceil_divide(packed_numel, nth);
         auto kernel_function_idx = 0;
         for (int64_t i = ith * numel_per_thread; i < packed_numel; i += nth * numel_per_thread) {
@@ -290,15 +289,15 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
     rhs_shape_strides.reserve(8);
 
     auto * output_memory = operator_impl->GetOutputTensor(0).tensor;
-    auto   output_type   = output_memory->tensor_info.data_type;
+    auto   output_type   = output_memory->tensor_info.dtype;
 
-    input_byte_size  = ::spacemit::core::SpineDTypeToBytes(lhs_tensor_pkg.tensor->tensor_info.data_type);
-    output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_tensor_pkg.tensor->tensor_info.data_type);
+    input_byte_size  = ::spacemit::core::DTypeBytes(lhs_tensor_pkg.tensor->tensor_info.dtype);
+    output_byte_size = ::spacemit::core::DTypeBytes(output_tensor_pkg.tensor->tensor_info.dtype);
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if (binary_op_type == "Add") {
         if constexpr (is_static_quantized) {
-            if (output_type == SpineDType::kInt8) {
+            if (output_type == core::dtype::kInt8) {
                 quantized_kernel_function[0] = mlir::speir::spekernel::get_spe_binary_quantize_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::ADD, false);
@@ -306,14 +305,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::ADD, true);
             }
-        } else if (output_type == SpineDType::kFloat32) {
+        } else if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::ADD,
                 false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::ADD,
                 true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::ADD, false);
@@ -323,7 +322,7 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
         }
     } else if (binary_op_type == "Mul") {
         if constexpr (is_static_quantized) {
-            if (output_type == SpineDType::kInt8) {
+            if (output_type == core::dtype::kInt8) {
                 quantized_kernel_function[0] = mlir::speir::spekernel::get_spe_binary_quantize_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::MUL, false);
@@ -331,14 +330,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::MUL, true);
             }
-        } else if (output_type == SpineDType::kFloat32) {
+        } else if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::MUL,
                 false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::MUL,
                 true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::MUL, false);
@@ -347,14 +346,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                 mlir::speir::spekernel::spe_binary_op::MUL, true);
         }
     } else if (binary_op_type == "Sub") {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::SUB,
                 false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::SUB,
                 true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::SUB, false);
@@ -363,14 +362,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                 mlir::speir::spekernel::spe_binary_op::SUB, true);
         }
     } else if (binary_op_type == "Div") {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::DIV,
                 false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::DIV,
                 true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::DIV, false);
@@ -379,14 +378,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                 mlir::speir::spekernel::spe_binary_op::DIV, true);
         }
     } else if (binary_op_type == "Pow") {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::POW,
                 false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float), mlir::speir::spekernel::spe_binary_op::POW,
                 true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::POW, false);
@@ -396,14 +395,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
         }
     } else if (binary_op_type == "PRelu") {
         if constexpr (is_static_quantized) {
-            if (output_type == SpineDType::kInt8) {
+            if (output_type == core::dtype::kInt8) {
                 quantized_kernel_function[0] = mlir::speir::spekernel::get_spe_binary_quantize_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::PReLU, false);
                 quantized_kernel_function[1] = mlir::speir::spekernel::get_spe_binary_quantize_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), typeid(int8_t),
                     mlir::speir::spekernel::spe_binary_op::PReLU, true);
-            } else if (output_type == SpineDType::kUInt8) {
+            } else if (output_type == core::dtype::kUInt8) {
                 quantized_kernel_function[0] = mlir::speir::spekernel::get_spe_binary_quantize_function(
                     core_info_u64, typeid(uint8_t), typeid(uint8_t), typeid(uint8_t),
                     mlir::speir::spekernel::spe_binary_op::PReLU, false);
@@ -411,14 +410,14 @@ void SpineBinaryImpl<is_static_quantized>::Dispatch(SpineDefaultLegacyGraphExecu
                     core_info_u64, typeid(uint8_t), typeid(uint8_t), typeid(uint8_t),
                     mlir::speir::spekernel::spe_binary_op::PReLU, true);
             }
-        } else if (output_type == SpineDType::kFloat32) {
+        } else if (output_type == core::dtype::kFloat32) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float),
                 mlir::speir::spekernel::spe_binary_op::PReLU, false);
             kernel_function[1] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(float), typeid(float), typeid(float),
                 mlir::speir::spekernel::spe_binary_op::PReLU, true);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function[0] = mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_),
                 mlir::speir::spekernel::spe_binary_op::PReLU, false);
@@ -520,10 +519,10 @@ void SpineBinaryImpl<is_static_quantized>::ReCompileLayoutPost(SpineDefaultLegac
 
     if (output_tensor_pkg.tensor->IsPackedLayout()) {
         output_tensor_pkg.tensor->SetPackedLayout(packed_output_tensor_info);
-        inner_shape_size = packed_output_tensor_info.numel;
+        inner_shape_size = packed_output_tensor_info.ElementCount();
     } else if (lhs_tensor_pkg.tensor->IsPackedLayout() && rhs_tensor_pkg.tensor->IsPackedLayout()) {
         output_tensor_pkg.tensor->SetPackedLayout(packed_output_tensor_info);
-        inner_shape_size = packed_output_tensor_info.numel;
+        inner_shape_size = packed_output_tensor_info.ElementCount();
 
         operator_impl_raw->AppendPostUnpackOperator(subgraph_executor);
     } else {
@@ -535,7 +534,7 @@ void SpineBinaryImpl<is_static_quantized>::ReCompileLayoutPost(SpineDefaultLegac
                                                             output_expand_dims, lhs_is_packed_data, rhs_is_packed_data,
                                                             lhs_is_const_pack, rhs_is_const_pack)) {
             output_tensor_pkg.tensor->SetPackedLayout(packed_output_tensor_info);
-            inner_shape_size = packed_output_tensor_info.numel;
+            inner_shape_size = packed_output_tensor_info.ElementCount();
 
             operator_impl_raw->AppendPostUnpackOperator(subgraph_executor);
         }

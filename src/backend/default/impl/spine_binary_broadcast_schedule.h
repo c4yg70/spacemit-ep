@@ -17,11 +17,13 @@ class BinaryBroadcastSchedule {
     };
 
     void Schedule(const core::SpineDims & lhs, const core::SpineDims & rhs, const core::SpineDims & output) {
-        ScheduleTensors(TensorSpec{ core::SpineDType::kInt8, lhs }, TensorSpec{ core::SpineDType::kInt8, rhs },
-                        TensorSpec{ core::SpineDType::kInt8, output });
+        ScheduleTensors(SpineTensorInfo{ core::dtype::kInt8, lhs }, SpineTensorInfo{ core::dtype::kInt8, rhs },
+                        SpineTensorInfo{ core::dtype::kInt8, output });
     }
 
-    void ScheduleTensors(const TensorSpec & a_spec, const TensorSpec & b_spec, const TensorSpec & out_spec) {
+    void ScheduleTensors(const SpineTensorInfo & a_spec,
+                         const SpineTensorInfo & b_spec,
+                         const SpineTensorInfo & out_spec) {
         const auto & lhs      = a_spec.shape;
         const auto & rhs      = b_spec.shape;
         const auto & output   = out_spec.shape;

@@ -5,6 +5,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/ir_adapter.h"
+#include "spacemit_ep_core.h"
 #include <new>
 
 namespace spacemit::operator_impl {
@@ -20,18 +21,29 @@ Buffer Allocate(size_t size) {
                          nullptr);
 }
 
-TensorSpec Describe(const core::SpineMemref * view) {
+SpineTensorInfo Describe(const DLTensor * view) {
     if (!view) {
         return {};
     }
-    SPINE_EXPECT(view->rank >= 0 && (!view->rank || view->shape) && !view->reserved, "invalid Default memref metadata");
-    TensorSpec spec;
-    spec.dtype = view->dtype;
-    if (view->rank) {
-        spec.shape.assign(view->shape, view->shape + view->rank);
+    SPINE_EXPECT(core::IsHostTensor(*view) && view->ndim >= 0 && (!view->ndim || view->shape),
+                 "invalid Default tensor metadata");
+    core::SpineDims shape;
+    if (view->ndim) {
+        shape.assign(view->shape, view->shape + view->ndim);
     }
-    TensorBytes(spec);
-    spec.strides = TensorLayout(spec.shape, spec.dtype, view->strides).strides;
+    SpineTensorInfo spec(view->dtype, std::move(shape));
+    if (TensorBytes(spec) && view->strides) {
+        spec.element_strides.assign(view->strides, view->strides + view->ndim);
+    }
+    const auto layout = detail::Layout(spec);
+    // Compare canonical strides on redispatch. Unused pitches and equivalent
+    // ways to describe a compact tensor do not change its storage mapping.
+    if (layout.Compact()) {
+        spec.element_strides.clear();
+    } else {
+        std::transform(layout.strides.begin(), layout.strides.end(), spec.element_strides.begin(),
+                       [&](int64_t pitch) { return core::StrideInElements(pitch, layout.element_bytes); });
+    }
     return spec;
 }
 }  // namespace
@@ -40,10 +52,10 @@ struct OperatorItem::Impl {
     Impl(void * h, IRHandleType t) : ir(h, t) {}
 
     IRAdapter                        ir;
-    std::vector<core::SpineMemref *> inputs, outputs;
+    std::vector<DLTensor *>          inputs, outputs;
     std::vector<bool>                constants;
     std::vector<const void *>        constant_bases;
-    std::vector<TensorSpec>          input_specs;
+    std::vector<SpineTensorInfo>     input_specs;
     std::unique_ptr<ComputeDispatch> dispatch;
     Buffer                           workspace;
     int64_t                          workers{ 1 };
@@ -64,19 +76,19 @@ void OperatorItem::SetBindingsValidated() {
     impl_->bindings_validated = true;
 }
 
-std::vector<core::SpineMemref *> & OperatorItem::GetInputs() {
+std::vector<DLTensor *> & OperatorItem::GetInputs() {
     return impl_->inputs;
 }
 
-const std::vector<core::SpineMemref *> & OperatorItem::GetInputs() const {
+const std::vector<DLTensor *> & OperatorItem::GetInputs() const {
     return impl_->inputs;
 }
 
-std::vector<core::SpineMemref *> & OperatorItem::GetOutputs() {
+std::vector<DLTensor *> & OperatorItem::GetOutputs() {
     return impl_->outputs;
 }
 
-const std::vector<core::SpineMemref *> & OperatorItem::GetOutputs() const {
+const std::vector<DLTensor *> & OperatorItem::GetOutputs() const {
     return impl_->outputs;
 }
 
@@ -96,14 +108,14 @@ bool OperatorItem::HasInput(size_t i) const {
     return i < InputCount() && impl_->inputs[i];
 }
 
-core::SpineMemref & OperatorItem::GetInput(size_t i) const {
+DLTensor & OperatorItem::GetInput(size_t i) const {
     if (!HasInput(i)) {
         SPINE_THROW_INVALID_ARGUMENT("missing Default input slot {}", i);
     }
     return *impl_->inputs[i];
 }
 
-core::SpineMemref & OperatorItem::GetOutput(size_t i) const {
+DLTensor & OperatorItem::GetOutput(size_t i) const {
     if (i >= OutputCount() || !impl_->outputs[i]) {
         SPINE_THROW_INVALID_ARGUMENT("missing Default output slot");
     }
@@ -166,15 +178,15 @@ std::vector<float> OperatorItem::GetFloatsAttribute(const std::string & k, const
     return impl_->ir.Floats(k, d);
 }
 
-std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<TensorSpec> &,
-                                                              const TensorSpec &,
+std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                              const SpineTensorInfo &,
                                                               const NativeKernelOptions &) {
     SPINE_THROW_LOGIC_ERROR("Default item has no registered dispatch creator");
 }
 
-std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                              const std::vector<TensorSpec> & outputs,
-                                                              const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                              const std::vector<SpineTensorInfo> & outputs,
+                                                              const NativeKernelOptions &          options) {
     SPINE_EXPECT(outputs.size() == 1 && HasInput(0), "Default legacy item requires one output and its first input");
     return CreateDispatch(inputs, outputs.front(), options);
 }
@@ -208,12 +220,12 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
     SPINE_EXPECT(OutputCount() > 0, "Default executable item requires an output");
     SPINE_EXPECT(impl_->constants.size() == InputCount(), "Default constant flags must preserve input slots");
     SPINE_EXPECT(!ChannelsFirstActivation(), "Default spatial kernels require an explicit channels-last layout");
-    std::vector<TensorSpec> specs;
+    std::vector<SpineTensorInfo> specs;
     specs.reserve(InputCount());
     for (const auto * input : impl_->inputs) {
         specs.push_back(Describe(input));
     }
-    std::vector<TensorSpec> output_specs;
+    std::vector<SpineTensorInfo> output_specs;
     output_specs.reserve(OutputCount());
     for (size_t i = 0; i < OutputCount(); ++i) {
         output_specs.push_back(Describe(&GetOutput(i)));
@@ -230,7 +242,7 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
         for (size_t i = 0; i < InputCount(); ++i) {
             if (IsConstantInput(i)) {
                 SPINE_EXPECT(detail::Layout(specs[i]).Compact(), "Default immutable operands must be compact");
-                impl_->constant_bases[i] = GetInput(i).base;
+                impl_->constant_bases[i] = GetInput(i).data;
             }
         }
         impl_->dispatch = CreateDispatch(specs, output_specs, options);
@@ -240,8 +252,8 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
                 continue;
             }
             const auto & previous = impl_->input_specs.at(i);
-            SPINE_EXPECT(GetInput(i).base == impl_->constant_bases.at(i) && specs[i].dtype == previous.dtype &&
-                             specs[i].shape == previous.shape && specs[i].strides == previous.strides,
+            SPINE_EXPECT(GetInput(i).data == impl_->constant_bases.at(i) && specs[i].dtype == previous.dtype &&
+                             specs[i].shape == previous.shape && specs[i].element_strides == previous.element_strides,
                          "Default externally owned constants cannot change storage or metadata");
         }
     }

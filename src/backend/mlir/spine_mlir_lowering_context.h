@@ -19,7 +19,6 @@ namespace spacemit::backend {
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 class SpineMlirBuilder;
 
@@ -39,7 +38,7 @@ class SpineMlirLoweringContext {
     bool        IsConstant(const std::string & tensor_name) const;
     void        BindValue(const std::string & tensor_name, mlir::Value value);
 
-    mlir::RankedTensorType TensorType(const SpineDims & dims, SpineDType dtype);
+    mlir::RankedTensorType TensorType(const SpineDims & dims, DLDataType dtype);
     mlir::Value            MakeEmpty(mlir::RankedTensorType type);
     mlir::Value            MakeAccInit(mlir::RankedTensorType acc_type, mlir::Value bias = {});
     mlir::Value            Transpose(mlir::Value src, llvm::ArrayRef<int64_t> perm);

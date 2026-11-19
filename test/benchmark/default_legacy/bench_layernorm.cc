@@ -10,7 +10,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -110,11 +109,11 @@ template <typename ActType> class SpineLayerNormBench : public SpineOptester {
     void RunPredictOnly() { SpineOptester::RunPredictOnly(prepared_input_data_); }
 
   private:
-    SpineDType GetDataType() const {
+    DLDataType GetDataType() const {
         if constexpr (std::is_same_v<ActType, float>) {
-            return SpineDType::kFloat32;
+            return ::spacemit::core::dtype::kFloat32;
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            return SpineDType::kFloat16;
+            return ::spacemit::core::dtype::kFloat16;
         }
         throw std::invalid_argument("Unsupported data type");
     }

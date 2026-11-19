@@ -14,7 +14,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 struct SpineAttentionDispatch : public SpineComputeDispatch {
     bool Support(SpineDefaultLegacyGraphExecutor & ex, SpineOperator * op) override;
@@ -109,12 +108,12 @@ struct SpineAttentionDispatch : public SpineComputeDispatch {
     int64_t          qk_matmul_output_mode_{ 0 };
     float            scale_{ 1.0f };
     float            softcap_{ 0.0f };
-    SpineDType       dtype_{ SpineDType::kUndefined };
+    DLDataType       dtype_{ core::dtype::kUndefined };
     bool             static_quantized_{ false };
-    SpineDType       q_input_dtype_{ SpineDType::kUndefined };
-    SpineDType       k_input_dtype_{ SpineDType::kUndefined };
-    SpineDType       v_input_dtype_{ SpineDType::kUndefined };
-    SpineDType       o_output_dtype_{ SpineDType::kUndefined };
+    DLDataType       q_input_dtype_{ core::dtype::kUndefined };
+    DLDataType       k_input_dtype_{ core::dtype::kUndefined };
+    DLDataType       v_input_dtype_{ core::dtype::kUndefined };
+    DLDataType       o_output_dtype_{ core::dtype::kUndefined };
 
     SpineScalarQuantInfo internal_qk_qinfo_{};
     SpineScalarQuantInfo internal_prob_qinfo_{};

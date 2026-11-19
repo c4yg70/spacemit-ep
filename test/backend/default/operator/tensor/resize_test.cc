@@ -70,7 +70,7 @@ std::vector<double> Reference(const ResizeCase & test, const Tensor & tensor, co
         }
         if (test.qdq) {
             sum = std::clamp(std::nearbyint(float(sum) * 8.f) + 3.f, -128.f, 127.f);
-        } else if (test.dtype == DType::kInt8 && test.linear) {
+        } else if (test.dtype == core::dtype::kInt8 && test.linear) {
             sum = std::round(sum);
         }
         result[index] = sum;
@@ -98,19 +98,19 @@ TEST_P(OperatorResize, MatchesOnnxInterpolation) {
         // in I8 linear so this tests interpolation, not F32/F64 accumulation
         // order at a discontinuous rounding boundary. Kernel tests cover
         // exactly representable half ties separately.
-        values[i] = test.dtype == DType::kInt8 ? (test.linear ? double(32 * (i % 7 - 3)) : double(i % 101 - 50)) :
-                                                 double(i % 101 - 50) / 16;
+        values[i] = test.dtype == core::dtype::kInt8 ? (test.linear ? double(32 * (i % 7 - 3)) : double(i % 101 - 50)) :
+                                                       double(i % 101 - 50) / 16;
     }
     Tensor       x = MakeTensor(test.dtype, input, values);
     GraphBuilder builder("resize_nd");
     TensorMap    initializers;
     builder.AddInput("x", input, test.dtype);
-    AddInitializer(builder, initializers, "scales", DType::kFloat32, { int64_t(scales.size()) }, scales);
-    const auto  real   = test.qdq ? DType::kFloat32 : test.dtype;
+    AddInitializer(builder, initializers, "scales", core::dtype::kFloat32, { int64_t(scales.size()) }, scales);
+    const auto  real   = test.qdq ? core::dtype::kFloat32 : test.dtype;
     std::string source = "x", destination = "y";
     if (test.qdq) {
-        AddInitializer(builder, initializers, "scale", DType::kFloat32, {}, { .125 });
-        AddInitializer(builder, initializers, "zero", DType::kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "scale", core::dtype::kFloat32, {}, { .125 });
+        AddInitializer(builder, initializers, "zero", core::dtype::kInt8, {}, { 3 });
         builder.AddTensor("decoded", input, real);
         builder.AddTensor("resized", output, real);
         builder.AddNode("decode", "DequantizeLinear", { "x", "scale", "zero" }, { "decoded" });
@@ -133,15 +133,15 @@ TEST_P(OperatorResize, MatchesOnnxInterpolation) {
     },
                                    initializers);
     ExpectTensorNear(result.at("y"), test.dtype, output, expected,
-                     test.dtype == DType::kInt8    ? 0 :
-                     test.dtype == DType::kFloat16 ? .003 :
-                                                     2e-5);
+                     test.dtype == core::dtype::kInt8    ? 0 :
+                     test.dtype == core::dtype::kFloat16 ? .003 :
+                                                           2e-5);
 }
 
 std::vector<ResizeCase> Cases() {
     std::vector<ResizeCase> result;
     for (int rank : { 1, 2, 3 }) {
-        for (auto dtype : { DType::kFloat32, DType::kFloat16, DType::kInt8 }) {
+        for (auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
             for (bool half : { false, true }) {
                 result.push_back({ rank, dtype, true, half, true, false });
                 for (bool floor : { false, true }) {
@@ -149,7 +149,7 @@ std::vector<ResizeCase> Cases() {
                 }
             }
         }
-        result.push_back({ rank, DType::kInt8, false, true, false, true });
+        result.push_back({ rank, core::dtype::kInt8, false, true, false, true });
     }
     return result;
 }
@@ -157,9 +157,9 @@ std::vector<ResizeCase> Cases() {
 INSTANTIATE_TEST_SUITE_P(All, OperatorResize, ::testing::ValuesIn(Cases()), [](const auto & info) {
     const auto & t = info.param;
     return "Resize" + std::to_string(t.rank) + "D_" +
-           (t.dtype == DType::kFloat32 ? "f32" :
-            t.dtype == DType::kFloat16 ? "f16" :
-                                         "i8") +
+           (t.dtype == core::dtype::kFloat32 ? "f32" :
+            t.dtype == core::dtype::kFloat16 ? "f16" :
+                                               "i8") +
            (t.linear ? "_linear" : "_nearest") + (t.half_pixel ? "_half" : "_asymmetric") +
            (t.floor ? "_floor" : "_round") + (t.qdq ? "_qdq" : "");
 });

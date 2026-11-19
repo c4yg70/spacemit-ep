@@ -7,7 +7,6 @@
 namespace spacemit::backend {
 namespace {
 using core::SpineDims;
-using core::SpineDType;
 using framework::SpineNode;
 using framework::SpineTensorInfo;
 using Attr = MlirNodeAttributes;
@@ -33,7 +32,7 @@ SpineDims Broadcast(const SpineDims & a, const SpineDims & b) {
 }
 
 int64_t Product(const SpineDims & shape) {
-    return SpineTensorInfo(SpineDType::kUInt8, shape).numel;
+    return SpineTensorInfo(core::dtype::kUInt8, shape).ElementCount();
 }
 
 class ShapeInference {
@@ -81,15 +80,15 @@ class ShapeInference {
 
     SpineDims Ints(SpineNode * node, size_t index) const {
         const auto * value = Value(node, index);
-        SPINE_EXPECT(value && (value->data || value->info.numel == 0), "MLIR {} shape input {} payload is unavailable",
-                     node->Name(), index);
-        SpineDims result(value->info.numel);
+        SPINE_EXPECT(value && (value->data || value->info.ElementCount() == 0),
+                     "MLIR {} shape input {} payload is unavailable", node->Name(), index);
+        SpineDims result(value->info.ElementCount());
         for (size_t i = 0; i < result.size(); ++i) {
-            if (value->info.data_type == SpineDType::kInt64) {
+            if (value->info.dtype == core::dtype::kInt64) {
                 std::memcpy(&result[i], static_cast<const uint8_t *>(value->data) + i * sizeof(int64_t),
                             sizeof(int64_t));
             } else {
-                SPINE_EXPECT(value->info.data_type == SpineDType::kInt32, "MLIR shape input must be int32 or int64");
+                SPINE_EXPECT(value->info.dtype == core::dtype::kInt32, "MLIR shape input must be int32 or int64");
                 int32_t item;
                 std::memcpy(&item, static_cast<const uint8_t *>(value->data) + i * sizeof(int32_t), sizeof(int32_t));
                 result[i] = item;
@@ -100,11 +99,11 @@ class ShapeInference {
 
     void SetMeta(const std::string & name, const SpineTensorInfo & info) {
         if (auto * tensor = graph_.GetSpineTensor(name)) {
-            tensor->SetRuntimeMeta(info.shape, info.data_type);
+            tensor->SetRuntimeMeta(info.shape, info.dtype);
         }
     }
 
-    void Output(SpineNode * node, size_t index, SpineDType dtype, SpineDims shape) {
+    void Output(SpineNode * node, size_t index, DLDataType dtype, SpineDims shape) {
         if (index >= node->OutputCount() || !node->Output(index).Exists()) {
             return;
         }
@@ -121,7 +120,7 @@ class ShapeInference {
         const auto & op    = node->OpType();
         const auto & x     = Input(node, 0);
         const auto & dims  = x.shape;
-        const auto   dtype = x.data_type;
+        const auto   dtype = x.dtype;
         SpineDims    out   = dims;
         if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
             out = Broadcast(dims, Input(node, 1).shape);
@@ -203,10 +202,10 @@ class ShapeInference {
             }
             const auto size = Product(known);
             if (unknown >= 0) {
-                SPINE_EXPECT(size > 0 && x.numel % size == 0, "MLIR Reshape cannot infer requested shape");
-                out[unknown] = x.numel / size;
+                SPINE_EXPECT(size > 0 && x.ElementCount() % size == 0, "MLIR Reshape cannot infer requested shape");
+                out[unknown] = x.ElementCount() / size;
             } else {
-                SPINE_EXPECT(size == x.numel, "MLIR Reshape element count mismatch");
+                SPINE_EXPECT(size == x.ElementCount(), "MLIR Reshape element count mismatch");
             }
         } else if (op == "Concat") {
             const auto axis = Axis(Attr::GetAxis(node, 0), dims.size());
@@ -249,15 +248,15 @@ class ShapeInference {
             out.insert(out.end(), dims.begin() + axis + 1, dims.end());
         } else if (op == "Cast") {
             const auto to     = Attr::GetAttributes(node, "to", std::optional<int64_t>(-1));
-            const auto target = framework::SpineTensor::ConvertToSpineDType(static_cast<int>(to));
-            SPINE_EXPECT(target != SpineDType::kUndefined, "MLIR Cast target dtype is unsupported");
+            const auto target = framework::SpineTensor::ConvertToDType(static_cast<int>(to));
+            SPINE_EXPECT(target != core::dtype::kUndefined, "MLIR Cast target dtype is unsupported");
             Output(node, 0, target, std::move(out));
             return;
         } else if (op == "Resize") {
             const auto * scales = Value(node, 2);
-            if (scales && scales->info.numel) {
-                SPINE_EXPECT(scales->data && scales->info.data_type == SpineDType::kFloat32 &&
-                                 static_cast<size_t>(scales->info.numel) == dims.size(),
+            if (scales && scales->info.ElementCount()) {
+                SPINE_EXPECT(scales->data && scales->info.dtype == core::dtype::kFloat32 &&
+                                 static_cast<size_t>(scales->info.ElementCount()) == dims.size(),
                              "MLIR Resize scales mismatch");
                 for (size_t i = 0; i < dims.size(); ++i) {
                     float scale;
@@ -304,8 +303,8 @@ class ShapeInference {
             if (node->OutputCount() > 1) {
                 const auto stash_type = Attr::GetAttributes(node, "stash_type", std::optional<int64_t>(1));
                 const auto stash      = stash_type == 11 ?
-                                            SpineDType::kFloat64 :
-                                            framework::SpineTensor::ConvertToSpineDType(static_cast<int>(stash_type));
+                                            core::dtype::kFloat64 :
+                                            framework::SpineTensor::ConvertToDType(static_cast<int>(stash_type));
                 Output(node, 1, stash, reduced);
                 Output(node, 2, stash, reduced);
             }

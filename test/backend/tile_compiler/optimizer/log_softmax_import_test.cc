@@ -12,8 +12,8 @@ TEST(OptimizerLogSoftmax, LegacySchemaBecomesSingleAxisBetweenExplicitViews) {
              SpineDims{ 0,  3,  7  }
     }) {
         SpineGraphTestBuilder builder("legacy_log_softmax_views");
-        builder.AddInput("x", shape, SpineDType::kFloat32);
-        builder.AddOutput("y", shape, SpineDType::kFloat32);
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kFloat32);
         auto & node = builder.AddNode("legacy", "LogSoftmax", { "x" }, { "y" });
         node.SetSinceVersion(11);
         auto                          graph    = builder.Build();
@@ -66,8 +66,8 @@ TEST(OptimizerLogSoftmax, LegacySchemaBecomesSingleAxisBetweenExplicitViews) {
 
 TEST(OptimizerLogSoftmax, ModernSchemaRetainsOneAxisWithoutViews) {
     SpineGraphTestBuilder builder("modern_log_softmax_axis");
-    builder.AddInput("x", { 2, 3, 7 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3, 7 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 7 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3, 7 }, core::dtype::kFloat32);
     builder.AddNode("modern", "LogSoftmax", { "x" }, { "y" }).SetSinceVersion(13);
     auto graph    = builder.Build();
     auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});

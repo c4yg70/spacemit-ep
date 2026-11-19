@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "framework/spine_graph.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_cxx.h"
 #include "utils/utils.h"
@@ -16,14 +17,10 @@ using mlir::speir::spekernel::scalar::spe_memcpy;
 #endif
 #endif
 
-struct TensorSpec {
-    core::SpineDType dtype{ core::SpineDType::kFloat32 };
-    core::SpineDims  shape;
-    core::SpineDims  strides;
-};
+using framework::SpineTensorInfo;
 
 // Reject unresolved dimensions and overflow before allocating or selecting kernels.
-size_t TensorBytes(const TensorSpec & tensor);
+size_t TensorBytes(const SpineTensorInfo & tensor);
 
 struct NativeKernelOptions {
     uint64_t arch{ 0 };

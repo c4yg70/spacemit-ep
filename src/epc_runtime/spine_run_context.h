@@ -15,7 +15,8 @@
 #include "core/profiling.h"
 #include "epc_runtime/spine_model_state.h"
 #include "epc_runtime/spine_run_allocator.h"
-#include "spacemit_epc_runtime.h"
+#include "spacemit_epc.h"
+#include "spacemit_epc_core.h"
 
 namespace spacemit::epc::detail {
 

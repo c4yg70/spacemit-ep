@@ -1,6 +1,16 @@
 # Dependencies shared by the full EP and the standalone core build.
 include(${CMAKE_CURRENT_LIST_DIR}/spacemit_dependencies.cmake)
 
+# DLPack is a public header dependency in both the SDK and the compiler kit.
+FetchContent_Declare(
+  dlpack
+  URL ${DEP_URL_dlpack}
+  URL_HASH SHA1=${DEP_SHA1_dlpack})
+onnxruntime_fetchcontent_makeavailable(dlpack)
+set(DLPACK_INCLUDE_DIR ${dlpack_SOURCE_DIR}/include)
+set(SPINE_DLPACK_FILES ${DLPACK_INCLUDE_DIR}/dlpack/dlpack.h
+                       ${dlpack_SOURCE_DIR}/LICENSE)
+
 # --------------------------------------------------------------------------- #
 FetchContent_Declare(
   fmt

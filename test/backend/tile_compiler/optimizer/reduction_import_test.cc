@@ -9,9 +9,9 @@ TEST(OptimizerReductionImport, ReadsSidecarAxesAndPreservesLogicalScalarShape) {
     for (const std::string kind : { "ReduceMean", "ReduceMax", "ReduceSum" }) {
         SCOPED_TRACE(kind);
         SpineGraphTestBuilder builder("reduce_import");
-        builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddInitializer("axes", { 2 }, SpineDType::kInt64);
-        builder.AddOutput("y", {}, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddInitializer("axes", { 2 }, core::dtype::kInt64);
+        builder.AddOutput("y", {}, core::dtype::kFloat32);
         auto & node = builder.AddNode("reduce", kind, { "x", "axes" }, { "y" });
         node.SetSinceVersion(kind == "ReduceSum" ? 13 : 18);
         node.AddAttribute("keepdims", 0);
@@ -33,8 +33,8 @@ TEST(OptimizerReductionImport, ReadsSidecarAxesAndPreservesLogicalScalarShape) {
 
 TEST(OptimizerReductionImport, GenericBuildersPreserveTheirConstantAxesOperand) {
     SpineGraphTestBuilder source("reduce_builder_axes");
-    source.AddInput("x", { 2, 3, 4 }, SpineDType::kFloat32);
-    source.AddOutput("y", { 2, 3, 4 }, SpineDType::kFloat32);
+    source.AddInput("x", { 2, 3, 4 }, core::dtype::kFloat32);
+    source.AddOutput("y", { 2, 3, 4 }, core::dtype::kFloat32);
     source.AddNode("identity", "Identity", { "x" }, { "y" });
     auto         graph    = source.Build();
     auto         imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
@@ -68,9 +68,9 @@ TEST(OptimizerReductionImport, GenericBuildersPreserveTheirConstantAxesOperand) 
 TEST(OptimizerReductionImport, EmptyAxesNoopKeepsAllInputDimensions) {
     for (const std::string kind : { "ReduceMean", "ReduceMax", "ReduceSum" }) {
         SpineGraphTestBuilder builder("reduce_empty_noop");
-        builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-        builder.AddInitializer("axes", { 0 }, SpineDType::kInt64);
-        builder.AddOutput("y", { 2, 3 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddInitializer("axes", { 0 }, core::dtype::kInt64);
+        builder.AddOutput("y", { 2, 3 }, core::dtype::kFloat32);
         auto & node = builder.AddNode("reduce", kind, { "x", "axes" }, { "y" });
         node.AddAttribute("noop_with_empty_axes", 1);
         node.AddAttribute("keepdims", 0);
@@ -87,8 +87,8 @@ TEST(OptimizerReductionImport, EmptyAxesNoopKeepsAllInputDimensions) {
 TEST(OptimizerArgReduce, MaterializesOnnxDefaultsAndReadsAxisAsScalar) {
     for (const std::string kind : { "ArgMax", "ArgMin" }) {
         SpineGraphTestBuilder builder("arg_defaults");
-        builder.AddInput("x", { 2, 3 }, SpineDType::kFloat16);
-        builder.AddOutput("y", { 1, 3 }, SpineDType::kInt64);
+        builder.AddInput("x", { 2, 3 }, core::dtype::kFloat16);
+        builder.AddOutput("y", { 1, 3 }, core::dtype::kInt64);
         builder.AddNode("arg", kind, { "x" }, { "y" });
         auto graph    = builder.Build();
         auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
@@ -108,10 +108,10 @@ TEST(OptimizerArgReduce, MaterializesOnnxDefaultsAndReadsAxisAsScalar) {
 
 TEST(OptimizerDynamicQuantize, InfersThreeResultsWithScalarEncoding) {
     SpineGraphTestBuilder builder("dynamic_quantize_schema");
-    builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kUInt8);
-    builder.AddOutput("scale", {}, SpineDType::kFloat32);
-    builder.AddOutput("zp", {}, SpineDType::kUInt8);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kUInt8);
+    builder.AddOutput("scale", {}, core::dtype::kFloat32);
+    builder.AddOutput("zp", {}, core::dtype::kUInt8);
     builder.AddNode("q", "DynamicQuantizeLinear", { "x" }, { "y", "scale", "zp" });
     auto                                         graph = builder.Build();
     cinn::tile_compiler::SpineGraphImportOptions options;

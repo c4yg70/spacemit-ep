@@ -11,18 +11,17 @@ namespace rotary = mlir::speir::speoperator::rotary_detail;
 
 class RotaryEmbeddingDispatch final : public ComputeDispatch {
   public:
-    RotaryEmbeddingDispatch(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output,
-                            const NativeKernelOptions &     options) :
+    RotaryEmbeddingDispatch(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output,
+                            const NativeKernelOptions &          options) :
         dtype_(output.dtype),
         arch_(options.arch),
         attributes_{ item.GetIntAttribute("num_heads", 0), item.GetIntAttribute("interleaved", 0),
                      item.GetIntAttribute("rotary_embedding_dim", 0) },
         kernels_(rotary::SelectKernels(dtype_, arch_)) {
-        SPINE_EXPECT((dtype_ == core::SpineDType::kFloat32 || dtype_ == core::SpineDType::kFloat16) &&
-                         attributes_.heads >= 0 && attributes_.rotary >= 0 &&
-                         (attributes_.interleaved == 0 || attributes_.interleaved == 1),
+        SPINE_EXPECT((dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16) && attributes_.heads >= 0 &&
+                         attributes_.rotary >= 0 && (attributes_.interleaved == 0 || attributes_.interleaved == 1),
                      "invalid RotaryEmbedding contract");
         ReDispatch(item, inputs, output, options);
     }
@@ -31,24 +30,25 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 3);
         SPINE_EXPECT(options.arch == arch_ && item.GetIntAttribute("num_heads", 0) == attributes_.heads &&
                          item.GetIntAttribute("interleaved", 0) == attributes_.interleaved &&
                          item.GetIntAttribute("rotary_embedding_dim", 0) == attributes_.rotary,
                      "RotaryEmbedding redispatch changed its immutable contract");
+        std::array<DLTensor, 4> descriptors{};
         for (size_t i = 0; i < layouts_.size(); ++i) {
             const auto & spec = i < inputs.size() ? inputs[i] : output;
             SPINE_EXPECT(spec.dtype == dtype_, "RotaryEmbedding dtypes must match");
-            layouts_[i]     = detail::Layout(spec);
-            descriptors_[i] = { nullptr, layouts_[i].shape.data(), layouts_[i].strides.data(),
-                                int64_t(spec.shape.size()), dtype_ };
+            layouts_[i]         = detail::Layout(spec);
+            descriptors[i]      = i < inputs.size() ? item.GetInput(i) : item.GetOutput(0);
+            descriptors[i].data = nullptr;
         }
-        const auto * error = rotary::Configure(descriptors_.data(), 3, &descriptors_[3], 1, attributes_, &geometry_);
+        const auto * error = rotary::Configure(descriptors.data(), 3, &descriptors[3], 1, attributes_, &geometry_);
         SPINE_EXPECT(!error, "Default RotaryEmbedding geometry: {}", error ? error : "");
         geometry_.kernels       = &kernels_;
         workers_                = options.workers;
@@ -59,11 +59,11 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
         SPINE_EXPECT(worker_bytes_ > 0, "RotaryEmbedding workspace size overflow");
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
              spert::Context *) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const auto begin = detail::PartitionStart(rows_, worker_id, worker_num);
@@ -86,21 +86,20 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
     }
 
   private:
-    core::SpineDType                 dtype_;
-    uint64_t                         arch_;
-    rotary::Attributes               attributes_;
-    rotary::Kernels                  kernels_;
-    rotary::RotaryContext            geometry_{};
-    std::array<TensorLayout, 4>      layouts_;
-    std::array<core::SpineMemref, 4> descriptors_;
-    int64_t                          workers_{ 1 }, worker_bytes_{ 0 }, rows_{ 0 };
+    DLDataType                  dtype_;
+    uint64_t                    arch_;
+    rotary::Attributes          attributes_;
+    rotary::Kernels             kernels_;
+    rotary::RotaryContext       geometry_{};
+    std::array<TensorLayout, 4> layouts_;
+    int64_t                     workers_{ 1 }, worker_bytes_{ 0 }, rows_{ 0 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateRotaryEmbeddingDispatch(const OperatorItem &            item,
-                                                               const std::vector<TensorSpec> & inputs,
-                                                               const TensorSpec &              output,
-                                                               const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateRotaryEmbeddingDispatch(const OperatorItem &                 item,
+                                                               const std::vector<SpineTensorInfo> & inputs,
+                                                               const SpineTensorInfo &              output,
+                                                               const NativeKernelOptions &          options) {
     return std::make_unique<RotaryEmbeddingDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

@@ -12,7 +12,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineScatterNDOperator::ValidateShapes(const SpineDims & data_shape,
                                             const SpineDims & indices_shape,
@@ -63,11 +62,11 @@ void SpineScatterNDOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_
     SPINE_EXPECT(reduction_ == "none", "ScatterND {} reduction '{}' is not supported yet; only 'none' is supported",
                  this->GetNode()->Name(), reduction_);
 
-    const auto data_type    = input_tensors_[0].tensor->tensor_info.data_type;
-    const auto indices_type = input_tensors_[1].tensor->tensor_info.data_type;
-    const auto updates_type = input_tensors_[2].tensor->tensor_info.data_type;
+    const auto data_type    = input_tensors_[0].tensor->tensor_info.dtype;
+    const auto indices_type = input_tensors_[1].tensor->tensor_info.dtype;
+    const auto updates_type = input_tensors_[2].tensor->tensor_info.dtype;
 
-    SPINE_EXPECT(indices_type == SpineDType::kInt64, "ScatterND {} requires indices dtype be s64",
+    SPINE_EXPECT(indices_type == core::dtype::kInt64, "ScatterND {} requires indices dtype be s64",
                  this->GetNode()->Name());
     SPINE_EXPECT(data_type == updates_type, "ScatterND {} requires data and updates dtype be same",
                  this->GetNode()->Name());
@@ -105,7 +104,7 @@ void SpineScatterNDOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgrap
 
     ValidateShapes(data_shape, indices_shape, updates_shape);
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(data_memory->tensor_info.data_type, data_shape),
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(data_memory->tensor_info.dtype, data_shape),
                                 nullptr);
 }
 

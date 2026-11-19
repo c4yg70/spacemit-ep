@@ -9,7 +9,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -163,22 +162,24 @@ template <typename ActType> class SpineUnaryOpTester : public SpineOptester {
             input_data.emplace(
                 input_tensors[input_data_idx]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, X_F_.shape_), X_F_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, X_F_.shape_),
+                    X_F_.data_.get()));
         } else if constexpr (std::is_same_v<ActType, int8_t>) {
             input_data.emplace(
                 input_tensors[input_data_idx]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, X_.shape_), X_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, X_.shape_), X_.data_.get()));
         } else if constexpr (std::is_same_v<ActType, uint8_t>) {
             input_data.emplace(
                 input_tensors[input_data_idx]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, X_.shape_), X_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, X_.shape_), X_.data_.get()));
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
             input_data.emplace(
                 input_tensors[input_data_idx]->Name(),
                 ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, X_F_.shape_), X_F_.data_.get()));
+                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, X_F_.shape_),
+                    X_F_.data_.get()));
         } else {
             throw std::invalid_argument("Unsupported data type");
         }
@@ -186,23 +187,23 @@ template <typename ActType> class SpineUnaryOpTester : public SpineOptester {
 
         if (is_quantized_) {
             if constexpr (std::is_same_v<ActType, int8_t>) {
-                input_data.emplace(
-                    input_tensors[input_data_idx]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), X_.scale_.get()));
-                input_data.emplace(
-                    input_tensors[input_data_idx + 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }), X_.zero_point_.get()));
+                input_data.emplace(input_tensors[input_data_idx]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       X_.scale_.get()));
+                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }),
+                                       X_.zero_point_.get()));
             } else if constexpr (std::is_same_v<ActType, uint8_t>) {
-                input_data.emplace(
-                    input_tensors[input_data_idx]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), X_.scale_.get()));
-                input_data.emplace(
-                    input_tensors[input_data_idx + 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, { 1 }), X_.zero_point_.get()));
+                input_data.emplace(input_tensors[input_data_idx]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       X_.scale_.get()));
+                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, { 1 }),
+                                       X_.zero_point_.get()));
             } else {
                 throw std::invalid_argument("Unsupported data type");
             }
@@ -211,33 +212,41 @@ template <typename ActType> class SpineUnaryOpTester : public SpineOptester {
 
         if (op_type_ == "Clip") {
             if constexpr (std::is_same_v<ActType, float>) {
-                input_data.emplace(input_tensors[input_data_idx]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &min_));
-                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &max_));
+                input_data.emplace(
+                    input_tensors[input_data_idx]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &min_));
+                input_data.emplace(
+                    input_tensors[input_data_idx + 1]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }), &max_));
             } else if constexpr (std::is_same_v<ActType, int8_t>) {
-                input_data.emplace(input_tensors[input_data_idx]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }), &min_));
-                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }), &max_));
+                input_data.emplace(
+                    input_tensors[input_data_idx]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }), &min_));
+                input_data.emplace(
+                    input_tensors[input_data_idx + 1]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }), &max_));
             } else if constexpr (std::is_same_v<ActType, uint8_t>) {
-                input_data.emplace(input_tensors[input_data_idx]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, { 1 }), &min_));
-                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, { 1 }), &max_));
+                input_data.emplace(
+                    input_tensors[input_data_idx]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, { 1 }), &min_));
+                input_data.emplace(
+                    input_tensors[input_data_idx + 1]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, { 1 }), &max_));
             } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-                input_data.emplace(input_tensors[input_data_idx]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1 }), &min_));
-                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
-                                   ::spacemit::framework::OnnxTensorData(
-                                       ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1 }), &max_));
+                input_data.emplace(
+                    input_tensors[input_data_idx]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, { 1 }), &min_));
+                input_data.emplace(
+                    input_tensors[input_data_idx + 1]->Name(),
+                    ::spacemit::framework::OnnxTensorData(
+                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, { 1 }), &max_));
             } else {
                 throw std::invalid_argument("Unsupported data type");
             }
@@ -246,23 +255,23 @@ template <typename ActType> class SpineUnaryOpTester : public SpineOptester {
 
         if (is_quantized_) {
             if constexpr (std::is_same_v<ActType, int8_t>) {
-                input_data.emplace(
-                    input_tensors[input_data_idx]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_scale_));
-                input_data.emplace(
-                    input_tensors[input_data_idx + 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }), &output_zero_point_));
+                input_data.emplace(input_tensors[input_data_idx]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       &output_scale_));
+                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }),
+                                       &output_zero_point_));
             } else if constexpr (std::is_same_v<ActType, uint8_t>) {
-                input_data.emplace(
-                    input_tensors[input_data_idx]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_scale_));
-                input_data.emplace(
-                    input_tensors[input_data_idx + 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, { 1 }), &output_zero_point_));
+                input_data.emplace(input_tensors[input_data_idx]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       &output_scale_));
+                input_data.emplace(input_tensors[input_data_idx + 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, { 1 }),
+                                       &output_zero_point_));
             } else {
                 throw std::invalid_argument("Unsupported data type");
             }

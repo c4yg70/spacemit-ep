@@ -12,7 +12,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineArgMaxMinOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto node_type          = GetNode()->OpType();
@@ -71,7 +70,7 @@ void SpineArgMaxMinOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgrap
         }
     }
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(SpineDType::kInt64, output_dims), nullptr);
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(core::dtype::kInt64, output_dims), nullptr);
     if (keepdims_ == 0 && rank == 1) {
         subgraph_executor.GetMemory(GetNode()->Output(0))->SetScalar(true);
     }

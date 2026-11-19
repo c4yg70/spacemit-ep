@@ -1,4 +1,4 @@
-# The generated source only needs these six type/runtime headers. Kernel
+# The generated source uses these type/runtime headers and DLPack. Kernel
 # declarations are emitted inline, so aggregate kernel headers stay out.
 set(_spine_ccpkg_headers
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
@@ -6,11 +6,16 @@ set(_spine_ccpkg_headers
     ${SPERT_INCLUDE_DIR}/spert.hpp
     ${SPERT_INCLUDE_DIR}/spert_engine.hpp
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
-    ${SPACEMIT_EP_ROOT_DIR}/include/spine_compiler_runtime_context.h)
+    ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")
 foreach(_header IN LISTS _spine_ccpkg_headers)
   get_filename_component(_name "${_header}" NAME)
   configure_file("${_header}" "${SPINE_CCPKG_BUILD_DIR}/include/${_name}"
+                 COPYONLY)
+endforeach()
+foreach(_file IN LISTS SPINE_DLPACK_FILES)
+  get_filename_component(_name "${_file}" NAME)
+  configure_file("${_file}" "${SPINE_CCPKG_BUILD_DIR}/include/dlpack/${_name}"
                  COPYONLY)
 endforeach()
 
@@ -46,6 +51,10 @@ install(
   FILES ${_spine_ccpkg_headers}
   DESTINATION ccpkg/include
   COMPONENT SpineCcpkg)
+install(
+  FILES ${SPINE_DLPACK_FILES}
+  DESTINATION ccpkg/include/dlpack
+  COMPONENT SpineCcpkg)
 install(TARGETS spacemit_core LIBRARY DESTINATION ccpkg/lib/${_spine_machine}
                                       COMPONENT SpineCcpkg)
 install(
@@ -71,7 +80,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     list(APPEND _spine_device_args "-D${_option}:BOOL=${${_option}}")
   endforeach()
   # Source overrides may share read-only downloads, never a dependency's build.
-  foreach(_dep FMT MIMALLOC)
+  foreach(_dep DLPACK FMT MIMALLOC)
     if(FETCHCONTENT_SOURCE_DIR_${_dep})
       list(
         APPEND

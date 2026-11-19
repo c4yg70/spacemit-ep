@@ -3,7 +3,7 @@
 #pragma once
 
 #include "backend/spine_compiled_memory.h"
-#include "framework/spine_graph_io.h"
+#include "framework/spine_graph.h"
 #include "speir/Runtime/ABI/SpineMlir.h"
 
 namespace spacemit::backend {
@@ -16,7 +16,7 @@ struct SpineMlirRuntimeResources {
 };
 
 struct MlirMemref {
-    explicit MlirMemref(const framework::SpineGraphTensor & tensor);
+    explicit MlirMemref(const framework::SpineGraphIOTensor & tensor);
     SpineMLIRMemref view{};
     core::SpineDims sizes, strides;
 };

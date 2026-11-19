@@ -11,13 +11,21 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._native import Buffer, TensorInfo, checked, load_library
+from ._native import DLTensor, SpineTensorDesc, checked, load_library
 
 __all__ = ["InferenceSession", "NodeArg"]
 
-_DTYPES = {1: np.dtype("float16"), 2: np.dtype("float32"), 3: np.dtype("int8"),
-           4: np.dtype("uint8"), 5: np.dtype("int16"), 6: np.dtype("int32"),
-           7: np.dtype("int64"), 8: np.dtype("float64")}
+# DLPack assigns signed integer, unsigned integer and float codes 0, 1 and 2.
+_DTYPES = {
+    (2, 16, 1): np.dtype("float16"),
+    (2, 32, 1): np.dtype("float32"),
+    (2, 64, 1): np.dtype("float64"),
+    (0, 8, 1): np.dtype("int8"),
+    (1, 8, 1): np.dtype("uint8"),
+    (0, 16, 1): np.dtype("int16"),
+    (0, 32, 1): np.dtype("int32"),
+    (0, 64, 1): np.dtype("int64"),
+}
 
 
 @dataclass(frozen=True)
@@ -33,6 +41,18 @@ def _path(value):
     if b"\0" in encoded:
         raise ValueError("paths must not contain NUL bytes")
     return encoded
+
+
+def _aligned_array(node, desc):
+    storage = np.empty(desc.bytes + desc.alignment - 1, dtype=np.uint8)
+    offset = (-storage.ctypes.data) % desc.alignment
+    return storage[offset:offset + desc.bytes].view(node.dtype).reshape(node.shape)
+
+
+def _bind(desc, array):
+    tensor = DLTensor.from_buffer_copy(desc.mem)
+    tensor.data = array.ctypes.data
+    return tensor
 
 
 class InferenceSession:
@@ -56,8 +76,11 @@ class InferenceSession:
             checked(self._lib.SpacemitEpcGetInfo, self._handle,
                     C.byref(inputs), C.byref(outputs), C.byref(grid))
             self._grid_size = grid.value
-            self._inputs = self._metadata(False, inputs.value)
-            self._outputs = self._metadata(True, outputs.value)
+            self._inputs, self._input_descs = self._metadata(False, inputs.value)
+            self._outputs, self._output_descs = self._metadata(True, outputs.value)
+            self._input_storage = [
+                _aligned_array(node, desc) for node, desc in zip(self._inputs, self._input_descs)
+            ]
         except BaseException:
             if hasattr(self, "_finalizer"):
                 self._finalizer()
@@ -67,21 +90,26 @@ class InferenceSession:
             raise
 
     def _metadata(self, output, count):
-        result = []
+        result, descriptors = [], []
         for index in range(count):
-            info = TensorInfo()
+            info = SpineTensorDesc()
             checked(self._lib.SpacemitEpcGetTensorInfo, self._handle, int(output), index, C.byref(info))
-            if info.dtype not in _DTYPES:
-                raise RuntimeError(f"unsupported EPC tensor dtype: {info.dtype}")
-            shape = tuple(info.shape[i] for i in range(info.rank))
-            dtype = _DTYPES[info.dtype]
+            mem = info.mem
+            key = (mem.dtype.code, mem.dtype.bits, mem.dtype.lanes)
+            if key not in _DTYPES:
+                raise RuntimeError(f"unsupported EPC tensor dtype: {key}")
+            shape = tuple(mem.shape[i] for i in range(mem.ndim))
+            dtype = _DTYPES[key]
             expected = dtype.itemsize
             for dimension in shape:
                 expected *= dimension
             if expected != info.bytes:
                 raise RuntimeError("inconsistent EPC tensor byte capacity")
+            if not info.alignment or info.alignment & (info.alignment - 1):
+                raise RuntimeError("invalid EPC tensor alignment")
             result.append(NodeArg(info.name.decode("utf-8"), shape, dtype))
-        return tuple(result)
+            descriptors.append(info)
+        return tuple(result), tuple(descriptors)
 
     @contextmanager
     def _access(self):
@@ -122,8 +150,7 @@ class InferenceSession:
             indices = {v.name: i for i, v in enumerate(self._outputs)}
             if any(name not in indices for name in names):
                 raise ValueError("unknown output name")
-            inputs = []
-            for desc in self._inputs:
+            for desc, storage in zip(self._inputs, self._input_storage):
                 value = input_feed[desc.name]
                 if not isinstance(value, np.ndarray):
                     raise TypeError(f"input {desc.name!r} must be a NumPy array")
@@ -131,12 +158,13 @@ class InferenceSession:
                     raise TypeError(f"input {desc.name!r}: expected {desc.dtype}, got {value.dtype}")
                 if value.shape != desc.shape:
                     raise ValueError(f"input {desc.name!r}: expected shape {desc.shape}, got {value.shape}")
-                inputs.append(np.ascontiguousarray(value))
-            outputs = [np.empty(v.shape, dtype=v.dtype) for v in self._outputs]
-            in_buffers = (Buffer * len(inputs))(*[Buffer(v.ctypes.data, v.nbytes) for v in inputs])
-            out_buffers = (Buffer * len(outputs))(*[Buffer(v.ctypes.data, v.nbytes) for v in outputs])
-            checked(self._lib.SpacemitEpcRun, self._handle,
-                    in_buffers, len(inputs), out_buffers, len(outputs))
+                np.copyto(storage, value)
+            outputs = [_aligned_array(node, desc) for node, desc in zip(self._outputs, self._output_descs)]
+            inputs = (DLTensor * len(self._inputs))(
+                *(_bind(desc, array) for desc, array in zip(self._input_descs, self._input_storage)))
+            results = (DLTensor * len(outputs))(
+                *(_bind(desc, array) for desc, array in zip(self._output_descs, outputs)))
+            checked(self._lib.SpacemitEpcRun, self._handle, inputs, len(inputs), results, len(results))
             return [outputs[indices[name]] for name in names]
 
     def close(self):

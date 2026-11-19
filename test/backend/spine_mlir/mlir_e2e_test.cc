@@ -55,7 +55,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -148,7 +147,7 @@ std::vector<std::string> GraphInputNames(::spacemit::framework::SpineGraph & gra
 
 void AddInitializer(::spacemit::framework::SpineGraphExecutor::InitializerStorage & storage,
                     const std::string &                                             name,
-                    SpineDType                                                      dtype,
+                    DLDataType                                                      dtype,
                     const SpineDims &                                               shape,
                     const void *                                                    data) {
     auto tensor_data = std::make_shared<::spacemit::framework::OnnxTensorData>(
@@ -227,7 +226,7 @@ std::vector<float> RunExecutor(
     ::spacemit::framework::SpineGraph &                                                           graph,
     const ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> & inputs,
     ::spacemit::framework::SpineGraphExecutor::InitializerStorageHandle                           storage,
-    SpineDType                                                                                    out_dtype) {
+    DLDataType                                                                                    out_dtype) {
     std::unique_ptr<ScopedMlirTestCache> cache;
     for (auto * node : graph.GetSpineNodes()) {
         if (node != nullptr && node->OpType() == "SpineMlir") {
@@ -256,12 +255,12 @@ std::vector<float> RunExecutor(
     executor.Compile(inputs);
 
     const auto    out_info = executor.GetOutputInfo("out");
-    const int64_t numel    = out_info.numel;
+    const int64_t numel    = out_info.ElementCount();
     auto *        output   = executor.GetOutput("out");
     EXPECT_NE(output, nullptr);
 
     std::vector<float> result(numel);
-    if (out_dtype == SpineDType::kFloat16) {
+    if (out_dtype == ::spacemit::core::dtype::kFloat16) {
         std::vector<_spe_fp16_> buffer(numel);
         output->SetBufferRaw(buffer.data(), numel * sizeof(_spe_fp16_));
         auto status = executor.Predict();
@@ -311,7 +310,7 @@ struct DifferentialOutputs {
 void RunMlir(::spacemit::framework::SpineGraph &                                                           graph,
              const ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> & inputs,
              ::spacemit::framework::SpineGraphExecutor::InitializerStorageHandle                           storage,
-             SpineDType                                                                                    dtype,
+             DLDataType                                                                                    dtype,
              std::vector<float> &                                                                          output) {
     auto mlir_graph = std::make_unique<::spacemit::framework::SpineGraph>(graph);
     PartitionMlir(*mlir_graph);
@@ -325,7 +324,7 @@ void RunMlir(::spacemit::framework::SpineGraph &                                
 void RunBoth(::spacemit::framework::SpineGraph &                                                           graph,
              const ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> & inputs,
              ::spacemit::framework::SpineGraphExecutor::InitializerStorageHandle                           storage,
-             SpineDType                                                                                    dtype,
+             DLDataType                                                                                    dtype,
              DifferentialOutputs &                                                                         outputs) {
     RunMlir(graph, inputs, storage, dtype, outputs.mlir);
 
@@ -363,7 +362,7 @@ void RunDifferential(
     ::spacemit::framework::SpineGraph &                                                           graph,
     const ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> & inputs,
     ::spacemit::framework::SpineGraphExecutor::InitializerStorageHandle                           storage,
-    SpineDType                                                                                    dtype,
+    DLDataType                                                                                    dtype,
     double                                                                                        tolerance) {
     DifferentialOutputs outputs;
     RunBoth(graph, inputs, storage, dtype, outputs);
@@ -376,11 +375,11 @@ void RunDifferential(
 // stride=1) -> ReLU -> output (NCHW f32).
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvReluGraph(const std::string & name) {
     SpineGraphTestBuilder builder(name);
-    builder.AddInput("x", kInputShape, SpineDType::kFloat32);
-    builder.AddInitializer("w", kWeightShape, SpineDType::kFloat32);
-    builder.AddInitializer("b", kBiasShape, SpineDType::kFloat32);
-    builder.AddTensor("c", kOutputShape, SpineDType::kFloat32);
-    builder.AddOutput("out", kOutputShape, SpineDType::kFloat32);
+    builder.AddInput("x", kInputShape, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", kWeightShape, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("b", kBiasShape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c", kOutputShape, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", kOutputShape, ::spacemit::core::dtype::kFloat32);
 
     auto & conv = builder.AddNode("N0", "Conv", { "x", "w", "b" }, { "c" });
     conv.AddAttribute("strides", std::vector<int>{ 1, 1 });
@@ -408,19 +407,19 @@ struct ConvReluFixture {
         }
         std::vector<float> bias(kCOut, 0.5f);
 
-        Add("w", kWeightShape, SpineDType::kFloat32, weights);
-        Add("b", kBiasShape, SpineDType::kFloat32, bias);
+        Add("w", kWeightShape, ::spacemit::core::dtype::kFloat32, weights);
+        Add("b", kBiasShape, ::spacemit::core::dtype::kFloat32, bias);
     }
 
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> Inputs() {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
         inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, kInputShape),
+                                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, kInputShape),
                                 const_cast<float *>(x.data())));
         return inputs;
     }
 
-    void Add(const std::string & name, const SpineDims & shape, SpineDType dtype, const std::vector<float> & values) {
+    void Add(const std::string & name, const SpineDims & shape, DLDataType dtype, const std::vector<float> & values) {
         buffers_.emplace_back();
         auto & bytes = buffers_.back();
         for (float v : values) {
@@ -449,11 +448,12 @@ TEST(MlirE2ETest, ConvReluMatchesDefault) {
     auto mlir_nodes = mlir_graph->GetSpineNodes();
     ASSERT_EQ(mlir_nodes.size(), 1u);
     ASSERT_EQ(mlir_nodes[0]->OpType(), "SpineMlir");
-    const auto mlir_out = RunExecutor(*mlir_graph, fixture.Inputs(), fixture.storage, SpineDType::kFloat32);
+    const auto mlir_out =
+        RunExecutor(*mlir_graph, fixture.Inputs(), fixture.storage, ::spacemit::core::dtype::kFloat32);
 
     auto def_graph = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
     PartitionDefault(*def_graph);
-    const auto def_out = RunExecutor(*def_graph, fixture.Inputs(), fixture.storage, SpineDType::kFloat32);
+    const auto def_out = RunExecutor(*def_graph, fixture.Inputs(), fixture.storage, ::spacemit::core::dtype::kFloat32);
 
     ASSERT_EQ(mlir_out.size(), def_out.size());
     ASSERT_EQ(mlir_out.size(), static_cast<size_t>(kOutputNumel));
@@ -470,10 +470,10 @@ TEST(MlirE2ETest, F16DepthwiseConvMatchesDefault) {
     const SpineDims       bias_shape{ 8 };
     const SpineDims       output_shape{ 1, 5, 5, 8 };
     SpineGraphTestBuilder builder("mlir_e2e_depthwise_conv_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddInitializer("w", weight_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", bias_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("w", weight_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", bias_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     auto & conv = builder.AddNode("N0", "Conv", { "x", "w", "b" }, { "out" });
     conv.AddAttribute("group", 8);
     conv.AddAttribute("strides", std::vector<int>{ 1, 1 });
@@ -496,12 +496,13 @@ TEST(MlirE2ETest, F16DepthwiseConvMatchesDefault) {
         bias[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i % 5) - 2) / 64.0f);
     }
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "w", SpineDType::kFloat16, weight_shape, weights.data());
-    AddInitializer(*storage, "b", SpineDType::kFloat16, bias_shape, bias.data());
+    AddInitializer(*storage, "w", ::spacemit::core::dtype::kFloat16, weight_shape, weights.data());
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, bias_shape, bias.data());
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 TEST(MlirE2ETest, F16ResNeXtGroup32ConvMatchesDefault) {
@@ -510,10 +511,10 @@ TEST(MlirE2ETest, F16ResNeXtGroup32ConvMatchesDefault) {
     const SpineDims       bias_shape{ 64 };
     const SpineDims       output_shape{ 1, 5, 5, 64 };
     SpineGraphTestBuilder builder("mlir_e2e_resnext_group32_conv_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddInitializer("w", weight_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", bias_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("w", weight_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", bias_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     auto & conv = builder.AddNode("N0", "Conv", { "x", "w", "b" }, { "out" });
     conv.AddAttribute("group", 32);
     conv.AddAttribute("strides", std::vector<int>{ 1, 1 });
@@ -536,12 +537,13 @@ TEST(MlirE2ETest, F16ResNeXtGroup32ConvMatchesDefault) {
         bias[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i % 5) - 2) / 64.0f);
     }
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "w", SpineDType::kFloat16, weight_shape, weights.data());
-    AddInitializer(*storage, "b", SpineDType::kFloat16, bias_shape, bias.data());
+    AddInitializer(*storage, "w", ::spacemit::core::dtype::kFloat16, weight_shape, weights.data());
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, bias_shape, bias.data());
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 // The depthwise-3D group-conv representation uses OC, rather than the ONNX
@@ -553,10 +555,10 @@ TEST(MlirE2ETest, F16GroupConvOutputChannelsDifferFromInputMatchesDefault) {
     const SpineDims       bias_shape{ 6 };
     const SpineDims       output_shape{ 1, 4, 4, 6 };
     SpineGraphTestBuilder builder("mlir_e2e_group_conv_distinct_oc_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddInitializer("w", weight_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", bias_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("w", weight_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", bias_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     auto & conv = builder.AddNode("N0", "Conv", { "x", "w", "b" }, { "out" });
     conv.AddAttribute("group", 2);
     conv.AddAttribute("strides", std::vector<int>{ 1, 1 });
@@ -579,12 +581,13 @@ TEST(MlirE2ETest, F16GroupConvOutputChannelsDifferFromInputMatchesDefault) {
         bias[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i) - 3) / 64.0f);
     }
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "w", SpineDType::kFloat16, weight_shape, weights.data());
-    AddInitializer(*storage, "b", SpineDType::kFloat16, bias_shape, bias.data());
+    AddInitializer(*storage, "w", ::spacemit::core::dtype::kFloat16, weight_shape, weights.data());
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, bias_shape, bias.data());
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 TEST(MlirE2ETest, F16PointwiseDirectConvMatchesDefault) {
@@ -593,10 +596,10 @@ TEST(MlirE2ETest, F16PointwiseDirectConvMatchesDefault) {
     const SpineDims       bias_shape{ 16 };
     const SpineDims       output_shape{ 1, 4, 4, 16 };
     SpineGraphTestBuilder builder("mlir_e2e_pointwise_direct_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddInitializer("w", weight_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", bias_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("w", weight_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", bias_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     auto & conv = builder.AddNode("N0", "Conv", { "x", "w", "b" }, { "out" });
     conv.AddAttribute("strides", std::vector<int>{ 1, 1 });
     conv.AddAttribute("pads", std::vector<int>{ 0, 0, 0, 0 });
@@ -618,12 +621,13 @@ TEST(MlirE2ETest, F16PointwiseDirectConvMatchesDefault) {
         bias[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i % 5) - 2) / 64.0f);
     }
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "w", SpineDType::kFloat16, weight_shape, weights.data());
-    AddInitializer(*storage, "b", SpineDType::kFloat16, bias_shape, bias.data());
+    AddInitializer(*storage, "w", ::spacemit::core::dtype::kFloat16, weight_shape, weights.data());
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, bias_shape, bias.data());
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 // Conv with the ReLU fused onto the Conv node itself (no standalone Relu op).
@@ -639,7 +643,7 @@ TEST(MlirE2ETest, F16PointwiseDirectConvMatchesDefault) {
 // missing activation shows up as a clear element-wise diff vs DefaultImpl
 // (MLIR negative vs DefaultImpl zero), so the test fails loudly without
 // needing to trigger fp16 overflow.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvFusedReluGraph(const std::string & name, SpineDType dtype) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvFusedReluGraph(const std::string & name, DLDataType dtype) {
     SpineGraphTestBuilder builder(name);
     builder.AddInput("x", kInputShape, dtype);
     builder.AddInitializer("w", kWeightShape, dtype);
@@ -660,14 +664,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvFusedReluGraph(const
 // keep the fp16 accumulator well below overflow (the test catches missing
 // activation via sign diff, not via overflow).
 struct ConvFusedReluFixture {
-    explicit ConvFusedReluFixture(SpineDType dtype) : dtype_(dtype) {
+    explicit ConvFusedReluFixture(DLDataType dtype) : dtype_(dtype) {
         storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
 
         x.resize(kInputNumel);
         for (int64_t i = 0; i < kInputNumel; ++i) {
             x[i] = static_cast<float>(i % 7) - 3.0f;
         }
-        if (dtype_ == SpineDType::kFloat16) {
+        if (dtype_ == ::spacemit::core::dtype::kFloat16) {
             f16_x.reserve(x.size());
             for (float v : x) {
                 f16_x.push_back(_spe_fp16_(v));
@@ -686,7 +690,7 @@ struct ConvFusedReluFixture {
 
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> Inputs() {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-        if (dtype_ == SpineDType::kFloat16) {
+        if (dtype_ == ::spacemit::core::dtype::kFloat16) {
             inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
                                     ::spacemit::framework::OnnxTensorInfo(dtype_, kInputShape), f16_x.data()));
         } else {
@@ -698,11 +702,11 @@ struct ConvFusedReluFixture {
     }
 
   private:
-    void Add(const std::string & name, const SpineDims & shape, SpineDType dtype, const std::vector<float> & values) {
+    void Add(const std::string & name, const SpineDims & shape, DLDataType dtype, const std::vector<float> & values) {
         buffers_.emplace_back();
         auto & bytes = buffers_.back();
         for (float v : values) {
-            if (dtype == SpineDType::kFloat16) {
+            if (dtype == ::spacemit::core::dtype::kFloat16) {
                 const _spe_fp16_ h(v);
                 const uint8_t *  p = reinterpret_cast<const uint8_t *>(&h);
                 bytes.insert(bytes.end(), p, p + sizeof(h));
@@ -715,7 +719,7 @@ struct ConvFusedReluFixture {
     }
 
   public:
-    SpineDType                                                                     dtype_;
+    DLDataType                                                                     dtype_;
     std::shared_ptr<::spacemit::framework::SpineGraphExecutor::InitializerStorage> storage;
     std::vector<float>                                                             x;
     std::vector<_spe_fp16_>                                                        f16_x;
@@ -734,7 +738,7 @@ struct ConvFusedReluFixture {
 // (instead of MLIR-unfused) makes this a real correctness test: both sides
 // must agree with the mathematical Conv+ReLU, not merely be self-consistent
 // under the same (possibly buggy) backend.
-void RunConvFusedVsDefault(SpineDType dtype, double tolerance) {
+void RunConvFusedVsDefault(DLDataType dtype, double tolerance) {
     // DefaultImpl reference: unfused Conv -> 'c' -> Relu -> 'out'
     SpineGraphTestBuilder ref_builder("mlir_e2e_conv_relu_unfused");
     ref_builder.AddInput("x", kInputShape, dtype);
@@ -776,7 +780,7 @@ void RunConvFusedVsDefault(SpineDType dtype, double tolerance) {
 }
 
 TEST(MlirE2ETest, ConvFusedReluFp32MatchesDefault) {
-    RunConvFusedVsDefault(SpineDType::kFloat32, 1e-4);
+    RunConvFusedVsDefault(::spacemit::core::dtype::kFloat32, 1e-4);
 }
 
 // fp16 version of the fused Conv+Relu vs DefaultImpl test. Same unfused
@@ -786,7 +790,7 @@ TEST(MlirE2ETest, ConvFusedReluFp32MatchesDefault) {
 // submodule pin (memory: spine-mlir-root-cause-d-scfforall) and crashes
 // mlir-translate on fp16 fused activation.
 TEST(MlirE2ETest, ConvFusedReluFp16MatchesDefault) {
-    RunConvFusedVsDefault(SpineDType::kFloat16, 5e-2);
+    RunConvFusedVsDefault(::spacemit::core::dtype::kFloat16, 5e-2);
 }
 
 // ---------------------------------------------------------------------------
@@ -807,7 +811,7 @@ const int64_t     kRnInputNumel = kRnC * kRnC * kRnC;
 // Three stacked ResNet basic blocks (Conv -> ReLU -> Conv -> Add(skip) ->
 // ReLU). No Sigmoid/Tanh tail: SpineMlirBackend does not list those in its
 // supported ops, and including them would split the MLIR region.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetGraph(const std::string & name, SpineDType dtype) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetGraph(const std::string & name, DLDataType dtype) {
     SpineGraphTestBuilder builder(name);
     builder.AddInput("x", kRnSpatial, dtype);
 
@@ -865,14 +869,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetGraph(const std::s
 // storage points into the member buffers, so the fixture must outlive
 // every executor.
 struct ResNetFixture {
-    explicit ResNetFixture(SpineDType dtype) : dtype_(dtype) {
+    explicit ResNetFixture(DLDataType dtype) : dtype_(dtype) {
         storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
 
         x.resize(kRnInputNumel);
         for (int64_t i = 0; i < kRnInputNumel; ++i) {
             x[i] = static_cast<float>(i % 5);  // small integers, finite under any dtype
         }
-        if (dtype_ == SpineDType::kFloat16) {
+        if (dtype_ == ::spacemit::core::dtype::kFloat16) {
             f16_x.reserve(x.size());
             for (float v : x) {
                 f16_x.push_back(_spe_fp16_(v));
@@ -897,7 +901,7 @@ struct ResNetFixture {
 
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> Inputs() {
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-        if (dtype_ == SpineDType::kFloat16) {
+        if (dtype_ == ::spacemit::core::dtype::kFloat16) {
             inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
                                     ::spacemit::framework::OnnxTensorInfo(dtype_, kRnSpatial), f16_x.data()));
         } else {
@@ -911,11 +915,11 @@ struct ResNetFixture {
   private:
     // Serialize `values` (float) into the target dtype and register it as
     // an initializer, keeping the bytes alive in `buffers_`.
-    void Add(const std::string & name, const SpineDims & shape, SpineDType dtype, const std::vector<float> & values) {
+    void Add(const std::string & name, const SpineDims & shape, DLDataType dtype, const std::vector<float> & values) {
         buffers_.emplace_back();
         auto & bytes = buffers_.back();
         for (float v : values) {
-            if (dtype == SpineDType::kFloat16) {
+            if (dtype == ::spacemit::core::dtype::kFloat16) {
                 const _spe_fp16_ h(v);
                 const uint8_t *  p = reinterpret_cast<const uint8_t *>(&h);
                 bytes.insert(bytes.end(), p, p + sizeof(h));
@@ -928,7 +932,7 @@ struct ResNetFixture {
     }
 
   public:
-    SpineDType                                                                     dtype_;
+    DLDataType                                                                     dtype_;
     std::shared_ptr<::spacemit::framework::SpineGraphExecutor::InitializerStorage> storage;
     std::vector<float>                                                             x;
     std::vector<_spe_fp16_>                                                        f16_x;
@@ -944,10 +948,10 @@ TEST(MlirE2ETest, AddReluFusion) {
     const SpineDims shape{ 2, 32 };
 
     SpineGraphTestBuilder builder("mlir_e2e_add_relu");
-    builder.AddInput("x", shape, SpineDType::kFloat32);
-    builder.AddInput("y", shape, SpineDType::kFloat32);
-    builder.AddTensor("t0", shape, SpineDType::kFloat32);
-    builder.AddOutput("out", shape, SpineDType::kFloat32);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("t0", shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("N0", "Add", { "x", "y" }, { "t0" });
     builder.AddNode("N1", "Relu", { "t0" }, { "out" });
 
@@ -969,11 +973,11 @@ TEST(MlirE2ETest, AddReluFusion) {
 
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
     inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, shape), x.data()));
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, shape), x.data()));
     inputs.emplace("y", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, shape), y.data()));
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, shape), y.data()));
 
-    const auto out = RunExecutor(*graph, inputs, nullptr, SpineDType::kFloat32);
+    const auto out = RunExecutor(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat32);
     EXPECT_TRUE(IsFiniteBuffer(out, "out"));
     for (int64_t i = 0; i < numel; ++i) {
         EXPECT_NEAR(out[i], reference[i], 1e-5f) << "index " << i;
@@ -981,15 +985,15 @@ TEST(MlirE2ETest, AddReluFusion) {
 }
 
 TEST(MlirE2ETest, F32ResNetBlock) {
-    auto          graph = BuildResNetGraph("mlir_e2e_resnet_f32", SpineDType::kFloat32);
-    ResNetFixture fixture(SpineDType::kFloat32);
-    RunDifferential(*graph, fixture.Inputs(), fixture.storage, SpineDType::kFloat32, 1e-4);
+    auto          graph = BuildResNetGraph("mlir_e2e_resnet_f32", ::spacemit::core::dtype::kFloat32);
+    ResNetFixture fixture(::spacemit::core::dtype::kFloat32);
+    RunDifferential(*graph, fixture.Inputs(), fixture.storage, ::spacemit::core::dtype::kFloat32, 1e-4);
 }
 
 TEST(MlirE2ETest, F16ResNetBlock) {
-    auto          graph = BuildResNetGraph("mlir_e2e_resnet_f16", SpineDType::kFloat16);
-    ResNetFixture fixture(SpineDType::kFloat16);
-    RunDifferential(*graph, fixture.Inputs(), fixture.storage, SpineDType::kFloat16, 5e-2);
+    auto          graph = BuildResNetGraph("mlir_e2e_resnet_f16", ::spacemit::core::dtype::kFloat16);
+    ResNetFixture fixture(::spacemit::core::dtype::kFloat16);
+    RunDifferential(*graph, fixture.Inputs(), fixture.storage, ::spacemit::core::dtype::kFloat16, 5e-2);
 }
 
 // Scaling each value before a 56x56 FP32 reduction accumulates rounding error.
@@ -998,8 +1002,8 @@ TEST(MlirE2ETest, F16GlobalAveragePoolScalesAfterReduction) {
     const SpineDims       input_shape{ 1, 56, 56, 1 };
     const SpineDims       output_shape{ 1, 1, 1, 1 };
     SpineGraphTestBuilder builder("mlir_e2e_global_average_pool_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "GlobalAveragePool", { "x" }, { "out" });
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1010,11 +1014,12 @@ TEST(MlirE2ETest, F16GlobalAveragePoolScalesAfterReduction) {
         x[i] = _spe_fp16_(pattern[i % pattern.size()]);
     }
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
 
     DifferentialOutputs outputs;
-    RunBoth(*graph, inputs, nullptr, SpineDType::kFloat16, outputs);
+    RunBoth(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat16, outputs);
     ASSERT_EQ(outputs.native.size(), 1u);
     EXPECT_EQ(outputs.native[0], 1.666015625f);
     EXPECT_EQ(outputs.mlir[0], outputs.native[0]);
@@ -1027,9 +1032,9 @@ TEST(MlirE2ETest, F16MatMulRank3ByRank2) {
     const SpineDims       b_shape{ 16, 32 };
     const SpineDims       output_shape{ 8, 2, 32 };
     SpineGraphTestBuilder builder("mlir_e2e_matmul_rank3_rank2_f16");
-    builder.AddInput("a", a_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", b_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("a", a_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", b_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "MatMul", { "a", "b" }, { "out" });
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1043,16 +1048,17 @@ TEST(MlirE2ETest, F16MatMulRank3ByRank2) {
         b[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i % 5) - 2) * 0.125f);
     }
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("a", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, a_shape), a.data()));
+    inputs.emplace("a",
+                   ::spacemit::framework::OnnxTensorData(
+                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, a_shape), a.data()));
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "b", SpineDType::kFloat16, b_shape, b.data());
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, b_shape, b.data());
     auto mlir_graph = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
     PartitionMlir(*mlir_graph);
     auto nodes = mlir_graph->GetSpineNodes();
     ASSERT_EQ(nodes.size(), 1u);
     ASSERT_EQ(nodes[0]->OpType(), "SpineMlir");
-    const auto out = RunExecutor(*mlir_graph, inputs, storage, SpineDType::kFloat16);
+    const auto out = RunExecutor(*mlir_graph, inputs, storage, ::spacemit::core::dtype::kFloat16);
     ASSERT_EQ(out.size(), 8u * 2 * 32);
     ASSERT_TRUE(IsFiniteBuffer(out, "out"));
     for (size_t batch = 0; batch < 8; ++batch) {
@@ -1076,13 +1082,13 @@ void RunF16Rank2MatMulDifferential(int64_t m, bool constant_b, const std::string
     const SpineDims       b_shape{ k, n };
     const SpineDims       output_shape{ m, n };
     SpineGraphTestBuilder builder(graph_name);
-    builder.AddInput("a", a_shape, SpineDType::kFloat16);
+    builder.AddInput("a", a_shape, ::spacemit::core::dtype::kFloat16);
     if (constant_b) {
-        builder.AddInitializer("b", b_shape, SpineDType::kFloat16);
+        builder.AddInitializer("b", b_shape, ::spacemit::core::dtype::kFloat16);
     } else {
-        builder.AddInput("b", b_shape, SpineDType::kFloat16);
+        builder.AddInput("b", b_shape, ::spacemit::core::dtype::kFloat16);
     }
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "MatMul", { "a", "b" }, { "out" });
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1096,17 +1102,19 @@ void RunF16Rank2MatMulDifferential(int64_t m, bool constant_b, const std::string
         b[i] = _spe_fp16_(static_cast<float>(static_cast<int>(i % 7) - 3) / 32.0f);
     }
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("a", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, a_shape), a.data()));
+    inputs.emplace("a",
+                   ::spacemit::framework::OnnxTensorData(
+                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, a_shape), a.data()));
     std::shared_ptr<::spacemit::framework::SpineGraphExecutor::InitializerStorage> storage;
     if (constant_b) {
         storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-        AddInitializer(*storage, "b", SpineDType::kFloat16, b_shape, b.data());
+        AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, b_shape, b.data());
     } else {
-        inputs.emplace("b", ::spacemit::framework::OnnxTensorData(
-                                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, b_shape), b.data()));
+        inputs.emplace(
+            "b", ::spacemit::framework::OnnxTensorData(
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, b_shape), b.data()));
     }
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 TEST(MlirE2ETest, F16MatMulConstantMatchesDefault) {
@@ -1127,10 +1135,10 @@ TEST(MlirE2ETest, F16ConstantGemmMatchesDefault) {
     const SpineDims       bias_shape{ 16 };
     const SpineDims       output_shape{ 4, 16 };
     SpineGraphTestBuilder builder("mlir_e2e_gemm_constant_f16");
-    builder.AddInput("a", a_shape, SpineDType::kFloat16);
-    builder.AddInitializer("b", b_shape, SpineDType::kFloat16);
-    builder.AddInitializer("bias", bias_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", output_shape, SpineDType::kFloat16);
+    builder.AddInput("a", a_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("b", b_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("bias", bias_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "Gemm", { "a", "b", "bias" }, { "out" }).AddAttribute("transB", 1);
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1148,12 +1156,13 @@ TEST(MlirE2ETest, F16ConstantGemmMatchesDefault) {
     }
 
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("a", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, a_shape), a.data()));
+    inputs.emplace("a",
+                   ::spacemit::framework::OnnxTensorData(
+                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, a_shape), a.data()));
     auto storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "b", SpineDType::kFloat16, b_shape, b.data());
-    AddInitializer(*storage, "bias", SpineDType::kFloat16, bias_shape, bias.data());
-    RunDifferential(*graph, inputs, storage, SpineDType::kFloat16, 0.01);
+    AddInitializer(*storage, "b", ::spacemit::core::dtype::kFloat16, b_shape, b.data());
+    AddInitializer(*storage, "bias", ::spacemit::core::dtype::kFloat16, bias_shape, bias.data());
+    RunDifferential(*graph, inputs, storage, ::spacemit::core::dtype::kFloat16, 0.01);
 }
 
 // Real EfficientNet-B0 values exercise both tails and the reciprocal estimate.
@@ -1163,8 +1172,8 @@ TEST(MlirE2ETest, F16ConstantGemmMatchesDefault) {
 TEST(MlirE2ETest, F16SigmoidMatchesNativeAndLogisticReference) {
     const SpineDims       shape{ 1, 12 };
     SpineGraphTestBuilder builder("mlir_e2e_sigmoid_f16");
-    builder.AddInput("x", shape, SpineDType::kFloat16);
-    builder.AddOutput("out", shape, SpineDType::kFloat16);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "Sigmoid", { "x" }, { "out" });
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1176,9 +1185,9 @@ TEST(MlirE2ETest, F16SigmoidMatchesNativeAndLogisticReference) {
                                _spe_fp16_(-6.97265625f),      _spe_fp16_(-6.46484375f) };
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
     inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape), x.data()));
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape), x.data()));
     DifferentialOutputs outputs;
-    RunBoth(*graph, inputs, nullptr, SpineDType::kFloat16, outputs);
+    RunBoth(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat16, outputs);
     ASSERT_EQ(outputs.mlir.size(), x.size());
     for (size_t i = 0; i < x.size(); ++i) {
         const double reference = 1.0 / (1.0 + std::exp(-static_cast<double>(static_cast<float>(x[i]))));
@@ -1191,8 +1200,8 @@ TEST(MlirE2ETest, F16SigmoidMatchesNativeAndLogisticReference) {
 void RunF16GeluAndCheck(const char * approximate, const std::string & graph_name) {
     const SpineDims       shape{ 1, 6 };
     SpineGraphTestBuilder builder(graph_name);
-    builder.AddInput("x", shape, SpineDType::kFloat16);
-    builder.AddOutput("out", shape, SpineDType::kFloat16);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat16);
     auto & gelu = builder.AddNode("N0", "Gelu", { "x" }, { "out" });
     if (approximate != nullptr) {
         gelu.AddAttribute("approximate", approximate);
@@ -1229,9 +1238,9 @@ void RunF16GeluAndCheck(const char * approximate, const std::string & graph_name
                                _spe_fp16_(0.5f),  _spe_fp16_(2.216796875f), _spe_fp16_(3.0f) };
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
     inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape), x.data()));
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape), x.data()));
     DifferentialOutputs outputs;
-    RunBoth(*graph, inputs, nullptr, SpineDType::kFloat16, outputs);
+    RunBoth(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat16, outputs);
     ASSERT_EQ(outputs.mlir.size(), x.size());
     for (size_t i = 0; i < x.size(); ++i) {
         const double value = static_cast<double>(static_cast<float>(x[i]));
@@ -1257,8 +1266,8 @@ TEST(MlirE2ETest, F16GeluTanhMatchesOnnxReference) {
 TEST(MlirLoweringValidationTest, RejectsUnsupportedGeluApproximation) {
     const SpineDims       shape{ 1, 1 };
     SpineGraphTestBuilder graph_builder("mlir_gelu_invalid_approximate");
-    graph_builder.AddInput("x", shape, SpineDType::kFloat16);
-    graph_builder.AddOutput("out", shape, SpineDType::kFloat16);
+    graph_builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    graph_builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat16);
     graph_builder.AddNode("N0", "Gelu", { "x" }, { "out" }).AddAttribute("approximate", "quick");
     auto graph = graph_builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1276,8 +1285,8 @@ TEST(MlirLoweringValidationTest, RejectsUnsupportedGeluApproximation) {
 TEST(MlirE2ETest, F16HardSigmoidRoundsOnlyAtOutput) {
     const SpineDims       shape{ 1, 5 };
     SpineGraphTestBuilder builder("mlir_e2e_hardsigmoid_f16");
-    builder.AddInput("x", shape, SpineDType::kFloat16);
-    builder.AddOutput("out", shape, SpineDType::kFloat16);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "HardSigmoid", { "x" }, { "out" });
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1290,8 +1299,8 @@ TEST(MlirE2ETest, F16HardSigmoidRoundsOnlyAtOutput) {
                                _spe_fp16_(2.5f) };
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
     inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape), x.data()));
-    const auto out = RunExecutor(*graph, inputs, nullptr, SpineDType::kFloat16);
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape), x.data()));
+    const auto out = RunExecutor(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat16);
     ASSERT_EQ(out.size(), x.size());
     ASSERT_TRUE(IsFiniteBuffer(out, "out"));
     const float alpha = static_cast<float>(_spe_fp16_(0.2f));
@@ -1310,14 +1319,14 @@ TEST(MlirE2ETest, F16SliceUsesStartForBothChannelHalves) {
     const SpineDims       half_shape{ 1, 2, 4 };
     const SpineDims       index_shape{ 1 };
     SpineGraphTestBuilder builder("mlir_e2e_slice_both_channel_halves_f16");
-    builder.AddInput("x", input_shape, SpineDType::kFloat16);
-    builder.AddInitializer("zero", index_shape, SpineDType::kInt64);
-    builder.AddInitializer("two", index_shape, SpineDType::kInt64);
-    builder.AddInitializer("four", index_shape, SpineDType::kInt64);
-    builder.AddInitializer("axis", index_shape, SpineDType::kInt64);
-    builder.AddTensor("left", half_shape, SpineDType::kFloat16);
-    builder.AddTensor("right", half_shape, SpineDType::kFloat16);
-    builder.AddOutput("out", input_shape, SpineDType::kFloat16);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("zero", index_shape, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("two", index_shape, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("four", index_shape, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("axis", index_shape, ::spacemit::core::dtype::kInt64);
+    builder.AddTensor("left", half_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddTensor("right", half_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", input_shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "Slice", { "x", "zero", "two", "axis" }, { "left" });
     builder.AddNode("N1", "Slice", { "x", "two", "four", "axis" }, { "right" });
     builder.AddNode("N2", "Concat", { "left", "right" }, { "out" }).AddAttribute("axis", 1);
@@ -1326,28 +1335,29 @@ TEST(MlirE2ETest, F16SliceUsesStartForBothChannelHalves) {
 
     int64_t zero = 0, two = 2, four = 4, axis = 1;
     auto    storage = std::make_shared<::spacemit::framework::SpineGraphExecutor::InitializerStorage>();
-    AddInitializer(*storage, "zero", SpineDType::kInt64, index_shape, &zero);
-    AddInitializer(*storage, "two", SpineDType::kInt64, index_shape, &two);
-    AddInitializer(*storage, "four", SpineDType::kInt64, index_shape, &four);
-    AddInitializer(*storage, "axis", SpineDType::kInt64, index_shape, &axis);
+    AddInitializer(*storage, "zero", ::spacemit::core::dtype::kInt64, index_shape, &zero);
+    AddInitializer(*storage, "two", ::spacemit::core::dtype::kInt64, index_shape, &two);
+    AddInitializer(*storage, "four", ::spacemit::core::dtype::kInt64, index_shape, &four);
+    AddInitializer(*storage, "axis", ::spacemit::core::dtype::kInt64, index_shape, &axis);
 
     std::vector<_spe_fp16_> x(16);
     for (size_t i = 0; i < x.size(); ++i) {
         x[i] = _spe_fp16_(static_cast<float>(i + 1));
     }
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
-    inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, input_shape), x.data()));
+    inputs.emplace(
+        "x", ::spacemit::framework::OnnxTensorData(
+                 ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, input_shape), x.data()));
 
     auto mlir_graph = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
     PartitionMlir(*mlir_graph);
     auto nodes = mlir_graph->GetSpineNodes();
     ASSERT_EQ(nodes.size(), 1u);
     ASSERT_EQ(nodes[0]->OpType(), "SpineMlir");
-    const auto mlir_out     = RunExecutor(*mlir_graph, inputs, storage, SpineDType::kFloat16);
+    const auto mlir_out     = RunExecutor(*mlir_graph, inputs, storage, ::spacemit::core::dtype::kFloat16);
     auto       native_graph = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
     PartitionDefault(*native_graph);
-    const auto native_out = RunExecutor(*native_graph, inputs, storage, SpineDType::kFloat16);
+    const auto native_out = RunExecutor(*native_graph, inputs, storage, ::spacemit::core::dtype::kFloat16);
     ASSERT_EQ(mlir_out.size(), x.size());
     ASSERT_EQ(native_out.size(), x.size());
     for (size_t i = 0; i < x.size(); ++i) {
@@ -1361,8 +1371,8 @@ TEST(MlirE2ETest, F16SliceUsesStartForBothChannelHalves) {
 TEST(MlirE2ETest, F16SoftmaxMatchesNativeAndStableReference) {
     const SpineDims       shape{ 1, 16, 1, 1 };
     SpineGraphTestBuilder builder("mlir_e2e_softmax_native_exp_f16");
-    builder.AddInput("x", shape, SpineDType::kFloat16);
-    builder.AddOutput("out", shape, SpineDType::kFloat16);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("N0", "Softmax", { "x" }, { "out" }).AddAttribute("axis", 1);
     auto graph = builder.Build();
     ASSERT_NE(graph, nullptr);
@@ -1374,9 +1384,9 @@ TEST(MlirE2ETest, F16SoftmaxMatchesNativeAndStableReference) {
                                _spe_fp16_(-0.86181640625f) };
     ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> inputs;
     inputs.emplace("x", ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, shape), x.data()));
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, shape), x.data()));
     DifferentialOutputs outputs;
-    RunBoth(*graph, inputs, nullptr, SpineDType::kFloat16, outputs);
+    RunBoth(*graph, inputs, nullptr, ::spacemit::core::dtype::kFloat16, outputs);
     ASSERT_EQ(outputs.mlir.size(), x.size());
 
     const double        max_value = static_cast<double>(*std::max_element(x.begin(), x.end()));

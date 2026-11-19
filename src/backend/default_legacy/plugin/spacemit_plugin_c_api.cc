@@ -8,84 +8,30 @@
 #include "backend/default_legacy/spine_operator.h"
 #include "backend/default_legacy/spine_tensor.h"
 #include "framework/spine_graph.h"
+#include "spacemit_ep_core.h"
 #include "spacemit_ep_plugin.h"
 
 namespace spacemit {
 namespace plugin {
-using ::spacemit::core::SpineDType;
 
 // ============================================================================
 // Backend output validation
 // ============================================================================
 
-static void ValidateOutputDType(SpineDType dtype) {
-    switch (dtype) {
-        case SpineDType::kFloat32:
-        case SpineDType::kFloat16:
-        case SpineDType::kInt16:
-        case SpineDType::kInt32:
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
-        case SpineDType::kInt64:
-        case SpineDType::kFloat64:
+static void ValidateOutputDType(DLDataType dtype) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+        case core::DTypeKey(core::dtype::kFloat16):
+        case core::DTypeKey(core::dtype::kInt16):
+        case core::DTypeKey(core::dtype::kInt32):
+        case core::DTypeKey(core::dtype::kInt8):
+        case core::DTypeKey(core::dtype::kUInt8):
+        case core::DTypeKey(core::dtype::kInt64):
+        case core::DTypeKey(core::dtype::kFloat64):
             return;
         default:
             throw std::invalid_argument("plugin output dtype is not supported by the backend");
     }
-}
-
-// ============================================================================
-// SpinePluginTensor
-// ============================================================================
-
-SpineDType SpinePluginTensor::GetDataType() const {
-    auto * packed = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(internal_ptr_);
-    if (!packed || !packed->tensor) {
-        return SpineDType::kUndefined;
-    }
-    return packed->tensor->tensor_info.data_type;
-}
-
-const ::spacemit::core::SpineDims & SpinePluginTensor::GetShape() const {
-    static ::spacemit::core::SpineDims empty;
-    auto * packed = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(internal_ptr_);
-    if (!packed || !packed->tensor) {
-        return empty;
-    }
-    return packed->tensor->tensor_info.shape;
-}
-
-const void * SpinePluginTensor::GetData() const {
-    auto * packed = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(internal_ptr_);
-    if (!packed || !packed->tensor) {
-        return nullptr;
-    }
-    return packed->tensor->GetBufferRaw();
-}
-
-void * SpinePluginTensor::GetMutableData() {
-    auto * packed = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(internal_ptr_);
-    if (!packed || !packed->tensor) {
-        return nullptr;
-    }
-    return packed->tensor->GetBufferRaw();
-}
-
-size_t SpinePluginTensor::GetElementCount() const {
-    const auto & shape = GetShape();
-    size_t       count = 1;
-    for (auto dim : shape) {
-        count *= static_cast<size_t>(dim);
-    }
-    return count;
-}
-
-size_t SpinePluginTensor::GetByteSize() const {
-    auto * packed = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(internal_ptr_);
-    if (!packed || !packed->tensor) {
-        return 0;
-    }
-    return packed->tensor->tensor_info.GetMemSize();
 }
 
 // ============================================================================
@@ -124,43 +70,43 @@ size_t SpinePluginNode::GetOutputCount() const {
     return node->OutputCount();
 }
 
-SpineDType SpinePluginNode::GetInputType(size_t index) const {
+DLDataType SpinePluginNode::GetInputType(size_t index) const {
     auto * node = GetSpineNode(internal_ptr_);
     if (!node || index >= node->InputCount()) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 
     auto & tensor = node->Input(static_cast<int>(index));
     if (!tensor.Exists()) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 
     try {
         return tensor.Type();
     } catch (...) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 }
 
-SpineDType SpinePluginNode::GetOutputType(size_t index) const {
+DLDataType SpinePluginNode::GetOutputType(size_t index) const {
     auto * node = GetSpineNode(internal_ptr_);
     if (!node || index >= node->OutputCount()) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 
     const auto * tensor = node->OutputPtr(static_cast<int>(index));
     if (!tensor || !tensor->Exists()) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 
     try {
         return tensor->Type();
     } catch (...) {
-        return SpineDType::kUndefined;
+        return core::dtype::kUndefined;
     }
 }
 
-::spacemit::core::SpineDims SpinePluginNode::GetInputShape(size_t index) const {
+std::vector<int64_t> SpinePluginNode::GetInputShape(size_t index) const {
     auto * node = GetSpineNode(internal_ptr_);
     if (!node || index >= node->InputCount()) {
         return {};
@@ -172,10 +118,10 @@ SpineDType SpinePluginNode::GetOutputType(size_t index) const {
     }
 
     auto dims = tensor.Dim();
-    return ::spacemit::core::SpineDims(dims.begin(), dims.end());
+    return { dims.begin(), dims.end() };
 }
 
-::spacemit::core::SpineDims SpinePluginNode::GetOutputShape(size_t index) const {
+std::vector<int64_t> SpinePluginNode::GetOutputShape(size_t index) const {
     auto * node = GetSpineNode(internal_ptr_);
     if (!node || index >= node->OutputCount()) {
         return {};
@@ -187,7 +133,7 @@ SpineDType SpinePluginNode::GetOutputType(size_t index) const {
     }
 
     auto dims = tensor->Dim();
-    return ::spacemit::core::SpineDims(dims.begin(), dims.end());
+    return { dims.begin(), dims.end() };
 }
 
 float SpinePluginNode::GetAttributeFloat(const std::string & name, float default_value) const {
@@ -257,47 +203,56 @@ const SpinePluginNode * SpinePluginGraphViewer::GetNode(size_t index) const {
 // SpinePluginContext
 // ============================================================================
 
-static PluginOperatorBridge * GetBridge(void * internal_ptr) {
-    if (!internal_ptr) {
-        return nullptr;
+static const PluginCallContext & GetCall(void * ptr) {
+    if (!ptr) {
+        throw std::logic_error("Plugin context is not bound");
     }
-    return static_cast<PluginOperatorBridge *>(internal_ptr);
+    return *static_cast<const PluginCallContext *>(ptr);
+}
+
+static SpineTensorDesc Describe(operators::OnnxTensorData * tensor) {
+    if (!tensor) {
+        return {};
+    }
+    const auto & info  = tensor->tensor_info;
+    const auto * named = tensor->GetGraphTensor();
+    return { named ? named->Name().c_str() : nullptr, static_cast<size_t>(info.GetMemSize()), 1,
+             core::MakeTensor(tensor->GetBufferRaw(), info.dtype, info.shape.size(), info.shape.data()) };
 }
 
 const SpinePluginNode & SpinePluginContext::GetNode() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetPluginNode();
+    return GetCall(internal_ptr_).bridge.GetPluginNode();
 }
 
-const SpinePluginTensor & SpinePluginContext::GetInputTensor(size_t index) const {
-    auto * bridge = GetBridge(internal_ptr_);
-    if (index >= bridge->GetInputTensorCount()) {
+SpineTensorDesc SpinePluginContext::GetInputTensor(size_t index) const {
+    const auto & call = GetCall(internal_ptr_);
+    if (index >= call.bridge.InputTensorCount()) {
         throw std::runtime_error("Input tensor index out of range: " + std::to_string(index));
     }
-    // FIXME: add const overload to PluginOperatorBridge::GetInputTensorWrapper
-    auto & bridge_nonconst = const_cast<PluginOperatorBridge &>(*bridge);
-    return bridge_nonconst.GetInputTensorWrapper(index);
+    const auto & packed =
+        call.inputs && index < call.input_count ? call.inputs[index] : call.bridge.GetInputTensor(index);
+    return Describe(packed.tensor);
 }
 
-SpinePluginTensor & SpinePluginContext::GetOutputTensor(size_t index) {
-    auto * bridge = GetBridge(internal_ptr_);
-    if (index >= bridge->GetOutputTensorCount()) {
+SpineTensorDesc SpinePluginContext::GetOutputTensor(size_t index) {
+    const auto & call = GetCall(internal_ptr_);
+    if (index >= call.bridge.OutputTensorCount()) {
         throw std::runtime_error("Output tensor index out of range: " + std::to_string(index));
     }
-    return bridge->GetOutputTensorWrapper(index);
+    const auto & packed =
+        call.outputs && index < call.output_count ? call.outputs[index] : call.bridge.GetOutputTensor(index);
+    return Describe(packed.tensor);
 }
 
-void SpinePluginContext::SetOutputTensorInfo(size_t                              index,
-                                             SpineDType                          dtype,
-                                             const ::spacemit::core::SpineDims & shape) {
-    auto * bridge = GetBridge(internal_ptr_);
-    if (index >= bridge->GetOutputTensorCount()) {
+void SpinePluginContext::SetOutputTensorInfo(size_t index, DLDataType dtype, const std::vector<int64_t> & shape) {
+    auto & bridge = GetCall(internal_ptr_).bridge;
+    if (index >= bridge.OutputTensorCount()) {
         throw std::runtime_error("Output tensor index out of range: " + std::to_string(index));
     }
 
     // DispatchOnly plugins MUST NOT call SetOutputTensorInfo.
     // They do no shape inference — output memory is set up by the native EP operator.
-    if (bridge->GetKind() == PluginOperatorKind::DispatchOnly) {
+    if (bridge.GetKind() == PluginOperatorKind::DispatchOnly) {
         throw std::logic_error(
             "SetOutputTensorInfo is not allowed in AddDispatch plugins. "
             "Dispatch-only plugins must not shape-infer.");
@@ -309,49 +264,46 @@ void SpinePluginContext::SetOutputTensorInfo(size_t                             
 
     // 调用 executor.SetMemory 分配输出内存
     // （镜像 SpineUnaryOperator::ReCompile 调用 subgraph_executor.SetMemory）
-    auto * executor    = bridge->GetCurrentExecutor();
-    auto & output_desc = bridge->GetNode()->Output(static_cast<int>(index));
+    auto * executor    = bridge.GetCurrentExecutor();
+    auto & output_desc = bridge.GetNode()->Output(static_cast<int>(index));
     executor->SetMemory(output_desc, tensor_info, nullptr);
 
-    // 获取已分配的输出内存并绑定到包装器
-    auto & wrapper = bridge->GetOutputTensorWrapper(index);
-    auto * packed  = static_cast<::spacemit::operators::SpineOperatorPackedTensor *>(wrapper.internal_ptr_);
-    packed->tensor = executor->GetMemory(output_desc);
+    bridge.GetOutputTensor(index).tensor = executor->GetMemory(output_desc);
 }
 
 size_t SpinePluginContext::GetInputCount() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetInputTensorCount();
+    auto & bridge = GetCall(internal_ptr_).bridge;
+    return bridge.InputTensorCount();
 }
 
 size_t SpinePluginContext::GetOutputCount() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetOutputTensorCount();
+    auto & bridge = GetCall(internal_ptr_).bridge;
+    return bridge.OutputTensorCount();
 }
 
 ptrdiff_t SpinePluginContext::GetThreadIndex() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetCurrentTid();
+    const auto * thread = GetCall(internal_ptr_).thread;
+    return thread ? thread->tid : 0;
 }
 
 ptrdiff_t SpinePluginContext::GetThreadCount() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetCurrentTnum();
+    const auto * thread = GetCall(internal_ptr_).thread;
+    return thread ? thread->tnum : 1;
 }
 
 ptrdiff_t SpinePluginContext::GetThreadOffset() const {
-    auto * bridge = GetBridge(internal_ptr_);
-    return bridge->GetCurrentTidOffset();
+    const auto * thread = GetCall(internal_ptr_).thread;
+    return thread ? thread->tid_offset : 0;
 }
 
 void SpinePluginContext::SetCustomDispatch(SpineCustomDispatch * dispatch) {
     if (dispatch == nullptr) {
         throw std::invalid_argument("SpinePluginContext::SetCustomDispatch: dispatch must not be nullptr");
     }
-    auto * bridge = GetBridge(internal_ptr_);
+    auto & bridge = GetCall(internal_ptr_).bridge;
     // Run plugin dispatch setup immediately, then take ownership.
     dispatch->Dispatch(*this);
-    bridge->custom_dispatch_.reset(dispatch);
+    bridge.custom_dispatch_.reset(dispatch);
 }
 
 }  // namespace plugin

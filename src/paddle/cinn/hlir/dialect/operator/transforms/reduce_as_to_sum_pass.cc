@@ -35,8 +35,6 @@ namespace cinn {
 namespace dialect {
 namespace ir {
 using CompatibleInfo = cinn::hlir::framework::pir::CompatibleInfo;
-using paddle::dialect::FullIntArrayOp;
-using paddle::dialect::FullOp;
 
 class ReduceAsOpPattern : public pir::OpRewritePattern<paddle::dialect::ReduceAsOp> {
   public:

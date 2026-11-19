@@ -12,15 +12,15 @@ namespace sk = mlir::speir::spekernel;
 
 class SpineUnaryInt8Dispatch final : public ComputeDispatch {
   public:
-    SpineUnaryInt8Dispatch(const OperatorItem &            item,
-                           const std::vector<TensorSpec> & inputs,
-                           const TensorSpec &              output,
-                           const NativeKernelOptions &     options) :
+    SpineUnaryInt8Dispatch(const OperatorItem &                 item,
+                           const std::vector<SpineTensorInfo> & inputs,
+                           const SpineTensorInfo &              output,
+                           const NativeKernelOptions &          options) :
         kind_(item.OpType()),
         arch_(options.arch),
         compute_dtype_(detail::PointwiseComputeDtype(item)),
         quantize_dtype_(detail::QuantizeDivisionDtype(item)),
-        compute_bytes_(core::SpineDTypeToBytes(compute_dtype_)),
+        compute_bytes_(core::DTypeBytes(compute_dtype_)),
         encoding_specs_(inputs) {
         encoding_ = detail::ReadPointwiseEncoding(item, inputs, output, false);
         config_   = detail::UnaryConfig(item, true);
@@ -28,7 +28,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
             detail::NormalizeClipBounds(config_);
         }
         // Native integer arithmetic cannot elide the source FP16 DQ/op roundings.
-        if (compute_dtype_ == core::SpineDType::kFloat32 && quantize_dtype_ == core::SpineDType::kUndefined &&
+        if (compute_dtype_ == core::dtype::kFloat32 && quantize_dtype_ == core::dtype::kUndefined &&
             detail::NativePointwiseEncodingSupported(item, encoding_)) {
             function_ = detail::SelectUnaryInt8_2D(arch_, config_.op);
         }
@@ -38,8 +38,8 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
                 detail::NormalizeClipBounds(config_);
             }
             floating_ = detail::SelectUnary2D(arch_, compute_dtype_, config_.op);
-            decode_   = detail::SelectDequantize2D(arch_, core::SpineDType::kInt8, compute_dtype_);
-            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::SpineDType::kInt8, quantize_dtype_);
+            decode_   = detail::SelectDequantize2D(arch_, core::dtype::kInt8, compute_dtype_);
+            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::dtype::kInt8, quantize_dtype_);
         }
         ReDispatch(item, inputs, output, options);
     }
@@ -48,15 +48,15 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         if (inputs.size() != encoding_specs_.size() || item.OpType() != kind_ || options.arch != arch_ ||
             detail::PointwiseComputeDtype(item) != compute_dtype_ ||
             detail::QuantizeDivisionDtype(item) != quantize_dtype_ || !item.HasInput(0) ||
-            inputs[0].dtype != core::SpineDType::kInt8 || output.dtype != core::SpineDType::kInt8 ||
+            inputs[0].dtype != core::dtype::kInt8 || output.dtype != core::dtype::kInt8 ||
             inputs[0].shape != output.shape) {
             SPINE_THROW_INVALID_ARGUMENT("INT8 unary redispatch cannot change operation, kernel architecture or dtype");
         }
@@ -83,12 +83,12 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const int64_t begin = detail::PartitionStart(count_, worker_id, worker_num),
@@ -101,7 +101,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
         }
         if (!bindings_validated_) {
             detail::ValidateElementwiseAlias(detail::BufferData(inputs[0]), input_layout_, output, output_layout_,
-                                             core::SpineDType::kInt8);
+                                             core::dtype::kInt8);
         }
         auto config = config_;
         if (function_) {
@@ -132,29 +132,29 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                  input_layout_, output_layout_;
-    detail::PhysicalRowSchedule   rows_;
-    const std::string             kind_;
-    const uint64_t                arch_;
-    const core::SpineDType        compute_dtype_;
-    const core::SpineDType        quantize_dtype_;
-    const int64_t                 compute_bytes_;
-    const std::vector<TensorSpec> encoding_specs_;
-    sk::spe_unary_config          config_{};
-    detail::PointwiseEncoding     encoding_;
-    int64_t                       count_{ 0 }, workers_{ 1 };
-    detail::UnaryInt8_2DFunction  function_{ nullptr };
-    detail::Unary2DFunction       floating_{ nullptr };
-    detail::Dequantize2DFunction  decode_{ nullptr };
-    detail::Quantize2DFunction    encode_{ nullptr };
-    detail::PointwiseQdqScratch   scratch_;
+    TensorLayout                       input_layout_, output_layout_;
+    detail::PhysicalRowSchedule        rows_;
+    const std::string                  kind_;
+    const uint64_t                     arch_;
+    const DLDataType                   compute_dtype_;
+    const DLDataType                   quantize_dtype_;
+    const int64_t                      compute_bytes_;
+    const std::vector<SpineTensorInfo> encoding_specs_;
+    sk::spe_unary_config               config_{};
+    detail::PointwiseEncoding          encoding_;
+    int64_t                            count_{ 0 }, workers_{ 1 };
+    detail::UnaryInt8_2DFunction       function_{ nullptr };
+    detail::Unary2DFunction            floating_{ nullptr };
+    detail::Dequantize2DFunction       decode_{ nullptr };
+    detail::Quantize2DFunction         encode_{ nullptr };
+    detail::PointwiseQdqScratch        scratch_;
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateUnaryInt8Dispatch(const OperatorItem &            item,
-                                                         const std::vector<TensorSpec> & inputs,
-                                                         const TensorSpec &              output,
-                                                         const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateUnaryInt8Dispatch(const OperatorItem &                 item,
+                                                         const std::vector<SpineTensorInfo> & inputs,
+                                                         const SpineTensorInfo &              output,
+                                                         const NativeKernelOptions &          options) {
     return std::make_unique<SpineUnaryInt8Dispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

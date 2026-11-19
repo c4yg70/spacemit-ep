@@ -7,7 +7,7 @@
 namespace spacemit::operator_impl::detail {
 namespace sk = mlir::speir::spekernel;
 
-// Spatial items require explicit channels-last PIR layout. TensorSpec mirrors
+// Spatial items require explicit channels-last PIR layout. SpineTensorInfo mirrors
 // the shared descriptor shape; no binding-time layout conversion is performed.
 inline ConvKernelConfig AlgorithmConvConfig(const OperatorItem & item) {
     ConvKernelConfig c;
@@ -42,7 +42,7 @@ inline bool AlgorithmRuntimePadding(const OperatorItem & item) {
     return padding == "SAME" || padding == "SAME_UPPER" || padding == "SAME_LOWER";
 }
 
-inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const TensorSpec & input) {
+inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const SpineTensorInfo & input) {
     auto       config  = AlgorithmConvConfig(item);
     const auto padding = item.GetStringAttribute("padding_algorithm", "EXPLICIT");
     if (item.HasAttribute("logical_weight_shape")) {
@@ -100,11 +100,11 @@ inline bool SameAlgorithmConfig(const ConvKernelConfig & a, const ConvKernelConf
 // binds that public ABI directly; no scale or bias dequantization occurs in Run.
 class AlgorithmEpilogue {
   public:
-    void Initialize(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    int64_t                         channels,
-                    int64_t                         groups,
-                    int64_t                         nb) {
+    void Initialize(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    int64_t                              channels,
+                    int64_t                              groups,
+                    int64_t                              nb) {
         flags      = item.GetIntAttribute("epilogue");
         half_bias_ = (flags & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
         half_scale_ =
@@ -114,7 +114,7 @@ class AlgorithmEpilogue {
                      "native Conv residual operation and epilogue disagree");
         if (inplace_add) {
             SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add" &&
-                             inputs[9].dtype == core::SpineDType::kInt8,
+                             inputs[9].dtype == core::dtype::kInt8,
                          "native inplace Conv Add has an invalid operand contract");
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
@@ -135,9 +135,7 @@ class AlgorithmEpilogue {
                 continue;
             }
             const bool half  = i == 2 ? half_bias_ : half_scale_;
-            const auto dtype = i == 7 ? core::SpineDType::kInt32 :
-                               half   ? core::SpineDType::kFloat16 :
-                                        core::SpineDType::kFloat32;
+            const auto dtype = i == 7 ? core::dtype::kInt32 : half ? core::dtype::kFloat16 : core::dtype::kFloat32;
             if (inputs[i].dtype != dtype ||
                 (Product(inputs[i].shape) != channels && Product(inputs[i].shape) != padded_channels)) {
                 SPINE_THROW_INVALID_ARGUMENT("native algorithm prepared epilogue layout mismatch at {}", i);
@@ -161,18 +159,18 @@ class AlgorithmEpilogue {
         cols_sum_ = field(7, sizeof(int32_t), ordinary_quant);
     }
 
-    float Scalar(const std::vector<core::SpineMemref *> & inputs, size_t i, float fallback) const {
+    float Scalar(const std::vector<DLTensor *> & inputs, size_t i, float fallback) const {
         if (i >= inputs.size() || !detail::BufferData(inputs[i])) {
             return fallback;
         }
-        switch (specs.at(i).dtype) {
-            case core::SpineDType::kFloat32:
+        switch (core::DTypeKey(specs.at(i).dtype)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 return *static_cast<const float *>(detail::BufferData(inputs[i]));
-            case core::SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 return float(*static_cast<const _spe_fp16_ *>(detail::BufferData(inputs[i])));
-            case core::SpineDType::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 return *static_cast<const int8_t *>(detail::BufferData(inputs[i]));
-            case core::SpineDType::kInt32:
+            case core::DTypeKey(core::dtype::kInt32):
                 return *static_cast<const int32_t *>(detail::BufferData(inputs[i]));
             default:
                 SPINE_THROW_INVALID_ARGUMENT("native algorithm scalar dtype unsupported");
@@ -183,7 +181,7 @@ class AlgorithmEpilogue {
 
     // This is transient kernel-ABI staging, never retained tensor state. Each
     // operand has its own logical/padded group stride in the shared PIR ABI.
-    void CopyGroup(void * buffer, int64_t group, const std::vector<core::SpineMemref *> & inputs) const {
+    void CopyGroup(void * buffer, int64_t group, const std::vector<DLTensor *> & inputs) const {
         if (!metadata_bytes_) {
             return;
         }
@@ -204,10 +202,10 @@ class AlgorithmEpilogue {
         copy(cols_sum_);
     }
 
-    sk::spe_epilogue_params_t<float> Bind(const std::vector<core::SpineMemref *> & inputs,
-                                          int64_t                                  channel,
-                                          int64_t                                  nb,
-                                          void *                                   metadata) const {
+    sk::spe_epilogue_params_t<float> Bind(const std::vector<DLTensor *> & inputs,
+                                          int64_t                         channel,
+                                          int64_t                         nb,
+                                          void *                          metadata) const {
         sk::spe_epilogue_params_t<float> ep{};
         auto *                           meta    = static_cast<uint8_t *>(metadata);
         auto                             address = [&](const MetadataField & field) -> uint8_t * {
@@ -239,10 +237,10 @@ class AlgorithmEpilogue {
         return ep;
     }
 
-    int64_t                 flags{ 0 }, padded_channels{ 0 }, group_channels{ 0 };
-    int64_t                 logical_group_channels{ 0 };
-    bool                    inplace_add{ false };
-    std::vector<TensorSpec> specs;
+    int64_t                      flags{ 0 }, padded_channels{ 0 }, group_channels{ 0 };
+    int64_t                      logical_group_channels{ 0 };
+    bool                         inplace_add{ false };
+    std::vector<SpineTensorInfo> specs;
 
   private:
     struct MetadataField {

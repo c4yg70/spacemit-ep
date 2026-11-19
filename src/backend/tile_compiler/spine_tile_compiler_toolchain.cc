@@ -143,10 +143,10 @@ SpineEmitCToolchain ReadKit(const Path & root, const std::string & machine) {
     if (!has_scalar) {
         throw std::runtime_error("kit kernel capabilities must include scalar");
     }
-    for (const char * header : { "spacemit_ep_core.h", "spine_compiler_runtime_context.h", "spert.hpp",
-                                 "spert_engine.hpp", "spe_kernel_data_types.h", "spe_kernel_op_types.h" }) {
+    for (const char * header : { "spacemit_ep_core.h", "spacemit_epc_core.h", "spert.hpp", "spert_engine.hpp",
+                                 "spe_kernel_data_types.h", "spe_kernel_op_types.h", "dlpack/dlpack.h" }) {
         if (!std::filesystem::is_regular_file(root / "include" / header)) {
-            throw std::runtime_error(std::string("missing kit header ") + header);
+            throw std::runtime_error("missing kit header " + (root / "include" / header).string());
         }
     }
     VerifySpineElfMachine(tc.core_lib, machine);

@@ -4,6 +4,7 @@
 
 #include "backend/default/tensor_layout.h"
 #include "core/memory.h"
+#include "spacemit_ep_core.h"
 
 #include "backend/default/native_kernel.h"
 #include "backend/default/operator_item.h"
@@ -24,39 +25,35 @@
 namespace spacemit::operator_impl {
 namespace {
 using core::SpineDims;
-using core::SpineDType;
-using core::SpineMemref;
-using framework::SpineGraphTensor;
+using framework::SpineGraphIOTensor;
 using framework::SpineTensorInfo;
 namespace frontend = cinn::tile_compiler;
 
-// Owns metadata borrowed by SpineMemref. Records never move after graph edges are wired.
+// Owns metadata borrowed by DLTensor. Records never move after graph edges are wired.
 struct BufferRecord {
-    TensorLayout       layout;
-    SpineMemref        view{};
-    int64_t            offset{ 0 };
-    bool               constant{ false };
-    bool               input{ false };
-    bool               prepared{ false };
-    SpineGraphTensor * external_output{ nullptr };
+    TensorLayout         layout;
+    SpineDims            strides_elements;
+    DLTensor             view{};
+    int64_t              offset{ 0 };
+    bool                 constant{ false };
+    bool                 input{ false };
+    bool                 prepared{ false };
+    SpineGraphIOTensor * external_output{ nullptr };
 
     size_t Bytes() const { return static_cast<size_t>(layout.count * layout.element_bytes); }
 
     void Update(pir::Value value, TensorLayout next, int64_t next_offset = 0) {
-        const auto next_dtype = frontend::PirTypeToSpineDType(value.type().dyn_cast<pir::DenseTensorType>().dtype());
+        const auto next_dtype = frontend::PirTypeToDType(value.type().dyn_cast<pir::DenseTensorType>().dtype());
         SPINE_EXPECT(!prepared || (layout.shape == next.shape && view.dtype == next_dtype),
                      "Default immutable preparation metadata changed");
         layout     = std::move(next);
         offset     = next_offset;
         view.dtype = next_dtype;
-        RefreshView();
-    }
-
-    void RefreshView() {
-        view.rank     = static_cast<int64_t>(layout.shape.size());
-        view.shape    = layout.shape.data();
-        view.strides  = layout.strides.data();
-        view.reserved = 0;
+        strides_elements.resize(layout.strides.size());
+        std::transform(layout.strides.begin(), layout.strides.end(), strides_elements.begin(),
+                       [&](int64_t stride) { return core::StrideInElements(stride, layout.element_bytes); });
+        view =
+            core::MakeTensor(view.data, next_dtype, layout.shape.size(), layout.shape.data(), strides_elements.data());
     }
 };
 
@@ -97,8 +94,7 @@ struct SequentialMemory {
         bytes = 0;
         for (auto * record : records) {
             if (record->Bytes() == 0) {
-                record->RefreshView();
-                record->view.base = nullptr;
+                record->view.data = nullptr;
                 continue;
             }
             SPINE_EXPECT(record->Bytes() <= static_cast<size_t>(INT64_MAX) - alignment + 1,
@@ -124,8 +120,7 @@ struct SequentialMemory {
             }
         }
         for (const auto & slot : slots) {
-            slot.record->view.base = static_cast<uint8_t *>(blocks[slot.block].storage.get()) + slot.offset;
-            slot.record->RefreshView();
+            slot.record->view.data = static_cast<uint8_t *>(blocks[slot.block].storage.get()) + slot.offset;
         }
     }
 };
@@ -140,8 +135,8 @@ struct SpineDefaultGraphExecutor::Impl {
     std::unordered_map<pir::Value, std::unique_ptr<BufferRecord>> buffers;
     std::vector<std::unique_ptr<OperatorItem>>                    items, preparation_items;
     bool                                                          preparation_complete{ false };
-    std::vector<std::pair<pir::Value, SpineGraphTensor *>>        inputs;
-    std::vector<std::pair<pir::Value, SpineGraphTensor *>>        outputs;
+    std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      inputs;
+    std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      outputs;
     std::vector<pir::Value>                                       output_sources;
 
     struct Binding {
@@ -179,7 +174,7 @@ struct SpineDefaultGraphExecutor::Impl {
             record->constant  = record->constant || data != nullptr;
             if (data) {
                 SPINE_EXPECT(data->size() == record->Bytes(), "Default constant payload size mismatch");
-                SPINE_EXPECT(!record->prepared || record->view.base == data->data(),
+                SPINE_EXPECT(!record->prepared || record->view.data == data->data(),
                               "Default initializer storage changed after preparation");
             }
         };
@@ -193,7 +188,7 @@ struct SpineDefaultGraphExecutor::Impl {
                     for (auto value : prepared.results()) {
                         const auto type = value.type().dyn_cast<pir::DenseTensorType>();
                         update(value, TensorLayout(common::vectorize<int64_t>(type.dims()),
-                                                   frontend::PirTypeToSpineDType(type.dtype())));
+                                                   frontend::PirTypeToDType(type.dtype())));
                         Record(value).constant = true;
                     }
                 }
@@ -205,14 +200,14 @@ struct SpineDefaultGraphExecutor::Impl {
         for (const auto & binding : inputs) {
             auto & record    = Record(binding.first);
             record.input     = true;
-            record.view.base = nullptr;
+            record.view.data = nullptr;
         }
     }
 
     std::unique_ptr<OperatorItem> CreateItem(pir::Operation & operation) {
-        auto                       item = OperatorManager::CreateOperator(&operation, IRHandleType::kPirOperation);
-        std::vector<SpineMemref *> input_views, output_views;
-        std::vector<bool>          constants;
+        auto                    item = OperatorManager::CreateOperator(&operation, IRHandleType::kPirOperation);
+        std::vector<DLTensor *> input_views, output_views;
+        std::vector<bool>       constants;
         for (uint32_t i = 0; i < operation.num_operands(); ++i) {
             const auto value = operation.operand_source(i);
             input_views.push_back(value ? &Record(value).view : nullptr);
@@ -253,9 +248,8 @@ struct SpineDefaultGraphExecutor::Impl {
             }
             SPINE_EXPECT(record->constant && data->size() == record->Bytes(),
                          "Default initializer payload size mismatch");
-            record->view.base = const_cast<uint8_t *>(data->data());
-            record->RefreshView();
-            record->prepared = true;
+            record->view.data = const_cast<uint8_t *>(data->data());
+            record->prepared  = true;
         }
     }
 
@@ -340,9 +334,8 @@ struct SpineDefaultGraphExecutor::Impl {
                 auto & yield = init.body()->back();
                 for (uint32_t i = 0; i < operation.num_results(); ++i) {
                     auto & record    = Record(operation.result(i));
-                    record.view.base = Record(yield.operand_source(i)).view.base;
-                    record.RefreshView();
-                    record.prepared = true;
+                    record.view.data = Record(yield.operand_source(i)).view.data;
+                    record.prepared  = true;
                 }
             }
         }
@@ -380,15 +373,15 @@ struct SpineDefaultGraphExecutor::Impl {
         runtime_memory.Plan(planned);
         BindAliases(internal_aliases);
         for (const auto & binding : internal_aliases) {
-            binding.member->layout.ValidateBase(binding.member->view.base);
+            binding.member->layout.ValidateBase(binding.member->view.data);
         }
     }
 
     static void BindAliases(const std::vector<Binding> & bindings) {
         for (const auto & binding : bindings) {
-            binding.member->view.base = binding.member->layout.span == 0 ?
+            binding.member->view.data = binding.member->layout.span == 0 ?
                                             nullptr :
-                                            static_cast<uint8_t *>(binding.owner->view.base) + binding.offset;
+                                            static_cast<uint8_t *>(binding.owner->view.data) + binding.offset;
         }
     }
 };
@@ -497,7 +490,7 @@ void SpineDefaultGraphExecutor::CompileProgram() {
     for (size_t i = 0; i < next->imported.inputs.size(); ++i) {
         const auto & name  = next->imported.input_names.at(i);
         auto &       input = Input(name);
-        SPINE_EXPECT(input.present, "Default missing runtime input {}", name);
+        SPINE_EXPECT(input.IsPresent(), "Default missing runtime input {}", name);
         next->inputs.emplace_back(next->imported.inputs[i], &input);
     }
     impl_ = std::move(next);
@@ -508,11 +501,10 @@ void SpineDefaultGraphExecutor::ReCompile() {
     impl_->ready   = false;
     auto * context = impl_->imported.program->module_op().ir_context();
     for (const auto & binding : impl_->inputs) {
-        const auto & info  = binding.second->tensor_info;
-        const auto   shape = binding.second->IsScalar() ? SpineDims{} : info.shape;
+        const auto & info  = binding.second->Info();
         auto         value = binding.first;
-        value.set_type(pir::DenseTensorType::get(context, frontend::SpineDTypeToPirType(info.data_type, context),
-                                                 common::make_ddim(shape)));
+        value.set_type(pir::DenseTensorType::get(context, frontend::DTypeToPirType(info.dtype, context),
+                                                 common::make_ddim(info.shape)));
     }
     frontend::FrontendOptimizer::InferShape(impl_->imported.program.get());
     impl_->UpdateRecords();
@@ -528,7 +520,7 @@ void SpineDefaultGraphExecutor::ReCompile() {
         memory.Reset(SpineTensorInfo(record.view.dtype, record.layout.shape));
         if (!record.constant && !record.input && !record.external_output) {
             record.external_output = &memory;
-            record.view.base       = nullptr;
+            record.view.data       = nullptr;
         }
         impl_->outputs.emplace_back(value, &memory);
     }
@@ -564,9 +556,8 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
                  "Default worker count changed without redispatch");
     for (const auto & binding : impl_->inputs) {
         auto &       record = impl_->Record(binding.first);
-        const auto & info   = binding.second->tensor_info;
-        const auto   shape  = binding.second->IsScalar() ? SpineDims{} : info.shape;
-        SPINE_EXPECT(shape == record.layout.shape && info.data_type == record.view.dtype,
+        const auto & info   = binding.second->Info();
+        SPINE_EXPECT(info.shape == record.layout.shape && info.dtype == record.view.dtype,
                      "Default input metadata changed without redispatch");
         auto * data = binding.second->GetBufferRaw();
         SPINE_EXPECT(record.Bytes() == 0 || (data && binding.second->GetBufferRawSize() >= record.Bytes()),
@@ -575,7 +566,7 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
         SPINE_EXPECT(!impl_->runtime_memory.Overlaps(data, record.layout.span) &&
                          !impl_->persistent_memory.Overlaps(data, record.layout.span),
                      "Default input overlaps executor-owned storage");
-        record.view.base = data;
+        record.view.data = data;
     }
     for (const auto & binding : impl_->outputs) {
         auto & record = impl_->Record(binding.first);
@@ -584,16 +575,15 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
                      "Default output is unbound or undersized");
         SPINE_EXPECT(record.external_output == binding.second,
                      "Default output must have a distinct materialized SSA value");
-        const auto & info  = binding.second->tensor_info;
-        const auto   shape = binding.second->IsScalar() ? SpineDims{} : info.shape;
-        SPINE_EXPECT(shape == record.layout.shape && info.data_type == record.view.dtype,
+        const auto & info = binding.second->Info();
+        SPINE_EXPECT(info.shape == record.layout.shape && info.dtype == record.view.dtype,
                      "Default output metadata changed without redispatch");
         auto * data = binding.second->GetBufferRaw();
         record.layout.ValidateBase(data);
         SPINE_EXPECT(!impl_->runtime_memory.Overlaps(data, record.layout.span) &&
                          !impl_->persistent_memory.Overlaps(data, record.layout.span),
                      "Default output overlaps executor-owned storage");
-        record.view.base = data;
+        record.view.data = data;
     }
     // Preserve exact aliases of the same original output value. Explicit copy
     // results have distinct SSA identities, so overlap checks use provenance.
@@ -613,11 +603,11 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
                          "Default output destinations overlap");
         }
         for (const auto * other : impl_->readonly_boundaries) {
-            if (destination == other->view.base && &impl_->Record(impl_->output_sources[i]) == other &&
+            if (destination == other->view.data && &impl_->Record(impl_->output_sources[i]) == other &&
                 record.layout.SameMapping(other->layout, record.view.dtype)) {
                 continue;
             }
-            SPINE_EXPECT(!LayoutsOverlap(destination, record.layout.span, other->view.base, other->layout.span),
+            SPINE_EXPECT(!LayoutsOverlap(destination, record.layout.span, other->view.data, other->layout.span),
                          "Default output overlaps another live boundary or constant");
         }
     }

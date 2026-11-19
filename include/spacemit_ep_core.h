@@ -2,10 +2,37 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Public core memory and tensor vocabulary shared by plugins, generated code
-// and standalone consumers. This header has no EP, ORT, kernel or EPC dependency.
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <dlpack/dlpack.h>
+
+// Borrowed tensor metadata shared by plugins and EPC. The producer owns name,
+// shape, and strides. Treat those arrays as read-only and copy mem before
+// setting data for a call. A metadata-only descriptor has null data.
+typedef struct SpineTensorDesc {
+    const char * name;
+    size_t       bytes;      // Logical element count times dtype width.
+    size_t       alignment;  // Minimum buffer alignment in bytes.
+    DLTensor     mem;
+#ifdef __cplusplus
+    const void * Data() const noexcept { return mem.data; }
+
+    void * Data() noexcept { return mem.data; }
+
+    const int64_t * Shape() const noexcept { return mem.shape; }
+
+    int32_t Rank() const noexcept { return mem.ndim; }
+
+    DLDataType DataType() const noexcept { return mem.dtype; }
+
+    size_t ElementCount() const;
+
+    size_t ByteSize() const noexcept { return bytes; }
+#endif
+} SpineTensorDesc;
+
+#ifdef __cplusplus
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -14,74 +41,132 @@
 #include <type_traits>
 #include <vector>
 
+// DLPack declares DLDataType in the global namespace.
+inline constexpr bool operator==(DLDataType lhs, DLDataType rhs) noexcept {
+    return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
+}
+
+inline constexpr bool operator!=(DLDataType lhs, DLDataType rhs) noexcept {
+    return !(lhs == rhs);
+}
+
 namespace spacemit::core {
 
-// Numeric values are frozen: they travel through the shared ABI's memory_type
-// field, so they must not be renumbered.
-enum class SpineMemoryType : int64_t {
-    Default = 0,
-    MMZ     = 2,
-};
+using ::SpineTensorDesc;
+static_assert(std::is_standard_layout_v<SpineTensorDesc>);
+static_assert(std::is_trivially_copyable_v<SpineTensorDesc>);
 
-// Every pointer `Alloc` returns is aligned to at least this many bytes. It is
-// stated by the header that promises it; the cache line is the value because the
-// kernels address these buffers as cache-line blocks.
-inline constexpr size_t kSpineMemoryAlignment = 64;
+namespace dtype {
+inline constexpr DLDataType kUndefined{};
+inline constexpr DLDataType kFloat16{ kDLFloat, 16, 1 };
+inline constexpr DLDataType kFloat32{ kDLFloat, 32, 1 };
+inline constexpr DLDataType kFloat64{ kDLFloat, 64, 1 };
+inline constexpr DLDataType kBFloat16{ kDLBfloat, 16, 1 };
+inline constexpr DLDataType kInt8{ kDLInt, 8, 1 };
+inline constexpr DLDataType kInt16{ kDLInt, 16, 1 };
+inline constexpr DLDataType kInt32{ kDLInt, 32, 1 };
+inline constexpr DLDataType kInt64{ kDLInt, 64, 1 };
+inline constexpr DLDataType kUInt8{ kDLUInt, 8, 1 };
+inline constexpr DLDataType kUInt16{ kDLUInt, 16, 1 };
+inline constexpr DLDataType kUInt32{ kDLUInt, 32, 1 };
+inline constexpr DLDataType kUInt64{ kDLUInt, 64, 1 };
+inline constexpr DLDataType kBool{ kDLBool, 8, 1 };
+inline constexpr DLDataType kComplex64{ kDLComplex, 64, 1 };
+inline constexpr DLDataType kComplex128{ kDLComplex, 128, 1 };
+inline constexpr DLDataType kFloat8E5M2{ kDLFloat8_e5m2, 8, 1 };
+inline constexpr DLDataType kFloat8E4M3{ kDLFloat8_e4m3, 8, 1 };
+}  // namespace dtype
 
-// The uniform allocation entry point.
-//
-//   memory_type 0 (Default) -> the general pool; cache-line aligned
-//   memory_type 2 (MMZ)     -> the MMZ pool
-//   size_bytes <= 0 or an unknown memory_type -> nullptr.
-//
-// Failure is reported by returning nullptr -- never by throwing and never by
-// aborting -- because the generated unit calls these from inside noexcept ABI
-// hooks, where a throw becomes std::terminate. Callers must treat nullptr as
-// fatal for their own operation.
-void * Alloc(int64_t size_bytes, int64_t memory_type = 0) noexcept;
+inline constexpr uint32_t DTypeKey(DLDataType type) noexcept {
+    return uint32_t(type.code) | (uint32_t(type.bits) << 8) | (uint32_t(type.lanes) << 16);
+}
 
-// `buffer` may be null, in which case this does nothing.
-void Free(void * buffer, int64_t memory_type = 0) noexcept;
+inline constexpr DLDataType DTypeFromKey(uint32_t key) noexcept {
+    return { static_cast<uint8_t>(key), static_cast<uint8_t>(key >> 8), static_cast<uint16_t>(key >> 16) };
+}
 
-// Numeric values are part of the C++ ABI shared with the EmitC-generated
-// source: append only, never renumber. kInt8 carries the int8 activation
-// transport (pd_op.permute_expand_single_axis); the conv families keep their
-// own kernel ABI and do not appear here.
-//
-// 4..8 were appended for the graph-boundary descriptors of the EPC model format
-// (spacemit_epc_runtime.h) and nothing else. The vocabulary here is NOT a
-// statement of kernel capability: the whole-operator IR accepts only
-// kFloat16 / kFloat32 / kInt8 (operator_call.cc), and each individual operator
-// narrows that further. Appending a value widens the descriptor vocabulary, not
-// what any kernel can execute.
-enum class SpineDType : uint32_t {
-    kUndefined  = 0,
-    kFloat16    = 1,
-    kFloat32    = 2,
-    kInt8       = 3,
-    kUInt8      = 4,
-    kInt16      = 5,
-    kInt32      = 6,
-    kInt64      = 7,
-    kFloat64    = 8,
-    // Additional plugin vocabulary. Values do not imply backend support.
-    kUInt16     = 9,
-    kString     = 10,
-    kBool       = 11,
-    kUInt32     = 12,
-    kUInt64     = 13,
-    kComplex64  = 14,
-    kComplex128 = 15,
-    kBFloat16   = 16,
-    kFloat8E5M2 = 17,
-    kFloat8E4M3 = 18,
-    kInt4       = 19,
-    kUInt4      = 20,
-};
+// Only the listed scalar, byte-addressable triplets have a supported width.
+inline constexpr size_t DTypeByteSize(DLDataType type) noexcept {
+    switch (DTypeKey(type)) {
+        case DTypeKey(dtype::kInt8):
+        case DTypeKey(dtype::kUInt8):
+        case DTypeKey(dtype::kBool):
+        case DTypeKey(dtype::kFloat8E5M2):
+        case DTypeKey(dtype::kFloat8E4M3):
+        case DTypeKey(dtype::kFloat16):
+        case DTypeKey(dtype::kBFloat16):
+        case DTypeKey(dtype::kInt16):
+        case DTypeKey(dtype::kUInt16):
+        case DTypeKey(dtype::kFloat32):
+        case DTypeKey(dtype::kInt32):
+        case DTypeKey(dtype::kUInt32):
+        case DTypeKey(dtype::kFloat64):
+        case DTypeKey(dtype::kInt64):
+        case DTypeKey(dtype::kUInt64):
+        case DTypeKey(dtype::kComplex64):
+        case DTypeKey(dtype::kComplex128):
+            return type.bits / 8;
+        default:
+            return 0;
+    }
+}
+
+inline std::string DTypeName(DLDataType type) {
+    switch (DTypeKey(type)) {
+        case DTypeKey(dtype::kUndefined):
+            return "undef";
+        case DTypeKey(dtype::kFloat16):
+            return "f16";
+        case DTypeKey(dtype::kFloat32):
+            return "f32";
+        case DTypeKey(dtype::kFloat64):
+            return "f64";
+        case DTypeKey(dtype::kInt8):
+            return "s8";
+        case DTypeKey(dtype::kUInt8):
+            return "u8";
+        case DTypeKey(dtype::kInt16):
+            return "s16";
+        case DTypeKey(dtype::kUInt16):
+            return "u16";
+        case DTypeKey(dtype::kInt32):
+            return "s32";
+        case DTypeKey(dtype::kUInt32):
+            return "u32";
+        case DTypeKey(dtype::kInt64):
+            return "s64";
+        case DTypeKey(dtype::kUInt64):
+            return "u64";
+        case DTypeKey(dtype::kBool):
+            return "bool";
+        case DTypeKey(dtype::kComplex64):
+            return "c64";
+        case DTypeKey(dtype::kComplex128):
+            return "c128";
+        case DTypeKey(dtype::kBFloat16):
+            return "bf16";
+        case DTypeKey(dtype::kFloat8E5M2):
+            return "f8_e5m2";
+        case DTypeKey(dtype::kFloat8E4M3):
+            return "f8_e4m3";
+        default:
+            return "(" + std::to_string(type.code) + "," + std::to_string(type.bits) + "," +
+                   std::to_string(type.lanes) + ")";
+    }
+}
+
+inline int64_t DTypeBytes(DLDataType type) {
+    const auto bytes = DTypeByteSize(type);
+    if (bytes == 0) {
+        throw std::invalid_argument("Unsupported data type " + DTypeName(type));
+    }
+    return static_cast<int64_t>(bytes);
+}
 
 using SpineDims                           = std::vector<int64_t>;
 inline constexpr int64_t kSpineDynamicDim = std::numeric_limits<int64_t>::min();
 
+// Unchecked product for shape arithmetic. Use TensorElementCount for storage.
 inline int64_t ShapeSize(SpineDims::const_iterator start, SpineDims::const_iterator end) {
     return std::accumulate(start, end, int64_t{ 1 }, std::multiplies<int64_t>());
 }
@@ -90,112 +175,98 @@ inline int64_t ShapeSize(const SpineDims & shape) {
     return ShapeSize(shape.begin(), shape.end());
 }
 
-// Whole bytes per element. Packed, variable-width and unknown types return zero;
-// naming a dtype does not imply that a backend can execute it.
-inline constexpr size_t SpineDTypeByteSize(SpineDType type) noexcept {
-    switch (type) {
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
-        case SpineDType::kBool:
-        case SpineDType::kFloat8E5M2:
-        case SpineDType::kFloat8E4M3:
-            return 1;
-        case SpineDType::kFloat16:
-        case SpineDType::kBFloat16:
-        case SpineDType::kInt16:
-        case SpineDType::kUInt16:
-            return 2;
-        case SpineDType::kFloat32:
-        case SpineDType::kInt32:
-        case SpineDType::kUInt32:
-            return 4;
-        case SpineDType::kFloat64:
-        case SpineDType::kInt64:
-        case SpineDType::kUInt64:
-        case SpineDType::kComplex64:
-            return 8;
-        case SpineDType::kComplex128:
-            return 16;
-        default:
-            return 0;
+// Counts concrete elements. Rank zero is a scalar and a zero extent makes the
+// tensor empty. All extents must be resolved, including those of an empty tensor.
+inline size_t TensorElementCount(size_t rank, const int64_t * shape) {
+    if (rank && !shape) {
+        throw std::invalid_argument("Missing tensor shape");
     }
+    bool empty = false;
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (shape[axis] < 0) {
+            throw std::invalid_argument("Negative tensor extent");
+        }
+        empty |= shape[axis] == 0;
+    }
+    if (empty) {
+        return 0;
+    }
+    size_t count = 1;
+    for (size_t axis = 0; axis < rank; ++axis) {
+        const auto extent = static_cast<uint64_t>(shape[axis]);
+        if (extent > SIZE_MAX / count) {
+            throw std::overflow_error("Tensor element count overflows");
+        }
+        count *= static_cast<size_t>(extent);
+    }
+    return count;
 }
 
-// Strict sizing for tensor storage and pointer arithmetic.
-inline int64_t SpineDTypeToBytes(SpineDType type) {
-    const auto bytes = SpineDTypeByteSize(type);
-    if (bytes == 0) {
-        throw std::runtime_error("Unsupported data type");
-    }
-    return static_cast<int64_t>(bytes);
+inline bool IsHostTensor(const DLTensor & tensor) noexcept {
+    return tensor.device.device_type == kDLCPU && tensor.device.device_id == 0 && tensor.byte_offset == 0;
 }
 
-inline std::string SpineDTypeToString(SpineDType type) {
-    switch (type) {
-        case SpineDType::kUndefined:
-            return "undef";
-        case SpineDType::kFloat16:
-            return "f16";
-        case SpineDType::kFloat32:
-            return "f32";
-        case SpineDType::kFloat64:
-            return "f64";
-        case SpineDType::kInt8:
-            return "s8";
-        case SpineDType::kUInt8:
-            return "u8";
-        case SpineDType::kInt16:
-            return "s16";
-        case SpineDType::kUInt16:
-            return "u16";
-        case SpineDType::kInt32:
-            return "s32";
-        case SpineDType::kUInt32:
-            return "u32";
-        case SpineDType::kInt64:
-            return "s64";
-        case SpineDType::kUInt64:
-            return "u64";
-        case SpineDType::kString:
-            return "string";
-        case SpineDType::kBool:
-            return "bool";
-        case SpineDType::kComplex64:
-            return "c64";
-        case SpineDType::kComplex128:
-            return "c128";
-        case SpineDType::kBFloat16:
-            return "bf16";
-        case SpineDType::kFloat8E5M2:
-            return "f8_e5m2";
-        case SpineDType::kFloat8E4M3:
-            return "f8_e4m3";
-        case SpineDType::kInt4:
-            return "s4";
-        case SpineDType::kUInt4:
-            return "u4";
-        default:
-            throw std::runtime_error("Unsupported data type");
+// Builds a CPU view whose data points to logical element zero when bound.
+// Shape and element strides are borrowed read-only. Null strides denote compact
+// row-major storage. A scalar has no shape or stride array.
+inline DLTensor MakeTensor(void *          data,
+                           DLDataType      dtype,
+                           size_t          rank,
+                           const int64_t * shape,
+                           const int64_t * strides = nullptr) {
+    if (rank > INT32_MAX || (rank && !shape)) {
+        throw std::invalid_argument("Invalid tensor rank or missing shape");
     }
+    return {
+        data,
+        { kDLCPU, 0 },
+        static_cast<int32_t>(rank),
+        dtype,
+        rank ? const_cast<int64_t *>(shape) : nullptr,
+        rank ? const_cast<int64_t *>(strides) : nullptr,
+        0
+    };
 }
 
-// Borrowed metadata lives until the synchronous operator call returns.
-// base addresses logical index zero (the view offset is already applied).
-// Strides are signed bytes, including negative and input broadcast strides.
-// The caller guarantees reachable storage and representable pointer offsets;
-// output element byte ranges neither overlap each other nor any input.
-// A rank-zero scalar can use null shape/strides. reserved must be zero.
-struct SpineMemref {
-    void *          base;
-    const int64_t * shape;
-    const int64_t * strides;
-    int64_t         rank;
-    SpineDType      dtype;
-    uint32_t        reserved = 0;
+// Both conversions take a positive width in bytes, obtained from the dtype.
+inline int64_t StrideInElements(int64_t bytes, int64_t width) {
+    if (bytes % width != 0) {
+        throw std::invalid_argument("Tensor byte stride is not a whole number of elements");
+    }
+    return bytes / width;
+}
+
+inline int64_t StrideInBytes(int64_t elements, int64_t width) {
+    if (elements < INT64_MIN / width || elements > INT64_MAX / width) {
+        throw std::overflow_error("Tensor stride overflows bytes");
+    }
+    return elements * width;
+}
+
+// These values cross the generated runtime ABI in its memory_type field.
+enum class SpineMemoryType : int64_t {
+    Default = 0,
+    MMZ     = 2,
 };
 
-static_assert(std::is_standard_layout_v<SpineMemref>);
-static_assert(std::is_trivially_copyable_v<SpineMemref>);
-static_assert(sizeof(SpineDType) == sizeof(uint32_t));
+inline constexpr size_t kSpineMemoryAlignment = 64;
+
+// Allocates from the selected pool with at least kSpineMemoryAlignment.
+// Returns nullptr on failure, including nonpositive size and unknown memory_type.
+void * Alloc(int64_t size_bytes, int64_t memory_type = 0) noexcept;
+
+// Releases a buffer using the same memory type as Alloc. Accepts nullptr.
+void Free(void * buffer, int64_t memory_type = 0) noexcept;
 
 }  // namespace spacemit::core
+
+inline size_t SpineTensorDesc::ElementCount() const {
+    if (mem.dtype == spacemit::core::dtype::kUndefined) {
+        return 0;
+    }
+    if (mem.ndim < 0) {
+        throw std::invalid_argument("Invalid tensor rank");
+    }
+    return spacemit::core::TensorElementCount(static_cast<size_t>(mem.ndim), mem.shape);
+}
+#endif  // __cplusplus

@@ -14,10 +14,10 @@ namespace sk = mlir::speir::spekernel;
 namespace {
 class SpineUnaryDispatch final : public ComputeDispatch {
   public:
-    SpineUnaryDispatch(const OperatorItem &            item,
-                       const std::vector<TensorSpec> & inputs,
-                       const TensorSpec &              output,
-                       const NativeKernelOptions &     options) :
+    SpineUnaryDispatch(const OperatorItem &                 item,
+                       const std::vector<SpineTensorInfo> & inputs,
+                       const SpineTensorInfo &              output,
+                       const NativeKernelOptions &          options) :
         kind_(item.OpType()),
         arch_(options.arch) {
         ValidateMetadata(item, inputs, output);
@@ -29,10 +29,10 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         constant_max_ = max_input_ && item.IsConstantInput(2);
         dtype_        = inputs[0].dtype;
         if (constant_min_) {
-            config_.parameters.Clip.minimum = ReadBound(item.GetInput(1).base);
+            config_.parameters.Clip.minimum = ReadBound(item.GetInput(1).data);
         }
         if (constant_max_) {
-            config_.parameters.Clip.maximum = ReadBound(item.GetInput(2).base);
+            config_.parameters.Clip.maximum = ReadBound(item.GetInput(2).data);
         }
         if (clip_ && !(min_input_ && !constant_min_) && !(max_input_ && !constant_max_)) {
             detail::NormalizeClipBounds(config_);
@@ -41,16 +41,16 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("Default floating unary kernel unavailable: {}", kind_);
         }
-        bytes_ = core::SpineDTypeToBytes(dtype_);
+        bytes_ = core::DTypeBytes(dtype_);
         ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "unary"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateMetadata(item, inputs, output);
         if (item.OpType() != kind_ || options.arch != arch_ || inputs[0].dtype != dtype_ ||
@@ -66,12 +66,12 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         workers_ = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         void * output = detail::BufferData(outputs[0]);
@@ -107,9 +107,9 @@ class SpineUnaryDispatch final : public ComputeDispatch {
     }
 
   private:
-    void ValidateMetadata(const OperatorItem &            item,
-                          const std::vector<TensorSpec> & inputs,
-                          const TensorSpec &              output) const {
+    void ValidateMetadata(const OperatorItem &                 item,
+                          const std::vector<SpineTensorInfo> & inputs,
+                          const SpineTensorInfo &              output) const {
         if (inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype || inputs[0].shape != output.shape) {
             SPINE_THROW_INVALID_ARGUMENT("Default unary output metadata mismatch");
         }
@@ -129,7 +129,7 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         if (!data) {
             SPINE_THROW_INVALID_ARGUMENT("missing Clip bound binding");
         }
-        if (dtype_ == core::SpineDType::kFloat32) {
+        if (dtype_ == core::dtype::kFloat32) {
             return *static_cast<const float *>(data);
         }
         return static_cast<float>(*static_cast<const _spe_fp16_ *>(data));
@@ -141,17 +141,17 @@ class SpineUnaryDispatch final : public ComputeDispatch {
     const uint64_t              arch_;
     sk::spe_unary_config        config_{};
     detail::Unary2DFunction     function_{ nullptr };
-    core::SpineDType            dtype_{ core::SpineDType::kFloat32 };
+    DLDataType                  dtype_{ core::dtype::kFloat32 };
     int64_t                     bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
     bool                        clip_{ false }, min_input_{ false }, max_input_{ false };
     bool                        constant_min_{ false }, constant_max_{ false };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &            item,
-                                                     const std::vector<TensorSpec> & inputs,
-                                                     const TensorSpec &              output,
-                                                     const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &                 item,
+                                                     const std::vector<SpineTensorInfo> & inputs,
+                                                     const SpineTensorInfo &              output,
+                                                     const NativeKernelOptions &          options) {
     return std::make_unique<SpineUnaryDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

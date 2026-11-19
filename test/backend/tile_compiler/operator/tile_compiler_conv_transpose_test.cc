@@ -37,8 +37,8 @@ const TransposeGeometryCase kTransposeGeometryCases[] = {
 };
 
 void CheckConvTranspose(const ConvTransposeSpec & spec, ModelPrecision precision, bool rebind_bias = false) {
-    const auto dtype = precision == ModelPrecision::kF16 ? ::spacemit::core::SpineDType::kFloat16 :
-                                                           ::spacemit::core::SpineDType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const auto ic = spec.groups * spec.input_channels_per_group, oc = spec.groups * spec.output_channels_per_group;
     auto input_bytes  = test_helpers::PatternBuffer(spec.batch * spec.height * spec.width * ic, dtype, -0.5f, 0.5f);
     auto weight_bytes = test_helpers::PatternBuffer(
@@ -151,8 +151,8 @@ TEST(TileCompilerConvTransposeQuantizationTest, PreparedWeightsPreserveQdqAndRun
         codes[i]     = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
         weights[i]   = (static_cast<int>(codes[i]) - zero_points[c]) * scales[c];
     }
-    auto       bias_bytes = test_helpers::PatternBuffer(oc, ::spacemit::core::SpineDType::kFloat32, -0.0625f, 0.1875f);
-    const auto bias       = test_helpers::BufferToFloat(bias_bytes, ::spacemit::core::SpineDType::kFloat32);
+    auto       bias_bytes = test_helpers::PatternBuffer(oc, ::spacemit::core::dtype::kFloat32, -0.0625f, 0.1875f);
+    const auto bias       = test_helpers::BufferToFloat(bias_bytes, ::spacemit::core::dtype::kFloat32);
     test_helpers::InitializerData constants{
         { "w_q",       encode(codes)                              },
         { "w_scale",   encode(scales)                             },
@@ -164,7 +164,7 @@ TEST(TileCompilerConvTransposeQuantizationTest, PreparedWeightsPreserveQdqAndRun
         { "bias",      bias_bytes                                 }
     };
     const auto         initial = test_helpers::PatternBuffer(spec.batch * spec.height * spec.width * ic,
-                                                             ::spacemit::core::SpineDType::kFloat32, -0.9375f, 1.0625f);
+                                                             ::spacemit::core::dtype::kFloat32, -0.9375f, 1.0625f);
     std::vector<float> first_output;
     for (const int threads : { 1, 4 }) {
         SCOPED_TRACE(threads);
@@ -176,10 +176,9 @@ TEST(TileCompilerConvTransposeQuantizationTest, PreparedWeightsPreserveQdqAndRun
         });
         ASSERT_TRUE(runner.IsSingleCinnRegion());
         for (const size_t phase : { 0U, 7U }) {
-            auto input_bytes =
-                test_helpers::PatternBuffer(spec.batch * spec.height * spec.width * ic,
-                                            ::spacemit::core::SpineDType::kFloat32, -0.9375f, 1.0625f, phase);
-            auto input = test_helpers::BufferToFloat(input_bytes, ::spacemit::core::SpineDType::kFloat32);
+            auto input_bytes = test_helpers::PatternBuffer(spec.batch * spec.height * spec.width * ic,
+                                                           ::spacemit::core::dtype::kFloat32, -0.9375f, 1.0625f, phase);
+            auto input       = test_helpers::BufferToFloat(input_bytes, ::spacemit::core::dtype::kFloat32);
             for (auto & value : input) {
                 value = (static_cast<int>(test_helpers::ReferenceQuantizeNormalized(value / input_scale, input_zp)) -
                          input_zp) *

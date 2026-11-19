@@ -6,24 +6,23 @@
 
 namespace spacemit::operator_impl {
 namespace {
-using core::SpineDType;
 
 class SpineDequantizeDispatch final : public ComputeDispatch {
   public:
-    SpineDequantizeDispatch(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output,
-                            const NativeKernelOptions &     options) :
+    SpineDequantizeDispatch(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output,
+                            const NativeKernelOptions &          options) :
         encoding_(item,
                   inputs,
                   output,
                   options,
-                  inputs.empty() ? SpineDType::kInt8 : inputs[0].dtype,
+                  inputs.empty() ? core::dtype::kInt8 : inputs[0].dtype,
                   "pd_op.dequantize_linear") {
         const auto integer = encoding_.IntegerType();
-        if ((integer != SpineDType::kInt8 && integer != SpineDType::kUInt8 && integer != SpineDType::kInt16 &&
-             integer != SpineDType::kInt32) ||
-            (output.dtype != SpineDType::kFloat32 && output.dtype != SpineDType::kFloat16)) {
+        if ((integer != core::dtype::kInt8 && integer != core::dtype::kUInt8 && integer != core::dtype::kInt16 &&
+             integer != core::dtype::kInt32) ||
+            (output.dtype != core::dtype::kFloat32 && output.dtype != core::dtype::kFloat16)) {
             SPINE_THROW_INVALID_ARGUMENT("unsupported Dequantize data dtype");
         }
         kernel_ = detail::SelectDequantize2D(options.arch, integer, output.dtype);
@@ -35,19 +34,19 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "dequantize"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         encoding_.Schedule(item, inputs, output, options);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, encoding_.Workers());
@@ -76,10 +75,10 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateDequantizeDispatch(const OperatorItem &            item,
-                                                          const std::vector<TensorSpec> & inputs,
-                                                          const TensorSpec &              output,
-                                                          const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateDequantizeDispatch(const OperatorItem &                 item,
+                                                          const std::vector<SpineTensorInfo> & inputs,
+                                                          const SpineTensorInfo &              output,
+                                                          const NativeKernelOptions &          options) {
     return std::make_unique<SpineDequantizeDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

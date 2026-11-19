@@ -50,12 +50,9 @@
 #include <thread>
 #include <vector>
 
-#include "spacemit_epc_runtime.h"
+#include "spacemit_epc.h"
 
 namespace {
-
-using spacemit::core::SpineDType;
-using spacemit::core::SpineMemref;
 
 void PrintUsage(const char * program) {
     std::printf(
@@ -80,64 +77,13 @@ void PrintUsage(const char * program) {
         program);
 }
 
-size_t ElementSize(SpineDType dtype) {
-    switch (dtype) {
-        case SpineDType::kFloat16:
-        case SpineDType::kInt16:
-            return 2;
-        case SpineDType::kFloat64:
-        case SpineDType::kInt64:
-            return 8;
-        case SpineDType::kFloat32:
-        case SpineDType::kInt32:
-            return 4;
-        case SpineDType::kInt8:
-        case SpineDType::kUInt8:
-            return 1;
-    }
-    return 0;
-}
-
-const char * DTypeName(SpineDType dtype) {
-    switch (dtype) {
-        case SpineDType::kFloat16:
-            return "f16";
-        case SpineDType::kFloat32:
-            return "f32";
-        case SpineDType::kFloat64:
-            return "f64";
-        case SpineDType::kInt8:
-            return "i8";
-        case SpineDType::kUInt8:
-            return "u8";
-        case SpineDType::kInt16:
-            return "i16";
-        case SpineDType::kInt32:
-            return "i32";
-        case SpineDType::kInt64:
-            return "i64";
-    }
-    return "?";
-}
-
-int64_t Numel(const std::vector<int64_t> & shape) {
-    int64_t elements = 1;
-    for (const int64_t dim : shape) {
-        elements *= dim;
-    }
-    return elements;
-}
-
-size_t BytesOf(const spacemit::epc::SpineTensorDesc & desc) {
-    return static_cast<size_t>(Numel(desc.shape)) * ElementSize(desc.dtype);
-}
-
-std::string Describe(const spacemit::epc::SpineTensorDesc & desc) {
+std::string Describe(const spacemit::core::SpineTensorDesc & desc) {
     std::string shape;
-    for (size_t i = 0; i < desc.shape.size(); ++i) {
-        shape += (i == 0 ? "" : "x") + std::to_string(desc.shape[i]);
+    for (int32_t axis = 0; axis < desc.Rank(); ++axis) {
+        shape += (axis == 0 ? "" : "x") + std::to_string(desc.Shape()[axis]);
     }
-    return desc.name + " " + DTypeName(desc.dtype) + " [" + shape + "] " + std::to_string(desc.bytes) + " bytes";
+    return std::string(desc.name) + " " + spacemit::core::DTypeName(desc.DataType()) + " [" + shape + "] " +
+           std::to_string(desc.ByteSize()) + " bytes";
 }
 
 // One tensor's storage, allocated through the runtime's own allocator.
@@ -397,13 +343,10 @@ int main(int argc, char ** argv) {
     try {
         auto model = spacemit::epc::SpineModel::Load(bundle_dir, model_options);
 
-        std::string concurrency_reason;
-        const bool  concurrent = model->ConcurrencySupported(&concurrency_reason);
-        std::printf("target      %s\n", model->TargetSummary().c_str());
+        std::printf("target      %s\n", model->Info().c_str());
         std::printf("grid        %u\n", model->GridSize());
         std::printf("sites       %lld\n", static_cast<long long>(model->SiteCount()));
         std::printf("arena       %zu bytes per context\n", model->ForwardArenaBytes());
-        std::printf("concurrency %s (%s)\n", concurrent ? "supported" : "serialized", concurrency_reason.c_str());
         for (const auto & desc : model->Inputs()) {
             std::printf("input       %s\n", Describe(desc).c_str());
         }
@@ -417,7 +360,7 @@ int main(int argc, char ** argv) {
         std::vector<std::unique_ptr<AlignedBuffer>> input_storage;
         input_storage.reserve(model->Inputs().size());
         for (const auto & desc : model->Inputs()) {
-            input_storage.push_back(std::make_unique<AlignedBuffer>(BytesOf(desc)));
+            input_storage.push_back(std::make_unique<AlignedBuffer>(desc.ByteSize()));
             const auto file = input_files.find(desc.name);
             if (file == input_files.end()) {
                 FillDeterministic(input_storage.back()->data(), input_storage.back()->size());
@@ -435,7 +378,7 @@ int main(int argc, char ** argv) {
         for (auto & per_context : outputs) {
             per_context.reserve(model->Outputs().size());
             for (const auto & desc : model->Outputs()) {
-                per_context.push_back(std::make_unique<AlignedBuffer>(BytesOf(desc)));
+                per_context.push_back(std::make_unique<AlignedBuffer>(desc.ByteSize()));
             }
         }
 
@@ -456,19 +399,21 @@ int main(int argc, char ** argv) {
         auto                             run_one = [&](int index) {
             auto & context = *run_contexts[static_cast<size_t>(index)];
 
-            std::vector<SpineMemref> inputs;
+            std::vector<DLTensor> inputs;
             inputs.reserve(model->Inputs().size());
             for (size_t i = 0; i < model->Inputs().size(); ++i) {
-                inputs.push_back(model->Inputs()[i].View(input_storage[i]->data()));
+                inputs.push_back(model->Inputs()[i].mem);
+                inputs.back().data = input_storage[i]->data();
             }
-            std::vector<SpineMemref> memrefs;
-            memrefs.reserve(model->Outputs().size());
+            std::vector<DLTensor> output_views;
+            output_views.reserve(model->Outputs().size());
             for (size_t o = 0; o < model->Outputs().size(); ++o) {
-                memrefs.push_back(model->Outputs()[o].View(outputs[static_cast<size_t>(index)][o]->data()));
+                output_views.push_back(model->Outputs()[o].mem);
+                output_views.back().data = outputs[static_cast<size_t>(index)][o]->data();
             }
             const auto run_once = [&] {
-                context.Run(inputs.data(), static_cast<int64_t>(inputs.size()), memrefs.data(),
-                                                        static_cast<int64_t>(memrefs.size()));
+                context.Run(inputs.data(), static_cast<int64_t>(inputs.size()), output_views.data(),
+                            static_cast<int64_t>(output_views.size()));
             };
 
             // The first run on a fresh context pays for faulting in its arena
@@ -549,11 +494,11 @@ int main(int argc, char ** argv) {
             const auto * data   = outputs.front()[o]->data();
             const size_t bytes  = outputs.front()[o]->size();
             if (output_dir.empty()) {
-                std::printf("output      %s %zu bytes  checksum 0x%016llx (fnv1a64, not written)\n",
-                            output.name.c_str(), bytes, static_cast<unsigned long long>(Fnv1a64(data, bytes)));
+                std::printf("output      %s %zu bytes  checksum 0x%016llx (fnv1a64, not written)\n", output.name, bytes,
+                            static_cast<unsigned long long>(Fnv1a64(data, bytes)));
                 continue;
             }
-            const auto    path = (std::filesystem::path(output_dir) / (output.name + ".bin")).string();
+            const auto    path = (std::filesystem::path(output_dir) / (std::string(output.name) + ".bin")).string();
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
             if (!file) {
                 std::fprintf(stderr, "error: cannot write %s\n", path.c_str());

@@ -19,14 +19,13 @@ using detail::Add;
 using detail::Align;
 using detail::CeilDivide;
 using detail::Multiply;
-using D = core::SpineDType;
 
 class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
   public:
-    SpineConvExpandMmt4dDispatch(const OperatorItem &            item,
-                                 const std::vector<TensorSpec> & inputs,
-                                 const TensorSpec &              output,
-                                 const NativeKernelOptions &     options) :
+    SpineConvExpandMmt4dDispatch(const OperatorItem &                 item,
+                                 const std::vector<SpineTensorInfo> & inputs,
+                                 const SpineTensorInfo &              output,
+                                 const NativeKernelOptions &          options) :
         config_(detail::AlgorithmConfigForShape(item, inputs.at(0))),
         specs_(inputs),
         output_(output),
@@ -35,11 +34,11 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
         if (inputs.size() < 6 || !item.HasInput(0) || !item.HasInput(1)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm requires activation and packed weight");
         }
-        if (inputs[0].dtype != D::kInt8 || inputs[1].dtype != D::kInt8 || config_.perm_inner) {
+        if (inputs[0].dtype != core::dtype::kInt8 || inputs[1].dtype != core::dtype::kInt8 || config_.perm_inner) {
             SPINE_THROW_INVALID_ARGUMENT("expanded Conv MMT4D requires INT8 prepared operands");
         }
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb);
-        bytes_                        = core::SpineDTypeToBytes(inputs[0].dtype);
+        bytes_                        = core::DTypeBytes(inputs[0].dtype);
         const auto &             type = detail::PointwiseType(inputs[0].dtype);
         const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
         matrix_kernel_ = sk::get_spe_mmt4d_quantize_function(
@@ -62,10 +61,10 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return static_cast<size_t>(Multiply(worker_bytes_, options_.workers)); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto next_config = detail::AlgorithmConfigForShape(item, inputs.at(0));
         if (padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
@@ -195,12 +194,12 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
         schedule_.workspace_bytes = Multiply(worker_bytes_, options_.workers);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         if (worker_num != options_.workers) {
             SPINE_THROW_INVALID_ARGUMENT("algorithm worker count mismatch");
@@ -218,7 +217,7 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
         const bool tcm     = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
         auto * a = tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
         auto * b_tcm         = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        const auto out_bytes = core::SpineDTypeToBytes(output_.dtype);
+        const auto out_bytes = core::DTypeBytes(output_.dtype);
         for (int64_t g = range.group_begin; g < config_.groups; g += range.group_step) {
             auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
                                                                       scratch + schedule_.bias_offset;
@@ -296,14 +295,14 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout              input_layout_, output_layout_;
-    ConvKernelConfig          config_;
-    std::vector<TensorSpec>   specs_;
-    TensorSpec                output_;
-    NativeKernelOptions       options_;
-    detail::AlgorithmEpilogue epilogue_;
-    std::string               padding_algorithm_;
-    int64_t                   bytes_, ic_, oc_, icg_, n_, k_, m_, nc_, kc_, input_m_, output_m_;
+    TensorLayout                 input_layout_, output_layout_;
+    ConvKernelConfig             config_;
+    std::vector<SpineTensorInfo> specs_;
+    SpineTensorInfo              output_;
+    NativeKernelOptions          options_;
+    detail::AlgorithmEpilogue    epilogue_;
+    std::string                  padding_algorithm_;
+    int64_t                      bytes_, ic_, oc_, icg_, n_, k_, m_, nc_, kc_, input_m_, output_m_;
     int64_t               a_block_, b_block_, a_row_, b_row_, b_group_, worker_bytes_, stage_h_{ 0 }, stage_bytes_{ 0 };
     core::SpineDims       in_spatial_, out_spatial_;
     detail::DenseSchedule schedule_;
@@ -313,10 +312,10 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConvExpandMmt4dDispatch(const OperatorItem &            item,
-                                                               const std::vector<TensorSpec> & inputs,
-                                                               const TensorSpec &              output,
-                                                               const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateConvExpandMmt4dDispatch(const OperatorItem &                 item,
+                                                               const std::vector<SpineTensorInfo> & inputs,
+                                                               const SpineTensorInfo &              output,
+                                                               const NativeKernelOptions &          options) {
     return std::make_unique<SpineConvExpandMmt4dDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

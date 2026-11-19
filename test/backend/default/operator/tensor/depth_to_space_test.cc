@@ -22,7 +22,7 @@ TEST_P(OperatorDepthToSpace, PreservesBitsThroughDcrAndCrdChannelMapping) {
     }
     const auto input    = MakeBytePatternTensor(dtype, input_shape, 19);
     auto       expected = MakeBytePatternTensor(dtype, output_shape);
-    const auto bytes    = core::SpineDTypeToBytes(dtype);
+    const auto bytes    = core::DTypeBytes(dtype);
     for (int n = 0; n < 2; ++n) {
         for (int h = 0; h < 4; ++h) {
             for (int w = 0; w < 6; ++w) {
@@ -46,11 +46,14 @@ TEST_P(OperatorDepthToSpace, PreservesBitsThroughDcrAndCrdChannelMapping) {
     EXPECT_EQ(actual.at("y").bytes, expected.bytes);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    SourceGraphs,
-    OperatorDepthToSpace,
-    ::testing::Combine(::testing::Values(DType::kFloat32, DType::kFloat16, DType::kInt8, DType::kUInt8, DType::kInt32),
-                       ::testing::Values("DCR", "CRD"),
-                       ::testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(SourceGraphs,
+                         OperatorDepthToSpace,
+                         ::testing::Combine(::testing::Values(core::dtype::kFloat32,
+                                                              core::dtype::kFloat16,
+                                                              core::dtype::kInt8,
+                                                              core::dtype::kUInt8,
+                                                              core::dtype::kInt32),
+                                            ::testing::Values("DCR", "CRD"),
+                                            ::testing::Bool()));
 }  // namespace
 }  // namespace spacemit::test

@@ -8,13 +8,11 @@
 
 #include <onnx/onnx_pb.h>
 
-#include "framework/spine_tensor_info.h"
 #include "spacemit_ep_core.h"
 
 namespace spacemit::framework {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 using NodeAttributes = std::map<std::string, ONNX_NAMESPACE::AttributeProto>;
 
@@ -23,6 +21,63 @@ inline constexpr const char * kOnnxDomain           = "";
 inline constexpr const char * kOnnxDomainAlias      = "ai.onnx";
 inline constexpr const char * kMSDomain             = "com.microsoft";
 inline constexpr const char * kMSInternalNHWCDomain = "com.ms.internal.nhwc";
+
+// Owned graph and dispatch metadata. Shape may contain unresolved extents.
+// Strides count elements as in DLPack. An empty stride vector means compact.
+struct SpineTensorInfo {
+    SpineTensorInfo() = default;
+
+    SpineTensorInfo(DLDataType type, SpineDims dims, SpineDims strides = {}) :
+        dtype(type),
+        shape(std::move(dims)),
+        element_strides(std::move(strides)) {}
+
+    // Returns kSpineDynamicDim for an unresolved shape and zero for a missing record.
+    int64_t ElementCount() const;
+    // Logical bytes for resolved, typed metadata. Physical span belongs to its layout.
+    int64_t GetMemSize() const;
+
+    void Clear() {
+        dtype = core::dtype::kUndefined;
+        shape.clear();
+        element_strides.clear();
+    }
+
+    DLDataType dtype{ core::dtype::kUndefined };
+    SpineDims  shape;
+    SpineDims  element_strides;
+};
+
+// Owns compact graph I/O metadata and borrows payload. View() has a stable
+// address. Its borrowed shape array remains valid until Reset, Clear, or destruction.
+class SpineGraphIOTensor {
+  public:
+    SpineGraphIOTensor() = default;
+
+    SpineGraphIOTensor(SpineTensorInfo info, void * data = nullptr) { Reset(std::move(info), data); }
+
+    SpineGraphIOTensor(const SpineGraphIOTensor &)             = delete;
+    SpineGraphIOTensor & operator=(const SpineGraphIOTensor &) = delete;
+    void                 Reset(SpineTensorInfo info, void * data = nullptr);
+    void                 Clear();
+    void                 SetBufferRaw(void * data, size_t capacity);
+
+    void * GetBufferRaw() const { return view_.data; }
+
+    size_t GetBufferRawSize() const { return capacity_; }
+
+    bool IsPresent() const { return present_; }
+
+    const DLTensor & View() const { return view_; }
+
+    const SpineTensorInfo & Info() const { return info_; }
+
+  private:
+    SpineTensorInfo info_;
+    DLTensor        view_{};
+    size_t          capacity_{ 0 };
+    bool            present_{ false };
+};
 
 class SpineNode;
 
@@ -70,21 +125,15 @@ class SpineTensor {
 
     const ONNX_NAMESPACE::TypeProto * GetDeclaredType() const { return arg_type_proto_.get(); }
 
-    SpineDType Type() const;
+    DLDataType Type() const;
 
-    void SetDim(const SpineDims dims) { dim_ = dims; }
+    void SetDim(SpineDims dims) { declared_info_.shape = std::move(dims); }
 
-    void SetType(const SpineDType type) { type_ = type; }
+    void SetType(const DLDataType type) { declared_info_.dtype = type; }
 
-    void SetRuntimeMeta(const SpineDims & dims, SpineDType type) {
-        runtime_dim_  = dims;
-        runtime_type_ = type;
-    }
+    void SetRuntimeMeta(const SpineDims & dims, DLDataType type) { runtime_info_ = SpineTensorInfo(type, dims); }
 
-    void ClearRuntimeMeta() {
-        runtime_dim_.clear();
-        runtime_type_ = SpineDType::kUndefined;
-    }
+    void ClearRuntimeMeta() { runtime_info_.Clear(); }
 
     // Check whether the tensor is dynamic, e.g. contains unspecified dimension
     bool IsDynamic();
@@ -93,7 +142,7 @@ class SpineTensor {
 
     void SetConstant(bool value = true) { isConstant_ = value; };
 
-    // Check whether the tensor exsits for optional input output
+    // An omitted optional port has no tensor name.
     bool Exists() const;
 
     std::vector<SpineNodeArg> & GetConsumers() { return consumers_; };
@@ -111,18 +160,16 @@ class SpineTensor {
 
     bool IsGraphOutput() { return isGraphOutput_; }
 
-    static SpineDType ConvertToSpineDType(int data_type);
+    static DLDataType ConvertToDType(int data_type);
 
   private:
     friend class SpineGraph;
 
-    SpineDims  dim_;
-    SpineDType type_{ SpineDType::kUndefined };
-    SpineDims  runtime_dim_;
-    SpineDType runtime_type_{ SpineDType::kUndefined };
+    // Runtime metadata overrides the imported type until ClearRuntimeMeta().
+    SpineTensorInfo declared_info_;
+    SpineTensorInfo runtime_info_;
 
     std::string                                tensor_name_;
-    ONNX_NAMESPACE::TensorProto_DataType       arg_type_ = ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
     std::unique_ptr<ONNX_NAMESPACE::TypeProto> arg_type_proto_;
     // a tensor can have no producer (input.initializer) or no consumer (output for subgraph)
     SpineNodeArg                               producer_;

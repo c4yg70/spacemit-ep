@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 struct SpineRotaryEmbeddingImpl final : SpineComputeDispatch {
     using SpineComputeDispatch::SpineComputeDispatch;
 
@@ -47,7 +45,7 @@ struct SpineRotaryEmbeddingImpl final : SpineComputeDispatch {
     // RotaryEmbedding under two domains whose input order differs, so every
     // tensor lookup goes through this instead of a fixed index.
     SpineRotaryEmbeddingInputBinding  input_binding_{};
-    SpineDType                        input_type_{ SpineDType::kUndefined };
+    DLDataType                        input_type_{ core::dtype::kUndefined };
     int64_t                           element_byte_size_{ 0 };
     int64_t                           max_sequence_chunk_length_{ 0 };
     int64_t                           sequence_chunk_length_{ 0 };

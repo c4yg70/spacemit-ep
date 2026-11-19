@@ -268,8 +268,8 @@ spacemit-ep/
 │   ├── onnxruntime_ep_spacemit_env.h.in  # C++ API 模板
 │   ├── spacemit_ep_plugin.h         # Plugin SDK（spacemit::plugin）
 │   ├── spacemit_ep_core.h           # 独立 core API（spacemit::core）
-│   ├── spacemit_epc_runtime.h       # EPC C++ runtime API
-│   └── spacemit_epc.h               # EPC C adapter API
+│   ├── spacemit_epc_core.h         # 生成代码与宿主共享的 ABI
+│   └── spacemit_epc.h              # EPC C/C++ SDK
 │
 ├── src/                        # 核心源码
 │   ├── CMakeLists.txt              # onnxruntime_ep_spacemit 共享库 target
@@ -288,7 +288,7 @@ spacemit-ep/
 │   ├── graph/                  # 图表示与图分区（spine_graph_partitioning.*）
 │   ├── backend/                # 后端选择、capability 与执行器工厂
 │   │   ├── default/            # PIR、OperatorItem、计算 dispatch 与内存计划
-│   │   ├── default_legacy/     # 原生 SpineOperator、计算 dispatch 与 packed tensor
+│   │   ├── default_legacy/     # 已停止维护的旧执行器兼容代码
 │   │   ├── tile_compiler/      # TileCompiler 编译与执行
 │   │   └── mlir/               # 可选 MLIR 编译与执行
 │   ├── optimizer/              # 图优化 Pass（融合、消除、量化合法化）
@@ -323,17 +323,15 @@ spacemit-ep/
 │
 ├── scripts/                    # 构建与部署脚本
 ├── cmake/                      # CMake 辅助（工具链、依赖管理）
-├── doc/                        # 文档
-│   ├── architecture.md                # 架构设计文档
-│   ├── operator_development_guide.md  # 算子开发指南
-│   ├── supported_operators.md         # 支持算子列表
-│   ├── configuration_reference.md     # 配置参数参考
-│   ├── graph_optimization_passes.md   # 图优化 Pass 文档
-│   ├── ci_test.md                     # 整模型 CI 运行与报告指南
-│   ├── modelzoo_management.md         # 模型、golden 和 case 管理指南
-│   ├── Release_README.md              # 发布包使用说明
-│   └── Release_README_GENAI.md        # LLM/GenAI 使用说明
-└── docker/                     # Docker 配置
+└── doc/                        # 文档
+    ├── architecture.md                # 架构设计文档
+    ├── operator_development_guide.md  # Default 算子开发指南
+    ├── pir_op_def.md                  # PIR 算子定义
+    ├── supported_operators.md         # ONNX 算子后端支持表
+    ├── configuration_reference.md     # 配置参数参考
+    ├── ci_test.md                     # 整模型 CI 运行与报告指南
+    ├── modelzoo_management.md         # 模型、golden 和 case 管理指南
+    └── Release_README.md              # 发布包使用说明
 ```
 
 公共 frontend、graph、operator、executor 和 plugin 不依赖 ORT SDK 或适配层头文件；
@@ -471,14 +469,13 @@ GitLab CI 的检查范围由流水线配置决定；本地提交前应运行暂�
 |------|------|
 | [贡献指南](CONTRIBUTING.md) | 分支和 MR 命名、代码风格、验证与提交要求 |
 | [架构设计文档](doc/architecture.md) | EP 整体架构、子系统设计、执行流程 |
-| [算子开发指南](doc/operator_development_guide.md) | 新算子开发四步流程完整教程 |
-| [支持算子列表](doc/supported_operators.md) | 算子的数据类型与能力矩阵 |
-| [配置参数参考](doc/configuration_reference.md) | Provider Options、环境变量、CMake 选项全量参考 |
-| [图优化 Pass 文档](doc/graph_optimization_passes.md) | 图优化 Pass 的说明与执行顺序 |
+| [Default 算子开发指南](doc/operator_development_guide.md) | 定义、实现、注册与验证 |
+| [PIR 算子定义](doc/pir_op_def.md) | 各 PIR op 的操作数、结果、属性和语义 |
+| [ONNX 算子支持表](doc/supported_operators.md) | Default 与 TileCompiler 的支持条件 |
+| [配置参数参考](doc/configuration_reference.md) | 后端、运行线程、编译和调试选项 |
 | [CI 测试指南](doc/ci_test.md) | K1/K3 整模型测试、NFS/SSH、报告与 CI 配置 |
 | [Modelzoo 管理指南](doc/modelzoo_management.md) | 模型与 golden 布局、case 分片、skip 和维护流程 |
 | [发布包使用说明](doc/Release_README.md) | 发布包结构、快速上手、Demo 参数 |
-| [LLM/GenAI 使用说明](doc/Release_README_GENAI.md) | LLM 模型支持、构建与推理 |
 
 ---
 
@@ -486,22 +483,11 @@ GitLab CI 的检查范围由流水线配置决定；本地提交前应运行暂�
 
 [MIT License](LICENSE) — Copyright (c) 2025 SpacemiT
 
-### Implementation backend selection
+## 后端选择
 
-Select one implementation per EP instance with the provider option
-`SPACEMIT_EP_IMPL_BACKEND`: `default` (the default), `default_legacy`,
-`tile_compiler`, or `mlir`. The selection is immutable for the session and
-applies to every fused graph and execution replica. ORT capability partitioning
-uses the shared union whitelist, independently of the selected implementation.
-After import, Compile checks the complete SpineGraph against that implementation
-and reports unsupported nodes before constructing the selected executor. There is no internal backend partitioning or fallback to another
-SpacemiT implementation. An unavailable MLIR backend is a configuration error.
-
-This option is provider-only; there is no same-name environment override.
-`SPERT_BACKEND` independently selects hardware. The removed
-`SPACEMIT_EP_DEBUG_DEFAULT_V2` and `SPACEMIT_EP_DISABLE_TILE_COMPILER` options or
-nonempty environment settings produce a migration error. EPC explicitly selects
-`tile_compiler`; legacy execution plugins require `default_legacy`.
+通过 Provider Option `SPACEMIT_EP_IMPL_BACKEND` 为 Session 选择后端。
+`default` 是缺省执行后端，`tile_compiler` 使用 TileCompiler 生成代码。
+`default_legacy` 是已停止维护的兼容入口。
 
 ```python
 options.add_provider_for_devices(devices[:1], {
@@ -509,6 +495,5 @@ options.add_provider_for_devices(devices[:1], {
 })
 ```
 
-The default now selects `src/backend/default/`; use `default_legacy` for the original
-`src/backend/default_legacy/` implementation. Default owns its shared PIR pipeline, init/forward items and memory plans.
-Its migration scope is listed in [supported operators](doc/supported_operators.md#default-迁移范围).
+各后端的参数和编译约束见[配置参数参考](doc/configuration_reference.md)，各模型节点的支持条件见
+[ONNX 算子支持表](doc/supported_operators.md)。

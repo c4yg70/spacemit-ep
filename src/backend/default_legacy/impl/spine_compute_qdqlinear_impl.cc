@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 #define FloatMinMaxSize 32
@@ -129,29 +127,29 @@ SPINE_FORCE_INLINE void SpineQDQLinearCompute(SpineComputeContext *  context,
     auto output_stride_0  = output_byte_size * dispatch->output_dims_range[2];
 
     if constexpr (qdq_type == SpineQDQLinearImplDynamicQ) {
-        if (dispatch->input_data_type == SpineDType::kFloat32 && dispatch->output_data_type == SpineDType::kInt8) {
+        if (dispatch->input_data_type == core::dtype::kFloat32 && dispatch->output_data_type == core::dtype::kInt8) {
             spe_dynamic_quantize<float, float, int8_t>(context, dispatch, input, { input_stride_0, input_byte_size },
                                                        dispatch->output_dims_range[1], dispatch->output_dims_range[2],
                                                        scale, zp);
-        } else if (dispatch->input_data_type == SpineDType::kFloat32 &&
-                   dispatch->output_data_type == SpineDType::kUInt8) {
+        } else if (dispatch->input_data_type == core::dtype::kFloat32 &&
+                   dispatch->output_data_type == core::dtype::kUInt8) {
             spe_dynamic_quantize<float, float, uint8_t>(context, dispatch, input, { input_stride_0, input_byte_size },
                                                         dispatch->output_dims_range[1], dispatch->output_dims_range[2],
                                                         scale, zp);
-        } else if (dispatch->input_data_type == SpineDType::kFloat16 &&
-                   dispatch->output_data_type == SpineDType::kInt8) {
+        } else if (dispatch->input_data_type == core::dtype::kFloat16 &&
+                   dispatch->output_data_type == core::dtype::kInt8) {
             spe_dynamic_quantize<_spe_fp16_, float, int8_t>(
                 context, dispatch, input, { input_stride_0, input_byte_size }, dispatch->output_dims_range[1],
                 dispatch->output_dims_range[2], scale, zp);
-        } else if (dispatch->input_data_type == SpineDType::kFloat16 &&
-                   dispatch->output_data_type == SpineDType::kUInt8) {
+        } else if (dispatch->input_data_type == core::dtype::kFloat16 &&
+                   dispatch->output_data_type == core::dtype::kUInt8) {
             spe_dynamic_quantize<_spe_fp16_, float, uint8_t>(
                 context, dispatch, input, { input_stride_0, input_byte_size }, dispatch->output_dims_range[1],
                 dispatch->output_dims_range[2], scale, zp);
         } else {
             SPINE_THROW_EX("dynamic quantize input {0} output {1} not implemented.",
-                           ::spacemit::core::SpineDTypeToString(dispatch->input_data_type),
-                           ::spacemit::core::SpineDTypeToString(dispatch->output_data_type));
+                           ::spacemit::core::DTypeName(dispatch->input_data_type),
+                           ::spacemit::core::DTypeName(dispatch->output_data_type));
         }
         context->LocalBarrier();
     }
@@ -214,8 +212,8 @@ void SpineQDQLinearImpl<qdq_type>::operator()(SpineComputeContext *       contex
 template <size_t qdq_type>
 void SpineQDQLinearImpl<qdq_type>::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                             SpineOperator *                   operator_impl) {
-    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
+    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
 
     if constexpr (qdq_type == SpineQDQLinearImplDynamicQ) {
         subgraph_executor.AllocateWorkspaceBuffer(sizeof(FloatMinMax) * FloatMinMaxSize);
@@ -227,29 +225,29 @@ void SpineQDQLinearImpl<qdq_type>::Dispatch(SpineDefaultLegacyGraphExecutor & su
         output_data_type = output_type;
         scale_byte_size  = sizeof(float);
 
-        if (input_type == SpineDType::kFloat32) {
+        if (input_type == core::dtype::kFloat32) {
             input_byte_size        = sizeof(float);
             reduce_minmax_function = mlir::speir::spekernel::get_spe_reduce_function(
                 core_info_u64, typeid(float), typeid(float), mlir::speir::spekernel::spe_reduce_op::ReduceMinMax);
-            if (output_type == SpineDType::kUInt8) {
+            if (output_type == core::dtype::kUInt8) {
                 output_byte_size = sizeof(uint8_t);
                 kernel_function =
                     mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(uint8_t));
-            } else if (output_type == SpineDType::kInt8) {
+            } else if (output_type == core::dtype::kInt8) {
                 output_byte_size = sizeof(int8_t);
                 kernel_function =
                     mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(int8_t));
             }
-        } else if (input_type == SpineDType::kFloat16) {
+        } else if (input_type == core::dtype::kFloat16) {
             input_byte_size = sizeof(_spe_fp16_);
             reduce_minmax_function =
                 mlir::speir::spekernel::get_spe_reduce_function(core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_),
                                                                 mlir::speir::spekernel::spe_reduce_op::ReduceMinMax);
-            if (output_type == SpineDType::kUInt8) {
+            if (output_type == core::dtype::kUInt8) {
                 output_byte_size = sizeof(uint8_t);
                 kernel_function  = mlir::speir::spekernel::get_spe_quantize_with_scale_type_function(
                     core_info_u64, typeid(_spe_fp16_), typeid(float), typeid(uint8_t));
-            } else if (output_type == SpineDType::kInt8) {
+            } else if (output_type == core::dtype::kInt8) {
                 output_byte_size = sizeof(int8_t);
                 kernel_function  = mlir::speir::spekernel::get_spe_quantize_with_scale_type_function(
                     core_info_u64, typeid(_spe_fp16_), typeid(float), typeid(int8_t));
@@ -258,24 +256,23 @@ void SpineQDQLinearImpl<qdq_type>::Dispatch(SpineDefaultLegacyGraphExecutor & su
 
         zp_byte_size = output_byte_size;
         SPINE_EXPECT(reduce_minmax_function != nullptr, "dynamic quantize reduce minmax input {0} not implemented.",
-                     ::spacemit::core::SpineDTypeToString(input_type));
+                     ::spacemit::core::DTypeName(input_type));
         SPINE_EXPECT(kernel_function != nullptr, "dynamic quantize input {0} output {1} not implemented.",
-                     ::spacemit::core::SpineDTypeToString(input_type),
-                     ::spacemit::core::SpineDTypeToString(output_type));
+                     ::spacemit::core::DTypeName(input_type), ::spacemit::core::DTypeName(output_type));
     } else if constexpr (qdq_type == SpineQDQLinearImplQ) {
-        if (input_type == SpineDType::kFloat32) {
+        if (input_type == core::dtype::kFloat32) {
             input_byte_size  = sizeof(float);
             output_byte_size = sizeof(uint8_t);
 
             reduce_minmax_function = mlir::speir::spekernel::get_spe_reduce_function(
                 core_info_u64, typeid(float), typeid(float), mlir::speir::spekernel::spe_reduce_op::ReduceMinMax);
-            if (output_type == SpineDType::kUInt8) {
+            if (output_type == core::dtype::kUInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(uint8_t));
-            } else if (output_type == SpineDType::kInt8) {
+            } else if (output_type == core::dtype::kInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(int8_t));
-            } else if (output_type == SpineDType::kInt32) {
+            } else if (output_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(int32_t));
                 output_byte_size = sizeof(uint32_t);
@@ -285,17 +282,17 @@ void SpineQDQLinearImpl<qdq_type>::Dispatch(SpineDefaultLegacyGraphExecutor & su
         scale_byte_size = input_byte_size;
         zp_byte_size    = output_byte_size;
     } else if constexpr (qdq_type == SpineQDQLinearImplDQ) {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             input_byte_size  = sizeof(uint8_t);
             output_byte_size = sizeof(float);
 
-            if (input_type == SpineDType::kUInt8) {
+            if (input_type == core::dtype::kUInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(uint8_t), typeid(float));
-            } else if (input_type == SpineDType::kInt8) {
+            } else if (input_type == core::dtype::kInt8) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(int8_t), typeid(float));
-            } else if (input_type == SpineDType::kInt32) {
+            } else if (input_type == core::dtype::kInt32) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(int32_t), typeid(float));
                 input_byte_size = sizeof(uint32_t);

@@ -350,7 +350,7 @@ The public kernel's four-row FP16 mode is not activated and its ABI is unchanged
 whole-graph inputs/outputs remain compact. Internal values require contiguous
 final C elements with independent positive, element-aligned, nonoverlapping
 outer byte pitches, including padded W when C=1. Redispatch caches those real
-layouts and Run uses current shared SpineMemref bases. The descriptor objects
+layouts and Run uses current data pointers from shared DLTensor descriptors. The descriptor objects
 and metadata belong to the region; OperatorItem does not stage or rebind them.
 Explicit PIR layout operations handle semantic data movement.
 

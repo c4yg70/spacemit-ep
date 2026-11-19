@@ -811,11 +811,11 @@ TEST(TileCompilerIm2colArtifactTest, Im2colTemplateRequiresAnExportedInstance) {
 
 TEST(TileCompilerAxisRoleTest, LayerNormResidualKeepsChannelCoordinatesAndFullRowConstraint) {
     SpineGraphTestBuilder builder("layernorm_coordinate_residual");
-    builder.AddInput("x", { 1, 2, 3, 4 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInitializer("gamma", { 4 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInitializer("beta", { 4 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddTensor("normalized", { 1, 2, 3, 4 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 2, 3, 4 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 2, 3, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("gamma", { 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("beta", { 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("normalized", { 1, 2, 3, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 2, 3, 4 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("ln", "LayerNormalization", { "x", "gamma", "beta" }, { "normalized" }).AddAttribute("axis", -1);
     builder.AddNode("residual", "Add", { "normalized", "x" }, { "y" });
     auto       graph    = builder.Build();
@@ -835,9 +835,9 @@ TEST(TileCompilerAxisRoleTest, LayerNormResidualKeepsChannelCoordinatesAndFullRo
 
 TEST(TileCompilerLayerNormParameterTest, OwnsEverySuffixAxis) {
     SpineGraphTestBuilder builder("layernorm_suffix_ownership");
-    builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInput("gamma", { 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("gamma", { 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto         graph    = builder.Build();
     auto         imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -858,10 +858,10 @@ TEST(TileCompilerLayerNormParameterTest, BroadcastViewsPreserveChannelAlignment)
         const ::spacemit::core::SpineDims parameter_shape =
             aligned ? std::vector<int64_t>{ 1, 1, 5 } : std::vector<int64_t>{ 1, 5, 1 };
         SpineGraphTestBuilder builder("layernorm_parameter_view");
-        builder.AddInput("x", feature_shape, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInput("gamma", parameter_shape, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInput("beta", parameter_shape, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddOutput("y", feature_shape, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", feature_shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddInput("gamma", parameter_shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddInput("beta", parameter_shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("y", feature_shape, ::spacemit::core::dtype::kFloat32);
         auto & node = builder.AddNode("ln", "LayerNormalization", { "x", "gamma", "beta" }, { "y" });
         node.AddAttribute("axis", 2);
         node.AddAttribute("epsilon", 1e-5f);
@@ -924,9 +924,9 @@ TEST(TileCompilerLayerNormParameterTest, BroadcastViewsPreserveChannelAlignment)
 TEST(TileCompilerLayerNormStorageTest, RequiresOnePhysicalSuffixStepForReadsAndWrites) {
     namespace spe = ::cinn::hlir::spe;
     SpineGraphTestBuilder builder("layernorm_physical_suffix");
-    builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInput("gamma", { 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("gamma", { 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("ln", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto         graph    = builder.Build();
     auto         imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -954,9 +954,9 @@ TEST(TileCompilerLayerNormParameterTest, SuffixCallsKeepByteAbiAndRejectEveryPar
         SCOPED_TRACE(::testing::Message() << "rank=" << shape.size() << " axis=" << axis);
         SpineGraphTestBuilder builder("layernorm_suffix_call");
         const Dims            affine(shape.begin() + axis, shape.end());
-        builder.AddInput("x", shape, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddInput("gamma", affine, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddOutput("y", shape, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddInput("gamma", affine, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("y", shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("ln", "LayerNormalization", { "x", "gamma" }, { "y" })
             .AddAttribute("axis", static_cast<int>(axis));
         auto       graph    = builder.Build();
@@ -1025,24 +1025,23 @@ TEST(TileCompilerLayerNormParameterTest, SuffixCallsKeepByteAbiAndRejectEveryPar
 }
 
 TEST(TileCompilerLayerNormStorageTest, MaterializesPitchedSuffixAndDeclinesPitchedWriterRedirect) {
-    using D = ::spacemit::core::SpineDType;
     for (bool writer : { false, true }) {
         SCOPED_TRACE(writer);
         SpineGraphTestBuilder builder("layernorm_suffix_materialization");
-        builder.AddInput("x", { 1, 2, 3, writer ? 5 : 8 }, D::kFloat32);
-        builder.AddInput("gamma", { 3, 5 }, D::kFloat32);
-        builder.AddTensor("root", { 1, 2, 3, writer ? 5 : 8 }, D::kFloat32);
+        builder.AddInput("x", { 1, 2, 3, writer ? 5 : 8 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInput("gamma", { 3, 5 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor("root", { 1, 2, 3, writer ? 5 : 8 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("producer", "Relu", { "x" }, { "root" });
         if (writer) {
-            builder.AddInput("other", { 1, 2, 3, 3 }, D::kFloat32);
-            builder.AddTensor("norm", { 1, 2, 3, 5 }, D::kFloat32);
-            builder.AddOutput("y", { 1, 2, 3, 8 }, D::kFloat32);
+            builder.AddInput("other", { 1, 2, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddTensor("norm", { 1, 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddOutput("y", { 1, 2, 3, 8 }, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("ln", "LayerNormalization", { "root", "gamma" }, { "norm" }).AddAttribute("axis", 2);
             builder.AddNode("join", "Concat", { "norm", "other" }, { "y" }).AddAttribute("axis", 3);
         } else {
-            builder.AddTensor("piece", { 1, 2, 3, 5 }, D::kFloat32);
-            builder.AddTensor("unused", { 1, 2, 3, 3 }, D::kFloat32);
-            builder.AddOutput("y", { 1, 2, 3, 5 }, D::kFloat32);
+            builder.AddTensor("piece", { 1, 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddTensor("unused", { 1, 2, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+            builder.AddOutput("y", { 1, 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
             auto & split = builder.AddNode("split", "Split", { "root" }, { "piece", "unused" });
             split.AddAttribute("axis", 3);
             split.AddAttribute("split", std::vector<int64_t>{ 5, 3 });
@@ -1091,9 +1090,9 @@ TEST(TileCompilerFrontendPreparationTest, DirectConvAdmitsFeatureOnlyResidency) 
     ASSERT_GT(fitting_channels, 0);
     for (int64_t channels : { fitting_channels, fitting_channels + 8 }) {
         SpineGraphTestBuilder builder("direct_feature_admission");
-        builder.AddInput("x", { 1, 7, 7, channels }, ::spacemit::core::SpineDType::kFloat16);
-        builder.AddInitializer("w", { 32, channels, 3, 3 }, ::spacemit::core::SpineDType::kFloat16);
-        builder.AddOutput("y", { 1, 7, 7, 32 }, ::spacemit::core::SpineDType::kFloat16);
+        builder.AddInput("x", { 1, 7, 7, channels }, ::spacemit::core::dtype::kFloat16);
+        builder.AddInitializer("w", { 32, channels, 3, 3 }, ::spacemit::core::dtype::kFloat16);
+        builder.AddOutput("y", { 1, 7, 7, 32 }, ::spacemit::core::dtype::kFloat16);
         auto & conv = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
         conv.AddAttribute("data_format", "NHWC");
         conv.AddAttribute("kernel_shape", std::vector<int64_t>{ 3, 3 });
@@ -1638,9 +1637,9 @@ TEST(TileCompilerRuntimeMatmulBoundaryTest, EqualBatchExtentsReachKernelLowering
     // Equal numeric batch extents must not depend on the identity of the
     // independently constructed IR expressions bound to the two inputs.
     SpineGraphTestBuilder builder("equal_batch_runtime_matmul");
-    builder.AddInput("lhs", { 2, 17, 5 }, SpineDType::kFloat16);
-    builder.AddInput("rhs", { 2, 5, 11 }, SpineDType::kFloat16);
-    builder.AddOutput("out", { 2, 17, 11 }, SpineDType::kFloat16);
+    builder.AddInput("lhs", { 2, 17, 5 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddInput("rhs", { 2, 5, 11 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("out", { 2, 17, 11 }, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("matmul", "MatMul", { "lhs", "rhs" }, { "out" });
     auto graph    = builder.Build();
     auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -1719,12 +1718,12 @@ TEST(TileCompilerRuntimeMatmulBiasTest, SpecializationUsesLogicalColumnsAndFloat
                 SpineGraphTestBuilder builder("runtime_bias_contract");
                 builder.AddInput("lhs",
                                  tx ? ::spacemit::core::SpineDims{ 13, 3 } : ::spacemit::core::SpineDims{ 3, 13 },
-                                 ::spacemit::core::SpineDType::kFloat16);
+                                 ::spacemit::core::dtype::kFloat16);
                 builder.AddInput("rhs",
                                  ty ? ::spacemit::core::SpineDims{ n, 13 } : ::spacemit::core::SpineDims{ 13, n },
-                                 ::spacemit::core::SpineDType::kFloat16);
-                builder.AddInput("bias", { n }, ::spacemit::core::SpineDType::kFloat16);
-                builder.AddOutput("out", { 3, n }, ::spacemit::core::SpineDType::kFloat16);
+                                 ::spacemit::core::dtype::kFloat16);
+                builder.AddInput("bias", { n }, ::spacemit::core::dtype::kFloat16);
+                builder.AddOutput("out", { 3, n }, ::spacemit::core::dtype::kFloat16);
                 auto & gemm = builder.AddNode("mm", "Gemm", { "lhs", "rhs", "bias" }, { "out" });
                 gemm.AddAttribute("transA", static_cast<int>(tx));
                 gemm.AddAttribute("transB", static_cast<int>(ty));
@@ -1759,10 +1758,10 @@ TEST(TileCompilerRuntimeMatmulBiasTest, SpecializationUsesLogicalColumnsAndFloat
 
 TEST(TileCompilerRuntimeMatmulBiasTest, BroadcastMatrixBiasIsNotAPerColumnVector) {
     SpineGraphTestBuilder builder("runtime_matrix_bias");
-    builder.AddInput("lhs", { 3, 13 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInput("rhs", { 13, 35 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInput("bias", { 3, 35 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("out", { 3, 35 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("lhs", { 3, 13 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("rhs", { 13, 35 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("bias", { 3, 35 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 3, 35 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("mm", "Gemm", { "lhs", "rhs", "bias" }, { "out" });
     auto graph    = builder.Build();
     auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
@@ -2831,9 +2830,8 @@ struct QdqSplitRowsGraph {
     explicit QdqSplitRowsGraph(bool extra_batch) :
         shape(extra_batch ? Dims{ 1, 1, 11, 13 } : Dims{ 1, 7, 5 }),
         sections(extra_batch ? Dims{ 3, 2, 6 } : Dims{ 2, 3, 4 }) {
-        using D = ::spacemit::core::SpineDType;
         SpineGraphTestBuilder builder("qdq_split_rows");
-        const auto constant = [&](const std::string & name, const Dims & dims, D dtype, const auto & values) {
+        const auto constant = [&](const std::string & name, const Dims & dims, DLDataType dtype, const auto & values) {
             builder.AddInitializer(name, dims, dtype);
             auto &     bytes      = data[name];
             const auto byte_count = values.size() * sizeof(values[0]);
@@ -2841,24 +2839,24 @@ struct QdqSplitRowsGraph {
             std::memcpy(bytes.data(), values.data(), byte_count);
         };
         const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
-            constant(name + "s", { 1 }, D::kFloat32, std::vector<float>{ scale });
-            constant(name + "z", { 1 }, D::kInt8, std::vector<int8_t>{ zero });
+            constant(name + "s", { 1 }, ::spacemit::core::dtype::kFloat32, std::vector<float>{ scale });
+            constant(name + "z", { 1 }, ::spacemit::core::dtype::kInt8, std::vector<int8_t>{ zero });
         };
         const auto rows = shape[shape.size() - 2], k = shape.back();
         const auto n = std::accumulate(sections.begin(), sections.end(), int64_t(0));
         const Dims flat{ rows, 1, k }, matrix{ rows, 1, n };
-        builder.AddInput("x", shape, D::kInt8);
-        constant("inner_shape", { 3 }, D::kInt64, flat);
-        builder.AddTensor("flat", flat, D::kInt8);
+        builder.AddInput("x", shape, ::spacemit::core::dtype::kInt8);
+        constant("inner_shape", { 3 }, ::spacemit::core::dtype::kInt64, flat);
+        builder.AddTensor("flat", flat, ::spacemit::core::dtype::kInt8);
         builder.AddNode("inner", "Reshape", { "x", "inner_shape" }, { "flat" });
         encoding("x", .125f, -3);
         encoding("w", .0625f, 0);
         encoding("m", .25f, 2);
-        constant("w", { k, n }, D::kInt8, std::vector<int8_t>(k * n, 1));
-        builder.AddTensor("xd", flat, D::kFloat32);
-        builder.AddTensor("wd", { k, n }, D::kFloat32);
-        builder.AddTensor("real_matrix", matrix, D::kFloat32);
-        builder.AddTensor("matrix", matrix, D::kInt8);
+        constant("w", { k, n }, ::spacemit::core::dtype::kInt8, std::vector<int8_t>(k * n, 1));
+        builder.AddTensor("xd", flat, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor("wd", { k, n }, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor("real_matrix", matrix, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor("matrix", matrix, ::spacemit::core::dtype::kInt8);
         builder.AddNode("xdq", "DequantizeLinear", { "flat", "xs", "xz" }, { "xd" });
         builder.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wd" });
         builder.AddNode("matmul", "MatMul", { "xd", "wd" }, { "real_matrix" });
@@ -2870,17 +2868,17 @@ struct QdqSplitRowsGraph {
             auto       restored = shape;
             restored.back()     = sections[i];
             parts.push_back(part);
-            builder.AddTensor(part, old_shape, D::kInt8);
-            builder.AddTensor(part + "d", old_shape, D::kFloat32);
-            builder.AddTensor(bias + "d", { sections[i] }, D::kFloat32);
-            builder.AddTensor("add" + suffix, old_shape, D::kFloat32);
-            builder.AddTensor("q" + suffix, old_shape, D::kInt8);
-            builder.AddTensor("restore" + suffix, restored, D::kInt8);
-            builder.AddTensor("out" + suffix, restored, D::kFloat32);
-            constant(bias, { sections[i] }, D::kInt8, std::vector<int8_t>(sections[i], i + 1));
+            builder.AddTensor(part, old_shape, ::spacemit::core::dtype::kInt8);
+            builder.AddTensor(part + "d", old_shape, ::spacemit::core::dtype::kFloat32);
+            builder.AddTensor(bias + "d", { sections[i] }, ::spacemit::core::dtype::kFloat32);
+            builder.AddTensor("add" + suffix, old_shape, ::spacemit::core::dtype::kFloat32);
+            builder.AddTensor("q" + suffix, old_shape, ::spacemit::core::dtype::kInt8);
+            builder.AddTensor("restore" + suffix, restored, ::spacemit::core::dtype::kInt8);
+            builder.AddTensor("out" + suffix, restored, ::spacemit::core::dtype::kFloat32);
+            constant(bias, { sections[i] }, ::spacemit::core::dtype::kInt8, std::vector<int8_t>(sections[i], i + 1));
             encoding(bias, .03125f * (i + 1), int8_t(-5 - i));
             encoding("out" + suffix, .0625f * (i + 1), int8_t(7 + i));
-            constant("restore_shape" + suffix, { int64_t(restored.size()) }, D::kInt64, restored);
+            constant("restore_shape" + suffix, { int64_t(restored.size()) }, ::spacemit::core::dtype::kInt64, restored);
         }
         auto & split = builder.AddNode("split", "Split", { "matrix" }, parts);
         split.AddAttribute("axis", 2);
@@ -3562,12 +3560,12 @@ TEST(TileCompilerInitViewTest, AliasReadsRequireCompletedProducer) {
 
 TEST(TileCompilerInitViewTest, IncompatibleForwardReshapeRetainsCopy) {
     SpineGraphTestBuilder builder("pitched_section_reshape");
-    builder.AddInput("x", { 2, 3, 4, 12 }, SpineDType::kFloat32);
-    builder.AddTensor("left", { 2, 3, 4, 4 }, SpineDType::kFloat32);
-    builder.AddTensor("right", { 2, 3, 4, 8 }, SpineDType::kFloat32);
-    builder.AddTensor("flat", { 2, 48 }, SpineDType::kFloat32);
-    builder.AddInitializer("weight", { 48, 5 }, SpineDType::kFloat32);
-    builder.AddOutput("out", { 2, 5 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 4, 12 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("left", { 2, 3, 4, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("right", { 2, 3, 4, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("flat", { 2, 48 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("weight", { 48, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 2, 5 }, ::spacemit::core::dtype::kFloat32);
     auto & split = builder.AddNode("split", "Split", { "x" }, { "left", "right" });
     split.AddAttribute("axis", 3);
     split.AddAttribute("split", std::vector<int>{ 4, 8 });
@@ -4356,7 +4354,7 @@ class TileCompilerDepthToSpaceStorageTest : public ::testing::Test {
     void SetUp() override {
         namespace ir  = ::cinn::ir;
         namespace spe = ::cinn::hlir::spe;
-        auto graph    = BuildDepthToSpace(::spacemit::core::SpineDType::kFloat32, 2, "CRD", true);
+        auto graph    = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "CRD", true);
         imported      = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
         for (auto & candidate : *imported.program->block()) {
             if (candidate.name() == "pd_op.depth_to_space") {
@@ -4536,9 +4534,9 @@ TEST(TileCompilerGatherLoweringTest, CoalescesOnlyPhysicallyContiguousRetainedSu
 
 TEST(TileCompilerGatherLoweringTest, ScalarIndexStillPartitionsIndependentOutputCoordinates) {
     SpineGraphTestBuilder builder("gather_parallel_output");
-    builder.AddInput("x", { 4, 65, 7 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInitializer("indices", {}, ::spacemit::core::SpineDType::kInt64);
-    builder.AddOutput("y", { 65, 7 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 4, 65, 7 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("indices", {}, ::spacemit::core::dtype::kInt64);
+    builder.AddOutput("y", { 65, 7 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" }).AddAttribute("axis", 0);
     const int64_t        index = -1;
     std::vector<uint8_t> bytes(sizeof(index));
@@ -4569,7 +4567,7 @@ TEST(TileCompilerGatherLoweringTest, ScalarIndexStillPartitionsIndependentOutput
 }
 
 TEST(TileCompilerDepthToSpaceTest, AtomicPlanOwnsOneFullOutput) {
-    auto graph    = BuildDepthToSpace(::spacemit::core::SpineDType::kFloat32, 2, "CRD", true);
+    auto graph    = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "CRD", true);
     auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     const auto lowered = framework::TileCompilerLowerWithMetadata(imported, K3Option(4));
@@ -4979,7 +4977,7 @@ TEST(TileCompilerOpTest, BackendClaimsEveryRetainedOperator) {
 
     const std::vector<Case> kCases{
         { "MaxPool",           [](ModelPrecision p) { return BuildPoolBlock(p, PoolCase::kMaxWindow); },              ModelPrecision::kF16     },
-        { "AvgPoolExcludePad", [](ModelPrecision p) { return BuildPoolBlock(p, PoolCase::kAvgExcludePad); },
+        { "AvgPoolIncludePad", [](ModelPrecision p) { return BuildPoolBlock(p, PoolCase::kAvgIncludePad); },
          ModelPrecision::kF16                                                                                                                  },
         { "GlobalMaxPool",     [](ModelPrecision p) { return BuildPoolBlock(p, PoolCase::kGlobalMax); },
          ModelPrecision::kF16                                                                                                                  },
@@ -5018,8 +5016,8 @@ TEST(TileCompilerOpTest, LogSoftmaxAdmissionMatchesSingleAxisLowering) {
             SCOPED_TRACE(version);
             SCOPED_TRACE(::testing::PrintToString(shape));
             SpineGraphTestBuilder builder("log_softmax_backend_boundary");
-            builder.AddInput("x", shape, SpineDType::kFloat32);
-            builder.AddOutput("y", shape, SpineDType::kFloat32);
+            builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat32);
+            builder.AddOutput("y", shape, ::spacemit::core::dtype::kFloat32);
             auto & node = builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" });
             node.SetSinceVersion(version);
             node.AddAttribute("axis", 1);
@@ -5036,8 +5034,8 @@ TEST(TileCompilerOpTest, LogSoftmaxAdmissionMatchesSingleAxisLowering) {
 
 TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     SpineGraphTestBuilder builder("legacy_log_softmax_compile");
-    builder.AddInput("x", { 2, 3, 7 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3, 7 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 7 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3, 7 }, ::spacemit::core::dtype::kFloat32);
     auto & node = builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" });
     node.SetSinceVersion(11);
     node.AddAttribute("axis", 1);
@@ -5086,9 +5084,9 @@ TEST(TileCompilerResizeTest, OnlyTwoDimensionalResizeIsAdmitted) {
         input.front() = output.front() = 2;
         input.back() = output.back() = 35;
         SpineGraphTestBuilder builder("resize_backend_boundary");
-        builder.AddInput("x", input, SpineDType::kFloat32);
-        builder.AddOutput("y", output, SpineDType::kFloat32);
-        builder.AddInitializer("scales", { rank + 2 }, SpineDType::kFloat32);
+        builder.AddInput("x", input, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("y", output, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("scales", { rank + 2 }, ::spacemit::core::dtype::kFloat32);
         auto & node     = builder.AddNode("resize", "Resize", { "x", "", "scales" }, { "y" });
         node.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
         auto graph      = builder.Build();

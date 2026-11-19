@@ -67,7 +67,7 @@ struct ConvCase {
     int         pad;
     ConvProfile profile;
     int         dilation          = 1;
-    DType       dynamic_output    = DType::kFloat32;
+    DType       dynamic_output    = core::dtype::kFloat32;
     int64_t     workers           = 3;
     bool        expect_direct     = false;
     bool        successive_inputs = false;
@@ -109,7 +109,7 @@ std::vector<double> ConvReference(const ConvCase &            test,
     const auto        oc            = output_shape.back();
     const auto        group_ic      = ic / test.profile.groups;
     const auto        group_oc      = oc / test.profile.groups;
-    const bool        quantized     = StorageType(test.precision) == DType::kInt8;
+    const bool        quantized     = StorageType(test.precision) == core::dtype::kInt8;
     std::vector<Dims> kernel_coordinates;
     kernel_coordinates.reserve(kernel_volume);
     for (int64_t tap = 0; tap < kernel_volume; ++tap) {
@@ -172,7 +172,7 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     const auto test         = GetParam();
     const auto input_dtype  = StorageType(test.precision);
     const auto output_dtype = OutputType(test.precision, test.dynamic_output);
-    const bool quantized    = StorageType(test.precision) == DType::kInt8;
+    const bool quantized    = StorageType(test.precision) == core::dtype::kInt8;
     const bool requantized  = test.precision == Precision::StaticInt8;
     const Dims spatial(test.profile.spatial.end() - test.spatial_rank, test.profile.spatial.end());
     const auto ic = test.profile.input_channels, oc = test.profile.output_channels, groups = test.profile.groups;
@@ -218,20 +218,20 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     std::string data_name = "x", weight_name = "w", bias_name = "b", output_name = "y";
     AddInitializer(builder, initializers, "w", input_dtype, weight_shape, weight_values);
     if (quantized) {
-        AddInitializer(builder, initializers, "x_scale", DType::kFloat32, { 1 }, { kInputScale });
-        AddInitializer(builder, initializers, "x_zero", DType::kInt8, { 1 }, { kInputZeroPoint });
-        AddInitializer(builder, initializers, "w_scale", DType::kFloat32, { oc }, weight_scales);
-        AddInitializer(builder, initializers, "w_zero", DType::kInt8, { oc }, std::vector<double>(oc, 0));
-        AddInitializer(builder, initializers, "b", DType::kInt32, { oc }, bias_values);
-        AddInitializer(builder, initializers, "b_scale", DType::kFloat32, { oc }, bias_scales);
-        AddInitializer(builder, initializers, "b_zero", DType::kInt32, { oc }, std::vector<double>(oc, 0));
-        const auto real_dtype = requantized ? DType::kFloat32 : output_dtype;
+        AddInitializer(builder, initializers, "x_scale", core::dtype::kFloat32, { 1 }, { kInputScale });
+        AddInitializer(builder, initializers, "x_zero", core::dtype::kInt8, { 1 }, { kInputZeroPoint });
+        AddInitializer(builder, initializers, "w_scale", core::dtype::kFloat32, { oc }, weight_scales);
+        AddInitializer(builder, initializers, "w_zero", core::dtype::kInt8, { oc }, std::vector<double>(oc, 0));
+        AddInitializer(builder, initializers, "b", core::dtype::kInt32, { oc }, bias_values);
+        AddInitializer(builder, initializers, "b_scale", core::dtype::kFloat32, { oc }, bias_scales);
+        AddInitializer(builder, initializers, "b_zero", core::dtype::kInt32, { oc }, std::vector<double>(oc, 0));
+        const auto real_dtype = requantized ? core::dtype::kFloat32 : output_dtype;
         builder.AddTensor("x_real", input_shape, real_dtype);
         builder.AddTensor("w_real", weight_shape, real_dtype);
         builder.AddTensor("b_real", { oc }, real_dtype);
         if (requantized) {
-            AddInitializer(builder, initializers, "y_scale", DType::kFloat32, { 1 }, { kOutputScale });
-            AddInitializer(builder, initializers, "y_zero", DType::kInt8, { 1 }, { kOutputZeroPoint });
+            AddInitializer(builder, initializers, "y_scale", core::dtype::kFloat32, { 1 }, { kOutputScale });
+            AddInitializer(builder, initializers, "y_zero", core::dtype::kInt8, { 1 }, { kOutputZeroPoint });
             builder.AddTensor("conv_real", output_shape, real_dtype);
         }
         builder.AddNode("input_dq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "x_real" });
@@ -297,8 +297,8 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     // The documented HP epilogue folds the output zero point before rounding;
     // ordinary REQUANT adds it afterwards. Keep the ONNX oracle, allowing one
     // code for that existing arithmetic contract (qdq_representation.md).
-    const double atol = output_dtype == DType::kFloat16 ? 2e-3 : requantized ? 1.0 : 1e-5;
-    const double rtol = output_dtype == DType::kFloat16 ? 2e-3 : requantized ? 0.0 : 1e-4;
+    const double atol = output_dtype == core::dtype::kFloat16 ? 2e-3 : requantized ? 1.0 : 1e-5;
+    const double rtol = output_dtype == core::dtype::kFloat16 ? 2e-3 : requantized ? 0.0 : 1e-4;
     for (size_t frame = 0; frame < frames.size(); ++frame) {
         SCOPED_TRACE(frame);
         ASSERT_EQ(outputs[frame].size(), 1u);
@@ -318,7 +318,7 @@ std::vector<ConvCase> ConvCases() {
             }
         }
         for (const auto & profile : { kGroupedRealOutput, kDepthwiseRealOutput }) {
-            for (auto output : { DType::kFloat32, DType::kFloat16 }) {
+            for (auto output : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
                 for (const auto & window : kWindows) {
                     cases.push_back(
                         { spatial_rank, Precision::DynamicInt8, window[0], window[1], window[2], profile, 1, output });
@@ -336,7 +336,7 @@ std::vector<ConvCase> ConvCases() {
                     2, width == 1 ? 2048 : 38, 66, 2, { 1, 1, width }
                 };
                 cases.push_back({ 1, Precision::DynamicInt8, kernel, 1, (kernel - 1) * dilation / 2, profile, dilation,
-                                  DType::kFloat32 });
+                                  core::dtype::kFloat32 });
             }
             cases.push_back({
                 1, Precision::StaticInt8, kernel, 1, (kernel - 1) / 2, { 2, 38, 66, 2, { 1, 1, width } }
@@ -358,37 +358,37 @@ std::vector<ConvCase> ConvCases() {
     // KC-panel guard and exercises an output-channel tail on each group.
     cases.push_back({
         2, Precision::StaticInt8, 3, 2, 1, { 1, 512, 512, 1, { 1, 14, 14 } },
-             1, DType::kFloat32, 4, true
+             1, core::dtype::kFloat32, 4, true
     });
     cases.push_back({
         2, Precision::F16, 3, 1, 1, { 1, 512, 512, 1, { 1, 7, 7 } },
-             1, DType::kFloat32, 1, false, true
+             1, core::dtype::kFloat32, 1, false, true
     });
     // Compact Direct rows may read the following row/panel for unstored M
     // lanes. Check the numerical boundary with large KC, plus grouped K/N tails.
     cases.push_back({
         2, Precision::F16, 3, 2, 1, { 1, 512, 512, 1, { 1, 14, 14 } },
-             1, DType::kFloat32, 4
+             1, core::dtype::kFloat32, 4
     });
     for (int stride : { 1, 2 }) {
         cases.push_back({
             2, Precision::F16, 3, stride, 1, { 2, 514, 130, 2, { 1, 7, 7 } },
-                 1, DType::kFloat32, 4
+                 1, core::dtype::kFloat32, 4
         });
     }
     cases.push_back({
         2, Precision::F32, 3, 1, 2, { 2, 17, 19, 1, { 1, 7, 13 } },
-             2, DType::kFloat32, 3
+             2, core::dtype::kFloat32, 3
     });
     cases.push_back({
         2, Precision::StaticInt8, 3, 2, 1, { 2, 2050, 34, 2, { 1, 3, 13 } },
-             1, DType::kFloat32, 4, true
+             1, core::dtype::kFloat32, 4, true
     });
     // More workers than group teams: idle GEMM workers must still produce
     // shared im2col rows and participate in the real SPERT barrier.
     cases.push_back({
         1, Precision::F32, 3, 2, 1, { 2, 6, 1536, 3, { 1, 1, 1 } },
-             1, DType::kFloat32, 8
+             1, core::dtype::kFloat32, 8
     });
     return cases;
 }
@@ -400,7 +400,7 @@ INSTANTIATE_TEST_SUITE_P(All,
                              const auto & test      = info.param;
                              std::string  precision = PrecisionName(test.precision);
                              if (test.precision == Precision::DynamicInt8) {
-                                 precision += test.dynamic_output == DType::kFloat16 ? "_f16" : "_f32";
+                                 precision += test.dynamic_output == core::dtype::kFloat16 ? "_f16" : "_f32";
                              }
                              auto name = "Conv" + std::to_string(test.spatial_rank) + "D_" + precision + "_B" +
                                          std::to_string(test.profile.batch);
@@ -425,18 +425,18 @@ TEST(OperatorConvSingleOutput, PointwiseRanksReusePreparedWeightsAcrossShapesAnd
         weight_shape[1] = channels;
         GraphBuilder builder("single_output_pointwise_shapes");
         TensorMap    initializers;
-        builder.AddInput("x", declared, DType::kFloat32);
+        builder.AddInput("x", declared, core::dtype::kFloat32);
         std::vector<double> weight(channels);
         for (int64_t c = 0; c < channels; ++c) {
             weight[c] = (c % 5 - 2) * .125;
         }
-        AddInitializer(builder, initializers, "w", DType::kFloat32, weight_shape, weight);
-        AddInitializer(builder, initializers, "b", DType::kFloat32, { 1 }, { .375 });
-        AddInitializer(builder, initializers, "minimum", DType::kFloat32, {}, { -.5 });
-        AddInitializer(builder, initializers, "maximum", DType::kFloat32, {}, { .75 });
+        AddInitializer(builder, initializers, "w", core::dtype::kFloat32, weight_shape, weight);
+        AddInitializer(builder, initializers, "b", core::dtype::kFloat32, { 1 }, { .375 });
+        AddInitializer(builder, initializers, "minimum", core::dtype::kFloat32, {}, { -.5 });
+        AddInitializer(builder, initializers, "maximum", core::dtype::kFloat32, {}, { .75 });
         declared.back() = 1;
-        builder.AddTensor("conv", declared, DType::kFloat32);
-        builder.AddOutput("y", declared, DType::kFloat32);
+        builder.AddTensor("conv", declared, core::dtype::kFloat32);
+        builder.AddOutput("y", declared, core::dtype::kFloat32);
         auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "conv" });
         conv.OpDomain() = framework::kMSInternalNHWCDomain;
         builder.AddNode("clip", "Clip", { "conv", "minimum", "maximum" }, { "y" });
@@ -459,7 +459,7 @@ TEST(OperatorConvSingleOutput, PointwiseRanksReusePreparedWeightsAcrossShapesAnd
                 expected[m] = std::clamp(value + .375f, -.5f, .75f);
             }
             batches.push_back({
-                { "x", MakeTensor(DType::kFloat32, shape, input) }
+                { "x", MakeTensor(core::dtype::kFloat32, shape, input) }
             });
             references.push_back(std::move(expected));
         }
@@ -468,7 +468,7 @@ TEST(OperatorConvSingleOutput, PointwiseRanksReusePreparedWeightsAcrossShapesAnd
         for (size_t i = 0; i < frames.size(); ++i) {
             auto shape   = batches[i].at("x").shape;
             shape.back() = 1;
-            ExpectTensorNear(frames[i].at("y"), DType::kFloat32, shape, references[i], 1e-6);
+            ExpectTensorNear(frames[i].at("y"), core::dtype::kFloat32, shape, references[i], 1e-6);
         }
     }
 }
@@ -476,19 +476,19 @@ TEST(OperatorConvSingleOutput, PointwiseRanksReusePreparedWeightsAcrossShapesAnd
 TEST(OperatorConvSingleOutput, BiasIsAddedAfterTheCompleteFp32ChannelReduction) {
     GraphBuilder builder("single_output_bias_order");
     TensorMap    initializers;
-    builder.AddInput("x", { 1, 3, 3 }, DType::kFloat32);
-    AddInitializer(builder, initializers, "w", DType::kFloat32, { 1, 3, 1 }, { 1, 1, 1 });
-    AddInitializer(builder, initializers, "b", DType::kFloat32, { 1 }, { 1 });
-    builder.AddOutput("y", { 1, 3, 1 }, DType::kFloat32);
+    builder.AddInput("x", { 1, 3, 3 }, core::dtype::kFloat32);
+    AddInitializer(builder, initializers, "w", core::dtype::kFloat32, { 1, 3, 1 }, { 1, 1, 1 });
+    AddInitializer(builder, initializers, "b", core::dtype::kFloat32, { 1 }, { 1 });
+    builder.AddOutput("y", { 1, 3, 1 }, core::dtype::kFloat32);
     auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
     conv.OpDomain() = framework::kMSInternalNHWCDomain;
     const auto input =
-        MakeTensor(DType::kFloat32, { 1, 3, 3 }, { 16777216, -16777216, 1, -16777216, 16777216, -1, 2, -3, 4 });
+        MakeTensor(core::dtype::kFloat32, { 1, 3, 3 }, { 16777216, -16777216, 1, -16777216, 16777216, -1, 2, -3, 4 });
     const auto frames = RunGraph(builder.Build(),
                                  {
                                      { "x", input }
     },
                                  initializers, 3);
-    ExpectTensorNear(frames.at("y"), DType::kFloat32, { 1, 3, 1 }, { 2, 0, 4 }, 0);
+    ExpectTensorNear(frames.at("y"), core::dtype::kFloat32, { 1, 3, 1 }, { 2, 0, 4 }, 0);
 }
 }  // namespace spacemit::test

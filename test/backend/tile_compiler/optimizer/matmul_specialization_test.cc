@@ -6,16 +6,16 @@ namespace spacemit::optimizer_test {
 TEST(OptimizerRuntimeMatmul, QuantizedRuntimeRhsIsADefaultConsumerCapability) {
     SpineGraphTestBuilder builder("runtime_matmul_qdq_boundary");
     InitializerData       data;
-    builder.AddInput("a", { 2, 1, 32, 67 }, SpineDType::kInt8);
-    builder.AddInput("b", { 1, 3, 67, 32 }, SpineDType::kInt8);
-    builder.AddTensor("ar", { 2, 1, 32, 67 }, SpineDType::kFloat32);
-    builder.AddTensor("br", { 1, 3, 67, 32 }, SpineDType::kFloat32);
-    builder.AddTensor("yr", { 2, 3, 32, 32 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3, 32, 32 }, SpineDType::kInt8);
+    builder.AddInput("a", { 2, 1, 32, 67 }, core::dtype::kInt8);
+    builder.AddInput("b", { 1, 3, 67, 32 }, core::dtype::kInt8);
+    builder.AddTensor("ar", { 2, 1, 32, 67 }, core::dtype::kFloat32);
+    builder.AddTensor("br", { 1, 3, 67, 32 }, core::dtype::kFloat32);
+    builder.AddTensor("yr", { 2, 3, 32, 32 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3, 32, 32 }, core::dtype::kInt8);
     for (const auto & name : { "a", "b", "y" }) {
         const std::string prefix(name);
-        builder.AddInitializer(prefix + "s", { 1 }, SpineDType::kFloat32);
-        builder.AddInitializer(prefix + "z", { 1 }, SpineDType::kInt8);
+        builder.AddInitializer(prefix + "s", { 1 }, core::dtype::kFloat32);
+        builder.AddInitializer(prefix + "z", { 1 }, core::dtype::kInt8);
         data[prefix + "s"] = Bytes<float>({ .125f });
         data[prefix + "z"] = Bytes<int8_t>({ int8_t(prefix == "b" ? -5 : 7) });
     }
@@ -62,9 +62,9 @@ TEST(OptimizerRuntimeMatmul, SpecializationPreservesSymbolicAndZeroBroadcastExte
         SCOPED_TRACE(symbolic);
         const int64_t         extent = symbolic ? core::kSpineDynamicDim : 0;
         SpineGraphTestBuilder builder("runtime_matmul_broadcast_extents");
-        builder.AddInput("a", { extent, 32, 67 }, SpineDType::kFloat32);
-        builder.AddInput("b", { 1, 67, 32 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { extent, 32, 32 }, SpineDType::kFloat32);
+        builder.AddInput("a", { extent, 32, 67 }, core::dtype::kFloat32);
+        builder.AddInput("b", { 1, 67, 32 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { extent, 32, 32 }, core::dtype::kFloat32);
         builder.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
         OptimizedGraph optimized(builder.Build());
         const auto     matrices = optimized.Forward("pd_op.matmul_mmt4d");

@@ -9,15 +9,15 @@ TEST(OptimizerReductionQuantization, DefaultOwnsIntegerReductionsAndMaxKeepsSepa
             for (bool same : { false, true }) {
                 SpineGraphTestBuilder builder("reduce_encoding");
                 InitializerData       data;
-                builder.AddInput("x", { 2, 3, 5 }, SpineDType::kInt8);
-                builder.AddTensor("dx", { 2, 3, 5 }, SpineDType::kFloat32);
-                builder.AddTensor("dy", { 2, 5 }, SpineDType::kFloat32);
-                builder.AddOutput("y", { 2, 5 }, SpineDType::kInt8);
+                builder.AddInput("x", { 2, 3, 5 }, core::dtype::kInt8);
+                builder.AddTensor("dx", { 2, 3, 5 }, core::dtype::kFloat32);
+                builder.AddTensor("dy", { 2, 5 }, core::dtype::kFloat32);
+                builder.AddOutput("y", { 2, 5 }, core::dtype::kInt8);
                 for (const auto name : { "xs", "ys" }) {
-                    builder.AddInitializer(name, { 1 }, SpineDType::kFloat32);
+                    builder.AddInitializer(name, { 1 }, core::dtype::kFloat32);
                 }
                 for (const auto name : { "xz", "yz" }) {
-                    builder.AddInitializer(name, { 1 }, SpineDType::kInt8);
+                    builder.AddInitializer(name, { 1 }, core::dtype::kInt8);
                 }
                 data["xs"] = Bytes<float>({ .125f });
                 data["xz"] = Bytes<int8_t>({ -7 });

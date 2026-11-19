@@ -13,8 +13,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineWindowPartitionImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                         SpineOperator *                   operator_impl) {
     auto & input_tensor  = operator_impl->GetInputTensor(0);
@@ -22,8 +20,8 @@ void SpineWindowPartitionImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
 
     input_shape_  = input_tensor.tensor->tensor_info.shape;
     output_shape_ = output_tensor.tensor->tensor_info.shape;
-    numel_        = output_tensor.tensor->tensor_info.numel;
-    element_size_ = ::spacemit::core::SpineDTypeToBytes(input_tensor.tensor->tensor_info.data_type);
+    numel_        = output_tensor.tensor->tensor_info.ElementCount();
+    element_size_ = ::spacemit::core::DTypeBytes(input_tensor.tensor->tensor_info.dtype);
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     switch (element_size_) {
@@ -55,8 +53,8 @@ void SpineWindowPartitionImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subg
 
     input_shape_  = input_tensor.tensor->tensor_info.shape;
     output_shape_ = output_tensor.tensor->tensor_info.shape;
-    numel_        = output_tensor.tensor->tensor_info.numel;
-    element_size_ = ::spacemit::core::SpineDTypeToBytes(input_tensor.tensor->tensor_info.data_type);
+    numel_        = output_tensor.tensor->tensor_info.ElementCount();
+    element_size_ = ::spacemit::core::DTypeBytes(input_tensor.tensor->tensor_info.dtype);
     SPINE_EXPECT(input_shape_.size() == 4, "WindowPartition expects input rank 4, got {}", input_shape_.size());
 }
 
@@ -65,9 +63,10 @@ bool SpineWindowPartitionImpl::Support(SpineDefaultLegacyGraphExecutor & subgrap
     UNUSED_PARAMETER(subgraph_executor);
     auto & input_tensor  = operator_impl->GetInputTensor(0);
     auto & output_tensor = operator_impl->GetOutputTensor(0);
-    auto   input_type    = input_tensor.tensor->tensor_info.data_type;
-    auto   output_type   = output_tensor.tensor->tensor_info.data_type;
-    return input_type == output_type && (output_type == SpineDType::kFloat32 || output_type == SpineDType::kFloat16) &&
+    auto   input_type    = input_tensor.tensor->tensor_info.dtype;
+    auto   output_type   = output_tensor.tensor->tensor_info.dtype;
+    return input_type == output_type &&
+           (output_type == core::dtype::kFloat32 || output_type == core::dtype::kFloat16) &&
            input_tensor.tensor->tensor_info.shape.size() == 4 && window_size_ > 0 &&
            input_tensor.tensor->tensor_info.shape[1] % window_size_ == 0 &&
            input_tensor.tensor->tensor_info.shape[2] % window_size_ == 0;

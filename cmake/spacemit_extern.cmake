@@ -68,14 +68,6 @@ set(GSL_INCLUDE_DIR
     "$<TARGET_PROPERTY:${GSL_TARGET},INTERFACE_INCLUDE_DIRECTORIES>")
 
 # --------------------------------------------------------------------------- #
-FetchContent_Declare(
-  dlpack
-  URL ${DEP_URL_dlpack}
-  URL_HASH SHA1=${DEP_SHA1_dlpack})
-onnxruntime_fetchcontent_makeavailable(dlpack)
-set(DLPACK_INCLUDE_DIR ${dlpack_SOURCE_DIR}/include)
-
-# --------------------------------------------------------------------------- #
 if(SPACEMIT_EP_BUILD_TESTS)
   set(INSTALL_GTEST
       OFF

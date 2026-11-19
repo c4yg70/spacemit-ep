@@ -13,7 +13,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineMultiHeadMatMulImpl::SetGemmShapeInfo(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                                 SpineOperator *                   operator_impl_raw) {
@@ -47,18 +46,18 @@ void SpineMultiHeadMatMulImpl::PackOnlineWeight(SpineComputeContext *       cont
     auto task_start       = (ith % pack_task_thread) * per_thread_task;
     auto task_end         = std::min(task_start + per_thread_task, gemm_batch);
 
-    auto    weight_type = b_tensor_pkg.tensor->tensor_info.data_type;
+    auto    weight_type = b_tensor_pkg.tensor->tensor_info.dtype;
     int64_t reorder_weight_size =
         ::spacemit::utils::ceil_align(gemm_batch * gemm_n * gemm_k * b_byte_size, int64_t{ SPINE_CACHE_LINE });
     auto nc = ::spacemit::utils::ceil_divide(gemm_n, nb);
 
     uint64_t pack_zp_temp = 0;
-    if (weight_type == SpineDType::kInt8) {
+    if (weight_type == core::dtype::kInt8) {
         *(reinterpret_cast<int8_t *>(&pack_zp_temp)) = b_tensor_pkg.zero_point_value;
-    } else if (weight_type == SpineDType::kFloat16) {
+    } else if (weight_type == core::dtype::kFloat16) {
         *(reinterpret_cast<_spe_fp16_ *>(&pack_zp_temp)) = (_spe_fp16_) 0.0f;
     } else {
-        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::SpineDTypeToString(weight_type));
+        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::DTypeName(weight_type));
     }
 
     auto * weight_src_data = b_tensor_pkg.tensor->GetBuffer<int8_t>();
@@ -75,7 +74,7 @@ void SpineMultiHeadMatMulImpl::PackOnlineWeight(SpineComputeContext *       cont
         auto * dst_ptr = workspace_buffer + reorder_weight_size + task_id * b_block_ptr.Dim(0) * b_block_ptr.Stride(0);
 
         SPINE_KERNEL_DEBUG_PROFILE(
-            if (weight_type == SpineDType::kInt8) {
+            if (weight_type == core::dtype::kInt8) {
                 auto * weight_col_sum = kernel_col_sum + task_id * nc * nb;
                 if (transpose_b_case_ == TransposeBCase::Identity || transpose_b_case_ == TransposeBCase::B0213) {
                     SpineGemmColSumNK<int8_t>(src_ptr, n_stride_, k_stride_, weight_col_sum, gemm_n, gemm_k, nb, kb,
@@ -108,7 +107,7 @@ void SpineMultiHeadMatMulImpl::SetFunctionPackB(SpineDefaultLegacyGraphExecutor 
                                                 const uint64_t                    pack_core_info_u64) {
     auto * group_matmul_op   = static_cast<SpineMultiHeadMatMulOperator *>(operator_impl);
     auto & weight_tensor_pkg = group_matmul_op->GetInputTensor(1);
-    auto   weight_type       = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   weight_type       = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     const auto & transpose_a = group_matmul_op->TransposeA();
     final_transpose_a_       = transpose_a.empty() ? SpineDims{ 0, 1, 2, 3 } : transpose_a;
@@ -156,7 +155,7 @@ void SpineMultiHeadMatMulImpl::SetFunctionPackB(SpineDefaultLegacyGraphExecutor 
         SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
     }
 
-    if (weight_type == SpineDType::kInt8 || weight_type == SpineDType::kFloat16) {
+    if (weight_type == core::dtype::kInt8 || weight_type == core::dtype::kFloat16) {
         if (transpose_b_case_ == TransposeBCase::Identity || transpose_b_case_ == TransposeBCase::B0213) {
             // NK
             pack_b_function = mlir::speir::spekernel::get_spe_pack_function(pack_core_info_u64, b_byte_size,
@@ -167,7 +166,7 @@ void SpineMultiHeadMatMulImpl::SetFunctionPackB(SpineDefaultLegacyGraphExecutor 
                                                                             b_byte_size, kb, nb, true, true);
         }
     } else {
-        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::SpineDTypeToString(weight_type));
+        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::DTypeName(weight_type));
     }
 
     SPINE_EXPECT(pack_b_function != nullptr, "failed to get multi-head matmul pack b function.");
@@ -264,7 +263,7 @@ void SpineMultiHeadMatMulImpl::PackOnlineRowSum(SpineComputeContext *       cont
     auto batch_start       = (ith % gemm_batch_thread) * per_thread_batch;
     auto batch_end         = std::min(batch_start + per_thread_batch, gemm_batch);
 
-    auto    weight_type = b_tensor_pkg.tensor->tensor_info.data_type;
+    auto    weight_type = b_tensor_pkg.tensor->tensor_info.dtype;
     int64_t reorder_weight_size =
         ::spacemit::utils::ceil_align(gemm_batch * gemm_n * gemm_k * b_byte_size, int64_t{ SPINE_CACHE_LINE });
 
@@ -275,7 +274,7 @@ void SpineMultiHeadMatMulImpl::PackOnlineRowSum(SpineComputeContext *       cont
 
     auto * a_ptr = a_tensor_pkg.tensor->GetBuffer<int8_t>();
     for (int64_t b = batch_start; b < batch_end; ++b) {
-        if (weight_type == SpineDType::kInt8) {
+        if (weight_type == core::dtype::kInt8) {
             auto   batch_idx = b / head_count_;
             auto   head_idx  = b % head_count_;
             auto * feature_src_data =
@@ -304,7 +303,7 @@ BlockPtr<2> SpineMultiHeadMatMulImpl::MakeThreadedABlockPtr(SpineOperatorPackedT
 
     auto * a_base_ptr = a_ptr + (batch_idx * gemm_m * head_count_ * gemm_k + head_idx * gemm_k) * a_byte_size;
 
-    return makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.data_type, a_base_ptr, threaded_m_tile, gemm_k,
+    return makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.dtype, a_base_ptr, threaded_m_tile, gemm_k,
                            head_count_ * gemm_k * a_byte_size, a_byte_size);
 }
 
@@ -323,7 +322,7 @@ BlockPtr<2> SpineMultiHeadMatMulImpl::MakeThreadedCBlockPtr(SpineOperatorPackedT
 
     auto * c_base_ptr = c_ptr + (batch_idx * gemm_m * head_count_ * gemm_n + head_idx * gemm_n) * c_byte_size;
 
-    return makeBlockPtr<2>(c_tensor_pkg.tensor->tensor_info.data_type, c_base_ptr, threaded_m_tile, threaded_n_tile,
+    return makeBlockPtr<2>(c_tensor_pkg.tensor->tensor_info.dtype, c_base_ptr, threaded_m_tile, threaded_n_tile,
                            head_count_ * gemm_n * c_byte_size, c_byte_size);
 }
 

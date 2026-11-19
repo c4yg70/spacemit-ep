@@ -13,13 +13,11 @@ namespace spacemit::operators {
 
 struct SpineComputeContext;
 
-using ::spacemit::core::SpineDType;
-
 constexpr int64_t kMaxBlockPtrBaseRank = 5;
 using BLK_DIM_DTYPE                    = int64_t;
 
 struct BlockPtrBase {
-    uint8_t       data_type;
+    DLDataType    data_type;
     uint8_t       rank;
     uintptr_t     address;
     BLK_DIM_DTYPE dim[kMaxBlockPtrBaseRank];
@@ -43,7 +41,7 @@ template <size_t RANK> struct BlockPtr {
     }
 
     BlockPtr() {
-        base_ptr_.data_type = 0;
+        base_ptr_.data_type = {};
         base_ptr_.address   = (uintptr_t) (nullptr);
         base_ptr_.rank      = RANK;
         address_            = base_ptr_.address;
@@ -52,7 +50,7 @@ template <size_t RANK> struct BlockPtr {
         }
     }
 
-    BlockPtr(uint8_t data_type, void * address) {
+    BlockPtr(DLDataType data_type, void * address) {
         base_ptr_.data_type = data_type;
         base_ptr_.address   = (uintptr_t) (address);
         base_ptr_.rank      = RANK;
@@ -62,7 +60,7 @@ template <size_t RANK> struct BlockPtr {
         }
     }
 
-    BlockPtr(uint8_t                                 data_type,
+    BlockPtr(DLDataType                              data_type,
              void *                                  address,
              const std::array<BLK_DIM_DTYPE, RANK> & dim,
              const std::array<BLK_DIM_DTYPE, RANK> & stride) :
@@ -149,7 +147,7 @@ template <size_t RANK> struct BlockPtr {
 };
 
 template <size_t RANK, typename... Args>
-SPINE_FORCE_INLINE BlockPtr<RANK> makeBlockPtr(uint8_t data_type, void * address, Args... args) {
+SPINE_FORCE_INLINE BlockPtr<RANK> makeBlockPtr(DLDataType data_type, void * address, Args... args) {
     static_assert(sizeof...(Args) % 2 == 0, "Must provide N dimensions and N strides for BlockPtr");
     static_assert(sizeof...(Args) / 2 == RANK, "Rank mismatch for BlockPtr");
     static_assert(RANK <= kMaxBlockPtrBaseRank, "Rank must less than 5");
@@ -162,11 +160,6 @@ SPINE_FORCE_INLINE BlockPtr<RANK> makeBlockPtr(uint8_t data_type, void * address
      ...);
 
     return BlockPtr<RANK>(data_type, address, dims, strides);
-}
-
-template <size_t RANK, typename... Args>
-SPINE_FORCE_INLINE BlockPtr<RANK> makeBlockPtr(SpineDType dtype, void * address, Args... args) {
-    return makeBlockPtr<RANK>(static_cast<uint8_t>(dtype), address, args...);
 }
 
 }  // namespace spacemit::operators

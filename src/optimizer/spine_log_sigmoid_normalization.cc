@@ -38,9 +38,8 @@ void SpineGraphTransformer::NormalizeLogSigmoid(SpineGraph & subgraph) {
         const auto & input = sigmoid->Input(0);
         const auto   dims  = input.Dim();
         const auto   dtype = input.Type();
-        if ((dtype != ::spacemit::core::SpineDType::kFloat32 && dtype != ::spacemit::core::SpineDType::kFloat16) ||
-            middle.Type() != dtype || log->Output(0).Type() != dtype || dims != middle.Dim() ||
-            dims != log->Output(0).Dim() || dims.empty() ||
+        if ((dtype != core::dtype::kFloat32 && dtype != core::dtype::kFloat16) || middle.Type() != dtype ||
+            log->Output(0).Type() != dtype || dims != middle.Dim() || dims != log->Output(0).Dim() || dims.empty() ||
             std::any_of(dims.begin(), dims.end(), [](int64_t d) { return d <= 0; })) {
             continue;
         }

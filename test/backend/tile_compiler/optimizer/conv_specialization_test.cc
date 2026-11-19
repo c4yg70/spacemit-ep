@@ -6,10 +6,10 @@
 namespace spacemit::optimizer_test {
 TEST(OptimizerConvSpecialization, Conv1dGroupedWeightsBecomeOnePrerunPack) {
     SpineGraphTestBuilder builder("optimizer_grouped_conv1d");
-    builder.AddInput("x", { 1, 9, 6 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 10, 3, 3 }, SpineDType::kFloat32);
-    builder.AddInitializer("b", { 10 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 7, 10 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 9, 6 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 10, 3, 3 }, core::dtype::kFloat32);
+    builder.AddInitializer("b", { 10 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 7, 10 }, core::dtype::kFloat32);
     builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" }).AddAttribute("group", 2);
     OptimizedGraph optimized(builder.Build(), {
                                                   { "w", Bytes(std::vector<float>(90, .25f)) },
@@ -36,9 +36,9 @@ TEST(OptimizerConvSpecialization, Conv1dGroupedWeightsBecomeOnePrerunPack) {
 
 TEST(OptimizerConvSpecialization, Conv2dDepthwiseUsesChannelwiseAlgorithmAndPack) {
     SpineGraphTestBuilder builder("optimizer_depthwise_conv2d");
-    builder.AddInput("x", { 1, 7, 7, 5 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 5, 1, 3, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 5, 5, 5 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 7, 7, 5 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 5, 1, 3, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 5, 5, 5 }, core::dtype::kFloat32);
     builder.AddNode("conv", "Conv", { "x", "w" }, { "y" }).AddAttribute("group", 5);
     OptimizedGraph optimized(builder.Build(), {
                                                   { "w", Bytes(std::vector<float>(45, .25f)) }
@@ -61,10 +61,10 @@ TEST(OptimizerConvSpecialization, Conv2dDepthwiseUsesChannelwiseAlgorithmAndPack
 TEST(OptimizerConvSpecialization, Conv3dKeepsSymbolicSpatialExtentsWithFixedReduction) {
     SpineGraphTestBuilder builder("optimizer_symbolic_conv3d");
     constexpr auto        dynamic = core::kSpineDynamicDim;
-    builder.AddInput("x", { dynamic, dynamic, dynamic, dynamic, 4 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 6, 4, 3, 2, 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("b", { 6 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { dynamic, dynamic, dynamic, dynamic, 6 }, SpineDType::kFloat32);
+    builder.AddInput("x", { dynamic, dynamic, dynamic, dynamic, 4 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 6, 4, 3, 2, 1 }, core::dtype::kFloat32);
+    builder.AddInitializer("b", { 6 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { dynamic, dynamic, dynamic, dynamic, 6 }, core::dtype::kFloat32);
     builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
     auto source = builder.Build();
     ASSERT_TRUE(source->GetGraphInputs()[0]->IsDynamic());
@@ -98,21 +98,21 @@ TEST(OptimizerConvSpecialization, ExpandedConvKeepsTargetBlockingAndReductionWid
         const int64_t         output_extent = (16 + 2 * pad - kernel) / 2 + 1;
         SpineGraphTestBuilder builder("optimizer_expanded_conv_target");
         InitializerData       data;
-        builder.AddInput("x", { 1, 3, 16, 16 }, SpineDType::kInt8);
-        builder.AddInitializer("w", { 17, 3, kernel, kernel }, SpineDType::kInt8);
+        builder.AddInput("x", { 1, 3, 16, 16 }, core::dtype::kInt8);
+        builder.AddInitializer("w", { 17, 3, kernel, kernel }, core::dtype::kInt8);
         data["w"] = Bytes(std::vector<int8_t>(17 * 3 * kernel * kernel, 1));
         for (const auto * name : { "x", "w", "y" }) {
             const auto prefix = std::string(name);
-            builder.AddInitializer(prefix + "s", {}, SpineDType::kFloat32);
-            builder.AddInitializer(prefix + "z", {}, SpineDType::kInt8);
+            builder.AddInitializer(prefix + "s", {}, core::dtype::kFloat32);
+            builder.AddInitializer(prefix + "z", {}, core::dtype::kInt8);
             data[prefix + "s"] = Bytes<float>({ .125f });
             data[prefix + "z"] = Bytes<int8_t>({ 0 });
         }
-        builder.AddTensor("decoded", { 1, 3, 16, 16 }, SpineDType::kFloat32);
-        builder.AddTensor("nhwc", { 1, 16, 16, 3 }, SpineDType::kFloat32);
-        builder.AddTensor("weight", { 17, 3, kernel, kernel }, SpineDType::kFloat32);
-        builder.AddTensor("real", { 1, output_extent, output_extent, 17 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 1, output_extent, output_extent, 17 }, SpineDType::kInt8);
+        builder.AddTensor("decoded", { 1, 3, 16, 16 }, core::dtype::kFloat32);
+        builder.AddTensor("nhwc", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        builder.AddTensor("weight", { 17, 3, kernel, kernel }, core::dtype::kFloat32);
+        builder.AddTensor("real", { 1, output_extent, output_extent, 17 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 1, output_extent, output_extent, 17 }, core::dtype::kInt8);
         builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
         builder.AddNode("layout", "Transpose", { "decoded" }, { "nhwc" })
             .AddAttribute("perm", std::vector<int>{ 0, 2, 3, 1 });
@@ -177,9 +177,9 @@ TEST(OptimizerConvSpecialization, SingleOutputPointwiseUsesDefaultOnlyReductionT
             output.back() = 1;
             weight[1]     = channels;
             SpineGraphTestBuilder builder("optimizer_single_output_pointwise");
-            builder.AddInput("x", input, SpineDType::kFloat32);
-            builder.AddInitializer("w", weight, SpineDType::kFloat32);
-            builder.AddOutput("y", output, SpineDType::kFloat32);
+            builder.AddInput("x", input, core::dtype::kFloat32);
+            builder.AddInitializer("w", weight, core::dtype::kFloat32);
+            builder.AddOutput("y", output, core::dtype::kFloat32);
             auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
             conv.OpDomain() = framework::kMSInternalNHWCDomain;
             OptimizedGraph optimized(builder.Build(),
@@ -227,7 +227,7 @@ TEST(OptimizerConvSpecialization, SingleOutputPointwiseUsesDefaultOnlyReductionT
 TEST(OptimizerConvSpecialization, ReductionTupleRejectsIneligibleNeighboringConvolutions) {
     for (const std::string kind : { "nonpointwise", "stride", "padding", "grouped", "fp16", "runtime_weight" }) {
         SCOPED_TRACE(kind);
-        const auto            dtype  = kind == "fp16" ? SpineDType::kFloat16 : SpineDType::kFloat32;
+        const auto            dtype  = kind == "fp16" ? core::dtype::kFloat16 : core::dtype::kFloat32;
         const int64_t         kernel = kind == "nonpointwise" ? 3 : 1;
         const int64_t         group  = kind == "grouped" ? 2 : 1;
         const int64_t         oc     = group == 2 ? 2 : 1;
@@ -251,8 +251,8 @@ TEST(OptimizerConvSpecialization, ReductionTupleRejectsIneligibleNeighboringConv
         InitializerData data;
         if (kind != "runtime_weight") {
             const auto count = oc * (6 / group) * kernel * kernel;
-            data["w"]        = dtype == SpineDType::kFloat16 ? Bytes(std::vector<uint16_t>(count, 0x3400)) :
-                                                               Bytes(std::vector<float>(count, .25f));
+            data["w"]        = dtype == core::dtype::kFloat16 ? Bytes(std::vector<uint16_t>(count, 0x3400)) :
+                                                                Bytes(std::vector<float>(count, .25f));
         }
         OptimizedGraph optimized(builder.Build(), data, true);
         const auto     algorithms = optimized.Forward("pd_op.conv2d_im2col_mmt4d");
@@ -266,9 +266,9 @@ TEST(OptimizerConvSpecialization, ReductionTupleRejectsIneligibleNeighboringConv
 TEST(OptimizerConvSpecialization, ReductionRejectsConflictingExplicitPaddingAliasInSymbolicPir) {
     constexpr auto        dynamic = core::kSpineDynamicDim;
     SpineGraphTestBuilder builder("optimizer_pointwise_padding_alias");
-    builder.AddInput("x", { 1, dynamic, dynamic, 5 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 1, 5, 1, 1 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, dynamic, dynamic, 1 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, dynamic, dynamic, 5 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 1, 5, 1, 1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, dynamic, dynamic, 1 }, core::dtype::kFloat32);
     auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
     conv.OpDomain() = framework::kMSInternalNHWCDomain;
     auto graph      = builder.Build();

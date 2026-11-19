@@ -26,24 +26,24 @@ struct ClipGraph {
 
     ClipGraph(bool symbolic = false, bool decoded = false, bool runtime_bound = false) {
         const SpineDims shape{ symbolic ? core::kSpineDynamicDim : 2, 3 };
-        builder.AddInput("x", shape, decoded ? SpineDType::kInt8 : SpineDType::kFloat32);
+        builder.AddInput("x", shape, decoded ? core::dtype::kInt8 : core::dtype::kFloat32);
         if (decoded) {
-            builder.AddInitializer("input_scale", { 1 }, SpineDType::kFloat32);
-            builder.AddInitializer("input_zero", { 1 }, SpineDType::kInt8);
+            builder.AddInitializer("input_scale", { 1 }, core::dtype::kFloat32);
+            builder.AddInitializer("input_zero", { 1 }, core::dtype::kInt8);
             data["input_scale"] = Bytes<float>({ .25f });
             data["input_zero"]  = Bytes<int8_t>({ -2 });
-            builder.AddTensor("decoded", shape, SpineDType::kFloat32);
+            builder.AddTensor("decoded", shape, core::dtype::kFloat32);
             builder.AddNode("decode", "DequantizeLinear", { "x", "input_scale", "input_zero" }, { "decoded" });
         }
         if (runtime_bound) {
-            builder.AddInput("minimum", {}, SpineDType::kFloat32);
+            builder.AddInput("minimum", {}, core::dtype::kFloat32);
         }
-        builder.AddInitializer("scale", { 1 }, SpineDType::kFloat32);
-        builder.AddInitializer("zero", { 1 }, SpineDType::kInt8);
+        builder.AddInitializer("scale", { 1 }, core::dtype::kFloat32);
+        builder.AddInitializer("zero", { 1 }, core::dtype::kInt8);
         data["scale"] = Bytes<float>({ .1f });
         data["zero"]  = Bytes<int8_t>({ 5 });
-        builder.AddTensor("clipped", shape, SpineDType::kFloat32);
-        builder.AddOutput("y", shape, SpineDType::kInt8);
+        builder.AddTensor("clipped", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
         std::vector<std::string> inputs{ decoded ? "decoded" : "x" };
         if (runtime_bound) {
             inputs.push_back("minimum");
@@ -140,7 +140,7 @@ TEST(OptimizerQdqPropagate, PropagationExposesEncodingWithoutBindingComputeAndIs
 TEST(OptimizerQdqPropagate, FloatObserversAndLateEncodingDefinitionsRemainValid) {
     ClipGraph source;
     source.builder.MarkOutput("clipped");
-    source.builder.AddOutput("observed", { 2, 3 }, SpineDType::kFloat32);
+    source.builder.AddOutput("observed", { 2, 3 }, core::dtype::kFloat32);
     source.builder.AddNode("observe", "Relu", { "clipped" }, { "observed" });
     auto         graph    = source.builder.Build();
     auto         imported = Import(*graph, source.data);

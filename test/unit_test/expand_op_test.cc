@@ -9,7 +9,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -63,7 +62,7 @@ template <typename ActType> class SpineExpandOpTester : public SpineOptester {
                                ::spacemit::framework::OnnxTensorInfo(GetDataType(), input_shape_), input_data_.get()));
         input_data.emplace(input_tensors_[1]->Name(),
                            ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64,
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64,
                                                                      { static_cast<int64_t>(target_shape_.size()) }),
                                shape_data_.get()));
 
@@ -84,15 +83,15 @@ template <typename ActType> class SpineExpandOpTester : public SpineOptester {
     }
 
   private:
-    SpineDType GetDataType() const {
+    DLDataType GetDataType() const {
         if constexpr (std::is_same_v<ActType, float>) {
-            return SpineDType::kFloat32;
+            return ::spacemit::core::dtype::kFloat32;
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            return SpineDType::kFloat16;
+            return ::spacemit::core::dtype::kFloat16;
         } else if constexpr (std::is_same_v<ActType, int8_t>) {
-            return SpineDType::kInt8;
+            return ::spacemit::core::dtype::kInt8;
         } else {
-            return SpineDType::kUndefined;
+            return ::spacemit::core::dtype::kUndefined;
         }
     }
 

@@ -12,7 +12,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -51,8 +50,8 @@ void SpineGridSampleOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph
 
     SPINE_EXPECT(input_memory != nullptr, "GridSample input memory is null");
     SPINE_EXPECT(grid_memory != nullptr, "GridSample grid memory is null");
-    SPINE_EXPECT(grid_memory->tensor_info.data_type == SpineDType::kFloat32 ||
-                     grid_memory->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(grid_memory->tensor_info.dtype == core::dtype::kFloat32 ||
+                     grid_memory->tensor_info.dtype == core::dtype::kFloat16,
                  "GridSample only supports float32/float16 grid");
 
     auto mode_name         = GetAttributes(GetNode(), "mode", std::optional<std::string>("bilinear"));
@@ -76,7 +75,7 @@ void SpineGridSampleOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgra
     ValidateGridSampleInputShape(input_shape, grid_shape);
 
     SpineDims output_shape{ input_shape[0], grid_shape[1], grid_shape[2], input_shape[3] };
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.data_type, output_shape),
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(input_memory->tensor_info.dtype, output_shape),
                                 nullptr);
     output_tensors_[0].tensor = subgraph_executor.GetMemory(GetNode()->Output(0));
 }

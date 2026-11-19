@@ -2,7 +2,26 @@
 // SPDX-License-Identifier: MIT
 #include "framework/spine_graph_executor.h"
 
+#include "spacemit_ep_core.h"
+
 namespace spacemit::framework {
+namespace {
+// The caller has validated shape and byte size through SpineTensorInfo.
+bool HasCompactStrides(const DLTensor & tensor, int64_t numel) {
+    if (!tensor.strides || numel == 0) {
+        return true;
+    }
+    int64_t stride = 1;
+    for (int32_t axis = tensor.ndim; axis-- > 0;) {
+        if (tensor.shape[axis] > 1 && tensor.strides[axis] != stride) {
+            return false;
+        }
+        stride *= tensor.shape[axis];
+    }
+    return true;
+}
+}  // namespace
+
 SpineGraphExecutor::SpineGraphExecutor(std::unique_ptr<SpineGraph> graph, const SpineExecutorOptions & options) :
     subgraph_(std::move(graph)),
     options_(options) {
@@ -34,7 +53,7 @@ void SpineGraphExecutor::SetOrderedInputs(std::vector<std::string> names) {
         const auto * init = subgraph_->GetInitializer(name);
         auto         it   = graph_inputs_.find(name);
         if (it == graph_inputs_.end()) {
-            auto tensor = std::make_unique<SpineGraphTensor>();
+            auto tensor = std::make_unique<SpineGraphIOTensor>();
             if (init) {
                 tensor->Reset(init->GetTensorInfo(), const_cast<char *>(init->RawData().data()));
             }
@@ -52,7 +71,7 @@ void SpineGraphExecutor::SetOrderedOutputs(std::vector<std::string> names) {
     ordered_outputs_ = std::move(names);
     for (const auto & name : ordered_outputs_) {
         if (!graph_outputs_.count(name)) {
-            graph_outputs_.emplace(name, std::make_unique<SpineGraphTensor>());
+            graph_outputs_.emplace(name, std::make_unique<SpineGraphIOTensor>());
         }
     }
 }
@@ -62,7 +81,7 @@ bool SpineGraphExecutor::IsInitializerTensor(const std::string & name) const {
     return init && init->is_constant;
 }
 
-void SpineGraphExecutor::BindInputs(const std::vector<const core::SpineMemref *> & inputs) {
+void SpineGraphExecutor::BindInputs(const std::vector<const DLTensor *> & inputs) {
     SPINE_EXPECT(inputs.size() == ordered_inputs_.size(), "graph input slot count mismatch");
     for (const auto & binding : runtime_input_bindings_) {
         const auto   i           = binding.index;
@@ -72,75 +91,70 @@ void SpineGraphExecutor::BindInputs(const std::vector<const core::SpineMemref *>
             if (const auto * init = subgraph_->GetInitializer(name)) {
                 destination.Reset(init->GetTensorInfo(), const_cast<char *>(init->RawData().data()));
             } else {
-                destination.present = false;
+                destination.Clear();
             }
             continue;
         }
         const auto & source = *inputs[i];
-        SPINE_EXPECT(source.reserved == 0 && source.rank >= 0 && (source.rank == 0 || source.shape),
+        SPINE_EXPECT(core::IsHostTensor(source) && source.ndim >= 0 && (source.ndim == 0 || source.shape),
                      "invalid input descriptor {}", name);
         core::SpineDims shape;
-        if (source.rank) {
-            shape.assign(source.shape, source.shape + source.rank);
+        if (source.ndim) {
+            shape.assign(source.shape, source.shape + source.ndim);
         }
         SpineTensorInfo info(source.dtype, std::move(shape));
-        destination.Reset(info, source.base);
-        if (source.strides) {
-            for (int64_t axis = 0; axis < source.rank; ++axis) {
-                SPINE_EXPECT(info.shape[axis] <= 1 || source.strides[axis] == destination.View().strides[axis],
-                             "noncompact graph input {}", name);
-            }
-        }
-        SPINE_EXPECT(info.numel == 0 || source.base, "input {} has no storage", name);
+        const auto      count = info.ElementCount();
+        SPINE_EXPECT(count >= 0, "unresolved graph input {}", name);
+        SPINE_EXPECT(HasCompactStrides(source, count), "noncompact graph input {}", name);
+        SPINE_EXPECT(count == 0 || source.data, "input {} has no storage", name);
+        destination.Reset(std::move(info), source.data);
     }
 }
 
-void SpineGraphExecutor::BindOutputs(const std::vector<core::SpineMemref *> & outputs) {
+void SpineGraphExecutor::BindOutputs(const std::vector<const DLTensor *> & outputs) {
     SPINE_EXPECT(outputs.size() == ordered_outputs_.size(), "graph output slot count mismatch");
     for (size_t i = 0; i < outputs.size(); ++i) {
         auto & tensor = Output(ordered_outputs_[i]);
-        SPINE_EXPECT(tensor.present && outputs[i], "graph output {} is not inferred or bound", ordered_outputs_[i]);
+        SPINE_EXPECT(tensor.IsPresent() && outputs[i], "graph output {} is not inferred or bound", ordered_outputs_[i]);
         const auto & view = *outputs[i];
-        SPINE_EXPECT(
-            view.reserved == 0 && view.dtype == tensor.tensor_info.data_type && view.rank == tensor.View().rank,
-            "output dtype/rank mismatch");
-        for (int64_t axis = 0; axis < view.rank; ++axis) {
-            SPINE_EXPECT(view.shape && view.shape[axis] == tensor.tensor_info.shape[axis], "output shape mismatch");
-            if (view.strides) {
-                SPINE_EXPECT(view.shape[axis] <= 1 || view.strides[axis] == tensor.View().strides[axis],
-                             "noncompact graph output");
-            }
+        const auto & info = tensor.Info();
+        SPINE_EXPECT(core::IsHostTensor(view) && view.dtype == info.dtype && view.ndim == tensor.View().ndim,
+                     "output dtype/rank mismatch");
+        for (int64_t axis = 0; axis < view.ndim; ++axis) {
+            SPINE_EXPECT(view.shape && view.shape[axis] == info.shape[axis], "output shape mismatch");
         }
-        SPINE_EXPECT(tensor.tensor_info.numel == 0 || view.base, "output has no storage");
-        tensor.SetBufferRaw(view.base, static_cast<size_t>(tensor.tensor_info.GetMemSize()));
+        const auto count = info.ElementCount();
+        SPINE_EXPECT(HasCompactStrides(view, count), "noncompact graph output");
+        SPINE_EXPECT(count == 0 || view.data, "output has no storage");
+        tensor.SetBufferRaw(view.data, static_cast<size_t>(info.GetMemSize()));
     }
 }
 
-SpineGraphTensor & SpineGraphExecutor::Input(const std::string & name) const {
+SpineGraphIOTensor & SpineGraphExecutor::Input(const std::string & name) const {
     const auto it = graph_inputs_.find(name);
     SPINE_EXPECT(it != graph_inputs_.end(), "unknown graph input {}", name);
     return *it->second;
 }
 
-SpineGraphTensor & SpineGraphExecutor::Output(const std::string & name) const {
+SpineGraphIOTensor & SpineGraphExecutor::Output(const std::string & name) const {
     const auto it = graph_outputs_.find(name);
     SPINE_EXPECT(it != graph_outputs_.end(), "unknown graph output {}", name);
     return *it->second;
 }
 
-const core::SpineMemref & SpineGraphExecutor::GetOutputInfo(size_t index) const {
+const DLTensor & SpineGraphExecutor::GetOutputInfo(size_t index) const {
     auto & output = Output(ordered_outputs_.at(index));
-    SPINE_EXPECT(output.present, "output shape has not been inferred");
+    SPINE_EXPECT(output.IsPresent(), "output shape has not been inferred");
     return output.View();
 }
 
 const SpineTensorInfo & SpineGraphExecutor::GetOutputInfo(const std::string & name) const {
     auto & output = Output(name);
-    SPINE_EXPECT(output.present, "output shape has not been inferred");
-    return output.tensor_info;
+    SPINE_EXPECT(output.IsPresent(), "output shape has not been inferred");
+    return output.Info();
 }
 
-SpineGraphTensor * SpineGraphExecutor::GetOutput(const std::string & name) const {
+SpineGraphIOTensor * SpineGraphExecutor::GetOutput(const std::string & name) const {
     return &Output(name);
 }
 
@@ -148,13 +162,14 @@ std::vector<int64_t> SpineGraphExecutor::InputSignature() const {
     std::vector<int64_t> key;
     for (const auto & binding : runtime_input_bindings_) {
         const auto & input = *binding.tensor;
-        key.push_back(input.present);
-        if (!input.present) {
+        key.push_back(input.IsPresent());
+        if (!input.IsPresent()) {
             continue;
         }
-        key.push_back(static_cast<int64_t>(input.tensor_info.data_type));
-        key.push_back(input.tensor_info.shape.size());
-        key.insert(key.end(), input.tensor_info.shape.begin(), input.tensor_info.shape.end());
+        const auto & info = input.Info();
+        key.push_back(core::DTypeKey(info.dtype));
+        key.push_back(info.shape.size());
+        key.insert(key.end(), info.shape.begin(), info.shape.end());
     }
     return key;
 }

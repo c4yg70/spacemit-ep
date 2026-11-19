@@ -15,7 +15,6 @@
 
 namespace spacemit::optimizer_test {
 using core::SpineDims;
-using core::SpineDType;
 using onnxruntime::spacemit::SpineGraphTestBuilder;
 using InitializerData = std::unordered_map<std::string, std::vector<uint8_t>>;
 

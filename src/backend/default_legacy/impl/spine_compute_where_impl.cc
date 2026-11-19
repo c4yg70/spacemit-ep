@@ -13,7 +13,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 void ComputeStrides(const SpineDims & condition_real_dims,
@@ -361,10 +360,10 @@ void SpineWhereImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executo
 
     auto * x_memory = operator_impl->GetInputTensor(1).tensor;
     auto * y_memory = operator_impl->GetInputTensor(2).tensor;
-    auto   x_type   = x_memory->tensor_info.data_type;
-    auto   y_type   = y_memory->tensor_info.data_type;
+    auto   x_type   = x_memory->tensor_info.dtype;
+    auto   y_type   = y_memory->tensor_info.dtype;
     if (x_type == y_type) {
-        type_size = ::spacemit::core::SpineDTypeToBytes(x_type);
+        type_size = ::spacemit::core::DTypeBytes(x_type);
     } else {
         throw std::invalid_argument("type of x is inconsistent with the type y");
     }

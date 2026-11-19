@@ -17,7 +17,7 @@ TEST_P(OperatorSoftmax, NormalizesOnlyTheRequestedAxisThroughExecutor) {
     const auto   test       = GetParam();
     const bool   quantized  = test.precision == Precision::StaticInt8;
     const auto   dtype      = StorageType(test.precision);
-    const auto   real_dtype = quantized ? DType::kFloat32 : dtype;
+    const auto   real_dtype = quantized ? core::dtype::kFloat32 : dtype;
     GraphBuilder builder("softmax");
     TensorMap    initializers;
     builder.AddInput("x", test.shape, dtype);
@@ -33,10 +33,10 @@ TEST_P(OperatorSoftmax, NormalizesOnlyTheRequestedAxisThroughExecutor) {
     auto        decoded = Values(input);
     std::string in = "x", out = "y";
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { .125 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { -3 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { 1. / 128 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { -128 });
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .125 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { -3 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { 1. / 128 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -128 });
         builder.AddTensor("real_x", test.shape, real_dtype);
         builder.AddTensor("real_y", test.shape, real_dtype);
         builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });

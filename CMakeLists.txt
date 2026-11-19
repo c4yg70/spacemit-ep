@@ -113,11 +113,7 @@ if(CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 include(cmake/spacemit_extern.cmake)
 
-# The kernel headers join the shared roots once the dependency that locates them
-# has been resolved. They are here rather than per target because the
-# allocator's public vocabulary lives in include/spacemit_epc_runtime.h, the
-# core memory header re-exports it, and that header reaches the shared ABI
-# header, which includes the two kernel type headers.
+# Shared runtime context and generated code use the kernel type headers.
 list(APPEND SPACEMIT_PUBLIC_INCLUDE_DIRS ${SPINE_KERNEL_SRC_DIR}/inc)
 if(_spacemit_restore_empty_build_type)
   unset(CMAKE_BUILD_TYPE)
@@ -147,8 +143,7 @@ install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
 
 # Install the public core/context and EPC runtime headers.
 spine_install_core_headers()
-install(FILES include/spacemit_epc_runtime.h include/spacemit_epc.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/spacemit_epc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 # --------------------------------------------------------------------------- #
 # The internal export sink is needed by the EP even without product tools.

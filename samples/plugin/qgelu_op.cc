@@ -171,30 +171,23 @@ class QuantizedGELUDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     // here means the op runs through the default Predict() path instead. Mirrors
     // the EP-internal Support() convention of dtype gating (e.g. SpineSplitOptImpl).
     bool Support(::spacemit::plugin::SpinePluginContext & ctx) override {
-        dtype_ = ctx.GetInputTensor(0).GetDataType();
-        return dtype_ == ::spacemit::core::SpineDType::kInt8;
+        dtype_ = ctx.GetInputTensor(0).DataType();
+        return dtype_ == ::spacemit::core::dtype::kInt8;
     }
 
     // ReDispatch: recompute the cached element count from the new shape. Called
     // by the EP on shape changes. Mirrors the EP-internal ReDispatch() convention
     // (e.g. SpineCastImpl::ReDispatch recomputing numel from the output shape).
     void ReDispatch(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor = ctx.GetInputTensor(0);
-        total_elems_              = 1;
-        for (auto d : input_tensor.GetShape()) {
-            if (d <= 0) {
-                total_elems_ = 0;
-                break;
-            }
-            total_elems_ *= static_cast<size_t>(d);
-        }
+        const auto input_tensor = ctx.GetInputTensor(0);
+        total_elems_            = input_tensor.ElementCount();
     }
 
     void operator()(::spacemit::plugin::SpinePluginContext & ctx) override {
-        const auto & input_tensor  = ctx.GetInputTensor(0);
-        auto &       output_tensor = ctx.GetOutputTensor(0);
+        const auto input_tensor  = ctx.GetInputTensor(0);
+        auto       output_tensor = ctx.GetOutputTensor(0);
 
-        auto   dtype       = input_tensor.GetDataType();
+        auto   dtype       = input_tensor.DataType();
         size_t total_elems = total_elems_;
 
         if (total_elems == 0) {
@@ -208,9 +201,9 @@ class QuantizedGELUDispatch : public ::spacemit::plugin::SpineCustomDispatch {
         size_t    start      = static_cast<size_t>(tid) * per_thread;
         size_t    end        = std::min(start + per_thread, total_elems);
 
-        if (dtype == ::spacemit::core::SpineDType::kInt8) {
-            const int8_t * src = static_cast<const int8_t *>(input_tensor.GetData());
-            int8_t *       dst = static_cast<int8_t *>(output_tensor.GetMutableData());
+        if (dtype == ::spacemit::core::dtype::kInt8) {
+            const int8_t * src = static_cast<const int8_t *>(input_tensor.Data());
+            int8_t *       dst = static_cast<int8_t *>(output_tensor.Data());
 
 #if defined(__riscv_v)
             qgelu_rvv(src, dst, start, end, input_scale_, input_zero_point_, output_scale_, output_zero_point_);
@@ -218,7 +211,7 @@ class QuantizedGELUDispatch : public ::spacemit::plugin::SpineCustomDispatch {
             qgelu_scalar(src, dst, start, end, input_scale_, input_zero_point_, output_scale_, output_zero_point_);
 #endif
         } else {
-            std::memcpy(output_tensor.GetMutableData(), input_tensor.GetData(), total_elems * sizeof(int8_t));
+            std::memcpy(output_tensor.Data(), input_tensor.Data(), total_elems * sizeof(int8_t));
         }
     }
 
@@ -227,7 +220,7 @@ class QuantizedGELUDispatch : public ::spacemit::plugin::SpineCustomDispatch {
     int                          input_zero_point_;
     float                        output_scale_;
     int                          output_zero_point_;
-    ::spacemit::core::SpineDType dtype_;
+    DLDataType                   dtype_;
     size_t                       total_elems_;
 };
 
@@ -246,10 +239,13 @@ void QuantizedGELUOp::Compile(::spacemit::plugin::SpinePluginContext & ctx) {
 // ReCompile: set output shape same as input, output dtype = INT8.
 // ---------------------------------------------------------------------------
 void QuantizedGELUOp::ReCompile(::spacemit::plugin::SpinePluginContext & ctx) {
-    const auto & input_tensor = ctx.GetInputTensor(0);
-    auto         input_shape  = input_tensor.GetShape();
+    const auto           input_tensor = ctx.GetInputTensor(0);
+    std::vector<int64_t> input_shape;
+    if (input_tensor.Rank()) {
+        input_shape.assign(input_tensor.Shape(), input_tensor.Shape() + input_tensor.Rank());
+    }
 
-    ctx.SetOutputTensorInfo(0, ::spacemit::core::SpineDType::kInt8, input_shape);
+    ctx.SetOutputTensorInfo(0, ::spacemit::core::dtype::kInt8, input_shape);
 }
 
 // ---------------------------------------------------------------------------

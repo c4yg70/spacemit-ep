@@ -1,157 +1,102 @@
 # SpacemiT-EP 配置参数参考
 
-## Provider Options
+## 选择执行后端
 
-Provider Options 可通过两种方式设置：
-1. **代码传入**: C++/Python 中通过 `provider_options` map 设置
-2. **环境变量**: 支持环境配置的选项使用同名变量，代码传入优先；实现后端选择仅允许 Provider Option。
+在 Provider Options 中设置 `SPACEMIT_EP_IMPL_BACKEND`。EP 实例在创建时确定后端，
+同一 Session 的所有分区和执行器副本使用该配置。
 
----
+| 值 | 用途 |
+| --- | --- |
+| `default` | 缺省值。共享前端生成 PIR，经目标专化后由 Default 执行器直接执行。 |
+| `tile_compiler` | 共享前端生成 PIR，再进行融合分组、分块和代码生成。EPC 编译工具选择此后端。 |
+| `mlir` | 可选 MLIR 后端。构建时需要 `SPACEMIT_EP_BUILD_WITH_MLIR=ON`。 |
+| `default_legacy` | 旧配置兼容入口，已停止维护。现有 legacy 执行插件仍使用此入口。 |
 
-### Implementation backend
+`SPACEMIT_EP_IMPL_BACKEND` 只读取 Provider Options。`SPERT_BACKEND` 独立选择 SpeRT
+硬件后端。`SPACEMIT_EP_DEBUG_DEFAULT_V2` 和 `SPACEMIT_EP_DISABLE_TILE_COMPILER` 的显式
+Provider Option 或非空环境变量会触发迁移错误。此前的 `default_v2` 配置改用 `default`。
 
-Select one implementation per EP instance with the provider option
-`SPACEMIT_EP_IMPL_BACKEND`: `default` (the default), `default_legacy`,
-`tile_compiler`, or `mlir`. The selection is immutable for the session and
-applies to every fused graph and execution replica. ORT capability partitioning
-uses the shared union whitelist, independently of the selected implementation.
-After import, Compile checks the complete SpineGraph against that implementation
-and reports unsupported nodes before constructing the selected executor. There is no internal backend partitioning or fallback to another
-SpacemiT implementation. An unavailable MLIR backend is a configuration error.
+ORT 分区使用共享能力表。EP 的 Compile 阶段再按所选后端检查整个分区。所选后端拒绝已分配的节点时，
+Session 创建或编译会报错。按模型中实际出现的 ONNX 节点查阅[后端支持表](supported_operators.md)。
+[配置解析](../src/frontend/onnxruntime/spacemit_provider_factory_creator.cc) ·
+[后端选择](../src/backend/spine_executor_factory.cc)
 
-This option is provider-only; there is no same-name environment override.
-`SPERT_BACKEND` independently selects hardware. The removed
-`SPACEMIT_EP_DEBUG_DEFAULT_V2` and `SPACEMIT_EP_DISABLE_TILE_COMPILER` options or
-nonempty environment settings produce a migration error. EPC explicitly selects
-`tile_compiler`; legacy execution plugins require `default_legacy`.
+## 常用 Provider Options
 
-`default` is the PIR implementation in `src/backend/default/`, formerly named
-DefaultV2. `default_legacy` is the original native `src/backend/default_legacy/` implementation.
-Omitting the option now selects PIR; existing native-backend configurations must
-select `default_legacy` explicitly. The old `default_v2` value is not an alias.
+C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同名环境变量的标量选项，显式 Provider Option
+优先。分区过滤列表会合并两种来源。
 
-| Provider value | Enum | Numeric value | Executor |
+| 参数 | 缺省值 | 同名环境 | 说明 |
 | --- | --- | --- | --- |
-| `default` | `kDefaultImpl` | `0` | `operator_impl::SpineDefaultGraphExecutor` |
-| `tile_compiler` | `kTileCompiler` | `1` | `backend::SpineTileCompilerGraphExecutor` |
-| `mlir` | `kSpineMLIRCompiler` | `2` | `backend::SpineMlirGraphExecutor` |
-| `default_legacy` | `kDefaultLegacyImpl` | `100` | `operators::SpineDefaultLegacyGraphExecutor` |
+| `SPACEMIT_EP_INTRA_THREAD_NUM` | 设备广告的 SpeRT 核数 | — | 每个执行器的 EP worker 数。传入非正值按所选后端核数自动确定，至少为 1。已知核数时，上限为该后端的 SpeRT 核数。 |
+| `SPACEMIT_EP_INTER_THREAD_NUM` | 1 | 有 | 每个分区的执行器副本数，解析后限制在 1～4。ORT 设备选项也会提供缺省值，明确设置时请使用 Provider Option。 |
+| `SPERT_BACKEND` | 自动 | 有 | 显式目标值为 `spacemit-k1`、`spacemit-k3` 或 `spacemit-k3-x100`。也可在 generic/QEMU 环境选择模拟目标。 |
+| `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | `0` | 有 | 设为 `1` 时，Default 和 TileCompiler 的目标专化选择常规 epilogue 及匹配的分块。 |
+| `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | 空 | 有 | 按 ONNX op type 从 EP 分区候选中排除节点。 |
+| `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
 
-### 线程与核心
+过滤列表用分号分隔，例如 `Conv;MatMul`。过滤后的节点由 ORT 继续分配。测试
+EP 覆盖时可用 `session.disable_cpu_ep_fallback=1` 检查是否仍有节点依赖 CPU EP。
+EP worker 数由 Provider Options 控制，ORT SessionOptions 的 intra-op 与 inter-op
+设置控制 ORT 自身线程池。[ORT factory](../src/frontend/onnxruntime/spacemit_ep_lib_entry.cc) ·
+[分区与执行器配置](../src/frontend/onnxruntime/spacemit_ep.cc)
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `SPACEMIT_EP_INTRA_THREAD_NUM` | int | session 线程数或 AI Core 数 | EP 内部工作线程数。设为 0 则自动检测 AI Core 数量。请求值大于当前 SpeRT CC 核数时钳到 CC 核数，使 launch grid 与签出的 worker 一致 |
-| `SPACEMIT_EP_INTER_THREAD_NUM` | int | 1 | executor 数量，取值范围 1~4。每个 executor 使用 `SPACEMIT_EP_INTRA_THREAD_NUM` 个线程 |
-| `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | string | `""` | 指定EP内部工作AI Core id。（如`"10;11;12"`，意味着启用3个对应的AI Core，注意此时SPACEMIT_EP_INTRA_THREAD_NUM必须同步设置为3.
-| `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | int (0/1) | 0 | 是否使用全局共享线程池。启用后多个 Session 共享同一线程池 |
-| `SPERT_BACKEND ` | string | `""` | 指定首选核心架构（如 `"spacemit-k3"`、`"spacemit-k3-x100"`） |
+## TileCompiler 工具链与 EPC
 
-> 当前当 `SPACEMIT_EP_INTER_THREAD_NUM > 1` 时，自动启用多 executor 模式。
+以下 TileCompiler 选项均支持同名环境变量。
 
-### 精度控制
+| 参数 | 缺省值 | 说明 |
+| --- | --- | --- |
+| `SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS` | `0` | 目标编译的主机并行度。0 自动取 `max(1, hardware_concurrency / 4)`，1 串行，大于 1 时受主机并行度限制。运行期 worker 仍由 `SPACEMIT_EP_INTRA_THREAD_NUM` 控制。 |
+| `SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` | 自动 | Device Forward 编译器的可执行文件名或路径。 |
+| `SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH` | 自动 | Device Forward 的目标 ISA 编译参数。 |
+| `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR` | 在库附近查找 | 指向包含 `include/` 和 `lib/<arch>/` 的编译器包。安装包中的 `cc_env.sh` 可设置此路径。 |
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | int (0/1) | 0 | 禁用 float16 近似后处理。设为 1 可提高精度但可能降低性能 |
-| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | int64 | 0 | DefaultLegacy 动态量化 MatMul 精度等级。值越大精度越高，推荐 level=4 对应 W4A8 GroupWise 量化 |
+旧名 `SPACEMIT_EP_TILE_COMPILER_CXX` 和 `SPACEMIT_EP_TILE_COMPILER_MARCH` 是兼容别名。
+同一优先级的两个名字值冲突时会报错。以空 Provider Option 指定某项时采用默认解析，并遮盖同名环境值。
+JIT 中间产物使用 `TMPDIR` 指定的可写目录。
 
-### 硬件特性
+EPC 通过 `epc_cli --model model.onnx --output bundle-dir` 编译。用 CLI 的
+`--threads`、`--core-arch`、`--device-cxx`、`--device-march`、`--ccpkg-dir` 指定对应配置。
+编译工具自行配置导出目录与导出 sink。生成的 bundle 将运行网格和调试插桩写入产物。
+[工具链选择](../src/backend/tile_compiler/spine_tile_compiler_toolchain.cc) ·
+[EPC 编译与部署](tile_compiler/spine_epc_runtime.md)
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `SPACEMIT_EP_ENABLE_BLOCKLAYOUT` | int (0/1) | 0 | 启用 DefaultLegacy 块布局优化（仅 A100 架构可用） |
-| `SPACEMIT_EP_DISABLE_TLS_RELEASE` | int (0/1) | A100=1，其他=0 | 禁用运行结束时的 TLS 缓存释放。少量模型运行时启用可加速 |
+## 调试与 Profile
 
-### 算子过滤
+| 参数 | 缺省值 | 说明 |
+| --- | --- | --- |
+| `SPACEMIT_EP_DUMP_SUBGRAPHS` | `0` | 设为 `1` 导出执行器子图 ONNX，默认写入当前工作目录。 |
+| `SPACEMIT_EP_DUMP_TENSORS` | 空 | 指定导出目录。TileCompiler 在编译时插入 group dump，落盘文件形如 `tile_group_<id>_<tensor>.bin`。与子图导出一起打开时，ONNX 也写入该目录。 |
+| `SPACEMIT_EP_DEBUG_PROFILE` | 空 | 设置 Profile 文件前缀，写出 `<prefix>_<timestamp>.json`。TileCompiler 同时记录已编译的 `tile_group_<id>` 事件。 |
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | string | `""` | 禁止 EP 推理指定类型的算子。多个用分号分隔，如 `"Conv;MatMul"` |
-| `SPACEMIT_EP_DISABLE_PASSES_FILTER` | string | `""` | 禁用 DefaultLegacy 图优化 PASS。多个用分号分隔，如 `"ConvBinaryFusion"` |
-| `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | string | `""` | 禁止 EP 推理指定名称的节点。多个用分号分隔 |
-
-### 调试与 Profiling
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `SPACEMIT_EP_DUMP_SUBGRAPHS` | int (0/1) | 0 | 导出 EP 编译后的子图为 ONNX 文件（前缀 `SpaceMITExecutionProvider_SpineSubgraph_`） |
-| `SPACEMIT_EP_DUMP_TENSORS` | string | `""` | 导出每层推理结果到指定目录。**仅 Debug 版本有效**。设置后同时启用 tile-compiler 的 group 级转储：每层 fusion group 的 DDR 输出会以 `tile_group_<id>_<tensor>.bin` 写入该目录 |
-| `SPACEMIT_EP_DEBUG_PROFILE` | string | `""` | 导出性能 Profile 的 JSON 文件，以指定字符串为前缀。设置后同时启用 tile-compiler 的 group 级计时：每个 fusion group 的耗时以 `tile_group_<id>` 事件记录进同一份 Profile |
-
----
-
-## ORT Session 配置
-
-除 Provider Options 外，还可通过 ORT SessionOptions 配置以下选项：
-
-```cpp
-// 线程亲和性绑核（分号分隔，数量 = intra_op_num_thread - 1，不含主线程）
-session_options.AddConfigEntry(
-    kOrtSessionOptionsConfigIntraOpThreadAffinities, "1-4;1-4;1-4");
-
-// 禁用 TLS 缓存清理（少量模型运行时可加速）
-session_options.AddConfigEntry(
-    kOrtSessionOptionsAllowTLSCacheCleanup, "0");
-```
-
----
-
-## 环境变量
-
-实现后端选择仅从 Provider Options 读取；支持环境配置的其余选项可使用同名变量：
-
-```bash
-# 示例：设置 4 线程
-export SPACEMIT_EP_INTRA_THREAD_NUM=4
-
-# 示例：设置 2 个 executor，每个 executor 使用 2 个线程
-export SPACEMIT_EP_INTER_THREAD_NUM=2
-
-# 示例：QEMU 调试时指定核心架构
-export SPERT_BACKEND="spacemit-k3"
-```
-
-> **优先级**: Provider Options（代码传入） > 环境变量
+这三个选项均可通过同名环境变量设置。多 executor 时，子图和张量输出目录可带
+`_executor_<i>` 后缀。子图文件名以具体融合分区命名。
+EPC bundle 的 group dump 和 Profile 在编译时经 `epc_cli --dump` 或 `--profile` 插桩，
+运行时通过 [EPC 调试接口](tile_compiler/spine_epc_runtime.md) 指定输出位置。
+[子图导出](../src/framework/spine_graph_executor.cc) ·
+[TileCompiler 调试输出](../src/backend/tile_compiler/spine_tile_compiler_graph_executor.cc)
 
 ### 仅环境变量
 
-| 环境变量 | 说明 |
-|---------|------|
-| `SPERT_BACKEND` | QEMU 仿真时指定目标核心架构 |
+| 环境变量 | 缺省值 | 用途 |
+| --- | --- | --- |
+| `SPACEMIT_EP_DUMP_PREFIX` | 空 | TileCompiler 编译过程的 dump 前缀。设置后写出 PIR 及编译中间产物。 |
+| `SPERT_STACK_BYTES` | 64 KiB | SpeRT 每个 tile 的协程栈字节数，范围限制为 4～512 KiB。 |
+| `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 
----
+[编译产物导出](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
+[SpeRT 环境配置](../thirdparty/spine-runtime/docs/development.md)
 
-## CMake 构建选项
+## ORT SessionOptions
 
-| 选项 | 默认值 | 说明 |
-|------|--------|------|
-| `SPACEMIT_EP_BUILD_SAMPLES` | `ON` | 构建示例程序 |
-| `SPACEMIT_EP_BUILD_TESTS` | `OFF` | 构建单元测试（GTest） |
-| `SPACEMIT_EP_BUILD_BENCHMARKS` | `OFF` | 构建性能测试（Google Benchmark） |
-| `SPACEMIT_EP_BUILD_PYTHON` | `OFF` | 构建 Python 包 |
-| `SPACEMIT_EP_BUILD_TOOLS` | `OFF` | 构建工具；目前是 `epc_cli`（EPC bundle 编译 CLI，见 `doc/tile_compiler/spine_epc_runtime.md`）。`scripts/build.sh` 在开发和 release 构建里均打开它；EPC/CINN 发布包要求包含已安装的 CLI |
-| `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 启用 IO 张量导出功能编译 |
-| `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 启用内核调试 Profile 编译 |
-| `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile 编译 |
-| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化 |
-| `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
+C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 对缺省设置填入
+`session.qdqisint8allowed=1`、`session.intra_op.allow_spinning=0` 和
+`session.inter_op.allow_spinning=0`。已有的 SessionOptions 配置优先。
+Python 和通用工具通过 ORT 接口显式传入所需的 SessionOptions。
+[SDK 帮助函数](../include/onnxruntime_ep_spacemit_env.h.in)
 
-### 必需变量
-
-主项目固定构建 CINN、EP 与独立 EPC runtime，始终要求 ORT SDK。x86 产品的设备运行库包由内部
-`cmake/spine_ccpkg_runtime` 子工程构建，独立于设备 ORT/ONNX/CINN；配置该子工程不改变主项目产品范围。
-EP 和 EPC Python wheel 仍可分别选择；`SPACEMIT_EP_BUILD_EPC_PYTHON` 的初始默认值跟随 `SPACEMIT_EP_BUILD_PYTHON`。
-
-| 变量 | 说明 |
-|------|------|
-| `ONNXRUNTIME_INSTALL_DIR` | ORT 安装目录路径 |
-
----
-
-## 使用示例
-
-### C++ 设置 Provider Options
+### C++
 
 ```cpp
 #include "onnxruntime_ep_spacemit_env.h"
@@ -159,68 +104,63 @@ EP 和 EPC Python wheel 仍可分别选择；`SPACEMIT_EP_BUILD_EPC_PYTHON` 的�
 Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "demo");
 spacemit::RegisterSpacemiTEpLibrary(env);
 
-Ort::SessionOptions session_options;
-std::unordered_map<std::string, std::string> provider_options = {
+Ort::SessionOptions options;
+spacemit::AppendSpacemiTEpToSessionOptions(env, options, {
+    {"SPACEMIT_EP_IMPL_BACKEND", "default"},
     {"SPACEMIT_EP_INTRA_THREAD_NUM", "4"},
-    {"SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE", "1"},
-    {"SPACEMIT_EP_DEBUG_PROFILE", "my_model"},
-};
-spacemit::AppendSpacemiTEpToSessionOptions(env, session_options, provider_options);
-Ort::Session session(env, "model.onnx", session_options);
+});
+Ort::Session session(env, "model.onnx", options);
 ```
 
-### Python 设置 Provider Options
+每个 `Ort::Env` 注册一次库，再为各个 Session 设置设备。`RegisterSpacemiTEpLibrary` 也接受
+显式库路径，缺省查找 `SPACEMIT_EP_LIB` 或 `libonnxruntime_ep_spacemit.so`。
+
+### Python
 
 ```python
 import onnxruntime as ort
 import onnxruntime_ep_spacemit
 
 ort.register_execution_provider_library("spacemit_ep", onnxruntime_ep_spacemit.get_library_path())
-devices = [device for device in ort.get_ep_devices() if device.ep_name == onnxruntime_ep_spacemit.get_ep_name()]
+devices = [d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_ep_spacemit.get_ep_name()]
 if not devices:
     raise RuntimeError("SpacemiT EP reported no usable device")
 
-session_options = ort.SessionOptions()
-session_options.add_provider_for_devices(devices[:1], {
+options = ort.SessionOptions()
+options.add_session_config_entry("session.qdqisint8allowed", "1")
+options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+options.add_provider_for_devices(devices[:1], {
+    "SPACEMIT_EP_IMPL_BACKEND": "tile_compiler",
     "SPACEMIT_EP_INTRA_THREAD_NUM": "4",
-    "SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE": "1",
-    "SPACEMIT_EP_DEBUG_PROFILE": "my_model",
 })
-session = ort.InferenceSession("model.onnx", sess_options=session_options)
+session = ort.InferenceSession("model.onnx", sess_options=options)
 ```
 
-每个环境只注册一次动态库，多个 session 复用该注册。
-使用 `add_provider_for_devices` 后，向 `InferenceSession` 传入 `sess_options` 即可；
-额外传入 `providers` 或 `provider_options` 会覆盖已配置的设备。
+## 构建选项
 
----
+以下为 CMake 初次配置的默认值。`scripts/build.sh` 为开发和发布提供不同的选项组合。
+其中发布组合关闭算子调试 dump 和内核详细 Profile，打开示例、工具和 EP wheel。
+[构建选项定义](../CMakeLists.txt) · [构建脚本](../scripts/build.sh)
 
-## 调试与 Profiling 指南
+| 选项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `SPACEMIT_EP_BUILD_SAMPLES` | `ON` | 示例程序。 |
+| `SPACEMIT_EP_BUILD_TESTS` | `OFF` | GTest 单元测试。 |
+| `SPACEMIT_EP_BUILD_BENCHMARKS` | `OFF` | Google Benchmark。 |
+| `SPACEMIT_EP_BUILD_TOOLS` | `OFF` | `onnx_test_runner`、`epc_cli`、`epc_test_runner`、`epc_imagenet_test`。 |
+| `SPACEMIT_EP_BUILD_PYTHON` | `OFF` | ONNX Runtime EP wheel。 |
+| `SPACEMIT_EP_BUILD_EPC_PYTHON` | 初次配置跟随 `SPACEMIT_EP_BUILD_PYTHON` | 独立 EPC wheel。 |
+| `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 编译算子 I/O 调试导出支持。 |
+| `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 编译内核调试 Profile 支持。 |
+| `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 编译更详细的内核 Profile 支持。 |
+| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化。 |
+| `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 构建基于 llama.cpp 的引擎。需要 `LLAMACPP_INSTALL_DIR`。 |
+| `SPACEMIT_EP_BUILD_WITH_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
+| `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项。 |
 
-### 导出编译子图
-
-设置 `SPACEMIT_EP_DUMP_SUBGRAPHS=1` 后，EP 会在运行目录下生成以 `SpaceMITExecutionProvider_SpineSubgraph_` 为前缀的 ONNX 文件，可用 Netron 等工具查看编译后的子图结构。
-
-### 导出每层推理结果
-
-设置 `SPACEMIT_EP_DUMP_TENSORS=output_dir` 后（**仅 Debug 版本**），EP 会将每层算子的输入输出张量保存为 NumPy 格式文件，便于与参考实现逐层对比精度。
-
-### 性能 Profile
-
-设置 `SPACEMIT_EP_DEBUG_PROFILE=prefix` 后，EP 会生成 `prefix_*.json` 格式的 Profile 文件。可导入 Chrome 的 `chrome://tracing` 或使用其他 trace viewer 查看各算子的执行耗时分布。
-
-### 禁用特定算子回退 CPU
-
-当某个算子在 EP 上精度或性能异常时，可先用过滤参数将其回退到 CPU EP 执行：
-
-```cpp
-provider_options["SPACEMIT_EP_DISABLE_OP_TYPE_FILTER"] = "Conv;MatMul";   // 按类型
-provider_options["SPACEMIT_EP_DISABLE_PASSES_FILTER"] = "ConvBinaryFusion"; // 按 PASS
-provider_options["SPACEMIT_EP_DISABLE_OP_NAME_FILTER"] = "/layer1/conv1"; // 按名称
-```
-
-### Default
-
-Use provider option `SPACEMIT_EP_IMPL_BACKEND=default`. It bypasses
-`SpineGraphTransformer` and consumes the shared frontend and target-specialized
-PIR directly. See [supported operators](supported_operators.md#default-迁移范围).
+主项目构建 EP、CINN 和独立 EPC runtime。通过 `ONNXRUNTIME_INSTALL_DIR` 提供目标架构的
+ORT SDK 安装目录。RISC-V 交叉构建的工具链配置使用 `RISCV_ROOT_PATH`。
+x86 构建所需的设备侧编译器包由 `cmake/spine_ccpkg_runtime` 子工程构建。
+主 SDK 和编译器包均带固定版本的 DLPack 头文件和许可证。
+[构建与板端部署](../.agents/skills/build-verify/SKILL.md)

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "paddle/common/pointwise_quantization.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
@@ -30,8 +31,8 @@ inline bool ReadClipScalar(Value value, const QuantizationContext * constants, f
     if (!op) return false;
     const auto dims = ValueDims(value);
     if (!dims.empty() && dims != std::vector<int64_t>{ 1 }) return false;
-    if (auto fill = op->dyn_cast<::paddle::dialect::SpineConstantFillOp>()) {
-        *result = static_cast<float>(fill.value());
+    if (const auto literal = ::paddle::dialect::ReadAssignValueSplat(value)) {
+        *result = literal->to<float>();
         return !std::isnan(*result);
     }
     if (op->name() != "pd_op.full") return false;
@@ -65,7 +66,7 @@ inline ClipBoundsStatus ReadClipBounds(const Operation * op, const QuantizationC
             if (!ReadClipScalar(input, constants, value)) {
                 auto * source = input.defining_op();
                 bool known = constants && constants->Find(input);
-                if (source && source->isa<::paddle::dialect::SpineConstantFillOp>()) known = true;
+                known = known || ::paddle::dialect::ReadAssignValueSplat(input).has_value();
                 if (source && source->name() == "pd_op.full") {
                     if (!source->HasAttribute("value") && source->num_operands() > 1 && source->operand_source(1))
                         source = source->operand_source(1).defining_op();

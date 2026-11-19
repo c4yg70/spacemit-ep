@@ -28,10 +28,10 @@ class SpineViewDispatch final : public ComputeDispatch {
         SPINE_THROW_INVALID_ARGUMENT("Default unknown view operation");
     }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         const bool parameter = kind_ == ViewKind::Reshape || kind_ == ViewKind::Squeeze || kind_ == ViewKind::Unsqueeze;
         ValidateDataSlots(item, parameter && item.HasInput(1) ? 2 : 1);
         detail::ValidateOptions(options);
@@ -78,7 +78,7 @@ class SpineViewDispatch final : public ComputeDispatch {
             shape_derived_ = shape.has_value();
             if (shape) {
                 SPINE_EXPECT(item.HasInput(1) && !item.HasAttribute("shape") && inputs.size() == 2 &&
-                                 inputs[1].dtype == core::SpineDType::kInt64 &&
+                                 inputs[1].dtype == core::dtype::kInt64 &&
                                  inputs[1].shape == core::SpineDims{ static_cast<int64_t>(shape->size()) },
                              "Default shape-derived Reshape requires its Shape64 integer vector");
                 // Shape64 has not executed yet. Its source's current inferred
@@ -100,7 +100,7 @@ class SpineViewDispatch final : public ComputeDispatch {
             ReadArgument(item, inputs, "axis", kind_ == ViewKind::Unsqueeze);
             expected = AxesShape(inputs[0].shape);
         }
-        const auto bytes = core::SpineDTypeToBytes(output.dtype);
+        const auto bytes = core::DTypeBytes(output.dtype);
         if (output.shape != expected || TensorBytes(inputs[0]) != TensorBytes(output) ||
             (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)) {
             SPINE_THROW_INVALID_ARGUMENT("Default view requires matching logical geometry and 1/2/4/8-byte elements");
@@ -118,12 +118,12 @@ class SpineViewDispatch final : public ComputeDispatch {
         workers_       = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -156,14 +156,14 @@ class SpineViewDispatch final : public ComputeDispatch {
         return axis;
     }
 
-    void ReadArgument(const OperatorItem &            item,
-                      const std::vector<TensorSpec> & inputs,
-                      const char *                    name,
-                      bool                            required) {
+    void ReadArgument(const OperatorItem &                 item,
+                      const std::vector<SpineTensorInfo> & inputs,
+                      const char *                         name,
+                      bool                                 required) {
         const bool has_input = item.HasInput(1);
         if (has_input) {
             if (item.HasAttribute(name) || inputs.size() < 2 || !item.IsConstantInput(1) ||
-                (inputs[1].dtype != core::SpineDType::kInt64 && inputs[1].dtype != core::SpineDType::kInt32) ||
+                (inputs[1].dtype != core::dtype::kInt64 && inputs[1].dtype != core::dtype::kInt32) ||
                 inputs[1].shape.size() != 1) {
                 SPINE_THROW_INVALID_ARGUMENT("Default view requires one immutable integer parameter vector");
             }
@@ -187,14 +187,14 @@ class SpineViewDispatch final : public ComputeDispatch {
         }
         parameter_dtype_  = inputs[1].dtype;
         const auto & view = item.GetInput(1);
-        if (view.rank != 1 || (inputs[1].shape[0] && !view.base)) {
+        if (view.ndim != 1 || (inputs[1].shape[0] && !view.data)) {
             SPINE_THROW_INVALID_ARGUMENT("Default view parameter vector has no storage");
         }
         // These values are scheduling geometry; tensor storage remains with its external owner.
         argument_.resize(inputs[1].shape[0]);
         for (size_t i = 0; i < argument_.size(); ++i) {
-            argument_[i] = parameter_dtype_ == core::SpineDType::kInt64 ? static_cast<const int64_t *>(view.base)[i] :
-                                                                          static_cast<const int32_t *>(view.base)[i];
+            argument_[i] = parameter_dtype_ == core::dtype::kInt64 ? static_cast<const int64_t *>(view.data)[i] :
+                                                                     static_cast<const int32_t *>(view.data)[i];
         }
     }
 
@@ -270,13 +270,13 @@ class SpineViewDispatch final : public ComputeDispatch {
         return expected;
     }
 
-    TensorLayout     input_layout_, output_layout_;
-    ViewKind         kind_;
-    bool             same_mapping_{ false }, shape_derived_{ false };
-    bool             parameter_input_{ false }, allow_zero_{ false }, initialized_{ false };
-    core::SpineDims  argument_;
-    core::SpineDType dtype_{ core::SpineDType::kFloat32 }, parameter_dtype_{ core::SpineDType::kInt64 };
-    int64_t          start_axis_{ 0 }, stop_axis_{ -1 }, bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
+    TensorLayout    input_layout_, output_layout_;
+    ViewKind        kind_;
+    bool            same_mapping_{ false }, shape_derived_{ false };
+    bool            parameter_input_{ false }, allow_zero_{ false }, initialized_{ false };
+    core::SpineDims argument_;
+    DLDataType      dtype_{ core::dtype::kFloat32 }, parameter_dtype_{ core::dtype::kInt64 };
+    int64_t         start_axis_{ 0 }, stop_axis_{ -1 }, bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 

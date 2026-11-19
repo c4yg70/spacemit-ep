@@ -19,7 +19,7 @@ inline std::string BuildSpineSafetensorsPrefix(uint64_t arena_bytes) {
          { { "dtype", "U8" }, { "shape", { arena_bytes } }, { "data_offsets", { uint64_t{ 0 }, arena_bytes } } } },
         { "__metadata__",
          { { "spine.bundle.format", "spacemit-aot" },
-            { "spine.bundle.schema_version", "2" },
+            { "spine.bundle.schema_version", std::to_string(kManifestFormatVersion) },
             { "spine.weights.role", "prepacked-constant-arena" } }                                               }
     };
     auto         text = header.dump();

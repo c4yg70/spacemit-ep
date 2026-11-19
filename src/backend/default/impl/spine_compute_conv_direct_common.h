@@ -20,7 +20,9 @@ struct DirectSelection {
     bool                               compact_rows{ false };
 };
 
-inline bool ResolveDirectPacking(const TensorSpec & input, const NativeKernelOptions & options, DirectSelection & s) {
+inline bool ResolveDirectPacking(const SpineTensorInfo &     input,
+                                 const NativeKernelOptions & options,
+                                 DirectSelection &           s) {
     const auto & c = s.config;
     // IME2 slide only handles the first packed M block before advancing the
     // input by (mb - slide) rows. Larger slide would read before the input.
@@ -28,7 +30,7 @@ inline bool ResolveDirectPacking(const TensorSpec & input, const NativeKernelOpt
     if (c.paddings[1] > c.mb) {
         return false;
     }
-    const int64_t bytes = core::SpineDTypeToBytes(input.dtype);
+    const int64_t bytes = core::DTypeBytes(input.dtype);
     s.pack              = sk::get_spe_pack_function(options.arch, bytes, bytes, c.mb, c.kb, false, false);
     s.slide             = sk::get_spe_pack_slide_function(options.arch, bytes, bytes, c.mb, c.kb, false, false);
     return s.pack && s.slide;
@@ -40,18 +42,18 @@ constexpr int64_t kDirectPackedAGuard = 16 * 1024;
 
 class SpineConvDirectCommonDispatch : public ComputeDispatch {
   public:
-    SpineConvDirectCommonDispatch(const OperatorItem &            item,
-                                  const std::vector<TensorSpec> & inputs,
-                                  const TensorSpec &              output,
-                                  const NativeKernelOptions &     options,
-                                  DirectSelection                 selection) :
+    SpineConvDirectCommonDispatch(const OperatorItem &                 item,
+                                  const std::vector<SpineTensorInfo> & inputs,
+                                  const SpineTensorInfo &              output,
+                                  const NativeKernelOptions &          options,
+                                  DirectSelection                      selection) :
         specs_(inputs),
         output_(output),
         options_(options),
         selection_(std::move(selection)),
         has_bias_(item.HasInput(2)) {
         const auto & c = selection_.config;
-        bytes_         = core::SpineDTypeToBytes(inputs[0].dtype);
+        bytes_         = core::DTypeBytes(inputs[0].dtype);
         ic_            = inputs[0].shape.back();
         oc_            = output.shape.back();
         icg_           = inputs[0].shape.back() / c.groups;
@@ -83,12 +85,12 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return size_t(schedule_.workspace_bytes); }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         if (worker_num != options_.workers) {
@@ -114,7 +116,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                                                                      scratch + schedule_.bias_offset;
         const auto *  weight_base = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *        pad         = detail::BufferData(inputs[5]);
-        const int64_t out_bytes   = core::SpineDTypeToBytes(output_.dtype);
+        const int64_t out_bytes   = core::DTypeBytes(output_.dtype);
         for (int64_t g = range.group_begin; g < c.groups; g += range.group_step) {
             sk::spe_epilogue_params_t<float> epilogue{};
             ConfigureEpilogue(inputs, g, meta, epilogue);
@@ -180,7 +182,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
     }
 
   protected:
-    virtual void ConfigureEpilogue(const std::vector<core::SpineMemref *> &,
+    virtual void ConfigureEpilogue(const std::vector<DLTensor *> &,
                                    int64_t,
                                    uint8_t *,
                                    sk::spe_epilogue_params_t<float> &) const = 0;
@@ -354,15 +356,15 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
     }
 
   protected:
-    TensorLayout            input_layout_, output_layout_;
-    std::vector<TensorSpec> specs_;
-    TensorSpec              output_;
-    NativeKernelOptions     options_;
-    DirectSelection         selection_;
-    detail::DenseSchedule   schedule_;
-    bool                    has_bias_;
-    int64_t                 bytes_, ic_, oc_, icg_, n_, ih_, iw_, oh_, ow_, kh_, kw_, sh_, sw_, ph_, pw_, dw_, nc_, kc_;
-    int64_t                 b_block_, b_row_, b_group_, meta_bytes_;
-    AlgorithmEpilogue       epilogue_;
+    TensorLayout                 input_layout_, output_layout_;
+    std::vector<SpineTensorInfo> specs_;
+    SpineTensorInfo              output_;
+    NativeKernelOptions          options_;
+    DirectSelection              selection_;
+    detail::DenseSchedule        schedule_;
+    bool                         has_bias_;
+    int64_t           bytes_, ic_, oc_, icg_, n_, ih_, iw_, oh_, ow_, kh_, kw_, sh_, sw_, ph_, pw_, dw_, nc_, kc_;
+    int64_t           b_block_, b_row_, b_group_, meta_bytes_;
+    AlgorithmEpilogue epilogue_;
 };
 }  // namespace spacemit::operator_impl::detail

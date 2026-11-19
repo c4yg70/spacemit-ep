@@ -17,8 +17,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 int64_t GetPerThreadTcmCapacityBytes(const SpineDefaultLegacyGraphExecutor & subgraph_executor) {
@@ -50,7 +48,7 @@ static void InitQuantEpilogueNoBiasTemplate(mlir::speir::spekernel::spe_epilogue
                                             float *                                                scale_buf,
                                             int64_t                                                nb,
                                             int32_t                                                output_zero_point,
-                                            const SpineDType                                       out_dtype) {
+                                            const DLDataType                                       out_dtype) {
     const int64_t scale_blk_stride = static_cast<int64_t>(nb * sizeof(EpilogueScaleType));
 
     epilogue.parameters.MMT4D.cols_sum                   = nullptr;
@@ -67,7 +65,7 @@ static void InitQuantEpilogueNoBiasTemplate(mlir::speir::spekernel::spe_epilogue
     epilogue.parameters.AddBias.bias_stride_0            = 0;
     epilogue.parameters.AddBias.bias_stride_1            = 0;
 
-    if (out_dtype == SpineDType::kInt8) {
+    if (out_dtype == core::dtype::kInt8) {
         epilogue.parameters.MinMaxClip.min_value = std::numeric_limits<int8_t>::min();
         epilogue.parameters.MinMaxClip.max_value = std::numeric_limits<int8_t>::max();
     } else {
@@ -78,40 +76,40 @@ static void InitQuantEpilogueNoBiasTemplate(mlir::speir::spekernel::spe_epilogue
     epilogue.parameters.MinMaxClip.f_max_value = INFINITY;
 }
 
-static uint64_t MakeQuantZeroPointU64(const SpineDType dtype, const int32_t zero_point) {
+static uint64_t MakeQuantZeroPointU64(const DLDataType dtype, const int32_t zero_point) {
     uint64_t storage = 0;
-    if (dtype == SpineDType::kInt8) {
+    if (dtype == core::dtype::kInt8) {
         *(reinterpret_cast<int8_t *>(&storage)) = static_cast<int8_t>(zero_point);
     }
     return storage;
 }
 
-static void FillQuantPadBuffer(uint8_t * buffer, const int64_t size, const SpineDType dtype, const int32_t zero_point) {
-    SPINE_EXPECT(dtype == SpineDType::kInt8, "quantized attention only supports s8 pad buffer");
+static void FillQuantPadBuffer(uint8_t * buffer, const int64_t size, const DLDataType dtype, const int32_t zero_point) {
+    SPINE_EXPECT(dtype == core::dtype::kInt8, "quantized attention only supports s8 pad buffer");
     std::memset(buffer, static_cast<uint8_t>(MakeQuantZeroPointU64(dtype, zero_point) & 0xFF),
                 static_cast<size_t>(size));
 }
 
 static mlir::speir::spekernel::spe_mmt4d_quantize_function_def GetQuantMMT4DKernel(
     const uint64_t           core_info_u64,
-    const SpineDType         lhs_dtype,
-    const SpineDType         rhs_dtype,
-    const SpineDType         out_dtype,
+    const DLDataType         lhs_dtype,
+    const DLDataType         rhs_dtype,
+    const DLDataType         out_dtype,
     const std::array<int, 3> kernel_block,
     const size_t             epilogue_type) {
     const std::type_info * lhs_type = nullptr;
     const std::type_info * rhs_type = nullptr;
     const std::type_info * out_type = nullptr;
 
-    if (lhs_dtype == SpineDType::kInt8) {
+    if (lhs_dtype == core::dtype::kInt8) {
         lhs_type = &typeid(int8_t);
     }
 
-    if (rhs_dtype == SpineDType::kInt8) {
+    if (rhs_dtype == core::dtype::kInt8) {
         rhs_type = &typeid(int8_t);
     }
 
-    if (out_dtype == SpineDType::kInt8) {
+    if (out_dtype == core::dtype::kInt8) {
         out_type = &typeid(int8_t);
     }
 
@@ -203,7 +201,7 @@ int64_t SpineAttentionDispatch::OutputRowStrideElems() const {
 void SpineAttentionDispatch::SelectMMT4DBlock(SpineDefaultLegacyGraphExecutor & /*ex*/) {
     mb = nb = kb = 0;
 
-    if (dtype_ == SpineDType::kFloat32) {
+    if (dtype_ == core::dtype::kFloat32) {
         if (vlen == 256) {
             kb = 8;
             mb = 8;
@@ -217,7 +215,7 @@ void SpineAttentionDispatch::SelectMMT4DBlock(SpineDefaultLegacyGraphExecutor & 
             mb = 8;
             nb = 16;
         }
-    } else if (dtype_ == SpineDType::kFloat16) {
+    } else if (dtype_ == core::dtype::kFloat16) {
         if (vlen == 256) {
             kb = 8;
             mb = 8;
@@ -231,7 +229,7 @@ void SpineAttentionDispatch::SelectMMT4DBlock(SpineDefaultLegacyGraphExecutor & 
             mb = 8;
             nb = 16;
         }
-    } else if (dtype_ == SpineDType::kInt8) {
+    } else if (dtype_ == core::dtype::kInt8) {
         if (vlen == 256) {
             kb = 8;
             mb = 8;
@@ -248,7 +246,7 @@ void SpineAttentionDispatch::SelectMMT4DBlock(SpineDefaultLegacyGraphExecutor & 
     }
 
     SPINE_EXPECT(mb > 0 && nb > 0 && kb > 0, "Attention cannot find MMT4D config for vlen {} dtype {}", vlen,
-                 ::spacemit::core::SpineDTypeToString(dtype_));
+                 ::spacemit::core::DTypeName(dtype_));
 }
 
 void SpineAttentionDispatch::ConfigureHeadParallel(SpineDefaultLegacyGraphExecutor & ex) {
@@ -272,9 +270,9 @@ void SpineAttentionDispatch::ConfigureHeadParallel(SpineDefaultLegacyGraphExecut
         hidden_size_, k_hidden_size_, v_hidden_size_, output_hidden_size_, thread_count, a_byte_size_,
     };
     const bool supported_operator =
-        ex.GetCoreArchID() == SpineCoreArchID::CoreArchA100 && dtype_ == SpineDType::kFloat16 &&
-        q_input_dtype_ == SpineDType::kFloat16 && k_input_dtype_ == SpineDType::kFloat16 &&
-        v_input_dtype_ == SpineDType::kFloat16 && o_output_dtype_ == SpineDType::kFloat16 && !static_quantized_ &&
+        ex.GetCoreArchID() == SpineCoreArchID::CoreArchA100 && dtype_ == core::dtype::kFloat16 &&
+        q_input_dtype_ == core::dtype::kFloat16 && k_input_dtype_ == core::dtype::kFloat16 &&
+        v_input_dtype_ == core::dtype::kFloat16 && o_output_dtype_ == core::dtype::kFloat16 && !static_quantized_ &&
         !is_causal_ && softcap_ <= 0.0f && qk_matmul_output_mode_ == 0 && std::isfinite(scale_) && pack_a_function_ &&
         pack_b_function_ && pack_v_kn_function_ && kernel_function_ && qk_kernel_function_ && softmax_kernel_;
     if (!supported_operator) {
@@ -1058,14 +1056,13 @@ void SpineAttentionDispatch::ExecuteStaticQuantized(SpineComputeContext *       
     SPINE_EXPECT(
         qk_kernel_function_ != nullptr,
         "quantized attention qk mmt4d kernel is not initialized, q_dtype={}, k_dtype={}, qk_dtype={}, block=[{},{},{}]",
-        ::spacemit::core::SpineDTypeToString(q_input_dtype_), ::spacemit::core::SpineDTypeToString(k_input_dtype_),
-        ::spacemit::core::SpineDTypeToString(internal_qk_qinfo_.dtype), mb, nb, kb);
+        ::spacemit::core::DTypeName(q_input_dtype_), ::spacemit::core::DTypeName(k_input_dtype_),
+        ::spacemit::core::DTypeName(internal_qk_qinfo_.dtype), mb, nb, kb);
     SPINE_EXPECT(kernel_function_ != nullptr,
                  "quantized attention pv mmt4d kernel is not initialized, prob_dtype={}, v_dtype={}, out_dtype={}, "
                  "block=[{},{},{}]",
-                 ::spacemit::core::SpineDTypeToString(internal_prob_qinfo_.dtype),
-                 ::spacemit::core::SpineDTypeToString(v_input_dtype_),
-                 ::spacemit::core::SpineDTypeToString(o_output_dtype_), mb, nb, kb);
+                 ::spacemit::core::DTypeName(internal_prob_qinfo_.dtype), ::spacemit::core::DTypeName(v_input_dtype_),
+                 ::spacemit::core::DTypeName(o_output_dtype_), mb, nb, kb);
     SPINE_EXPECT(internal_qk_qinfo_.valid && internal_prob_qinfo_.valid,
                  "quantized attention requires internal QDQ metadata");
     SPINE_EXPECT(memcpy2d_kernel_ != nullptr, "quantized attention memcpy2d kernel is not initialized");
@@ -1094,11 +1091,11 @@ void SpineAttentionDispatch::ExecuteStaticQuantized(SpineComputeContext *       
     const int64_t out_row_stride             = dim_;
     const int64_t qk_quant_stride            = seq_;
     const int64_t out_quant_stride           = dim_;
-    const int64_t qk_quant_elem_bytes        = ::spacemit::core::SpineDTypeToBytes(internal_qk_qinfo_.dtype);
-    const int64_t prob_quant_elem_bytes      = ::spacemit::core::SpineDTypeToBytes(internal_prob_qinfo_.dtype);
+    const int64_t qk_quant_elem_bytes        = ::spacemit::core::DTypeBytes(internal_qk_qinfo_.dtype);
+    const int64_t prob_quant_elem_bytes      = ::spacemit::core::DTypeBytes(internal_prob_qinfo_.dtype);
     const int64_t qk_row_stride_bytes        = qk_quant_stride * qk_quant_elem_bytes;
-    const int64_t out_row_stride_bytes       = out_row_stride * ::spacemit::core::SpineDTypeToBytes(o_output_dtype_);
-    const int64_t out_quant_row_stride_bytes = out_quant_stride * ::spacemit::core::SpineDTypeToBytes(o_output_dtype_);
+    const int64_t out_row_stride_bytes       = out_row_stride * ::spacemit::core::DTypeBytes(o_output_dtype_);
+    const int64_t out_quant_row_stride_bytes = out_quant_stride * ::spacemit::core::DTypeBytes(o_output_dtype_);
 
     const int64_t nc_qk               = ::spacemit::utils::ceil_divide<int64_t>(seq_, nb);
     const int64_t kc_qk               = ::spacemit::utils::ceil_divide<int64_t>(dim_, kb);
@@ -1125,7 +1122,7 @@ void SpineAttentionDispatch::ExecuteStaticQuantized(SpineComputeContext *       
         auto * kh = reinterpret_cast<uint8_t *>(k_pkg.tensor->GetBufferRaw()) + qk_base * b_byte_size_;
         auto * vh = reinterpret_cast<uint8_t *>(v_pkg.tensor->GetBufferRaw()) + v_base * b_byte_size_;
         auto * oh = reinterpret_cast<uint8_t *>(o_pkg.tensor->GetBufferRaw()) +
-                    qk_base * ::spacemit::core::SpineDTypeToBytes(o_output_dtype_);
+                    qk_base * ::spacemit::core::DTypeBytes(o_output_dtype_);
 
         const int64_t num_m_tiles  = ::spacemit::utils::ceil_divide<int64_t>(seq_, m_tile_);
         const int64_t m_tid_offset = (hid * num_m_tiles) % context->tnum;
@@ -1245,15 +1242,15 @@ bool SpineAttentionDispatch::Support(SpineDefaultLegacyGraphExecutor & ex, Spine
         return false;
     }
 
-    const auto dt = q->tensor_info.data_type;
+    const auto dt = q->tensor_info.dtype;
     if (op->IsStaticQuantized()) {
         return false;
     }
 
-    if (!(dt == SpineDType::kFloat32 || dt == SpineDType::kFloat16)) {
+    if (!(dt == core::dtype::kFloat32 || dt == core::dtype::kFloat16)) {
         return false;
     }
-    if (k->tensor_info.data_type != dt || v->tensor_info.data_type != dt) {
+    if (k->tensor_info.dtype != dt || v->tensor_info.dtype != dt) {
         return false;
     }
 
@@ -1278,14 +1275,14 @@ bool SpineAttentionHeadParallelDispatch::Support(SpineDefaultLegacyGraphExecutor
     auto * v = op->GetInputTensor(2).tensor;
     auto * o = op->GetOutputTensor(0).tensor;
     if (!q || !k || !v || !o || ex.GetCoreArchID() != SpineCoreArchID::CoreArchA100 ||
-        q->tensor_info.data_type != SpineDType::kFloat16 || k->tensor_info.data_type != SpineDType::kFloat16 ||
-        v->tensor_info.data_type != SpineDType::kFloat16 || o->tensor_info.data_type != SpineDType::kFloat16 ||
+        q->tensor_info.dtype != core::dtype::kFloat16 || k->tensor_info.dtype != core::dtype::kFloat16 ||
+        v->tensor_info.dtype != core::dtype::kFloat16 || o->tensor_info.dtype != core::dtype::kFloat16 ||
         op->IsCausal() || !(op->Softcap() <= 0.0f) || op->QKMatmulOutputMode() != 0 || !std::isfinite(op->Scale())) {
         return false;
     }
 
-    dtype_       = SpineDType::kFloat16;
-    a_byte_size_ = ::spacemit::core::SpineDTypeToBytes(dtype_);
+    dtype_       = core::dtype::kFloat16;
+    a_byte_size_ = ::spacemit::core::DTypeBytes(dtype_);
     b_byte_size_ = a_byte_size_;
     SelectMMT4DBlock(ex);
 
@@ -1332,14 +1329,14 @@ bool SpineAttentionQuantizedDispatch::Support(SpineDefaultLegacyGraphExecutor & 
         return false;
     }
 
-    if (!(q->tensor_info.data_type == SpineDType::kInt8 && k->tensor_info.data_type == SpineDType::kInt8 &&
-          v->tensor_info.data_type == SpineDType::kInt8 && o->tensor_info.data_type == SpineDType::kInt8)) {
+    if (!(q->tensor_info.dtype == core::dtype::kInt8 && k->tensor_info.dtype == core::dtype::kInt8 &&
+          v->tensor_info.dtype == core::dtype::kInt8 && o->tensor_info.dtype == core::dtype::kInt8)) {
         return false;
     }
 
     if (!op->InternalQKQuantInfo().valid || !op->InternalProbQuantInfo().valid ||
-        op->InternalQKQuantInfo().dtype != SpineDType::kInt8 ||
-        op->InternalProbQuantInfo().dtype != SpineDType::kInt8) {
+        op->InternalQKQuantInfo().dtype != core::dtype::kInt8 ||
+        op->InternalProbQuantInfo().dtype != core::dtype::kInt8) {
         return false;
     }
 
@@ -1381,10 +1378,10 @@ void SpineAttentionDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & ex, Spin
     scale_                   = op->Scale();
     softcap_                 = op->Softcap();
     static_quantized_        = op->IsStaticQuantized();
-    q_input_dtype_           = op->GetInputTensor(0).tensor->tensor_info.data_type;
-    k_input_dtype_           = op->GetInputTensor(1).tensor->tensor_info.data_type;
-    v_input_dtype_           = op->GetInputTensor(2).tensor->tensor_info.data_type;
-    o_output_dtype_          = op->GetOutputTensor(0).tensor->tensor_info.data_type;
+    q_input_dtype_           = op->GetInputTensor(0).tensor->tensor_info.dtype;
+    k_input_dtype_           = op->GetInputTensor(1).tensor->tensor_info.dtype;
+    v_input_dtype_           = op->GetInputTensor(2).tensor->tensor_info.dtype;
+    o_output_dtype_          = op->GetOutputTensor(0).tensor->tensor_info.dtype;
     dtype_                   = q_input_dtype_;
     internal_qk_qinfo_       = op->InternalQKQuantInfo();
     internal_prob_qinfo_     = op->InternalProbQuantInfo();
@@ -1402,7 +1399,7 @@ void SpineAttentionDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & ex, Spin
         softcap_   = 0.0f;
     }
 
-    a_byte_size_ = ::spacemit::core::SpineDTypeToBytes(dtype_);
+    a_byte_size_ = ::spacemit::core::DTypeBytes(dtype_);
     b_byte_size_ = a_byte_size_;
 }
 
@@ -1420,16 +1417,16 @@ void SpineAttentionDispatch::ReDispatch(SpineDefaultLegacyGraphExecutor & ex, Sp
         return;
     }
 
-    if (dtype_ == SpineDType::kFloat32) {
+    if (dtype_ == core::dtype::kFloat32) {
         softmax_kernel_ = mlir::speir::spekernel::get_spe_softmax_nc_function(core_info_u64, typeid(float));
-    } else if (dtype_ == SpineDType::kFloat16) {
+    } else if (dtype_ == core::dtype::kFloat16) {
         softmax_kernel_ = mlir::speir::spekernel::get_spe_softmax_nc_function(core_info_u64, typeid(_spe_fp16_));
     } else {
         softmax_kernel_ = nullptr;
     }
 
     memcpy2d_kernel_ = mlir::speir::spekernel::get_spe_memcpy2d_function(
-        core_info_u64, static_cast<size_t>(::spacemit::core::SpineDTypeToBytes(o_output_dtype_)));
+        core_info_u64, static_cast<size_t>(::spacemit::core::DTypeBytes(o_output_dtype_)));
 
     SelectMMT4DBlock(ex);
 
@@ -1437,7 +1434,7 @@ void SpineAttentionDispatch::ReDispatch(SpineDefaultLegacyGraphExecutor & ex, Sp
         mlir::speir::spekernel::get_spe_pack_function(core_info_u64, a_byte_size_, a_byte_size_, mb, kb, false, false);
     pack_v_kn_function_ = nullptr;
 
-    if (dtype_ == SpineDType::kFloat16) {
+    if (dtype_ == core::dtype::kFloat16) {
         if (arch == SpineCoreArchID::CoreArchA100) {
             pack_b_function_ = mlir::speir::spekernel::get_spe_pack_function(core_info_u64, b_byte_size_, b_byte_size_,
                                                                              nb, kb, false, false);
@@ -1462,12 +1459,12 @@ void SpineAttentionDispatch::ReDispatch(SpineDefaultLegacyGraphExecutor & ex, Sp
     epilogue_ptr_    = &epilogue_params_;
     qk_epilogue_ptr_ = scale_ == 1.0f ? epilogue_ptr_ : &qk_epilogue_params_;
 
-    if (dtype_ == SpineDType::kFloat32) {
+    if (dtype_ == core::dtype::kFloat32) {
         kernel_function_ = mlir::speir::spekernel::get_spe_mmt4d_transb_function(
             core_info_u64, typeid(float), typeid(float), typeid(float), { mb, nb, kb }, false, epilogue_type_);
         qk_kernel_function_ = mlir::speir::spekernel::get_spe_mmt4d_transb_function(
             core_info_u64, typeid(float), typeid(float), typeid(float), { mb, nb, kb }, false, qk_epilogue_type_);
-    } else if (dtype_ == SpineDType::kFloat16) {
+    } else if (dtype_ == core::dtype::kFloat16) {
         if (arch == SpineCoreArchID::CoreArchA100) {
             kernel_function_    = mlir::speir::spekernel::get_spe_mmt4d_function(core_info_u64, typeid(_spe_fp16_),
                                                                                  typeid(_spe_fp16_), typeid(_spe_fp16_),
@@ -1503,7 +1500,7 @@ void SpineAttentionQuantizedDispatch::ReDispatch(SpineDefaultLegacyGraphExecutor
     quantized_softmax_kernel_ =
         mlir::speir::spekernel::get_spe_softmax_nc_quantize_single_function(core_info_u64, typeid(int8_t));
     memcpy2d_kernel_ = mlir::speir::spekernel::get_spe_memcpy2d_function(
-        core_info_u64, static_cast<size_t>(::spacemit::core::SpineDTypeToBytes(o_output_dtype_)));
+        core_info_u64, static_cast<size_t>(::spacemit::core::DTypeBytes(o_output_dtype_)));
 
     SelectMMT4DBlock(ex);
 
@@ -1566,7 +1563,7 @@ void SpineAttentionDispatch::operator()(SpineComputeContext *       context,
     SPINE_EXPECT(ws_base != nullptr, "Workspace buffer is null");
 
     if (head_parallel_active_) {
-        SPINE_EXPECT(dtype_ == SpineDType::kFloat16, "head-parallel Attention only supports f16");
+        SPINE_EXPECT(dtype_ == core::dtype::kFloat16, "head-parallel Attention only supports f16");
         uint8_t *     ws_fallback = ws_base + ith * workspace_tcm_fallback_stride_;
         void *        tcm_buffer  = context->GetTCMBuffer(ith);
         const int64_t tcm_size    = static_cast<int64_t>(context->GetSharedMemSize());
@@ -1591,13 +1588,13 @@ void SpineAttentionDispatch::operator()(SpineComputeContext *       context,
     uint8_t * tcm_packBV = tcm_base + tcm_packedB1_off_;
     uint8_t * tcm_reuse  = tcm_base + tcm_reuse_off_;
 
-    if (dtype_ == SpineDType::kFloat32) {
+    if (dtype_ == core::dtype::kFloat32) {
         ExecuteTyped<float>(context, q_pkg, k_pkg, v_pkg, o_pkg, tcm_packBV, tcm_reuse, ws_qk_prob, ws_v_transpose,
                             ws_packed_v);
         return;
     }
 
-    if (dtype_ == SpineDType::kFloat16) {
+    if (dtype_ == core::dtype::kFloat16) {
         ExecuteTyped<_spe_fp16_>(context, q_pkg, k_pkg, v_pkg, o_pkg, tcm_packBV, tcm_reuse, ws_qk_prob, ws_v_transpose,
                                  ws_packed_v);
         return;

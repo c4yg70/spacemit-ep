@@ -18,7 +18,7 @@ TEST_P(OperatorLayerNorm, NormalizesTheSuffixWithOptionalAffineBias) {
     const auto          test       = GetParam();
     const bool          quantized  = test.precision == Precision::StaticInt8;
     const auto          dtype      = StorageType(test.precision);
-    const auto          real_dtype = quantized ? DType::kFloat32 : dtype;
+    const auto          real_dtype = quantized ? core::dtype::kFloat32 : dtype;
     const auto &        shape      = test.shape;
     const int64_t       axis       = test.axis < 0 ? test.axis + shape.size() : test.axis;
     const Dims          affine(shape.begin() + axis, shape.end());
@@ -41,10 +41,10 @@ TEST_P(OperatorLayerNorm, NormalizesTheSuffixWithOptionalAffineBias) {
     }
     std::string in = "x", out = "y";
     if (quantized) {
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { .0625 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { 3 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { .03125 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { -7 });
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .0625 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { .03125 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -7 });
         builder.AddTensor("real_x", shape, real_dtype);
         builder.AddTensor("real_y", shape, real_dtype);
         builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
@@ -98,7 +98,7 @@ TEST_P(OperatorLayerNorm, NormalizesTheSuffixWithOptionalAffineBias) {
 
 TEST(OperatorLayerNormFusion, ExecutesSharedFrontendFusedNormalization) {
     const Dims shape{ 2, 32, 67 };
-    for (const auto dtype : { DType::kFloat32, DType::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const int axis : { 1, 2 }) {
             const auto    channels = shape[axis];
             const int64_t inner    = axis == 1 ? shape[2] : 1;
@@ -144,7 +144,7 @@ TEST(OperatorLayerNormFusion, ExecutesSharedFrontendFusedNormalization) {
                                              { "x", MakeTensor(dtype, shape, values) }
             },
                                          initializers, 3, "layernorm");
-            ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == DType::kFloat16 ? .002 : 2e-6);
+            ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == core::dtype::kFloat16 ? .002 : 2e-6);
         }
     }
 }
@@ -152,9 +152,9 @@ TEST(OperatorLayerNormFusion, ExecutesSharedFrontendFusedNormalization) {
 TEST(OperatorLayerNormGeometry, ReusesDispatchAcrossOuterShapeChanges) {
     GraphBuilder builder("layernorm_geometry");
     TensorMap    initializers;
-    builder.AddInput("x", { -1, -1, 32, 67 }, DType::kFloat32);
-    builder.AddOutput("y", { -1, -1, 32, 67 }, DType::kFloat32);
-    AddInitializer(builder, initializers, "gamma", DType::kFloat32, { 32, 67 }, std::vector<double>(32 * 67, 1));
+    builder.AddInput("x", { -1, -1, 32, 67 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, 32, 67 }, core::dtype::kFloat32);
+    AddInitializer(builder, initializers, "gamma", core::dtype::kFloat32, { 32, 67 }, std::vector<double>(32 * 67, 1));
     auto & op = builder.AddNode("layernorm", "LayerNormalization", { "x", "gamma" }, { "y" });
     op.AddAttribute("axis", 2);
     op.AddAttribute("epsilon", 1e-5f);
@@ -168,7 +168,7 @@ TEST(OperatorLayerNormGeometry, ReusesDispatchAcrossOuterShapeChanges) {
             values[i] = (static_cast<int>(i % 32) - 15.5) / 8.;
         }
         inputs.push_back({
-            { "x", MakeTensor(DType::kFloat32, shape, values) }
+            { "x", MakeTensor(core::dtype::kFloat32, shape, values) }
         });
         for (auto & value : values) {
             value /= std::sqrt(variance + 1e-5);
@@ -177,7 +177,7 @@ TEST(OperatorLayerNormGeometry, ReusesDispatchAcrossOuterShapeChanges) {
     }
     const auto actual = RunGraphSequence(builder.Build(), inputs, initializers, 3, "layernorm");
     for (size_t i = 0; i < actual.size(); ++i) {
-        ExpectTensorNear(actual[i].at("y"), DType::kFloat32, inputs[i].at("x").shape, expected[i], 2e-6);
+        ExpectTensorNear(actual[i].at("y"), core::dtype::kFloat32, inputs[i].at("x").shape, expected[i], 2e-6);
     }
 }
 

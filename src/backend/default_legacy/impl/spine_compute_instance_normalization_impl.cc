@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 // Template kernel function for InstanceNormalization - Reduce Phase
 // Compute partial sum and sum_sq for assigned spatial range
 // NHWC layout: [N, H, W, C]
@@ -364,23 +362,23 @@ void SpineInstanceNormalizationImpl::Dispatch(SpineDefaultLegacyGraphExecutor & 
     epsilon_ = op->GetEpsilon();
 
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
-    input_byte_size_ = ::spacemit::core::SpineDTypeToBytes(input_type);
+    input_byte_size_ = ::spacemit::core::DTypeBytes(input_type);
 
     // Set kernel functions based on data type
-    switch (input_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             reduce_kernel_ = instance_normalization_reduce_kernel<float>;
             norm_kernel_   = instance_normalization_norm_kernel<float>;
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             reduce_kernel_ = instance_normalization_reduce_kernel<_spe_fp16_>;
             norm_kernel_   = instance_normalization_norm_kernel<_spe_fp16_>;
             break;
         default:
             SPINE_THROW_EX("Unsupported data type for InstanceNormalization: ",
-                           ::spacemit::core::SpineDTypeToString(input_type));
+                           ::spacemit::core::DTypeName(input_type));
     }
 
     SPINE_EXPECT(reduce_kernel_, "Failed to set reduce kernel function for InstanceNormalization");
@@ -411,10 +409,10 @@ void SpineInstanceNormalizationImpl::ReDispatch(SpineDefaultLegacyGraphExecutor 
 bool SpineInstanceNormalizationImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                              SpineOperator *                   operator_impl) {
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
     // Support float32 and float16
-    return (input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16);
+    return (input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16);
 }
 
 }  // namespace spacemit::operators

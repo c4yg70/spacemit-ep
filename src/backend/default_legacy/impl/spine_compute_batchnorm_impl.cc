@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 // Template kernel function for BatchNormalization
 // BatchNorm formula (inference mode):
 // output = scale * (input - mean) / sqrt(var + epsilon) + bias
@@ -167,9 +165,9 @@ void SpineBatchNormImpl::operator()(SpineComputeContext *       context,
     int64_t channel_start      = ith * channel_per_thread;
     int64_t channel_end        = std::min(channel_start + channel_per_thread, channels_);
 
-    auto input_type = input_tensors[0].tensor->tensor_info.data_type;
+    auto input_type = input_tensors[0].tensor->tensor_info.dtype;
 
-    if (input_type == SpineDType::kFloat32) {
+    if (input_type == core::dtype::kFloat32) {
         float * scale = reinterpret_cast<float *>(scale_ptr);
         float * bias  = reinterpret_cast<float *>(bias_ptr);
         float * mean  = reinterpret_cast<float *>(mean_ptr);
@@ -182,7 +180,7 @@ void SpineBatchNormImpl::operator()(SpineComputeContext *       context,
             alpha[c]      = scale[c] * inv_std;
             beta[c]       = bias[c] - scale[c] * mean[c] * inv_std;
         }
-    } else if (input_type == SpineDType::kFloat16) {
+    } else if (input_type == core::dtype::kFloat16) {
         _spe_fp16_ * scale = reinterpret_cast<_spe_fp16_ *>(scale_ptr);
         _spe_fp16_ * bias  = reinterpret_cast<_spe_fp16_ *>(bias_ptr);
         _spe_fp16_ * mean  = reinterpret_cast<_spe_fp16_ *>(mean_ptr);
@@ -223,21 +221,20 @@ void SpineBatchNormImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_exe
     epsilon_ = op->GetEpsilon();
 
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
-    input_byte_size_ = ::spacemit::core::SpineDTypeToBytes(input_type);
+    input_byte_size_ = ::spacemit::core::DTypeBytes(input_type);
 
     // Set kernel function based on data type
-    switch (input_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(input_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             batchnorm_kernel_ = batchnorm_kernel<float>;
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             batchnorm_kernel_ = batchnorm_kernel<_spe_fp16_>;
             break;
         default:
-            SPINE_THROW_EX("Unsupported data type for BatchNormalization: ",
-                           ::spacemit::core::SpineDTypeToString(input_type));
+            SPINE_THROW_EX("Unsupported data type for BatchNormalization: ", ::spacemit::core::DTypeName(input_type));
     }
 
     SPINE_EXPECT(batchnorm_kernel_, "Failed to set kernel function for BatchNormalization");
@@ -268,10 +265,10 @@ void SpineBatchNormImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_e
 
 bool SpineBatchNormImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto & input_tensor = operator_impl->GetInputTensor(0);
-    auto   input_type   = input_tensor.tensor->tensor_info.data_type;
+    auto   input_type   = input_tensor.tensor->tensor_info.dtype;
 
     // Support float32 and float16
-    return (input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16);
+    return (input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16);
 }
 
 }  // namespace spacemit::operators

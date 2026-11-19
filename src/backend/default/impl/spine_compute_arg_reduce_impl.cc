@@ -10,27 +10,25 @@ namespace sk = mlir::speir::spekernel;
 
 class ArgReductionDispatch final : public ComputeDispatch {
   public:
-    ArgReductionDispatch(const OperatorItem &            item,
-                         const std::vector<TensorSpec> & inputs,
-                         const TensorSpec &              output,
-                         const NativeKernelOptions &     options) :
+    ArgReductionDispatch(const OperatorItem &                 item,
+                         const std::vector<SpineTensorInfo> & inputs,
+                         const SpineTensorInfo &              output,
+                         const NativeKernelOptions &          options) :
         dtype_(inputs.at(0).dtype),
         arch_(options.arch),
         axis_(item.GetIntAttribute("axis", 0)),
         keep_(item.GetBoolAttribute("keepdims", false)),
         last_(item.GetBoolAttribute("select_last_index", false)) {
         const auto kind = item.OpType() == "pd_op.argmax" ? sk::spe_reduce_op::ArgMax : sk::spe_reduce_op::ArgMin;
-        SPINE_EXPECT(dtype_ == core::SpineDType::kFloat32 || dtype_ == core::SpineDType::kFloat16 ||
-                         dtype_ == core::SpineDType::kInt8,
+        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 || dtype_ == core::dtype::kInt8,
                      "Arg reduction requires F32/F16/I8 input");
-        const auto & type = dtype_ == core::SpineDType::kInt8 ? typeid(int8_t) : detail::FloatingType(dtype_);
+        const auto & type = dtype_ == core::dtype::kInt8 ? typeid(int8_t) : detail::FloatingType(dtype_);
         // The half RVV implementation seeds finite extrema, which loses
         // first ties for all-infinite input. Preserve semantics with its
         // existing scalar tuple until that kernel is independently repaired.
-        kernel_           = dtype_ == core::SpineDType::kFloat16 ?
-                                sk::get_spe_reduce_function(0, type, typeid(int64_t), kind) :
-                                sk::get_spe_reduce_function(arch_, type, typeid(int64_t), kind);
-        copy_             = sk::get_spe_memcpy_function(arch_);
+        kernel_ = dtype_ == core::dtype::kFloat16 ? sk::get_spe_reduce_function(0, type, typeid(int64_t), kind) :
+                                                    sk::get_spe_reduce_function(arch_, type, typeid(int64_t), kind);
+        copy_   = sk::get_spe_memcpy_function(arch_);
         SPINE_EXPECT(kernel_ && copy_, "Arg reduction kernels unavailable");
         ReDispatch(item, inputs, output, options);
     }
@@ -39,14 +37,14 @@ class ArgReductionDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
         SPINE_EXPECT(
-            inputs[0].dtype == dtype_ && output.dtype == core::SpineDType::kInt64 && options.arch == arch_ &&
+            inputs[0].dtype == dtype_ && output.dtype == core::dtype::kInt64 && options.arch == arch_ &&
                 item.GetIntAttribute("axis", 0) == axis_ && item.GetBoolAttribute("keepdims", false) == keep_ &&
                 item.GetBoolAttribute("select_last_index", false) == last_ && !item.GetBoolAttribute("flatten", false),
             "Arg redispatch changed its immutable contract");
@@ -72,11 +70,11 @@ class ArgReductionDispatch final : public ComputeDispatch {
                             0;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
              spert::Context *) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         auto * input  = detail::BufferData(inputs[0]);
@@ -118,7 +116,7 @@ class ArgReductionDispatch final : public ComputeDispatch {
     }
 
   private:
-    core::SpineDType            dtype_;
+    DLDataType                  dtype_;
     uint64_t                    arch_;
     int64_t                     axis_;
     bool                        keep_, last_, contiguous_{ false };
@@ -129,10 +127,10 @@ class ArgReductionDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateArgReduceDispatch(const OperatorItem &            item,
-                                                         const std::vector<TensorSpec> & inputs,
-                                                         const TensorSpec &              output,
-                                                         const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateArgReduceDispatch(const OperatorItem &                 item,
+                                                         const std::vector<SpineTensorInfo> & inputs,
+                                                         const SpineTensorInfo &              output,
+                                                         const NativeKernelOptions &          options) {
     return std::make_unique<ArgReductionDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

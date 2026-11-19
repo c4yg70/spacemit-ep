@@ -128,7 +128,7 @@ void SpineResizeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto in_memory    = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto scale_memory = subgraph_executor.GetMemory(scale_desc);
     auto input_dims   = in_memory->tensor_info.shape;
-    auto output_type  = in_memory->tensor_info.data_type;
+    auto output_type  = in_memory->tensor_info.dtype;
 
     size_t rank = in_memory->tensor_info.shape.size();
 

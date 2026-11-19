@@ -10,37 +10,40 @@
 
 namespace spacemit::core {
 
-// Existing descriptors and generated DSOs carry these values across the ABI.
-static_assert(static_cast<uint32_t>(SpineDType::kFloat16) == 1);
-static_assert(static_cast<uint32_t>(SpineDType::kFloat32) == 2);
-static_assert(static_cast<uint32_t>(SpineDType::kInt8) == 3);
-static_assert(static_cast<uint32_t>(SpineDType::kUInt8) == 4);
-static_assert(static_cast<uint32_t>(SpineDType::kInt16) == 5);
-static_assert(static_cast<uint32_t>(SpineDType::kInt32) == 6);
-static_assert(static_cast<uint32_t>(SpineDType::kInt64) == 7);
-static_assert(static_cast<uint32_t>(SpineDType::kFloat64) == 8);
-static_assert(static_cast<uint32_t>(SpineDType::kBFloat16) == 16);
+// The DLPack triplets are the values carried by the shared ABI.
+static_assert(dtype::kFloat16 == DLDataType{ kDLFloat, 16, 1 });
+static_assert(dtype::kFloat32 == DLDataType{ kDLFloat, 32, 1 });
+static_assert(dtype::kInt8 == DLDataType{ kDLInt, 8, 1 });
+static_assert(dtype::kUInt8 == DLDataType{ kDLUInt, 8, 1 });
+static_assert(dtype::kInt16 == DLDataType{ kDLInt, 16, 1 });
+static_assert(dtype::kInt32 == DLDataType{ kDLInt, 32, 1 });
+static_assert(dtype::kInt64 == DLDataType{ kDLInt, 64, 1 });
+static_assert(dtype::kFloat64 == DLDataType{ kDLFloat, 64, 1 });
+static_assert(dtype::kBFloat16 == DLDataType{ kDLBfloat, 16, 1 });
 static_assert(static_cast<int64_t>(SpineMemoryType::Default) == 0);
 static_assert(static_cast<int64_t>(SpineMemoryType::MMZ) == 2);
 
 TEST(CoreTypesTest, PackedAndVariableWidthTypesRejectWholeElementSizing) {
-    for (auto dtype : { SpineDType::kUndefined, SpineDType::kString, SpineDType::kInt4, SpineDType::kUInt4,
-                        static_cast<SpineDType>(999) }) {
-        EXPECT_EQ(SpineDTypeByteSize(dtype), 0u);
+    for (auto dtype : {
+             dtype::kUndefined, DLDataType{ kDLInt,  4, 1 },
+              DLDataType{ kDLUInt, 4, 1 },
+              DLDataType{ 255,     8, 1 }
+    }) {
+        EXPECT_EQ(DTypeByteSize(dtype), 0u);
         EXPECT_EQ(::spacemit::plugin::DataTypeByteSize(dtype), 0u);
-        EXPECT_THROW(SpineDTypeToBytes(dtype), std::runtime_error);
+        EXPECT_THROW(DTypeBytes(dtype), std::invalid_argument);
     }
 }
 
 TEST(CoreTypesTest, ExtendedVocabularyHasExplicitStorageWidths) {
-    EXPECT_EQ(SpineDTypeToBytes(SpineDType::kFloat8E5M2), 1);
-    EXPECT_EQ(SpineDTypeToBytes(SpineDType::kFloat8E4M3), 1);
-    EXPECT_EQ(SpineDTypeToBytes(SpineDType::kInt16), 2);
-    EXPECT_EQ(SpineDTypeToBytes(SpineDType::kBFloat16), 2);
-    EXPECT_EQ(SpineDTypeToBytes(SpineDType::kComplex128), 16);
-    EXPECT_EQ(SpineDTypeToString(SpineDType::kInt16), "s16");
-    EXPECT_EQ(SpineDTypeToString(SpineDType::kFloat8E5M2), "f8_e5m2");
-    EXPECT_EQ(SpineDTypeToString(SpineDType::kUInt4), "u4");
+    EXPECT_EQ(DTypeBytes(dtype::kFloat8E5M2), 1);
+    EXPECT_EQ(DTypeBytes(dtype::kFloat8E4M3), 1);
+    EXPECT_EQ(DTypeBytes(dtype::kInt16), 2);
+    EXPECT_EQ(DTypeBytes(dtype::kBFloat16), 2);
+    EXPECT_EQ(DTypeBytes(dtype::kComplex128), 16);
+    EXPECT_EQ(DTypeName(dtype::kInt16), "s16");
+    EXPECT_EQ(DTypeName(dtype::kFloat8E5M2), "f8_e5m2");
+    EXPECT_EQ(DTypeName((DLDataType{ kDLUInt, 4, 1 })), "(1,4,1)");
 }
 
 TEST(CoreTypesTest, ShapeProductsPreserveScalarEmptyAndLargeTensors) {
@@ -52,15 +55,15 @@ TEST(CoreTypesTest, ShapeProductsPreserveScalarEmptyAndLargeTensors) {
 }
 
 TEST(CoreTypesTest, ExtendedVocabularyDoesNotChangeTheEpcManifest) {
-    EXPECT_STREQ(::spacemit::epc::SpineDTypeName(SpineDType::kInt8), "i8");
-    EXPECT_EQ(::spacemit::epc::SpineDTypeWidthBytes(SpineDType::kFloat32), 4);
-    EXPECT_EQ(SpineDTypeByteSize(SpineDType::kFloat8E5M2), 1u);
-    EXPECT_EQ(::spacemit::epc::SpineDTypeWidthBytes(SpineDType::kFloat8E5M2), -1);
-    EXPECT_EQ(::spacemit::epc::SpineDTypeName(SpineDType::kFloat8E5M2), nullptr);
-    SpineDType parsed = SpineDType::kUndefined;
-    EXPECT_FALSE(::spacemit::epc::ParseSpineDType("f8_e5m2", &parsed));
-    EXPECT_TRUE(::spacemit::epc::ParseSpineDType("i16", &parsed));
-    EXPECT_EQ(parsed, SpineDType::kInt16);
+    EXPECT_STREQ(::spacemit::epc::EpcDTypeName(dtype::kInt8), "int8");
+    EXPECT_EQ(::spacemit::epc::EpcDTypeBytes(dtype::kFloat32), 4);
+    EXPECT_EQ(DTypeByteSize(dtype::kFloat8E5M2), 1u);
+    EXPECT_EQ(::spacemit::epc::EpcDTypeBytes(dtype::kFloat8E5M2), -1);
+    EXPECT_EQ(::spacemit::epc::EpcDTypeName(dtype::kFloat8E5M2), nullptr);
+    DLDataType parsed = dtype::kUndefined;
+    EXPECT_FALSE(::spacemit::epc::ParseEpcDType("f8_e5m2", &parsed));
+    EXPECT_TRUE(::spacemit::epc::ParseEpcDType("int16", &parsed));
+    EXPECT_EQ(parsed, dtype::kInt16);
 }
 
 TEST(CoreMemoryTest, RetiredKindCannotAllocateOrAliasMmz) {

@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 void SpineDynamicQLinearOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto node_type = GetNode()->OpType();
 
@@ -37,13 +35,12 @@ void SpineDynamicQLinearOperator::Compile(SpineDefaultLegacyGraphExecutor & subg
 
 void SpineDynamicQLinearOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto output_dims = input_tensors_[0].tensor->tensor_info.shape;
-    auto output_type = ::spacemit::core::SpineDType::kUInt8;
+    auto output_type = core::dtype::kUInt8;
     if (dtype_ == ONNX_NAMESPACE::TensorProto_DataType_INT8) {
-        output_type = ::spacemit::core::SpineDType::kInt8;
+        output_type = core::dtype::kInt8;
     }
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
-    subgraph_executor.SetMemory(GetNode()->Output(1), OnnxTensorInfo(::spacemit::core::SpineDType::kFloat32, { 1 }),
-                                nullptr);
+    subgraph_executor.SetMemory(GetNode()->Output(1), OnnxTensorInfo(core::dtype::kFloat32, { 1 }), nullptr);
     subgraph_executor.SetMemory(GetNode()->Output(2), OnnxTensorInfo(output_type, { 1 }), nullptr);
 }
 

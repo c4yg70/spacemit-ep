@@ -9,8 +9,6 @@ namespace spacemit::optimizer {
 using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGraphTransformer::ActivationFusion(  //
     SpineGraph & subgraph) {
     static const std::unordered_set<std::string> node_to_be_fuse     = { "Conv", "Gemm", "MatMul", "ConvTranspose" };
@@ -95,9 +93,9 @@ void SpineGraphTransformer::ActivationFusion(  //
                 if (num_inputs > idx) {
                     if (fused_act_node->Input(idx).Exists()) {
                         const auto input_type = fused_act_node->Input(idx).Type();
-                        if (input_type == SpineDType::kFloat32) {
+                        if (input_type == core::dtype::kFloat32) {
                             value_to_set = GetTensorValue<float>(subgraph, fused_act_node->Input(idx).Name());
-                        } else if (input_type == SpineDType::kFloat16) {
+                        } else if (input_type == core::dtype::kFloat16) {
                             value_to_set = static_cast<float>(
                                 GetTensorValue<_spe_fp16_>(subgraph, fused_act_node->Input(idx).Name()));
                         }
@@ -144,7 +142,7 @@ void SpineGraphTransformer::ActivationFusion(  //
                 continue;
             }
             const auto slope_type = fused_act_node->Input(1).Type();
-            if (slope_type != SpineDType::kFloat16) {
+            if (slope_type != core::dtype::kFloat16) {
                 continue;
             }
             // Verify slope is scalar (1 element).

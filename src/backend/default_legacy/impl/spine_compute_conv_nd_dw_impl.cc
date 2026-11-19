@@ -17,7 +17,6 @@ using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineConvNDDispatchDWConv::InitDenseEpilogue(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                                   SpineOperator *                   operator_impl,
@@ -56,7 +55,7 @@ void SpineConvNDDispatchDWConv::InitDenseEpilogue(SpineDefaultLegacyGraphExecuto
     weight_tensor_pkg.tensor->SetPackedBufferRaw(packd_buffer_alloc, b_block_ptr.Stride(0) * b_block_ptr.Dim(0));
 
     auto packed_weight_tensor_info =
-        OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.data_type, { kernel_element_size, group });
+        OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.dtype, { kernel_element_size, group });
     weight_tensor_pkg.tensor->SetPackedLayout(packed_weight_tensor_info);
 
     b_block_ptr.SetAddress(packd_buffer_alloc);
@@ -92,8 +91,8 @@ void SpineConvNDDispatchDWConv::Dispatch(SpineDefaultLegacyGraphExecutor & subgr
     auto & output_tensor_pkg    = operator_impl->GetOutputTensor(0);
     auto * packed_weight_tensor = weight_tensor_pkg.tensor;
 
-    auto feature_type = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto feature_type = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     InitDenseQuantParameters(subgraph_executor, operator_impl, group, false);
 
@@ -128,17 +127,17 @@ void SpineConvNDDispatchDWConv::Dispatch(SpineDefaultLegacyGraphExecutor & subgr
                      binary_tensor_pkg, nullptr, group, epilogue_args);
 
     auto * weight_src_data = reinterpret_cast<int8_t *>(weight_tensor_pkg.tensor->GetBufferRaw());
-    switch (weight_type) {
-        case SpineDType::kInt8:
+    switch (core::DTypeKey(weight_type)) {
+        case core::DTypeKey(core::dtype::kInt8):
             SpineReorderConvFilter<int8_t>(weight_src_data, (int8_t *) (packed_weight_tensor->GetPackedBufferRaw()), 1,
                                            group, kernel_element_size);
             break;
-        case SpineDType::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             SpineReorderConvFilter<float>((const float *) weight_src_data,
                                           (float *) (packed_weight_tensor->GetPackedBufferRaw()), 1, group,
                                           kernel_element_size);
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             SpineReorderConvFilter<_spe_fp16_>((const _spe_fp16_ *) weight_src_data,
                                                (_spe_fp16_ *) (packed_weight_tensor->GetPackedBufferRaw()), 1, group,
                                                kernel_element_size);
@@ -149,7 +148,7 @@ void SpineConvNDDispatchDWConv::Dispatch(SpineDefaultLegacyGraphExecutor & subgr
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if ((operator_impl->IsStaticQuantized() || operator_impl->IsDynamicQuantized())) {
-        if (weight_type == SpineDType::kInt8) {
+        if (weight_type == core::dtype::kInt8) {
             size_t epilogue_type = (0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip);
             if (operator_impl->IsDynamicQuantized()) {
                 if (fp16_epilogue) {
@@ -174,20 +173,19 @@ void SpineConvNDDispatchDWConv::Dispatch(SpineDefaultLegacyGraphExecutor & subgr
             }
         } else {
             SPINE_THROW_EX("feature dtype {0} not implemented for quantize.",
-                           ::spacemit::core::SpineDTypeToString(feature_type));
+                           ::spacemit::core::DTypeName(feature_type));
         }
-    } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+    } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
         size_t epilogue_type   = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         dwconv_kernel_function = mlir::speir::spekernel::get_spe_dwconv_nc_function(
             core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), kb, epilogue_type);
-    } else if (feature_type == SpineDType::kFloat32 && weight_type == SpineDType::kFloat32) {
+    } else if (feature_type == core::dtype::kFloat32 && weight_type == core::dtype::kFloat32) {
         size_t epilogue_type   = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         dwconv_kernel_function = mlir::speir::spekernel::get_spe_dwconv_nc_function(core_info_u64, typeid(float),
                                                                                     typeid(float), kb, epilogue_type);
     } else {
         SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for conv nd.",
-                       ::spacemit::core::SpineDTypeToString(feature_type),
-                       ::spacemit::core::SpineDTypeToString(weight_type));
+                       ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
     }
 }
 

@@ -10,8 +10,8 @@ class CopyItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const std::vector<TensorSpec> &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const std::vector<SpineTensorInfo> &,
                                                     const NativeKernelOptions &) override {
         return CreatePreparationDispatch("pd_op.copy");
     }

@@ -24,8 +24,6 @@
 namespace onnxruntime {
 namespace spacemit {
 
-using ::spacemit::core::SpineDType;
-
 namespace test {
 namespace {
 
@@ -71,7 +69,8 @@ template <typename ActType> class SpineYoloDecoderBench : public SpineOptester {
 
         CreateExecutor();
 
-        const auto dtype = std::is_same_v<ActType, float> ? SpineDType::kFloat32 : SpineDType::kFloat16;
+        const auto dtype =
+            std::is_same_v<ActType, float> ? ::spacemit::core::dtype::kFloat32 : ::spacemit::core::dtype::kFloat16;
         inputs_.emplace(
             class_bbox_raw_tensor->Name(),
             ::spacemit::framework::OnnxTensorData(::spacemit::framework::OnnxTensorInfo(dtype, class_bbox_raw_.shape_),

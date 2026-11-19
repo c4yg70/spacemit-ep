@@ -13,7 +13,6 @@ namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 namespace {
-using D              = core::SpineDType;
 using Arch           = artifacts::SpeKernelArch;
 using MVFunction     = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
 using ReduceFunction = decltype(&ext::scalar::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>);
@@ -79,16 +78,16 @@ template <typename T> ReduceFunction SelectReduce(Arch arch) {
 
 class SpineSEModuleDispatch final : public ComputeDispatch {
   public:
-    SpineSEModuleDispatch(const OperatorItem &            item,
-                          const std::vector<TensorSpec> & inputs,
-                          const TensorSpec &              output,
-                          const NativeKernelOptions &     options) :
-        quantized_(output.dtype == D::kInt8),
-        dtype_(quantized_ ? D::kFloat16 : output.dtype),
+    SpineSEModuleDispatch(const OperatorItem &                 item,
+                          const std::vector<SpineTensorInfo> & inputs,
+                          const SpineTensorInfo &              output,
+                          const NativeKernelOptions &          options) :
+        quantized_(output.dtype == core::dtype::kInt8),
+        dtype_(quantized_ ? core::dtype::kFloat16 : output.dtype),
         arch_(options.arch),
         hidden_(item.GetIntAttribute("c0")),
         channels_(item.GetIntAttribute("c1")),
-        nb_(dtype_ == D::kFloat32 ? 16 : 32),
+        nb_(dtype_ == core::dtype::kFloat32 ? 16 : 32),
         activation0_(item.GetStringAttribute("activation0", "swish")),
         activation1_(item.GetStringAttribute("activation1", "sigmoid")) {
         detail::FloatingType(dtype_);
@@ -98,13 +97,14 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
             for (size_t i = 0; i < 3; ++i) {
                 const size_t slot = 5 + 2 * i;
                 SPINE_EXPECT(item.IsConstantInput(slot) && item.IsConstantInput(slot + 1) &&
-                                 inputs[slot].dtype == D::kFloat32 && inputs[slot + 1].dtype == D::kInt8 &&
+                                 inputs[slot].dtype == core::dtype::kFloat32 &&
+                                 inputs[slot + 1].dtype == core::dtype::kInt8 &&
                                  inputs[slot].shape == inputs[slot + 1].shape &&
                                  (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }) &&
-                                 item.GetInput(slot).base && item.GetInput(slot + 1).base,
+                                 item.GetInput(slot).data && item.GetInput(slot + 1).data,
                              "Default SE requires immutable per-tensor F32/I8 encoding");
-                scales_[i] = *static_cast<const float *>(item.GetInput(slot).base);
-                zeros_[i]  = *static_cast<const int8_t *>(item.GetInput(slot + 1).base);
+                scales_[i] = *static_cast<const float *>(item.GetInput(slot).data);
+                zeros_[i]  = *static_cast<const int8_t *>(item.GetInput(slot + 1).data);
                 SPINE_EXPECT(std::isfinite(scales_[i]) && scales_[i] > 0 && std::isfinite(1.f / scales_[i]),
                              "Default SE requires finite positive scales");
             }
@@ -112,14 +112,14 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
         SPINE_EXPECT(hidden_ > 0 && channels_ > 0, "Default SE requires positive FC dimensions");
         packed_     = inputs[1].shape.size() == 5;
         perm_inner_ = packed_ && inputs[1].shape[3] == 8;
-        bytes_      = core::SpineDTypeToBytes(dtype_);
+        bytes_      = core::DTypeBytes(dtype_);
         ReDispatch(item, inputs, output, options);
-        const int  id = static_cast<int>(dtype_ == D::kFloat32 ? artifacts::SpeKernelDType::kFloat32 :
-                                                                 artifacts::SpeKernelDType::kFloat16);
+        const int  id = static_cast<int>(dtype_ == core::dtype::kFloat32 ? artifacts::SpeKernelDType::kFloat32 :
+                                                                           artifacts::SpeKernelDType::kFloat16);
         const auto mv =
             artifacts::SelectSpeMvNs(arch_, id, EPILOGUE_TYPE_NONE, packed_ ? nb_ : 1, packed_ ? 8 : 1, perm_inner_)
                 .arch;
-        if (dtype_ == D::kFloat32) {
+        if (dtype_ == core::dtype::kFloat32) {
             mv_ = packed_ ? SelectPermutedMV<float>(mv) : SelectMV<float, 1, 1>(mv);
         } else {
             mv_ = perm_inner_ ? SelectPermutedMV<_spe_fp16_>(mv) :
@@ -146,12 +146,12 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
                 quantized_reduce_ =
                     ext::scalar::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>;
             }
-            quantize_           = detail::SelectQuantize2D(arch_, D::kFloat16, D::kInt8);
+            quantize_           = detail::SelectQuantize2D(arch_, core::dtype::kFloat16, core::dtype::kInt8);
             quantized_multiply_ = detail::SelectBinaryInt8_2D(arch_, sk::spe_binary_op::MUL);
         } else {
             const auto reduce = artifacts::SelectSpeReduceAvgNcExtNs(arch_, id, id, EPILOGUE_TYPE_MINMAXCLIP).arch;
-            reduce_           = dtype_ == D::kFloat32 ? SelectReduce<float>(reduce) : SelectReduce<_spe_fp16_>(reduce);
-            multiply_         = detail::SelectBinary2D(arch_, dtype_, sk::spe_binary_op::MUL);
+            reduce_ = dtype_ == core::dtype::kFloat32 ? SelectReduce<float>(reduce) : SelectReduce<_spe_fp16_>(reduce);
+            multiply_ = detail::SelectBinary2D(arch_, dtype_, sk::spe_binary_op::MUL);
         }
     }
 
@@ -159,10 +159,10 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, quantized_ ? 11 : 5);
         SPINE_EXPECT(options.arch == arch_ && item.GetIntAttribute("c0") == hidden_ &&
@@ -172,7 +172,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
                          item.GetStringAttribute("data_format", "NHWC") == "NHWC" &&
                          item.GetStringAttribute("precision", "float") == (quantized_ ? "int8" : "float"),
                      "Default SE redispatch must preserve its NHWC kernel contract");
-        SPINE_EXPECT(output.dtype == (quantized_ ? D::kInt8 : dtype_) && inputs[0].dtype == output.dtype &&
+        SPINE_EXPECT(output.dtype == (quantized_ ? core::dtype::kInt8 : dtype_) && inputs[0].dtype == output.dtype &&
                          inputs[0].shape == output.shape && output.shape.size() == 4 && output.shape[3] == channels_,
                      "Default SE input/output geometry mismatch");
         for (size_t i = 1; i < 5; ++i) {
@@ -185,8 +185,8 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
                 packed_ ? core::SpineDims{ 1, detail::CeilDivide(m, nb_), detail::CeilDivide(k, 8),
                                            perm_inner_ ? 8 : nb_, perm_inner_ ? nb_ : 8 } :
                           core::SpineDims{ m, k, 1, 1 };
-            SPINE_EXPECT((!packed_ || perm_inner_ || dtype_ == D::kFloat16) && inputs[slot].shape == expected &&
-                             inputs[slot + 1].shape == core::SpineDims{ m },
+            SPINE_EXPECT((!packed_ || perm_inner_ || dtype_ == core::dtype::kFloat16) &&
+                             inputs[slot].shape == expected && inputs[slot + 1].shape == core::SpineDims{ m },
                          "Default SE FC parameter layout mismatch");
         }
         input_layout_  = detail::Layout(inputs[0]);
@@ -201,12 +201,12 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
         worker_bytes_     = detail::Add(reduction_offset_, detail::PhysicalRowReduction::WorkspaceBytes(nb_));
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const auto begin = detail::PartitionStart(batch_, worker_id, worker_num);
@@ -273,7 +273,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
     detail::PhysicalRowReduction physical_;
     int64_t                      reduction_offset_{ 0 };
     const bool                   quantized_;
-    const D                      dtype_;
+    const DLDataType             dtype_;
     const uint64_t               arch_;
     const int64_t                hidden_, channels_, nb_;
     const std::string            activation0_, activation1_;
@@ -293,10 +293,10 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateSEModuleDispatch(const OperatorItem &            item,
-                                                        const std::vector<TensorSpec> & inputs,
-                                                        const TensorSpec &              output,
-                                                        const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSEModuleDispatch(const OperatorItem &                 item,
+                                                        const std::vector<SpineTensorInfo> & inputs,
+                                                        const SpineTensorInfo &              output,
+                                                        const NativeKernelOptions &          options) {
     return std::make_unique<SpineSEModuleDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

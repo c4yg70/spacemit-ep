@@ -15,7 +15,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 bool IsTransposeMovingSingleAxis(const std::vector<int64_t> & permutations, int64_t & from, int64_t & to) {
     auto check_moved_outwards = [&permutations](int64_t cur, int64_t moved_from) {
@@ -116,7 +115,7 @@ void SpineTransposeOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_
     // constant, not the SpineTensor.
     const bool input_folded       = input_desc.IsConstant() || input_tensors_[0].tensor->IsConstant();
     const bool lstm_weight_layout = !is_static_quantized_ &&
-                                    input_tensors_[0].tensor->tensor_info.data_type == SpineDType::kFloat32 &&
+                                    input_tensors_[0].tensor->tensor_info.dtype == core::dtype::kFloat32 &&
                                     perm_.size() == 3 && perm_[0] == 0 && perm_[1] == 2 && perm_[2] == 1;
     if (GetNode()->IsFoldConstantCandidate()) {
         SPINE_EXPECT(lstm_weight_layout, "LSTM weight Transpose fold candidate has unexpected layout");
@@ -168,9 +167,9 @@ void SpineTransposeOperator::DoFoldConstant(SpineDefaultLegacyGraphExecutor & su
     const auto &  in_shape     = input_tensor->tensor_info.shape;
     const auto &  out_shape    = output_tensor->tensor_info.shape;
     const int64_t rank         = static_cast<int64_t>(perm_.size());
-    const int64_t elem_bytes   = ::spacemit::core::SpineDTypeToBytes(input_tensor->tensor_info.data_type);
-    const int64_t numel        = input_tensor->tensor_info.numel;
-    SPINE_EXPECT(numel == output_tensor->tensor_info.numel, "transpose fold numel mismatch");
+    const int64_t elem_bytes   = ::spacemit::core::DTypeBytes(input_tensor->tensor_info.dtype);
+    const int64_t numel        = input_tensor->tensor_info.ElementCount();
+    SPINE_EXPECT(numel == output_tensor->tensor_info.ElementCount(), "transpose fold numel mismatch");
     SPINE_EXPECT(rank == static_cast<int64_t>(in_shape.size()) && rank == static_cast<int64_t>(out_shape.size()),
                  "transpose fold rank mismatch");
 
@@ -207,7 +206,7 @@ void SpineTransposeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgrap
     auto   input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto & input_shape  = input_memory->tensor_info.shape;
     auto   output_dims  = SpineDims(input_shape.size());
-    auto   output_type  = input_memory->tensor_info.data_type;
+    auto   output_type  = input_memory->tensor_info.dtype;
 
     for (size_t i = 0; i < perm_.size(); ++i) {
         output_dims[i] = input_shape[perm_[i]];

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "spacemit_epc_runtime.h"
+#include "spacemit_epc.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -20,10 +20,9 @@
 #include "epc_runtime/spine_epc_format.h"
 #include "epc_runtime/spine_model_state.h"
 #include "epc_runtime/spine_run_context.h"
+#include "spacemit_ep_core.h"
 
 namespace spacemit::epc {
-
-using spacemit::core::SpineMemref;
 
 namespace detail {
 namespace {
@@ -146,44 +145,35 @@ void DumpTensorHook(int64_t      handle,
     }
 }
 
-// The comparison runs before any derived quantity is computed, so a descriptor
-// with a bogus shape pointer fails with a message instead of a segfault inside
-// the comparison loop.
-void ValidateMemrefShape(const SpineMemref & memref, const SpineTensorDesc & desc, const char * role, size_t index) {
-    if (memref.rank != desc.rank) {
-        SPINE_THROW_EX("{} {} ('{}') has rank {}, the model expects {}", role, index, desc.name, memref.rank,
-                       desc.rank);
+void ValidateTensor(const DLTensor & tensor, const SpineTensorDesc & desc, const char * role, size_t index) {
+    if (!core::IsHostTensor(tensor)) {
+        SPINE_THROW_EX("{} {} ('{}') requires CPU device 0 and zero byte_offset", role, index, desc.name);
     }
-    if (memref.rank > 0 && (memref.shape == nullptr || memref.strides == nullptr)) {
-        SPINE_THROW_EX("{} {} ('{}') has rank {} but a null shape or stride array", role, index, desc.name,
-                       memref.rank);
+    if (tensor.ndim != desc.Rank() || !tensor.shape) {
+        SPINE_THROW_EX("{} {} ('{}') requires rank {} and a shape array", role, index, desc.name, desc.Rank());
     }
-}
-
-void ValidateMemref(const SpineMemref & memref, const SpineTensorDesc & desc, const char * role, size_t index) {
-    ValidateMemrefShape(memref, desc, role, index);
-    if (memref.base == nullptr) {
-        SPINE_THROW_EX("{} {} ('{}') has a null base address", role, index, desc.name);
-    }
-    if (reinterpret_cast<uintptr_t>(memref.base) % desc.alignment != 0) {
-        SPINE_THROW_EX("{} {} ('{}') is not {}-byte aligned", role, index, desc.name, desc.alignment);
-    }
-    if (memref.reserved != 0) {
-        SPINE_THROW_EX("{} {} ('{}') has a non-zero reserved field", role, index, desc.name);
-    }
-    if (memref.dtype != desc.dtype) {
+    if (tensor.dtype != desc.DataType()) {
         SPINE_THROW_EX("{} {} ('{}') has dtype {}, the model expects {}", role, index, desc.name,
-                       static_cast<uint32_t>(memref.dtype), static_cast<uint32_t>(desc.dtype));
+                       core::DTypeName(tensor.dtype), core::DTypeName(desc.DataType()));
     }
-    for (int64_t axis = 0; axis < desc.rank; ++axis) {
-        if (memref.shape[axis] != desc.shape[static_cast<size_t>(axis)]) {
-            SPINE_THROW_EX("{} {} ('{}') has dimension {} = {}, the model expects {}", role, index, desc.name, axis,
-                           memref.shape[axis], desc.shape[static_cast<size_t>(axis)]);
+    const auto & expected = desc.mem;
+    for (int32_t axis = 0; axis < tensor.ndim; ++axis) {
+        if (tensor.shape[axis] != expected.shape[axis]) {
+            SPINE_THROW_EX("{} {} ('{}') has extent {} at axis {}, the model expects {}", role, index, desc.name,
+                           tensor.shape[axis], axis, expected.shape[axis]);
         }
-        if (memref.strides[axis] != desc.strides_bytes[static_cast<size_t>(axis)]) {
-            SPINE_THROW_EX("{} {} ('{}') has byte stride {} = {}, the model expects {}", role, index, desc.name, axis,
-                           memref.strides[axis], desc.strides_bytes[static_cast<size_t>(axis)]);
+        if (tensor.strides && tensor.strides[axis] != expected.strides[axis]) {
+            SPINE_THROW_EX("{} {} ('{}') has element stride {} at axis {}, the model expects {}", role, index,
+                           desc.name, tensor.strides[axis], axis, expected.strides[axis]);
         }
+    }
+    if (!tensor.data) {
+        SPINE_THROW_EX("{} {} ('{}') has a null data address", role, index, desc.name);
+    }
+    const auto address = reinterpret_cast<uintptr_t>(tensor.data);
+    if (address % desc.alignment != 0 || desc.bytes > UINTPTR_MAX - address) {
+        SPINE_THROW_EX("{} {} ('{}') requires {}-byte alignment and a representable address range", role, index,
+                       desc.name, desc.alignment);
     }
 }
 
@@ -361,13 +351,13 @@ size_t SpineRunContext::ArenaBytes() const {
     return state_->arena_bytes;
 }
 
-void SpineRunContext::Run(const SpineMemref * inputs,
-                          int64_t             input_count,
-                          const SpineMemref * outputs,
-                          int64_t             output_count) {
-    auto & state    = *state_;
-    auto & model    = *state.model;
-    auto & manifest = model.manifest;
+void SpineRunContext::Run(const DLTensor * inputs,
+                          int64_t          input_count,
+                          const DLTensor * outputs,
+                          int64_t          output_count) {
+    auto &       state    = *state_;
+    const auto & model    = *state.model;
+    const auto & manifest = model.manifest;
 
     if (input_count < 0 || output_count < 0) {
         SPINE_THROW_EX("negative tensor count");
@@ -391,30 +381,25 @@ void SpineRunContext::Run(const SpineMemref * inputs,
     detail::InUseScope in_use_scope(state.in_use);
 
     detail::RunScope run_scope(detail::ProcessInFlightRuns());
-    std::string      forbid_reason;
-    const bool       exclusive_now = model.concurrency_supported && !detail::ArbiterForbidsConcurrency(&forbid_reason);
-    if (!exclusive_now && run_scope.Observed() > 1) {
-        SPINE_THROW_EX(
-            "this process cannot run two contexts at once ({}), and {} are already in flight; runs are serialized "
-            "here rather than overlapped silently",
-            model.concurrency_reason, run_scope.Observed());
+    if (run_scope.Observed() > 1 && (!model.allow_overlapping_runs || !detail::UsesStrictArbiter())) {
+        SPINE_THROW_EX("overlapping runs in this process require exclusive spert worker grants");
     }
 
     for (size_t i = 0; i < manifest.inputs.size(); ++i) {
-        detail::ValidateMemref(inputs[i], manifest.inputs[i], "input", i);
+        detail::ValidateTensor(inputs[i], manifest.inputs[i], "input", i);
     }
     for (size_t i = 0; i < manifest.outputs.size(); ++i) {
-        detail::ValidateMemref(outputs[i], manifest.outputs[i], "output", i);
+        detail::ValidateTensor(outputs[i], manifest.outputs[i], "output", i);
     }
 
     std::vector<detail::ByteRange> ranges;
     ranges.reserve(manifest.inputs.size() + manifest.outputs.size());
     for (size_t i = 0; i < manifest.inputs.size(); ++i) {
-        const uintptr_t begin = reinterpret_cast<uintptr_t>(inputs[i].base);
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(inputs[i].data);
         ranges.push_back({ "input", i, begin, begin + manifest.inputs[i].bytes });
     }
     for (size_t i = 0; i < manifest.outputs.size(); ++i) {
-        const uintptr_t begin = reinterpret_cast<uintptr_t>(outputs[i].base);
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(outputs[i].data);
         ranges.push_back({ "output", i, begin, begin + manifest.outputs[i].bytes });
     }
     detail::ValidateNoOverlap(ranges);
@@ -426,10 +411,10 @@ void SpineRunContext::Run(const SpineMemref * inputs,
     std::vector<const void *> in_bases(manifest.inputs.size());
     std::vector<void *>       out_bases(manifest.outputs.size());
     for (size_t i = 0; i < manifest.inputs.size(); ++i) {
-        in_bases[i] = inputs[i].base;
+        in_bases[i] = inputs[i].data;
     }
     for (size_t i = 0; i < manifest.outputs.size(); ++i) {
-        out_bases[i] = outputs[i].base;
+        out_bases[i] = outputs[i].data;
     }
 
     auto & ctx      = state.ctx;

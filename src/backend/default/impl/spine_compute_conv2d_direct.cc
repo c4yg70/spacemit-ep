@@ -8,16 +8,15 @@ namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
 
 namespace {
-using D = core::SpineDType;
 
 // The same DirectConv scheduling and TCM placement as the semantic native path;
 // the Stage2 contract already supplies [G,NC,KC,KH,KW,NB,KB] weights.
 class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDispatch {
   public:
-    static detail::DirectSelection Select(const OperatorItem &            item,
-                                          const std::vector<TensorSpec> & inputs,
-                                          const TensorSpec &              output,
-                                          const NativeKernelOptions &     options) {
+    static detail::DirectSelection Select(const OperatorItem &                 item,
+                                          const std::vector<SpineTensorInfo> & inputs,
+                                          const SpineTensorInfo &              output,
+                                          const NativeKernelOptions &          options) {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 9, "Conv2D Direct requires nine operand slots");
         detail::DirectSelection selected;
@@ -50,13 +49,13 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         const bool k3        = c.kernel == core::SpineDims{ 3, 3 };
         const bool s1        = c.strides == core::SpineDims{ 1, 1 };
         const bool s2        = c.strides == core::SpineDims{ 2, 2 };
-        const bool quantized = inputs[0].dtype == D::kInt8;
+        const bool quantized = inputs[0].dtype == core::dtype::kInt8;
         const bool output_supported =
-            quantized ?
-                ((output.dtype == D::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) ||
-                 (narrow && output.dtype == D::kFloat32 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) :
-                inputs[0].dtype == D::kFloat16 && output.dtype == D::kFloat16 &&
-                    flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+            quantized ? ((output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) ||
+                         (narrow && output.dtype == core::dtype::kFloat32 &&
+                          flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) :
+                        inputs[0].dtype == core::dtype::kFloat16 && output.dtype == core::dtype::kFloat16 &&
+                            flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         const bool geometry_supported =
             narrow ? quantized && k3 && (s1 || s2) :
                      wide && ((k3 && (s1 || s2)) ||
@@ -68,7 +67,7 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         SPINE_EXPECT(output_supported && geometry_supported && block == expected_block,
                      "Stage2 Conv2D Direct tuple is outside the legacy kernel contract");
         selected.compact_rows = (narrow && quantized && k3 && s2) || (wide && !quantized && k3 && (s1 || s2));
-        if (inputs[0].dtype == D::kInt8) {
+        if (inputs[0].dtype == core::dtype::kInt8) {
             SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv2D Direct requires prepared scale and correction");
             selected.kernel = sk::get_spe_direct_conv2d_quantize_channel_function(
                 options.arch, type, type, detail::PointwiseType(output.dtype), block, 1, kernel, strides, { 1, 1 },
@@ -86,23 +85,23 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         return selected;
     }
 
-    SpineConv2dDirectDispatch(const OperatorItem &            item,
-                              const std::vector<TensorSpec> & inputs,
-                              const TensorSpec &              output,
-                              const NativeKernelOptions &     options) :
+    SpineConv2dDirectDispatch(const OperatorItem &                 item,
+                              const std::vector<SpineTensorInfo> & inputs,
+                              const SpineTensorInfo &              output,
+                              const NativeKernelOptions &          options) :
         SpineConvDirectCommonDispatch(item, inputs, output, options, Select(item, inputs, output, options)),
         padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")) {
         ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override {
-        return specs_[0].dtype == D::kInt8 ? "conv2d_direct_int8" : "conv2d_direct";
+        return specs_[0].dtype == core::dtype::kInt8 ? "conv2d_direct_int8" : "conv2d_direct";
     }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto next_config = detail::AlgorithmConfigForShape(item, inputs.at(0));
         if (padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
@@ -145,10 +144,10 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
     }
 
   protected:
-    void ConfigureEpilogue(const std::vector<core::SpineMemref *> & inputs,
-                           int64_t                                  group,
-                           uint8_t *                                metadata,
-                           sk::spe_epilogue_params_t<float> &       ep) const override {
+    void ConfigureEpilogue(const std::vector<DLTensor *> &    inputs,
+                           int64_t                            group,
+                           uint8_t *                          metadata,
+                           sk::spe_epilogue_params_t<float> & ep) const override {
         epilogue_.CopyGroup(metadata, group, inputs);
         ep = epilogue_.Bind(inputs, 0, selection_.config.nb, metadata);
     }
@@ -158,10 +157,10 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConv2dDirectDispatch(const OperatorItem &            item,
-                                                            const std::vector<TensorSpec> & inputs,
-                                                            const TensorSpec &              output,
-                                                            const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateConv2dDirectDispatch(const OperatorItem &                 item,
+                                                            const std::vector<SpineTensorInfo> & inputs,
+                                                            const SpineTensorInfo &              output,
+                                                            const NativeKernelOptions &          options) {
     return std::make_unique<SpineConv2dDirectDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

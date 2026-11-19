@@ -15,7 +15,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -29,14 +28,14 @@ template <typename T> inline T FromFloat(float value) {
     return static_cast<T>(value);
 }
 
-template <typename T> SpineDType GetDataType();
+template <typename T> DLDataType GetDataType();
 
-template <> inline SpineDType GetDataType<float>() {
-    return SpineDType::kFloat32;
+template <> inline DLDataType GetDataType<float>() {
+    return ::spacemit::core::dtype::kFloat32;
 }
 
-template <> inline SpineDType GetDataType<_spe_fp16_>() {
-    return SpineDType::kFloat16;
+template <> inline DLDataType GetDataType<_spe_fp16_>() {
+    return ::spacemit::core::dtype::kFloat16;
 }
 
 template <typename T> class SpineRotaryEmbeddingOpTester : public SpineOptester {
@@ -172,10 +171,10 @@ template <typename T> class SpineRotaryEmbeddingOpTester : public SpineOptester 
             ::spacemit::framework::OnnxTensorData(::spacemit::framework::OnnxTensorInfo(GetDataType<T>(), cache_shape_),
                                                   sin_data_.data()));
         if (has_position_ids_) {
-            input_data.emplace(
-                position_tensor_->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, position_shape_), position_ids_.data()));
+            input_data.emplace(position_tensor_->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kInt64, position_shape_),
+                                                             position_ids_.data()));
         }
         Execute(input_data, output_data);
 
@@ -189,7 +188,7 @@ template <typename T> class SpineRotaryEmbeddingOpTester : public SpineOptester 
         // the largest reference magnitude.
         const double atol   = std::is_same<T, float>::value ? 1e-5 : 4e-3;
         const double rtol   = std::is_same<T, float>::value ? 1e-3 : 4e-3;
-        CheckOutput<T>(output.GetBuffer<T>(), expected_output_.data(), output.tensor_info.numel,
+        CheckOutput<T>(output.GetBuffer<T>(), expected_output_.data(), output.tensor_info.ElementCount(),
                        static_cast<int64_t>(expected_output_.size()), atol, rtol);
     }
 

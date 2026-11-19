@@ -3,19 +3,22 @@
 
 #pragma once
 
-// model.json, parsed and validated. This header describes the parsed bundle as
-// data; the rules that decide whether a bundle is acceptable live in the .cc, so
-// that a caller cannot accidentally consume a half-validated one.
+// Validated model.json. A loaded model shares this metadata across its run contexts.
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "spacemit_epc_runtime.h"
+#include "epc_runtime/spine_epc_format.h"
+#include "spacemit_ep_core.h"
 
 namespace spacemit::epc {
 
 struct SpineEpcManifest {
+    SpineEpcManifest()                                = default;
+    SpineEpcManifest(SpineEpcManifest &&)             = default;
+    SpineEpcManifest & operator=(SpineEpcManifest &&) = default;
+
     int32_t     format_version{ 0 };
     uint32_t    runtime_abi{ 0 };
     std::string ep_version;
@@ -30,6 +33,8 @@ struct SpineEpcManifest {
     bool        instrumentation_profiling{ false };
     bool        instrumentation_dump{ false };
 
+    // Metadata-only views in manifest order. Their names and arrays borrow
+    // manifest-owned storage for the lifetime of the loaded model.
     std::vector<SpineTensorDesc>      inputs;
     std::vector<SpineTensorDesc>      outputs;
     std::vector<SpineEpcConstantView> constants;
@@ -51,6 +56,20 @@ struct SpineEpcManifest {
     std::string AbiVersionSymbol() const;
     std::string ForwardPrepareSymbol() const;
     std::string ForwardSymbol() const;
+
+  private:
+    friend SpineEpcManifest ParseSpineEpcManifest(const std::string & text);
+
+    struct TensorStorage {
+        std::string     name;
+        core::SpineDims shape;
+        core::SpineDims element_strides;
+    };
+
+    // Allocate before building the views. Moving the manifest transfers these
+    // vectors with their backing allocations, preserving the borrowed pointers.
+    std::vector<TensorStorage> input_storage_;
+    std::vector<TensorStorage> output_storage_;
 };
 
 // Parses and fully validates `text`. On failure the thrown std::runtime_error

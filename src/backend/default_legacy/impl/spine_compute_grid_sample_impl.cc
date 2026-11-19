@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 template <typename T> float LoadInputValue(void * data, int64_t offset) {
@@ -109,15 +107,15 @@ void SpineGridSampleImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_ex
 
     auto * op           = static_cast<SpineGridSampleOperator *>(operator_impl);
     auto & output_shape = operator_impl->GetOutputTensor(0).tensor->tensor_info.shape;
-    auto   input_type   = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto   grid_type    = operator_impl->GetInputTensor(1).tensor->tensor_info.data_type;
+    auto   input_type   = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto   grid_type    = operator_impl->GetInputTensor(1).tensor->tensor_info.dtype;
 
     mode_          = op->GetMode();
     align_corners_ = op->GetAlignCorners();
     batch_         = output_shape[0];
     channels_      = output_shape[3];
 
-    if (input_type == SpineDType::kFloat32) {
+    if (input_type == core::dtype::kFloat32) {
         load_input_value_fn_   = &LoadInputValue<float>;
         store_output_value_fn_ = &StoreOutputValue<float>;
     } else {
@@ -125,7 +123,7 @@ void SpineGridSampleImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_ex
         store_output_value_fn_ = &StoreOutputValue<_spe_fp16_>;
     }
 
-    if (grid_type == SpineDType::kFloat32) {
+    if (grid_type == core::dtype::kFloat32) {
         load_grid_value_fn_ = &LoadGridValue<float>;
     } else {
         load_grid_value_fn_ = &LoadGridValue<_spe_fp16_>;
@@ -152,7 +150,7 @@ bool SpineGridSampleImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_exe
     auto * input      = operator_impl->GetInputTensor(0).tensor;
     auto * grid       = operator_impl->GetInputTensor(1).tensor;
     auto * output     = operator_impl->GetOutputTensor(0).tensor;
-    auto   input_type = input->tensor_info.data_type;
+    auto   input_type = input->tensor_info.dtype;
 
     if ((op->GetMode() != GridSampleMode::Bilinear && op->GetMode() != GridSampleMode::Nearest) ||
         op->GetPaddingMode() != GridSamplePaddingMode::Zeros) {
@@ -162,13 +160,13 @@ bool SpineGridSampleImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_exe
         output->tensor_info.shape.size() != 4) {
         return false;
     }
-    if (grid->tensor_info.data_type != SpineDType::kFloat32 && grid->tensor_info.data_type != SpineDType::kFloat16) {
+    if (grid->tensor_info.dtype != core::dtype::kFloat32 && grid->tensor_info.dtype != core::dtype::kFloat16) {
         return false;
     }
-    if (input_type != SpineDType::kFloat32 && input_type != SpineDType::kFloat16) {
+    if (input_type != core::dtype::kFloat32 && input_type != core::dtype::kFloat16) {
         return false;
     }
-    if (output->tensor_info.data_type != input_type) {
+    if (output->tensor_info.dtype != input_type) {
         return false;
     }
 

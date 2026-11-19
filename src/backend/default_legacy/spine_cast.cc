@@ -23,7 +23,7 @@ void SpineCastOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_execu
 
     auto dst_type = GetAttributes(GetNode(), "to", std::optional<int64_t>(1));
 
-    dst_type_ = SpineTensor::ConvertToSpineDType(dst_type);
+    dst_type_ = SpineTensor::ConvertToDType(dst_type);
 
     input_tensors_[0].tensor = subgraph_executor.GetMemory(input_desc);
     ReCompile(subgraph_executor);

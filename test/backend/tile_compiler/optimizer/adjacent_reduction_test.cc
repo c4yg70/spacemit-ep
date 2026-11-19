@@ -16,22 +16,22 @@ TEST(OptimizerAdjacentReduction, RemapsAxesOnlyForUnobservedDirectSameKindAndMod
             const bool            fused = fence == Fence::None && kind != "ReduceSum";
             const bool            keep  = fence == Fence::DifferentKeepdim;
             SpineGraphTestBuilder builder("adjacent_reduce");
-            builder.AddInput("x", { 2, 3, 4, 5 }, SpineDType::kFloat32);
-            builder.AddTensor("mid", { 2, 3, 4 }, SpineDType::kFloat32);
+            builder.AddInput("x", { 2, 3, 4, 5 }, core::dtype::kFloat32);
+            builder.AddTensor("mid", { 2, 3, 4 }, core::dtype::kFloat32);
             const SpineDims final_shape = keep ? SpineDims{ 2, 3, 1 } : SpineDims{ 2, 3 };
-            builder.AddOutput("y", final_shape, SpineDType::kFloat32);
+            builder.AddOutput("y", final_shape, core::dtype::kFloat32);
             auto & first = builder.AddNode("first", kind, { "x" }, { "mid" });
             first.AddAttribute("axes", SpineDims{ 3 });
             first.AddAttribute("keepdims", 0);
             InitializerData data;
             std::string     second_input = "mid";
             if (fence == Fence::Qdq) {
-                builder.AddInitializer("scale", { 1 }, SpineDType::kFloat32);
-                builder.AddInitializer("zero", { 1 }, SpineDType::kInt8);
+                builder.AddInitializer("scale", { 1 }, core::dtype::kFloat32);
+                builder.AddInitializer("zero", { 1 }, core::dtype::kInt8);
                 data.emplace("scale", Bytes<float>({ 0.125f }));
                 data.emplace("zero", Bytes<int8_t>({ 3 }));
-                builder.AddTensor("quantized", { 2, 3, 4 }, SpineDType::kInt8);
-                builder.AddTensor("decoded", { 2, 3, 4 }, SpineDType::kFloat32);
+                builder.AddTensor("quantized", { 2, 3, 4 }, core::dtype::kInt8);
+                builder.AddTensor("decoded", { 2, 3, 4 }, core::dtype::kFloat32);
                 builder.AddNode("q", "QuantizeLinear", { "mid", "scale", "zero" }, { "quantized" });
                 builder.AddNode("dq", "DequantizeLinear", { "quantized", "scale", "zero" }, { "decoded" });
                 second_input = "decoded";
@@ -45,7 +45,7 @@ TEST(OptimizerAdjacentReduction, RemapsAxesOnlyForUnobservedDirectSameKindAndMod
                 builder.MarkOutput("mid");
             }
             if (fence == Fence::ExtraConsumer) {
-                builder.AddOutput("other", { 2, 3, 4 }, SpineDType::kFloat32);
+                builder.AddOutput("other", { 2, 3, 4 }, core::dtype::kFloat32);
                 builder.AddNode("side_observer", "Relu", { "mid" }, { "other" });
             }
             auto graph    = builder.Build();
@@ -66,9 +66,9 @@ TEST(OptimizerAdjacentReduction, RemapsAxesOnlyForUnobservedDirectSameKindAndMod
 
 TEST(OptimizerAdjacentReduction, KeepsIndividuallyLegalTileCompilerMeansWhenUnionHasGaps) {
     SpineGraphTestBuilder builder("adjacent_reduce_nonconsecutive");
-    builder.AddInput("x", { 2, 3, 4, 5 }, SpineDType::kFloat32);
-    builder.AddTensor("mid", { 1, 3, 4, 5 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 3, 1, 5 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3, 4, 5 }, core::dtype::kFloat32);
+    builder.AddTensor("mid", { 1, 3, 4, 5 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 3, 1, 5 }, core::dtype::kFloat32);
     auto & first = builder.AddNode("first", "ReduceMean", { "x" }, { "mid" });
     first.AddAttribute("axes", SpineDims{ 0 });
     auto & second = builder.AddNode("second", "ReduceMean", { "mid" }, { "y" });

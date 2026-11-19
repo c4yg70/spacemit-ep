@@ -15,7 +15,6 @@ using ::spacemit::framework::SpineTensor;
 using ::spacemit::utils::SpineNodeAttributes;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -26,7 +25,7 @@ bool IsMatMulTransposeFusionEnabled(SpineNode * matmul, SpineCoreArchID core_arc
 
     auto * input_a = matmul->Inputs()[0];
     auto * input_b = matmul->Inputs()[1];
-    return input_a && input_b && input_a->Type() == SpineDType::kFloat16 && input_b->Type() == SpineDType::kFloat16;
+    return input_a && input_b && input_a->Type() == core::dtype::kFloat16 && input_b->Type() == core::dtype::kFloat16;
 }
 
 struct PassthroughInput {

@@ -12,16 +12,16 @@ struct CastCase {
 };
 
 const char * TypeName(DType dtype) {
-    switch (dtype) {
-        case DType::kFloat32:
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return "f32";
-        case DType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return "f16";
-        case DType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return "u8";
-        case DType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return "i32";
-        case DType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             return "i64";
         default:
             SPINE_THROW_INVALID_ARGUMENT("invalid Cast test dtype");
@@ -29,16 +29,16 @@ const char * TypeName(DType dtype) {
 }
 
 int OnnxType(DType dtype) {
-    switch (dtype) {
-        case DType::kFloat32:
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
-        case DType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
-        case DType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
-        case DType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return ONNX_NAMESPACE::TensorProto_DataType_INT32;
-        case DType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             return ONNX_NAMESPACE::TensorProto_DataType_INT64;
         default:
             SPINE_THROW_INVALID_ARGUMENT("invalid Cast test dtype");
@@ -46,19 +46,19 @@ int OnnxType(DType dtype) {
 }
 
 std::vector<double> CastPattern(const CastCase & test) {
-    if (test.input == DType::kFloat32 || test.input == DType::kFloat16) {
+    if (test.input == core::dtype::kFloat32 || test.input == core::dtype::kFloat16) {
         return { -15.75, -7.5, -3.25, -1, -0.0, .5, 1.75, 7.25, 15.875, 127.5, 255 };
     }
-    if (test.input == DType::kUInt8) {
+    if (test.input == core::dtype::kUInt8) {
         return { 0, 1, 7, 127, 128, 254, 255 };
     }
-    if (test.output == DType::kUInt8) {
+    if (test.output == core::dtype::kUInt8) {
         return { -257, -1, 0, 1, 127, 255, 256, 511 };
     }
-    if (test.output == DType::kFloat16) {
+    if (test.output == core::dtype::kFloat16) {
         return { -2049, -1025, -17, -1, 0, 1, 17, 1025, 2049, 65504 };
     }
-    if (test.input == DType::kInt64 && test.output == DType::kFloat32) {
+    if (test.input == core::dtype::kInt64 && test.output == core::dtype::kFloat32) {
         return { -4294967297.0, -16777217, -2049, -1, 0, 1, 2049, 16777217, 4294967297.0 };
     }
     // All integer-to-I32 inputs are representable. Float-to-integer overflow
@@ -79,10 +79,10 @@ TEST_P(OperatorCast, ConvertsRuntimeValuesWithDeclaredStorageSemantics) {
     const auto input    = MakeTensor(test.input, shape, values);
     auto       expected = Values(input);
     for (auto & value : expected) {
-        if (test.output == DType::kUInt8) {
+        if (test.output == core::dtype::kUInt8) {
             // Unsigned integer narrowing is modulo 256, including negatives.
             value = std::fmod(std::fmod(value, 256) + 256, 256);
-        } else if (test.output == DType::kInt32 || test.output == DType::kInt64) {
+        } else if (test.output == core::dtype::kInt32 || test.output == core::dtype::kInt64) {
             value = std::trunc(value);
         }
     }
@@ -106,22 +106,22 @@ TEST_P(OperatorCast, ConvertsRuntimeValuesWithDeclaredStorageSemantics) {
 // existing public scalar entry reads I64 and native dispatch rejects that pair.
 std::vector<CastCase> CastCases() {
     const std::vector<std::pair<DType, DType>> pairs{
-        { DType::kUInt8,   DType::kFloat32 },
-        { DType::kUInt8,   DType::kInt32   },
-        { DType::kUInt8,   DType::kInt64   },
-        { DType::kInt32,   DType::kFloat32 },
-        { DType::kInt32,   DType::kUInt8   },
-        { DType::kInt32,   DType::kInt64   },
-        { DType::kInt64,   DType::kFloat32 },
-        { DType::kInt64,   DType::kFloat16 },
-        { DType::kInt64,   DType::kUInt8   },
-        { DType::kInt64,   DType::kInt32   },
-        { DType::kFloat32, DType::kFloat16 },
-        { DType::kFloat32, DType::kInt32   },
-        { DType::kFloat32, DType::kInt64   },
-        { DType::kFloat16, DType::kFloat32 },
-        { DType::kFloat16, DType::kInt32   },
-        { DType::kFloat16, DType::kInt64   },
+        { core::dtype::kUInt8,   core::dtype::kFloat32 },
+        { core::dtype::kUInt8,   core::dtype::kInt32   },
+        { core::dtype::kUInt8,   core::dtype::kInt64   },
+        { core::dtype::kInt32,   core::dtype::kFloat32 },
+        { core::dtype::kInt32,   core::dtype::kUInt8   },
+        { core::dtype::kInt32,   core::dtype::kInt64   },
+        { core::dtype::kInt64,   core::dtype::kFloat32 },
+        { core::dtype::kInt64,   core::dtype::kFloat16 },
+        { core::dtype::kInt64,   core::dtype::kUInt8   },
+        { core::dtype::kInt64,   core::dtype::kInt32   },
+        { core::dtype::kFloat32, core::dtype::kFloat16 },
+        { core::dtype::kFloat32, core::dtype::kInt32   },
+        { core::dtype::kFloat32, core::dtype::kInt64   },
+        { core::dtype::kFloat16, core::dtype::kFloat32 },
+        { core::dtype::kFloat16, core::dtype::kInt32   },
+        { core::dtype::kFloat16, core::dtype::kInt64   },
     };
     std::vector<CastCase> cases;
     for (const auto & shape : {

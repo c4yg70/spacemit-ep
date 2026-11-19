@@ -17,6 +17,7 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/lowering_pass/utils.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_prepack_hoist_pass.h"
 #include "paddle/cinn/hlir/framework/op_lowering.h"
 #include "paddle/cinn/hlir/framework/pir/op_lowering_group.h"
 #include "paddle/cinn/hlir/framework/pir/utils.h"
@@ -70,6 +71,7 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
 TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphImportResult & imported,
                                                       const TileCompilerOption &              option) {
     PADDLE_ENFORCE_NOT_NULL(imported.program.get(), ::common::errors::InvalidArgument("TileCompilerLower: null program"));
+    dialect::ir::FoldAssignValueViewParameters(*imported.program->block(), &imported.outputs);
     ValidateNativeOperations(*imported.program->block());
     VerifyLogicalShapes(*imported.program);
     RunPassesTargetSpecialization(imported, option);

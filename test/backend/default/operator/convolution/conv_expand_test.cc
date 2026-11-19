@@ -47,23 +47,23 @@ TEST_P(OperatorConvExpand, CapturesTransposeAndConvAndPreservesQuantizedValues) 
     // shared optimizer, including the zero-point padding and C4/width expansion.
     GraphBuilder builder("operator_conv_expand");
     TensorMap    initializers;
-    builder.AddInput("x", input_shape, DType::kInt8);
-    builder.AddOutput("y", output_shape, DType::kInt8);
-    AddInitializer(builder, initializers, "w", DType::kInt8, weight_shape, weight);
-    AddInitializer(builder, initializers, "b", DType::kInt32, { oc }, bias);
-    AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { kInputScale });
-    AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { kInputZero });
-    AddInitializer(builder, initializers, "ws", DType::kFloat32, { oc }, weight_scales);
-    AddInitializer(builder, initializers, "wz", DType::kInt8, { oc }, std::vector<double>(oc, 0));
-    AddInitializer(builder, initializers, "bs", DType::kFloat32, { oc }, bias_scales);
-    AddInitializer(builder, initializers, "bz", DType::kInt32, { oc }, std::vector<double>(oc, 0));
-    AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { kOutputScale });
-    AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { kOutputZero });
-    builder.AddTensor("x_real", input_shape, DType::kFloat32);
-    builder.AddTensor("x_nhwc", channel_last_shape, DType::kFloat32);
-    builder.AddTensor("w_real", weight_shape, DType::kFloat32);
-    builder.AddTensor("b_real", { oc }, DType::kFloat32);
-    builder.AddTensor("y_real", output_shape, DType::kFloat32);
+    builder.AddInput("x", input_shape, core::dtype::kInt8);
+    builder.AddOutput("y", output_shape, core::dtype::kInt8);
+    AddInitializer(builder, initializers, "w", core::dtype::kInt8, weight_shape, weight);
+    AddInitializer(builder, initializers, "b", core::dtype::kInt32, { oc }, bias);
+    AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { kInputScale });
+    AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { kInputZero });
+    AddInitializer(builder, initializers, "ws", core::dtype::kFloat32, { oc }, weight_scales);
+    AddInitializer(builder, initializers, "wz", core::dtype::kInt8, { oc }, std::vector<double>(oc, 0));
+    AddInitializer(builder, initializers, "bs", core::dtype::kFloat32, { oc }, bias_scales);
+    AddInitializer(builder, initializers, "bz", core::dtype::kInt32, { oc }, std::vector<double>(oc, 0));
+    AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { kOutputScale });
+    AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { kOutputZero });
+    builder.AddTensor("x_real", input_shape, core::dtype::kFloat32);
+    builder.AddTensor("x_nhwc", channel_last_shape, core::dtype::kFloat32);
+    builder.AddTensor("w_real", weight_shape, core::dtype::kFloat32);
+    builder.AddTensor("b_real", { oc }, core::dtype::kFloat32);
+    builder.AddTensor("y_real", output_shape, core::dtype::kFloat32);
     builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
     builder.AddNode("layout", "Transpose", { "x_real" }, { "x_nhwc" })
         .AddAttribute("perm", std::vector<int>{ 0, 2, 3, 1 });
@@ -111,13 +111,13 @@ TEST_P(OperatorConvExpand, CapturesTransposeAndConvAndPreservesQuantizedValues) 
 
     const auto outputs = RunGraph(builder.Build(),
                                   {
-                                      { "x", MakeTensor(DType::kInt8, input_shape, input) }
+                                      { "x", MakeTensor(core::dtype::kInt8, input_shape, input) }
     },
                                   initializers, workers, "conv2d_expand_im2col_mmt4d_int8");
     ASSERT_EQ(outputs.size(), 1u);
     // Keep the ordinary Conv allowance for the existing HP epilogue's
     // output-zero-point-before-rounding contract.
-    ExpectTensorNear(outputs.at("y"), DType::kInt8, output_shape, expected, 1.0);
+    ExpectTensorNear(outputs.at("y"), core::dtype::kInt8, output_shape, expected, 1.0);
 }
 
 std::vector<ConvExpandCase> ConvExpandCases() {

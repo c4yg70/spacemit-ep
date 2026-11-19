@@ -9,12 +9,12 @@ namespace spacemit::operator_impl {
 namespace {
 class SpineConcatDispatch final : public ComputeDispatch {
   public:
-    SpineConcatDispatch(const OperatorItem &            item,
-                        const std::vector<TensorSpec> & inputs,
-                        const TensorSpec &              output,
-                        const NativeKernelOptions &     options) :
+    SpineConcatDispatch(const OperatorItem &                 item,
+                        const std::vector<SpineTensorInfo> & inputs,
+                        const SpineTensorInfo &              output,
+                        const NativeKernelOptions &          options) :
         dtype_(output.dtype),
-        bytes_(core::SpineDTypeToBytes(dtype_)),
+        bytes_(core::DTypeBytes(dtype_)),
         axis_(detail::TensorAxis(item.GetIntAttribute("axis", 0), output.shape.size())),
         kernel_(detail::SelectTensorCopy(dtype_, options.arch)),
         widths_(inputs.size()),
@@ -28,9 +28,9 @@ class SpineConcatDispatch final : public ComputeDispatch {
     std::string_view Name() const override { return "concat"; }
 
     void ReDispatch(const OperatorItem &,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto & shape = output.shape;
         SPINE_EXPECT(output.dtype == dtype_ && axis_ < static_cast<int64_t>(shape.size()),
@@ -67,12 +67,12 @@ class SpineConcatDispatch final : public ComputeDispatch {
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -95,17 +95,17 @@ class SpineConcatDispatch final : public ComputeDispatch {
     std::vector<TensorLayout>                         input_layouts_, destination_layouts_;
     std::vector<detail::PhysicalRowSchedule>          rows_;
     core::SpineDims                                   physical_offsets_;
-    core::SpineDType                                  dtype_;
+    DLDataType                                        dtype_;
     int64_t                                           bytes_, axis_, outer_{ 0 }, workers_{ 1 };
     mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
     core::SpineDims                                   widths_, offsets_;
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConcatDispatch(const OperatorItem &            item,
-                                                      const std::vector<TensorSpec> & inputs,
-                                                      const TensorSpec &              output,
-                                                      const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateConcatDispatch(const OperatorItem &                 item,
+                                                      const std::vector<SpineTensorInfo> & inputs,
+                                                      const SpineTensorInfo &              output,
+                                                      const NativeKernelOptions &          options) {
     return std::make_unique<SpineConcatDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

@@ -11,7 +11,7 @@ struct DecodeCase {
 };
 
 float RoundDecode(double value, DType dtype) {
-    return dtype == DType::kFloat16 ? float(_Float16(value)) : float(value);
+    return dtype == core::dtype::kFloat16 ? float(_Float16(value)) : float(value);
 }
 
 class OperatorYoloDecode : public ::testing::TestWithParam<DecodeCase> {};
@@ -38,14 +38,14 @@ TEST_P(OperatorYoloDecode, FusedDflMatchesReferenceWithLiveBroadcastOperands) {
         weight[i] = double((i * 3) % 11 - 2) / 8;
     }
     AddInitializer(builder, initializers, "projection", dtype, { 1, x, 1, 1 }, weight);
-    AddInitializer(builder, initializers, "sections", DType::kInt64, { 2 }, { double(g * x), double(c) });
-    AddInitializer(builder, initializers, "shape1", DType::kInt64, { 4 },
+    AddInitializer(builder, initializers, "sections", core::dtype::kInt64, { 2 }, { double(g * x), double(c) });
+    AddInitializer(builder, initializers, "shape1", core::dtype::kInt64, { 4 },
                    { double(n), double(g), double(x), double(f) });
-    AddInitializer(builder, initializers, "shape2", DType::kInt64, { 3 }, { double(n), double(g), double(f) });
-    AddInitializer(builder, initializers, "axis", DType::kInt64, { 1 }, { 1 });
-    AddInitializer(builder, initializers, "start", DType::kInt64, { 1 }, { 0 });
-    AddInitializer(builder, initializers, "middle", DType::kInt64, { 1 }, { double(g / 2) });
-    AddInitializer(builder, initializers, "end", DType::kInt64, { 1 }, { double(g) });
+    AddInitializer(builder, initializers, "shape2", core::dtype::kInt64, { 3 }, { double(n), double(g), double(f) });
+    AddInitializer(builder, initializers, "axis", core::dtype::kInt64, { 1 }, { 1 });
+    AddInitializer(builder, initializers, "start", core::dtype::kInt64, { 1 }, { 0 });
+    AddInitializer(builder, initializers, "middle", core::dtype::kInt64, { 1 }, { double(g / 2) });
+    AddInitializer(builder, initializers, "end", core::dtype::kInt64, { 1 }, { double(g) });
     const auto add = [&](const std::string & name, const std::string & op, const Dims & shape,
                          std::vector<std::string> inputs) -> framework::SpineNode & {
         builder.AddTensor(name, shape, dtype);
@@ -157,18 +157,18 @@ TEST_P(OperatorYoloDecode, FusedDflMatchesReferenceWithLiveBroadcastOperands) {
     ASSERT_EQ(results.size(), expected.size());
     for (size_t frame = 0; frame < results.size(); ++frame) {
         ExpectTensorNear(results[frame].at("y"), dtype, output_shape, expected[frame],
-                         dtype == DType::kFloat16 ? .01 : 1e-4, dtype == DType::kFloat16 ? .005 : 1e-4);
+                         dtype == core::dtype::kFloat16 ? .01 : 1e-4, dtype == core::dtype::kFloat16 ? .005 : 1e-4);
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(All,
                          OperatorYoloDecode,
-                         ::testing::Values(DecodeCase{ DType::kFloat32, false },
-                                           DecodeCase{ DType::kFloat16, false },
-                                           DecodeCase{ DType::kFloat32, true },
-                                           DecodeCase{ DType::kFloat16, true }),
+                         ::testing::Values(DecodeCase{ core::dtype::kFloat32, false },
+                                           DecodeCase{ core::dtype::kFloat16, false },
+                                           DecodeCase{ core::dtype::kFloat32, true },
+                                           DecodeCase{ core::dtype::kFloat16, true }),
                          [](const auto & info) {
-                             return std::string(info.param.dtype == DType::kFloat32 ? "F32" : "F16") +
+                             return std::string(info.param.dtype == core::dtype::kFloat32 ? "F32" : "F16") +
                                     (info.param.large ? "_BatchPositionTail" : "_Small");
                          });
 }  // namespace

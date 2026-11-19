@@ -12,7 +12,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 void SpineGatherNDOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     SPINE_EXPECT(GetNode()->InputCount() == 2, "GatherND {} expects 2 inputs, got {}", this->GetNode()->Name(),
@@ -31,8 +30,8 @@ void SpineGatherNDOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_e
     SPINE_EXPECT(data_memory != nullptr, "GatherND {} data tensor is null", this->GetNode()->Name());
     SPINE_EXPECT(indices_memory != nullptr, "GatherND {} indices tensor is null", this->GetNode()->Name());
 
-    const auto indices_type = indices_memory->tensor_info.data_type;
-    SPINE_EXPECT(indices_type == SpineDType::kInt64, "GatherND {} requires indices dtype be int64",
+    const auto indices_type = indices_memory->tensor_info.dtype;
+    SPINE_EXPECT(indices_type == core::dtype::kInt64, "GatherND {} requires indices dtype be int64",
                  this->GetNode()->Name());
 
     auto & data_shape    = data_memory->tensor_info.shape;
@@ -102,7 +101,7 @@ void SpineGatherNDOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph
         output_dims[out_axis] = data_shape[i];
     }
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(data_memory->tensor_info.data_type, output_dims),
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(data_memory->tensor_info.dtype, output_dims),
                                 nullptr);
     output_tensors_[0].tensor = subgraph_executor.GetMemory(GetNode()->Output(0));
 }

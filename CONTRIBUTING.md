@@ -148,7 +148,7 @@ Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清�
 ## 文档与仓库内容
 
 - 接口、配置、构建选项和行为变化，与描述它们的文档在同一个 MR 更新。
-- 新增算子同步更新 [支持算子列表](doc/supported_operators.md) 及相关开发文档。
+- ONNX 支持变更同步更新[后端支持表](doc/supported_operators.md)。新增或修改 PIR schema 时同步更新 [PIR 算子定义](doc/pir_op_def.md)。
 - TileCompiler 设计更新在 [doc/tile_compiler](doc/tile_compiler/README.md)，
   kernel 接口文档见 [doc/okf-helper](doc/okf-helper/SKILL.md)。
 - 不提交构建产物、临时报告或凭据。Agent 的计划、日志和中间产物放入忽略的 `.agents/workspace/`，不加入提交。
@@ -167,8 +167,6 @@ python3 -m venv .venv
 # Stage only the files intended for this commit, then run the hooks.
 .venv/bin/python -m pre_commit run
 ```
-
-旧的 `hooks/pre-commit` 和 `hooks/ln-hook.sh` 使用 cpplint，不作为当前安装入口，避免与上述流程混用。
 
 每次提交前：
 

@@ -13,8 +13,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                        SpineOperator *                   operator_impl_raw) {
     SpineCommonPoolDispatch::Dispatch(subgraph_executor, operator_impl_raw);
@@ -22,20 +20,20 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     auto * pool_operator     = static_cast<SpinePoolOperatorBase *>(operator_impl_raw);
     auto & output_tensor_pkg = operator_impl_raw->GetOutputTensor(0);
 
-    auto output_type = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto output_type = output_tensor_pkg.tensor->tensor_info.dtype;
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if (pool_operator->PoolAlgorithm() == SpinePoolAlgorithm::SpinePoolMaxEnum) {
-        switch (output_type) {
-            case SpineDType::kInt8:
+        switch (core::DTypeKey(output_type)) {
+            case core::DTypeKey(core::dtype::kInt8):
                 kernel_function = mlir::speir::spekernel::get_spe_reduce_max_cn_function(
                     core_info_u64, typeid(int8_t), typeid(int8_t), EPILOGUE_TYPE_NONE);
                 break;
-            case SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 kernel_function = mlir::speir::spekernel::get_spe_reduce_max_cn_function(
                     core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), EPILOGUE_TYPE_NONE);
                 break;
-            case SpineDType::kFloat32:
+            case core::DTypeKey(core::dtype::kFloat32):
                 kernel_function = mlir::speir::spekernel::get_spe_reduce_max_cn_function(
                     core_info_u64, typeid(float), typeid(float), EPILOGUE_TYPE_NONE);
                 break;
@@ -44,8 +42,8 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
         }
     } else if (pool_operator->PoolAlgorithm() == SpinePoolAlgorithm::SpinePoolAvgEnum) {
         if (pool_operator->IsStaticQuantized()) {
-            switch (output_type) {
-                case SpineDType::kInt8:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kInt8):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_avg_cn_quantize_single_function(
                         core_info_u64, typeid(int8_t), typeid(int8_t), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
@@ -53,12 +51,12 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                     break;
             }
         } else {
-            switch (output_type) {
-                case SpineDType::kFloat16:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kFloat16):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_avg_cn_function(
                         core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
-                case SpineDType::kFloat32:
+                case core::DTypeKey(core::dtype::kFloat32):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_avg_cn_function(
                         core_info_u64, typeid(float), typeid(float), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
@@ -68,8 +66,8 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
         }
     } else if (pool_operator->PoolAlgorithm() == SpinePoolAlgorithm::SpinePoolSumEnum) {
         if (pool_operator->IsStaticQuantized()) {
-            switch (output_type) {
-                case SpineDType::kInt8:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kInt8):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_sum_cn_quantize_single_function(
                         core_info_u64, typeid(int8_t), typeid(int8_t), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
@@ -77,12 +75,12 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
                     break;
             }
         } else {
-            switch (output_type) {
-                case SpineDType::kFloat16:
+            switch (core::DTypeKey(output_type)) {
+                case core::DTypeKey(core::dtype::kFloat16):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_sum_cn_function(
                         core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
-                case SpineDType::kFloat32:
+                case core::DTypeKey(core::dtype::kFloat32):
                     kernel_function = mlir::speir::spekernel::get_spe_reduce_sum_cn_function(
                         core_info_u64, typeid(float), typeid(float), EPILOGUE_TYPE_MINMAXCLIP);
                     break;
@@ -93,7 +91,7 @@ void SpineReducePoolDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgrap
     }
 
     SPINE_EXPECT(kernel_function != nullptr, "reduce pool operator {0} with dtype {1} not implemented.",
-                 pool_operator->GetNode()->OpType(), ::spacemit::core::SpineDTypeToString(output_type))
+                 pool_operator->GetNode()->OpType(), ::spacemit::core::DTypeName(output_type))
 }
 
 void SpineReducePoolDispatch::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,

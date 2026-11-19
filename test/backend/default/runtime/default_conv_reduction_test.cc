@@ -7,12 +7,11 @@
 
 namespace spacemit::operator_impl {
 TEST(DefaultConvReduction, PlannedWorkspaceSurvivesMissingSharedMemoryAndEmptyRedispatch) {
-    using D = core::SpineDType;
     onnxruntime::spacemit::SpineGraphTestBuilder builder("default_conv_reduction_workspace");
-    builder.AddInput("x", { 1, 7, 5 }, D::kFloat32);
-    builder.AddInitializer("w", { 1, 1, 5, 1, 1 }, D::kFloat32);
-    builder.AddInput("b", { 1 }, D::kFloat32);
-    builder.AddOutput("y", { 1, 7, 1 }, D::kFloat32);
+    builder.AddInput("x", { 1, 7, 5 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 1, 1, 5, 1, 1 }, core::dtype::kFloat32);
+    builder.AddInput("b", { 1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 7, 1 }, core::dtype::kFloat32);
     auto & node = builder.AddNode("conv", "pd_op.conv1d_im2col_mmt4d", { "x", "w", "b" }, { "y" });
     node.AddAttribute("mb", 1);
     node.AddAttribute("nb", 1);
@@ -27,27 +26,27 @@ TEST(DefaultConvReduction, PlannedWorkspaceSurvivesMissingSharedMemoryAndEmptyRe
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = float(int(i % 11) - 5) * .25f;
     }
-    core::SpineMemref x{}, w{}, b{}, p{}, y{};
-    x.base                                  = input.data();
-    w.base                                  = weight.data();
-    b.base                                  = &bias;
-    p.base                                  = pad.data();
-    y.base                                  = output.data() + 1;
-    item.GetInputs()                        = { &x, &w, &b, nullptr, nullptr, &p, nullptr, nullptr, nullptr };
-    item.GetConstantInputs()                = { false, true, false, false, false, true, false, false, false };
-    auto                             inputs = item.GetInputs();
-    std::vector<core::SpineMemref *> outputs{ &y };
-    std::vector<TensorSpec>          specs(9);
+    DLTensor x{}, w{}, b{}, p{}, y{};
+    x.data                              = input.data();
+    w.data                              = weight.data();
+    b.data                              = &bias;
+    p.data                              = pad.data();
+    y.data                              = output.data() + 1;
+    item.GetInputs()                    = { &x, &w, &b, nullptr, nullptr, &p, nullptr, nullptr, nullptr };
+    item.GetConstantInputs()            = { false, true, false, false, false, true, false, false, false };
+    auto                         inputs = item.GetInputs();
+    std::vector<DLTensor *>      outputs{ &y };
+    std::vector<SpineTensorInfo> specs(9);
     specs[0] = {
-        D::kFloat32, { 1, 7, 5 }
+        core::dtype::kFloat32, { 1, 7, 5 }
     };
     specs[1] = {
-        D::kFloat32, { 1, 1, 5, 1, 1 }
+        core::dtype::kFloat32, { 1, 1, 5, 1, 1 }
     };
-    specs[2] = { D::kFloat32, { 1 } };
-    specs[5] = { D::kFloat32, { 5 } };
-    const TensorSpec result{
-        D::kFloat32, { 1, 7, 1 }
+    specs[2] = { core::dtype::kFloat32, { 1 } };
+    specs[5] = { core::dtype::kFloat32, { 5 } };
+    const SpineTensorInfo result{
+        core::dtype::kFloat32, { 1, 7, 1 }
     };
     // All capacities must retain a fully planned private fallback, including
     // budgets too small for one aligned CN/output pair and nonaligned budgets.
@@ -79,12 +78,12 @@ TEST(DefaultConvReduction, PlannedWorkspaceSurvivesMissingSharedMemoryAndEmptyRe
         auto empty     = specs;
         empty[0].shape = { 1, 0, 5 };
         dispatch->ReDispatch(item, empty,
-                             TensorSpec{
-                                 D::kFloat32, { 1, 0, 1 }
+                             SpineTensorInfo{
+                                 core::dtype::kFloat32, { 1, 0, 1 }
         },
                              options);
         EXPECT_EQ(dispatch->WorkspaceBytes(), 0u);
-        std::vector<core::SpineMemref *> absent(9, nullptr), no_output(1, nullptr);
+        std::vector<DLTensor *> absent(9, nullptr), no_output(1, nullptr);
         for (int64_t worker = 0; worker < options.workers; ++worker) {
             EXPECT_NO_THROW(dispatch->Run(absent, no_output, nullptr, worker, options.workers, nullptr));
         }

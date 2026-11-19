@@ -9,13 +9,12 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 struct SpineScalarQuantInfo {
     bool       valid{ false };
     float      scale{ 0.0f };
     int32_t    zero_point{ 0 };
-    SpineDType dtype{ SpineDType::kUndefined };
+    DLDataType dtype{ core::dtype::kUndefined };
 };
 
 struct SpineAttentionGeometry {

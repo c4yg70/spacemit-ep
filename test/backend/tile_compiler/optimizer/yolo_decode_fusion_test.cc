@@ -12,7 +12,7 @@ struct DecodeGraph {
     cinn::tile_compiler::SpineGraphImportResult imported;
     pir::Value                                  divisor;
 
-    DecodeGraph(SpineDType dtype, SpineDims divisor_shape, bool constant_divisor, bool expose_probability = false) {
+    DecodeGraph(DLDataType dtype, SpineDims divisor_shape, bool constant_divisor, bool expose_probability = false) {
         SpineGraphTestBuilder builder("optimizer_yolo_decode");
         InitializerData       data;
         builder.AddInput("raw", { 1, 19, 7 }, dtype);
@@ -21,15 +21,15 @@ struct DecodeGraph {
         builder.AddInput("scale", { 1, 7 }, dtype);
         if (constant_divisor) {
             builder.AddInitializer("divisor", divisor_shape, dtype);
-            data["divisor"] = dtype == SpineDType::kFloat16 ? Bytes<_Float16>({ 2 }) : Bytes<float>({ 2 });
+            data["divisor"] = dtype == core::dtype::kFloat16 ? Bytes<_Float16>({ 2 }) : Bytes<float>({ 2 });
         } else {
             builder.AddInput("divisor", divisor_shape, dtype);
         }
         builder.AddInitializer("projection", { 1, 4, 1, 1 }, dtype);
         data["projection"] =
-            dtype == SpineDType::kFloat16 ? Bytes<_Float16>({ 0, 1, 2, 3 }) : Bytes<float>({ 0, 1, 2, 3 });
+            dtype == core::dtype::kFloat16 ? Bytes<_Float16>({ 0, 1, 2, 3 }) : Bytes<float>({ 0, 1, 2, 3 });
         const auto control = [&](const std::string & name, const SpineDims & values) {
-            builder.AddInitializer(name, { static_cast<int64_t>(values.size()) }, SpineDType::kInt64);
+            builder.AddInitializer(name, { static_cast<int64_t>(values.size()) }, core::dtype::kInt64);
             data[name] = Bytes(values);
         };
         control("sections", { 16, 3 });
@@ -112,7 +112,7 @@ struct DecodeGraph {
 }  // namespace
 
 TEST(OptimizerYoloDecodeFusion, ScalarInitializerFusesThroughSharedPipelines) {
-    for (const auto dtype : { SpineDType::kFloat32, SpineDType::kFloat16 }) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
         for (const bool default_consumer : { false, true }) {
             DecodeGraph graph(dtype, {}, true);
             ASSERT_TRUE(pir::ValueDims(graph.divisor).empty());
@@ -133,7 +133,7 @@ TEST(OptimizerYoloDecodeFusion, ScalarInitializerFusesThroughSharedPipelines) {
 
 TEST(OptimizerYoloDecodeFusion, LiveDivisorViewPreservesOtherObservers) {
     for (const auto & shape : { SpineDims{}, SpineDims{ 1 } }) {
-        DecodeGraph graph(SpineDType::kFloat32, shape, false);
+        DecodeGraph graph(core::dtype::kFloat32, shape, false);
         const auto  source_type = graph.divisor.type().cast<pir::DenseTensorType>();
         graph.Fuse();
         const auto fused = graph.Find("pd_op.yolo_decode");
@@ -165,7 +165,7 @@ TEST(OptimizerYoloDecodeFusion, LiveDivisorViewPreservesOtherObservers) {
 }
 
 TEST(OptimizerYoloDecodeFusion, NonScalarBroadcastDivisorRemainsUnfused) {
-    DecodeGraph graph(SpineDType::kFloat32, { 7 }, false);
+    DecodeGraph graph(core::dtype::kFloat32, { 7 }, false);
     const auto  before = graph.Snapshot();
     graph.Fuse();
     EXPECT_TRUE(graph.Find("pd_op.yolo_decode").empty());
@@ -173,7 +173,7 @@ TEST(OptimizerYoloDecodeFusion, NonScalarBroadcastDivisorRemainsUnfused) {
 }
 
 TEST(OptimizerYoloDecodeFusion, EscapingIntermediateRejectsWithoutInsertingScalarView) {
-    DecodeGraph graph(SpineDType::kFloat32, {}, false, true);
+    DecodeGraph graph(core::dtype::kFloat32, {}, false, true);
     const auto  before = graph.Snapshot();
     graph.Fuse();
     EXPECT_TRUE(graph.Find("pd_op.yolo_decode").empty());

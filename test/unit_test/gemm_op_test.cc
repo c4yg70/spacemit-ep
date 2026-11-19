@@ -10,7 +10,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -164,14 +163,14 @@ class SpineGemmWithBinaryOpTester final
 
     void FillAdditionalInputData(
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> & input_data) override {
-        input_data.emplace(
-            residual_src_tensor_->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, residual_.shape_), residual_.data_.get()));
-        input_data.emplace(
-            zero_tensor_->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, zero_.shape_), zero_.data_.get()));
+        input_data.emplace(residual_src_tensor_->Name(), ::spacemit::framework::OnnxTensorData(
+                                                             ::spacemit::framework::OnnxTensorInfo(
+                                                                 ::spacemit::core::dtype::kFloat16, residual_.shape_),
+                                                             residual_.data_.get()));
+        input_data.emplace(zero_tensor_->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, zero_.shape_),
+                               zero_.data_.get()));
     }
 
     void AdjustExpectedOutputShape(SpineDims & output_shape) const override {

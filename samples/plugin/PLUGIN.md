@@ -80,23 +80,15 @@ EP consults when creating operators; a `PluginOperatorBridge` adapts your
 
 ## 3. Public API reference
 
-Plugin classes live in namespace `spacemit::plugin` and are declared in
-`spacemit_ep_plugin.h`. Tensor dtype APIs use `spacemit::core::SpineDType`,
-declared in `spacemit_ep_core.h`; the old `spacemit::plugin::DataType` enum is removed.
-Use names such as `SpineDType::kFloat32`, `kFloat16` and `kInt8`. Existing core
-dtype values 1..8 are preserved; plugin-only type names are appended. Enum
-membership does not imply backend support: unsupported output types, including
-BF16, are rejected by `SetOutputTensorInfo`. `DataTypeByteSize` returns 0 for
-undefined, unknown or variable-width string types.
+Plugin classes are declared in `spacemit_ep_plugin.h` under
+`spacemit::plugin`. Tensor dtype APIs use `DLDataType` and constants such as
+`spacemit::core::dtype::kFloat32`, `kFloat16` and `kInt8`.
+`DataTypeByteSize` returns the width of supported scalar, byte-addressable
+types. `SetOutputTensorInfo` checks the full dtype against the backend's
+supported output types.
 
-The plugin ABI version is **2**. Rebuild plugins against these headers; the
-loader rejects ABI 1 because its dtype numbers and C++ signatures differ.
-
-The public header also keeps its internal bridge/registry friend declarations
-inside `spacemit::plugin`; including it does not declare an `onnxruntime`
-namespace or require ORT headers. Bridge, registry and loader implementations
-use that same plugin namespace. This namespace cleanup preserves the public
-ABI 2 class layouts and entry points.
+The plugin loader requires ABI **3**. Rebuild plugins against the installed
+SDK and its DLPack header.
 
 ### `SpineCustomOperator`
 
@@ -134,17 +126,20 @@ Per-call context passed to every operator/dispatch method.
 | Method | Purpose |
 |--------|---------|
 | `GetNode()` | Node metadata (`SpinePluginNode`). |
-| `GetInputTensor(i)` / `GetOutputTensor(i)` | Tensor access (`SpinePluginTensor`). |
+| `GetInputTensor(i)` / `GetOutputTensor(i)` | Returns a borrowed `SpineTensorDesc` by value. |
 | `SetOutputTensorInfo(i, dtype, shape)` | Set output info (Track 1 `ReCompile` only). |
 | `GetInputCount()` / `GetOutputCount()` | Arity. |
 | `GetThreadIndex()` / `GetThreadCount()` / `GetThreadOffset()` | EP-managed parallelism. |
 | `SetCustomDispatch(dispatch)` | Install a dispatch; takes ownership. **Throws** on `nullptr`. |
 | `IsValid()` | False for a default-constructed (unit-test) context. |
 
-### `SpinePluginTensor`
+### `SpineTensorDesc`
 
-`GetDataType()`, `GetShape()`, `GetData()`, `GetMutableData()`,
-`GetElementCount()`, `GetByteSize()`.
+Read the input as `const auto` and obtain a writable output with `auto`.
+The getters are `Data()`, `Shape()`, `Rank()`, `DataType()`, `ElementCount()`,
+and `ByteSize()`. Use `Rank()` to bound shape access. Descriptor pointers
+are borrowed for the current callback. Query the output again after
+`SetOutputTensorInfo` updates its binding.
 
 ### `SpinePluginNode`
 
@@ -310,6 +305,6 @@ First-wins: the earlier-loaded plugin claims it, later ones are skipped. Load
 order follows the filename sort.
 
 **ABI version mismatch.**
-Rebuild the plugin against the installed EP headers; ABI 2 is required.
+Rebuild the plugin against the installed EP headers. ABI 3 is required.
 `min_ep_version` is a separate compatibility check and cannot override an ABI
 mismatch.

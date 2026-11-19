@@ -35,21 +35,14 @@ void PluginPredictDispatch::operator()(::spacemit::operators::SpineComputeContex
                                        int64_t                                            output_tensor_size,
                                        void *                                             prologue_args,
                                        void *                                             epilogue_args) {
-    // If the user installed a custom dispatch via ctx.SetCustomDispatch() in
-    // KernelDispatch(), call its operator()(); otherwise fall back to Predict().
-    if (bridge_->custom_dispatch_ != nullptr) {
-        bridge_->UpdateThreadContext(context);
-        bridge_->SyncTensorsFromCompute(input_tensors, input_tensor_size, output_tensors, output_tensor_size);
-        (*bridge_->custom_dispatch_)(bridge_->GetPluginContext());
-        return;
-    }
-    // Single-threaded path: call Predict directly via the bridge.
-    bridge_->Predict(context);
+    bridge_->Compute({ *bridge_, context, input_tensors, static_cast<size_t>(std::max<int64_t>(input_tensor_size, 0)),
+                       output_tensors, static_cast<size_t>(std::max<int64_t>(output_tensor_size, 0)) });
 }
 
 void PluginPredictDispatch::ReDispatch(::spacemit::operators::SpineDefaultLegacyGraphExecutor & executor,
                                        ::spacemit::operators::SpineOperator *                   op) {
     if (bridge_->custom_dispatch_) {
+        bridge_->BindExistingTensors(executor);
         bridge_->custom_dispatch_->ReDispatch(bridge_->GetPluginContext());
     }
 }
@@ -85,7 +78,7 @@ PluginOperatorBridge::PluginOperatorBridge(::spacemit::operators::SpineDefaultLe
     user_operator_ = factory();
 
     plugin_node_.internal_ptr_    = &node;
-    plugin_context_.internal_ptr_ = this;
+    plugin_context_.internal_ptr_ = &setup_context_;
 
     current_executor_ = &subgraph_executor;
 
@@ -114,15 +107,12 @@ void PluginOperatorBridge::Compile(::spacemit::operators::SpineDefaultLegacyGrap
     input_tensors_.resize(GetNode()->InputCount());
     output_tensors_.resize(GetNode()->OutputCount());
 
-    input_tensors_wrapper_.resize(input_tensors_.size());
-    output_tensors_wrapper_.resize(output_tensors_.size());
-
-    // 初始化包装器的 internal_ptr_ 指向
-    for (size_t i = 0; i < input_tensors_wrapper_.size(); i++) {
-        input_tensors_wrapper_[i].internal_ptr_ = &input_tensors_[i];
-    }
-    for (size_t i = 0; i < output_tensors_wrapper_.size(); i++) {
-        output_tensors_wrapper_[i].internal_ptr_ = &output_tensors_[i];
+    if (kind_ == PluginOperatorKind::DispatchOnly) {
+        BindExistingTensors(subgraph_executor);
+    } else {
+        for (size_t i = 0; i < input_tensors_.size(); ++i) {
+            input_tensors_[i].tensor = subgraph_executor.GetMemory(GetNode()->Input(i));
+        }
     }
 
     try {
@@ -132,12 +122,7 @@ void PluginOperatorBridge::Compile(::spacemit::operators::SpineDefaultLegacyGrap
         throw;
     }
 
-    // DispatchOnly plugins skip ReCompile — no shape inference.
-    // Instead, bind existing tensors from the executor (which were set up by the native operator).
-    if (kind_ == PluginOperatorKind::DispatchOnly) {
-        BindExistingTensors(subgraph_executor);
-    } else {
-        // FullOperator: run ReCompile for shape inference + output memory allocation.
+    if (kind_ == PluginOperatorKind::FullOperator) {
         ReCompile(subgraph_executor);
     }
 }
@@ -145,8 +130,8 @@ void PluginOperatorBridge::Compile(::spacemit::operators::SpineDefaultLegacyGrap
 void PluginOperatorBridge::ReCompile(::spacemit::operators::SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     current_executor_ = &subgraph_executor;
 
-    // DispatchOnly plugins must not shape-infer — ReCompile is a no-op for them.
     if (kind_ == PluginOperatorKind::DispatchOnly) {
+        BindExistingTensors(subgraph_executor);
         return;
     }
     // 更新输入张量包装器
@@ -189,50 +174,22 @@ void PluginOperatorBridge::KernelDispatch(::spacemit::operators::SpineDefaultLeg
     has_user_dispatch_ = (custom_dispatch_ != nullptr);
 }
 
-void PluginOperatorBridge::UpdateThreadContext(::spacemit::operators::SpineComputeContext * context) {
-    if (context) {
-        current_tid_        = context->tid;
-        current_tnum_       = context->tnum;
-        current_tid_offset_ = context->tid_offset;
-    }
-}
-
-void PluginOperatorBridge::SyncTensorsFromCompute(::spacemit::operators::SpineOperatorPackedTensor * input_tensors,
-                                                  int64_t                                            input_tensor_size,
-                                                  ::spacemit::operators::SpineOperatorPackedTensor * output_tensors,
-                                                  int64_t output_tensor_size) {
-    // The plugin tensor wrappers point into input_tensors_/output_tensors_, so
-    // copy the live packed tensors into them in place. This keeps a Track 2
-    // overlay reading the native operator's memory-planned buffers instead of
-    // the (possibly stale) bindings captured at overlay creation. The native
-    // operator may pack a different number of inputs than the bridge bound
-    // (e.g. scale/bias folded into the kernel epilogue), so copy the overlap.
-    if (input_tensors && input_tensor_size > 0) {
-        size_t count = std::min(static_cast<size_t>(input_tensor_size), input_tensors_.size());
-        for (size_t i = 0; i < count; ++i) {
-            input_tensors_[i] = input_tensors[i];
-        }
-    }
-    if (output_tensors && output_tensor_size > 0) {
-        size_t count = std::min(static_cast<size_t>(output_tensor_size), output_tensors_.size());
-        for (size_t i = 0; i < count; ++i) {
-            output_tensors_[i] = output_tensors[i];
-        }
+void PluginOperatorBridge::Compute(PluginCallContext call) {
+    SpinePluginContext context;
+    context.internal_ptr_ = &call;
+    if (custom_dispatch_) {
+        (*custom_dispatch_)(context);
+    } else {
+        user_operator_->Predict(context);
     }
 }
 
 void PluginOperatorBridge::Predict(::spacemit::operators::SpineComputeContext * context) {
-    UpdateThreadContext(context);
-    if (custom_dispatch_ != nullptr) {
+    if (custom_dispatch_) {
         ::spacemit::operators::SpineOperator::Predict(context);
         return;
     }
-    try {
-        user_operator_->Predict(plugin_context_);
-    } catch (const std::exception & e) {
-        std::cerr << "[SpacemiT-EP] Plugin operator Predict threw: " << e.what();
-        throw;
-    }
+    Compute({ *this, context });
 }
 
 // ============================================================================

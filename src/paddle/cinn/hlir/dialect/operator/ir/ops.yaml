@@ -146,7 +146,4 @@
   infer_meta :
     func : CreateVecShapeInferMeta
     param : [shape, dtype]
-  kernel :
-    func : full_int_array
-    param : [shape, dtype]
   interfaces : paddle::dialect::InferSymbolicShapeInterface

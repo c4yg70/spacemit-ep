@@ -17,7 +17,6 @@ namespace spacemit::backend {
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -97,7 +96,7 @@ bool SpineMlirMaxPoolLowering::Apply(SpineMlirLoweringContext & context, SpineNo
         context.SetError("MaxPool '" + node->Name() + "': only rank-4 NHWC tensors are supported");
         return false;
     }
-    if (x.Type() != SpineDType::kFloat16 && x.Type() != SpineDType::kFloat32) {
+    if (x.Type() != core::dtype::kFloat16 && x.Type() != core::dtype::kFloat32) {
         context.SetError("MaxPool '" + node->Name() + "': only float16 and float32 are supported");
         return false;
     }

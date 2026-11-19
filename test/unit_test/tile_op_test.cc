@@ -9,7 +9,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -65,11 +64,11 @@ template <typename ActType> class SpineTileOpTester : public SpineOptester {
         input_data.emplace(input_tensors_[0]->Name(),
                            ::spacemit::framework::OnnxTensorData(
                                ::spacemit::framework::OnnxTensorInfo(GetDataType(), input_shape_), input_data_.get()));
-        input_data.emplace(
-            input_tensors_[1]->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, { static_cast<int64_t>(repeats_.size()) }),
-                repeats_data_.get()));
+        input_data.emplace(input_tensors_[1]->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64,
+                                                                     { static_cast<int64_t>(repeats_.size()) }),
+                               repeats_data_.get()));
 
         Execute(input_data, output_data);
 
@@ -88,21 +87,21 @@ template <typename ActType> class SpineTileOpTester : public SpineOptester {
     }
 
   private:
-    SpineDType GetDataType() const {
+    DLDataType GetDataType() const {
         if constexpr (std::is_same_v<ActType, float>) {
-            return SpineDType::kFloat32;
+            return ::spacemit::core::dtype::kFloat32;
         } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-            return SpineDType::kFloat16;
+            return ::spacemit::core::dtype::kFloat16;
         } else if constexpr (std::is_same_v<ActType, int32_t>) {
-            return SpineDType::kInt32;
+            return ::spacemit::core::dtype::kInt32;
         } else if constexpr (std::is_same_v<ActType, int64_t>) {
-            return SpineDType::kInt64;
+            return ::spacemit::core::dtype::kInt64;
         } else if constexpr (std::is_same_v<ActType, int8_t>) {
-            return SpineDType::kInt8;
+            return ::spacemit::core::dtype::kInt8;
         } else if constexpr (std::is_same_v<ActType, uint8_t>) {
-            return SpineDType::kUInt8;
+            return ::spacemit::core::dtype::kUInt8;
         } else {
-            return SpineDType::kUndefined;
+            return ::spacemit::core::dtype::kUndefined;
         }
     }
 

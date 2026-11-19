@@ -12,7 +12,6 @@ namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
 namespace {
-using D = core::SpineDType;
 using QuantReduce =
     decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>);
 
@@ -52,10 +51,10 @@ bool IsAverage(const OperatorItem & item) {
 // ABI for affine physical rows, with a bounded accumulator for row gaps.
 class SpineGlobalPoolDispatch final : public ComputeDispatch {
   public:
-    SpineGlobalPoolDispatch(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output,
-                            const NativeKernelOptions &     options) :
+    SpineGlobalPoolDispatch(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output,
+                            const NativeKernelOptions &          options) :
         average_(IsAverage(item)),
         dtype_(output.dtype),
         nb_(item.GetIntAttribute("nb", 32)),
@@ -65,35 +64,36 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
         const auto format           = item.GetStringAttribute("data_format", "NHWC");
         const bool supported_format = format == "NWC" || format == "NHWC" || format == "NDHWC" || format == "NCW" ||
                                       format == "NCHW" || format == "NCDHW";
-        if (nb_ <= 0 || (dtype_ != D::kFloat32 && dtype_ != D::kFloat16 && dtype_ != D::kInt8) ||
+        if (nb_ <= 0 ||
+            (dtype_ != core::dtype::kFloat32 && dtype_ != core::dtype::kFloat16 && dtype_ != core::dtype::kInt8) ||
             item.GetBoolAttribute("adaptive") || item.GetIntAttribute("storage_order") ||
             item.GetStringAttribute("activation", "None") != "None" || !supported_format) {
             SPINE_THROW_INVALID_ARGUMENT("unsupported global pool contract");
         }
-        if (dtype_ == D::kInt8 && (average_ || inputs.size() > 1)) {
+        if (dtype_ == core::dtype::kInt8 && (average_ || inputs.size() > 1)) {
             if (inputs.size() != 5) {
                 SPINE_THROW_INVALID_ARGUMENT("quantized global pool requires boundary scalars");
             }
             for (size_t i = 1; i < 5; ++i) {
-                if (!item.IsConstantInput(i) || !item.GetInput(i).base || detail::Product(inputs[i].shape) != 1 ||
-                    inputs[i].dtype != (i % 2 ? D::kFloat32 : D::kInt8)) {
+                if (!item.IsConstantInput(i) || !item.GetInput(i).data || detail::Product(inputs[i].shape) != 1 ||
+                    inputs[i].dtype != (i % 2 ? core::dtype::kFloat32 : core::dtype::kInt8)) {
                     SPINE_THROW_INVALID_ARGUMENT("global pool encodings must be immutable scalars");
                 }
             }
-            input_scale_  = *static_cast<const float *>(item.GetInput(1).base);
-            input_zp_     = *static_cast<const int8_t *>(item.GetInput(2).base);
-            output_scale_ = *static_cast<const float *>(item.GetInput(3).base);
-            output_zp_    = *static_cast<const int8_t *>(item.GetInput(4).base);
+            input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
+            input_zp_     = *static_cast<const int8_t *>(item.GetInput(2).data);
+            output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
+            output_zp_    = *static_cast<const int8_t *>(item.GetInput(4).data);
             if (!std::isfinite(input_scale_) || input_scale_ <= 0 || !std::isfinite(output_scale_) ||
                 output_scale_ <= 0 || (!average_ && (input_scale_ != output_scale_ || input_zp_ != output_zp_))) {
                 SPINE_THROW_INVALID_ARGUMENT("invalid global pool quantization encoding");
             }
         }
-        if (dtype_ == D::kFloat32) {
+        if (dtype_ == core::dtype::kFloat32) {
             const auto d = static_cast<int>(artifacts::SpeKernelDType::kFloat32);
             reduction_   = average_ ? SelectReduction<float, true>(options.arch, d) :
                                       SelectReduction<float, false>(options.arch, d);
-        } else if (dtype_ == D::kFloat16) {
+        } else if (dtype_ == core::dtype::kFloat16) {
             const auto d = static_cast<int>(artifacts::SpeKernelDType::kFloat16);
             reduction_   = average_ ? SelectReduction<_spe_fp16_, true>(options.arch, d) :
                                       SelectReduction<_spe_fp16_, false>(options.arch, d);
@@ -120,7 +120,7 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
     }
 
     std::string_view Name() const override {
-        if (dtype_ == D::kInt8) {
+        if (dtype_ == core::dtype::kInt8) {
             return average_ ? "poolnd_global_avg_int8" : "poolnd_global_max_int8";
         }
         return average_ ? "poolnd_global_avg" : "poolnd_global_max";
@@ -128,10 +128,10 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, options_.workers); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         if (item.OpType() != op_type_ || IsAverage(item) != average_ || item.GetIntAttribute("nb", 32) != nb_ ||
             options.arch != options_.arch || options.vector_bits != options_.vector_bits ||
@@ -165,19 +165,19 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
         batches_      = in[0];
         channels_     = in.back();
         spatial_      = spatial;
-        bytes_        = core::SpineDTypeToBytes(dtype_);
+        bytes_        = core::DTypeBytes(dtype_);
         options_      = options;
         worker_bytes_ = batches_ && input_layout_.RowRun(0, spatial_) < spatial_ ?
                             detail::PhysicalRowReduction::WorkspaceBytes(nb_) :
                             0;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
@@ -223,11 +223,11 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
     detail::PhysicalRowReduction       physical_;
     int64_t                            worker_bytes_{ 0 };
     const bool                         average_;
-    const D                            dtype_;
+    const DLDataType                   dtype_;
     const int64_t                      nb_;
     const std::string                  op_type_;
     NativeKernelOptions                options_;
-    const std::vector<TensorSpec>      specs_;
+    const std::vector<SpineTensorInfo> specs_;
     sk::spe_reduce_max_nc_function_def reduction_{};
     QuantReduce                        quantized_{};
     float                              input_scale_{}, output_scale_{};
@@ -237,10 +237,10 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateGlobalPoolDispatch(const OperatorItem &            item,
-                                                          const std::vector<TensorSpec> & inputs,
-                                                          const TensorSpec &              output,
-                                                          const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateGlobalPoolDispatch(const OperatorItem &                 item,
+                                                          const std::vector<SpineTensorInfo> & inputs,
+                                                          const SpineTensorInfo &              output,
+                                                          const NativeKernelOptions &          options) {
     return std::make_unique<SpineGlobalPoolDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

@@ -865,7 +865,7 @@ struct SpmdInterfaceRegistrar {
         RegisterSpmdParallelInterface("matmul_mmt4d_constant", std::make_unique<MatmulMmt4dSpmdParallelInterface>());
         RegisterSpmdParallelInterface("matmul_mmt4d", std::make_unique<MatmulSpmdParallelInterface>());
         for (const char * name : { "conv2d_transpose_mmt4d_pack_weight", "conv2d_mmt4d_pack_weight", "conv2d_direct_pack_weight",
-                                  "conv2d_dw_pack_weight", "matmul_mmt4d_pack_weight", "col_sum", "constant_fill" }) {
+                                  "conv2d_dw_pack_weight", "matmul_mmt4d_pack_weight", "col_sum", "assign_value" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<InitPreparationSpmdParallelInterface>());
         }
         // Rank-changing layout ops are atomic: reshape/flatten read their full

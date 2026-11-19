@@ -12,41 +12,39 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <mlir::speir::spekernel::spe_unary_op unary_function_cls>
 mlir::speir::spekernel::spe_unary_function_def GetUnaryFuncImpl(uint64_t      arch_id,
                                                                 std::string & unary_op_type,
-                                                                SpineDType    output_type) {
-    switch (output_type) {
-        case SpineDType::kFloat32:
+                                                                DLDataType    output_type) {
+    switch (core::DTypeKey(output_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return mlir::speir::spekernel::get_spe_unary_function(arch_id, typeid(float), typeid(float),
                                                                   unary_function_cls);
 
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return mlir::speir::spekernel::get_spe_unary_function(arch_id, typeid(_spe_fp16_), typeid(_spe_fp16_),
                                                                   unary_function_cls);
         default:
-            throw std::invalid_argument("unsupport output data type " +
-                                        ::spacemit::core::SpineDTypeToString(output_type) + " for " + unary_op_type);
+            throw std::invalid_argument("unsupport output data type " + ::spacemit::core::DTypeName(output_type) +
+                                        " for " + unary_op_type);
     }
 }
 
 template <mlir::speir::spekernel::spe_unary_op unary_function_cls>
 mlir::speir::spekernel::spe_unary_quantize_function_def GetQuantizeUnaryFuncImpl(uint64_t      arch_id,
                                                                                  std::string & unary_op_type,
-                                                                                 SpineDType    output_type) {
-    switch (output_type) {
-        case SpineDType::kUInt8:
+                                                                                 DLDataType    output_type) {
+    switch (core::DTypeKey(output_type)) {
+        case core::DTypeKey(core::dtype::kUInt8):
             return mlir::speir::spekernel::get_spe_unary_quantize_function(arch_id, typeid(uint8_t), typeid(uint8_t),
                                                                            unary_function_cls);
-        case SpineDType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return mlir::speir::spekernel::get_spe_unary_quantize_function(arch_id, typeid(int8_t), typeid(int8_t),
                                                                            unary_function_cls);
         default:
-            throw std::invalid_argument("unsupport output data type " +
-                                        ::spacemit::core::SpineDTypeToString(output_type) + " for " + unary_op_type);
+            throw std::invalid_argument("unsupport output data type " + ::spacemit::core::DTypeName(output_type) +
+                                        " for " + unary_op_type);
     }
 }
 }  // namespace
@@ -65,12 +63,12 @@ void SpineUnaryImpl<is_quantized>::operator()(SpineComputeContext *       contex
     auto * input_ptr  = input_tensors[0].tensor->GetBufferRaw();
     auto * output_ptr = output_tensors[0].tensor->GetBufferRaw();
 
-    auto numel = output_tensors[0].tensor->tensor_info.numel;
+    auto numel = output_tensors[0].tensor->tensor_info.ElementCount();
 
     if (output_tensors[0].tensor->IsPackedLayout()) {
         input_ptr  = input_tensors[0].tensor->GetPackedBufferRaw();
         output_ptr = output_tensors[0].tensor->GetPackedBufferRaw();
-        numel      = output_tensors[0].tensor->packed_tensor_info.numel;
+        numel      = output_tensors[0].tensor->packed_tensor_info.ElementCount();
     }
 
     auto numel_per_thread = ::spacemit::utils::ceil_divide(numel, nth);
@@ -96,8 +94,8 @@ void SpineUnaryImpl<is_quantized>::Dispatch(SpineDefaultLegacyGraphExecutor & su
     auto & in_tensor_pkg     = operator_impl->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
 
-    auto output_type       = output_tensor_pkg.tensor->tensor_info.data_type;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    auto output_type       = output_tensor_pkg.tensor->tensor_info.dtype;
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     if constexpr (is_quantized) {
         input_scale       = in_tensor_pkg.scale_value;
@@ -277,12 +275,12 @@ void SpineUnaryImpl<is_quantized>::Dispatch(SpineDefaultLegacyGraphExecutor & su
 
     if (!is_quantized && kernel_function == nullptr) {
         SPINE_THROW_EX("unary operator {0} with dtype {1} not implemented.", unary_op_type,
-                       ::spacemit::core::SpineDTypeToString(output_type));
+                       ::spacemit::core::DTypeName(output_type));
     }
 
     if (is_quantized && quantize_kernel_function == nullptr) {
         SPINE_THROW_EX("quantized unary operator {0} with dtype {1} not implemented.", unary_op_type,
-                       ::spacemit::core::SpineDTypeToString(output_type));
+                       ::spacemit::core::DTypeName(output_type));
     }
 }
 
@@ -296,7 +294,7 @@ void SpineUnaryImpl<is_quantized>::ReCompileLayout(SpineDefaultLegacyGraphExecut
     auto   output_reduce_size = ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.begin() + rank - 1);
 
     auto packed_output_tensor_info =
-        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.data_type,
+        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.dtype,
                        { ::spacemit::utils::ceil_divide(output_reduce_size, PACKED_LAYOUT_M),
                          ::spacemit::utils::ceil_divide(output_shape[output_shape.size() - 1], PACKED_LAYOUT_N),
                          PACKED_LAYOUT_M, PACKED_LAYOUT_N });
@@ -317,7 +315,7 @@ void SpineUnaryImpl<is_quantized>::ReCompileLayoutPost(SpineDefaultLegacyGraphEx
     auto   output_reduce_size = ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.begin() + rank - 1);
 
     auto packed_output_tensor_info =
-        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.data_type,
+        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.dtype,
                        { ::spacemit::utils::ceil_divide(output_reduce_size, PACKED_LAYOUT_M),
                          ::spacemit::utils::ceil_divide(output_shape[output_shape.size() - 1], PACKED_LAYOUT_N),
                          PACKED_LAYOUT_M, PACKED_LAYOUT_N });

@@ -12,8 +12,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 void SpineYoloDecoderOperator::ValidateInputOutput(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     SPINE_EXPECT(GetNode()->InputCount() == 5, "YoloDecoder expects 5 inputs");
     SPINE_EXPECT(GetNode()->OutputCount() == 1, "YoloDecoder expects 1 output");
@@ -57,25 +55,25 @@ void SpineYoloDecoderOperator::ValidateInputOutput(SpineDefaultLegacyGraphExecut
     SPINE_EXPECT(grid_restore_scale_shape.back() == class_bbox_raw_last_dim,
                  "YoloDecoder requires all input shapes to have the same last dimension");
 
-    SPINE_EXPECT(class_bbox_raw->tensor_info.data_type == SpineDType::kFloat32 ||
-                     class_bbox_raw->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(class_bbox_raw->tensor_info.dtype == core::dtype::kFloat32 ||
+                     class_bbox_raw->tensor_info.dtype == core::dtype::kFloat16,
                  "YoloDecoder requires input[0] class_bbox_raw dtype to be f32 or f16");
-    SPINE_EXPECT(dfl_decode_weight->tensor_info.data_type == SpineDType::kFloat32 ||
-                     dfl_decode_weight->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(dfl_decode_weight->tensor_info.dtype == core::dtype::kFloat32 ||
+                     dfl_decode_weight->tensor_info.dtype == core::dtype::kFloat16,
                  "YoloDecoder requires input[1] dfl_decode_weight dtype to be f32 or f16");
-    SPINE_EXPECT(left_top_offset->tensor_info.data_type == SpineDType::kFloat32 ||
-                     left_top_offset->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(left_top_offset->tensor_info.dtype == core::dtype::kFloat32 ||
+                     left_top_offset->tensor_info.dtype == core::dtype::kFloat16,
                  "YoloDecoder requires input[2] left_top_offset dtype to be f32 or f16");
-    SPINE_EXPECT(right_bottom_offset->tensor_info.data_type == SpineDType::kFloat32 ||
-                     right_bottom_offset->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(right_bottom_offset->tensor_info.dtype == core::dtype::kFloat32 ||
+                     right_bottom_offset->tensor_info.dtype == core::dtype::kFloat16,
                  "YoloDecoder requires input[3] right_bottom_offset dtype to be f32 or f16");
-    SPINE_EXPECT(grid_restore_scale->tensor_info.data_type == SpineDType::kFloat32 ||
-                     grid_restore_scale->tensor_info.data_type == SpineDType::kFloat16,
+    SPINE_EXPECT(grid_restore_scale->tensor_info.dtype == core::dtype::kFloat32 ||
+                     grid_restore_scale->tensor_info.dtype == core::dtype::kFloat16,
                  "YoloDecoder requires input[4] grid_restore_scale dtype to be f32 or f16");
-    SPINE_EXPECT(dfl_decode_weight->tensor_info.data_type == class_bbox_raw->tensor_info.data_type &&
-                     left_top_offset->tensor_info.data_type == class_bbox_raw->tensor_info.data_type &&
-                     right_bottom_offset->tensor_info.data_type == class_bbox_raw->tensor_info.data_type &&
-                     grid_restore_scale->tensor_info.data_type == class_bbox_raw->tensor_info.data_type,
+    SPINE_EXPECT(dfl_decode_weight->tensor_info.dtype == class_bbox_raw->tensor_info.dtype &&
+                     left_top_offset->tensor_info.dtype == class_bbox_raw->tensor_info.dtype &&
+                     right_bottom_offset->tensor_info.dtype == class_bbox_raw->tensor_info.dtype &&
+                     grid_restore_scale->tensor_info.dtype == class_bbox_raw->tensor_info.dtype,
                  "YoloDecoder requires all input dtypes to be the same");
 
     SPINE_EXPECT(num_class_ >= 0, "YoloDecoder requires num_class >= 0");
@@ -104,7 +102,7 @@ void SpineYoloDecoderOperator::Compile(SpineDefaultLegacyGraphExecutor & subgrap
 void SpineYoloDecoderOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     constexpr int64_t bbox_dim     = 4;
     auto *            input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
-    auto              output_type  = input_memory->tensor_info.data_type;
+    auto              output_type  = input_memory->tensor_info.dtype;
     auto              output_shape = input_memory->tensor_info.shape;
 
     output_shape[1] = num_class_ + bbox_dim;

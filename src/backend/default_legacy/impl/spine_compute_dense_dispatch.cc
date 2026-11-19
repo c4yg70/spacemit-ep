@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineDenseDispatch::SetMinMaxEpilogue(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                            SpineOperator *                   operator_impl_raw,
                                            void *                            epilogue) {
@@ -23,7 +21,7 @@ void SpineDenseDispatch::SetMinMaxEpilogue(SpineDefaultLegacyGraphExecutor & sub
     auto * epilogue_args     = reinterpret_cast<mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
     auto * operator_impl     = static_cast<SpineDenseOperator *>(operator_impl_raw);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
-    auto   output_type       = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto   output_type       = output_tensor_pkg.tensor->tensor_info.dtype;
 
     float   output_scale = 1.0f;
     int32_t output_zp    = 0;
@@ -33,7 +31,7 @@ void SpineDenseDispatch::SetMinMaxEpilogue(SpineDefaultLegacyGraphExecutor & sub
     }
 
     auto & clip_min_max = operator_impl->ClipMinMax();
-    if (output_type == SpineDType::kFloat32) {
+    if (output_type == core::dtype::kFloat32) {
         float clip_min = std::numeric_limits<float>::lowest();
         float clip_max = std::numeric_limits<float>::max();
 
@@ -44,7 +42,7 @@ void SpineDenseDispatch::SetMinMaxEpilogue(SpineDefaultLegacyGraphExecutor & sub
 
         epilogue_args->parameters.MinMaxClip.f_min_value = clip_min;
         epilogue_args->parameters.MinMaxClip.f_max_value = clip_max;
-    } else if (output_type == SpineDType::kFloat16) {
+    } else if (output_type == core::dtype::kFloat16) {
         float clip_min = mlir::speir::numeric_limits_min<_spe_fp16_>();
         float clip_max = mlir::speir::numeric_limits_max<_spe_fp16_>();
 
@@ -55,7 +53,7 @@ void SpineDenseDispatch::SetMinMaxEpilogue(SpineDefaultLegacyGraphExecutor & sub
 
         epilogue_args->parameters.MinMaxClip.f_min_value = clip_min;
         epilogue_args->parameters.MinMaxClip.f_max_value = clip_max;
-    } else if (output_type == SpineDType::kInt8) {
+    } else if (output_type == core::dtype::kInt8) {
         int32_t clip_min = std::numeric_limits<int8_t>::min();
         int32_t clip_max = std::numeric_limits<int8_t>::max();
         if (clip_min_max) {
@@ -124,15 +122,15 @@ void SpineDenseDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_exe
     auto & weight_tensor_pkg  = operator_impl->GetInputTensor(1);
     auto & output_tensor_pkg  = operator_impl->GetOutputTensor(0);
 
-    auto feature_type = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto output_type  = output_tensor_pkg.tensor->tensor_info.data_type;
-    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto feature_type = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto output_type  = output_tensor_pkg.tensor->tensor_info.dtype;
+    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     auto & feature_shape = feature_tensor_pkg.tensor->tensor_info.shape;
 
-    a_byte_size = ::spacemit::core::SpineDTypeToBytes(feature_type);
-    b_byte_size = ::spacemit::core::SpineDTypeToBytes(weight_type);
-    c_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    a_byte_size = ::spacemit::core::DTypeBytes(feature_type);
+    b_byte_size = ::spacemit::core::DTypeBytes(weight_type);
+    c_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     fused_with_binary = operator_impl->FusedWithBinary();
     transB            = operator_impl->TransB();
@@ -146,7 +144,7 @@ void SpineDenseDispatch::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_exe
 }
 
 void SpineDenseDispatch::SetPadBuffer(SpineOperatorPackedTensor & feature_tensor_pkg) {
-    auto feature_type    = feature_tensor_pkg.tensor->tensor_info.data_type;
+    auto feature_type    = feature_tensor_pkg.tensor->tensor_info.dtype;
     auto feature_shape   = feature_tensor_pkg.tensor->tensor_info.shape;
     auto feature_channel = feature_shape[feature_shape.size() - 1];
     auto feature_zp      = feature_tensor_pkg.zero_point_value;
@@ -155,22 +153,22 @@ void SpineDenseDispatch::SetPadBuffer(SpineOperatorPackedTensor & feature_tensor
         throw std::invalid_argument("pad_buffer is nullptr in SetPadBuffer");
     }
 
-    if (feature_type == SpineDType::kInt8) {
+    if (feature_type == core::dtype::kInt8) {
         int8_t * pad_data = reinterpret_cast<int8_t *>(pad_buffer);
         for (int64_t i = 0; i < feature_channel; i++) {
             pad_data[i] = feature_zp;
         }
-    } else if (feature_type == SpineDType::kUInt8) {
+    } else if (feature_type == core::dtype::kUInt8) {
         uint8_t * pad_data = reinterpret_cast<uint8_t *>(pad_buffer);
         for (int64_t i = 0; i < feature_channel; i++) {
             pad_data[i] = feature_zp;
         }
-    } else if (feature_type == SpineDType::kFloat16) {
+    } else if (feature_type == core::dtype::kFloat16) {
         _spe_fp16_ * pad_data = reinterpret_cast<_spe_fp16_ *>(pad_buffer);
         for (int64_t i = 0; i < feature_channel; i++) {
             pad_data[i] = (_spe_fp16_) (0.0f);
         }
-    } else if (feature_type == SpineDType::kFloat32) {
+    } else if (feature_type == core::dtype::kFloat32) {
         float * pad_data = reinterpret_cast<float *>(pad_buffer);
         for (int64_t i = 0; i < feature_channel; i++) {
             pad_data[i] = 0.0f;

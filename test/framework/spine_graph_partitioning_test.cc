@@ -28,22 +28,22 @@ std::vector<std::vector<size_t>> Partition(::spacemit::framework::SpineGraph & g
 
 std::unique_ptr<::spacemit::framework::SpineGraph> SharedCacheGraph(bool barrier) {
     SpineGraphTestBuilder builder("shared_cache");
-    builder.AddInput("positions", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInput("features", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddTensor("cache", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddTensor("state0", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("positions", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("features", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("cache", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("state0", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("cache", "Sin", { "positions" }, { "cache" });
     builder.AddNode("start", "Relu", { "features" }, { "state0" });
     std::string previous = "state0";
     for (int i = 0; i < 18; ++i) {
         const auto next = "state" + std::to_string(i + 1);
         if (i == 17) {
-            builder.AddOutput(next, { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+            builder.AddOutput(next, { 2, 3 }, ::spacemit::core::dtype::kFloat32);
         } else {
-            builder.AddTensor(next, { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+            builder.AddTensor(next, { 2, 3 }, ::spacemit::core::dtype::kFloat32);
         }
         if (barrier && i == 9) {
-            builder.AddTensor("blocked", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+            builder.AddTensor("blocked", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("barrier", "Relu", { previous }, { "blocked" });
             previous = "blocked";
         }
@@ -55,10 +55,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> SharedCacheGraph(bool barrier
 
 TEST(GraphPartitioningTest, UnionPoolAdmissionKeepsBackendPaddingExclusions) {
     using Kind = ::spacemit::backend::SpineImplBackendKind;
-    using D    = ::spacemit::core::SpineDType;
     SpineGraphTestBuilder builder("pool_union");
-    builder.AddInput("x", { 1, 5, 7, 8 }, D::kFloat32);
-    builder.AddOutput("y", { 1, 5, 7, 8 }, D::kFloat32);
+    builder.AddInput("x", { 1, 5, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 5, 7, 8 }, ::spacemit::core::dtype::kFloat32);
     auto & node     = builder.AddNode("pool", "AveragePool", { "x" }, { "y" });
     node.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
     node.AddAttribute("kernel_shape", ::spacemit::core::SpineDims{ 3, 3 });
@@ -103,8 +102,8 @@ TEST(GraphPartitioningTest, FullOperatorPluginKeepsCompileAdmissionWhenItsNameMa
     for (const auto * domain : { "review.plugin", "" }) {
         SCOPED_TRACE(domain);
         SpineGraphTestBuilder builder("plugin_union");
-        builder.AddInput("x", { 1, 4, 2, 2 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddOutput("y", { 1, 1, 4, 4 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput("x", { 1, 4, 2, 2 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("y", { 1, 1, 4, 4 }, ::spacemit::core::dtype::kFloat32);
         auto & node      = builder.AddNode("plugin_depth_to_space", "DepthToSpace", { "x" }, { "y" });
         node.OpDomain()  = domain;
         auto       graph = builder.Build();
@@ -144,11 +143,11 @@ TEST(GraphPartitioningTest, UnsupportedBarrierKeepsPartialRegions) {
 
 TEST(GraphPartitioningTest, UncheckedConstantBranchIsNotClaimed) {
     SpineGraphTestBuilder builder("unchecked_constant");
-    builder.AddInput("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("supported", "Relu", { "x" }, { "y" });
-    builder.AddInitializer("constant", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("constant_result", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInitializer("constant", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("constant_result", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("barrier", "Relu", { "constant" }, { "constant_result" });
     const auto graph   = builder.Build();
     const auto regions = Partition(*graph, 10, true);
@@ -162,18 +161,18 @@ TEST(GraphPartitioningTest, UncheckedConstantBranchIsNotClaimed) {
 
 TEST(GraphPartitioningTest, ConstantOnlyGraphRemainsUnselected) {
     SpineGraphTestBuilder builder("constant_only");
-    builder.AddInitializer("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInitializer("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("constant_op", "Relu", { "x" }, { "y" });
     EXPECT_TRUE(Partition(*builder.Build(), 10).empty());
 }
 
 TEST(GraphPartitioningTest, UnsupportedConstantPredecessorStaysOnOrt) {
     SpineGraphTestBuilder builder("constant_predecessor");
-    builder.AddInput("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddInitializer("condition", { 1 }, ::spacemit::core::SpineDType::kInt32);
-    builder.AddTensor("branch", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("condition", { 1 }, ::spacemit::core::dtype::kInt32);
+    builder.AddTensor("branch", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("barrier", "If", { "condition" }, { "branch" });
     builder.AddNode("supported", "Add", { "x", "branch" }, { "y" });
     const auto graph = builder.Build();
@@ -190,8 +189,8 @@ TEST(GraphPartitioningTest, WholeGraphAggregatesDisconnectedSupportedScores) {
     for (const auto suffix : { "0", "1" }) {
         const std::string input  = std::string("x") + suffix;
         const std::string output = std::string("y") + suffix;
-        builder.AddInput(input, { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-        builder.AddOutput(output, { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+        builder.AddInput(input, { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput(output, { 2, 3 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode(std::string("branch") + suffix, "Relu", { input }, { output });
     }
     const auto graph   = builder.Build();
@@ -203,8 +202,8 @@ TEST(GraphPartitioningTest, WholeGraphAggregatesDisconnectedSupportedScores) {
 
 TEST(GraphPartitioningTest, LowScoreGraphRetainsAdmissionThreshold) {
     SpineGraphTestBuilder builder("low_score");
-    builder.AddInput("x", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("small", "Relu", { "x" }, { "y" });
     EXPECT_TRUE(Partition(*builder.Build(), 1).empty());
 }

@@ -14,7 +14,6 @@ using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 struct ScalarQuantInfo {
     float   scale{ 0.0f };
@@ -22,13 +21,13 @@ struct ScalarQuantInfo {
     int64_t onnx_dtype{ ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED };
 };
 
-static int64_t ToOnnxTensorProtoDataType(SpineDType dt) {
-    switch (dt) {
-        case SpineDType::kInt8:
+static int64_t ToOnnxTensorProtoDataType(DLDataType dt) {
+    switch (core::DTypeKey(dt)) {
+        case core::DTypeKey(core::dtype::kInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_INT8;
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return ONNX_NAMESPACE::TensorProto_DataType_INT32;
         default:
             return ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
@@ -36,14 +35,14 @@ static int64_t ToOnnxTensorProtoDataType(SpineDType dt) {
 }
 
 static bool GetZeroPointValue(const SpineGraph & view, SpineTensor & zp_tensor, int64_t & zero_point) {
-    switch (zp_tensor.Type()) {
-        case SpineDType::kInt8:
+    switch (core::DTypeKey(zp_tensor.Type())) {
+        case core::DTypeKey(core::dtype::kInt8):
             zero_point = SpineGraphTransformer::GetTensorValue<int8_t>(view, zp_tensor.Name());
             return true;
-        case SpineDType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             zero_point = SpineGraphTransformer::GetTensorValue<uint8_t>(view, zp_tensor.Name());
             return true;
-        case SpineDType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             zero_point = SpineGraphTransformer::GetTensorValue<int32_t>(view, zp_tensor.Name());
             return true;
         default:
@@ -977,7 +976,7 @@ void SpineGraphTransformer::AttentionFusion(SpineGraph & subgraph) {
             return;
         }
 
-        if (src->Type() != SpineDType::kFloat32) {
+        if (src->Type() != core::dtype::kFloat32) {
             return;
         }
 
@@ -993,7 +992,7 @@ void SpineGraphTransformer::AttentionFusion(SpineGraph & subgraph) {
 
         auto cast_out = std::make_unique<SpineTensor>(cast_node->Name() + "_output");
         cast_out->SetProducer(SpineNodeArg(cast_node.get(), 0, true));
-        cast_out->SetType(SpineDType::kFloat16);
+        cast_out->SetType(core::dtype::kFloat16);
         cast_out->SetDim(src->Dim());
 
         cast_node->Outputs().push_back(cast_out.get());
@@ -1024,13 +1023,13 @@ void SpineGraphTransformer::AttentionFusion(SpineGraph & subgraph) {
             return;
         }
 
-        if (original_out->Type() != SpineDType::kFloat32) {
+        if (original_out->Type() != core::dtype::kFloat32) {
             return;
         }
 
         auto attn_f16_out = std::make_unique<SpineTensor>(original_out->Name() + "_f16");
         attn_f16_out->SetProducer(SpineNodeArg(attn, 0, true));
-        attn_f16_out->SetType(SpineDType::kFloat16);
+        attn_f16_out->SetType(core::dtype::kFloat16);
         attn_f16_out->SetDim(original_out->Dim());
 
         attn->Outputs()[0] = attn_f16_out.get();

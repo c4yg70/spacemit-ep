@@ -10,9 +10,9 @@ class MatmulMmt4dItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateMatmulMmt4dDispatch(*this, inputs, output, options);
     }
 };
@@ -22,9 +22,9 @@ class MatmulMmt4dConstantItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateMatmulMmt4dConstantDispatch(*this, inputs, output, options);
     }
 };
@@ -34,8 +34,8 @@ class MatmulMmt4dPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> &,
-                                                    const std::vector<TensorSpec> &,
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
+                                                    const std::vector<SpineTensorInfo> &,
                                                     const NativeKernelOptions &) override {
         return CreatePreparationPackDispatch("pd_op.matmul_mmt4d_pack_weight");
     }

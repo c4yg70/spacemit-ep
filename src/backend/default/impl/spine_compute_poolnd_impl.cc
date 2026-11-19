@@ -15,7 +15,6 @@ namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
 namespace {
-using D = core::SpineDType;
 
 struct PoolNdConfig {
     int64_t         rank, nb;
@@ -74,10 +73,10 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
     using QuantAvg = decltype(&ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>);
 
   public:
-    SpinePoolNdWindowDispatch(const OperatorItem &            item,
-                              const std::vector<TensorSpec> & inputs,
-                              const TensorSpec &              output,
-                              const NativeKernelOptions &     options) :
+    SpinePoolNdWindowDispatch(const OperatorItem &                 item,
+                              const std::vector<SpineTensorInfo> & inputs,
+                              const SpineTensorInfo &              output,
+                              const NativeKernelOptions &          options) :
         config_(ReadConfig(item)),
         dtype_(output.dtype),
         arch_(options.arch),
@@ -87,16 +86,16 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
         }
         if constexpr (std::is_same_v<T, int8_t>) {
             for (size_t index = 2; index < 6; ++index) {
-                if (!item.HasInput(index) || !item.IsConstantInput(index) || !item.GetInput(index).base ||
+                if (!item.HasInput(index) || !item.IsConstantInput(index) || !item.GetInput(index).data ||
                     detail::Product(inputs[index].shape) != 1 ||
-                    inputs[index].dtype != (index % 2 ? D::kInt8 : D::kFloat32)) {
+                    inputs[index].dtype != (index % 2 ? core::dtype::kInt8 : core::dtype::kFloat32)) {
                     SPINE_THROW_INVALID_ARGUMENT("PoolND encodings must be immutable per-tensor I8 scalars");
                 }
             }
-            input_scale_  = *static_cast<const float *>(item.GetInput(2).base);
-            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).base);
-            output_scale_ = *static_cast<const float *>(item.GetInput(4).base);
-            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).base);
+            input_scale_  = *static_cast<const float *>(item.GetInput(2).data);
+            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).data);
+            output_scale_ = *static_cast<const float *>(item.GetInput(4).data);
+            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).data);
             if (!std::isfinite(input_scale_) || input_scale_ <= 0 || !std::isfinite(output_scale_) ||
                 output_scale_ <= 0 ||
                 (!config_.average && (input_scale_ != output_scale_ || input_zp_ != output_zp_))) {
@@ -167,10 +166,10 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
 
     size_t WorkspaceBytes() const override { return workspace_bytes_; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         if (ReadConfig(item).Key() != config_.Key() || inputs.size() != 6 || inputs[0].dtype != dtype_ ||
             output.dtype != dtype_ || options.arch != arch_ || options.vector_bits != vector_bits_ ||
@@ -236,12 +235,12 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
         workspace_bytes_  = detail::Multiply(worker_bytes_, workers_);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         if (!output_bytes_) {
             return;
@@ -356,7 +355,7 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
   private:
     TensorLayout           input_layout_, output_layout_;
     const PoolNdConfig     config_;
-    const D                dtype_;
+    const DLDataType       dtype_;
     const uint64_t         arch_;
     const int64_t          vector_bits_;
     Max                    maximum_{};
@@ -372,16 +371,16 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &            item,
-                                                            const std::vector<TensorSpec> & inputs,
-                                                            const TensorSpec &              output,
-                                                            const NativeKernelOptions &     options) {
-    switch (output.dtype) {
-        case D::kFloat32:
+std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &                 item,
+                                                            const std::vector<SpineTensorInfo> & inputs,
+                                                            const SpineTensorInfo &              output,
+                                                            const NativeKernelOptions &          options) {
+    switch (core::DTypeKey(output.dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return std::make_unique<SpinePoolNdWindowDispatch<float>>(item, inputs, output, options);
-        case D::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return std::make_unique<SpinePoolNdWindowDispatch<_spe_fp16_>>(item, inputs, output, options);
-        case D::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return std::make_unique<SpinePoolNdWindowDispatch<int8_t>>(item, inputs, output, options);
         default:
             SPINE_THROW_INVALID_ARGUMENT("PoolND supports only F32/F16/static I8");

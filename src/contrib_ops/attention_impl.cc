@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "attention_impl.h"
+#include "contrib_ops/tensor_layout.h"
 #include "whole_operator_workspace.h"
 
 #include <algorithm>
@@ -23,8 +24,6 @@
 #include "spine_kernel_artifacts.h"
 
 namespace mlir::speir::speoperator::detail {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 
 namespace {
 namespace sk = mlir::speir::spekernel;
@@ -96,7 +95,7 @@ const char * Parse(const char * text, Attributes * out) {
 // The function objects are process-lifetime registry results, never members of
 // the allocator-owned POD site context. Block sizes describe registered kernels,
 // not a model shape. All packing choices follow that selected kernel's RHS ABI.
-const Kernels & ResolveKernels(SpineDType dtype, uint64_t arch, int64_t vector_bits) {
+const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
     const auto resolve = [arch, vector_bits](bool half) {
         namespace inventory = cinn::backends;
         const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
@@ -146,110 +145,66 @@ const Kernels & ResolveKernels(SpineDType dtype, uint64_t arch, int64_t vector_b
     };
     // Map nodes are never erased: prepared POD sites borrow stable immutable
     // kernel tuples, including when distinct executor targets coexist.
-    using Key = std::tuple<uint64_t, int64_t, SpineDType>;
+    using Key = std::tuple<uint64_t, int64_t, uint32_t>;
     static std::mutex                 mutex;
     static std::map<Key, Kernels>     registry;
     const std::lock_guard<std::mutex> lock(mutex);
-    const Key                         key{ arch, vector_bits, dtype };
+    const Key                         key{ arch, vector_bits, ::spacemit::core::DTypeKey(dtype) };
     const auto                        found = registry.find(key);
     if (found != registry.end()) {
         return found->second;
     }
-    return registry.emplace(key, resolve(dtype == SpineDType::kFloat16)).first->second;
+    return registry.emplace(key, resolve(dtype == ::spacemit::core::dtype::kFloat16)).first->second;
 }
 
 static_assert(std::is_trivially_copyable_v<AttentionContext>);
 constexpr uint64_t kVersion = 5;
 
-// Validate address arithmetic before forming any pointer. The caller guarantees
-// allocation bounds and disjoint input/output storage, as required by SpineMemref.
-const char * Validate(const SpineMemref * inputs,
-                      int64_t             input_size,
-                      const SpineMemref * outputs,
-                      int64_t             output_size,
-                      const Attributes &  attributes,
-                      bool                live,
-                      bool                swin) {
+const char * Validate(const DLTensor *   inputs,
+                      int64_t            input_size,
+                      const DLTensor *   outputs,
+                      int64_t            output_size,
+                      const Attributes & attributes,
+                      bool               live,
+                      bool               swin,
+                      int64_t (&pitches)[4][4],
+                      int64_t (&mask_pitches)[2][4]) {
     if (!inputs || !outputs || (swin ? input_size != 5 : (input_size != 3 && input_size != 4)) || output_size != 1) {
         return "Attention requires 3/4 inputs; SwinAttention requires 5 inputs; each requires one output";
     }
-    const int64_t rank = inputs[0].rank;
+    const auto rank = inputs[0].ndim;
     if ((rank != 3 && rank != 4) || (input_size > 3 && rank != 4)) {
         return "expected rank three or four";
     }
     const auto dtype = inputs[0].dtype;
-    if (dtype != SpineDType::kFloat16 && dtype != SpineDType::kFloat32) {
+    if (dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) {
         return "unsupported dtype";
     }
-    const uint64_t     bytes = dtype == SpineDType::kFloat16 ? 2 : 4;
-    constexpr uint64_t limit = std::numeric_limits<ptrdiff_t>::max();
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
-        if (value.rank != rank || value.dtype != dtype || value.reserved != 0 || !value.shape || !value.strides ||
-            (live ? value.base == nullptr : value.base != nullptr)) {
-            return "invalid descriptor";
+        if (value.ndim != rank || value.dtype != dtype || bool(value.data) != live ||
+            !tensor_detail::ReadByteStrides(value, pitches[i], i == 3)) {
+            return "invalid descriptor or byte span";
         }
-        uint64_t span = bytes, elements = 1;
-        for (int64_t axis = 0; axis < rank; ++axis) {
-            const auto & expected = i < 2 ? inputs[0] : inputs[2];
-            if (value.shape[axis] <= 0 || value.shape[axis] != expected.shape[axis] ||
+        const auto & expected = i < 2 ? inputs[0] : inputs[2];
+        for (int32_t axis = 0; axis < rank; ++axis) {
+            if (value.shape[axis] != expected.shape[axis] ||
                 (axis < rank - 1 && value.shape[axis] != inputs[0].shape[axis])) {
                 return "inconsistent shapes";
-            }
-            const uint64_t size = value.shape[axis];
-            if (elements > limit / bytes / size) {
-                return "element count overflows";
-            }
-            elements *= size;
-            const int64_t  signed_stride = value.strides[axis];
-            const uint64_t stride =
-                signed_stride < 0 ? uint64_t{ 0 } - uint64_t(signed_stride) : uint64_t(signed_stride);
-            if (size > 1 && stride > (limit - span) / (size - 1)) {
-                return "byte span overflows";
-            }
-            span += (size - 1) * stride;
-        }
-        // Prove output cells do not overlap, including transposed/negative views.
-        if (i == 3) {
-            std::array<int, 4> axes{ 0, 1, 2, 3 };
-            const auto         stride = [&](int axis) {
-                const int64_t s = value.strides[axis];
-                return s < 0 ? uint64_t{ 0 } - uint64_t(s) : uint64_t(s);
-            };
-            std::sort(axes.begin(), axes.begin() + rank, [&](int a, int b) { return stride(a) < stride(b); });
-            uint64_t occupied = bytes;
-            for (int64_t j = 0; j < rank; ++j) {
-                const int a = axes[j];
-                if (value.shape[a] == 1) {
-                    continue;
-                }
-                if (stride(a) < occupied) {
-                    return "overlapping output elements";
-                }
-                occupied += (value.shape[a] - 1) * stride(a);
             }
         }
     }
     for (int64_t i = 3; i < input_size; ++i) {
         const auto & mask = inputs[i];
-        if (mask.rank < 0 || mask.rank > 4 || mask.dtype != dtype || mask.reserved != 0 ||
-            (mask.rank && (!mask.shape || !mask.strides)) || (live ? mask.base == nullptr : mask.base != nullptr)) {
-            return "invalid mask descriptor";
+        if (mask.dtype != dtype || bool(mask.data) != live ||
+            !tensor_detail::ReadByteStrides(mask, mask_pitches[i - 3])) {
+            return "invalid mask descriptor or byte span";
         }
         const int64_t score_shape[]{ inputs[0].shape[0], attributes.heads, inputs[0].shape[2], inputs[0].shape[2] };
-        uint64_t      span = bytes;
-        for (int64_t axis = 0; axis < mask.rank; ++axis) {
-            const int64_t size = mask.shape[axis];
-            if (size <= 0 || (size != 1 && size != score_shape[4 - mask.rank + axis])) {
+        for (int32_t axis = 0; axis < mask.ndim; ++axis) {
+            if (mask.shape[axis] != 1 && mask.shape[axis] != score_shape[4 - mask.ndim + axis]) {
                 return "mask cannot broadcast to attention scores";
             }
-            const int64_t  signed_stride = mask.strides[axis];
-            const uint64_t stride =
-                signed_stride < 0 ? uint64_t{ 0 } - uint64_t(signed_stride) : uint64_t(signed_stride);
-            if (size > 1 && stride > (limit - span) / uint64_t(size - 1)) {
-                return "mask byte span overflows";
-            }
-            span += uint64_t(size - 1) * stride;
         }
     }
     if ((rank == 3 && (inputs[0].shape[2] % attributes.heads != 0 || inputs[2].shape[2] % attributes.heads != 0)) ||
@@ -260,37 +215,31 @@ const char * Validate(const SpineMemref * inputs,
 }
 
 int64_t Offset(const AttentionContext & c, int operand, int64_t b, int64_t h, int64_t s, int64_t d) {
-    const auto * stride = c.strides[operand];
+    const auto * stride = c.strides_bytes[operand];
     const auto   depth  = operand < 2 ? c.qk_dimension : c.value_dimension;
     return c.rank == 3 ? b * stride[0] + s * stride[1] + (h * depth + d) * stride[2] :
                          b * stride[0] + h * stride[1] + s * stride[2] + d * stride[3];
 }
 
-template <typename T> float Load(const SpineMemref & value, int64_t offset) {
+template <typename T> float Load(const DLTensor & value, int64_t offset) {
     T element;
-    std::memcpy(&element, static_cast<const char *>(value.base) + offset, sizeof(T));
+    std::memcpy(&element, static_cast<const char *>(value.data) + offset, sizeof(T));
     return static_cast<float>(element);
 }
 
-template <typename T> void Store(SpineMemref & value, int64_t offset, float result) {
+template <typename T> void Store(const DLTensor & value, int64_t offset, float result) {
     const T element = static_cast<T>(result);
-    std::memcpy(static_cast<char *>(value.base) + offset, &element, sizeof(T));
+    std::memcpy(static_cast<char *>(value.data) + offset, &element, sizeof(T));
 }
 
 // Each Add stores a same-dtype score before the next arithmetic stage.
 template <typename T>
-T ApplyMasks(const AttentionContext & c,
-             const SpineMemref *      inputs,
-             T                        score,
-             int64_t                  b,
-             int64_t                  h,
-             int64_t                  q,
-             int64_t                  k) {
+T ApplyMasks(const AttentionContext & c, const DLTensor * inputs, T score, int64_t b, int64_t h, int64_t q, int64_t k) {
     const int64_t point[]{ b, h, q, k };
     for (int64_t mask = 0; mask < c.mask_count; ++mask) {
         int64_t offset = 0;
         for (int axis = 0; axis < 4; ++axis) {
-            offset += point[axis] * c.broadcast_strides[mask][axis];
+            offset += point[axis] * c.broadcast_strides_bytes[mask][axis];
         }
         score = static_cast<T>(float(score) + Load<T>(inputs[3 + mask], offset));
     }
@@ -298,7 +247,7 @@ T ApplyMasks(const AttentionContext & c,
 }
 
 template <typename T>
-float Score(const AttentionContext & c, const SpineMemref * inputs, int64_t b, int64_t h, int64_t q, int64_t k) {
+float Score(const AttentionContext & c, const DLTensor * inputs, int64_t b, int64_t h, int64_t q, int64_t k) {
     const float qs = static_cast<T>(c.attributes.q_scale), ks = static_cast<T>(c.attributes.k_scale);
     const float ss  = static_cast<T>(c.attributes.qk_scale);
     float       sum = 0;
@@ -314,8 +263,8 @@ float Score(const AttentionContext & c, const SpineMemref * inputs, int64_t b, i
 // buffer avoids repeated dot products when it is available.
 template <typename T>
 void Reference(const AttentionContext &        c,
-               const SpineMemref *             inputs,
-               SpineMemref &                   output,
+               const DLTensor *                inputs,
+               const DLTensor &                output,
                int64_t                         begin,
                int64_t                         end,
                const spert::SharedBufferView & shared) {
@@ -392,15 +341,16 @@ template <typename T> Scratch Plan(const AttentionContext & c, int64_t row_limit
     if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale || row_limit <= 0) {
         return plan;
     }
-    const uint64_t element = c.dtype == SpineDType::kFloat16 ? 2 : 4;
+    const uint64_t element = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     // Native pack kernels require contiguous matrix columns and positive rows.
     // General signed/broadcast views remain supported by Reference.
     for (int i = 0; i < 4; ++i) {
-        if (c.strides[i][c.rank - 1] != static_cast<int64_t>(element) || c.strides[i][c.rank == 3 ? 1 : 2] <= 0) {
+        if (c.strides_bytes[i][c.rank - 1] != static_cast<int64_t>(element) ||
+            c.strides_bytes[i][c.rank == 3 ? 1 : 2] <= 0) {
             return plan;
         }
     }
-    if (c.strides[3][c.rank == 3 ? 1 : 2] > std::numeric_limits<int64_t>::max() / k.mb) {
+    if (c.strides_bytes[3][c.rank == 3 ? 1 : 2] > std::numeric_limits<int64_t>::max() / k.mb) {
         return plan;
     }
     const bool stage_q  = static_cast<T>(c.attributes.q_scale) != T(1);
@@ -439,8 +389,8 @@ template <typename T> Scratch Plan(const AttentionContext & c, int64_t row_limit
 
 template <typename T>
 void Packed(const AttentionContext &        c,
-            const SpineMemref *             inputs,
-            SpineMemref &                   output,
+            const DLTensor *                inputs,
+            const DLTensor &                output,
             int64_t                         begin,
             int64_t                         end,
             const spert::SharedBufferView & shared,
@@ -476,8 +426,8 @@ void Packed(const AttentionContext &        c,
             // Scale logical elements before packing: reduction padding must stay
             // zero even when a finite FP32 scale overflows after conversion to T.
             const auto source = [&](int operand, T & scale, int64_t * pitch) -> void * {
-                auto * data = static_cast<char *>(inputs[operand].base) + Offset(c, operand, b, h, 0, 0);
-                *pitch      = c.strides[operand][row_axis];
+                auto * data = static_cast<char *>(inputs[operand].data) + Offset(c, operand, b, h, 0, 0);
+                *pitch      = c.strides_bytes[operand][row_axis];
                 if (scale == T(1)) {
                     return data;
                 }
@@ -502,8 +452,8 @@ void Packed(const AttentionContext &        c,
             k.pack_v(value, 0, value_stride, base + p.v, 0, { sc * bb, bb }, value_shape, { dn, sc, k.nb, k.kb }, pad);
             previous_head = head;
         }
-        void *  query        = inputs[0].base;
-        int64_t query_offset = Offset(c, 0, b, h, q, 0), query_pitch = c.strides[0][row_axis];
+        void *  query        = inputs[0].data;
+        int64_t query_offset = Offset(c, 0, b, h, q, 0), query_pitch = c.strides_bytes[0][row_axis];
         // A unity scale leaves Q unchanged; pack its strided source directly.
         // Only scaled Q needs writable compact storage for same-dtype MUL.
         if (q_scale != T(1)) {
@@ -533,57 +483,57 @@ void Packed(const AttentionContext &        c,
         k.softmax(scores, 0, score_row, scores, 0, score_row, rows, c.sequence, base + p.softmax);
         k.pack_a(scores, 0, { score_row, element }, base + p.p, 0, { sc * ab, ab }, { rows, c.sequence },
                  { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);
-        const int64_t out_row = c.strides[3][row_axis];
-        k.gemm(base + p.p, 0, { sc * ab, ab }, base + p.v, 0, { sc * bb, bb }, output.base, Offset(c, 3, b, h, q, 0),
+        const int64_t out_row = c.strides_bytes[3][row_axis];
+        k.gemm(base + p.p, 0, { sc * ab, ab }, base + p.v, 0, { sc * bb, bb }, output.data, Offset(c, 3, b, h, q, 0),
                { k.mb * out_row, out_row }, rows, c.value_dimension, sc * k.kb, 0, 0, &epilogue);
         task += rows;
     }
 }
 }  // namespace
 
-const char * ConfigureAttention(const SpineMemref * inputs,
-                                int64_t             input_size,
-                                const SpineMemref * outputs,
-                                int64_t             output_size,
-                                const char *        attributes,
-                                bool                swin,
-                                uint64_t            arch,
-                                int64_t             vector_bits,
-                                AttentionContext *  result) {
+const char * ConfigureAttention(const DLTensor *   inputs,
+                                int64_t            input_size,
+                                const DLTensor *   outputs,
+                                int64_t            output_size,
+                                const char *       attributes,
+                                bool               swin,
+                                uint64_t           arch,
+                                int64_t            vector_bits,
+                                AttentionContext * result) {
     if (!result || vector_bits <= 0) {
         return "invalid target or context";
     }
-    Attributes   parsed{};
-    const char * error = Parse(attributes, &parsed);
+    AttentionContext c{};
+    Attributes       parsed{};
+    const char *     error = Parse(attributes, &parsed);
     if (!error) {
-        error = Validate(inputs, input_size, outputs, output_size, parsed, false, swin);
+        error = Validate(inputs, input_size, outputs, output_size, parsed, false, swin, c.strides_bytes,
+                         c.mask_strides_bytes);
     }
     if (error) {
         return error;
     }
-    const auto &     kernels = ResolveKernels(inputs[0].dtype, arch, vector_bits);
-    AttentionContext c{};
-    c.version         = kVersion;
-    c.attributes      = parsed;
-    c.rank            = inputs[0].rank;
-    c.dtype           = inputs[0].dtype;
-    c.batch           = inputs[0].shape[0];
-    c.sequence        = inputs[0].shape[c.rank == 3 ? 1 : 2];
-    c.qk_dimension    = c.rank == 3 ? inputs[0].shape[2] / parsed.heads : inputs[0].shape[3];
-    c.value_dimension = c.rank == 3 ? inputs[2].shape[2] / parsed.heads : inputs[2].shape[3];
+    const auto & kernels = ResolveKernels(inputs[0].dtype, arch, vector_bits);
+    c.version            = kVersion;
+    c.attributes         = parsed;
+    c.rank               = inputs[0].ndim;
+    c.dtype              = inputs[0].dtype;
+    c.batch              = inputs[0].shape[0];
+    c.sequence           = inputs[0].shape[c.rank == 3 ? 1 : 2];
+    c.qk_dimension       = c.rank == 3 ? inputs[0].shape[2] / parsed.heads : inputs[0].shape[3];
+    c.value_dimension    = c.rank == 3 ? inputs[2].shape[2] / parsed.heads : inputs[2].shape[3];
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
         std::copy_n(value.shape, c.rank, c.shapes[i]);
-        std::copy_n(value.strides, c.rank, c.strides[i]);
     }
     c.mask_count = input_size - 3;
     for (int64_t mask = 0; mask < c.mask_count; ++mask) {
         const auto & value = inputs[3 + mask];
-        c.mask_ranks[mask] = value.rank;
-        for (int64_t axis = 0; axis < value.rank; ++axis) {
-            c.mask_shapes[mask][axis]                        = value.shape[axis];
-            c.mask_strides[mask][axis]                       = value.strides[axis];
-            c.broadcast_strides[mask][4 - value.rank + axis] = value.shape[axis] == 1 ? 0 : value.strides[axis];
+        c.mask_ranks[mask] = value.ndim;
+        for (int64_t axis = 0; axis < value.ndim; ++axis) {
+            c.mask_shapes[mask][axis] = value.shape[axis];
+            c.broadcast_strides_bytes[mask][4 - value.ndim + axis] =
+                value.shape[axis] == 1 ? 0 : c.mask_strides_bytes[mask][axis];
         }
     }
     c.kernels = &kernels;
@@ -593,8 +543,8 @@ const char * ConfigureAttention(const SpineMemref * inputs,
 
 AttentionWorkspace PlanAttention(const AttentionContext & c, int64_t row_limit, size_t budget) {
     const size_t capacity = budget ? std::min(budget, workspace_detail::kLimit) : workspace_detail::kLimit;
-    return c.dtype == SpineDType::kFloat16 ? Plan<_Float16>(c, row_limit, capacity) :
-                                             Plan<float>(c, row_limit, capacity);
+    return c.dtype == ::spacemit::core::dtype::kFloat16 ? Plan<_Float16>(c, row_limit, capacity) :
+                                                          Plan<float>(c, row_limit, capacity);
 }
 
 size_t AttentionWorkspaceBytes(const AttentionContext & c) {
@@ -604,15 +554,16 @@ size_t AttentionWorkspaceBytes(const AttentionContext & c) {
     }
     size_t       result = 0;
     // A complete row also accelerates Reference for valid non-packable views.
-    const size_t bytes  = plan.rows ? plan.bytes : size_t(c.sequence) * (c.dtype == SpineDType::kFloat16 ? 2 : 4);
+    const size_t bytes =
+        plan.rows ? plan.bytes : size_t(c.sequence) * (c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4);
     return workspace_detail::Align(bytes, &result) ? result : 0;
 }
 
 int32_t PrepareAttention(SpineCompilerRuntimeContext * runtime,
                          int64_t                       site,
-                         const SpineMemref *           inputs,
+                         const DLTensor *              inputs,
                          int64_t                       input_size,
-                         const SpineMemref *           outputs,
+                         const DLTensor *              outputs,
                          int64_t                       output_size,
                          const char *                  attributes,
                          bool                          swin) {
@@ -636,9 +587,9 @@ int32_t PrepareAttention(SpineCompilerRuntimeContext * runtime,
 }
 
 void ExecuteAttention(const AttentionContext & c,
-                      SpineMemref *            inputs,
+                      const DLTensor *         inputs,
                       int64_t                  input_size,
-                      SpineMemref *            outputs,
+                      const DLTensor *         outputs,
                       int64_t                  output_size,
                       int64_t                  id,
                       int64_t                  workers,
@@ -648,24 +599,27 @@ void ExecuteAttention(const AttentionContext & c,
     if (c.version != kVersion || !c.kernels || c.mask_count != input_size - 3) {
         Fail("invalid prepared context");
     }
-    if (const char * error = Validate(inputs, input_size, outputs, output_size, c.attributes, true, swin)) {
+    int64_t pitches[4][4]{}, mask_pitches[2][4]{};
+    if (const char * error =
+            Validate(inputs, input_size, outputs, output_size, c.attributes, true, swin, pitches, mask_pitches)) {
         Fail(error);
     }
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
-        if (value.rank != c.rank || value.dtype != c.dtype ||
+        if (value.ndim != c.rank || value.dtype != c.dtype ||
             !std::equal(value.shape, value.shape + c.rank, c.shapes[i]) ||
-            !std::equal(value.strides, value.strides + c.rank, c.strides[i])) {
+            !std::equal(pitches[i], pitches[i] + c.rank, c.strides_bytes[i])) {
             Fail("live metadata differs from Prepare");
         }
     }
     for (int64_t mask = 0; mask < c.mask_count; ++mask) {
         const auto & value = inputs[3 + mask];
-        if (value.rank != c.mask_ranks[mask]) {
+        if (value.ndim != c.mask_ranks[mask]) {
             Fail("live mask rank differs from Prepare");
         }
-        for (int64_t axis = 0; axis < value.rank; ++axis) {
-            if (value.shape[axis] != c.mask_shapes[mask][axis] || value.strides[axis] != c.mask_strides[mask][axis]) {
+        for (int64_t axis = 0; axis < value.ndim; ++axis) {
+            if (value.shape[axis] != c.mask_shapes[mask][axis] ||
+                mask_pitches[mask][axis] != c.mask_strides_bytes[mask][axis]) {
                 Fail("live mask metadata differs from Prepare");
             }
         }
@@ -679,13 +633,10 @@ void ExecuteAttention(const AttentionContext & c,
     const int64_t quotient = total / workers, remainder = total % workers;
     const int64_t begin = id * quotient + std::min(id, remainder), end = begin + quotient + (id < remainder);
     bool          aligned = true;
-    const int64_t element = c.dtype == SpineDType::kFloat16 ? 2 : 4;
+    const int64_t element = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
-        aligned &= reinterpret_cast<uintptr_t>(value.base) % element == 0;
-        for (int64_t axis = 0; axis < c.rank; ++axis) {
-            aligned &= value.strides[axis] % element == 0;
-        }
+        aligned &= reinterpret_cast<uintptr_t>(value.data) % element == 0;
     }
     Scratch    plan{};
     const auto packed_view = [&](spert::SharedBufferView view, int64_t rows) {
@@ -706,7 +657,7 @@ void ExecuteAttention(const AttentionContext & c,
     if (!plan.rows && external.size > shared.size) {
         shared = external;
     }
-    if (c.dtype == SpineDType::kFloat16) {
+    if (c.dtype == ::spacemit::core::dtype::kFloat16) {
         if (plan.rows) {
             Packed<_Float16>(c, inputs, outputs[0], begin, end, shared, plan);
         } else {
@@ -723,9 +674,9 @@ void ExecuteAttention(const AttentionContext & c,
 
 void ForwardAttention(spert::Context * worker,
                       void *           operator_ctx,
-                      SpineMemref *    inputs,
+                      const DLTensor * inputs,
                       int64_t          input_size,
-                      SpineMemref *    outputs,
+                      const DLTensor * outputs,
                       int64_t          output_size,
                       bool             swin) {
     if (!worker || !operator_ctx || worker->grid_dim(1) != 1 || worker->grid_dim(2) != 1) {

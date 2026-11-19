@@ -21,18 +21,18 @@ namespace cinn::hlir::framework {
 namespace {
 
 constexpr OperatorCallSpec kOperators[] = {
-    {"pd_op.rotary_embedding", "mlir::speir::speoperator", "RotaryEmbeddingForward", "RotaryEmbeddingPrepare", 3, 3, 3, 1,
-     GroupExecutionKind::kWholeOperator},
-    {"pd_op.attention", "mlir::speir::speoperator", "AttentionForward", "AttentionPrepare", 3, 3, 4, 1,
-     GroupExecutionKind::kWholeOperator},
-    {"pd_op.swin_attention", "mlir::speir::speoperator", "SwinAttentionForward", "SwinAttentionPrepare", 3, 5, 5, 1,
-     GroupExecutionKind::kWholeOperator},
-    {"pd_op.yolo_decode", "mlir::speir::speoperator", "YoloDecodeForward", "YoloDecodePrepare", 3, 6, 6, 1,
-     GroupExecutionKind::kWholeOperator},
+    { "pd_op.rotary_embedding",           "mlir::speir::speoperator", "RotaryEmbeddingForward",         "RotaryEmbeddingPrepare", 4, 3, 3,
+     1,                                                                                                                                       GroupExecutionKind::kWholeOperator },
+    { "pd_op.attention",                  "mlir::speir::speoperator", "AttentionForward",               "AttentionPrepare",       4, 3, 4, 1,
+     GroupExecutionKind::kWholeOperator                                                                                                                                          },
+    { "pd_op.swin_attention",             "mlir::speir::speoperator", "SwinAttentionForward",           "SwinAttentionPrepare",   4, 5, 5, 1,
+     GroupExecutionKind::kWholeOperator                                                                                                                                          },
+    { "pd_op.yolo_decode",                "mlir::speir::speoperator", "YoloDecodeForward",              "YoloDecodePrepare",      4, 6, 6, 1,
+     GroupExecutionKind::kWholeOperator                                                                                                                                          },
     // NCHW int8 -> padded, channel-aligned NHWC int8. Two descriptors: the
     // feature and the fill value (the activation zero point).
-    {"pd_op.permute_expand_single_axis", "mlir::speir::speoperator", "PermuteExpandSingleAxisForward",
-     "PermuteExpandSingleAxisPrepare", 3, 2, 2, 1, GroupExecutionKind::kWholeOperator},
+    { "pd_op.permute_expand_single_axis", "mlir::speir::speoperator", "PermuteExpandSingleAxisForward",
+     "PermuteExpandSingleAxisPrepare",                                                                                            4, 2, 2, 1, GroupExecutionKind::kWholeOperator },
 };
 
 void Require(bool condition, const char * reason) {
@@ -44,10 +44,9 @@ void Require(bool condition, const char * reason) {
 // The descriptor dtypes this ABI carries. One definition for construction and
 // validation: a dtype accepted when a memref is built must also survive the
 // round-trip check, and vice versa.
-bool IsSupportedSpineDType(int64_t value) {
-    return value == int64_t(spacemit::core::SpineDType::kFloat16) ||
-           value == int64_t(spacemit::core::SpineDType::kFloat32) ||
-           value == int64_t(spacemit::core::SpineDType::kInt8);
+bool IsOperatorDType(DLDataType dtype) {
+    using namespace ::spacemit::core::dtype;
+    return dtype == kFloat16 || dtype == kFloat32 || dtype == kInt8;
 }
 
 ir::Expr Call(const char *                      name,
@@ -108,11 +107,6 @@ void ValidateMetadata(const ir::Expr & value, int rank) {
     }
 }
 
-void ValidateDtype(const ir::Expr & dtype) {
-    const auto * imm = dtype.As<ir::IntImm>();
-    Require(imm && IsSupportedSpineDType(imm->value), "invalid memref dtype");
-}
-
 ir::Expr ValidateMemref(const ir::Expr & value) {
     const auto * call = value.As<ir::Call>();
     Require(IsMemref(call) && call->write_args.empty(), "invalid memref descriptor");
@@ -125,7 +119,7 @@ ir::Expr ValidateMemref(const ir::Expr & value) {
         Require(rank_value && rank_value->value == rank, "memref rank metadata mismatch");
         ValidateMetadata(call->read_args[1], rank);
         ValidateMetadata(call->read_args[2], rank);
-        ValidateDtype(call->read_args[4]);
+        DecodeOperatorDType(call->read_args[4]);
         Require(call->read_args[0].as_tensor() != nullptr, "memref base must identify a tensor");
         return call->read_args[0];
     }
@@ -140,12 +134,8 @@ ir::Expr ValidateMemref(const ir::Expr & value) {
         Require(call->read_args[1].as_tensor() != nullptr, "memref base update must identify a tensor");
         return call->read_args[1];
     }
-    if (field == "shape" || field == "strides") {
-        ValidateMetadata(call->read_args[1], rank);
-    } else {
-        Require(field == "dtype", "unsupported memref field");
-        ValidateDtype(call->read_args[1]);
-    }
+    Require(field == "shape" || field == "strides", "unsupported memref field");
+    ValidateMetadata(call->read_args[1], rank);
     return base;
 }
 
@@ -192,7 +182,9 @@ std::string SerializeAttribute(const std::string & key, const ::pir::Attribute &
 
 }  // namespace
 
-ir::Expr ResolveSpineMemrefBase(const ir::Expr & descriptor) { return ValidateMemref(descriptor); }
+ir::Expr ResolveTensorDescriptorBase(const ir::Expr & descriptor) {
+    return ValidateMemref(descriptor);
+}
 
 std::string SerializeOperatorAttributes(const ::pir::Operation & op) {
     std::vector<std::pair<std::string, std::string>> entries;
@@ -278,25 +270,34 @@ ir::Expr MakeMetadataArray(std::vector<ir::Expr> values) {
     return Call("spine.metadata_array", std::move(values));
 }
 
-ir::Expr MakeSpineMemref(ir::Expr                             base,
-                         std::vector<ir::Expr>                shape,
-                         std::vector<ir::Expr>                strides_bytes,
-                         spacemit::core::SpineDType dtype,
-                         std::string                          local_name) {
-    Require(shape.size() == strides_bytes.size(), "memref shape/stride rank mismatch");
-    ValidateLocalName(local_name);
-    Require(shape.size() <= static_cast<size_t>(std::numeric_limits<int>::max()), "rank overflows");
-    Require(IsSupportedSpineDType(int64_t(dtype)), "unsupported dtype");
-    const int rank = static_cast<int>(shape.size());
-    return Call("spine.make_memref",
-                {
-                    std::move(base), MakeMetadataArray(std::move(shape)), MakeMetadataArray(std::move(strides_bytes)),
-                    ir::Expr(int64_t(rank)), ir::Expr(int64_t(dtype))
-    },
-                { { "contrib.local_name", std::move(local_name) }, { "contrib.rank", rank } });
+DLDataType DecodeOperatorDType(const ir::Expr & expression) {
+    const auto * imm = expression.As<ir::IntImm>();
+    Require(imm && imm->value >= 0 && imm->value <= UINT32_MAX, "invalid memref dtype key");
+    const auto dtype = ::spacemit::core::DTypeFromKey(static_cast<uint32_t>(imm->value));
+    Require(IsOperatorDType(dtype), "unsupported memref dtype");
+    return dtype;
 }
 
-ir::Expr MakeSpineMemrefFromView(const SpineBufferView & view, std::string local_name) {
+ir::Expr MakeTensorDescriptor(ir::Expr              base,
+                              std::vector<ir::Expr> shape,
+                              std::vector<ir::Expr> strides_elements,
+                              DLDataType            dtype,
+                              std::string           local_name) {
+    Require(shape.size() == strides_elements.size(), "memref shape/stride rank mismatch");
+    ValidateLocalName(local_name);
+    Require(shape.size() <= static_cast<size_t>(INT32_MAX), "rank overflows");
+    Require(IsOperatorDType(dtype), "unsupported dtype");
+    const int rank = static_cast<int>(shape.size());
+    return Call(
+        "spine.make_memref",
+        {
+            std::move(base), MakeMetadataArray(std::move(shape)), MakeMetadataArray(std::move(strides_elements)),
+            ir::Expr(int64_t(rank)), ir::Expr(int64_t(::spacemit::core::DTypeKey(dtype)))
+    },
+        { { "contrib.local_name", std::move(local_name) }, { "contrib.rank", rank } });
+}
+
+ir::Expr MakeTensorDescriptorFromView(const SpineBufferView & view, std::string local_name) {
     Require(view.dtype == common::F16() || view.dtype == common::F32() || view.dtype == common::I8(),
             "unsupported view dtype");
     Require(view.shape.size() == view.strides_elements.size(), "invalid bufferized view rank");
@@ -310,16 +311,16 @@ ir::Expr MakeSpineMemrefFromView(const SpineBufferView & view, std::string local
                     stride >= std::numeric_limits<int64_t>::min() / bytes,
                 "byte stride overflows");
         shape.emplace_back(view.shape[i]);
-        strides.emplace_back(stride * bytes);
+        strides.emplace_back(stride);
     }
-    const auto dtype = view.dtype == common::F16() ? spacemit::core::SpineDType::kFloat16 :
-                        view.dtype == common::I8()  ? spacemit::core::SpineDType::kInt8 :
-                                                      spacemit::core::SpineDType::kFloat32;
-    return MakeSpineMemref(ir::Expr(view.tensor), std::move(shape), std::move(strides), dtype,
-                           std::move(local_name));
+    const auto dtype = view.dtype == common::F16() ? ::spacemit::core::dtype::kFloat16 :
+                       view.dtype == common::I8()  ? ::spacemit::core::dtype::kInt8 :
+                                                     ::spacemit::core::dtype::kFloat32;
+    return MakeTensorDescriptor(ir::Expr(view.tensor), std::move(shape), std::move(strides), dtype,
+                                std::move(local_name));
 }
 
-ir::Expr MakeSpineMemrefUpdate(const ir::Expr & previous, MemrefField field, ir::Expr value) {
+ir::Expr MakeTensorDescriptorUpdate(const ir::Expr & previous, MemrefField field, ir::Expr value) {
     const auto * call = previous.As<ir::Call>();
     Require(IsMemref(call), "memref update must reference a memref chain");
     Require(value.defined(), "memref update value is undefined");
@@ -334,9 +335,6 @@ ir::Expr MakeSpineMemrefUpdate(const ir::Expr & previous, MemrefField field, ir:
         case MemrefField::kStrides:
             name = "strides";
             break;
-        case MemrefField::kDtype:
-            name = "dtype";
-            break;
     }
     Require(name != nullptr, "unsupported memref field");
     if (field == MemrefField::kShape || field == MemrefField::kStrides) {
@@ -344,9 +342,6 @@ ir::Expr MakeSpineMemrefUpdate(const ir::Expr & previous, MemrefField field, ir:
         Require(array && array->name == "spine.metadata_array" &&
                     array->read_args.size() == static_cast<size_t>(Rank(*call)),
                 "update changes memref rank");
-    }
-    if (field == MemrefField::kDtype) {
-        Require(value.is_constant() && IsSupportedSpineDType(value.as_int64()), "unsupported dtype update");
     }
     return Call("spine.memref_update",
                 {
@@ -357,7 +352,7 @@ ir::Expr MakeSpineMemrefUpdate(const ir::Expr & previous, MemrefField field, ir:
                   { "contrib.field", std::string(name) } });
 }
 
-ir::Expr MakeSpineMemrefArray(std::vector<ir::Expr> values, std::string local_name) {
+ir::Expr MakeTensorDescriptorArray(std::vector<ir::Expr> values, std::string local_name) {
     ValidateLocalName(local_name);
     for (const auto & value : values) {
         Require(IsMemref(value.As<ir::Call>()), "invalid memref array entry");
@@ -492,7 +487,7 @@ ir::stmt::BlockRef BuildWholeOperatorCallBody(const ::pir::Operation &          
             if (!view || !view->tensor.defined()) {
                 throw std::invalid_argument("missing whole-operator view");
             }
-            auto memref = MakeSpineMemrefFromView(*view, local_prefix + "_" + kind + std::to_string(index));
+            auto memref = MakeTensorDescriptorFromView(*view, local_prefix + "_" + kind + std::to_string(index));
             statements.emplace_back(ir::stmt::Evaluate(memref));
             memrefs->push_back(memref);
         }
@@ -502,8 +497,8 @@ ir::stmt::BlockRef BuildWholeOperatorCallBody(const ::pir::Operation &          
     for (const auto * view : outputs) {
         writes.emplace_back(view->tensor);
     }
-    auto input_array  = MakeSpineMemrefArray(std::move(input_memrefs), local_prefix + "_inputs");
-    auto output_array = MakeSpineMemrefArray(std::move(output_memrefs), local_prefix + "_outputs");
+    auto input_array  = MakeTensorDescriptorArray(std::move(input_memrefs), local_prefix + "_inputs");
+    auto output_array = MakeTensorDescriptorArray(std::move(output_memrefs), local_prefix + "_outputs");
     statements.emplace_back(ir::stmt::Evaluate(input_array));
     statements.emplace_back(ir::stmt::Evaluate(output_array));
     statements.emplace_back(ir::stmt::Evaluate(MakeOperatorCall(*spec, MakeOperatorContext(),

@@ -15,8 +15,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 using namespace detail;
 
 void SpineLstmOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
@@ -56,10 +54,10 @@ void SpineLstmOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_exe
     auto * w_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
     auto * r_memory = subgraph_executor.GetMemory(GetNode()->Input(2));
     SPINE_EXPECT(x_memory != nullptr && w_memory != nullptr && r_memory != nullptr, "LSTM X/W/R memory is null");
-    const auto io_type = x_memory->tensor_info.data_type;
+    const auto io_type = x_memory->tensor_info.dtype;
     SPINE_EXPECT(IsLstmFloat(io_type), "LSTM X must be float32 or float16");
-    SPINE_EXPECT(w_memory->tensor_info.data_type == io_type, "LSTM W dtype must match X");
-    SPINE_EXPECT(r_memory->tensor_info.data_type == io_type, "LSTM R dtype must match X");
+    SPINE_EXPECT(w_memory->tensor_info.dtype == io_type, "LSTM W dtype must match X");
+    SPINE_EXPECT(r_memory->tensor_info.dtype == io_type, "LSTM R dtype must match X");
     SPINE_EXPECT(x_memory->tensor_info.shape.size() == 3, "LSTM X must be [seq, batch, input]");
     SPINE_EXPECT(w_memory->tensor_info.shape.size() == 3, "LSTM W must be [dir, 4*hidden, input]");
     SPINE_EXPECT(w_memory->tensor_info.shape[0] == 1, "LSTM only supports unidirectional W");

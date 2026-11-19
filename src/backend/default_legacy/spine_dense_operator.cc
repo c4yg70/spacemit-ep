@@ -39,7 +39,7 @@ void SpineDenseOperator::CheckQDQDense(SpineDefaultLegacyGraphExecutor & subgrap
         auto * output_memory = output_tensors_[0].tensor;
         SPINE_EXPECT(input_memory != nullptr && output_memory != nullptr,
                      "dynamic quantized dense expects valid input/output memory");
-        auto output_type           = input_memory->tensor_info.data_type;
+        auto output_type           = input_memory->tensor_info.dtype;
         output_memory->tensor_info = OnnxTensorInfo(output_type, output_memory->tensor_info.shape);
         output_desc.SetRuntimeMeta(output_memory->tensor_info.shape, output_type);
     };

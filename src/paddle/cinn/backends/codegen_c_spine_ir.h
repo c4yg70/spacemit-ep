@@ -27,9 +27,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "spine_compiler_runtime_context.h"
 #include "paddle/cinn/backends/codegen_c.h"
 #include "paddle/cinn/ir/module.h"
+#include "spacemit_epc_core.h"
 
 namespace cinn::ir {
 class Module;
@@ -285,6 +285,8 @@ class CodeGenCSpine : public CodeGenC {
     void EmitEpilogueStatement(const ir::Call * op);
     std::string EpilogueName(const ir::Call * op) const;
     void        EmitMemrefStatement(const ir::Call * op);
+    void        EmitMemrefMetadata(const ir::Expr & value);
+    void        EmitTensorDescriptor(const ir::Call * op, const std::string & name, bool metadata_only);
     void        EmitOperatorExpression(const ir::Call * op);
     void        ValidateMemrefReference(const ir::Call * op) const;
     // One site's metadata-only descriptor chain plus its Prepare call, emitted

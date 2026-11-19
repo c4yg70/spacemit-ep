@@ -97,7 +97,7 @@ void SpineConvTransposeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & sub
 
     auto output_dims = InferOutputShape(GetNode(), input_shape, weight_shape, kernel_shape_, strides_, dilations_,
                                         pads_, output_padding_, group_);
-    auto output_type = input_memory->tensor_info.data_type;
+    auto output_type = input_memory->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, output_dims), nullptr);
 
     int64_t cur_ic = input_shape[input_shape.size() - 1];

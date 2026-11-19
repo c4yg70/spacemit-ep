@@ -32,7 +32,7 @@ library (`spacemit_core_common`, a static PIC archive):
 | `spine_exception.h` | `spacemit::core` | `SPINE_THROW_EX` / `SPINE_EXPECT`, the single definition, so core needs only fmt |
 | `cpu_utils.h`, `profiling.{h,cc}` | (global / `spacemit::core`) | Shared utilities |
 | `env.h` | `spacemit::core` | Environment constants only; parsing, dump paths and affinity live in `utils/utils.{h,cc}` and are not part of the standalone core |
-| `include/spacemit_ep_core.h` | `spacemit::core` | Public `SpineDims`, `ShapeSize` and dtype width/name helpers; no internal `types.h` wrapper |
+| `include/spacemit_ep_core.h` | `spacemit::core` | Public `SpineTensorDesc`, DLPack types, and dtype width/key helpers |
 | `core.h` | — | Aggregates core memory headers; EP memory planning and compatibility helpers remain explicit consumer dependencies |
 
 NPY tensor dumping uses `src/utils/cnpy.{h,cc}` from `spine_utils`, linked by
@@ -70,7 +70,7 @@ failure path can be reached reproducibly: requesting an enormous block is not a
 reproducible way to exhaust an allocator, and "the allocation failed" is the
 property under test, not the allocator's behaviour.
 
-## 2. The bundle (schema v2)
+## 2. The bundle (schema version 1)
 
 ```text
 <bundle>/
@@ -79,10 +79,9 @@ property under test, not the allocator's behaviour.
   weights.safetensors  prepacked constant arena; absent with zero constants
 ```
 
-The format is a clean break from v1 (`model.txt` / `weights.bin`). Regenerate
-old bundles; the reader has no v1 fallback. JSON uses nlohmann/json, privately
-included by the export and runtime targets. It is a header-only build dependency,
-not a new dynamic library and not a dependency of `src/core/`.
+Regenerate older bundles with the matching compiler. The current JSON manifest
+uses schema version 1 and generated runtime ABI 1. The export and runtime
+targets use nlohmann/json as a private, header-only build dependency.
 
 `model.so` exports `SpineTileCompilerForward_<hex>` and
 `SpineTileCompilerForwardPrepare_<hex>`, plus the generated ABI version symbol.
@@ -100,18 +99,18 @@ requested sources make compilation fail before publication.
 for producer tooling, CI and external consumers. The runtime does not require a
 JSON Schema library: it checks required/allowed keys and types, then execution
 semantics. Duplicate JSON keys are rejected before constructing the object;
-raw NUL bytes are rejected (escaped `\u0000` remains valid data).
+Raw NUL bytes and tensor names containing an escaped NUL are rejected.
 JSON nesting is limited to 64 levels.
 
 | Field | Meaning |
 | --- | --- |
-| `schema`, `schema_version` | `spacemit-aot-bundle`, integer `2`; unknown values fail |
-| `runtime_abi` | Generated code/context ABI, checked against this runtime |
+| `schema`, `schema_version` | `spacemit-aot-bundle`, integer `1` |
+| `runtime_abi` | Integer `1`. The loader also checks the generated DSO stamp |
 | `producer` | `ep_version` for diagnostics |
 | `region` | `id` and generated entry-point `symbol_hex` |
 | `target` | `core_arch`, `arch_info`, `grid_size`, `scratch_bytes`, array `kernel_caps`, `march` |
 | `instrumentation` | Boolean `profiling` and `dump` |
-| `io` | Ordered `inputs` / `outputs` descriptors: name, dtype, shape, strides_bytes, bytes |
+| `io` | Ordered `inputs` / `outputs` descriptors: name, dtype, shape, strides, bytes |
 | `weights` | Fixed file/tensor names, arena `bytes`, SHA256 of the **entire file**, including header |
 | `constants` | Array of `{index, offset, bytes}` views, with offsets relative to the arena |
 | `code` | Fixed filename `model.so` and its SHA256 |
@@ -119,7 +118,7 @@ JSON nesting is limited to 64 levels.
 | `extensions` | Optional object of non-semantic annotations, accepted and ignored |
 
 Every 64-bit integer is a canonical non-negative decimal **string**, including
-sizes, dimensions, byte strides, constant indices and `region.id`; `arch_info`
+sizes, dimensions, element strides, constant indices and `region.id`; `arch_info`
 is a `0x` hexadecimal string. This preserves full-width values in tools whose
 JSON numbers use floating point. Version, runtime ABI and grid size remain
 32-bit JSON integer numbers. Safetensors' own header follows its standard numeric
@@ -132,11 +131,16 @@ required behavior needs a schema version change. IO array order is ABI order.
 Constant indices must cover `[0, constants.size())` exactly, with no duplicate or
 missing slot. Names are derived as `constant_<index>` and are not serialized.
 
-Rank and alignment are derived, and constant dtype is not stored. Boundary dtype
-has the closed vocabulary `f16 f32 f64 i8 u8 i16 i32 i64`; it does not expand kernel
-capability. Descriptors require rank >= 1, positive dimensions and compact
-row-major byte strides. Rank zero, negative/broadcast/non-compact strides,
-unknown dtype and inconsistent byte sizes are rejected.
+Boundary dtype uses the eight names `float16`, `float32`, `float64`, `int8`,
+`uint8`, `int16`, `int32`, and `int64`. Each corresponds to a scalar
+`DLDataType` with `lanes = 1`. Rank is derived from `shape` and must fit a
+positive `int32_t`. Every extent is positive. `strides` contains canonical
+row-major element strides, including singleton axes. `bytes` is the checked
+product of the extents and dtype width. Each parsed input or output publishes
+one `SpineTensorDesc` with CPU device 0, zero byte offset, and 64-byte alignment.
+Its `mem.data` is null. The manifest owns the read-only name, shape, and
+element strides for the lifetime of the loaded model. Callers copy `mem` and
+bind their own buffer for each invocation.
 
 ### 2.2 Opaque safetensors arena
 
@@ -185,7 +189,7 @@ The manifest itself has structural/semantic validation, not a self-digest or
 signature; hashes detect mismatches against the manifest, not source authenticity.
 
 `WeightsDigestVerified()` reports successful weights verification; it is false
-when skipped or when weights are absent. `TargetSummary()` distinguishes
+when skipped or when weights are absent. `SpineModel::Info()` distinguishes
 `weights_digest=verified`, `skipped`, and `absent`. The runner exposes
 `--no-verify-weights` for trusted immutable artifacts.
 
@@ -194,11 +198,12 @@ benefit. Container conversion alone promises no loading speedup. Skipping the
 weights digest can reduce load work but gives up that integrity check and may
 move page faults to the first Forward. It does not change arithmetic or packing.
 
-## 3. Sharing and concurrency
+## 3. Sharing and execution
 
-`SpineModel` is loaded once and is immutable afterwards, so any number of threads
-may share it. Each caller creates its own `SpineRunContext`, which owns
-everything written during a run.
+Independent processes can load the same bundle and run it through their own
+sessions. Within each process, threads may share the immutable `SpineModel`.
+Each caller creates its own `SpineRunContext`, which owns the writable state
+for a run.
 
 | Resource | Owner | Note |
 | --- | --- | --- |
@@ -210,36 +215,13 @@ everything written during a run.
 | Whole-operator site table | `SpineRunContext` | Init would have built it; skipping Init moves it here |
 | id-keyed and plain allocation ledgers | `SpineRunContext` | two ledgers, two lifecycles |
 
-The constant arena is the only thing shared, and it is shared because Forward
-reads it and never writes it.
+The model state stays alive as long as a run context uses it.
 
-### 3.1 Concurrency admission
+### 3.1 Run contexts
 
-A launched tile's scratch belongs to a spert **worker**, not to this runtime --
-the generated code addresses it as `ctx->shared_buffer().data + offset`. Whether
-two simultaneous grants avoid each other is not observable through spert's public
-API (the exclusivity flag is derived from an internal lease generation), so the
-runtime does not claim to verify it. Instead:
-
-* `SpineModel::Load` decides once whether overlapping runs are supportable, from
-  three facts it *can* observe: a SpacemiT SoC is visible in this process (the
-  same probe spert's own backend selection uses), the arbiter mode is not `try`
-  or `off`, and the backend has at least `grid_size` cores. The conclusion and
-  its reason are exposed through `ConcurrencySupported()`.
-* `Run` re-reads the arbiter mode, so a mid-process change can only ever *reduce*
-  the concurrency the model claims.
-* `Run` checks `stream.core_count() == grid_size`: spert truncates an oversized
-  request to the worker count, and a truncated grant would have several tiles
-  sharing one worker's scratch. A mismatch is an error, never a degradation.
-* A **process-wide** in-flight counter serializes runs when concurrency is not
-  supported. It is process-wide rather than per-model on purpose: two models
-  loaded from the same bundle are two objects but one spert runtime and one set
-  of worker scratch buffers, so per-model counters would let both proceed while
-  each believed it was alone.
-
-One `SpineRunContext` may not be used from two threads at once. That is reported
-as an error; it is deliberately not serialized with a mutex, because a mutex
-would turn a usage error into a performance mystery.
+Use each `SpineRunContext` from one caller at a time. Each `Run` acquires a
+spert stream and checks that its worker count matches the compiled `grid_size`
+before launching.
 
 ### 3.2 Ownership and teardown
 
@@ -277,49 +259,40 @@ use.
 
 ## 3.3 What a consumer is given
 
-The public runtime headers are `include/spacemit_epc_runtime.h` (C++) and
-`include/spacemit_epc.h` (C). The compiler declaration is private to
-`tools/epc_cli/spine_epc_compile.h` and is not installed. The support closure includes
-`spacemit_ep_core.h`, `spine_compiler_runtime_context.h` and the two kernel type
-headers. The core/context closure is installed by both the main project and
-the internal `cmake/spine_ccpkg_runtime` project.
+Include `spacemit_epc.h` for the C or C++ SDK. Both interfaces use the same
+`SpineTensorDesc` defined in `spacemit_ep_core.h`. The descriptor carries the
+name, logical byte size, required alignment, and a `DLTensor`. The parsed
+manifest holds these descriptors and owns the storage for names, shapes, and
+strides. Metadata queries and `Run` use the same descriptors. Queries return
+metadata with a null data pointer. Copy `mem` and bind the current data address
+in that copy. The borrowed metadata is read-only for the lifetime of the
+session or shared model state.
 
-`spacemit_ep_core.h` depends only on standard headers. It owns `SpineMemoryType`,
-`kSpineMemoryAlignment`, `Alloc`, `Free`, `SpineDType` and `SpineMemref` in
-`spacemit::core`. The private pool header is not installed. The context and its
-helpers remain in `mlir::speir`, declared in the public context header.
+C++ clients use `spacemit::epc::SpineModel` and `SpineRunContext`. `Run`
+accepts arrays of `const DLTensor *`. The caller provides sufficiently sized,
+disjoint 64-byte-aligned buffers through completion of the synchronous call.
+A null stride array denotes compact layout. An explicit array must match the
+manifest element strides. The runtime validates device, offset, shape, dtype,
+alignment, and address ranges before launching.
 
-Neither runtime entry header depends on ONNX Runtime. `spacemit_epc.h` uses
-standard C types; `spacemit_epc_runtime.h` uses standard C++ and public
-core/context headers. C++ clients use the `spacemit::epc` namespace.
-
-The EPC naming migration changes the C++ namespace and runtime SONAME, so clients
-must rebuild and deploy `libspacemit_epc_runtime.so`. The runtime is always built by the main project; invoke `epc_cli`
-(replacing `spacemit_aot_compile`), and use `SPACEMIT_EP_EPC_DIR` for the internal
-export provider option. Use a fresh install/package directory so obsolete headers
-and libraries from earlier installations do not remain in the product.
-The C adapter symbols and
-bundle schema/layout are unchanged. The historical `spacemit-aot-bundle` manifest
-magic and `spacemit-aot` safetensors metadata remain wire identifiers for existing
-published bundles, not API names.
+The SDK and compiler kit ship the pinned DLPack header and license under
+`include/dlpack/` and `ccpkg/include/dlpack/`, respectively. The compiler CLI
+is `epc_cli`. Its private compile driver is declared in
+`tools/epc_cli/spine_epc_compile.h`.
 
 ## 4. Deploying a bundle
 
-The standalone runtime C++ API version and generated code/context ABI are both
-**1**, establishing the current interface baseline. This resets the previous
-API 4/context ABI 9 numbering without changing their current layouts. Recompile
-clients and regenerate existing bundles/JIT units against the matching headers;
-the reset does not promise compatibility with historical interfaces numbered 1.
-Whole-operator registry ABI remains **3**, and bundle schema remains **2**.
+The DLPack C adapter reports ABI **2** and retains the earlier C function names.
+Check the adapter ABI before using the DLPack call signatures. C++ model and
+run-context symbols live in `spacemit::epc`.
+The generated region ABI is **1**, and the whole-operator registry ABI is **4**.
+Regenerate bundles and JIT units and rebuild native SDK consumers for the
+matching release.
 
-`libspacemit_epc_runtime`, `libspacemit_core` and the EP share library versioning:
-CMake `VERSION` is `VERSION_NUMBER`, and `SOVERSION` is its major component.
-For EP 2.0.6, the real files are `libspacemit_epc_runtime.so.2.0.6` and
-`libspacemit_core.so.2.0.6`, with SONAMEs `.so.2` and unversioned linker symlinks.
-The interface constants do not determine these SONAMEs. Schema, generated code,
-registry and client API remain independent version domains. `SpineDType` values
-1..8 and the memref layout are unchanged. Additional plugin dtype names do not
-expand the eight supported EPC IO types or whole-operator kernel support.
+CMake derives the shared-library version and SONAME from `VERSION_NUMBER`.
+The same release supplies `libspacemit_epc_runtime`, `libspacemit_core`, and
+the EP. Schema, generated code, registry, and SDK use independent version
+numbers.
 
 `libspacemit_epc_runtime.so` depends on `libspacemit_core.so` by SONAME (and on
 libc/libstdc++/libdl). The deployment machine must be able to resolve that
@@ -528,10 +501,8 @@ cases stop at an in-process session and so cannot show that a compiled model
 survives leaving the process; a bundle can, and that is the question a
 full-model compile test is asking.
 
-An input left out is filled with a deterministic ramp rather than zeros, so a
-bare run is still a smoke test that would notice a model ignoring its input. The
-IO signature and the concurrency verdict are printed before the run, because a
-number with no idea which grid produced it is not a result.
+Omitted inputs receive a deterministic ramp. The runner prints the target,
+grid and I/O signature before the run.
 
 It reports latency and working set too, because "it finished" is not something
 that can be compared with anything:
@@ -617,11 +588,11 @@ Returned arrays own their memory and remain valid after later runs or `close()`.
 
 Each session loads once, owns one model and one context, and reuses aligned native
 input/output buffers. The Python guard covers input preparation, Run, output
-copy-out and close. Concurrent run/close on one session raises `RuntimeError`;
-separate sessions obey the runtime's backend concurrency admission. The ctypes
-native call releases the GIL. Explicit `close()` is idempotent, the context manager
-closes deterministically, and an abandoned session has a finalizer. Inference on
-a closed session is an error; copied metadata remains available.
+copy-out and close. Concurrent run/close on one session raises `RuntimeError`.
+Each process creates its own session. The ctypes native call releases the GIL.
+Explicit `close()` is idempotent. The context manager closes deterministically,
+and an abandoned session has a finalizer. Inference on a closed session raises
+an error. Copied metadata remains available.
 
 Optional `dump_dir` and `profile_prefix` constructor keywords map directly to
 `SpineRunOptions`. The bundle must have the corresponding compiled instrumentation;
@@ -650,20 +621,13 @@ packager include the generated wheel in `python/`.
 
 ### C adapter boundary
 
-`include/spacemit_epc.h` is a C-compatible, additive adapter ABI (version 1) exported
-by the existing runtime library. It does not change the C++ runtime API version,
-generated kernel ABI or bundle format. `SpacemitEpcCreate` owns `SpineModel`, its
-run context and aligned IO buffers. `GetInfo`/`GetTensorInfo` query runtime metadata,
-not a second manifest parser; tensor names and shape pointers are borrowed until
-Destroy. Python copies metadata while the handle is live.
+C clients compare `SpacemitEpcAbiVersion()` with `SPACEMIT_EPC_ABI_VERSION`
+before using the SDK. `SpacemitEpcCreate` owns a model and run context.
+`SpacemitEpcGetTensorInfo` writes a `SpineTensorDesc` whose arrays and name
+remain valid until `SpacemitEpcDestroy`.
 
-`SpacemitEpcRun` receives arrays of `(data, bytes)` in manifest order, validates
-counts and capacities, copies inputs into aligned native storage, executes, then
-copies all outputs to caller memory. All caller pointers must reference valid
-compact native-endian storage of the advertised dtype and shape. The adapter
-cannot determine whether an arbitrary pointer actually owns its claimed capacity.
-The native session rejects concurrent runs; C callers must synchronize Destroy
-with every handle access and never reuse a destroyed handle. Python enforces this
-lifetime rule across its whole operation, including ctypes calls that release the
-GIL. All status APIs contain C++ exceptions and fill a caller-owned error buffer;
-no C++ object layout is exposed to Python.
+`SpacemitEpcRun` accepts `const DLTensor *` for both arrays in manifest order.
+It shares the C++ runtime's direct binding and storage requirements. Python
+and the model checking tools prepare aligned buffers before calling Run.
+C callers synchronize Destroy with every handle access. The status APIs
+contain C++ exceptions and report errors in the caller's error buffer.

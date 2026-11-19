@@ -672,7 +672,7 @@ std::vector<::pir::Value> CompatibleInfo::RealOperandSources(const ::pir::Operat
 }
 
 bool CompatibleInfo::IsMetadataOnlyOp(const ::pir::Operation & op) {
-    return op.name() == "pd_op.full" || op.name() == "pd_op.full_int_array";
+    return op.name() == "pd_op.full";
 }
 
 std::vector<size_t> CompatibleInfo::RuntimeOperandIndices(const ::pir::Operation & op) {

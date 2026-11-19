@@ -82,44 +82,9 @@ class ShapeBroadcastOp : public pir::Op<ShapeBroadcastOp> {
     pir::Value out() { return result(0); }
 };
 
-class FusedGemmEpilogueOp : public pir::Op<FusedGemmEpilogueOp> {
-  public:
-    using Op::Op;
-
-    static const char * name() { return "pd_op.fused_gemm_epilogue"; }
-
-    static constexpr uint32_t      attributes_num  = 0;
-    static constexpr const char ** attributes_name = nullptr;
-
-    static void Build(pir::Builder &           builder,   // NOLINT
-                      pir::OperationArgument & argument,  // NOLINT
-                      pir::Value               x,
-                      pir::Value               y,
-                      pir::Value               bias,
-                      pir::AttributeMap        attributes) {
-        argument.AddInput(x);
-        argument.AddInput(y);
-        argument.AddInput(bias);
-        argument.AddAttributes(std::move(attributes));
-        argument.AddOutput(x.type());
-        argument.AddOutput(x.type());
-    }
-
-    pir::Value x() { return operand_source(0); }
-
-    pir::Value y() { return operand_source(1); }
-
-    pir::Value bias() { return operand_source(2); }
-
-    pir::Value out() { return result(0); }
-
-    pir::Value reserve_space() { return result(1); }
-};
-
 }  // namespace dialect
 }  // namespace paddle
 
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExpandOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignOut_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ShapeBroadcastOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FusedGemmEpilogueOp)

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 // Whole-operator RotaryEmbedding with the FP16 LightGlue prepared ABI and grid.
+#include "spacemit_ep_core.h"
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -16,21 +17,19 @@
 #include <string>
 #include <vector>
 
+#include "spacemit_epc_core.h"
 #include "spert.hpp"
-#include "spine_compiler_runtime_context.h"
 
 // Contrib declarations are also emitted inline by the tile compiler.
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 int32_t RotaryEmbeddingPrepare(SpineCompilerRuntimeContext *,
                                int64_t,
-                               const SpineMemref *,
+                               const DLTensor *,
                                int64_t,
-                               const SpineMemref *,
+                               const DLTensor *,
                                int64_t,
                                const char *);
-void    RotaryEmbeddingForward(spert::Context *, void *, SpineMemref *, int64_t, SpineMemref *, int64_t);
+void    RotaryEmbeddingForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator
 
 namespace {
@@ -40,7 +39,7 @@ using namespace mlir::speir::speoperator;
 // All 18 RotaryEmbedding sites in the FP16 LightGlue QKV-split model use
 // X[B,S,H]=[2,512,256], caches[B,S,D/2]=[2,512,32], and interleaved full-head rotation.
 constexpr int64_t kBatch = 2, kSequence = 512, kHidden = 256, kHeads = 4;
-constexpr int64_t kHeadDim = kHidden / kHeads, kHalf = kHeadDim / 2, kBytes = sizeof(_Float16);
+constexpr int64_t kHeadDim = kHidden / kHeads, kHalf = kHeadDim / 2;
 
 void * Allocate(int64_t, int64_t bytes, int64_t) noexcept {
     return std::malloc(bytes);
@@ -86,9 +85,9 @@ class Fixture {
             throw std::runtime_error("RotaryEmbeddingPrepare rejected benchmark metadata");
         }
         for (int operand = 0; operand < 3; ++operand) {
-            inputs_[operand].base = data_[operand].data();
+            inputs_[operand].data = data_[operand].data();
         }
-        output_.base = data_[3].data();
+        output_.data = data_[3].data();
         Reference();
     }
 
@@ -113,13 +112,10 @@ class Fixture {
     }
 
   private:
-    SpineMemref Descriptor(bool cache) const {
-        return { nullptr,
-                 cache ? cache_shape_.data() : data_shape_.data(),
-                 cache ? cache_strides_.data() : data_strides_.data(),
-                 3,
-                 SpineDType::kFloat16,
-                 0 };
+    DLTensor Descriptor(bool cache) const {
+        return ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 3,
+                                            cache ? cache_shape_.data() : data_shape_.data(),
+                                            cache ? cache_strides_.data() : data_strides_.data());
     }
 
     void Reference() {
@@ -147,13 +143,13 @@ class Fixture {
     }
 
     std::array<int64_t, 3>                      data_shape_{ kBatch, kSequence, kHidden };
-    std::array<int64_t, 3>                      data_strides_{ kSequence * kHidden * kBytes, kHidden * kBytes, kBytes };
+    std::array<int64_t, 3>                      data_strides_{ kSequence * kHidden, kHidden, 1 };
     std::array<int64_t, 3>                      cache_shape_{ kBatch, kSequence, kHalf };
-    std::array<int64_t, 3>                      cache_strides_{ kSequence * kHalf * kBytes, kHalf * kBytes, kBytes };
+    std::array<int64_t, 3>                      cache_strides_{ kSequence * kHalf, kHalf, 1 };
     std::array<std::vector<_Float16>, 4>        data_;
     std::vector<_Float16>                       expected_;
-    std::array<SpineMemref, 3>                  inputs_;
-    SpineMemref                                 output_;
+    std::array<DLTensor, 3>                     inputs_;
+    DLTensor                                    output_;
     std::unique_ptr<void, decltype(&std::free)> site_{ nullptr, &std::free };
 };
 

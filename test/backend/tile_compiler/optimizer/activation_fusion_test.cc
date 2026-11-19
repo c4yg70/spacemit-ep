@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
 #include "paddle/common/pointwise_quantization.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include <cfenv>
 #include <limits>
 
@@ -9,10 +10,10 @@ namespace spacemit::optimizer_test {
 namespace {
 std::unique_ptr<framework::SpineGraph> ConvRelu(bool expose_preactivation) {
     SpineGraphTestBuilder builder("optimizer_conv_relu");
-    builder.AddInput("x", { 1, 3, 5, 4 }, SpineDType::kFloat32);
-    builder.AddInitializer("w", { 6, 4, 1, 1 }, SpineDType::kFloat32);
-    builder.AddTensor("conv", { 1, 3, 5, 6 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 1, 3, 5, 6 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 1, 3, 5, 4 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 6, 4, 1, 1 }, core::dtype::kFloat32);
+    builder.AddTensor("conv", { 1, 3, 5, 6 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 3, 5, 6 }, core::dtype::kFloat32);
     builder.AddNode("conv", "Conv", { "x", "w" }, { "conv" });
     builder.AddNode("relu", "Relu", { "conv" }, { "y" });
     if (expose_preactivation) {
@@ -35,9 +36,9 @@ TEST(OptimizerActivationFusion, TerminalReluBecomesConv2dEpilogue) {
     ASSERT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(3)));
     const auto minimum = OptimizedGraph::PreparedSource(conv->operand_source(3));
     ASSERT_NE(minimum.defining_op(), nullptr);
-    const auto fill = minimum.defining_op()->dyn_cast<paddle::dialect::SpineConstantFillOp>();
+    const auto fill = paddle::dialect::ReadAssignValueSplat(minimum);
     ASSERT_TRUE(fill);
-    EXPECT_EQ(fill.value(), 0.0);
+    EXPECT_EQ(fill->to<double>(), 0.0);
     EXPECT_EQ(pir::ValueDims(conv->result(0)), (SpineDims{ 1, 3, 5, 6 }));
 }
 
@@ -83,21 +84,21 @@ TEST(OptimizerActivationFusion, QuantizedClipCompositionKeepsExecutionOrderAcros
             shape.insert(shape.end(), rank, 2);
             shape.push_back(4);
             weight.insert(weight.end(), rank, 1);
-            builder.AddInput("x", shape, SpineDType::kInt8);
-            builder.AddInitializer("w", weight, SpineDType::kInt8);
+            builder.AddInput("x", shape, core::dtype::kInt8);
+            builder.AddInitializer("w", weight, core::dtype::kInt8);
             data["w"] = Bytes(std::vector<int8_t>(16, 1));
             for (const auto * name : { "xs", "ws", "ys" }) {
-                builder.AddInitializer(name, { 1 }, SpineDType::kFloat32);
+                builder.AddInitializer(name, { 1 }, core::dtype::kFloat32);
                 data[name] = Bytes<float>({ .5f });
             }
             for (const auto * name : { "xz", "wz", "yz" }) {
-                builder.AddInitializer(name, { 1 }, SpineDType::kInt8);
+                builder.AddInitializer(name, { 1 }, core::dtype::kInt8);
                 data[name] = Bytes<int8_t>({ std::string(name) == "yz" ? int8_t{ 3 } : int8_t{ 0 } });
             }
-            builder.AddTensor("x_real", shape, SpineDType::kFloat32);
-            builder.AddTensor("w_real", weight, SpineDType::kFloat32);
-            builder.AddTensor("conv_real", shape, SpineDType::kFloat32);
-            builder.AddTensor("conv_codes", shape, SpineDType::kInt8);
+            builder.AddTensor("x_real", shape, core::dtype::kFloat32);
+            builder.AddTensor("w_real", weight, core::dtype::kFloat32);
+            builder.AddTensor("conv_real", shape, core::dtype::kFloat32);
+            builder.AddTensor("conv_codes", shape, core::dtype::kInt8);
             builder.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
             builder.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "w_real" });
             builder.AddNode("conv", "Conv", { "x_real", "w_real" }, { "conv_real" });
@@ -106,13 +107,13 @@ TEST(OptimizerActivationFusion, QuantizedClipCompositionKeepsExecutionOrderAcros
             for (int i = 0; i < 2; ++i) {
                 const auto  suffix = std::to_string(i);
                 const float lo     = mode == 2 ? -.25f : (i == int(reverse)) ? 0.0f : 4.0f;
-                builder.AddInitializer("lo" + suffix, {}, SpineDType::kFloat32);
-                builder.AddInitializer("hi" + suffix, {}, SpineDType::kFloat32);
+                builder.AddInitializer("lo" + suffix, {}, core::dtype::kFloat32);
+                builder.AddInitializer("hi" + suffix, {}, core::dtype::kFloat32);
                 data["lo" + suffix] = Bytes<float>({ lo });
                 data["hi" + suffix] = Bytes<float>({ mode == 2 ? .75f : lo + 2 });
-                builder.AddTensor("dq" + suffix, shape, SpineDType::kFloat32);
-                builder.AddTensor("clip" + suffix, shape, SpineDType::kFloat32);
-                builder.AddTensor("codes" + suffix, shape, SpineDType::kInt8);
+                builder.AddTensor("dq" + suffix, shape, core::dtype::kFloat32);
+                builder.AddTensor("clip" + suffix, shape, core::dtype::kFloat32);
+                builder.AddTensor("codes" + suffix, shape, core::dtype::kInt8);
                 builder.AddNode("dq" + suffix, "DequantizeLinear", { previous, "ys", "yz" }, { "dq" + suffix });
                 builder.AddNode("clip" + suffix, "Clip", { "dq" + suffix, "lo" + suffix, "hi" + suffix },
                                 { "clip" + suffix });
@@ -132,10 +133,10 @@ TEST(OptimizerActivationFusion, QuantizedClipCompositionKeepsExecutionOrderAcros
             for (size_t slot : { 3u, 4u }) {
                 const auto bound = OptimizedGraph::PreparedSource(convs.front()->operand_source(slot));
                 ASSERT_TRUE(bound);
-                auto fill = bound.defining_op()->dyn_cast<paddle::dialect::SpineConstantFillOp>();
+                const auto fill = paddle::dialect::ReadAssignValueSplat(bound);
                 ASSERT_TRUE(fill);
                 const double expected = mode == 2 ? (slot == 3 ? 3.0 : 5.0) : reverse ? 7.0 : 11.0;
-                EXPECT_EQ(fill.value(), expected);
+                EXPECT_EQ(fill->to<double>(), expected);
             }
         }
     }
@@ -147,26 +148,26 @@ TEST(OptimizerActivationFusion, QuantizedClipKeepsObservedOrChangedEncodingBound
         SpineGraphTestBuilder builder("optimizer_conv_clip_boundary");
         InitializerData       data;
         const SpineDims       shape{ 1, 2, 2, 4 }, weights{ 4, 4, 1, 1 };
-        builder.AddInput("x", shape, SpineDType::kInt8);
-        builder.AddInitializer("w", weights, SpineDType::kInt8);
+        builder.AddInput("x", shape, core::dtype::kInt8);
+        builder.AddInitializer("w", weights, core::dtype::kInt8);
         data["w"] = Bytes(std::vector<int8_t>(16, 1));
         for (const auto * name : { "xs", "ws", "cs", "ys" }) {
-            builder.AddInitializer(name, { 1 }, SpineDType::kFloat32);
+            builder.AddInitializer(name, { 1 }, core::dtype::kFloat32);
             data[name] = Bytes<float>({ mode >= 3 ? 1.f : mode == 0 && std::string(name) == "ys" ? .25f : .5f });
         }
         for (const auto * name : { "xz", "wz", "cz", "yz" }) {
-            builder.AddInitializer(name, { 1 }, SpineDType::kInt8);
+            builder.AddInitializer(name, { 1 }, core::dtype::kInt8);
             data[name] = Bytes<int8_t>({ std::string(name) == "cz" || std::string(name) == "yz" ?
                                              (mode == 1 && std::string(name) == "yz" ? int8_t{ 7 } : int8_t{ 3 }) :
                                              int8_t{ 0 } });
         }
-        builder.AddTensor("dx", shape, SpineDType::kFloat32);
-        builder.AddTensor("dw", weights, SpineDType::kFloat32);
-        builder.AddTensor("conv", shape, SpineDType::kFloat32);
-        builder.AddTensor("codes", shape, SpineDType::kInt8);
-        builder.AddTensor("decoded", shape, SpineDType::kFloat32);
-        builder.AddTensor("clipped", shape, SpineDType::kFloat32);
-        builder.AddOutput("y", shape, SpineDType::kInt8);
+        builder.AddTensor("dx", shape, core::dtype::kFloat32);
+        builder.AddTensor("dw", weights, core::dtype::kFloat32);
+        builder.AddTensor("conv", shape, core::dtype::kFloat32);
+        builder.AddTensor("codes", shape, core::dtype::kInt8);
+        builder.AddTensor("decoded", shape, core::dtype::kFloat32);
+        builder.AddTensor("clipped", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
         builder.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "dx" });
         builder.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "dw" });
         builder.AddNode("conv", "Conv", { "dx", "dw" }, { "conv" });
@@ -222,15 +223,15 @@ TEST(OptimizerActivationFusion, CseRetainsCurrentOutputAfterClipRebuild) {
         SCOPED_TRACE(protected_first);
         SpineGraphTestBuilder builder("stage2_clip_output_cse");
         const SpineDims       shape{ 1, 3, 5, 6 };
-        builder.AddInput("x", { 1, 3, 5, 4 }, SpineDType::kFloat32);
-        builder.AddInitializer("w", { 6, 4, 1, 1 }, SpineDType::kFloat32);
-        builder.AddInitializer("lo", { 1 }, SpineDType::kFloat32);
-        builder.AddInitializer("hi", { 1 }, SpineDType::kFloat32);
-        builder.AddTensor("first_conv", shape, SpineDType::kFloat32);
-        builder.AddTensor("first_clip", shape, SpineDType::kFloat32);
-        builder.AddTensor("second_conv", shape, SpineDType::kFloat32);
-        builder.AddOutput("second_clip", shape, SpineDType::kFloat32);
-        builder.AddOutput("first_cast", shape, SpineDType::kFloat16);
+        builder.AddInput("x", { 1, 3, 5, 4 }, core::dtype::kFloat32);
+        builder.AddInitializer("w", { 6, 4, 1, 1 }, core::dtype::kFloat32);
+        builder.AddInitializer("lo", { 1 }, core::dtype::kFloat32);
+        builder.AddInitializer("hi", { 1 }, core::dtype::kFloat32);
+        builder.AddTensor("first_conv", shape, core::dtype::kFloat32);
+        builder.AddTensor("first_clip", shape, core::dtype::kFloat32);
+        builder.AddTensor("second_conv", shape, core::dtype::kFloat32);
+        builder.AddOutput("second_clip", shape, core::dtype::kFloat32);
+        builder.AddOutput("first_cast", shape, core::dtype::kFloat16);
         builder.AddNode("first_conv", "Conv", { "x", "w" }, { "first_conv" });
         builder.AddNode("first_clip", "Clip", { "first_conv", "lo", "hi" }, { "first_clip" });
         builder.AddNode("first_cast", "Cast", { "first_clip" }, { "first_cast" }).AddAttribute("to", 10);
@@ -292,15 +293,15 @@ TEST(OptimizerActivationFusion, FloatingClipDoesNotTreatInvalidConstantsAsRuntim
     for (int mode : { 0, 1, 2, 3 }) {
         SCOPED_TRACE(mode);
         SpineGraphTestBuilder builder("stage2_float_clip_bound_validity");
-        builder.AddInput("x", { 1, 3, 5, 4 }, SpineDType::kFloat32);
-        builder.AddInitializer("w", { 6, 4, 1, 1 }, SpineDType::kFloat32);
+        builder.AddInput("x", { 1, 3, 5, 4 }, core::dtype::kFloat32);
+        builder.AddInitializer("w", { 6, 4, 1, 1 }, core::dtype::kFloat32);
         if (mode >= 2) {
-            builder.AddInput("minimum", { 1 }, SpineDType::kFloat32);
+            builder.AddInput("minimum", { 1 }, core::dtype::kFloat32);
         } else {
-            builder.AddInitializer("minimum", { 1 }, mode == 0 ? SpineDType::kFloat32 : SpineDType::kInt32);
+            builder.AddInitializer("minimum", { 1 }, mode == 0 ? core::dtype::kFloat32 : core::dtype::kInt32);
         }
-        builder.AddTensor("conv", { 1, 3, 5, 6 }, SpineDType::kFloat32);
-        builder.AddOutput("y", { 1, 3, 5, 6 }, SpineDType::kFloat32);
+        builder.AddTensor("conv", { 1, 3, 5, 6 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 1, 3, 5, 6 }, core::dtype::kFloat32);
         builder.AddNode("conv", "Conv", { "x", "w" }, { "conv" });
         auto & clip_node = builder.AddNode("clip", "Clip", { "conv", "minimum" }, { "y" });
         // Forwarding only runtime operands must not drop an attribute bound.

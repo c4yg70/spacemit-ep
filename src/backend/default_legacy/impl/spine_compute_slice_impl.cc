@@ -13,7 +13,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -30,8 +29,8 @@ static void ComputeContiguousStrides(const SpineDims & dims, SpineDims & strides
 
 void SpineSliceImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto *     x_memory = operator_impl->GetInputTensor(0).tensor;
-    const auto dt       = x_memory->tensor_info.data_type;
-    type_size           = ::spacemit::core::SpineDTypeToBytes(dt);
+    const auto dt       = x_memory->tensor_info.dtype;
+    type_size           = ::spacemit::core::DTypeBytes(dt);
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     switch (type_size) {

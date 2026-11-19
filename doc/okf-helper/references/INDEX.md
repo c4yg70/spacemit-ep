@@ -32,7 +32,7 @@ geometry returns zero and an unrepresentable element count throws.
 SPE kernel、extension、contrib operator 与 Spert 运行时统一打包为
 `libspacemit_core.so`，TileCompiler JIT 只链接该库。既有 kernel namespace 和
 artifact 选择规则不变。Contrib 使用独立的 `mlir::speir::speoperator` C++ 调用及
-字节步长 `SpineMemref`，不进入 SPE kernel 注册表；详见
+元素步长 `DLTensor`，不进入 SPE kernel 注册表；详见
 [whole operator 契约](../../tile_compiler/operator_call.md)。
 
 Linux RISC-V 的 GNU ELF 链接将原 SPE archive 的代码放入独立的

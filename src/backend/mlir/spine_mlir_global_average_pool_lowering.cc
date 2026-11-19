@@ -18,8 +18,6 @@ namespace spacemit::backend {
 
 using ::spacemit::framework::SpineNode;
 
-using ::spacemit::core::SpineDType;
-
 // Lowers GlobalAveragePool (NHWC) by summing H,W in FP32, scaling the
 // completed sum by 1/(H*W), and expanding [N,C] back to [N,1,1,C].
 //
@@ -45,7 +43,7 @@ bool SpineMlirGlobalAveragePoolLowering::Apply(SpineMlirLoweringContext & contex
         context.SetError("GlobalAveragePool '" + node->Name() + "': only static rank-4 NHWC tensors are supported");
         return false;
     }
-    if (x.Type() != SpineDType::kFloat16 && x.Type() != SpineDType::kFloat32) {
+    if (x.Type() != core::dtype::kFloat16 && x.Type() != core::dtype::kFloat32) {
         context.SetError("GlobalAveragePool '" + node->Name() + "': only float16 and float32 are supported");
         return false;
     }

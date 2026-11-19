@@ -7,17 +7,16 @@
 
 namespace spacemit::backend {
 namespace {
-using D    = core::SpineDType;
 using Attr = utils::SpineNodeAttributes;
 using framework::SpineNode;
 
-bool Float(D type) {
-    return type == D::kFloat32 || type == D::kFloat16;
+bool Float(DLDataType type) {
+    return type == core::dtype::kFloat32 || type == core::dtype::kFloat16;
 }
 
-bool SignedCastType(D type) {
-    return Float(type) || type == D::kFloat64 || type == D::kInt8 || type == D::kInt16 || type == D::kInt32 ||
-           type == D::kInt64;
+bool SignedCastType(DLDataType type) {
+    return Float(type) || type == core::dtype::kFloat64 || type == core::dtype::kInt8 || type == core::dtype::kInt16 ||
+           type == core::dtype::kInt32 || type == core::dtype::kInt64;
 }
 
 bool KnownMismatch(int64_t a, int64_t b) {
@@ -33,7 +32,7 @@ bool SingleInteger(const framework::SpineGraph & graph, const framework::SpineTe
     if (!proto || (shape.size() != 0 && shape != core::SpineDims{ 1 })) {
         return false;
     }
-    if (tensor->Type() == D::kInt64) {
+    if (tensor->Type() == core::dtype::kInt64) {
         if (proto->has_raw_data() && proto->raw_data().size() == sizeof(int64_t)) {
             std::memcpy(&value, proto->raw_data().data(), sizeof(int64_t));
             return true;
@@ -42,7 +41,7 @@ bool SingleInteger(const framework::SpineGraph & graph, const framework::SpineTe
             value = proto->int64_data(0);
             return true;
         }
-    } else if (tensor->Type() == D::kInt32) {
+    } else if (tensor->Type() == core::dtype::kInt32) {
         if (proto->has_raw_data() && proto->raw_data().size() == sizeof(int32_t)) {
             int32_t small;
             std::memcpy(&small, proto->raw_data().data(), sizeof(int32_t));

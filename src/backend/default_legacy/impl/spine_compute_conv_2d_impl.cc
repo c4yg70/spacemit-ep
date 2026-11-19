@@ -14,8 +14,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <typename T>
 void SpineReorderConv2DFilter(MEMREF_ARGDEF_STRIDEN_CXX(T, in, 2),
@@ -82,8 +80,8 @@ void SpineConv2DDispatchDirectConv::InitDenseEpilogue(SpineDefaultLegacyGraphExe
     const int64_t nc = ::spacemit::utils::ceil_divide(group_out_channels, nb);
     const int64_t kc = ::spacemit::utils::ceil_divide(group_in_channels, kb);
 
-    packed_weight_tensor_info.data_type = weight_tensor_pkg.tensor->tensor_info.data_type;
-    packed_weight_tensor_info.shape     = { group, nc, kc, kernel_element_size, nb, kb };
+    packed_weight_tensor_info.dtype = weight_tensor_pkg.tensor->tensor_info.dtype;
+    packed_weight_tensor_info.shape = { group, nc, kc, kernel_element_size, nb, kb };
 
     b_block_ptr.SetDim(0, nc);
     b_block_ptr.SetDim(1, kc);
@@ -166,12 +164,12 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
 
     auto & weight_shape  = weight_tensor_pkg.tensor->tensor_info.shape;
     auto & feature_shape = feature_tensor_pkg.tensor->tensor_info.shape;
-    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto   output_type   = output_tensor_pkg.tensor->tensor_info.data_type;
-    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto   output_type   = output_tensor_pkg.tensor->tensor_info.dtype;
+    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     InitDenseQuantParameters(subgraph_executor, operator_impl, group, false);
-    if (weight_type == SpineDType::kFloat16) {
+    if (weight_type == core::dtype::kFloat16) {
         if (vlen == 1024) {
             kb = 8;
             mb = 16;
@@ -179,7 +177,7 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
         } else {
             SPINE_THROW_EX("vlen is not supported for over 1024.");
         }
-    } else if (weight_type == SpineDType::kInt8) {
+    } else if (weight_type == core::dtype::kInt8) {
         if (vlen == 256) {
             kb = 8;
             mb = 8;
@@ -218,7 +216,7 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
         mlir::speir::spekernel::get_spe_pack_function(core_info_u64, a_byte_size, a_byte_size, mb, kb, false, false);
     const int64_t weight_src_stride_0 = gemm_k * b_byte_size;
 
-    if (weight_type == SpineDType::kInt8) {
+    if (weight_type == core::dtype::kInt8) {
         auto * weight_src_data = reinterpret_cast<int8_t *>(weight_tensor_pkg.tensor->GetBufferRaw());
         int8_t weight_zp_s8    = (int8_t) (weight_tensor_pkg.zero_point_value);
         for (int64_t gidx = 0; gidx < group; ++gidx, b_block_ptr.Advance(b_block_ptr.Dim(0), 0)) {
@@ -229,7 +227,7 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
                 group_out_channels, group_in_channels, kernel_element_size, weight_zp_s8);
         }
         b_block_ptr.Reset();
-    } else if (weight_type == SpineDType::kFloat16) {
+    } else if (weight_type == core::dtype::kFloat16) {
         auto *     weight_src_data = reinterpret_cast<_spe_bf16_ *>(weight_tensor_pkg.tensor->GetBufferRaw());
         _spe_fp16_ weight_zp_f16   = (_spe_fp16_) (0.0);
         for (int64_t gidx = 0; gidx < group; ++gidx, b_block_ptr.Advance(b_block_ptr.Dim(0), 0)) {
@@ -243,7 +241,7 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
     }
 
     if ((operator_impl->IsStaticQuantized() || operator_impl->IsDynamicQuantized())) {
-        if (feature_type == SpineDType::kInt8 && weight_type == SpineDType::kInt8) {
+        if (feature_type == core::dtype::kInt8 && weight_type == core::dtype::kInt8) {
             size_t epilogue_type = (0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip);
             if (operator_impl->IsDynamicQuantized()) {
                 if (fp16_epilogue) {
@@ -285,10 +283,9 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
             }
         } else {
             SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for conv 2d quantize.",
-                           ::spacemit::core::SpineDTypeToString(feature_type),
-                           ::spacemit::core::SpineDTypeToString(weight_type));
+                           ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
         }
-    } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+    } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
         size_t epilogue_type = 0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip;
         epilogue_type        = epilogue_type | (0x01 << mlir::speir::spekernel::spe_epilogue_type::ADD_BIAS);
 
@@ -307,8 +304,7 @@ void SpineConv2DDispatchDirectConv::Dispatch(SpineDefaultLegacyGraphExecutor & s
         }
     } else {
         SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for conv nd.",
-                       ::spacemit::core::SpineDTypeToString(feature_type),
-                       ::spacemit::core::SpineDTypeToString(weight_type));
+                       ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
     }
 }
 
@@ -480,8 +476,8 @@ bool SpineConv2DDispatchDirectConv::Support(SpineDefaultLegacyGraphExecutor & su
     auto & feature_tensor_pkg = operator_impl->GetInputTensor(0);
     auto & weight_tensor_pkg  = operator_impl->GetInputTensor(1);
 
-    auto feature_type = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto feature_type = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     if (!operator_impl->GetInputTensor(1).tensor->IsConstant()) {
         return false;
@@ -531,7 +527,7 @@ bool SpineConv2DDispatchDirectConv::Support(SpineDefaultLegacyGraphExecutor & su
                             [](const int64_t di) { return di == 1 || di == 3 || di == 5; })) {
                 return true;
             }
-        } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+        } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
             if (kernel_shape.size() == 2 &&
                 std::all_of(kernel_shape.begin(), kernel_shape.end(), [](const int64_t ki) { return ki == 3; }) &&
                 std::all_of(strides.begin(), strides.end(), [](const int64_t si) { return si == 1 || si == 2; }) &&
@@ -622,7 +618,7 @@ void SpineConv2DDispatchDirectConv::operator()(SpineComputeContext *       conte
             }
         }
         auto threaded_a_block_ptr =
-            makeBlockPtr<4>(a_tensor_pkg.tensor->tensor_info.data_type, a_ptr + gi * group_in_channels * a_byte_size,
+            makeBlockPtr<4>(a_tensor_pkg.tensor->tensor_info.dtype, a_ptr + gi * group_in_channels * a_byte_size,
                             batch_size, input_image_shape[0], input_image_shape[1], in_channels,
                             input_image_shape[0] * input_image_shape[1] * input_image_stride,
                             input_image_shape[1] * input_image_stride, input_image_stride, a_byte_size);
@@ -632,7 +628,7 @@ void SpineConv2DDispatchDirectConv::operator()(SpineComputeContext *       conte
         threaded_b_block_ptr.SetAddress(threaded_b_block_ptr.GetRawPtr());
 
         auto threaded_c_block_ptr =
-            makeBlockPtr<4>(c_tensor_pkg.tensor->tensor_info.data_type, c_ptr + gi * gemm_n * c_byte_size, batch_size,
+            makeBlockPtr<4>(c_tensor_pkg.tensor->tensor_info.dtype, c_ptr + gi * gemm_n * c_byte_size, batch_size,
                             output_image_shape[0], output_image_shape[1], out_channels,
                             output_image_shape[0] * output_image_shape[1] * output_image_stride,
                             output_image_shape[1] * output_image_stride, output_image_stride, c_byte_size);

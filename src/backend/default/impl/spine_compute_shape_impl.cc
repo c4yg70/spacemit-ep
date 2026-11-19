@@ -10,13 +10,13 @@ class Shape64Dispatch final : public ComputeDispatch {
   public:
     std::string_view Name() const override { return "shape64"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         ValidateDataSlots(item, 1);
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && output.dtype == core::SpineDType::kInt64 &&
+        SPINE_EXPECT(inputs.size() == 1 && output.dtype == core::dtype::kInt64 &&
                          output.shape == core::SpineDims{ static_cast<int64_t>(inputs[0].shape.size()) },
                      "Default Shape64 requires an I64 vector with one element per input dimension");
         TensorBytes(inputs[0]);
@@ -25,12 +25,12 @@ class Shape64Dispatch final : public ComputeDispatch {
         workers_       = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(inputs);
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);

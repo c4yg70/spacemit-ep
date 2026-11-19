@@ -6,14 +6,24 @@ from functools import lru_cache
 from pathlib import Path
 
 
-class Buffer(C.Structure):
-    _fields_ = [("data", C.c_void_p), ("bytes", C.c_size_t)]
+class DLDevice(C.Structure):
+    _fields_ = [("device_type", C.c_int32), ("device_id", C.c_int32)]
 
 
-class TensorInfo(C.Structure):
+class DLDataType(C.Structure):
+    _fields_ = [("code", C.c_uint8), ("bits", C.c_uint8), ("lanes", C.c_uint16)]
+
+
+class DLTensor(C.Structure):
     _fields_ = [
-        ("name", C.c_char_p), ("dtype", C.c_uint32), ("rank", C.c_size_t),
-        ("shape", C.POINTER(C.c_int64)), ("bytes", C.c_size_t),
+        ("data", C.c_void_p), ("device", DLDevice), ("ndim", C.c_int32), ("dtype", DLDataType),
+        ("shape", C.POINTER(C.c_int64)), ("strides", C.POINTER(C.c_int64)), ("byte_offset", C.c_uint64),
+    ]
+
+
+class SpineTensorDesc(C.Structure):
+    _fields_ = [
+        ("name", C.c_char_p), ("bytes", C.c_size_t), ("alignment", C.c_size_t), ("mem", DLTensor),
     ]
 
 
@@ -27,19 +37,22 @@ def load_library():
     lib.SpacemitEpcAbiVersion.argtypes = []
     lib.SpacemitEpcAbiVersion.restype = C.c_uint32
     version = lib.SpacemitEpcAbiVersion()
-    if version != 1:
-        raise RuntimeError(f"unsupported spacemit_epc adapter ABI: {version} (expected 1)")
+    if version != 2:
+        raise RuntimeError(f"unsupported spacemit_epc adapter ABI: {version} (expected 2)")
     error = [C.POINTER(C.c_char), C.c_size_t]
     declarations = {
         "SpacemitEpcCreate": [C.c_char_p, C.c_char_p, C.c_char_p, C.POINTER(C.c_void_p)] + error,
         "SpacemitEpcGetInfo": [C.c_void_p, C.POINTER(C.c_size_t), C.POINTER(C.c_size_t),
                                C.POINTER(C.c_uint32)] + error,
-        "SpacemitEpcGetTensorInfo": [C.c_void_p, C.c_int, C.c_size_t, C.POINTER(TensorInfo)] + error,
-        "SpacemitEpcRun": [C.c_void_p, C.POINTER(Buffer), C.c_size_t,
-                           C.POINTER(Buffer), C.c_size_t] + error,
+        "SpacemitEpcGetTensorInfo": [C.c_void_p, C.c_int, C.c_size_t, C.POINTER(SpineTensorDesc)] + error,
+        "SpacemitEpcRun": [C.c_void_p, C.POINTER(DLTensor), C.c_size_t,
+                           C.POINTER(DLTensor), C.c_size_t] + error,
     }
     for name, args in declarations.items():
-        function = getattr(lib, name)
+        try:
+            function = getattr(lib, name)
+        except AttributeError as exc:
+            raise RuntimeError(f"incompatible spacemit_epc runtime, missing {name}") from exc
         function.argtypes = args
         function.restype = C.c_int
     lib.SpacemitEpcDestroy.argtypes = [C.c_void_p]

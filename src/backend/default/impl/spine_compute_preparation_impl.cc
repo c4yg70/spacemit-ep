@@ -14,15 +14,14 @@ using sk::rvv::spe_fill_n;
 #else
 using sk::scalar::spe_fill_n;
 #endif
-using D = core::SpineDType;
 using core::SpineDims;
 
-std::array<int64_t, 5> PackedShape(const TensorSpec & weight, const std::string & format) {
+std::array<int64_t, 5> PackedShape(const SpineTensorInfo & weight, const std::string & format) {
     const auto & dims = weight.shape;
     const size_t rank = format == "nc_kc_kh_kw_nb_kb" ? 6 : format == "nc_kc_kw_nb_kb" ? 5 : 4;
-    SPINE_EXPECT(
-        weight.dtype == D::kInt8 && dims.size() >= rank && (format == "nc_kc_nb_kb" || dims.size() <= rank + 1),
-        "Default invalid packed correction weight");
+    SPINE_EXPECT(weight.dtype == core::dtype::kInt8 && dims.size() >= rank &&
+                     (format == "nc_kc_nb_kb" || dims.size() <= rank + 1),
+                 "Default invalid packed correction weight");
     for (auto extent : dims) {
         SPINE_EXPECT(extent > 0, "Default correction weight requires positive extents");
     }
@@ -48,21 +47,24 @@ std::array<int64_t, 5> PackedShape(const TensorSpec & weight, const std::string 
              dims[5 + extra] };
 }
 
-void RequireType(const TensorSpec & tensor, D dtype, int64_t count) {
+void RequireType(const SpineTensorInfo & tensor, DLDataType dtype, int64_t count) {
     SPINE_EXPECT(tensor.dtype == dtype && detail::Product(tensor.shape) == count,
                  "Default preparation parameter shape/dtype mismatch");
 }
 
 class SpinePreparationDispatch final : public ComputeDispatch {
   public:
-    explicit SpinePreparationDispatch(std::string kind) : kind_(std::move(kind)), name_(kind_.substr(6)) {}
+    explicit SpinePreparationDispatch(std::string kind, std::vector<uint8_t> literal = {}) :
+        kind_(std::move(kind)),
+        name_(kind_.substr(6)),
+        literal_(std::move(literal)) {}
 
     std::string_view Name() const override { return name_; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const std::vector<TensorSpec> & outputs,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const std::vector<SpineTensorInfo> & outputs,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(outputs.size() == (kind_ == "pd_op.colsum_colscale_hp" ? 2u : 1u),
                      "Default preparation result arity mismatch");
@@ -85,34 +87,29 @@ class SpinePreparationDispatch final : public ComputeDispatch {
         output_dtype_ = outputs[0].dtype;
         workers_      = options.workers;
         count_        = detail::Product(outputs[0].shape);
-        bytes_        = core::SpineDTypeToBytes(output_dtype_);
+        bytes_        = core::DTypeBytes(output_dtype_);
         if (kind_ == "pd_op.copy") {
             SPINE_EXPECT(inputs.size() == 1 && inputs[0].dtype == output_dtype_ && inputs[0].shape == outputs[0].shape,
                          "Default copy requires matching shape/dtype");
-        } else if (kind_ == "pd_op.constant_fill") {
-            SPINE_EXPECT(inputs.empty(), "Default constant_fill takes no operands");
-            if (!initialized_) {
-                SetFill(item.GetDoubleAttribute("value"));
+        } else if (kind_ == "pd_op.assign_value") {
+            SPINE_EXPECT(inputs.empty() && (literal_.size() == static_cast<size_t>(bytes_) ||
+                                            literal_.size() == static_cast<size_t>(detail::Multiply(count_, bytes_))),
+                         "Default assign_value geometry differs from its literal");
+            if (!initialized_ && literal_.size() == static_cast<size_t>(bytes_)) {
+                spe_memcpy(&fill_, literal_.data(), literal_.size());
             }
-        } else if (kind_ == "pd_op.full_int_array") {
-            SPINE_EXPECT(inputs.empty() && output_dtype_ == D::kInt64, "Default full_int_array requires INT64");
-            if (!initialized_) {
-                integers_ = item.GetIntsAttribute("value");
-            }
-            SPINE_EXPECT(outputs[0].shape == SpineDims{ static_cast<int64_t>(integers_.size()) },
-                         "Default full_int_array result shape mismatch");
         } else if (kind_ == "pd_op.col_scale") {
             SPINE_EXPECT(inputs.size() == 3, "Default col_scale requires three operands");
             channels_ = item.GetIntAttribute("channels");
             SPINE_EXPECT(channels_ > 0 && outputs[0].shape == SpineDims{ channels_ },
                          "Default invalid col_scale channels");
-            RequireType(inputs[0], D::kFloat32, 1);
-            RequireType(inputs[2], D::kFloat32, 1);
+            RequireType(inputs[0], core::dtype::kFloat32, 1);
+            RequireType(inputs[2], core::dtype::kFloat32, 1);
             scale_count_ = detail::Product(inputs[1].shape);
-            SPINE_EXPECT(
-                inputs[1].dtype == D::kFloat32 && (scale_count_ == 1 || inputs[1].shape == SpineDims{ channels_ }),
-                "Default col_scale requires scalar or per-channel scale");
-            RequireType(outputs[0], D::kFloat32, channels_);
+            SPINE_EXPECT(inputs[1].dtype == core::dtype::kFloat32 &&
+                             (scale_count_ == 1 || inputs[1].shape == SpineDims{ channels_ }),
+                         "Default col_scale requires scalar or per-channel scale");
+            RequireType(outputs[0], core::dtype::kFloat32, channels_);
         } else if (kind_ == "pd_op.col_sum" || kind_ == "pd_op.colsum_colscale_hp") {
             const bool hp = kind_ == "pd_op.colsum_colscale_hp";
             SPINE_EXPECT(inputs.size() == (hp ? 7u : 2u), "Default column correction operand arity mismatch");
@@ -120,9 +117,10 @@ class SpinePreparationDispatch final : public ComputeDispatch {
             packed_           = PackedShape(inputs[0], format);
             stride_           = detail::Product(SpineDims(packed_.begin() + 1, packed_.end()));
             if (!hp) {
-                RequireType(inputs[1], D::kInt8, 1);
-                SPINE_EXPECT(output_dtype_ == D::kInt32 && outputs[0].shape == SpineDims({ packed_[0], packed_[3] }),
-                             "Default col_sum output must preserve padded channel blocks");
+                RequireType(inputs[1], core::dtype::kInt8, 1);
+                SPINE_EXPECT(
+                    output_dtype_ == core::dtype::kInt32 && outputs[0].shape == SpineDims({ packed_[0], packed_[3] }),
+                    "Default col_sum output must preserve padded channel blocks");
             } else {
                 SPINE_EXPECT(format == "nc_kc_nb_kb" || format == "nc_kc_kh_kw_nb_kb",
                              "Default HP correction requires NB/KB packed order");
@@ -135,18 +133,18 @@ class SpinePreparationDispatch final : public ComputeDispatch {
                     channels_ > 0 && channels_ % groups_ == 0 &&
                         detail::Multiply(groups_, detail::CeilDivide(channels_ / groups_, packed_[3])) == packed_[0],
                     "Default HP logical channels mismatch");
-                RequireType(inputs[1], D::kFloat32, channels_);
+                RequireType(inputs[1], core::dtype::kFloat32, channels_);
                 SPINE_EXPECT(inputs[1].shape == SpineDims{ channels_ }, "Default HP bias must use logical channels");
-                RequireType(inputs[2], D::kFloat32, 1);
-                RequireType(inputs[4], D::kFloat32, 1);
-                RequireType(inputs[5], D::kInt8, 1);
-                RequireType(inputs[6], D::kInt8, 1);
+                RequireType(inputs[2], core::dtype::kFloat32, 1);
+                RequireType(inputs[4], core::dtype::kFloat32, 1);
+                RequireType(inputs[5], core::dtype::kInt8, 1);
+                RequireType(inputs[6], core::dtype::kInt8, 1);
                 scale_count_ = detail::Product(inputs[3].shape);
-                SPINE_EXPECT(
-                    inputs[3].dtype == D::kFloat32 && (scale_count_ == 1 || inputs[3].shape == SpineDims{ channels_ }),
-                    "Default HP weight scale must be scalar or logical channel vector");
+                SPINE_EXPECT(inputs[3].dtype == core::dtype::kFloat32 &&
+                                 (scale_count_ == 1 || inputs[3].shape == SpineDims{ channels_ }),
+                             "Default HP weight scale must be scalar or logical channel vector");
                 for (const auto & output : outputs) {
-                    SPINE_EXPECT(output.dtype == D::kFloat16 && output.shape == SpineDims{ channels_ },
+                    SPINE_EXPECT(output.dtype == core::dtype::kFloat16 && output.shape == SpineDims{ channels_ },
                                  "Default HP results must be FP16 logical channel vectors");
                 }
             }
@@ -156,12 +154,12 @@ class SpinePreparationDispatch final : public ComputeDispatch {
         initialized_ = true;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -200,31 +198,32 @@ class SpinePreparationDispatch final : public ComputeDispatch {
                 detail::CopyPhysicalRange(detail::BufferData(inputs[0]), input_layouts_[0], begin, destination,
                                           output_layouts_[0], begin, end - begin);
             }
-        } else if (kind_ == "pd_op.constant_fill") {
+        } else if (kind_ == "pd_op.assign_value") {
+            const bool broadcast = literal_.size() == static_cast<size_t>(bytes_);
             for (auto position = begin; position < end;) {
                 const auto length = output_layouts_[0].Run(position, end);
                 auto *     start  = static_cast<uint8_t *>(destination) + output_layouts_[0].Offset(position);
-                switch (bytes_) {
-                    case 1:
-                        spe_fill_n<1>(start, length, &fill_);
-                        break;
-                    case 2:
-                        spe_fill_n<2>(start, length, &fill_);
-                        break;
-                    case 4:
-                        spe_fill_n<4>(start, length, &fill_);
-                        break;
-                    case 8:
-                        spe_fill_n<8>(start, length, &fill_);
-                        break;
-                    default:
-                        SPINE_THROW_LOGIC_ERROR("Default invalid fill element size");
+                if (broadcast) {
+                    switch (bytes_) {
+                        case 1:
+                            spe_fill_n<1>(start, length, &fill_);
+                            break;
+                        case 2:
+                            spe_fill_n<2>(start, length, &fill_);
+                            break;
+                        case 4:
+                            spe_fill_n<4>(start, length, &fill_);
+                            break;
+                        case 8:
+                            spe_fill_n<8>(start, length, &fill_);
+                            break;
+                        default:
+                            SPINE_THROW_LOGIC_ERROR("Default invalid assign_value element size");
+                    }
+                } else {
+                    spe_memcpy(start, literal_.data() + position * bytes_, length * bytes_);
                 }
                 position += length;
-            }
-        } else if (kind_ == "pd_op.full_int_array") {
-            if (begin != end) {
-                spe_memcpy(static_cast<int64_t *>(destination) + begin, integers_.data() + begin, (end - begin) * 8);
             }
         } else if (worker_id == 0) {
             const auto ptr = [&](size_t slot) {
@@ -258,73 +257,13 @@ class SpinePreparationDispatch final : public ComputeDispatch {
     }
 
   private:
-    template <typename T> void Store(T value) {
-        fill_ = 0;
-        spe_memcpy(&fill_, &value, sizeof(value));
-    }
-
-    template <typename T> void StoreInteger(double value) {
-        // The upper bound is exclusive: converting INT64_MAX to double rounds
-        // to 2^63, whose conversion back to int64 would be undefined.
-        const long double wide  = value;
-        const long double lower = static_cast<long double>(std::numeric_limits<T>::lowest());
-        const long double upper = std::ldexp(1.0L, std::numeric_limits<T>::digits);
-        SPINE_EXPECT(std::isfinite(value) && std::trunc(value) == value && wide >= lower && wide < upper,
-                     "Default integer fill is outside its dtype range");
-        Store(static_cast<T>(value));
-    }
-
-    void SetFill(double value) {
-        switch (output_dtype_) {
-            case D::kFloat16:
-                Store(static_cast<_spe_fp16_>(value));
-                break;
-            case D::kFloat32:
-                Store(static_cast<float>(value));
-                break;
-            case D::kFloat64:
-                Store(value);
-                break;
-            case D::kInt8:
-                StoreInteger<int8_t>(value);
-                break;
-            case D::kUInt8:
-                StoreInteger<uint8_t>(value);
-                break;
-            case D::kInt16:
-                StoreInteger<int16_t>(value);
-                break;
-            case D::kUInt16:
-                StoreInteger<uint16_t>(value);
-                break;
-            case D::kInt32:
-                StoreInteger<int32_t>(value);
-                break;
-            case D::kUInt32:
-                StoreInteger<uint32_t>(value);
-                break;
-            case D::kInt64:
-                StoreInteger<int64_t>(value);
-                break;
-            case D::kUInt64:
-                StoreInteger<uint64_t>(value);
-                break;
-            case D::kBool:
-                SPINE_EXPECT(value == 0 || value == 1, "Default bool fill must be zero or one");
-                Store(static_cast<uint8_t>(value));
-                break;
-            default:
-                SPINE_THROW_INVALID_ARGUMENT("Default constant_fill dtype is unsupported");
-        }
-    }
-
     std::vector<TensorLayout> input_layouts_, output_layouts_;
     std::string               kind_, name_;
     bool                      initialized_{ false };
-    D                         output_dtype_{ D::kFloat32 };
+    DLDataType                output_dtype_{ core::dtype::kFloat32 };
     int64_t  workers_{ 1 }, count_{ 0 }, bytes_{ 0 }, channels_{ 0 }, scale_count_{ 0 }, groups_{ 1 }, stride_{ 0 };
     uint64_t fill_{ 0 };
-    std::vector<int64_t>   integers_;
+    std::vector<uint8_t>   literal_;
     std::vector<size_t>    input_bytes_, output_bytes_;
     std::array<int64_t, 5> packed_{};
 };
@@ -332,5 +271,9 @@ class SpinePreparationDispatch final : public ComputeDispatch {
 
 std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string & kind) {
     return std::make_unique<SpinePreparationDispatch>(kind);
+}
+
+std::unique_ptr<ComputeDispatch> CreateAssignValueDispatch(std::vector<uint8_t> literal) {
+    return std::make_unique<SpinePreparationDispatch>("pd_op.assign_value", std::move(literal));
 }
 }  // namespace spacemit::operator_impl

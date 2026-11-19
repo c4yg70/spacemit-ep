@@ -146,15 +146,15 @@ double UnaryReference(const UnaryCase & test, double x) {
 class OperatorUnary : public ::testing::TestWithParam<UnaryCase> {};
 
 TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
-    const auto          test        = GetParam();
-    const bool          quantized   = test.precision == Precision::StaticInt8;
-    const auto          dtype       = StorageType(test.precision);
-    const auto          real_dtype  = quantized ? (test.half_qdq ? DType::kFloat16 : DType::kFloat32) : dtype;
-    const double        input_scale = test.half_qdq ? Values(MakeTensor(DType::kFloat16, {}, { .1 }))[0] : kInputScale;
-    const auto          pattern     = UnaryInputs(test.op);
+    const auto   test        = GetParam();
+    const bool   quantized   = test.precision == Precision::StaticInt8;
+    const auto   dtype       = StorageType(test.precision);
+    const auto   real_dtype  = quantized ? (test.half_qdq ? core::dtype::kFloat16 : core::dtype::kFloat32) : dtype;
+    const double input_scale = test.half_qdq ? Values(MakeTensor(core::dtype::kFloat16, {}, { .1 }))[0] : kInputScale;
+    const auto   pattern     = UnaryInputs(test.op);
     // Both signs must survive fusion and dispatch; symmetry is not an INT8 requirement.
-    const int           output_zero = test.shape[0] == 2 ? -127 : 17;
-    const auto &        shape       = test.shape;
+    const int    output_zero = test.shape[0] == 2 ? -127 : 17;
+    const auto & shape       = test.shape;
     std::vector<double> values(core::ShapeSize(shape));
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = pattern[i % pattern.size()];
@@ -185,9 +185,9 @@ TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
     std::string data = "x", result = "y";
     if (quantized) {
         AddInitializer(builder, initializers, "xs", real_dtype, {}, { input_scale });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { kInputZero });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { kInputZero });
         AddInitializer(builder, initializers, "ys", real_dtype, {}, { kOutputScale });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { output_zero });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { output_zero });
         builder.AddTensor("x_real", shape, real_dtype);
         builder.AddTensor("y_real", shape, real_dtype);
         builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
@@ -272,27 +272,28 @@ TEST(OperatorQuantizedClip, IndependentEncodingsRoundBeforeOddZeroPoint) {
         const Dims   shape{ 1, 7 };
         GraphBuilder builder("quantized_clip_independent_encodings");
         TensorMap    initializers;
-        builder.AddInput("x", shape, DType::kInt8);
-        builder.AddTensor("decoded", shape, DType::kFloat32);
-        builder.AddTensor("clipped", shape, DType::kFloat32);
-        builder.AddOutput("y", shape, DType::kInt8);
-        AddInitializer(builder, initializers, "xs", DType::kFloat32, {}, { .5 });
-        AddInitializer(builder, initializers, "xz", DType::kInt8, {}, { -2 });
-        AddInitializer(builder, initializers, "ys", DType::kFloat32, {}, { 1.0 });
-        AddInitializer(builder, initializers, "yz", DType::kInt8, {}, { 3 });
-        AddInitializer(builder, initializers, "minimum", DType::kFloat32, {}, { bounds[0] });
-        AddInitializer(builder, initializers, "maximum", DType::kFloat32, {}, { bounds[1] });
+        builder.AddInput("x", shape, core::dtype::kInt8);
+        builder.AddTensor("decoded", shape, core::dtype::kFloat32);
+        builder.AddTensor("clipped", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .5 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { -2 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { 1.0 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "minimum", core::dtype::kFloat32, {}, { bounds[0] });
+        AddInitializer(builder, initializers, "maximum", core::dtype::kFloat32, {}, { bounds[1] });
         builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
         builder.AddNode("clip", "Clip", { "decoded", "minimum", "maximum" }, { "clipped" });
         builder.AddNode("encode", "QuantizeLinear", { "clipped", "ys", "yz" }, { "y" });
-        const auto                output = RunGraph(builder.Build(),
-                                                    {
-                                         { "x", MakeTensor(DType::kInt8, shape, { -128, -3, -2, -1, 0, 1, 127 }) }
+        const auto output =
+            RunGraph(builder.Build(),
+                     {
+                         { "x", MakeTensor(core::dtype::kInt8, shape, { -128, -3, -2, -1, 0, 1, 127 }) }
         },
-                                                    initializers);
+                     initializers);
         const std::vector<double> expected =
             bounds[0] < bounds[1] ? std::vector<double>{ 3, 3, 3, 3, 4, 5, 5 } : std::vector<double>(7, 3);
-        ExpectTensorNear(output.at("y"), DType::kInt8, shape, expected, 0.0);
+        ExpectTensorNear(output.at("y"), core::dtype::kInt8, shape, expected, 0.0);
     }
 }
 
@@ -323,22 +324,22 @@ TEST(OperatorQuantizedClip, PropagatedOutputEncodingPreservesRoundingAndFloatObs
         }
         GraphBuilder builder("clip_output_encoding_propagation");
         TensorMap    initializers;
-        builder.AddInput("x", shape, DType::kFloat32);
-        builder.AddOutput("clipped", shape, DType::kFloat32);
-        builder.AddOutput("y", shape, DType::kInt8);
-        AddInitializer(builder, initializers, "minimum", DType::kFloat32, {}, { minimum });
-        AddInitializer(builder, initializers, "maximum", DType::kFloat32, {}, { maximum });
-        AddInitializer(builder, initializers, "scale", DType::kFloat32, {}, { scale });
-        AddInitializer(builder, initializers, "zero", DType::kInt8, {}, { zero });
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("clipped", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
+        AddInitializer(builder, initializers, "minimum", core::dtype::kFloat32, {}, { minimum });
+        AddInitializer(builder, initializers, "maximum", core::dtype::kFloat32, {}, { maximum });
+        AddInitializer(builder, initializers, "scale", core::dtype::kFloat32, {}, { scale });
+        AddInitializer(builder, initializers, "zero", core::dtype::kInt8, {}, { zero });
         builder.AddNode("clip", "Clip", { "x", "minimum", "maximum" }, { "clipped" });
         builder.AddNode("encode", "QuantizeLinear", { "clipped", "scale", "zero" }, { "y" });
         const auto output = RunGraph(builder.Build(),
                                      {
-                                         { "x", MakeTensor(DType::kFloat32, shape, input) }
+                                         { "x", MakeTensor(core::dtype::kFloat32, shape, input) }
         },
                                      initializers);
-        ExpectTensorNear(output.at("y"), DType::kInt8, shape, expected, 0.0);
-        ExpectTensorNear(output.at("clipped"), DType::kFloat32, shape, clipped, 0.0);
+        ExpectTensorNear(output.at("y"), core::dtype::kInt8, shape, expected, 0.0);
+        ExpectTensorNear(output.at("clipped"), core::dtype::kFloat32, shape, clipped, 0.0);
     }
 }
 

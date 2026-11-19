@@ -33,7 +33,7 @@ TEST_P(OperatorGather, PreservesStorageAndLogicalIndexRank) {
     op.AddAttribute("axis", -2);
     const auto input    = MakeBytePatternTensor(test.data_dtype, shape, 19);
     auto       expected = MakeBytePatternTensor(test.data_dtype, out_shape);
-    const auto bytes    = core::SpineDTypeToBytes(test.data_dtype);
+    const auto bytes    = core::DTypeBytes(test.data_dtype);
     for (int64_t outer = 0; outer < 2; ++outer) {
         for (size_t i = 0; i < indices.size(); ++i) {
             const int64_t index = static_cast<int64_t>(indices[i]) < 0 ? indices[i] + 5 : indices[i];
@@ -53,16 +53,16 @@ TEST_P(OperatorGather, PreservesStorageAndLogicalIndexRank) {
 
 std::vector<GatherCase> GatherCases() {
     std::vector<GatherCase> cases;
-    for (auto data : { DType::kInt8, DType::kFloat16, DType::kInt32, DType::kInt64 }) {
-        for (auto index : { DType::kInt32, DType::kInt64 }) {
+    for (auto data : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kInt32, core::dtype::kInt64 }) {
+        for (auto index : { core::dtype::kInt32, core::dtype::kInt64 }) {
             cases.push_back({
                 data, index, { 2, 2 }
             });
         }
     }
-    cases.push_back({ DType::kInt64, DType::kInt64, {} });
-    cases.push_back({ DType::kFloat32, DType::kInt64, {} });
-    cases.push_back({ DType::kFloat32, DType::kInt64, { 1 } });
+    cases.push_back({ core::dtype::kInt64, core::dtype::kInt64, {} });
+    cases.push_back({ core::dtype::kFloat32, core::dtype::kInt64, {} });
+    cases.push_back({ core::dtype::kFloat32, core::dtype::kInt64, { 1 } });
     return cases;
 }
 

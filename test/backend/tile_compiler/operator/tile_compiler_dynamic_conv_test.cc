@@ -6,7 +6,7 @@
 
 namespace onnxruntime::spacemit {
 namespace {
-using DType = ::spacemit::core::SpineDType;
+using DType = DLDataType;
 
 template <typename T> std::vector<uint8_t> EncodeDynamicConvValues(const std::vector<T> & values) {
     std::vector<uint8_t> bytes(values.size() * sizeof(T));
@@ -32,12 +32,12 @@ TEST_P(TileCompilerDynamicConvTest, GroupedIntegerInputsWriteRealOutputs) {
     }
 
     SpineGraphTestBuilder builder("dynamic_conv_codegen");
-    builder.AddInput("x", { batches, height, width, ic }, DType::kInt8);
-    builder.AddInitializer("w", { oc, ic / groups, kernel, kernel }, DType::kInt8);
-    builder.AddInitializer("xs", {}, DType::kFloat32);
-    builder.AddInitializer("xz", {}, DType::kInt8);
-    builder.AddInitializer("ws", { oc }, DType::kFloat32);
-    builder.AddInitializer("wz", { oc }, DType::kInt8);
+    builder.AddInput("x", { batches, height, width, ic }, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("w", { oc, ic / groups, kernel, kernel }, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("xs", {}, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("xz", {}, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("ws", { oc }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("wz", { oc }, ::spacemit::core::dtype::kInt8);
     builder.AddTensor("x_real", { batches, height, width, ic }, dtype);
     builder.AddTensor("w_real", { oc, ic / groups, kernel, kernel }, dtype);
     builder.AddOutput("y", { batches, height, width, oc }, dtype);
@@ -55,7 +55,8 @@ TEST_P(TileCompilerDynamicConvTest, GroupedIntegerInputsWriteRealOutputs) {
         { "wz", EncodeDynamicConvValues(std::vector<int8_t>(oc, 0)) }
     };
     test_helpers::E2EModelRunner runner(
-        builder.Build(), dtype == DType::kFloat16 ? ModelPrecision::kF16 : ModelPrecision::kF32, true, 3, "", constants,
+        builder.Build(), dtype == ::spacemit::core::dtype::kFloat16 ? ModelPrecision::kF16 : ModelPrecision::kF32, true,
+        3, "", constants,
         {
             { "x", EncodeDynamicConvValues(input) }
     });
@@ -84,7 +85,7 @@ TEST_P(TileCompilerDynamicConvTest, GroupedIntegerInputsWriteRealOutputs) {
                         }
                     }
                     float expected = sum * input_scale * weight_scale;
-                    if (dtype == DType::kFloat16) {
+                    if (dtype == ::spacemit::core::dtype::kFloat16) {
                         expected = Ort::Float16_t(expected).ToFloat();
                     }
                     const auto index = ((n * height + h) * width + w) * oc + c;
@@ -97,9 +98,9 @@ TEST_P(TileCompilerDynamicConvTest, GroupedIntegerInputsWriteRealOutputs) {
 
 INSTANTIATE_TEST_SUITE_P(RealOutput,
                          TileCompilerDynamicConvTest,
-                         ::testing::Values(DType::kFloat32, DType::kFloat16),
+                         ::testing::Values(::spacemit::core::dtype::kFloat32, ::spacemit::core::dtype::kFloat16),
                          [](const ::testing::TestParamInfo<DType> & info) {
-                             return info.param == DType::kFloat32 ? "f32" : "f16";
+                             return info.param == ::spacemit::core::dtype::kFloat32 ? "f32" : "f16";
                          });
 }  // namespace
 }  // namespace onnxruntime::spacemit

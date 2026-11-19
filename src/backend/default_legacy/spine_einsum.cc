@@ -13,7 +13,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 using namespace detail;
 
@@ -61,15 +60,14 @@ void SpineEinsumOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto * lhs = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto * rhs = subgraph_executor.GetMemory(GetNode()->Input(1));
     SPINE_EXPECT(lhs != nullptr && rhs != nullptr, "Einsum {} inputs are null", GetNode()->Name());
-    SPINE_EXPECT(lhs->tensor_info.data_type == rhs->tensor_info.data_type,
-                 "Einsum {} input dtypes must match, got {} vs {}", GetNode()->Name(),
-                 ::spacemit::core::SpineDTypeToString(lhs->tensor_info.data_type),
-                 ::spacemit::core::SpineDTypeToString(rhs->tensor_info.data_type));
+    SPINE_EXPECT(lhs->tensor_info.dtype == rhs->tensor_info.dtype, "Einsum {} input dtypes must match, got {} vs {}",
+                 GetNode()->Name(), ::spacemit::core::DTypeName(lhs->tensor_info.dtype),
+                 ::spacemit::core::DTypeName(rhs->tensor_info.dtype));
 
     const auto lhs_len = RequireVectorLength(lhs->tensor_info.shape, GetNode()->Name(), "lhs");
     const auto rhs_len = RequireVectorLength(rhs->tensor_info.shape, GetNode()->Name(), "rhs");
     subgraph_executor.SetMemory(GetNode()->Output(0),
-                                OnnxTensorInfo(lhs->tensor_info.data_type, SpineDims{ lhs_len, rhs_len }), nullptr);
+                                OnnxTensorInfo(lhs->tensor_info.dtype, SpineDims{ lhs_len, rhs_len }), nullptr);
 }
 
 void SpineEinsumOperator::KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) {

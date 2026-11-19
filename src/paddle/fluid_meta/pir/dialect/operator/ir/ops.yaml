@@ -173,18 +173,6 @@
   backward: exp_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: pir::UnaryElementWiseTrait
-- op: flash_attn
-  args: (Tensor q, Tensor k, Tensor v, Tensor fixed_seed_offset, Tensor attn_mask, float dropout = 0.0,
-    bool causal = false, bool return_softmax = false, bool is_test = false, str rng_name = "")
-  output: Tensor(out), Tensor(softmax), Tensor(softmax_lse), Tensor(seed_offset)
-  optional: fixed_seed_offset, attn_mask
-  infer_meta:
-    func: FlashAttnInferMeta
-    param: [q, k, v]
-    spmd_rule: FlashAttInferSpmd
-  kernel: {func: flash_attn, data_type: q}
-  backward: flash_attn_grad
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: flatten
   args: (Tensor x, int start_axis = 1, int stop_axis = 1)
   output: Tensor(out)
@@ -201,19 +189,6 @@
   kernel: {func: flip}
   backward: flip_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
-- op: full_int_array
-  args: (int64_t[] value, DataType dtype=DataType::FLOAT32, Place place=CPUPlace())
-  output: Tensor(out)
-  infer_meta:
-    func: CreateVecShapeInferMeta
-    param: [value, dtype]
-  kernel:
-    func: full_int_array
-    param: [value, dtype]
-    data_type: dtype
-    backend: place
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  traits: paddle::dialect::ForwardOnlyTrait
 - op: full
   args: (IntArray shape, Scalar(double) value, DataType dtype=DataType::FLOAT32, Place place=CPUPlace())
   output: Tensor(out)
@@ -290,16 +265,6 @@
   kernel: {func: max}
   backward: max_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
-- op: memory_efficient_attention
-  args: (Tensor query, Tensor key, Tensor value, Tensor bias, Tensor cu_seqlens_q, Tensor cu_seqlens_k,
-    Tensor causal_diagonal, Tensor seqlen_k, Scalar max_seqlen_q, Scalar max_seqlen_k, bool causal, double
-    dropout_p, float scale, bool is_test)
-  output: Tensor(output), Tensor(logsumexp), Tensor(seed_and_offset)
-  infer_meta: {func: MemoryEfficientAttentionInferMeta}
-  kernel: {func: memory_efficient_attention, data_type: query}
-  optional: bias, cu_seqlens_q, cu_seqlens_k, causal_diagonal, seqlen_k
-  backward: memory_efficient_attention_grad
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: pow
   args: (Tensor x, Tensor y, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)
@@ -903,18 +868,12 @@
   infer_meta: {func: UnchangedInferMeta}
   kernel: {func: assign}
 - op: assign_value
-  args: (int[] shape, DataType dtype, Scalar[] values, Place place={})
+  args: (int64_t[] shape, DataType dtype, Scalar[] values, Place place={})
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: AssignValueInferMeta}
   kernel: {func: assign_value}
 - {op: feed, args: '(str name, int col=0)', output: Tensor(out), interfaces: 'paddle::dialect::InferSymbolicShapeInterface'}
-- op: qkv_unpack_mha
-  args: (Tensor x)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: qkv_unpack_mha}
 - op: reshape_
   args: (Tensor x, IntArray shape)
   output: Tensor(out)
@@ -947,19 +906,6 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: UnchangedInferMeta}
   kernel: {func: dequantize_linear}
-- op: quantized_conv2d
-  args: (Tensor x, Tensor w, Tensor bias, Tensor scale, Tensor zero_point, Tensor weight_scale, Tensor
-    weight_zero_point)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: quantized_conv2d}
-- op: quantized_matmul
-  args: (Tensor x, Tensor w, Tensor scale, Tensor zero_point, Tensor weight_scale, Tensor weight_zero_point)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: quantized_matmul}
 - op: batch_norm
   args: (Tensor x, Tensor scale, Tensor bias, Tensor mean, Tensor variance, float epsilon=1e-5, float
     momentum=0.9, bool is_test=true, bool use_global_stats=false)
@@ -1049,12 +995,6 @@
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: SwinAttentionInferMeta}
-- op: multi_head_matmul
-  args: (Tensor x, Tensor weight)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: multi_head_matmul}
 - op: rotary_embedding
   args: (Tensor x, Tensor cos, Tensor sin, int64_t num_heads=0, int64_t interleaved=0, int64_t rotary_embedding_dim=0)
   output: Tensor(out)
@@ -1083,15 +1023,3 @@
   output: Tensor(out), Tensor(scale), Tensor(zero_point)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # Three-result shape/dtype inference is implemented by InferMetaForOp.
-- op: dynamic_quantize_matmul
-  args: (Tensor x, Tensor weight)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: dynamic_quantize_matmul}
-- op: matmul_integer
-  args: (Tensor x, Tensor weight, Tensor x_scale, Tensor weight_scale)
-  output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
-  infer_meta: {func: UnchangedInferMeta}
-  kernel: {func: matmul_integer}

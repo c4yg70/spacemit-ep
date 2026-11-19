@@ -13,7 +13,6 @@ namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 namespace {
-using D                     = core::SpineDType;
 using Coord                 = sk::spe_resize_op_coordinate_mode;
 using Nearest               = ext::spe_resize2d_nearest_mode;
 constexpr int64_t kChannels = 32;
@@ -108,10 +107,10 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
     }
 
   public:
-    SpineResizeDispatch(const OperatorItem &            item,
-                        const std::vector<TensorSpec> & inputs,
-                        const TensorSpec &              output,
-                        const NativeKernelOptions &     options) :
+    SpineResizeDispatch(const OperatorItem &                 item,
+                        const std::vector<SpineTensorInfo> & inputs,
+                        const SpineTensorInfo &              output,
+                        const NativeKernelOptions &          options) :
         dtype_(output.dtype),
         arch_(options.arch) {
         ValidateDataSlots(item, 1);
@@ -128,20 +127,20 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
             "unsupported Default Resize interpolation semantics");
         const bool linear = mode == "linear", half = coordinate == "half_pixel", floor = nearest == "floor";
         source_fanout_ = Rank == 2 && !linear && !half && floor;
-        switch (dtype_) {
-            case D::kFloat32:
+        switch (core::DTypeKey(dtype_)) {
+            case core::DTypeKey(core::dtype::kFloat32):
                 function_ = SelectType<float>(linear, half, floor);
                 break;
-            case D::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 function_ = SelectType<_spe_fp16_>(linear, half, floor);
                 break;
-            case D::kInt8:
+            case core::DTypeKey(core::dtype::kInt8):
                 function_ = SelectType<int8_t>(linear, half, floor);
                 break;
             default:
                 SPINE_THROW_INVALID_ARGUMENT("unsupported Default Resize dtype");
         }
-        bytes_ = core::SpineDTypeToBytes(dtype_);
+        bytes_ = core::DTypeBytes(dtype_);
         if (source_fanout_) {
             copy_ = sk::get_spe_memcpy2d_function(arch_, 1);
             SPINE_EXPECT(copy_, "Resize input staging copy is unavailable");
@@ -151,10 +150,10 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
 
     std::string_view Name() const override { return Rank == 1 ? "resize1d" : Rank == 2 ? "resize2d" : "resize3d"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 1 && inputs[0].shape.size() == Rank + 2 && output.shape.size() == Rank + 2 &&
                          inputs[0].dtype == dtype_ && output.dtype == dtype_ && options.arch == arch_,
@@ -225,12 +224,12 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         auto       task = detail::PartitionStart(tasks_, worker_id, worker_num);
@@ -324,7 +323,7 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
 
   private:
     TensorLayout                  input_layout_, output_layout_;
-    const D                       dtype_;
+    const DLDataType              dtype_;
     const uint64_t                arch_;
     Function                      function_{ nullptr };
     sk::spe_memcpy2d_function_def copy_;
@@ -335,10 +334,10 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &            item,
-                                                      const std::vector<TensorSpec> & inputs,
-                                                      const TensorSpec &              output,
-                                                      const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &                 item,
+                                                      const std::vector<SpineTensorInfo> & inputs,
+                                                      const SpineTensorInfo &              output,
+                                                      const NativeKernelOptions &          options) {
     if (item.OpType() == "pd_op.resize1d") {
         return std::make_unique<SpineResizeDispatch<1>>(item, inputs, output, options);
     }

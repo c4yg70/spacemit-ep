@@ -10,8 +10,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
     SpineGraph & subgraph) {
     static const std::unordered_set<std::string> dynamic_q_node_set = { "Conv", "ConvTranspose", "MatMul", "Gemm" };
@@ -110,9 +108,9 @@ void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
 
             const auto weight_data_type = pre_node_1->Input(0).Type();
 
-            if (weight_data_type == SpineDType::kInt8) {
+            if (weight_data_type == core::dtype::kInt8) {
                 ;
-            } else if (weight_data_type == SpineDType::kUInt8) {
+            } else if (weight_data_type == core::dtype::kUInt8) {
                 dynamic_q_node_dype = ONNX_NAMESPACE::TensorProto_DataType_UINT8;
             } else {
                 continue;
@@ -136,9 +134,9 @@ void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
             auto dynamic_q_output_zero_point =
                 std::make_unique<SpineTensor>(dynamic_q_node->Name() + "_output_zero_point");
 
-            dynamic_q_output->SetType(SpineTensor::ConvertToSpineDType(dynamic_q_node_dype));
-            dynamic_q_output_scale->SetType(SpineDType::kFloat32);
-            dynamic_q_output_zero_point->SetType(SpineTensor::ConvertToSpineDType(dynamic_q_node_dype));
+            dynamic_q_output->SetType(SpineTensor::ConvertToDType(dynamic_q_node_dype));
+            dynamic_q_output_scale->SetType(core::dtype::kFloat32);
+            dynamic_q_output_zero_point->SetType(SpineTensor::ConvertToDType(dynamic_q_node_dype));
 
             dynamic_q_output->SetProducer(SpineNodeArg(dynamic_q_node.get(), 0, true));
             dynamic_q_output_scale->SetProducer(SpineNodeArg(dynamic_q_node.get(), 1, true));
@@ -159,7 +157,7 @@ void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
             dynamic_q_output_zero_point->AddConsumer(SpineNodeArg(dq_node.get(), 2, false));
 
             auto dq_output = std::make_unique<SpineTensor>(dq_node->Name() + "_output");
-            dq_output->SetType(SpineDType::kFloat32);
+            dq_output->SetType(core::dtype::kFloat32);
             dq_output->SetProducer(SpineNodeArg(dq_node.get(), 0, true));
             dq_node->Outputs().push_back(dq_output.get());
 
@@ -204,7 +202,7 @@ void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
             auto cast_out = std::make_unique<SpineTensor>(cast_node->Name() + "_output");
             cast_out->SetProducer(SpineNodeArg(cast_node.get(), 0, true));
             cast_node->Outputs().push_back(cast_out.get());
-            cast_out->SetType(SpineDType::kFloat16);
+            cast_out->SetType(core::dtype::kFloat16);
             node->Inputs()[matmul_input_index] = cast_out.get();
             cast_out->AddConsumer(SpineNodeArg(node, matmul_input_index, false));
 
@@ -221,7 +219,7 @@ void SpineGraphTransformer::DynamicQuantizationLeaglization(  //
 
             auto matmul_f16_out = std::make_unique<SpineTensor>(original_out->Name() + "_f16");
             matmul_f16_out->SetProducer(SpineNodeArg(node, 0, true));
-            matmul_f16_out->SetType(SpineDType::kFloat16);
+            matmul_f16_out->SetType(core::dtype::kFloat16);
             node->Outputs()[0] = matmul_f16_out.get();
 
             auto cast_node      = std::make_unique<SpineNode>();

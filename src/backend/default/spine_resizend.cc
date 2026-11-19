@@ -11,9 +11,9 @@ class Resize1DItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateResizeDispatch(*this, inputs, output, options);
     }
 };
@@ -23,9 +23,9 @@ class Resize2DItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateResizeDispatch(*this, inputs, output, options);
     }
 };
@@ -35,9 +35,9 @@ class Resize3DItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateResizeDispatch(*this, inputs, output, options);
     }
 };

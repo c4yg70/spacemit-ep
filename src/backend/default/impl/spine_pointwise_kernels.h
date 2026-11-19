@@ -22,15 +22,15 @@ using Dequantize2DFunction = decltype(&ext::scalar::spe_dequantize_2d<int8_t, fl
 
 // Resolve only during dispatch initialization. Exact artifact selectors own
 // architecture fallback; these bindings preserve each extension's typed ABI.
-Unary2DFunction       SelectUnary2D(uint64_t arch, core::SpineDType dtype, sk::spe_unary_op op);
+Unary2DFunction       SelectUnary2D(uint64_t arch, DLDataType dtype, sk::spe_unary_op op);
 UnaryInt8_2DFunction  SelectUnaryInt8_2D(uint64_t arch, sk::spe_unary_op op);
-Binary2DFunction      SelectBinary2D(uint64_t arch, core::SpineDType dtype, sk::spe_binary_op op);
+Binary2DFunction      SelectBinary2D(uint64_t arch, DLDataType dtype, sk::spe_binary_op op);
 BinaryInt8_2DFunction SelectBinaryInt8_2D(uint64_t arch, sk::spe_binary_op op);
-Cast2DFunction        SelectCast2D(uint64_t arch, core::SpineDType input, core::SpineDType output);
-core::SpineDType      QuantizeDivisionDtype(const OperatorItem & item);
-Quantize2DFunction    SelectQuantize2D(uint64_t         arch,
-                                       core::SpineDType input,
-                                       core::SpineDType output,
-                                       core::SpineDType division = core::SpineDType::kUndefined);
-Dequantize2DFunction  SelectDequantize2D(uint64_t arch, core::SpineDType input, core::SpineDType output);
+Cast2DFunction        SelectCast2D(uint64_t arch, DLDataType input, DLDataType output);
+DLDataType            QuantizeDivisionDtype(const OperatorItem & item);
+Quantize2DFunction    SelectQuantize2D(uint64_t   arch,
+                                       DLDataType input,
+                                       DLDataType output,
+                                       DLDataType division = core::dtype::kUndefined);
+Dequantize2DFunction  SelectDequantize2D(uint64_t arch, DLDataType input, DLDataType output);
 }  // namespace spacemit::operator_impl::detail

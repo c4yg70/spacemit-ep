@@ -8,12 +8,12 @@ namespace spacemit::operator_impl {
 namespace {
 class SpineSplitDispatch final : public ComputeDispatch {
   public:
-    SpineSplitDispatch(const OperatorItem &            item,
-                       const std::vector<TensorSpec> & inputs,
-                       const std::vector<TensorSpec> & outputs,
-                       const NativeKernelOptions &     options) :
+    SpineSplitDispatch(const OperatorItem &                 item,
+                       const std::vector<SpineTensorInfo> & inputs,
+                       const std::vector<SpineTensorInfo> & outputs,
+                       const NativeKernelOptions &          options) :
         dtype_(inputs.at(0).dtype),
-        bytes_(core::SpineDTypeToBytes(dtype_)),
+        bytes_(core::DTypeBytes(dtype_)),
         axis_(detail::TensorAxis(item.GetIntAttribute("axis", 0), inputs[0].shape.size())),
         kernel_(detail::SelectTensorCopy(dtype_, options.arch)),
         widths_(outputs.size()),
@@ -25,9 +25,9 @@ class SpineSplitDispatch final : public ComputeDispatch {
     std::string_view Name() const override { return "split"; }
 
     void ReDispatch(const OperatorItem &,
-                    const std::vector<TensorSpec> & inputs,
-                    const std::vector<TensorSpec> & outputs,
-                    const NativeKernelOptions &     options) override {
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const std::vector<SpineTensorInfo> & outputs,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto & shape = inputs[0].shape;
         SPINE_EXPECT(inputs[0].dtype == dtype_ && axis_ < static_cast<int64_t>(shape.size()),
@@ -59,12 +59,12 @@ class SpineSplitDispatch final : public ComputeDispatch {
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -93,17 +93,17 @@ class SpineSplitDispatch final : public ComputeDispatch {
   private:
     TensorLayout                                      input_layout_;
     std::vector<TensorLayout>                         output_layouts_;
-    core::SpineDType                                  dtype_;
+    DLDataType                                        dtype_;
     int64_t                                           bytes_, axis_, outer_{ 0 }, input_pitch_{ 0 }, workers_{ 1 };
     mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
     core::SpineDims                                   widths_, offsets_;
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateSplitDispatch(const OperatorItem &            item,
-                                                     const std::vector<TensorSpec> & inputs,
-                                                     const std::vector<TensorSpec> & outputs,
-                                                     const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSplitDispatch(const OperatorItem &                 item,
+                                                     const std::vector<SpineTensorInfo> & inputs,
+                                                     const std::vector<SpineTensorInfo> & outputs,
+                                                     const NativeKernelOptions &          options) {
     return std::make_unique<SpineSplitDispatch>(item, inputs, outputs, options);
 }
 }  // namespace spacemit::operator_impl

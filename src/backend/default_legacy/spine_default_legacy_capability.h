@@ -4,7 +4,6 @@
 #include "framework/spine_graph.h"
 
 namespace spacemit::operators {
-using core::SpineDType;
 using framework::SpineGraph;
 using framework::SpineNode;
 
@@ -101,8 +100,8 @@ inline bool IsOnnxFloat(int elem_type) {
            elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
 }
 
-inline bool IsLstmFloat(SpineDType t) {
-    return t == SpineDType::kFloat32 || t == SpineDType::kFloat16;
+inline bool IsLstmFloat(DLDataType t) {
+    return t == core::dtype::kFloat32 || t == core::dtype::kFloat16;
 }
 
 inline bool HasY(const SpineNode * node) {

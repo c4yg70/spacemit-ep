@@ -20,7 +20,6 @@ using ::onnxruntime::spacemit::SupportsQdq;
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -33,7 +32,7 @@ bool SupportsHardUnary(const SpineNode & op) {
         return false;
     }
     const auto dtype = op.Input(0).Type();
-    return dtype == SpineDType::kFloat16 || dtype == SpineDType::kFloat32;
+    return dtype == core::dtype::kFloat16 || dtype == core::dtype::kFloat32;
 }
 
 bool SupportsFloatPrimitive(const SpineNode & op, bool binary) {
@@ -41,7 +40,7 @@ bool SupportsFloatPrimitive(const SpineNode & op, bool binary) {
         return false;
     }
     const auto dtype = op.Output(0).Type();
-    if (dtype != SpineDType::kFloat16 && dtype != SpineDType::kFloat32) {
+    if (dtype != core::dtype::kFloat16 && dtype != core::dtype::kFloat32) {
         return false;
     }
     const auto output = op.Output(0).Dim();
@@ -68,7 +67,7 @@ bool SupportsFloatPrimitive(const SpineNode & op, bool binary) {
         if (shape.size() > output.size() || (!binary && shape != output)) {
             return false;
         }
-        int64_t bytes = ::spacemit::core::SpineDTypeToBytes(dtype);
+        int64_t bytes = ::spacemit::core::DTypeBytes(dtype);
         for (size_t axis = 0; axis < shape.size(); ++axis) {
             const auto dim      = shape[axis];
             const auto out_axis = output.size() - shape.size() + axis;
@@ -80,7 +79,7 @@ bool SupportsFloatPrimitive(const SpineNode & op, bool binary) {
             expected[out_axis] = std::max(expected[out_axis], dim);
         }
     }
-    int64_t bytes = ::spacemit::core::SpineDTypeToBytes(dtype);
+    int64_t bytes = ::spacemit::core::DTypeBytes(dtype);
     for (auto dim : output) {
         if (dim <= 0 || dim > std::numeric_limits<int64_t>::max() / bytes) {
             return false;
@@ -96,22 +95,22 @@ bool SupportsCast(const SpineNode & op) {
     }
     const auto in_dtype  = op.Input(0).Type();
     const auto out_dtype = op.Output(0).Type();
-    switch (in_dtype) {
-        case SpineDType::kFloat32:
-            return out_dtype == SpineDType::kFloat16 || out_dtype == SpineDType::kInt32 ||
-                   out_dtype == SpineDType::kInt64;
-        case SpineDType::kFloat16:
-            return out_dtype == SpineDType::kFloat32 || out_dtype == SpineDType::kInt32 ||
-                   out_dtype == SpineDType::kInt64;
-        case SpineDType::kUInt8:
-            return out_dtype == SpineDType::kFloat32 || out_dtype == SpineDType::kInt32 ||
-                   out_dtype == SpineDType::kInt64;
-        case SpineDType::kInt32:
-            return out_dtype == SpineDType::kFloat32 || out_dtype == SpineDType::kInt64 ||
-                   out_dtype == SpineDType::kUInt8;
-        case SpineDType::kInt64:
-            return out_dtype == SpineDType::kFloat32 || out_dtype == SpineDType::kFloat16 ||
-                   out_dtype == SpineDType::kInt32 || out_dtype == SpineDType::kUInt8;
+    switch (core::DTypeKey(in_dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+            return out_dtype == core::dtype::kFloat16 || out_dtype == core::dtype::kInt32 ||
+                   out_dtype == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kFloat16):
+            return out_dtype == core::dtype::kFloat32 || out_dtype == core::dtype::kInt32 ||
+                   out_dtype == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kUInt8):
+            return out_dtype == core::dtype::kFloat32 || out_dtype == core::dtype::kInt32 ||
+                   out_dtype == core::dtype::kInt64;
+        case core::DTypeKey(core::dtype::kInt32):
+            return out_dtype == core::dtype::kFloat32 || out_dtype == core::dtype::kInt64 ||
+                   out_dtype == core::dtype::kUInt8;
+        case core::DTypeKey(core::dtype::kInt64):
+            return out_dtype == core::dtype::kFloat32 || out_dtype == core::dtype::kFloat16 ||
+                   out_dtype == core::dtype::kInt32 || out_dtype == core::dtype::kUInt8;
         default:
             return false;
     }
@@ -119,12 +118,12 @@ bool SupportsCast(const SpineNode & op) {
 
 bool SupportsResize(const SpineNode & op) {
     if (op.InputCount() != 3 || op.OutputCount() != 1 || !op.InputPtr(0) || !op.InputPtr(2) || !op.OutputPtr(0) ||
-        !op.Input(2).IsConstant() || op.Input(2).Type() != SpineDType::kFloat32 ||
+        !op.Input(2).IsConstant() || op.Input(2).Type() != core::dtype::kFloat32 ||
         op.Input(2).Dim() != SpineDims{ 4 }) {
         return false;
     }
     const auto dtype = op.Input(0).Type();
-    if ((dtype != SpineDType::kFloat32 && dtype != SpineDType::kFloat16) || op.Output(0).Type() != dtype) {
+    if ((dtype != core::dtype::kFloat32 && dtype != core::dtype::kFloat16) || op.Output(0).Type() != dtype) {
         return false;
     }
     const auto & in  = op.Input(0).Dim();
@@ -187,7 +186,7 @@ bool SupportsSlice(const SpineNode & op) {
             continue;
         }
         if (!op.InputPtr(i) || !op.Input(i).IsConstant() || op.Input(i).Dim().size() != 1 ||
-            (op.Input(i).Type() != SpineDType::kInt64 && op.Input(i).Type() != SpineDType::kInt32) ||
+            (op.Input(i).Type() != core::dtype::kInt64 && op.Input(i).Type() != core::dtype::kInt32) ||
             op.Input(i).Dim() != op.Input(1).Dim()) {
             return false;
         }

@@ -53,6 +53,9 @@
 // cannot perturb the region's own scratch budget.
 #include "contrib_ops/permute_expand_single_axis.h"
 
+#include "contrib_ops/tensor_layout.h"
+#include "contrib_ops/whole_operator_workspace.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -72,8 +75,6 @@
 #include "core/cpu_utils.h"
 
 namespace mlir::speir::speoperator {
-using ::spacemit::core::SpineDType;
-using ::spacemit::core::SpineMemref;
 
 namespace {
 
@@ -103,99 +104,38 @@ const sk::spe_permute_function_def & PermuteKernel() {
     return kernel;
 }
 
-// Bound the absolute byte span without constructing unvalidated pointers.
-bool ValidDescriptor(const SpineMemref & value, bool output) {
-    if (value.rank != 4 || value.reserved != 0 || value.base == nullptr || value.shape == nullptr ||
-        value.strides == nullptr) {
+bool ReadFeatureView(const DLTensor & tensor, bool live, bool output, int64_t (&pitches)[4], DLTensor & view) {
+    if (tensor.ndim != 4 || tensor.dtype != ::spacemit::core::dtype::kInt8 || bool(tensor.data) != live ||
+        !tensor_detail::ReadByteStrides(tensor, pitches, output)) {
         return false;
     }
-    if (value.dtype != SpineDType::kInt8) {
-        return false;
-    }
-    uint64_t   span  = 1;
-    const auto limit = static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max());
-    for (int64_t axis = 0; axis < 4; ++axis) {
-        if (value.shape[axis] <= 0) {
-            return false;
-        }
-        if (output && value.shape[axis] > 1 && value.strides[axis] == 0) {
-            return false;
-        }
-        const auto stride = value.strides[axis] < 0 ? uint64_t{ 0 } - static_cast<uint64_t>(value.strides[axis]) :
-                                                      static_cast<uint64_t>(value.strides[axis]);
-        const auto count  = static_cast<uint64_t>(value.shape[axis] - 1);
-        if (count > 0 && stride > (limit - span) / count) {
-            return false;
-        }
-        span += count * stride;
-    }
+    // Int8 uses one byte per element, including the pitches passed to SPE.
+    view         = tensor;
+    view.strides = pitches;
     return true;
 }
 
-// The Prepare-time descriptor contract. Geometry, rank, dtype and the innermost
-// stride must match the live contract exactly, and base must be ABSENT: Prepare
-// runs before the region's storage exists and its generated caller has no storage
-// expression in scope, so a non-null base there means the caller and the operator
-// disagree about which entry point they are in. Byte spans are checked in Forward
-// only -- they bound real storage, which Prepare has none of.
-bool ValidPrepareDescriptor(const SpineMemref & value) {
-    if (value.base != nullptr || value.reserved != 0 || value.shape == nullptr || value.strides == nullptr) {
-        return false;
-    }
-    if (value.rank != 4 || value.dtype != SpineDType::kInt8) {
-        return false;
-    }
-    for (int64_t axis = 0; axis < 4; ++axis) {
-        if (value.shape[axis] <= 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// The Prepare-time counterpart of ValidFillDescriptor: same relaxed rank contract,
-// but base must be absent for the same reason as ValidPrepareDescriptor.
-bool ValidPrepareFillDescriptor(const SpineMemref & value) {
-    if (value.base != nullptr || value.reserved != 0 || value.dtype != SpineDType::kInt8 || value.rank < 0) {
-        return false;
-    }
-    if (value.rank > 0 && value.shape == nullptr) {
+// The kernel reads only the first element of either a scalar or a tensor.
+bool ValidFillDescriptor(const DLTensor & value, bool live) {
+    if (!::spacemit::core::IsHostTensor(value) || bool(value.data) != live ||
+        value.dtype != ::spacemit::core::dtype::kInt8 || value.ndim < 0 || (value.ndim && !value.shape)) {
         return false;
     }
     int64_t elements = 1;
-    for (int64_t axis = 0; axis < value.rank; ++axis) {
-        if (value.shape[axis] <= 0) {
+    for (int32_t axis = 0; axis < value.ndim; ++axis) {
+        if (value.shape[axis] <= 0 || elements > INT64_MAX / value.shape[axis]) {
             return false;
         }
         elements *= value.shape[axis];
     }
-    return elements >= 1;
-}
-
-// The fill value is a scalar or a short vector, not a feature: only its first
-// element is read, so it needs no rank contract beyond "has at least one
-// element". A rank-zero descriptor carries no shape at all.
-bool ValidFillDescriptor(const SpineMemref & value) {
-    if (value.reserved != 0 || value.base == nullptr || value.dtype != SpineDType::kInt8 || value.rank < 0) {
-        return false;
-    }
-    if (value.rank > 0 && value.shape == nullptr) {
-        return false;
-    }
-    int64_t elements = 1;
-    for (int64_t axis = 0; axis < value.rank; ++axis) {
-        if (value.shape[axis] <= 0) {
-            return false;
-        }
-        elements *= value.shape[axis];
-    }
-    return elements >= 1;
+    return true;
 }
 
 struct Geometry {
     int64_t n{ 0 }, c{ 0 }, h{ 0 }, w{ 0 };  // input, NCHW
     int64_t oh{ 0 }, ow{ 0 }, ca{ 0 };       // output, NHWC
     int64_t pad_h{ 0 }, pad_left{ 0 };
+    int64_t in_strides[4]{}, out_strides[4]{};
 };
 
 // Returns nullptr on success, or a diagnostic. Prepare is the only caller: it
@@ -204,7 +144,7 @@ struct Geometry {
 // consumes that geometry through MatchesPreparedGeometry instead of deriving it
 // again, so the region's shapes are validated once per compile, not once per
 // launch per worker.
-const char * DeriveGeometry(const SpineMemref & in, const SpineMemref & out, Geometry * geometry) {
+const char * DeriveGeometry(const DLTensor & in, const DLTensor & out, Geometry * geometry) {
     Geometry g;
     g.n  = in.shape[0];
     g.c  = in.shape[1];
@@ -239,6 +179,8 @@ const char * DeriveGeometry(const SpineMemref & in, const SpineMemref & out, Geo
     if (in.strides[3] != 1 || out.strides[3] != 1) {
         return "the feature and result channel-last axis must be contiguous";
     }
+    std::copy_n(in.strides, 4, g.in_strides);
+    std::copy_n(out.strides, 4, g.out_strides);
     *geometry = g;
     return nullptr;
 }
@@ -263,9 +205,8 @@ constexpr int64_t kPermuteExpandContextVersion = 1;
 // this Forward does not understand, must not run. Forward validates the marker
 // before it reads anything else, so a stale or foreign context cannot be used.
 bool UsableContext(const void * operator_ctx) {
-    const auto * context = static_cast<const PermuteExpandContext *>(operator_ctx);
-    return context != nullptr && context->version == kPermuteExpandContextVersion && context->fill_n != nullptr &&
-           context->permute != nullptr;
+    const auto & context = static_cast<const workspace_detail::Site<PermuteExpandContext> *>(operator_ctx)->context;
+    return context.version == kPermuteExpandContextVersion && context.fill_n && context.permute;
 }
 
 #if defined(__riscv_v)
@@ -310,7 +251,7 @@ void ExpandRow(const uint8_t * const * planes, uint8_t * dst, int64_t width, int
 // Whether a row can take the word form: a four-byte channel alignment and a
 // pixel-contiguous result. `in.strides[3] == 1` is already a Prepare-time
 // requirement, which is what lets a whole plane row be read as a byte vector.
-bool WordFormAvailable(const Geometry & g, const SpineMemref & out) {
+bool WordFormAvailable(const Geometry & g, const DLTensor & out) {
     return g.ca == 4 && out.strides[2] == 4;
 }
 
@@ -320,15 +261,15 @@ bool WordFormAvailable(const Geometry & g, const SpineMemref & out) {
 // One worker's rows, each written EXACTLY ONCE. The padded row is three
 // contiguous runs when pixels are compact. Pitched pixels use their actual
 // byte mapping for the same logical padding and interior lanes.
-void Run(const SpineMemref &          in,
-         const SpineMemref &          out,
+void Run(const DLTensor &             in,
+         const DLTensor &             out,
          int8_t                       fill,
          const Geometry &             g,
          const PermuteExpandContext & context,
          int64_t                      begin,
          int64_t                      end) {
-    auto *       src     = static_cast<uint8_t *>(in.base);
-    auto *       dst     = static_cast<uint8_t *>(out.base);
+    auto *       src     = static_cast<uint8_t *>(in.data);
+    auto *       dst     = static_cast<uint8_t *>(out.data);
     const auto & fill_n  = *context.fill_n;
     const auto & permute = *context.permute;
 #if defined(__riscv_v)
@@ -384,31 +325,33 @@ void Run(const SpineMemref &          in,
 
 // The cached geometry is only meaningful for the descriptors it was derived from;
 // this is the check that keeps that a guarantee rather than an assumption.
-bool MatchesPreparedGeometry(const SpineMemref & in, const SpineMemref & out, const Geometry & g) {
+bool MatchesPreparedGeometry(const DLTensor & in, const DLTensor & out, const Geometry & g) {
     return in.shape[0] == g.n && in.shape[1] == g.c && in.shape[2] == g.h && in.shape[3] == g.w &&
-           out.shape[1] == g.oh && out.shape[2] == g.ow && out.shape[3] == g.ca && in.strides[3] == 1 &&
-           out.strides[3] == 1;
+           out.shape[0] == g.n && out.shape[1] == g.oh && out.shape[2] == g.ow && out.shape[3] == g.ca &&
+           std::equal(in.strides, in.strides + 4, g.in_strides) &&
+           std::equal(out.strides, out.strides + 4, g.out_strides);
 }
 
-void Worker(SpineMemref *                inputs,
+void Worker(const DLTensor *             inputs,
             int64_t                      input_size,
-            SpineMemref *                outputs,
+            const DLTensor *             outputs,
             int64_t                      output_size,
             const PermuteExpandContext & context,
             int64_t                      worker_id,
             int64_t                      worker_count) {
-    if (input_size != 2 || output_size != 1) {
+    if (!inputs || !outputs || input_size != 2 || output_size != 1) {
         Fail("the operator takes the feature and the fill value and returns one tensor");
     }
     if (worker_count <= 0 || worker_id < 0 || worker_id >= worker_count) {
         Fail("invalid worker identity");
     }
-    const auto & in  = inputs[0];
-    const auto & out = outputs[0];
-    if (!ValidDescriptor(in, false) || !ValidDescriptor(out, true)) {
+    DLTensor in{}, out{};
+    int64_t  in_pitches[4]{}, out_pitches[4]{};
+    if (!ReadFeatureView(inputs[0], true, false, in_pitches, in) ||
+        !ReadFeatureView(outputs[0], true, true, out_pitches, out)) {
         Fail("invalid feature or result descriptor");
     }
-    if (!ValidFillDescriptor(inputs[1])) {
+    if (!ValidFillDescriptor(inputs[1], true)) {
         Fail("invalid fill-value descriptor");
     }
     // The live views must agree with the geometry the site was prepared with. Both
@@ -422,7 +365,7 @@ void Worker(SpineMemref *                inputs,
     const Geometry & g = context.geometry;
 
     int8_t fill = 0;
-    std::memcpy(&fill, inputs[1].base, sizeof(fill));
+    std::memcpy(&fill, inputs[1].data, sizeof(fill));
 
     const int64_t total     = g.n * g.oh;
     const int64_t quotient  = total / worker_count;
@@ -442,9 +385,9 @@ void Worker(SpineMemref *                inputs,
 // at the next generation boundary.
 int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
                                        int64_t                       site,
-                                       const SpineMemref *           inputs,
+                                       const DLTensor *              inputs,
                                        int64_t                       input_size,
-                                       const SpineMemref *           outputs,
+                                       const DLTensor *              outputs,
                                        int64_t                       output_size,
                                        const char *                  attributes) {
     // The ABI hands every whole operator its serialized attributes; this one is
@@ -459,21 +402,15 @@ int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
     if (inputs == nullptr || outputs == nullptr || input_size != 2 || output_size != 1) {
         return -1;
     }
-    if (!ValidPrepareDescriptor(inputs[0]) || !ValidPrepareDescriptor(outputs[0]) ||
-        !ValidPrepareFillDescriptor(inputs[1])) {
+    DLTensor in{}, out{};
+    int64_t  in_pitches[4]{}, out_pitches[4]{};
+    if (!ReadFeatureView(inputs[0], false, false, in_pitches, in) ||
+        !ReadFeatureView(outputs[0], false, true, out_pitches, out) || !ValidFillDescriptor(inputs[1], false)) {
         std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: invalid metadata-only descriptor\n");
         return -1;
     }
-    auto ** slot = &rt_ctx->contrib_operator_ctx[site];
-    if (*slot == nullptr) {
-        void * cell = rt_ctx->alloc_fn(rt_ctx->executor_handle, sizeof(PermuteExpandContext), 0);
-        if (cell == nullptr) {
-            return -2;
-        }
-        *slot = cell;
-    }
     Geometry derived{};
-    if (const char * reason = DeriveGeometry(inputs[0], outputs[0], &derived)) {
+    if (const char * reason = DeriveGeometry(in, out, &derived)) {
         std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: %s\n", reason);
         return -1;
     }
@@ -481,12 +418,8 @@ int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
         std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: one-byte kernels are unavailable on this target\n");
         return -1;
     }
-    auto * context    = static_cast<PermuteExpandContext *>(*slot);
-    context->version  = kPermuteExpandContextVersion;
-    context->geometry = derived;
-    context->fill_n   = &FillKernel();
-    context->permute  = &PermuteKernel();
-    return 0;
+    const PermuteExpandContext context{ kPermuteExpandContextVersion, derived, &FillKernel(), &PermuteKernel() };
+    return workspace_detail::Prepare(rt_ctx, site, context, 0);
 }
 
 // Six-argument whole-operator ABI: (ctx, operator_ctx, inputs, input_count,
@@ -494,15 +427,16 @@ int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
 // output-row partition, reads its prepared context and allocates nothing.
 void PermuteExpandSingleAxisForward(spert::Context * ctx,
                                     void *           operator_ctx,
-                                    SpineMemref *    inputs,
+                                    const DLTensor * inputs,
                                     int64_t          input_size,
-                                    SpineMemref *    outputs,
+                                    const DLTensor * outputs,
                                     int64_t          output_size) {
-    if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || !UsableContext(operator_ctx)) {
+    if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || !operator_ctx ||
+        !UsableContext(operator_ctx)) {
         Fail("a real Spert Context, a prepared site context and a one-dimensional worker grid are required");
     }
-    Worker(inputs, input_size, outputs, output_size, *static_cast<const PermuteExpandContext *>(operator_ctx),
-           ctx->program_id(0), ctx->grid_dim(0));
+    const auto & site = *static_cast<const workspace_detail::Site<PermuteExpandContext> *>(operator_ctx);
+    Worker(inputs, input_size, outputs, output_size, site.context, ctx->program_id(0), ctx->grid_dim(0));
 }
 
 }  // namespace mlir::speir::speoperator

@@ -10,8 +10,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 void SpineShapeOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto node_type = GetNode()->OpType();
 
@@ -31,7 +29,7 @@ void SpineShapeOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exec
 void SpineShapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto in_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto input_dims  = in_memory->tensor_info.shape;
-    auto output_type = SpineDType::kInt64;
+    auto output_type = core::dtype::kInt64;
 
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, { input_dims.size() }), nullptr);
     output_tensors_[0].tensor = subgraph_executor.GetMemory(GetNode()->Output(0));

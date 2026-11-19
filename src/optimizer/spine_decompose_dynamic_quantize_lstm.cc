@@ -10,8 +10,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 SpineTensor * ExistingInput(SpineNode * node, int index) {
@@ -81,7 +79,7 @@ void SpineGraphTransformer::DecomposeDynamicQuantizeLSTM(SpineGraph & subgraph) 
         w_zp->AddConsumer(SpineNodeArg(dequant_w.get(), 2, false));
 
         auto w_f32 = std::make_unique<SpineTensor>(dequant_w->Name() + "_output");
-        w_f32->SetType(SpineDType::kFloat32);
+        w_f32->SetType(core::dtype::kFloat32);
         dequant_w->Outputs().push_back(w_f32.get());
         w_f32->SetProducer(SpineNodeArg(dequant_w.get(), 0, true));
 
@@ -94,7 +92,7 @@ void SpineGraphTransformer::DecomposeDynamicQuantizeLSTM(SpineGraph & subgraph) 
         w_f32->AddConsumer(SpineNodeArg(transpose_w.get(), 0, false));
 
         auto w_onnx = std::make_unique<SpineTensor>(transpose_w->Name() + "_output");
-        w_onnx->SetType(SpineDType::kFloat32);
+        w_onnx->SetType(core::dtype::kFloat32);
         transpose_w->Outputs().push_back(w_onnx.get());
         w_onnx->SetProducer(SpineNodeArg(transpose_w.get(), 0, true));
 
@@ -115,7 +113,7 @@ void SpineGraphTransformer::DecomposeDynamicQuantizeLSTM(SpineGraph & subgraph) 
         r_zp->AddConsumer(SpineNodeArg(dequant_r.get(), 2, false));
 
         auto r_f32 = std::make_unique<SpineTensor>(dequant_r->Name() + "_output");
-        r_f32->SetType(SpineDType::kFloat32);
+        r_f32->SetType(core::dtype::kFloat32);
         dequant_r->Outputs().push_back(r_f32.get());
         r_f32->SetProducer(SpineNodeArg(dequant_r.get(), 0, true));
 
@@ -128,7 +126,7 @@ void SpineGraphTransformer::DecomposeDynamicQuantizeLSTM(SpineGraph & subgraph) 
         r_f32->AddConsumer(SpineNodeArg(transpose_r.get(), 0, false));
 
         auto r_onnx = std::make_unique<SpineTensor>(transpose_r->Name() + "_output");
-        r_onnx->SetType(SpineDType::kFloat32);
+        r_onnx->SetType(core::dtype::kFloat32);
         transpose_r->Outputs().push_back(r_onnx.get());
         r_onnx->SetProducer(SpineNodeArg(transpose_r.get(), 0, true));
 

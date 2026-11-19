@@ -12,7 +12,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace {
 
@@ -75,14 +74,14 @@ void SpineCompareOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
     auto x_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     auto y_memory = subgraph_executor.GetMemory(GetNode()->Input(1));
 
-    if (x_memory->tensor_info.data_type != y_memory->tensor_info.data_type) {
+    if (x_memory->tensor_info.dtype != y_memory->tensor_info.dtype) {
         throw std::invalid_argument("compare operator " + GetNode()->Name() + " x/y dtype mismatch");
     }
 
     auto output_dims = InferOutputShape(GetNode(), input_tensors_[0].tensor->tensor_info.shape,
                                         input_tensors_[1].tensor->tensor_info.shape, x_expand_dims_, y_expand_dims_);
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(SpineDType::kUInt8, output_dims), nullptr);
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(core::dtype::kUInt8, output_dims), nullptr);
 
     output_tensors_[0].tensor = subgraph_executor.GetMemory(GetNode()->Output(0));
 }

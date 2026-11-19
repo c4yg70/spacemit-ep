@@ -10,9 +10,9 @@ class DynamicQuantizeItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const std::vector<TensorSpec> & output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const std::vector<SpineTensorInfo> & output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateDynamicQuantizeDispatch(*this, inputs, output, options);
     }
 };

@@ -10,14 +10,13 @@ namespace spacemit::operators {
 using ::spacemit::operators::OnnxTensorData;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 SpineDims ReadInt64ShapeTensor(OnnxTensorData * tensor, const std::string & name) {
     SPINE_EXPECT(tensor != nullptr, "{} tensor is null", name);
     SPINE_EXPECT(tensor->IsConstant(), "{} tensor must be constant", name);
-    SPINE_EXPECT(tensor->tensor_info.data_type == SpineDType::kInt64, "{} tensor must be int64", name);
+    SPINE_EXPECT(tensor->tensor_info.dtype == core::dtype::kInt64, "{} tensor must be int64", name);
 
-    const int64_t numel = tensor->tensor_info.numel;
+    const int64_t numel = tensor->tensor_info.ElementCount();
     SPINE_EXPECT(numel >= 0, "{} tensor numel must be non-negative, got {}", name, numel);
     SPINE_EXPECT(
         static_cast<uint64_t>(numel) <= static_cast<uint64_t>(std::numeric_limits<SpineDims::size_type>::max()),

@@ -13,26 +13,25 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
 namespace {
 
-template <typename T> inline SpineDType GetDType() {
+template <typename T> inline DLDataType GetDType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     }
     if constexpr (std::is_same_v<T, int8_t>) {
-        return SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     }
     if constexpr (std::is_same_v<T, uint8_t>) {
-        return SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     }
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     }
-    return SpineDType::kUndefined;
+    return ::spacemit::core::dtype::kUndefined;
 }
 
 // 计算多个shape广播后的输出形状
@@ -316,14 +315,14 @@ template <typename T> class SpineWhereOpTester : public SpineOptester {
         const int64_t x_numel    = ShapeSize(x_shape_);
         const int64_t y_numel    = ShapeSize(y_shape_);
         const size_t  cond_bytes = (size_t) cond_numel * sizeof(bool);
-        const size_t  x_bytes    = (size_t) x_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
-        const size_t  y_bytes    = (size_t) y_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
+        const size_t  x_bytes    = (size_t) x_numel * ::spacemit::core::DTypeBytes(dtype);
+        const size_t  y_bytes    = (size_t) y_numel * ::spacemit::core::DTypeBytes(dtype);
 
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
 
         input_data["condition"] = ::spacemit::framework::OnnxTensorData(
-            ::spacemit::framework::OnnxTensorInfo(SpineDType::kUInt8, cond_shape_), nullptr);
+            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kUInt8, cond_shape_), nullptr);
         input_data["condition"].SetBufferRaw((void *) Cond_.data_.get(), cond_bytes);
 
         input_data["x"] =
@@ -343,7 +342,7 @@ template <typename T> class SpineWhereOpTester : public SpineOptester {
         const T * out_ptr = out.GetBuffer<T>();
         const T * ref_ptr = Out_ref_.data_.get();
 
-        const int64_t out_size = out.tensor_info.numel;
+        const int64_t out_size = out.tensor_info.ElementCount();
         const int64_t ref_size = ShapeSize(Out_ref_.shape_);
 
         CheckOutput<T>(out_ptr, ref_ptr, out_size, ref_size, 0, 0);

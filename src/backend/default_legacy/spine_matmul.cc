@@ -52,7 +52,7 @@ void SpineMatMulOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     auto node_type    = GetNode()->OpType();
     auto input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
 
-    auto output_type = input_memory->tensor_info.data_type;
+    auto output_type = input_memory->tensor_info.dtype;
 
     auto & input_shape  = input_tensors_[0].tensor->tensor_info.shape;
     auto & weight_shape = input_tensors_[1].tensor->tensor_info.shape;

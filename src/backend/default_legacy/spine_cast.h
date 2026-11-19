@@ -10,8 +10,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::framework::SpineNode;
 
-using ::spacemit::core::SpineDType;
-
 class SpineCastOperator : public SpineOperator {
   public:
     SPINE_OPERATOR_CLS_DECL explicit SpineCastOperator(SpineDefaultLegacyGraphExecutor & subgraph_executor,
@@ -27,7 +25,7 @@ class SpineCastOperator : public SpineOperator {
     void KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) override;
 
   private:
-    SpineDType dst_type_ = SpineDType::kUndefined;
+    DLDataType dst_type_ = core::dtype::kUndefined;
 };
 
 }  // namespace spacemit::operators

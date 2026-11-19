@@ -65,7 +65,7 @@ void SpineBatchNormOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgrap
         dst_dims[i] = input_shape[i];
     }
 
-    auto output_type = input_memory->tensor_info.data_type;
+    auto output_type = input_memory->tensor_info.dtype;
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, dst_dims), nullptr);
 }
 

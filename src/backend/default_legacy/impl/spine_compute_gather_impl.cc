@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGatherImpl::operator()(SpineComputeContext *       context,
                                  SpineOperatorPackedTensor * input_tensors,
                                  int64_t                     input_tensor_size,
@@ -30,7 +28,7 @@ void SpineGatherImpl::operator()(SpineComputeContext *       context,
     auto * input_data_raw  = input_tensor->GetBuffer<int8_t>();
     auto * output_data_raw = output_tensor->GetBuffer<int8_t>();
     auto * indices_data    = input_indices->GetBuffer<int64_t>();
-    auto   numel           = input_indices->tensor_info.numel;
+    auto   numel           = input_indices->tensor_info.ElementCount();
 
     auto size_to_axis   = format_input_dims[0];
     auto size_axis      = format_input_dims[1];
@@ -77,8 +75,8 @@ void SpineGatherImpl::operator()(SpineComputeContext *       context,
 void SpineGatherImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * input_memory    = operator_impl->GetInputTensor(0).tensor;
     auto & input_shape     = input_memory->tensor_info.shape;
-    auto   input_type      = input_memory->tensor_info.data_type;
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(input_type);
+    auto   input_type      = input_memory->tensor_info.dtype;
+    input_output_byte_size = ::spacemit::core::DTypeBytes(input_type);
 
     auto * gather_op = static_cast<SpineGatherOperator *>(operator_impl);
     format_axis      = gather_op->Axis();
@@ -87,7 +85,7 @@ void SpineGatherImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_execut
 
 void SpineGatherImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto & input_shape = operator_impl->GetInputTensor(0).tensor->tensor_info.shape;
-    auto   numel       = operator_impl->GetInputTensor(1).tensor->tensor_info.numel;
+    auto   numel       = operator_impl->GetInputTensor(1).tensor->tensor_info.ElementCount();
 
     format_input_dims[0] = ::spacemit::core::ShapeSize(input_shape.begin(), input_shape.begin() + format_axis);
     format_input_dims[1] = input_shape[format_axis];

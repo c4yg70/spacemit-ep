@@ -5,13 +5,17 @@ Commands and removed environment switches recorded below are historical evidence
 for those measurements. Historical DefaultImpl measurements refer to the
 implementation now selected by `default_legacy`; use that value or `tile_compiler`
 explicitly when reproducing those comparisons.
+New comparisons use `default` and `tile_compiler` and record the selected
+backend with each result.
 
 
 This catalog records whole-model AOT coverage, reproducible artifacts and K3
 DefaultImpl/EPC measurements. Compilation, execution, numerical validation and
 performance are separate statuses. Publishing a bundle does not certify its
 numerical accuracy. Only the exact model hash, precision and worker grid listed
-here are covered.
+here are covered. Bundles recorded for earlier formats require recompilation
+with the current schema-version-1 compiler before loading them in the current
+runtime.
 
 ## Unified classification layout: 2026-11-18
 

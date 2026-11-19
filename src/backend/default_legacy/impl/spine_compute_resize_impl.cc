@@ -11,8 +11,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {}  // namespace
 
 void SpineResizeImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
@@ -21,10 +19,10 @@ void SpineResizeImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_execut
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
 
     auto * output_memory = output_tensor_pkg.tensor;
-    auto   output_type   = output_memory->tensor_info.data_type;
+    auto   output_type   = output_memory->tensor_info.dtype;
     auto & output_dims   = operator_impl->GetOutputTensor(0).tensor->tensor_info.shape;
 
-    input_output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    input_output_byte_size = ::spacemit::core::DTypeBytes(output_type);
 
     image_rank = output_dims.size() - 2;
 
@@ -46,24 +44,24 @@ void SpineResizeImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_execut
     }
 
     if (resize_mode == ResizeMode::NN) {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_nearest_nc_function(
                 core_info_u64, typeid(float), kernel_coordinate_mode, image_rank);
-        } else if (output_type == SpineDType::kInt8) {
+        } else if (output_type == core::dtype::kInt8) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_nearest_nc_function(
                 core_info_u64, typeid(int8_t), kernel_coordinate_mode, image_rank);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_nearest_nc_function(
                 core_info_u64, typeid(_spe_fp16_), kernel_coordinate_mode, image_rank);
         }
     } else if (resize_mode == ResizeMode::LINEAR) {
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_linear_nc_function(
                 core_info_u64, typeid(float), kernel_coordinate_mode, image_rank);
-        } else if (output_type == SpineDType::kFloat16) {
+        } else if (output_type == core::dtype::kFloat16) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_linear_nc_function(
                 core_info_u64, typeid(_spe_fp16_), kernel_coordinate_mode, image_rank);
-        } else if (output_type == SpineDType::kInt8) {
+        } else if (output_type == core::dtype::kInt8) {
             kernel_function = mlir::speir::spekernel::get_spe_resize_linear_nc_function(
                 core_info_u64, typeid(int8_t), kernel_coordinate_mode, image_rank);
         }

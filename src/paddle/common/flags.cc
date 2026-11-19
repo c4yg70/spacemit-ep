@@ -1859,19 +1859,6 @@ PHI_DEFINE_EXPORTED_bool(logging_pir_py_code_dump_symbolic_dims,
  */
 PHI_DEFINE_EXPORTED_bool(enable_ap, false, "whether enable abstract pass.");
 
-/**
- * Enable Classic fused_gemm_epilogue when Abstract Pass is enabled.
- * Name: ap_enable_classic_gemm_epilogue
- * Since Version: 3.0.0
- * Value Range: bool, default=false
- * Example:
- * Note: If True, classic fused_gemm_epilogue will be enabled.
- */
-PHI_DEFINE_EXPORTED_bool(ap_enable_classic_gemm_epilogue,
-                         false,
-                         "whether enable classic fused_gemm_epilogue when "
-                         "abstract pass is enabled.");
-
 PHI_DEFINE_EXPORTED_bool(
     pir_interpreter_record_stream_for_gc_cache,
     false,
@@ -2369,24 +2356,6 @@ PHI_DEFINE_EXPORTED_bool(offload_inplace_tensor,
 PHI_DEFINE_EXPORTED_bool(print_offload_info,
                          false,
                          "Whether to print the offload information.");
-
-#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
-/**
- * FlashAttention related FLAG
- * Name: FLAGS_flash_attn_version
- * Value Range: int32, default=2
- * Example:
- * Note: Specify the version of FlashAttention to use, options are 2 or 3.
- *        Version 2 requires Ampere architecture or higher,
- *        while version 3 requires Hopper architecture.
- */
-PHI_DEFINE_EXPORTED_int32(
-    flash_attn_version,
-    2,
-    "Specify the version of FlashAttention to use, options are 2 or 3. "
-    "Version 2 requires Ampere architecture or higher, "
-    "while version 3 requires Hopper architecture.");
-#endif
 
 /**
  * Operator related FLAG

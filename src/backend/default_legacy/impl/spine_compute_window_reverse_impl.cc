@@ -15,8 +15,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineWindowReverseImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                       SpineOperator *                   operator_impl) {
     auto & input_tensor  = operator_impl->GetInputTensor(0);
@@ -24,8 +22,8 @@ void SpineWindowReverseImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph
 
     input_shape_            = input_tensor.tensor->tensor_info.shape;
     output_shape_           = output_tensor.tensor->tensor_info.shape;
-    numel_                  = output_tensor.tensor->tensor_info.numel;
-    element_size_           = ::spacemit::core::SpineDTypeToBytes(input_tensor.tensor->tensor_info.data_type);
+    numel_                  = output_tensor.tensor->tensor_info.ElementCount();
+    element_size_           = ::spacemit::core::DTypeBytes(input_tensor.tensor->tensor_info.dtype);
     auto * reverse_op       = static_cast<SpineWindowReverseOperator *>(operator_impl);
     shape_before_transpose_ = MaterializeWindowShape(input_shape_, reverse_op->GetShapeBeforeTranspose());
 
@@ -59,8 +57,8 @@ void SpineWindowReverseImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgra
 
     input_shape_            = input_tensor.tensor->tensor_info.shape;
     output_shape_           = output_tensor.tensor->tensor_info.shape;
-    numel_                  = output_tensor.tensor->tensor_info.numel;
-    element_size_           = ::spacemit::core::SpineDTypeToBytes(input_tensor.tensor->tensor_info.data_type);
+    numel_                  = output_tensor.tensor->tensor_info.ElementCount();
+    element_size_           = ::spacemit::core::DTypeBytes(input_tensor.tensor->tensor_info.dtype);
     auto * reverse_op       = static_cast<SpineWindowReverseOperator *>(operator_impl);
     shape_before_transpose_ = MaterializeWindowShape(input_shape_, reverse_op->GetShapeBeforeTranspose());
     SPINE_EXPECT(output_shape_.size() == 3, "WindowReverse expects output rank 3, got {}", output_shape_.size());
@@ -88,9 +86,9 @@ void SpineWindowReverseImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgra
 bool SpineWindowReverseImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                      SpineOperator *                   operator_impl) {
     UNUSED_PARAMETER(subgraph_executor);
-    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.data_type;
-    return input_type == output_type && (output_type == SpineDType::kFloat32 || output_type == SpineDType::kFloat16);
+    auto input_type  = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto output_type = operator_impl->GetOutputTensor(0).tensor->tensor_info.dtype;
+    return input_type == output_type && (output_type == core::dtype::kFloat32 || output_type == core::dtype::kFloat16);
 }
 
 void SpineWindowReverseImpl::operator()(SpineComputeContext *       context,

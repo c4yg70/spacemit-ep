@@ -28,8 +28,6 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 bool IsQuantizeLinear(SpineNode * node) {
@@ -77,11 +75,11 @@ bool ReadZeroPoint(SpineNode * node, const SpineGraph & view, int32_t & value) {
     }
 
     auto zp_type = node->Input(2).Type();
-    if (zp_type == SpineDType::kInt8) {
+    if (zp_type == core::dtype::kInt8) {
         value = SpineGraphTransformer::GetTensorValue<int8_t>(view, zp_name);
-    } else if (zp_type == SpineDType::kUInt8) {
+    } else if (zp_type == core::dtype::kUInt8) {
         value = SpineGraphTransformer::GetTensorValue<uint8_t>(view, zp_name);
-    } else if (zp_type == SpineDType::kInt32) {
+    } else if (zp_type == core::dtype::kInt32) {
         value = SpineGraphTransformer::GetTensorValue<int32_t>(view, zp_name);
     } else {
         return false;

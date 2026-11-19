@@ -11,16 +11,16 @@ struct PointwiseEncoding {
     int32_t lhs_zero{ 0 }, rhs_zero{ 0 }, output_zero{ 0 };
 };
 
-inline PointwiseEncoding ReadPointwiseEncoding(const OperatorItem &            item,
-                                               const std::vector<TensorSpec> & inputs,
-                                               const TensorSpec &              output,
-                                               bool                            binary) {
+inline PointwiseEncoding ReadPointwiseEncoding(const OperatorItem &                 item,
+                                               const std::vector<SpineTensorInfo> & inputs,
+                                               const SpineTensorInfo &              output,
+                                               bool                                 binary) {
     const size_t data_count = binary ? 2 : 1, count = binary ? 8 : 5;
-    if (inputs.size() != count || output.dtype != core::SpineDType::kInt8) {
+    if (inputs.size() != count || output.dtype != core::dtype::kInt8) {
         SPINE_THROW_INVALID_ARGUMENT("Default static INT8 pointwise requires canonical encoding slots");
     }
     for (size_t i = 0; i < data_count; ++i) {
-        if (!item.HasInput(i) || inputs[i].dtype != core::SpineDType::kInt8) {
+        if (!item.HasInput(i) || inputs[i].dtype != core::dtype::kInt8) {
             SPINE_THROW_INVALID_ARGUMENT("Default static pointwise requires signed INT8 data");
         }
     }
@@ -28,16 +28,16 @@ inline PointwiseEncoding ReadPointwiseEncoding(const OperatorItem &            i
     for (size_t i = 0; i < data_count + 1; ++i) {
         size_t slot = data_count + i * 2;
         if (!item.HasInput(slot) || !item.HasInput(slot + 1) || !item.IsConstantInput(slot) ||
-            !item.IsConstantInput(slot + 1) || inputs[slot].dtype != core::SpineDType::kFloat32 ||
-            inputs[slot + 1].dtype != core::SpineDType::kInt8 || inputs[slot].shape != inputs[slot + 1].shape ||
+            !item.IsConstantInput(slot + 1) || inputs[slot].dtype != core::dtype::kFloat32 ||
+            inputs[slot + 1].dtype != core::dtype::kInt8 || inputs[slot].shape != inputs[slot + 1].shape ||
             !(inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }) ||
             item.GetStringAttribute("quantize_type_" + (i == data_count ? std::string("out") : std::to_string(i)),
                                     "pertensor") != "pertensor" ||
-            !item.GetInput(slot).base || !item.GetInput(slot + 1).base) {
+            !item.GetInput(slot).data || !item.GetInput(slot + 1).data) {
             SPINE_THROW_INVALID_ARGUMENT("Default INT8 pointwise requires immutable per-tensor F32/I8 encoding");
         }
-        const auto scale = *static_cast<const float *>(item.GetInput(slot).base);
-        const auto zero  = *static_cast<const int8_t *>(item.GetInput(slot + 1).base);
+        const auto scale = *static_cast<const float *>(item.GetInput(slot).data);
+        const auto zero  = *static_cast<const int8_t *>(item.GetInput(slot + 1).data);
         if (i == data_count) {
             result.output_scale = scale;
             result.output_zero  = zero;
@@ -61,13 +61,13 @@ inline PointwiseEncoding ReadPointwiseEncoding(const OperatorItem &            i
     return result;
 }
 
-inline core::SpineDType PointwiseComputeDtype(const OperatorItem & item) {
+inline DLDataType PointwiseComputeDtype(const OperatorItem & item) {
     const auto dtype = item.GetStringAttribute("compute_dtype", "float32");
     if (dtype == "float16") {
-        return core::SpineDType::kFloat16;
+        return core::dtype::kFloat16;
     }
     SPINE_EXPECT(dtype == "float32", "unsupported Default pointwise compute dtype: {}", dtype);
-    return core::SpineDType::kFloat32;
+    return core::dtype::kFloat32;
 }
 
 // Native fixed-point/convert bounds select a kernel, not whether an operation

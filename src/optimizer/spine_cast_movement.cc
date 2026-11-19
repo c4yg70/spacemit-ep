@@ -13,7 +13,6 @@ using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 static bool GetCastToOnnxElemType(SpineNode * cast, int & to_elem_type) {
     if (!cast || cast->OpType() != "Cast") {
@@ -47,25 +46,23 @@ static bool GetOnnxElemTypeFromViewer(const SpineGraph & view, const std::string
     return true;
 }
 
-static SpineDType GetSpineType2Way(SpineTensor & t, const SpineGraph & view) {
+static DLDataType GetSpineType2Way(SpineTensor & t, const SpineGraph & view) {
     int elem_type = 0;
     if (GetOnnxElemTypeFromViewer(view, t.Name(), elem_type)) {
-        return SpineTensor::ConvertToSpineDType(elem_type);
+        return SpineTensor::ConvertToDType(elem_type);
     }
     return t.Type();
 }
 
-static bool IsSupportedFloatType(SpineDType t) {
-    using dt = SpineDType;
-    return t == dt::kFloat16 || t == dt::kFloat32;
+static bool IsSupportedFloatType(DLDataType t) {
+    return t == core::dtype::kFloat16 || t == core::dtype::kFloat32;
 }
 
-static int FloatBitWidth(SpineDType t) {
-    using dt = SpineDType;
-    switch (t) {
-        case dt::kFloat16:
+static int FloatBitWidth(DLDataType t) {
+    switch (core::DTypeKey(t)) {
+        case core::DTypeKey(core::dtype::kFloat16):
             return 16;
-        case dt::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             return 32;
         default:
             return -1;
@@ -153,7 +150,7 @@ static bool SwapCastUpAcrossTranspose(SpineNode * cast, SpineNode * trans, const
     if (!GetCastToOnnxElemType(cast, to_elem_type)) {
         return false;
     }
-    auto cast_out_dt = SpineTensor::ConvertToSpineDType(to_elem_type);
+    auto cast_out_dt = SpineTensor::ConvertToDType(to_elem_type);
     out.SetType(cast_out_dt);
 
     std::vector<int64_t> perm_attr;
@@ -230,7 +227,7 @@ static bool SwapCastDownAcrossTranspose(SpineNode * cast, SpineNode * trans, con
     if (!GetCastToOnnxElemType(cast, to_elem_type)) {
         return false;
     }
-    auto cast_out_dt = SpineTensor::ConvertToSpineDType(to_elem_type);
+    auto cast_out_dt = SpineTensor::ConvertToDType(to_elem_type);
 
     auto x_dt = GetSpineType2Way(X, view);
 
@@ -289,7 +286,7 @@ void SpineGraphTransformer::CastMovement(SpineGraph & subgraph) {
         if (!GetCastToOnnxElemType(cast, to_elem_type)) {
             continue;
         }
-        cast->Output(0).SetType(SpineTensor::ConvertToSpineDType(to_elem_type));
+        cast->Output(0).SetType(SpineTensor::ConvertToDType(to_elem_type));
 
         auto in_t  = GetSpineType2Way(cast->Input(0), subgraph);
         auto out_t = GetSpineType2Way(cast->Output(0), subgraph);

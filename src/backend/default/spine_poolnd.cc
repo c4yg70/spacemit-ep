@@ -11,9 +11,9 @@ class Pool1DMaxItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreatePoolNdWindowDispatch(*this, inputs, output, options);
     }
 };
@@ -23,9 +23,9 @@ class Pool1DAvgItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreatePoolNdWindowDispatch(*this, inputs, output, options);
     }
 };
@@ -35,9 +35,9 @@ class Pool3DMaxItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreatePoolNdWindowDispatch(*this, inputs, output, options);
     }
 };
@@ -47,9 +47,9 @@ class Pool3DAvgItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreatePoolNdWindowDispatch(*this, inputs, output, options);
     }
 };
@@ -59,9 +59,9 @@ class Pool2DMaxItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateAlgorithmPoolDispatch(*this, inputs, output, options);
     }
 };
@@ -71,9 +71,9 @@ class Pool2DAvgItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateAlgorithmPoolDispatch(*this, inputs, output, options);
     }
 };
@@ -83,9 +83,9 @@ class PoolNdGlobalMaxItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateGlobalPoolDispatch(*this, inputs, output, options);
     }
 };
@@ -95,9 +95,9 @@ class PoolNdGlobalAvgItem final : public SpatialOperatorItem {
     using SpatialOperatorItem::SpatialOperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<TensorSpec> & inputs,
-                                                    const TensorSpec &              output,
-                                                    const NativeKernelOptions &     options) override {
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
         return CreateGlobalPoolDispatch(*this, inputs, output, options);
     }
 };

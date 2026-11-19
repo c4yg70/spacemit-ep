@@ -8,6 +8,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/common/conv_transpose_geometry.h"
@@ -135,12 +136,7 @@ std::optional<std::vector<int64_t>> ViewArgument(::pir::Operation * op, const st
     if (op->attribute(name)) {
         return IntArrayAttr(op, name);
     }
-    if (op->num_operands() > 1 && op->operand_source(1)) {
-        auto * producer = op->operand_source(1).defining_op();
-        if (producer && producer->name() == "pd_op.full_int_array") {
-            return IntArrayAttr(producer, "value");
-        }
-    }
+    if (op->num_operands() > 1) return ReadAssignValueIntegers(op->operand_source(1));
     return std::nullopt;
 }
 
@@ -319,7 +315,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
-    if (name == "pd_op.matmul" || name == "pd_op.quantized_matmul") {
+    if (name == "pd_op.matmul") {
         auto x = GetShape(ctx, op->operand_source(0));
         auto y = GetShape(ctx, op->operand_source(1));
         if (x.size() < 2 || y.size() < 2) {
@@ -382,7 +378,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
-    if (name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.conv3d" || name == "pd_op.quantized_conv2d") {
+    if (name == "pd_op.conv1d" || name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.conv3d") {
         auto x = GetShape(ctx, op->operand_source(0));
         auto w = GetShape(ctx, op->operand_source(1));
         const size_t expected_rank = name == "pd_op.conv1d" ? 3 : name == "pd_op.conv3d" ? 5 : 4;
@@ -698,11 +694,9 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
-    // pd_op.full / full_int_array carry their shape as a static attribute and
-    // produce a constant with no runtime-shaped input — mirror the result's
-    // static type into the symbol table. (The tile-compiler materializes a
-    // [1]-shaped full as the relu/clip min/max scalar, so it must infer here.)
-    if (name == "pd_op.full" || name == "pd_op.full_int_array") {
+    // These literals have no runtime-shaped inputs. Their result type already
+    // carries the static shape.
+    if (name == "pd_op.full" || name == "pd_op.assign_value") {
         ctx->SetSymbolForValueByStaticShape(op->result(0));
         return true;
     }
@@ -760,9 +754,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     //   - pad / tile
     //     (static InferMeta done; symbolic DimExpr not yet).
     //   - grid_sample / gather_nd.
-    //   - SpacemiT custom: multi_head_matmul /
-    //     window_partition / window_reverse /
-    //     dynamic_quantize_linear / dynamic_quantize_matmul / matmul_integer.
+    //   - SpacemiT custom: window_partition / window_reverse.
     return false;
 }
 

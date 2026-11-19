@@ -26,8 +26,8 @@ TEST(OptimizerPoolImport, ClassifiesSourceSemanticsBeforeOptimizingDynamicShapes
     for (const auto & test : cases) {
         SCOPED_TRACE(test.source);
         SpineGraphTestBuilder builder("optimizer_pool_import");
-        builder.AddInput("x", test.input, SpineDType::kFloat32);
-        builder.AddOutput("y", test.output, SpineDType::kFloat32);
+        builder.AddInput("x", test.input, core::dtype::kFloat32);
+        builder.AddOutput("y", test.output, core::dtype::kFloat32);
         auto & pool = builder.AddNode("pool", test.source, { "x" }, { "y" });
         if (!test.global) {
             const auto rank = test.input.size() - 2;
@@ -82,8 +82,8 @@ TEST(OptimizerPoolImport, NormalizesSymmetricLocalPadsBeforeShapeInference) {
         shape.front() = 1;
         shape.back()  = 37;
         SpineGraphTestBuilder source("optimizer_pool_symmetric_pad");
-        source.AddInput("x", shape, SpineDType::kFloat32);
-        source.AddOutput("y", shape, SpineDType::kFloat32);
+        source.AddInput("x", shape, core::dtype::kFloat32);
+        source.AddOutput("y", shape, core::dtype::kFloat32);
         auto & node = source.AddNode("pool", "AveragePool", { "x" }, { "y" });
         node.AddAttribute("kernel_shape", std::vector<int>(rank, 3));
         node.AddAttribute("pads", std::vector<int>(rank * 2, 1));
@@ -137,8 +137,8 @@ TEST(OptimizerPoolImport, RefreshesLocalNdShapesAfterSpecialization) {
         SCOPED_TRACE(rank);
         SpineDims             symbolic(rank + 2, -1);
         SpineGraphTestBuilder builder("optimizer_pool_nd_refresh");
-        builder.AddInput("x", symbolic, SpineDType::kFloat32);
-        builder.AddOutput("y", symbolic, SpineDType::kFloat32);
+        builder.AddInput("x", symbolic, core::dtype::kFloat32);
+        builder.AddOutput("y", symbolic, core::dtype::kFloat32);
         auto & pool = builder.AddNode("pool", "AveragePool", { "x" }, { "y" });
         pool.AddAttribute("kernel_shape", std::vector<int>(rank, 3));
         pool.AddAttribute("strides", std::vector<int>(rank, 2));
@@ -173,15 +173,15 @@ TEST(OptimizerPoolQuantization, LocalAverageAbsorbsIndependentEncodingAndMaximum
             input.front() = output.front() = 1;
             input.back() = output.back() = 37;
             SpineGraphTestBuilder builder("optimizer_pool_nd_qdq");
-            builder.AddInput("x", input, SpineDType::kInt8);
-            builder.AddTensor("decoded", input, SpineDType::kFloat32);
-            builder.AddTensor("pooled", output, SpineDType::kFloat32);
-            builder.AddOutput("y", output, SpineDType::kInt8);
+            builder.AddInput("x", input, core::dtype::kInt8);
+            builder.AddTensor("decoded", input, core::dtype::kFloat32);
+            builder.AddTensor("pooled", output, core::dtype::kFloat32);
+            builder.AddOutput("y", output, core::dtype::kInt8);
             for (const auto * scale : { "xs", "ys" }) {
-                builder.AddInitializer(scale, { 1 }, SpineDType::kFloat32);
+                builder.AddInitializer(scale, { 1 }, core::dtype::kFloat32);
             }
             for (const auto * zp : { "xz", "yz" }) {
-                builder.AddInitializer(zp, { 1 }, SpineDType::kInt8);
+                builder.AddInitializer(zp, { 1 }, core::dtype::kInt8);
             }
             builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
             auto & pool = builder.AddNode("pool", average ? "AveragePool" : "MaxPool", { "decoded" }, { "pooled" });
@@ -225,8 +225,8 @@ TEST(OptimizerPoolQuantization, LocalAverageAbsorbsIndependentEncodingAndMaximum
 TEST(OptimizerPoolCanonicalization, IdentityCannotHideMissingIntegerEncoding) {
     SpineGraphTestBuilder builder("optimizer_invalid_integer_identity_pool");
     const SpineDims       shape{ 1, 7, 7, 16 };
-    builder.AddInput("x", shape, SpineDType::kInt8);
-    builder.AddOutput("y", shape, SpineDType::kInt8);
+    builder.AddInput("x", shape, core::dtype::kInt8);
+    builder.AddOutput("y", shape, core::dtype::kInt8);
     auto & pool = builder.AddNode("pool", "AveragePool", { "x" }, { "y" });
     pool.AddAttribute("precision", "int8");
     pool.AddAttribute("kernel_shape", std::vector<int>{ 1, 1 });
@@ -238,14 +238,14 @@ TEST(OptimizerPoolCanonicalization, IdentityCannotHideMissingIntegerEncoding) {
 TEST(OptimizerPoolCanonicalization, QuantizedIdentityRetainsChangedOutputEncoding) {
     SpineGraphTestBuilder builder("optimizer_identity_pool_requantize");
     const SpineDims       shape{ core::kSpineDynamicDim, 5, 7, 3 };
-    builder.AddInput("x", shape, SpineDType::kInt8);
-    builder.AddInitializer("xs", { 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("xz", { 1 }, SpineDType::kInt8);
-    builder.AddInitializer("ys", { 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("yz", { 1 }, SpineDType::kInt8);
-    builder.AddTensor("decoded", shape, SpineDType::kFloat32);
-    builder.AddTensor("pooled", shape, SpineDType::kFloat32);
-    builder.AddOutput("y", shape, SpineDType::kInt8);
+    builder.AddInput("x", shape, core::dtype::kInt8);
+    builder.AddInitializer("xs", { 1 }, core::dtype::kFloat32);
+    builder.AddInitializer("xz", { 1 }, core::dtype::kInt8);
+    builder.AddInitializer("ys", { 1 }, core::dtype::kFloat32);
+    builder.AddInitializer("yz", { 1 }, core::dtype::kInt8);
+    builder.AddTensor("decoded", shape, core::dtype::kFloat32);
+    builder.AddTensor("pooled", shape, core::dtype::kFloat32);
+    builder.AddOutput("y", shape, core::dtype::kInt8);
     builder.AddNode("decode", "DequantizeLinear", { "x", "xs", "xz" }, { "decoded" });
     auto & pool = builder.AddNode("identity_pool", "AveragePool", { "decoded" }, { "pooled" });
     pool.AddAttribute("kernel_shape", std::vector<int>{ 1, 1 });
@@ -283,8 +283,8 @@ TEST(OptimizerPoolCanonicalization, EqualOutputShapeDoesNotMakeWindowPoolingIden
         SCOPED_TRACE(source_name);
         SpineGraphTestBuilder builder("optimizer_nonidentity_pool");
         const SpineDims       shape{ 2, 5, 7, 3 };
-        builder.AddInput("x", shape, SpineDType::kFloat32);
-        builder.AddOutput("y", shape, SpineDType::kFloat32);
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kFloat32);
         auto & pool = builder.AddNode("window_pool", source_name, { "x" }, { "y" });
         pool.AddAttribute("kernel_shape", std::vector<int>{ 3, 3 });
         pool.AddAttribute("strides", std::vector<int>{ 1, 1 });

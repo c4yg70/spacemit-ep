@@ -29,7 +29,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildBatchSwapGather(const SpineDims & shape) {
     if (shape.empty() || shape.front() != 2 ||
@@ -37,17 +36,16 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildBatchSwapGather(const Sp
         throw std::invalid_argument("batch swap requires two positive-sized batches");
     }
     SpineGraphTestBuilder builder("batch_swap_gather");
-    builder.AddInput("x", shape, SpineDType::kFloat16);
-    builder.AddInitializer("indices", { 2 }, SpineDType::kInt64);
-    builder.AddOutput("y", shape, SpineDType::kFloat16);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("indices", { 2 }, ::spacemit::core::dtype::kInt64);
+    builder.AddOutput("y", shape, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" }).AddAttribute("axis", 0);
     return builder.Build();
 }
 
 namespace {
 
-using DataType = SpineDType;
-using Dims     = SpineDims;
+using Dims = SpineDims;
 
 using test_helpers::AddActivationQdq;
 using test_helpers::AddConcatNode;
@@ -66,7 +64,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetBlockBody(ModelPre
                                                                         const std::string & name) {
     SpineGraphTestBuilder builder(name);
     const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto            dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
 
     // All precisions share the pooled projection bottleneck. Only its final
     // result leaves the graph; the pooled feature feeds both residual paths.
@@ -135,7 +134,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetBlockBody(ModelPre
 // NCHW -> NHWC transpose on the 1x3x224x224 input, then the stem
 // (Conv7x7 s2 p3 -> Relu -> MaxPool3x3 s2 p1) feeds the first bottleneck block,
 // whose channel expansion (64 -> 256) forces a 1x1 downsample shortcut.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHeadPlain(DataType dtype, const std::string & name) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHeadPlain(DLDataType dtype, const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
     builder.AddInput("x", { 1, 3, 224, 224 }, dtype);
@@ -188,42 +187,42 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHeadPlain(DataType
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHeadQdq(const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
-    builder.AddInput("x", { 1, 3, 224, 224 }, DataType::kFloat32);
-    builder.AddTensor("x_t", { 1, 224, 224, 3 }, DataType::kFloat32);
-    builder.AddTensor("conv", { 1, 112, 112, 64 }, DataType::kFloat32);
-    builder.AddTensor("pool", { 1, 56, 56, 64 }, DataType::kFloat32);
-    builder.AddTensor("c1", { 1, 56, 56, 64 }, DataType::kFloat32);
-    builder.AddTensor("c2", { 1, 56, 56, 64 }, DataType::kFloat32);
-    builder.AddTensor("c3", { 1, 56, 56, 256 }, DataType::kFloat32);
-    builder.AddTensor("skip", { 1, 56, 56, 256 }, DataType::kFloat32);
-    builder.AddTensor("a", { 1, 56, 56, 256 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, 3, 224, 224 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("x_t", { 1, 224, 224, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("conv", { 1, 112, 112, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("pool", { 1, 56, 56, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c1", { 1, 56, 56, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c2", { 1, 56, 56, 64 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c3", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("skip", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
 
     AddTransposeNode(builder, "transpose", { "x" }, { "x_t" }, { 0, 2, 3, 1 });
     std::string x_dq = AddActivationQdq(builder, "x_t", { 1, 224, 224, 3 });
 
-    builder.AddInitializer("b", { 64 }, DataType::kFloat32);
+    builder.AddInitializer("b", { 64 }, ::spacemit::core::dtype::kFloat32);
     std::string w_dq = AddWeightDequantize(builder, "w", { 64, 3, 7, 7 }, { 64 });
     AddConvNode(builder, "conv7x7", { x_dq, w_dq, "b" }, { "conv" }, { 3, 3, 3, 3 }, 1, { 2, 2 });
     std::string conv_dq = AddActivationQdq(builder, "conv", { 1, 112, 112, 64 });
     AddPoolNode(builder, "maxpool", "MaxPool", { conv_dq }, { "pool" }, { 3, 3 }, { 2, 2 }, { 1, 1, 1, 1 });
     std::string pool_dq = AddActivationQdq(builder, "pool", { 1, 56, 56, 64 });
 
-    builder.AddInitializer("b1", { 64 }, DataType::kFloat32);
+    builder.AddInitializer("b1", { 64 }, ::spacemit::core::dtype::kFloat32);
     std::string w1_dq = AddWeightDequantize(builder, "w1", { 64, 64, 1, 1 }, { 64 });
     AddConvNode(builder, "conv1", { pool_dq, w1_dq, "b1" }, { "c1" }, { 0, 0, 0, 0 });
     std::string c1_dq = AddActivationQdq(builder, "c1", { 1, 56, 56, 64 });
 
-    builder.AddInitializer("b2", { 64 }, DataType::kFloat32);
+    builder.AddInitializer("b2", { 64 }, ::spacemit::core::dtype::kFloat32);
     std::string w2_dq = AddWeightDequantize(builder, "w2", { 64, 64, 3, 3 }, { 64 });
     AddConvNode(builder, "conv2", { c1_dq, w2_dq, "b2" }, { "c2" }, { 1, 1, 1, 1 });
     std::string c2_dq = AddActivationQdq(builder, "c2", { 1, 56, 56, 64 });
 
-    builder.AddInitializer("b3", { 256 }, DataType::kFloat32);
+    builder.AddInitializer("b3", { 256 }, ::spacemit::core::dtype::kFloat32);
     std::string w3_dq = AddWeightDequantize(builder, "w3", { 256, 64, 1, 1 }, { 256 });
     AddConvNode(builder, "conv3", { c2_dq, w3_dq, "b3" }, { "c3" }, { 0, 0, 0, 0 });
     std::string c3_dq = AddActivationQdq(builder, "c3", { 1, 56, 56, 256 });
 
-    builder.AddInitializer("b_skip", { 256 }, DataType::kFloat32);
+    builder.AddInitializer("b_skip", { 256 }, ::spacemit::core::dtype::kFloat32);
     std::string w_skip_dq = AddWeightDequantize(builder, "w_skip", { 256, 64, 1, 1 }, { 256 });
     AddConvNode(builder, "conv_skip", { pool_dq, w_skip_dq, "b_skip" }, { "skip" }, { 0, 0, 0, 0 });
     std::string skip_dq = AddActivationQdq(builder, "skip", { 1, 56, 56, 256 });
@@ -242,7 +241,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHeadQdq(const std:
 // block's residual sum), with a stride-2 downsample shortcut (256 -> 512,
 // 56x56 -> 28x28) because the block changes both channel count and spatial
 // resolution.
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetMidS2Plain(DataType dtype, const std::string & name) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetMidS2Plain(DLDataType dtype, const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
     builder.AddInput("x0", { 1, 56, 56, 256 }, dtype);
@@ -288,36 +287,36 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetMidS2Plain(DataTyp
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetMidS2Qdq(const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
-    builder.AddInput("x0", { 1, 56, 56, 256 }, DataType::kFloat32);
-    builder.AddInput("x1", { 1, 56, 56, 256 }, DataType::kFloat32);
-    builder.AddTensor("add0", { 1, 56, 56, 256 }, DataType::kFloat32);
-    builder.AddTensor("c1", { 1, 56, 56, 128 }, DataType::kFloat32);
-    builder.AddTensor("c2", { 1, 28, 28, 128 }, DataType::kFloat32);
-    builder.AddTensor("c3", { 1, 28, 28, 512 }, DataType::kFloat32);
-    builder.AddTensor("skip", { 1, 28, 28, 512 }, DataType::kFloat32);
-    builder.AddTensor("a", { 1, 28, 28, 512 }, DataType::kFloat32);
+    builder.AddInput("x0", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("x1", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("add0", { 1, 56, 56, 256 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c1", { 1, 56, 56, 128 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c2", { 1, 28, 28, 128 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c3", { 1, 28, 28, 512 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("skip", { 1, 28, 28, 512 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, 28, 28, 512 }, ::spacemit::core::dtype::kFloat32);
 
     std::string x0_dq = AddActivationQdq(builder, "x0", { 1, 56, 56, 256 });
     std::string x1_dq = AddActivationQdq(builder, "x1", { 1, 56, 56, 256 });
     builder.AddNode("add0", "Add", { x0_dq, x1_dq }, { "add0" });
     std::string relu_dq = AddActivationQdq(builder, "add0", { 1, 56, 56, 256 });
 
-    builder.AddInitializer("b1", { 128 }, DataType::kFloat32);
+    builder.AddInitializer("b1", { 128 }, ::spacemit::core::dtype::kFloat32);
     std::string w1_dq = AddWeightDequantize(builder, "w1", { 128, 256, 1, 1 }, { 128 });
     AddConvNode(builder, "conv1", { relu_dq, w1_dq, "b1" }, { "c1" }, { 0, 0, 0, 0 });
     std::string c1_dq = AddActivationQdq(builder, "c1", { 1, 56, 56, 128 });
 
-    builder.AddInitializer("b2", { 128 }, DataType::kFloat32);
+    builder.AddInitializer("b2", { 128 }, ::spacemit::core::dtype::kFloat32);
     std::string w2_dq = AddWeightDequantize(builder, "w2", { 128, 128, 3, 3 }, { 128 });
     AddConvNode(builder, "conv2", { c1_dq, w2_dq, "b2" }, { "c2" }, { 1, 1, 1, 1 }, 1, { 2, 2 });
     std::string c2_dq = AddActivationQdq(builder, "c2", { 1, 28, 28, 128 });
 
-    builder.AddInitializer("b3", { 512 }, DataType::kFloat32);
+    builder.AddInitializer("b3", { 512 }, ::spacemit::core::dtype::kFloat32);
     std::string w3_dq = AddWeightDequantize(builder, "w3", { 512, 128, 1, 1 }, { 512 });
     AddConvNode(builder, "conv3", { c2_dq, w3_dq, "b3" }, { "c3" }, { 0, 0, 0, 0 });
     std::string c3_dq = AddActivationQdq(builder, "c3", { 1, 28, 28, 512 });
 
-    builder.AddInitializer("b_skip", { 512 }, DataType::kFloat32);
+    builder.AddInitializer("b_skip", { 512 }, ::spacemit::core::dtype::kFloat32);
     std::string w_skip_dq = AddWeightDequantize(builder, "w_skip", { 512, 256, 1, 1 }, { 512 });
     AddConvNode(builder, "conv_skip", { relu_dq, w_skip_dq, "b_skip" }, { "skip" }, { 0, 0, 0, 0 }, 1, { 2, 2 });
     std::string skip_dq = AddActivationQdq(builder, "skip", { 1, 28, 28, 512 });
@@ -361,7 +360,7 @@ Dims BottleneckOutputShape(const ResNetBottleneckSpec & spec) {
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph>
-BuildProductionResNetBottleneckPlain(DataType dtype, const std::string & name, const ResNetBottleneckSpec & spec) {
+BuildProductionResNetBottleneckPlain(DLDataType dtype, const std::string & name, const ResNetBottleneckSpec & spec) {
     SpineGraphTestBuilder builder(name);
 
     const Dims input_shape        = BottleneckInputShape(spec);
@@ -426,35 +425,35 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildProductionResNetBottlene
     const Dims inner_output_shape = BottleneckInnerOutputShape(spec);
     const Dims output_shape       = BottleneckOutputShape(spec);
 
-    builder.AddInput("x0", input_shape, DataType::kFloat32);
-    builder.AddInput("x1", input_shape, DataType::kFloat32);
-    builder.AddTensor("add0", input_shape, DataType::kFloat32);
-    builder.AddTensor("c1", inner_input_shape, DataType::kFloat32);
-    builder.AddTensor("c2", inner_output_shape, DataType::kFloat32);
-    builder.AddTensor("c3", output_shape, DataType::kFloat32);
+    builder.AddInput("x0", input_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("x1", input_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("add0", input_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c1", inner_input_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c2", inner_output_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c3", output_shape, ::spacemit::core::dtype::kFloat32);
     if (spec.projection_shortcut) {
-        builder.AddTensor("skip", output_shape, DataType::kFloat32);
+        builder.AddTensor("skip", output_shape, ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddTensor("a", output_shape, DataType::kFloat32);
+    builder.AddTensor("a", output_shape, ::spacemit::core::dtype::kFloat32);
 
     const std::string x0_dq = AddActivationQdq(builder, "x0", input_shape);
     const std::string x1_dq = AddActivationQdq(builder, "x1", input_shape);
     builder.AddNode("add0", "Add", { x0_dq, x1_dq }, { "add0" });
     const std::string relu_dq = AddActivationQdq(builder, "add0", input_shape);
 
-    builder.AddInitializer("b1", { spec.inner_channels }, DataType::kFloat32);
+    builder.AddInitializer("b1", { spec.inner_channels }, ::spacemit::core::dtype::kFloat32);
     const std::string w1_dq =
         AddWeightDequantize(builder, "w1", { spec.inner_channels, spec.input_channels, 1, 1 }, { spec.inner_channels });
     AddConvNode(builder, "conv1", { relu_dq, w1_dq, "b1" }, { "c1" }, { 0, 0, 0, 0 });
     const std::string c1_dq = AddActivationQdq(builder, "c1", inner_input_shape);
 
-    builder.AddInitializer("b2", { spec.inner_channels }, DataType::kFloat32);
+    builder.AddInitializer("b2", { spec.inner_channels }, ::spacemit::core::dtype::kFloat32);
     const std::string w2_dq =
         AddWeightDequantize(builder, "w2", { spec.inner_channels, spec.inner_channels, 3, 3 }, { spec.inner_channels });
     AddConvNode(builder, "conv2", { c1_dq, w2_dq, "b2" }, { "c2" }, { 1, 1, 1, 1 }, 1, { spec.stride, spec.stride });
     const std::string c2_dq = AddActivationQdq(builder, "c2", inner_output_shape);
 
-    builder.AddInitializer("b3", { spec.output_channels }, DataType::kFloat32);
+    builder.AddInitializer("b3", { spec.output_channels }, ::spacemit::core::dtype::kFloat32);
     const std::string w3_dq = AddWeightDequantize(builder, "w3", { spec.output_channels, spec.inner_channels, 1, 1 },
                                                   { spec.output_channels });
     AddConvNode(builder, "conv3", { c2_dq, w3_dq, "b3" }, { "c3" }, { 0, 0, 0, 0 });
@@ -462,7 +461,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildProductionResNetBottlene
 
     std::string shortcut = relu_dq;
     if (spec.projection_shortcut) {
-        builder.AddInitializer("b_skip", { spec.output_channels }, DataType::kFloat32);
+        builder.AddInitializer("b_skip", { spec.output_channels }, ::spacemit::core::dtype::kFloat32);
         const std::string w_skip_dq = AddWeightDequantize(
             builder, "w_skip", { spec.output_channels, spec.input_channels, 1, 1 }, { spec.output_channels });
         AddConvNode(builder, "conv_skip", { relu_dq, w_skip_dq, "b_skip" }, { "skip" }, { 0, 0, 0, 0 }, 1,
@@ -482,9 +481,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildProductionResNetBottlene
     const std::string base_name(spec.name);
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildProductionResNetBottleneckPlain(DataType::kFloat32, base_name + "_f32", spec);
+            return BuildProductionResNetBottleneckPlain(::spacemit::core::dtype::kFloat32, base_name + "_f32", spec);
         case ModelPrecision::kF16:
-            return BuildProductionResNetBottleneckPlain(DataType::kFloat16, base_name + "_f16", spec);
+            return BuildProductionResNetBottleneckPlain(::spacemit::core::dtype::kFloat16, base_name + "_f16", spec);
         case ModelPrecision::kQdqInt8:
             return BuildProductionResNetBottleneckQdq(base_name + "_qdq_int8", spec);
     }
@@ -493,7 +492,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildProductionResNetBottlene
 
 // --- ResNet classifier tail ----------------------------------------------
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailPlain(DataType dtype, const std::string & name) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailPlain(DLDataType dtype, const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
     builder.AddInput("x", { 1, 7, 7, 1024 }, dtype);
@@ -513,10 +512,10 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailPlain(DataType
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailQdq(const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
-    builder.AddInput("x", { 1, 7, 7, 1024 }, DataType::kFloat32);
-    builder.AddTensor("pool", { 1, 1, 1, 1024 }, DataType::kFloat32);
-    builder.AddTensor("flat", { 1, 1024 }, DataType::kFloat32);
-    builder.AddTensor("gemm", { 1, 1000 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, 7, 7, 1024 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("pool", { 1, 1, 1, 1024 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("flat", { 1, 1024 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("gemm", { 1, 1000 }, ::spacemit::core::dtype::kFloat32);
 
     std::string x_dq = AddActivationQdq(builder, "x", { 1, 7, 7, 1024 });
     AddGlobalAveragePoolNode(builder, "global_average_pool", { x_dq }, { "pool" });
@@ -524,7 +523,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailQdq(const std:
     AddFlattenNode(builder, "flatten", { pool_dq }, { "flat" }, 1);
     std::string flat_dq = AddActivationQdq(builder, "flat", { 1, 1024 });
 
-    builder.AddInitializer("b", { 1000 }, DataType::kFloat32);
+    builder.AddInitializer("b", { 1000 }, ::spacemit::core::dtype::kFloat32);
     std::string w_dq = AddWeightDequantize(builder, "w", { 1000, 1024 }, { 1000 });
     AddGemmNode(builder, "gemm", { flat_dq, w_dq, "b" }, { "gemm" }, 1);
     std::string out = AddActivationQdq(builder, "gemm", { 1, 1000 });
@@ -535,7 +534,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTailQdq(const std:
 
 // --- Split/branch/concat block -------------------------------------------
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockPlain(DataType            dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockPlain(DLDataType          dtype,
                                                                               const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
@@ -579,20 +578,20 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockPlain(Da
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockQdq(const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
-    builder.AddInput("x", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("c0", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("s0", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("s1", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("s2", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("c1", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("c2", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("c3", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("sigmoid", { 1, 14, 14, 32 }, DataType::kFloat32);
-    builder.AddTensor("cat", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("out_core", { 1, 14, 14, 96 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c0", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s0", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s1", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s2", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c1", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c2", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c3", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("sigmoid", { 1, 14, 14, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("cat", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("out_core", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
 
     std::string x_dq = AddActivationQdq(builder, "x", { 1, 14, 14, 96 });
-    builder.AddInitializer("b0", { 96 }, DataType::kFloat32);
+    builder.AddInitializer("b0", { 96 }, ::spacemit::core::dtype::kFloat32);
     std::string w0_dq = AddWeightDequantize(builder, "w0", { 96, 96, 1, 1 }, { 96 });
     AddConvNode(builder, "conv0", { x_dq, w0_dq, "b0" }, { "c0" }, { 0, 0, 0, 0 });
     std::string c0_dq = AddActivationQdq(builder, "c0", { 1, 14, 14, 96 });
@@ -603,17 +602,17 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockQdq(cons
     std::string s1_dq = AddActivationQdq(builder, "s1", { 1, 14, 14, 32 });
     std::string s2_dq = AddActivationQdq(builder, "s2", { 1, 14, 14, 32 });
 
-    builder.AddInitializer("b1", { 32 }, DataType::kFloat32);
+    builder.AddInitializer("b1", { 32 }, ::spacemit::core::dtype::kFloat32);
     std::string w1_dq = AddWeightDequantize(builder, "w1", { 32, 32, 1, 1 }, { 32 });
     AddConvNode(builder, "conv1", { s0_dq, w1_dq, "b1" }, { "c1" }, { 0, 0, 0, 0 });
     std::string c1_dq = AddActivationQdq(builder, "c1", { 1, 14, 14, 32 });
 
-    builder.AddInitializer("b2", { 32 }, DataType::kFloat32);
+    builder.AddInitializer("b2", { 32 }, ::spacemit::core::dtype::kFloat32);
     std::string w2_dq = AddWeightDequantize(builder, "w2", { 32, 32, 1, 1 }, { 32 });
     AddConvNode(builder, "conv2", { s1_dq, w2_dq, "b2" }, { "c2" }, { 0, 0, 0, 0 });
     std::string c2_dq = AddActivationQdq(builder, "c2", { 1, 14, 14, 32 });
 
-    builder.AddInitializer("b3", { 32 }, DataType::kFloat32);
+    builder.AddInitializer("b3", { 32 }, ::spacemit::core::dtype::kFloat32);
     std::string w3_dq = AddWeightDequantize(builder, "w3", { 32, 32, 1, 1 }, { 32 });
     AddConvNode(builder, "conv3", { s2_dq, w3_dq, "b3" }, { "c3" }, { 0, 0, 0, 0 });
     std::string c3_dq = AddActivationQdq(builder, "c3", { 1, 14, 14, 32 });
@@ -623,7 +622,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockQdq(cons
     AddConcatNode(builder, "concat", { sigmoid_dq, c2_dq, c3_dq }, { "cat" }, -1);
     std::string cat_dq = AddActivationQdq(builder, "cat", { 1, 14, 14, 96 });
 
-    builder.AddInitializer("b4", { 96 }, DataType::kFloat32);
+    builder.AddInitializer("b4", { 96 }, ::spacemit::core::dtype::kFloat32);
     std::string w4_dq = AddWeightDequantize(builder, "w4", { 96, 96, 1, 1 }, { 96 });
     AddConvNode(builder, "conv4", { cat_dq, w4_dq, "b4" }, { "out_core" }, { 0, 0, 0, 0 });
     std::string out = AddActivationQdq(builder, "out_core", { 1, 14, 14, 96 });
@@ -634,7 +633,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlockQdq(cons
 
 // --- MobileNetV2 inverted residual ----------------------------------------
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlockPlain(DataType            dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlockPlain(DLDataType          dtype,
                                                                             const std::string & name,
                                                                             int64_t             spatial) {
     SpineGraphTestBuilder builder(name);
@@ -674,26 +673,26 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlockPlain(Data
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlockQdq(const std::string & name, int64_t spatial) {
     SpineGraphTestBuilder builder(name);
 
-    builder.AddInput("x", { 1, spatial, spatial, 32 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, spatial, spatial, 32 }, ::spacemit::core::dtype::kFloat32);
 
-    builder.AddTensor("e", { 1, spatial, spatial, 192 }, DataType::kFloat32);
-    builder.AddTensor("d", { 1, spatial, spatial, 192 }, DataType::kFloat32);
-    builder.AddTensor("p", { 1, spatial, spatial, 32 }, DataType::kFloat32);
-    builder.AddTensor("a", { 1, spatial, spatial, 32 }, DataType::kFloat32);
+    builder.AddTensor("e", { 1, spatial, spatial, 192 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("d", { 1, spatial, spatial, 192 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("p", { 1, spatial, spatial, 32 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, spatial, spatial, 32 }, ::spacemit::core::dtype::kFloat32);
 
     std::string x_dq = AddActivationQdq(builder, "x", { 1, spatial, spatial, 32 });
 
-    builder.AddInitializer("b_expand", { 192 }, DataType::kFloat32);
+    builder.AddInitializer("b_expand", { 192 }, ::spacemit::core::dtype::kFloat32);
     std::string w_expand_dq = AddWeightDequantize(builder, "w_expand", { 192, 32, 1, 1 }, { 192 });
     AddConvNode(builder, "conv_expand", { x_dq, w_expand_dq, "b_expand" }, { "e" }, { 0, 0, 0, 0 });
     std::string e_dq = AddActivationQdq(builder, "e", { 1, spatial, spatial, 192 });
 
-    builder.AddInitializer("b_dw", { 192 }, DataType::kFloat32);
+    builder.AddInitializer("b_dw", { 192 }, ::spacemit::core::dtype::kFloat32);
     std::string w_dw_dq = AddWeightDequantize(builder, "w_dw", { 192, 1, 3, 3 }, { 192 });
     AddConvNode(builder, "conv_dw", { e_dq, w_dw_dq, "b_dw" }, { "d" }, { 1, 1, 1, 1 }, 192);
     std::string d_dq = AddActivationQdq(builder, "d", { 1, spatial, spatial, 192 });
 
-    builder.AddInitializer("b_project", { 32 }, DataType::kFloat32);
+    builder.AddInitializer("b_project", { 32 }, ::spacemit::core::dtype::kFloat32);
     std::string w_project_dq = AddWeightDequantize(builder, "w_project", { 32, 192, 1, 1 }, { 32 });
     AddConvNode(builder, "conv_project", { d_dq, w_project_dq, "b_project" }, { "p" }, { 0, 0, 0, 0 });
     std::string p_dq = AddActivationQdq(builder, "p", { 1, spatial, spatial, 32 });
@@ -720,11 +719,12 @@ struct MobileNetV2DwConvSpec {
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetV2DwConv(ModelPrecision                precision,
                                                                           const MobileNetV2DwConvSpec & spec) {
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    SpineGraphTestBuilder builder(std::string(spec.name) + (quantized                   ? "_qdq" :
-                                                            dtype == DataType::kFloat16 ? "_f16" :
-                                                                                          "_f32"));
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder(std::string(spec.name) + (quantized                                  ? "_qdq" :
+                                                            dtype == ::spacemit::core::dtype::kFloat16 ? "_f16" :
+                                                                                                         "_f32"));
     const int64_t         out_spatial = (spec.spatial_size + spec.stride - 1) / spec.stride;
     const Dims            input_shape = MobileNetV2SpatialShape(spec.spatial_size, spec.channels);
     const Dims            out_shape   = MobileNetV2SpatialShape(out_spatial, spec.channels);
@@ -746,7 +746,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetV2DwConv(ModelP
 
 // --- EfficientNet-B0 MBConv with squeeze-and-excitation -------------------
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlockPlain(DataType            dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlockPlain(DLDataType          dtype,
                                                                                const std::string & name) {
     SpineGraphTestBuilder builder(name);
 
@@ -812,12 +812,12 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlockQdq(con
         if (!independent_parameters) {
             return AddActivationQdq(builder, tensor, shape);
         }
-        builder.AddInitializer(tensor + "_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer(tensor + "_zp", { 1 }, DataType::kInt8);
-        builder.AddInitializer(tensor + "_dq_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer(tensor + "_dq_zp", { 1 }, DataType::kInt8);
-        builder.AddTensor(tensor + "_q", shape, DataType::kInt8);
-        builder.AddTensor(tensor + "_dq", shape, DataType::kFloat32);
+        builder.AddInitializer(tensor + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer(tensor + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddInitializer(tensor + "_dq_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer(tensor + "_dq_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor(tensor + "_q", shape, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor(tensor + "_dq", shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("q_" + tensor, "QuantizeLinear", { tensor, tensor + "_scale", tensor + "_zp" },
                                          { tensor + "_q" });
         builder.AddNode("dq_" + tensor, "DequantizeLinear", { tensor + "_q", tensor + "_dq_scale", tensor + "_dq_zp" },
@@ -833,36 +833,36 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlockQdq(con
         }
         const auto parameter_prefix = tensor + (independent_parameters ? "_dq" : "");
         const auto duplicated       = tensor + "_dq_for_mul";
-        builder.AddTensor(duplicated, shape, DataType::kFloat32);
+        builder.AddTensor(duplicated, shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("dq_for_mul_" + tensor, "DequantizeLinear",
                         { tensor + "_q", parameter_prefix + "_scale", parameter_prefix + "_zp" }, { duplicated });
         return duplicated;
     };
 
-    builder.AddInput("x", { 1, 14, 14, 16 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, 14, 14, 16 }, ::spacemit::core::dtype::kFloat32);
     const auto add_bias = [&](const std::string & tensor, int64_t channels) {
         if (runtime_biases) {
-            builder.AddInput(tensor, { channels }, DataType::kFloat32);
+            builder.AddInput(tensor, { channels }, ::spacemit::core::dtype::kFloat32);
         } else {
-            builder.AddInitializer(tensor, { channels }, DataType::kFloat32);
+            builder.AddInitializer(tensor, { channels }, ::spacemit::core::dtype::kFloat32);
         }
     };
 
-    builder.AddTensor("e", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("s1", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("a1", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("d", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("s2", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("a2", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("g", { 1, 1, 1, 96 }, DataType::kFloat32);
-    builder.AddTensor("f1", { 1, 1, 1, 24 }, DataType::kFloat32);
-    builder.AddTensor("s3", { 1, 1, 1, 24 }, DataType::kFloat32);
-    builder.AddTensor("a3", { 1, 1, 1, 24 }, DataType::kFloat32);
-    builder.AddTensor("f2", { 1, 1, 1, 96 }, DataType::kFloat32);
-    builder.AddTensor("s4", { 1, 1, 1, 96 }, DataType::kFloat32);
-    builder.AddTensor("scaled", { 1, 14, 14, 96 }, DataType::kFloat32);
-    builder.AddTensor("p", { 1, 14, 14, 16 }, DataType::kFloat32);
-    builder.AddTensor("a", { 1, 14, 14, 16 }, DataType::kFloat32);
+    builder.AddTensor("e", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s1", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a1", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("d", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s2", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a2", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("g", { 1, 1, 1, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("f1", { 1, 1, 1, 24 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s3", { 1, 1, 1, 24 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a3", { 1, 1, 1, 24 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("f2", { 1, 1, 1, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("s4", { 1, 1, 1, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("scaled", { 1, 14, 14, 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("p", { 1, 14, 14, 16 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("a", { 1, 14, 14, 16 }, ::spacemit::core::dtype::kFloat32);
 
     std::string x_dq = activation_qdq("x", { 1, 14, 14, 16 });
 
@@ -950,7 +950,7 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildQdqModelInitializerDa
         }
         const auto role_it = roles.find(tensor->Name());
         const auto role    = role_it == roles.end() ? Role::kData : role_it->second;
-        if (tensor->Type() == SpineDType::kFloat32) {
+        if (tensor->Type() == ::spacemit::core::dtype::kFloat32) {
             if (count > std::numeric_limits<size_t>::max() / sizeof(float)) {
                 throw std::invalid_argument("QDQ fixture initializer byte count overflows");
             }
@@ -962,7 +962,7 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildQdqModelInitializerDa
                                                                      0.25f * (static_cast<int>(i % 5) - 2);
                 std::memcpy(bytes.data() + i * sizeof(float), &value, sizeof(value));
             }
-        } else if (tensor->Type() == SpineDType::kInt8) {
+        } else if (tensor->Type() == ::spacemit::core::dtype::kInt8) {
             auto & bytes = data[tensor->Name()];
             bytes.resize(count);
             for (size_t i = 0; i < count; ++i) {
@@ -972,7 +972,7 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildQdqModelInitializerDa
                 std::memcpy(bytes.data() + i, &value, sizeof(value));
             }
         } else {
-            if (tensor->Type() != SpineDType::kInt32) {
+            if (tensor->Type() != ::spacemit::core::dtype::kInt32) {
                 throw std::invalid_argument("QDQ fixture initializer must be i8/i32 or real-domain f32");
             }
             if (count > std::numeric_limits<size_t>::max() / sizeof(int32_t)) {
@@ -1007,15 +1007,15 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildNativeDequantizeConcat(i
     for (size_t i = 0; i < widths.size(); ++i) {
         const auto suffix = std::to_string(i);
         const Dims shape{ batch, channels, widths[i] };
-        builder.AddInput("x" + suffix, shape, DataType::kInt8);
-        builder.AddInitializer("scale" + suffix, { 1 }, DataType::kFloat32);
-        builder.AddInitializer("zp" + suffix, { 1 }, DataType::kInt8);
-        builder.AddTensor("dq" + suffix, shape, DataType::kFloat32);
+        builder.AddInput("x" + suffix, shape, ::spacemit::core::dtype::kInt8);
+        builder.AddInitializer("scale" + suffix, { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("zp" + suffix, { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor("dq" + suffix, shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("dequantize" + suffix, "DequantizeLinear", { "x" + suffix, "scale" + suffix, "zp" + suffix },
                         { "dq" + suffix });
         inputs.push_back("dq" + suffix);
     }
-    builder.AddOutput("out", { batch, channels, total }, DataType::kFloat32);
+    builder.AddOutput("out", { batch, channels, total }, ::spacemit::core::dtype::kFloat32);
     AddConcatNode(builder, "concat", inputs, { "out" }, 2);
     return builder.Build();
 }
@@ -1036,8 +1036,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildNativeSingleAxisTranspos
         output_shape.push_back(shape[axis]);
     }
     SpineGraphTestBuilder builder("native_single_axis_transpose");
-    builder.AddInput("x", shape, DataType::kInt8);
-    builder.AddOutput("out", output_shape, DataType::kInt8);
+    builder.AddInput("x", shape, ::spacemit::core::dtype::kInt8);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kInt8);
     AddTransposeNode(builder, "transpose", { "x" }, { "out" }, std::vector<int>(perm.begin(), perm.end()));
     return builder.Build();
 }
@@ -1050,35 +1050,35 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQuantizedSpatialPointwis
     }
     const Dims downsampled{ nhwc_shape[0], (nhwc_shape[1] - 1) / 2 + 1, (nhwc_shape[2] - 1) / 2 + 1, output_channels };
     SpineGraphTestBuilder builder("quantized_spatial_pointwise_chain");
-    builder.AddInput("x", nhwc_shape, DataType::kInt8);
-    builder.AddInitializer("x_scale", { 1 }, DataType::kFloat32);
-    builder.AddInitializer("x_zp", { 1 }, DataType::kInt8);
-    builder.AddTensor("x_dq", nhwc_shape, DataType::kFloat32);
+    builder.AddInput("x", nhwc_shape, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("x_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("x_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor("x_dq", nhwc_shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("dq_x", "DequantizeLinear", { "x", "x_scale", "x_zp" }, { "x_dq" });
     const auto swish = [&](const std::string & input, const std::string & name, const Dims & shape, bool last) {
-        builder.AddTensor(name + "_sigmoid", shape, DataType::kFloat32);
-        builder.AddTensor(name, shape, DataType::kFloat32);
+        builder.AddTensor(name + "_sigmoid", shape, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor(name, shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode(name + "_sigmoid", "Sigmoid", { input }, { name + "_sigmoid" });
         builder.AddNode(name + "_mul", "Mul", { input, name + "_sigmoid" }, { name });
         if (!last) {
             return AddActivationQdq(builder, name, shape);
         }
-        builder.AddInitializer(name + "_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer(name + "_zp", { 1 }, DataType::kInt8);
-        builder.AddOutput("out", shape, DataType::kInt8);
+        builder.AddInitializer(name + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer(name + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddOutput("out", shape, ::spacemit::core::dtype::kInt8);
         builder.AddNode("q_out", "QuantizeLinear", { name, name + "_scale", name + "_zp" }, { "out" });
         return std::string("out");
     };
     const auto a0 = swish("x_dq", "a0", nhwc_shape, false);
     const auto w0 = AddWeightDequantize(builder, "w0", { output_channels, nhwc_shape[3], 3, 3 }, { output_channels });
-    builder.AddInitializer("b0", { output_channels }, DataType::kFloat32);
-    builder.AddTensor("c0", downsampled, DataType::kFloat32);
+    builder.AddInitializer("b0", { output_channels }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c0", downsampled, ::spacemit::core::dtype::kFloat32);
     AddConvNode(builder, "conv_spatial", { a0, w0, "b0" }, { "c0" }, { 1, 1, 1, 1 }, 1, { 2, 2 }, { 1, 1 }, true);
     const auto c0 = AddActivationQdq(builder, "c0", downsampled);
     const auto a1 = swish(c0, "a1", downsampled, false);
     const auto w1 = AddWeightDequantize(builder, "w1", { output_channels, output_channels, 1, 1 }, { output_channels });
-    builder.AddInitializer("b1", { output_channels }, DataType::kFloat32);
-    builder.AddTensor("c1", downsampled, DataType::kFloat32);
+    builder.AddInitializer("b1", { output_channels }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("c1", downsampled, ::spacemit::core::dtype::kFloat32);
     AddConvNode(builder, "conv_pointwise", { a1, w1, "b1" }, { "c1" }, { 0, 0, 0, 0 }, 1, { 1, 1 }, { 1, 1 }, true);
     const auto c1 = AddActivationQdq(builder, "c1", downsampled);
     swish(c1, "a2", downsampled, true);
@@ -1091,30 +1091,30 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQuantizedSpatialConvChai
         throw std::invalid_argument("Quantized spatial chain requires positive NHWC dimensions");
     }
     SpineGraphTestBuilder builder("quantized_spatial_conv_chain");
-    builder.AddInput("x", nhwc_shape, DataType::kInt8);
-    builder.AddInitializer("x_scale", { 1 }, DataType::kFloat32);
-    builder.AddInitializer("x_zp", { 1 }, DataType::kInt8);
-    builder.AddTensor("x_dq", nhwc_shape, DataType::kFloat32);
+    builder.AddInput("x", nhwc_shape, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("x_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("x_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor("x_dq", nhwc_shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("dq_x", "DequantizeLinear", { "x", "x_scale", "x_zp" }, { "x_dq" });
     std::string input    = "x_dq";
     const auto  channels = nhwc_shape[3];
     for (int layer = 0; layer < 2; ++layer) {
         const std::string name = "c" + std::to_string(layer);
         const auto weight      = AddWeightDequantize(builder, name + "_w", { channels, channels, 3, 3 }, { channels });
-        builder.AddInitializer(name + "_b", { channels }, DataType::kFloat32);
-        builder.AddTensor(name, nhwc_shape, DataType::kFloat32);
+        builder.AddInitializer(name + "_b", { channels }, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor(name, nhwc_shape, ::spacemit::core::dtype::kFloat32);
         AddConvNode(builder, name, { input, weight, name + "_b" }, { name }, { 1, 1, 1, 1 }, 1, { 1, 1 }, { 1, 1 },
                     true);
-        builder.AddInitializer(name + "_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer(name + "_zp", { 1 }, DataType::kInt8);
-        builder.AddTensor(name + "_q", nhwc_shape, DataType::kInt8);
+        builder.AddInitializer(name + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer(name + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor(name + "_q", nhwc_shape, ::spacemit::core::dtype::kInt8);
         builder.AddNode(name + "_q", "QuantizeLinear", { name, name + "_scale", name + "_zp" }, { name + "_q" });
         if (layer == 1 || export_intermediate) {
             builder.MarkOutput(name + "_q");
         }
         if (layer == 0) {
             input = name + "_dq";
-            builder.AddTensor(input, nhwc_shape, DataType::kFloat32);
+            builder.AddTensor(input, nhwc_shape, ::spacemit::core::dtype::kFloat32);
             builder.AddNode(input, "DequantizeLinear", { name + "_q", name + "_scale", name + "_zp" }, { input });
         }
     }
@@ -1132,11 +1132,11 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqBinaryBlock(const std
     const Dims            scalar_shape{ 9, 1 };
     const auto            lhs_shape = broadcast_last_axis && scalar_left ? scalar_shape : shape;
     const auto            rhs_shape = broadcast_last_axis && !scalar_left ? scalar_shape : shape;
-    builder.AddInput("lhs", lhs_shape, DataType::kFloat32);
-    builder.AddInput("rhs", rhs_shape, DataType::kFloat32);
+    builder.AddInput("lhs", lhs_shape, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("rhs", rhs_shape, ::spacemit::core::dtype::kFloat32);
     const auto lhs = AddActivationQdq(builder, "lhs", lhs_shape);
     const auto rhs = AddActivationQdq(builder, "rhs", rhs_shape);
-    builder.AddTensor("result", shape, DataType::kFloat32);
+    builder.AddTensor("result", shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("binary", operation, { lhs, rhs }, { "result" });
     builder.MarkOutput(AddActivationQdq(builder, "result", shape));
     return builder.Build();
@@ -1147,40 +1147,40 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqResidualSections(int6
                                                                             bool    live_producer) {
     SpineGraphTestBuilder builder("qdq_residual_sections");
     const Dims            root{ 1, rows, 1, 2 * channels }, section{ 1, rows, 1, channels };
-    builder.AddInput("x", root, DataType::kInt8);
-    builder.AddInput("rhs", section, DataType::kInt8);
-    builder.AddTensor("left", section, DataType::kInt8);
-    builder.AddTensor("right", section, DataType::kInt8);
+    builder.AddInput("x", root, ::spacemit::core::dtype::kInt8);
+    builder.AddInput("rhs", section, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor("left", section, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor("right", section, ::spacemit::core::dtype::kInt8);
     auto & split = builder.AddNode("split", "Split", { "x" }, { "left", "right" });
     split.AddAttribute("axis", 3);
     split.AddAttribute("split", std::vector<int>{ static_cast<int>(channels), static_cast<int>(channels) });
     for (const std::string name : { "right", "rhs", "result", "joined" }) {
-        builder.AddInitializer(name + "_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer(name + "_zp", { 1 }, DataType::kInt8);
+        builder.AddInitializer(name + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer(name + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
     }
     for (const std::string name : { "right", "rhs" }) {
-        builder.AddTensor(name + "_dq", section, DataType::kFloat32);
+        builder.AddTensor(name + "_dq", section, ::spacemit::core::dtype::kFloat32);
         builder.AddNode(name + "_dq", "DequantizeLinear", { name, name + "_scale", name + "_zp" }, { name + "_dq" });
     }
     std::string lhs = "right_dq";
     if (live_producer) {
-        builder.AddTensor("producer", section, DataType::kFloat32);
+        builder.AddTensor("producer", section, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("producer", "Add", { lhs, lhs }, { "producer" });
-        builder.AddTensor("producer_q", section, DataType::kInt8);
+        builder.AddTensor("producer_q", section, ::spacemit::core::dtype::kInt8);
         builder.AddNode("producer_q", "QuantizeLinear", { "producer", "right_scale", "right_zp" }, { "producer_q" });
-        builder.AddTensor("producer_dq", section, DataType::kFloat32);
+        builder.AddTensor("producer_dq", section, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("producer_dq", "DequantizeLinear", { "producer_q", "right_scale", "right_zp" },
                         { "producer_dq" });
         lhs = "producer_dq";
     }
-    builder.AddTensor("result", section, DataType::kFloat32);
+    builder.AddTensor("result", section, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("residual", "Add", { lhs, "rhs_dq" }, { "result" });
-    builder.AddTensor("result_q", section, DataType::kInt8);
+    builder.AddTensor("result_q", section, ::spacemit::core::dtype::kInt8);
     builder.AddNode("result_q", "QuantizeLinear", { "result", "result_scale", "result_zp" }, { "result_q" });
     const Dims joined{ 1, rows, 1, 3 * channels };
-    builder.AddTensor("joined", joined, DataType::kInt8);
+    builder.AddTensor("joined", joined, ::spacemit::core::dtype::kInt8);
     builder.AddNode("concat", "Concat", { "left", "right", "result_q" }, { "joined" }).AddAttribute("axis", 3);
-    builder.AddOutput("output", joined, DataType::kFloat32);
+    builder.AddOutput("output", joined, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("output", "DequantizeLinear", { "joined", "joined_scale", "joined_zp" }, { "output" });
     return builder.Build();
 }
@@ -1194,14 +1194,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildExpandHead(int64_t      
     const int64_t         out_h = (16 + pads[0] + pads[2] - kernel) / 2 + 1;
     const int64_t         out_w = (16 + pads[1] + pads[3] - kernel) / 2 + 1;
     const Dims            output_shape{ 1, out_h, out_w, 8 };
-    builder.AddInput("x", input_shape, DataType::kFloat32);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat32);
     const auto feature = AddActivationQdq(builder, "x", input_shape);
-    builder.AddTensor("transposed", transposed_shape, DataType::kFloat32);
+    builder.AddTensor("transposed", transposed_shape, ::spacemit::core::dtype::kFloat32);
     AddTransposeNode(builder, "transpose", { feature }, { "transposed" }, { 0, 2, 3, 1 });
     const auto conv_input = AddActivationQdq(builder, "transposed", transposed_shape);
     const auto weight     = AddWeightDequantize(builder, "w", { 8, channels, kernel, kernel }, { 8 });
-    builder.AddInitializer("bias", { 8 }, DataType::kFloat32);
-    builder.AddTensor("conv", output_shape, DataType::kFloat32);
+    builder.AddInitializer("bias", { 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("conv", output_shape, ::spacemit::core::dtype::kFloat32);
     AddConvNode(builder, "conv", { conv_input, weight, "bias" }, { "conv" }, pads, 1, { 2, 2 }, { 1, 1 }, true,
                 { kernel, kernel });
     builder.MarkOutput(AddActivationQdq(builder, "conv", output_shape));
@@ -1213,10 +1213,10 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqInputTransposeHead(Qd
     const int             kernel_width = variant == QdqInputTransposeCase::kImplicitNonSquareKernel ? 5 : 3;
     const Dims            input_shape{ 1, 3, 16, 16 }, transposed_shape{ 1, 16, 16, 3 };
     const Dims            output_shape{ 1, 8, (16 + 2 - kernel_width) / 2 + 1, 16 };
-    builder.AddInput("x", input_shape, DataType::kFloat32);
+    builder.AddInput("x", input_shape, ::spacemit::core::dtype::kFloat32);
     const auto feature =
         variant == QdqInputTransposeCase::kFloatInput ? "x" : AddActivationQdq(builder, "x", input_shape);
-    builder.AddTensor("transposed", transposed_shape, DataType::kFloat32);
+    builder.AddTensor("transposed", transposed_shape, ::spacemit::core::dtype::kFloat32);
     AddTransposeNode(builder, "transpose", { feature }, { "transposed" }, { 0, 2, 3, 1 });
     const auto  conv_input = AddActivationQdq(builder, "transposed", transposed_shape);
     const auto  weight     = AddWeightDequantize(builder, "w", { 16, 3, 3, kernel_width }, { 16 });
@@ -1227,9 +1227,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqInputTransposeHead(Qd
                variant == QdqInputTransposeCase::kImplicitPerTensorBiasZeroPoint) {
         // ORT's weight/bias quantization produces an i32 bias DQ with no zp.
         const bool per_channel = variant == QdqInputTransposeCase::kImplicitBiasZeroPoint;
-        builder.AddInitializer("bias_q", { 16 }, DataType::kInt32);
-        builder.AddInitializer("bias_scale", per_channel ? Dims{ 16 } : Dims{}, DataType::kFloat32);
-        builder.AddTensor(bias, { 16 }, DataType::kFloat32);
+        builder.AddInitializer("bias_q", { 16 }, ::spacemit::core::dtype::kInt32);
+        builder.AddInitializer("bias_scale", per_channel ? Dims{ 16 } : Dims{}, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor(bias, { 16 }, ::spacemit::core::dtype::kFloat32);
         const std::vector<std::string> dq_inputs = per_channel ? std::vector<std::string>{ "bias_q", "bias_scale" } :
                                                                  std::vector<std::string>{ "bias_q", "bias_scale", "" };
         auto &                         dq        = builder.AddNode("bias_dq", "DequantizeLinear", dq_inputs, { bias });
@@ -1237,11 +1237,11 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqInputTransposeHead(Qd
             dq.AddAttribute("axis", 0);
         }
     } else if (variant == QdqInputTransposeCase::kRuntimeBias) {
-        builder.AddInput(bias, { 16 }, DataType::kFloat32);
+        builder.AddInput(bias, { 16 }, ::spacemit::core::dtype::kFloat32);
     } else {
-        builder.AddInitializer(bias, { 16 }, DataType::kFloat32);
+        builder.AddInitializer(bias, { 16 }, ::spacemit::core::dtype::kFloat32);
     }
-    builder.AddTensor("conv", output_shape, DataType::kFloat32);
+    builder.AddTensor("conv", output_shape, ::spacemit::core::dtype::kFloat32);
     auto & conv = AddConvNode(builder, "conv", { conv_input, weight, bias }, { "conv" }, { 1, 1, 1, 1 }, 1, { 2, 2 },
                               { 1, 1 }, true, { 3, kernel_width });
     if (variant == QdqInputTransposeCase::kImplicitSquareKernel ||
@@ -1264,7 +1264,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildQdqInputTransposeHead(Qd
     }
     builder.MarkOutput(AddActivationQdq(builder, "conv", output_shape));
     if (variant == QdqInputTransposeCase::kSideConsumer) {
-        builder.AddOutput("side", transposed_shape, DataType::kFloat32);
+        builder.AddOutput("side", transposed_shape, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("side", "Add", { "transposed_dq", "transposed_dq" }, { "side" });
     } else if (variant == QdqInputTransposeCase::kIntermediateOutput) {
         builder.MarkOutput("transposed_q");
@@ -1291,9 +1291,10 @@ const PoolSpec & DescribePoolCase(PoolCase scenario) {
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildPoolBlock(ModelPrecision precision, PoolCase scenario) {
-    const auto & spec        = DescribePoolCase(scenario);
-    const bool   quantized   = precision == ModelPrecision::kQdqInt8;
-    const auto   dtype       = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto & spec      = DescribePoolCase(scenario);
+    const bool   quantized = precision == ModelPrecision::kQdqInt8;
+    const auto   dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const auto & input_shape = spec.input_shape;
     if (input_shape.size() != 4 ||
         std::any_of(input_shape.begin(), input_shape.end(), [](int64_t d) { return d <= 0; })) {
@@ -1318,9 +1319,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPoolBlock(ModelPrecision
                     spec.average ? static_cast<int>(spec.count_include_pad) : -1, true);
     }
     if (quantized) {
-        builder.AddInitializer("pool_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer("pool_zp", { 1 }, DataType::kInt8);
-        builder.AddOutput("out", output_shape, DataType::kInt8);
+        builder.AddInitializer("pool_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("pool_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kInt8);
         builder.AddNode("q_pool", "QuantizeLinear", { "pool", "pool_scale", "pool_zp" }, { "out" });
     } else {
         builder.MarkOutput("pool");
@@ -1331,8 +1332,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPoolBlock(ModelPrecision
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildPoolChannelTail(ModelPrecision precision,
                                                                         bool           global,
                                                                         bool           average) {
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const DataType        dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool       quantized = precision == ModelPrecision::kQdqInt8;
+    const DLDataType dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("pool_channel_tail");
     // At four workers, pool nb=32/64/128 and DW nb=32 all select a
     // canonical channel tile of 128. The final channel is a one-lane tail.
@@ -1350,7 +1352,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPoolChannelTail(ModelPre
                     { 0, 0, 0, 0 }, average ? 0 : -1, true);
     }
     const std::string pooled = quantized ? AddActivationQdq(builder, "pool", output_shape) : "pool";
-    builder.AddInitializer("b_dw", { channels }, DataType::kFloat32);
+    builder.AddInitializer("b_dw", { channels }, ::spacemit::core::dtype::kFloat32);
     std::string weight = "w_dw";
     if (quantized) {
         weight = AddWeightDequantize(builder, weight, { channels, 1, 3, 3 }, { channels });
@@ -1372,11 +1374,11 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildPoolChannelTailInitia
         const auto & name  = tensor->Name();
         const size_t count = ::spacemit::core::ShapeSize(tensor->Dim());
         auto &       bytes = data[name];
-        bytes.resize(count * ::spacemit::core::SpineDTypeToBytes(tensor->Type()), 0);
+        bytes.resize(count * ::spacemit::core::DTypeBytes(tensor->Type()), 0);
         // Identity DW makes every pool channel directly observable, including
         // the last lane. Bias and all zero points remain zero.
         for (size_t i = 0; i < count; ++i) {
-            if (tensor->Type() == DataType::kInt8) {
+            if (tensor->Type() == ::spacemit::core::dtype::kInt8) {
                 if (name == "w_dw_q" && i % 9 == 4) {
                     bytes[i] = 16;
                 }
@@ -1385,10 +1387,10 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildPoolChannelTailInitia
                                     name == "b_dw"       ? 0.0f :
                                     name == "w_dw_scale" ? 0.0625f :
                                                            0.03125f;
-                if (tensor->Type() == DataType::kFloat16) {
+                if (tensor->Type() == ::spacemit::core::dtype::kFloat16) {
                     const auto half = Ort::Float16_t(value).val;
                     std::memcpy(bytes.data() + i * sizeof(half), &half, sizeof(half));
-                } else if (tensor->Type() == DataType::kFloat32) {
+                } else if (tensor->Type() == ::spacemit::core::dtype::kFloat32) {
                     std::memcpy(bytes.data() + i * sizeof(value), &value, sizeof(value));
                 } else {
                     throw std::invalid_argument("Unexpected pool-tail initializer dtype");
@@ -1413,18 +1415,18 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetBlock(ModelPrecisi
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildSymbolicConvHeight() {
     SpineGraphTestBuilder builder("symbolic_conv_height");
-    builder.AddInput("x", { 1, ::spacemit::core::kSpineDynamicDim, 32, 3 }, DataType::kFloat32);
-    builder.AddInitializer("w", { 16, 3, 3, 3 }, DataType::kFloat32);
-    builder.AddOutput("out", { 1, ::spacemit::core::kSpineDynamicDim, 30, 16 }, DataType::kFloat32);
+    builder.AddInput("x", { 1, ::spacemit::core::kSpineDynamicDim, 32, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("w", { 16, 3, 3, 3 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 1, ::spacemit::core::kSpineDynamicDim, 30, 16 }, ::spacemit::core::dtype::kFloat32);
     AddConvNode(builder, "conv", { "x", "w" }, { "out" }, { 0, 0, 0, 0 }, 1, { 1, 1 }, { 1, 1 }, false, { 3, 3 });
     return builder.Build();
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildSymbolicBroadcastBatch() {
     SpineGraphTestBuilder builder("symbolic_broadcast_batch");
-    builder.AddInput("x", { ::spacemit::core::kSpineDynamicDim, 4 }, DataType::kFloat32);
-    builder.AddInput("y", { 4 }, DataType::kFloat32);
-    builder.AddOutput("out", { ::spacemit::core::kSpineDynamicDim, 4 }, DataType::kFloat32);
+    builder.AddInput("x", { ::spacemit::core::kSpineDynamicDim, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("y", { 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { ::spacemit::core::kSpineDynamicDim, 4 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("add", "Add", { "x", "y" }, { "out" });
     return builder.Build();
 }
@@ -1433,35 +1435,35 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildScalarEncodedDequantize(
                                                                                 bool         constant_data) {
     SpineGraphTestBuilder builder("scalar_encoded_dequantize");
     if (constant_data) {
-        builder.AddInput("model_input", { 1 }, DataType::kFloat32);
-        builder.AddInitializer("dq_data", shape, DataType::kInt8);
+        builder.AddInput("model_input", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("dq_data", shape, ::spacemit::core::dtype::kInt8);
     } else {
-        builder.AddInput("dq_data", shape, DataType::kInt8);
+        builder.AddInput("dq_data", shape, ::spacemit::core::dtype::kInt8);
     }
-    builder.AddInitializer("dq_scale", {}, DataType::kFloat32);
-    builder.AddInitializer("dq_zp", {}, DataType::kInt8);
-    builder.AddOutput("out", shape, DataType::kFloat32);
+    builder.AddInitializer("dq_scale", {}, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("dq_zp", {}, ::spacemit::core::dtype::kInt8);
+    builder.AddOutput("out", shape, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("dequantize", "DequantizeLinear", { "dq_data", "dq_scale", "dq_zp" }, { "out" });
     return builder.Build();
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedScalarClip() {
     SpineGraphTestBuilder builder("prepared_scalar_clip");
-    builder.AddInput("feature", { 9, 13 }, DataType::kFloat32);
-    builder.AddInitializer("dq_data", {}, DataType::kInt8);
-    builder.AddInitializer("dq_scale", {}, DataType::kFloat32);
-    builder.AddInitializer("dq_zp", {}, DataType::kInt8);
-    builder.AddTensor("clip_min", {}, DataType::kFloat32);
-    builder.AddOutput("out", { 9, 13 }, DataType::kFloat32);
+    builder.AddInput("feature", { 9, 13 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("dq_data", {}, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("dq_scale", {}, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("dq_zp", {}, ::spacemit::core::dtype::kInt8);
+    builder.AddTensor("clip_min", {}, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 9, 13 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("prepare_min", "DequantizeLinear", { "dq_data", "dq_scale", "dq_zp" }, { "clip_min" });
     builder.AddNode("clip", "Clip", { "feature", "clip_min" }, { "out" });
     return builder.Build();
 }
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(DataType storage,
-                                                                              DataType real,
-                                                                              bool     runtime_weight,
-                                                                              bool     mismatched_zero_point) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(DLDataType storage,
+                                                                              DLDataType real,
+                                                                              bool       runtime_weight,
+                                                                              bool       mismatched_zero_point) {
     SpineGraphTestBuilder builder("dequantized_weight_conv");
     builder.AddInput("x", { 1, 5, 5, 3 }, real);
     if (runtime_weight) {
@@ -1469,20 +1471,22 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(Da
     } else {
         builder.AddInitializer("w_q", { 5, 3, 1, 1 }, storage);
     }
-    builder.AddInitializer("w_scale", { 5 }, DataType::kFloat32);
-    const auto zp_storage =
-        mismatched_zero_point ? (storage == DataType::kInt8 ? DataType::kInt32 : DataType::kInt8) : storage;
+    builder.AddInitializer("w_scale", { 5 }, ::spacemit::core::dtype::kFloat32);
+    const auto zp_storage = mismatched_zero_point ?
+                                (storage == ::spacemit::core::dtype::kInt8 ? ::spacemit::core::dtype::kInt32 :
+                                                                             ::spacemit::core::dtype::kInt8) :
+                                storage;
     builder.AddInitializer("w_zp", { 5 }, zp_storage);
     builder.AddInitializer("bias", { 5 }, real);
     builder.AddTensor("w", { 5, 3, 1, 1 }, real);
     builder.AddOutput("out", { 1, 5, 5, 5 }, real);
-    const std::string dq_weight = real == DataType::kFloat16 ? "w_f32" : "w";
-    if (real == DataType::kFloat16) {
-        builder.AddTensor(dq_weight, { 5, 3, 1, 1 }, DataType::kFloat32);
+    const std::string dq_weight = real == ::spacemit::core::dtype::kFloat16 ? "w_f32" : "w";
+    if (real == ::spacemit::core::dtype::kFloat16) {
+        builder.AddTensor(dq_weight, { 5, 3, 1, 1 }, ::spacemit::core::dtype::kFloat32);
     }
     builder.AddNode("weight_dq", "DequantizeLinear", { "w_q", "w_scale", "w_zp" }, { dq_weight })
         .AddAttribute("axis", 0);
-    if (real == DataType::kFloat16) {
+    if (real == ::spacemit::core::dtype::kFloat16) {
         builder.AddNode("weight_cast", "Cast", { dq_weight }, { "w" })
             .AddAttribute("to", ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
     }
@@ -1493,9 +1497,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildDequantizedWeightConv(Da
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetHead(ModelPrecision precision) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildResNetHeadPlain(SpineDType::kFloat32, "resnet_head_f32");
+            return BuildResNetHeadPlain(::spacemit::core::dtype::kFloat32, "resnet_head_f32");
         case ModelPrecision::kF16:
-            return BuildResNetHeadPlain(SpineDType::kFloat16, "resnet_head_f16");
+            return BuildResNetHeadPlain(::spacemit::core::dtype::kFloat16, "resnet_head_f16");
         case ModelPrecision::kQdqInt8:
             return BuildResNetHeadQdq("resnet_head_qdq_int8");
     }
@@ -1509,8 +1513,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvPoolStem(ModelPrecis
         std::any_of(nchw_shape.begin(), nchw_shape.end(), [](int64_t dim) { return dim <= 0; })) {
         throw std::invalid_argument("ConvPoolStem requires positive NCHW dimensions and output channels");
     }
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder(quantized                         ? "conv_pool_stem_qdq_int8" :
                                   precision == ModelPrecision::kF16 ? "conv_pool_stem_f16" :
                                                                       "conv_pool_stem_f32");
@@ -1523,7 +1528,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvPoolStem(ModelPrecis
     const Dims conv_shape{ nchw_shape[0], half(nchw_shape[2]), half(nchw_shape[3]), output_channels };
     const Dims pool_shape{ nchw_shape[0], half(conv_shape[1]), half(conv_shape[2]), output_channels };
     const Dims weight_shape{ output_channels, nchw_shape[1], 7, 7 };
-    builder.AddInput("x", nchw_shape, DataType::kFloat32);
+    builder.AddInput("x", nchw_shape, ::spacemit::core::dtype::kFloat32);
 
     std::string input = "x";
     if (quantized) {
@@ -1564,9 +1569,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvPoolStem(ModelPrecis
     pool.AddAttribute("ceil_mode", 0);
     pool.AddAttribute("storage_order", 0);
     if (quantized) {
-        builder.AddInitializer("pool_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer("pool_zp", { 1 }, DataType::kInt8);
-        builder.AddTensor("pool_q", pool_shape, DataType::kInt8);
+        builder.AddInitializer("pool_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("pool_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor("pool_q", pool_shape, ::spacemit::core::dtype::kInt8);
         builder.AddNode("q_pool", "QuantizeLinear", { "pool", "pool_scale", "pool_zp" }, { "pool_q" });
         builder.MarkOutput("pool_q");
     } else {
@@ -1584,9 +1589,10 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildClippedConv(ModelPrecisi
         (depthwise && output_channels != input_shape[3])) {
         throw std::invalid_argument("clipped convolution requires positive NHWC geometry");
     }
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    const int64_t         stride    = depthwise ? 1 : 2;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    const int64_t         stride = depthwise ? 1 : 2;
     const Dims            output_shape{ input_shape[0], (input_shape[1] + stride - 1) / stride,
                              (input_shape[2] + stride - 1) / stride, output_channels };
     const Dims            weight_shape{ output_channels, depthwise ? 1 : input_shape[3], 3, 3 };
@@ -1625,7 +1631,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetStem(ModelPrecisio
 std::unordered_map<std::string, std::vector<uint8_t>> BuildConvPoolStemInitializerData(
     const ::spacemit::framework::SpineGraph & graph) {
     const auto * output = graph.GetSpineTensor("pool_q");
-    if (!output || output->Type() != DataType::kInt8) {
+    if (!output || output->Type() != ::spacemit::core::dtype::kInt8) {
         throw std::invalid_argument("ConvPoolStem initializer provider requires a QDQ stem graph");
     }
     auto data = BuildQdqModelInitializerData(graph);
@@ -1646,9 +1652,9 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildConvPoolStemInitializ
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetMidS2(ModelPrecision precision) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildResNetMidS2Plain(SpineDType::kFloat32, "resnet_mid_s2_f32");
+            return BuildResNetMidS2Plain(::spacemit::core::dtype::kFloat32, "resnet_mid_s2_f32");
         case ModelPrecision::kF16:
-            return BuildResNetMidS2Plain(SpineDType::kFloat16, "resnet_mid_s2_f16");
+            return BuildResNetMidS2Plain(::spacemit::core::dtype::kFloat16, "resnet_mid_s2_f16");
         case ModelPrecision::kQdqInt8:
             return BuildResNetMidS2Qdq("resnet_mid_s2_qdq_int8");
     }
@@ -1664,8 +1670,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvClassifier(ModelPrec
     if (output_channels <= 0) {
         throw std::invalid_argument("Conv classifier output channels must be positive");
     }
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("conv_classifier");
     // Preserve the wide classifier reduction: a small IC can keep the whole
     // weight and its bias prepared in TCM and conceal missing per-tile staging.
@@ -1692,7 +1699,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvClassifier(ModelPrec
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedOutputCase(PreparedOutputCase variant,
-                                                                           SpineDType         output_type,
+                                                                           DLDataType         output_type,
                                                                            const SpineDims &  shape) {
     SpineGraphTestBuilder builder("prepared_output");
     if (variant != PreparedOutputCase::kMixed) {
@@ -1700,19 +1707,23 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedOutputCase(Prepa
         // depends only on constants. Keep that enclosing-executor contract:
         // its empty input-shape key currently means "already compiled".
         // This input is deliberately not consumed by the constant-only region.
-        builder.AddInput("model_input", { 1 }, DataType::kFloat32);
+        builder.AddInput("model_input", { 1 }, ::spacemit::core::dtype::kFloat32);
     }
-    const bool cast = variant != PreparedOutputCase::kDirectInitializer && output_type != DataType::kInt8;
+    const bool cast =
+        variant != PreparedOutputCase::kDirectInitializer && output_type != ::spacemit::core::dtype::kInt8;
     const auto source_type =
-        cast ? (output_type == DataType::kFloat16 ? DataType::kFloat32 : DataType::kFloat16) : output_type;
+        cast ? (output_type == ::spacemit::core::dtype::kFloat16 ? ::spacemit::core::dtype::kFloat32 :
+                                                                   ::spacemit::core::dtype::kFloat16) :
+               output_type;
     builder.AddInitializer("source", shape, source_type);
     std::string prepared = "source";
     if (cast) {
         prepared = "prepared";
         builder.AddTensor(prepared, shape, output_type);
         auto & node = builder.AddNode("prepare", "Cast", { "source" }, { prepared });
-        node.AddAttribute("to", output_type == DataType::kFloat16 ? ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 :
-                                                                    ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        node.AddAttribute("to", output_type == ::spacemit::core::dtype::kFloat16 ?
+                                    ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 :
+                                    ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
     }
     if (variant == PreparedOutputCase::kDirectInitializer || variant == PreparedOutputCase::kDuplicateAlias) {
         const int outputs = variant == PreparedOutputCase::kDuplicateAlias ? 2 : 1;
@@ -1733,32 +1744,32 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedOutputCase(Prepa
     return builder.Build();
 }
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedDequantize(DataType real_type, int64_t axis) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildPreparedDequantize(DLDataType real_type, int64_t axis) {
     SpineGraphTestBuilder builder("prepared_dequantize");
     const Dims            shape{ 2, 3, 5 };
     const int64_t         normalized_axis = axis < 0 ? axis + static_cast<int64_t>(shape.size()) : axis;
     if (normalized_axis < 0 || normalized_axis >= static_cast<int64_t>(shape.size())) {
         throw std::invalid_argument("Prepared dequantize axis is outside the tensor rank");
     }
-    builder.AddInput("model_input", { 1 }, DataType::kFloat32);
-    builder.AddInitializer("dq_data", shape, DataType::kInt8);
-    builder.AddInitializer("dq_scale", { shape[normalized_axis] }, DataType::kFloat32);
-    builder.AddInitializer("dq_zp", { shape[normalized_axis] }, DataType::kInt8);
+    builder.AddInput("model_input", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("dq_data", shape, ::spacemit::core::dtype::kInt8);
+    builder.AddInitializer("dq_scale", { shape[normalized_axis] }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("dq_zp", { shape[normalized_axis] }, ::spacemit::core::dtype::kInt8);
     builder.AddOutput("out", shape, real_type);
-    const std::string dq_output = real_type == DataType::kFloat16 ? "dequantized_f32" : "out";
-    if (real_type == DataType::kFloat16) {
-        builder.AddTensor(dq_output, shape, DataType::kFloat32);
+    const std::string dq_output = real_type == ::spacemit::core::dtype::kFloat16 ? "dequantized_f32" : "out";
+    if (real_type == ::spacemit::core::dtype::kFloat16) {
+        builder.AddTensor(dq_output, shape, ::spacemit::core::dtype::kFloat32);
     }
     builder.AddNode("dequantize", "DequantizeLinear", { "dq_data", "dq_scale", "dq_zp" }, { dq_output })
         .AddAttribute("axis", static_cast<int>(axis));
-    if (real_type == DataType::kFloat16) {
+    if (real_type == ::spacemit::core::dtype::kFloat16) {
         builder.AddNode("cast", "Cast", { dq_output }, { "out" })
             .AddAttribute("to", ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
     }
     return builder.Build();
 }
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildResidualExpandDepthwise(DataType     dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildResidualExpandDepthwise(DLDataType   dtype,
                                                                                 const Dims & input_shape,
                                                                                 int          expanded_channels,
                                                                                 int          kernel,
@@ -1801,7 +1812,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildTrailingPaddedPointwiseC
     if (precision != ModelPrecision::kF32 && precision != ModelPrecision::kF16) {
         throw std::invalid_argument("Trailing-padding pointwise fixture requires FP32 or FP16");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const Dims            input_shape{ 2, 2, 3, 2 };
     const Dims            output_shape{ 2, 2 + int64_t(pad_bottom), 3 + int64_t(pad_right), 3 };
     SpineGraphTestBuilder builder("trailing_padded_pointwise");
@@ -1820,8 +1832,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildGroupedConv(ModelPrecisi
         spec.stride < 1 || spec.pad < 0 || spec.height < 1 || spec.width < 1 || spec.batch < 1) {
         throw std::invalid_argument("Grouped conv fixture requires positive extents");
     }
-    const bool    quantized       = precision == ModelPrecision::kQdqInt8;
-    const auto    dtype           = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const int64_t input_channels  = spec.group_input_channels * spec.groups;
     const int64_t output_channels = spec.group_output_channels * spec.groups;
     const int64_t output_h        = (spec.height + 2 * spec.pad - spec.kernel) / spec.stride + 1;
@@ -1932,9 +1945,10 @@ std::vector<float> ConvTransposeScatterReference(const ConvTransposeSpec &  spec
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvTranspose(ModelPrecision            precision,
                                                                       const ConvTransposeSpec & spec) {
     const bool quantized = precision == ModelPrecision::kQdqInt8;
-    const auto dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    const auto ic        = spec.groups * spec.input_channels_per_group;
-    const auto oc        = spec.groups * spec.output_channels_per_group;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    const auto ic = spec.groups * spec.input_channels_per_group;
+    const auto oc = spec.groups * spec.output_channels_per_group;
     Dims       spatial{ spec.height, spec.width };
     for (size_t axis = 0; axis < 2; ++axis) {
         if (!spec.output_shape.empty()) {
@@ -1954,14 +1968,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvTranspose(ModelPreci
     const Dims        weight_shape{ ic, spec.output_channels_per_group, spec.kernel[0], spec.kernel[1] };
     const std::string weight = quantized ? "w_q" : "w";
     if (spec.runtime_weight) {
-        builder.AddInput(weight, weight_shape, quantized ? DataType::kInt8 : dtype);
+        builder.AddInput(weight, weight_shape, quantized ? ::spacemit::core::dtype::kInt8 : dtype);
     } else {
-        builder.AddInitializer(weight, weight_shape, quantized ? DataType::kInt8 : dtype);
+        builder.AddInitializer(weight, weight_shape, quantized ? ::spacemit::core::dtype::kInt8 : dtype);
     }
     if (quantized) {
-        builder.AddInitializer("w_scale", { spec.output_channels_per_group }, DataType::kFloat32);
-        builder.AddInitializer("w_zp", { spec.output_channels_per_group }, DataType::kInt8);
-        builder.AddTensor("w_dq", weight_shape, DataType::kFloat32);
+        builder.AddInitializer("w_scale", { spec.output_channels_per_group }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("w_zp", { spec.output_channels_per_group }, ::spacemit::core::dtype::kInt8);
+        builder.AddTensor("w_dq", weight_shape, ::spacemit::core::dtype::kFloat32);
         auto & dq = builder.AddNode("dq_w", "DequantizeLinear", { "w_q", "w_scale", "w_zp" }, { "w_dq" });
         // IOHW's output-channel-within-group axis is 1, unlike Conv's OIHW.
         dq.AddAttribute("axis", -3);
@@ -2058,7 +2072,7 @@ std::vector<float> GroupedConvOracle(const GroupedConvSpec &    spec,
     return out;
 }
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildDepthToSpace(SpineDType          dtype,
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDepthToSpace(DLDataType          dtype,
                                                                      int64_t             blocksize,
                                                                      const std::string & mode,
                                                                      bool                nhwc) {
@@ -2099,12 +2113,12 @@ const ResizeSpec & DescribeResizeCase(ResizeCase scenario) {
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResizeLayoutAdapterBlock() {
     SpineGraphTestBuilder builder("resize_layout_adapter");
-    builder.AddInput("x", { 2, 1, 3, 5 }, DataType::kFloat32);
-    builder.AddInput("skip", { 2, 6, 10, 1 }, DataType::kFloat32);
-    builder.AddTensor("reshaped", { 2, 3, 5, 1 }, DataType::kFloat32);
-    builder.AddTensor("resized", { 2, 6, 10, 1 }, DataType::kFloat32);
-    builder.AddInitializer("scales", { 4 }, DataType::kFloat32);
-    builder.AddOutput("out", { 2, 6, 10, 1 }, DataType::kFloat32);
+    builder.AddInput("x", { 2, 1, 3, 5 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("skip", { 2, 6, 10, 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("reshaped", { 2, 3, 5, 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("resized", { 2, 6, 10, 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInitializer("scales", { 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out", { 2, 6, 10, 1 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("layout_view", "Reshape", { "x" }, { "reshaped" })
         .AddAttribute("shape", std::vector<int>{ 2, 3, 5, 1 });
     auto & resize     = builder.AddNode("resize", "Resize", { "reshaped", "", "scales" }, { "resized" });
@@ -2123,9 +2137,10 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResizeSingleOp(ModelPrec
     // types stay f32, so SupportsResize (f32/f16 in, same dtype out) still
     // claims the node, and the integer payload exists only inside the imported
     // program. A natively i8 Resize is still never claimed.
-    const bool   quantized   = precision == ModelPrecision::kQdqInt8;
-    const auto & spec        = DescribeResizeCase(scenario);
-    const auto   dtype       = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool   quantized = precision == ModelPrecision::kQdqInt8;
+    const auto & spec      = DescribeResizeCase(scenario);
+    const auto   dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const auto & input_shape = spec.input_shape;
     if (input_shape.size() != 4 || spec.h_scale <= 0 || spec.w_scale <= 0 ||
         std::any_of(input_shape.begin(), input_shape.end(), [](int64_t d) { return d <= 0; })) {
@@ -2135,7 +2150,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResizeSingleOp(ModelPrec
     const Dims            output_shape{ input_shape[0], input_shape[1] * spec.h_scale, input_shape[2] * spec.w_scale,
                              input_shape[3] };
     builder.AddInput("x", input_shape, dtype);
-    builder.AddInitializer("scales", { 4 }, SpineDType::kFloat32);
+    builder.AddInitializer("scales", { 4 }, ::spacemit::core::dtype::kFloat32);
     // The test builder resolves node outputs by name, so the tensor has to
     // exist before the node that produces it.
     const std::string input = quantized ? AddActivationQdq(builder, "x", input_shape) : "x";
@@ -2157,9 +2172,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResizeSingleOp(ModelPrec
         // image: a nearest Resize relocates the codes, so the matching output Q
         // is what an ordinary QDQ fusion absorbs. Same convention as the pool
         // fixture, whose quantized result is also an s8 graph output.
-        builder.AddInitializer("resized_scale", { 1 }, DataType::kFloat32);
-        builder.AddInitializer("resized_zp", { 1 }, DataType::kInt8);
-        builder.AddOutput("out", output_shape, DataType::kInt8);
+        builder.AddInitializer("resized_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("resized_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kInt8);
         builder.AddNode("q_resized", "QuantizeLinear", { "resized", "resized_scale", "resized_zp" }, { "out" });
     } else {
         builder.MarkOutput("resized");
@@ -2170,9 +2185,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResizeSingleOp(ModelPrec
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTail(ModelPrecision precision) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildResNetTailPlain(SpineDType::kFloat32, "resnet_tail_f32");
+            return BuildResNetTailPlain(::spacemit::core::dtype::kFloat32, "resnet_tail_f32");
         case ModelPrecision::kF16:
-            return BuildResNetTailPlain(SpineDType::kFloat16, "resnet_tail_f16");
+            return BuildResNetTailPlain(::spacemit::core::dtype::kFloat16, "resnet_tail_f16");
         case ModelPrecision::kQdqInt8:
             return BuildResNetTailQdq("resnet_tail_qdq_int8");
     }
@@ -2180,13 +2195,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildResNetTail(ModelPrecisio
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8Block(ModelPrecision precision) {
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder(quantized                         ? "yolov8_block_qdq_int8" :
                                   precision == ModelPrecision::kF16 ? "yolov8_block_f16" :
                                                                       "yolov8_block_f32");
     const Dims            nchw{ 1, 3, 640, 640 }, nhwc{ 1, 640, 640, 3 };
-    builder.AddInput("x", nchw, DataType::kFloat32);
+    builder.AddInput("x", nchw, ::spacemit::core::dtype::kFloat32);
     std::string input = "x";
     if (precision == ModelPrecision::kF16) {
         builder.AddTensor("x_half", nchw, dtype);
@@ -2261,7 +2277,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildSoftmaxSingleOp(ModelPre
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("Softmax fixture requires floating-point precision");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("softmax");
     builder.AddInput("x", shape, dtype);
     builder.AddOutput("out", shape, dtype);
@@ -2276,7 +2293,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConvSwishResidual(ModelP
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("BuildConvSwishResidual requires floating-point precision");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("conv_swish_residual");
     const Dims            shape{ 1, spatial, spatial, channels };
     builder.AddInput("x", shape, dtype);
@@ -2313,14 +2331,14 @@ void AddYoloDecodeBody(SpineGraphTestBuilder & builder,
                        int64_t                 x,
                        int64_t                 c,
                        int64_t                 f,
-                       DataType                dtype) {
+                       DLDataType              dtype) {
     builder.AddInitializer("post_bias", { 1 }, dtype);
-    builder.AddInitializer("sections", { 2 }, SpineDType::kInt64);
-    builder.AddInitializer("shape1", { 4 }, SpineDType::kInt64);
-    builder.AddInitializer("shape2", { 3 }, SpineDType::kInt64);
-    builder.AddInitializer("slice_axis", { 1 }, SpineDType::kInt64);
+    builder.AddInitializer("sections", { 2 }, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("shape1", { 4 }, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("shape2", { 3 }, ::spacemit::core::dtype::kInt64);
+    builder.AddInitializer("slice_axis", { 1 }, ::spacemit::core::dtype::kInt64);
     for (const auto * name : { "slice_start", "slice_middle", "slice_end" }) {
-        builder.AddInitializer(name, { 1 }, SpineDType::kInt64);
+        builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
     }
     builder.AddInitializer("projection", { 1, x, 1, 1 }, dtype);
     builder.AddInitializer("left_offset", { 1, g / 2, f }, dtype);
@@ -2386,8 +2404,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloDecodeBlock(ModelPre
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("YoloDecode fixture supports only f16/f32");
     }
-    constexpr int64_t     n = 2, g = 4, x = 4, c = 3, f = 7;
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    constexpr int64_t n = 2, g = 4, x = 4, c = 3, f = 7;
+    const auto        dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("yolo_decode_whole_operator");
     if (concat_input) {
         builder.AddInput("input_left", { n, g * x + c, 3 }, dtype);
@@ -2418,10 +2437,11 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloDecodeTransposeBlock
     if (branches != 1 && branches != 3) {
         throw std::invalid_argument("the restored-transpose decode fixture covers one branch or three");
     }
-    constexpr int64_t          n = 2, g = 4, x = 4, c = 3, f = 7;
-    const bool                 quantized = precision == ModelPrecision::kQdqInt8;
-    const auto                 dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    const auto                 stored    = quantized ? DataType::kInt8 : dtype;
+    constexpr int64_t n = 2, g = 4, x = 4, c = 3, f = 7;
+    const bool        quantized = precision == ModelPrecision::kQdqInt8;
+    const auto        dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    const auto                 stored = quantized ? ::spacemit::core::dtype::kInt8 : dtype;
     SpineGraphTestBuilder      builder("yolo_decode_restored_transpose");
     // Unequal widths keep the joined position axis from being one uniform block,
     // the way three detector scales are not equal either.
@@ -2444,8 +2464,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloDecodeTransposeBlock
             // of the flattening reshape, so the branch reads the transposed
             // rank-four tensor through one and the join through the other.
             const Dims parameter = per_axis_scale ? Dims{ g * x + c } : Dims{ 1 };
-            builder.AddInitializer("scale" + suffix, parameter, DataType::kFloat32);
-            builder.AddInitializer("zp" + suffix, parameter, DataType::kInt8);
+            builder.AddInitializer("scale" + suffix, parameter, ::spacemit::core::dtype::kFloat32);
+            builder.AddInitializer("zp" + suffix, parameter, ::spacemit::core::dtype::kInt8);
             builder.AddTensor("requantized" + suffix, transposed, stored);
             auto & requantize =
                 builder.AddNode("requantize" + suffix, "QuantizeLinear", { restored, "scale" + suffix, "zp" + suffix },
@@ -2499,30 +2519,30 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloDecodeTransposeBlock
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8Decode() {
     SpineGraphTestBuilder builder("yolov8_decode");
     const Dims            box_shape{ 1, 2, 8400 };
-    builder.AddInput("lt", box_shape, DataType::kFloat16);
-    builder.AddInput("rb", box_shape, DataType::kFloat16);
-    builder.AddInput("scores", { 1, 80, 8400 }, DataType::kFloat16);
-    builder.AddInitializer("anchors", box_shape, DataType::kFloat16);
-    builder.AddInitializer("two", { 1 }, DataType::kFloat16);
-    builder.AddInitializer("strides", { 1, 8400 }, DataType::kFloat16);
+    builder.AddInput("lt", box_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInput("rb", box_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInput("scores", { 1, 80, 8400 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("anchors", box_shape, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("two", { 1 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddInitializer("strides", { 1, 8400 }, ::spacemit::core::dtype::kFloat16);
     for (const auto & name : { "low", "high", "wh", "sum", "center" }) {
-        builder.AddTensor(name, box_shape, DataType::kFloat16);
+        builder.AddTensor(name, box_shape, ::spacemit::core::dtype::kFloat16);
     }
     builder.AddNode("low", "Sub", { "anchors", "lt" }, { "low" });
     builder.AddNode("high", "Add", { "anchors", "rb" }, { "high" });
     builder.AddNode("wh", "Sub", { "high", "low" }, { "wh" });
     builder.AddNode("sum", "Add", { "low", "high" }, { "sum" });
     builder.AddNode("center", "Div", { "sum", "two" }, { "center" });
-    builder.AddTensor("boxes", { 1, 4, 8400 }, DataType::kFloat16);
-    builder.AddTensor("scaled", { 1, 4, 8400 }, DataType::kFloat16);
+    builder.AddTensor("boxes", { 1, 4, 8400 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddTensor("scaled", { 1, 4, 8400 }, ::spacemit::core::dtype::kFloat16);
     AddConcatNode(builder, "boxes", { "center", "wh" }, { "boxes" }, 1);
     builder.AddNode("scaled", "Mul", { "boxes", "strides" }, { "scaled" });
-    builder.AddOutput("out", { 1, 84, 8400 }, DataType::kFloat16);
+    builder.AddOutput("out", { 1, 84, 8400 }, ::spacemit::core::dtype::kFloat16);
     AddConcatNode(builder, "out", { "scaled", "scores" }, { "out" }, 1);
     return builder.Build();
 }
 
-std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8SppfPool(SpineDType dtype) {
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8SppfPool(DLDataType dtype) {
     SpineGraphTestBuilder builder("yolov8_sppf_pool");
     builder.AddInput("x", { 1, 20, 20, 128 }, dtype);
     builder.AddOutput("out", { 1, 20, 20, 128 }, dtype);
@@ -2532,27 +2552,27 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8SppfPool(SpineDTyp
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildYoloV8DetectionSplit(bool sections_operand) {
     SpineGraphTestBuilder builder("yolov8_detection_split");
-    builder.AddInput("x", { 1, 144, 8400 }, DataType::kFloat16);
-    builder.AddTensor("boxes", { 1, 64, 8400 }, DataType::kFloat16);
-    builder.AddOutput("classes", { 1, 80, 8400 }, DataType::kFloat16);
+    builder.AddInput("x", { 1, 144, 8400 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddTensor("boxes", { 1, 64, 8400 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("classes", { 1, 80, 8400 }, ::spacemit::core::dtype::kFloat16);
     std::vector<std::string> inputs{ "x" };
     if (sections_operand) {
-        builder.AddInitializer("sections", { 2 }, DataType::kInt64);
+        builder.AddInitializer("sections", { 2 }, ::spacemit::core::dtype::kInt64);
         inputs.push_back("sections");
     }
     auto & split = AddSplitNode(builder, "split", inputs, { "boxes", "classes" }, 1);
     if (!sections_operand) {
         split.AddAttribute("split", std::vector<int>{ 64, 80 });
     }
-    builder.AddOutput("distribution", { 1, 4, 16, 8400 }, DataType::kFloat16);
+    builder.AddOutput("distribution", { 1, 4, 16, 8400 }, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("reshape", "Reshape", { "boxes" }, { "distribution" })
         .AddAttribute("shape", std::vector<int>{ 1, 4, 16, 8400 });
-    builder.AddTensor("projection_input", { 1, 4, 8400, 16 }, DataType::kFloat16);
-    builder.AddTensor("probabilities", { 1, 4, 16, 8400 }, DataType::kFloat16);
+    builder.AddTensor("projection_input", { 1, 4, 8400, 16 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddTensor("probabilities", { 1, 4, 16, 8400 }, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("softmax", "Softmax", { "distribution" }, { "probabilities" }).AddAttribute("axis", 2);
     AddTransposeNode(builder, "transpose", { "probabilities" }, { "projection_input" }, { 0, 1, 3, 2 });
-    builder.AddInitializer("weight", { 1, 16, 1, 1 }, DataType::kFloat16);
-    builder.AddOutput("projection", { 1, 4, 8400, 1 }, DataType::kFloat16);
+    builder.AddInitializer("weight", { 1, 16, 1, 1 }, ::spacemit::core::dtype::kFloat16);
+    builder.AddOutput("projection", { 1, 4, 8400, 1 }, ::spacemit::core::dtype::kFloat16);
     AddConvNode(builder, "projection", { "projection_input", "weight" }, { "projection" }, { 0, 0, 0, 0 });
     return builder.Build();
 }
@@ -2564,7 +2584,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildFireConcatConsumer(Model
     if (precision == ModelPrecision::kQdqInt8 || spatial <= 0 || left_channels <= 0 || right_channels <= 0) {
         throw std::invalid_argument("Fire concat requires floating point and positive dimensions");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("fire_concat_consumer");
     builder.AddInput("x", { 1, spatial, spatial, 64 }, dtype);
     const auto conv_relu = [&](const std::string & name, const std::string & input, int64_t ic, int64_t oc, int kernel,
@@ -2594,9 +2615,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildFireConcatConsumer(Model
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConcatSplitBlock(ModelPrecision precision) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildConcatSplitBlockPlain(SpineDType::kFloat32, "concat_split_block_f32");
+            return BuildConcatSplitBlockPlain(::spacemit::core::dtype::kFloat32, "concat_split_block_f32");
         case ModelPrecision::kF16:
-            return BuildConcatSplitBlockPlain(SpineDType::kFloat16, "concat_split_block_f16");
+            return BuildConcatSplitBlockPlain(::spacemit::core::dtype::kFloat16, "concat_split_block_f16");
         case ModelPrecision::kQdqInt8:
             return BuildConcatSplitBlockQdq("concat_split_block_qdq_int8");
     }
@@ -2610,9 +2631,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlock(ModelPrec
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildMobileNetBlockSized(ModelPrecision precision, int64_t spatial) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildMobileNetBlockPlain(SpineDType::kFloat32, "mobilenet_block_f32", spatial);
+            return BuildMobileNetBlockPlain(::spacemit::core::dtype::kFloat32, "mobilenet_block_f32", spatial);
         case ModelPrecision::kF16:
-            return BuildMobileNetBlockPlain(SpineDType::kFloat16, "mobilenet_block_f16", spatial);
+            return BuildMobileNetBlockPlain(::spacemit::core::dtype::kFloat16, "mobilenet_block_f16", spatial);
         case ModelPrecision::kQdqInt8:
             return BuildMobileNetBlockQdq("mobilenet_block_qdq_int8", spatial);
     }
@@ -2645,8 +2666,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlockQdqVari
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildMeanBlock(ModelPrecision               precision,
                                                                   const SpineDims &            shape,
                                                                   const std::vector<int64_t> & axes) {
-    const auto dtype        = precision == ModelPrecision::kF16 ? SpineDType::kFloat16 : SpineDType::kFloat32;
-    auto       output_shape = shape;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    auto output_shape = shape;
     for (auto axis : axes) {
         output_shape.at(axis) = 1;
     }
@@ -2667,7 +2689,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildSeActivationBlock(ModelP
                                                                           const std::string & activation0,
                                                                           const std::string & activation1,
                                                                           bool                spatial_mean) {
-    const auto            dtype = precision == ModelPrecision::kF16 ? SpineDType::kFloat16 : SpineDType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("se_activations");
     builder.AddInput("x", { 2, 3, 4, 8 }, dtype);
     builder.AddTensor("pooled", { 2, 1, 1, 8 }, dtype);
@@ -2705,9 +2728,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildSeActivationBlock(ModelP
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildEfficientNetBlock(ModelPrecision precision) {
     switch (precision) {
         case ModelPrecision::kF32:
-            return BuildEfficientNetBlockPlain(SpineDType::kFloat32, "efficientnet_block_f32");
+            return BuildEfficientNetBlockPlain(::spacemit::core::dtype::kFloat32, "efficientnet_block_f32");
         case ModelPrecision::kF16:
-            return BuildEfficientNetBlockPlain(SpineDType::kFloat16, "efficientnet_block_f16");
+            return BuildEfficientNetBlockPlain(::spacemit::core::dtype::kFloat16, "efficientnet_block_f16");
         case ModelPrecision::kQdqInt8:
             return BuildEfficientNetBlockQdq("efficientnet_block_qdq_int8");
     }
@@ -2725,11 +2748,12 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildSeDepthwiseTransition(Mo
         kernel % 2 == 0 || stride <= 0) {
         throw std::invalid_argument("SE depthwise transition requires FP32/FP16/QDQ, positive NHWC and odd kernel");
     }
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    const auto            channels  = input_shape[3];
-    const auto            hidden    = std::max<int64_t>(channels / 4, 1);
-    const int             pad       = kernel / 2;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    const auto            channels = input_shape[3];
+    const auto            hidden   = std::max<int64_t>(channels / 4, 1);
+    const int             pad      = kernel / 2;
     const Dims            pooled{ input_shape[0], 1, 1, channels }, reduced{ input_shape[0], 1, 1, hidden };
     const Dims            output{ input_shape[0], (input_shape[1] + 2 * pad - kernel) / stride + 1,
                        (input_shape[2] + 2 * pad - kernel) / stride + 1, channels };
@@ -2782,7 +2806,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildSeDepthwiseTransition(Mo
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildElementwiseBlock(ModelPrecision precision) {
-    const auto            dtype = precision == ModelPrecision::kF16 ? SpineDType::kFloat16 : SpineDType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("elementwise_block");
     builder.AddInput("x", { 64, 64 }, dtype);
     builder.AddInput("y", { 64, 64 }, dtype);
@@ -2805,39 +2830,39 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildIndependentPreparedBiasO
         throw std::invalid_argument("Independent Divide outputs require positive lengths");
     }
     SpineGraphTestBuilder builder("independent_prepared_bias_outputs");
-    builder.AddInput("divisor", { 1 }, DataType::kFloat32);
-    builder.AddInput("feature", { 1, 1, 1, 1 }, DataType::kFloat32);
+    builder.AddInput("divisor", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("feature", { 1, 1, 1, 1 }, ::spacemit::core::dtype::kFloat32);
     std::vector<std::string> outputs;
     int64_t                  total_length = 0;
     for (size_t i = 0; i < lengths.size(); ++i) {
         const auto suffix = std::to_string(i);
-        builder.AddInput("input_" + suffix, { lengths[i] }, DataType::kFloat32);
-        builder.AddTensor("bias_" + suffix, { lengths[i] }, DataType::kFloat32);
-        builder.AddInitializer("weight_" + suffix, { lengths[i], 1, 1, 1 }, DataType::kFloat32);
-        builder.AddOutput("output_" + suffix, { 1, 1, 1, lengths[i] }, DataType::kFloat32);
+        builder.AddInput("input_" + suffix, { lengths[i] }, ::spacemit::core::dtype::kFloat32);
+        builder.AddTensor("bias_" + suffix, { lengths[i] }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("weight_" + suffix, { lengths[i], 1, 1, 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("output_" + suffix, { 1, 1, 1, lengths[i] }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("divide_" + suffix, "Div", { "input_" + suffix, "divisor" }, { "bias_" + suffix });
         AddConvNode(builder, "conv_" + suffix, { "feature", "weight_" + suffix, "bias_" + suffix },
                     { "output_" + suffix }, { 0, 0, 0, 0 });
         outputs.push_back("output_" + suffix);
         total_length += lengths[i];
     }
-    builder.AddOutput("joined", { 1, 1, 1, total_length }, DataType::kFloat32);
+    builder.AddOutput("joined", { 1, 1, 1, total_length }, ::spacemit::core::dtype::kFloat32);
     AddConcatNode(builder, "join_outputs", outputs, { "joined" }, 3);
     return builder.Build();
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConnectedPreparedBiasOutputs(bool broadcast) {
     SpineGraphTestBuilder builder("connected_prepared_bias_outputs");
-    builder.AddInput("input", { broadcast ? 1 : 96 }, DataType::kFloat32);
-    builder.AddInput("divisor", { 96 }, DataType::kFloat32);
-    builder.AddInput("scalar", { 1 }, DataType::kFloat32);
-    builder.AddInput("feature", { 1, 1, 1, 1 }, DataType::kFloat32);
+    builder.AddInput("input", { broadcast ? 1 : 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("divisor", { 96 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("scalar", { 1 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("feature", { 1, 1, 1, 1 }, ::spacemit::core::dtype::kFloat32);
     for (int i = 0; i < 2; ++i) {
         const auto    suffix = std::to_string(i);
         const int64_t length = i == 0 && broadcast ? 1 : 96;
-        builder.AddTensor("bias_" + suffix, { length }, DataType::kFloat32);
-        builder.AddInitializer("weight_" + suffix, { length, 1, 1, 1 }, DataType::kFloat32);
-        builder.AddOutput("output_" + suffix, { 1, 1, 1, length }, DataType::kFloat32);
+        builder.AddTensor("bias_" + suffix, { length }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("weight_" + suffix, { length, 1, 1, 1 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("output_" + suffix, { 1, 1, 1, length }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("divide_" + suffix, "Div", { i == 0 ? "input" : "bias_0", i == 0 ? "scalar" : "divisor" },
                         { "bias_" + suffix });
     }
@@ -2913,9 +2938,10 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("section fixtures use floating data");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
-    const auto            spec  = DescribeSections(scenario);
-    SpineGraphTestBuilder builder("section_views");
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    const auto                            spec = DescribeSections(scenario);
+    SpineGraphTestBuilder                 builder("section_views");
     std::unordered_map<std::string, Dims> shapes{
         { "root", scenario == SectionViewCase::kRows                   ? Dims{ 12, 21 } :
                   scenario == SectionViewCase::kSoftmaxSingletonReader ? Dims{ 2, 1, 1, 21 } :
@@ -2961,7 +2987,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
         shapes[slice.name] = shape;
         builder.AddTensor(slice.name, shape, dtype);
         for (const auto * suffix : { "_starts", "_ends", "_axes" }) {
-            builder.AddInitializer(slice.name + suffix, { 1 }, DataType::kInt64);
+            builder.AddInitializer(slice.name + suffix, { 1 }, ::spacemit::core::dtype::kInt64);
         }
         builder.AddNode(slice.name + "_slice", "Slice",
                         { slice.parent, slice.name + "_starts", slice.name + "_ends", slice.name + "_axes" },
@@ -3111,7 +3137,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("view blocks use float boundaries");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("view_block");
 
     if (scenario == ViewCase::kBatchGap) {
@@ -3126,7 +3153,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
 
     if (scenario == ViewCase::kSliceConcat || scenario == ViewCase::kSliceConcatShared) {
         for (const auto * name : { "starts", "ends", "axes" }) {
-            builder.AddInitializer(name, { 1 }, DataType::kInt64);
+            builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
         }
         builder.AddInput("x", { 2, 5, 7, 8 }, dtype);
         builder.AddInput("other", { 2, 5, 2, 8 }, dtype);
@@ -3147,7 +3174,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
         scenario == ViewCase::kStaticSliceExported) {
         const auto & spec = DescribeViewCase(scenario);
         for (const auto * name : { "starts", "ends", "axes" }) {
-            builder.AddInitializer(name, { 1 }, DataType::kInt64);
+            builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
         }
         auto view          = spec.shape;
         view.at(spec.axis) = spec.length;
@@ -3200,7 +3227,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision
         builder.AddInput("x", { 1, 1, 1, channels }, dtype);
         builder.AddTensor("permuted", { 1, channels, 1, 1 }, dtype);
         builder.AddTensor("flat", { 1, channels }, dtype);
-        builder.AddInitializer("target_shape", { 2 }, DataType::kInt64);
+        builder.AddInitializer("target_shape", { 2 }, ::spacemit::core::dtype::kInt64);
         builder.AddInitializer("w", { 7, channels }, dtype);
         builder.AddInitializer("b", { 7 }, dtype);
         builder.AddOutput("out", { 1, 7 }, dtype);
@@ -3286,7 +3313,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildExternalPortConcatBlock(
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("ExternalPortConcatBlock uses float boundaries");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("external_port_concat_block");
     builder.AddInput("x", { 2, 3, 4, 12 }, dtype);
     builder.AddInput("y", { 2, 3, 4, 6 }, dtype);
@@ -3312,8 +3340,9 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildAttentionValueWidthBlock
                                                                                  bool           packed,
                                                                                  int64_t        spatial_rows,
                                                                                  int64_t        spatial_columns) {
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     constexpr int64_t     B = 2, H = 2;
     const int64_t         S     = spatial_rows * spatial_columns;
     const int64_t         width = 2 * query_depth + value_depth, channels = H * width;
@@ -3322,14 +3351,14 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildAttentionValueWidthBlock
         for (const std::string stage :
              { "source", "view", "q", "q_head", "k", "v", "v_pos", "v_merge", "pv", "pv_merge", "internal" }) {
             for (const std::string edge : { "q", "dq" }) {
-                b.AddInitializer(stage + "_" + edge + "_scale", { 1 }, DataType::kFloat32);
-                b.AddInitializer(stage + "_" + edge + "_zp", { 1 }, DataType::kInt8);
+                b.AddInitializer(stage + "_" + edge + "_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+                b.AddInitializer(stage + "_" + edge + "_zp", { 1 }, ::spacemit::core::dtype::kInt8);
             }
         }
     }
     const auto quantize = [&](const std::string & input, const Dims & dims, const std::string & stage) {
         const auto output = input + "_encoded";
-        b.AddTensor(output, dims, DataType::kInt8);
+        b.AddTensor(output, dims, ::spacemit::core::dtype::kInt8);
         b.AddNode(output, "QuantizeLinear", { input, stage + "_q_scale", stage + "_q_zp" }, { output });
         return output;
     };
@@ -3488,8 +3517,9 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildAttentionValueWidthIn
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildTransposedAttentionBlock(ModelPrecision precision) {
-    const bool            quantized = precision == ModelPrecision::kQdqInt8;
-    const auto            dtype     = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const bool quantized = precision == ModelPrecision::kQdqInt8;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     const Dims            split{ 2, 7, 2, 3 }, heads{ 2, 2, 7, 3 }, transposed{ 2, 2, 3, 7 }, scores{ 2, 2, 7, 7 };
     SpineGraphTestBuilder b("transposed_attention");
     // The identity projection supplies the same channel-role anchor as the
@@ -3508,11 +3538,11 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildTransposedAttentionBlock
     split_node.AddAttribute("axis", 3);
     split_node.AddAttribute("split", Dims{ 3, 3, 3 });
     if (quantized) {
-        b.AddInitializer("encoding_scale", { 1 }, DataType::kFloat32);
-        b.AddInitializer("encoding_zp", { 1 }, DataType::kInt8);
-        b.AddInitializer("factor_integer", { 1 }, DataType::kInt8);
-        b.AddInitializer("factor_scale", { 1 }, DataType::kFloat32);
-        b.AddInitializer("factor_zp", { 1 }, DataType::kInt8);
+        b.AddInitializer("encoding_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        b.AddInitializer("encoding_zp", { 1 }, ::spacemit::core::dtype::kInt8);
+        b.AddInitializer("factor_integer", { 1 }, ::spacemit::core::dtype::kInt8);
+        b.AddInitializer("factor_scale", { 1 }, ::spacemit::core::dtype::kFloat32);
+        b.AddInitializer("factor_zp", { 1 }, ::spacemit::core::dtype::kInt8);
         b.AddTensor("factor", { 1 }, dtype);
         b.AddNode("factor", "DequantizeLinear", { "factor_integer", "factor_scale", "factor_zp" }, { "factor" });
     } else {
@@ -3522,7 +3552,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildTransposedAttentionBlock
         if (!quantized) {
             return input;
         }
-        b.AddTensor(input + "_q", dims, DataType::kInt8);
+        b.AddTensor(input + "_q", dims, ::spacemit::core::dtype::kInt8);
         b.AddTensor(input + "_dq", dims, dtype);
         b.AddNode(input + "_q", "QuantizeLinear", { input, "encoding_scale", "encoding_zp" }, { input + "_q" });
         b.AddNode(input + "_dq", "DequantizeLinear", { input + "_q", "encoding_scale", "encoding_zp" },
@@ -3613,7 +3643,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildAttentionBlock(ModelPrec
                                                                        bool           sequence_major,
                                                                        bool           four_scales,
                                                                        bool           exporter_views) {
-    const auto        dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     constexpr int64_t S = 19, H = 3, D = 5;
     if (batch <= 0 || (sequence_major && (!packed || batch != 1)) ||
         (exporter_views && (!packed || sequence_major || !four_scales))) {
@@ -3635,8 +3666,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildAttentionBlock(ModelPrec
         b.AddNode(out, "Reshape", { in }, { out }).AddAttribute("shape", shape);
     };
     if (sequence_major) {
-        b.AddInitializer("split_head_shape", { 3 }, DataType::kInt64);
-        b.AddInitializer("merge_head_shape", { 2 }, DataType::kInt64);
+        b.AddInitializer("split_head_shape", { 3 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("merge_head_shape", { 2 }, ::spacemit::core::dtype::kInt64);
     }
     if (exporter_views) {
         b.AddInitializer("k_factor", {}, dtype);
@@ -3758,7 +3789,8 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildAttentionInitializerD
 }
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConstantMatmulRowViews(ModelPrecision precision) {
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder b("constant_matmul_row_views");
     b.AddInput("x", { 2, 38, 13 }, dtype);
     b.AddInput("rhs", { 2, 13, 35 }, dtype);
@@ -3780,7 +3812,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConstantMatmulRows(Model
                                                                            int64_t           columns,
                                                                            bool              relu,
                                                                            bool              with_bias) {
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("constant_matmul_rows");
     auto                  output_shape = lhs_shape;
     output_shape.back()                = columns;
@@ -3817,7 +3850,8 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildNormalizedGeluProjection
     if (input_shape[0] > std::numeric_limits<int64_t>::max() / input_shape[1]) {
         throw std::invalid_argument("normalized projection row count overflows");
     }
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("normalized_gelu_projection");
     auto                  output_shape = input_shape;
     output_shape.back()                = output_channels;
@@ -3836,7 +3870,7 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildNormalizedGeluProjection
     if (precision == ModelPrecision::kF16) {
         builder.AddTensor("sum", output_shape, dtype);
     }
-    builder.AddOutput("out", output_shape, DataType::kFloat32);
+    builder.AddOutput("out", output_shape, ::spacemit::core::dtype::kFloat32);
     auto & norm = builder.AddNode("normalize", "LayerNormalization", { "x", "gamma", "beta" }, { "normalized" });
     norm.AddAttribute("axis", -1);
     norm.AddAttribute("epsilon", 1e-5f);
@@ -3897,7 +3931,8 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildNormalizedGeluProject
 
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildFrontendCanonicalLinear(ModelPrecision precision,
                                                                                 bool           split_views) {
-    const auto            dtype = precision == ModelPrecision::kF16 ? DataType::kFloat16 : DataType::kFloat32;
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder b("frontend_canonical_linear");
     if (split_views) {
         b.AddInput("x", { 1, 15, 7 }, dtype);

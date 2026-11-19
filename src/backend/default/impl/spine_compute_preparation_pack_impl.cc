@@ -10,7 +10,6 @@ namespace spacemit::operator_impl {
 namespace {
 namespace ext = mlir::speir::spekernel_ext::scalar;
 namespace sk  = mlir::speir::spekernel;
-using D       = core::SpineDType;
 using core::SpineDims;
 
 class SpinePreparationPackDispatch final : public ComputeDispatch {
@@ -19,10 +18,10 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return name_; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const std::vector<TensorSpec> & outputs,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const std::vector<SpineTensorInfo> & outputs,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 1 && outputs.size() == 1 && item.HasInput(0),
                      "Default weight packing requires one input/output");
@@ -31,7 +30,8 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         input_bytes_        = TensorBytes(weight);
         output_bytes_       = TensorBytes(output);
         SPINE_EXPECT(weight.dtype == output.dtype &&
-                         (weight.dtype == D::kFloat32 || weight.dtype == D::kFloat16 || weight.dtype == D::kInt8),
+                         (weight.dtype == core::dtype::kFloat32 || weight.dtype == core::dtype::kFloat16 ||
+                          weight.dtype == core::dtype::kInt8),
                      "Default weight packing dtype is unsupported");
         for (auto extent : weight.shape) {
             SPINE_EXPECT(extent > 0, "Default weight packing requires positive extents");
@@ -52,7 +52,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         perm_    = perm;
         trans_   = trans;
         arch_    = arch;
-        bytes_   = core::SpineDTypeToBytes(dtype_);
+        bytes_   = core::DTypeBytes(dtype_);
         workers_ = options.workers;
         SpineDims expected;
         if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
@@ -126,12 +126,12 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         }
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
@@ -207,65 +207,65 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
                      const_cast<uint64_t *>(&pad));
             };
         } else if (IsTranspose()) {
-            if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat32 && perm_) {
+            if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat32 && perm_) {
                 SelectTranspose<float, 8, true>();
-            } else if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat16 && !perm_) {
+            } else if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat16 && !perm_) {
                 SelectTranspose<_spe_fp16_, 8, false>();
-            } else if (nb_ == 32 && kb_ == 16 && dtype_ == D::kInt8 && !perm_) {
+            } else if (nb_ == 32 && kb_ == 16 && dtype_ == core::dtype::kInt8 && !perm_) {
                 SelectTranspose<int8_t, 16, false>();
             }
         } else if (kind_ == "pd_op.conv2d_dw_pack_weight") {
-            if (dtype_ == D::kFloat32) {
+            if (dtype_ == core::dtype::kFloat32) {
                 SelectDepthwise<float>();
-            } else if (dtype_ == D::kFloat16) {
+            } else if (dtype_ == core::dtype::kFloat16) {
                 SelectDepthwise<_spe_fp16_>();
             } else {
                 SelectDepthwise<int8_t>();
             }
         } else if (kind_ == "pd_op.conv1d_direct_pack_weight" || kind_ == "pd_op.conv2d_direct_pack_weight") {
-            if (nb_ == 32 && kb_ == 8 && dtype_ == D::kFloat16) {
+            if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat16) {
                 SelectDirect<_spe_fp16_, 32, 8>();
-            } else if (nb_ == 32 && kb_ == 16 && dtype_ == D::kInt8) {
+            } else if (nb_ == 32 && kb_ == 16 && dtype_ == core::dtype::kInt8) {
                 SelectDirect<int8_t, 32, 16>();
-            } else if (nb_ == 16 && kb_ == 8 && dtype_ == D::kInt8) {
+            } else if (nb_ == 16 && kb_ == 8 && dtype_ == core::dtype::kInt8) {
                 SelectDirect<int8_t, 16, 8>();
             }
         } else if (ic_expand_) {
-            if (dtype_ == D::kInt8 && nb_ == 16 && kb_ == 8 && !perm_) {
+            if (dtype_ == core::dtype::kInt8 && nb_ == 16 && kb_ == 8 && !perm_) {
                 function_ = [this](void * input, void * output) {
                     ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>(
                         input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
                 };
-            } else if (dtype_ == D::kInt8 && nb_ == 32 && kb_ == 16 && !perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && nb_ == 32 && kb_ == 16 && !perm_) {
                 function_ = [this](void * input, void * output) {
                     ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 32, 16, false>(
                         input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
                 };
             }
-        } else if (nb_ == 1 && kb_ == 1 && dtype_ == D::kFloat32 && !perm_) {
+        } else if (nb_ == 1 && kb_ == 1 && dtype_ == core::dtype::kFloat32 && !perm_) {
             SelectConv<float, 1, 1, false>();
         } else if (nb_ == 16 && kb_ == 8) {
-            if (dtype_ == D::kFloat32 && perm_) {
+            if (dtype_ == core::dtype::kFloat32 && perm_) {
                 SelectConv<float, 16, 8, true>();
-            } else if (dtype_ == D::kFloat16 && perm_) {
+            } else if (dtype_ == core::dtype::kFloat16 && perm_) {
                 SelectConv<_spe_fp16_, 16, 8, true>();
-            } else if (dtype_ == D::kInt8 && !perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && !perm_) {
                 SelectConv<int8_t, 16, 8, false>();
             }
         } else if (nb_ == 32) {
-            if (dtype_ == D::kFloat32 && kb_ == 8 && perm_) {
+            if (dtype_ == core::dtype::kFloat32 && kb_ == 8 && perm_) {
                 SelectConv<float, 32, 8, true>();
-            } else if (dtype_ == D::kFloat16 && kb_ == 8 && perm_) {
+            } else if (dtype_ == core::dtype::kFloat16 && kb_ == 8 && perm_) {
                 SelectConv<_spe_fp16_, 32, 8, true>();
-            } else if (dtype_ == D::kFloat16 && kb_ == 8 && !perm_) {
+            } else if (dtype_ == core::dtype::kFloat16 && kb_ == 8 && !perm_) {
                 SelectConv<_spe_fp16_, 32, 8, false>();
-            } else if (dtype_ == D::kInt8 && kb_ == 8 && perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && kb_ == 8 && perm_) {
                 SelectConv<int8_t, 32, 8, true>();
-            } else if (dtype_ == D::kInt8 && kb_ == 8 && !perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && kb_ == 8 && !perm_) {
                 SelectConv<int8_t, 32, 8, false>();
-            } else if (dtype_ == D::kInt8 && kb_ == 16 && perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && kb_ == 16 && perm_) {
                 SelectConv<int8_t, 32, 16, true>();
-            } else if (dtype_ == D::kInt8 && kb_ == 16 && !perm_) {
+            } else if (dtype_ == core::dtype::kInt8 && kb_ == 16 && !perm_) {
                 SelectConv<int8_t, 32, 16, false>();
             }
         }
@@ -274,7 +274,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     std::string                         kind_, name_;
     std::function<void(void *, void *)> function_;
-    D                                   dtype_{ D::kFloat32 };
+    DLDataType                          dtype_{ core::dtype::kFloat32 };
     uint64_t                            arch_{ 0 };
     int64_t nb_{ 0 }, kb_{ 0 }, bytes_{ 0 }, workers_{ 1 }, oc_{ 0 }, ic_{ 0 }, kh_{ 0 }, kw_{ 0 }, groups_{ 1 },
         nc_{ 0 }, kc_{ 0 }, n_{ 0 }, k_{ 0 };

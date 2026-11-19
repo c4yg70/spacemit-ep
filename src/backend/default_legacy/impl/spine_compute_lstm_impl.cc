@@ -21,8 +21,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 SPINE_FORCE_INLINE float Sigmoid(float x) {
@@ -44,28 +42,28 @@ template <typename T> void PackOnnxToGemm(const T * src, float * dst, int64_t ro
     }
 }
 
-bool IsLstmFloat(SpineDType t) {
-    return t == SpineDType::kFloat32 || t == SpineDType::kFloat16;
+bool IsLstmFloat(DLDataType t) {
+    return t == core::dtype::kFloat32 || t == core::dtype::kFloat16;
 }
 
-void CopyToF32(const void * src, float * dst, int64_t n, SpineDType t) {
-    if (t == SpineDType::kFloat32) {
+void CopyToF32(const void * src, float * dst, int64_t n, DLDataType t) {
+    if (t == core::dtype::kFloat32) {
         std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
         return;
     }
-    SPINE_EXPECT(t == SpineDType::kFloat16, "LSTM CopyToF32 expects f16 or f32");
+    SPINE_EXPECT(t == core::dtype::kFloat16, "LSTM CopyToF32 expects f16 or f32");
     const auto * in = reinterpret_cast<const _spe_fp16_ *>(src);
     for (int64_t i = 0; i < n; ++i) {
         dst[i] = static_cast<float>(in[i]);
     }
 }
 
-void CopyFromF32(const float * src, void * dst, int64_t n, SpineDType t) {
-    if (t == SpineDType::kFloat32) {
+void CopyFromF32(const float * src, void * dst, int64_t n, DLDataType t) {
+    if (t == core::dtype::kFloat32) {
         std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
         return;
     }
-    SPINE_EXPECT(t == SpineDType::kFloat16, "LSTM CopyFromF32 expects f16 or f32");
+    SPINE_EXPECT(t == core::dtype::kFloat16, "LSTM CopyFromF32 expects f16 or f32");
     auto * out = reinterpret_cast<_spe_fp16_ *>(dst);
     for (int64_t i = 0; i < n; ++i) {
         out[i] = _spe_fp16_(src[i]);
@@ -127,11 +125,11 @@ bool SpineLstmImpl::Support(SpineDefaultLegacyGraphExecutor &, SpineOperator * o
     if (x == nullptr || w == nullptr || r == nullptr || y == nullptr) {
         return false;
     }
-    const auto io_type = x->tensor_info.data_type;
-    if (!IsLstmFloat(io_type) || y->tensor_info.data_type != io_type) {
+    const auto io_type = x->tensor_info.dtype;
+    if (!IsLstmFloat(io_type) || y->tensor_info.dtype != io_type) {
         return false;
     }
-    if (w->tensor_info.data_type != io_type || r->tensor_info.data_type != io_type) {
+    if (w->tensor_info.dtype != io_type || r->tensor_info.dtype != io_type) {
         return false;
     }
     auto same_or_absent = [&](int index) {
@@ -139,7 +137,7 @@ bool SpineLstmImpl::Support(SpineDefaultLegacyGraphExecutor &, SpineOperator * o
             return true;
         }
         auto * tensor = operator_impl->GetInputTensor(index).tensor;
-        return tensor == nullptr || tensor->tensor_info.data_type == io_type;
+        return tensor == nullptr || tensor->tensor_info.dtype == io_type;
     };
     return same_or_absent(3) && same_or_absent(5) && same_or_absent(6);
 }
@@ -148,8 +146,8 @@ void SpineLstmImpl::PackOnnxWeights(SpineDefaultLegacyGraphExecutor & subgraph_e
                                     SpineOperator *                   operator_impl) {
     auto * w = operator_impl->GetInputTensor(1).tensor;
     auto * r = operator_impl->GetInputTensor(2).tensor;
-    SPINE_EXPECT(IsLstmFloat(w->tensor_info.data_type), "LSTM W must be float32 or float16");
-    SPINE_EXPECT(r->tensor_info.data_type == w->tensor_info.data_type, "LSTM R dtype must match W");
+    SPINE_EXPECT(IsLstmFloat(w->tensor_info.dtype), "LSTM W must be float32 or float16");
+    SPINE_EXPECT(r->tensor_info.dtype == w->tensor_info.dtype, "LSTM R dtype must match W");
 
     const int64_t w_bytes = AlignBytes(input_size_ * gate_size_ * static_cast<int64_t>(sizeof(float)));
     const int64_t r_bytes = AlignBytes(hidden_size_ * gate_size_ * static_cast<int64_t>(sizeof(float)));
@@ -157,7 +155,7 @@ void SpineLstmImpl::PackOnnxWeights(SpineDefaultLegacyGraphExecutor & subgraph_e
     r_f32_                = reinterpret_cast<float *>(subgraph_executor.AllocateData(static_cast<size_t>(r_bytes)));
 
     // Drop the direction axis. Both tensors are unidirectional [1, 4*hidden, K].
-    if (w->tensor_info.data_type == SpineDType::kFloat16) {
+    if (w->tensor_info.dtype == core::dtype::kFloat16) {
         PackOnnxToGemm(w->GetBuffer<_spe_fp16_>(), w_f32_, input_size_, gate_size_);
         PackOnnxToGemm(r->GetBuffer<_spe_fp16_>(), r_f32_, hidden_size_, gate_size_);
     } else {
@@ -203,7 +201,7 @@ void SpineLstmImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_execut
     const int64_t b_bytes  = AlignBytes(8 * hidden_size_ * static_cast<int64_t>(sizeof(float)));
 
     auto * x_tensor = operator_impl->GetInputTensor(0).tensor;
-    io_is_f16_      = x_tensor != nullptr && x_tensor->tensor_info.data_type == SpineDType::kFloat16;
+    io_is_f16_      = x_tensor != nullptr && x_tensor->tensor_info.dtype == core::dtype::kFloat16;
 
     xw_offset_            = 0;
     h_offset_             = xw_offset_ + xw_bytes;
@@ -238,12 +236,12 @@ void SpineLstmImpl::operator()(SpineComputeContext *       context,
     float *       h         = reinterpret_cast<float *>(workspace + h_offset_);
     float *       c         = reinterpret_cast<float *>(workspace + c_offset_);
     float *       hr        = reinterpret_cast<float *>(workspace + hr_offset_);
-    const auto    io_type   = input_tensors[0].tensor->tensor_info.data_type;
-    const float * x         = io_type == SpineDType::kFloat32 ? input_tensors[0].tensor->GetBuffer<float>() : nullptr;
+    const auto    io_type   = input_tensors[0].tensor->tensor_info.dtype;
+    const float * x         = io_type == core::dtype::kFloat32 ? input_tensors[0].tensor->GetBuffer<float>() : nullptr;
     const float * bias      = nullptr;
     const void *  init_h    = nullptr;
     const void *  init_c    = nullptr;
-    if (input_tensor_size > 3 && input_tensors[3].tensor != nullptr && io_type == SpineDType::kFloat32) {
+    if (input_tensor_size > 3 && input_tensors[3].tensor != nullptr && io_type == core::dtype::kFloat32) {
         bias = input_tensors[3].tensor->GetBuffer<float>();
     }
     if (input_tensor_size > 5 && input_tensors[5].tensor != nullptr) {
@@ -257,7 +255,7 @@ void SpineLstmImpl::operator()(SpineComputeContext *       context,
     const int64_t nth = context->tnum;
     const int64_t m   = seq_length_ * batch_size_;
 
-    if (io_type == SpineDType::kFloat16) {
+    if (io_type == core::dtype::kFloat16) {
         float * x_f32    = reinterpret_cast<float *>(workspace + x_f32_offset_);
         float * bias_f32 = reinterpret_cast<float *>(workspace + bias_f32_offset_);
         if (ith == 0) {
@@ -296,15 +294,13 @@ void SpineLstmImpl::operator()(SpineComputeContext *       context,
     const int64_t hc_elems = batch_size_ * hidden_size_;
     run_range(hc_elems, [&](int64_t begin, int64_t end) {
         if (init_h != nullptr) {
-            const auto * src =
-                static_cast<const uint8_t *>(init_h) + begin * ::spacemit::core::SpineDTypeToBytes(io_type);
+            const auto * src = static_cast<const uint8_t *>(init_h) + begin * ::spacemit::core::DTypeBytes(io_type);
             CopyToF32(src, h + begin, end - begin, io_type);
         } else {
             std::memset(h + begin, 0, static_cast<size_t>(end - begin) * sizeof(float));
         }
         if (init_c != nullptr) {
-            const auto * src =
-                static_cast<const uint8_t *>(init_c) + begin * ::spacemit::core::SpineDTypeToBytes(io_type);
+            const auto * src = static_cast<const uint8_t *>(init_c) + begin * ::spacemit::core::DTypeBytes(io_type);
             CopyToF32(src, c + begin, end - begin, io_type);
         } else {
             std::memset(c + begin, 0, static_cast<size_t>(end - begin) * sizeof(float));
@@ -349,7 +345,7 @@ void SpineLstmImpl::operator()(SpineComputeContext *       context,
                 c[idx]                = c_t;
                 h[idx]                = h_t;
                 const int64_t y_index = (t * batch_size_ + b) * hidden_size_ + j;
-                if (io_type == SpineDType::kFloat16) {
+                if (io_type == core::dtype::kFloat16) {
                     output_tensors[0].tensor->GetBuffer<_spe_fp16_>()[y_index] = _spe_fp16_(h_t);
                 } else {
                     output_tensors[0].tensor->GetBuffer<float>()[y_index] = h_t;

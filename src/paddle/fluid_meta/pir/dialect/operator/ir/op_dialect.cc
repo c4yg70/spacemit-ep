@@ -35,14 +35,12 @@ void RegisterOperatorDialect() {
         dialect->RegisterOp<ExpandOp>();
         dialect->RegisterOp<AssignOut_Op>();
         dialect->RegisterOp<ShapeBroadcastOp>();
-        dialect->RegisterOp<FusedGemmEpilogueOp>();
         dialect->RegisterOp<WhileOp>();
         dialect->RegisterOp<AssertOp>();
         dialect->RegisterOp<ParallelDispatchOp>();
         dialect->RegisterOp<ExtractTensorOp>();
         dialect->RegisterOp<InsertTensorOp>();
         dialect->RegisterOp<ModuleInitOp>();
-        dialect->RegisterOp<SpineConstantFillOp>();
         dialect->RegisterOp<ColSumOp>();
         dialect->RegisterOp<ColScaleOp>();
         dialect->RegisterOp<ColSumColScaleHpOp>();

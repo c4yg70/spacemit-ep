@@ -22,7 +22,6 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 // Route A: in-process MLIR builder.
 //
@@ -83,10 +82,10 @@ class SpineMlirBuilder {
     mlir::MLIRContext * context() { return context_.get(); }
 
     // Map a spacemit data_type to an MLIR element type. Null on unsupported.
-    mlir::Type ElementType(SpineDType dtype);
+    mlir::Type ElementType(DLDataType dtype);
 
     // Build a ranked tensor type. Unknown (<0) dims become ShapedType::kDynamic.
-    mlir::RankedTensorType TensorType(const SpineDims & dims, SpineDType dtype);
+    mlir::RankedTensorType TensorType(const SpineDims & dims, DLDataType dtype);
 
   private:
     friend class SpineMlirLoweringContext;

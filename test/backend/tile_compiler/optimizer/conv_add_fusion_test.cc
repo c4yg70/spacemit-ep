@@ -25,15 +25,15 @@ ResidualGraph MakeResidualGraph(bool        reverse         = false,
     InitializerData       data;
     const int64_t         batch = dynamic_batch ? core::kSpineDynamicDim : 1;
     const SpineDims       x{ batch, 3, 5, 3 }, y{ batch, 3, 5, 5 };
-    b.AddInput("x", x, SpineDType::kInt8);
-    b.AddInput("residual_real", y, SpineDType::kFloat32);
-    b.AddInitializer("w", { 5, 3, kernel, kernel }, SpineDType::kInt8);
-    b.AddInitializer("bias", { 5 }, SpineDType::kFloat32);
+    b.AddInput("x", x, core::dtype::kInt8);
+    b.AddInput("residual_real", y, core::dtype::kFloat32);
+    b.AddInitializer("w", { 5, 3, kernel, kernel }, core::dtype::kInt8);
+    b.AddInitializer("bias", { 5 }, core::dtype::kFloat32);
     data["w"]           = Bytes(std::vector<int8_t>(15 * kernel * kernel, 1));
     data["bias"]        = Bytes(std::vector<float>(5, .0625f));
     const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
-        b.AddInitializer(name + "s", {}, SpineDType::kFloat32);
-        b.AddInitializer(name + "z", {}, SpineDType::kInt8);
+        b.AddInitializer(name + "s", {}, core::dtype::kFloat32);
+        b.AddInitializer(name + "z", {}, core::dtype::kInt8);
         data[name + "s"] = Bytes<float>({ scale });
         data[name + "z"] = Bytes<int8_t>({ zero });
     };
@@ -42,22 +42,22 @@ ResidualGraph MakeResidualGraph(bool        reverse         = false,
     encoding("c", .5f, -3);
     encoding("r", .125f, 7);
     encoding("y", .125f, -8);
-    b.AddTensor("xdq", x, SpineDType::kFloat32);
-    b.AddTensor("wdq", { 5, 3, kernel, kernel }, SpineDType::kFloat32);
+    b.AddTensor("xdq", x, core::dtype::kFloat32);
+    b.AddTensor("wdq", { 5, 3, kernel, kernel }, core::dtype::kFloat32);
     for (const auto * name : { "conv_real", "conv_decoded", "residual_decoded", "sum" }) {
-        b.AddTensor(name, y, SpineDType::kFloat32);
+        b.AddTensor(name, y, core::dtype::kFloat32);
     }
-    b.AddTensor("conv_q", y, SpineDType::kInt8);
-    b.AddTensor("residual_q", y, SpineDType::kInt8);
-    b.AddOutput("y", y, SpineDType::kInt8);
+    b.AddTensor("conv_q", y, core::dtype::kInt8);
+    b.AddTensor("residual_q", y, core::dtype::kInt8);
+    b.AddOutput("y", y, core::dtype::kInt8);
     if (use == ResidualUse::View) {
-        b.AddInitializer("view_shape", { 3 }, SpineDType::kInt64);
+        b.AddInitializer("view_shape", { 3 }, core::dtype::kInt64);
         data["view_shape"] = Bytes<int64_t>({ 1, 15, 5 });
-        b.AddTensor("residual_view", { 1, 15, 5 }, SpineDType::kInt8);
-        b.AddOutput("observed", { 1, 15, 5 }, SpineDType::kFloat32);
+        b.AddTensor("residual_view", { 1, 15, 5 }, core::dtype::kInt8);
+        b.AddOutput("observed", { 1, 15, 5 }, core::dtype::kFloat32);
     } else if (use == ResidualUse::Duplicate) {
-        b.AddTensor("duplicate_q", y, SpineDType::kInt8);
-        b.AddOutput("observed", y, SpineDType::kFloat32);
+        b.AddTensor("duplicate_q", y, core::dtype::kInt8);
+        b.AddOutput("observed", y, core::dtype::kFloat32);
     }
     b.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
     b.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
@@ -201,16 +201,16 @@ TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite)
     SpineGraphTestBuilder b("conv_add_feature_versions");
     InitializerData       data;
     const SpineDims       shape{ 1, 2, 3, 3 };
-    b.AddInput("feature_real", shape, SpineDType::kFloat32);
-    b.AddInput("z", shape, SpineDType::kInt8);
-    b.AddInput("residual_real", shape, SpineDType::kFloat32);
-    b.AddInitializer("w", { 3, 3, 1, 1 }, SpineDType::kInt8);
-    b.AddInitializer("bias", { 3 }, SpineDType::kFloat32);
+    b.AddInput("feature_real", shape, core::dtype::kFloat32);
+    b.AddInput("z", shape, core::dtype::kInt8);
+    b.AddInput("residual_real", shape, core::dtype::kFloat32);
+    b.AddInitializer("w", { 3, 3, 1, 1 }, core::dtype::kInt8);
+    b.AddInitializer("bias", { 3 }, core::dtype::kFloat32);
     data["w"]           = Bytes(std::vector<int8_t>(9, 1));
     data["bias"]        = Bytes(std::vector<float>(3, .0625f));
     const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
-        b.AddInitializer(name + "s", {}, SpineDType::kFloat32);
-        b.AddInitializer(name + "z", {}, SpineDType::kInt8);
+        b.AddInitializer(name + "s", {}, core::dtype::kFloat32);
+        b.AddInitializer(name + "z", {}, core::dtype::kInt8);
         data[name + "s"] = Bytes<float>({ scale });
         data[name + "z"] = Bytes<int8_t>({ zero });
     };
@@ -220,15 +220,15 @@ TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite)
     encoding("r", .125f, 7);
     encoding("y", .125f, -8);
     for (const auto * name : { "feature_q", "residual_q", "main_q", "early_q" }) {
-        b.AddTensor(name, shape, SpineDType::kInt8);
+        b.AddTensor(name, shape, core::dtype::kInt8);
     }
     for (const auto * name : { "feature_dq", "z_dq", "residual_dq", "main_real", "main_dq", "early_real", "early_dq",
                                "early_sum", "sum" }) {
-        b.AddTensor(name, shape, SpineDType::kFloat32);
+        b.AddTensor(name, shape, core::dtype::kFloat32);
     }
-    b.AddTensor("weight", { 3, 3, 1, 1 }, SpineDType::kFloat32);
-    b.AddOutput("early_out", shape, SpineDType::kInt8);
-    b.AddOutput("y", shape, SpineDType::kInt8);
+    b.AddTensor("weight", { 3, 3, 1, 1 }, core::dtype::kFloat32);
+    b.AddOutput("early_out", shape, core::dtype::kInt8);
+    b.AddOutput("y", shape, core::dtype::kInt8);
     b.AddNode("feature_encode", "QuantizeLinear", { "feature_real", "xs", "xz" }, { "feature_q" });
     b.AddNode("feature_decode", "DequantizeLinear", { "feature_q", "xs", "xz" }, { "feature_dq" });
     b.AddNode("z_decode", "DequantizeLinear", { "z", "xs", "xz" }, { "z_dq" });

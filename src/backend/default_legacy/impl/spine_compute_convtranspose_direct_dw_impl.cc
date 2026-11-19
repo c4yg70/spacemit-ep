@@ -16,8 +16,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <typename weight_type>
 void PackDepthwiseKernelKMajor(const weight_type * input, weight_type * output, size_t channels, size_t kernel_size) {
@@ -48,14 +46,14 @@ bool IsDirectDepthwiseConvTransposeFloat(SpineConvTransposeOperator * operator_i
     const auto out_channels       = output_shape.back();
     const auto group_in_channels  = weight_shape[0] / group;
     const auto group_out_channels = weight_shape[1];
-    const auto feature_type       = feature_tensor_pkg.tensor->tensor_info.data_type;
-    const auto weight_type        = weight_tensor_pkg.tensor->tensor_info.data_type;
-    const auto output_type        = output_tensor_pkg.tensor->tensor_info.data_type;
+    const auto feature_type       = feature_tensor_pkg.tensor->tensor_info.dtype;
+    const auto weight_type        = weight_tensor_pkg.tensor->tensor_info.dtype;
+    const auto output_type        = output_tensor_pkg.tensor->tensor_info.dtype;
 
-    const bool all_f32 = feature_type == SpineDType::kFloat32 && weight_type == SpineDType::kFloat32 &&
-                         output_type == SpineDType::kFloat32;
-    const bool all_f16 = feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16 &&
-                         output_type == SpineDType::kFloat16;
+    const bool all_f32 = feature_type == core::dtype::kFloat32 && weight_type == core::dtype::kFloat32 &&
+                         output_type == core::dtype::kFloat32;
+    const bool all_f16 = feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16 &&
+                         output_type == core::dtype::kFloat16;
 
     return kernel_rank == 2 && group_in_channels == 1 && group_out_channels == 1 && group == in_channels &&
            group == out_channels && (all_f32 || all_f16) && !operator_impl->IsStaticQuantized() &&
@@ -85,7 +83,7 @@ void SpineConvTransposeNDDispatchDirectDW::Dispatch(SpineDefaultLegacyGraphExecu
     auto & weight_tensor_pkg  = operator_impl->GetInputTensor(1);
     auto & output_tensor_pkg  = operator_impl->GetOutputTensor(0);
     auto & weight_shape       = weight_tensor_pkg.tensor->tensor_info.shape;
-    auto   weight_type        = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   weight_type        = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     group_in_channels  = weight_shape[0] / group;
     group_out_channels = weight_shape[1];
@@ -99,7 +97,7 @@ void SpineConvTransposeNDDispatchDirectDW::Dispatch(SpineDefaultLegacyGraphExecu
     SpineGemmDispatchMMT4D::SetMMT4DKernelConfig(subgraph_executor, operator_impl);
     InitDenseEpilogue(subgraph_executor, operator_impl, group);
 
-    is_fp16 = (weight_type == SpineDType::kFloat16);
+    is_fp16 = (weight_type == core::dtype::kFloat16);
     if (is_fp16) {
         direct_dwconvtranspose_kernel_function_f16 =
             mlir::speir::spekernel::get_spe_direct_depthwise_convtranspose2d_f16_function(

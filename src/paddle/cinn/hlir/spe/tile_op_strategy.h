@@ -370,7 +370,7 @@ constexpr int64_t kSpeUnaryTableMode = 1;
 /// bit-identical and the table is pure savings. Every other site keeps mode 0,
 /// where the flag picks between two different floating-point approximations
 /// rather than a cheaper equal one. See MakeSpineUnaryConfig in
-/// spine_compiler_runtime_context.h for the ABI-level contract.
+/// spacemit_epc_core.h for the ABI-level contract.
 ir::Expr MakeSpeUnaryConfig(const std::string & kind, const std::vector<ir::Expr> & operands,
                             int64_t precision_mode = 0);
 
@@ -464,9 +464,8 @@ ir::stmt::BlockRef LowerCast(const OpTileInvocation & invocation, const TileLowe
 /// into init): spe_memcpy.
 ir::stmt::BlockRef LowerCopy(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.constant_fill: materialized init storage filled by spe_fill_n.
-/// Attribute-only full/full_int_array operations do not reach SPE lowering.
-ir::stmt::BlockRef LowerPadFullConstant(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+/// Materialize a singleton broadcast or complete literal in init storage.
+ir::stmt::BlockRef LowerAssignValue(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// DepthToSpace materializes a full rank-four permutation using strided width copies.
 ir::stmt::BlockRef LowerDepthToSpace(const OpTileInvocation & invocation, const TileLoweringContext & ctx);

@@ -13,7 +13,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -61,17 +60,17 @@ template <typename T> inline CompareFn<T> GetCompareFunc(const std::string & op)
     return nullptr;
 }
 
-template <typename T> inline SpineDType GetDType() {
+template <typename T> inline DLDataType GetDType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     }
     if constexpr (std::is_same_v<T, int8_t>) {
-        return SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     }
     if constexpr (std::is_same_v<T, uint8_t>) {
-        return SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     }
-    return SpineDType::kUndefined;
+    return ::spacemit::core::dtype::kUndefined;
 }
 
 // 计算广播后的输出形状
@@ -300,8 +299,8 @@ template <typename T> class SpineCompareOpTester : public SpineOptester {
         const auto    dtype   = GetDType<T>();
         const int64_t x_numel = ShapeSize(x_shape_);
         const int64_t y_numel = ShapeSize(y_shape_);
-        const size_t  x_bytes = (size_t) x_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
-        const size_t  y_bytes = (size_t) y_numel * ::spacemit::core::SpineDTypeToBytes(dtype);
+        const size_t  x_bytes = (size_t) x_numel * ::spacemit::core::DTypeBytes(dtype);
+        const size_t  y_bytes = (size_t) y_numel * ::spacemit::core::DTypeBytes(dtype);
 
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
@@ -323,7 +322,7 @@ template <typename T> class SpineCompareOpTester : public SpineOptester {
         const uint8_t * out_ptr = out.GetBuffer<uint8_t>();
         const uint8_t * ref_ptr = Out_ref_.data_.get();
 
-        const int64_t out_size = out.tensor_info.numel;
+        const int64_t out_size = out.tensor_info.ElementCount();
         const int64_t ref_size = ShapeSize(Out_ref_.shape_);
 
         CheckOutput<uint8_t>(out_ptr, ref_ptr, out_size, ref_size, 0, 0);

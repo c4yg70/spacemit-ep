@@ -13,17 +13,15 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
-bool IsFloatType(SpineDType type) {
-    return type == SpineDType::kFloat32 || type == SpineDType::kFloat16;
+bool IsFloatType(DLDataType type) {
+    return type == core::dtype::kFloat32 || type == core::dtype::kFloat16;
 }
 
 }  // namespace
 
-bool BindRotaryEmbeddingInputs(const std::vector<SpineDType> &    input_types,
+bool BindRotaryEmbeddingInputs(const std::vector<DLDataType> &    input_types,
                                SpineRotaryEmbeddingInputBinding & binding) {
     binding = {};
 
@@ -32,9 +30,9 @@ bool BindRotaryEmbeddingInputs(const std::vector<SpineDType> &    input_types,
     }
 
     const int64_t position_id_count = static_cast<int64_t>(std::count_if(
-        input_types.begin(), input_types.end(), [](SpineDType type) { return type == SpineDType::kInt64; }));
+        input_types.begin(), input_types.end(), [](DLDataType type) { return type == core::dtype::kInt64; }));
     const int64_t float_count       = static_cast<int64_t>(
-        std::count_if(input_types.begin(), input_types.end(), [](SpineDType type) { return IsFloatType(type); }));
+        std::count_if(input_types.begin(), input_types.end(), [](DLDataType type) { return IsFloatType(type); }));
 
     // com.microsoft : (X, position_ids, cos_cache, sin_cache)
     // ai.onnx  >=23 : (X, cos_cache, sin_cache, position_ids)
@@ -45,7 +43,7 @@ bool BindRotaryEmbeddingInputs(const std::vector<SpineDType> &    input_types,
             return false;
         }
         binding.input = 0;
-        if (input_types[1] == SpineDType::kInt64) {
+        if (input_types[1] == core::dtype::kInt64) {
             binding.position_ids = 1;
             binding.cos_cache    = 2;
             binding.sin_cache    = 3;
@@ -77,23 +75,23 @@ void SpineRotaryEmbeddingOperator::Compile(SpineDefaultLegacyGraphExecutor & sub
     input_tensors_.resize(static_cast<size_t>(input_count));
     output_tensors_.resize(1);
 
-    std::vector<SpineDType> input_types;
+    std::vector<DLDataType> input_types;
     input_types.reserve(static_cast<size_t>(input_count));
     for (int64_t i = 0; i < input_count; ++i) {
         if (!GetNode()->Input(i).Exists()) {
-            input_types.push_back(SpineDType::kUndefined);
+            input_types.push_back(core::dtype::kUndefined);
             continue;
         }
         input_tensors_[static_cast<size_t>(i)].tensor = subgraph_executor.GetMemory(GetNode()->Input(i));
         SPINE_EXPECT(input_tensors_[static_cast<size_t>(i)].tensor != nullptr,
                      "RotaryEmbedding input {} memory is null", i);
-        input_types.push_back(input_tensors_[static_cast<size_t>(i)].tensor->tensor_info.data_type);
+        input_types.push_back(input_tensors_[static_cast<size_t>(i)].tensor->tensor_info.dtype);
     }
 
     SPINE_EXPECT(BindRotaryEmbeddingInputs(input_types, input_binding_),
                  "RotaryEmbedding could not resolve its input slots from dtypes ({}, {}, {}{})",
-                 static_cast<int>(input_types[0]), static_cast<int>(input_types[1]), static_cast<int>(input_types[2]),
-                 input_count == 4 ? absl::StrCat(", ", static_cast<int>(input_types[3])) : std::string());
+                 core::DTypeName(input_types[0]), core::DTypeName(input_types[1]), core::DTypeName(input_types[2]),
+                 input_count == 4 ? absl::StrCat(", ", core::DTypeName(input_types[3])) : std::string());
 
     num_heads_attr_            = GetAttributes(GetNode(), "num_heads", std::optional<int64_t>(0));
     rotary_embedding_dim_attr_ = GetAttributes(GetNode(), "rotary_embedding_dim", std::optional<int64_t>(0));
@@ -116,14 +114,14 @@ void SpineRotaryEmbeddingOperator::ValidateAndInfer(SpineDefaultLegacyGraphExecu
     auto * pos_tensor =
         input_binding_.has_position_ids() ? &input_tensors_[static_cast<size_t>(input_binding_.position_ids)] : nullptr;
 
-    const auto input_type = input_tensor.tensor->tensor_info.data_type;
-    SPINE_EXPECT(input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16,
+    const auto input_type = input_tensor.tensor->tensor_info.dtype;
+    SPINE_EXPECT(input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16,
                  "RotaryEmbedding only supports f32/f16");
-    SPINE_EXPECT(cos_tensor.tensor->tensor_info.data_type == input_type &&
-                     sin_tensor.tensor->tensor_info.data_type == input_type,
-                 "RotaryEmbedding requires input/cos/sin dtypes to match");
+    SPINE_EXPECT(
+        cos_tensor.tensor->tensor_info.dtype == input_type && sin_tensor.tensor->tensor_info.dtype == input_type,
+        "RotaryEmbedding requires input/cos/sin dtypes to match");
     if (pos_tensor != nullptr && pos_tensor->tensor != nullptr) {
-        SPINE_EXPECT(pos_tensor->tensor->tensor_info.data_type == SpineDType::kInt64,
+        SPINE_EXPECT(pos_tensor->tensor->tensor_info.dtype == core::dtype::kInt64,
                      "RotaryEmbedding position_ids must be int64");
     }
 
@@ -249,7 +247,7 @@ void SpineRotaryEmbeddingOperator::ReCompile(SpineDefaultLegacyGraphExecutor & s
 
     auto * input_tensor = input_tensors_[static_cast<size_t>(input_binding_.input)].tensor;
     subgraph_executor.SetMemory(GetNode()->Output(0),
-                                OnnxTensorInfo(input_tensor->tensor_info.data_type, input_tensor->tensor_info.shape),
+                                OnnxTensorInfo(input_tensor->tensor_info.dtype, input_tensor->tensor_info.shape),
                                 nullptr);
 }
 

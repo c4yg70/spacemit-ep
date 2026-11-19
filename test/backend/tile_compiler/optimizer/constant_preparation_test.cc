@@ -5,10 +5,10 @@
 namespace spacemit::optimizer_test {
 TEST(OptimizerConstantPreparation, BroadcastConstantChainFoldsToOwnedExportedValue) {
     SpineGraphTestBuilder builder("optimizer_constant_output");
-    builder.AddInitializer("a", { 2, 1 }, SpineDType::kFloat32);
-    builder.AddInitializer("b", { 1, 3 }, SpineDType::kFloat32);
-    builder.AddTensor("sum", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kFloat32);
+    builder.AddInitializer("a", { 2, 1 }, core::dtype::kFloat32);
+    builder.AddInitializer("b", { 1, 3 }, core::dtype::kFloat32);
+    builder.AddTensor("sum", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kFloat32);
     builder.AddNode("add", "Add", { "a", "b" }, { "sum" });
     builder.AddNode("relu", "Relu", { "sum" }, { "y" });
     OptimizedGraph optimized(builder.Build(),
@@ -32,9 +32,9 @@ TEST(OptimizerConstantPreparation, BroadcastConstantChainFoldsToOwnedExportedVal
 
 TEST(OptimizerConstantPreparation, RuntimeDependentMultiplyRemainsInForward) {
     SpineGraphTestBuilder builder("optimizer_runtime_dependent_binary");
-    builder.AddInput("x", { 2, 3 }, SpineDType::kFloat32);
-    builder.AddInitializer("factor", { 3 }, SpineDType::kFloat32);
-    builder.AddOutput("y", { 2, 3 }, SpineDType::kFloat32);
+    builder.AddInput("x", { 2, 3 }, core::dtype::kFloat32);
+    builder.AddInitializer("factor", { 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2, 3 }, core::dtype::kFloat32);
     builder.AddNode("multiply", "Mul", { "x", "factor" }, { "y" });
     OptimizedGraph optimized(builder.Build(), {
                                                   { "factor", Bytes<float>({ 2, 3, 4 }) }

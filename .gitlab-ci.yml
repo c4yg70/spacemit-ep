@@ -34,7 +34,6 @@ workflow:
         - .clang-format
         - CMakeLists.txt
         - cmake/**/*
-        - docker/**/*
         - include/**/*
         - python/**/*
         - samples/**/*

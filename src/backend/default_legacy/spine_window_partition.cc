@@ -16,7 +16,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::operators::OnnxTensorInfo;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 SpineDims SpineWindowPartitionOperator::ReadShapeTensor(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                                         size_t                            input_index) const {
@@ -31,8 +30,8 @@ void SpineWindowPartitionOperator::InitAndValidateInputOutput(SpineDefaultLegacy
 
     auto * input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     SPINE_EXPECT(input_memory != nullptr, "WindowPartition input memory is null");
-    SPINE_EXPECT(input_memory->tensor_info.data_type == SpineDType::kFloat16 ||
-                     input_memory->tensor_info.data_type == SpineDType::kFloat32,
+    SPINE_EXPECT(input_memory->tensor_info.dtype == core::dtype::kFloat16 ||
+                     input_memory->tensor_info.dtype == core::dtype::kFloat32,
                  "WindowPartition only supports f16/f32 currently");
 
     shape_before_transpose_ = ReadShapeTensor(subgraph_executor, 1);
@@ -94,7 +93,7 @@ void SpineWindowPartitionOperator::Compile(SpineDefaultLegacyGraphExecutor & sub
 void SpineWindowPartitionOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto * input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
     SPINE_EXPECT(input_memory != nullptr, "WindowPartition input memory is null in ReCompile");
-    const auto output_type         = input_memory->tensor_info.data_type;
+    const auto output_type         = input_memory->tensor_info.dtype;
     const auto materialized_before = MaterializeWindowShape(input_memory->tensor_info.shape, shape_before_transpose_);
     const auto transposed_shape    = ComputeWindowTransposedShape(materialized_before, "WindowPartition");
     SpineDims  output_shape        = MaterializeWindowShape(transposed_shape, shape_after_transpose_);

@@ -12,8 +12,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 
 constexpr int64_t kRotaryTempBufferCount  = 3;
@@ -89,13 +87,13 @@ int64_t ComputePlannedSequenceChunkLength(const SpineRotaryEmbeddingRuntimeParam
 }
 
 mlir::speir::spekernel::spe_binary_function_def GetBinaryKernelFunction(uint64_t   core_info_u64,
-                                                                        SpineDType data_type,
+                                                                        DLDataType data_type,
                                                                         mlir::speir::spekernel::spe_binary_op op_type) {
-    switch (data_type) {
-        case SpineDType::kFloat32:
+    switch (core::DTypeKey(data_type)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return mlir::speir::spekernel::get_spe_binary_function(core_info_u64, typeid(float), typeid(float),
                                                                    typeid(float), op_type, false);
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return mlir::speir::spekernel::get_spe_binary_function(
                 core_info_u64, typeid(_spe_fp16_), typeid(_spe_fp16_), typeid(_spe_fp16_), op_type, false);
         default:
@@ -424,10 +422,10 @@ void SpineRotaryEmbeddingImpl::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
     input_binding_           = rotary_operator->InputBinding();
     auto & input_tensor_pkg  = operator_impl->GetInputTensor(static_cast<size_t>(input_binding_.input));
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
-    input_type_              = input_tensor_pkg.tensor->tensor_info.data_type;
-    element_byte_size_       = ::spacemit::core::SpineDTypeToBytes(input_type_);
+    input_type_              = input_tensor_pkg.tensor->tensor_info.dtype;
+    element_byte_size_       = ::spacemit::core::DTypeBytes(input_type_);
 
-    SPINE_EXPECT(input_type_ == output_tensor_pkg.tensor->tensor_info.data_type,
+    SPINE_EXPECT(input_type_ == output_tensor_pkg.tensor->tensor_info.dtype,
                  "RotaryEmbedding input and output dtypes must match");
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
@@ -534,14 +532,14 @@ bool SpineRotaryEmbeddingImpl::Support(SpineDefaultLegacyGraphExecutor & subgrap
 
     // position_ids is supported for both formats (see ResolveCacheRowBase); the
     // operator has already validated its shape and dtype.
-    const auto input_type = input_tensor_pkg.tensor->tensor_info.data_type;
-    if (input_type != SpineDType::kFloat32 && input_type != SpineDType::kFloat16) {
+    const auto input_type = input_tensor_pkg.tensor->tensor_info.dtype;
+    if (input_type != core::dtype::kFloat32 && input_type != core::dtype::kFloat16) {
         return false;
     }
 
-    if (cos_tensor_pkg.tensor->tensor_info.data_type != input_type ||
-        sin_tensor_pkg.tensor->tensor_info.data_type != input_type ||
-        output_tensor_pkg.tensor->tensor_info.data_type != input_type) {
+    if (cos_tensor_pkg.tensor->tensor_info.dtype != input_type ||
+        sin_tensor_pkg.tensor->tensor_info.dtype != input_type ||
+        output_tensor_pkg.tensor->tensor_info.dtype != input_type) {
         return false;
     }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
+#include "spacemit_ep_core.h"
 
 #include "backend/default/operator_item.h"
 #include "backend/default/spine_default_graph_executor.h"
@@ -60,12 +61,12 @@ const char * PrecisionName(Precision precision) {
 DType StorageType(Precision precision) {
     switch (precision) {
         case Precision::F32:
-            return DType::kFloat32;
+            return core::dtype::kFloat32;
         case Precision::F16:
-            return DType::kFloat16;
+            return core::dtype::kFloat16;
         case Precision::StaticInt8:
         case Precision::DynamicInt8:
-            return DType::kInt8;
+            return core::dtype::kInt8;
     }
     SPINE_THROW_INVALID_ARGUMENT("invalid operator-test precision");
 }
@@ -74,17 +75,17 @@ DType OutputType(Precision precision, DType dynamic_output) {
     if (precision != Precision::DynamicInt8) {
         return StorageType(precision);
     }
-    SPINE_EXPECT(dynamic_output == DType::kFloat32 || dynamic_output == DType::kFloat16,
+    SPINE_EXPECT(dynamic_output == core::dtype::kFloat32 || dynamic_output == core::dtype::kFloat16,
                  "dynamic INT8 tests require FP32 or FP16 output");
     return dynamic_output;
 }
 
 Tensor MakeBytePatternTensor(DType dtype, const Dims & shape, uint8_t seed) {
-    Tensor tensor{ dtype, shape, std::vector<uint8_t>(Count(shape) * core::SpineDTypeToBytes(dtype)) };
+    Tensor tensor{ dtype, shape, std::vector<uint8_t>(Count(shape) * core::DTypeBytes(dtype)) };
     for (size_t i = 0; i < tensor.bytes.size(); ++i) {
         // Compare storage bits, including nonnumeric floating encodings. Bool
         // keeps its language-defined representation while all other bytes vary.
-        tensor.bytes[i] = dtype == DType::kBool ? (i + seed) % 2 : (i * 37 + i / 7 + seed) % 256;
+        tensor.bytes[i] = dtype == core::dtype::kBool ? (i + seed) % 2 : (i * 37 + i / 7 + seed) % 256;
     }
     return tensor;
 }
@@ -92,26 +93,26 @@ Tensor MakeBytePatternTensor(DType dtype, const Dims & shape, uint8_t seed) {
 Tensor MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & values) {
     SPINE_EXPECT(Count(shape) == values.size(), "test tensor data does not match its shape");
     Tensor tensor{ dtype, shape, {} };
-    switch (dtype) {
-        case DType::kFloat32:
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             Encode<float>(tensor.bytes, values);
             break;
-        case DType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             Encode<_spe_fp16_>(tensor.bytes, values);
             break;
-        case DType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             Encode<int8_t>(tensor.bytes, values);
             break;
-        case DType::kInt16:
+        case core::DTypeKey(core::dtype::kInt16):
             Encode<int16_t>(tensor.bytes, values);
             break;
-        case DType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             Encode<int32_t>(tensor.bytes, values);
             break;
-        case DType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             Encode<uint8_t>(tensor.bytes, values);
             break;
-        case DType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             Encode<int64_t>(tensor.bytes, values);
             break;
         default:
@@ -121,20 +122,20 @@ Tensor MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & v
 }
 
 std::vector<double> Values(const Tensor & tensor) {
-    switch (tensor.dtype) {
-        case DType::kFloat32:
+    switch (core::DTypeKey(tensor.dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
             return Decode<float>(tensor.bytes);
-        case DType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             return Decode<_spe_fp16_>(tensor.bytes);
-        case DType::kInt8:
+        case core::DTypeKey(core::dtype::kInt8):
             return Decode<int8_t>(tensor.bytes);
-        case DType::kInt16:
+        case core::DTypeKey(core::dtype::kInt16):
             return Decode<int16_t>(tensor.bytes);
-        case DType::kInt32:
+        case core::DTypeKey(core::dtype::kInt32):
             return Decode<int32_t>(tensor.bytes);
-        case DType::kUInt8:
+        case core::DTypeKey(core::dtype::kUInt8):
             return Decode<uint8_t>(tensor.bytes);
-        case DType::kInt64:
+        case core::DTypeKey(core::dtype::kInt64):
             return Decode<int64_t>(tensor.bytes);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test result type");
@@ -170,22 +171,22 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
         auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
         data->set_name(name);
         const auto onnx_dtype = [&] {
-            switch (tensor.dtype) {
-                case DType::kFloat32:
+            switch (core::DTypeKey(tensor.dtype)) {
+                case core::DTypeKey(core::dtype::kFloat32):
                     return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
-                case DType::kFloat16:
+                case core::DTypeKey(core::dtype::kFloat16):
                     return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
-                case DType::kInt8:
+                case core::DTypeKey(core::dtype::kInt8):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT8;
-                case DType::kUInt8:
+                case core::DTypeKey(core::dtype::kUInt8):
                     return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
-                case DType::kInt16:
+                case core::DTypeKey(core::dtype::kInt16):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT16;
-                case DType::kInt32:
+                case core::DTypeKey(core::dtype::kInt32):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT32;
-                case DType::kInt64:
+                case core::DTypeKey(core::dtype::kInt64):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT64;
-                case DType::kBool:
+                case core::DTypeKey(core::dtype::kBool):
                     return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
                 default:
                     SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test initializer dtype");
@@ -214,8 +215,8 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
 
     std::vector<TensorMap> frames;
     for (const auto & inputs : input_batches) {
-        std::map<std::string, std::unique_ptr<framework::SpineGraphTensor>> input_views;
-        std::vector<const core::SpineMemref *>                              bindings;
+        std::map<std::string, std::unique_ptr<framework::SpineGraphIOTensor>> input_views;
+        std::vector<const DLTensor *>                                         bindings;
         for (const auto & name : executor.GetOrderedInputs()) {
             const auto it = inputs.find(name);
             if (it == inputs.end()) {
@@ -223,7 +224,7 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
                 continue;
             }
             const auto & tensor = it->second;
-            auto         view   = std::make_unique<framework::SpineGraphTensor>(
+            auto         view   = std::make_unique<framework::SpineGraphIOTensor>(
                 framework::SpineTensorInfo(tensor.dtype, tensor.shape), const_cast<uint8_t *>(tensor.bytes.data()));
             bindings.push_back(&view->View());
             input_views.emplace(name, std::move(view));
@@ -241,20 +242,20 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
 
         // Own graph output storage in the caller and guard both ends. Allocation
         // and the expected numeric result are independent of internal memory plans.
-        constexpr size_t                                          guard = 64;
-        std::map<std::string, std::vector<uint8_t>>               storage;
-        TensorMap                                                 results;
-        std::vector<std::unique_ptr<framework::SpineGraphTensor>> output_views;
-        std::vector<core::SpineMemref *>                          output_bindings;
+        constexpr size_t                                            guard = 64;
+        std::map<std::string, std::vector<uint8_t>>                 storage;
+        TensorMap                                                   results;
+        std::vector<std::unique_ptr<framework::SpineGraphIOTensor>> output_views;
+        std::vector<const DLTensor *>                               output_bindings;
         for (const auto & name : executor.GetOrderedOutputs()) {
             const auto info   = executor.GetOutputInfo(name);
             const auto bytes  = static_cast<size_t>(info.GetMemSize());
             auto &     buffer = storage[name];
             buffer.assign(guard + bytes + guard, 0xa5);
-            auto view = std::make_unique<framework::SpineGraphTensor>(info, buffer.data() + guard);
+            auto view = std::make_unique<framework::SpineGraphIOTensor>(info, buffer.data() + guard);
             output_bindings.push_back(&view->View());
             output_views.push_back(std::move(view));
-            results.emplace(name, Tensor{ info.data_type, info.shape, std::vector<uint8_t>(bytes) });
+            results.emplace(name, Tensor{ info.dtype, info.shape, std::vector<uint8_t>(bytes) });
         }
         executor.BindOutputs(output_bindings);
         const auto status = executor.Predict();

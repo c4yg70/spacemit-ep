@@ -9,6 +9,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
@@ -36,7 +37,7 @@ std::optional<Dims> ConstantIntegers(::pir::Value value, const QuantizationConte
     if (!value) return std::nullopt;
     auto type = value.type().dyn_cast<::pir::DenseTensorType>();
     if (!type || type.dims().size() != 1 || type.dims()[0] <= 0) return std::nullopt;
-    if (IsNamed(value.defining_op(), "pd_op.full_int_array")) return Integers(value.defining_op()->attribute("value"));
+    if (auto literal = ::paddle::dialect::ReadAssignValueIntegers(value)) return literal;
     const auto * bytes = constants ? constants->Find(value) : nullptr;
     const size_t width = type.dtype().isa<::pir::Int64Type>() ? 8 : type.dtype().isa<::pir::Int32Type>() ? 4 : 0;
     if (!bytes || !width || static_cast<uint64_t>(type.dims()[0]) > std::numeric_limits<size_t>::max() / width ||

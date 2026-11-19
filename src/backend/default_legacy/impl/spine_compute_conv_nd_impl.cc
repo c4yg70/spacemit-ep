@@ -13,8 +13,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 struct ConvNDPrologueBase : MMT4DPrologueBase {
     static void Im2ColTransform(SpineComputeContext *      context,
@@ -86,9 +84,9 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
 
     auto & weight_shape  = weight_tensor_pkg.tensor->tensor_info.shape;
     auto & feature_shape = feature_tensor_pkg.tensor->tensor_info.shape;
-    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto   output_type   = output_tensor_pkg.tensor->tensor_info.data_type;
-    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   feature_type  = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto   output_type   = output_tensor_pkg.tensor->tensor_info.dtype;
+    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.dtype;
 
     InitDenseQuantParameters(subgraph_executor, operator_impl, group, true);
 
@@ -106,11 +104,11 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
 
     uint64_t   pack_zp_temp  = 0;
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
-    if (weight_type == SpineDType::kInt8) {
+    if (weight_type == core::dtype::kInt8) {
         *(reinterpret_cast<int8_t *>(&pack_zp_temp)) = weight_tensor_pkg.zero_point_value;
         pack_b_function = mlir::speir::spekernel::get_spe_pack_function(core_info_u64, b_byte_size, b_byte_size, nb, kb,
                                                                         false, false);
-    } else if (weight_type == SpineDType::kFloat16) {
+    } else if (weight_type == core::dtype::kFloat16) {
         *(reinterpret_cast<_spe_fp16_ *>(&pack_zp_temp)) = (_spe_fp16_) 0.0f;
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
@@ -123,7 +121,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
         } else {
             SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
         }
-    } else if (weight_type == SpineDType::kFloat32) {
+    } else if (weight_type == core::dtype::kFloat32) {
         *(reinterpret_cast<float *>(&pack_zp_temp)) = 0.0f;
         if (subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchA60 ||
             subgraph_executor.GetCoreArchID() == SpineCoreArchID::CoreArchX60 ||
@@ -135,7 +133,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
             SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
         }
     } else {
-        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::SpineDTypeToString(weight_type));
+        SPINE_THROW_EX("weight dtype {0} not implemented.", ::spacemit::core::DTypeName(weight_type));
     }
 
     auto * weight_src_data = reinterpret_cast<int8_t *>(weight_tensor_pkg.tensor->GetBufferRaw());
@@ -143,8 +141,8 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
         // transpose oc ic k -> oc k ic
         subgraph_executor.AllocateWorkspaceBuffer(group * group_out_channels * group_in_channels * kernel_element_size *
                                                   b_byte_size);
-        switch (weight_type) {
-            case SpineDType::kInt8:
+        switch (core::DTypeKey(weight_type)) {
+            case core::DTypeKey(core::dtype::kInt8):
                 {
                     auto * weight_src_data_temp = reinterpret_cast<int8_t *>(subgraph_executor.GetWorkspaceBuffer());
                     SpineReorderConvFilter<int8_t>(weight_src_data, weight_src_data_temp, group * group_out_channels,
@@ -152,7 +150,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
                     weight_src_data = (int8_t *) weight_src_data_temp;
                 }
                 break;
-            case SpineDType::kFloat16:
+            case core::DTypeKey(core::dtype::kFloat16):
                 {
                     auto * weight_src_data_temp =
                         reinterpret_cast<_spe_fp16_ *>(subgraph_executor.GetWorkspaceBuffer());
@@ -162,7 +160,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
                     weight_src_data = (int8_t *) weight_src_data_temp;
                 }
                 break;
-            case SpineDType::kFloat32:
+            case core::DTypeKey(core::dtype::kFloat32):
                 {
                     auto * weight_src_data_temp = reinterpret_cast<float *>(subgraph_executor.GetWorkspaceBuffer());
                     SpineReorderConvFilter<float>((const float *) weight_src_data, weight_src_data_temp,
@@ -196,7 +194,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
     }
 
     if ((operator_impl->IsStaticQuantized() || operator_impl->IsDynamicQuantized())) {
-        if (feature_type == SpineDType::kInt8 && weight_type == SpineDType::kInt8) {
+        if (feature_type == core::dtype::kInt8 && weight_type == core::dtype::kInt8) {
             size_t epilogue_type = (0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip);
             if (operator_impl->IsDynamicQuantized()) {
                 if (fp16_epilogue) {
@@ -235,9 +233,9 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
             }
         } else {
             SPINE_THROW_EX("feature dtype {0} not implemented for quantize.",
-                           ::spacemit::core::SpineDTypeToString(feature_type));
+                           ::spacemit::core::DTypeName(feature_type));
         }
-    } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+    } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
         size_t epilogue_type = 0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip;
         epilogue_type        = epilogue_type | (0x01 << mlir::speir::spekernel::spe_epilogue_type::ADD_BIAS);
 
@@ -259,7 +257,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
         } else {
             SPINE_THROW_EX("unknown arch 0x{:x}.", (uint16_t) subgraph_executor.GetCoreArchID());
         }
-    } else if (feature_type == SpineDType::kFloat32 && weight_type == SpineDType::kFloat32) {
+    } else if (feature_type == core::dtype::kFloat32 && weight_type == core::dtype::kFloat32) {
         size_t epilogue_type = 0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip;
         epilogue_type        = epilogue_type | (0x01 << mlir::speir::spekernel::spe_epilogue_type::ADD_BIAS);
 
@@ -279,8 +277,7 @@ void SpineConvNDDispatchMMT4D::Dispatch(SpineDefaultLegacyGraphExecutor & subgra
         }
     } else {
         SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for conv nd.",
-                       ::spacemit::core::SpineDTypeToString(feature_type),
-                       ::spacemit::core::SpineDTypeToString(weight_type));
+                       ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
     }
 }
 
@@ -363,7 +360,7 @@ void SpineConvNDDispatchMMT4D::ReCompileLayout(SpineDefaultLegacyGraphExecutor &
     auto output_reduce_size = ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.begin() + output_rank - 1);
 
     auto packed_output_tensor_info =
-        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.data_type,
+        OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.dtype,
                        { ::spacemit::utils::ceil_divide(output_reduce_size, PACKED_LAYOUT_M),
                          ::spacemit::utils::ceil_divide(output_shape[output_shape.size() - 1], PACKED_LAYOUT_N),
                          PACKED_LAYOUT_M, PACKED_LAYOUT_N });
@@ -386,7 +383,7 @@ void SpineConvNDDispatchMMT4D::ReCompileLayoutPost(SpineDefaultLegacyGraphExecut
             ::spacemit::core::ShapeSize(output_shape.begin(), output_shape.begin() + output_rank - 1);
 
         auto packed_output_tensor_info =
-            OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.data_type,
+            OnnxTensorInfo(output_tensor_pkg.tensor->tensor_info.dtype,
                            { ::spacemit::utils::ceil_divide(output_reduce_size, PACKED_LAYOUT_M),
                              ::spacemit::utils::ceil_divide(output_shape[output_shape.size() - 1], PACKED_LAYOUT_N),
                              PACKED_LAYOUT_M, PACKED_LAYOUT_N });
@@ -497,14 +494,14 @@ void SpineConvNDDispatchMMT4D::operator()(SpineComputeContext *       context,
                 const auto im2col_m_end   = std::get<1>(range_index_cur[1]);
 
                 auto threaded_a_block_ptr = makeBlockPtr<2>(
-                    a_tensor_pkg.tensor->tensor_info.data_type,
+                    a_tensor_pkg.tensor->tensor_info.dtype,
                     a_ptr + im2col_m_start / output_reduce_size * input_reduce_size * in_channels * a_byte_size +
                         im2col_g_start * group_in_channels * a_byte_size,
                     input_reduce_size * batch_size, in_channels, input_reduce_size * in_channels * a_byte_size,
                     a_byte_size);
 
                 auto im2col_a_block_ptr = makeBlockPtr<2>(
-                    a_tensor_pkg.tensor->tensor_info.data_type,
+                    a_tensor_pkg.tensor->tensor_info.dtype,
                     workspace_buffer + (im2col_g_start * gemm_m + im2col_m_start) * gemm_k * a_byte_size,
                     im2col_m_end - im2col_m_start, gemm_k, gemm_k * a_byte_size, a_byte_size);
 
@@ -548,7 +545,7 @@ void SpineConvNDDispatchMMT4D::operator()(SpineComputeContext *       context,
         }
 
         auto threaded_a_block_ptr =
-            makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.data_type, a_ptr + gi * group_in_channels * a_byte_size,
+            makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.dtype, a_ptr + gi * group_in_channels * a_byte_size,
                             input_reduce_size, in_channels, in_channels * a_byte_size, a_byte_size);
 
         if (a_tensor_pkg.tensor->IsPackedLayout() && a_tensor_pkg.use_packed_layout) {
@@ -571,7 +568,7 @@ void SpineConvNDDispatchMMT4D::operator()(SpineComputeContext *       context,
         threaded_b_block_ptr.SetAddress(threaded_b_block_ptr.GetRawPtr());
 
         auto threaded_c_block_ptr =
-            makeBlockPtr<2>(c_tensor_pkg.tensor->tensor_info.data_type, c_ptr + gi * group_out_channels * c_byte_size,
+            makeBlockPtr<2>(c_tensor_pkg.tensor->tensor_info.dtype, c_ptr + gi * group_out_channels * c_byte_size,
                             output_reduce_size, out_channels, out_channels * c_byte_size, c_byte_size);
 
         if (c_tensor_pkg.tensor->IsPackedLayout()) {
@@ -593,7 +590,7 @@ void SpineConvNDDispatchMMT4D::operator()(SpineComputeContext *       context,
         threaded_c_block_ptr.SetAddress(threaded_c_block_ptr.GetRawPtr());
 
         if (with_im2col) {
-            auto im2col_a_block_ptr = makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.data_type,
+            auto im2col_a_block_ptr = makeBlockPtr<2>(a_tensor_pkg.tensor->tensor_info.dtype,
                                                       workspace_buffer + gi * gemm_m * gemm_k * a_byte_size, gemm_m,
                                                       gemm_k, gemm_k * a_byte_size, a_byte_size);
             if (im2col_outside) {

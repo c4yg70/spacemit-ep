@@ -7,7 +7,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -200,80 +199,86 @@ template <typename ActType> class SpineConcatOpTester : public SpineOptester {
                 auto input_size = QuantizedInputs_.size();
                 for (size_t i = 0; i < input_size; i++) {
                     // tensor真实数据
-                    input_data.emplace(
-                        input_tensors[i * 3]->Name(),
-                        ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, QuantizedInputs_[i].shape_),
-                            QuantizedInputs_[i].data_.get()));
+                    input_data.emplace(input_tensors[i * 3]->Name(),
+                                       ::spacemit::framework::OnnxTensorData(
+                                           ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                                 QuantizedInputs_[i].shape_),
+                                           QuantizedInputs_[i].data_.get()));
                     // tensor scale 固定是f32格式
-                    input_data.emplace(input_tensors[i * 3 + 1]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(
-                                               SpineDType::kFloat32, QuantizedInputs_[i].quantize_parameter_shape_),
-                                           QuantizedInputs_[i].scale_.get()));
+                    input_data.emplace(
+                        input_tensors[i * 3 + 1]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                  QuantizedInputs_[i].quantize_parameter_shape_),
+                            QuantizedInputs_[i].scale_.get()));
                     // tensor zero_point
-                    input_data.emplace(input_tensors[i * 3 + 2]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(
-                                               SpineDType::kFloat32, QuantizedInputs_[i].quantize_parameter_shape_),
-                                           QuantizedInputs_[i].zero_point_.get()));
+                    input_data.emplace(
+                        input_tensors[i * 3 + 2]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                  QuantizedInputs_[i].quantize_parameter_shape_),
+                            QuantizedInputs_[i].zero_point_.get()));
                 }
             } else if constexpr (std::is_same_v<ActType, int8_t>) {
                 auto input_size = QuantizedInputs_.size();
                 for (size_t i = 0; i < input_size; i++) {
                     // tensor真实数据
-                    input_data.emplace(
-                        input_tensors[i * 3]->Name(),
-                        ::spacemit::framework::OnnxTensorData(
-                            ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, QuantizedInputs_[i].shape_),
-                            QuantizedInputs_[i].data_.get()));
+                    input_data.emplace(input_tensors[i * 3]->Name(),
+                                       ::spacemit::framework::OnnxTensorData(
+                                           ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8,
+                                                                                 QuantizedInputs_[i].shape_),
+                                           QuantizedInputs_[i].data_.get()));
                     // tensor scale 固定是f32格式
-                    input_data.emplace(input_tensors[i * 3 + 1]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(
-                                               SpineDType::kFloat32, QuantizedInputs_[i].quantize_parameter_shape_),
-                                           QuantizedInputs_[i].scale_.get()));
+                    input_data.emplace(
+                        input_tensors[i * 3 + 1]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                  QuantizedInputs_[i].quantize_parameter_shape_),
+                            QuantizedInputs_[i].scale_.get()));
                     // tensor zero_point
-                    input_data.emplace(input_tensors[i * 3 + 2]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(
-                                               SpineDType::kInt8, QuantizedInputs_[i].quantize_parameter_shape_),
-                                           QuantizedInputs_[i].zero_point_.get()));
+                    input_data.emplace(
+                        input_tensors[i * 3 + 2]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8,
+                                                                  QuantizedInputs_[i].quantize_parameter_shape_),
+                            QuantizedInputs_[i].zero_point_.get()));
                 }
             }
             // 再次量化的输入放入map中
-            input_data.emplace(
-                input_tensors[input_tensors.size() - 2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_ref_scale_));
+            input_data.emplace(input_tensors[input_tensors.size() - 2]->Name(),
+                               ::spacemit::framework::OnnxTensorData(
+                                   ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                   &output_ref_scale_));
             if constexpr (std::is_same_v<ActType, float>) {
-                input_data.emplace(
-                    input_tensors[input_tensors.size() - 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1 }), &output_ref_zero_point_));
+                input_data.emplace(input_tensors[input_tensors.size() - 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1 }),
+                                       &output_ref_zero_point_));
             } else if constexpr (std::is_same_v<ActType, int8_t>) {
-                input_data.emplace(
-                    input_tensors[input_tensors.size() - 1]->Name(),
-                    ::spacemit::framework::OnnxTensorData(
-                        ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1 }), &output_ref_zero_point_));
+                input_data.emplace(input_tensors[input_tensors.size() - 1]->Name(),
+                                   ::spacemit::framework::OnnxTensorData(
+                                       ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1 }),
+                                       &output_ref_zero_point_));
             }
         } else {
             // 把tensor数据放入map中
             if constexpr (std::is_same_v<ActType, float>) {
                 auto input_size = Inputs_.size();
                 for (size_t i = 0; i < input_size; i++) {
-                    input_data.emplace(input_tensors[i]->Name(), ::spacemit::framework::OnnxTensorData(
-                                                                     ::spacemit::framework::OnnxTensorInfo(
-                                                                         SpineDType::kFloat32, Inputs_[i].shape_),
-                                                                     Inputs_[i].data_.get()));
+                    input_data.emplace(
+                        input_tensors[i]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, Inputs_[i].shape_),
+                            Inputs_[i].data_.get()));
                 }
             } else if constexpr (std::is_same_v<ActType, int8_t>) {
                 auto input_size = Inputs_.size();
                 for (size_t i = 0; i < input_size; i++) {
-                    input_data.emplace(input_tensors[i]->Name(),
-                                       ::spacemit::framework::OnnxTensorData(
-                                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, Inputs_[i].shape_),
-                                           Inputs_[i].data_.get()));
+                    input_data.emplace(
+                        input_tensors[i]->Name(),
+                        ::spacemit::framework::OnnxTensorData(
+                            ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, Inputs_[i].shape_),
+                            Inputs_[i].data_.get()));
                 }
             }
         }

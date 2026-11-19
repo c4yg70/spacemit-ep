@@ -23,16 +23,16 @@ std::string DecodeAttributes(const OperatorItem & item) {
 
 class SpineYoloDecodeDispatch final : public ComputeDispatch {
   public:
-    SpineYoloDecodeDispatch(const OperatorItem &            item,
-                            const std::vector<TensorSpec> & inputs,
-                            const TensorSpec &              output,
-                            const NativeKernelOptions &     options) :
+    SpineYoloDecodeDispatch(const OperatorItem &                 item,
+                            const std::vector<SpineTensorInfo> & inputs,
+                            const SpineTensorInfo &              output,
+                            const NativeKernelOptions &          options) :
         dtype_(output.dtype),
         arch_(options.arch),
         vector_bits_(options.vector_bits),
         attributes_(DecodeAttributes(item)) {
         SPINE_EXPECT(inputs.size() == 6 && item.OutputCount() == 1 &&
-                         (dtype_ == core::SpineDType::kFloat32 || dtype_ == core::SpineDType::kFloat16),
+                         (dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16),
                      "Default YoloDecode requires six FP32/FP16 operands and one matching output");
     }
 
@@ -40,20 +40,25 @@ class SpineYoloDecodeDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "yolo_decode"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(options.arch == arch_ && options.vector_bits == vector_bits_ && inputs.size() == 6 &&
                          DecodeAttributes(item) == attributes_,
                      "Default YoloDecode redispatch must preserve its kernel contract");
+        std::array<DLTensor, 7> descriptors{};
         for (size_t i = 0; i < inputs.size(); ++i) {
             SPINE_EXPECT(item.HasInput(i), "Default YoloDecode has an empty operand");
             SetDescriptor(i, inputs[i]);
+            descriptors[i]      = item.GetInput(i);
+            descriptors[i].data = nullptr;
         }
         SetDescriptor(6, output);
-        const auto grid = item.GetIntAttribute("gridnum", 4);
+        descriptors[6]      = item.GetOutput(0);
+        descriptors[6].data = nullptr;
+        const auto grid     = item.GetIntAttribute("gridnum", 4);
         SPINE_EXPECT(output.shape[1] == detail::Add(grid, item.GetIntAttribute("classnum")) &&
                          inputs[2].shape[1] == grid / 2 && inputs[3].shape[1] == grid / 2,
                      "Default YoloDecode class/grid attributes must match its descriptors");
@@ -70,35 +75,35 @@ class SpineYoloDecodeDispatch final : public ComputeDispatch {
         };
         // This existing whole-op Prepare initializes geometry/kernel metadata,
         // never packed weights or tensor storage. Redispatch reuses the site.
-        SPINE_EXPECT(whole::YoloDecodePrepare(&runtime, 0, descriptors_.data(), 6, &descriptors_[6], 1,
-                                              attributes_.c_str()) == 0,
-                     "Default YoloDecode metadata preparation failed");
+        SPINE_EXPECT(
+            whole::YoloDecodePrepare(&runtime, 0, descriptors.data(), 6, &descriptors[6], 1, attributes_.c_str()) == 0,
+            "Default YoloDecode metadata preparation failed");
         workers_ = options.workers;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         SPINE_EXPECT(site_ && context && context->program_id(0) == worker_id && context->grid_dim(0) == worker_num,
                      "Default YoloDecode requires its real Spert worker context");
         // The contrib ABI takes contiguous descriptor values. Borrow only live
         // bases; the owning OperatorItem's descriptor vectors stay untouched.
-        auto descriptors = descriptors_;
+        std::array<DLTensor, 7> descriptors{};
         for (size_t i = 0; i < 6; ++i) {
-            descriptors[i].base = detail::BufferData(inputs[i]);
+            descriptors[i] = *inputs[i];
         }
-        descriptors[6].base = detail::BufferData(outputs[0]);
+        descriptors[6] = *outputs[0];
         // Whole-op owns the N*F partition and the worker's shared-buffer window.
         whole::YoloDecodeForward(context, site_, descriptors.data(), 6, &descriptors[6], 1);
     }
 
   private:
-    void SetDescriptor(size_t index, const TensorSpec & spec) {
+    void SetDescriptor(size_t index, const SpineTensorInfo & spec) {
         static constexpr std::array<size_t, 7> ranks{ 3, 4, 3, 3, 1, 2, 3 };
         SPINE_EXPECT(spec.dtype == dtype_ && spec.shape.size() == ranks[index],
                      "Default YoloDecode redispatch cannot change dtype/rank");
@@ -108,28 +113,21 @@ class SpineYoloDecodeDispatch final : public ComputeDispatch {
             SPINE_EXPECT(extent > 0, "Default YoloDecode requires positive resolved extents");
         }
         TensorBytes(spec);
-        shapes_[index]      = spec.shape;
-        const auto layout   = detail::Layout(spec);
-        strides_[index]     = layout.strides;
-        descriptors_[index] = { nullptr, shapes_[index].data(), strides_[index].data(),
-                                static_cast<int64_t>(spec.shape.size()), dtype_ };
     }
 
-    const core::SpineDType           dtype_;
-    const uint64_t                   arch_;
-    const int64_t                    vector_bits_;
-    const std::string                attributes_;
-    std::array<core::SpineDims, 7>   shapes_, strides_;
-    std::array<core::SpineMemref, 7> descriptors_{};
-    void *                           site_{ nullptr };
-    int64_t                          workers_{ 1 };
+    const DLDataType  dtype_;
+    const uint64_t    arch_;
+    const int64_t     vector_bits_;
+    const std::string attributes_;
+    void *            site_{ nullptr };
+    int64_t           workers_{ 1 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &            item,
-                                                          const std::vector<TensorSpec> & inputs,
-                                                          const TensorSpec &              output,
-                                                          const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &                 item,
+                                                          const std::vector<SpineTensorInfo> & inputs,
+                                                          const SpineTensorInfo &              output,
+                                                          const NativeKernelOptions &          options) {
     return std::make_unique<SpineYoloDecodeDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

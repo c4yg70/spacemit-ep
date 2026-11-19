@@ -266,11 +266,10 @@ tries the common transposed `m8n16k8` ABI with the same complete-inventory check
 otherwise the original unsupported tuple remains eligible only for Reference.
 VLEN alone never proves that a dtype/block tuple exists. Scratch overflow is
 checked after selection and is a preparation error, not an unsupported-kernel
-fallback. Existing public Attention/Swin Prepare wrappers resolve their process-default
-target and use that same helper;
-their signatures and `SpineCompilerRuntimeContext` layout do not change.
+fallback. The public Attention/Swin Prepare wrappers take DLTensor arrays,
+resolve their process-default target and reuse that helper.
 Default redispatch updates only concrete shape/byte-stride metadata and scheduling;
-Run uses current memref bases, stack-local descriptors, optional actual worker
+Run uses current DLTensor data pointers, stack-local descriptors, optional actual worker
 TCM and externally planned per-worker scratch, without tensor copies, additional
 launches or per-run allocations. It also supports context-free common-core prerun. It
 supports resolved dynamic self-attention shapes, FP32/FP16, independent Dv and
@@ -321,9 +320,9 @@ Q/K packing and QK reduction use Dq; V packing, PV output columns and V/output
 head offsets use Dv. Q staging uses `rows*Dq` elements. Padding covers the
 longest padded reduction row (Dq or S): the selected transposed V pack reads a
 scalar pad, while its NK-view fallback has source row width S. Dv therefore
-does not enlarge the padding region. The private prepared-context version is
-incremented when its dimension fields change; exported prepare/forward
-signatures and attributes remain unchanged.
+does not enlarge the padding region. The private prepared-context version tracks
+changes to its dimension fields. Prepare and Forward receive DLTensor arrays and
+use attributes for the operator's semantic configuration.
 
 
 Native Attention input normalization preserves the MatMul key contract: when
@@ -451,7 +450,8 @@ arithmetic policy.
 Default also consumes the shared frontend's six-input `pd_op.yolo_decode`.
 `spine_yolo_decode.cc` registers an ordinary OperatorItem; its dedicated dispatch
 reuses the existing functions declared in `contrib_ops/yolo_decode.h`. The
-adapter retains actual internal **byte** strides from TensorSpec metadata, preserving
+adapter derives physical byte strides from the element strides in `SpineTensorInfo`
+through Default's layout adapter, preserving
 the raw's declared NCW/NWC order and the fixed NCW output. Whole-graph ports
 remain compact; only internal values may carry positive outer pitches. Resolved positive
 extents and class/grid consistency are checked before metadata preparation.
@@ -517,45 +517,26 @@ L1 上），再对窗口跑通道在前的同一套 kernel。这样 raw 只被�
 一次，重排只发生在 TCM 内、每元素一次——但这次重排正是上面 §「输入轴序的前端改写」
 里实测不划算的那笔开销，所以该路径目前没有调用方，保留是为了配合 pass 的再次启用。
 
-## SpineMemref 与 C++ ABI
+## DLTensor 与 C++ ABI
 
-宿主、`spacemit_core` 与 EmitC 生成源共用
-`include/spacemit_ep_core.h` 里的同一份类型定义，不再各自复述：
+宿主、`spacemit_core` 和 EmitC 生成源通过 `spacemit_ep_core.h`
+引用同一份 DLPack 定义。RotaryEmbedding、Attention、SwinAttention、
+YoloDecode 和 PermuteExpandSingleAxis 共用以下签名。
 
 ```cpp
-#include "spacemit_ep_core.h"
-#include "spine_compiler_runtime_context.h"
+int32_t OpPrepare(SpineCompilerRuntimeContext * runtime, int64_t site,
+                  const DLTensor * inputs, int64_t input_count,
+                  const DLTensor * outputs, int64_t output_count,
+                  const char * attributes);
 
-namespace mlir::speir::speoperator {
-using spacemit::core::SpineMemref;
-// Prepare：每个 region 编译一次，宿主线程，早于任何 launch，也早于该 region 的
-// 中间/输出存储分配。描述符只带元数据：base 必须为 nullptr。最后一个参数是该算子的
-// 属性字符串（`classnum=..;data_format=NWC;gridnum=..;out_format=NCW`），Prepare 在
-// 这里解析出 raw 的轴序——布局因此是编译期绑定的事实，不是运行时的分支。
-int32_t YoloDecodePrepare(SpineCompilerRuntimeContext* rt_ctx,
-                          int64_t site, const SpineMemref* inputs, int64_t input_size,
-                          const SpineMemref* outputs, int64_t output_size,
-                          const char* attributes);
-// Forward：每个 launch worker 调用一次，读该 site 的上下文（布局已在 Prepare 定下）。
-void YoloDecodeForward(spert::Context* ctx, void* operator_ctx,
-                       SpineMemref* input, int64_t input_size,
-                       SpineMemref* output, int64_t output_size);
-// 同一套 ABI：属性字符串是 Prepare 的最后一个参数。本算子由两个描述符完全刻画，
-// 串里没有它要读的键，因此只做占位（将来新增参数就落在这里解析）。
-int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext* rt_ctx,
-                                       int64_t site, const SpineMemref* inputs, int64_t input_size,
-                                       const SpineMemref* outputs, int64_t output_size,
-                                       const char* attributes);
-void PermuteExpandSingleAxisForward(spert::Context* ctx, void* operator_ctx,
-                                    SpineMemref* input, int64_t input_size,
-                                    SpineMemref* output, int64_t output_size);
-}
+void OpForward(spert::Context * worker, void * site_context,
+               const DLTensor * inputs, int64_t input_count,
+               const DLTensor * outputs, int64_t output_count);
 ```
 
-`SpineDType` 的原有 1..8 数值与 `SpineMemref` 布局保持不变；类型名属于
-`spacemit::core`，算子函数仍属于 `mlir::speir::speoperator`。此次迁移改变 C++
-符号，因此 whole-operator registry ABI 为 **3**，生成代码 ABI 为 **9**，旧产物
-必须重新编译。公共枚举补齐插件类型名不改变各算子的 dtype 支持范围。
+Prepare 读取元数据和属性字符串，Forward 每个 worker 调用一次。
+描述符只读，输出的 `data` 指向可写存储。整算子 registry ABI 为 **4**，
+生成代码 ABI 为 **1**。使用匹配版本的工具链重建 JIT 单元和 EPC bundle。
 
 ## 调用点上下文
 
@@ -588,22 +569,22 @@ void PermuteExpandSingleAxisForward(spert::Context* ctx, void* operator_ctx,
 
 Attention/SwinAttention 和 Rotary 的正 `runtime.num_threads` 是已准备的 worker 容量，
 Forward 的 grid 不能超过它。零保留旧的未指定容量语义：不拥有外部 worker pool，继续
-使用已有 TCM/reference/scalar 行为。公共函数签名和 runtime ABI 1 布局不变。Default
+使用 TCM、reference 或 scalar 路径。Default
 通过私有 Configure/Plan/Execute helper 内嵌 metadata，并借用 `WorkspaceBytes()` 对应的
 item workspace；它不使用拥有 site allocation 的公共 wrapper。Forward 不分配或释放。
 
 ### Prepare 的描述符只有元数据
 
-`XXXPrepare` 拿到的每个 `SpineMemref` 的 `base` 都是 `nullptr`，shape/strides/rank/dtype
+`XXXPrepare` 拿到的每个 `DLTensor` 的 `data` 都是 `nullptr`，shape/strides/rank/dtype
 仍然精确。这不是风格选择，而是唯一可表达的形态：
 
 - Prepare 早于 `AddOutputs` 与 `MemoryReCompile`（`spine_onnx_graph_executor.cc`），
   输出与中间张量此时还没有存储；
 - 生成的 Prepare 入口签名是 `(void* context)`，`inputs`/`outputs` 根本不在作用域里，
-  描述符的 base 表达式（`constant_buffer[i]`、`inputs[j]`…）无从构造。
+  描述符的 data 表达式（`constant_buffer[i]`、`inputs[j]`…）无从构造。
 
 于是"算子不得缓存地址"由结构强制：Prepare 看不到任何地址。算子侧仍然要校验它收到的
-描述符（base 必须为空），Forward 侧则保留完整校验（存储可达、输出互不重叠），并对
+描述符（data 必须为空），Forward 侧则保留完整校验（存储可达、输出互不重叠），并对
 缓存的几何做一次廉价的 live-vs-cache 比对——两条描述符链由**同一批 memref 节点**发射，
 不一致只可能来自 codegen 分叉，那是必须 loud fail 的情况。
 
@@ -615,15 +596,16 @@ item workspace；它不使用拥有 site allocation 的公共 wrapper。Forward 
 EmitC 从站点序号推出表的长度（缺号即编译错误）、Forward 的局部名和调用点实参。
 `contrib.operator_index` 不再出现在 Forward：Forward 只拿自己的槽位。
 
-`base` 指向逻辑原点，已应用 view offset；`strides` 为有符号**字节**步长。
-metadata 和存储由调用者持有，并保持到同步调用返回。输入可广播、非连续、非对齐，
-运行时也支持合法负步长；当前 compiler buffer view 仍遵循其既有非负元素步长约束。
-不能因为该 ABI 支持负步长而推断 compiler 已生成负步长视图。
+`data` 指向已应用 view offset 的逻辑原点。`device` 为 `{kDLCPU, 0}`，
+`byte_offset` 为零。`ndim` 为 int32，`dtype` 包含 code、bits 和 lanes。
+`strides` 为有符号元素步长，空数组指针表示紧凑行主序。Prepare 校验跨度并将步长
+换算为算子私有的字节 pitch。输入可广播，也可使用算子支持的非连续或负步长布局。
+shape、strides 和存储由调用者持有，借用到同步调用返回。
 
 输出元素的字节范围必须互不重叠，且不得覆盖任何输入或其他输出。compiler 依据
 buffer identity、offset、span 和 stride 证明该条件；直接调用者承担相同义务。
 runtime 验证 rank、shape、dtype、步长跨度和 worker 范围，非法调用诊断后终止，
-不隐式拷贝或回退。`reserved` 必须为零。该结构不是 MLIR ranked memref ABI。
+算子根据已校验的布局寻址。
 
 所有 contrib operator 位于 `mlir::speir::speoperator`，不派生 arch namespace，
 不使用 `extern "C"`。每个 operator 一个 `.cc`；架构优化可在实现内部选择，
@@ -646,13 +628,15 @@ EmitC 验证声明支配、descriptor 更新顺序、数组所引用的版本和
 当前更新必须是与根 descriptor 同作用域的线性链；构造或更新 base 必须提供显式
 tensor 身份，不接受任意指针表达式。
 
-`SpineDType` 与 `SpineMemref` 由生成源 include 的公共 runtime 头提供，codegen
-不发射它们的定义。仅为实际调用的 operator 内联它的**两个**入口声明（Prepare 与
+`spine.make_memref` 的五个操作数是逻辑地址 Tensor、shape 数组、元素 stride 数组、
+rank 和 uint32 dtype 键。键按 code、bits、lanes 依次占用低 8、次低 8 和高 16 位。
+lowering 从 `SpineBufferView::strides_elements` 取步长。dtype 变化时重新构造根描述符。
+EmitC 共用 Prepare 与 Forward 的 `DLTensor` 发射逻辑。仅为实际调用的 operator 内联它的**两个**入口声明（Prepare 与
 Forward）并去重，再发射全限定符号调用；生成源不包含 operator 聚合声明头，无
 operator 时不发射任何 operator 声明。operator 不允许放入 module init。
 
 生成的 Prepare 段按站点序号发射每个调用点的一份**元数据版**描述符链（与 Forward
-段同源、只是 base 印成 `nullptr`）与一次 `XXXPrepare` 调用，失败返回非 0。
+段同源、Prepare 的 `data` 固定为 `nullptr`）与一次 `XXXPrepare` 调用，失败返回非 0。
 生成的 Forward 段在 launch 之前逐站点校验槽位非空并读进局部量，lambda 按值捕获。
 站点必须**恰好发射一次**：少发射会让某个槽位永远没有 Prepare 填充，重复发射会让
 同一个调用点拿到两个槽位——两者都是编译错误，不是运行时诊断。
@@ -667,8 +651,8 @@ operator 时不发射任何 operator 声明。operator 不允许放入 module in
 EmitC compiler 只接收一个 `core_lib` 并链接 `libspacemit_core.so`，不再分别引用
 `spacemit_spekernel` 或 `spert`。install JIT kit 的 `ccpkg/lib/<machine>` 携带对应架构的 core、其 SONAME
 链接与构建生成的 `target.txt`，`ccpkg/include` 携带 SPE 类型、Spert 所需头及
-`spacemit_ep_core.h`（`spacemit::core::SpineDType`、`SpineMemref`）及
-`spine_compiler_runtime_context.h`（context 与调用点 helper），JIT kit 因此不需要任何私有运行时头。`cc_env.sh` 仅按安装位置设置 kit 根。
+`spacemit_ep_core.h`、`spacemit_epc_core.h`、
+`dlpack/dlpack.h` 及 `dlpack/LICENSE`。`cc_env.sh` 仅按安装位置设置 kit 根。
 x86 构建通过内部 `cmake/spine_ccpkg_runtime` 子工程同时准备 x86_64 与 riscv64 core；
 设备子构建不查找 ORT、ONNX 或 CINN，riscv64 产品只准备自身架构的 kit。
 构建树与安装树使用相同布局；显式编译器目标也依赖 kit 完成。

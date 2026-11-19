@@ -30,23 +30,23 @@ template <typename T> sk::spe_softmax_function_def SelectLogSoftmax(uint64_t arc
 
 class SpineSoftmaxDispatch final : public ComputeDispatch {
   public:
-    SpineSoftmaxDispatch(const OperatorItem &            item,
-                         const std::vector<TensorSpec> & inputs,
-                         const TensorSpec &              output,
-                         const NativeKernelOptions &     options) :
+    SpineSoftmaxDispatch(const OperatorItem &                 item,
+                         const std::vector<SpineTensorInfo> & inputs,
+                         const SpineTensorInfo &              output,
+                         const NativeKernelOptions &          options) :
         logarithmic_(item.OpType() == "pd_op.log_softmax"),
         dtype_(output.dtype),
         arch_(options.arch),
         axis_(item.GetIntAttribute("axis", -1)) {
         const auto & type = detail::FloatingType(dtype_);
-        nc_ = logarithmic_ ? (dtype_ == core::SpineDType::kFloat32 ? SelectLogSoftmax<float>(arch_, true) :
-                                                                     SelectLogSoftmax<_spe_fp16_>(arch_, true)) :
-                             sk::get_spe_softmax_nc_function(arch_, type);
-        cn_ = logarithmic_ ? (dtype_ == core::SpineDType::kFloat32 ? SelectLogSoftmax<float>(arch_, false) :
-                                                                     SelectLogSoftmax<_spe_fp16_>(arch_, false)) :
-                             sk::get_spe_softmax_cn_function(arch_, type);
+        nc_               = logarithmic_ ? (dtype_ == core::dtype::kFloat32 ? SelectLogSoftmax<float>(arch_, true) :
+                                                                              SelectLogSoftmax<_spe_fp16_>(arch_, true)) :
+                                           sk::get_spe_softmax_nc_function(arch_, type);
+        cn_               = logarithmic_ ? (dtype_ == core::dtype::kFloat32 ? SelectLogSoftmax<float>(arch_, false) :
+                                                                              SelectLogSoftmax<_spe_fp16_>(arch_, false)) :
+                                           sk::get_spe_softmax_cn_function(arch_, type);
         SPINE_EXPECT(nc_ && cn_, "Default Softmax kernels unavailable");
-        bytes_ = core::SpineDTypeToBytes(dtype_);
+        bytes_ = core::DTypeBytes(dtype_);
         ReDispatch(item, inputs, output, options);
     }
 
@@ -54,10 +54,10 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
         SPINE_EXPECT(options.arch == arch_ && output.dtype == dtype_ && inputs[0].dtype == dtype_ &&
@@ -98,12 +98,12 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
             mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(nc_mode_, columns_, channels_), sizeof(float)));
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         if (!distributions_ || !channels_) {
             return;
@@ -156,7 +156,7 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
     int64_t                      axis_pitch_in_{ 0 }, axis_pitch_out_{ 0 };
     bool                         nc_mode_{ false };
     const bool                   logarithmic_;
-    const core::SpineDType       dtype_;
+    const DLDataType             dtype_;
     const uint64_t               arch_;
     const int64_t                axis_;
     sk::spe_softmax_function_def nc_{ nullptr }, cn_{ nullptr };
@@ -165,10 +165,10 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateSoftmaxDispatch(const OperatorItem &            item,
-                                                       const std::vector<TensorSpec> & inputs,
-                                                       const TensorSpec &              output,
-                                                       const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateSoftmaxDispatch(const OperatorItem &                 item,
+                                                       const std::vector<SpineTensorInfo> & inputs,
+                                                       const SpineTensorInfo &              output,
+                                                       const NativeKernelOptions &          options) {
     return std::make_unique<SpineSoftmaxDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

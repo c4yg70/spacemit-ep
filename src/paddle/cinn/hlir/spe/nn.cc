@@ -5,6 +5,7 @@
 // turns one `pd_op` into a block-granular loop nest of spine-kernel `ir::Call`s.
 
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/backends/kernel_abi.h"
 #include "paddle/cinn/hlir/spe/tile_access_lowering.h"
 
@@ -15,7 +16,7 @@
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 
 #include <algorithm>
-
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -226,9 +227,7 @@ void ConstrainScratchOutputAxis(std::vector<LoopAxis> & axes, const TileStorageV
 
 // A resolved epilogue bound (min/max slot). `present=false` means the slot is
 // null (the corresponding post-processing is absent). A present slot is always
-// a runtime buffer: the hoisted SpineConstantFillOp bound (the init function
-// allocated and filled it — read at runtime, exactly the pad slot's path) or a
-// graph initializer (the QDQ clip bounds).
+// a runtime buffer prepared by module_init or owned by a graph initializer.
 struct EpilogueBound {
     bool present{ false };
     ir::Expr value;
@@ -247,28 +246,12 @@ ir::Expr EpilogueBoundExpr(const EpilogueBound & bound, const std::string & dtyp
     return ir::Expr(minimum ? -limit : limit);
 }
 
-// The window pad fill-value slot (operand 5 on the conv/matmul family, operand
-// 1 on the pool ops): a shape=[IC] vector in the input dtype. Dual form:
-//   - the hoisted pd_op.full (a compile-time constant; while it is zero the
-//     kernels get the literal-zero null pointer), or
-//   - the module_init result buffer the init function allocated and filled
-//     with one spe_fill_n (the runtime path — the buffer the kernels read).
-// Only the ZERO fill value is reachable today: the specialization materializes
-// ONE shared zero vector per dtype, and a non-zero fill (the QDQ zero-point
-// round) fails loud instead of silently padding with zeros.
-bool IsZeroInitFill(const ::pir::Operation * init_op, ::pir::Value operand) {
-    const auto init = init_op->dyn_cast<::paddle::dialect::ModuleInitOp>();
-    if (!init || init.body()->empty()) { return false; }
-    const auto yield = init.body()->back().dyn_cast<::pir::YieldOp>();
-    if (!yield) { return false; }
-    for (uint32_t i = 0; i < init_op->num_results(); ++i) {
-        if (init_op->result(i) != operand || i >= yield->num_operands()) { continue; }
-        auto * producer = yield->operand_source(i).defining_op();
-        const auto fill = producer ? producer->dyn_cast<::paddle::dialect::SpineConstantFillOp>() :
-                                     ::paddle::dialect::SpineConstantFillOp{};
-        return fill && fill.value() == 0.0;
-    }
-    return false;
+// The kernel's null-pad convention denotes positive zero in the input dtype.
+bool IsZeroInitFill(::pir::Value operand) {
+    const auto literal = ::paddle::dialect::ReadAssignValueSplat(operand);
+    if (!literal) return false;
+    const auto value = literal->to<double>();
+    return value == 0.0 && !std::signbit(value);
 }
 
 // Peel extract_tensor subview markers (the group cluster wraps every group
@@ -298,7 +281,7 @@ PadFillVector ResolvePadFillVector(const OpTileInvocation & invocation, uint32_t
     PADDLE_ENFORCE_EQ(def != nullptr && def->isa<::paddle::dialect::ModuleInitOp>(), true,
         ::common::errors::InvalidArgument("%s: pad must reference a module_init result", op_name));
     const auto pointer = ParameterPointer(invocation, slot);
-    return IsZeroInitFill(def, operand) ? PadFillVector{} : PadFillVector{ pointer };
+    return IsZeroInitFill(operand) ? PadFillVector{} : PadFillVector{ pointer };
 }
 
 ir::Expr PadFillArgument(const PadFillVector & pad) {

@@ -56,8 +56,8 @@ bash scripts/build.sh riscv64 Release
 普通构建始终准备 `build/<arch>/<type>/ccpkg/`，
 安装时复制到 `installed/ccpkg/`，两者布局一致：
 
-- `ccpkg/include` — 六个公共头：`spe_kernel_data_types.h`、`spe_kernel_op_types.h`、
-  `spert.hpp`、`spert_engine.hpp`、`spacemit_ep_core.h`、`spine_compiler_runtime_context.h`。kernel 声明由 codegen 按需内联。
+- `ccpkg/include` 包含 SPE 和 Spert 类型头、`spacemit_ep_core.h`、
+  `spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。kernel 声明由 codegen 按需内联。
 - `ccpkg/lib/x86_64` / `ccpkg/lib/riscv64` — 对应架构的 `libspacemit_core.so*`、完整 SONAME 链与 `target.txt`。
   x86 CINN 产品同时携带两套 core，普通 `installed/lib` 仍为 x86 core；riscv64 产品只携带 riscv64 kit。
 - `installed/cc_env.sh` — 只导出 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
@@ -147,7 +147,7 @@ build/<arch>/<build_type>/samples/epc_model_runner \
 - qemu 下的耗时与峰值内存是模拟器的数（单次推理秒级，比板端高三个数量级），只能同配置两次运行之间
   比较，不能当板端性能。板端数字按 `.agents/skills/tile-compiler-perf/SKILL.md` 的口径测。
 
-bundle 格式、运行契约与并发准入见 `doc/tile_compiler/spine_epc_runtime.md`；manifest 是文本，
+bundle 格式与运行契约见 `doc/tile_compiler/spine_epc_runtime.md`；manifest 是文本，
 可以直接读、可以 diff。
 
 ## 6. 模型与部署目录

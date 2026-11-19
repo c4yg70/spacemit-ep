@@ -5,7 +5,6 @@
 
 #include "backend/default_legacy/impl/spine_kernel_def.h"
 #include "framework/spine_graph.h"
-#include "framework/spine_tensor_info.h"
 #include "spacemit_ep_core.h"
 #include "utils/utils.h"
 
@@ -18,7 +17,6 @@ namespace spacemit::operators {
 class SpineDefaultLegacyGraphExecutor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineTensor;
 
@@ -194,7 +192,7 @@ struct OnnxTensorData {
     void * GetBufferRaw() {
         if (dominator_ != this) {
             auto * buffer = reinterpret_cast<uint8_t *>(dominator_->GetBufferRaw());
-            return buffer + buffer_offset_;
+            return buffer ? buffer + buffer_offset_ : nullptr;
         }
         return buffer_holder ? buffer_holder->buffer : nullptr;
     }
@@ -202,20 +200,20 @@ struct OnnxTensorData {
     template <typename T> T * GetBuffer() { return reinterpret_cast<T *>(GetBufferRaw()); }
 
     template <typename T> T GetData() {
-        if (tensor_info.data_type == SpineDType::kFloat32) {
+        if (tensor_info.dtype == core::dtype::kFloat32) {
             return static_cast<T>(GetBuffer<float>()[0]);
-        } else if (tensor_info.data_type == SpineDType::kInt32) {
+        } else if (tensor_info.dtype == core::dtype::kInt32) {
             return static_cast<T>(GetBuffer<int32_t>()[0]);
-        } else if (tensor_info.data_type == SpineDType::kInt8) {
+        } else if (tensor_info.dtype == core::dtype::kInt8) {
             return static_cast<T>(GetBuffer<int8_t>()[0]);
-        } else if (tensor_info.data_type == SpineDType::kUInt8) {
+        } else if (tensor_info.dtype == core::dtype::kUInt8) {
             return static_cast<T>(GetBuffer<uint8_t>()[0]);
-        } else if (tensor_info.data_type == SpineDType::kInt64) {
+        } else if (tensor_info.dtype == core::dtype::kInt64) {
             return static_cast<T>(GetBuffer<int64_t>()[0]);
-        } else if (tensor_info.data_type == SpineDType::kFloat16) {
+        } else if (tensor_info.dtype == core::dtype::kFloat16) {
             return static_cast<T>(GetBuffer<_spe_fp16_>()[0]);
         } else {
-            throw std::invalid_argument("Unsupported data type " + std::to_string(int(tensor_info.data_type)));
+            throw std::invalid_argument("Unsupported data type " + core::DTypeName(tensor_info.dtype));
         }
     }
 

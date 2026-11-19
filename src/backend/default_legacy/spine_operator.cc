@@ -19,7 +19,6 @@ using ::spacemit::operators::OnnxTensorData;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 SpineDims SpineOperator::GetKernelShape(SpineNode * node) {
     auto      attr = node->Attributes().find("kernel_shape");
@@ -219,11 +218,11 @@ void SpineOperator::GetScaleAndZeroPoint(SpineDefaultLegacyGraphExecutor & subgr
         if (quantized_zero_point_memory->GetBufferRaw() == nullptr) {
             throw std::invalid_argument("Quantize zero point memory is null");
         }
-        if (quantized_zero_point_memory->tensor_info.data_type == SpineDType::kInt8) {
+        if (quantized_zero_point_memory->tensor_info.dtype == core::dtype::kInt8) {
             zero_point = quantized_zero_point_memory->GetBuffer<int8_t>()[0];
-        } else if (quantized_zero_point_memory->tensor_info.data_type == SpineDType::kUInt8) {
+        } else if (quantized_zero_point_memory->tensor_info.dtype == core::dtype::kUInt8) {
             zero_point = quantized_zero_point_memory->GetBuffer<uint8_t>()[0];
-        } else if (quantized_zero_point_memory->tensor_info.data_type == SpineDType::kInt32) {
+        } else if (quantized_zero_point_memory->tensor_info.dtype == core::dtype::kInt32) {
             zero_point = quantized_zero_point_memory->GetBuffer<int32_t>()[0];
         } else {
             throw std::invalid_argument("Unsupported zero point type");
@@ -271,7 +270,7 @@ SpineOperator::SpineOperator(SpineDefaultLegacyGraphExecutor & subgraph_executor
 }
 
 void SpineOperator::Predict(SpineComputeContext * context) {
-    if (output_tensors_[0].tensor->tensor_info.numel == 0) {
+    if (output_tensors_[0].tensor->tensor_info.ElementCount() == 0) {
         return;
     }
     auto * dispatch = GetComputeDispatch();
@@ -280,7 +279,7 @@ void SpineOperator::Predict(SpineComputeContext * context) {
 }
 
 void SpineOperator::KernelReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
-    if (output_tensors_[0].tensor->tensor_info.numel == 0) {
+    if (output_tensors_[0].tensor->tensor_info.ElementCount() == 0) {
         return;
     }
     auto * dispatch = GetComputeDispatch();
@@ -291,7 +290,7 @@ void SpineOperator::ReCompileLayout(SpineDefaultLegacyGraphExecutor & subgraph_e
     if (use_count() <= 0 || IsFoldConstant() || is_overlap()) {
         return;
     }
-    if (output_tensors_[0].tensor->tensor_info.numel == 0) {
+    if (output_tensors_[0].tensor->tensor_info.ElementCount() == 0) {
         return;
     }
 
@@ -318,7 +317,7 @@ void SpineOperator::ReCompileLayoutPost(SpineDefaultLegacyGraphExecutor & subgra
     if (use_count() <= 0 || IsFoldConstant() || is_overlap()) {
         return;
     }
-    if (output_tensors_[0].tensor->tensor_info.numel == 0) {
+    if (output_tensors_[0].tensor->tensor_info.ElementCount() == 0) {
         return;
     }
 
@@ -465,8 +464,8 @@ bool SpineOperator::CheckRoundTripCast(SpineDefaultLegacyGraphExecutor & subgrap
         return node != nullptr && node->OpType() == "Cast";
     };
 
-    SpineDType low_precision_dtype  = SpineDType::kUndefined;
-    SpineDType high_precision_dtype = SpineDType::kUndefined;
+    DLDataType low_precision_dtype  = core::dtype::kUndefined;
+    DLDataType high_precision_dtype = core::dtype::kUndefined;
 
     std::vector<SpineNode *> input_cast_producer_nodes(checked_input_count, nullptr);
     std::vector<SpineNode *> output_cast_consumer_nodes(checked_output_count, nullptr);
@@ -488,10 +487,10 @@ bool SpineOperator::CheckRoundTripCast(SpineDefaultLegacyGraphExecutor & subgrap
             return false;
         }
 
-        const SpineDType cast_src_dtype = cast_src_memory->tensor_info.data_type;
-        const SpineDType cast_dst_dtype = cast_dst_memory->tensor_info.data_type;
+        const DLDataType cast_src_dtype = cast_src_memory->tensor_info.dtype;
+        const DLDataType cast_dst_dtype = cast_dst_memory->tensor_info.dtype;
 
-        if (low_precision_dtype == SpineDType::kUndefined) {
+        if (low_precision_dtype == core::dtype::kUndefined) {
             low_precision_dtype  = cast_src_dtype;
             high_precision_dtype = cast_dst_dtype;
         } else {
@@ -500,18 +499,18 @@ bool SpineOperator::CheckRoundTripCast(SpineDefaultLegacyGraphExecutor & subgrap
             }
         }
 
-        if (op_input_memory->tensor_info.data_type != high_precision_dtype) {
+        if (op_input_memory->tensor_info.dtype != high_precision_dtype) {
             return false;
         }
 
         input_cast_producer_nodes[input_index] = cast_node;
     }
 
-    if (low_precision_dtype == SpineDType::kUndefined || high_precision_dtype == SpineDType::kUndefined ||
+    if (low_precision_dtype == core::dtype::kUndefined || high_precision_dtype == core::dtype::kUndefined ||
         low_precision_dtype == high_precision_dtype) {
         return false;
     }
-    if (!(low_precision_dtype == SpineDType::kFloat16 && high_precision_dtype == SpineDType::kFloat32)) {
+    if (!(low_precision_dtype == core::dtype::kFloat16 && high_precision_dtype == core::dtype::kFloat32)) {
         return false;
     }
 
@@ -535,10 +534,10 @@ bool SpineOperator::CheckRoundTripCast(SpineDefaultLegacyGraphExecutor & subgrap
             return false;
         }
 
-        if (op_output_memory->tensor_info.data_type != high_precision_dtype) {
+        if (op_output_memory->tensor_info.dtype != high_precision_dtype) {
             return false;
         }
-        if (cast_in_memory->tensor_info.data_type != high_precision_dtype) {
+        if (cast_in_memory->tensor_info.dtype != high_precision_dtype) {
             return false;
         }
 
@@ -555,7 +554,7 @@ bool SpineOperator::CheckRoundTripCast(SpineDefaultLegacyGraphExecutor & subgrap
             return false;
         }
 
-        if (cast_out_memory->tensor_info.data_type != low_precision_dtype) {
+        if (cast_out_memory->tensor_info.dtype != low_precision_dtype) {
             return false;
         }
 

@@ -31,13 +31,15 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
 namespace {
 
-using ::spacemit::core::SpineDType;
+std::vector<int64_t> ShapeOf(const SpineTensorDesc & desc) {
+    return desc.Rank() ? std::vector<int64_t>(desc.Shape(), desc.Shape() + desc.Rank()) : std::vector<int64_t>{};
+}
+
 using ::spacemit::framework::PluginLibrary;
 using ::spacemit::framework::PluginRegistry;
 using ::spacemit::plugin::PluginCapabilityBridge;
@@ -67,9 +69,9 @@ class IdentityPluginOp : public SpineCustomOperator {
         if (!ctx.IsValid()) {
             return;
         }
-        const auto & input = ctx.GetInputTensor(0);
-        EXPECT_EQ(input.GetDataType(), SpineDType::kFloat32);
-        ctx.SetOutputTensorInfo(0, SpineDType::kFloat32, input.GetShape());
+        const auto input = ctx.GetInputTensor(0);
+        EXPECT_EQ(input.DataType(), ::spacemit::core::dtype::kFloat32);
+        ctx.SetOutputTensorInfo(0, ::spacemit::core::dtype::kFloat32, ShapeOf(input));
     }
 
     void KernelDispatch(SpinePluginContext & ctx) override {
@@ -83,12 +85,12 @@ class IdentityPluginOp : public SpineCustomOperator {
         if (!ctx.IsValid()) {
             return;
         }
-        const auto & input  = ctx.GetInputTensor(0);
-        auto &       output = ctx.GetOutputTensor(0);
-        ASSERT_EQ(input.GetByteSize(), output.GetByteSize());
-        ASSERT_NE(input.GetData(), nullptr);
-        ASSERT_NE(output.GetMutableData(), nullptr);
-        std::memcpy(output.GetMutableData(), input.GetData(), input.GetByteSize());
+        const auto input  = ctx.GetInputTensor(0);
+        auto       output = ctx.GetOutputTensor(0);
+        ASSERT_EQ(input.ByteSize(), output.ByteSize());
+        ASSERT_NE(input.Data(), nullptr);
+        ASSERT_NE(output.Data(), nullptr);
+        std::memcpy(output.Data(), input.Data(), input.ByteSize());
     }
 
     std::pair<bool, int64_t> CheckCapability(const SpinePluginNode &        node,
@@ -126,9 +128,9 @@ struct DispatchProbe {
 struct IdentityCustomDispatch : public SpineCustomDispatch {
     void operator()(SpinePluginContext & ctx) override {
         DispatchProbe::Instance().op_call++;
-        const auto & input  = ctx.GetInputTensor(0);
-        auto &       output = ctx.GetOutputTensor(0);
-        std::memcpy(output.GetMutableData(), input.GetData(), input.GetByteSize());
+        const auto input  = ctx.GetInputTensor(0);
+        auto       output = ctx.GetOutputTensor(0);
+        std::memcpy(output.Data(), input.Data(), input.ByteSize());
     }
 
     bool Support(SpinePluginContext & ctx) override {
@@ -147,8 +149,8 @@ class CustomDispatchPluginOp : public SpineCustomOperator {
         if (!ctx.IsValid()) {
             return;
         }
-        const auto & input = ctx.GetInputTensor(0);
-        ctx.SetOutputTensorInfo(0, SpineDType::kFloat32, input.GetShape());
+        const auto input = ctx.GetInputTensor(0);
+        ctx.SetOutputTensorInfo(0, ::spacemit::core::dtype::kFloat32, ShapeOf(input));
     }
 
     void KernelDispatch(SpinePluginContext & ctx) override {
@@ -187,9 +189,10 @@ class PluginGraphTester : public SpineOptester {
 
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
-        input_data.emplace(input_->Name(), ::spacemit::framework::OnnxTensorData(
-                                               ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, shape),
-                                               const_cast<float *>(input_values.data())));
+        input_data.emplace(input_->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, shape),
+                               const_cast<float *>(input_values.data())));
 
         Execute(input_data, output_data);
 
@@ -203,7 +206,7 @@ class PluginGraphTester : public SpineOptester {
         if (!out) {
             return {};
         }
-        size_t count = it->second.tensor_info.numel;
+        size_t count = it->second.tensor_info.ElementCount();
         return std::vector<float>(out, out + count);
     }
 
@@ -304,8 +307,8 @@ TEST_F(PluginTest, SetCustomDispatchNullThrows) {
             if (!ctx.IsValid()) {
                 return;
             }
-            const auto & input = ctx.GetInputTensor(0);
-            ctx.SetOutputTensorInfo(0, SpineDType::kFloat32, input.GetShape());
+            const auto input = ctx.GetInputTensor(0);
+            ctx.SetOutputTensorInfo(0, ::spacemit::core::dtype::kFloat32, ShapeOf(input));
         }
 
         void KernelDispatch(SpinePluginContext & ctx) override {
@@ -422,8 +425,8 @@ TEST_F(PluginTest, PluginNodeReportsActualInputAndOutputTypes) {
     ::spacemit::framework::SpineTensor input("X");
     ::spacemit::framework::SpineTensor output("Y");
 
-    input.SetType(SpineDType::kInt8);
-    output.SetType(SpineDType::kUInt8);
+    input.SetType(::spacemit::core::dtype::kInt8);
+    output.SetType(::spacemit::core::dtype::kUInt8);
     node.Inputs().push_back(&input);
     node.Outputs().push_back(&output);
 
@@ -431,16 +434,19 @@ TEST_F(PluginTest, PluginNodeReportsActualInputAndOutputTypes) {
     plugin_node.internal_ptr_ = &node;
 
     // The graph and plugin must expose the same shared dtype without remapping.
-    for (auto dtype :
-         { SpineDType::kFloat16, SpineDType::kFloat32, SpineDType::kInt8, SpineDType::kUInt8, SpineDType::kInt16,
-           SpineDType::kInt32, SpineDType::kInt64, SpineDType::kFloat64, SpineDType::kFloat8E5M2, SpineDType::kInt4 }) {
+    for (auto dtype : {
+             ::spacemit::core::dtype::kFloat16, ::spacemit::core::dtype::kFloat32, ::spacemit::core::dtype::kInt8,
+             ::spacemit::core::dtype::kUInt8, ::spacemit::core::dtype::kInt16, ::spacemit::core::dtype::kInt32,
+             ::spacemit::core::dtype::kInt64, ::spacemit::core::dtype::kFloat64, ::spacemit::core::dtype::kFloat8E5M2,
+             DLDataType{ kDLInt, 4, 1 }
+    }) {
         input.SetType(dtype);
         output.SetType(dtype);
         EXPECT_EQ(plugin_node.GetInputType(0), dtype);
         EXPECT_EQ(plugin_node.GetOutputType(0), dtype);
     }
-    EXPECT_EQ(plugin_node.GetInputType(1), SpineDType::kUndefined);
-    EXPECT_EQ(plugin_node.GetOutputType(1), SpineDType::kUndefined);
+    EXPECT_EQ(plugin_node.GetInputType(1), ::spacemit::core::dtype::kUndefined);
+    EXPECT_EQ(plugin_node.GetOutputType(1), ::spacemit::core::dtype::kUndefined);
 }
 
 TEST_F(PluginTest, PluginNodeReportsActualInputAndOutputShapes) {
@@ -461,8 +467,8 @@ TEST_F(PluginTest, PluginNodeReportsActualInputAndOutputShapes) {
         EXPECT_EQ(plugin_node.GetOutputShape(0), (std::vector<int64_t>{ 2, ::spacemit::core::kSpineDynamicDim, 5 }));
         EXPECT_TRUE(plugin_node.GetInputShape(1).empty());
         EXPECT_TRUE(plugin_node.GetOutputShape(1).empty());
-        EXPECT_EQ(plugin_node.GetInputType(1), SpineDType::kUndefined);
-        EXPECT_EQ(plugin_node.GetOutputType(1), SpineDType::kUndefined);
+        EXPECT_EQ(plugin_node.GetInputType(1), ::spacemit::core::dtype::kUndefined);
+        EXPECT_EQ(plugin_node.GetOutputType(1), ::spacemit::core::dtype::kUndefined);
         EXPECT_TRUE(plugin_node.GetOutputShape(2).empty());
         return std::make_pair(true, int64_t{ 1 });
     });
@@ -511,17 +517,23 @@ TEST_F(PluginTest, BridgeExecutesRegisteredOperatorEndToEnd) {
     EXPECT_EQ(bridge->GetOutputTensorCount(), 1u);
     // Unsupported vocabulary must fail before touching the output allocation.
     auto & ctx = bridge->GetPluginContext();
-    for (auto dtype : { SpineDType::kBFloat16, SpineDType::kComplex64, SpineDType::kUInt16, SpineDType::kUndefined,
-                        SpineDType::kFloat8E5M2, SpineDType::kFloat8E4M3, SpineDType::kInt4, SpineDType::kUInt4 }) {
+    for (auto dtype : {
+             ::spacemit::core::dtype::kBFloat16, ::spacemit::core::dtype::kComplex64, ::spacemit::core::dtype::kUInt16,
+             ::spacemit::core::dtype::kUndefined, ::spacemit::core::dtype::kFloat8E5M2,
+             ::spacemit::core::dtype::kFloat8E4M3, DLDataType{ kDLInt,  4, 1 },
+              DLDataType{ kDLUInt, 4, 1 }
+    }) {
         EXPECT_THROW(ctx.SetOutputTensorInfo(0, dtype, { 2, 2 }), std::invalid_argument);
     }
-    EXPECT_EQ(ctx.GetOutputTensor(0).GetDataType(), SpineDType::kFloat32);
+    EXPECT_EQ(ctx.GetOutputTensor(0).DataType(), ::spacemit::core::dtype::kFloat32);
     // Output shape inference uses the same dtype as metadata reads.
-    for (auto dtype : { SpineDType::kFloat16, SpineDType::kFloat32, SpineDType::kInt8, SpineDType::kUInt8,
-                        SpineDType::kInt16, SpineDType::kInt32, SpineDType::kInt64, SpineDType::kFloat64 }) {
+    for (auto dtype :
+         { ::spacemit::core::dtype::kFloat16, ::spacemit::core::dtype::kFloat32, ::spacemit::core::dtype::kInt8,
+           ::spacemit::core::dtype::kUInt8, ::spacemit::core::dtype::kInt16, ::spacemit::core::dtype::kInt32,
+           ::spacemit::core::dtype::kInt64, ::spacemit::core::dtype::kFloat64 }) {
         ctx.SetOutputTensorInfo(0, dtype, { 2, 2 });
-        EXPECT_EQ(ctx.GetOutputTensor(0).GetDataType(), dtype);
-        EXPECT_EQ(ctx.GetOutputTensor(0).GetByteSize(), 4 * ::spacemit::plugin::DataTypeByteSize(dtype));
+        EXPECT_EQ(ctx.GetOutputTensor(0).DataType(), dtype);
+        EXPECT_EQ(ctx.GetOutputTensor(0).ByteSize(), 4 * ::spacemit::plugin::DataTypeByteSize(dtype));
     }
 }
 
@@ -545,7 +557,7 @@ TEST(PluginLoaderCompatibility, ReportsUnresolvedPreviousDtypeSymbol) {
     ::spacemit::framework::PluginLibrary plugin(override_path ? override_path : LEGACY_DTYPE_PLUGIN_PATH);
     try {
         plugin.Load();
-        FAIL() << "The old DataType signature must not resolve to SpineDType";
+        FAIL() << "The old DataType signature must not resolve to DLDataType";
     } catch (const std::runtime_error & error) {
         EXPECT_NE(std::string(error.what()).find("undefined symbol"), std::string::npos);
         EXPECT_NE(std::string(error.what()).find("SetOutputTensorInfo"), std::string::npos);

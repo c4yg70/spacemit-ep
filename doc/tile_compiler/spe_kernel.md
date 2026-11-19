@@ -163,10 +163,10 @@ reads, input/output roles, duplicate writes, unknown tensor tokens, conflicting
 bindings, and invalid kernel argument counts fail during request construction.
 EmitC checks the recorded output/source identities and ordering before rendering.
 
-A constant fill has an empty source list: its only tensor reads name the output
-itself. It still allocates and fills a prepared buffer, without a `weights[]`
-read. A call with no tensor reads at all remains malformed. The same structural
-renderer handles fills, copies, packs, arithmetic preparation, and ColSum.
+A `pd_op.assign_value` allocates a prepared buffer and its call reads name that
+buffer as the destination. The source pointer comes from static literal storage
+in the generated module. The same renderer handles fills, copies, packs,
+arithmetic preparation, and ColSum.
 
 ### `spe_mv` (SE fully connected weights)
 
@@ -198,13 +198,12 @@ template <size_t element_bytes> void* spe_fill_n(void* dst, int64_t size, const 
 // size 是元素数；取 val_ptr[0] 的值 fill 整个 buffer（std::fill_n 语义）。
 ```
 
-`pd_op.constant_fill`（spine 一等 op：`value` 属性 + 静态 shape 的 result，纯且
-确定性——CSE 可合并等价实例，PrepackHoist 整类搬进 module_init）lowering 为
-一条 `spe_fill_n<elem_bytes>(dst, numel, kSpinePackPadZero)`：init 函数 alloc
-输出 buffer（LoweredFunc 输出参数的 placeholder 机制），fill 值当前恒零（值源
-是 `kSpinePackPadZero` 零 buffer；QDQ zero-point 轮换成真实 per-channel 数据）。
-forward 的 pad 槽引用该 init result，kernel 读真实 buffer 指针。模板实例
-1/2/4/8 字节已在 `libspacemit_core.so` 导出并被 artifacts retain。
+`pd_op.assign_value` 在 `module_init` 中写入已分配的输出 buffer。单值广播使用
+`spe_fill_n<elem_bytes>`，`reads` 依次为 `dst`、`numel`、`val_ptr`。完整列表使用
+`spe_memcpy`，`reads` 依次为 `dst`、源指针、总字节数。两种调用的 `writes` 都包含
+输出张量。字面量转换为结果类型后，以同宽的无符号整数数组保存到生成模块的静态存储，
+INT64 位模式直接保留。forward 的 pad 槽读取准备后的 buffer。`spe_fill_n` 的
+1/2/4/8 字节实例在 `libspacemit_core.so` 导出并由 artifacts 保留。
 
 > 本文档逐 kernel 描述其 **接口定义**（精确签名）、**ref**（参考实现，从源码提炼的核心语义）
 > 与 **ir::Call**（lowering 侧 `MakeSpeCall` 装配的 read/write args + `spe.*` attr，及 codegen
@@ -367,7 +366,7 @@ is added by pointwise 2D normalization.
    **按需**生成这些 kernel 的模板声明，放进各自 dispatch 到的 namespace。实例聚合在
    `libspacemit_core.so`，二者满足「独立 TU 直接可用」，无需模板体可见。生成源因此
    **include `spe_kernel_data_types.h`、`spe_kernel_op_types.h`、`spert.hpp`
-   和 `spine_compiler_runtime_context.h`**（后者包含 `spacemit_ep_core.h`），不再拉入
+   和 `spacemit_epc_core.h`**（后者包含 `spacemit_ep_core.h`），不再拉入
    `spe_kernel_cxx.h` / `spe_kernel_ext.h` / `spe_kernel_def.h` / `spe_kernel_func_types.h`。
 2. kernel 分两类：
    - **scalar kernel**（`thirdparty/spine-kernel`）：`spe_pack` / `spe_mmt4d` / `spe_unary` /
@@ -419,7 +418,7 @@ Init 成功后才发布常量表与 whole-operator 槽位表，Prepare 成功后
 所有表和 arena 都通过 context 的宿主 allocation hook 分配。`free_with_id_fn` 暂不调用；
 当前 ABI 1 的生成 Init 用裸 `free_fn` 释放上一代最终 whole-operator 上下文；串行 Prepare
 可在 replacement 成功发布后用相同 plain hook 释放旧的不足容量单块，Forward 不分配或释放。
-失败保留原 slot/metadata；公共 ABI 布局不变。具体所有权、
+失败保留原 slot 和 metadata。具体所有权、
 ID、失败恢复和 Future 生命周期见
 [bufferization.md](bufferization.md#emitc-runtime-context-与内存所有权)。
 
@@ -428,21 +427,20 @@ ID、失败恢复和 Future 生命周期见
 ```cpp
 #include <array> <cmath> <cstddef> <cstdint> <type_traits> <limits>
 #include "spe_kernel_data_types.h" "spe_kernel_op_types.h" "spert.hpp"
-#include "spine_compiler_runtime_context.h"
+#include "spacemit_epc_core.h"
 using namespace mlir::speir::spekernel;
 // + SpeKernelEmitCDecls() 按需内联本 region 用到的 kernel 声明（见下）
 ```
 
-- 生成源只依赖上述四个头；`SpineDType` / `SpineMemref` / `SpineTemp` /
-  `MakeSpineUnaryConfig` 全部来自 `spine_compiler_runtime_context.h`，codegen
-  不发射它们的定义。`spe_kernel_block_*`（`spe_kernel_def.h`）、
+- 上述头通过 `spacemit_ep_core.h` 引入 DLPack。`SpineTemp` 和
+  `MakeSpineUnaryConfig` 由 `spacemit_epc_core.h` 提供。`spe_kernel_block_*`（`spe_kernel_def.h`）、
   `spe_resize2d_nearest_mode`（`spe_kernel_ext.h`）与**本 region 实际用到的** kernel
   模板声明由 `SpeKernelEmitCDecls()` 内联在生成源里，随 codegen 一起维护——改 kernel ABI
   （`spe_kernel_func_types.h` / `spe_kernel_ext.h` / kEntries registry）时必须同步
   `spe_kernel_emitc_prologue.cc` 里对应的声明，否则 JIT 链接步骤会失败。
 - `spe_kernel_op_types.h` 依赖 `spe_kernel_data_types.h` 先引入（`_spe_fp16_` /
   `AnyBitSet` / `<type_traits>`）。生成源按 data_types → op_types 顺序 include，
-  `spine_compiler_runtime_context.h` 内也按同一顺序 include，两处都不能调换。
+  `spacemit_epc_core.h` 内也按同一顺序 include，两处都不能调换。
 - `_spe_fp16_` = `_Float16`（`spe_kernel_data_types.h`）。
 - Kernel-ext pointer types follow each declared ABI: existing entries commonly
   use `void*`; the ConvTranspose extension entries below use typed pointers
@@ -1543,7 +1541,7 @@ for i in [0, size):
       mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(spe_unary_op::HardSigmoid, 0.0f, 0.0f, slope, offset)))
   ```
   `SpineTemp` / `MakeSpineUnaryConfig` 定义在生成源 include 的
-  `spine_compiler_runtime_context.h`，codegen 只发射全限定调用。
+  `spacemit_epc_core.h`，codegen 只发射全限定调用。
 
 ### `precision_mode`：量化 site 取表实现
 

@@ -11,8 +11,6 @@ using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
 
-using ::spacemit::core::SpineDType;
-
 void SpineGraphTransformer::DecomposeDynamicQuantizeMatMul(  //
     SpineGraph & subgraph) {
     size_t              max_index = subgraph.GetMaxNodeIndex();
@@ -53,7 +51,7 @@ void SpineGraphTransformer::DecomposeDynamicQuantizeMatMul(  //
         B_zp_input.AddConsumer(SpineNodeArg(new_matmul_dequant_b_node.get(), 2, false));
 
         auto dequant_b_output = std::make_unique<SpineTensor>(new_matmul_dequant_b_node->Name() + "_output");
-        dequant_b_output->SetType(SpineDType::kFloat32);
+        dequant_b_output->SetType(core::dtype::kFloat32);
         new_matmul_dequant_b_node->Outputs().push_back(dequant_b_output.get());
         dequant_b_output->SetProducer(SpineNodeArg(new_matmul_dequant_b_node.get(), 0, true));
 

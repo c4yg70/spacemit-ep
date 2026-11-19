@@ -118,7 +118,6 @@ const char * Conv2dMmt4dPackWeightOp::attributes_name[Conv2dMmt4dPackWeightOp::a
 const char * Conv1dDirectPackWeightOp::attributes_name[Conv1dDirectPackWeightOp::attributes_num] = { "nb", "kb", "group" };
 const char * Conv2dDirectPackWeightOp::attributes_name[Conv2dDirectPackWeightOp::attributes_num] = { "nb", "kb", "group" };
 const char * Conv2dDwPackWeightOp::attributes_name[Conv2dDwPackWeightOp::attributes_num] = { "nb" };
-const char * SpineConstantFillOp::attributes_name[SpineConstantFillOp::attributes_num] = { "value" };
 const char * MatmulMmt4dConstantOp::attributes_name[MatmulMmt4dConstantOp::attributes_num]       = {
     "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision"
 };
@@ -335,19 +334,6 @@ std::string ReadStrAttr(const ::pir::Operation & op, const std::string & name) {
     PADDLE_ENFORCE_EQ(static_cast<bool>(str), true,
                       ::common::errors::InvalidArgument("pd_op {} attribute {} is not a string", op.name(), name));
     return str.AsString();
-}
-
-double ReadDoubleAttr(const ::pir::Operation & op, const std::string & name) {
-    const auto attribute = op.attribute(name);
-    PADDLE_ENFORCE_EQ(static_cast<bool>(attribute), true,
-                      ::common::errors::InvalidArgument("pd_op {} is missing attribute {}", op.name(), name));
-    if (const auto value = attribute.dyn_cast<::pir::DoubleAttribute>()) {
-        return value.data();
-    }
-    if (const auto value = attribute.dyn_cast<::pir::FloatAttribute>()) {
-        return value.data();
-    }
-    PADDLE_THROW(::common::errors::InvalidArgument("pd_op {} attribute {} is not a float", op.name(), name));
 }
 
 int64_t CeilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
@@ -1632,60 +1618,6 @@ int64_t Conv2dDwOp::output_channels() const { return ReadInt64Attr(*operation(),
 
 bool Conv2dDwOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
     return InferConvAlgorithmShape(operation(), infer_context);
-}
-
-bool ModuleInitOp::ProducesConstantFill(pir::Value result) const {
-    uint32_t index = 0;
-    bool     found = false;
-    for (uint32_t i = 0; i < operation()->num_results(); ++i) {
-        if (operation()->result(i) == result) {
-            index = i;
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        return false;
-    }
-    for (auto & sub : *body()) {
-        if (auto yield = sub.dyn_cast<::pir::YieldOp>()) {
-            if (index >= yield.num_operands()) {
-                return false;
-            }
-            auto * producer = yield.operand_source(index).defining_op();
-            return producer && producer->isa<SpineConstantFillOp>();
-        }
-    }
-    return false;
-}
-
-// ---- SpineConstantFillOp ---------------------------------------------------
-
-void SpineConstantFillOp::Build(pir::Builder &           builder,   // NOLINT
-                                pir::OperationArgument & argument,  // NOLINT
-                                double                   value,
-                                const std::vector<int64_t> & shape,
-                                pir::Type                 dtype) {
-    auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), dtype, ::common::make_ddim(shape));
-    argument.AddOutput(output_type);
-    argument.AddAttribute("value", ::pir::DoubleAttribute::get(::pir::IrContext::Instance(), value));
-}
-
-double SpineConstantFillOp::value() const { return ReadDoubleAttr(*operation(), "value"); }
-
-bool SpineConstantFillOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
-    // The buffer shape is fully static (it rides the result type), so the
-    // symbolic shape just mirrors it.
-    const auto type_info = result(0).type().dyn_cast<DenseTensorType>();
-    if (!type_info) {
-        return false;
-    }
-    std::vector<symbol::DimExpr> dims;
-    for (const int64_t dim : ::common::vectorize<int64_t>(type_info.dims())) {
-        dims.emplace_back(dim);
-    }
-    SetSymShape(infer_context, result(0), std::move(dims));
-    return true;
 }
 
 // ---- Conv2dDwPackWeightOp ---------------------------------------------------
@@ -3054,7 +2986,6 @@ IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::ParallelDispatchOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::ExtractTensorOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::InsertTensorOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::ModuleInitOp)
-IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::SpineConstantFillOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dIm2colMmt4dOp)

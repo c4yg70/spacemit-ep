@@ -16,7 +16,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 /// Builder that constructs an in-memory SpineGraph without a GraphViewer.
 /// Uses existing public graph APIs: AddTensor, AddNode, AddGraphInputs,
@@ -29,16 +28,16 @@ class SpineGraphTestBuilder {
     const ::spacemit::framework::SpineGraph & Graph() const { return *graph_; }
 
     /// Add a graph input tensor and register it in the graph input list.
-    ::spacemit::framework::SpineTensor & AddInput(std::string name, SpineDims dims, SpineDType dtype);
+    ::spacemit::framework::SpineTensor & AddInput(std::string name, SpineDims dims, DLDataType dtype);
 
     /// Add a constant initializer tensor and register it in the initializer list.
-    ::spacemit::framework::SpineTensor & AddInitializer(std::string name, SpineDims dims, SpineDType dtype);
+    ::spacemit::framework::SpineTensor & AddInitializer(std::string name, SpineDims dims, DLDataType dtype);
 
     /// Add a graph output tensor and mark it as graph output.
-    ::spacemit::framework::SpineTensor & AddOutput(std::string name, SpineDims dims, SpineDType dtype);
+    ::spacemit::framework::SpineTensor & AddOutput(std::string name, SpineDims dims, DLDataType dtype);
 
     /// Add an intermediate tensor (not graph input/output/initializer).
-    ::spacemit::framework::SpineTensor & AddTensor(std::string name, SpineDims dims, SpineDType dtype);
+    ::spacemit::framework::SpineTensor & AddTensor(std::string name, SpineDims dims, DLDataType dtype);
 
     /// Add a node with the given name, op type, input tensor names, and output
     /// tensor names. The builder resolves tensor names to SpineTensor* and wires
@@ -55,7 +54,7 @@ class SpineGraphTestBuilder {
     std::unique_ptr<::spacemit::framework::SpineGraph> Build();
 
   private:
-    ::spacemit::framework::SpineTensor & AddOrCreateTensor(std::string name, SpineDims dims, SpineDType dtype);
+    ::spacemit::framework::SpineTensor & AddOrCreateTensor(std::string name, SpineDims dims, DLDataType dtype);
 
     std::unique_ptr<::spacemit::framework::SpineGraph> graph_;
 };

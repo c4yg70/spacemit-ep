@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
 
@@ -261,14 +262,9 @@ std::vector<double> ReadFloatVecOrDefault(::pir::Operation *          op,
     return result;
 }
 
-// A 0-d f32 constant for an epilogue clip bound. The lowering folds a pd_op.full
-// operand into an ir::Expr constant, so this never becomes a runtime tensor.
+// The epilogue reads a one-element FP32 buffer prepared by module_init.
 ::pir::Value MaterializeClipBound(::pir::Builder & builder, double value) {
-    auto *ctx = ::pir::IrContext::Instance();
-    return builder.Build<::paddle::dialect::SpineConstantFillOp>(
-               value, std::vector<int64_t>{ 1 },
-               ::paddle::dialect::TransToIrDataType(::phi::DataType::FLOAT32))
-        .result(0);
+    return ::paddle::dialect::BuildAssignValue(builder, value, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
 }
 
 // Resolve the conv/pool `activation` attribute into explicit min/max epilogue
@@ -464,10 +460,9 @@ class OpSpecializationPass : public ::pir::Pass {
         if (ic_it == max_pad_ic_.end() || ic_it->second <= 0) {
             return ::pir::Value();
         }
-        const auto pad = builder.Build<::paddle::dialect::SpineConstantFillOp>(
-            /*value=*/0.0, std::vector<int64_t>{ ic_it->second }, tensor_type.dtype());
-        zero_pad_.emplace(dtype, pad.result(0));
-        return pad.result(0);
+        const auto pad = ::paddle::dialect::BuildAssignValue(builder, 0.0, { ic_it->second }, tensor_type.dtype());
+        zero_pad_.emplace(dtype, pad);
+        return pad;
     }
 
     void Run(::pir::Operation * op) override {
@@ -726,9 +721,9 @@ class OpSpecializationPass : public ::pir::Pass {
         // Conv and HP preparation require an explicit f32 bias vector even
         // when the original dense operation has no bias.
         if (!bias && (IsConv(op) || hp_bias)) {
-            prepared.bias = builder.Build<::paddle::dialect::SpineConstantFillOp>(
-                0.0, std::vector<int64_t>{ ValueShape(op->operand_source(1)).at(output_channel_axis) },
-                ::paddle::dialect::TransToIrDataType(::phi::DataType::FLOAT32)).result(0);
+            prepared.bias = ::paddle::dialect::BuildAssignValue(
+                builder, 0.0, { ValueShape(op->operand_source(1)).at(output_channel_axis) },
+                ::pir::Float32Type::get(builder.ir_context()));
         }
         PADDLE_ENFORCE_EQ(prepared.precision == "float" || prepared.precision == "int8", true,
                           ::common::errors::InvalidArgument("unsupported dense operation precision"));
@@ -736,9 +731,8 @@ class OpSpecializationPass : public ::pir::Pass {
             if (hp_bias && prepared.bias) {
                 prepared.bias = builder.Build<CastOp>(prepared.bias, ::phi::DataType::FLOAT16).result(0);
             }
-            prepared.pad = builder.Build<::paddle::dialect::SpineConstantFillOp>(
-                0.0, std::vector<int64_t>{pad_elements},
-                op->operand_source(0).type().dyn_cast<DenseTensorType>().dtype()).result(0);
+            prepared.pad = ::paddle::dialect::BuildAssignValue(
+                builder, 0.0, { pad_elements }, op->operand_source(0).type().dyn_cast<DenseTensorType>().dtype());
             return prepared;
         }
         PADDLE_ENFORCE_EQ(op->num_operands(), 9U,
@@ -821,9 +815,8 @@ class OpSpecializationPass : public ::pir::Pass {
                 sum >= INT32_MIN && sum <= INT32_MAX && correction >= INT32_MIN && correction <= INT32_MAX, true,
                 ::common::errors::InvalidArgument("weight sum or zero-point correction exceeds s32"));
         }
-        const auto denominator = dequant ? builder.Build<::paddle::dialect::SpineConstantFillOp>(
-                1.0, std::vector<int64_t>{1}, ::pir::Float32Type::get(builder.ir_context())).result(0) :
-                op->operand_source(7);
+        const auto denominator = dequant ? ::paddle::dialect::BuildAssignValue(
+            builder, 1.0, { 1 }, ::pir::Float32Type::get(builder.ir_context())) : op->operand_source(7);
         QuantizedDenseRecipe recipe;
         recipe.packed_weight  = packed_weight;
         recipe.bias           =
@@ -843,11 +836,8 @@ class OpSpecializationPass : public ::pir::Pass {
         prepared.out_zp       = parameters.output_zero;
         PADDLE_ENFORCE_GT(input_channels, 0,
                           ::common::errors::InvalidArgument("int8 pad requires static input channels"));
-        prepared.pad = builder
-                           .Build<::paddle::dialect::SpineConstantFillOp>(
-                               fz[0], std::vector<int64_t>{ pad_elements },
-                               ::paddle::dialect::TransToIrDataType(::phi::DataType::INT8))
-                           .result(0);
+        prepared.pad = ::paddle::dialect::BuildAssignValue(
+            builder, fz[0], { pad_elements }, ::pir::Int8Type::get(builder.ir_context()));
         return prepared;
     }
 
@@ -1089,8 +1079,8 @@ class OpSpecializationPass : public ::pir::Pass {
             scale = builder.Build<::paddle::dialect::ColScaleOp>(conv->operand_source(3), conv->operand_source(5),
                 conv->operand_source(7), weight_shape[1]).result(0);
             if (bias) {
-                const auto one = builder.Build<::paddle::dialect::SpineConstantFillOp>(
-                    1.0, std::vector<int64_t>{1}, ::paddle::dialect::TransToIrDataType(::phi::DataType::FLOAT32)).result(0);
+                const auto one = ::paddle::dialect::BuildAssignValue(
+                    builder, 1.0, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
                 bias = builder.Build<::paddle::dialect::ColScaleOp>(one, bias, conv->operand_source(7), output_shape.back()).result(0);
             }
         }
@@ -1646,11 +1636,8 @@ class OpSpecializationPass : public ::pir::Pass {
             const auto channels = input_shape.at(last ? input_shape.size() - 1 : 1);
             if (precision == "int8" && channels > 0) {
                 const double padding_value = average ? input_zero_point : -128.0;
-                pad                        = builder
-                          .Build<::paddle::dialect::SpineConstantFillOp>(
-                              padding_value, std::vector<int64_t>{ channels },
-                              ::paddle::dialect::TransToIrDataType(::phi::DataType::INT8))
-                          .result(0);
+                pad = ::paddle::dialect::BuildAssignValue(
+                    builder, padding_value, { channels }, ::pir::Int8Type::get(builder.ir_context()));
             } else if (precision == "float" && channels > 0) {
                 pad = SharedZeroPadVector(builder, input);
             }

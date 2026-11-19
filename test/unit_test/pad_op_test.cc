@@ -16,7 +16,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
@@ -24,15 +23,15 @@ namespace test {
 // dtype mapping
 // ---------------------------------------------------------------------------
 
-template <typename T> SpineDType GetPadDataType() {
+template <typename T> DLDataType GetPadDataType() {
     if constexpr (std::is_same_v<T, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     } else if constexpr (std::is_same_v<T, int8_t>) {
-        return SpineDType::kInt8;
+        return ::spacemit::core::dtype::kInt8;
     } else if constexpr (std::is_same_v<T, uint8_t>) {
-        return SpineDType::kUInt8;
+        return ::spacemit::core::dtype::kUInt8;
     } else {
         static_assert(!sizeof(T), "Unsupported Pad test dtype");
     }
@@ -199,15 +198,15 @@ template <typename T> class SpinePadOpTester : public SpineOptester {
             input_tensors_[0]->Name(),
             ::spacemit::framework::OnnxTensorData(
                 ::spacemit::framework::OnnxTensorInfo(GetPadDataType<T>(), Input_.shape_), Input_.data_.get()));
-        input_data.emplace(
-            input_tensors_[1]->Name(),
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt64, Pads_.shape_), Pads_.data_.get()));
+        input_data.emplace(input_tensors_[1]->Name(),
+                           ::spacemit::framework::OnnxTensorData(
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt64, Pads_.shape_),
+                               Pads_.data_.get()));
         if (Value_.data_ != nullptr) {
-            input_data.emplace(
-                input_tensors_[2]->Name(),
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, Value_.shape_), Value_.data_.get()));
+            input_data.emplace(input_tensors_[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                              ::spacemit::framework::OnnxTensorInfo(
+                                                                  ::spacemit::core::dtype::kFloat32, Value_.shape_),
+                                                              Value_.data_.get()));
         }
 
         Execute(input_data, output_data);

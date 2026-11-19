@@ -20,16 +20,15 @@ using detail::Add;
 using detail::Align;
 using detail::CeilDivide;
 using detail::Multiply;
-using D = core::SpineDType;
 
 // A single logical output channel is a weighted channel reduction. Its nb1
 // packed RHS is still produced and owned by module_init; no matrix ABI is used.
 class SpineConvReductionDispatch final : public ComputeDispatch {
   public:
-    SpineConvReductionDispatch(const OperatorItem &            item,
-                               const std::vector<TensorSpec> & inputs,
-                               const TensorSpec &              output,
-                               const NativeKernelOptions &     options) :
+    SpineConvReductionDispatch(const OperatorItem &                 item,
+                               const std::vector<SpineTensorInfo> & inputs,
+                               const SpineTensorInfo &              output,
+                               const NativeKernelOptions &          options) :
         config_(detail::AlgorithmConfigForShape(item, inputs.at(0))),
         specs_(inputs),
         output_(output),
@@ -65,10 +64,10 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return Multiply(worker_bytes_, options_.workers); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto next = detail::AlgorithmConfigForShape(item, inputs.at(0));
         SPINE_EXPECT(item.OpType() == kind_ && item.GetStringAttribute("data_format") == format_ &&
@@ -91,8 +90,9 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
         };
         SPINE_EXPECT(next.mb == 1 && next.nb == 1 && next.kb == 1 && !next.perm_inner && next.groups == 1 &&
                          all(next.kernel, 1) && all(next.strides, 1) && all(next.dilations, 1) &&
-                         all(next.paddings, 0) && inputs[0].dtype == D::kFloat32 && inputs[1].dtype == D::kFloat32 &&
-                         output.dtype == D::kFloat32 && inputs[0].shape.size() == rank && output.shape.size() == rank &&
+                         all(next.paddings, 0) && inputs[0].dtype == core::dtype::kFloat32 &&
+                         inputs[1].dtype == core::dtype::kFloat32 && output.dtype == core::dtype::kFloat32 &&
+                         inputs[0].shape.size() == rank && output.shape.size() == rank &&
                          inputs[0].shape.size() == specs_[0].shape.size() &&
                          output.shape.size() == output_.shape.size() &&
                          inputs[0].shape.back() == specs_[0].shape.back() && inputs[0].shape.back() > 0 &&
@@ -107,9 +107,9 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
             SPINE_EXPECT(inputs[0].shape[axis] == output.shape[axis], "native Conv reduction output shape mismatch");
         }
         for (size_t slot : { size_t(3), size_t(4) }) {
-            SPINE_EXPECT(
-                !item.HasInput(slot) || (inputs[slot].dtype == D::kFloat32 && detail::Product(inputs[slot].shape) == 1),
-                "native Conv reduction clip bound must be an FP32 scalar");
+            SPINE_EXPECT(!item.HasInput(slot) ||
+                             (inputs[slot].dtype == core::dtype::kFloat32 && detail::Product(inputs[slot].shape) == 1),
+                         "native Conv reduction clip bound must be an FP32 scalar");
         }
         TensorBytes(inputs[0]);
         TensorBytes(inputs[1]);
@@ -149,12 +149,12 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
         Multiply(worker_bytes_, options.workers);
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         SPINE_EXPECT(worker_num == options_.workers, "native Conv reduction worker count mismatch");
         const auto begin = detail::PartitionStart(m_, worker_id, worker_num);
@@ -206,29 +206,29 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                  input_layout_, output_layout_;
-    static constexpr int64_t      kBytes = sizeof(float);
-    ConvKernelConfig              config_;
-    const std::vector<TensorSpec> specs_;
-    const TensorSpec              output_;
-    NativeKernelOptions           options_;
-    const std::string             kind_, format_, padding_;
-    const core::SpineDims         logical_weight_;
-    std::vector<bool>             present_, constant_;
-    detail::AlgorithmEpilogue     epilogue_;
-    int64_t                       ic_{ 0 }, m_{ 0 }, tile_{ 1 }, cn_bytes_{ 0 }, worker_bytes_{ 0 };
-    sk::spe_permute_function_def  permute_, permute_safe_;
-    sk::spe_binary_function_def   multiply_add_, add_;
-    sk::spe_unary_function_def    clip_;
-    sk::spe_fill_n_function_def   fill_;
+    TensorLayout                       input_layout_, output_layout_;
+    static constexpr int64_t           kBytes = sizeof(float);
+    ConvKernelConfig                   config_;
+    const std::vector<SpineTensorInfo> specs_;
+    const SpineTensorInfo              output_;
+    NativeKernelOptions                options_;
+    const std::string                  kind_, format_, padding_;
+    const core::SpineDims              logical_weight_;
+    std::vector<bool>                  present_, constant_;
+    detail::AlgorithmEpilogue          epilogue_;
+    int64_t                            ic_{ 0 }, m_{ 0 }, tile_{ 1 }, cn_bytes_{ 0 }, worker_bytes_{ 0 };
+    sk::spe_permute_function_def       permute_, permute_safe_;
+    sk::spe_binary_function_def        multiply_add_, add_;
+    sk::spe_unary_function_def         clip_;
+    sk::spe_fill_n_function_def        fill_;
 };
 
 class SpineConvMmt4dDispatch final : public ComputeDispatch {
   public:
-    SpineConvMmt4dDispatch(const OperatorItem &            item,
-                           const std::vector<TensorSpec> & inputs,
-                           const TensorSpec &              output,
-                           const NativeKernelOptions &     options) :
+    SpineConvMmt4dDispatch(const OperatorItem &                 item,
+                           const std::vector<SpineTensorInfo> & inputs,
+                           const SpineTensorInfo &              output,
+                           const NativeKernelOptions &          options) :
         config_(detail::AlgorithmConfigForShape(item, inputs.at(0))),
         specs_(inputs),
         output_(output),
@@ -237,13 +237,13 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         if (inputs.size() < 6 || !item.HasInput(0) || !item.HasInput(1)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm requires activation and packed weight");
         }
-        quantized_ = inputs[0].dtype == D::kInt8;
+        quantized_ = inputs[0].dtype == core::dtype::kInt8;
         if (inputs[1].dtype != inputs[0].dtype || (!quantized_ && inputs[0].dtype != output.dtype) ||
             (quantized_ && config_.perm_inner)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb);
-        bytes_                        = core::SpineDTypeToBytes(inputs[0].dtype);
+        bytes_                        = core::DTypeBytes(inputs[0].dtype);
         const auto &             type = detail::PointwiseType(inputs[0].dtype);
         const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
         if (quantized_) {
@@ -274,10 +274,10 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         return static_cast<size_t>(Add(im2col_bytes_, Multiply(worker_bytes_, options_.workers)));
     }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto next_config = detail::AlgorithmConfigForShape(item, inputs.at(0));
         if (padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
@@ -382,12 +382,12 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         worker_bytes_ = schedule_.worker_bytes;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         if (worker_num != options_.workers) {
             SPINE_THROW_INVALID_ARGUMENT("algorithm worker count mismatch");
@@ -426,7 +426,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         const bool tcm     = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
         auto * a = tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
         auto * b_tcm         = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        const auto out_bytes = core::SpineDTypeToBytes(output_.dtype);
+        const auto out_bytes = core::DTypeBytes(output_.dtype);
         for (int64_t g = range.group_begin; g < config_.groups; g += range.group_step) {
             auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
                                                                       scratch + schedule_.bias_offset;
@@ -522,12 +522,12 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
     }
 
   private:
-    void GenerateIm2col(const std::vector<core::SpineMemref *> & inputs,
-                        int64_t                                  image,
-                        int64_t                                  group,
-                        int64_t                                  row,
-                        int64_t                                  count,
-                        void *                                   destination) const {
+    void GenerateIm2col(const std::vector<DLTensor *> & inputs,
+                        int64_t                         image,
+                        int64_t                         group,
+                        int64_t                         row,
+                        int64_t                         count,
+                        void *                          destination) const {
         if (!input_layout_.count) {
             // Empty spatial input contributes only the scalar pad value. Do
             // not offset either a null input or its padding-row fallback by
@@ -564,8 +564,8 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
     TensorLayout                                   input_layout_, output_layout_;
     detail::StridedIm2col                          physical_im2col_;
     ConvKernelConfig                               config_;
-    std::vector<TensorSpec>                        specs_;
-    TensorSpec                                     output_;
+    std::vector<SpineTensorInfo>                   specs_;
+    SpineTensorInfo                                output_;
     NativeKernelOptions                            options_;
     detail::AlgorithmEpilogue                      epilogue_;
     bool                                           quantized_, with_im2col_{ false };
@@ -583,10 +583,10 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &            item,
-                                                         const std::vector<TensorSpec> & inputs,
-                                                         const TensorSpec &              output,
-                                                         const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &                 item,
+                                                         const std::vector<SpineTensorInfo> & inputs,
+                                                         const SpineTensorInfo &              output,
+                                                         const NativeKernelOptions &          options) {
     if (item.GetIntAttribute("nb") == 1) {
         return std::make_unique<SpineConvReductionDispatch>(item, inputs, output, options);
     }

@@ -22,8 +22,8 @@
 // divergence.
 namespace mlir::speir {
 
-// Shared by the host and installed JIT kit. Version 1 is the current baseline,
-// including pointer/site tables, allocator hooks and spacemit::core descriptors.
+// Shared by the host and installed JIT kit, including the DLTensor
+// whole-operator call contract and region pointer and site tables.
 // Bump when the layout or entry-point contract changes; independent of EP SONAME.
 inline constexpr uint32_t kSpineCompilerRuntimeABIVersion = 1;
 
@@ -112,8 +112,8 @@ static_assert(std::is_trivially_copyable_v<SpineCompilerRuntimeContext>);
 // unit declares exactly those two symbols:
 //
 //   int32_t Prepare(SpineCompilerRuntimeContext* rt_ctx, int64_t site_ordinal,
-//                   const spacemit::core::SpineMemref* inputs, int64_t input_size,
-//                   const spacemit::core::SpineMemref* outputs, int64_t output_size,
+//                   const DLTensor* inputs, int64_t input_size,
+//                   const DLTensor* outputs, int64_t output_size,
 //                   const char* attributes);
 //     `attributes` is the PIR op's own attribute set, serialized at compile time as
 //     `key=value;...` in sorted key order (int64, bool and string attributes only).
@@ -124,21 +124,21 @@ static_assert(std::is_trivially_copyable_v<SpineCompilerRuntimeContext>);
 //     cannot talk the kernel into reading an axis order the compiler never bound.
 //     Runs once per region compile, on the host thread, before any storage exists for the
 //     region's outputs and intermediate buffers. Every descriptor therefore carries
-//     metadata only -- shape, strides, rank, dtype -- with base == nullptr: the generated
+//     metadata only -- shape, strides, rank, dtype -- with data == nullptr: the generated
 //     Prepare has no access to any storage expression, and no buffer is bound yet, so the
 //     operator cannot cache an address even by mistake. It allocates its own context with
 //     rt_ctx->alloc_fn, stores it in rt_ctx->contrib_operator_ctx[site_ordinal], and
 //     returns 0; a non-zero return fails the region's Prepare and the host refuses to
 //     launch. Its descriptors are validated exactly like a Forward descriptor except that
-//     base must be null. Serialized Prepare may transactionally grow its single raw
+//     data must be null. Serialized Prepare may transactionally grow its single raw
 //     block: allocate and configure a replacement, publish the slot, then free the old
 //     block through free_fn. Failure preserves the old slot and metadata. Callers
 //     reread the slot after success. Init/EPC teardown releases the final block.
 //
 //   void Forward(spert::Context* ctx, void* operator_ctx,
-//                spacemit::core::SpineMemref* inputs, int64_t input_size,
-//                spacemit::core::SpineMemref* outputs, int64_t output_size);
-//     Runs once per launch worker, after Prepare, with the slot's value. The context is
+//                const DLTensor* inputs, int64_t input_size,
+//                const DLTensor* outputs, int64_t output_size);
+//     Runs once per launch worker, after Prepare, with the slot's value. The context
 //     metadata is read-only here; a worker may write its exclusive planned scratch.
 //     Forward may not write the slot, allocate, or free.
 

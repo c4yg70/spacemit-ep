@@ -12,7 +12,6 @@ namespace {
 namespace sk        = mlir::speir::spekernel;
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
-using D             = core::SpineDType;
 using detail::Add;
 using detail::Align;
 using detail::CeilDivide;
@@ -29,10 +28,10 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
     using Quantize                 = decltype(&ext::scalar::spe_conv2d_transpose_finalize_quantize);
 
   public:
-    ConvTransposeDispatch(const OperatorItem &            item,
-                          const std::vector<TensorSpec> & inputs,
-                          const TensorSpec &              output,
-                          const NativeKernelOptions &     options) :
+    ConvTransposeDispatch(const OperatorItem &                 item,
+                          const std::vector<SpineTensorInfo> & inputs,
+                          const SpineTensorInfo &              output,
+                          const NativeKernelOptions &          options) :
         kind_(item.OpType()),
         specs_(inputs),
         options_(options),
@@ -68,7 +67,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                              "ConvTranspose prepared parameters must be contiguous");
             }
         }
-        SPINE_EXPECT(!present_[2] || inputs[2].dtype == D::kFloat32, "ConvTranspose bias must be FP32");
+        SPINE_EXPECT(!present_[2] || inputs[2].dtype == core::dtype::kFloat32, "ConvTranspose bias must be FP32");
         if constexpr (kInteger) {
             SPINE_EXPECT(present_[5] && present_[6] && present_[7] && present_[8] && !present_[3] && !present_[4],
                          "INT8 ConvTranspose requires scale/correction and zero points without real clip");
@@ -129,10 +128,10 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
 
     size_t WorkspaceBytes() const override { return Multiply(worker_bytes_, options_.workers); }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         SPINE_EXPECT(
             kind_ == item.OpType() && options.arch == options_.arch && options.vector_bits == options_.vector_bits &&
@@ -185,17 +184,17 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         SPINE_EXPECT(!present_[2] || inputs[2].shape == core::SpineDims{ oc_ },
                      "ConvTranspose bias must cover global channels");
         for (size_t slot : { size_t(3), size_t(4) }) {
-            SPINE_EXPECT(
-                !present_[slot] || (inputs[slot].dtype == D::kFloat32 && detail::Product(inputs[slot].shape) == 1),
-                "ConvTranspose clip bounds must be FP32 scalars");
+            SPINE_EXPECT(!present_[slot] ||
+                             (inputs[slot].dtype == core::dtype::kFloat32 && detail::Product(inputs[slot].shape) == 1),
+                         "ConvTranspose clip bounds must be FP32 scalars");
         }
         if constexpr (kInteger) {
-            SPINE_EXPECT(inputs[5].dtype == D::kFloat32 && inputs[5].shape == core::SpineDims{ ocg_ } &&
-                             inputs[6].dtype == D::kInt32 &&
+            SPINE_EXPECT(inputs[5].dtype == core::dtype::kFloat32 && inputs[5].shape == core::SpineDims{ ocg_ } &&
+                             inputs[6].dtype == core::dtype::kInt32 &&
                              inputs[6].shape == (core::SpineDims{ Multiply(Multiply(groups_, taps_), nc_), nb_ }),
                          "ConvTranspose quantization metadata layout mismatch");
             for (size_t slot : { size_t(7), size_t(8) }) {
-                SPINE_EXPECT(inputs[slot].dtype == D::kInt8 && detail::Product(inputs[slot].shape) == 1,
+                SPINE_EXPECT(inputs[slot].dtype == core::dtype::kInt8 && detail::Product(inputs[slot].shape) == 1,
                              "ConvTranspose zero point must be an INT8 scalar");
             }
         }
@@ -229,11 +228,11 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         specs_[0] = inputs[0];
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
              spert::Context *) const override {
         detail::ValidateWorker(worker_id, worker_num, options_.workers);
         SPINE_EXPECT(worker_num == options_.workers && workspace, "ConvTranspose workspace/worker mismatch");
@@ -348,14 +347,14 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
     }
 
   private:
-    std::string             kind_;
-    std::vector<TensorSpec> specs_;
-    NativeKernelOptions     options_;
-    D                       dtype_;
-    std::array<bool, 9>     present_{};
-    TensorLayout            input_, output_;
-    int64_t                 mb_, nb_, kb_, groups_;
-    core::SpineDims         kernel_, strides_, dilations_, pads_, logical_weight_, output_padding_, output_size_,
+    std::string                  kind_;
+    std::vector<SpineTensorInfo> specs_;
+    NativeKernelOptions          options_;
+    DLDataType                   dtype_;
+    std::array<bool, 9>          present_{};
+    TensorLayout                 input_, output_;
+    int64_t                      mb_, nb_, kb_, groups_;
+    core::SpineDims              kernel_, strides_, dilations_, pads_, logical_weight_, output_padding_, output_size_,
         resolved_pads_;
     std::string algorithm_, format_;
     size_t      rank_{};
@@ -373,17 +372,17 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem &            item,
-                                                             const std::vector<TensorSpec> & inputs,
-                                                             const TensorSpec &              output,
-                                                             const NativeKernelOptions &     options) {
-    if (output.dtype == D::kFloat32) {
+std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem &                 item,
+                                                             const std::vector<SpineTensorInfo> & inputs,
+                                                             const SpineTensorInfo &              output,
+                                                             const NativeKernelOptions &          options) {
+    if (output.dtype == core::dtype::kFloat32) {
         return std::make_unique<ConvTransposeDispatch<float>>(item, inputs, output, options);
     }
-    if (output.dtype == D::kFloat16) {
+    if (output.dtype == core::dtype::kFloat16) {
         return std::make_unique<ConvTransposeDispatch<_spe_fp16_>>(item, inputs, output, options);
     }
-    if (output.dtype == D::kInt8) {
+    if (output.dtype == core::dtype::kInt8) {
         return std::make_unique<ConvTransposeDispatch<int8_t>>(item, inputs, output, options);
     }
     SPINE_THROW_INVALID_ARGUMENT("Default ConvTranspose requires FP32, FP16 or INT8");

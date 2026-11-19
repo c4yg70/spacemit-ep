@@ -21,7 +21,6 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 namespace {
@@ -226,7 +225,7 @@ class SpineLstmOpTester : public SpineOptester {
             const auto pred_numel = ShapeSize(out.tensor_info.shape);
             EXPECT_EQ(out.tensor_info.shape, shape);
             if (fp16) {
-                EXPECT_EQ(out.tensor_info.data_type, SpineDType::kFloat16);
+                EXPECT_EQ(out.tensor_info.dtype, ::spacemit::core::dtype::kFloat16);
                 std::vector<float> pred(static_cast<size_t>(pred_numel));
                 const auto *       pred16 = reinterpret_cast<const _spe_fp16_ *>(out.GetBufferRaw());
                 for (int64_t i = 0; i < pred_numel; ++i) {
@@ -334,55 +333,58 @@ class SpineLstmOpTester : public SpineOptester {
             expected_y  = RoundTripFp16(expected_y);
             expected_yh = RoundTripFp16(expected_yh);
             expected_yc = RoundTripFp16(expected_yc);
+            input_data.emplace("X", ::spacemit::framework::OnnxTensorData(
+                                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16,
+                                                                              { c_.seq, c_.batch, c_.input }),
+                                        x16.data()));
+            input_data.emplace("W", ::spacemit::framework::OnnxTensorData(
+                                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16,
+                                                                              { 1, gate, c_.input }),
+                                        w16.data()));
+            input_data.emplace("R", ::spacemit::framework::OnnxTensorData(
+                                        ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16,
+                                                                              { 1, gate, c_.hidden }),
+                                        r16.data()));
             input_data.emplace(
-                "X", ::spacemit::framework::OnnxTensorData(
-                         ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { c_.seq, c_.batch, c_.input }),
-                         x16.data()));
-            input_data.emplace(
-                "W",
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1, gate, c_.input }), w16.data()));
-            input_data.emplace(
-                "R",
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1, gate, c_.hidden }), r16.data()));
-            input_data.emplace(
-                "B",
-                ::spacemit::framework::OnnxTensorData(
-                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1, 8 * c_.hidden }), b16.data()));
-            input_data.emplace(
-                "H0", ::spacemit::framework::OnnxTensorData(
-                          ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1, c_.batch, c_.hidden }),
-                          h016.data()));
-            input_data.emplace(
-                "C0", ::spacemit::framework::OnnxTensorData(
-                          ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat16, { 1, c_.batch, c_.hidden }),
-                          c016.data()));
+                "B", ::spacemit::framework::OnnxTensorData(
+                         ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16, { 1, 8 * c_.hidden }),
+                         b16.data()));
+            input_data.emplace("H0", ::spacemit::framework::OnnxTensorData(
+                                         ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16,
+                                                                               { 1, c_.batch, c_.hidden }),
+                                         h016.data()));
+            input_data.emplace("C0", ::spacemit::framework::OnnxTensorData(
+                                         ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat16,
+                                                                               { 1, c_.batch, c_.hidden }),
+                                         c016.data()));
             Execute(input_data, output_data);
             CheckOutputs(y_t, yh_t, yc_t, expected_y, expected_yh, expected_yc, output_data, true);
             return;
         }
+        input_data.emplace("X", ::spacemit::framework::OnnxTensorData(
+                                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                          { c_.seq, c_.batch, c_.input }),
+                                    x_.data()));
         input_data.emplace(
-            "X", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { c_.seq, c_.batch, c_.input }),
-                     x_.data()));
-        input_data.emplace("W", ::spacemit::framework::OnnxTensorData(
-                                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, gate, c_.input }),
-                                    w_onnx.data()));
-        input_data.emplace("R", ::spacemit::framework::OnnxTensorData(
-                                    ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, gate, c_.hidden }),
-                                    r_onnx.data()));
+            "W", ::spacemit::framework::OnnxTensorData(
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1, gate, c_.input }),
+                     w_onnx.data()));
+        input_data.emplace(
+            "R", ::spacemit::framework::OnnxTensorData(
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1, gate, c_.hidden }),
+                     r_onnx.data()));
         input_data.emplace(
             "B", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, 8 * c_.hidden }), bias_.data()));
-        input_data.emplace(
-            "H0",
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, c_.batch, c_.hidden }), h0_.data()));
-        input_data.emplace(
-            "C0",
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, c_.batch, c_.hidden }), c0_.data()));
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1, 8 * c_.hidden }),
+                     bias_.data()));
+        input_data.emplace("H0", ::spacemit::framework::OnnxTensorData(
+                                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                           { 1, c_.batch, c_.hidden }),
+                                     h0_.data()));
+        input_data.emplace("C0", ::spacemit::framework::OnnxTensorData(
+                                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                           { 1, c_.batch, c_.hidden }),
+                                     c0_.data()));
 
         Execute(input_data, output_data);
         CheckOutputs(y_t, yh_t, yc_t, expected_y, expected_yh, expected_yc, output_data);
@@ -441,39 +443,46 @@ class SpineLstmOpTester : public SpineOptester {
         const SpineDims scale_shape = scale_size == 1 ? std::vector<int64_t>{ 1 } : std::vector<int64_t>{ gate };
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> input_data;
         ::spacemit::utils::spine_hash_map<std::string, ::spacemit::framework::OnnxTensorData> output_data;
-        input_data.emplace(
-            "X", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { c_.seq, c_.batch, c_.input }),
-                     x_.data()));
+        input_data.emplace("X", ::spacemit::framework::OnnxTensorData(
+                                    ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                          { c_.seq, c_.batch, c_.input }),
+                                    x_.data()));
         input_data.emplace(
             "W", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1, c_.input, gate }), w_.data()));
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1, c_.input, gate }),
+                     w_.data()));
         input_data.emplace(
             "R", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, { 1, c_.hidden, gate }), r_.data()));
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, { 1, c_.hidden, gate }),
+                     r_.data()));
         input_data.emplace(
             "B", ::spacemit::framework::OnnxTensorData(
-                     ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, 8 * c_.hidden }), bias_.data()));
-        input_data.emplace(
-            "H0",
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, c_.batch, c_.hidden }), h0_.data()));
-        input_data.emplace(
-            "C0",
-            ::spacemit::framework::OnnxTensorData(
-                ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, { 1, c_.batch, c_.hidden }), c0_.data()));
-        input_data.emplace(
-            "W_scale", ::spacemit::framework::OnnxTensorData(
-                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, scale_shape), w_scale_.data()));
-        input_data.emplace("W_zp",
+                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, { 1, 8 * c_.hidden }),
+                     bias_.data()));
+        input_data.emplace("H0", ::spacemit::framework::OnnxTensorData(
+                                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                           { 1, c_.batch, c_.hidden }),
+                                     h0_.data()));
+        input_data.emplace("C0", ::spacemit::framework::OnnxTensorData(
+                                     ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32,
+                                                                           { 1, c_.batch, c_.hidden }),
+                                     c0_.data()));
+        input_data.emplace("W_scale",
                            ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, scale_shape), w_zp_.data()));
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, scale_shape),
+                               w_scale_.data()));
         input_data.emplace(
-            "R_scale", ::spacemit::framework::OnnxTensorData(
-                           ::spacemit::framework::OnnxTensorInfo(SpineDType::kFloat32, scale_shape), r_scale_.data()));
-        input_data.emplace("R_zp",
+            "W_zp",
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, scale_shape), w_zp_.data()));
+        input_data.emplace("R_scale",
                            ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(SpineDType::kInt8, scale_shape), r_zp_.data()));
+                               ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kFloat32, scale_shape),
+                               r_scale_.data()));
+        input_data.emplace(
+            "R_zp",
+            ::spacemit::framework::OnnxTensorData(
+                ::spacemit::framework::OnnxTensorInfo(::spacemit::core::dtype::kInt8, scale_shape), r_zp_.data()));
 
         Execute(input_data, output_data);
         CheckOutputs(y_t, yh_t, yc_t, expected_y, expected_yh, expected_yc, output_data);

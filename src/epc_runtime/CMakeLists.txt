@@ -15,8 +15,10 @@ spine_configure_target(${TARGET_NAME})
 target_link_libraries(${TARGET_NAME} PRIVATE nlohmann_json::nlohmann_json)
 
 target_include_directories(
-  ${TARGET_NAME} PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
-                        ${SPINE_KERNEL_SRC_DIR}/inc ${SPERT_INCLUDE_DIR})
+  ${TARGET_NAME}
+  PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
+         ${SPINE_KERNEL_SRC_DIR}/inc ${SPERT_INCLUDE_DIR}
+         $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>)
 
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
 target_link_libraries(${TARGET_NAME} PRIVATE ${SPINE_RUNTIME_TARGET}

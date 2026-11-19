@@ -10,18 +10,18 @@ namespace spacemit::operator_impl::detail {
 // or requantize partial sums: finalize only after the complete spatial domain.
 class PhysicalRowReduction {
   public:
-    void Initialize(core::SpineDType dtype, uint64_t arch, core::SpineDType output = core::SpineDType::kUndefined) {
+    void Initialize(DLDataType dtype, uint64_t arch, DLDataType output = core::dtype::kUndefined) {
         dtype_  = dtype;
-        output_ = output == core::SpineDType::kUndefined ? dtype : output;
-        SPINE_EXPECT(output_ == dtype || (dtype == core::SpineDType::kInt8 && output_ == core::SpineDType::kFloat16),
+        output_ = output == core::dtype::kUndefined ? dtype : output;
+        SPINE_EXPECT(output_ == dtype || (dtype == core::dtype::kInt8 && output_ == core::dtype::kFloat16),
                      "unsupported physical reduction output dtype");
-        if (dtype != core::SpineDType::kInt8) {
-            if (dtype == core::SpineDType::kFloat16) {
-                decode_ = SelectCast2D(arch, dtype, core::SpineDType::kFloat32);
-                encode_ = SelectCast2D(arch, core::SpineDType::kFloat32, dtype);
+        if (dtype != core::dtype::kInt8) {
+            if (dtype == core::dtype::kFloat16) {
+                decode_ = SelectCast2D(arch, dtype, core::dtype::kFloat32);
+                encode_ = SelectCast2D(arch, core::dtype::kFloat32, dtype);
             }
-            add_ = SelectBinary2D(arch, core::SpineDType::kFloat32, mlir::speir::spekernel::spe_binary_op::ADD);
-            SPINE_EXPECT((dtype == core::SpineDType::kFloat32 || (decode_ && encode_)) && add_,
+            add_ = SelectBinary2D(arch, core::dtype::kFloat32, mlir::speir::spekernel::spe_binary_op::ADD);
+            SPINE_EXPECT((dtype == core::dtype::kFloat32 || (decode_ && encode_)) && add_,
                          "physical reduction conversion kernels unavailable");
         }
     }
@@ -43,7 +43,7 @@ class PhysicalRowReduction {
              float                output_scale = 1,
              int32_t              output_zero  = 0) const {
         SPINE_EXPECT(spatial > 0 && count > 0 && spatial <= INT64_MAX / 255, "physical reduction geometry overflow");
-        if (dtype_ == core::SpineDType::kInt8) {
+        if (dtype_ == core::dtype::kInt8) {
             auto * sums = static_cast<int64_t *>(scratch);
             std::fill(sums, sums + count, 0);
             for (int64_t row = 0; row < spatial; ++row) {
@@ -56,7 +56,7 @@ class PhysicalRowReduction {
             const auto params = mlir::speir::spekernel_ext::PrepareQuantizedAverage(spatial, spatial, input_scale,
                                                                                     input_zero, output_scale);
             for (int64_t c = 0; c < count; ++c) {
-                if (output_ == core::SpineDType::kFloat16) {
+                if (output_ == core::dtype::kFloat16) {
                     // Quantized SE narrows only the complete dequantized mean,
                     // never individual pitched-row partial sums.
                     static_cast<_spe_fp16_ *>(output)[c] =
@@ -76,7 +76,7 @@ class PhysicalRowReduction {
         std::fill(accumulated, accumulated + count, 0.f);
         for (int64_t row = 0; row < spatial; ++row) {
             const auto offset = layout.Offset((batch * spatial + row) * channels + first);
-            if (dtype_ == core::SpineDType::kFloat32) {
+            if (dtype_ == core::dtype::kFloat32) {
                 spe_memcpy(converted, static_cast<const uint8_t *>(data) + offset, count * sizeof(float));
             } else {
                 decode_(data, offset, count * layout.element_bytes, converted, 0, count * sizeof(float), 1, count);
@@ -94,7 +94,7 @@ class PhysicalRowReduction {
                 accumulated[c] /= float(spatial);
             }
         }
-        if (dtype_ == core::SpineDType::kFloat32) {
+        if (dtype_ == core::dtype::kFloat32) {
             spe_memcpy(output, accumulated, count * sizeof(float));
         } else {
             encode_(accumulated, 0, count * sizeof(float), output, 0, count * layout.element_bytes, 1, count);
@@ -102,7 +102,7 @@ class PhysicalRowReduction {
     }
 
   private:
-    core::SpineDType dtype_{ core::SpineDType::kFloat32 }, output_{ core::SpineDType::kFloat32 };
+    DLDataType       dtype_{ core::dtype::kFloat32 }, output_{ core::dtype::kFloat32 };
     Cast2DFunction   decode_{ nullptr }, encode_{ nullptr };
     Binary2DFunction add_{ nullptr };
 };

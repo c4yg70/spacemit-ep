@@ -10,8 +10,6 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 struct SpineConvTransposeNDDispatchMMT4D : SpineConvNDDispatchBase {
     using SpineConvNDDispatchBase::SpineConvNDDispatchBase;
 
@@ -45,7 +43,7 @@ struct SpineConvTransposeNDDispatchMMT4D : SpineConvNDDispatchBase {
 
     bool Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) override;
 
-    SpineDType col2im_type;
+    DLDataType col2im_type;
     int64_t    col2im_byte_size;
 };
 

@@ -17,16 +17,16 @@ constexpr int64_t kBlockBuffers = 3;
 
 class SpinePermuteDispatch final : public ComputeDispatch {
   public:
-    SpinePermuteDispatch(const OperatorItem &            item,
-                         const std::vector<TensorSpec> & inputs,
-                         const TensorSpec &              output,
-                         const NativeKernelOptions &     options) :
+    SpinePermuteDispatch(const OperatorItem &                 item,
+                         const std::vector<SpineTensorInfo> & inputs,
+                         const SpineTensorInfo &              output,
+                         const NativeKernelOptions &          options) :
         from_(item.GetIntAttribute("from", -1)),
         to_(item.GetIntAttribute("to", -1)),
         dtype_(output.dtype),
         arch_(options.arch),
         vector_bits_(options.vector_bits) {
-        bytes_ = core::SpineDTypeToBytes(dtype_);
+        bytes_ = core::DTypeBytes(dtype_);
         if (bytes_ != 1 && bytes_ != 2 && bytes_ != 4 && bytes_ != 8) {
             SPINE_THROW_INVALID_ARGUMENT("Default permute requires a 1/2/4/8-byte element type");
         }
@@ -46,10 +46,10 @@ class SpinePermuteDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "permute_single_axis"; }
 
-    void ReDispatch(const OperatorItem &            item,
-                    const std::vector<TensorSpec> & inputs,
-                    const TensorSpec &              output,
-                    const NativeKernelOptions &     options) override {
+    void ReDispatch(const OperatorItem &                 item,
+                    const std::vector<SpineTensorInfo> & inputs,
+                    const SpineTensorInfo &              output,
+                    const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
         if (inputs.size() != 1 || inputs[0].dtype != dtype_ || output.dtype != dtype_ ||
@@ -153,12 +153,12 @@ class SpinePermuteDispatch final : public ComputeDispatch {
                  n_ * bytes_ >= kBlockBytes && m_ * bytes_ >= kBlockBytes;
     }
 
-    void Run(const std::vector<core::SpineMemref *> & inputs,
-             std::vector<core::SpineMemref *> &       outputs,
-             void *                                   workspace,
-             int64_t                                  worker_id,
-             int64_t                                  worker_num,
-             spert::Context *                         context) const override {
+    void Run(const std::vector<DLTensor *> & inputs,
+             std::vector<DLTensor *> &       outputs,
+             void *                          workspace,
+             int64_t                         worker_id,
+             int64_t                         worker_num,
+             spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         if (!total_bytes_) {
@@ -295,7 +295,7 @@ class SpinePermuteDispatch final : public ComputeDispatch {
     core::SpineDims               mapped_strides_;
     int64_t                       physical_inner_{ 1 };
     const int64_t                 from_, to_;
-    const core::SpineDType        dtype_;
+    const DLDataType              dtype_;
     const uint64_t                arch_;
     const int64_t                 vector_bits_;
     sk::spe_permute_function_def  permute_{ nullptr }, ddr_permute_{ nullptr };
@@ -309,10 +309,10 @@ class SpinePermuteDispatch final : public ComputeDispatch {
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem &            item,
-                                                       const std::vector<TensorSpec> & inputs,
-                                                       const TensorSpec &              output,
-                                                       const NativeKernelOptions &     options) {
+std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem &                 item,
+                                                       const std::vector<SpineTensorInfo> & inputs,
+                                                       const SpineTensorInfo &              output,
+                                                       const NativeKernelOptions &          options) {
     return std::make_unique<SpinePermuteDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

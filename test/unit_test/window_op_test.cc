@@ -11,17 +11,16 @@ namespace onnxruntime {
 namespace spacemit {
 
 using ::spacemit::core::SpineDims;
-using ::spacemit::core::SpineDType;
 
 namespace test {
 
 namespace {
 
-template <typename ActType> SpineDType GetActDataType() {
+template <typename ActType> DLDataType GetActDataType() {
     if constexpr (std::is_same_v<ActType, float>) {
-        return SpineDType::kFloat32;
+        return ::spacemit::core::dtype::kFloat32;
     } else if constexpr (std::is_same_v<ActType, _spe_fp16_>) {
-        return SpineDType::kFloat16;
+        return ::spacemit::core::dtype::kFloat16;
     } else {
         throw std::invalid_argument("Unsupported Window op data type");
     }
@@ -251,16 +250,16 @@ template <typename ActType, WindowTestOpKind op_kind> class SpineWindowOpTester 
             input_tensors_[0]->Name(),
             ::spacemit::framework::OnnxTensorData(
                 ::spacemit::framework::OnnxTensorInfo(GetActDataType<ActType>(), input_shape_), input_data_.get()));
-        input_data.emplace(input_tensors_[1]->Name(),
-                           ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(
-                                   SpineDType::kInt64, { static_cast<int64_t>(shape_before_transpose_.size()) }),
-                               shape_before_data_.get()));
-        input_data.emplace(input_tensors_[2]->Name(),
-                           ::spacemit::framework::OnnxTensorData(
-                               ::spacemit::framework::OnnxTensorInfo(
-                                   SpineDType::kInt64, { static_cast<int64_t>(shape_after_transpose_.size()) }),
-                               shape_after_data_.get()));
+        input_data.emplace(input_tensors_[1]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                          ::spacemit::framework::OnnxTensorInfo(
+                                                              ::spacemit::core::dtype::kInt64,
+                                                              { static_cast<int64_t>(shape_before_transpose_.size()) }),
+                                                          shape_before_data_.get()));
+        input_data.emplace(input_tensors_[2]->Name(), ::spacemit::framework::OnnxTensorData(
+                                                          ::spacemit::framework::OnnxTensorInfo(
+                                                              ::spacemit::core::dtype::kInt64,
+                                                              { static_cast<int64_t>(shape_after_transpose_.size()) }),
+                                                          shape_after_data_.get()));
 
         Execute(input_data, output_data);
 

@@ -27,8 +27,8 @@ bool ReadSliceParameter(const SpineNode & slice, size_t slot, const SpineGraph &
     if (!initializer || initializer->dims_size() != 1 || initializer->dims(0) != dims[0]) {
         return false;
     }
-    const bool i64 = tensor->Type() == ::spacemit::core::SpineDType::kInt64;
-    if ((!i64 && tensor->Type() != ::spacemit::core::SpineDType::kInt32) ||
+    const bool i64 = tensor->Type() == core::dtype::kInt64;
+    if ((!i64 && tensor->Type() != core::dtype::kInt32) ||
         initializer->data_type() !=
             (i64 ? ONNX_NAMESPACE::TensorProto_DataType_INT64 : ONNX_NAMESPACE::TensorProto_DataType_INT32)) {
         return false;

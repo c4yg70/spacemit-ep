@@ -13,18 +13,16 @@ struct SpineComputeContext;
 class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 template <bool is_quantized>
 void SpineSoftmaxDispatch<is_quantized>::Dispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor,
                                                   SpineOperator *                   operator_impl) {
     auto & in_tensor_pkg     = operator_impl->GetInputTensor(0);
     auto & output_tensor_pkg = operator_impl->GetOutputTensor(0);
-    auto   input_type        = in_tensor_pkg.tensor->tensor_info.data_type;
-    auto   output_type       = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto   input_type        = in_tensor_pkg.tensor->tensor_info.dtype;
+    auto   output_type       = output_tensor_pkg.tensor->tensor_info.dtype;
 
-    input_byte_size  = ::spacemit::core::SpineDTypeToBytes(input_type);
-    output_byte_size = ::spacemit::core::SpineDTypeToBytes(output_type);
+    input_byte_size  = ::spacemit::core::DTypeBytes(input_type);
+    output_byte_size = ::spacemit::core::DTypeBytes(output_type);
     temp_byte_size   = sizeof(float);
 }
 
@@ -36,16 +34,16 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
     auto &     output_tensor_pkg = operator_impl->GetOutputTensor(0);
     auto *     internal_output   = subgraph_executor.GetMemory(operator_impl->GetNode()->Output(0));
     auto &     output_dims       = internal_output->tensor_info.shape;
-    auto       output_type       = internal_output->tensor_info.data_type;
-    auto       quant_output_type = output_tensor_pkg.tensor->tensor_info.data_type;
+    auto       output_type       = internal_output->tensor_info.dtype;
+    auto       quant_output_type = output_tensor_pkg.tensor->tensor_info.dtype;
     auto       axis              = softmax_operator->Axis();
     auto       format_axis       = axis < 0 ? axis + output_dims.size() : axis;
-    auto       input_type        = input_tensor_pkg.tensor->tensor_info.data_type;
+    auto       input_type        = input_tensor_pkg.tensor->tensor_info.dtype;
     const bool logarithmic       = operator_impl->GetNode()->OpType() == "LogSoftmax";
 
     if (logarithmic) {
         SPINE_EXPECT(!is_quantized && input_type == quant_output_type && input_type == output_type &&
-                         (input_type == SpineDType::kFloat32 || input_type == SpineDType::kFloat16),
+                         (input_type == core::dtype::kFloat32 || input_type == core::dtype::kFloat16),
                      "LogSoftmax requires matching float32 or float16 input and output storage");
         SPINE_EXPECT(!output_dims.empty() && format_axis >= 0 && format_axis < output_dims.size(),
                      "LogSoftmax axis is outside the input rank");
@@ -80,7 +78,7 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
             ext::SoftmaxWorkspaceElements(is_nc_layout, format_output_dims[2], format_output_dims[1]) *
                 static_cast<int64_t>(sizeof(float)),
             int64_t{ SPINE_CACHE_LINE });
-        if (output_type == SpineDType::kFloat32) {
+        if (output_type == core::dtype::kFloat32) {
             kernel_function =
                 is_nc_layout ? ext::scalar::spe_log_softmax_nc<float> : ext::scalar::spe_log_softmax_cn<float>;
         } else {
@@ -99,7 +97,7 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
             int64_t{ (format_output_dims[1] + kRowMaxWorkspaceSlots) * sizeof(float) }, int64_t{ SPINE_CACHE_LINE });
         if (softmax_operator->IsStaticQuantized()) {
             if (precision_mode_ == 1 && (core_arch_info.fields.core_ext_info.fields.rvv & 0xFF) &&
-                input_type == SpineDType::kInt8 && quant_output_type == SpineDType::kInt8) {
+                input_type == core::dtype::kInt8 && quant_output_type == core::dtype::kInt8) {
                 quantized_kernel_function =
                     mlir::speir::spekernel::get_spe_softmax_nc_quantize_single_function(core_info_u64, typeid(int8_t));
                 use_fused_quantized_kernel_ = quantized_kernel_function != nullptr;
@@ -110,9 +108,9 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
                 kernel_function  = mlir::speir::spekernel::get_spe_softmax_nc_function(core_info_u64, typeid(float));
             }
         } else {
-            if (output_type == SpineDType::kFloat32) {
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function = mlir::speir::spekernel::get_spe_softmax_nc_function(core_info_u64, typeid(float));
-            } else if (output_type == SpineDType::kFloat16) {
+            } else if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_softmax_nc_function(core_info_u64, typeid(_spe_fp16_));
             } else {
@@ -124,7 +122,7 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
             int64_t{ (format_output_dims[1] + 1) * format_output_dims[2] * sizeof(float) },
             int64_t{ SPINE_CACHE_LINE });
         if (softmax_operator->IsStaticQuantized()) {
-            if (input_type == SpineDType::kInt8 && quant_output_type == SpineDType::kInt8) {
+            if (input_type == core::dtype::kInt8 && quant_output_type == core::dtype::kInt8) {
                 quantized_kernel_function =
                     mlir::speir::spekernel::get_spe_softmax_cn_quantize_single_function(core_info_u64, typeid(int8_t));
                 use_fused_quantized_kernel_ = quantized_kernel_function != nullptr;
@@ -136,9 +134,9 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
                 kernel_function = mlir::speir::spekernel::get_spe_softmax_cn_function(core_info_u64, typeid(float));
             }
         } else {
-            if (output_type == SpineDType::kFloat32) {
+            if (output_type == core::dtype::kFloat32) {
                 kernel_function = mlir::speir::spekernel::get_spe_softmax_cn_function(core_info_u64, typeid(float));
-            } else if (output_type == SpineDType::kFloat16) {
+            } else if (output_type == core::dtype::kFloat16) {
                 kernel_function =
                     mlir::speir::spekernel::get_spe_softmax_cn_function(core_info_u64, typeid(_spe_fp16_));
             } else {
@@ -158,20 +156,20 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
         input_zp_byte_size     = input_byte_size;
         output_zp_byte_size    = output_byte_size;
 
-        if (input_tensor_pkg.tensor->tensor_info.data_type == SpineDType::kUInt8) {
+        if (input_tensor_pkg.tensor->tensor_info.dtype == core::dtype::kUInt8) {
             dq_kernel_function =
                 mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(uint8_t), typeid(float));
-        } else if (input_tensor_pkg.tensor->tensor_info.data_type == SpineDType::kInt8) {
+        } else if (input_tensor_pkg.tensor->tensor_info.dtype == core::dtype::kInt8) {
             dq_kernel_function =
                 mlir::speir::spekernel::get_spe_dequantize_function(core_info_u64, typeid(int8_t), typeid(float));
         } else {
             throw std::invalid_argument("unsupport quantized softmax input type");
         }
 
-        if (output_tensor_pkg.tensor->tensor_info.data_type == SpineDType::kUInt8) {
+        if (output_tensor_pkg.tensor->tensor_info.dtype == core::dtype::kUInt8) {
             q_kernel_function =
                 mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(uint8_t));
-        } else if (output_tensor_pkg.tensor->tensor_info.data_type == SpineDType::kInt8) {
+        } else if (output_tensor_pkg.tensor->tensor_info.dtype == core::dtype::kInt8) {
             q_kernel_function =
                 mlir::speir::spekernel::get_spe_quantize_function(core_info_u64, typeid(float), typeid(int8_t));
         } else {

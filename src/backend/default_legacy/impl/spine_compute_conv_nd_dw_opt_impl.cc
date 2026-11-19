@@ -16,8 +16,6 @@ class SpineDefaultLegacyGraphExecutor;
 using ::spacemit::operators::OnnxTensorInfo;
 using ::spacemit::operators::SpineOperatorPackedTensor;
 
-using ::spacemit::core::SpineDType;
-
 namespace {
 template <typename T>
 SPINE_FORCE_INLINE void DWConvPackA(void *  in,
@@ -176,7 +174,7 @@ void SpineConvNDDispatchDWOptConv::InitDenseEpilogue(SpineDefaultLegacyGraphExec
     }
     // weight
     weight_tensor_pkg.tensor->SetPackedBufferRaw(packd_buffer_alloc, b_block_ptr.Stride(0) * b_block_ptr.Dim(0));
-    auto packed_weight_tensor_info = OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.data_type,
+    auto packed_weight_tensor_info = OnnxTensorInfo(weight_tensor_pkg.tensor->tensor_info.dtype,
                                                     { kernel_element_size * c_tile, C_c * group_out_channels });
     weight_tensor_pkg.tensor->SetPackedLayout(packed_weight_tensor_info);
 
@@ -215,7 +213,7 @@ void SpineConvNDDispatchDWOptConv::SetDenseEpilogue(SpineComputeContext *       
         return;
     }
     auto * epilogue_args = reinterpret_cast<mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue_raw);
-    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto   weight_type   = weight_tensor_pkg.tensor->tensor_info.dtype;
     auto * weight_data   = weight_src_data != nullptr ? weight_src_data : weight_tensor_pkg.tensor->GetBufferRaw();
     auto   kernel_h      = weight_tensor_pkg.tensor->tensor_info.shape[2];
     auto   kernel_w      = weight_tensor_pkg.tensor->tensor_info.shape[3];
@@ -266,9 +264,9 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
     auto & output_tensor_pkg    = operator_impl->GetOutputTensor(0);
     auto * packed_weight_tensor = weight_tensor_pkg.tensor;
 
-    auto feature_type = feature_tensor_pkg.tensor->tensor_info.data_type;
-    auto output_type  = output_tensor_pkg.tensor->tensor_info.data_type;
-    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.data_type;
+    auto feature_type = feature_tensor_pkg.tensor->tensor_info.dtype;
+    auto output_type  = output_tensor_pkg.tensor->tensor_info.dtype;
+    auto weight_type  = weight_tensor_pkg.tensor->tensor_info.dtype;
     auto kernel_h     = weight_tensor_pkg.tensor->tensor_info.shape[2];
     auto kernel_w     = weight_tensor_pkg.tensor->tensor_info.shape[3];
 
@@ -315,18 +313,18 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
     SetDenseEpilogue(nullptr, feature_tensor_pkg, weight_tensor_pkg, output_tensor_pkg, bias_tensor_pkg,
                      binary_tensor_pkg, nullptr, group, epilogue_args);
     auto        group              = operator_impl->Group();
-    auto        bias_type          = SpineDType::kUndefined;
+    auto        bias_type          = core::dtype::kUndefined;
     float *     bias_ptr           = nullptr;
     int64_t     bias_size          = 0;
     const float bias_requant_scale = operator_impl->IsStaticQuantized() ? (1.0f / output_tensor_pkg.scale_value) : 1.0f;
     if (bias_tensor_pkg) {
-        bias_type           = bias_tensor_pkg->tensor->tensor_info.data_type;
+        bias_type           = bias_tensor_pkg->tensor->tensor_info.dtype;
         bias_ptr            = bias_tensor_pkg->tensor->GetBuffer<float>();
         bias_size           = ::spacemit::core::ShapeSize(bias_tensor_pkg->tensor->tensor_info.shape);
         auto * out_bias_raw = epilogue_args->parameters.AddBias.bias ?
                                   reinterpret_cast<float *>(epilogue_args->parameters.AddBias.bias) :
                                   nullptr;
-        if (bias_type == SpineDType::kFloat32) {
+        if (bias_type == core::dtype::kFloat32) {
             for (int64_t i = 0; i < group; i++) {
                 for (int64_t j = 0; j < group_out_channels; j++) {
                     float bias_value = 0.0f;
@@ -336,7 +334,7 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
                     }
                 }
             }
-        } else if (bias_type == SpineDType::kFloat16) {
+        } else if (bias_type == core::dtype::kFloat16) {
             auto * bias_ptr_temp = reinterpret_cast<_spe_fp16_ *>(bias_ptr);
             for (int64_t i = 0; i < group; i++) {
                 for (int64_t j = 0; j < group_out_channels; j++) {
@@ -348,25 +346,25 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
                 }
             }
         } else {
-            SPINE_THROW_EX("bias dtype {0} not implemente.", ::spacemit::core::SpineDTypeToString(bias_type));
+            SPINE_THROW_EX("bias dtype {0} not implemente.", ::spacemit::core::DTypeName(bias_type));
         }
     } else {
         epilogue_args->parameters.AddBias.bias = nullptr;
     }
 
     auto * weight_src_data = reinterpret_cast<int8_t *>(weight_tensor_pkg.tensor->GetBufferRaw());
-    switch (weight_type) {
-        case SpineDType::kInt8:
+    switch (core::DTypeKey(weight_type)) {
+        case core::DTypeKey(core::dtype::kInt8):
             SpineReorderDWConvFilter<int8_t>(
                 (const int8_t *) weight_src_data, (int8_t *) packed_weight_tensor->GetPackedBufferRaw(), kernel_h,
                 kernel_w, in_channels, out_channels, format_dilations[0], format_dilations[1], c_tile);
             break;
-        case SpineDType::kFloat32:
+        case core::DTypeKey(core::dtype::kFloat32):
             SpineReorderDWConvFilter<float>(
                 (const float *) weight_src_data, (float *) packed_weight_tensor->GetPackedBufferRaw(), kernel_h,
                 kernel_w, in_channels, out_channels, format_dilations[0], format_dilations[1], c_tile);
             break;
-        case SpineDType::kFloat16:
+        case core::DTypeKey(core::dtype::kFloat16):
             SpineReorderDWConvFilter<_spe_fp16_>(
                 (const _spe_fp16_ *) weight_src_data, (_spe_fp16_ *) packed_weight_tensor->GetPackedBufferRaw(),
                 kernel_h, kernel_w, in_channels, out_channels, format_dilations[0], format_dilations[1], c_tile);
@@ -377,7 +375,7 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
 
     const auto core_info_u64 = subgraph_executor.GetCoreInfoU64();
     if (operator_impl->IsStaticQuantized()) {
-        if (weight_type == SpineDType::kInt8) {
+        if (weight_type == core::dtype::kInt8) {
             size_t epilogue_type = (0x01 << mlir::speir::spekernel::spe_epilogue_type::MinMaxClip);
             if (fp16_epilogue) {
                 epilogue_type = epilogue_type | (0x01 << mlir::speir::spekernel::spe_epilogue_type::HP_REQUANT) |
@@ -393,9 +391,9 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
 
         } else {
             SPINE_THROW_EX("feature dtype {0} not implemented for quantize.",
-                           ::spacemit::core::SpineDTypeToString(feature_type));
+                           ::spacemit::core::DTypeName(feature_type));
         }
-    } else if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+    } else if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
         size_t epilogue_type = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
 
         const auto & activation_type = operator_impl->ActivationType();
@@ -409,8 +407,7 @@ void SpineConvNDDispatchDWOptConv::Dispatch(SpineDefaultLegacyGraphExecutor & su
         dwconv_packa_function = DWConvPackA<_spe_fp16_>;
     } else {
         SPINE_THROW_EX("feature dtype {0} and weight dtype {1} not implemented for conv nd.",
-                       ::spacemit::core::SpineDTypeToString(feature_type),
-                       ::spacemit::core::SpineDTypeToString(weight_type));
+                       ::spacemit::core::DTypeName(feature_type), ::spacemit::core::DTypeName(weight_type));
     }
 
     SPINE_EXPECT(dwconv_opt_kernel_function, "Failed to get kernel function for conv nd.");
@@ -546,8 +543,8 @@ bool SpineConvNDDispatchDWOptConv::Support(SpineDefaultLegacyGraphExecutor & sub
     auto & weight_shape  = operator_impl->GetInputTensor(1).tensor->tensor_info.shape;
     auto & feature_shape = operator_impl->GetInputTensor(0).tensor->tensor_info.shape;
 
-    auto    feature_type = operator_impl->GetInputTensor(0).tensor->tensor_info.data_type;
-    auto    weight_type  = operator_impl->GetInputTensor(1).tensor->tensor_info.data_type;
+    auto    feature_type = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
+    auto    weight_type  = operator_impl->GetInputTensor(1).tensor->tensor_info.dtype;
     int64_t ic           = feature_shape[feature_shape.size() - 1];
 
     if (!operator_impl->GetInputTensor(1).tensor->IsConstant()) {
@@ -559,7 +556,7 @@ bool SpineConvNDDispatchDWOptConv::Support(SpineDefaultLegacyGraphExecutor & sub
         return false;
     }
 
-    if (feature_type == SpineDType::kFloat16 && weight_type == SpineDType::kFloat16) {
+    if (feature_type == core::dtype::kFloat16 && weight_type == core::dtype::kFloat16) {
         if (((ic == weight_shape[0] && weight_shape[0] == group) || (ic == group && weight_shape[0] % group == 0)) &&
             weight_shape.size() == 4 && group != 1 &&
             (weight_shape[2] == 3 || weight_shape[2] == 5 || weight_shape[2] == 7 || weight_shape[2] == 11) &&
