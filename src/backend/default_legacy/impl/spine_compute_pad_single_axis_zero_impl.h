@@ -1,6 +1,5 @@
 // Copyright (c) 2025 SpacemiT. All rights reserved.
 // Licensed under the MIT License
-// TODO: AI
 #pragma once
 
 #include "backend/default_legacy/impl/spine_kernel_def.h"

@@ -12,7 +12,6 @@ namespace {
 enum class SpineArchitecture {
     UNKNOWN,
     LLaVA_Qwen2_ForCausalLM,
-    // TODO: QwenVL, etc.
 };
 
 SpineArchitecture GetArchitectureFromString(const std::string & arch_name);

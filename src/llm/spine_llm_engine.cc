@@ -15,7 +15,8 @@ namespace spacemit::llm {
 namespace {
 static const std::unordered_map<std::string, SpineArchitecture> spine_architecture_map = {
     { "LlavaQwen2ForCausalLM", SpineArchitecture::LLaVA_Qwen2_ForCausalLM },
-    // TODO ：
+    // QwenVL is not wired up yet; keep the entry commented rather than
+    // deleting it so the arch enum stays discoverable.
     // {"QwenVL", SpineArchitecture::QwenVL},
 };
 

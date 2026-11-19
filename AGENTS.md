@@ -127,6 +127,44 @@ finding that gates a merge must be summarized in the MR/PR description, because
 reviewers cannot read the ignored run records. The `.claude/` directory stays
 ignored as well, as a local-only directory: never put project rules there.
 
+## Rule 15 - Comment Markers Must Carry Their Own Context
+A `TODO` / `FIXME` / `HACK` marker records that something was not done. It is
+only useful if it also records what should be done and who owns it, because the
+next reader inherits the exception without inheriting the intent.
+
+Every marker must name either a concrete follow-up or an owner:
+
+```cpp
+// BAD - names no work, no owner, no reason.
+// TODO
+// TODO: AI
+// TODO Remove this
+// TODO DEBUG INFO
+
+// GOOD - a concrete next step.
+// TODO: Add "PRelu" back after the unified prelu integration test.
+// TODO 用移位代替
+
+// GOOD - an owner to ask (upstream attribution is legitimate).
+// TODO(zhangyunfei) Replace std::vector with a more efficient container
+```
+
+Do not add a marker whose body restates the problem without naming a fix
+("TODO: this is wrong"). If you cannot name the fix, name an owner. If you can
+name neither, do not add the marker.
+
+Deleting an existing marker is correct when it carries no information. It is
+wrong when the marker explains a nearby deliberate choice -- in that case
+rewrite it to state the reason instead of removing it.
+
+Scope note: `src/paddle/` markers are mostly inherited upstream attribution and
+there the owner tag, not the body, is the actionable part. Do not mass-delete
+them.
+
+This is a review-time rule, not a build gate: a marker with a real owner and a
+concrete body is legitimate engineering notes, and only a reviewer can tell that
+apart from noise.
+
 ## Language
 
 All user-facing discussion must be in Chinese. All content in this file, code

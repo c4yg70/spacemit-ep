@@ -448,7 +448,6 @@ void SpineConvNDDispatchMMT4D::operator()(SpineComputeContext *       context,
     auto mtile_count = ::spacemit::utils::ceil_divide(gemm_m, gemm_m_tile);
     auto ntile_count = ::spacemit::utils::ceil_divide(gemm_n, gemm_n_tile);
 
-    // TODO For balance
     auto per_thread_m = ::spacemit::utils::ceil_divide(mtile_count, gemm_m_thread) * gemm_m_tile;
     auto per_thread_n = ::spacemit::utils::ceil_divide(ntile_count, gemm_n_thread) * gemm_n_tile;
     auto per_thread_g = ::spacemit::utils::ceil_divide(group, convnd_group_thread);

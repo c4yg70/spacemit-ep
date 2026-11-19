@@ -124,9 +124,7 @@ template <size_t RANK> struct BlockPtr {
         // TODO mlir::speir::spekernel::spe_memcpy(dst, src, size); //
     }
 
-    template <size_t ORANK> void SyncPack(BlockPtr<ORANK> & dst) {
-        // TODO
-    }
+    template <size_t ORANK> void SyncPack(BlockPtr<ORANK> & dst) {}
 
     template <typename... Args> void Advance(Args... args) {
         static_assert(sizeof...(args) == RANK, "Rank mismatch for BlockPtr");

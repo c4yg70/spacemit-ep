@@ -999,7 +999,6 @@ void SpineGemmDispatchMMT4D::DynamicQuantizeInputUpdate(SpineComputeContext *   
             *(reinterpret_cast<uint8_t *>(&pack_zp_temp)) = feature_zp;
             spe_fill_n<1>(pad_buffer, pad_buffer_size, &pack_zp_temp);
         } else {
-            // TODO
         }
     }
 

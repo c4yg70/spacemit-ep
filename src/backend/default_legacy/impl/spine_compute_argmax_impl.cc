@@ -71,7 +71,6 @@ void SpineArgMaxMinImpl::ReDispatch(SpineDefaultLegacyGraphExecutor & subgraph_e
 bool SpineArgMaxMinImpl::Support(SpineDefaultLegacyGraphExecutor & subgraph_executor, SpineOperator * operator_impl) {
     auto * argmax_op  = static_cast<SpineArgMaxMinOperator *>(operator_impl);
     auto   input_type = operator_impl->GetInputTensor(0).tensor->tensor_info.dtype;
-    //TODO
     if (argmax_op->SelectLastIndex()) {
         return false;
     }
