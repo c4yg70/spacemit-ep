@@ -4,6 +4,21 @@
             "path": "**/*",
             "rule": "所有审查意见、总结和建议都必须使用中文输出。重点检查真实缺陷、可维护性风险和缺失的必要验证，避免输出英文评论。",
             "merge_system_rule": true
+        },
+        {
+            "path": "**/*.{h,hpp,cc,cpp,cxx}",
+            "rule": "检查新增的 TODO / FIXME / HACK 注释：必须同时说明「要做什么」或「谁负责」，二者至少其一。以下形式视为不合格，应在评审意见中指出：正文只有 TODO 本身（`// TODO`、`// todo`）、只有泛指（`// TODO: AI`、`// TODO DEBUG INFO`）、只有删除指令而没有对象（`// TODO Remove this`）、或空正文（`// TODO ：`）。合格形式举例：`// TODO: Add PRelu back after unified prelu integration test.`（指明具体后续）、`// TODO 用移位代替`（指明具体做法）、`// TODO(zhangyunfei) Replace std::vector with a more efficient container`（指明负责人）。注意：中文正文按信息量判断，不能因为字数少就判为不合格。正文若只复述问题而不指明修法（如 `// TODO: this is wrong`）同样视为不合格。",
+            "merge_system_rule": true
+        },
+        {
+            "path": "**/*.{h,hpp,cc,cpp,cxx}",
+            "rule": "审查注释删除时，若被删注释解释的是紧邻代码中的刻意设计（例如标注某个写法是有意为之、某处偏移/单位/顺序不能随意调整），应指出该删除会丢失设计意图，建议改写为说明原因的注释而非直接删除。",
+            "merge_system_rule": true
+        },
+        {
+            "path": "src/paddle/**",
+            "rule": "src/paddle/ 目录下的 TODO 注释多为上游 PaddlePaddle 继承的归属信息，其中带括号负责人标签（如 `TODO(name)`）的属于可追踪标记，不要建议批量删除，也不要因其正文简短而判为无意义。",
+            "merge_system_rule": true
         }
     ],
     "include": [],
