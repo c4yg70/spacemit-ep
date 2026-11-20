@@ -98,8 +98,8 @@ void VerifyStage2Block(::pir::Block *                    block,
 
 }  // namespace
 
-void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const common::Target & target, const std::string & dump_ir_prefix,
-                           bool disable_float16_epilogue, bool enable_inplace_conv_add, bool default_consumer) {
+void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const common::Target & target,
+                                   const TargetSpecializationOptions & options) {
     ::pir::Program *            program = imported.program.get();
     std::vector<::pir::Value> & outputs = imported.outputs;
     PADDLE_ENFORCE_NOT_NULL(program, ::common::errors::InvalidArgument("Shared Stage2: null program"));
@@ -126,7 +126,7 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
         rows->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
                                                      &imported.quantization_context);
         pm.AddPass(std::move(rows));
-        auto specialize = dialect::ir::CreateOpSpecializationPass(target, disable_float16_epilogue, default_consumer);
+        auto specialize = dialect::ir::CreateOpSpecializationPass(target, options.disable_float16_epilogue, options.default_consumer);
         specialize->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
         specialize->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
                                                             &imported.quantization_context);
@@ -136,8 +136,8 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
         epilogue->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
                                                          &imported.quantization_context);
         pm.AddPass(std::move(epilogue));
-        if (enable_inplace_conv_add) {
-            auto residual = dialect::ir::CreateConvAddFusionPass(target, disable_float16_epilogue);
+        if (options.enable_inplace_conv_add) {
+            auto residual = dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue);
             residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
             residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
             residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr,
@@ -174,8 +174,8 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
     // Stage-2 dump: the algorithm ops (conv2d_im2col_mmt4d / conv2d_dw /
     // matmul_mmt4d_constant) and the hoisted module_init are materialized, but
     // grouping has not run yet — this is the pre-grouping PIR snapshot.
-    if (!dump_ir_prefix.empty()) {
-        std::ofstream dump(dump_ir_prefix + "_2_pir.txt");
+    if (!options.dump_ir_prefix.empty()) {
+        std::ofstream dump(options.dump_ir_prefix + "_2_pir.txt");
         program->Print(dump);
     }
 }

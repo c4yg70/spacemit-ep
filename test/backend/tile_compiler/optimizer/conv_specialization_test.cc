@@ -284,7 +284,9 @@ TEST(OptimizerConvSpecialization, ReductionRejectsConflictingExplicitPaddingAlia
         std::vector<pir::Attribute> values(4, pir::Int64Attribute::get(op.ir_context(), 1));
         op.set_attribute("paddings", pir::ArrayAttribute::get(op.ir_context(), values));
     }
-    cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), {}, false, false, true);
+    cinn::hlir::framework::TargetSpecializationOptions specialization_options;
+    specialization_options.default_consumer = true;
+    cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), specialization_options);
     size_t algorithms = 0;
     for (auto & op : *imported.program->block()) {
         if (op.name() == "pd_op.conv2d_im2col_mmt4d") {

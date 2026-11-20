@@ -1195,10 +1195,10 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 
 #### spe_col_scale
 
-- Status: `stable`; Scope: `spekernel_ext`; Arch: `scalar`.
+- Status: `stable`; Scope: `spekernel_ext`; Arch: `scalar`, `rvv`.
 - Template: `<typename in_type, typename out_type>`; the registered pair is
   `<float,float>`, matching the compiler's f32 scale contract. Other dtype
-  selections fail explicitly. No RVV-specific implementation is selected.
+  selections fail explicitly.
 
 ```cpp
 template <typename in_type, typename out_type>
@@ -1225,20 +1225,22 @@ col_scale[c] = f32(product / out_scale[0])
 For example, `<float,float>` with `channels=64, weight_scale_count=1` replicates
 the combined scalar scale across 64 channels. The three tensor dependencies
 remain explicit in PIR. Constant-fed calls execute in module_init; nonconstant
-calls execute once per forward invocation. Retention and EmitC use
-`SelectSpeColScaleNs`; host tests cover broadcasting, channel tails, invalid
-counts and f32 evaluation order.
+calls execute once per forward invocation. Default can call the RVV entry
+point directly for both scale modes. The per-channel path multiplies and divides
+in f32, and the broadcast path computes one f32 result and copies it with
+vector stores. EmitC continues to select the scalar entry point through
+`SelectSpeColScaleNs`.
 
 #### spe_colsum_colscale_hp
 
 - Status: `stable` declaration, explicit instance and selector; execution
   validation is separate. Scope: `spekernel_ext`. Semantic class: utility.
-- Arch: `scalar`, namespace `mlir::speir::spekernel_ext::scalar`, on every target;
-  no RVV or IME specialization is required for this parameter preparation.
-- Template: `<typename T, typename C>`; only `<int8_t,_spe_fp16_>` is registered
-  by `SelectSpeColsumColscaleHpNs(arch, in_dtype, out_dtype)`. Other dtype pairs
-  are rejected. The caller may prepare constants once or invoke it for dynamic
-  bias/scale parameters when their values change.
+- Arch: `scalar`, `rvv` under `mlir::speir::spekernel_ext`. Default may call the
+  RVV entry point on supported CPUs. EmitC selects scalar through
+  `SelectSpeColsumColscaleHpNs(arch, in_dtype, out_dtype)`.
+- Template: `<typename T, typename C>`; the registered pair is
+  `<int8_t,_spe_fp16_>`. The caller may prepare constants once or invoke it
+  for dynamic bias/scale parameters when their values change.
 
 ```cpp
 template <typename T, typename C>
@@ -1266,8 +1268,9 @@ logical F32 vector of `groups*channels_per_group` elements; select this with
 `weight_scale_count`. Positivity/finiteness is the caller's obligation.
 `hp_bias` and `hp_scale` each own exactly `groups*channels_per_group` contiguous
 FP16 elements, with **no per-group NB padding**. Outputs must not overlap any
-input or each other. No scratch, epilogue or config buffer is needed. If the
-kernel throws while processing a later channel, earlier outputs may be written.
+input or each other. The caller provides no scratch, epilogue or config buffer.
+If the kernel throws while processing a later channel, earlier outputs may be
+written.
 
 **Reference semantics.** For each logical channel `c`, sum packed weights only
 along the K axes of its group's block/lane:
@@ -1296,12 +1299,14 @@ FP16 values for each output, rather than sixteen padded values. Pass the chosen
 input/output signed zero points directly to
 `scalar::spe_colsum_colscale_hp<int8_t,_spe_fp16_>(...)`.
 
-**Performance and pitfalls.** This scalar preparation visits each logical
-channel's packed reduction once. No throughput claim is made. Callers applying
-physical NB padding to compute epilogue buffers must do so after this logical
-preparation, separately for each group. A missing bias still requires folding
-input correction and output zero point. Tests cover group/N tails, K padding,
-NC stride gaps, broadcast/null bias, and correction overflow.
+**Performance and pitfalls.** RVV reuses the packed column reduction in bounded
+channel slices, applies separate F32 arithmetic instructions, and narrows both
+outputs to FP16. It skips reading the weights when the input zero point is zero.
+If the conservative correction bound exceeds i32, the scalar implementation
+checks the actual values and preserves the channel write order on overflow.
+Callers pad compute epilogue buffers after logical preparation, separately for
+each group. Tests cover group and channel tails, K padding, NC stride gaps,
+broadcast scale, missing bias, F32 rounding, and correction overflow.
 
 #### Quantized average pooling and reduction
 
@@ -1382,8 +1387,8 @@ void spe_colsum(void *in, void *out, std::array<int64_t,5> in_shape,
                 int64_t nb, InputType zero_point);
 ```
 
-- Registered combination: `<int8_t,int32_t>`; pure preparation kernel selected
-  by `SelectSpeColsumNs`.
+- Registered combination: `<int8_t,int32_t>` in `scalar` and `rvv`.
+  Default can use RVV directly. `SelectSpeColsumNs` selects scalar for EmitC.
 - Layout: `[NC,K0,K1,NB,K2]`, contiguous inside each NC block. The three K axes
   are reduced, and output is `[NC,NB]` containing `-zero_point * sum(weight)`.
   Both base pointers already include offsets. NC strides count elements of the
@@ -1393,8 +1398,11 @@ void spe_colsum(void *in, void *out, std::array<int64_t,5> in_shape,
   `[NC,KC,KH*KW,NB,KB]`, depthwise `[NC,1,KH*KW,NB,1]`, and ConvTranspose
   `[G*T*NC,KC,1,NB,KB]` from contiguous `[G,T,NC,KC,NB,KB]`. The latter
   preserves independent per-group/per-tap correction. Padded channels remain
-  zero because weight packing writes zeros there. Accumulation and correction
-  use i64; a correction outside i32 is rejected explicitly.
+  zero because weight packing writes zeros there. Only the first `nb` columns
+  of each block are written. The scalar path uses i64 and rejects corrections
+  outside i32. RVV widens partial sums and uses the scalar path if the geometry
+  and zero point cannot bound all corrections to i32. A zero point of zero
+  produces zero corrections without traversing the weights.
 
 #### Exact signed INT8 matrix accumulation for ConvTranspose
 

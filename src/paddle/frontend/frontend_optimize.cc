@@ -7,13 +7,6 @@
 #include "paddle/frontend/passes_target_specialization.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 
-#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
-#include "paddle/fluid_meta/pir/transforms/general/qdq_propagate_pass.h"
-
-#include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/graph_dead_code_elimination_pass.h"
-#include "paddle/pir/include/pass/pass_manager.h"
-
 namespace cinn::tile_compiler {
 
 void FrontendOptimizer::InferShape(::pir::Program * program) {
@@ -30,30 +23,17 @@ void FrontendOptimizer::Optimize(SpineGraphImportResult & imported, const common
                                 { const_cast<::spacemit::framework::SpineNode *>(source->second), [](void *) {} });
         }
     }
-    RunPassesFrontendCommon(imported);
-    // Native pointwise and runtime-RHS integer MatMul are Default consumer
-    // capabilities. Keep the shared binder's capability set for TileCompiler.
-    ::pir::PassManager pm(imported.program->module_op().ir_context());
-    auto with_outputs = [&](std::unique_ptr<::pir::Pass> pass) {
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
-        return pass;
-    };
-    pm.AddPass(with_outputs(::pir::CreateQdqPropagatePass(/*default_consumer=*/true)));
-    pm.AddPass(with_outputs(::pir::CreateQdqFusionPass([&](const ::pir::Operation * compute, const ::pir::Operation * q) {
-        return ::pir::SupportsDefaultReductionQdq(compute, q, imported.quantization_context) ||
-               (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
-               ::pir::SupportsRuntimeMatmulQdq(compute, q, imported.quantization_context) ||
-               ::pir::SupportsDefaultPointwiseQdq(compute, q, imported.quantization_context);
-    })));
-    // Max transport may expose a different output encoding; the ordinary
-    // binder folds that DQ/Q to requantize without widening its compute set.
-    pm.AddPass(with_outputs(::pir::CreateQdqFusionPass()));
-    pm.AddPass(with_outputs(::pir::CreateGraphDeadCodeEliminationPass()));
-    pm.Run(imported.program.get());
-    hlir::framework::RunPassesTargetSpecialization(imported, target, {}, disable_float16_epilogue, /*enable_inplace_conv_add=*/true,
-                                                       /*default_consumer=*/true);
+    FrontendPassOptions frontend_options;
+    frontend_options.default_qdq_propagation = true;
+    frontend_options.qdq_fusion.default_consumer = true;
+    frontend_options.qdq_fusion.dynamic_matmul = true;
+    RunPassesFrontendCommon(imported, frontend_options);
+
+    hlir::framework::TargetSpecializationOptions specialization_options;
+    specialization_options.disable_float16_epilogue = disable_float16_epilogue;
+    specialization_options.enable_inplace_conv_add = true;
+    specialization_options.default_consumer = true;
+    hlir::framework::RunPassesTargetSpecialization(imported, target, specialization_options);
     imported.operation_sources.clear();
     const auto collect_sources = [&](auto && self, ::pir::Block & block) -> void {
         for (auto & op : block) {

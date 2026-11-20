@@ -1496,6 +1496,13 @@ widths for bias/scale block strides and tail staging.
 Frontend MatMul/DQ and complete Split/Add/DQ fusion follows the approximation
 and explicit bias preparation rules in [frontend canonicalization](frontend_canonicalization.md#matmul-dequantization-epilogue-fusion).
 
+Default can also use DEQUANT with an I8 dynamically quantized LHS and
+symmetric I8 constant weights. Init hoists the packed RHS. The forward
+ColScale and ColSum ops consume the dynamic LHS scale and zero point and
+produce inputs to the existing scale and column-correction slots. The
+epilogue computes in FP32 and stores FP32 or converts once to FP16. This
+form uses the existing MMT4D artifact and layout in Default.
+
 
 Program-level role analysis preserves every established LHS row coordinate of a
 constant last-axis projection and names only the new output N coordinate as

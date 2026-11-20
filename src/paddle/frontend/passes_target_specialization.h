@@ -5,12 +5,16 @@
 #include "paddle/cinn/common/target.h"
 namespace cinn::tile_compiler { struct SpineGraphImportResult; }
 namespace cinn::hlir::framework {
+struct TargetSpecializationOptions {
+    std::string dump_ir_prefix;
+    bool disable_float16_epilogue{false};
+    bool enable_inplace_conv_add{false};
+    bool default_consumer{false};
+};
+
 // Shared target-specific specialization and constant preparation. Symbolic
 // dimensions remain legal; static-only rules skip ineligible operations.
 void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported,
                                    const common::Target & target,
-                                   const std::string & dump_ir_prefix = {},
-                                   bool disable_float16_epilogue = false,
-                                   bool enable_inplace_conv_add = false,
-                                   bool default_consumer = false);
+                                   const TargetSpecializationOptions & options = {});
 }  // namespace cinn::hlir::framework

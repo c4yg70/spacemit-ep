@@ -724,6 +724,51 @@ inline bool ResolveDynamicQuantizeLinear(const ::spacemit::framework::SpineNode 
            MatchesLogicalShape(node.Output(2), {});
 }
 
+inline bool ResolveDynamicQuantizeMatMul(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype    = ::spacemit::core::dtype;
+    const auto & a     = node.Input(0);
+    const auto & b     = node.Input(1);
+    const auto & scale = node.Input(2);
+    const auto & zero  = node.Input(3);
+    const auto & bias  = node.Input(4);
+    if (node.OpDomain() != ::spacemit::framework::kMSDomain || node.SinceVersion() != 1 || node.InputCount() < 3 ||
+        node.InputCount() > 5 || node.OutputCount() != 1 || !node.Attributes().empty() || !a.Exists() || !b.Exists() ||
+        !scale.Exists() || !node.OutputPtr(0) || !node.Output(0).Exists() || a.Type() != dtype::kFloat32 ||
+        (b.Type() != dtype::kInt8 && b.Type() != dtype::kUInt8) || scale.Type() != dtype::kFloat32 ||
+        node.Output(0).Type() != dtype::kFloat32) {
+        return false;
+    }
+    const auto lhs = OnnxLogicalShape(a);
+    const auto rhs = OnnxLogicalShape(b);
+    if (lhs.size() < 2 || rhs.size() < 2 || std::find(lhs.begin(), lhs.end(), 0) != lhs.end()) {
+        return false;
+    }
+    const auto k     = rhs[rhs.size() - 2];
+    const auto n     = rhs.back();
+    const auto shape = OnnxLogicalShape(scale);
+    return (lhs.back() < 0 || k < 0 || lhs.back() == k) && HasKnownLogicalRank(scale) &&
+           (shape.empty() || (shape.size() == 1 && shape[0] > 0 && (shape[0] == 1 || n < 0 || shape[0] == n))) &&
+           (!zero.Exists() ||
+            (zero.Type() == b.Type() && HasKnownLogicalRank(zero) && OnnxLogicalShape(zero) == shape)) &&
+           (!bias.Exists() ||
+            (bias.Type() == dtype::kFloat32 && OnnxLogicalShape(bias).size() == 1 && MatchesLogicalShape(bias, { n })));
+}
+
+inline bool SupportsDefaultDynamicQuantizeMatMul(const ::spacemit::framework::SpineNode & node) {
+    if (!ResolveDynamicQuantizeMatMul(node) || !node.Input(2).IsConstant() ||
+        (node.Input(3).Exists() && !node.Input(3).IsConstant())) {
+        return false;
+    }
+    const auto & weight = node.Input(1);
+    const auto   shape  = weight.Dim();
+    // The packed constant-weight path consumes a matrix with fixed K and N.
+    if (shape.size() != 2 || (weight.IsConstant() && (shape[0] <= 0 || shape[1] <= 0))) {
+        return false;
+    }
+    const auto & bias = node.Input(4);
+    return !bias.Exists() || (shape[1] >= 0 && bias.Dim() == ::spacemit::core::SpineDims{ shape[1] });
+}
+
 // TileCompiler admission retains its static rank/consecutive-axis boundary.
 // Its transformer folds initializer axes before this legacy admission adapter.
 struct ReduceMeanConfig {

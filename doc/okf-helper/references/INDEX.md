@@ -127,9 +127,10 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | `stable` registered combinations | i8 ADD/MUL scalar and RVV, contiguous vectors or one scalar | [unary](unary.md#spe_binary_quantize) |
 | Public Q/DQ boundaries | `spekernel` | `stable` registered combinations | f32/fp16 Q with f32 scale; i8/i32 DQ to f32; scalar and RVV | [unary](unary.md#public-qdq-boundaries) |
 | QDQ unary | `spekernel` | scalar/RVV | Sigmoid/Swish/HardSwish; public quantization contract | [unary](unary.md#qdq-elementwise-unary) |
-| `spe_col_scale<I,O>` | `spekernel_ext` | `stable` scalar | f32 input × weight / output scale; scalar or per-channel weights | [nn](nn.md#spe_col_scale) |
-| `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` | `spekernel_ext` | `stable` declaration/implementation/registration; runtime validation separate | scalar grouped HP bias/scale preparation | [nn](nn.md#spe_colsum_colscale_hp) |
-| Quantized colsum / MV | `spekernel_ext` | `stable` scalar | Five-dimensional weight correction; f32 requantization epilogue | [nn](nn.md#qdq-extension-kernels) |
+| `spe_col_scale<I,O>` | `spekernel_ext` | `stable` scalar/RVV | f32 input × weight / output scale; scalar or per-channel weights | [nn](nn.md#spe_col_scale) |
+| `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` | `spekernel_ext` | `stable` declaration/implementation/registration; runtime validation separate | scalar/RVV grouped HP bias/scale preparation | [nn](nn.md#spe_colsum_colscale_hp) |
+| `spe_colsum<int8_t,int32_t>` | `spekernel_ext` | `stable` scalar/RVV | Five-dimensional packed weight correction with independent NC strides | [nn](nn.md#packed-weight-column-correction) |
+| Quantized MV | `spekernel_ext` | `stable` scalar | f32 requantization epilogue | [nn](nn.md#qdq-extension-kernels) |
 | Quantized MMT4D / direct convolution | `spekernel` | `stable` declared/registered combinations | scalar/IME1 i8 m8n16k8 and scalar/IME2 i8 m16n32k16; direct 3x3 s1/s2 | [nn](nn.md#qdq-extension-kernels) |
 | `spe_conv2d_expand_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | `experimental` scalar i8 NB16/KB8 and NB32/KB16 | OIHW zero extension of input channels and kernel width, then `[nc,kc,nb,kb]` packing | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
 | `spe_conv2d_direct_pack_weight<T,nb,kb>` | `spekernel_ext` | explicit scalar instances; target verification separate | FP16 NB32/KB8; INT8 K1 NB16/KB8 and K3 NB32/KB16, grouped tap-preserving packing | [nn](nn.md#spe_conv2d_direct_pack_weight) |

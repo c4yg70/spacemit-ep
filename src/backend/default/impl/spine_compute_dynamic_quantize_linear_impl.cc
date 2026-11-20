@@ -22,7 +22,7 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                      "DynamicQuantizeLinear requires U8 or I8 output");
         minmax_   = sk::get_spe_reduce_function(arch_, detail::FloatingType(input_dtype_),
                                                 detail::FloatingType(input_dtype_), sk::spe_reduce_op::ReduceMinMax);
-        quantize_ = detail::SelectQuantize2D(arch_, input_dtype_, dtype_);
+        quantize_ = detail::SelectQuantize2D(arch_, input_dtype_, dtype_, core::dtype::kFloat32);
         copy_     = sk::get_spe_memcpy_function(arch_);
         SPINE_EXPECT(minmax_ && quantize_ && copy_, "DynamicQuantizeLinear kernels unavailable");
     }
@@ -114,9 +114,10 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
             valid &= std::isfinite(scale) && scale > 0 && std::isfinite(1.f / scale);
             slot(0).valid = valid;
             if (valid) {
-                const int  minimum = dtype_ == core::dtype::kInt8 ? -128 : 0;
-                const auto zero    = int32_t(
-                    std::nearbyintf(std::clamp(float(minimum) - low / scale, float(minimum), float(minimum + 255))));
+                // Rebase the rounded U8 encoding to I8. Shifting the float
+                // before rounding can lose precision near half integers.
+                const auto unsigned_zero = int32_t(std::nearbyintf(std::clamp(-low / scale, 0.f, 255.f)));
+                const auto zero          = unsigned_zero - (dtype_ == core::dtype::kInt8 ? 128 : 0);
                 copy_(detail::BufferData(outputs[1]), &scale, sizeof(scale));
                 if (dtype_ == core::dtype::kInt8) {
                     const auto value = static_cast<int8_t>(zero);

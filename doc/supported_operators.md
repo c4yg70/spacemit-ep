@@ -132,7 +132,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `com.microsoft::Attention` | — | — |
 | `com.microsoft::DequantizeLinear` | — | v1。INT8 或不可变 INT32→FP32。FP32 scale 和同型 zero point 为常量，支持隐式零、逐张量或显式静态逐轴编码。 |
 | `com.microsoft::DynamicQuantizeLSTM` | — | — |
-| `com.microsoft::DynamicQuantizeMatMul` | — | — |
+| `com.microsoft::DynamicQuantizeMatMul` | v1。非空 FP32 激活（秩 ≥ 2）和 FP32 ONNX 结果，激活按张量动态量化为 INT8。二维 INT8/UINT8 权重采用常量 FP32 逐张量或逐列 scale，显式 zero point 与权重同型、与 scale 同形。可选 FP32 列 bias。满足累加及 scale 范围检查的对称 INT8 常量权重可走 INT8 MMT4D。内部 FP32 结果只供 FP16 Cast 使用时可融合为 FP16 写回。其余权重编码执行浮点 MatMul。 | — |
 | `com.microsoft::Gelu` | FP16/FP32 同型同形，Microsoft schema 的精确 erf 形式，可融合符合条件的逐张量 INT8 QDQ。 | v1。FP16/FP32 同型 erf 版本。共享前端按 `Gelu` 查表。 |
 | `com.microsoft::QuantizeLinear` | — | v1。FP32→INT8，常量 FP32 scale 和显式常量 INT8 zero point，逐张量或显式静态逐轴编码。 |
 | `com.microsoft::SkipSimplifiedLayerNormalization` | 同型 FP16/FP32、秩 2/3，末轴归一化，支持广播残差和可选通道 bias。可选 FP32 统计量与同型残差和，辅助输出不可观测时可融合逐张量 INT8 QDQ。 | — |

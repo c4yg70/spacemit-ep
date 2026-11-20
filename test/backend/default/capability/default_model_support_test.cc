@@ -105,6 +105,136 @@ void RunItem(operator_impl::OperatorItem & item, int64_t workers) {
     ASSERT_EQ(future.sync(), spert::Status::Ok);
 }
 
+void RunOnlyWorker(operator_impl::OperatorItem & item, int64_t workers, int64_t selected) {
+    spert::Stream stream(spert::default_backend(), uint32_t(workers));
+    auto          future = stream.launch(spert::Grid(uint32_t(workers)), [&](spert::Context * context) {
+        const auto worker = context->program_id(0);
+        if (worker == selected) {
+            item.Predict(worker, workers, context);
+        }
+    });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+}
+
+TEST(DefaultColumnPreparation, ColSumWorkerOwnsWholePackedBlocks) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("column_correction_slices");
+    builder.AddInput("weight", { 5, 2, 3, 2 }, kInt8);
+    builder.AddInput("zp", {}, kInt8);
+    builder.AddOutput("correction", { 5, 3 }, kInt32);
+    auto & node = builder.AddNode("correction", "pd_op.col_sum", { "weight", "zp" }, { "correction" });
+    node.AddAttribute("weight_format", std::string("nc_kc_nb_kb"));
+    PitchedBuffer<int8_t>  weight(kInt8, { 5, 2, 3, 2 }, 0), zp(kInt8, {}, 0);
+    PitchedBuffer<int32_t> correction(kInt32, { 5, 3 }, 0);
+    for (int64_t block = 0; block < 5; ++block) {
+        for (int64_t k = 0; k < 2; ++k) {
+            for (int64_t column = 0; column < 3; ++column) {
+                for (int64_t lane = 0; lane < 2; ++lane) {
+                    weight.Set(((block * 2 + k) * 3 + column) * 2 + lane, int8_t(block * 3 + column - 5));
+                }
+            }
+        }
+    }
+    zp.Set(0, -3);
+    for (int64_t i = 0; i < correction.Count(); ++i) {
+        correction.Set(i, 999);
+    }
+    auto item = WireItem(node, { &weight.view, &zp.view }, { &correction.view });
+    item->KernelDispatch(NativeOptions(3));
+    RunOnlyWorker(*item, 3, 1);
+    for (int64_t i = 0; i < correction.Count(); ++i) {
+        EXPECT_EQ(correction.Get(i), i >= 6 && i < 12 ? 12 * (i - 5) : 999) << i;
+    }
+    item->Predict(0, 3, nullptr);
+    for (int64_t i = 0; i < correction.Count(); ++i) {
+        EXPECT_EQ(correction.Get(i), 12 * (i - 5)) << i;
+    }
+    correction.ExpectPadding();
+}
+
+TEST(DefaultColumnPreparation, ColScaleWorkerOffsetsPerColumnInputAndOutput) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("column_scale_slices");
+    builder.AddInput("in_scale", {}, kFloat32);
+    builder.AddInput("weights", { 7 }, kFloat32);
+    builder.AddInput("out_scale", {}, kFloat32);
+    builder.AddOutput("scales", { 7 }, kFloat32);
+    auto & node = builder.AddNode("scales", "pd_op.col_scale", { "in_scale", "weights", "out_scale" }, { "scales" });
+    node.AddAttribute("channels", 7);
+    PitchedBuffer<float> input(kFloat32, {}, 0), weights(kFloat32, { 7 }, 0), output(kFloat32, {}, 0);
+    PitchedBuffer<float> scales(kFloat32, { 7 }, 0);
+    input.Set(0, .5f);
+    output.Set(0, .25f);
+    for (int64_t i = 0; i < scales.Count(); ++i) {
+        weights.Set(i, float(i - 3));
+        scales.Set(i, 999);
+    }
+    auto item = WireItem(node, { &input.view, &weights.view, &output.view }, { &scales.view });
+    item->KernelDispatch(NativeOptions(3));
+    RunOnlyWorker(*item, 3, 1);
+    for (int64_t i = 0; i < scales.Count(); ++i) {
+        EXPECT_EQ(scales.Get(i), i >= 3 && i < 5 ? 2.f * (i - 3) : 999.f) << i;
+    }
+    item->Predict(0, 3, nullptr);
+    for (int64_t i = 0; i < scales.Count(); ++i) {
+        EXPECT_EQ(scales.Get(i), 2.f * (i - 3)) << i;
+    }
+    scales.ExpectPadding();
+}
+
+TEST(DefaultColumnPreparation, HpWorkerKeepsLogicalChannelsAcrossPaddedGroups) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("hp_column_slices");
+    builder.AddInput("w", { 2, 3, 1, 3, 2 }, kInt8);
+    builder.AddInput("bias", { 14 }, kFloat32);
+    builder.AddInput("is", {}, kFloat32);
+    builder.AddInput("ws", { 14 }, kFloat32);
+    builder.AddInput("os", {}, kFloat32);
+    builder.AddInput("iz", {}, kInt8);
+    builder.AddInput("oz", {}, kInt8);
+    builder.AddOutput("bs", { 14 }, kFloat16);
+    builder.AddOutput("sc", { 14 }, kFloat16);
+    auto & node = builder.AddNode("hp", "pd_op.colsum_colscale_hp", { "w", "bias", "is", "ws", "os", "iz", "oz" },
+                                  { "bs", "sc" });
+    node.AddAttribute("weight_format", std::string("nc_kc_nb_kb"));
+    node.AddAttribute("channels", 14);
+    PitchedBuffer<int8_t> w(kInt8, { 2, 3, 1, 3, 2 }, 0), iz(kInt8, {}, 0), oz(kInt8, {}, 0);
+    PitchedBuffer<float>  bias(kFloat32, { 14 }, 0), is(kFloat32, {}, 0), ws(kFloat32, { 14 }, 0), os(kFloat32, {}, 0);
+    PitchedBuffer<_spe_fp16_> bs(kFloat16, { 14 }, 0), sc(kFloat16, { 14 }, 0);
+    is.Set(0, .5f);
+    os.Set(0, 1);
+    iz.Set(0, -2);
+    oz.Set(0, 1);
+    for (int64_t i = 0; i < w.Count(); ++i) {
+        w.Set(i, int8_t(i / 6 + 1));
+    }
+    for (int64_t i = 0; i < 14; ++i) {
+        bias.Set(i, float(i));
+        ws.Set(i, float(i + 1));
+        bs.Set(i, _spe_fp16_(-99.f));
+        sc.Set(i, _spe_fp16_(-99.f));
+    }
+    auto item = WireItem(node, { &w.view, &bias.view, &is.view, &ws.view, &os.view, &iz.view, &oz.view },
+                         { &bs.view, &sc.view });
+    item->KernelDispatch(NativeOptions(3));
+    auto verify = [&](bool all) {
+        for (int64_t i = 0; i < 14; ++i) {
+            const bool  owned = all || (i >= 6 && i < 10);
+            const auto  block = (i / 7) * 3 + (i % 7) / 3;
+            const float scale = .5f * (i + 1);
+            EXPECT_EQ(float(sc.Get(i)), owned ? scale : -99.f) << i;
+            EXPECT_EQ(float(bs.Get(i)), owned ? 4 * (block + 1) * scale + i + 1 : -99.f) << i;
+        }
+    };
+    RunOnlyWorker(*item, 3, 1);
+    verify(false);
+    item->Predict(0, 3, nullptr);
+    verify(true);
+    bs.ExpectPadding();
+    sc.ExpectPadding();
+}
+
 TEST(DefaultQdqCapability, AdmitsHalfStorageOnlyForImplementedDefaultPairsAndPrecision) {
     for (const bool quantize : { false, true }) {
         for (const auto integer : { core::dtype::kInt8, core::dtype::kUInt8, core::dtype::kInt32 }) {

@@ -7,8 +7,8 @@
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl::detail {
-// Metadata only: immutable scale/zero-point tensors belong to the caller's
-// persistent plan and are supplied through the current invocation bindings.
+// Metadata only: the caller owns scale/zero-point tensors and binds them for
+// each invocation. Immutable encodings are also available at initialization.
 class QuantizationEncoding {
   public:
     QuantizationEncoding(const OperatorItem &                 item,
@@ -20,7 +20,8 @@ class QuantizationEncoding {
         kind_(kind),
         arch_(options.arch),
         encoding_specs_(inputs),
-        integer_type_(integer_type) {
+        integer_type_(integer_type),
+        constant_encoding_(item.IsConstantInput(1) && (!item.HasInput(2) || item.IsConstantInput(2))) {
         if (item.OpType() != kind_) {
             SPINE_THROW_INVALID_ARGUMENT("incorrect Q/DQ operation for selected dispatch");
         }
@@ -31,7 +32,7 @@ class QuantizationEncoding {
         has_zero_   = item.HasInput(2);
         input_      = inputs[0];
         output_     = output;
-        if (!item.GetInput(1).data || (has_zero_ && !item.GetInput(2).data)) {
+        if (constant_encoding_ && (!item.GetInput(1).data || (has_zero_ && !item.GetInput(2).data))) {
             SPINE_THROW_INVALID_ARGUMENT("Q/DQ encoding is unbound at initialization");
         }
         Schedule(item, inputs, output, options);
@@ -137,6 +138,8 @@ class QuantizationEncoding {
 
     int64_t Workers() const { return workers_; }
 
+    bool HasConstantEncoding() const { return constant_encoding_; }
+
     int64_t Channel(int64_t pos) const { return channels_ == 1 ? 0 : (pos / inner_) % channels_; }
 
     PhysicalRowSchedule::Rectangle Segment(int64_t pos, int64_t end) const {
@@ -148,12 +151,15 @@ class QuantizationEncoding {
     void ValidateMetadata(const OperatorItem &                 item,
                           const std::vector<SpineTensorInfo> & inputs,
                           const SpineTensorInfo &              output) const {
-        if (inputs.size() < 2 || !item.HasInput(0) || !item.HasInput(1) || !item.IsConstantInput(1) ||
-            (item.HasInput(2) && !item.IsConstantInput(2)) ||
+        if (inputs.size() < 2 || !item.HasInput(0) || !item.HasInput(1) ||
             (inputs[1].dtype != core::dtype::kFloat32 && inputs[1].dtype != core::dtype::kFloat16) ||
             inputs[0].shape != output.shape || item.GetIntAttribute("block_size", 0) != 0) {
+            SPINE_THROW_INVALID_ARGUMENT("Default Q/DQ requires F32/F16 non-blocked encoding and matching shapes");
+        }
+        if (!constant_encoding_ && (kind_ != "pd_op.dequantize_linear" || inputs[1].dtype != core::dtype::kFloat32 ||
+                                    !inputs[1].shape.empty())) {
             SPINE_THROW_INVALID_ARGUMENT(
-                "Default Q/DQ requires immutable F32/F16 non-blocked encoding and matching shapes");
+                "Default runtime Q/DQ encoding requires DequantizeLinear with a scalar F32 scale");
         }
         for (size_t i = 3; i < inputs.size(); ++i) {
             if (item.HasInput(i)) {
@@ -173,6 +179,7 @@ class QuantizationEncoding {
     const uint64_t                     arch_;
     const std::vector<SpineTensorInfo> encoding_specs_;
     const DLDataType                   integer_type_;
+    const bool                         constant_encoding_;
     DLDataType                         scale_type_{ core::dtype::kFloat32 };
     SpineTensorInfo                    input_, output_;
     TensorLayout                       input_layout_, output_layout_;

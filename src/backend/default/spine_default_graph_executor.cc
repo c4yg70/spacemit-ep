@@ -451,10 +451,12 @@ void SpineDefaultGraphExecutor::CompileProgram() {
         SPINE_EXPECT(!attrs.count("activation") && !attrs.count("fused_activation"),
                      "Default source graph must leave activation fusion to the PIR frontend at {} ({})", node->Name(),
                      kind);
-        SPINE_EXPECT(
-            kind == "Gelu" || (kind == "SkipSimplifiedLayerNormalization" && node->OpDomain() == "com.microsoft") ||
-                node->OpDomain().empty() || node->OpDomain() == "ai.onnx" || node->OpDomain() == "com.ms.internal.nhwc",
-            "Default unsupported source domain {} at {}", node->OpDomain(), node->Name());
+        SPINE_EXPECT(kind == "Gelu" ||
+                         ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul") &&
+                          node->OpDomain() == framework::kMSDomain) ||
+                         node->OpDomain().empty() || node->OpDomain() == "ai.onnx" ||
+                         node->OpDomain() == "com.ms.internal.nhwc",
+                     "Default unsupported source domain {} at {}", node->OpDomain(), node->Name());
     }
     auto                                                  next = std::make_unique<Impl>();
     std::unordered_map<std::string, std::vector<uint8_t>> constants;

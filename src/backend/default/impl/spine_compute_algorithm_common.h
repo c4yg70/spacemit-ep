@@ -96,15 +96,15 @@ inline bool SameAlgorithmConfig(const ConvKernelConfig & a, const ConvKernelConf
            (runtime_padding || a.paddings == b.paddings);
 }
 
-// Stage2 constants have already been prepared by module_init. This descriptor
-// binds that public ABI directly; no scale or bias dequantization occurs in Run.
+// Binds epilogue values prepared by module_init or by earlier forward ops.
 class AlgorithmEpilogue {
   public:
     void Initialize(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     int64_t                              channels,
                     int64_t                              groups,
-                    int64_t                              nb) {
+                    int64_t                              nb,
+                    bool                                 runtime_dequant_parameters = false) {
         flags      = item.GetIntAttribute("epilogue");
         half_bias_ = (flags & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
         half_scale_ =
@@ -124,7 +124,9 @@ class AlgorithmEpilogue {
         specs                   = inputs;
         for (size_t i = 1; i < inputs.size(); ++i) {
             if (item.HasInput(i)) {
-                if (!item.IsConstantInput(i) && i != 2 && !(inplace_add && i == 9)) {
+                const bool runtime_quant_param =
+                    runtime_dequant_parameters && (i == scale_.slot || i == cols_sum_.slot);
+                if (!item.IsConstantInput(i) && i != 2 && !(inplace_add && i == 9) && !runtime_quant_param) {
                     SPINE_THROW_INVALID_ARGUMENT("native algorithm parameter {} must be prepared", i);
                 }
                 TensorBytes(inputs[i]);
@@ -193,9 +195,9 @@ class AlgorithmEpilogue {
             }
             const auto slot   = field.slot;
             const auto stride = Product(specs[slot].shape) == padded_channels ? group_channels : logical_group_channels;
-            spe_memcpy(dst + field.offset,
-                       static_cast<const uint8_t *>(detail::BufferData(inputs[slot])) + group * stride * field.bytes,
-                       logical_group_channels * field.bytes);
+            const auto * source = static_cast<const uint8_t *>(detail::BufferData(inputs[slot]));
+            SPINE_EXPECT(source, "missing prepared algorithm parameter {}", slot);
+            spe_memcpy(dst + field.offset, source + group * stride * field.bytes, logical_group_channels * field.bytes);
         };
         copy(bias_);
         copy(scale_);

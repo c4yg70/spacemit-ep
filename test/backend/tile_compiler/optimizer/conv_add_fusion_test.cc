@@ -99,7 +99,9 @@ cinn::tile_compiler::SpineGraphImportResult OptimizeResidual(ResidualGraph & sou
         cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget(), disable_hp);
     } else {
         cinn::tile_compiler::RunPassesFrontendCommon(imported);
-        cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), {}, disable_hp);
+        cinn::hlir::framework::TargetSpecializationOptions specialization_options;
+        specialization_options.disable_float16_epilogue = disable_hp;
+        cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), specialization_options);
     }
     return imported;
 }
@@ -188,6 +190,27 @@ TEST(OptimizerConvAddFusion, TileCompilerKeepsAnExecutableUnfusedGraph) {
     EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
     EXPECT_EQ(Find(imported, "pd_op.conv2d_im2col_mmt4d").size(), 1u);
     EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+}
+
+TEST(OptimizerConvAddFusion, TargetOptionsControlInplaceFusionAfterSharedFrontend) {
+    auto source = MakeResidualGraph();
+    for (const bool enable_inplace : { false, true }) {
+        SCOPED_TRACE(enable_inplace);
+        auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data);
+        cinn::tile_compiler::FrontendPassOptions frontend_options;
+        frontend_options.qdq_fusion.default_consumer = true;
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, frontend_options);
+        cinn::hlir::framework::TargetSpecializationOptions target_options;
+        target_options.enable_inplace_conv_add = enable_inplace;
+        target_options.default_consumer        = true;
+        cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), target_options);
+        auto * output = imported.outputs.front().defining_op();
+        ASSERT_NE(output, nullptr);
+        EXPECT_EQ(output->name(), enable_inplace ? "pd_op.conv2d_im2col_mmt4d_with_binary" : "pd_op.add");
+        EXPECT_EQ(Find(imported, "pd_op.conv2d_im2col_mmt4d").size(), enable_inplace ? 0u : 1u);
+        EXPECT_EQ(Find(imported, "pd_op.module_init").size(), 1u);
+        EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
+    }
 }
 
 TEST(OptimizerConvAddFusion, ExportedResidualPreventsDestructiveFusion) {

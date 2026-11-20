@@ -49,8 +49,9 @@ result prevents this rewrite. Output Q/DQ parameter mismatches are not absorbed.
 The shared integer MatMul binder requires the RHS integer value to be an
 initializer in `QuantizationContext`. It rejects runtime RHS candidates before
 weight validation, retaining DQ -> floating MatMul -> Q for TileCompiler.
-Default additionally runs a consumer-scoped runtime MatMul binder after the
-common semantic pipeline and before target specialization. It accepts signed
+Default enables `FrontendPassOptions::qdq_fusion.default_consumer`, which runs
+a consumer-scoped runtime MatMul binder in the common frontend's tail, after
+the second shape inference and before target specialization. It accepts signed
 INT8 payloads on both operands, F32 real-domain Q/DQ, and immutable scalar or
 `[1]` per-tensor F32 scales / INT8 zero points, including a nonzero RHS zero
 point. Output remains INT8. FP16 real-domain Q/DQ retains its explicit
@@ -272,6 +273,13 @@ are shared prerun results, not private dispatch padding allocations.
 For INT8 Conv1D/2D/3D or constant MatMul with `out_dtype=FLOAT16/FLOAT32`,
 frontend slots 7/8 are null and output encoding attributes are absent.
 
+Default's dynamic real-output MatMul keeps the same semantic slots, with
+runtime scalar LHS scale and zero point in slots 3/4. Specialization uses
+them in forward `pd_op.col_scale` and `pd_op.col_sum`. Their results fill
+slots 6/7 of the nine-operand `pd_op.matmul_mmt4d_constant`. Only the RHS
+packing and other immutable preparation are hoisted. The existing kernel
+epilogue consumes the combined scales and column correction.
+
 The shared frontend orders QDQ processing as `QdqLegalizePass` →
 `QdqPropagatePass` → `QdqFusionPass`. Propagation reaches a fixed point before
 binding compute precision: it transports DQ through encoding-preserving views,
@@ -280,6 +288,19 @@ Clip. Fusion then binds direct boundaries, including actual no-output-Q Conv,
 without looking through activation operations. Propagation therefore exposes
 Conv's output encoding before binding and preserves integer-output depthwise
 specialization. Neither propagation nor binding requires a fully static shape.
+
+`RunPassesFrontendCommon` takes value-only `FrontendPassOptions`. Its
+`qdq_fusion.enabled` flag controls the structural binder and both tail binders,
+not composite matching or separately scheduled quantization passes. The
+optional tail follows the second inference: `default_qdq_propagation` enables
+Max transport, `qdq_fusion.default_consumer` enables Default's extended
+predicate, and `qdq_fusion.dynamic_matmul` independently enables dynamic
+real-output MatMul. Active propagation/fusion is followed by shared binding
+when enabled, then DCE; disabling fusion still permits requested propagation
+and leaves its new DQ/Q boundaries explicit. Defaults retain the shared
+consumer and both inference calls. TileCompiler production sets
+`infer_shapes=false` and infers later after input binding; Default enables
+both consumer fusion extensions and Max propagation.
 
 The shared QDQ pass binds `DQ(feature), DQ(weight) -> Conv` only when there is no direct
 output-Q consumer. Precision stays `int8`; the real result is FP32 by default
@@ -585,9 +606,16 @@ this is not a storage or alias declaration. See
 
 ## Constant preparation and the stopping point
 
-`RunPassesTargetSpecialization(imported, option)` is the production driver's pre-grouping entry. It runs target-dependent row normalization, specialization, epilogue fusion, CSE, initializer
-copy, and preparation hoist, then checks SSA dominance, init yield types/arity,
-and external graph outputs. The full lowering driver calls it before grouping.
+`RunPassesTargetSpecialization(imported, target, options)` is the shared
+pre-grouping entry. `TargetSpecializationOptions` carries dump prefix, HP
+epilogue policy, inplace ConvAdd enablement, and the Default consumer flag.
+The TileCompilerOption overload only adapts those arguments. The shared order
+is target-dependent row normalization, specialization, epilogue fusion,
+optional inplace ConvAdd, DCE, CSE, initializer copy, and preparation hoist,
+then SSA dominance, init yield types/arity, and external-output checks.
+The dump follows these checks. Default enables inplace ConvAdd and its consumer
+capabilities; TileCompiler leaves both disabled. The full lowering driver
+calls the adapter before grouping.
 
 Hoist recognizes a bounded pure set (pack, copy, cast, `pd_op.assign_value`, col_sum,
 and ordinary add/subtract/multiply/divide). Every non-null operand must be in

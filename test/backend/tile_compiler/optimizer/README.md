@@ -22,10 +22,13 @@ through `SpineGraph::TopoSort`.
 
 | Contract | Evidence required |
 |---|---|
+| Frontend pass options | `pass_options_test.cc` checks shared/default/dynamic QDQ controls, disabled post-transport binding, and deferred inference using live SSA values and caller outputs. |
+| Target specialization options | ConvAdd tests hold the frontend fixed while toggling destructive fusion, and retain the existing consumer/HP boundary cases. |
 | ConvAdd feature-read motion | The original Conv reads before the residual overwrite; fusion cannot move that read past the write. Named outputs identify which Add remains separate. |
 | ConvAdd residual views | A real consumer reads the old view after Add; an early view alone is insufficient to prohibit overwriting. |
 | CSE and writable residuals | The fused residual and an equal-valued observer retain distinct storage roots derived from the same source. Insertion-order variants of the same DAG add no coverage. |
 | CSE and rewritten outputs | A protected canonical result absorbs a duplicate; a later protected duplicate stays live. Check operation counts and output/consumer identities for both schedules. |
+| CSE and attribute maps | Equal maps with different insertion/rehash histories merge and reconnect each result by index; same-shape operations with different attribute values remain distinct. |
 | SE idempotence | Confirm the first pass produced quantized SE and folded half weights before comparing the second run's IR, constants, initializers and outputs. |
 | Quantized reductions | Check axis, keepdim, output shape/dtype and explicit QDQ/requantization boundaries after the real pipeline. The separate encoded-builder smoke case is redundant with these checks. |
 | Runtime MatMul extents | Import and specialize source MatMul graphs with zero and symbolic broadcast dimensions; inspect the actual algorithm output and its input bindings. |

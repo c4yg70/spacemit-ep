@@ -327,6 +327,19 @@ target_compile_definitions(${SPINE_KERNEL_EXT_QUANTIZATION_TEST}
 target_link_libraries(${SPINE_KERNEL_EXT_QUANTIZATION_TEST}
                       PRIVATE ${SPINE_RUNTIME_TARGET})
 
+set(SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST
+    spacemit_spekernel_ext_column_preparation_rvv_unit_test)
+add_executable(${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
+               spe_column_preparation_rvv_test.cc)
+target_include_directories(${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
+                        PRIVATE cxx_std_17)
+target_link_libraries(${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
+                      PRIVATE spacemit_core GTest::gtest_main)
+add_test(NAME ${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
+         COMMAND ${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST})
+
 set(SPINE_KERNEL_EXT_QUANTIZED_DW_RVV_TEST
     spacemit_spekernel_ext_quantized_dw_rvv_unit_test)
 add_executable(${SPINE_KERNEL_EXT_QUANTIZED_DW_RVV_TEST}
@@ -485,6 +498,7 @@ add_executable(
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_avg_nc.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_max_nc.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_col_scale.cc
+  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum_colscale_hp.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_avg_quantize_nc.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_kernel_ext_conv2d_dw_nc.cc
@@ -525,6 +539,7 @@ target_link_libraries(
 add_custom_target(
   spacemit_spekernel_ext_unit_test
   DEPENDS ${SPINE_KERNEL_EXT_QUANTIZED_DW_RVV_TEST}
+          ${SPINE_KERNEL_EXT_COLUMN_PREPARATION_RVV_TEST}
           ${SPINE_KERNEL_EXT_RVV_COPY_TEST}
           ${SPINE_KERNEL_EXT_RVV_MV_TEST}
           ${SPINE_KERNEL_EXT_REDUCE_AVG_NC_RVV_TEST}

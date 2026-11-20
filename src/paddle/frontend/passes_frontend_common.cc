@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
@@ -40,7 +41,8 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
                                 const std::vector<::pir::Value> & graph_outputs,
                                 ::pir::QuantizationContext *      constants,
                                 std::vector<::pir::Value> *       initializers,
-                                const std::vector<::pir::Value> * graph_inputs) {
+                                const std::vector<::pir::Value> * graph_inputs,
+                                const QdqFusionOptions &         options) {
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
 
@@ -85,7 +87,9 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     // pm.AddPass(with_outputs(pir::CreateYoloDecodeTransposeEliminationPass()));
     pm.AddPass(with_outputs(pir::CreateQdqLegalizePass()));
     pm.AddPass(with_outputs(pir::CreateQdqPropagatePass()));
-    pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
+    if (options.enabled) {
+        pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
+    }
     pm.AddPass(with_outputs(pir::CreateConstantFoldingPass()));
     pm.AddPass(with_outputs(pir::CreateRemoveRedundantTransposePass()));
     pm.AddPass(with_outputs(pir::CreateMatmulTransposeFoldPass()));
@@ -124,15 +128,52 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
                              const std::vector<::pir::Value> & graph_outputs,
                              ::pir::QuantizationContext *      constants,
                              std::vector<::pir::Value> *       initializers,
-                             const std::vector<::pir::Value> * graph_inputs) {
-    RunPassesInferShape(program);
-    RunPassesFrontendStructure(program, graph_outputs, constants, initializers, graph_inputs);
-    RunPassesInferShape(program);
+                             const std::vector<::pir::Value> * graph_inputs,
+                             const FrontendPassOptions &      options) {
+    if (options.infer_shapes) RunPassesInferShape(program);
+    RunPassesFrontendStructure(program, graph_outputs, constants, initializers, graph_inputs, options.qdq_fusion);
+    if (options.infer_shapes) RunPassesInferShape(program);
+
+    const bool consumer_fusion = options.qdq_fusion.enabled &&
+                                 (options.qdq_fusion.default_consumer || options.qdq_fusion.dynamic_matmul);
+    if (!options.default_qdq_propagation && !consumer_fusion) return;
+
+    // Keep consumer extensions after the second inference: moving them into
+    // the structural binder changes Default's canonicalization order.
+    ::pir::PassManager pm(program->module_op().ir_context());
+    auto with_outputs = [&](std::unique_ptr<::pir::Pass> pass) {
+        pass->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
+                                                     const_cast<std::vector<::pir::Value> *>(&graph_outputs));
+        if (constants) pass->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, constants);
+        if (initializers) pass->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
+        return pass;
+    };
+    if (options.default_qdq_propagation) {
+        pm.AddPass(with_outputs(pir::CreateQdqPropagatePass(/*default_consumer=*/true)));
+    }
+    if (consumer_fusion) {
+        // A nonempty rejecting predicate keeps dynamic-only binding scoped;
+        // an empty predicate would select the ordinary binder instead.
+        auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
+                           const ::pir::Operation * compute, const ::pir::Operation * q) {
+            return default_consumer && constants &&
+                   (pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
+                    (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
+                    pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||
+                    pir::SupportsDefaultPointwiseQdq(compute, q, *constants));
+        };
+        pm.AddPass(with_outputs(pir::CreateQdqFusionPass(std::move(accepts), options.qdq_fusion.dynamic_matmul)));
+    }
+    // Max transport may expose a different output encoding; the ordinary
+    // binder folds that DQ/Q to requantize without widening its compute set.
+    if (options.qdq_fusion.enabled) pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
+    pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+    pm.Run(program);
 }
 
-void RunPassesFrontendCommon(SpineGraphImportResult & imported) {
+void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {
     RunPassesFrontendCommon(imported.program.get(), imported.outputs, &imported.quantization_context,
-                            &imported.initializers, &imported.inputs);
+                            &imported.initializers, &imported.inputs, options);
 }
 
 }  // namespace tile_compiler

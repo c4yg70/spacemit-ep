@@ -52,6 +52,9 @@ bool ConstantInput(const framework::SpineNode & node, size_t index, const framew
 }  // namespace
 
 bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.OpType() == "DynamicQuantizeMatMul") {
+        return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);
+    }
     if (node.OpType() != "Gelu" &&
         !(node.OpType() == "SkipSimplifiedLayerNormalization" && node.OpDomain() == "com.microsoft") &&
         !node.OpDomain().empty() && node.OpDomain() != "ai.onnx" && node.OpDomain() != "com.ms.internal.nhwc") {

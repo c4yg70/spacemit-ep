@@ -362,9 +362,9 @@ Explicit PIR layout operations handle semantic data movement.
 
 ## Default dynamic quantization consumer
 
-Default DynamicQuantizeLinear reuses the F32-to-I8/U8 `spe_quantize_2d` instances
-with invocation-dependent scalar encodings produced by its separate min/max
-phase. Input and output row pitches remain independent bytes, and each worker
+Default DynamicQuantizeLinear uses the F32 division overload of `spe_quantize_2d`
+for F32/F16 inputs and I8/U8 outputs. Its separate min/max phase produces the
+scalar encodings for each invocation. Input and output row pitches remain independent bytes, and each worker
 owns disjoint physical spans. The three outputs and synchronization belong to
 the operator; this kernel ABI and its instance inventory are unchanged.
 Finite input and a finite positive F32 scale with finite reciprocal are the

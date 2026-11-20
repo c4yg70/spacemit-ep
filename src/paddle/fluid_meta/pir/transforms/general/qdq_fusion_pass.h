@@ -18,7 +18,7 @@ struct QuantizationContext;
 class Block;
 
 // Validate target support from the real compute and its output QuantizeLinear.
-// Null output denotes a real-output Conv candidate. Otherwise the latter
+// Null output denotes a real-output candidate. Otherwise the latter
 // describes the proposed output dtype/encoding; input DQs remain
 // available through compute operands. Called before any candidate mutation.
 using QdqFusionPredicate = std::function<bool(const ::pir::Operation *, const ::pir::Operation *)>;
@@ -80,16 +80,17 @@ bool TryFuseQdq(::pir::Operation *          q,
 /// explicit scale/zero-point operands, preserving output quantization.
 class QdqFusionPass : public ::pir::Pass {
   public:
-    explicit QdqFusionPass(QdqFusionPredicate accepts_quantized = {});
+    explicit QdqFusionPass(QdqFusionPredicate accepts_quantized = {}, bool dynamic_matmul = false);
 
   protected:
     void Run(::pir::Operation * op) override;
 
   private:
     QdqFusionPredicate accepts_quantized_;
+    bool dynamic_matmul_;
 };
 
-std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized = {});
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized = {}, bool dynamic_matmul = false);
 
 /// Align Concat inputs to its output encoding and Split outputs to its input
 /// encoding using explicit QDQ conversions before ordinary QDQ fusion.

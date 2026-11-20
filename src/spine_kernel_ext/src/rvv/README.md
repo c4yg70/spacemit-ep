@@ -6,6 +6,18 @@ supported K1/K3 instruction-cache size/ways; see the runtime packaging contract
 in [INDEX.md](../../../../doc/okf-helper/references/INDEX.md). This does not
 guarantee physical cache coloring or fix extension function addresses.
 
+- `spe_colsum<int8_t,int32_t>` reduces contiguous channel strips across packed
+  K blocks and uses the scalar checked path when the correction may exceed i32.
+  With zero activation zero point, it fills active output columns with zeros.
+- `spe_col_scale<float,float>` applies f32 multiplication and division to
+  contiguous channel vectors. Broadcast inputs compute the combined scale once
+  before filling the output with vector stores.
+
+- `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` uses packed column reductions
+  and separate F32 operations before narrowing bias and scale to FP16.
+  The output vectors omit each group's channel padding. Geometries that may
+  exceed the I32 correction limit use the scalar checked path.
+
 - `spe_gather<element_bytes, Index>`: eight opaque 1/2/4/8-byte and INT32/INT64
   instances. The count loop copies one contiguous stripe when the index is
   invariant and data/output steps are both one; otherwise it copies one element

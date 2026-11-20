@@ -65,7 +65,10 @@ void ValidateNativeOperations(const ::pir::Block & block) {
 }  // namespace
 
 void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const TileCompilerOption & option) {
-    RunPassesTargetSpecialization(imported, option.target, option.dump_ir_prefix, option.disable_float16_epilogue);
+    TargetSpecializationOptions options;
+    options.dump_ir_prefix = option.dump_ir_prefix;
+    options.disable_float16_epilogue = option.disable_float16_epilogue;
+    RunPassesTargetSpecialization(imported, option.target, options);
 }
 
 TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphImportResult & imported,

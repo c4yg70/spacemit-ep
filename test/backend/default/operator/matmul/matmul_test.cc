@@ -1,11 +1,89 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
+#include "spe_kernel_data_types.h"
 
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
 namespace {
+TEST(OperatorDynamicQuantizeMatMul, RefreshesActivationEncodingAndAppliesWeightScaleAndBias) {
+    using namespace core::dtype;
+    GraphBuilder builder("dynamic_quantize_matmul");
+    TensorMap    initializers;
+    builder.AddInput("a", { 2, 2 }, kFloat32);
+    builder.AddOutput("y", { 2, 3 }, kFloat32);
+    AddInitializer(builder, initializers, "b", kInt8, { 2, 3 }, { 2, 4, 8, 4, 6, 2 });
+    AddInitializer(builder, initializers, "scale", kFloat32, { 3 }, { .5, .25, .125 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 3 }, { 1, -2, 3 });
+    auto & node     = builder.AddNode("dq_matmul", "DynamicQuantizeMatMul", { "a", "b", "scale", "", "bias" }, { "y" });
+    node.OpDomain() = "com.microsoft";
+    node.SetSinceVersion(1);
+
+    const TensorMap first{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { 0, .25, 1.75, 255 }) }
+    };
+    const TensorMap second{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { -64, -.125, 1.125, 63.5 }) }
+    };
+    const TensorMap zero_point_tie{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { -0.50000006f, 254.5, .25, 1.25 }) }
+    };
+    const TensorMap division_tie{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { 0, 0.00058823527f, .1f, 0 }) }
+    };
+    // Reconstruction rounds the inner values. The signed encodings change from
+    // scale=1, zp=-128 to scale=0.5, zp=0 without a shape change.
+    const auto outputs = RunGraphSequence(builder.Build(), { first, second, zero_point_tie, division_tie },
+                                          initializers, 3, "matmul_mmt4d_constant_int8");
+    ASSERT_EQ(outputs.size(), 4u);
+    ExpectTensorNear(outputs[0].at("y"), kFloat32, { 2, 3 }, { 1, -2, 3, 513, 382.5, 68.75 }, 0);
+    ExpectTensorNear(outputs[1].at("y"), kFloat32, { 2, 3 }, { -63, -66, -61, 129, 94.25, 19.875 }, 0);
+    // Round the unsigned zero point before translating to signed. Rounding
+    // after subtracting 128 can lose the last bit and clip the minimum to zero.
+    ExpectTensorNear(outputs[2].at("y"), kFloat32, { 2, 3 }, { 508, 378, 65.5, 3, -.5, 3.25 }, 0);
+    // FP32 division gives 1.5 (round to 2), while reciprocal multiplication
+    // gives a value just below 1.5.
+    const float step = .1f / 255;
+    ExpectTensorNear(outputs[3].at("y"), kFloat32, { 2, 3 },
+                     { 1 + 4 * step, -2 + 3 * step, 3 + .5 * step, 1.1, -1.9, 3.1 }, 1e-6);
+}
+
+TEST(OperatorDynamicQuantizeMatMul, ConvertsF32EpilogueToFp16WithRuntimeEncoding) {
+    using namespace core::dtype;
+    GraphBuilder builder("dynamic_matmul_fp16_output");
+    TensorMap    initializers;
+    builder.AddInput("a", { 2, 2 }, kFloat32);
+    builder.AddTensor("real", { 2, 3 }, kFloat32);
+    builder.AddOutput("y", { 2, 3 }, kFloat16);
+    AddInitializer(builder, initializers, "b", kInt8, { 2, 3 }, { 2, 4, 8, 4, 6, 2 });
+    AddInitializer(builder, initializers, "scale", kFloat32, { 3 }, { .5, .25, .125 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 3 }, { 1.0003, -2.0005, 3.0006 });
+    auto & node     = builder.AddNode("matmul", "DynamicQuantizeMatMul", { "a", "b", "scale", "", "bias" }, { "real" });
+    node.OpDomain() = "com.microsoft";
+    node.SetSinceVersion(1);
+    builder.AddNode("cast", "Cast", { "real" }, { "y" }).AddAttribute("to", 10);
+    const TensorMap first{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { 0, .25, 1.75, 255 }) }
+    };
+    const TensorMap second{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { -64, -.125, 1.125, 63.5 }) }
+    };
+    const auto outputs =
+        RunGraphSequence(builder.Build(), { first, second }, initializers, 3, "matmul_mmt4d_constant_int8");
+    ASSERT_EQ(outputs.size(), 2u);
+    const auto half = [](std::vector<double> values) {
+        for (auto & value : values) {
+            value = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(value)));
+        }
+        return values;
+    };
+    ExpectTensorNear(outputs[0].at("y"), kFloat16, { 2, 3 },
+                     half({ 1.0003, -2.0005, 3.0006, 513.0003, 382.4995, 68.7506 }), 0);
+    ExpectTensorNear(outputs[1].at("y"), kFloat16, { 2, 3 },
+                     half({ -62.9997, -66.0005, -60.9994, 129.0003, 94.2495, 19.8756 }), 0);
+}
+
 struct RuntimeMatmulCase {
     Precision   precision;
     std::string name;
