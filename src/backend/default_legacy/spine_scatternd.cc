@@ -19,10 +19,10 @@ void SpineScatterNDOperator::ValidateShapes(const SpineDims & data_shape,
     SPINE_EXPECT(!indices_shape.empty(), "ScatterND {} indices shape must not be empty", this->GetNode()->Name());
 
     const auto k = static_cast<size_t>(indices_shape.back());
+    // k is size_t, so a `k >= 0` check below this line would always pass. The
+    // <= check is the one that can fail.
     SPINE_EXPECT(k <= data_shape.size(), "ScatterND {} indices last dimension {} must be <= data rank {}",
                  this->GetNode()->Name(), k, data_shape.size());
-    SPINE_EXPECT(k >= 0, "ScatterND {} indices last dimension must be non-negative, got {}", this->GetNode()->Name(),
-                 k);
 
     const size_t expected_updates_rank = indices_shape.size() - 1 + data_shape.size() - k;
     SPINE_EXPECT(updates_shape.size() == expected_updates_rank,

@@ -37,7 +37,11 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
     auto       output_type       = internal_output->tensor_info.dtype;
     auto       quant_output_type = output_tensor_pkg.tensor->tensor_info.dtype;
     auto       axis              = softmax_operator->Axis();
-    auto       format_axis       = axis < 0 ? axis + output_dims.size() : axis;
+    // Keep this signed. `axis + output_dims.size()` promotes the whole
+    // conditional to size_t, which turns a negative axis into a huge unsigned
+    // value: the `format_axis >= 0` check below would then be dead code and
+    // format_axis would index out of range at the two uses that follow.
+    int64_t    format_axis       = axis < 0 ? axis + static_cast<int64_t>(output_dims.size()) : axis;
     auto       input_type        = input_tensor_pkg.tensor->tensor_info.dtype;
     const bool logarithmic       = operator_impl->GetNode()->OpType() == "LogSoftmax";
 

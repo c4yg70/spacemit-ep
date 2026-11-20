@@ -24,11 +24,11 @@ template <bool with_skip> class SpineLayerNormOperator : public SpineOperator {
 
     void KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) override;
 
-    const int64_t Axis() const { return axis_; }
+    int64_t Axis() const { return axis_; }
 
-    const bool Simlified() const { return simplified_; }
+    bool Simlified() const { return simplified_; }
 
-    const float Epsilon() const { return epsilon_; }
+    float Epsilon() const { return epsilon_; }
 
   private:
     bool simplified_{ false };

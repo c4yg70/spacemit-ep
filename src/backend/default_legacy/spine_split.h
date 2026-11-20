@@ -24,7 +24,7 @@ class SpineSplitOperator : public SpineOperator {
 
     void KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) override;
 
-    const int64_t Axis() { return axis_; }
+    int64_t Axis() { return axis_; }
 
   private:
     int64_t axis_{ -1 };
