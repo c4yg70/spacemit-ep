@@ -1,7 +1,7 @@
 # Tile-Compiler TCM Budget 闭环与全局 Fusion 调度
 
 > 本文档冻结 tile-compiler 的「TCM 预算 → loop schedule → fusion 分区」三者的关系，作为落码依据。
-> 它回应三条架构要求（huangjinghui）：
+> 它回应三条架构要求：
 > 1. loop schedule / group cluster 分析时**已经定好 TCM 使用 budget，后续 lowering 不允许溢出**；
 > 2. lifetime 复用与 budget 分析必须**消费 loop schedule 的结论**，是**迭代式循环优化**，不是一次性 pass；
 > 3. op1 融合 op2 会**改变整个调度策略**，融合更多 vs 不融合要**全局比较代价**，不能逐 op 贪心。
