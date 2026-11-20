@@ -146,7 +146,7 @@ Every marker must name either a concrete follow-up or an owner:
 // TODO 用移位代替
 
 // GOOD - an owner to ask (upstream attribution is legitimate).
-// TODO(zhangyunfei) Replace std::vector with a more efficient container
+// TODO(kernel-maintainers) Replace std::vector with a more efficient container
 ```
 
 Do not add a marker whose body restates the problem without naming a fix

@@ -22,7 +22,7 @@ agent/<type>/<topic>
 ```
 
 - Agent 开发的分支必须使用 `agent/` 前缀，包括开发者委托 Agent 完成的工作。
-- 个人开发分支使用姓名完整拼音作为前缀，全小写、无声调，例如 `huangjinghui/`。
+- 个人开发分支使用姓名完整拼音作为前缀，全小写、无声调。
 - `type` 只能取下表中的小写枚举值。
 - `topic` 使用小写英文单词和数字，以单个 `-` 分隔；不使用空格、下划线或中文。
 - 需要关联 Issue 时，可以在主题前添加编号，例如 `agent/fix/123-library-loading`。
@@ -47,8 +47,8 @@ agent/<type>/<topic>
 ```text
 agent/refactor/frontend-layout
 agent/perf/reduce-buffer-allocation
-huangjinghui/fix/conv-padding
-huangjinghui/docs/contributing-guide
+<user_name>/fix/conv-padding
+<user_name>/docs/contributing-guide
 ```
 
 ## MR 标题
@@ -90,7 +90,7 @@ huangjinghui/docs/contributing-guide
 | 分支 | MR 标题 |
 |------|---------|
 | `agent/refactor/frontend-layout` | `[FRAMEWORK] Isolate ONNX Runtime integration` |
-| `huangjinghui/fix/conv-padding` | `[OPERATOR] Fix asymmetric convolution padding` |
+| `<user_name>/fix/conv-padding` | `[OPERATOR] Fix asymmetric convolution padding` |
 | `agent/ci/validate-mr-title` | `[CI] Validate merge request titles` |
 | `agent/docs/contribution-guidelines` | `[DOCS] Add contribution guidelines and editor settings` |
 

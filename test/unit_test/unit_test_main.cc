@@ -2,10 +2,8 @@
  * File: spacemit-ep/test/unit_test/test_main.cc
  * Project:
  * Created Date: 2023/11/03/23 15:49:49
- * Author: huangjinghui
  * -----
  * Last Modified: 2023/11/03/23 15:49:49
- * Modified By: huangjinghui
  * -----
  * Copyright (c) 2023 SpacemiT. All rights reserved.
  */
