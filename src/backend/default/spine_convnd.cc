@@ -182,7 +182,7 @@ class ColSumItem final : public OperatorItem {
     std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
                                                     const std::vector<SpineTensorInfo> &,
                                                     const NativeKernelOptions &) override {
-        return CreatePreparationDispatch("pd_op.col_sum");
+        return CreateColSumDispatch();
     }
 };
 
@@ -194,21 +194,10 @@ class ColScaleItem final : public OperatorItem {
     std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
                                                     const std::vector<SpineTensorInfo> &,
                                                     const NativeKernelOptions &) override {
-        return CreatePreparationDispatch("pd_op.col_scale");
+        return CreateColScaleDispatch();
     }
 };
 
-class ColsumColscaleHpItem final : public OperatorItem {
-  public:
-    using OperatorItem::OperatorItem;
-
-  protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationDispatch("pd_op.colsum_colscale_hp");
-    }
-};
 }  // namespace
 
 std::unique_ptr<OperatorItem> CreateConv1DIm2colMmt4dItem(void * handle, IRHandleType type) {
@@ -271,9 +260,6 @@ std::unique_ptr<OperatorItem> CreateColScaleItem(void * handle, IRHandleType typ
     return std::make_unique<ColScaleItem>(handle, type);
 }
 
-std::unique_ptr<OperatorItem> CreateColsumColscaleHpItem(void * handle, IRHandleType type) {
-    return std::make_unique<ColsumColscaleHpItem>(handle, type);
-}
 }  // namespace spacemit::operator_impl
 
 namespace spacemit::operator_impl {

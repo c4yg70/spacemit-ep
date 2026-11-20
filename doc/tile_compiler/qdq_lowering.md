@@ -654,16 +654,49 @@ its explicit real-domain boundaries in every dimension.
 
 `pd_op.dynamic_quantize_linear` is a three-result runtime operation: Y has X's
 shape and U8 (standard) or explicit project I8 storage; scale and zero point
-are logical scalars with F32 and Y's dtype. It is not a constant QDQ encoding
-and is not absorbed into existing fixed-parameter Q/DQ fusion.
+are logical scalars with F32 and Y's dtype. The Default DQ dispatch accepts
+a runtime F32 scalar scale and a matching scalar zero point. It reads the
+encoding during execution after the producer has run. Fixed-parameter QDQ
+fusion still requires immutable encodings.
+
+PIR import uses this boundary for the left operand of
+`com.microsoft::DynamicQuantizeMatMul`. It uses the signed affine range
+`[-128, 127]`, preserves each input weight's integer dtype on the right DQ,
+and feeds the two decoded operands into floating-point MatMul with optional
+column bias. Floating dequantization and MatMul may round differently from
+scaling an integer accumulator.
+
+The common frontend's `qdq_fusion.dynamic_matmul` option, enabled by Default,
+lets its consumer-tail binder accept this pair of DQs as a real-output INT8
+MatMul when the RHS is an immutable, symmetric I8 matrix with F32 scalar or
+column scales and safe INT32 accumulation and combined scale ranges.
+Specialization hoists packed I8 weights into module initialization. Forward
+`ColScale` and `ColSum` compute `lhs_scale * rhs_scale` and
+`-lhs_zp * sum(rhs)` from each invocation's LHS encoding. They feed the
+existing scale and column-correction operands of DEQUANT with real FP32 bias.
+DEQUANT computes in FP32 and stores either FP32 or a single FP16 conversion.
+Default can fold a sole FP16 Cast when the FP32 MatMul value is internal to
+the graph. A shared or externally visible FP32 result keeps its original type.
+Explicit FP16 DQ inputs retain their input-side rounding before MatMul.
+Default partitions runtime ColSum by complete NC blocks and ColScale by
+contiguous output columns. Each worker writes a disjoint slice, and the
+executor synchronizes before the consumer runs. ColsumColscaleHp also has a
+Default dispatch that partitions complete NC blocks and writes logical channel
+slices without per-group tail padding. The three operations support single-
+worker preparation and select RVV when the target provides it.
+Both packed K tails can be zero because the symmetric packed RHS is zero-padded. Shared DQ
+results remain live for their other consumers. Ineligible encodings keep the
+floating matrix path.
 
 Default workers reduce disjoint contiguous physical input runs into externally
 planned summary slots. Existing Spert synchronization precedes the worker-zero
 include-zero min/max merge and scalar encoding writes, then a second sync
 precedes disjoint 2D quantization. Empty worker chunks participate in both
 barriers. One-worker prerun requires no Context or TCM. Scale is range/255,
-with scale=1 for an all-zero range; zero point and output codes use RNE and
-saturation. Finite, nonempty input yielding a representable positive F32 scale
+with scale=1 for an all-zero range. The zero point is rounded in the U8 range
+before rebasing an I8 encoding by -128. The quantization kernel divides in F32,
+rounds to nearest even, adds the zero point and saturates. Finite, nonempty
+input yielding a representable positive F32 scale
 and reciprocal is a precondition. Detected nonfinite extrema or invalid
 encoding fail uniformly after synchronization; arbitrary NaN/Inf inputs are
 outside the contract, with neither execution nor rejection guaranteed.

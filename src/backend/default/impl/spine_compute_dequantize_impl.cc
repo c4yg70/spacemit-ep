@@ -29,7 +29,9 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
         if (!kernel_) {
             SPINE_THROW_INVALID_ARGUMENT("Dequantize kernel is unavailable");
         }
-        encoding_.ValidateScales(item, [](float) { return true; });
+        if (encoding_.HasConstantEncoding()) {
+            encoding_.ValidateScales(item, [](float) { return true; });
+        }
     }
 
     std::string_view Name() const override { return "dequantize"; }
@@ -57,10 +59,16 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
         }
         void * output = detail::BufferData(outputs[0]);
         encoding_.ValidateBindings(inputs, output, bindings_validated_);
+        const void * scales = detail::BufferData(inputs[1]);
+        if (!encoding_.HasConstantEncoding()) {
+            const float scale = encoding_.ReadScale(scales, 0);
+            SPINE_EXPECT(std::isfinite(scale) && scale > 0,
+                         "DequantizeLinear requires a finite positive runtime scale");
+        }
         for (int64_t pos = begin; pos < end;) {
             const int64_t channel    = encoding_.Channel(pos);
             const auto    rectangle  = encoding_.Segment(pos, end);
-            float         scale      = encoding_.ReadScale(detail::BufferData(inputs[1]), channel);
+            float         scale      = encoding_.ReadScale(scales, channel);
             const int32_t zero_point = encoding_.ReadZeroPoint(inputs, channel);
             kernel_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, output,
                     rectangle.output_offset, rectangle.output_pitch, rectangle.rows, rectangle.columns, scale,

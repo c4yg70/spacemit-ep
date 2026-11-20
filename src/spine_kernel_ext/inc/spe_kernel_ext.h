@@ -1680,6 +1680,41 @@ void spe_reduce_sum_quantize_nc(void *                         in,
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 namespace mlir::speir::spekernel_ext::rvv {
+
+// Same shapes, positioned pointers and element strides as the scalar kernels.
+template <typename in_type, typename out_type>
+void spe_col_scale(void *  in_scale,
+                   void *  weight_scale,
+                   void *  out_scale,
+                   void *  col_scale,
+                   int64_t channels,
+                   int64_t weight_scale_count);
+
+template <typename T, typename C = int32_t>
+void spe_colsum(void *                 in,
+                void *                 out,
+                std::array<int64_t, 5> in_shape,
+                int64_t                in_nc_stride,
+                int64_t                out_nc_stride,
+                int64_t                nb,
+                T                      zp);
+
+template <typename T, typename C>
+void spe_colsum_colscale_hp(void *                 weight,
+                            void *                 bias,
+                            void *                 in_scale,
+                            void *                 weight_scale,
+                            void *                 out_scale,
+                            void *                 hp_bias,
+                            void *                 hp_scale,
+                            std::array<int64_t, 5> shape,
+                            int64_t                in_nc_stride,
+                            int64_t                groups,
+                            int64_t                channels_per_group,
+                            int64_t                weight_scale_count,
+                            T                      in_zp,
+                            T                      out_zp);
+
 // Quantized v2 pooling has the same row-table contract as float pooling.
 // Geometry strides are elements; parameters describe scalar boundary encodings.
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>

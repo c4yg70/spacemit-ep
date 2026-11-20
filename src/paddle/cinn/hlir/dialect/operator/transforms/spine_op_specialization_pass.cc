@@ -751,10 +751,16 @@ class OpSpecializationPass : public ::pir::Pass {
         const bool dequant = result_dtype.isa<::pir::Float32Type>() || result_dtype.isa<::pir::Float16Type>();
         PADDLE_ENFORCE_EQ(!dequant || !hp_bias, true,
                           ::common::errors::InvalidArgument("real-output INT8 dense uses the FP32 dequant epilogue"));
-        const auto fs = read(3), fz = read(4), ws = read(5), wz = read(6);
+        const auto lhs_scale = op->operand_source(3);
+        const auto * scale_producer = lhs_scale ? lhs_scale.defining_op() : nullptr;
+        const bool dynamic_lhs = default_consumer_ && op->name() == "pd_op.matmul" && dequant &&
+            scale_producer && scale_producer->name() == "pd_op.dynamic_quantize_linear";
+        const auto fs = dynamic_lhs ? std::vector<double>{} : read(3);
+        const auto fz = dynamic_lhs ? std::vector<double>{} : read(4);
+        const auto ws = read(5), wz = read(6);
         const auto os = dequant ? std::vector<double>{1.0} : read(7);
         const auto oz = dequant ? std::vector<double>{0.0} : read(8);
-        PADDLE_ENFORCE_EQ(fs.size() == 1 && fz.size() == 1 && os.size() == 1 && oz.size() == 1, true,
+        PADDLE_ENFORCE_EQ((dynamic_lhs || (fs.size() == 1 && fz.size() == 1)) && os.size() == 1 && oz.size() == 1, true,
                           ::common::errors::InvalidArgument("feature and output quantization must be per-tensor"));
         PADDLE_ENFORCE_EQ(std::all_of(wz.begin(), wz.end(), [](double v) { return v == 0; }), true,
                           ::common::errors::InvalidArgument("int8 specialization requires zero weight zero-points"));
@@ -810,7 +816,7 @@ class OpSpecializationPass : public ::pir::Pass {
             sums[(i / stride) % channels] += static_cast<int64_t>(weights[i]);
         }
         for (const int64_t sum : sums) {
-            const int64_t correction = -static_cast<int64_t>(fz[0]) * sum;
+            const int64_t correction = dynamic_lhs ? 0 : -static_cast<int64_t>(fz[0]) * sum;
             PADDLE_ENFORCE_EQ(
                 sum >= INT32_MIN && sum <= INT32_MAX && correction >= INT32_MIN && correction <= INT32_MAX, true,
                 ::common::errors::InvalidArgument("weight sum or zero-point correction exceeds s32"));
@@ -821,8 +827,7 @@ class OpSpecializationPass : public ::pir::Pass {
         recipe.packed_weight  = packed_weight;
         recipe.bias           =
             prepared.bias;
-        recipe.feature_scale =
-                op->operand_source(3);
+        recipe.feature_scale = lhs_scale;
         recipe.weight_scale   = op->operand_source(5);
         recipe.output_scale   = denominator;
         recipe.feature_zero = op->operand_source(4);
@@ -836,8 +841,10 @@ class OpSpecializationPass : public ::pir::Pass {
         prepared.out_zp       = parameters.output_zero;
         PADDLE_ENFORCE_GT(input_channels, 0,
                           ::common::errors::InvalidArgument("int8 pad requires static input channels"));
+        // With symmetric zero-padded RHS weights, every LHS K-tail byte is
+        // multiplied by zero. A constant zero pad also works with a runtime zp.
         prepared.pad = ::paddle::dialect::BuildAssignValue(
-            builder, fz[0], { pad_elements }, ::pir::Int8Type::get(builder.ir_context()));
+            builder, dynamic_lhs ? 0.0 : fz[0], { pad_elements }, ::pir::Int8Type::get(builder.ir_context()));
         return prepared;
     }
 

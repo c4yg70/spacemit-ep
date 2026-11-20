@@ -33,7 +33,10 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             (quantized_ && config_.perm_inner)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
-        epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb);
+        const bool dequant = quantized_ &&
+                             (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
+                             (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
+        epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb, dequant);
         bytes_                        = core::DTypeBytes(inputs[0].dtype);
         const auto &             type = detail::PointwiseType(inputs[0].dtype);
         const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
@@ -77,6 +80,11 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         for (size_t i = 1; i < inputs.size(); ++i) {
             if (inputs[i].dtype != specs_[i].dtype || inputs[i].shape != specs_[i].shape) {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
+            }
+        }
+        for (const size_t slot : { 6, 7 }) {
+            if (slot < inputs.size() && item.HasInput(slot) && !item.IsConstantInput(slot)) {
+                SPINE_EXPECT(detail::Layout(inputs[slot]).Compact(), "runtime dequant parameters must be compact");
             }
         }
         config_ = next_config;

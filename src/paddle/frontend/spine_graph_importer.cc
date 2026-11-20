@@ -167,6 +167,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "InstanceNormalization",              "pd_op.instance_norm"           },
         // MatMul / Gemm / Conv
         { "MatMul",                             "pd_op.matmul"                  },
+        { "DynamicQuantizeMatMul",              "pd_op.matmul"                  },
         { "Gemm",                               "pd_op.matmul"                  },
         { "BatchGemm",                          "pd_op.matmul"                  },
         { "Conv",                               "pd_op.conv2d"                  },
@@ -571,7 +572,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     }
     // Matrix flags keep the same transA/transB names across SpineGraph and PIR.
     // Only their representation changes from integer attributes to booleans.
-    if (op_type == "MatMul" || op_type == "Gemm" || op_type == "BatchGemm") {
+    if (op_type == "MatMul" || op_type == "DynamicQuantizeMatMul" || op_type == "Gemm" || op_type == "BatchGemm") {
         for (const char * name : { "transA", "transB" }) {
             const auto it = attrs.find(name);
             bool flag = false;
@@ -963,6 +964,40 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         }
         // Geometry is immutable IR metadata, not a runtime scale/ROI buffer.
         operands.resize(1);
+    }
+
+    if (node.OpType() == "DynamicQuantizeMatMul") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveDynamicQuantizeMatMul(node),
+                     "SpineGraphImporter: unsupported DynamicQuantizeMatMul schema at {}", node.Name());
+        const auto lhs = operands[0];
+        const char * dynq_name = "pd_op.dynamic_quantize_linear";
+        const ::pir::AttributeMap dynq_attrs{
+            { "dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::INT8) }
+        };
+        const auto dynq_types = paddle::dialect::InferMetaForOp(dynq_name, { lhs }, dynq_attrs);
+        auto * dynq = ::pir::Operation::Create({ lhs }, dynq_attrs, dynq_types, ctx->GetRegisteredOpInfo(dynq_name));
+        block->push_back(dynq);
+        auto * lhs_dq = ::pir::Operation::Create(
+            { dynq->result(0), dynq->result(1), dynq->result(2) },
+            { { "quantize_type", ::pir::StrAttribute::get(ctx, "pertensor") } }, { lhs.type() },
+            ctx->GetRegisteredOpInfo("pd_op.dequantize_linear"));
+        block->push_back(lhs_dq);
+
+        ::spacemit::framework::SpineTensor weight(node.Name() + "_dequant_b_output");
+        weight.SetDim(node.Input(1).Dim());
+        weight.SetType(::spacemit::core::dtype::kFloat32);
+        ::spacemit::framework::SpineNode dequantize;
+        dequantize.Name()   = node.Name() + "_dequant_b";
+        dequantize.OpType() = "DequantizeLinear";
+        dequantize.AddAttribute("axis", -1);
+        dequantize.Inputs() = { node.Inputs()[1], node.Inputs()[2] };
+        if (node.InputCount() > 3) {
+            dequantize.Inputs().push_back(node.Inputs()[3]);
+        }
+        dequantize.Outputs().push_back(&weight);
+        auto *     rhs_dq = ConvertNode(dequantize, graph, block, ctx, value_map, imported, options);
+        const auto bias = operands.size() == 5 ? operands[4] : ::pir::Value{};
+        operands = { lhs_dq->result(0), rhs_dq->result(0), bias };
     }
 
     if (node.OpType() == "QuantizeLinear" || node.OpType() == "DequantizeLinear") {

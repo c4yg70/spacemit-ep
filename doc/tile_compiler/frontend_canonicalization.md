@@ -4,6 +4,19 @@ These passes run on generic PIR in `RunPassesFrontendCommon`, before
 algorithm specialization, grouping and bufferization. They use shape and
 arithmetic contracts, never model names, kernel block sizes or target geometry.
 
+The shared PIR importer expands `com.microsoft::DynamicQuantizeMatMul` v1 into
+INT8 `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` for the
+activation, and `pd_op.dequantize_linear` with the source integer dtype for the
+weight. Column encodings use the weight's last axis. The DQ importer
+materializes an omitted weight zero point, and the two decoded values and
+optional column bias feed floating-point `pd_op.matmul`. Default executes
+this form, and its QDQ pass can bind both input decodes to an INT8 MatMul for
+symmetric constant INT8 weights. Default supports `out_dtype=FLOAT32` and
+`out_dtype=FLOAT16`. The ONNX v1 composite produces FP32, and when its FP32
+result feeds only a Cast to FP16, Default can fold that Cast into the final
+store. Other consumers and graph outputs keep their FP32 value. TileCompiler
+does not lower the runtime dynamic quantization op.
+
 ## Reduction normalization and adjacent fusion
 
 ReduceMean/ReduceMax/ReduceSum normalize ONNX attribute axes and immutable
@@ -367,6 +380,8 @@ The shared reader validates the operation kind, dense result rank, entry types
 and enum range. Builder, inference and stage-entry checks use this contract.
 CSE compares these semantic attributes: distinct declarations or an absent
 declaration cannot be merged solely because input and dimensions match.
+CSE hashes attributes as unordered name/value pairs, so insertion or rehash
+order cannot prevent reuse. Operand and result-type order remains significant.
 Identity/constant folding retains declared reshapes as semantic boundaries.
 A reshape's existing `shape` attribute/operand remains the requested transform,
 including inferred or runtime dimensions; it is not a disposable result cache.
@@ -400,9 +415,9 @@ supports right-aligned batch broadcasting in its shared Build, symbolic and
 concrete shape inference. A known zero extent broadcast against one remains
 zero. Symbolic extents remain unresolved until runtime binding. Default consumes
 this representation directly for FP32/FP16 or F32-domain static INT8 QDQ with
-fixed per-tensor encodings. Its scoped QDQ pass runs after
-`RunPassesFrontendCommon` and before `RunPassesTargetSpecialization`, leaving
-TileCompiler's common binder unchanged. TileCompiler's runtime access mapping
+fixed per-tensor encodings. Its scoped QDQ pass runs in the optional consumer
+tail of `RunPassesFrontendCommon`, after the second shape inference and before
+`RunPassesTargetSpecialization`. TileCompiler leaves that tail disabled. TileCompiler's runtime access mapping
 and lowering explicitly require floating precision, equal operand/result rank
 and equal batch extents; the shared representation does not expand that
 consumer's broadcast/INT8 coverage.
@@ -805,14 +820,33 @@ graph must outlive its borrowed node pointers. Conv import distinguishes
 precedence over the channel-last default shared by both consumers. Logical scalar preservation
 remains an import option.
 
-`FrontendOptimizer::Optimize(imported, target)` delegates the entire
-`RunPassesFrontendCommon` pipeline and then
-`RunPassesTargetSpecialization(imported, target, ..., enable_inplace_conv_add=true, default_consumer=true)`. The Stage2 driver lives in
-`passes_target_specialization.cc`; the existing TileCompiler option overload delegates to
-it with both native-only choices disabled. There is one pass order and no Default capability callback restricting
-QDQ or composite fusion. Shared matchers still enforce their semantic and
-kernel encoding constraints. Operations outside those constraints keep their
-explicit representation rather than partially applying a rewrite.
+`FrontendOptimizer::Optimize(imported, target)` configures the value-only
+`FrontendPassOptions` and delegates all frontend pass assembly to
+`RunPassesFrontendCommon(imported, options)`. It enables
+`default_qdq_propagation`, `qdq_fusion.default_consumer`, and
+`qdq_fusion.dynamic_matmul`. The common driver retains shape inference →
+structure → shape inference, followed by Default Max propagation →
+consumer-scoped QDQ binding → shared QDQ cleanup → DCE. The Default predicate
+is built against the current invocation's constants inside the common driver;
+options never retain graph handles or callbacks. Shared matchers keep their
+semantic and kernel encoding constraints, and unsupported operations retain
+explicit boundaries.
+
+`QdqFusionOptions::enabled` defaults to true and controls every explicit
+`QdqFusionPass` registration, including the structural binder and tail cleanup.
+It does not disable composite matching, QDQ legalization/propagation, or the
+separate MatmulDequantFusion pass. `default_consumer` and `dynamic_matmul` are
+independent, false-by-default extensions. Dynamic-only binding does not admit
+Default pointwise, reduction, or runtime-RHS MatMul consumers.
+
+Stage2 uses `RunPassesTargetSpecialization(imported, target, options)` with
+`TargetSpecializationOptions` carrying `dump_ir_prefix`,
+`disable_float16_epilogue`, `enable_inplace_conv_add`, and `default_consumer`.
+Default enables the last two and forwards its HP setting. The driver lives in
+`passes_target_specialization.cc`; the TileCompilerOption overload only adapts
+target, dump prefix, and HP policy, leaving both Default-only choices disabled.
+Source provenance setup and binding reconstruction remain in FrontendOptimizer;
+neither backend wrapper constructs an additional pass pipeline.
 
 Default and TileCompiler select their frontend target through
 `cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())`. The selector
@@ -875,9 +909,14 @@ TileCompiler lowering responsibilities; shared Stage2 validates known concrete
 contracts locally.
 
 `RunPassesFrontendCommon` lives in `src/paddle/frontend/passes_frontend_common.cc`
-and runs `RunPassesInferShape`, `RunPassesFrontendStructure`, then `RunPassesInferShape`.
-The structure-only entry remains available for TileCompiler's separate compile/shape-binding phases.
-Both frontend entries use the standalone `RunPassesInferShape` implementation in
+and normally runs `RunPassesInferShape`, `RunPassesFrontendStructure`, then
+`RunPassesInferShape` before its optional consumer tail. `infer_shapes=false`
+skips both inference calls. TileCompiler's production CompileProgram uses the
+common entry with this setting, then binds concrete inputs and calls
+`RunPassesInferShape` in its existing shape phase. The structure-only helper
+remains available; it consumes only `QdqFusionOptions::enabled`, without shape
+inference or consumer-tail execution. Both inference phases use the standalone
+`RunPassesInferShape` implementation in
 `src/paddle/frontend/passes_infer_shape.cc`. It refreshes
 symbolic input seeds and recursively infers `module_init` and yielded results.
 Semantic SAME padding derives from current SSA input geometry. Specialized
@@ -1096,8 +1135,8 @@ preparation rules, and native consumers also support residual view operations.
 
 ## Default reduction and legacy LogSoftmax boundary
 
-Default runs consumer-scoped Max DQ propagation and Mean/Sum QDQ binding after
-the common frontend. Only Default obtains the five-slot encoded Mean/Sum;
+Default enables consumer-scoped Max DQ propagation and Mean/Sum QDQ binding in
+the common frontend's tail, after its second shape inference. Only Default obtains the five-slot encoded Mean/Sum;
 Max remains one code operand and changed output encodings stay requantize.
 LogSoftmax import normalizes the ONNX axis. Opset <=12 (default axis 1)
 becomes `reshape(shape=[0, ..., -1])` → `log_softmax(axis=-1)` → reshape back

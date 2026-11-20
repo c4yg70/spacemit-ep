@@ -166,6 +166,7 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_cn<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_cn<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_col_scale<float, float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
@@ -518,6 +519,9 @@ void RetainRvvKernels() {
 }
 
 void RetainRvvExtensionKernels() {
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
     RETAIN_CONVTRANSPOSE_I32(rvv)
     RETAIN_CONVTRANSPOSE(rvv, float)
     RETAIN_CONVTRANSPOSE(rvv, _spe_fp16_)

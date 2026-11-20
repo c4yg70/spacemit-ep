@@ -4,6 +4,8 @@
 target_sources(
   ${TARGET_TILE_COMPILER_TEST_NAME}
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/conv_specialization_test.cc
+          ${CMAKE_CURRENT_LIST_DIR}/pass_options_test.cc
+          ${CMAKE_CURRENT_LIST_DIR}/common_subexpression_elimination_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/matmul_specialization_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/conv_add_fusion_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/direct_conv_test.cc

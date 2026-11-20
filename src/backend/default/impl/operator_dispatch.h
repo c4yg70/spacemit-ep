@@ -204,6 +204,8 @@ std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &
                                                             const NativeKernelOptions &);
 
 std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string &);
+std::unique_ptr<ComputeDispatch> CreateColSumDispatch();
+std::unique_ptr<ComputeDispatch> CreateColScaleDispatch();
 std::unique_ptr<ComputeDispatch> CreateAssignValueDispatch(std::vector<uint8_t>);
 std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const std::string &);
 

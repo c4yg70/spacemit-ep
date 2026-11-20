@@ -1311,6 +1311,115 @@ bool SupportsConvQdq(const Operation * compute, const Operation * output, const 
     }
 }
 
+static bool SupportsDynamicMatmulQdq(const Operation * mm, const QuantizationContext & constants) {
+    if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
+        !mm->operand_source(0) || !mm->operand_source(1) ||
+        !ValueDtype(mm->result(0)).isa<Float32Type>()) return false;
+    for (uint32_t slot = 3; slot < 9; ++slot) if (mm->operand_source(slot)) return false;
+    for (const auto & [key, attr] : mm->attributes()) {
+        if (key == "sym_shape_str" || key.rfind("spine.", 0) == 0 || IsSourceProvenance(key)) continue;
+        if (key == "precision" && attr.isa<StrAttribute>() &&
+            attr.dyn_cast<StrAttribute>().AsString() == "float") continue;
+        if (key == "out_dtype" && attr.isa<paddle::dialect::DataTypeAttribute>() &&
+            attr.dyn_cast<paddle::dialect::DataTypeAttribute>().data() == phi::DataType::FLOAT32) continue;
+        if (key == "transB" && attr.isa<BoolAttribute>()) continue;
+        if (key == "transA" && attr.isa<BoolAttribute>() && !attr.dyn_cast<BoolAttribute>().data()) continue;
+        return false;
+    }
+    auto * lhs = mm->operand_source(0).defining_op();
+    auto * rhs = mm->operand_source(1).defining_op();
+    for (auto * dq : { lhs, rhs }) {
+        if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3 || dq->num_results() != 1 ||
+            !dq->operand_source(0) || !dq->operand_source(1) || !dq->operand_source(2) ||
+            !ValueDtype(dq->result(0)).isa<Float32Type>() || !ValueDtype(dq->operand_source(0)).isa<Int8Type>() ||
+            !ValueDtype(dq->operand_source(1)).isa<Float32Type>() || !ValueDtype(dq->operand_source(2)).isa<Int8Type>() ||
+            ValueDims(dq->result(0)) != ValueDims(dq->operand_source(0))) {
+            return false;
+        }
+    }
+    auto * dynq = lhs->operand_source(0).defining_op();
+    if (!IsNamed(dynq, "pd_op.dynamic_quantize_linear") || dynq->num_results() != 3 ||
+        !ValueDims(lhs->operand_source(1)).empty() || !ValueDims(lhs->operand_source(2)).empty()) return false;
+    for (uint32_t i = 0; i < 3; ++i) if (lhs->operand_source(i) != dynq->result(i)) return false;
+
+    const auto weight = rhs->operand_source(0);
+    const auto dims = ValueDims(weight);
+    const auto transposed = mm->attribute<BoolAttribute>("transB");
+    const bool trans_b = transposed && transposed.data();
+    if (!constants.IsInitializer(weight) || !constants.IsInitializer(rhs->operand_source(1)) ||
+        !constants.IsInitializer(rhs->operand_source(2)) || dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) return false;
+    const int64_t columns = dims[trans_b ? 0 : 1];
+    const auto lhs_dims = ValueDims(lhs->result(0));
+    const auto reduction = dims[trans_b ? 1 : 0];
+    if (lhs_dims.size() < 2 || (lhs_dims.back() >= 0 && lhs_dims.back() != reduction)) return false;
+    const auto bias = mm->operand_source(2);
+    if (bias && (!ValueDtype(bias).isa<Float32Type>() || ValueDims(bias) != std::vector<int64_t>{ columns })) return false;
+    try {
+        if (paddle::dialect::QuantizationType(lhs) != "pertensor" ||
+            !ValidateQuantization(rhs, constants, trans_b ? 0 : 1, true)) return false;
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+    // A centered INT8 input has magnitude at most 255. The column L1 bound
+    // also covers the raw partial sums and correction independently.
+    const auto weights = constants.Read(weight);
+    if (weights.size() / columns != static_cast<size_t>(reduction) || weights.size() % columns != 0) return false;
+    std::vector<int64_t> magnitudes(columns);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        auto & magnitude = magnitudes[trans_b ? i / reduction : i % columns];
+        magnitude += std::abs(static_cast<int64_t>(weights[i]));
+        if (magnitude > std::numeric_limits<int32_t>::max() / 255) return false;
+    }
+    // Default DynQ accepts a finite F32 scale and reciprocal. Preflight the
+    // full range so multiplying by a constant weight scale remains nonzero
+    // and finite in the existing F32 dequantization epilogue.
+    constexpr float max_float = std::numeric_limits<float>::max();
+    const auto scales = constants.Read(rhs->operand_source(1));
+    return std::all_of(scales.begin(), scales.end(), [](double scale) {
+        return scale >= double(std::numeric_limits<float>::denorm_min()) * max_float &&
+               scale * double(max_float / 255.f) <= max_float;
+    });
+}
+
+static void BindDynamicMatmulQdq(Operation * mm, Block & block, std::vector<Value> * outputs) {
+    const auto real = mm->result(0);
+    auto * output = mm;
+    // Keep the ONNX composite FP32 contract. A private conversion can use the
+    // INT8 kernel's final FP16 store after the same FP32 DEQUANT epilogue.
+    if (ValueDtype(real).isa<Float32Type>() && real.use_count() == 1 && !IsOutput(real, outputs)) {
+        auto * user = real.first_use().owner();
+        if (IsNamed(user, "pd_op.cast") && user->num_operands() == 1 && user->num_results() == 1 &&
+            ValueDtype(user->result(0)).isa<Float16Type>() && ValueDims(real) == ValueDims(user->result(0))) {
+            output = user;
+        }
+    }
+    auto operands = mm->operands_source();
+    auto attrs = mm->attributes();
+    const auto * lhs = operands[0].defining_op();
+    const auto * rhs = operands[1].defining_op();
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto * dq = i == 0 ? lhs : rhs;
+        operands[i] = dq->operand_source(0);
+        operands[3 + 2 * i] = dq->operand_source(1);
+        operands[4 + 2 * i] = dq->operand_source(2);
+    }
+    auto * ctx = mm->ir_context();
+    attrs["precision"] = StrAttribute::get(ctx, "int8");
+    attrs["out_dtype"] = paddle::dialect::DataTypeAttribute::get(ctx,
+        ValueDtype(output->result(0)).isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
+    attrs["quantize_type_0"] = StrAttribute::get(ctx, "pertensor");
+    const auto rhs_mode = paddle::dialect::QuantizationType(rhs);
+    attrs["quantize_type_1"] = StrAttribute::get(ctx, rhs_mode);
+    if (rhs_mode == "perchannel") {
+        attrs["quant_axis_1"] = Int64Attribute::get(ctx, paddle::dialect::QuantizationAxis(rhs->attributes()));
+    }
+    auto * fused = CreateOpBefore(mm, block, mm->name(), operands, attrs, output->result(0).type());
+    CopySourceProvenance(real, fused->result(0));
+    ReplaceValueAndOutputs(output->result(0), fused->result(0), outputs);
+    if (output != mm) output->Erase();
+    mm->Erase();
+}
+
 bool TryFuseQdq(::pir::Operation *          q,
                 ::pir::Block &              block,
                 std::vector<::pir::Value> * outputs,
@@ -1323,8 +1432,9 @@ bool TryFuseQdq(::pir::Operation *          q,
     return TryFuse(q, block, outputs, constants, initializers, commit_started);
 }
 
-QdqFusionPass::QdqFusionPass(QdqFusionPredicate accepts_quantized)
-    : ::pir::Pass("qdq_fusion_pass", 2), accepts_quantized_(std::move(accepts_quantized)) {}
+QdqFusionPass::QdqFusionPass(QdqFusionPredicate accepts_quantized, bool dynamic_matmul)
+    : ::pir::Pass("qdq_fusion_pass", 2), accepts_quantized_(std::move(accepts_quantized)),
+      dynamic_matmul_(dynamic_matmul) {}
 
 void QdqFusionPass::Run(::pir::Operation * op) {
     if (!Has(kQuantizationContextAttr)) {
@@ -1355,8 +1465,12 @@ void QdqFusionPass::Run(::pir::Operation * op) {
         do {
             changed = false;
             for (auto & candidate : block) {
-                if (!IsConv(&candidate)) continue;
-                if (!HasQuantizeConsumer(&candidate) && accepts_quantized_(&candidate, nullptr) &&
+                if (dynamic_matmul_ && SupportsDynamicMatmulQdq(&candidate, constants)) {
+                    BindDynamicMatmulQdq(&candidate, block, outputs);
+                    changed = true;
+                    break;
+                }
+                if (IsConv(&candidate) && !HasQuantizeConsumer(&candidate) && accepts_quantized_(&candidate, nullptr) &&
                     TryFuseConv(&candidate, nullptr, block, outputs, constants, initializers)) {
                     changed = true;
                     break;
@@ -1403,8 +1517,8 @@ void QdqFusionPass::Run(::pir::Operation * op) {
     } while (changed);
 }
 
-std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized) {
-    return std::make_unique<QdqFusionPass>(std::move(accepts_quantized));
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized, bool dynamic_matmul) {
+    return std::make_unique<QdqFusionPass>(std::move(accepts_quantized), dynamic_matmul);
 }
 
 QdqLegalizePass::QdqLegalizePass() : ::pir::Pass("qdq_legalize_pass", 2) {}

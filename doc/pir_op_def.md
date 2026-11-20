@@ -4,6 +4,12 @@
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
+`com.microsoft::DynamicQuantizeMatMul` v1 在导入时将左输入接到
+`pd_op.dynamic_quantize_linear` 和 `pd_op.dequantize_linear`。左侧 DQ 使用动态量化产生的 INT8
+数据、FP32 标量 scale 和 INT8 标量 zero point。右侧按输入类型反量化，以权重最后一轴作为列轴，
+缺省 zero point 由导入器补为同型全零常量。两个 DQ 结果与可选列 bias 接入 `pd_op.matmul`，
+MatMul 绑定原节点的结果和来源信息。
+
 ## 通用算子
 
 下表按 YAML 的张量参数和结果次序列出定义。`?` 表示 schema 明确标注为可选的张量槽位，`Tensor[]` 表示张量列表。构造参数的 `*` 表示通用 `BuildPdOperation` 可把该参数物化成 SSA 操作数，标量用 `pd_op.full`，整数数组用一维 INT64 `pd_op.assign_value`。未标星号的构造参数为属性。 [YAML 定义] [通用构造]
@@ -238,7 +244,7 @@
 | `pd_op.conv1d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NWC 上做一维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv2d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NHWC 上做二维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv3d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NDHWC 上做三维分块转置卷积，计算后累加重叠窗口。 |
-| `pd_op.matmul_mmt4d_constant` | 上述固定九项 → `out` | `mb, nb, kb, epilogue, transB, perm_inner, precision` | 分块矩阵乘，右矩阵为预打包常量。逻辑结果 N 由结果类型给出，支持有尾块的 N。 |
+| `pd_op.matmul_mmt4d_constant` | 上述固定九项 → `out` | `mb, nb, kb, epilogue, transB, perm_inner, precision` | 分块矩阵乘，右矩阵为预打包常量。逻辑结果 N 由结果类型给出，支持有尾块的 N。Default 的动态 INT8 路径可写 F16 或 F32 结果，并在运行时计算 `scale` 与 `col_sum`。 |
 | `pd_op.matmul_mmt4d` | `lhs, rhs, bias?, feature_scale?, feature_zp?, weight_scale?, weight_zp?, out_scale?, out_zp? → out` | `mb, nb, kb, transA, transB, perm_inner, epilogue, precision="float"` | 右矩阵由运行期提供，批维可广播，尾两轴应用转置标志并收缩 K。结果沿用 lhs 元素类型。六个编码操作数默认为空，INT8 模式须全部给出。 |
 
 普通 im2col 和常量 RHS MatMul 可在 INT8 dequant 后得到 F16/F32，direct 卷积的 dequant 结果为 F32。上述类通过构造参数 `output_dtype` 传递该类型，省略时结果跟随首操作数。转置卷积以输入元素类型和 `matrix_kernel: str`、`pack_pad_row: bool` 一起确定内核布局。后四个转置卷积量化槽位默认为空，INT8 模式四项必需，`min`、`max` 留空。在重叠累加完成后再应用归一化 bias、scale 和输出编码。 [Spine 构造与推断] [转置卷积量化]

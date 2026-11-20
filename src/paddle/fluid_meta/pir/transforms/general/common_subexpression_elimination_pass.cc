@@ -55,10 +55,14 @@ struct OpKeyHash {
         for (const Value & operand : key.operands) {
             seed = CombineHash(seed, std::hash<Value>{}(operand));
         }
+        // AttributeMap equality ignores iteration order. Hash each name/value
+        // pair together, then combine pairs without depending on that order.
+        std::size_t attributes_hash = 0;
         for (const auto & [name, attribute] : key.attributes) {
-            seed = CombineHash(seed, std::hash<std::string>{}(name));
-            seed = CombineHash(seed, attribute.hash());
+            attributes_hash += CombineHash(std::hash<std::string>{}(name), attribute.hash());
         }
+        seed = CombineHash(seed, key.attributes.size());
+        seed = CombineHash(seed, attributes_hash);
         for (const Type & type : key.result_types) {
             seed = CombineHash(seed, std::hash<Type>{}(type));
         }
