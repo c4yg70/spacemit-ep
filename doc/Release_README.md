@@ -254,7 +254,7 @@ currently copy these tools into release packages.
 For example, on an x86_64 host, use the packaged CLI to compile for K3:
 
 ```bash
-export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.2.1.0-a0"
+export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.2.1.0-a2"
 LD_LIBRARY_PATH="$HOST_PACKAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "$HOST_PACKAGE/bin/epc_cli" \
   --model model.onnx --output bundle-t4 --threads 4 --core-arch spacemit-k3 \

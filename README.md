@@ -2,7 +2,7 @@
 
 **SpacemiT RISC-V ONNX Runtime Execution Provider**
 
-![Version](https://img.shields.io/badge/version-2.1.0--a0-blue)
+![Version](https://img.shields.io/badge/version-2.1.0--a2-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Apache--2.0-blue)
 ![C++17](https://img.shields.io/badge/C++-17-orange)
 ![ORT](https://img.shields.io/badge/ONNXRuntime-1.31.1-purple)
