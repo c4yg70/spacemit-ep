@@ -133,7 +133,7 @@ selects a public 1D function with an incompatible ABI.
 | binary | f32 to f32/f16, f16 to f16/f32, i32 to i32, i64 to i64: ADD/SUB/MUL/DIV/MUL_ADD/POW; same f32/f16 PReLU | Same f32/f16: seven operations; f32 to f16 MUL |
 | unary quantize | i8/u8 same-type Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, GeluTanh, GeluErf, Abs, Erf; i8 to f32 Exp | Same set except Abs/Erf |
 | binary quantize | i8 ADD/MUL/PReLU; u8 ADD/MUL, same-type | Same sets, all legal broadcast directions |
-| cast | u8 to f32/i32/i64; i32 to f32/u8/i64; i64 to f32/f16/u8/i32; f32 to f16/i32/i64; f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
+| cast | u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64, i64 to f32/f16/u8/i32, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
 | quantize | f32 to i8/u8/i16/i32; f16 to i8/u8, always f32 scale | Same |
 | dequantize | i8/u8/i16/i32 to f32; i8/u8 to f16 with f32 scale | Same except u8 to f16 falls back to ext scalar |
 | requantize | i8 to i8; u8 to u8 | Same |
@@ -156,6 +156,12 @@ is vectorized: f16 POW and most cast pairs retain scalar loops. Mixed f32/f32 to
 f16 MUL has an ext scalar double-intermediate vv fallback, while vs/sv use the
 existing vector path. Quantized PReLU data-scalar/slope-vector uses ext scalar
 math because the legacy RVV implementation has no such direction.
+
+The u8-to-f16 and i32-to-f16 Cast instances use typed input loads and the same
+per-element binary16 conversion on scalar and RVV builds. Binary16 represents
+every u8 value exactly. With the default round-to-nearest-even mode, the i32
+conversion rounds to the nearest representable value and produces signed
+infinity when the rounded magnitude overflows binary16.
 
 ## Reference semantics and numerical compatibility
 

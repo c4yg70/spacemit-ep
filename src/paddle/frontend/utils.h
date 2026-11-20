@@ -556,14 +556,15 @@ inline bool MatchesLogicalShape(const ::spacemit::framework::SpineTensor & tenso
     return true;
 }
 
-// Decode actual immutable payloads at capability admission. The importer uses
-// its bound initializer bytes instead, then shares ResolveReduction below.
-inline bool ReadReductionAxes(const ::spacemit::framework::SpineTensor & tensor,
-                               const ::spacemit::framework::SpineGraph & graph,
-                               std::vector<int64_t> * axes) {
+inline bool ReadInt64VectorInitializer(const ::spacemit::framework::SpineTensor & tensor,
+                                        const ::spacemit::framework::SpineGraph & graph,
+                                        std::vector<int64_t> * values) {
     const auto * data = graph.GetConstantInitializer(tensor.Name());
-    if (!data || tensor.Type() != ::spacemit::core::dtype::kInt64 ||
-        data->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64 || data->dims_size() != 1 ||
+    const auto * type = tensor.GetDeclaredType();
+    if (!data || data->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64 ||
+        (type && (!type->has_tensor_type() ||
+                  type->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64)) ||
+        tensor.Type() != ::spacemit::core::dtype::kInt64 || data->dims_size() != 1 ||
         data->dims(0) < 0 || OnnxLogicalShape(tensor) != std::vector<int64_t>{ data->dims(0) }) {
         return false;
     }
@@ -571,11 +572,11 @@ inline bool ReadReductionAxes(const ::spacemit::framework::SpineTensor & tensor,
     if (size > std::numeric_limits<size_t>::max() / sizeof(int64_t)) return false;
     if (data->has_raw_data()) {
         if (data->raw_data().size() != size * sizeof(int64_t)) return false;
-        axes->resize(static_cast<size_t>(size));
-        if (size) std::memcpy(axes->data(), data->raw_data().data(), data->raw_data().size());
+        values->resize(static_cast<size_t>(size));
+        if (size) std::memcpy(values->data(), data->raw_data().data(), data->raw_data().size());
     } else {
         if (static_cast<uint64_t>(data->int64_data_size()) != size) return false;
-        axes->assign(data->int64_data().begin(), data->int64_data().end());
+        values->assign(data->int64_data().begin(), data->int64_data().end());
     }
     return true;
 }
@@ -619,7 +620,7 @@ inline bool ResolveReduction(const ::spacemit::framework::SpineNode & node,
         }
         std::vector<int64_t> values;
         if (axes_payload) values = *axes_payload;
-        else if (!graph || !ReadReductionAxes(tensor, *graph, &values)) return false;
+        else if (!graph || !ReadInt64VectorInitializer(tensor, *graph, &values)) return false;
         if (OnnxLogicalShape(tensor)[0] != static_cast<int64_t>(values.size()) ||
             (attr != node.Attributes().end() && result.axes != values)) return false;
         result.axes = std::move(values);

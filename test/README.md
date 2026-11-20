@@ -155,9 +155,10 @@ independently named GTest:
   windows. Average cases explicitly cover included and excluded padding. The shared
   optimizer eliminates identity windows while retaining changed INT8 encodings
   as explicit requantization.
-- Cast: 32 cases cover 16 supported nonidentity pairs among U8/I32/I64/F32/F16. The existing
-  invalid I32-to-F16 public registration remains rejected and is not advertised
-  as supported. Inputs exercise storage rounding and safe integer narrowing.
+- Cast: 32 operator cases cover 16 nonidentity pairs among U8/I32/I64/F32/F16
+  and exercise storage rounding and safe integer narrowing. The pointwise 2D
+  artifact test also checks the extension symbols and selectors for U8-to-F16
+  and I32-to-F16.
 - QuantizeLinear and DequantizeLinear: 12 cases each cover F32/F16 to I8 and
   I8 to F32/F16, scalar/last-axis/interior-axis encoding, ties, saturation,
   nonzero zero points and both F32/F16 scale storage where valid.

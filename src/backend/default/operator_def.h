@@ -16,6 +16,8 @@ std::unique_ptr<OperatorItem> CreateInstanceNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateGroupNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateLayerNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateGatherItem(void *, IRHandleType);
+std::unique_ptr<OperatorItem> CreatePadItem(void *, IRHandleType);
+std::unique_ptr<OperatorItem> CreateTileItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateReduceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateArgReduceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateDynamicQuantizeItem(void *, IRHandleType);

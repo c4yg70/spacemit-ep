@@ -72,6 +72,8 @@ std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
         { "pd_op.quantize_linear",                    CreateQuantizeLinearItem              },
         { "pd_op.dequantize_linear",                  CreateDequantizeLinearItem            },
         { "pd_op.cast",                               CreateCastItem                        },
+        { "pd_op.pad",                                CreatePadItem                         },
+        { "pd_op.tile",                               CreateTileItem                        },
         { "pd_op.flatten",                            CreateFlattenItem                     },
         { "pd_op.reshape",                            CreateReshapeItem                     },
         { "pd_op.shape64",                            CreateShape64Item                     },

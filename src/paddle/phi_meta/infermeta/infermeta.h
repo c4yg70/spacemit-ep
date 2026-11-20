@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <string_view>
 #include <vector>
 
 #include "paddle/phi_meta/core/meta_tensor.h"
@@ -100,7 +101,8 @@ void SliceInferMeta(const MetaTensor & x,
                     const std::vector<int64_t> & axes,
                     const std::vector<int64_t> & strides,
                     MetaTensor * out);
-void PadInferMeta(const MetaTensor & x, const std::vector<int64_t> & paddings, MetaTensor * out);
+void PadInferMeta(const MetaTensor & x, const std::vector<int64_t> & paddings,
+                  std::string_view mode, MetaTensor * out);
 void TileInferMeta(const MetaTensor & x, const std::vector<int64_t> & repeat, MetaTensor * out);
 void GatherInferMeta(const MetaTensor & x, const MetaTensor & index, int64_t axis, MetaTensor * out);
 void ResizeInferMeta(const MetaTensor & x, const std::vector<int64_t> & out_shape, MetaTensor * out);

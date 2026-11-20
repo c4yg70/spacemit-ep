@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_capability.h"
 #include "backend/spine_graph_validation.h"
+#include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 #include "utils/spine_node_attributes.h"
 
@@ -11,9 +12,11 @@ namespace {
 bool SupportsCast(DLDataType input, DLDataType output) {
     switch (core::DTypeKey(input)) {
         case core::DTypeKey(core::dtype::kUInt8):
-            return output == core::dtype::kFloat32 || output == core::dtype::kInt32 || output == core::dtype::kInt64;
+            return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
+                   output == core::dtype::kInt32 || output == core::dtype::kInt64;
         case core::DTypeKey(core::dtype::kInt32):
-            return output == core::dtype::kFloat32 || output == core::dtype::kUInt8 || output == core::dtype::kInt64;
+            return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
+                   output == core::dtype::kUInt8 || output == core::dtype::kInt64;
         case core::DTypeKey(core::dtype::kInt64):
             return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
                    output == core::dtype::kUInt8 || output == core::dtype::kInt32;
@@ -112,6 +115,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
                                                       "Split",
                                                       "Concat",
                                                       "Slice",
+                                                      "Pad",
+                                                      "Tile",
+                                                      "Expand",
                                                       "Softmax",
                                                       "LogSoftmax",
                                                       "LayerNormalization",
@@ -290,6 +296,12 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (op == "Cast") {
         return node.OutputCount() == 1 && SupportsCast(node.Input(0).Type(), node.Output(0).Type());
+    }
+    if (op == "Pad") {
+        return onnxruntime::spacemit::ResolvePad(node, graph);
+    }
+    if (op == "Tile" || op == "Expand") {
+        return onnxruntime::spacemit::ResolveTile(node, graph);
     }
     if (op == "Conv" || op == "MatMul" || op == "Gemm") {
         if (op != "MatMul" && !ConstantInput(node, 1, graph)) {
