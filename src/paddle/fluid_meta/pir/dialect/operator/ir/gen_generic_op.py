@@ -131,7 +131,10 @@ def gen_attr_specs_fn(ops, prefix, materialize):
         specs = []
         for typ, name in attrs:
             kind = attr_kind(typ)
-            mat = is_mutable(typ, materialize)
+            # Pad consumes its fill as an attribute in both import and typed builds.
+            mat = is_mutable(typ, materialize) and (prefix, op["op"], name) != (
+                "pd_op", "pad", "pad_value"
+            )
             specs.append('{{"{}", Kind::{}{}}}'.format(
                 name, kind, ", true" if mat else ""))
         if not specs:
@@ -755,6 +758,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
+      op_name == "pd_op.pad" || op_name == "pd_op.tile" ||
       op_name == "pd_op.gather" || op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
       op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {

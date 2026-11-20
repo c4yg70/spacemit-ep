@@ -289,7 +289,9 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"keepdim", Kind::kBool}};
   if (op_name == "pd_op.pad")
     return {{"paddings", Kind::kInt32Array},
-            {"pad_value", Kind::kScalar, true}};
+            {"pad_value", Kind::kScalar},
+            {"mode", Kind::kString},
+            {"pad_value_bits", Kind::kInt64}};
   if (op_name == "pd_op.prelu")
     return {{"data_format", Kind::kString},
             {"mode", Kind::kString},
@@ -965,6 +967,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
+      op_name == "pd_op.pad" || op_name == "pd_op.tile" ||
       op_name == "pd_op.gather" || op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
       op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {

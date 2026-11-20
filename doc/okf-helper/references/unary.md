@@ -246,8 +246,8 @@ spe_binary<float, float, float, spe_binary_op::ADD, true>(
 - `int64_t` → `float` / `_spe_fp16_` / `uint8_t` / `int32_t`
 
 其中 RVV 未登记的组合回退到已保留的 scalar 实例。第三方 scalar 表当前将
-`int32_t→_spe_fp16_` 的函数误绑定为 `int64_t` 实例，因此该组合不在稳定注册矩阵内，
-TileCompiler capability 也不声明它。
+`int32_t→_spe_fp16_` 的函数误绑定为 `int64_t` 实例。Default 的 INT32→FP16
+转换使用独立登记的 [`spe_cast_2d` 实例](pointwise_2d.md#template-instances-and-selection)。
 #### 模板参数（Template）
 
 ```cpp

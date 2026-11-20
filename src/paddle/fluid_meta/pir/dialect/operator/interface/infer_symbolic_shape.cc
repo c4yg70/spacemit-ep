@@ -13,7 +13,9 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/common/conv_transpose_geometry.h"
 #include "paddle/common/ddim.h"
+#include "paddle/common/pad_geometry.h"
 #include "paddle/common/slice_geometry.h"
+#include "paddle/common/tile_geometry.h"
 
 #include <algorithm>
 #include <optional>
@@ -750,9 +752,35 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
+    if (name == "pd_op.pad") {
+        auto shape = GetShape(ctx, op->operand_source(0));
+        const auto pads = IntArrayAttr(op, "paddings");
+        const auto mode = common::ParsePadMode(StrAttr(op, "mode", "constant"));
+        if (shape.empty() || pads.size() != 2 * shape.size()) return false;
+        for (size_t d = 0; d < shape.size(); ++d) {
+            const auto extent = shape[d].isa<int64_t>() ? shape[d].dyn_cast<int64_t>() : -1;
+            common::PadAxis axis;
+            if (!common::ResolvePadAxis(extent, pads[2 * d], pads[2 * d + 1], mode, axis)) return false;
+            shape[d] = axis.output >= 0 ? C(axis.output) : shape[d] + C(pads[2 * d] + pads[2 * d + 1]);
+        }
+        SetShape(ctx, op->result(0), shape);
+        return true;
+    }
+    if (name == "pd_op.tile") {
+        auto shape = GetShape(ctx, op->operand_source(0));
+        const auto repeats = IntArrayAttr(op, "repeat_times");
+        if (shape.size() != repeats.size()) return false;
+        for (size_t d = 0; d < shape.size(); ++d) {
+            const auto extent = shape[d].isa<int64_t>() ? shape[d].dyn_cast<int64_t>() : -1;
+            int64_t output;
+            if (!common::ResolveTileExtent(extent, repeats[d], output)) return false;
+            shape[d] = output >= 0 ? C(output) : shape[d] * C(repeats[d]);
+        }
+        SetShape(ctx, op->result(0), shape);
+        return true;
+    }
+
     // TODO(shape-infer): the following pd_op have no symbolic shape inference yet —
-    //   - pad / tile
-    //     (static InferMeta done; symbolic DimExpr not yet).
     //   - grid_sample / gather_nd.
     //   - SpacemiT custom: window_partition / window_reverse.
     return false;

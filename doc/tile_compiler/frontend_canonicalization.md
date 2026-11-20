@@ -73,6 +73,25 @@ Native Split/Concat/Slice preserve all storage bits for 1/2/4-byte elements;
 they do not perform quantization conversion. Existing QDQ passes may retain
 explicit Q/DQ or move encoding boundaries according to their own proofs.
 
+## Pad, Tile and Expand parameters
+
+The global ONNX whitelist registers Pad, Tile and Expand for partitioning.
+Each backend checks its execution constraints when compiling the partition.
+Default admission and PIR import share initializer checks and shape rules.
+ONNX Pad groups all begin pads before all end pads. Import distributes
+these values as adjacent pairs in logical axis order, using the optional axes
+vector if present. Each axis is cropped before the requested padding. The
+typed constant is encoded in the attributes. INT64 fills retain the original
+integer value. Floating-point fills retain their bit patterns, including the
+sign of zero.
+
+Tile folds an immutable INT64 repeats vector into `repeat_times`. An immutable
+Expand shape can use the same operation when its rank fits the input and
+broadcasting determines all repeat counts at import time. Concrete shape
+inference and Default dispatch check the resulting dimensions. Default copies
+tensor data using the resolved source and destination layouts. These PIR
+operations have Default dispatches.
+
 ## Native Gather logical rank
 
 ONNX Gather imports as a native operation with the original two operands and

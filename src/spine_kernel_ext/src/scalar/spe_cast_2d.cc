@@ -31,9 +31,11 @@ void spe_cast_2d(void *  in,
 }
 
 template void spe_cast_2d<uint8_t, float>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
+template void spe_cast_2d<uint8_t, _spe_fp16_>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<uint8_t, int32_t>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<uint8_t, int64_t>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<int32_t, float>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
+template void spe_cast_2d<int32_t, _spe_fp16_>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<int64_t, _spe_fp16_>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<int32_t, uint8_t>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 template void spe_cast_2d<int32_t, int64_t>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);

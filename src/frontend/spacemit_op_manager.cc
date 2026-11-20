@@ -202,13 +202,13 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Slice", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
-    ops_map_.emplace(std::make_pair("Pad", std::unique_ptr<SpineNodeCapability>(new SpinePadNodeCapability(
-                                               { type_float32, type_float16, type_int32, type_int8, type_uint8 }))));
-    ops_map_.emplace(
-        std::make_pair("Tile", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
-
-    ops_map_.emplace(
-        std::make_pair("Expand", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+    ops_map_.emplace("Pad",
+                     std::make_unique<SpinePadNodeCapability>(std::vector<ORT_DataType>{
+                         type_float32, type_float16, type_int32, type_int8, type_uint8, type_int64, type_bool }));
+    std::vector<ORT_DataType> tile_types(full_dtype);
+    tile_types.push_back(type_int64);
+    ops_map_.emplace("Tile", std::make_unique<SpineTensorNodeCapability>(tile_types));
+    ops_map_.emplace("Expand", std::make_unique<SpineTensorNodeCapability>(tile_types));
 
     ops_map_.emplace(std::make_pair(
         "spacemit_functions.WindowPartition",

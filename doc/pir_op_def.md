@@ -126,8 +126,8 @@
 | `pd_op.split` | `x` → `Tensor[]`（sections.size()） | `sections: IntArray`\*, `axis: Scalar(int)`\* | 沿指定轴按区段切分。导入形式具有独立 SSA 结果，见下文。 |
 | `pd_op.split_with_num` | `x` → `Tensor[]`（num） | `num: int`, `axis: Scalar(int)`\* | 按 `num` 产生指定数量的分段，CINN 兼容重写按轴长计算区段并转成 `pd_op.split`。 |
 | `pd_op.slice` | `input` → `out` | `axes: int64_t[]`, `starts: IntArray`\*, `ends: IntArray`\*, `infer_flags: int64_t[]`, `decrease_axis: int64_t[]` | 对指定轴做区间截取。导入形式把静态 `starts`、`ends`、`axes`、`strides` 规范化为属性。 |
-| `pd_op.tile` | `x` → `out` | `repeat_times: int64_t[]` | 按 `repeat_times` 重复每个轴上的数据。 |
-| `pd_op.pad` | `x` → `out` | `paddings: int[]`, `pad_value: Scalar`\* | 按 `paddings` 扩展输入边界并用 `pad_value` 填充。 |
+| `pd_op.tile` | `x` → `out` | `repeat_times: int64_t[]` | 每轴重复整个输入区间，`out[d] = x[d] * repeat_times[d]`。重复次数非负，长度等于输入秩。支持重复次数可静态确定的 ONNX Expand。 |
+| `pd_op.pad` | `x` → `out` | `paddings: int[]`, `mode: str`\*, `pad_value: Scalar`\*, `pad_value_bits: int64_t`\* | 按逐轴 `[begin, end]` 成对裁剪和填充。`constant` 模式使用同型标量，省略时填零。浮点常量也可用 `pad_value_bits` 传递其 IEEE 位模式，两种填充值属性互斥。另支持 `edge` 和 `reflect`，反射宽度小于裁剪后的轴长。 |
 | `pd_op.gather` | `x, index` → `out` | `axis: int64_t = 0`, `index_is_scalar: bool = false` | 沿 `axis` 选取 INT32 或 INT64 索引指定的元素。标量索引由 `index_is_scalar` 表达。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |

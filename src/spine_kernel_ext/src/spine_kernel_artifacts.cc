@@ -2632,9 +2632,11 @@ SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype)
     const auto                  requested        = std::make_tuple(in_dtype, out_dtype);
     static constexpr std::array scalar_instances = {
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat32)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt32)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt64)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat32)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kUInt8)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt64)),
@@ -2657,9 +2659,11 @@ SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype)
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat32)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt32)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt64)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat32)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kUInt8)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt64)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kFloat32)),

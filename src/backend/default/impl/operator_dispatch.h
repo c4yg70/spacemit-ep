@@ -91,6 +91,14 @@ std::unique_ptr<ComputeDispatch> CreateGatherDispatch(const OperatorItem &,
                                                       const std::vector<SpineTensorInfo> &,
                                                       const SpineTensorInfo &,
                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem &,
+                                                   const std::vector<SpineTensorInfo> &,
+                                                   const SpineTensorInfo &,
+                                                   const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateTileDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateAttentionDispatch(const OperatorItem &,
                                                          const std::vector<SpineTensorInfo> &,
                                                          const SpineTensorInfo &,

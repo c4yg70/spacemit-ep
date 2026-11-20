@@ -240,6 +240,9 @@ Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) 
     if (input == core::dtype::kUInt8 && output == core::dtype::kFloat32) {
         return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, float);
     }
+    if (input == core::dtype::kUInt8 && output == core::dtype::kFloat16) {
+        return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, _spe_fp16_);
+    }
     if (input == core::dtype::kUInt8 && output == core::dtype::kInt32) {
         return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, int32_t);
     }
@@ -248,6 +251,9 @@ Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) 
     }
     if (input == core::dtype::kInt32 && output == core::dtype::kFloat32) {
         return SPINE_2D_KERNEL(spe_cast_2d, int32_t, float);
+    }
+    if (input == core::dtype::kInt32 && output == core::dtype::kFloat16) {
+        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, _spe_fp16_);
     }
     if (input == core::dtype::kInt32 && output == core::dtype::kUInt8) {
         return SPINE_2D_KERNEL(spe_cast_2d, int32_t, uint8_t);

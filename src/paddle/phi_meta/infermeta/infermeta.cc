@@ -3,8 +3,10 @@
 
 #include "paddle/phi_meta/infermeta/infermeta.h"
 #include "paddle/common/conv_transpose_geometry.h"
+#include "paddle/common/pad_geometry.h"
 #include "paddle/common/pool_geometry.h"
 #include "paddle/common/slice_geometry.h"
+#include "paddle/common/tile_geometry.h"
 #include <stdexcept>
 #include <limits>
 
@@ -509,21 +511,19 @@ void SliceInferMeta(const MetaTensor & x,
     SetOut(out, out_dims, x.dtype());
 }
 
-void PadInferMeta(const MetaTensor & x, const std::vector<int64_t> & paddings, MetaTensor * out) {
-    auto in = ToVec(x.dims());
-    std::vector<int64_t> out_dims = in;
-    const size_t rank = in.size();
-    for (size_t i = 0; i < rank && 2 * i + 1 < paddings.size(); ++i) {
-        out_dims[i] += paddings[2 * i] + paddings[2 * i + 1];
+void PadInferMeta(const MetaTensor & x, const std::vector<int64_t> & paddings,
+                  std::string_view mode, MetaTensor * out) {
+    std::vector<int64_t> out_dims;
+    if (!common::PadOutputShape(ToVec(x.dims()), paddings, common::ParsePadMode(mode), out_dims)) {
+        throw std::invalid_argument("Pad geometry is invalid");
     }
     SetOut(out, out_dims, x.dtype());
 }
 
 void TileInferMeta(const MetaTensor & x, const std::vector<int64_t> & repeat, MetaTensor * out) {
-    auto in = ToVec(x.dims());
-    std::vector<int64_t> out_dims = in;
-    for (size_t i = 0; i < in.size() && i < repeat.size(); ++i) {
-        out_dims[i] *= repeat[i];
+    std::vector<int64_t> out_dims;
+    if (!common::TileOutputShape(ToVec(x.dims()), repeat, out_dims)) {
+        throw std::invalid_argument("Tile geometry is invalid");
     }
     SetOut(out, out_dims, x.dtype());
 }

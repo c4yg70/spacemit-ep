@@ -612,7 +612,7 @@
   backward: mean_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
 - op: pad
-  args: (Tensor x, int[] paddings, Scalar pad_value)
+  args: (Tensor x, int[] paddings, Scalar pad_value, str mode="constant", int64_t pad_value_bits=0)
   output: Tensor
   infer_meta: {func: PadInferMeta, spmd_rule: PadInferSpmdDynamic}
   kernel: {func: pad}

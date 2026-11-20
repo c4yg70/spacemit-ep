@@ -3,6 +3,7 @@
 
 #include "core/spine_exception.h"
 #include "paddle/frontend/spine_graph_importer.h"
+#include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 
 #include <algorithm>
@@ -191,6 +192,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Slice",                              "pd_op.slice"                   },
         { "Pad",                                "pd_op.pad"                     },
         { "Tile",                               "pd_op.tile"                    },
+        { "Expand",                             "pd_op.tile"                    },
         { "GridSample",                         "pd_op.grid_sample"             },
         { "DepthToSpace", "pd_op.depth_to_space" },
         { "Resize",                             "pd_op.resize2d"                  },
@@ -262,6 +264,27 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
 }
 
 // Import semantic attributes together with the concrete pd_op type.
+void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
+                    ::pir::IrContext * ctx, ::pir::AttributeMap & attrs) {
+    using namespace ::spacemit::core;
+    const auto read = [&](auto scalar) {
+        std::memcpy(&scalar, value.raw_data().data(), sizeof(scalar));
+        return scalar;
+    };
+    if (type == dtype::kFloat32 || type == dtype::kFloat16) {
+        // Preserve the fill bytes, including signed zero, through attribute uniquing.
+        const int64_t bits = type == dtype::kFloat32 ? read(uint32_t{}) : read(uint16_t{});
+        attrs["pad_value_bits"] = ::pir::Int64Attribute::get(ctx, bits);
+        return;
+    }
+    int64_t integer;
+    if (type == dtype::kInt64) integer = read(int64_t{});
+    else if (type == dtype::kInt32) integer = read(int32_t{});
+    else if (type == dtype::kInt8) integer = read(int8_t{});
+    else integer = read(uint8_t{});
+    attrs["pad_value"] = ::pir::Int64Attribute::get(ctx, integer);
+}
+
 ::pir::AttributeMap ConvertNodeAttributes(const ::spacemit::framework::SpineNode & node, const ::spacemit::framework::SpineGraph & graph, ::pir::IrContext * ctx, SpineGraphImportOptions options) {
     ::pir::AttributeMap attrs   = ConvertAttributes(node, ctx);
     const std::string & op_type = node.OpType();
@@ -563,6 +586,24 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
             attrs[name] = ::pir::BoolAttribute::get(ctx, flag);
         }
     }
+    if (op_type == "Pad") {
+        onnxruntime::spacemit::PadConfig config;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolvePad(node, graph, &config),
+                     "SpineGraphImporter: Pad requires supported immutable parameters");
+        std::vector<::pir::Attribute> paddings;
+        for (auto value : config.paddings) paddings.push_back(::pir::Int32Attribute::get(ctx, value));
+        attrs["paddings"] = ::pir::ArrayAttribute::get(ctx, paddings);
+        attrs["mode"] = ::pir::StrAttribute::get(ctx, config.mode);
+        if (config.value) ImportPadValue(*config.value, node.Input(0).Type(), ctx, attrs);
+    }
+    if (op_type == "Tile" || op_type == "Expand") {
+        std::vector<int64_t> repeats;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveTile(node, graph, &repeats),
+                     "SpineGraphImporter: {} requires supported immutable parameters", op_type);
+        std::vector<::pir::Attribute> values;
+        for (auto repeat : repeats) values.push_back(::pir::Int64Attribute::get(ctx, repeat));
+        attrs["repeat_times"] = ::pir::ArrayAttribute::get(ctx, values);
+    }
     return attrs;
 }
 
@@ -643,10 +684,11 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
     const bool          shape_is_attr =
         (pd_op_name == "pd_op.reshape" && attrs.find("shape") != attrs.end()) ||
         ((pd_op_name == "pd_op.squeeze" || pd_op_name == "pd_op.unsqueeze") && attrs.find("axis") != attrs.end());
+    const auto operand_count = pd_op_name == "pd_op.pad" || pd_op_name == "pd_op.tile" ? 1 : node.InputCount();
 
     std::vector<::pir::Value> operands;
-    operands.reserve(node.InputCount());
-    for (size_t i = 0; i < node.InputCount(); ++i) {
+    operands.reserve(operand_count);
+    for (size_t i = 0; i < operand_count; ++i) {
         if (shape_is_attr && i == 1) {
             // shape/axes already carried as an attribute — drop the operand.
             continue;

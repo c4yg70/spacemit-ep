@@ -46,6 +46,15 @@ bool IsDefaultLegacyNodeSupported(const SpineNode & node) {
         return node.InputCount() && node.InputPtr(0) &&
                (node.Input(0).Type() == core::dtype::kFloat32 || node.Input(0).Type() == core::dtype::kFloat16);
     }
+    const auto & op = node.OpType();
+    if (op == "Pad" || op == "Tile" || op == "Expand") {
+        // Keep the legacy dtype limits at its own compile boundary.
+        const auto supports = [&](int type) {
+            return type != ONNX_NAMESPACE::TensorProto::INT64 &&
+                   (op != "Pad" || type != ONNX_NAMESPACE::TensorProto::BOOL);
+        };
+        return supports(InputElemType(&node, 0)) && supports(OutputElemType(&node, 0));
+    }
     return true;
 }
 }  // namespace

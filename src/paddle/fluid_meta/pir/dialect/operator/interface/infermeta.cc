@@ -334,7 +334,7 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
     if (name == "pd_op.pad" && inputs.size() >= 1) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor out;
-        phi::PadInferMeta(x, IntArrayAttr(attrs, "paddings"), &out);
+        phi::PadInferMeta(x, IntArrayAttr(attrs, "paddings"), StrAttr(attrs, "mode", "constant"), &out);
         return make_single(out);
     }
 

@@ -102,8 +102,7 @@ TEST_P(OperatorCast, ConvertsRuntimeValuesWithDeclaredStorageSemantics) {
     ExpectTensorNear(output.at("y"), test.output, shape, expected, 0);
 }
 
-// Exact published nonidentity pairs. I32 -> F16 is intentionally absent: the
-// existing public scalar entry reads I64 and native dispatch rejects that pair.
+// Original nonidentity pairs covered by this operator regression matrix.
 std::vector<CastCase> CastCases() {
     const std::vector<std::pair<DType, DType>> pairs{
         { core::dtype::kUInt8,   core::dtype::kFloat32 },
