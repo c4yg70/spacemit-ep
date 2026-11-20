@@ -52,7 +52,7 @@ struct SpineComputeDispatch {
 
     virtual void ReCompileLayoutPost(SpineDefaultLegacyGraphExecutor &, SpineOperator *) {};
 
-    const uint64_t GetThreadMask() { return thread_mask; }
+    uint64_t GetThreadMask() { return thread_mask; }
 
     int64_t GetThreadNum(SpineDefaultLegacyGraphExecutor &);
 

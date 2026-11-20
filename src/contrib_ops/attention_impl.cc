@@ -684,7 +684,9 @@ void ForwardAttention(spert::Context * worker,
     }
     const auto & site    = *static_cast<const workspace_detail::Site<AttentionContext> *>(operator_ctx);
     const auto   workers = worker->grid_dim(0), id = worker->program_id(0);
-    if (workers <= 0 || id < 0 || id >= workers || (site.workers && uint64_t(workers) > site.workers)) {
+    // workers and id are unsigned, so `workers <= 0` and `id < 0` were always
+    // false. Drop them; `id >= workers` is the check that actually holds.
+    if (id >= workers || (site.workers && uint64_t(workers) > site.workers)) {
         Fail("worker grid exceeds prepared capacity");
     }
     ExecuteAttention(site.context, inputs, input_size, outputs, output_size, id, workers, worker->shared_buffer(),

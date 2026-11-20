@@ -109,9 +109,8 @@ static void SetNameAndType(std::string                                  attr_nam
 
 ONNX_NAMESPACE::AttributeProto NodeAttrHelper::make_attribute(const std::string & key, const std::string & def_val) {
     ONNX_NAMESPACE::AttributeProto a;
-    *(a.mutable_s()) = std::move(def_val);
-    SetNameAndType(std::move(key), ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_STRING,
-                   a);
+    *(a.mutable_s()) = def_val;
+    SetNameAndType(key, ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_STRING, a);
     return a;
 }
 
@@ -122,8 +121,7 @@ ONNX_NAMESPACE::AttributeProto NodeAttrHelper::make_attribute(const std::string 
     for (const auto & val : def_val) {
         *(mutable_field->Add()) = val;
     }
-    SetNameAndType(std::move(key), ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_FLOATS,
-                   a);
+    SetNameAndType(key, ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_FLOATS, a);
     return a;
 }
 
@@ -134,21 +132,21 @@ ONNX_NAMESPACE::AttributeProto NodeAttrHelper::make_attribute(const std::string 
     for (const auto & val : def_val) {
         *(mutable_field->Add()) = val;
     }
-    SetNameAndType(std::move(key), ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_INTS, a);
+    SetNameAndType(key, ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_INTS, a);
     return a;
 }
 
 ONNX_NAMESPACE::AttributeProto NodeAttrHelper::make_attribute(const std::string & key, const int def_val) {
     ONNX_NAMESPACE::AttributeProto a;
     a.set_i(def_val);
-    SetNameAndType(std::move(key), ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_INT, a);
+    SetNameAndType(key, ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_INT, a);
     return a;
 }
 
 ONNX_NAMESPACE::AttributeProto NodeAttrHelper::make_attribute(const std::string & key, const float def_val) {
     ONNX_NAMESPACE::AttributeProto a;
     a.set_f(def_val);
-    SetNameAndType(std::move(key), ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_FLOAT, a);
+    SetNameAndType(key, ONNX_NAMESPACE::AttributeProto_AttributeType::AttributeProto_AttributeType_FLOAT, a);
     return a;
 }
 

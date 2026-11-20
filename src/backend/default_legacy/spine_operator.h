@@ -108,7 +108,7 @@ class SpineOperator {
 
     void SetKernelEpilogue(uint8_t * epilogue) { kernel_epilogue_args_.reset(epilogue); }
 
-    const int64_t use_count() const {
+    int64_t use_count() const {
         int use_count = std::atomic_load_explicit(&use_count_, std::memory_order_relaxed);
         return use_count;
     }
