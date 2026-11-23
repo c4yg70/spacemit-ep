@@ -1,106 +1,80 @@
 ---
 name: workspace-cleanup
-description: Archive important local work history and clean historical agent workspaces, generated dumps, and scoped K3 task directories. Use when the user requests workspace cleanup or historical-run consolidation.
+description: 用户要求清理历史代理工作区、生成转储或指定板端任务目录，或整理和归档历史运行时使用。
 ---
 
-# Workspace Cleanup
+# 工作区清理
 
-Complete the user's requested cleanup while preserving useful conclusions and
-recoverable unfinished work. Keep `.agents/history/` local and Git-ignored;
-the skill and project rules are versioned, historical records are not.
+完成指定范围的清理，同时保留有用结论和可恢复的未完成工作。
+历史记录留在 Git 忽略的本地 `.agents/history/`。
 
-## Establish the deletion scope
+## 确定清理范围
 
-Read [run lifecycle](../../shared/run.md) and the repository's `AGENTS.md`.
-Use `.agents/workspace/tile-<slug>-<yyyymmdd>/` for this cleanup's temporary
-inventory and scripts. Resolve repository roots at runtime; never bake a username,
-checkout path, board address, or credential into reusable artifacts.
+先读[运行周期](../../shared/run.md)与仓库的 `AGENTS.md`。
+本次清理的临时清单和脚本放在 `.agents/workspace/tile-<slug>-<yyyymmdd>/`。
+运行时解析仓库根目录。可复用产物中使用变量或占位符表示用户名、检出路径、板卡地址和凭据。
 
-Inspect Git status, registered worktrees, direct workspace entries, sizes, and
-running jobs before selecting directories. Prune copied source/build trees when
-searching for reports; recursively listing every checkout obscures actual history.
-Check symlinks and mount boundaries without traversing targets outside the scope.
+选择目录前检查 Git 状态、已注册工作树、工作区直接子项、目录大小和正在运行的任务。
+查找报告时跳过复制的源码和构建树，以便识别真正的历史记录。
+检查符号链接和挂载边界，避免跟随链接到范围之外。
 
-Use the user's scope and exclusions. Ordinary retention follows the existing
-`scripts/clean_agent_workspace.sh` dry-run policy. An explicit request to clear all
-historical work may override its age/count limits; it does not authorize unrelated
-worktrees, production builds, original models, other users' files, or active jobs.
-Unrecognized run names require inspection, not automatic deletion. Exclude the
-current cleanup run until its final receipts are saved.
+以用户指定的范围和排除项为准。常规保留按 `scripts/clean_agent_workspace.sh` 的预览策略。
+用户明确要求清空历史时可覆盖天数与数量限制，仍须保留无关工作树、生产构建、原始模型、
+其他用户文件和活跃任务。名称不符合约定的目录先检查。当前清理运行在保存最终记录前排除在外。
 
-The retention script does not archive information or detect active work. Do not
-run its `--apply` mode until the selected set is archived and checked. Its force
-removal must not discard unrecorded changes.
+保留脚本无法归档信息，也无法识别活跃任务。选中目录完成归档和检查后才执行 `--apply`。
+强制移除工作树前须确认其中的改动已记录。
 
-## Archive before deleting
+## 删除前归档
 
-Create a unique dated directory under `.agents/history/`; preserve earlier
-archives. Check both ignore rules and `git ls-files`: adding an ignore pattern
-does not untrack existing files. Never use `git add -f` on history. If history is
-tracked, remove only its index entries while retaining local files. Follow the
-user's instruction about existing commits; do not rewrite shared history.
+在 `.agents/history/` 下创建唯一的日期目录，保留原有归档。
+同时检查忽略规则和 `git ls-files`。如果历史文件已被跟踪，
+只移除索引条目并保留本地文件。禁止对历史记录使用 `git add -f`。
+已有提交按用户指示处理，保留共享历史。
 
-Write a concise summary and run index covering:
+写明摘要和运行索引，包括以下内容。
 
-- What changed, source commits, decisions and superseded approaches.
-- Observed build/test results, commands or case filters, and verification limits.
-- Performance baselines, entrypoint boundaries, worker settings, measurement
-  protocols and failed gates; distinguish microbenchmarks from full models.
-- Unresolved failures, pending designs and evidence needed to resume them.
+- 改动、来源提交、决策和已废弃的方案。
+- 构建或测试结果、命令或用例筛选条件，以及验证限制。
+- 性能基线、测量起止点、线程配置、测量方法和未通过的门禁。区分微基准与整模型结果。
+- 未解决的失败、待完成的设计和继续工作所需的证据。
 
-Retain primary reports. Preserve useful experiment sources, raw result tables,
-selected logs and recovery material when they cannot be reconstructed from Git.
-Avoid preserving reproducible binaries, copied model weights, build trees and
-bulk generated IR by default. A top-level directory named `src` or `kernel` inside
-a scratch experiment may contain its only implementation; do not drop it merely
-because copied repository source trees are excluded elsewhere.
+保留主报告及无法从 Git 恢复的实验源码、原始结果、必要日志和恢复材料。
+默认排除可重建的二进制、复制的模型权重、构建树和批量生成的 IR。
+实验根目录下名为 `src` 或 `kernel` 的目录有时包含唯一的实现，须检查后再决定。
 
-For each dirty worktree, record its base commit/status and capture tracked binary
-patches against HEAD, staged changes separately, untracked files, and symlink
-metadata. Preserve any required unreferenced base commit before unregistering its
-worktree. Record ignored files deliberately omitted; not every ignored file is a
-reproducible build product. Recheck status and patches before deletion to detect
-concurrent changes. If unique work cannot be recovered, retain that directory and
-report it while cleaning independent candidates.
+为每个有改动的工作树记录基线提交和状态，保存相对于 HEAD 的已跟踪文件二进制补丁，
+另行保存暂存的改动、未跟踪文件和符号链接元数据。注销工作树前保留仍需要且没有引用的
+基线提交。列出有意排除的忽略文件，确认是否可重建。删除前重新核对状态与补丁，检测并发改动。
+独有工作无法恢复时保留相应目录，说明原因，并继续处理其他独立候选项。
 
-Use compressed local archives for bulky evidence. Record member/archive hashes
-and reread members to verify them before deleting their sources. Keep credentials
-out of summaries; protect raw local recovery data when needed. State clearly that
-historical reports are records, not current instructions or fresh test results.
+体积较大的证据使用本地压缩归档。记录成员和归档的摘要，删除源文件前回读验证。
+摘要使用脱敏信息，必要时限制原始恢复材料的访问权限。
+明确标注历史记录的适用时间和当时的验证范围。
 
-## Clean board tasks only when in scope
+## 清理范围包含板端任务时
 
-Read [build-verify](../build-verify/SKILL.md) for board access, credentials,
-shared deployment layout and NFS mapping; do not duplicate those details here.
-Identify feature directories from actual run records and directory contents.
-Preserve shared runtimes, public test datasets and model roots.
+板卡访问、凭据、共享部署布局和 NFS 映射见 [构建和验证](../build-verify/SKILL.md)。
+根据实际运行记录和目录内容定位任务目录，保留共享运行树、公共数据集和模型根目录。
 
-Multiple boards can expose the same NFS tree. Identify the backing mount and
-count/delete shared storage once. Check each relevant reachable board for process
-references to candidate directories: executable, cwd, open files and mapped
-libraries. Do not kill unrelated processes. If occupancy cannot be established,
-retain the affected shared directories and report the verification gap; local
-cleanup can continue.
+多台设备可能挂载同一份 NFS 数据。确认其底层挂载，共享空间只统计和清理一次。
+逐台检查相关且可达的设备上是否有进程引用候选目录，包括可执行文件、当前工作目录、
+已打开文件和映射的库。保留无关进程。无法确定目录是否在用时，保留该共享目录并报告
+验证缺口，继续处理本地清理项。
 
-Archive board-only results before deleting deployments. On mixed NFS ownership,
-use existing owner permissions; limit any permission adjustments to already
-archived, inactive task directories selected for deletion. Do not chmod the
-shared root or datasets. If deletion remains blocked, stop that candidate and
-report exact leftovers rather than broadening permissions or scope.
+删除部署前归档仅保存在板端的结果。NFS 上所有权不一致时优先使用现有所有者权限，
+仅对已归档、未使用且选定删除的任务目录调整权限。共享根目录和数据集的权限保持原样。
+仍无法删除时，停止处理该候选项并报告准确的残留范围。
 
-## Execute and verify
+## 执行与复核
 
-Delete only the inventoried, archived, inactive candidates. Unregister selected
-worktrees with Git; do not prune or remove unrelated registered worktrees. Preserve
-symlink targets. Restrict dump cleanup to the requested generated dump roots and
-confirm no tracked or unique input files are included.
+只删除已盘点、已归档且未使用的候选项。用 Git 注销选中的工作树，保留无关注册项和
+符号链接的目标。转储清理限定在用户指定的生成目录内，确认其中没有已跟踪或独有的输入文件。
 
-Check archive readability, remaining entries, retained shared data and worktree
-registration. Save cleanup receipts in history, then remove the cleanup run if
-an empty workspace was requested. Report deleted sizes without double-counting
-NFS mounts, archive size, intentional exclusions and incomplete actions.
+检查归档能否读取、剩余目录、保留的共享数据和工作树注册。
+把清理记录写进历史目录。用户要求清空工作区时，最后移除本次清理的临时目录。
+报告释放空间、归档大小、有意保留和未完成的项目。NFS 数据只计一次。
 
-Before any versioned rule/skill change is committed, run the project harness
-check and staged pre-commit checks. Confirm neither workspace nor history files
-are tracked or staged. Cleanup alone needs no compiler rebuild or hardware
-benchmark; do not describe directory checks as model verification.
+如需提交受版本管理的规则或技能修改，先运行项目工作流一致性检查和暂存区的
+`pre-commit run`。确认临时目录和历史目录没有文件被跟踪或暂存。
+单纯清理只需文件和目录检查，无需重新构建或执行模型与硬件测试。

@@ -4,30 +4,39 @@ argument-hint: "<算子或需求>"
 ---
 
 对「$@」执行 SpacemiT-EP 算子开发。
-委派机制见 `.agents/shared/delegation.md`；run 目录、产物命名与收尾见 `.agents/shared/run.md`。
-本次 run 目录：`.agents/workspace/opdev-<slug>-<yyyymmdd>/`（`<slug>` 为改动的简短英文标识）。
+委派机制见 `.agents/shared/delegation.md`；运行目录、产物命名与收尾见 `.agents/shared/run.md`。
+本次运行目录：`.agents/workspace/opdev-<slug>-<yyyymmdd>/`（`<slug>` 为改动的简短英文标识）。
 
-## Phase 0: 复杂度分级（先做）
-把请求分为 conversational / small / standard / substantial：
-- conversational（问用法、讲原理）：不派活，直接回答并引用 `doc/`。
-- small（单文件小改）：跳过 Phase 1，single 委派 `operator-developer`；由其自跑该改动的定向测试，把命令与原始结果写进 `<run-dir>/impl.md`，不另派 `qa-inspector`。改动一旦触及注册点、接口或内存布局，升为 standard。
-- standard（新增/改造一个算子）：执行 Phase 1–3。
-- substantial（多算子、新内存布局、涉及内核 ABI）：执行 Phase 1 → Phase 1.5 → Phase 2–3。
+## 阶段 0：复杂度分级（先做）
+把请求分为咨询、小改、常规和复杂：
 
-## Phase 1: 侦察（standard 起）
-single 委派 `codebase-scout`：定位同族算子、capability 模式、dispatch 模式、注册点、可用 kernel（读 `doc/okf-helper`）。产物 `<run-dir>/scout.md`。
+- 咨询（问用法、讲原理）：直接回答并引用 `doc/`。
+- 小改（单文件小改）：跳过阶段 1，委派 `operator-developer`。由其运行定向测试并将命令和
+  原始结果写进 `<run-dir>/impl.md`，不另派 `qa-inspector`。触及注册点、接口或内存布局时升为常规。
+- 常规（新增或改造一个算子）：执行阶段 1–3。
+- 复杂（多算子、新内存布局或涉及 kernel ABI）：依次执行阶段 1、1.5、2 和 3。
 
-## Phase 1.5: 设计（仅 substantial，HITL 检查点）
-single 委派 `operator-developer` 产出 `<run-dir>/design.md`：改动点、接口/ABI 影响、stride 单位、文档同步项、风险。
-**把设计摘要展示给用户并等待确认后再实现**（涉及内核 ABI 与内存布局，回退成本高）。
+Default 实现与定向验证均使用 `.agents/skills/default-operator-dev/SKILL.md`，包括小改路径。
 
-## Phase 2: 实现
-single 委派 `operator-developer`，task 附带 scout 结论、`design.md`（substantial）与产物路径。按 `doc/operator_development_guide.md` 实现 Default 算子，按变更同步 `doc/supported_operators.md`、`doc/pir_op_def.md` 与 Rule 3 文档。产物 `<run-dir>/impl.md`。
+## 阶段 1：侦察（常规与复杂任务）
+委派 `codebase-scout` 定位同族算子、capability 和 dispatch 方式、注册点及可用 kernel。
+kernel 接口见 `doc/okf-helper`。产物为 `<run-dir>/scout.md`。
 
-## Phase 3: 验证
-single 委派 `qa-inspector`：按 `.agents/skills/build-verify/SKILL.md` 构建 + 跑测试，交叉核对 capability/dispatch/注册一致性，判定 PASS/FAIL。产物 `<run-dir>/review.md`。FAIL 时把 issue 作为 task 回交 `operator-developer` 修复（最多 2 轮，范围不扩大）。
+## 阶段 1.5：设计（仅复杂任务，人工检查点）
+委派 `operator-developer` 产出 `<run-dir>/design.md`：改动点、接口/ABI 影响、stride 单位、文档同步项、风险。
+**把设计摘要展示给用户并等待确认后再实现**（涉及 kernel ABI 与内存布局，回退成本高）。
+
+## 阶段 2：实现
+委派 `operator-developer`，附上侦察结论、复杂任务的 `design.md` 和产物路径。
+按 Default 算子开发技能实现，并按变更同步 `doc/supported_operators.md`、
+`doc/pir_op_def.md` 以及规则 3 所要求的文档。产物为 `<run-dir>/impl.md`。
+
+## 阶段 3：验证
+委派 `qa-inspector` 按 `.agents/skills/build-verify/SKILL.md` 构建并执行测试。
+交叉核对capability、dispatch 和注册的一致性，给出 PASS/FAIL。产物为 `<run-dir>/review.md`。
+失败时将问题交回 `operator-developer` 修复，最多两轮，保持原范围。
 
 ## 收尾
 按 `.agents/shared/run.md` 写 `handoff.md`：改动文件、注册点、验证结果（PASS/FAIL + 证据）、未决项。
-standard 路径验证 PASS 后按 Rule 10 在当前分支自动提交；substantial 路径以设计确认为检查点，以 HANDOFF 结束，
-是否提交由用户决定；FAIL 或未验证的状态保持未提交并显式说明。
+常规任务验证通过后按规则 10 在当前分支自动提交。复杂任务先确认设计，验证后交接，由用户决定是否提交。
+验证失败或尚未验证时保留未提交状态并说明。

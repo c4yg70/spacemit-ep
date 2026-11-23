@@ -4,6 +4,9 @@
 [整模型 CI 测试指南](ci_test.md)。模型根目录、共享映射和 case 入口均由环境变量传入，
 本文中的目录树相对 `MODELZOO_ROOT`。
 
+整模型验收使用 AOT EPC，按目标和线程数编译 bundle，再用匹配的设备运行时验证。
+ONNX 执行用于独立参考、Default 对照或既有原生 CI。原生 CI 结果和 JIT 单元测试结果各自记录。
+
 ## 模型与 golden 统一存放
 
 标准模型按任务、模型族、精度组织，ONNX 文件与对应的 `test_case_N` 目录放在同一精度目录：
@@ -84,6 +87,26 @@ case 的 `model_path`、`data_path` 都相对这一根目录。独立 golden 根
 摘要相同的旧模型可归并到同一标准文件；归并数据集时逐项核对内容并重新编号，
 不能仅按原目录名覆盖 `test_case_0`。
 
+## 数值验收口径
+
+在执行前记录模型精度、输出用途和各输出适用的判据。shape 和 dtype 必须一致，
+每个样本的每个应校验输出都须有参考和独立结果。输入推理成功或仅导出输出的结果单独记录。
+
+| 精度 | 通过条件 |
+| --- | --- |
+| FP32 | 全部元素满足绝对和相对容差，`atol = rtol = 1e-4` |
+| FP16 | 全部元素满足 `atol = rtol = 1e-3`，或该输出的 `cosine >= 0.999` |
+| INT8 | 量化输出的全部元素绝对误差 `<= 1`（±1），或该输出的 `cosine >= 0.99` |
+
+浮点逐元素公式为 `abs(actual - expected) <= atol + rtol * abs(expected)`。
+INT8 逐元素差值先扩宽再相减，避免溢出。模型精度标签不决定张量 dtype。
+INT8 模型的反量化浮点输出可按预先声明的浮点容差或 INT8 cosine 判定，
+整数 ±1 只适用于量化值。索引、标签和布尔输出按精确值比较。
+Cosine 逐输出展平计算。浮点数值验收检查输出和参考的有限性，零范数可按逐元素条件判定。
+两个 runner 的容差选项都对整次调用生效。输出需要不同判据时，导出张量并逐输出比较。
+CLI 能力与验收口径的对应见 [ONNX runner skill](../.agents/skills/onnx-test-runner/SKILL.md)
+和 [EPC checker skill](../.agents/skills/epc_model_checker/SKILL.md)。
+
 ## Case 文件组织
 
 入口文件统一命名为 `ci_test_spacemit_ort_cases.json`。可将其置于共享目录内的
@@ -130,8 +153,8 @@ shared-root/
 配置 `id` 在同一模型、同一 suite 内须唯一，可以在 accuracy 和 performance 之间复用。
 
 下面是可以作为入口或分片使用的完整 INT8 分类配置。性能默认 C=1、E=1，
-分类精度显式设 `cosine: 0.999`、`rtol: 0`、`atol: 0`，非完全一致的浮点输出按 cosine 判断；
-精度与性能使用同一个模型 ID。其他任务可以保留数值容差，或按用例显式添加 cosine。
+该既有 CI 示例显式设 `cosine: 0.999`、`rtol: 0`、`atol: 0`，非完全一致的浮点输出按指定
+cosine 判断，整数输出仍精确比较。精度与性能使用同一个模型 ID。
 不要再用 paired `"nan"` 声明比较方式。
 
 ```json
@@ -181,8 +204,8 @@ shared-root/
 }
 ```
 
-分类 FP32、FP16 同样使用 `"cosine": 0.999, "rtol": 0, "atol": 0`，但 INT8 的 >0.99
-WARN 报告规则不适用于它们。runner 按配置中的 cosine 阈值给出原始判定。
+既有 CI 用例按各自配置比较，INT8 浮点 cosine 的 WARN 汇总规则由 CI 决定。
+新增验收按[数值验收口径](#数值验收口径)选择相应参数或独立比较流程。
 两项数值容差均须为有限非负数；JSON 不接受裸 `NaN`、Infinity 或未知字段。
 
 需要并发测试时，新增显式配置项，设置 `concurrency`、`executors`、线程数和独立 `id`，
@@ -204,7 +227,8 @@ WARN 报告规则不适用于它们。runner 按配置中的 cosine 阈值给出
 2. 对比模型 SHA-256；相同内容归并管理，不同内容保留独立 ID 和配套 golden。
 3. 准备与该模型对应的输入及参考输出，检查预处理、张量名称、dtype 和 shape。
 4. 放入标准目录，注册完整配置；缺 golden 的精度项先显式 skip，并记录原因。
-5. 校验入口及所有分片，再用 case-filter 在目标板卡小范围验证精度和性能。
+5. 校验 CI 入口及分片。对本次变更的模型在目标设备执行 AOT EPC 验收，
+   需要验证原生 CI 配置时再按对应 case-filter 单独运行。
 6. 检查报告中的配置来源 SHA-256、模型/数据路径和实际结果，再移除已核对无用的旧目录。
 
 参考输出应来自已确认可信的执行器，维护记录应说明生成工具、依赖版本、输入来源与

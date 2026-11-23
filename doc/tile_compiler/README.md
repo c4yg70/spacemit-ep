@@ -58,7 +58,7 @@ selected test binary instead of relying on historical counts.
 
 Use [tile-compiler-perf](../../.agents/skills/tile-compiler-perf/SKILL.md) for
 regression attribution and block benchmark protocol,
-[epc-model-maintenance](../../.agents/skills/epc-model-maintenance/SKILL.md) for
+[modelzoo-maintenance](../../.agents/skills/modelzoo-maintenance/SKILL.md) for
 published bundles and performance refreshes, and
 [epc_test_runner](../../.agents/skills/epc_model_checker/SKILL.md) for case
 preparation and numerical checks. Record new measurements in the model catalog

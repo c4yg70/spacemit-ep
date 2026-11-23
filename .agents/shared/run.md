@@ -1,95 +1,73 @@
-# Run lifecycle
+# 工作流运行周期
 
-Shared by every workflow prompt. A *run* is one execution of one workflow.
+所有工作流提示共用本说明。每次执行工作流记为一次运行。
 
-## One directory per run
+## 每次运行使用独立目录
 
-`.agents/workspace/<prefix>-<slug>-<yyyymmdd>/`, where `<prefix>` is fixed by
-the workflow and `<slug>` is a short English identifier for the change (Rule 14;
-each workflow prompt names its prefix). The directory is ignored scratch: never
-staged, never committed, and the only place a workflow writes.
+目录为 `.agents/workspace/<prefix>-<slug>-<yyyymmdd>/`。`<prefix>` 由工作流指定，
+`<slug>` 是本次改动的简短英文标识（规则 14）。临时产物全部写入该目录。
+Git 忽略该目录，禁止暂存或提交其中的文件。
 
-Concurrent runs must not share one working tree or one git index — a shared
-index races on `git add`. Give each run its own `git worktree`, or serialize the
-runs.
+并发运行不得共用工作树或 Git 索引，以免 `git add` 或 `git commit` 互相干扰。
+为每次运行建立独立的 `git worktree`，或串行执行。
 
-## Fixed artifact names
+## 固定产物名称
 
-Fixed names are what make a run resumable in a later session: a run that died
-mid-way leaves a directory a fresh agent can read and continue from.
+固定文件名让后续代理可以定位证据，并从中断处继续工作。
 
-| artifact | author | contents |
+| 产物 | 编写者 | 内容 |
 |---|---|---|
-| `scout.md` | `codebase-scout` | located code, call chains, registration points |
-| `design.md` | writer role | change points, interface impact, risks, doc-sync list |
-| `impl.md` | writer role | what was implemented, and where |
-| `review.md` | `qa-inspector` | issues as `file:line` + evidence, and PASS/FAIL |
-| `arch-review.md` | `tile-compiler-architect` | architecture-level issues and PASS/FAIL |
-| `handoff.md` | orchestrator | final summary, written last |
+| `scout.md` | `codebase-scout` | 源码位置、调用链和注册点 |
+| `design.md` | 实现角色 | 改动点、接口影响、风险和文档同步清单 |
+| `impl.md` | 实现角色 | 实现内容及所在位置 |
+| `review.md` | `qa-inspector` | 问题位置（`文件:行号`）、证据和 PASS/FAIL |
+| `arch-review.md` | `tile-compiler-architect` | 架构问题和 PASS/FAIL |
+| `handoff.md` | 编排者 | 最后编写的交接摘要 |
 
-*Writer role* is the role that implements the change in that workflow — each
-workflow prompt names it. It authors `design.md` when the workflow has a design
-step, and always authors `impl.md`.
+各工作流提示指定实现角色。该角色始终编写 `impl.md`，存在设计阶段时也编写 `design.md`。
 
-## Ending a run
+## 收尾
 
-Every run ends by writing `handoff.md`: what changed, what was verified (with
-the command and its observed result), and what is unresolved. Then:
+每次运行以 `handoff.md` 收尾。记录改动、验证命令与实际结果，以及未解决事项。
 
-- Verified PASS, and the workflow allows it → commit per Rule 10.
-- The workflow declares a human checkpoint → stop at the HANDOFF and let the
-  user decide; the workflow prompt says when this applies.
-- FAIL, or anything left unverified → keep it uncommitted and say so in
-  `handoff.md` (Rule 12).
+- 验证为 PASS 且工作流允许提交时，按规则 10 提交。
+- 工作流设有人工检查点时，按提示指定的时机交接，由用户决定后续操作。
+- 验证为 FAIL 或还有未验证事项时，保留未提交状态，并在 `handoff.md` 说明（规则 12）。
 
-## Retention
+## 保留策略
 
-Run directories are scratch, not history: a finding that gates a merge belongs in
-the MR/PR description, not in a directory one sweep can delete.
+临时目录可能被清理。影响合入判断的发现写进 MR/PR 说明。
 
-`scripts/clean_agent_workspace.sh` implements the retention policy: a run
-directory is deleted once it is older than `--days` (default 14) and is not among
-the `--keep` (default 3) most recent runs of its prefix; a directory that is
-still a git worktree is removed with `git worktree remove --force` first. It is a
-dry run unless `--apply` is given, and it only ever touches
-`<prefix>-<slug>-<yyyymmdd>` directories whose prefix `AGENTS.md` Rule 14
-declares — anything else is reported and skipped.
+`scripts/clean_agent_workspace.sh` 落实保留策略。目录超过 `--days` 指定的天数（默认 14），
+且不在同前缀最新的 `--keep` 个目录内（默认 3）时，会被列为待删除项。
+如果目录仍是 Git 工作树，脚本先执行 `git worktree remove --force`。
+脚本默认只预览，传入 `--apply` 才实际操作。它只处理规则 14 声明的前缀，
+并跳过其他名称，同时报告跳过项。
 
-## Archive before cleanup
+## 清理前先归档
 
-Use `.agents/skills/workspace-cleanup/SKILL.md` when the user requests historical
-run consolidation or cleanup. Preserve important conclusions, verification limits,
-pending designs and recoverable unique work under `.agents/history/` before
-deleting their workspace sources. Both workspace and history are Git-ignored:
-never stage or commit their contents. Historical records do not replace current
-project documentation or the MR/PR description.
+用户要求整理或清理历史运行时，使用 `.agents/skills/workspace-cleanup/SKILL.md`。
+删除源目录前，先把重要结论、验证限制、待完成设计和可恢复的独有改动保存在
+`.agents/history/`。Git 忽略临时目录和历史目录，禁止暂存或提交其中的内容。
+现行文档与 MR/PR 说明仍应记录各自职责内的信息。
 
-The retention script only selects/deletes directories; it does not archive them
-or check active jobs. Inspect its dry-run selection and archive/check that set
-before `--apply`. An explicit user request can override age/count retention; keep
-active work, shared data and unrelated worktrees outside the deletion set. Board
-cleanup follows the shared/feature-directory rules in the build-verify skill.
+保留脚本只选择和删除目录。执行 `--apply` 前，先检查预览列表、活跃任务和归档内容。
+用户可明确覆盖保留天数及数量。清理范围排除活跃任务、共享数据和无关工作树。
+板端清理遵循 `build-verify` 中共享运行树和任务目录的边界。
 
-## Keeping this file honest
+## 一致性检查
 
-`scripts/check_agent_harness.py` runs as the pre-commit hook `agent-harness` and
-fails when the harness drifts from what is written here: a workflow prompt that
-does not wire in both shared files or name its run directory, a run-dir prefix
-Rule 14 does not declare, an artifact name the table above does not define, a
-dangling `.agents/...` reference, a role or skill file nothing references, or a
-`.gitignore` that stops ignoring `.agents/workspace/` or `.agents/history/`, or
-tracks their contents despite the ignore rules.
+`scripts/check_agent_harness.py` 是提交前的 `agent-harness` 检查。
+它验证工作流提示是否引用两份共享说明并声明运行目录，前缀是否在规则 14 中，
+产物名是否列在表中，`.agents/...` 引用是否有效，以及每个角色和技能是否有入口。
+它还检查 Git 是否忽略 `.agents/workspace/` 和 `.agents/history/`，以及二者是否有文件被跟踪。
 
-## Failure handling common to every workflow
+## 通用错误处理
 
-- A verification FAIL round-trips back to the writer role, at most twice, with
-  the scope unchanged. Still failing after two rounds → list the open root
-  causes in `handoff.md` and stop. Do not claim completion.
-- No usable reference implementation or no similar existing entry → state the
-  gap and fall back to the scalar reference or escalate. Do not force reuse of
-  something that does not fit, and do not paper over it with a special case.
-- Interface, stride-unit, or ABI questions → re-read the authoritative source
-  (`spe_kernel_ext.h`, `MakeSpeCall`, the scalar reference) and cross-check.
-  Do not guess, and do not enter implementation while the question is open.
-- A design that contradicts existing documentation → pick the more recent /
-  more exercised side and say which one you dropped and why (Rule 7).
+- 验证为 FAIL 时，交给原实现角色修复，保持任务范围，最多往返两次。仍失败时在
+  `handoff.md` 列出未解决根因并停止。
+- 找不到可用参考实现或同类条目时，说明缺口，回退到 scalar 参考实现或升级处理。
+  避免强行复用不适用的实现或用特判掩盖缺口。
+- 接口、stride 单位或 ABI 不明确时，回查权威来源并交叉核对，例如 `spe_kernel_ext.h`、
+  `MakeSpeCall` 或 scalar 参考实现。澄清后再实现。
+- 设计与现有文档冲突时，选用较新或验证更充分的约定，并说明取舍（规则 7）。

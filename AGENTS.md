@@ -223,24 +223,24 @@ written against that and stay portable.
 dsh discovers these from `.agents/skills/` automatically; Claude Code and Codex
 do not, so read `<name>/SKILL.md` directly there.
 
-- `build-verify` — x86/riscv64 build, GTest, K3 hardware verification (Rule 5),
-  and pre-commit discipline (Rule 10).
+- `build-verify` — x86/riscv64 builds, JIT for unit tests, AOT EPC for whole-model
+  verification, and scoped hardware and pre-commit checks (Rules 5 and 10).
 - `workspace-cleanup` — archive important local history, preserve dirty-worktree
   recovery, and clean scoped workspace, dump and board task directories.
 - `kernel-ext-dev` — how to add/change a `spine-kernel-ext` kernel in this repo
   (landing points, scalar ref → arch specialization → artifacts → CMake → tests),
   referencing (not duplicating) `doc/okf-helper/`.
+- `default-operator-dev` — Default operator implementation, from ONNX admission
+  and PIR import through Item registration, dispatch, and scoped validation.
 - `tile-compiler-perf` — closed-loop K3 investigation and optimization for
   full-model or model-block regressions between `TileCompilerBackend` and
   `DefaultImplBackend`, from attribution through full-model validation.
-- `onnx-test-runner` — K3 model-correctness regression with `onnx_test_runner`
-  (spacemit riscv64 build): testcase-set layout, adding cases and generating
-  goldens, runner args and fp16 tolerance policy, DefaultImpl/TileCompiler
-  backend selection.
-- `epc_test_runner` — EPC/ONNX correctness checks with model-free NPY datasets,
-  external model paths, elementwise tolerances and cosine validation.
-- `epc-model-maintenance` — maintain the EPC model catalog, DefaultImpl/EPC
-  benchmarks, published bundles and checker cases with traceable artifact identities.
+- `onnx-test-runner` — ONNX reference generation, dataset checks, and CPU or
+  Default baseline diagnostics with `onnx_test_runner`.
+- `epc_model_checker` — AOT EPC numerical validation against ONNX or NPY
+  references with `epc_test_runner`, including FP32, FP16 and INT8 criteria.
+- `modelzoo-maintenance` — maintain ONNX variants, golden datasets, CI cases,
+  EPC bundles and benchmark records with traceable artifact identities.
 
 ### Orchestration prompts (`.agents/prompts/`)
 These are prompt files, not registered commands. Hand the prompt text to an
@@ -260,14 +260,15 @@ change.
 - Suspected or confirmed K3 regression between `TileCompilerBackend` and
   `DefaultImplBackend`: `.agents/skills/tile-compiler-perf/SKILL.md`. This
   performance-specific workflow outranks the generic tile_compiler one.
-- K3 whole-model correctness with `onnx_test_runner` (adding cases, golden
-  generation, tolerance policy): `.agents/skills/onnx-test-runner/SKILL.md`.
-- EPC/ONNX correctness with `epc_test_runner` (NPY cases, external models,
-  tolerance/cosine checks): `.agents/skills/epc_model_checker/SKILL.md`.
-- EPC catalog, published model artifacts, performance refreshes and model test
-  case maintenance: `.agents/skills/epc-model-maintenance/SKILL.md`. Routine
-  catalog updates do not start the regression-optimization workflow above.
-- Operator work: `.agents/prompts/operator-dev.md`. tile_compiler work:
+- Whole-model validation uses the AOT EPC path in `.agents/skills/build-verify/SKILL.md`.
+  JIT is reserved for unit tests.
+- ONNX references and CPU or Default diagnostics: `.agents/skills/onnx-test-runner/SKILL.md`.
+- AOT EPC numerical checks: `.agents/skills/epc_model_checker/SKILL.md`.
+- Modelzoo models, goldens, CI cases, published bundles and benchmark updates:
+  `.agents/skills/modelzoo-maintenance/SKILL.md`. Use the performance workflow
+  above for regression diagnosis or optimization.
+- Operator work: `.agents/prompts/operator-dev.md`. Default implementation:
+  `.agents/skills/default-operator-dev/SKILL.md`. tile_compiler work:
   `.agents/prompts/tile-compiler.md`. kernel-ext work:
   `.agents/prompts/spine-kernel-dev.md`.
 - Boundary review: `.agents/prompts/code-review.md` (delegates `qa-inspector`,
