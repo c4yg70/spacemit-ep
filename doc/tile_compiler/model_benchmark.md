@@ -507,7 +507,7 @@ is excluded from the AOT-supported inventory.
 
 ## Updating this catalog
 
-Use the project [epc-model-maintenance skill](../../.agents/skills/epc-model-maintenance/SKILL.md)
+Use the project [modelzoo-maintenance skill](../../.agents/skills/modelzoo-maintenance/SKILL.md)
 for recurring benchmark, bundle and checker-case updates. It defines scope,
 artifact identity, measurement validity and publication handling; the checker
 skill remains authoritative for CLI and numerical semantics.

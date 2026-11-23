@@ -1,58 +1,43 @@
-# Delegation
+# 任务委派
 
-Shared by every workflow prompt. `AGENTS.md`「Agent Harness」owns *which* role
-handles what; this file owns *how* a child is started.
+所有工作流提示共用本说明。`AGENTS.md` 的代理工作流章节规定各角色的职责，
+本文件规定如何启动子代理。
 
-## One portable mechanism
+## 通用委派接口
 
-All three runtimes this project runs on — **dsh**, **Claude Code**, **Codex** —
-expose the same delegation tool, so a workflow can be written once:
+项目在 dsh、Claude Code 和 Codex 中使用同一套委派接口，工作流可以共用：
 
 ```
 delegate_to_agent(agent_type, task, working_dir) -> task_id
-get_delegation_status([task_id, ...], wait_ms)   # collect; wait_ms=0 waits forever
+get_delegation_status([task_id, ...], wait_ms)   # 收集结果。wait_ms=0 表示一直等待
 ```
 
-Passing several ids to `get_delegation_status` fans out and returns as soon as
-any one reaches a terminal state, or becomes blocked on a human. `agent_type`
-selects the child runtime (`codex`, `claude_code`, …).
+一次用 `get_delegation_status` 查询多个任务时，接口会并行检查。任一任务结束或需要人工介入时即可返回。
+`agent_type` 指定子代理的运行时，例如 `codex` 或 `claude_code`。
 
-Each runtime additionally has a native tool, usable when you want same-runtime
-children or interactive follow-ups:
+各运行时还可以用原生工具启动同类子代理或发起后续任务：
 
-| runtime | native delegation |
+| 运行时 | 原生委派工具 |
 |---|---|
-| dsh | none — the tool above is the mechanism |
-| Claude Code | `Agent` tool (subagent types `claude` / `Explore` / `general-purpose` / `Plan`), plus `SendMessage` / `ListAgents` / `TaskStop` |
-| Codex | `collaboration.spawn_agent`, plus `followup_task` / `wait_agent` / `list_agents` / `send_message` / `interrupt_agent` |
+| dsh | 使用上述通用接口 |
+| Claude Code | `Agent`（子代理类型为 `claude`、`Explore`、`general-purpose`、`Plan` 等），以及 `SendMessage`、`ListAgents`、`TaskStop` |
+| Codex | `collaboration.spawn_agent`，以及 `followup_task`、`wait_agent`、`list_agents`、`send_message`、`interrupt_agent` |
 
-## Role files are not wired into any runtime
+## 传递角色说明与上下文
 
-No runtime auto-discovers `.agents/agents/*.md` as subagent definitions. The
-orchestrator reads `.agents/agents/<name>.md` and inlines the role text into the
-`task`, together with the concrete task and the repository context.
+运行时不会自动将 `.agents/agents/*.md` 注册为子代理定义。编排者读取
+`.agents/agents/<name>.md`，把角色全文、具体任务和仓库上下文一并放进 `task`。
 
-Three consequences, because all of them bite in practice:
+- 子代理启动时没有本次会话、前序消息和已打开文件。把任务所需的信息都放入 `task`。
+- 角色文件的 `tools:` 字段用于说明工具范围，不能限制实际权限。委派只读任务时明确写出
+  「只读，不得修改任何文件」。在 Claude Code 中选用 `Explore` 类型。
+- 权限请求、沙箱拒绝或计划确认都可能使子代理停下来等待人工处理。无人值守的流程让子代理负责
+  只读侦察和验证。需要额外权限的步骤交由与用户直接交流的编排者执行。
 
-- A child starts cold. It sees no session context, no earlier turn, no file you
-  have open. Anything the role needs must be inside the `task` string.
-- The `tools:` line in a role file (`read, grep, find, ls, bash` for the
-  read-only roles) is **documentation, not enforcement**. Nothing strips write
-  access from a child. State "read-only, do not modify any file" in the task,
-  and in Claude pick an `Explore`-type subagent.
-- A child can stop and wait for a human: a permission prompt, a sandbox denial,
-  or a plan approval parks it until someone answers. Long unattended workflows
-  must therefore be built out of children that need no approval — keep children
-  to read-only recon and test runs, and do the privileged steps in the
-  orchestrator, which the user is already watching.
+子代理继承当前模型。不要指定其他模型。委派不可用时在本地完成工作，并按规则 12
+说明哪些检查改由本地执行。
 
-Do not set a model override; children inherit the current model. If delegation
-is unavailable, do the work locally and say so (Rule 12) — never quietly drop a
-verification step that the workflow promised to a different party.
+## 验证角色独立于实现
 
-## Why the verifier is a separate agent
-
-`qa-inspector` and `tile-compiler-architect` exist so that the agent that wrote
-a change is not the agent that judges it. Delegating a whole workflow to a
-single child destroys that property: keep verification a separate delegation
-from implementation, even when one agent could do both.
+由 `qa-inspector` 和 `tile-compiler-architect` 独立判断实现是否符合要求。
+将实现与验证拆成单独的委派任务，以保留独立复核。

@@ -1,91 +1,85 @@
 ---
 name: tile-compiler-perf
-description: K3 性能回归（完整模型或模型块）的闭环归因与优化：TileCompiler 与 Default 的分阶段 profile、gap 排名、可对账 loss ledger、通用规则优化与完整模型回配对账。适用「K3 性能回归」「tile 比 default 慢」「模型/算子块性能优化」「perf regression」
+description: K3 性能回归（完整模型或模型块）的闭环归因与优化：TileCompiler 与 Default 的分阶段性能分析、耗时差排名、可核对的损失明细、通用规则优化与整模型复测。适用「K3 性能回归」「tile 比 default 慢」「模型/算子块性能优化」「性能退化」
 ---
 
-# Tile Compiler Performance
+# TileCompiler 性能分析与优化
 
-For routine EPC catalog benchmarks, artifact publication or checker-case
-maintenance, use `.agents/skills/epc-model-maintenance/SKILL.md`. The workflow
-below applies when regression diagnosis or optimization is requested.
+常规模型跑分、发布产物或维护数据集使用 `.agents/skills/modelzoo-maintenance/SKILL.md`。
+本流程适用于性能回归归因与优化。
 
-默认实际执行“完整模型归因 → 真实块基准 → 根因量化 → 通用优化 → 完整模型回传”的闭环，而非只给建议。所有命令、原始输出、trace、表格、评审和迭代决策写入 `.agents/workspace/<run-dir>/`，`<run-dir>` =
-`.agents/workspace/perf-<slug>-<yyyymmdd>`（Rule 14）；并发 run 各用独立 `git worktree` 或串行执行，不得共用工作树与 git index。K3 是唯一权威性能环境；x86 只用于构建、正确性和筛选 smoke。构建、部署、设备空闲检查及测试遵循 `.agents/skills/build-verify/SKILL.md`，Block benchmark protocol is defined below; whole-model catalog measurements follow
-`doc/tile_compiler/model_benchmark.md`.
+默认实际执行“完整模型归因 → 真实块基准 → 根因量化 → 通用优化 → 完整模型回传”的闭环，而非只给建议。所有命令、原始输出、跟踪记录、表格、评审和迭代决策写入 `.agents/workspace/<run-dir>/`，`<run-dir>` =
+`.agents/workspace/perf-<slug>-<yyyymmdd>`（规则 14）。并发运行各用独立 `git worktree`，
+或串行执行，避免共用工作树与 Git 索引。K3 是权威性能环境，x86 用于构建、正确性和冒烟筛选。
+构建、部署、设备空闲检查及测试按 `.agents/skills/build-verify/SKILL.md` 执行。
+模型块基准见下文，整模型目录的测量口径见 `doc/tile_compiler/model_benchmark.md`。
 
-新的对照测量用 Provider Option `SPACEMIT_EP_IMPL_BACKEND` 分别选择 `default` 和 `tile_compiler`。
-命令和报告中保留后端标识。复现历史记录时使用记录中的后端。
+新的整模型对照使用原生 Default 基线与 AOT EPC bundle。Default 通过 提供程序选项
+`SPACEMIT_EP_IMPL_BACKEND=default` 选择，EPC 通过 `epc_cli` 编译并在目标环境执行。
+整模型的 TileCompiler 数值、时延和分析记录取自 AOT EPC，JIT 限于单测。
+命令和报告中保留后端及产物标识。复现历史记录时注明其测试协议。
 
 ## 工作流与门禁
 
-1. **预声明协议和退出条件，再测完整模型。** 在查看优化结果前固定提交与新鲜构建、输入/数据、亲和性与后端选项、生产线程配置及 benchmark 当前完整的 1/2/4/8 线程集合、暖机/采样/交错顺序、独立重复轮次、统计量、配对置信区间算法与置信水平、实际有意义的最小收益阈值和回归集合。先在 K3 对完整模型分别运行 Default 和 TileCompiler，验证输出并保存端到端样本及 profile。通过相同边界计时、受控 A/B 或明确的事件映射比较两个后端。统计规则和样本集合按预先声明的口径执行。
-2. **排名再选择。** 建立可比较的阶段/模型块表，至少列边界、default/tile 绝对耗时、gap、总 gap 占比、波动、映射方法及证据。未映射部分单列。选择对总差距贡献最大、跨重复运行稳定且能落到可行动层级的块；不得只说“找到一个慢 group”。
-3. **分类后固化真实块。** 优化前先判定最大 gap 是 Tile region 内部问题，还是 partition/capability/fallback 问题；不得为满足测试而丢弃后者。在 `test/common/spine_model_test_builder.{h,cc}` 忠实抽象所选块，保留影响调度或性能的 topology、shape、dtype、layout、attrs、fan-in/fan-out、边界条件和数据模式，并在 `test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc` 建立数值校验及 default-vs-tile K3 baseline。前一类要求 tile path 为单一 `CINN` 区域；后一类必须保留并断言预期 mixed partition/backend 节点结构，必要时扩展 benchmark harness 以接收 expected partition contract。
-4. **建立可对账的 loss ledger。** 定义观测 gap `G = tile_median - default_median`，正值表示 Tile 更慢。可加总账目只放按声明顺序通过受控 A/B 得出的、互斥的 incremental attributed losses；相关或重叠因素另列为 gross effects，不得重复加总。覆盖 fallback/partition、DDR/TCM traffic、kernel compute、同步/worker imbalance、dispatch/runtime，并以 trace/counter、bytes/cycles 模型或受控 A/B 支撑。bytes/cycles 换算时间必须使用 K3 校准的带宽/吞吐，无法校准则给区间。报告绝对值、占比、分配顺序、误差/置信区间和不确定性，避免伪精确，并强制在误差/置信区间内满足 `sum(attributed losses) + residual = G`。没有闭合到可检验根因链的证据，不得优化。
-5. **只改证据指向层。** 可落到 compiler schedule/fusion/cost model/pass/lowering/codegen/runtime 或 `spine-kernel-ext`。涉及 kernel 时，先读 `.agents/skills/kernel-ext-dev/SKILL.md` 与 `doc/okf-helper/SKILL.md`（从 `references/INDEX.md` 进入）。规则必须由 semantics、geometry、dataflow、traffic、硬件能力或 resource limits 推导，并覆盖满足条件的整类输入。禁止模型身份或无语义的 exact-tuple equality；允许通用规则使用由 shape 推导的 `tile_bytes`、reuse、halo、workers 等指标，但必须用 fixture 之外的另一正例及边界/反例证明泛化。
+1. **预声明协议和退出条件，再测完整模型。** 在查看优化结果前固定提交与新鲜构建、输入/数据、亲和性与后端选项、生产线程配置及当前基准的完整 1/2/4/8 线程集合、暖机/采样/交错顺序、独立重复轮次、统计量、配对置信区间算法与置信水平、实际有意义的最小收益阈值和回归集合。先在 K3 对完整模型分别运行原生 Default 和 AOT EPC，验证输出并保存端到端样本及性能分析。通过相同边界计时、受控 A/B 或明确的事件映射比较两个后端。统计规则和样本集合按预先声明的口径执行。
+2. **排名再选择。** 建立可比较的阶段/模型块表，至少列边界、Default/Tile 绝对耗时、耗时差、总耗时差占比、波动、映射方法及证据。未映射部分单列。选择对总差距贡献最大、跨重复运行稳定且能落到可行动层级的块；不得只说“找到一个慢分组”。
+3. **分类后固化真实块。** 优化前先判定最大的耗时差源于 Tile 区域内部，还是分区、准入或回退；不得为满足测试而丢弃后者。在 `test/common/spine_model_test_builder.{h,cc}` 忠实抽象所选块，保留影响调度或性能的拓扑、形状、dtype、布局、属性、扇入和扇出关系、边界条件和数据模式，并在 `test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc` 建立数值校验及 Default 和 Tile 的 K3 基线。前一类要求 Tile 路径为单一 `CINN` 区域；后一类必须保留并断言预期混合分区和后端节点结构，必要时扩展基准框架，传入预期分区契约。
+4. **建立可核对的损失明细。** 定义观测耗时差 `G = tile_median - default_median`，正值表示 Tile 更慢。可加总账目只放按声明顺序通过受控 A/B 得出的、互斥的增量归因损失；相关或重叠因素另列为总体影响，不得重复加总。覆盖回退与分区、DDR/TCM 流量、kernel 计算、同步与工作线程负载失衡、dispatch 与运行时，以 trace、计数器、字节数或周期数模型或受控 A/B 支撑。字节数或周期数换算时间必须使用 K3 校准的带宽/吞吐，无法校准则给区间。报告绝对值、占比、分配顺序、误差/置信区间和不确定性，避免伪精确，并强制在误差/置信区间内满足 `sum(attributed losses) + residual = G`。没有闭合到可检验根因链的证据，不得优化。
+5. **只改证据指向层。** 可落到编译调度、融合、代价模型、优化 pass、lowering、codegen、运行时或 `spine-kernel-ext`。涉及 kernel 时，先读 `.agents/skills/kernel-ext-dev/SKILL.md` 与 `doc/okf-helper/SKILL.md`（从 `references/INDEX.md` 进入）。规则必须由语义、几何、数据流、访存量、硬件能力或资源限制推导，并覆盖满足条件的整类输入。禁止模型身份或没有语义依据的固定参数组合；允许通用规则使用由形状推导的 `tile_bytes`、复用量、边界重叠区和工作线程数等指标，但必须用测试样例之外的另一正例及边界/反例证明泛化。
 
    坏：`if (H==56 && W==56 && C==64) use_fast_path;`
 
    好：`if (contiguous && tile_bytes <= tcm_budget && reuse_bytes > spill_bytes) use_resident_tile;`
 
-6. **大改先审并保持设计闭环。** 若新增/修改/删除/重排 pass，改变 partition/capability/dispatch 策略，改变 fusion/schedule/cost-model/tile-attribute inference 语义，进行重大 lowering/codegen/kernel 算法变化（即使 ABI 不变），改变既有 ABI/interface 或 runtime，涉及跨层协调，或影响无法由局部不变量界定，立即停止实现。将可复现证据、量化损失、根因链、通用规则、备选权衡、受影响契约/文件、风险、测试和文档计划交给
+6. **大改先审并保持设计闭环。** 若新增/修改/删除/重排优化 pass，改变分区、准入或 dispatch 策略，改变融合、调度、代价模型或分块属性推导语义，进行重大 lowering、codegen 或 kernel 算法变化（即使 ABI 不变），改变既有 ABI、接口或运行时，涉及跨层协调，或影响无法由局部不变量界定，立即停止实现。将可复现证据、量化损失、根因链、通用规则、备选权衡、受影响契约/文件、风险、测试和文档计划交给
 `tile-compiler-architect`（委派方式与审查清单见 `.agents/prompts/tile-compiler-review.md`，角色定义
 `.agents/agents/tile-compiler-architect.md`）；`FAIL` 回设计，只有 `PASS` 才实现。若实现偏离批准的根因、规则、接口或影响面，停下重新送审；完成后还须核对实现与批准设计一致。实现后审查不能替代前置门禁。
-7. **逐轮验证和淘汰。** 每轮覆盖 correctness、新增块 benchmark、生产线程及 1/2/4/8 完整线程集合、完整模型和预声明回归：fixture、本规则类另一非 fixture 正例、边界/反例、受影响子系统既有测试。同步受影响的 `doc/tile_compiler/` 或 `doc/okf-helper/`。定义配对收益 `I = G_before - G_after`；只有按预声明算法与置信水平计算的置信区间下界超过预声明阈值，且生产线程下完整模型同样满足，才保留改动。否则撤回该假设对应改动，记录证据并继续根因分析。
+7. **逐轮验证和淘汰。** 每轮覆盖正确性、新增模型块基准、生产线程及 1/2/4/8 完整线程集合、完整模型和预声明回归：测试样例、同一规则适用的另一正例、边界/反例、受影响子系统既有测试。同步受影响的 `doc/tile_compiler/` 或 `doc/okf-helper/`。定义配对收益 `I = G_before - G_after`；只有按预声明算法与置信水平计算的置信区间下界超过预声明阈值，且生产线程下完整模型同样满足，才保留改动。否则撤回该假设对应改动，记录证据并继续根因分析。
 
-## Quick Reference
+## 各阶段的验收证据
 
 | 阶段 | 不可缺少的产物/退出条件 |
 |---|---|
-| Profile | 同协议双后端完整模型原始数据；可比较 gap 排名 |
-| Isolate | region 内部断言单 CINN；partition 根因断言预期 mixed contract；两者都有 baseline |
-| Diagnose | 互斥 incremental losses 与 gross effects 分列；`Σloss + residual = G` |
-| Gate | architect `PASS` 在实现前；偏离设计须重审，完成后核对一致性 |
-| Validate | 按预声明算法/置信水平计算的配对收益下界越过阈值；生产完整模型同样满足 |
+| 对照分析 | 同一口径的双后端整模型原始数据与可比较的耗时差排名 |
+| 隔离问题 | 区域内部问题断言单个 CINN 区域，分区问题断言预期混合执行契约，两者都有基线 |
+| 根因归因 | 互斥的增量损失与总体影响分列，并满足 `Σloss + residual = G` |
+| 设计评审 | 实现前由架构审查角色给出 `PASS`。偏离设计须重审，完成后核对一致性 |
+| 验收 | 按预声明算法/置信水平计算的配对收益下界越过阈值；生产完整模型同样满足 |
 
-## Common Mistakes / Red Flags
+## 常见错误
 
-- 用模型身份、无语义 exact-tuple equality 或无解释 magic number 特化；不要误禁 shape 推导的通用指标。
-- 混加不同 profile 口径、只看最慢 group、不按总 gap 贡献排名，或以相关性代替受控证据。
-- 把重叠 gross effects 重复计入 ledger，或用未经 K3 校准的 bytes/cycles 给伪精确时间。
-- 强迫 partition/fallback 根因变成单 CINN，或未建 default baseline 就开始调 schedule/kernel。
-- 大改先实现后评审，或只报告局部 microbenchmark 提升。
+- 用模型身份、无语义依据的固定参数组合或无解释的魔数特化；不要误禁形状推导的通用指标。
+- 混加不同性能分析口径、只看最慢分组、不按总耗时差贡献排名，或以相关性代替受控证据。
+- 把重叠的总体影响重复计入损失明细，或用未经 K3 校准的字节数或周期数给伪精确时间。
+- 强迫分区或回退根因变成单 CINN，或未建 Default 基线就开始修改调度或 kernel。
+- 大改先实现后评审，或只报告局部微基准提升。
 - 看到结果后再选择样本、线程、统计量、置信区间算法/置信水平或阈值，或静默跳过 K3、完整模型、回归及文档。
 
 ## 完成证据
 
-交付时逐项列出具体构建/部署/测试/benchmark 命令及退出状态、预声明协议与退出条件（含独立轮次、统计量、置信区间算法/置信水平和阈值）、双后端原始 profile、gap 排名与可对账 loss ledger、模块和完整模型 before/after 及配对置信区间、正确性/partition contract/泛化与既有回归、architect 批准及一致性核对、文档更新和所有未验证项。任一关键项缺失时只能报告未完成或受限，不能声称优化成功。
+交付时逐项列出具体构建/部署/测试/基准命令及退出状态、预声明协议与退出条件（含独立轮次、统计量、置信区间算法/置信水平和阈值）、双后端原始性能分析、耗时差排名与可核对的损失明细、模块和完整模型 改动前后 及配对置信区间、正确性/分区契约/泛化与既有回归、架构评审批准及一致性核对、文档更新和所有未验证项。任一关键项缺失时只能报告未完成或受限，不能声称优化成功。
 
-## Maintained block benchmark protocol
+## 模型块基准的测量口径
 
-The historical `spacemit_ep_tile_compiler_e2e_bench_test` harness is source-only
-at `test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc`; neither tests
-nor benchmarks enabled currently builds it. Migrate its removed mixed-executor
-APIs and verify numerical/partition contracts before using this block protocol.
-For executable whole-model baselines use the profiling and EPC tools described
-above and in `build-verify`; do not report an archived harness as executed.
-After migration, select cases with `--gtest_filter` and enumerate them with
-`--gtest_list_tests` in the migrated executable.
-Do not copy a historical fixture catalog into a new run.
+历史 `spacemit_ep_tile_compiler_e2e_bench_test` 仅保留源码
+`test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc`。打开测试或基准选项均不会构建它。
+使用本节前先迁移已移除的混合执行器接口，并验证数值和分区契约。迁移后用 `--gtest_list_tests`
+列出实际用例，再用 `--gtest_filter` 筛选。本次运行的用例以实测为准，避免照搬历史清单。
+整模型基线用上文和 `build-verify` 的分析及 EPC 工具，注明实际执行情况。
 
-Each model/thread configuration compiles separate Default/Tile executors with
-identical data. The default is 1/2/4/8 workers, 3 warmups and 100 Predict samples
-per backend, alternating backend order. Compilation, allocation, warmup,
-validation and output writing are outside timing. `RESULT` reports microsecond
-min/median/mean and Default median divided by Tile median. There is no built-in
-speedup pass threshold; declare the acceptance policy before measurement.
+每组模型和线程配置使用相同数据，分别编译 Default 和 Tile 执行器。默认测 1/2/4/8 个工作线程，
+每个后端预热 3 次、采集 100 个 `Predict` 样本，并交替后端顺序。
+编译、分配、预热、验证和输出写入均在计时区间之外。`RESULT` 报告微秒单位的最小值、中位数和均值，
+以及 Default 中位数除以 Tile 中位数的比值。测量前自行声明加速验收阈值，工具未内置该阈值。
 
-`SPACEMIT_EP_BENCH_THREADS`, `SPACEMIT_EP_BENCH_WARMUP` and
-`SPACEMIT_EP_BENCH_RUNS` override the protocol. `SPACEMIT_EP_BENCH_REPEATS`
-repeats measurement with the same compiled executors, not independent processes.
-`SPACEMIT_EP_BENCH_SAMPLES_PREFIX` saves paired CSV samples;
-`SPACEMIT_EP_BENCH_DUMP_PREFIX` saves typed outputs and JSON metadata. Create
-parent directories and use distinct prefixes for independent processes.
+`SPACEMIT_EP_BENCH_THREADS`、`SPACEMIT_EP_BENCH_WARMUP` 和 `SPACEMIT_EP_BENCH_RUNS`
+可覆盖默认配置。`SPACEMIT_EP_BENCH_REPEATS` 在同一已编译执行器上重复测量，不代表独立进程。
+`SPACEMIT_EP_BENCH_SAMPLES_PREFIX` 保存成对的 CSV 样本，
+`SPACEMIT_EP_BENCH_DUMP_PREFIX` 保存带类型的输出及 JSON 元数据。
+先创建父目录，各独立进程使用不同前缀。
 
-Warm/final output checks are enabled by default. Default is normally the
-reference; integer-chain fixtures can use an independent arithmetic oracle.
-`SPACEMIT_EP_BENCH_SKIP_VALIDATION=1` is explicitly performance-only evidence.
-For real-payload stems, consult `SPACEMIT_EP_BENCH_STEM_DATA_DIR` handling in the
-benchmark source for exact files and shapes; preserve source/input hashes and
-never label synthetic data as original-model payloads. K3 freshness and idle
-checks remain mandatory under build-verify. x86 runs are smoke checks only.
+默认校验预热和最终输出，通常以 Default 为参考。整数链用例也可用独立算术参考。
+设置 `SPACEMIT_EP_BENCH_SKIP_VALIDATION=1` 只取得性能证据。
+使用真实模型段时，从基准源码中 `SPACEMIT_EP_BENCH_STEM_DATA_DIR` 的处理核对所需文件和形状，
+保留模型与输入摘要，标明输入来自原模型或合成数据。K3 按 `build-verify` 核对产物新鲜度和设备空闲状态，
+x86 结果仅作为冒烟证据。

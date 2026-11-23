@@ -1,112 +1,52 @@
 ---
 name: onnx-test-runner
-description: onnx_test_runner（spacemit riscv64 构建）模型正确性回归流程：测试集布局、新增 test case 与 golden 生成、运行参数与容差口径、DefaultImpl/TileCompiler 后端选择、K3 运行环境
+description: 使用 onnx_test_runner 生成 ONNX 参考输出、核查模型输入和 golden 数据，或取得 CPU、Default 基线时使用。
 ---
 
-# Onnx Test Runner
+# ONNX 测试工具
 
-`onnx_test_runner` 由本仓库 `tools/onnx_test_runner/` 构建，仅使用 ONNX Runtime 1.31.1 公共 SDK，支持 CPU 与标准 plugin EP。它对整模型执行加载、推理与 可选 NPY 参考比较。以下数据布局同时适用于 x86 和 K3；板端构建、部署纪律遵循 `.agents/skills/build-verify/SKILL.md`。新 runner 的参数以 `tools/onnx_test_runner/README.md` 和 `--help` 为准，不能混用旧 ORT 内部 runner 的 `-e spacemit`、`-X` 或 NaN 容差。
+`onnx_test_runner` 用于生成 ONNX 参考输出、核对数据和诊断 CPU 或 Default 基线。
+用与当前构建相匹配的 ONNX Runtime 公共 SDK 和 EP 库。整模型验收走
+[build-verify 的 AOT EPC 流程](../build-verify/SKILL.md)，在导出的 bundle 上验证。
+精确参数以 [ONNX runner 文档](../../../tools/onnx_test_runner/README.md)和 `--help` 为准。
 
-## 1. 测试集布局
+## 数据和调用
 
-数据根（data_root）下每个子目录是一个 case，按**目录名**（不是 onnx 文件名）选择：
+数据根下的每个模型目录含一个 ONNX 文件和一组 `test_case_N/` 目录。
+也可直接传单个模型目录。用 `-n` 选择模型目录名，可重复。输入 `input_N.npy` 与
+可选参考 `output_N.npy` 按模型 I/O 位置从零编号，检查实际数据类型和形状。
+无 NPY 输入的旧用例仍可读取 TensorProto。目录和参考数据的维护见
+[modelzoo-maintenance](../modelzoo-maintenance/SKILL.md)。
 
-```
-<data_root>/<case_name>/
-    <任意名>.onnx            # 一个 case 目录只放一个 .onnx（如 resnet50.fp16.onnx）
-    test_case_0/
-        input_0.npy
-        output_0.npy         # optional reference; numbered by model output order
-    test_case_1/ ...
-```
-
-## 2. 测试集与模型位置
-
-| 位置（开发端） | 内容 |
-|---|---|
-| `/share/nfs_share/spacemit-ai-testcases/onnx_test_q8/imagenet` | 官方 q8 集（含 mobilenet_v1/v2、resnet 系列、inception 等，golden 由官方维护） |
-| `/share/nfs_share/spacemit-ai-testcases/onnx_test_fp16/imagenet` | 官方 fp16 集（含 resnet50/18、mobilenet_v3、efficientnet 等；**无** mobilenet_v1/v2） |
-| `/share/nfs_share/<username>/tile_compiler/onnx_runner_testcases_fp16` | 个人 fp16 集，与官方 fp16 集同布局，golden 自行生成（代入实际用户名，勿把开发者名写进产物） |
-| `/share/nfs_share/modelzoo/classification/<model>/` | 模型源（fp16 命名有 `.fp16.onnx` 与 `.f16.onnx` 两种，保持原名拷贝） |
-
-K3 板端 `/mnt_ai_ws3` = 开发端 `/share/nfs_share`（NFS 同一份数据，无需 sftp）。
-
-## 3. 新增 test case
-
-1. 在 modelzoo 的精度目录或开发任务目录下建 `test_case_N/`。模型与用例目录同级。
-2. 用 `numpy.save` 按模型 I/O 顺序写出 `input_N.npy`。迁移旧 PB 时根据
-   TensorProto 中的张量名确认模型位置，再保留原数组数据、dtype 和 shape。
-3. 参考输出可选，优先使用可信的独立参考执行器。可使用 CPU 路径
-   `onnx_test_runner --output_dir "$OUTPUTS" "$MODEL_DATA_DIR"` 写出候选参考，
-   记录参考后端及版本后再发布。旧 PB 用例在无 NPY 输入时仍可读取。
-4. 运行后检查摘要中的 `Unchecked outputs`。CI 精度用例必须提供完整参考。
-
-## 4. 运行参数
-
-| 参数 | 含义 |
-|---|---|
-| `<data_root>` | 测试集根目录，目录结构见 §1 |
-| `-e <ep>` | `cpu` 或 factory 名 `SpacemiTExecutionProvider` |
-| `-l <library>` | plugin EP 动态库路径，需配合 `-e` |
-| `-n <case>` | 按 case 目录名选择，可重复 |
-| `-j 1` | 模型串行运行，只保留值 1 |
-| `-c <n>` / `-r <n>` | 同一 Session 数据集并发数 / 每数据集重复次数 |
-| `-t` / `-a` | rtol / atol，默认均 1e-3，必须有限且非负 |
-| `--cosine [threshold]` | 可选 cosine 门禁，默认阈值 0.999 |
-| `-I` | 仅推理，保存用例内的 `actual_output_N.npy` |
-| `--output_dir DIR` | 仅推理，写出目标目录下的 `test_case_N/output_K.npy` |
-| `-i "KEY\|VALUE ..."` | EP provider options，包括 EP intra/inter 线程数 |
-| `-C "KEY\|VALUE ..."` | ORT session 配置，包括禁止 CPU fallback |
-| `-R <library>` | 自定义算子 schema 库，可重复 |
-| `-v` / `-x` | verbose / ORT parallel executor |
-| `-M` / `-A` | 关闭 memory pattern / CPU arena |
-
-ORT 自身线程池固定为 1；EP worker 数使用
-`-i "SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|1"`。
-逐元素容差为 `atol + rtol * abs(expected)`；数据为空也会失败。
-
-## 5. 容差口径（fp16 集必读）
-
-fp16 模型的 golden 与任意单一后端之间天然存在 **0.3%~1% 相对漂移**（fp16 累加顺序/平台差异）：
-- 在旧 runner 的 1e-5 容差下，官方 fp16 集（含维护者 golden 的 resnet50、mobilenet_v3）在 default impl 下也是 5/5 挂，属预期而非回归。
-- 数值正确性检查按 logit 量级放宽，如 `-t 0.01 -a 0.01`；只关心「能不能跑」用 `-I`，该结果不构成精度验证。
-- **triage**：diff 远超容差、符号翻转、量级错乱 → 先用 default impl 复跑同 case。default 也错 → golden/输入问题；default 对而 tile compiler 错 → 编译器问题，转 `.agents/skills/tile-compiler-perf/SKILL.md` 流程。
-
-## 6. 后端选择与标准命令
-
-板端 riscv 运行树在板端工作目录 `/mnt_ai_ws3/<username>/tile_compiler/` 下（含 `onnx_test_runner`、
-`libonnxruntime.so*`、`libonnxruntime_ep_spacemit.so*`、`libspacemit_core.so*`、`ccpkg/`、`cc_env.sh`）。
-运行树与公共测试数据集（§2）一样是共享内容，不随任务重建，也不放进 feature 目录；本任务自己的产物
-（新增 testcases、`TMPDIR`、日志）才进 feature 目录（`build-verify` §6）。若本次改动了二进制
-（EP / tile_compiler / kernel），按 `build-verify` §6 把全新构建的产物放进 feature 目录并从它运行，
-不要覆盖这里的共享运行树。
+在能找到 runner 和对应运行库的 shell 中，将 `MODEL_DATA_DIR` 设为模型目录，
+`OUTPUTS` 设为数据集之外的可写目录。生成候选参考时指定独立执行器并记录其版本。
 
 ```bash
-WS=/mnt_ai_ws3/<username>/tile_compiler      # 板端工作目录（运行树 + 公共测试数据集都在这）
-
-# Default（正确性 triage）
-cd "$WS" && export LD_LIBRARY_PATH=.
-./onnx_test_runner \
-    ./onnx_runner_testcases_fp16 \
-    -j 1 -e SpacemiTExecutionProvider -l ./libonnxruntime_ep_spacemit.so \
-    -i "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|1" -n <case> -t 0.01 -a 0.01
-
-# TileCompilerBackend（板端 g++ JIT，须 source cc_env.sh 并给足 TMPDIR）
-# CINN 始终编入；实现后端仅由 provider option 固定选择
-cd "$WS" && export LD_LIBRARY_PATH=.
-source ./cc_env.sh && mkdir -p "$WS/<feature>/tmp"
-export TMPDIR="$WS/<feature>/tmp"
-./onnx_test_runner <同上模型及容差参数> \
-    -i "SPACEMIT_EP_IMPL_BACKEND|tile_compiler SPACEMIT_EP_INTRA_THREAD_NUM|1"
+onnx_test_runner -e cpu --output_dir "$OUTPUTS" "$MODEL_DATA_DIR"
+onnx_test_runner -e cpu -a 1e-4 -t 1e-4 "$MODEL_DATA_DIR"
 ```
 
-用 `-i` 设置 EP worker 数和每分区的执行器副本数。其余 Provider Options 及环境变量见 `doc/configuration_reference.md`。
+Default 对照使用 `-e SpacemiTExecutionProvider -l "$EP_LIBRARY"`，其中
+`EP_LIBRARY` 为匹配目标环境的 EP 库路径。用 `-i 'SPACEMIT_EP_IMPL_BACKEND|default'`
+明确选择后端，线程和其他 provider options 见[配置参考](../../../doc/configuration_reference.md)。
+`-c` 指定数据集并发数，`-r` 指定重复次数。优先用 `--output_dir` 单独导出，
+单独使用 `-I` 会在各用例目录写入 `actual_output_N.npy`。
 
-## 原则
+## 容差和工具限制
 
-- 「通过」必须附 runner 的 result 统计与命令；`Result differs` 要给出 expected/got/diff/tol 证据。
-- 改动 golden 前先确认漂移来源（golden 侧还是后端侧），不许靠放容差掩盖真实发散。
-- 板端 NFS root_squash：一切往 NFS 写 golden 的操作从开发端做，或在 777 目录/板端本地目录进行。
-- 本任务自己新增的一切产物（testcases 与 golden、JIT `TMPDIR`、日志、profile）放
-  `/mnt_ai_ws3/<username>/tile_compiler/<feature>/` 这个 feature 目录下（见 `build-verify` §6），
-  不要用 `/tmp`、`/root` 等系统目录；运行树与公共测试数据集是共享内容，不随任务重建。
+[统一数值验收口径](../../../doc/modelzoo_management.md#数值验收口径)以每个输出为单位：
+
+- FP32：`-a 1e-4 -t 1e-4`，逐元素比较。
+- FP16：`-a 1e-3 -t 1e-3 --cosine=0.999`，该输出逐元素通过或 cosine 达标即通过。
+- INT8：量化值逐元素绝对误差不超过 1（±1），或 `cosine >= 0.99`。
+  runner 对整数只做精确比较，`--cosine` 只适用于浮点输出。需要 INT8 口径时，
+  将实际输出导出至数据集之外，与同一输入的参考数据做独立比较，先扩宽整数再相减。
+  INT8 模型的浮点输出如预先选用 cosine 口径，可使用 `-a 0 -t 0 --cosine=0.99`。
+
+逐元素使用 `abs(actual - expected) <= atol + rtol * abs(expected)`。
+`--cosine` 的默认阈值是 0.999。类型、形状不匹配不能通过 cosine 放行。
+CLI 容差作用于所有输出。混合判据时导出并逐输出核验。ONNX runner 的逐元素比较
+接受匹配的 NaN 和同号 Inf，数值验收还须检查输出和参考的有限性。
+报告命令、参考来源、判据、每个输出的结果和 `Unchecked outputs`。
+仅导出或缺少参考只证明可运行。出现差异时先检查数据、预处理与参考来源，
+保留原始参考数据和失败日志。
