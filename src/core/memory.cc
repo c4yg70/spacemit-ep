@@ -75,21 +75,7 @@ bool ConsumeInjectedAllocationFailure() {
     return false;
 }
 
-static bool checkMemoryChunkList(MemoryChunk * chunk) {
-    while (chunk) {
-        MemoryChunk * prev = chunk->prev;
-        if (chunk->canary != MemoryChunk::magicCheckNum) {
-            return false;
-        }
-        chunk = prev;
-    }
-    return true;
-}
-
-// The pool keeps one intrusive doubly-linked list of live chunks. alloc/dealloc
-// are the ONLY writers of that list, and both publish a fully initialized chunk:
-// a chunk is linked in only after its header is filled, so a concurrent
-// SpineMemoryCheck() can never read a torn header.
+// The pool lock protects both the live list and the lifetime of its nodes.
 template <typename DerivedT> struct SpineMemoryPoolBase {
     ~SpineMemoryPoolBase() {
         auto * cur_buffer = buffer;
@@ -154,6 +140,17 @@ template <typename DerivedT> struct SpineMemoryPoolBase {
         static_cast<DerivedT *>(this)->deallocChunk(chunk);
     }
 
+    bool Check() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto * chunk = buffer; chunk; chunk = chunk->prev) {
+            if (chunk->canary != MemoryChunk::magicCheckNum) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+  private:
     MemoryChunk * buffer{ nullptr };
     std::mutex    mutex_;
 };
@@ -199,7 +196,7 @@ void SpineMemoryFree(void * p) noexcept {
 }
 
 bool SpineMemoryCheck() {
-    return checkMemoryChunkList(mainMemoryPool_.buffer) && checkMemoryChunkList(mmzMemoryPool_.buffer);
+    return mainMemoryPool_.Check() && mmzMemoryPool_.Check();
 }
 
 void * SpineMMZMemoryAlloc(size_t sz) noexcept {

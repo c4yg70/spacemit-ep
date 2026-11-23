@@ -5,6 +5,7 @@
 #include "epc_runtime/spine_epc_format.h"
 #include "spacemit_ep_core.h"
 #include "spacemit_ep_plugin.h"
+#include "utils/utils.h"
 
 #include <gtest/gtest.h>
 
@@ -64,6 +65,15 @@ TEST(CoreTypesTest, ExtendedVocabularyDoesNotChangeTheEpcManifest) {
     EXPECT_FALSE(::spacemit::epc::ParseEpcDType("f8_e5m2", &parsed));
     EXPECT_TRUE(::spacemit::epc::ParseEpcDType("int16", &parsed));
     EXPECT_EQ(parsed, dtype::kInt16);
+}
+
+TEST(CoreOptionsTest, PreservesSpacesInStringPaths) {
+    constexpr const char * name = "SPACEMIT_EP_TEST_EPC_PATH";
+    ASSERT_EQ(std::getenv(name), nullptr);
+    ASSERT_EQ(setenv(name, "artifacts/model bundles", 1), 0);
+    const auto path = ::spacemit::utils::ParseEnvironmentVariable<std::string>(name);
+    EXPECT_EQ(unsetenv(name), 0);
+    EXPECT_EQ(path, std::optional<std::string>("artifacts/model bundles"));
 }
 
 TEST(CoreMemoryTest, RetiredKindCannotAllocateOrAliasMmz) {

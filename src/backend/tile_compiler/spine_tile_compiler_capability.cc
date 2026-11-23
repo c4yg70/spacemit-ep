@@ -254,8 +254,8 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op) {
     if (op.OpType() == "RotaryEmbedding") {
         return ResolveRotaryEmbedding(op);
     }
-    if (op.OpType() == "LogSoftmax") {
-        if (!::onnxruntime::spacemit::ResolveLogSoftmax(op)) {
+    if (op.OpType() == "Softmax" || op.OpType() == "LogSoftmax") {
+        if (!::onnxruntime::spacemit::ResolveSoftmaxAxis(op)) {
             return false;
         }
         if (op.SinceVersion() > 0 && op.SinceVersion() < 13) {

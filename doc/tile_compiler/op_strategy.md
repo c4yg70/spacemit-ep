@@ -1712,10 +1712,10 @@ Specialization selects `column_tile` for both operators through
 `DecideSoftmaxColumnTile`, bounded by per-core TCM capacity. Budget and lowering
 use `min(column_tile, logical_last_extent)` as the CN capacity; each call further
 clips its live width. `SoftmaxWorkspaceElements` supplies the single allocation
-contract: NC `c+8` floats (including the public RVV FP16 row-max slots), CN
-`n*(c+1)` floats. Each worker reuses its workspace across serial calls. Kernel
-name and namespace select ordinary or logarithmic normalization; the scheduling
-and allocation rules are otherwise shared.
+contract: NC `c+8` floats (including the RVV FP16 row-max slots), CN
+`n*(c+1)` floats. Each worker reuses its workspace across serial calls.
+Both operators lower into `spekernel_ext`. The kernel name selects ordinary
+or logarithmic normalization, and the scheduling and allocation rules are shared.
 
 LogSoftmax stages centered FP32 logits and computes their exponential sum before
 writing `x-max-log(sum)`. It never derives logs from rounded FP16 probabilities.
@@ -1817,6 +1817,7 @@ feature views still reject.
 Legacy ONNX LogSoftmax suffix semantics are canonicalized into explicit
 reshape operations before strategy selection. The lowering contract therefore
 always contains one reduction axis, independent of the ONNX schema version.
+Softmax lowers to `spekernel_ext::spe_softmax_nc/cn`.
 LogSoftmax lowers to `spekernel_ext::spe_log_softmax_nc/cn`, computing
 `x - max(x) - log(sum(exp(x - max(x))))` directly. It never materializes rounded
 FP16 probabilities, so finite large logit gaps do not become negative infinity

@@ -547,6 +547,8 @@ TEST(Pointwise2DArtifacts, UnsupportedInstancesDoNotFallBackToThePublicABI) {
                  std::invalid_argument);
     EXPECT_THROW(SelectSpeCast2DNs(0, int(SpeKernelDType::kInt8), int(SpeKernelDType::kFloat16)),
                  std::invalid_argument);
+    EXPECT_THROW(SelectSpeCast2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kBool)),
+                 std::invalid_argument);
     EXPECT_THROW(SelectSpeRequantize2DNs(0, int(SpeKernelDType::kInt8), int(SpeKernelDType::kUInt8)),
                  std::invalid_argument);
 }
@@ -1715,6 +1717,48 @@ template <auto Fn> void ExportedArtifact(SpeKernelNs selected, SpeKernelArch exp
     EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernelExt);
     EXPECT_EQ(selected.arch, expected);
 }
+
+template <typename I, auto Fn> void CheckBooleanCastRows() {
+    constexpr int64_t      rows = 2, cols = 517, input_pitch = cols + 3, output_pitch = cols + 7;
+    constexpr I            high = sizeof(I) == 8 ? static_cast<I>(int64_t{ 1 } << 40) : I{ 256 };
+    const std::array<I, 7> values{ 0, 1, -1, 256, -256, high, std::numeric_limits<I>::min() };
+    std::vector<I>         input(1 + rows * input_pitch, 0);
+    std::vector<uint8_t>   output(2 + rows * output_pitch, 0xa5), expected = output;
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t col = 0; col < cols; ++col) {
+            const auto value                       = values[(row + col) % values.size()];
+            input[1 + row * input_pitch + col]     = value;
+            expected[2 + row * output_pitch + col] = value != 0;
+        }
+    }
+
+    Fn(input.data(), sizeof(I), input_pitch * sizeof(I), output.data(), 2, output_pitch, rows, cols);
+    EXPECT_EQ(output, expected);
+}
+
+TEST(Pointwise2DBooleanCast, ScalarPreservesNonzeroSemanticsAndRowGaps) {
+    const auto output_dtype = SpeKernelDTypeId("bool");
+    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, bool>>(
+        SelectSpeCast2DNs(0, int(SpeKernelDType::kInt32), output_dtype), SpeKernelArch::kScalar);
+    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, bool>>(
+        SelectSpeCast2DNs(0, int(SpeKernelDType::kInt64), output_dtype), SpeKernelArch::kScalar);
+    CheckBooleanCastRows<int32_t, &ext::scalar::spe_cast_2d<int32_t, bool>>();
+    CheckBooleanCastRows<int64_t, &ext::scalar::spe_cast_2d<int64_t, bool>>();
+}
+
+#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+TEST(Pointwise2DBooleanCast, RvvPreservesNonzeroSemanticsAndVectorTails) {
+    SpineArchInfoDef arch{};
+    arch.fields.core_ext_info.fields.rvv = 1;
+    const auto output_dtype              = SpeKernelDTypeId("bool");
+    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, bool>>(
+        SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kInt32), output_dtype), SpeKernelArch::kRvv);
+    ExportedArtifact<&ext::rvv::spe_cast_2d<int64_t, bool>>(
+        SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kInt64), output_dtype), SpeKernelArch::kRvv);
+    CheckBooleanCastRows<int32_t, &ext::rvv::spe_cast_2d<int32_t, bool>>();
+    CheckBooleanCastRows<int64_t, &ext::rvv::spe_cast_2d<int64_t, bool>>();
+}
+#endif
 
 TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
     ExportedArtifact<&ext::scalar::spe_dequantize_2d<uint8_t, _spe_fp16_>>(

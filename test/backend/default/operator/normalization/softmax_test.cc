@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
+#include "spe_kernel_ext.h"
+#include <array>
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
@@ -26,8 +28,8 @@ TEST_P(OperatorSoftmax, NormalizesOnlyTheRequestedAxisThroughExecutor) {
     for (size_t i = 0; i < values.size(); ++i) {
         // Large positive logits require stable max subtraction; quantized
         // storage exercises explicit DQ/Softmax/Q boundaries instead.
-        values[i] = quantized ? static_cast<int>((i * 17) % 127) - 63 :
-                                (test.axis == -1 ? 80 : 0) + (static_cast<int>((i * 17) % 61) - 30) * .25;
+        values[i] =
+            quantized ? static_cast<int>((i * 17) % 127) - 63 : 100 + (static_cast<int>((i * 17) % 61) - 30) * .25;
     }
     const auto  input   = MakeTensor(dtype, test.shape, values);
     auto        decoded = Values(input);
@@ -83,6 +85,35 @@ TEST_P(OperatorSoftmax, NormalizesOnlyTheRequestedAxisThroughExecutor) {
                      test.precision == Precision::F16 ? 4e-4 :
                                                         2e-6,
                      quantized ? 0 : 3e-3);
+}
+
+TEST(OperatorSoftmaxRegression, LegacyVersionUsesDefaultAxisAndFlattensTheDynamicSuffix) {
+    GraphBuilder builder("legacy_softmax");
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddNode("softmax", "Softmax", { "x" }, { "y" }).SetSinceVersion(11);
+    const Dims first{ 2, 2, 3 }, second{ 1, 3, 4 };
+    const auto input = [](const Dims & shape) {
+        return TensorMap{
+            { "x", MakeTensor(core::dtype::kFloat32, shape, std::vector<double>(12, 0)) }
+        };
+    };
+    const auto actual =
+        RunGraphSequence(builder.Build(), { input(first), input(second), input(first) }, {}, 3, "softmax");
+    ASSERT_EQ(actual.size(), 3u);
+    ExpectTensorNear(actual[0].at("y"), core::dtype::kFloat32, first, std::vector<double>(12, 1. / 6), 1e-6);
+    ExpectTensorNear(actual[1].at("y"), core::dtype::kFloat32, second, std::vector<double>(12, 1. / 12), 1e-6);
+    ExpectTensorNear(actual[2].at("y"), core::dtype::kFloat32, first, std::vector<double>(12, 1. / 6), 1e-6);
+}
+
+TEST(OperatorSoftmaxRegression, ScalarNonLastAxisIsStableWithStridedRows) {
+    std::array<float, 6> input{ 100, -100, 0, 100, -100, 0 };
+    std::array<float, 8> output;
+    output.fill(9);
+    std::array<float, 6> workspace{};
+    mlir::speir::spekernel_ext::scalar::spe_softmax_cn<float>(input.data(), 0, 3 * sizeof(float), output.data(),
+                                                              sizeof(float), 4 * sizeof(float), 2, 2, workspace.data());
+    EXPECT_EQ(output, (std::array<float, 8>{ 9, .5f, .5f, 9, 9, .5f, .5f, 9 }));
 }
 
 std::vector<SoftmaxCase> SoftmaxCases() {

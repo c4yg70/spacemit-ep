@@ -84,11 +84,12 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_resize{1,2,3}d_linear_nc` / `spe_resize{1,2,3}d_nearest_nc` | `spekernel_ext` | explicit registered instances | scalar / RVV; INT8 linear scalar; Default 1D/2D/3D, TileCompiler 2D only | [Resize](resize.md) |
 | `spe_gather<element_bytes,Index>` | `spekernel_ext` | `stable` eight instances per architecture; hardware verification separate | scalar / RVV contiguous stripes with per-element fallback, signed element strides, INT32/INT64 indices, negative-index checks | [Gather](gather.md) |
 | `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | stable explicit FP32/FP16 instances; workspace changes not execution-verified | scalar/RVV, independent byte row pitches, shared Softmax workspace contract with null compatibility; unaligned RVV calls fall back to scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
-| `spe_softmax_cn` | `spekernel` | stable | scalar/RVV, FP32/FP16, strided CN rows | [nn.md](nn.md#spe_softmax_cn) |
+| `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16, scalar/RVV, independent byte pitches and shared workspace. Default and TileCompiler use `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
 | `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` and fused `_2d_quantize` | `spekernel_ext` | `stable` explicit instance sets; hardware verification is separate | scalar/RVV, independent byte row pitches and binary two-axis broadcast | [pointwise_2d](pointwise_2d.md) |
 | `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_unary) |
 | `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_binary) |
 | `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_cast) |
+| `spe_cast_2d<int32_t/int64_t, bool>` | `spekernel_ext` | `stable` | scalar、RVV，按整数非零转换并写入单字节 BOOL | [pointwise_2d](pointwise_2d.md#template-instances-and-selection) |
 | `spe_mmt4d<L,R,O,block,blockwise,epilogue>` | `spekernel` | `stable` | scalar、IME2 | [nn](nn.md#spe_mmt4d) |
 | `spe_mmt4d_quantize<i8,i8,f16,m8n16k8,false,DEQUANT>` | `spekernel` | scalar reference + IME1 specialization | VLEN256; FP32 scale/bias/clip, final FP16 store | [nn](nn.md#ime1-int8-matrix-with-fp16-output) |
 | `spe_mmt4d_quantize<i8,i8,i8,block,false,epilogue>` | `spekernel` | HP parameter ABI documented; targeted validation | scalar/IME2; m16n32k16/140 and m32n32k16/224 | [nn](nn.md#dense-depthwise-and-matrix-vector-requantization) |

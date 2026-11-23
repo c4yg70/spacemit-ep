@@ -78,11 +78,13 @@ separate reduction pitches and clips column blocks to the live worker width.
 Other axes remain explicit loops so partial rectangles do not flatten across
 physical gaps. All offsets come from bound storage maps; empty workers guard
 calls. `SoftmaxWorkspaceElements` defines the shared FP32 workspace capacity:
-NC `c+8`, including the upstream RVV FP16 batch-max slots, and CN `n*(c+1)`.
+NC `c+8`, including the RVV FP16 batch-max slots, and CN `n*(c+1)`.
 LogSoftmax uses this scratch to retain centered FP32 logits and stable logsumexp;
-its null-workspace path remains available for existing EPC bundles. Kernel
-selection distinguishes the `spekernel` Softmax and `spekernel_ext` LogSoftmax
-implementations. Registration and CodeGen argument emission are unchanged.
+its null-workspace path remains available for existing EPC bundles. New
+Softmax and LogSoftmax calls both declare `spekernel_ext`. The registry
+selects scalar or RVV for the target's FP32/FP16 storage, and EmitC uses
+the shared nine-argument declaration. The original `spekernel` Softmax
+symbols remain available for existing EPC bundles.
 
 SPE lowering 通过 `MakeSpeCall(func_name, reads, writes, attrs)` 生成唯一的
 `ir::Call` 表示：`reads` 是完整且按 ABI 排列的运行时参数，`writes` 是依赖、

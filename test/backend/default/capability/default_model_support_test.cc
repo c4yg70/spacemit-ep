@@ -3,6 +3,7 @@
 #include "backend/default/native_kernel.h"
 #include "backend/default/operator_manager.h"
 #include "backend/default/spine_default_capability.h"
+#include "core/memory.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/utils.h"
@@ -97,20 +98,28 @@ std::unique_ptr<operator_impl::OperatorItem> WireItem(framework::SpineNode &  no
 }
 
 void RunItem(operator_impl::OperatorItem & item, int64_t workers) {
+    const auto                                              bytes = item.WorkspaceBytes();
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(bytes ? core::SpineMemoryAlloc(bytes) : nullptr,
+                                                                      &core::SpineMemoryFree);
+    ASSERT_TRUE(!bytes || workspace);
     spert::Stream stream(spert::default_backend(), uint32_t(workers));
     auto          future = stream.launch(spert::Grid(uint32_t(workers)), [&](spert::Context * context) {
-        item.Predict(context->program_id(0), workers, context);
+        item.Predict(context->program_id(0), workers, context, workspace.get());
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);
 }
 
 void RunOnlyWorker(operator_impl::OperatorItem & item, int64_t workers, int64_t selected) {
+    const auto                                              bytes = item.WorkspaceBytes();
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(bytes ? core::SpineMemoryAlloc(bytes) : nullptr,
+                                                                      &core::SpineMemoryFree);
+    ASSERT_TRUE(!bytes || workspace);
     spert::Stream stream(spert::default_backend(), uint32_t(workers));
     auto          future = stream.launch(spert::Grid(uint32_t(workers)), [&](spert::Context * context) {
         const auto worker = context->program_id(0);
         if (worker == selected) {
-            item.Predict(worker, workers, context);
+            item.Predict(worker, workers, context, workspace.get());
         }
     });
     ASSERT_TRUE(future.valid());
@@ -146,7 +155,8 @@ TEST(DefaultColumnPreparation, ColSumWorkerOwnsWholePackedBlocks) {
     for (int64_t i = 0; i < correction.Count(); ++i) {
         EXPECT_EQ(correction.Get(i), i >= 6 && i < 12 ? 12 * (i - 5) : 999) << i;
     }
-    item->Predict(0, 3, nullptr);
+    ASSERT_EQ(item->WorkspaceBytes(), 0u);
+    item->Predict(0, 3, nullptr, nullptr);
     for (int64_t i = 0; i < correction.Count(); ++i) {
         EXPECT_EQ(correction.Get(i), 12 * (i - 5)) << i;
     }
@@ -176,7 +186,8 @@ TEST(DefaultColumnPreparation, ColScaleWorkerOffsetsPerColumnInputAndOutput) {
     for (int64_t i = 0; i < scales.Count(); ++i) {
         EXPECT_EQ(scales.Get(i), i >= 3 && i < 5 ? 2.f * (i - 3) : 999.f) << i;
     }
-    item->Predict(0, 3, nullptr);
+    ASSERT_EQ(item->WorkspaceBytes(), 0u);
+    item->Predict(0, 3, nullptr, nullptr);
     for (int64_t i = 0; i < scales.Count(); ++i) {
         EXPECT_EQ(scales.Get(i), 2.f * (i - 3)) << i;
     }
@@ -229,7 +240,8 @@ TEST(DefaultColumnPreparation, HpWorkerKeepsLogicalChannelsAcrossPaddedGroups) {
     };
     RunOnlyWorker(*item, 3, 1);
     verify(false);
-    item->Predict(0, 3, nullptr);
+    ASSERT_EQ(item->WorkspaceBytes(), 0u);
+    item->Predict(0, 3, nullptr, nullptr);
     verify(true);
     bs.ExpectPadding();
     sc.ExpectPadding();
@@ -589,11 +601,14 @@ TEST(DefaultModelSupport, DynamicQuantizeReportsInvalidEncodingToEveryWorker) {
     item->KernelDispatch(options);
     // The finite input range overflows F32 scale computation. Empty workers
     // must reach both barriers and observe the same failure, without hanging.
-    std::atomic<int> rejected{ 0 };
-    spert::Stream    stream(spert::default_backend(), uint32_t(options.workers));
-    auto             future = stream.launch(spert::Grid(uint32_t(options.workers)), [&](spert::Context * context) {
+    std::atomic<int>                                        rejected{ 0 };
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(core::SpineMemoryAlloc(item->WorkspaceBytes()),
+                                                                      &core::SpineMemoryFree);
+    ASSERT_NE(workspace, nullptr);
+    spert::Stream stream(spert::default_backend(), uint32_t(options.workers));
+    auto          future = stream.launch(spert::Grid(uint32_t(options.workers)), [&](spert::Context * context) {
         try {
-            item->Predict(context->program_id(0), options.workers, context);
+            item->Predict(context->program_id(0), options.workers, context, workspace.get());
         } catch (const std::exception &) {
             rejected.fetch_add(1, std::memory_order_relaxed);
         }

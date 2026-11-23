@@ -39,6 +39,9 @@ struct SpineGraphImportOptions {
     // TileCompiler retains unit storage plus semantic scalar markers.
     // Consumers that execute logical tensors directly opt into rank zero.
     bool preserve_logical_scalar = false;
+    // Default executes BOOL destinations as booleans. The TileCompiler Cast
+    // ABI currently accepts only the byte-storage type used by SpineGraph.
+    bool preserve_logical_cast_output = false;
 };
 
 // Binding names stay aligned with their Value vectors. Synthesized constants

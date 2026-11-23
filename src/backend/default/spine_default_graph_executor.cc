@@ -132,6 +132,8 @@ struct SpineDefaultGraphExecutor::Impl {
     frontend::SpineGraphImportResult                              imported;
     SequentialMemory                                              persistent_memory;
     RuntimeMemoryPlan                                             runtime_memory;
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)>       workspace{ nullptr, &core::SpineMemoryFree };
+    size_t                                                        workspace_capacity{ 0 };
     std::unordered_map<pir::Value, std::unique_ptr<BufferRecord>> buffers;
     std::vector<std::unique_ptr<OperatorItem>>                    items, preparation_items;
     bool                                                          preparation_complete{ false };
@@ -404,7 +406,6 @@ NativeKernelOptions SpineDefaultGraphExecutor::KernelOptions() const {
 }
 
 void SpineDefaultGraphExecutor::Compile() {
-    SPINE_EXPECT(!failed_, "Default executor cannot reuse a failed compilation");
     try {
         if (!impl_) {
             CompileProgram();
@@ -421,17 +422,21 @@ void SpineDefaultGraphExecutor::Compile() {
         input_signature_ = key;
         MaybeDumpSubgraph();
     } catch (const std::exception & error) {
-        failed_ = true;
-        if (impl_) {
-            impl_->ready = false;
-        }
+        ResetCompiledState();
         SPINE_THROW_EX("Default compilation failed for graph {}: {}", GetGraphName(), error.what());
     } catch (...) {
-        failed_ = true;
-        if (impl_) {
-            impl_->ready = false;
-        }
+        ResetCompiledState();
         throw;
+    }
+}
+
+void SpineDefaultGraphExecutor::ResetCompiledState() {
+    // Shape inference and redispatch mutate the plan in place. Discard it on
+    // failure so the next request starts with the original source graph.
+    impl_.reset();
+    input_signature_.clear();
+    for (const auto & name : GetOrderedOutputs()) {
+        Output(name).Clear();
     }
 }
 
@@ -468,9 +473,10 @@ void SpineDefaultGraphExecutor::CompileProgram() {
         constants.emplace(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
     }
     frontend::SpineGraphImportOptions options;
-    options.activation_layout       = frontend::ActivationLayout::kChannelsLast;
-    options.preserve_logical_scalar = true;
-    next->imported                  = frontend::SpineGraphImporter::Import(*region, constants, options);
+    options.activation_layout            = frontend::ActivationLayout::kChannelsLast;
+    options.preserve_logical_scalar      = true;
+    options.preserve_logical_cast_output = true;
+    next->imported                       = frontend::SpineGraphImporter::Import(*region, constants, options);
     frontend::FrontendOptimizer::Optimize(
         next->imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),
         compile_options_.disable_float16_epilogue);
@@ -544,9 +550,18 @@ void SpineDefaultGraphExecutor::KernelReDispatch() {
     SPINE_EXPECT(impl_ && impl_->dispatched, "Default has no dispatch list");
     impl_->ready = false;
     impl_->PlanRuntimeMemory();
-    const auto options = KernelOptions();
+    const auto options         = KernelOptions();
+    size_t     workspace_bytes = 0;
     for (auto * item : impl_->executable_items) {
         item->KernelReDispatch(options);
+        workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
+    }
+    // Workers synchronize between items, so their scratch lifetimes do not overlap.
+    if (workspace_bytes > impl_->workspace_capacity) {
+        auto * workspace = core::SpineMemoryAlloc(workspace_bytes);
+        SPINE_EXPECT(workspace, "Default workspace allocation failed");
+        impl_->workspace.reset(workspace);
+        impl_->workspace_capacity = workspace_bytes;
     }
     impl_->prepared_workers = GetThreadNum();
     impl_->ready            = true;
@@ -617,7 +632,7 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
 }
 
 absl::Status SpineDefaultGraphExecutor::Predict() {
-    SPINE_EXPECT(!failed_ && impl_ && impl_->ready, "Default is not ready");
+    SPINE_EXPECT(impl_ && impl_->ready, "Default is not ready");
     BindRuntimeBuffers(static_cast<uint32_t>(GetThreadNum()));
     spert::Stream stream(GetBackendHandle(), static_cast<uint32_t>(GetThreadNum()));
     const auto    start =
@@ -627,7 +642,7 @@ absl::Status SpineDefaultGraphExecutor::Predict() {
         for (auto * item : impl_->executable_items) {
             const auto lane  = options_.profile_thread_offset + worker;
             const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
-            item->Predict(worker, GetThreadNum(), context);
+            item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
             if (options_.profile) {
                 options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
             }
@@ -674,6 +689,10 @@ size_t SpineDefaultGraphExecutor::TemporaryBytes() const {
 
 std::vector<size_t> SpineDefaultGraphExecutor::TemporaryBlockBytes() const {
     return impl_ ? impl_->runtime_memory.BlockBytes() : std::vector<size_t>{};
+}
+
+size_t SpineDefaultGraphExecutor::WorkspaceBytes() const {
+    return impl_ ? impl_->workspace_capacity : 0;
 }
 
 }  // namespace spacemit::operator_impl

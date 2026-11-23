@@ -5032,6 +5032,50 @@ TEST(TileCompilerOpTest, LogSoftmaxAdmissionMatchesSingleAxisLowering) {
     }
 }
 
+TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
+    namespace codegen = ::cinn::backends;
+    const auto option = K3Option(3);
+    for (bool fp16 : { false, true }) {
+        const auto   dtype   = fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const char * storage = fp16 ? "_spe_fp16_" : "float";
+        for (const int axis : { 1, 2 }) {
+            SCOPED_TRACE(axis);
+            SCOPED_TRACE(storage);
+            SpineGraphTestBuilder builder("softmax_extension_emitc");
+            builder.AddInput("x", { 2, 3, 7 }, dtype);
+            builder.AddOutput("y", { 2, 3, 7 }, dtype);
+            auto & node = builder.AddNode("softmax", "Softmax", { "x" }, { "y" });
+            node.SetSinceVersion(13);
+            node.AddAttribute("axis", axis);
+            const auto graph    = builder.Build();
+            auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+            const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.initializers.size();
+            config.output_tensor_count      = imported.outputs.size();
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            config.arch                          = arch.value;
+            const std::string kernel             = axis == 2 ? "spe_softmax_nc" : "spe_softmax_cn";
+            for (bool rvv : { false, true }) {
+                SCOPED_TRACE(rvv);
+                config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+                codegen::CodeGenCSpine emitter(option.target);
+                const auto             unit =
+                    emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+                const std::string symbol = (rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::") + kernel;
+                EXPECT_NE(unit.forward_source.find(symbol + "<" + storage + ">("), std::string::npos);
+            }
+        }
+    }
+}
+
 TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     SpineGraphTestBuilder builder("legacy_log_softmax_compile");
     builder.AddInput("x", { 2, 3, 7 }, ::spacemit::core::dtype::kFloat32);

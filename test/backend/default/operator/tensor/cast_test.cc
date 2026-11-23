@@ -102,6 +102,32 @@ TEST_P(OperatorCast, ConvertsRuntimeValuesWithDeclaredStorageSemantics) {
     ExpectTensorNear(output.at("y"), test.output, shape, expected, 0);
 }
 
+TEST(OperatorCastRegression, BooleanDestinationTestsNonzeroBeforeNarrowing) {
+    const Dims   shape{ 5 };
+    GraphBuilder builder("cast_to_bool");
+    builder.AddInput("x", shape, core::dtype::kInt32);
+    auto &                    output = builder.AddOutput("y", shape, core::dtype::kUInt8);
+    ONNX_NAMESPACE::TypeProto type;
+    type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+    type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(shape[0]);
+    output.SetDeclaredType(std::move(type));
+    builder.AddOutput("z", shape, core::dtype::kInt32);
+    builder.AddNode("cast", "Cast", { "x" }, { "y" })
+        .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto_DataType_BOOL));
+    builder.AddNode("cast_back", "Cast", { "y" }, { "z" })
+        .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto_DataType_INT32));
+    const auto input  = MakeTensor(core::dtype::kInt32, shape, { 0, 1, -256, 256, INT32_MIN });
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 {}, 3, "cast");
+    EXPECT_EQ(actual.at("y").shape, shape);
+    EXPECT_EQ(actual.at("y").dtype, core::dtype::kBool);
+    EXPECT_EQ(actual.at("y").bytes, (std::vector<uint8_t>{ 0, 1, 1, 1, 1 }));
+    ExpectTensorNear(actual.at("z"), core::dtype::kInt32, shape, { 0, 1, 1, 1, 1 }, 0);
+}
+
 // Original nonidentity pairs covered by this operator regression matrix.
 std::vector<CastCase> CastCases() {
     const std::vector<std::pair<DType, DType>> pairs{

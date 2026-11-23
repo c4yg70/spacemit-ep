@@ -161,6 +161,10 @@ void RetainScalarKernels() {
     RETAIN_CONVTRANSPOSE(scalar, float)
     RETAIN_CONVTRANSPOSE(scalar, _spe_fp16_)
     RETAIN_COL2IM(scalar, _spe_fp16_, _spe_fp16_)
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_nc<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_nc<_spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_cn<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_cn<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_nc<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_cn<float>>();
@@ -346,6 +350,10 @@ void RetainScalarKernels() {
 
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
 void RetainRvvKernels() {
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_nc<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_nc<_spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_cn<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_cn<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_nc<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_cn<float>>();
@@ -1101,6 +1109,9 @@ int SpeKernelDTypeId(std::string_view dtype) {
     }
     if (dtype == "uint8_t") {
         return DType(SpeKernelDType::kUInt8);
+    }
+    if (dtype == "bool") {
+        return DType(SpeKernelDType::kBool);
     }
     if (dtype == "int32_t") {
         return DType(SpeKernelDType::kInt32);
@@ -2216,9 +2227,9 @@ SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int ou
     return SelectExtensionKernelArtifact(arch, artifacts, in_dtype, out_dtype, epilogue);
 }
 
-SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
+SpeKernelNs SelectSpeSoftmaxExtNs(SpeKernelTarget arch, int dtype) {
     if (dtype != DType(SpeKernelDType::kFloat16) && dtype != DType(SpeKernelDType::kFloat32)) {
-        throw std::invalid_argument("log-softmax requires float16 or float32 storage");
+        throw std::invalid_argument("softmax requires float16 or float32 storage");
     }
     static constexpr std::array artifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
@@ -2227,13 +2238,15 @@ SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
     return SelectExtensionKernelArtifact(arch, artifacts, dtype);
 }
 
+SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
+    return SelectSpeSoftmaxExtNs(arch, dtype);
+}
+
 SpeKernelNs SelectSpeLogSoftmaxCnNs(SpeKernelTarget arch, int dtype) {
     return SelectSpeLogSoftmaxNcNs(arch, dtype);
 }
 
-// spe_softmax_nc / spe_softmax_cn are non-template dispatch kernels keyed on a
-// single element dtype (float / _spe_fp16_), with scalar and rvv specialisations
-// selected by the same artifact table the reduce family uses.
+// Compatibility selectors for Softmax calls in the original SPE namespace.
 SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
                                                Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)) };
@@ -2647,6 +2660,8 @@ SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype)
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kFloat32)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kUInt8)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt32)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kBool)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kBool)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt32)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt64)),
@@ -2673,6 +2688,8 @@ SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype)
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kFloat32)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kUInt8)),
         std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt32)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kBool)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kBool)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt32)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt64)),
@@ -3089,6 +3106,8 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<int64_t, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<int64_t, uint8_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<int64_t, int32_t>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<int32_t, bool>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<int64_t, bool>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<float, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<float, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<float, int64_t>>();
@@ -3228,6 +3247,8 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<int64_t, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<int64_t, uint8_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<int64_t, int32_t>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<int32_t, bool>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<int64_t, bool>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<float, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<float, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<float, int64_t>>();

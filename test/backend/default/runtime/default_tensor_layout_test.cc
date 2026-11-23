@@ -185,17 +185,22 @@ operator_impl::NativeKernelOptions Options(int64_t workers = 3) {
 void RunItems(std::vector<std::unique_ptr<Item>> &       items,
               const operator_impl::NativeKernelOptions & options,
               bool                                       initialize = true) {
+    size_t workspace_bytes = 0;
     for (auto & item : items) {
         if (initialize) {
             item->KernelDispatch(options);
         } else {
             item->KernelReDispatch(options);
         }
+        workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
     }
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
+        workspace_bytes ? core::SpineMemoryAlloc(workspace_bytes) : nullptr, &core::SpineMemoryFree);
+    ASSERT_TRUE(!workspace_bytes || workspace);
     spert::Stream stream(spert::default_backend(), static_cast<uint32_t>(options.workers));
     auto future = stream.launch(spert::Grid(static_cast<uint32_t>(options.workers)), [&](spert::Context * context) {
         for (auto & item : items) {
-            item->Predict(context->program_id(0), options.workers, context);
+            item->Predict(context->program_id(0), options.workers, context, workspace.get());
             context->sync();
         }
     });
@@ -569,6 +574,88 @@ TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) 
     x.ExpectUnchanged(before);
     y.ExpectGuards();
     z.ExpectGuards();
+}
+
+TEST(DefaultTensorLayoutPlan, InvalidBroadcastDoesNotPoisonExecutor) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("recover_dynamic_broadcast");
+    builder.AddInput("a", { -1 }, dtype);
+    builder.AddInput("b", { -1 }, dtype);
+    builder.AddOutput("y", { -1 }, dtype);
+    builder.AddNode("add", "Add", { "a", "b" }, { "y" }).SetSinceVersion(13);
+
+    Buffer a(dtype, { 2 }), b(dtype, { 2 }), incompatible(dtype, { 3 }), y(dtype, { 2 });
+    a.Set(0, 1);
+    a.Set(1, 2);
+    b.Set(0, 10);
+    b.Set(1, 20);
+    auto executor = CompileGraph(builder.Build(),
+                                 {
+                                     { "a", &a },
+                                     { "b", &b }
+    },
+                                 {});
+    ASSERT_NE(executor, nullptr);
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    EXPECT_EQ(y.Get(0), 11);
+
+    executor->BindInputs({ &a.view, &incompatible.view });
+    EXPECT_THROW(executor->Compile(), std::exception);
+    EXPECT_THROW(executor->GetOutputInfo(0), std::exception);
+
+    a.Set(0, 3);
+    executor->BindInputs({ &a.view, &b.view });
+    ASSERT_NO_THROW(executor->Compile());
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    EXPECT_EQ(y.Get(0), 13);
+    EXPECT_EQ(y.Get(1), 22);
+}
+
+TEST(DefaultTensorLayoutPlan, SequentialItemsShareOneExternalWorkspace) {
+    const auto dtype = core::dtype::kFloat32;
+    const Dims shape{ 2, 3 };
+    Builder    builder("shared_softmax_workspace");
+    builder.AddInput("x", shape, dtype);
+    builder.AddTensor("mid", shape, dtype);
+    builder.AddOutput("y", shape, dtype);
+    auto & first = builder.AddNode("rows", "Softmax", { "x" }, { "mid" });
+    first.SetSinceVersion(13);
+    first.AddAttribute("axis", 1);
+    auto & second = builder.AddNode("columns", "Softmax", { "mid" }, { "y" });
+    second.SetSinceVersion(13);
+    second.AddAttribute("axis", 0);
+
+    Buffer x(dtype, shape), y(dtype, shape);
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, 0);
+    }
+    auto executor = CompileGraph(builder.Build(),
+                                 {
+                                     { "x", &x }
+    },
+                                 {});
+    ASSERT_NE(executor, nullptr);
+    const auto & native = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    size_t       sum = 0, maximum = 0;
+    size_t       scratch_users = 0;
+    for (size_t i = 0; i < native.OperatorCount(); ++i) {
+        const auto bytes = native.OperatorAt(i).WorkspaceBytes();
+        if (bytes) {
+            ++scratch_users;
+            sum += bytes;
+            maximum = std::max(bytes, maximum);
+        }
+    }
+    EXPECT_EQ(scratch_users, 2u);
+    EXPECT_LT(maximum, sum);
+    EXPECT_EQ(native.WorkspaceBytes(), maximum);
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    for (int64_t i = 0; i < y.Count(); ++i) {
+        EXPECT_NEAR(y.Get(i), .5, 1e-5);
+    }
 }
 
 TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRows) {

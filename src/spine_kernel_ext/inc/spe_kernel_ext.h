@@ -18,7 +18,7 @@
 
 namespace mlir::speir::spekernel_ext {
 
-// The current spekernel RVV FP16 NC row-max batching requires eight float
+// RVV FP16 NC row-max batching requires eight float
 // slots after the C-element workspace. This is a shared allocation contract
 // for Softmax and LogSoftmax, independent of dtype and selected architecture.
 inline constexpr int64_t kSoftmaxNcRowBatch = 8;
@@ -137,6 +137,28 @@ void spe_log_softmax_cn(void *  input,
                         int64_t n,
                         int64_t c,
                         void *  workspace);
+
+// Stable Softmax follows the same NC/CN geometries and workspace rules.
+template <typename T>
+void spe_softmax_nc(void *  input,
+                    int64_t input_offset,
+                    int64_t input_stride,
+                    void *  output,
+                    int64_t output_offset,
+                    int64_t output_stride,
+                    int64_t n,
+                    int64_t c,
+                    void *  workspace);
+template <typename T>
+void spe_softmax_cn(void *  input,
+                    int64_t input_offset,
+                    int64_t input_stride,
+                    void *  output,
+                    int64_t output_offset,
+                    int64_t output_stride,
+                    int64_t n,
+                    int64_t c,
+                    void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.
 // Nonempty geometry and alias obligations are documented in pointwise_2d.md.
@@ -896,7 +918,8 @@ void spe_gather(const void * data,
                 int64_t      output_step,
                 int64_t      count);
 
-// Stable log-softmax. Offsets and row pitches are bytes; workspace is unused.
+// Stable log-softmax. Offsets and row pitches are bytes. If provided,
+// workspace follows SoftmaxWorkspaceElements(nc, n, c) and is float-aligned.
 // NC: n independent rows of c contiguous elements. CN: c reduction rows,
 // each containing n independent contiguous columns.
 template <typename T>
@@ -919,6 +942,29 @@ void spe_log_softmax_cn(void *  input,
                         int64_t n,
                         int64_t c,
                         void *  workspace);
+
+// Stable Softmax uses the same workspace and geometries described above.
+// Null workspace and unaligned tensors use the scalar path.
+template <typename T>
+void spe_softmax_nc(void *  input,
+                    int64_t input_offset,
+                    int64_t input_stride,
+                    void *  output,
+                    int64_t output_offset,
+                    int64_t output_stride,
+                    int64_t n,
+                    int64_t c,
+                    void *  workspace);
+template <typename T>
+void spe_softmax_cn(void *  input,
+                    int64_t input_offset,
+                    int64_t input_stride,
+                    void *  output,
+                    int64_t output_offset,
+                    int64_t output_stride,
+                    int64_t n,
+                    int64_t c,
+                    void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.
 // Nonempty geometry and alias obligations are documented in pointwise_2d.md.

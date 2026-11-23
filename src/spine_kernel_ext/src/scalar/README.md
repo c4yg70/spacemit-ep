@@ -37,24 +37,25 @@ for the callable ABI and supported combinations.
 The eight pointwise 2D families own their migrated scalar arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../../../../doc/okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
 Scalar unary quantization builds its LUT once per rectangle; ordinary binary reads the old output only for MUL_ADD. No public row-dispatch wrappers are used.
 
-## Stable log-softmax
+`spe_cast_2d<int32_t/int64_t, bool>` writes one byte per output, with `0` for
+zero and `1` for nonzero. Input and output keep independent byte pitches.
 
-`spe_log_softmax.cc` provides explicit FP32/FP16 NC and CN scalar instances.
-Both use byte offsets and independent row pitches, retain the nine-argument
-Softmax-shaped ABI, and preserve the null-workspace streaming path. Non-null
-workspace follows the shared `SoftmaxWorkspaceElements(nc,n,c)` contract:
-`c+8` floats for NC, `n*(c+1)` for CN, float-aligned and disjoint from the
-input and output. Centered FP32 logits are staged during the double sum-exp
-pass, so output reads scratch instead of rereading input. The final eight NC
-slots and first `n` CN slots are reserved for the shared allocation contract
-and remain unused. Maximum, sum and logarithm retain double arithmetic; the
-scratch path adds FP32 rounding of
-centered logits before the final output conversion. It never materializes
-FP16 probabilities. Empty calls touch no buffer, including workspace.
-The workspace changes and regression cases have not been built or executed.
-Artifact selection rejects other dtypes and selects scalar on every target.
-See [the OKF contract](../../../../doc/okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)
-for alias, geometry and nonfinite-value semantics.
+## Stable Softmax and LogSoftmax
+
+`spe_log_softmax.cc` provides the FP32 and FP16 scalar instances of Softmax
+and LogSoftmax in NC and CN layouts. Each uses byte offsets, independent row
+pitches and an optional workspace sized by `SoftmaxWorkspaceElements(nc,n,c)`.
+NC reserves `c+8` floats and CN reserves `n*(c+1)` floats. The final eight NC
+slots and first `n` CN slots remain unused by scalar. Workspace is float-aligned
+and disjoint from input and output.
+
+Softmax stages shifted exponentials and LogSoftmax stages centered logits.
+Maximum, sum and logarithm use double arithmetic. Scratch stores values in
+FP32 before the final output conversion. LogSoftmax computes directly from the
+centered logits, so finite log probabilities survive FP16 probability
+underflow. Empty calls leave all buffers untouched.
+[Softmax contract](../../../../doc/okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) ·
+[LogSoftmax contract](../../../../doc/okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)
 
 ## LayerNorm workspace
 

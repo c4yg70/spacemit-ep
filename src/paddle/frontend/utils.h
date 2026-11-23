@@ -681,11 +681,7 @@ inline bool ResolveArgReduction(const ::spacemit::framework::SpineNode & node,
     return true;
 }
 
-struct LogSoftmaxConfig {
-    int64_t axis{-1};
-};
-
-inline bool ResolveLogSoftmax(const ::spacemit::framework::SpineNode & node, LogSoftmaxConfig * config = nullptr) {
+inline bool ResolveSoftmaxAxis(const ::spacemit::framework::SpineNode & node, int64_t * axis = nullptr) {
     if (node.InputCount() != 1 || node.OutputCount() != 1 || !node.InputPtr(0) || !node.OutputPtr(0) ||
         !HasKnownLogicalRank(node.Input(0)) ||
         (node.Input(0).Type() != ::spacemit::core::dtype::kFloat32 &&
@@ -695,12 +691,11 @@ inline bool ResolveLogSoftmax(const ::spacemit::framework::SpineNode & node, Log
     }
     const auto shape = OnnxLogicalShape(node.Input(0));
     const auto rank = int64_t(shape.size());
-    LogSoftmaxConfig result;
+    int64_t resolved;
     const bool legacy_schema = node.SinceVersion() > 0 && node.SinceVersion() < 13;
-    if (!ReadOnnxInteger(node, "axis", legacy_schema ? 1 : -1, &result.axis) ||
-        result.axis < -rank || result.axis >= rank || !MatchesLogicalShape(node.Output(0), shape)) return false;
-    if (result.axis < 0) result.axis += rank;
-    if (config) *config = result;
+    if (!ReadOnnxInteger(node, "axis", legacy_schema ? 1 : -1, &resolved) ||
+        resolved < -rank || resolved >= rank || !MatchesLogicalShape(node.Output(0), shape)) return false;
+    if (axis) *axis = resolved < 0 ? resolved + rank : resolved;
     return true;
 }
 

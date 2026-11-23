@@ -21,7 +21,16 @@ struct Implementation {
     Kernel       cn;
 };
 
-template <class T> std::vector<Implementation> Implementations() {
+template <class T, bool logarithmic = true> std::vector<Implementation> Implementations() {
+    if constexpr (!logarithmic) {
+        return {
+            { "scalar", ext::scalar::spe_softmax_nc<T>, ext::scalar::spe_softmax_cn<T> }
+#ifdef LOG_SOFTMAX_TEST_RVV
+            ,
+            { "rvv",    ext::rvv::spe_softmax_nc<T>,    ext::rvv::spe_softmax_cn<T>    }
+#endif
+        };
+    }
     return {
         { "scalar", ext::scalar::spe_log_softmax_nc<T>, ext::scalar::spe_log_softmax_cn<T> }
 #ifdef LOG_SOFTMAX_TEST_RVV
@@ -43,7 +52,7 @@ template <class T> void Write(std::vector<unsigned char> & bytes, size_t offset,
 
 // Verify logical distributions, not a copy of either vector loop. Pitched
 // storage and sentinel bytes expose tail stores and byte/element confusion.
-template <class T>
+template <class T, bool logarithmic = true>
 void Check(bool    nc,
            int64_t n,
            int64_t c,
@@ -72,6 +81,9 @@ void Check(bool    nc,
             // Values far below the maximum must have finite log probabilities even
             // though a materialized FP16 Softmax probability would underflow.
             double x = (static_cast<int>((i * 17 + k * 31) % 103) - 51) * 1.75;
+            if constexpr (!logarithmic) {
+                x = 100 + x / 32;
+            }
             if (exceptional) {
                 if (i == 0 && k == 0) {
                     x = std::numeric_limits<double>::quiet_NaN();
@@ -87,7 +99,7 @@ void Check(bool    nc,
         }
     }
     for (bool use_workspace : { false, true }) {
-        for (const auto implementation : Implementations<T>()) {
+        for (const auto implementation : Implementations<T, logarithmic>()) {
             SCOPED_TRACE(implementation.name);
             SCOPED_TRACE(use_workspace);
             SCOPED_TRACE(nc);
@@ -119,17 +131,17 @@ void Check(bool    nc,
                     sum += std::exp(double(Read<T>(source, address(i, k, input_pitch, input_offset))) - maximum);
                 }
                 for (int64_t k = 0; k < c; ++k) {
-                    const T expected = static_cast<T>(
-                        double(Read<T>(source, address(i, k, input_pitch, input_offset))) - maximum - std::log(sum));
-                    const size_t at     = address(i, k, output_pitch, output_offset);
+                    const double shifted = double(Read<T>(source, address(i, k, input_pitch, input_offset))) - maximum;
+                    const T expected = static_cast<T>(logarithmic ? shifted - std::log(sum) : std::exp(shifted) / sum);
+                    const size_t at  = address(i, k, output_pitch, output_offset);
                     const double actual = double(Read<T>(result, at));
                     if (std::isnan(double(expected))) {
                         EXPECT_TRUE(std::isnan(actual));
                     } else if (std::isinf(double(expected))) {
                         EXPECT_EQ(actual, double(expected));
                     } else {
-                        const double tolerance =
-                            sizeof(T) == 2 ? std::max(0.0005, std::abs(double(expected)) * 0.001) : 2e-5;
+                        const double tolerance = sizeof(T) == 2 ? std::max(0.0005, std::abs(double(expected)) * 0.001) :
+                                                                  (logarithmic ? 2e-5 : 1e-4);
                         EXPECT_NEAR(actual, double(expected), tolerance) << "distribution=" << i << " reduction=" << k;
                     }
                     // Ignore payload values here; every padding/guard byte must
@@ -153,6 +165,22 @@ TEST(LogSoftmaxTest, PitchedReductionAndColumnTailsStayStable) {
                 Check<_spe_fp16_>(nc, 19, 1031, false, false, false, input_direction, output_direction);
             }
         }
+    }
+}
+
+TEST(SoftmaxExtensionTest, PitchedLayoutsAndVectorTailsMatchStableReference) {
+    for (bool nc : { false, true }) {
+        const int64_t n = nc ? 9 : 521;
+        const int64_t c = nc ? 521 : 13;
+        Check<float, false>(nc, n, c, false, false);
+        Check<_spe_fp16_, false>(nc, n, c, false, false);
+    }
+}
+
+TEST(SoftmaxExtensionTest, ExactInPlaceAndUnalignedRowsRespectTheStorageContract) {
+    for (bool nc : { false, true }) {
+        Check<float, false>(nc, 9, 19, true, false);
+        Check<_spe_fp16_, false>(nc, 9, 19, false, true);
     }
 }
 
@@ -180,7 +208,8 @@ TEST(LogSoftmaxTest, NonfiniteDistributionsMatchReferenceClassification) {
 }
 
 TEST(LogSoftmaxTest, EmptyGeometryNeverDereferencesBuffers) {
-    for (const auto & implementations : { Implementations<float>(), Implementations<_spe_fp16_>() }) {
+    for (const auto & implementations : { Implementations<float>(), Implementations<_spe_fp16_>(),
+                                          Implementations<float, false>(), Implementations<_spe_fp16_, false>() }) {
         for (const auto implementation : implementations) {
             for (auto kernel : { implementation.nc, implementation.cn }) {
                 for (int64_t empty : { 0, -1 }) {
@@ -202,7 +231,7 @@ TEST(LogSoftmaxTest, DispatchUsesTargetCapabilityAndRejectsIntegerStorage) {
     target.fields.vector_info              = 128;
     target.fields.core_ext_info.fields.rvv = 1;
     for (const auto dtype : { SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_") }) {
-        for (auto selector : { SelectSpeLogSoftmaxNcNs, SelectSpeLogSoftmaxCnNs }) {
+        for (auto selector : { SelectSpeLogSoftmaxNcNs, SelectSpeLogSoftmaxCnNs, SelectSpeSoftmaxExtNs }) {
             // Cross-compilation describes the deployed library's capabilities,
             // independently of the host executing this selection test.
             EXPECT_EQ(selector(SpeKernelTarget{ 0, kSpeKernelRvv }, dtype).arch, SpeKernelArch::kScalar);
@@ -213,6 +242,7 @@ TEST(LogSoftmaxTest, DispatchUsesTargetCapabilityAndRejectsIntegerStorage) {
         }
     }
     EXPECT_THROW(SelectSpeLogSoftmaxNcNs(target.value, SpeKernelDTypeId("int8_t")), std::invalid_argument);
+    EXPECT_THROW(SelectSpeSoftmaxExtNs(target.value, SpeKernelDTypeId("int8_t")), std::invalid_argument);
 }
 
 TEST(SoftmaxWorkspaceTest, SharedAllocationContractRejectsOverflow) {

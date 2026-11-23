@@ -11,15 +11,16 @@ namespace {
 
 bool SupportsCast(DLDataType input, DLDataType output) {
     switch (core::DTypeKey(input)) {
+        case core::DTypeKey(core::dtype::kBool):
         case core::DTypeKey(core::dtype::kUInt8):
             return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
                    output == core::dtype::kInt32 || output == core::dtype::kInt64;
         case core::DTypeKey(core::dtype::kInt32):
             return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
-                   output == core::dtype::kUInt8 || output == core::dtype::kInt64;
+                   output == core::dtype::kUInt8 || output == core::dtype::kBool || output == core::dtype::kInt64;
         case core::DTypeKey(core::dtype::kInt64):
             return output == core::dtype::kFloat32 || output == core::dtype::kFloat16 ||
-                   output == core::dtype::kUInt8 || output == core::dtype::kInt32;
+                   output == core::dtype::kUInt8 || output == core::dtype::kBool || output == core::dtype::kInt32;
         case core::DTypeKey(core::dtype::kFloat32):
             return output == core::dtype::kFloat16 || output == core::dtype::kInt32 || output == core::dtype::kInt64;
         case core::DTypeKey(core::dtype::kFloat16):
@@ -156,8 +157,8 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     if (op == "ArgMax" || op == "ArgMin") {
         return onnxruntime::spacemit::ResolveArgReduction(node);
     }
-    if (op == "LogSoftmax") {
-        return onnxruntime::spacemit::ResolveLogSoftmax(node);
+    if (op == "Softmax" || op == "LogSoftmax") {
+        return onnxruntime::spacemit::ResolveSoftmaxAxis(node);
     }
     if (op == "QuantizeLinear" || op == "DequantizeLinear") {
         return onnxruntime::spacemit::SupportsQdq(node, true);

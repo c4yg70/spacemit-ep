@@ -396,15 +396,20 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         attrs.erase("alpha");
         attrs.erase("beta");
     }
-    // ONNX Cast carries an integer TensorProto dtype in `to`; pd_op.cast
-    // requires a DataTypeAttribute named `dtype`. The graph's output tensor is
-    // already the importer's authoritative, validated destination type, so use
-    // it instead of maintaining a second ONNX-enum conversion table.
+    // Preserve the BOOL conversion even when SpineGraph represents both
+    // ONNX BOOL and UINT8 with byte storage.
     if (op_type == "Cast") {
         if (node.OutputCount() != 1U || node.OutputPtr(0) == nullptr) {
             throw std::invalid_argument("SpineGraphImporter: Cast must have exactly one typed output");
         }
-        const ::pir::Type output_dtype = DTypeToPirType(node.Output(0).Type(), ctx);
+        auto output = node.Output(0).Type();
+        const auto to = attrs.find("to");
+        if (options.preserve_logical_cast_output && to != attrs.end() &&
+            to->second.isa<::pir::Int64Attribute>() &&
+            to->second.dyn_cast<::pir::Int64Attribute>().data() == ONNX_NAMESPACE::TensorProto_DataType_BOOL) {
+            output = ::spacemit::core::dtype::kBool;
+        }
+        const ::pir::Type output_dtype = DTypeToPirType(output, ctx);
         attrs["dtype"] =
             paddle::dialect::DataTypeAttribute::get(ctx, paddle::dialect::TransToPhiDataType(output_dtype));
         attrs.erase("to");
@@ -733,11 +738,13 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         }
         return ::pir::ArrayAttribute::get(ctx, values);
     };
-    if (node.OpType() == "LogSoftmax") {
-        onnxruntime::spacemit::LogSoftmaxConfig config;
-        if (!onnxruntime::spacemit::ResolveLogSoftmax(node, &config))
-            SPINE_THROW_INVALID_ARGUMENT("LogSoftmax requires same floating dtype, known rank and valid axis");
-        attrs["axis"] = ::pir::Int32Attribute::get(ctx, config.axis);
+    if (node.OpType() == "Softmax" || node.OpType() == "LogSoftmax") {
+        int64_t axis;
+        if (!onnxruntime::spacemit::ResolveSoftmaxAxis(node, &axis)) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires matching floating tensors, known rank and valid axis",
+                                         node.OpType());
+        }
+        attrs["axis"] = ::pir::Int32Attribute::get(ctx, axis);
     }
 
     if (node.OpType() == "ReduceMean" || node.OpType() == "ReduceMax" || node.OpType() == "ReduceSum") {
@@ -1029,6 +1036,12 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         }
     }
 
+    if (pd_op_name == "pd_op.cast" &&
+        attrs.at("dtype").dyn_cast<paddle::dialect::DataTypeAttribute>().data() == ::phi::DataType::BOOL) {
+        const auto declared = result_types.at(0).dyn_cast<::pir::DenseTensorType>();
+        result_types[0] = ::pir::DenseTensorType::get(ctx, ::pir::BoolType::get(ctx), declared.dims());
+    }
+
     if (paddle::dialect::IsExtendedNormalization(pd_op_name)) {
         std::vector<::pir::Type> input_types;
         for (auto input : operands) input_types.push_back(input ? input.type() : ::pir::Type{});
@@ -1121,7 +1134,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         }
     }
 
-    if (node.OpType() == "LogSoftmax" && node.SinceVersion() > 0 && node.SinceVersion() < 13) {
+    if ((pd_op_name == "pd_op.softmax" || pd_op_name == "pd_op.log_softmax") && node.SinceVersion() > 0 &&
+        node.SinceVersion() < 13) {
         // Old ONNX schemas reduce the complete suffix. Keep the backend IR
         // single-axis by expressing that domain with ordinary shape views.
         const auto source = operands[0];
@@ -1136,7 +1150,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         const auto append = [&](const char * name, const std::vector<::pir::Value> & inputs,
                                 const ::pir::AttributeMap & attributes) {
             const auto types = paddle::dialect::InferMetaForOp(name, inputs, attributes);
-            SPINE_EXPECT(types.size() == 1, "LogSoftmax canonicalization requires one inferred result");
+            SPINE_EXPECT(types.size() == 1, "Softmax canonicalization requires one inferred result");
             auto * op = ::pir::Operation::Create(inputs, attributes, types, ctx->GetRegisteredOpInfo(name));
             block->push_back(op);
             return op;
@@ -1144,7 +1158,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         std::vector<int64_t> collapsed(axis, 0);
         collapsed.push_back(-1);
         auto * reshape = append("pd_op.reshape", {source}, {{"shape", shape_attr(collapsed)}});
-        auto * softmax = append("pd_op.log_softmax", {reshape->result(0)},
+        auto * softmax = append(pd_op_name.c_str(), {reshape->result(0)},
                                {{"axis", ::pir::Int32Attribute::get(ctx, -1)}});
         if (std::all_of(source_shape.begin(), source_shape.end(), [](int64_t dim) { return dim >= 0; })) {
             return append("pd_op.reshape", {softmax->result(0)},

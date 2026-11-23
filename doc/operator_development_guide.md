@@ -193,13 +193,14 @@ Conv/MatMul 的 pack operand 应匹配专化 op 约定的 shape、dtype 和块�
 对于每次运行的临时缓冲，推荐在 redispatch 计算容量和对齐，通过 `WorkspaceBytes()`
 报告外部工作区需求。按 worker 划分写区域，按 `context` 提供的实际容量和对齐使用 TCM，
 并在需要时使用已规划的外部切片。调度选择与实际绑定采用同一份容量计算，包含足够的尾部读写范围。
-执行器和 Item 在运行前落实中间张量与工作区分配。`Run` 复用布局、工作区和固定槽位，
-按本次地址构造 kernel 参数。
+执行器在运行前分配中间张量，并按所有运行 Item 的最大需求保留一块对齐工作区。
+`Run` 从执行器借用这块空间，按本次地址构造 kernel 参数。Item 的所有 worker 返回后，
+该空间才能用于下一项。常量准备只在单次执行期间持有工作区。
 
 worker 应按互斥的逻辑输出范围工作。完整归约域、输出尾块和无任务 worker 也要考虑。
 同一个 Item 内若用 barrier 交接数据，所有参与的 worker 按同一阶段到达 barrier。
 图执行器还在相邻 Item 之间同步。单 worker 的常量准备路径使用可独立运行的计算逻辑。
-[Item 工作区](../src/backend/default/operator_item.cc) ·
+[执行器工作区](../src/backend/default/spine_default_graph_executor.cc) ·
 [共享工作区测试](../test/backend/default/runtime/shared_workspace_test.cc)
 
 ### 量化与数值契约

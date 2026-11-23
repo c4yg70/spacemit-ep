@@ -7,25 +7,22 @@
 #include "spine_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
-namespace sk = mlir::speir::spekernel;
-
 namespace {
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
+using SoftmaxKernel = decltype(&ext::scalar::spe_softmax_cn<float>);
 
-template <typename T> sk::spe_softmax_function_def SelectLogSoftmax(uint64_t arch, bool nc) {
-    const int dtype =
-        int(std::is_same_v<T, float> ? artifacts::SpeKernelDType::kFloat32 : artifacts::SpeKernelDType::kFloat16);
-    const auto ns =
-        nc ? artifacts::SelectSpeLogSoftmaxNcNs(arch, dtype) : artifacts::SelectSpeLogSoftmaxCnNs(arch, dtype);
+template <typename T> SoftmaxKernel SelectSoftmax(artifacts::SpeKernelNs ns, bool logarithmic, bool nc) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-        return nc ? ext::rvv::spe_log_softmax_nc<T> : ext::rvv::spe_log_softmax_cn<T>;
+        return logarithmic ? (nc ? ext::rvv::spe_log_softmax_nc<T> : ext::rvv::spe_log_softmax_cn<T>) :
+                             (nc ? ext::rvv::spe_softmax_nc<T> : ext::rvv::spe_softmax_cn<T>);
     }
 #else
     UNUSED_PARAMETER(ns);
 #endif
-    return nc ? ext::scalar::spe_log_softmax_nc<T> : ext::scalar::spe_log_softmax_cn<T>;
+    return logarithmic ? (nc ? ext::scalar::spe_log_softmax_nc<T> : ext::scalar::spe_log_softmax_cn<T>) :
+                         (nc ? ext::scalar::spe_softmax_nc<T> : ext::scalar::spe_softmax_cn<T>);
 }
 
 class SpineSoftmaxDispatch final : public ComputeDispatch {
@@ -38,14 +35,12 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
         dtype_(output.dtype),
         arch_(options.arch),
         axis_(item.GetIntAttribute("axis", -1)) {
-        const auto & type = detail::FloatingType(dtype_);
-        nc_               = logarithmic_ ? (dtype_ == core::dtype::kFloat32 ? SelectLogSoftmax<float>(arch_, true) :
-                                                                              SelectLogSoftmax<_spe_fp16_>(arch_, true)) :
-                                           sk::get_spe_softmax_nc_function(arch_, type);
-        cn_               = logarithmic_ ? (dtype_ == core::dtype::kFloat32 ? SelectLogSoftmax<float>(arch_, false) :
-                                                                              SelectLogSoftmax<_spe_fp16_>(arch_, false)) :
-                                           sk::get_spe_softmax_cn_function(arch_, type);
-        SPINE_EXPECT(nc_ && cn_, "Default Softmax kernels unavailable");
+        const auto fp32 = dtype_ == core::dtype::kFloat32;
+        SPINE_EXPECT(fp32 || dtype_ == core::dtype::kFloat16, "Default Softmax requires FP32 or FP16");
+        const auto kernel_dtype = fp32 ? artifacts::SpeKernelDType::kFloat32 : artifacts::SpeKernelDType::kFloat16;
+        const auto ns           = artifacts::SelectSpeSoftmaxExtNs(arch_, int(kernel_dtype));
+        nc_ = fp32 ? SelectSoftmax<float>(ns, logarithmic_, true) : SelectSoftmax<_spe_fp16_>(ns, logarithmic_, true);
+        cn_ = fp32 ? SelectSoftmax<float>(ns, logarithmic_, false) : SelectSoftmax<_spe_fp16_>(ns, logarithmic_, false);
         bytes_ = core::DTypeBytes(dtype_);
         ReDispatch(item, inputs, output, options);
     }
@@ -152,16 +147,16 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                 input_layout_, output_layout_;
-    int64_t                      axis_pitch_in_{ 0 }, axis_pitch_out_{ 0 };
-    bool                         nc_mode_{ false };
-    const bool                   logarithmic_;
-    const DLDataType             dtype_;
-    const uint64_t               arch_;
-    const int64_t                axis_;
-    sk::spe_softmax_function_def nc_{ nullptr }, cn_{ nullptr };
-    int64_t                      bytes_{ 0 }, channels_{ 0 }, outer_{ 0 }, inner_{ 0 }, workers_{ 1 };
-    int64_t                      columns_{ 0 }, distributions_{ 0 }, worker_bytes_{ 0 };
+    TensorLayout     input_layout_, output_layout_;
+    int64_t          axis_pitch_in_{ 0 }, axis_pitch_out_{ 0 };
+    bool             nc_mode_{ false };
+    const bool       logarithmic_;
+    const DLDataType dtype_;
+    const uint64_t   arch_;
+    const int64_t    axis_;
+    SoftmaxKernel    nc_{ nullptr }, cn_{ nullptr };
+    int64_t          bytes_{ 0 }, channels_{ 0 }, outer_{ 0 }, inner_{ 0 }, workers_{ 1 };
+    int64_t          columns_{ 0 }, distributions_{ 0 }, worker_bytes_{ 0 };
 };
 }  // namespace
 

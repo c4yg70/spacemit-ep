@@ -3122,7 +3122,7 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
                                              : (contiguous ? "spe_softmax_nc" : "spe_softmax_cn"),
         { ir::Expr(input.tensor), input_offset, stride(input), ir::Expr(out.tensor), output_offset,
           stride(out), count, channels, workspace }, { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", logarithmic ? "spekernel_ext" : "spekernel" },
+        { { "spe.name_space", "spekernel_ext" },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     ir::stmt::BlockRef body({ ir::stmt::Evaluate(call) });
     if (!contiguous) {

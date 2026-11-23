@@ -57,7 +57,6 @@ struct OperatorItem::Impl {
     std::vector<const void *>        constant_bases;
     std::vector<SpineTensorInfo>     input_specs;
     std::unique_ptr<ComputeDispatch> dispatch;
-    Buffer                           workspace;
     int64_t                          workers{ 1 };
     bool                             ready{ false };
     bool                             constant_prepared{ false };
@@ -197,7 +196,8 @@ void OperatorItem::Prerun(const NativeKernelOptions & native_options) {
         SPINE_EXPECT(!HasInput(i) || IsConstantInput(i), "Default preparation depends on runtime data");
     }
     ConfigureDispatch(native_options, true, true);
-    Predict(0, 1, nullptr);
+    auto workspace = Allocate(WorkspaceBytes());
+    Predict(0, 1, nullptr, workspace.get());
     impl_->constant_prepared = true;
 }
 
@@ -260,16 +260,16 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
     SPINE_EXPECT(impl_->dispatch, "Default item has no dispatch");
     impl_->dispatch->SetBindingsValidated(impl_->bindings_validated);
     impl_->dispatch->ReDispatch(*this, specs, output_specs, options);
-    // Only invocation scratch is item-local. Initializers and prerun tensors
-    // retain their external owner; no snapshot or private prepared copy exists.
-    auto workspace     = Allocate(impl_->dispatch->WorkspaceBytes());
     impl_->input_specs = std::move(specs);
-    impl_->workspace   = std::move(workspace);
     impl_->workers     = options.workers;
     impl_->ready       = true;
 }
 
-void OperatorItem::Predict(int64_t worker_id, int64_t worker_num, spert::Context * context) {
+size_t OperatorItem::WorkspaceBytes() const {
+    return impl_->dispatch && impl_->ready ? impl_->dispatch->WorkspaceBytes() : 0;
+}
+
+void OperatorItem::Predict(int64_t worker_id, int64_t worker_num, spert::Context * context, void * workspace) {
     SPINE_EXPECT(!impl_->constant_prepared, "Default preparation item executes only once");
     if (!impl_->dispatch || !impl_->ready) {
         SPINE_THROW_LOGIC_ERROR("Default item is not prepared");
@@ -277,6 +277,6 @@ void OperatorItem::Predict(int64_t worker_id, int64_t worker_num, spert::Context
     if (worker_num != impl_->workers) {
         SPINE_THROW_INVALID_ARGUMENT("Default worker count changed without redispatch");
     }
-    impl_->dispatch->Run(impl_->inputs, impl_->outputs, impl_->workspace.get(), worker_id, worker_num, context);
+    impl_->dispatch->Run(impl_->inputs, impl_->outputs, workspace, worker_id, worker_num, context);
 }
 }  // namespace spacemit::operator_impl
