@@ -28,6 +28,14 @@ guarantee physical cache coloring or fix extension function addresses.
   must be disjoint, and independent workers must own disjoint output elements.
   No measured performance claim is made.
 
+- `spe_softmax_nc<T>` and `spe_softmax_cn<T>` use the migrated RVV
+  Softmax kernels for FP32 and FP16. Both subtract the reduction maximum
+  before exponentiation, accept independent byte row pitches and write
+  only active lanes. FP16 NC reduces maxima in batches of eight rows and
+  handles the remaining rows independently. `SoftmaxWorkspaceElements`
+  reserves `c+8` floats for NC and `n*(c+1)` for CN. Null workspace or
+  unaligned tensor bases or pitches select the scalar path.
+
 - `spe_log_softmax_nc<T>` / `spe_log_softmax_cn<T>`: f32/f16 stable
   log-softmax, byte offsets and independent signed row pitches. NC vectorizes
   C with FP32 reductions, double accumulation of vector sums and scalar log.
@@ -123,6 +131,10 @@ average, maximum-reduction and artifact unit tests exercise these exports.
 ## Pointwise 2D families
 
 The eight pointwise 2D families own their migrated rvv arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../../../../doc/okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
+
+`spe_cast_2d<int32_t/int64_t, bool>` uses a full-width RVV nonzero comparison
+and stores byte values `0` or `1`. Each row uses its own byte pitch and the final
+vector store writes only the active lanes.
 
 Signed INT8 Swish shares its register table across the entire 2D rectangle.
 Precision mode 1 and `vlenb == 128` remain required. Alongside the existing

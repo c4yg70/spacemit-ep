@@ -1133,14 +1133,14 @@ materializes independent caller outputs. Constant views use the shared pure
 preparation rules, and native consumers also support residual view operations.
 
 
-## Default reduction and legacy LogSoftmax boundary
+## Default reduction and legacy Softmax family
 
 Default enables consumer-scoped Max DQ propagation and Mean/Sum QDQ binding in
 the common frontend's tail, after its second shape inference. Only Default obtains the five-slot encoded Mean/Sum;
 Max remains one code operand and changed output encodings stay requantize.
-LogSoftmax import normalizes the ONNX axis. Opset <=12 (default axis 1)
-becomes `reshape(shape=[0, ..., -1])` → `log_softmax(axis=-1)` → reshape back
-to the input shape. Opset >=13 keeps its single axis (default -1). Static
+Softmax and LogSoftmax import normalize the ONNX axis. Opset <=12 (default axis 1)
+uses `reshape(shape=[0, ..., -1])`, the corresponding single-axis normalization at
+`axis=-1`, and a reshape back to the input shape. Opset >=13 keeps its single axis (default -1). Static
 restoration uses a shape attribute, making older schemas with fully static,
 positive dimensions available to TileCompiler without runtime shape operations.
 TileCompiler rejects legacy dynamic/empty shapes; Default retains those forms.
@@ -1151,7 +1151,7 @@ symbolic inference and reshape redispatch derive the target from that source
 metadata, never from mutable constants or a not-yet-executed shape buffer.
 Multiple unknown dimensions retain their original symbols. Reshape cancels
 copied dimensions before inferring `-1`, including copied zero extents.
-Both backends consume standard single-axis LogSoftmax with unchanged output
+Both backends consume standard single-axis Softmax and LogSoftmax with unchanged output
 shape and dtype, and surrounding views use their normal layout planning.
 
 ## Default-only extended normalization schemas

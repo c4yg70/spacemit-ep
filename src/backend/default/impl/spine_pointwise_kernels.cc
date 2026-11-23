@@ -21,6 +21,8 @@ int KernelDType(DLDataType dtype) {
             return static_cast<int>(artifacts::SpeKernelDType::kInt8);
         case core::DTypeKey(core::dtype::kUInt8):
             return static_cast<int>(artifacts::SpeKernelDType::kUInt8);
+        case core::DTypeKey(core::dtype::kBool):
+            return static_cast<int>(artifacts::SpeKernelDType::kBool);
         case core::DTypeKey(core::dtype::kInt16):
             return static_cast<int>(artifacts::SpeKernelDType::kInt16);
         case core::DTypeKey(core::dtype::kInt32):
@@ -235,6 +237,9 @@ BinaryInt8_2DFunction SelectBinaryInt8_2D(uint64_t arch, B op) {
 }
 
 Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) {
+    if (input == core::dtype::kBool) {
+        input = core::dtype::kUInt8;
+    }
     const auto ns = artifacts::SelectSpeCast2DNs(arch, KernelDType(input), KernelDType(output));
     UNUSED_PARAMETER(ns);
     if (input == core::dtype::kUInt8 && output == core::dtype::kFloat32) {
@@ -261,6 +266,9 @@ Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) 
     if (input == core::dtype::kInt32 && output == core::dtype::kInt64) {
         return SPINE_2D_KERNEL(spe_cast_2d, int32_t, int64_t);
     }
+    if (input == core::dtype::kInt32 && output == core::dtype::kBool) {
+        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, bool);
+    }
     if (input == core::dtype::kInt64 && output == core::dtype::kFloat32) {
         return SPINE_2D_KERNEL(spe_cast_2d, int64_t, float);
     }
@@ -272,6 +280,9 @@ Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) 
     }
     if (input == core::dtype::kInt64 && output == core::dtype::kInt32) {
         return SPINE_2D_KERNEL(spe_cast_2d, int64_t, int32_t);
+    }
+    if (input == core::dtype::kInt64 && output == core::dtype::kBool) {
+        return SPINE_2D_KERNEL(spe_cast_2d, int64_t, bool);
     }
     if (input == core::dtype::kFloat32 && output == core::dtype::kFloat16) {
         return SPINE_2D_KERNEL(spe_cast_2d, float, _spe_fp16_);

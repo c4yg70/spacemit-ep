@@ -522,12 +522,8 @@ std::pair<bool, int64_t> SpinePadNodeCapability::Supported(const ::spacemit::fra
 
 std::pair<bool, int64_t> SpineSoftmaxNodeCapability::Supported(const ::spacemit::framework::SpineNode *  node,
                                                                const ::spacemit::framework::SpineGraph & graph) const {
-    bool    supported          = false;
-    int64_t score              = 0;
-    std::tie(supported, score) = SpineNodeDefaultCapability::Supported(node, graph);
-    auto node_type             = node->OpType();
-
-    return std::make_pair<bool, int64_t>(std::move(supported), std::move(score));
+    const auto [supported, score] = SpineNodeDefaultCapability::Supported(node, graph);
+    return supported && ResolveSoftmaxAxis(*node) ? std::make_pair(true, score) : std::make_pair(false, int64_t{ 0 });
 }
 
 }  // namespace spacemit

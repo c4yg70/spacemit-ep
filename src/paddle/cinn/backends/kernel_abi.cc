@@ -212,6 +212,9 @@ SpeKernelNs SelectSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
 SpeKernelNs SelectSoftmaxCn(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeSoftmaxCnNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
+SpeKernelNs SelectSoftmaxExt(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeSoftmaxExtNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
+}
 SpeKernelNs SelectLogSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeLogSoftmaxNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
@@ -489,6 +492,8 @@ const KernelAbi kEntries[] = {
     { "spekernel_ext", "spe_log_softmax_cn", SelectLogSoftmaxCn, Template, 9, 9 },
     { "spekernel", "spe_softmax_nc", SelectSoftmaxNc, Template, 9, 9 },
     { "spekernel", "spe_softmax_cn", SelectSoftmaxCn, Template, 9, 9 },
+    { "spekernel_ext", "spe_softmax_nc", SelectSoftmaxExt, Template, 9, 9 },
+    { "spekernel_ext", "spe_softmax_cn", SelectSoftmaxExt, Template, 9, 9 },
     { "spekernel", "spe_mmt4d", SelectMmt4d, Template, 15, 15 },
     { "spekernel", "spe_mmt4d_transb", SelectMmt4dTransb, Template, 15, 15 },
     { "spekernel", "spe_direct_conv2d", SelectDirect, Template, 17, 17 },

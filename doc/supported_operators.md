@@ -37,7 +37,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Attention` | **仅融合**符合条件的自注意力子图。FP16/FP32，等 Q/KV 头数与序列长度，支持独立 V head 宽度。四维 Q/K/V 可带一个同型广播加性 mask，Swin 融合携带两个按序相加的同型广播 mask。 | **仅融合**匹配的自注意力原语子图。融合后要求静态形状并满足整算子约束。 |
 | `AveragePool` | 1D/2D/3D、单输出、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充及 `count_include_pad=0/1`，静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，仅四维二维窗口、单输出及 `ceil_mode=0`。有 padding（含 `SAME_*`）须 `count_include_pad=1`。dilation 为 `[1,1]`，也支持 3×3、stride 1、dilation 2 的组合，具体窗口须有目标构件。符合条件的逐张量 INT8 Q/DQ 可融合。 |
 | `BatchNormalization` | — | — |
-| `Cast` | 保持形状，支持 BOOL→FP16/FP32、UINT8→FP16/FP32/INT32、INT32→FP16/FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。BOOL 使用 UINT8 存储。 | 保持形状，支持 UINT8→FP32/INT32、INT32→FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。 |
+| `Cast` | 保持形状，支持 BOOL→FP16/FP32、UINT8→FP16/FP32/INT32、INT32→FP16/FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。INT32/INT64→BOOL 按非零转换，BOOL 结果使用一个字节。 | 保持形状，支持 UINT8→FP32/INT32、INT32→FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。 |
 | `Ceil` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Celu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Clip` | FP16/FP32 同型同形，支持属性或同型标量输入形式的可选上下界。上下界可静态确定时支持逐张量 INT8 QDQ 融合。 | FP16/FP32 同型。支持算子版本 11 起的可选标量上下界（常量或运行时）。常量界限及满足编码约束的 有符号 INT8 QDQ 可融合。 |
@@ -109,7 +109,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Sin` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Sinh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Slice` | opset 10+，FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。INT32/INT64 边界和轴为不可变 initializer，支持负轴、正负非零步长、动态数据维度和空结果。 | 算子版本 10 起。FP16/FP32、INT8/UINT8、INT32 同型，静态正尺寸。starts/ends 及可选 axes/steps 为常量 INT32/INT64 向量，步长为正且结果非空。 |
-| `Softmax` | FP16/FP32 同型同形，支持 opset 13+ 的单轴语义和动态维度，量化图保留显式 Q/DQ。 | FP16/FP32 同型，沿一个有效 `axis`（默认 -1），支持非末轴。保证算子版本 13 起的单轴语义。旧版多轴展平语义未实现。 |
+| `Softmax` | FP16/FP32 同型同形，支持动态维度。opset 13+ 按单轴归约（默认 `axis=-1`），旧版从指定轴起展平后归约（默认 `axis=1`）。量化图保留显式 Q/DQ。 | FP16/FP32 同型，算子版本 13 起按单轴归约（默认 `axis=-1`）。静态正尺寸的旧版节点从指定轴起展平后归约（默认 `axis=1`）。 |
 | `Softplus` | FP16/FP32 同型同形，支持 ONNX 无属性形式，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Softsign` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Split` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。支持负轴、常量 sections、等分或 `num_outputs` 尾段、空分段及动态数据维度。 | FP16/FP32、INT8/UINT8、INT32 同型、支持负轴和多输出。支持旧 split 属性、常量 sections 向量、隐式等分及 `num_outputs` 尾段，分段须覆盖源轴。 |

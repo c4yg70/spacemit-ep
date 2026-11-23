@@ -23,6 +23,7 @@ class SpineDefaultGraphExecutor final : public framework::SpineGraphExecutor {
     const OperatorItem & PreparationOperatorAt(size_t) const;
     size_t               TemporaryBytes() const;
     std::vector<size_t>  TemporaryBlockBytes() const;
+    size_t               WorkspaceBytes() const;
 
   private:
     NativeKernelOptions KernelOptions() const;
@@ -30,11 +31,11 @@ class SpineDefaultGraphExecutor final : public framework::SpineGraphExecutor {
     void                ReCompile();
     void                KernelDispatch();
     void                KernelReDispatch();
+    void                ResetCompiledState();
     void                BindRuntimeBuffers(uint32_t workers);
     struct Impl;
     std::unique_ptr<Impl>       impl_;
     SpineDefaultExecutorOptions compile_options_;
     std::vector<int64_t>        input_signature_;
-    bool                        failed_{ false };
 };
 }  // namespace spacemit::operator_impl

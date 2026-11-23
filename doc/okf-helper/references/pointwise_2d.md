@@ -133,7 +133,7 @@ selects a public 1D function with an incompatible ABI.
 | binary | f32 to f32/f16, f16 to f16/f32, i32 to i32, i64 to i64: ADD/SUB/MUL/DIV/MUL_ADD/POW; same f32/f16 PReLU | Same f32/f16: seven operations; f32 to f16 MUL |
 | unary quantize | i8/u8 same-type Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, GeluTanh, GeluErf, Abs, Erf; i8 to f32 Exp | Same set except Abs/Erf |
 | binary quantize | i8 ADD/MUL/PReLU; u8 ADD/MUL, same-type | Same sets, all legal broadcast directions |
-| cast | u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64, i64 to f32/f16/u8/i32, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
+| cast | u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64/bool, i64 to f32/f16/u8/i32/bool, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
 | quantize | f32 to i8/u8/i16/i32; f16 to i8/u8, always f32 scale | Same |
 | dequantize | i8/u8/i16/i32 to f32; i8/u8 to f16 with f32 scale | Same except u8 to f16 falls back to ext scalar |
 | requantize | i8 to i8; u8 to u8 | Same |
@@ -162,6 +162,12 @@ per-element binary16 conversion on scalar and RVV builds. Binary16 represents
 every u8 value exactly. With the default round-to-nearest-even mode, the i32
 conversion rounds to the nearest representable value and produces signed
 infinity when the rounded magnitude overflows binary16.
+
+`spe_cast_2d<int32_t, bool>` and `spe_cast_2d<int64_t, bool>` write one byte per
+element. Zero writes `0` and every nonzero input writes `1`. The RVV path compares
+the full-width integer before materializing the byte result and handles each row's
+tail with the current vector length. The independent byte pitches and Cast overlap
+rules also apply to these instances.
 
 ## Reference semantics and numerical compatibility
 

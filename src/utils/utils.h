@@ -111,13 +111,16 @@ template <typename T> std::optional<T> ParseEnvironmentVariable(const std::strin
     if (!value_cstr) {
         return {};
     }
-    std::string        value_str = value_cstr;
-    std::istringstream iss(value_str);
-    T                  parsed_value;
-    if (!(iss >> parsed_value) || !iss.eof()) {
-        return {};
+    if constexpr (std::is_same_v<T, std::string>) {
+        return std::string(value_cstr);
+    } else {
+        std::istringstream iss{ value_cstr };
+        T                  parsed_value;
+        if (!(iss >> parsed_value) || !iss.eof()) {
+            return {};
+        }
+        return parsed_value;
     }
-    return parsed_value;
 }
 
 template <typename T> T ParseEnvironmentVariableWithDefault(const std::string & name, const T & default_value) {

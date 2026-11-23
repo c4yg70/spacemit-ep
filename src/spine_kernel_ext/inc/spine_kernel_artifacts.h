@@ -55,6 +55,7 @@ enum class SpeKernelDType : int {
     kFloat32,
     kFloat64,
     kInt16,
+    kBool,
 };
 
 // ND valid-tap reductions: exact dtype inventory, geometry remains external.
@@ -239,10 +240,11 @@ SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_d
 SpeKernelNs SelectSpeReduceAvgNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype);
-// Stable log-softmax has exact FP16/FP32 scalar extension instances.
+SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype);
+// Extension Softmax NC/CN share an exact FP16/FP32 inventory.
+SpeKernelNs SelectSpeSoftmaxExtNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogSoftmaxCnNs(SpeKernelTarget arch, int dtype);
-SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeCastNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 
 // QDQ extensions preserve round-to-nearest-even before adding output zp.

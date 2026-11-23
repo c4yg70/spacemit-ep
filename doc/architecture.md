@@ -159,7 +159,7 @@ Item 用 IR adapter 读取属性和操作数信息，再创建 `ComputeDispatch`
 | `CompileProgram` | 导入、优化、物化需要独立存储的输出，建立静态布局与所有者关系。 |
 | `ReCompile` | 推断本次具体形状，刷新端口输出元数据，求解既有布局关系中的跨度、偏移和 pitch。 |
 | `KernelDispatch` | 创建 Item，按依赖预处理不可变常量并选择运行 kernel。预处理使用一个 worker、scalar/RVV 及外部工作区。 |
-| `KernelReDispatch` | 更新运行布局、工作区和调度，并按生命周期规划缓冲区。支持的 shape 更新复用准备好的常量及 dispatch。 |
+| `KernelReDispatch` | 更新运行布局和调度，按生命周期规划中间缓冲区，并为该 executor 的运行 Item 保留一块共享工作区。支持的 shape 更新复用准备好的常量及 dispatch。 |
 | `Predict` | 校验调用方边界与容量，绑定本次地址和依赖视图，通过 SpeRT 执行前向 Item 序列并等待完成。 |
 
 [Default 执行器](../src/backend/default/spine_default_graph_executor.cc) ·
@@ -169,10 +169,14 @@ Item 用 IR adapter 读取属性和操作数信息，再创建 `ComputeDispatch`
 ### 常量与运行视图
 
 每个 PIR SSA 值共享一份稳定的 `DLTensor` 描述符。执行器拥有 shape/stride 数组、
-预处理结果和运行期分配。dispatch 初始化选择 kernel、读取标量参数并计算几何与工作区，
-`Run` 读取当前描述符中的地址，借用已准备的权重、编码和常量。worker 的临时状态由
-`WorkspaceBytes` 规划或来自 SpeRT launch context。形状变化触发几何 redispatch，
-常量准备保持一次性。
+预处理结果和运行期分配。dispatch 初始化选择 kernel、读取标量参数并计算几何与工作区。
+`Run` 读取当前描述符中的地址，借用已准备的权重、编码和常量。相邻 Item 之间的 worker barrier
+允许每个 executor 按所有运行 Item 的最大 `WorkspaceBytes()` 保留一块对齐缓冲区。执行中的
+Item 仍负责划分 worker 的切片，也可以使用 SpeRT launch context 提供的 TCM。常量准备的
+工作区在单个准备 Item 执行完成后释放。
+
+形状变化触发几何 redispatch。若编译或 redispatch 失败，executor 清除计划和输出元数据。
+下次请求用原始图重建计划。正常 shape 更新继续复用已准备的常量。
 
 内部带间距的 channels-last 视图要求末轴连续，外层维度可有独立、正值且满足内层跨度的 pitch。
 外部端口保持 compact。零长度视图跳过寻址，长度为一的维度按规范化 pitch 处理。

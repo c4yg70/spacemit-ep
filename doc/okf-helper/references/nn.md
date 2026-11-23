@@ -1543,49 +1543,59 @@ contract is [Default inplace ConvAdd](../../tile_compiler/qdq_representation.md#
   true/false>`, depthwise pack, im2col/common im2col and rank-2 tile copy.
   Their existing element-stride, scalar-pad and packed-layout contracts apply.
 
-## spe_softmax_cn
+## spe_softmax_nc / spe_softmax_cn
 
-- Scope: `spekernel`; explicit scalar and RVV implementations for `float` and
-  `_spe_fp16_`.
-- Signature: `spe_softmax_cn<T>(void* input, int64_t input_offset,
-  int64_t input_stride, void* output, int64_t output_offset,
-  int64_t output_stride, int64_t n, int64_t c, void* workspace)`.
-- Offsets and row strides are bytes. Input/output are `c` reduction rows with
-  `n` independent contiguous columns; row stride may exceed `n * sizeof(T)`.
-- Workspace contains at least `n * (c + 1)` floats, is float-aligned and must
-  not overlap input or output. It is reused only after the
-  call completes. A column block changes the pointer offset and `n`, while
-  retaining the full physical row stride. The last block passes its actual
-  column count. The same contract applies to FP16; workspace remains FP32.
-- Softmax and LogSoftmax share the public allocation contract
-  `mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(nc,n,c)`, which returns
-  a count of float elements: NC (`nc=true`) reserves `c+8`, CN reserves
-  `n*(c+1)`. The eight NC slots are required by current spekernel RVV FP16
-  batching of row maxima (`kSoftmaxNcRowBatch=8`); they are required even
-  when a selected dtype or architecture uses fewer slots. Nonpositive `n`
-  or `c` returns zero; integer overflow throws `std::overflow_error`.
-  Callers must separately ensure the conversion from elements to bytes fits
-  their allocation type. Softmax requires non-null workspace for nonempty
-  calls; LogSoftmax additionally retains its old null-workspace path.
+The `spekernel_ext::scalar` and `spekernel_ext::rvv` namespaces each provide
+both kernels for `float` and `_spe_fp16_`. Default and TileCompiler use
+`SelectSpeSoftmaxExtNs(target, dtype)` for both layouts. The selector requires
+FP16 or FP32 and selects RVV when both the target and the compiled package
+support it.
+
+Both functions use the same signature.
+
+```cpp
+template <typename T>
+void spe_softmax_nc(void* input, int64_t input_offset, int64_t input_stride,
+                    void* output, int64_t output_offset, int64_t output_stride,
+                    int64_t n, int64_t c, void* workspace);
+```
+
+Offsets and row strides use bytes. NC has `n` independent rows with `c`
+contiguous elements per row. CN has `c` reduction rows with `n` independent
+contiguous columns. Input and output row pitches are independent. Exact
+in-place calls use identical input and output geometry. Other calls require
+disjoint input and output storage. A call with a nonpositive extent touches
+no buffer.
+
+`SoftmaxWorkspaceElements(nc, n, c)` returns the shared Softmax and
+LogSoftmax workspace size in floats. NC reserves `c+8` and CN reserves
+`n*(c+1)`. RVV FP16 NC uses the final eight slots for its row-max batch.
+Nonempty workspace must be float-aligned and disjoint from the tensors.
+Callers check that the element-to-byte conversion fits their allocation
+type. The extension RVV entries use scalar for unaligned tensor geometry
+or a null workspace. The scalar null-workspace path recomputes shifted
+exponentials during the final write.
+
+- The extension kernels subtract the distribution maximum before exponentiation.
+  Scalar uses widened arithmetic. RVV keeps the existing vector exponential
+  approximation and FP16 NC row batching. The approximation clamps shifted
+  values, so nonfinite input behavior can differ between RVV and scalar.
 - TileCompiler shares the Softmax/LogSoftmax schedule: when reduction is on
   the last axis, NC batches rows along the preceding axis; otherwise CN
   batches only the final axis into TCM-bounded column blocks. Every other
   independent axis remains an explicit loop with its original byte pitch.
   Blocks and outer iterations reuse workspace, and tail blocks pass their
-  actual column count.
+  actual column count. New TileCompiler regions emit these extended Softmax
+  entries. Existing EPC bundles may continue to call the original
+  `spekernel` symbols.
 - Default partitions the flattened independent `(outer, inner-column)` domain
   across workers. Each CN call owns complete distributions and keeps the full
   physical row pitch. Its column span follows the `(c+1)*sizeof(float)` scratch
   cost and available worker-local shared capacity, rather than one vector
   length. It borrows aligned shared memory when it fits and retains an
-  explicitly planned private workspace fallback, including one column when
+  explicitly planned executor workspace fallback, including one column when
   shared memory is absent or too small. NC retains its `c+8` contract.
 
-Evidence: public declaration `thirdparty/spine-kernel/inc/spe_kernel_func_types.h`,
-scalar/RVV `spe_softmax_cn.cc`, and RVV dispatch registration. Scalar CN output
-addressing uses the output row pitch even when input rows are compact. The
-workspace and output-pitch regression tests are specified but were not run
-for this change.
 ### spe_conv2d_direct_pack_weight
 
 - Status: explicit scalar instances; target execution verification is separate.
