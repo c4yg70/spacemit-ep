@@ -135,28 +135,48 @@ struct DeviceArguments {
 
 DeviceArguments PrepareDeviceArguments(const OpLoweringGroupPtr & group,
     const std::unordered_map<::pir::Value, ir::Tensor> & tensor_map,
-    const std::vector<ir::Tensor> & inputs, const std::vector<ir::Expr> & bodies) {
+    const std::vector<ir::Tensor> & inputs, const std::vector<ir::Expr> & bodies,
+    const SpineBufferizationResult & buffers) {
     DeviceArguments result;
     result.tensors = inputs;
     const auto writes = CollectStoreBufferNames(bodies);
     std::unordered_set<std::string> names;
     for (const auto & tensor : inputs) {
+        const bool is_written = writes.count(tensor->buffer->name) != 0;
         result.input_names.push_back(tensor->name);
-        result.args.emplace_back(tensor->buffer, writes.count(tensor->buffer->name) ?
+        result.args.emplace_back(tensor->buffer, is_written ?
                                     ir::Argument::IO::kOutput : ir::Argument::IO::kInput);
         names.insert(tensor->buffer->name);
+        if (is_written) {
+            result.outputs.push_back(tensor);
+            result.output_names.push_back(tensor->name);
+        }
     }
     for (auto value : group->output_values()) {
         const auto found = tensor_map.find(value);
         if (found == tensor_map.end()) continue;
+        // An active group whose logical output was replaced by WriteSegments
+        // already has its physical destination leaves registered above as
+        // outputs. Omit its dead unmaterialized logical view so it never
+        // leaks into spine_region; empty view groups keep their placeholder
+        // output for LoweredFunc::Make and are pruned by RegionLoweredFuncComposer.
+        if (!writes.empty() && buffers.Contains(value) &&
+            buffers.Buffer(buffers.View(buffers.ViewId(value)).buffer_id).owner == SpineBufferOwner::kUnmaterialized) {
+            continue;
+        }
         const auto tensor = found->second;
-        result.outputs.push_back(tensor);
         if (names.insert(tensor->buffer->name).second) {
+            result.outputs.push_back(tensor);
             result.tensors.push_back(tensor);
             result.output_names.push_back(tensor->name);
             result.args.emplace_back(tensor->buffer, ir::Argument::IO::kOutput);
         } else {
             for (auto & arg : result.args) if (arg.name() == tensor->buffer->name) arg.io = ir::Argument::IO::kOutput;
+            if (std::none_of(result.outputs.begin(), result.outputs.end(),
+                             [&](const ir::Tensor & out) { return out->buffer->name == tensor->buffer->name; })) {
+                result.outputs.push_back(tensor);
+                result.output_names.push_back(tensor->name);
+            }
         }
     }
     return result;
@@ -479,6 +499,47 @@ BucketLoweredFuncsWrapper SpineOpLowererImpl::BucketLower(const OpLoweringGroupP
                                   ->DescribeTileAccess(*lowered_op.source_op, logical_shapes);
         auto invocation = spe::MakeOpTileInvocation(lowered_op.source_op, lowered_op.operand_argument_indices,
                                                     inputs, outputs, accesses);
+        // A segmented read is attached to an implemented copy consumer only;
+        // the logical descriptor is never emitted as a data source in that case.
+        for (auto & operand : invocation.operands) {
+            for (const auto & segment : buffers_.ReadSegments(lowered_op.source_op, operand.operand_index)) {
+                PADDLE_ENFORCE_EQ(operand.tensor.has_value(), true,
+                                  ::common::errors::InvalidArgument("segmented read requires a bound tensor operand"));
+                const auto & leaf = buffers_.View(segment.source);
+                const auto domain = operand.tensor->logical_domain;
+                PADDLE_ENFORCE_EQ(segment.origin.size() == leaf.shape.size() &&
+                                      segment.origin.size() == domain.axes.size(),
+                                  true, ::common::errors::InvalidArgument("segmented read rank mismatch"));
+                auto available = domain;
+                std::vector<ir::Expr> origin;
+                for (size_t axis = 0; axis < segment.origin.size(); ++axis) {
+                    origin.emplace_back(segment.origin[axis]);
+                    available.axes[axis] = { origin.back(), ir::Expr(leaf.shape[axis]) };
+                }
+                operand.copy_sources.push_back(spe::BindTileStorageView(leaf.tensor, spe::Residency::kDdr,
+                                                                        domain, origin, available));
+            }
+        }
+        // A segmented write replaces the logical result with physical DDR
+        // destination leaves for an implemented copy producer.
+        for (uint32_t result = 0; result < invocation.outputs.size(); ++result) {
+            auto & out = invocation.outputs[result];
+            for (const auto & segment : buffers_.WriteSegments(lowered_op.source_op, result)) {
+                const auto & leaf   = buffers_.View(segment.destination);
+                const auto   domain = out.storage.logical_domain;
+                PADDLE_ENFORCE_EQ(segment.origin.size() == leaf.shape.size() &&
+                                      segment.origin.size() == domain.axes.size(),
+                                  true, ::common::errors::InvalidArgument("segmented write rank mismatch"));
+                auto         available = domain;
+                std::vector<ir::Expr> origin;
+                for (size_t axis = 0; axis < segment.origin.size(); ++axis) {
+                    origin.emplace_back(segment.origin[axis]);
+                    available.axes[axis] = { origin.back(), ir::Expr(leaf.shape[axis]) };
+                }
+                out.copy_destinations.push_back(spe::BindTileStorageView(leaf.tensor, spe::Residency::kDdr,
+                                                                         domain, origin, available));
+            }
+        }
         spe::VerifyInvocationCoverage(&invocation, { dispatch_iter, inner },
                                        { static_cast<int64_t>(num_threads_), parallel_loop_size_ });
         std::vector<ir::stmt::StmtRef> computed_prepare;
@@ -834,7 +895,7 @@ std::vector<CondFuncPriorWrapper> SpineOpLowererImpl::PostProcess(
     std::vector<ir::Tensor> *                            group_func_arg_tensors,
     std::vector<ir::Argument> *                          group_func_args,
     std::vector<ir::Tensor> *                            infer_shape_arg_tensor) {
-    auto arguments = PrepareDeviceArguments(group, tensor_map, *group_func_arg_tensors, func_bodies);
+    auto arguments = PrepareDeviceArguments(group, tensor_map, *group_func_arg_tensors, func_bodies, buffers_);
     group->mut_input_names() = std::move(arguments.input_names);
     group->mut_output_names() = std::move(arguments.output_names);
     *group_func_arg_tensors = std::move(arguments.tensors);
@@ -912,9 +973,35 @@ std::vector<SpineLoweredOp> SpineOpLowererImpl::LowerOps(const OpLoweringGroupPt
                 if (!present) group_func_arg_tensors->push_back(tensor);
             }
         }
+        // Physical segmented sources are DDR arguments too. Without these
+        // bindings GetTempBuffers would misclassify the leaves as TCM scratch.
+        for (uint32_t slot = 0; slot < op->num_operands(); ++slot) {
+            for (const auto & segment : buffers_.ReadSegments(op, slot)) {
+                const auto & tensor = buffers_.View(segment.source).tensor;
+                const auto present = std::any_of(group_func_arg_tensors->begin(), group_func_arg_tensors->end(),
+                    [&](const ir::Tensor & arg) { return arg->name == tensor->name; });
+                if (!present) group_func_arg_tensors->push_back(tensor);
+            }
+        }
+        // Physical segmented destinations are DDR arguments too.
+        for (uint32_t slot = 0; slot < op->num_results(); ++slot) {
+            for (const auto & segment : buffers_.WriteSegments(op, slot)) {
+                const auto & tensor = buffers_.View(segment.destination).tensor;
+                const auto present = std::any_of(group_func_arg_tensors->begin(), group_func_arg_tensors->end(),
+                    [&](const ir::Tensor & arg) { return arg->name == tensor->name; });
+                if (!present) group_func_arg_tensors->push_back(tensor);
+            }
+        }
         if (!AllowsEmptyBody(*op)) {
-            for (const auto & out : lowered_op.outputs) {
-                lowered_op.write_tensor_names.push_back(out->name);
+            for (uint32_t slot = 0; slot < lowered_op.outputs.size(); ++slot) {
+                const auto & wsegs = buffers_.WriteSegments(op, slot);
+                if (wsegs.empty()) {
+                    lowered_op.write_tensor_names.push_back(lowered_op.outputs[slot]->name);
+                } else {
+                    for (const auto & segment : wsegs) {
+                        lowered_op.write_tensor_names.push_back(buffers_.View(segment.destination).tensor->name);
+                    }
+                }
             }
         }
         for (const auto & copy : buffers_.Copies(op)) {
@@ -974,11 +1061,7 @@ std::vector<ir::Tensor> SpineOpLowererImpl::CollectInputTensor(
         // capacity comes from this group's plan; the map stays keyed by SSA value.
         ir::Tensor tensor = GetTensor(group, in_value, windows);
         const auto [it, inserted] = tensor_map->emplace(in_value, tensor);
-        if (inserted) {
-            if (func_args != nullptr) {
-                func_args->push_back(tensor);
-            }
-        } else if (it->second.get() != tensor.get()) {
+        if (!inserted && it->second.get() != tensor.get()) {
             // A fresh, group-private placeholder: re-shape it to this operand's
             // view. GetTensor is a pure function of (group, value), so a repeated
             // operand yields the SAME node and the assignment above would be a
@@ -990,6 +1073,23 @@ std::vector<ir::Tensor> SpineOpLowererImpl::CollectInputTensor(
             it->second->shape      = tensor->shape;
             it->second->sym_domain = tensor->sym_domain;
             it->second->domain     = tensor->domain;
+        }
+        const bool bufferized     = buffers_.Contains(in_value);
+        const bool unmaterialized = bufferized &&
+                                    buffers_.Buffer(buffers_.View(buffers_.ViewId(in_value)).buffer_id).owner ==
+                                        SpineBufferOwner::kUnmaterialized;
+        // A segmented operand uses its physical leaves (registered in LowerOps)
+        // rather than the logical view; unmaterialized logical views are
+        // metadata only and must never enter runtime device arguments. Group-local
+        // TCM values (`!bufferized`) already live in `tensor_map` from their
+        // producer op (`inserted == false`) and must stay temp buffers, not args.
+        if (func_args != nullptr && (inserted || bufferized) && buffers_.ReadSegments(op, slot).empty() &&
+            !unmaterialized) {
+            const bool present = std::any_of(func_args->begin(), func_args->end(),
+                                             [&](const ir::Tensor & arg) { return arg->name == tensor->name; });
+            if (!present) {
+                func_args->push_back(tensor);
+            }
         }
         if (operand_argument_indices != nullptr) {
             (*operand_argument_indices)[slot] = tensors.size();

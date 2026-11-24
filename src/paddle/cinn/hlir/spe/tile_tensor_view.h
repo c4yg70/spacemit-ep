@@ -56,6 +56,10 @@ struct TileOutput {
     framework::TensorRegion iteration_region;
     framework::TensorRegion defined_region;
     std::optional<framework::TensorRegion> owned_region;
+    // Complete disjoint physical destination rectangles for an implemented
+    // tile-copy output. storage remains the logical descriptor; these are the
+    // actual write destinations.
+    std::vector<TileStorageView> copy_destinations;
 };
 
 // Read the existing view strides, or derive dense strides from its STATIC

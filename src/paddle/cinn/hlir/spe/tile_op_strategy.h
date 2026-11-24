@@ -83,6 +83,9 @@ struct LoweringOperand {
     OperandSlotKind                       kind{ OperandSlotKind::kAbsent };
     std::optional<TileStorageView>        tensor;
     std::vector<framework::OperandAccess> accesses;
+    // Complete disjoint physical rectangles for an implemented tile-copy input.
+    // tensor remains the logical descriptor; these are the actual data sources.
+    std::vector<TileStorageView> copy_sources;
 };
 
 struct TileInvocationCoverage;
@@ -112,14 +115,32 @@ void VerifyWholeOperand(const OpTileInvocation & invocation, uint32_t operand_in
 void VerifyStorageCopyCoverage(const TileStorageView & source, const TileOutput & destination,
                                const std::vector<ir::Var> & indices, const std::vector<int64_t> & extents);
 
-// Default allow except Softmax input 0's axis-inclusive suffix and YoloDecode
-// input 0's suffix from axis 1, which must be logically contiguous -- the raw's
-// axis order is the operator's declared layout, and both NCW and NWC keep only
-// the batch axis possibly padded. Other slots and outputs pass. Lowering retains
-// its own geometry and kernel access checks.
+// Default allow except Softmax input 0's axis-inclusive suffix, YoloDecode
+// input 0's suffix from axis 1, Attention/SwinAttention Q/K/V slots 0..2
+// (contiguous inner axis with positive row pitch), RotaryEmbedding slots 0..2
+// (contiguous inner axis), PermuteExpandSingleAxis input 0 (4D contiguous
+// channel axis), and PermuteSingleAxis input 0 (contiguous matrix row when
+// using the transpose kernel). Lowering retains its own geometry and kernel
+// access checks.
 bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool output,
                            const common::Type & dtype, const std::vector<int64_t> & shape,
                            const std::vector<int64_t> & strides_elements);
+
+// Returns true iff `shape` and `strides_elements` are positive, match in rank,
+// do not overflow element-span arithmetic, and every varying outer axis starts
+// past the inner address span.
+bool HasNonOverlappingPositiveStrides(const std::vector<int64_t> & shape,
+                                      const std::vector<int64_t> & strides_elements);
+
+// Whether lowering can consume rectangular physical leaves directly on this
+// operand slot (via CopyOperandRegion). `output_in_tcm` indicates whether the
+// op writes into group-local TCM scratch (required for group-local concat;
+// general-axis permute lowers via CopyOperandRegion for both TCM and DDR).
+bool SupportsSegmentedTileCopyInput(const ::pir::Operation & op, uint32_t slot, bool output_in_tcm);
+
+// Whether lowering can write disjoint rectangular physical destination leaves
+// directly on this result slot (via CopyOperandRegion).
+bool SupportsSegmentedTileCopyOutput(const ::pir::Operation & op, uint32_t slot);
 
 // Output-layout capability of the pointwise 2D lowering, independent of axis
 // roles. This does not prove invocation coverage or override consumer/ownership
@@ -128,6 +149,20 @@ bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool outp
 bool SupportsStridedPointwiseOutput(const ::pir::Operation & op,
                                     const std::vector<int64_t> & shape,
                                     const std::vector<int64_t> & strides_elements);
+
+// The transpose matrix row must remain contiguous for direct and staged
+// lowering. Outer row pitches may differ from the logical row length. Admitted
+// 1-byte moves handled by direct/staged spe_permute remain dense until all
+// specialized int8 permute fast paths honor out_stride.
+bool SupportsStridedPermuteOutput(const ::pir::Operation & op,
+                                  const std::vector<int64_t> & shape,
+                                  const std::vector<int64_t> & strides_elements);
+
+// Output-layout capability of whole-operator forward implementations under
+// explicit physical byte strides.
+bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements);
 
 // argument_views contains only the runtime INPUT segment, in the exact order
 // recorded by SpineLoweredOp. No SSA-value lookup or coordinate inference is

@@ -10,7 +10,9 @@
 #include <vector>
 
 #include "paddle/cinn/hlir/framework/pir/utils.h"
+#include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 #include "paddle/cinn/lang/placeholder.h"
+#include "paddle/common/ddim.h"
 #include "paddle/common/enforce.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
@@ -484,17 +486,9 @@ ElemwiseKind ElemwiseKindFromName(const std::string & op_name) {
 
 }  // namespace
 
-bool SupportsStridedPointwiseOutput(const ::pir::Operation & op,
-                                    const std::vector<int64_t> & shape,
-                                    const std::vector<int64_t> & strides_elements) {
-    if (ElemwiseKindFromName(op.name()) == ElemwiseKind::kNone && op.name() != "pd_op.cast") {
-        return false;
-    }
-    if ((op.name() == "pd_op.quantize_linear" || op.name() == "pd_op.dequantize_linear") &&
-        paddle::dialect::QuantizationType(&op) != "pertensor") {
-        return false;
-    }
-    if (shape.empty() || shape.size() != strides_elements.size() || strides_elements.back() != 1) {
+bool HasNonOverlappingPositiveStrides(const std::vector<int64_t> & shape,
+                                      const std::vector<int64_t> & strides_elements) {
+    if (shape.empty() || shape.size() != strides_elements.size()) {
         return false;
     }
     // Every varying outer axis starts beyond the actual inner address span.
@@ -510,6 +504,71 @@ bool SupportsStridedPointwiseOutput(const ::pir::Operation & op,
         span += (size - 1) * stride;
     }
     return true;
+}
+
+bool SupportsStridedPointwiseOutput(const ::pir::Operation & op,
+                                    const std::vector<int64_t> & shape,
+                                    const std::vector<int64_t> & strides_elements) {
+    if (ElemwiseKindFromName(op.name()) == ElemwiseKind::kNone && op.name() != "pd_op.cast") {
+        return false;
+    }
+    if ((op.name() == "pd_op.quantize_linear" || op.name() == "pd_op.dequantize_linear") &&
+        paddle::dialect::QuantizationType(&op) != "pertensor") {
+        return false;
+    }
+    if (shape.empty() || shape.size() != strides_elements.size() || strides_elements.back() != 1) {
+        return false;
+    }
+    return HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool SupportsStridedPermuteOutput(const ::pir::Operation & op,
+                                  const std::vector<int64_t> & shape,
+                                  const std::vector<int64_t> & strides_elements) {
+    const auto permute = op.dyn_cast<paddle::dialect::PermuteSingleAxisOp>();
+    if (!permute || shape.size() < 2 || shape.size() != strides_elements.size()) { return false; }
+    const auto in_type  = op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+    const auto out_type = op.result(0).type().dyn_cast<::pir::DenseTensorType>();
+    if (!in_type || !out_type) { return false; }
+    const auto in_shape = ::common::vectorize<int64_t>(in_type.dims());
+    const auto rank     = static_cast<int64_t>(shape.size());
+    if (in_shape.size() != shape.size()) { return false; }
+    auto from = permute.from(), to = permute.to();
+    if (from < 0) { from += rank; }
+    if (to < 0) { to += rank; }
+    if (from < 0 || to < 0 || from >= rank || to >= rank || from == to) { return false; }
+    const auto row_axis = std::max(from, to);
+    if (PermuteMoveAdmissible(in_shape, from, to)) {
+        // Direct 1-byte permute sets spe.permute_vector_only (avoiding IME2
+        // unstrided fast paths), and staged permute transposes in compact TCM
+        // before scattering by the output DDR row pitch. Both paths require a
+        // contiguous output matrix row at max(from, to).
+        if (shape[row_axis] > 1 && strides_elements[row_axis] != 1) { return false; }
+    }
+    return HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    if (!HasNonOverlappingPositiveStrides(shape, strides_elements)) {
+        return false;
+    }
+    const auto & name = op.name();
+    if (name == "pd_op.permute_expand_single_axis") {
+        // PermuteExpandSingleAxisForward supports pitched pixels via per-column
+        // fill_n and passes out.strides[2] to permute; only the innermost
+        // channel axis must stay unit-stride (RVV WordFormAvailable guards its
+        // own compact fast path).
+        return shape.size() == 4 && strides_elements[3] == 1;
+    }
+    if (name == "pd_op.attention" || name == "pd_op.swin_attention" || name == "pd_op.rotary_embedding") {
+        return strides_elements.back() == 1;
+    }
+    if (name == "pd_op.yolo_decode") {
+        return shape.back() == 1 || strides_elements.back() == 1;
+    }
+    return false;
 }
 
 bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool output,
@@ -529,7 +588,56 @@ bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool outp
             return true;
         } catch (const std::invalid_argument &) { return false; }
     }
-    if (output || slot != 0) { return true; }
+    if (output) { return true; }
+    if (op.name() == "pd_op.attention" || op.name() == "pd_op.swin_attention") {
+        if (slot < 3) {
+            // Match AttentionForward's Packed<T> contract (attention_impl.cc):
+            // Q/K/V require rank 4 (for swin/masked attention) or 3/4 (for
+            // 3-input attention), contiguous inner axis, and positive row pitch
+            // so strided QKV views do not silently drop to Reference<T>.
+            const size_t rank = shape.size();
+            const bool   need_rank4 = op.name() == "pd_op.swin_attention" || op.num_operands() > 3;
+            if ((need_rank4 ? rank != 4 : (rank != 3 && rank != 4)) || strides_elements.size() != rank) return false;
+            const size_t row_axis = rank == 3 ? 1 : 2;
+            return strides_elements.back() == 1 && strides_elements[row_axis] > 0 &&
+                   HasNonOverlappingPositiveStrides(shape, strides_elements);
+        }
+        return true;
+    }
+    if (op.name() == "pd_op.rotary_embedding") {
+        if (slot < 3) {
+            // Match RotaryEmbedding's schema and packed fast path
+            // (rotary_embedding_utils.h / rotary_embedding.cc): data (slot 0,
+            // rank 3/4) and cos/sin caches (slots 1..2, rank 3 {B, S, D/2})
+            // require a contiguous innermost axis and non-overlapping positive
+            // strides.
+            const size_t rank = shape.size();
+            if (strides_elements.size() != rank) return false;
+            if (slot == 0 && rank != 3 && rank != 4) return false;
+            if (slot > 0 && rank != 3) return false;
+            return strides_elements.back() == 1 && HasNonOverlappingPositiveStrides(shape, strides_elements);
+        }
+        return true;
+    }
+    if (slot != 0) { return true; }
+    if (op.name() == "pd_op.permute_expand_single_axis") {
+        // PermuteExpandSingleAxisForward requires a 4D channel-last contiguous input.
+        return shape.size() == 4 && strides_elements.size() == 4 && strides_elements[3] == 1 &&
+               HasNonOverlappingPositiveStrides(shape, strides_elements);
+    }
+    if (const auto permute = op.dyn_cast<paddle::dialect::PermuteSingleAxisOp>()) {
+        if (shape.size() < 2 || shape.size() != strides_elements.size()) return false;
+        const auto rank = static_cast<int64_t>(shape.size());
+        auto       from = permute.from(), to = permute.to();
+        if (from < 0) { from += rank; }
+        if (to < 0) { to += rank; }
+        if (from < 0 || to < 0 || from >= rank || to >= rank || from == to) return false;
+        if (PermuteMoveAdmissible(shape, from, to)) {
+            const auto input_n = std::max(from, to);
+            if (shape[input_n] > 1 && strides_elements[input_n] != 1) return false;
+        }
+        return HasNonOverlappingPositiveStrides(shape, strides_elements);
+    }
     if (op.name() == "pd_op.mean") {
         // Multi-axis reduction is one accumulation. A section with row gaps
         // must be materialized by bufferization before its axes can flatten.
@@ -743,8 +851,61 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
     PADDLE_THROW(::common::errors::InvalidArgument("pd_op %s has no spine-kernel lowering", op->name()));
 }
 
+namespace {
+
+bool IsGeneralAxisPermute(const ::pir::Operation & op) {
+    const auto perm = op.dyn_cast<::paddle::dialect::PermuteSingleAxisOp>();
+    if (!perm || op.num_operands() < 1) {
+        return false;
+    }
+    const auto in_type = op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+    if (!in_type) {
+        return false;
+    }
+    const auto in_shape = ::common::vectorize<int64_t>(in_type.dims());
+    const auto rank     = static_cast<int64_t>(in_shape.size());
+    if (rank < 2 || std::any_of(in_shape.begin(), in_shape.end(), [](int64_t d) { return d <= 0; })) {
+        return false;
+    }
+    int64_t from = perm.from();
+    int64_t to   = perm.to();
+    if (from < 0) from += rank;
+    if (to < 0) to += rank;
+    if (from < 0 || from >= rank || to < 0 || to >= rank || from == to) {
+        return false;
+    }
+    return !PermuteMoveAdmissible(in_shape, from, to);
+}
+
+}  // namespace
+
+bool SupportsSegmentedTileCopyInput(const ::pir::Operation & op, uint32_t slot, bool output_in_tcm) {
+    if (op.name() == "pd_op.concat") {
+        return output_in_tcm && slot < op.num_operands();
+    }
+    return slot == 0 && IsGeneralAxisPermute(op);
+}
+
+bool SupportsSegmentedTileCopyOutput(const ::pir::Operation & op, uint32_t slot) {
+    return slot == 0 && IsGeneralAxisPermute(op);
+}
+
 ir::stmt::BlockRef LowerOpMulti(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     VerifyOpTileInvocation(invocation);
+    const bool output_in_tcm = invocation.outputs.size() == 1 &&
+                               invocation.outputs.front().storage.residency == Residency::kTcmScratch;
+    for (const auto & operand : invocation.operands) {
+        PADDLE_ENFORCE_EQ(operand.copy_sources.empty() ||
+                              SupportsSegmentedTileCopyInput(*invocation.op, operand.operand_index, output_in_tcm),
+                          true,
+                          ::common::errors::InvalidArgument("segmented read has no tile-copy consumer"));
+    }
+    for (uint32_t result = 0; result < invocation.outputs.size(); ++result) {
+        PADDLE_ENFORCE_EQ(invocation.outputs[result].copy_destinations.empty() ||
+                              SupportsSegmentedTileCopyOutput(*invocation.op, result),
+                          true,
+                          ::common::errors::InvalidArgument("segmented write has no tile-copy producer"));
+    }
     PADDLE_ENFORCE_EQ(invocation.legacy_access, false,
                       ::common::errors::InvalidArgument("lowering requires explicitly registered operand accesses"));
     PADDLE_ENFORCE_GE(invocation.outputs.size(), 1U,

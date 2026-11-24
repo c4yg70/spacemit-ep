@@ -108,7 +108,14 @@ the same SSA value remain separate operand entries. No tensor-name lookup or
 coordinate inference occurs in this factory.
 
 A `LoweringOperand` contains its original index, `kTensor`/`kAttribute`/`kAbsent`
-kind, an optional storage binding, and explicit accesses. `RequireTensorOperand`,
+kind, an optional storage binding, explicit accesses, and optional `copy_sources`
+for an implemented segmented tile-copy input. Symmetrically, `TileOutput` carries
+optional `copy_destinations` for an implemented segmented tile-copy output.
+Those physical leaves cover the logical operand/output with disjoint rectangles;
+the original binding remains a logical descriptor. Only ops admitted by
+`SupportsSegmentedTileCopyInput` / `SupportsSegmentedTileCopyOutput` (such as
+group-local TCM concat and general-axis permute) may use these plans (see
+`bufferization.md`). `RequireTensorOperand`,
 `RequireOperandAccess`, and `RequireOutput` check those identities. An access ID
 identifies one use within the operation; multiple accesses may refer to the
 same tensor slot. Attribute and absent slots have no tensor accesses.
@@ -222,6 +229,15 @@ previous guard comparison for that invocation. A later unsupported node in an
 exact certificate is stale, not a reason to downgrade its checks. Reuse is
 limited to the same frozen lowering and symbolic-shape constraint context;
 certificates are not retained across contexts.
+
+Segmented copy sources (`copy_sources`) and segmented copy destinations
+(`copy_destinations`) additionally have independent physical-binding snapshots
+including their logical domain and dtype.
+The verifier proves complete disjoint coverage and checks every leaf before
+certification. At use, leaf count and each physical binding must still match,
+even if an unrelated expression disabled the whole-invocation snapshot. The
+ordinary guard-comparison fallback therefore remains available without dropping
+the segmented source/destination checks.
 
 `VerifyBlockAccess` and `VerifyPointwiseAccess` additionally
 require normalized block predicates to hold within the complete proven access.

@@ -125,9 +125,7 @@ ir::stmt::BlockRef CopyRegion(const TileStorageView &          input,
                               uint32_t                         slot               = 0,
                               const CopyWorkerPartition *      partition          = nullptr,
                               bool *                           worker_partitioned = nullptr) {
-    if (invocation) {
-        VerifyOperandAccess(*invocation, slot, slot);
-    }
+    if (invocation) VerifyOperandAccess(*invocation, slot, slot);
     PADDLE_ENFORCE_EQ(input.tensor->type() == output.storage.tensor->type(), true,
                       ::common::errors::InvalidArgument("copy tensor dtypes differ"));
     auto       loop              = MakePointwiseLoopNest(output,
@@ -214,6 +212,69 @@ ir::stmt::BlockRef CopyRegion(const TileStorageView &          input,
     // arguments, including workers beyond the final element/row.
     loop.vector_count = Fold(ir::Mul::Make(column_count, row_count));
     return WrapPointwiseLoopNest(loop, ir::stmt::BlockRef({ ir::stmt::Evaluate(call) }));
+}
+
+// Expand the original consumer/producer edge exactly once. Physical leaves may
+// share tensor identity with the logical descriptor; CopyRegion never re-expands.
+ir::stmt::BlockRef CopyOperandRegion(const TileStorageView & input, const TileOutput & output,
+                                     const framework::OperandAccess & access,
+                                     const OpTileInvocation & invocation, uint32_t slot) {
+    VerifyOperandAccess(invocation, slot, slot);
+    const auto & src_pieces = RequireTensorOperand(invocation, slot).copy_sources;
+    const auto & dst_pieces = output.copy_destinations;
+    if (src_pieces.empty() && dst_pieces.empty()) {
+        return CopyRegion(input, output, access, &invocation, slot);
+    }
+    std::vector<std::pair<const TileStorageView *, framework::TensorRegion>> sources;
+    if (src_pieces.empty()) {
+        sources.emplace_back(&input, output.storage.logical_domain);
+    } else {
+        for (const auto & piece : src_pieces) {
+            auto              domain = output.storage.logical_domain;
+            std::vector<bool> mapped(domain.axes.size(), false);
+            PADDLE_ENFORCE_EQ(access.input_axes.size(), domain.axes.size(),
+                              ::common::errors::InvalidArgument("segmented copy requires equal ranks"));
+            for (size_t axis = 0; axis < access.input_axes.size(); ++axis) {
+                const auto & map = access.input_axes[axis];
+                PADDLE_ENFORCE_EQ(map.kind == framework::AxisAccessKind::kMapped && map.scale == 1 &&
+                                      map.tap_count == 1 && map.output_axis >= 0 &&
+                                      map.output_axis < static_cast<int64_t>(domain.axes.size()) &&
+                                      !mapped[map.output_axis],
+                                  true, ::common::errors::InvalidArgument("segmented copy requires a unit point map"));
+                mapped[map.output_axis]      = true;
+                domain.axes[map.output_axis] = { Fold(ir::Sub::Make(piece.available_region.axes[axis].begin,
+                                                                    E(map.shift))),
+                                                 piece.available_region.axes[axis].size };
+            }
+            sources.emplace_back(&piece, std::move(domain));
+        }
+    }
+    std::vector<std::pair<const TileStorageView *, framework::TensorRegion>> destinations;
+    if (dst_pieces.empty()) {
+        destinations.emplace_back(&output.storage, output.storage.logical_domain);
+    } else {
+        for (const auto & piece : dst_pieces) {
+            destinations.emplace_back(&piece, piece.available_region);
+        }
+    }
+    std::vector<ir::stmt::StmtRef> statements;
+    for (const auto & [src_view, src_domain] : sources) {
+        for (const auto & [dst_view, dst_domain] : destinations) {
+            const auto domain = framework::IntersectRegions(src_domain, dst_domain);
+            if (IsTrue(framework::RegionIsEmpty(domain))) {
+                continue;
+            }
+            auto section = output;
+            section.storage          = *dst_view;
+            section.copy_destinations.clear();
+            section.iteration_region = framework::IntersectRegions(output.iteration_region, domain);
+            section.defined_region   = framework::IntersectRegions(output.defined_region, domain);
+            if (output.owned_region) section.owned_region = framework::IntersectRegions(*output.owned_region, domain);
+            auto body = CopyRegion(*src_view, section, access, &invocation, slot);
+            statements.insert(statements.end(), body->stmts().begin(), body->stmts().end());
+        }
+    }
+    return ir::stmt::BlockRef(std::move(statements));
 }
 
 }  // namespace
@@ -444,7 +505,7 @@ ir::stmt::BlockRef LowerPermuteSingleAxis(const OpTileInvocation & invocation, c
         // General axis moves are copies through the bijective descriptor.
         // The pointwise copy builder proves its contiguous suffix and uses
         // strided rows for the remaining axes; no transpose-kernel ABI is assumed.
-        return CopyRegion(input, output, access, &invocation, 0);
+        return CopyOperandRegion(input, output, access, invocation, 0);
     }
     const auto input_m = from < to ? from : from - 1;
     const auto input_n = from < to ? to : from;
@@ -672,7 +733,7 @@ ir::stmt::BlockRef LowerConcat(const OpTileInvocation & invocation, const TileLo
             mapped.shift = a == static_cast<size_t>(axis) ? -prefix : 0;
             access.input_axes.push_back(mapped);
         }
-        auto body = CopyRegion(input, section, access, &invocation, slot);
+        auto body = CopyOperandRegion(input, section, access, invocation, slot);
         for (const auto & statement : body->stmts()) statements.push_back(statement);
         prefix += input_shape[axis];
     }

@@ -3133,6 +3133,163 @@ const ViewSpec & DescribeViewCase(ViewCase scenario) {
     }
 }
 
+std::unordered_map<std::string, std::vector<uint8_t>> BuildCopyCompositionInitializerData(
+    int64_t             width,
+    CopyCompositionCase scenario) {
+    std::unordered_map<std::string, std::vector<uint8_t>> data;
+    if (scenario != CopyCompositionCase::kStepped) {
+        return data;
+    }
+    for (const auto & [name, value] : std::vector<std::pair<std::string, int64_t>>{
+             { "even",  0     },
+             { "odd",   1     },
+             { "limit", width },
+             { "axis",  2     },
+             { "step",  2     }
+    }) {
+        auto & bytes = data[name];
+        bytes.resize(sizeof(value));
+        std::memcpy(bytes.data(), &value, sizeof(value));
+    }
+    return data;
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildCopyCompositionBlock(int64_t             height,
+                                                                             int64_t             width,
+                                                                             CopyCompositionCase scenario) {
+    SpineGraphTestBuilder b("copy_region_composition");
+    const auto            dtype = ::spacemit::core::dtype::kFloat32;
+    const Dims            shape{ 1, height, width, 4 };
+    const auto            h = height / 2, w = width / 2;
+    b.AddInput("x", shape, dtype);
+    const bool external = scenario == CopyCompositionCase::kExternalSource;
+    if (!external) {
+        b.AddTensor("prepared", shape, dtype);
+        b.AddNode("prepare", "Add", { "x", "x" }, { "prepared" });
+    }
+    b.AddTensor("top", { 1, h, width, 4 }, dtype);
+    b.AddTensor("bottom", { 1, height - h, width, 4 }, dtype);
+    b.AddTensor("rows", shape, dtype);
+    b.AddTensor("left", { 1, height, scenario == CopyCompositionCase::kStepped ? width - w : w, 4 }, dtype);
+    b.AddTensor("right", { 1, height, scenario == CopyCompositionCase::kStepped ? w : width - w, 4 }, dtype);
+    b.AddOutput("out", shape, dtype);
+    const bool tile_consumer = scenario != CopyCompositionCase::kMaterializedOutput;
+    if (tile_consumer) {
+        b.AddTensor("joined", shape, dtype);
+    }
+    AddSplitNode(b, "split_rows", { external ? "x" : "prepared" }, { "top", "bottom" }, 1)
+        .AddAttribute("split", std::vector<int64_t>{ h, height - h });
+    AddConcatNode(b, "join_rows", { "bottom", "top" }, { "rows" }, 1);
+    if (scenario == CopyCompositionCase::kStepped) {
+        for (const auto * name : { "even", "odd", "limit", "axis", "step" }) {
+            b.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
+        }
+        b.AddNode("even_columns", "Slice", { "rows", "even", "limit", "axis", "step" }, { "left" });
+        b.AddNode("odd_columns", "Slice", { "rows", "odd", "limit", "axis", "step" }, { "right" });
+    } else {
+        AddSplitNode(b, "split_columns", { "rows" }, { "left", "right" }, 2)
+            .AddAttribute("split", std::vector<int64_t>{ w, width - w });
+    }
+    AddConcatNode(b, "join_columns", { "right", "left" }, { tile_consumer ? "joined" : "out" }, 2);
+    if (tile_consumer) {
+        b.AddNode("consume", "Add", { "joined", "joined" }, { "out" });
+    }
+    if (scenario == CopyCompositionCase::kComputeSide) {
+        b.AddOutput("side", shape, dtype);
+        b.AddNode("side_reader", "Add", { "rows", "rows" }, { "side" });
+    } else if (scenario == CopyCompositionCase::kExportSide) {
+        b.MarkOutput("rows");
+    } else if (scenario == CopyCompositionCase::kCopyFanout) {
+        // The same read is copied to a second caller output. This is a real
+        // fanout, with no single-use assumption in the physical copy graph.
+        b.AddOutput("other", shape, dtype);
+        AddConcatNode(b, "join_again", { "right", "left" }, { "other" }, 2);
+    }
+    return b.Build();
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildMixedSplitPermuteBlock() {
+    SpineGraphTestBuilder b("mixed_split_permute");
+    const auto            dtype = ::spacemit::core::dtype::kFloat32;
+    b.AddInput("x", { 1, 16, 4, 4 }, dtype);
+    b.AddTensor("prep", { 1, 16, 4, 4 }, dtype);
+    b.AddNode("prepare", "Add", { "x", "x" }, { "prep" });
+    b.AddTensor("left", { 1, 8, 4, 4 }, dtype);
+    b.AddTensor("right", { 1, 8, 4, 4 }, dtype);
+    b.AddTensor("right_scaled", { 1, 8, 4, 4 }, dtype);
+    b.AddTensor("joined", { 1, 16, 4, 4 }, dtype);
+    b.AddTensor("split5d", { 1, 2, 8, 4, 4 }, dtype);
+    b.AddTensor("shuffled", { 1, 8, 2, 4, 4 }, dtype);
+    b.AddOutput("out", { 1, 16, 4, 4 }, dtype);
+    AddSplitNode(b, "split_c", { "prep" }, { "left", "right" }, 1).AddAttribute("split", std::vector<int64_t>{ 8, 8 });
+    b.AddNode("branch_add", "Add", { "right", "right" }, { "right_scaled" });
+    AddConcatNode(b, "join_c", { "left", "right_scaled" }, { "joined" }, 1);
+    b.AddNode("expand_c", "Reshape", { "joined" }, { "split5d" }).AddAttribute("shape", Dims{ 1, 2, 8, 4, 4 });
+    b.AddNode("shuffle", "Transpose", { "split5d" }, { "shuffled" }).AddAttribute("perm", Dims{ 0, 2, 1, 3, 4 });
+    b.AddNode("merge_c", "Reshape", { "shuffled" }, { "out" }).AddAttribute("shape", Dims{ 1, 16, 4, 4 });
+    return b.Build();
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildWindowRollPermuteBlock() {
+    SpineGraphTestBuilder b("window_roll_permute");
+    const auto            dtype = ::spacemit::core::dtype::kFloat32;
+    const Dims            shape{ 1, 14, 14, 8 };
+    b.AddInput("x", shape, dtype);
+    b.AddTensor("prep", shape, dtype);
+    b.AddNode("prepare", "Add", { "x", "x" }, { "prep" });
+    b.AddTensor("h_head", { 1, 3, 14, 8 }, dtype);
+    b.AddTensor("h_tail", { 1, 11, 14, 8 }, dtype);
+    b.AddTensor("h_rolled", shape, dtype);
+    b.AddTensor("w_head", { 1, 14, 3, 8 }, dtype);
+    b.AddTensor("w_tail", { 1, 14, 11, 8 }, dtype);
+    b.AddTensor("w_rolled", shape, dtype);
+    b.AddTensor("win6d", { 1, 2, 7, 2, 7, 8 }, dtype);
+    b.AddTensor("win_perm", { 1, 2, 2, 7, 7, 8 }, dtype);
+    b.AddOutput("out", { 1, 4, 7, 7, 8 }, dtype);
+    AddSplitNode(b, "split_h", { "prep" }, { "h_head", "h_tail" }, 1)
+        .AddAttribute("split", std::vector<int64_t>{ 3, 11 });
+    AddConcatNode(b, "join_h", { "h_tail", "h_head" }, { "h_rolled" }, 1);
+    AddSplitNode(b, "split_w", { "h_rolled" }, { "w_head", "w_tail" }, 2)
+        .AddAttribute("split", std::vector<int64_t>{ 3, 11 });
+    AddConcatNode(b, "join_w", { "w_tail", "w_head" }, { "w_rolled" }, 2);
+    b.AddNode("to_windows", "Reshape", { "w_rolled" }, { "win6d" }).AddAttribute("shape", Dims{ 1, 2, 7, 2, 7, 8 });
+    b.AddNode("perm_windows", "Transpose", { "win6d" }, { "win_perm" }).AddAttribute("perm", Dims{ 0, 1, 3, 2, 4, 5 });
+    b.AddNode("flat_windows", "Reshape", { "win_perm" }, { "out" }).AddAttribute("shape", Dims{ 1, 4, 7, 7, 8 });
+    return b.Build();
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildReverseWindowRollPermuteBlock() {
+    SpineGraphTestBuilder b("reverse_window_roll_permute");
+    const auto            dtype = ::spacemit::core::dtype::kFloat32;
+    b.AddInput("x", { 1, 196, 8 }, dtype);
+    b.AddInput("res", { 1, 196, 8 }, dtype);
+    b.AddTensor("prep", { 1, 196, 8 }, dtype);
+    b.AddNode("prepare", "Add", { "x", "x" }, { "prep" });
+    b.AddTensor("win6d", { 1, 2, 2, 7, 7, 8 }, dtype);
+    b.AddTensor("win_perm", { 1, 2, 7, 2, 7, 8 }, dtype);
+    b.AddTensor("spatial", { 1, 14, 14, 8 }, dtype);
+    b.AddTensor("h_tail", { 1, 3, 14, 8 }, dtype);
+    b.AddTensor("h_head", { 1, 11, 14, 8 }, dtype);
+    b.AddTensor("h_rolled", { 1, 14, 14, 8 }, dtype);
+    b.AddTensor("w_tail", { 1, 14, 3, 8 }, dtype);
+    b.AddTensor("w_head", { 1, 14, 11, 8 }, dtype);
+    b.AddTensor("w_rolled", { 1, 14, 14, 8 }, dtype);
+    b.AddTensor("flat", { 1, 196, 8 }, dtype);
+    b.AddOutput("out", { 1, 196, 8 }, dtype);
+    b.AddNode("unflat", "Reshape", { "prep" }, { "win6d" }).AddAttribute("shape", Dims{ 1, 2, 2, 7, 7, 8 });
+    b.AddNode("unperm", "Transpose", { "win6d" }, { "win_perm" }).AddAttribute("perm", Dims{ 0, 1, 3, 2, 4, 5 });
+    b.AddNode("to_4d", "Reshape", { "win_perm" }, { "spatial" }).AddAttribute("shape", Dims{ 1, 14, 14, 8 });
+    AddSplitNode(b, "split_h", { "spatial" }, { "h_head", "h_tail" }, 1)
+        .AddAttribute("split", std::vector<int64_t>{ 11, 3 });
+    AddConcatNode(b, "join_h", { "h_tail", "h_head" }, { "h_rolled" }, 1);
+    AddSplitNode(b, "split_w", { "h_rolled" }, { "w_head", "w_tail" }, 2)
+        .AddAttribute("split", std::vector<int64_t>{ 11, 3 });
+    AddConcatNode(b, "join_w", { "w_tail", "w_head" }, { "w_rolled" }, 2);
+    b.AddNode("to_3d", "Reshape", { "w_rolled" }, { "flat" }).AddAttribute("shape", Dims{ 1, 196, 8 });
+    b.AddNode("residual_add", "Add", { "flat", "res" }, { "out" });
+    return b.Build();
+}
+
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision precision, ViewCase scenario) {
     if (precision == ModelPrecision::kQdqInt8) {
         throw std::invalid_argument("view blocks use float boundaries");
@@ -3788,6 +3945,73 @@ std::unordered_map<std::string, std::vector<uint8_t>> BuildAttentionInitializerD
     return payloads;
 }
 
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildPackedQkvAttentionBlock(ModelPrecision precision,
+                                                                                int64_t        batch) {
+    const auto dtype =
+        precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    constexpr int64_t     S = 19, H = 3, D = 5, C = H * D;
+    SpineGraphTestBuilder b("packed_qkv_attention");
+    b.AddInput("x", { batch, S, C }, dtype);
+    b.AddInitializer("qkv_w", { C, 3 * C }, dtype);
+    b.AddInitializer("divisor", {}, dtype);
+    b.AddTensor("qkv", { batch, S, 3 * C }, dtype);
+    b.AddNode("qkv_proj", "MatMul", { "x", "qkv_w" }, { "qkv" });
+    for (const std::string name : { "q", "k", "v" }) {
+        b.AddTensor(name, { batch, S, C }, dtype);
+    }
+    auto & split = b.AddNode("qkv_split", "Split", { "qkv" }, { "q", "k", "v" });
+    split.AddAttribute("axis", 2);
+    split.AddAttribute("split", Dims{ C, C, C });
+    for (const std::string name : { "q", "k", "v" }) {
+        b.AddTensor(name + "_split", { batch, S, H, D }, dtype);
+        b.AddNode(name + "_split", "Reshape", { name }, { name + "_split" })
+            .AddAttribute("shape", Dims{ batch, S, H, D });
+        b.AddTensor(name + "_head", name == "k" ? Dims{ batch, H, D, S } : Dims{ batch, H, S, D }, dtype);
+        b.AddNode(name + "_head", "Transpose", { name + "_split" }, { name + "_head" })
+            .AddAttribute("perm", name == "k" ? Dims{ 0, 2, 3, 1 } : Dims{ 0, 2, 1, 3 });
+    }
+    b.AddTensor("scaled_q", { batch, H, S, D }, dtype);
+    b.AddNode("scale", "Div", { "q_head", "divisor" }, { "scaled_q" });
+    b.AddTensor("scores", { batch, H, S, S }, dtype);
+    b.AddNode("qk", "MatMul", { "scaled_q", "k_head" }, { "scores" });
+    b.AddTensor("prob", { batch, H, S, S }, dtype);
+    b.AddNode("softmax", "Softmax", { "scores" }, { "prob" }).AddAttribute("axis", -1);
+    b.AddTensor("head_out", { batch, H, S, D }, dtype);
+    b.AddNode("pv", "MatMul", { "prob", "v_head" }, { "head_out" });
+    b.AddTensor("merge", { batch, S, H, D }, dtype);
+    b.AddNode("merge", "Transpose", { "head_out" }, { "merge" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+    b.AddOutput("out", { batch, S, C }, dtype);
+    b.AddNode("out", "Reshape", { "merge" }, { "out" }).AddAttribute("shape", Dims{ batch, S, C });
+    return b.Build();
+}
+
+std::unordered_map<std::string, std::vector<uint8_t>> BuildPackedQkvAttentionInitializerData(ModelPrecision precision) {
+    constexpr int64_t                                     C = 15;
+    std::unordered_map<std::string, std::vector<uint8_t>> payloads;
+    auto &                                                w          = payloads["qkv_w"];
+    const size_t                                          elem_bytes = precision == ModelPrecision::kF16 ? 2 : 4;
+    w.resize(static_cast<size_t>(C * 3 * C) * elem_bytes);
+    for (int64_t i = 0; i < C * 3 * C; ++i) {
+        const float value = -0.35f + 0.01f * static_cast<float>((i * 13 + 7) % 71);
+        if (precision == ModelPrecision::kF16) {
+            const uint16_t h = Ort::Float16_t(value).val;
+            std::memcpy(w.data() + static_cast<size_t>(i) * 2, &h, sizeof(h));
+        } else {
+            std::memcpy(w.data() + static_cast<size_t>(i) * 4, &value, sizeof(value));
+        }
+    }
+    auto & divisor = payloads["divisor"];
+    divisor.resize(elem_bytes);
+    if (precision == ModelPrecision::kF16) {
+        const uint16_t d = Ort::Float16_t(8.0f).val;
+        std::memcpy(divisor.data(), &d, sizeof(d));
+    } else {
+        const float d = 8.0f;
+        std::memcpy(divisor.data(), &d, sizeof(d));
+    }
+    return payloads;
+}
+
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildConstantMatmulRowViews(ModelPrecision precision) {
     const auto dtype =
         precision == ModelPrecision::kF16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
@@ -3984,6 +4208,98 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildFrontendCanonicalLinear(
         }
     }
     return b.Build();
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDestinationConstraintBlock(DestinationConstraintCase scenario,
+                                                                                   int                       height) {
+    const auto            dtype    = ::spacemit::core::dtype::kFloat32;
+    const bool            external = scenario == DestinationConstraintCase::kExternalSource;
+    const bool            partial  = scenario == DestinationConstraintCase::kPartialSource;
+    const bool            join     = scenario != DestinationConstraintCase::kExport;
+    SpineGraphTestBuilder builder("destination_constraint");
+    if (external) {
+        builder.AddInput("root", { 2, height * 7, 3 }, dtype);
+    } else {
+        builder.AddInput("x", { 2, 3, height * 7 }, dtype);
+        builder.AddTensor("root", { 2, height * 7, 3 }, dtype);
+        builder.AddNode("writer", "Transpose", { "x" }, { "root" }).AddAttribute("perm", std::vector<int>{ 0, 2, 1 });
+    }
+    std::string source = "root";
+    if (partial || scenario == DestinationConstraintCase::kSideSplit) {
+        builder.AddTensor("left", { 2, height * 7, 1 }, dtype);
+        builder.AddTensor("right", { 2, height * 7, 2 }, dtype);
+        AddSplitNode(builder, "split", { "root" }, { "left", "right" }, 2)
+            .AddAttribute("split", std::vector<int>{ 1, 2 });
+        if (partial) {
+            source = "left";
+        }
+    }
+    if (scenario == DestinationConstraintCase::kSideSlice) {
+        for (const auto * name : { "starts", "ends", "axes" }) {
+            builder.AddInitializer(name, { 1 }, ::spacemit::core::dtype::kInt64);
+        }
+        builder.AddTensor("slice", { 2, height * 7, 2 }, dtype);
+        builder.AddNode("slice_view", "Slice", { "root", "starts", "ends", "axes" }, { "slice" });
+        builder.AddTensor("side", { 2, height * 7, 2 }, dtype);
+        builder.AddNode("side_reader", "Add", { "slice", "slice" }, { "side" });
+    }
+    const int channels = partial ? 1 : 3;
+    builder.AddInitializer("shape", { 4 }, ::spacemit::core::dtype::kInt64);
+    builder.AddTensor("flat", { 2, height, 7, channels }, dtype);
+    builder.AddNode("view", "Reshape", { source, "shape" }, { "flat" });
+    if (scenario == DestinationConstraintCase::kIncompatiblePitch) {
+        builder.AddInput("other", { 2, height, 10, channels }, dtype);
+        builder.AddOutput("out", { 2, height, 17, channels }, dtype);
+        builder.AddNode("join", "Concat", { "flat", "other" }, { "out" }).AddAttribute("axis", 2);
+    } else if (join) {
+        builder.AddInput("other", { 2, height, 7, 10 }, dtype);
+        builder.AddOutput("out", { 2, height, 7, channels + 10 }, dtype);
+        builder.AddNode("join", "Concat", { "flat", "other" }, { "out" }).AddAttribute("axis", 3);
+    } else {
+        builder.MarkOutput("flat");
+    }
+    if (scenario == DestinationConstraintCase::kSideSplit) {
+        builder.AddOutput("side", { 2, height * 7, 1 }, dtype);
+        builder.AddNode("side_reader", "Add", { "left", "left" }, { "side" });
+    }
+    if (scenario == DestinationConstraintCase::kSideSlice) {
+        builder.MarkOutput("side");
+    }
+    if (scenario == DestinationConstraintCase::kAnchoredSource) {
+        builder.MarkOutput("root");
+    }
+    return builder.Build();
+}
+
+std::unordered_map<std::string, std::vector<uint8_t>> BuildDestinationConstraintInitializerData(
+    DestinationConstraintCase scenario,
+    int                       height) {
+    const std::vector<int64_t> shape{ 2, height, 7, scenario == DestinationConstraintCase::kPartialSource ? 1 : 3 };
+    std::vector<uint8_t>       bytes(shape.size() * sizeof(int64_t));
+    std::memcpy(bytes.data(), shape.data(), bytes.size());
+    std::unordered_map<std::string, std::vector<uint8_t>> result{
+        { "shape", std::move(bytes) }
+    };
+    if (scenario == DestinationConstraintCase::kSideSlice) {
+        for (const auto & entry : { std::make_pair("starts", int64_t{ 1 }), std::make_pair("ends", int64_t{ 3 }),
+                                    std::make_pair("axes", int64_t{ 2 }) }) {
+            auto & value = result[entry.first];
+            value.resize(sizeof(int64_t));
+            std::memcpy(value.data(), &entry.second, value.size());
+        }
+    }
+    return result;
+}
+
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildPermuteMoveConcatBlock(DLDataType dtype) {
+    SpineGraphTestBuilder builder("permute_move_concat");
+    builder.AddInput("x", { 1, 640, 4 }, dtype);
+    builder.AddTensor("transposed", { 1, 4, 640 }, dtype);
+    builder.AddNode("writer", "Transpose", { "x" }, { "transposed" }).AddAttribute("perm", std::vector<int>{ 0, 2, 1 });
+    builder.AddInput("other", { 1, 4, 16 }, dtype);
+    builder.AddOutput("out", { 1, 4, 656 }, dtype);
+    builder.AddNode("join", "Concat", { "transposed", "other" }, { "out" }).AddAttribute("axis", 2);
+    return builder.Build();
 }
 
 }  // namespace spacemit

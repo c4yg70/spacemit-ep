@@ -14,6 +14,7 @@
 
 #include "paddle/cinn/optim/spmd_alloc_temp_buffers_pass.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -219,10 +220,10 @@ void WalkOps(const ir::stmt::StmtRef & s, int64_t * op,
     }
 }
 
-}  // namespace
-
-hlir::framework::SpmdAllocationPlan ComputeSpmdScratchLayout(const std::vector<ir::Buffer> & temp_bufs,
-                                                             const ir::stmt::BlockRef &      body) {
+hlir::framework::SpmdAllocationPlan ComputeSpmdScratchLayoutImpl(
+    const std::vector<ir::Buffer> & temp_bufs,
+    const ir::stmt::BlockRef & body,
+    std::unordered_map<std::string, int64_t> * birth_out) {
     // A buffer's [birth, death] spans sequential statement epochs from its
     // first write through its last read/write. Conditions retain their reads;
     // compute loops retain all accesses at one conservative epoch. A/B/C all
@@ -255,7 +256,17 @@ hlir::framework::SpmdAllocationPlan ComputeSpmdScratchLayout(const std::vector<i
         intervals.push_back({ buf->name, bytes, b, d });
     }
 
+    if (birth_out != nullptr) {
+        *birth_out = std::move(birth);
+    }
     return hlir::framework::SimulateSpmdAllocation(intervals);
+}
+
+}  // namespace
+
+hlir::framework::SpmdAllocationPlan ComputeSpmdScratchLayout(const std::vector<ir::Buffer> & temp_bufs,
+                                                             const ir::stmt::BlockRef &      body) {
+    return ComputeSpmdScratchLayoutImpl(temp_bufs, body, nullptr);
 }
 
 LogicalResult SpmdAllocTempBuffersPass::Run(ir::LoweredFunc fn) {
@@ -276,12 +287,43 @@ LogicalResult SpmdAllocTempBuffersPass::Run(ir::LoweredFunc fn) {
     ir::stmt::For      tile_loop = fn->body_block->stmts()[0].as<ir::stmt::For>();
     ir::stmt::BlockRef body      = tile_loop->body();
 
-    const hlir::framework::SpmdAllocationPlan layout = ComputeSpmdScratchLayout(fn->temp_bufs, body);
+    std::unordered_map<std::string, int64_t> birth;
+    const hlir::framework::SpmdAllocationPlan layout = ComputeSpmdScratchLayoutImpl(fn->temp_bufs, body, &birth);
 
     if (expected_layout_ && *expected_layout_) {
         PADDLE_ENFORCE_EQ(layout.peak_bytes == (*expected_layout_)->peak_bytes &&
                           layout.offset_by_name == (*expected_layout_)->offset_by_name, true,
                           ::common::errors::InvalidArgument("approved and final scratch layouts disagree"));
+    }
+
+    // Names may contain process addresses. Eliminate dependence on temp_bufs
+    // collection / pointer order by emitting declarations in first-write order
+    // (buffers never written by a Call ordered last), with physical offset as
+    // the tie-breaker. This changes declarations only; the approved storage
+    // layout stays fixed.
+    struct OrderedBuffer {
+        int64_t    unwritten_rank;
+        int64_t    birth_epoch;
+        int64_t    offset;
+        ir::Buffer buffer;
+    };
+    std::vector<OrderedBuffer> ordered;
+    ordered.reserve(fn->temp_bufs.size());
+    for (const ir::Buffer & buffer : fn->temp_bufs) {
+        const auto offset_it = layout.offset_by_name.find(buffer->name);
+        PADDLE_ENFORCE_NE(offset_it, layout.offset_by_name.end(),
+                          ::common::errors::InvalidArgument("missing scratch layout offset for buffer: %s",
+                                                            buffer->name));
+        const auto birth_it = birth.find(buffer->name);
+        ordered.push_back({ birth_it == birth.end() ? int64_t{ 1 } : int64_t{ 0 },
+                            birth_it == birth.end() ? int64_t{ 0 } : birth_it->second, offset_it->second, buffer });
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const OrderedBuffer & a, const OrderedBuffer & b) {
+        return std::tie(a.unwritten_rank, a.birth_epoch, a.offset) <
+               std::tie(b.unwritten_rank, b.birth_epoch, b.offset);
+    });
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        fn->temp_bufs[i] = std::move(ordered[i].buffer);
     }
 
     // Lay the buffers out at their (possibly shared) physical byte offsets and

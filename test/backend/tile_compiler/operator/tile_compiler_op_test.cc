@@ -2291,6 +2291,113 @@ class FrontendCanonicalGraph {
     void Optimize() { ::cinn::tile_compiler::RunPassesFrontendStructure(&program, outputs, &constants, &initializers); }
 };
 
+TEST(TileCompilerSegmentedReadTest, CoverageAndPhysicalBindingsAreCertifiedTogether) {
+    namespace spe = ::cinn::hlir::spe;
+    namespace ir  = ::cinn::ir;
+    FrontendCanonicalGraph g;
+    auto                   a = g.Arg({ 2, 5 }), b = g.Arg({ 2, 1 });
+    auto *                 op   = g.Op("pd_op.concat",
+                                       {
+                         a, b
+    },
+                                       { { 2, 6 } }, { { "axis", ::pir::Int64Attribute::get(g.ctx, 1) } });
+    const auto             bind = [&](const char * name, int64_t columns, int64_t origin, int64_t logical_columns) {
+        const auto domain       = framework::LogicalDomain({ 2, logical_columns });
+        auto       available    = framework::LogicalDomain({ 2, columns });
+        available.axes[1].begin = ir::Expr(origin);
+        return spe::BindTileStorageView(
+            spe::MakeTempTensor(name, { ir::Expr(int64_t{ 2 }), ir::Expr(columns) }, ::cinn::common::Float(32)),
+            spe::Residency::kDdr, domain, { ir::Expr(int64_t{ 0 }), ir::Expr(origin) }, available);
+    };
+    spe::TileOutput output;
+    output.storage           = bind("seg_output", 6, 0, 6);
+    output.storage.residency = spe::Residency::kTcmScratch;
+    output.iteration_region = output.defined_region = output.storage.logical_domain;
+    framework::LogicalShapeTable shapes{
+        { a,             { 2, 5 } },
+        { b,             { 2, 1 } },
+        { op->result(0), { 2, 6 } }
+    };
+    const auto access     = framework::GetSpmdParallelInterface("concat")->DescribeTileAccess(*op, shapes);
+    auto       invocation = spe::MakeOpTileInvocation(
+        op, { size_t(0), size_t(1) }, { bind("seg_logical", 5, 0, 5), bind("seg_rhs", 1, 0, 1) }, { output }, access);
+    invocation.operands[0].copy_sources = { bind("seg_left", 2, 0, 5), bind("seg_right", 3, 2, 5) };
+    ASSERT_NO_THROW(spe::VerifyInvocationCoverage(&invocation, {}, {}));
+    EXPECT_NO_THROW(spe::VerifyOperandAccess(invocation, 0, 0));
+    // Coverage alone cannot preserve a certificate after a physical binding changes.
+    auto changed                                  = invocation;
+    changed.operands[0].copy_sources[1].origin[1] = ir::Expr(int64_t{ 1 });
+    EXPECT_ANY_THROW(spe::VerifyOperandAccess(changed, 0, 0));
+    // A count/volume check alone would miss overlapping pieces with a matching hole.
+    auto overlap                        = invocation;
+    overlap.operands[0].copy_sources[1] = bind("seg_overlap", 3, 1, 5);
+    EXPECT_ANY_THROW(spe::VerifyInvocationCoverage(&overlap, {}, {}));
+    auto hole = invocation;
+    hole.operands[0].copy_sources.pop_back();
+    EXPECT_ANY_THROW(spe::VerifyInvocationCoverage(&hole, {}, {}));
+    auto changed_domain                                            = invocation;
+    changed_domain.operands[0].tensor->logical_domain.axes[1].size = ir::Expr(int64_t{ 4 });
+    EXPECT_ANY_THROW(spe::VerifyOperandAccess(changed_domain, 0, 0));
+    // A complete single leaf can be the logical tensor itself; expansion is
+    // attached to the consumer edge and must not recurse by tensor identity.
+    auto identity                     = invocation;
+    identity.operands[0].copy_sources = { *identity.operands[0].tensor };
+    ASSERT_NO_THROW(spe::VerifyInvocationCoverage(&identity, {}, {}));
+    spe::TileLoweringContext context;
+    EXPECT_NO_THROW(spe::LowerOpMulti(identity, context));
+
+    // Symmetric write-side certification on general-axis permute.
+    auto   pin = g.Arg({ 1, 2, 4, 2 });
+    auto * pop =
+        g.Op("pd_op.permute_single_axis",
+             {
+                 pin
+    },
+             { { 1, 4, 2, 2 } },
+             { { "from", ::pir::Int64Attribute::get(g.ctx, 2) }, { "to", ::pir::Int64Attribute::get(g.ctx, 1) } });
+    const auto bind4 = [&](const char * name, int64_t dim1, int64_t origin1, int64_t full1) {
+        const auto domain       = framework::LogicalDomain({ 1, full1, 2, 2 });
+        auto       available    = framework::LogicalDomain({ 1, dim1, 2, 2 });
+        available.axes[1].begin = ir::Expr(origin1);
+        return spe::BindTileStorageView(
+            spe::MakeTempTensor(
+                name, { ir::Expr(int64_t{ 1 }), ir::Expr(dim1), ir::Expr(int64_t{ 2 }), ir::Expr(int64_t{ 2 }) },
+                ::cinn::common::Float(32)),
+            spe::Residency::kDdr, domain,
+            { ir::Expr(int64_t{ 0 }), ir::Expr(origin1), ir::Expr(int64_t{ 0 }), ir::Expr(int64_t{ 0 }) }, available);
+    };
+    spe::TileOutput pout;
+    pout.storage          = bind4("pout_logical", 4, 0, 4);
+    pout.iteration_region = pout.defined_region = pout.storage.logical_domain;
+    pout.copy_destinations                      = { bind4("pout_a", 1, 0, 4), bind4("pout_b", 3, 1, 4) };
+    framework::LogicalShapeTable pshapes{
+        { pin,            { 1, 2, 4, 2 } },
+        { pop->result(0), { 1, 4, 2, 2 } }
+    };
+    const auto paccess = framework::GetSpmdParallelInterface("permute_single_axis")->DescribeTileAccess(*pop, pshapes);
+    const auto pindom  = framework::LogicalDomain({ 1, 2, 4, 2 });
+    auto       pinv    = spe::MakeOpTileInvocation(
+        pop, { size_t(0) },
+        { spe::BindTileStorageView(
+            spe::MakeTempTensor(
+                "pin_ddr",
+                { ir::Expr(int64_t{ 1 }), ir::Expr(int64_t{ 2 }), ir::Expr(int64_t{ 4 }), ir::Expr(int64_t{ 2 }) },
+                ::cinn::common::Float(32)),
+            spe::Residency::kDdr, pindom, std::vector<ir::Expr>(4, ir::Expr(int64_t{ 0 })), pindom) },
+        { pout }, paccess);
+    ASSERT_NO_THROW(spe::VerifyInvocationCoverage(&pinv, {}, {}));
+    EXPECT_NO_THROW(spe::LowerOpMulti(pinv, context));
+    auto pchanged                                      = pinv;
+    pchanged.outputs[0].copy_destinations[1].origin[1] = ir::Expr(int64_t{ 2 });
+    EXPECT_ANY_THROW(spe::VerifyOperandAccess(pchanged, 0, 0));
+    auto poverlap                            = pinv;
+    poverlap.outputs[0].copy_destinations[1] = bind4("pout_ov", 3, 0, 4);
+    EXPECT_ANY_THROW(spe::VerifyInvocationCoverage(&poverlap, {}, {}));
+    auto phole = pinv;
+    phole.outputs[0].copy_destinations.pop_back();
+    EXPECT_ANY_THROW(spe::VerifyInvocationCoverage(&phole, {}, {}));
+}
+
 TEST(TileCompilerLayerNormParameterTest, Int8SuffixUsesWholeChannelWorkspaceAndPrefixCallLedger) {
     namespace ir  = ::cinn::ir;
     namespace spe = ::cinn::hlir::spe;
@@ -5305,6 +5412,54 @@ TEST(TileCompilerOpTest, ScratchPeakMatchesAllocatedOffsets) {
     EXPECT_TRUE(last.first + last.second <= bridge.first || bridge.first + bridge.second <= last.first)
         << "B overlaps C at the handoff and cannot reuse its live bytes";
     EXPECT_EQ(peak_bytes, allocated_peak) << "dispatch must receive the actual allocated footprint";
+}
+
+// Compiler heap addresses in temporary names must not change declaration
+// order, because otherwise an unrelated storage-plan edit changes codegen.
+// Read-only (never written by a Call) buffers are ordered last by offset.
+TEST(TileCompilerOpTest, ScratchDeclarationsIgnoreTemporaryCollectionOrder) {
+    namespace ir = ::cinn::ir;
+    std::vector<std::vector<int64_t>> declarations;
+    std::vector<std::string>          summaries;
+    for (bool reverse : { false, true }) {
+        const std::vector<ir::Expr> shape{ ir::Expr(16) };
+        auto a  = ir::_Tensor_::Make(reverse ? "temp_900" : "temp_100", ::cinn::common::Float(32), shape, shape);
+        auto b  = ir::_Tensor_::Make(reverse ? "temp_100" : "temp_900", ::cinn::common::Float(32), shape, shape);
+        auto ro = ir::_Tensor_::Make(reverse ? "temp_500" : "temp_050", ::cinn::common::Float(32), shape, shape);
+        a->WithBuffer();
+        b->WithBuffer();
+        ro->WithBuffer();
+        const auto call = [](const std::vector<ir::Expr> & reads, const std::vector<ir::Expr> & writes) {
+            return ir::stmt::Evaluate(
+                ir::Call::Make(::cinn::common::Void(), "scratch_access", reads, writes, ir::CallType::Intrinsic));
+        };
+        const ir::stmt::BlockRef body({ call({ ro }, { a }), call({ a }, { b }), call({ b }, {}) });
+        const ir::stmt::For      worker(ir::Var("worker"), ir::Expr(0), ir::Expr(1), ir::ForType::Parallel,
+                                        ir::DeviceAPI::Host, body);
+        auto                     fn = ir::_LoweredFunc_::Make("stable_scratch", {},
+                                                              ir::ConvertStmtBlockToExprBlock(ir::stmt::BlockRef({ worker })));
+        fn->temp_bufs               = reverse ? std::vector<ir::Buffer>{ ro->buffer, b->buffer, a->buffer } :
+                                                std::vector<ir::Buffer>{ a->buffer, b->buffer, ro->buffer };
+        ::cinn::optim::FuncPassManager manager;
+        manager.AddPass(::cinn::optim::CreateSpmdAllocTempBuffersPass());
+        ASSERT_TRUE(manager.Run(fn).succeeded());
+        std::vector<int64_t> offsets;
+        std::ostringstream   summary;
+        std::string          last_name;
+        for (const auto & stmt : fn->body_block->stmts().front().as<ir::stmt::For>()->body()->stmts()) {
+            if (stmt.isa<ir::stmt::Alloc>()) {
+                const auto * buf = stmt.as<ir::stmt::Alloc>()->destination().As<ir::_Buffer_>();
+                offsets.push_back(buf->elem_offset.as_int64());
+                last_name = buf->name;
+                summary << buf->name << "@" << buf->elem_offset.as_int64() << " ";
+            }
+        }
+        ASSERT_EQ(offsets.size(), 3U);
+        EXPECT_EQ(last_name, ro->buffer->name) << "unwritten scratch buffer must be ordered last: " << summary.str();
+        declarations.push_back(offsets);
+        summaries.push_back(summary.str());
+    }
+    EXPECT_EQ(declarations[0], declarations[1]) << "forward=[" << summaries[0] << "] reverse=[" << summaries[1] << "]";
 }
 
 // Equal peaks do not prove equal placement: reject drift before mutating any

@@ -551,6 +551,36 @@ struct ViewSpec {
 
 const ViewSpec & DescribeViewCase(ViewCase scenario);
 
+// Two independent spatial rotations. A live compute/export side reader must
+// keep the first materialization; several copy readers may share its pieces.
+enum class CopyCompositionCase {
+    kRoll,
+    kComputeSide,
+    kExportSide,
+    kCopyFanout,
+    kExternalSource,
+    kStepped,
+    kMaterializedOutput
+};
+std::unordered_map<std::string, std::vector<uint8_t>> BuildCopyCompositionInitializerData(int64_t             width,
+                                                                                          CopyCompositionCase scenario);
+std::unique_ptr<::spacemit::framework::SpineGraph>    BuildCopyCompositionBlock(int64_t             height,
+                                                                                int64_t             width,
+                                                                                CopyCompositionCase scenario);
+
+// Channel-shuffle pattern: Split -> [identity, Add] -> Concat -> Reshape(split) -> Transpose -> Reshape.
+// Exercises mixed kernel+copy disjoint writers and split-axis segmented permute reads.
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildMixedSplitPermuteBlock();
+
+// 2D window-roll pattern: Add -> Roll(H) -> Roll(W) -> Reshape(6D) -> Transpose(0,1,3,2,4,5) -> Reshape(5D).
+// Exercises chained multi-buffer split-axis interval decomposition and dead-buffer pruning.
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildWindowRollPermuteBlock();
+
+// 2D reverse window-roll pattern: Add -> Reshape(6D) -> Transpose(0,1,3,2,4,5) -> Reshape(4D)
+// -> Roll(H) -> Roll(W) -> Reshape(3D) -> Add(residual).
+// Exercises write-side segmented destination composition and dead-buffer pruning.
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildReverseWindowRollPermuteBlock();
+
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildViewBlock(ModelPrecision precision, ViewCase scenario);
 
 /// Deterministic i64 payloads for the cases that need them: the Slice
@@ -581,6 +611,11 @@ std::unique_ptr<::spacemit::framework::SpineGraph>    BuildAttentionBlock(ModelP
                                                                           bool           four_scales    = false,
                                                                           bool           exporter_views = false);
 std::unordered_map<std::string, std::vector<uint8_t>> BuildAttentionInitializerData(ModelPrecision precision);
+
+// 3D packed QKV projection ([B, S, C] -> MatMul -> [B, S, 3*C] -> Split(axis=2) -> Attention).
+std::unique_ptr<::spacemit::framework::SpineGraph>    BuildPackedQkvAttentionBlock(ModelPrecision precision,
+                                                                                   int64_t        batch = 1);
+std::unordered_map<std::string, std::vector<uint8_t>> BuildPackedQkvAttentionInitializerData(ModelPrecision precision);
 
 // Transposed attention with independently sized values; packed or headed sources.
 // QDQ adds retained boundaries across the layout closure and independent decodings
@@ -628,6 +663,25 @@ std::unique_ptr<::spacemit::framework::SpineGraph> BuildConstantMatmulRowViews(M
 /// Layout round trip, exporter linear views and unequal split-column biases.
 std::unique_ptr<::spacemit::framework::SpineGraph> BuildFrontendCanonicalLinear(ModelPrecision precision,
                                                                                 bool           split_views = false);
+
+// Full reshape destinations, side readers and fixed/partial source fallbacks.
+enum class DestinationConstraintCase {
+    kExport,
+    kConcat,
+    kSideSplit,
+    kAnchoredSource,
+    kExternalSource,
+    kPartialSource,
+    kSideSlice,
+    kIncompatiblePitch
+};
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildDestinationConstraintBlock(DestinationConstraintCase scenario,
+                                                                                   int height = 5);
+std::unordered_map<std::string, std::vector<uint8_t>> BuildDestinationConstraintInitializerData(
+    DestinationConstraintCase scenario,
+    int                       height = 5);
+// PermuteMoveAdmissible 4x640 transpose feeding a channel-concatenated output.
+std::unique_ptr<::spacemit::framework::SpineGraph> BuildPermuteMoveConcatBlock(DLDataType dtype);
 
 }  // namespace spacemit
 }  // namespace onnxruntime
