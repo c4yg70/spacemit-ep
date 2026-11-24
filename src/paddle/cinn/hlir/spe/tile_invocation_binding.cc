@@ -271,6 +271,7 @@ bool MatchesStorageFacts(const TileStorageView & storage, const StorageFacts & f
 
 struct OutputFacts {
     StorageFacts               storage;
+    std::vector<StorageFacts>  copy_destinations;
     RegionFacts                iteration_region;
     RegionFacts                defined_region;
     std::optional<RegionFacts> owned_region;
@@ -283,12 +284,26 @@ bool CaptureOutputFacts(const TileOutput & output, OutputFacts * facts) {
             return false;
         }
     }
+    facts->copy_destinations.resize(output.copy_destinations.size());
+    for (size_t i = 0; i < output.copy_destinations.size(); ++i) {
+        if (!CaptureStorageFacts(output.copy_destinations[i], &facts->copy_destinations[i])) {
+            return false;
+        }
+    }
     return CaptureStorageFacts(output.storage, &facts->storage) &&
            CaptureRegionFacts(output.iteration_region, &facts->iteration_region) &&
            CaptureRegionFacts(output.defined_region, &facts->defined_region);
 }
 
 bool MatchesOutputFacts(const TileOutput & output, const OutputFacts & facts) {
+    if (output.copy_destinations.size() != facts.copy_destinations.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < output.copy_destinations.size(); ++i) {
+        if (!MatchesStorageFacts(output.copy_destinations[i], facts.copy_destinations[i])) {
+            return false;
+        }
+    }
     return output.owned_region.has_value() == facts.owned_region.has_value() &&
            (!output.owned_region || MatchesRegionFacts(*output.owned_region, *facts.owned_region)) &&
            MatchesStorageFacts(output.storage, facts.storage) &&
@@ -316,16 +331,21 @@ struct OperandFacts {
     uint32_t                              operand_index;
     OperandSlotKind                       kind;
     std::optional<StorageFacts>           storage;
+    std::vector<StorageFacts>             copy_sources;
     std::vector<framework::OperandAccess> accesses;
 };
 
 bool MatchesOperandFacts(const LoweringOperand & operand, const OperandFacts & facts) {
     if (operand.operand_index != facts.operand_index || operand.kind != facts.kind ||
-        operand.tensor.has_value() != facts.storage.has_value() || operand.accesses.size() != facts.accesses.size()) {
+        operand.tensor.has_value() != facts.storage.has_value() || operand.accesses.size() != facts.accesses.size() ||
+        operand.copy_sources.size() != facts.copy_sources.size()) {
         return false;
     }
     if (operand.tensor && !MatchesStorageFacts(*operand.tensor, *facts.storage)) {
         return false;
+    }
+    for (size_t i = 0; i < operand.copy_sources.size(); ++i) {
+        if (!MatchesStorageFacts(operand.copy_sources[i], facts.copy_sources[i])) return false;
     }
     for (size_t i = 0; i < operand.accesses.size(); ++i) {
         if (!MatchesAccess(operand.accesses[i], facts.accesses[i])) {
@@ -353,6 +373,10 @@ std::optional<InvocationFacts> CaptureInvocationFacts(const OpTileInvocation & i
         saved.operand_index  = operand.operand_index;
         saved.kind           = operand.kind;
         saved.accesses       = operand.accesses;
+        saved.copy_sources.resize(operand.copy_sources.size());
+        for (size_t j = 0; j < operand.copy_sources.size(); ++j) {
+            if (!CaptureStorageFacts(operand.copy_sources[j], &saved.copy_sources[j])) return std::nullopt;
+        }
         if (operand.tensor) {
             saved.storage.emplace();
             if (!CaptureStorageFacts(*operand.tensor, &*saved.storage)) {
@@ -383,6 +407,12 @@ struct TileInvocationCoverage {
     std::vector<ir::Var> indices;
     std::vector<int64_t> extents;
     std::optional<InvocationFacts> facts;
+    // Static physical leaves stay certified even when unrelated invocation
+    // expressions require the original guard-based fallback.
+    std::vector<std::vector<StorageFacts>> copy_source_facts;
+    std::vector<std::optional<StorageFacts>> segmented_logical_facts;
+    std::vector<std::vector<StorageFacts>> copy_destination_facts;
+    std::vector<std::optional<StorageFacts>> segmented_output_logical_facts;
 };
 
 namespace {
@@ -820,6 +850,20 @@ void VerifyOutputCoverage(const OpTileInvocation & invocation, uint32_t output_i
     const auto & output = RequireOutput(invocation, output_index);
     PADDLE_ENFORCE_LT(output_index, coverage.output_guards.size(),
                       ::common::errors::InvalidArgument("output has no bound coverage proof"));
+    PADDLE_ENFORCE_LT(output_index, coverage.copy_destination_facts.size(),
+                      ::common::errors::InvalidArgument("output has no segmented binding proof"));
+    const auto & logical = coverage.segmented_output_logical_facts[output_index];
+    if (logical) {
+        PADDLE_ENFORCE_EQ(MatchesStorageFacts(output.storage, *logical), true,
+                          ::common::errors::InvalidArgument("segmented logical output changed after coverage verification"));
+    }
+    const auto & saved = coverage.copy_destination_facts[output_index];
+    PADDLE_ENFORCE_EQ(output.copy_destinations.size(), saved.size(),
+                      ::common::errors::InvalidArgument("segmented destination count changed after coverage verification"));
+    for (size_t i = 0; i < saved.size(); ++i) {
+        PADDLE_ENFORCE_EQ(MatchesStorageFacts(output.copy_destinations[i], saved[i]), true,
+                          ::common::errors::InvalidArgument("segmented destination changed after coverage verification"));
+    }
     const bool unchanged = coverage.facts
                                ? MatchesOutputFacts(output, coverage.facts->outputs[output_index])
                                : ir::ir_utils::IRCompare(OutputGuard(output), coverage.output_guards[output_index]);
@@ -847,14 +891,87 @@ void VerifyInvocationCoverage(OpTileInvocation * invocation, const std::vector<i
     proof->op = invocation->op;
     for (const auto & index : indices) proof->indices.emplace_back(index->name, index->type());
     proof->extents = extents;
-    for (const auto & output : invocation->outputs) {
-        const auto guard = OutputGuard(output);
+    const auto static_region_elements = [&](const framework::TensorRegion & region) {
+        int64_t total = 1;
+        for (const auto & axis : region.axes) {
+            const auto size = Fold(axis.size);
+            PADDLE_ENFORCE_EQ(size.is_constant() && size.as_int64() > 0, true,
+                              ::common::errors::InvalidArgument("segmented rectangles must be static and positive"));
+            PADDLE_ENFORCE_LE(total, std::numeric_limits<int64_t>::max() / size.as_int64(),
+                              ::common::errors::InvalidArgument("segmented rectangle volume overflow"));
+            total *= size.as_int64();
+        }
+        return total;
+    };
+    for (uint32_t output_idx = 0; output_idx < invocation->outputs.size(); ++output_idx) {
+        const auto & output = invocation->outputs[output_idx];
+        const auto   guard  = OutputGuard(output);
         ProveOnGrid(guard, indices, extents);
         proof->output_guards.push_back(ir::ir_utils::IRCopy(guard));
+        if (!output.copy_destinations.empty()) {
+            PADDLE_ENFORCE_EQ(SupportsSegmentedTileCopyOutput(*invocation->op, output_idx), true,
+                              ::common::errors::InvalidArgument("unsupported segmented output"));
+            const auto & domain   = output.storage.logical_domain;
+            const auto   expected = static_region_elements(domain);
+            int64_t      covered  = 0;
+            for (size_t i = 0; i < output.copy_destinations.size(); ++i) {
+                const auto & piece = output.copy_destinations[i];
+                ProveOnGrid(piece.Validate(), indices, extents);
+                ProveOnGrid(RegionContains(domain, piece.available_region), indices, extents);
+                ProveOnGrid(RegionContains(piece.available_region, piece.StorageRegion()), indices, extents);
+                ProveOnGrid(RegionContains(piece.StorageRegion(), piece.available_region), indices, extents);
+                PADDLE_ENFORCE_EQ(piece.tensor->type() == output.storage.tensor->type(), true,
+                                  ::common::errors::InvalidArgument("segmented output dtype mismatch"));
+                const auto volume = static_region_elements(piece.available_region);
+                PADDLE_ENFORCE_LE(volume, expected - covered,
+                                  ::common::errors::InvalidArgument("segmented output rectangles exceed the output"));
+                covered += volume;
+                for (size_t j = 0; j < i; ++j) {
+                    ProveOnGrid(framework::RegionIsEmpty(framework::IntersectRegions(
+                                    piece.available_region, output.copy_destinations[j].available_region)),
+                                indices, extents);
+                }
+            }
+            PADDLE_ENFORCE_EQ(covered, expected,
+                              ::common::errors::InvalidArgument("segmented output rectangles leave an output hole"));
+        }
     }
     for (const auto & operand : invocation->operands) {
-        if (!operand.tensor) continue;
+        if (!operand.tensor) {
+            PADDLE_ENFORCE_EQ(operand.copy_sources.empty(), true,
+                              ::common::errors::InvalidArgument("non-tensor operand cannot carry segmented sources"));
+            continue;
+        }
         ProveOnGrid(operand.tensor->Validate(), indices, extents);
+        if (!operand.copy_sources.empty()) {
+            const bool output_in_tcm = invocation->outputs.size() == 1 &&
+                                       invocation->outputs.front().storage.residency == Residency::kTcmScratch;
+            PADDLE_ENFORCE_EQ(SupportsSegmentedTileCopyInput(*invocation->op, operand.operand_index, output_in_tcm),
+                              true,
+                              ::common::errors::InvalidArgument("unsupported segmented input"));
+            const auto & domain   = operand.tensor->logical_domain;
+            const auto   expected = static_region_elements(domain);
+            int64_t      covered  = 0;
+            for (size_t i = 0; i < operand.copy_sources.size(); ++i) {
+                const auto & piece = operand.copy_sources[i];
+                ProveOnGrid(piece.Validate(), indices, extents);
+                ProveOnGrid(RegionContains(domain, piece.available_region), indices, extents);
+                ProveOnGrid(RegionContains(piece.available_region, piece.StorageRegion()), indices, extents);
+                ProveOnGrid(RegionContains(piece.StorageRegion(), piece.available_region), indices, extents);
+                PADDLE_ENFORCE_EQ(piece.tensor->type() == operand.tensor->tensor->type(), true,
+                                  ::common::errors::InvalidArgument("segmented input dtype mismatch"));
+                const auto volume = static_region_elements(piece.available_region);
+                PADDLE_ENFORCE_LE(volume, expected - covered,
+                                  ::common::errors::InvalidArgument("segmented rectangles exceed the operand"));
+                covered += volume;
+                for (size_t j = 0; j < i; ++j) {
+                    ProveOnGrid(framework::RegionIsEmpty(framework::IntersectRegions(
+                        piece.available_region, operand.copy_sources[j].available_region)), indices, extents);
+                }
+            }
+            PADDLE_ENFORCE_EQ(covered, expected,
+                              ::common::errors::InvalidArgument("segmented rectangles leave an operand hole"));
+        }
         for (const auto & access : operand.accesses) {
             const auto guard = AccessGuard(*invocation, operand.operand_index, access.access_id);
             ProveOnGrid(guard, indices, extents);
@@ -864,6 +981,42 @@ void VerifyInvocationCoverage(OpTileInvocation * invocation, const std::vector<i
     // Capture only after every initial proof passed. One unsupported field
     // disables exact reuse for the entire invocation, preserving the old path.
     proof->facts = CaptureInvocationFacts(*invocation);
+    proof->copy_source_facts.resize(invocation->operands.size());
+    proof->segmented_logical_facts.resize(invocation->operands.size());
+    for (size_t slot = 0; slot < invocation->operands.size(); ++slot) {
+        const auto & pieces = invocation->operands[slot].copy_sources;
+        auto & saved = proof->copy_source_facts[slot];
+        saved.resize(pieces.size());
+        if (!pieces.empty()) {
+            auto & logical = proof->segmented_logical_facts[slot];
+            logical.emplace();
+            PADDLE_ENFORCE_EQ(CaptureStorageFacts(*invocation->operands[slot].tensor, &*logical), true,
+                              ::common::errors::InvalidArgument("segmented logical input requires a static binding proof"));
+        }
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            PADDLE_ENFORCE_EQ(CaptureStorageFacts(pieces[i], &saved[i]), true,
+                              ::common::errors::InvalidArgument("segmented leaf requires a static binding proof"));
+        }
+    }
+    proof->copy_destination_facts.resize(invocation->outputs.size());
+    proof->segmented_output_logical_facts.resize(invocation->outputs.size());
+    for (size_t slot = 0; slot < invocation->outputs.size(); ++slot) {
+        const auto & pieces = invocation->outputs[slot].copy_destinations;
+        auto &       saved  = proof->copy_destination_facts[slot];
+        saved.resize(pieces.size());
+        if (!pieces.empty()) {
+            auto & logical = proof->segmented_output_logical_facts[slot];
+            logical.emplace();
+            PADDLE_ENFORCE_EQ(
+                CaptureStorageFacts(invocation->outputs[slot].storage, &*logical), true,
+                ::common::errors::InvalidArgument("segmented logical output requires a static binding proof"));
+        }
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            PADDLE_ENFORCE_EQ(
+                CaptureStorageFacts(pieces[i], &saved[i]), true,
+                ::common::errors::InvalidArgument("segmented destination leaf requires a static binding proof"));
+        }
+    }
     invocation->coverage = std::move(proof);
 }
 
@@ -900,7 +1053,22 @@ void VerifyWholeOperand(const OpTileInvocation & invocation, uint32_t operand_in
 
 void VerifyOperandAccess(const OpTileInvocation & invocation, uint32_t operand_index, uint32_t access_id) {
     const auto & coverage = RequireCoverage(invocation);
-    const auto & access = RequireOperandAccess(RequireTensorOperand(invocation, operand_index), access_id);
+    const auto & operand = RequireTensorOperand(invocation, operand_index);
+    const auto & access = RequireOperandAccess(operand, access_id);
+    PADDLE_ENFORCE_LT(operand_index, coverage.copy_source_facts.size(),
+                      ::common::errors::InvalidArgument("operand has no segmented binding proof"));
+    const auto & logical = coverage.segmented_logical_facts[operand_index];
+    if (logical) {
+        PADDLE_ENFORCE_EQ(MatchesStorageFacts(*operand.tensor, *logical), true,
+                          ::common::errors::InvalidArgument("segmented logical input changed after coverage verification"));
+    }
+    const auto & saved = coverage.copy_source_facts[operand_index];
+    PADDLE_ENFORCE_EQ(operand.copy_sources.size(), saved.size(),
+                      ::common::errors::InvalidArgument("segmented source count changed after coverage verification"));
+    for (size_t i = 0; i < saved.size(); ++i) {
+        PADDLE_ENFORCE_EQ(MatchesStorageFacts(operand.copy_sources[i], saved[i]), true,
+                          ::common::errors::InvalidArgument("segmented source changed after coverage verification"));
+    }
     const auto found = coverage.access_guards.find(access_id);
     PADDLE_ENFORCE_NE(found, coverage.access_guards.end(),
                       ::common::errors::InvalidArgument("operand access has no bound coverage proof"));

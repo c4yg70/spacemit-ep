@@ -169,13 +169,22 @@ selected 区间重叠，R/R 重叠不是写冲突。普通 producer 仍写完整
 末轴 channel、静态正 shape。外部锚点、额外导出、不支持的 view、跨轴裁剪或实际
 物化的旁路 view 使整族回退；Slice 自身原有 H alias/W 物化规则保持不变。
 
-`AcceptsSectionStorage` 默认允许，仅对输入 slot 0 的两个类别要求连续后缀：
-Softmax/log_softmax 从规范化后的 axis 开始（含 axis），YoloDecode 的预测输入
-要求从 axis 1 起连续——这是布局无关的「除 batch 外全密」，`data_format` 的
-NCW 与 NWC 都满足，算子自己按声明的轴序解释这两根轴。前缀轴可以有 padding；
-singleton 轴不移动地址，不要求其 stride，后缀尺寸和乘积需合法。其他 Op、
-辅助参数和输出仍默认允许，不恢复全局 dtype/rank 白名单。通过不替代 lowering
-自身契约。
+`AcceptsSectionStorage` 默认允许，但对以下输入 slot 显式校验步长契约：
+- `pd_op.attention` / `pd_op.swin_attention` 的输入 slot `0..2`（Q/K/V）：3 输入 `attention` 要求 rank 3 或 4，
+  `swin_attention` 与带 mask 的 4 输入 `attention` 要求 rank 4；均要求最内轴步长为 `1`、
+  行轴（rank 3 为轴 1，rank 4 为轴 2）步长为正且各外轴步长正且无重叠，
+  与 `AttentionForward` 的 `Packed<T>` 契约对齐，避免步长视图静默退化到 `Reference<T>`。
+- `pd_op.rotary_embedding` 的输入 slot `0..2`（数据为 rank 3/4，cos/sin cache 为 rank 3）：
+  均要求最内轴步长为 `1` 且外轴步长正且无重叠。
+- `pd_op.permute_expand_single_axis` 的输入 slot `0`：要求 rank 4、末轴步长为 `1` 且外轴步长正且无重叠。
+- `pd_op.permute_single_axis` 的输入 slot `0`：当命中转置微核路径（`PermuteMoveAdmissible`）时，
+  要求矩阵输入行轴 `max(from, to)` 步长为 `1`（或长度为 `1`）且外轴步长正且无重叠。
+- `pd_op.mean` 的输入 slot `0`：归约轴区间需保持物理连续。
+- `Softmax`/`log_softmax` 输入 slot `0` 从规范化后的 axis 开始（含 axis）需连续；
+  `YoloDecode` 输入 slot `0` 从 axis 1 起连续——这是布局无关的「除 batch 外全密」，
+  `data_format` 的 NCW 与 NWC 都满足，算子自己按声明的轴序解释这两根轴。前缀轴可以有 padding；
+  singleton 轴不移动地址，不要求其 stride，后缀尺寸和乘积需合法。
+其他 Op、辅助参数和输出仍默认允许，不恢复全局 dtype/rank 白名单。通过不替代 lowering 自身契约。
 
 LayerNorm also checks feature input slot 0, output slot 0 and affine slots before
 the default acceptance branch. Its normalized suffix must collapse to one
@@ -212,13 +221,20 @@ of the shared physical layout either way.
 
 `LayoutAccepted` 在普通 producer 重定向和 view alias/join 的提前返回之前，按
 该 ViewId 的真实 consumer slot 检查候选完整 view；整族事务的最终检查仍保留。
+对于非空间行张量，`LayoutAccepted` 除原有的 rank-4 BSSC（`sH == W * sW`）与 rank-2
+末轴 `kChannel` 外，同样放行 rank-3 序列张量（如 `[B, S, C]`，末轴为 `kChannel`、
+最内轴步长为 `1` 且满足 `HasNonOverlappingPositiveStrides`），使 3D QKV `Split(axis=2) → Attention`
+等场景无需物化拷贝即可直接以跨步视图读取。
 Concat→YoloDecode 检查的是 Concat 完整输出，而不是把 CW 条件传给每个上游
 section。YoloDecode runtime 原有按每轴 byte stride 读取的能力保持不变，CW 是
 此处的 planner 准入策略。最终输入可以直接共用 Concat 目标，但上游 materializing copy 仍可能存在。
 Split/Slice 整族规则仍不扩展 rank-3/Reshape 反推；上述普通 pointwise writer
-准入与整族重建范围独立。普通
-DDR writer 和保留下来的 copy 才参与写集合；Split/Slice 纯 view 不重复计为 writer。
-复用 `Disjoint` 的行网格证明检查实际 W/W 和同 op R/W，保留 whole-op 的原有检查。
+准入与整族重建范围独立。普通 DDR writer 和保留下来的 copy 才参与写集合；
+Split/Slice 纯 view 不重复计为 writer。复用 `BufferViewsDisjoint`（在
+`spine_zero_copy_analysis.{h,cc}` 独立模块中维护）的对称行网格证明检查实际
+W/W 和同 op R/W；对于 whole-op，输出步长需先经 `SupportsStridedWholeOperatorOutput`
+校验，且同 op R/W 与多输出 W/W 同时检查包围字节区间不重叠，以对齐 group lowering
+中的 `VerifyWholeOperatorStorage`。
 
 规划使用未 materialize 的私有状态副本重放同一 `PlanViews(true)` 和额外导出逻辑，
 验证全部相关访问后一次发布源及整族 view。失败不改变原计划，既有合法 ordinary
@@ -230,6 +246,141 @@ producer 直写仍保留。成功的 root 使用普通 producer ViewId 保留身
 bufferization dump 中。它描述规划决策；最终是否零复制仍以实际 copy 和 lowered
 body 为准。目标提前存活、较宽行间距和更短 pointwise 向量段可能增加 arena 峰值
 或调用次数，复制量减少不代表整网耗时必然降低。
+
+## Copy-driven destination constraints
+
+Zero-copy view planning, section-family redirection, copy-driven destination
+constraints, single-consumer slice-copy forwarding, layout checks and disjointness
+proofs live in `spine_zero_copy_analysis.{h,cc}`, invoked by
+`RunSpineBufferization`.
+
+After forward view planning and extra-output copies, each full-window
+`SpineCopyAction` is a destination request. The request is independent of the
+operator that introduced it: a reshape export and a concat section use the same
+solver. Group membership, worker partitioning and kernel call shapes remain
+schedule decisions; sharing a DDR buffer does not imply TCM fusion.
+
+The first inverse relation is complete logical reshape. The planner finds the
+single non-view writer of the source buffer and proves that the copy source is
+its full reshape, including element count, dtype, base offset and actual
+strides. It inverts the destination strides into the writer's logical shape.
+A common BufferId alone is not this proof. Partial slices, multiple writers,
+external source owners, conflicting exports and nonrepresentable inverses keep
+the original materialization.
+
+Each request runs on a private plan. The planner relocates the writer, freezes
+the destination anchors, rebuilds all forward views and copies, and checks every
+old source-family member and its consumers. Split and Slice descendants use
+the existing forward equations; retained side copies continue to read their
+updated physical source. The transaction is accepted only when all locked
+layouts survive, actual writer/read and writer/write accesses are disjoint,
+no new logical copy is introduced, and total copied payload strictly decreases.
+Committed source members and target anchors remain locked for later requests.
+A successful request locks its writer and removes at least one copy, bounding
+the fixed point without an arbitrary iteration limit.
+
+A pitched Permute destination is admitted by
+`SupportsStridedPermuteOutput`, beside the lowering capabilities. The transpose
+output matrix row remains contiguous and positive outer pitches must not
+overlap (including 1-byte `int8` transposes: `LowerPermuteSingleAxis` clears
+`ime2` via `spe.permute_vector_only = 1` when output strides are non-default,
+and the staged path scatters each output row using the destination DDR pitch).
+A WholeOperator destination is gated by `SupportsStridedWholeOperatorOutput`
+(for `PermuteExpandSingleAxis`, rank 4 with unit innermost stride `strides_elements[3] == 1`
+and non-overlapping positive outer strides, matching its pitched pixel write
+path), and replay validation additionally checks whole-operator read/write and
+multi-write bounding-span disjointness. This is
+a real writer writing a supported destination, not a claim that every op is a
+metadata view. Existing direct/staged lowering and kernel ABIs remain
+authoritative, and the planner capability is conservative for general axis moves.
+
+Overlap checking (`BufferViewsDisjoint`) can prove disjoint byte residues in a
+common row period symmetrically across positive row strides from either view,
+including different logical ranks such as `[N,C,H,W]` and `[N,C,HW]`. Every
+outer step must be a multiple of the period, and each inner bounding interval
+must fit without wrapping. Unproved overlap rejects the transaction. All
+arithmetic uses the checked extent/byte helpers in `spine_zero_copy_analysis`.
+
+Arena placement happens after the fixed point. A target's lifetime starts at
+its earliest relocated writer, and external capacities remain fixed. Removing
+copies can therefore increase the arena peak; copy payload and peak allocation
+must be evaluated separately. The dump records accepted requests as
+`destination_constraint writer=... saved_copy_bytes=...`.
+
+At the single-view `SpineBufferView` layer, each value still describes one
+strided buffer. An arbitrary piecewise concat, a reshape crossing incompatible
+pitches, and consumers whose footprints cross worker boundaries cannot be
+expressed by a single strided view and are handled either by the segmented
+tile-copy rules below (with explicit per-consumer layout legality, ownership,
+and complete lifetime proofs) or by materialization.
+
+Temporary TCM pointer declarations are emitted by first-write epoch and then
+physical offset (with buffers never written by an `ir::Call` ordered last by
+physical offset), after the approved layout has been verified. Process-address
+suffixes in temporary names do not order declarations. Placement, lifetimes and
+kernel calls retain their approved order; this keeps unrelated compiler heap
+activity from changing generated register usage through declaration ordering.
+
+## Segmented reads and writes on tile-copy ops
+
+`spine_copy_composition.{h,cc}` runs inside `RunSpineZeroCopyAnalysis` after
+write-side destination constraints and slice-copy forwarding, and before arena
+allocation. It applies two symmetric fixed-point rules:
+
+1. **Read-side segmented composition (`ReadSegments`)**: bypasses a copy-written
+   internal buffer when every actual reader is an implemented tile-copy consumer
+   (`SupportsSegmentedTileCopyInput`: group-local TCM `pd_op.concat` and
+   general-axis `pd_op.permute_single_axis` with `!PermuteMoveAdmissible`). The
+   plan belongs to `(consumer op, operand slot)` and maps disjoint logical
+   operand rectangles to physical source leaves.
+2. **Write-side segmented composition (`WriteSegments`)**: bypasses a copy-read
+   internal buffer when every actual writer is an implemented tile-copy producer
+   (`SupportsSegmentedTileCopyOutput`: general-axis `pd_op.permute_single_axis`
+   with `!PermuteMoveAdmissible`) and every actual reader is a disjoint plain
+   copy. The plan belongs to `(producer op, result slot)` and maps disjoint
+   logical output rectangles to physical destination leaves.
+
+Producer/consumer kinds are determined by physical copy actions and kernel
+writes/reads, independent of op names. Other consumers/producers and external
+bindings retain materialization.
+
+Both directions share the same geometry engine (`MatchSplitLayout` +
+`DecomposeInterval`): reader/writer views may match the canonical rank directly
+or split canonical axes across a rank-changing `Reshape` (including singleton
+axes), and each intersected canonical interval decomposes into disjoint
+sub-boxes with exact physical leaf strides. Read-side composition supports
+mixed `kernel_writer + copy_writer` buffers (retaining kernel-written boxes as
+self-leaves while deleting copies and redirecting copy-written boxes upstream).
+Write-side composition proves every destination leaf is disjoint from all other
+non-deleted writes and all reads across `[producer.epoch, copy_reader.epoch]`
+inclusive, and pairwise disjoint across all leaves of the output slot. External
+port aliases, Init, ambiguous coordinate composition, unsupported side
+reads/writes, and group dumps anchor the existing storage. Per-slot segment
+expansion (and the read×write product on a single op) is bounded at 16 leaves
+(`kMaxReadSegmentsPerOperand`).
+
+Lowering binds physical leaves in `LoweringOperand::copy_sources` and
+`TileOutput::copy_destinations`; the original tensor stays as logical metadata
+only and is not exposed as a device function argument once replaced. The
+invocation verifier checks complete nonoverlapping segment coverage and
+snapshots every physical binding independently of the optional whole-invocation
+snapshot. Physical leaves are registered as DDR function arguments so temporary
+buffer discovery never misclassifies them as TCM scratch. `CopyOperandRegion`
+expands each source/destination pair once, intersects the already planned tile
+region, and relies on the existing pointwise coverage proof on the frozen worker
+grid.
+
+The emitted calls reference real leaf tensors, so physical dependency analysis
+sees their exact RAW/WAR/WAW effects. Arena allocation tracks actual runtime
+accesses (non-view compute ops, retained copies, segmented-read sources,
+segmented-write destinations, and init ops; conservative group-boundary liveness
+is retained when `enable_group_dump` is enabled). Any `kForward` buffer with no
+runtime reader or writer is downgraded to `SpineBufferOwner::kUnmaterialized`
+with zero arena bytes; `Verify()` and EmitC fail loud if an unmaterialized
+buffer reaches any runtime copy, read/write segment, or forward slot binding.
+Diagnostics record `tile_read_composition` / `tile_write_composition`, removed
+copy payload, and each `read_segment` / `write_segment` edge. Kernel ABIs stay
+unchanged.
 
 ## DDR 复用与 Init
 

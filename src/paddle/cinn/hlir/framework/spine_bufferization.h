@@ -18,7 +18,7 @@ namespace cinn::hlir::framework {
 using SpineBufferId     = std::size_t;
 using SpineBufferViewId = std::size_t;
 
-enum class SpineBufferOwner { kInput, kOutput, kInitializer, kInit, kForward };
+enum class SpineBufferOwner { kInput, kOutput, kInitializer, kInit, kForward, kUnmaterialized };
 
 // Byte storage has no tensor dtype, shape or strides. Forward buffers are
 // placed in separate Forward and Init arenas; external bindings stay fixed.
@@ -57,6 +57,18 @@ struct SpineCopyAction {
     // producer identity. The destination's physical pitch/base remain intact.
     std::vector<int64_t> destination_start;
 
+};
+
+// One physical leaf fills a rectangle in the original consumer operand.
+struct SpineReadSegment {
+    SpineBufferViewId source;
+    std::vector<int64_t> origin;
+};
+
+// One physical leaf receives a rectangle from the original producer output.
+struct SpineWriteSegment {
+    SpineBufferViewId    destination;
+    std::vector<int64_t> origin;
 };
 
 struct SpineBufferLifetime {
@@ -98,6 +110,10 @@ class SpineBufferizationResult {
 
     const std::vector<SpineCopyAction> & Copies(const ::pir::Operation * op) const;
 
+    const std::vector<SpineReadSegment> & ReadSegments(const ::pir::Operation * op, uint32_t operand) const;
+
+    const std::vector<SpineWriteSegment> & WriteSegments(const ::pir::Operation * op, uint32_t result) const;
+
     int64_t forward_arena_bytes() const { return forward_arena_bytes_; }
 
     int64_t constant_arena_bytes() const { return constant_arena_bytes_; }
@@ -117,6 +133,8 @@ class SpineBufferizationResult {
 
   private:
     friend class SpineBufferizationBuilder;
+    friend class SpineZeroCopyAnalyzer;
+    friend class SpineCopyComposer;
     void VerifyInitAliases() const;
     std::unordered_map<SpineBufferViewId, SpineBufferViewId> init_aliases_;
     std::vector<std::string> section_decisions_;
@@ -128,6 +146,8 @@ class SpineBufferizationResult {
     std::unordered_map<std::string, SpineBufferViewId>                         named_views_;
     std::vector<SpineGroupBufferInterface>                                     groups_;
     std::unordered_map<const ::pir::Operation *, std::vector<SpineCopyAction>> copies_;
+    std::unordered_map<const ::pir::Operation *, std::unordered_map<uint32_t, std::vector<SpineReadSegment>>> read_segments_;
+    std::unordered_map<const ::pir::Operation *, std::unordered_map<uint32_t, std::vector<SpineWriteSegment>>> write_segments_;
     int64_t                                                                    forward_arena_bytes_{ 0 };
     std::vector<SpineBufferLifetime>                                           forward_lifetimes_;
     int64_t                                                                    constant_arena_bytes_{ 0 };
@@ -138,6 +158,7 @@ SpineBufferizationResult RunSpineBufferization(const ::pir::Program &           
                                                const std::vector<::pir::Value> &      inputs,
                                                const std::vector<::pir::Value> &      initializers,
                                                const std::vector<::pir::Value> &      outputs,
-                                               const cinn::dialect::ir::AxisRoleMap & axis_roles);
+                                               const cinn::dialect::ir::AxisRoleMap & axis_roles,
+                                               bool enable_group_dump = false);
 
 }  // namespace cinn::hlir::framework

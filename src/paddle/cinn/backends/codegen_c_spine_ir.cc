@@ -692,6 +692,9 @@ SpineEmitCRequest BuildSpineEmitCRequest(const hlir::framework::TileCompilerLowe
                 break;
             case Owner::kInitializer:
                 PADDLE_THROW(::common::errors::InvalidArgument("raw initializer reached forward bufferization"));
+            case Owner::kUnmaterialized:
+                PADDLE_THROW(::common::errors::InvalidArgument(
+                    "unmaterialized logical view reached forward runtime binding"));
         }
     }
     if (!arena.tensors.empty()) {

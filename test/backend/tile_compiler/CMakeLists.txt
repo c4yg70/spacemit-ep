@@ -7,7 +7,7 @@ spine_add_executable(
   compiler/tile_compiler_ir_test.cc
   compiler/tile_compiler_target_test.cc
   compiler/tile_compiler_symbolic_shape_test.cc
-  operator/tile_compiler_op_test.cc)
+  compiler/tile_compiler_zero_copy_test.cc operator/tile_compiler_op_test.cc)
 add_subdirectory(optimizer)
 
 target_include_directories(
@@ -53,7 +53,7 @@ add_test(
   NAME backend.tile_compiler.spacemit_ep
   COMMAND
     ${TARGET_TILE_COMPILER_TEST_NAME}
-    "--gtest_filter=*TileCompilerNamedTarget*:*TileCompilerTarget.*:*TileCompilerSymbolicShapeTest.*:*Optimizer*:*FrontendLayerNorm*"
+    "--gtest_filter=*TileCompilerNamedTarget*:*TileCompilerTarget.*:*TileCompilerSymbolicShapeTest.*:*TileCompilerZeroCopyTest.*:*Optimizer*:*FrontendLayerNorm*"
 )
 # e2e/ and the legacy ConvTranspose/dynamic-conv harnesses still target the
 # removed mixed-backend executor; retain their sources without compiling them.

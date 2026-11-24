@@ -10,6 +10,8 @@ gather_srcs(
   compile_error.cc
   spine_group_lowering.cc
   spine_bufferization.cc
+  spine_zero_copy_analysis.cc
+  spine_copy_composition.cc
   region_lowered_func_composer.cc
   spine_fusion_search.cc
   spine_group_cost_model.cc

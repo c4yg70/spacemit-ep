@@ -523,7 +523,8 @@ SpineGroupExecutionPlan BuildSpineGroupExecutionPlan(const SpineGroupLoweringRes
     auto                            plan = BuildSpineGroupExecutionPlan(std::move(effects), enable_group_dump);
     std::unordered_set<std::string> internal_names;
     for (const auto & view : buffers.views()) {
-        if (buffers.Buffer(view.buffer_id).owner == SpineBufferOwner::kForward) {
+        const auto owner = buffers.Buffer(view.buffer_id).owner;
+        if (owner == SpineBufferOwner::kForward || owner == SpineBufferOwner::kUnmaterialized) {
             internal_names.insert(view.tensor->name);
             internal_names.insert(view.tensor->buffer->name);
         }
