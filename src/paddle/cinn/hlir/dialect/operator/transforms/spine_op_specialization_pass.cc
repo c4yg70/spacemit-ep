@@ -1026,7 +1026,8 @@ class OpSpecializationPass : public ::pir::Pass {
         auto bias = CastBiasToF32(builder, conv->num_operands() > 2 ? conv->operand_source(2) : ::pir::Value{});
         const auto activation = ResolveActivation(builder, conv);
         const auto strides = ReadIntVecOrDefault(conv, "strides", std::vector<int64_t>(spatial, 1));
-        const auto config = hlir::framework::DecideConvTransposeMmt4d(type.dtype());
+        const std::vector<int64_t> kernel_size(weight_shape.begin() + 2, weight_shape.end());
+        const auto                 config     = hlir::framework::DecideConvTransposeMmt4d(caps_, type.dtype());
         const auto & tile = config.tile;
         const auto build_pack = [&](auto tag) {
             return builder.Build<decltype(tag)>(weight, tile.nb, tile.kb, tile.perm_inner, group).result(0);
@@ -1100,11 +1101,13 @@ class OpSpecializationPass : public ::pir::Pass {
             for (size_t axis = 0; axis < spatial; ++axis) paddings[axis + spatial] = paddings[axis];
         }
         const auto build_algorithm = [&](auto tag) {
-            return builder.Build<decltype(tag)>(input, pack, bias, activation.min, activation.max, output_shape,
-                tile.mb, tile.nb, tile.kb, tile.perm_inner, strides, paddings,
-                ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
-                std::vector<int64_t>(weight_shape.begin() + 2, weight_shape.end()), group,
-                config.matrix_kernel, config.pack_pad_row, scale, correction, input_zp, output_zp).operation();
+            return builder
+                .Build<decltype(tag)>(input, pack, bias, activation.min, activation.max, output_shape, tile.mb, tile.nb,
+                                      tile.kb, tile.perm_inner, strides, paddings,
+                                      ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
+                                      kernel_size, group, config.matrix_kernel, config.pack_pad_row, scale, correction,
+                                      input_zp, output_zp)
+                .operation();
         };
         auto * specialized = spatial == 1 ? build_algorithm(::paddle::dialect::Conv1dTransposeMmt4dOp{}) :
                              spatial == 3 ? build_algorithm(::paddle::dialect::Conv3dTransposeMmt4dOp{}) :

@@ -87,14 +87,15 @@ struct InnerTile {
 };
 
 // Freeze the matrix family, physical weights and pack contract together before
-// constant preparation. Dtype fixes the public matrix layout; artifacts select
-// its architecture, while the shared schedule checks aligned scratch capacity.
+// constant preparation. Target and dtype select the matrix layout for NONE;
+// the schedule checks geometry and aligned scratch capacity separately.
 struct ConvTransposeMmt4dConfig {
     InnerTile tile{8, 32, 8, true};
     std::string matrix_kernel{"spe_mmt4d_transb"};
     bool pack_pad_row{false};
 };
-ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(::pir::Type dtype);
+
+ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & caps, ::pir::Type dtype);
 
 enum class Mmt4dAlgorithm { kStandard, kExpandedConv };
 

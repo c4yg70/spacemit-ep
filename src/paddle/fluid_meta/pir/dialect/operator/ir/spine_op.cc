@@ -1013,18 +1013,10 @@ void BuildConvTransposeMmt4d(
                       output_shape.size() == kernel_size.size() + 2 && input_type.dims().size() == output_shape.size() &&
                       strides.size() == kernel_size.size() && dilations.size() == kernel_size.size() && paddings.size() == 2 * kernel_size.size(),
                       true, ::common::errors::InvalidArgument("ConvTranspose requires static channel-last 1D/2D/3D geometry"));
-    PADDLE_ENFORCE_EQ(mb > 0 && nb > 0 && kb > 0 && group > 0 && input_type.dims()[input_type.dims().size() - 1] % group == 0 &&
+    PADDLE_ENFORCE_EQ(group > 0 && input_type.dims()[input_type.dims().size() - 1] % group == 0 &&
                       output_shape.back() % group == 0, true,
-                      ::common::errors::InvalidArgument("ConvTranspose block and group geometry is invalid"));
-    const bool half_matrix = matrix_kernel == "spe_mmt4d" && input_type.dtype().isa<pir::Float16Type>();
-    const bool full_matrix = matrix_kernel == "spe_mmt4d_transb" && input_type.dtype().isa<pir::Float32Type>();
+                      ::common::errors::InvalidArgument("ConvTranspose group geometry is invalid"));
     const bool integer = input_type.dtype().isa<pir::Int8Type>();
-    const bool integer_matrix = integer && matrix_kernel == "spe_mmt4d_quantize";
-    PADDLE_ENFORCE_EQ(nb == 32 &&
-        ((kb == 8 && ((half_matrix && mb == 16 && !perm_inner && pack_pad_row) ||
-                      (full_matrix && mb == 8 && perm_inner && !pack_pad_row))) ||
-         (integer_matrix && mb == 16 && kb == 16 && !perm_inner && pack_pad_row)), true,
-        ::common::errors::InvalidArgument("ConvTranspose matrix, pack, layout and pad contract disagree"));
     if (bias) {
         const auto type = bias.type().dyn_cast<DenseTensorType>();
         PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Float32Type>() && type.dims().size() == 1 &&
@@ -1032,25 +1024,16 @@ void BuildConvTransposeMmt4d(
                           ::common::errors::InvalidArgument("ConvTranspose bias must be f32[OC]"));
     }
     const auto weight_type = packed_weight.type().dyn_cast<DenseTensorType>();
-    const int64_t ocg = output_shape.back() / group;
-    const int64_t nc = ::common::conv_transpose::CeilDiv(ocg, nb);
-    const int64_t kc = ::common::conv_transpose::CeilDiv(input_type.dims()[input_type.dims().size() - 1] / group, kb);
-    int64_t taps = 1;
-    for (auto dim : kernel_size) taps = ::common::conv_transpose::CheckedProduct({taps, dim}, "kernel taps");
-    const std::vector<int64_t> packed_shape{group, taps, nc, kc, perm_inner ? kb : nb, perm_inner ? nb : kb};
-    PADDLE_ENFORCE_EQ(weight_type && weight_type.dtype() == input_type.dtype() &&
-        ::common::vectorize<int64_t>(weight_type.dims()) == packed_shape, true,
-        ::common::errors::InvalidArgument("ConvTranspose packed weight dtype/layout mismatch"));
+    PADDLE_ENFORCE_EQ(weight_type && weight_type.dtype() == input_type.dtype() && weight_type.dims().size() == 6,
+        true, ::common::errors::InvalidArgument("ConvTranspose requires a six-axis packed weight with the input dtype"));
     if (integer) {
         PADDLE_ENFORCE_EQ(scale && correction && input_zp && output_zp && !min && !max, true,
             ::common::errors::InvalidArgument("INT8 ConvTranspose requires scale/correction/zero-points and no real clip"));
         const auto st = scale.type().dyn_cast<DenseTensorType>();
         const auto ct = correction.type().dyn_cast<DenseTensorType>();
-        const int64_t blocks = ::common::conv_transpose::CheckedProduct({group, taps, nc}, "correction blocks");
-        PADDLE_ENFORCE_EQ(st && st.dtype().isa<pir::Float32Type>() &&
-            ::common::vectorize<int64_t>(st.dims()) == std::vector<int64_t>{ocg} &&
-            ct && ct.dtype().isa<pir::Int32Type>() &&
-            ::common::vectorize<int64_t>(ct.dims()) == (std::vector<int64_t>{blocks, nb}), true,
+        PADDLE_ENFORCE_EQ(st && st.dtype().isa<pir::Float32Type>() && st.dims().size() == 1 &&
+            st.dims()[0] == output_shape.back() / group && ct && ct.dtype().isa<pir::Int32Type>() &&
+            ct.dims().size() == 2, true,
             ::common::errors::InvalidArgument("INT8 ConvTranspose scale/correction shape mismatch"));
         for (auto zp : {input_zp, output_zp}) {
             const auto zt = zp.type().dyn_cast<DenseTensorType>();

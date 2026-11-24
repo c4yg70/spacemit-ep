@@ -155,16 +155,16 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
                kind_ == "pd_op.conv3d_transpose_mmt4d_pack_weight";
     }
 
-    template <typename T, size_t KB, bool Perm> void SelectTranspose() {
+    template <typename T, size_t NB, size_t KB, bool Perm> void SelectTranspose() {
         using namespace cinn::backends;
         const int  dtype  = static_cast<int>(std::is_same_v<T, float>  ? SpeKernelDType::kFloat32 :
                                              std::is_same_v<T, int8_t> ? SpeKernelDType::kInt8 :
                                                                          SpeKernelDType::kFloat16);
-        const auto ns     = SelectSpeConv2dTransposeMmt4dPackWeightNs(arch_, dtype, 32, KB, Perm);
-        auto       kernel = mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, KB, Perm>;
+        const auto ns     = SelectSpeConv2dTransposeMmt4dPackWeightNs(arch_, dtype, NB, KB, Perm);
+        auto       kernel = mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, Perm>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == SpeKernelArch::kRvv) {
-            kernel = mlir::speir::spekernel_ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, KB, Perm>;
+            kernel = mlir::speir::spekernel_ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, Perm>;
         }
 #endif
         SPINE_EXPECT(ns.arch == SpeKernelArch::kScalar || ns.arch == SpeKernelArch::kRvv,
@@ -207,12 +207,18 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
                      const_cast<uint64_t *>(&pad));
             };
         } else if (IsTranspose()) {
-            if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat32 && perm_) {
-                SelectTranspose<float, 8, true>();
+            if (nb_ == 16 && kb_ == 8 && dtype_ == core::dtype::kFloat32 && perm_) {
+                SelectTranspose<float, 16, 8, true>();
+            } else if (nb_ == 16 && kb_ == 8 && dtype_ == core::dtype::kFloat16 && perm_) {
+                SelectTranspose<_spe_fp16_, 16, 8, true>();
+            } else if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat32 && perm_) {
+                SelectTranspose<float, 32, 8, true>();
             } else if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat16 && !perm_) {
-                SelectTranspose<_spe_fp16_, 8, false>();
+                SelectTranspose<_spe_fp16_, 32, 8, false>();
             } else if (nb_ == 32 && kb_ == 16 && dtype_ == core::dtype::kInt8 && !perm_) {
-                SelectTranspose<int8_t, 16, false>();
+                SelectTranspose<int8_t, 32, 16, false>();
+            } else if (nb_ == 16 && kb_ == 8 && dtype_ == core::dtype::kInt8 && !perm_) {
+                SelectTranspose<int8_t, 16, 8, false>();
             }
         } else if (kind_ == "pd_op.conv2d_dw_pack_weight") {
             if (dtype_ == core::dtype::kFloat32) {

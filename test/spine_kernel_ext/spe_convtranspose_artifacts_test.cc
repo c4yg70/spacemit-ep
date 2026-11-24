@@ -39,6 +39,7 @@ TEST(ConvTransposeArtifacts, AllFloatingDataKernelsHaveRealVectorTargets) {
                 check(SelectSpeCol2im2dNcCommonNs(target, dt, SpeKernelDTypeId("float")));
                 check(SelectSpeConv2dTransposeMmt4dPackWeightNs(target, dt, 32, 8, false));
                 check(SelectSpeConv2dTransposeMmt4dPackWeightNs(target, dt, 32, 8, true));
+                check(SelectSpeConv2dTransposeMmt4dPackWeightNs(target, dt, 16, 8, true));
                 check(SelectSpeConv2dTransposeFinalizeNs(target, dt));
             }
         }
@@ -114,6 +115,6 @@ TEST(ConvTransposeArtifacts, MissingInstancesFailBeforeEmittingAnUndefinedSymbol
     EXPECT_FALSE(IsSpeCol2im2dNcSpecialized(i, i, 2, 2, 2, 2));
     EXPECT_THROW(SelectSpeCol2im2dNcNs(0, f, f, 3, 3, 1, 1), std::invalid_argument);
     EXPECT_THROW(SelectSpeCol2im2dNcCommonNs(0, i, i), std::invalid_argument);
-    EXPECT_THROW(SelectSpeConv2dTransposeMmt4dPackWeightNs(0, f, 16, 8, true), std::invalid_argument);
+    EXPECT_THROW(SelectSpeConv2dTransposeMmt4dPackWeightNs(0, f, 16, 8, false), std::invalid_argument);
 }
 }  // namespace
