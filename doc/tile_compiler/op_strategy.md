@@ -308,8 +308,9 @@ K = kh * kw_expand * 4, kc = ceil(K/kb)
 （M = 行数 × OW）。权重没有 per-block staging 形态——没有 `ocb` 循环就没有更小的重复切片——
 放得下就整份 memcpy 进 TCM（在全部循环之外），放不下就由 compute 直接从 DDR 读。
 
-`spe_im2col_pack_2d` 没有空间 padding 参数（生产者已经补齐），因此它的填充指针会被无条件解引用：
-lowering 取的是 `module_init` 结果 buffer 的真实地址，而不是零填充快路径的 NULL。
+生产者已填充空间 padding，lowering 将 `spe_im2col_pack_2d` 的 `pad_left`、`pad_right`、
+`pad_top` 和 `pad_bottom` 都设为 0。尾块仍需要填充值，`pad_raw` 传入 `module_init`
+结果 buffer 的真实地址。
 
 ## pd_op.conv2d_im2col_mmt4d
 

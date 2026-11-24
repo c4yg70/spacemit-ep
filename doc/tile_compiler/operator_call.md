@@ -116,7 +116,9 @@ Noncontiguous Split sections may still require compact storage copies; this
 rewrite does not promise zero-copy execution or change internal QDQ policy.
 
 `AttentionFusionPass` runs after LayerNorm fusion and before QDQ legalization.
-It also recognizes a private `QK MatMul -> Q -> DQ -> Softmax -> Q -> DQ -> PV MatMul`
+Softmax must normalize the last score dimension. The matchers accept an omitted
+axis or an Int32/Int64 axis of `-1` or `rank - 1`.
+The pass recognizes a private `QK MatMul -> Q -> DQ -> Softmax -> Q -> DQ -> PV MatMul`
 core under an explicit floating-approximation policy: the two internal QDQ
 rounding/saturation boundaries are omitted. This is not an identity rewrite or
 a claim of numerical equivalence to the quantized graph. Both pairs must have

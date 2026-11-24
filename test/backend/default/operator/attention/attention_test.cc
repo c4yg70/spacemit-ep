@@ -215,6 +215,38 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
     }
 }
 
+TEST(OperatorAttentionFusion, SoftmaxOverQueriesPreservesTheSourceReduction) {
+    GraphBuilder builder("attention_over_queries");
+    const auto   dtype = core::dtype::kFloat16;
+    const Dims   heads{ 1, 1, 2, 1 }, scores{ 1, 1, 2, 2 };
+    for (const auto * name : { "q", "k", "v" }) {
+        builder.AddInput(name, heads, dtype);
+    }
+    builder.AddTensor("kt", { 1, 1, 1, 2 }, dtype);
+    builder.AddTensor("scores", scores, dtype);
+    builder.AddTensor("prob", scores, dtype);
+    builder.AddOutput("y", heads, dtype);
+    builder.AddNode("transpose", "Transpose", { "k" }, { "kt" }).AddAttribute("perm", Dims{ 0, 1, 3, 2 });
+    builder.AddNode("qk", "MatMul", { "q", "kt" }, { "scores" });
+    auto & softmax = builder.AddNode("softmax", "Softmax", { "scores" }, { "prob" });
+    softmax.SetSinceVersion(13);
+    softmax.AddAttribute("axis", 2);
+    builder.AddNode("pv", "MatMul", { "prob", "v" }, { "y" });
+
+    const auto   input  = MakeTensor(dtype, heads, { 0, 1 });
+    const auto   result = RunGraph(builder.Build(),
+                                   {
+                                     { "q", input },
+                                     { "k", input },
+                                     { "v", input }
+    },
+                                   {});
+    // The first query receives 1/(1+e) of the second value. Fusing a
+    // last-axis Softmax here would normalize the first row to [0.5, 0.5].
+    const double first  = 1.0 / (1.0 + std::exp(1.0));
+    ExpectTensorNear(result.at("y"), dtype, heads, { first, 1.0 - first }, .001);
+}
+
 TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
     // This graph carries the already normalized shared Attention schema. The
     // separate primitive cases above prove static frontend fusion itself.

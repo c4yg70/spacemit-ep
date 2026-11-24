@@ -1684,8 +1684,10 @@ void spe_conv2d_expand_mmt4d_pack_weight(void *weight, void *packed,
 ### Native INT8 ConvExpand composition
 
 `SpineConvExpandMmt4dDispatch` consumes prepared C4 NHWC activations and packed
-weights. The public `spe_im2col_pack_2d` selector precedes quantized MMT4D;
-symmetric weight zero points are required. Shared prerun weight preparation
+weights. The public `spekernel::spe_im2col_pack_2d` selector precedes quantized
+MMT4D. This path passes zero for `pad_left`, `pad_right`, `pad_top`, and
+`pad_bottom` because the activation already contains the spatial padding.
+The weights require symmetric zero points. Shared prerun weight preparation
 uses `spe_conv2d_expand_mmt4d_pack_weight` on the common core, with K1 NB16/KB8
 or K3 NB32/KB16. The width alignment is KB/4: narrow 3x4, 6x6 and 7x8 fused
 packs exist in scalar, with runtime-vector-length RVV available for 3x4 and
@@ -1717,12 +1719,15 @@ same public signature and `[MC,KC,8,8]` layout as its scalar reference. The
 public getter and `SelectSpeIm2colPack2dNs` select it for RVV independently of
 vector length. The outer C++ wrapper handles geometry and boundaries; an inline
 assembly inner kernel in `asm/spe_im2col_pack_inner_kernel.h` strip-mines its
-byte spans using the actual VL. It reads an
-already padded NHWC activation, commonly C4. Offsets and strides are bytes:
-input strides give physical row and pixel pitches; output stride zero gives
-the MC pitch. Within a kernel row KC panels are compact 64-byte blocks, while
-successive kernel rows advance by `ceil(4*C/8)*out_stride[1]`. The production
-compact layout uses `out_stride[1]=64`.
+byte spans using the actual VL. For an already padded NHWC activation, commonly
+C4, pass zero for all four spatial padding arguments. The public ABI places
+`pad_left`, `pad_right`, `pad_top`, and `pad_bottom` after `output_shape` and
+before `output_start`. Offsets and strides are bytes:
+input strides give physical row and pixel pitches; `out_stride[0]` gives the
+MC pitch. The shared scalar/RVV layout packs the whole window in K order
+(kernel row, kernel column, channel), then pads K to a multiple of 8. Use
+compact 64-byte KC panels (`out_stride[1]=64`) with RVV, whose C4 fast path
+stores two adjacent panels per kernel row.
 
 Arbitrary valid output starts/counts can cross image rows. Complete C4/s2 MB8
 panels within one output row use the RVV assembly kernel, which copies both

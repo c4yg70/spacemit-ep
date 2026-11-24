@@ -960,12 +960,13 @@ for g in [0, group):
 ### 接口定义
 
 ```cpp
-template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t nb,
+template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t kb,
           size_t kernel_h, size_t kernel_w, size_t stride_h, size_t stride_w,
           size_t dilation_h, size_t dilation_w>
 void spe_im2col_pack_2d(void* in, int64_t in_offset, const std::array<int64_t, 2>& in_stride,
                         void* out, int64_t out_offset, const std::array<int64_t, 2>& out_stride,
                         const int64_t* input_shape, const int64_t* output_shape,
+                        int64_t pad_left, int64_t pad_right, int64_t pad_top, int64_t pad_bottom,
                         int64_t output_start, int64_t output_count, void* pad_raw);
 ```
 
@@ -977,15 +978,15 @@ void spe_im2col_pack_2d(void* in, int64_t in_offset, const std::array<int64_t, 2
 
 - `input_shape = [h, w]`、`output_shape = [OH, OW]` 是**本 tile** 的范围：kernel 用
   `mz / output_shape[1]` 解码行序号，`ih = oh * stride_h`，所以 `in` 已经指向窗口第一行的
-  位置，kernel 自己不做任何 pad 运算。空间 padding 由生产者
-  （`pd_op.permute_expand_single_axis`）承担。
+  位置。空间 padding 由生产者（`pd_op.permute_expand_single_axis`）提前填充，lowering 将
+  `pad_left`、`pad_right`、`pad_top`、`pad_bottom` 全部传 0。
 - `in_stride[1]` 是**字节**通道步长，wrapper 由它反推 `ic` 并要求 `kernel_w * ic` 的
   K 分块数符合已注册的实例；因此输入的通道数必须等于 `channel_align`（4）。
-- `pad_raw` 会被**无条件解引用**（没有越界 tap 需要它来做空间填充），只用于 K 尾与 M 尾。
-  lowering 因此传 `module_init` 结果 buffer 的真实地址，而不是零填充快路径的 NULL。
-- 已注册实例：`mb=16/32, nb=16`，`kh x kw` 为 `3x4 / 6x8 / 7x8`（扩展后的 kernel 宽），
+- fused pack 会读取 `pad_raw` 的填充值，包括尾块的填充。lowering 因此传 `module_init`
+  结果 buffer 的真实地址。
+- 已注册实例：`mb=16/32, kb=16`，`kh x kw` 为 `3x4 / 6x8 / 7x8`（扩展后的 kernel 宽），
   `stride=2, dilation=1`，i8→i8。mb16 对应普通量化 MMT4D `m16n32k16`，
-  mb32 对应 HP `m32n32k16`，两者的 kb 都等于本 kernel 的 nb。
+  mb32 对应 HP `m32n32k16`，两者的 kb 都等于本 kernel 的 kb。
 
 ### ir::Call
 

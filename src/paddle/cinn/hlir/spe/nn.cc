@@ -1221,12 +1221,9 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
     // Epilogue clip slots min(3) / max(4), null until relu/clip is fused.
     const EpilogueBound minb = ResolveEpilogueBound(invocation, 3);
     const EpilogueBound maxb = ResolveEpilogueBound(invocation, 4);
-    // Pad slot (5): the module_init [IC] fill vector. ResolvePadFillVector still
-    // validates that the slot really is a module_init result, but its NULL
-    // "zero fill" fast path is not usable here -- spe_im2col_pack_2d
-    // dereferences the pointer unconditionally, because unlike the padded
-    // im2col it has no out-of-image tap to fill. The module_init buffer is
-    // allocated and filled at runtime either way, so take its real address.
+    // Pad slot (5): validate the module_init fill vector and pass its address.
+    // The fused pack reads the fill value for the packed tails even when the
+    // input already contains the spatial padding.
     const PadFillVector padf = ResolvePadFillVector(invocation, 5, "pd_op.conv2d_expand_im2col_mmt4d");
     (void) padf;
     const ir::Expr         pad_arg = ParameterPointer(invocation, 5);
@@ -1329,11 +1326,12 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
 
     // --- A matrix: fused im2col + pack, one call per oh macro step ---
     // `in` is the RAW feature tensor plus one element offset to the window's
-    // first padded pixel: the kernel derives every later row as
-    // `output_row * stride_h` from there and has no pad coordinate of its own.
+    // first padded pixel. This window already contains the spatial padding,
+    // so the four kernel padding arguments are zero.
     const ir::Expr in_offset_bytes = ir::Mul::Make(window.base_offset_elements, ir::Expr(elem_bytes));
     const ir::Expr in_ih_stride    = window.stride_h_elements;
     const ir::Expr in_iw_stride    = window.stride_w_elements;
+    const ir::Expr zero(int64_t{ 0 });
     const ir::Expr im2col_pack_call = MakeSpeCall(
         "spe_im2col_pack_2d",
         { ir::Expr(input_view.tensor), in_offset_bytes,
@@ -1345,7 +1343,7 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
           // output plane, because the kernel decodes the row ordinal as
           // `mz / output_shape[1]` against a window-local base.
           MakeSpeArrayPointer({ WindowReadableH(window), WindowReadableW(window) }),
-          MakeSpeArrayPointer({ h_count, w_count }), ir::Expr(int64_t(0)), output_count, pad_arg },
+          MakeSpeArrayPointer({ h_count, w_count }), zero, zero, zero, zero, zero, output_count, pad_arg },
         { ir::Expr(temp_pack) },
         { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.lhs_dtype", dtype },
           { "spe.rhs_dtype", dtype }, { "spe.out_dtype", dtype }, { "spe.mb", static_cast<int>(mb) },

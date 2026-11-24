@@ -228,12 +228,13 @@ constexpr KernelDecl kKernelDecls[] = {
       "                      int64_t m, int64_t n, int64_t k, int64_t m_start, int64_t n_start,\n"
       "                      void * epilogue);" },
     { "spe_im2col_pack_2d",
-      "template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t nb,\n"
+      "template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t kb,\n"
       "          size_t kernel_h, size_t kernel_w, size_t stride_h, size_t stride_w,\n"
       "          size_t dilation_h, size_t dilation_w>\n"
       "void spe_im2col_pack_2d(void * in, int64_t in_offset, const std::array<int64_t, 2> & in_stride,\n"
       "                        void * out, int64_t out_offset, const std::array<int64_t, 2> & out_stride,\n"
       "                        const int64_t * input_shape, const int64_t * output_shape,\n"
+      "                        int64_t pad_left, int64_t pad_right, int64_t pad_top, int64_t pad_bottom,\n"
       "                        int64_t output_start, int64_t output_count, void * pad_raw);" },
     { "spe_direct_conv2d",
       "template <typename feature_type, typename weight_type, typename out_type,\n"
