@@ -144,11 +144,13 @@ template <auto Fn> void RetainKernel() {
     RETAIN_COL2IM(ns, T, float)                                                                               \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, 8, false>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, 8, true>>();  \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 16, 8, true>>();  \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize<T>>();
-#define RETAIN_CONVTRANSPOSE_I32(ns)                                                         \
-    RETAIN_COL2IM(ns, int32_t, int32_t)                                                      \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize_quantize>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>>();
+#define RETAIN_CONVTRANSPOSE_I32(ns)                                                                                \
+    RETAIN_COL2IM(ns, int32_t, int32_t)                                                                             \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize_quantize>();                        \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>>(); \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>>();
 
 void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_sum_quantize_nc<int8_t, int8_t,
@@ -179,6 +181,8 @@ void RetainScalarKernels() {
 
     RetainKernel<
         &scalar::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m16n32k16, false, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<
+        &scalar::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
                                              EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
     RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n32k16, false,
@@ -1284,13 +1288,13 @@ SpeKernelNs SelectSpeConv2dTransposeMmt4dPackWeightNs(SpeKernelTarget arch,
                                                       int             kb,
                                                       bool            perm_inner) {
     if (dtype == DType(SpeKernelDType::kInt8)) {
-        if (nb != 32 || kb != 16 || perm_inner) {
+        if (!((nb == 32 && kb == 16) || (nb == 16 && kb == 8)) || perm_inner) {
             throw std::invalid_argument("unregistered signed INT8 ConvTranspose weight block");
         }
         static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
         return SelectExtensionKernelArtifact(arch, artifacts);
     }
-    if (nb != 32 || kb != 8) {
+    if (kb != 8 || (nb != 32 && !(nb == 16 && perm_inner))) {
         throw std::invalid_argument("unregistered ConvTranspose weight block");
     }
     return SelectFloatingTile(arch, dtype);
@@ -3457,12 +3461,13 @@ SpeKernelNs SelectSpeIm2colPack2dNs(SpeKernelTarget arch,
 SpeKernelNs
 SelectSpeMmt4dQuantizeNs(SpeKernelTarget arch, int lhs, int rhs, int out, int mb, int nb, int kb, uint64_t epilogue) {
     if (lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && mb == 8 && nb == 16 && kb == 8) {
+        const bool integer = out == DType(SpeKernelDType::kInt32) && epilogue == EPILOGUE_TYPE_NONE;
         const bool requant = out == lhs && (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
                                             epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT ||
                                             epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT);
         const bool dequant = (out == DType(SpeKernelDType::kFloat32) || out == DType(SpeKernelDType::kFloat16)) &&
                              epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
-        if (!requant && !dequant) {
+        if (!integer && !requant && !dequant) {
             throw std::invalid_argument("unsupported narrow quantized MMT4D artifact");
         }
         static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };

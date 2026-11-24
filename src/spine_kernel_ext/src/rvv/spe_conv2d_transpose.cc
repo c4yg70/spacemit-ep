@@ -92,10 +92,19 @@ template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>(cons
                                                                             int64_t,
                                                                             int64_t,
                                                                             int64_t);
-SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, false)
-SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, true)
-SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, false)
-SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, true)
+template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>(const int8_t *,
+                                                                           int8_t *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t);
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, false)
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, true)
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 16, true)
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, false)
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, true)
+SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 16, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(float)
 SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(_spe_fp16_)
 }  // namespace mlir::speir::spekernel_ext::rvv

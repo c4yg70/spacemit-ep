@@ -141,7 +141,8 @@ TEST(TileCompilerConvTransposeTest, SpecializationKeepsPerTapGroupedWeightAndFlo
     program.block()->push_back(generic);
     std::vector<::pir::Value> outputs{ generic->result(0) };
     ::pir::PassManager        manager(ctx);
-    auto                      pass = ::cinn::dialect::ir::CreateOpSpecializationPass(K3Option(4).target);
+    const auto                target = K3Option(4).target;
+    auto                      pass   = ::cinn::dialect::ir::CreateOpSpecializationPass(target);
     pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(&program));
@@ -153,11 +154,18 @@ TEST(TileCompilerConvTransposeTest, SpecializationKeepsPerTapGroupedWeightAndFlo
     auto * pack = specialized->operand_source(1).defining_op();
     ASSERT_NE(pack, nullptr);
     EXPECT_EQ(pack->name(), "pd_op.conv2d_transpose_mmt4d_pack_weight");
-    const auto config = framework::DecideConvTransposeMmt4d(::pir::Float16Type::get(ctx));
+    const auto config =
+        framework::DecideConvTransposeMmt4d(framework::MakeTargetCapabilities(target), ::pir::Float16Type::get(ctx));
+    const auto &               tile = config.tile;
+    const std::vector<int64_t> expected_shape{ 2,
+                                               4,
+                                               (35 + tile.nb - 1) / tile.nb,
+                                               (13 + tile.kb - 1) / tile.kb,
+                                               tile.perm_inner ? tile.kb : tile.nb,
+                                               tile.perm_inner ? tile.nb : tile.kb };
     EXPECT_EQ(specialized->attribute<::pir::StrAttribute>("matrix_kernel").AsString(), config.matrix_kernel);
     EXPECT_EQ(::common::vectorize<int64_t>(pack->result(0).type().dyn_cast<::pir::DenseTensorType>().dims()),
-              (config.tile.perm_inner ? std::vector<int64_t>{ 2, 4, 2, 2, 8, 32 } :
-                                        std::vector<int64_t>{ 2, 4, 2, 2, 32, 8 }));
+              expected_shape);
 }
 
 TEST(TileCompilerConvTransposeTest, NativeLowerKeepsIntegerColumnsUntilOneFinalQuantization) {
@@ -400,22 +408,52 @@ TEST(TileCompilerConvTransposeTest, PackUsesOnlyThePublicByteMemrefContract) {
     EXPECT_EQ(abi::GetKernelAbi("spekernel_ext", "spe_mmt4d_pack_lhs"), nullptr);
 }
 
-TEST(TileCompilerConvTransposeTest, PublicMatrixLayoutIsFixedByDtype) {
+TEST(TileCompilerConvTransposeTest, PublicMatrixLayoutFollowsDtypeAndTarget) {
     auto *     ctx = ::pir::IrContext::Instance();
-    const auto f16 = framework::DecideConvTransposeMmt4d(::pir::Float16Type::get(ctx));
+    const auto f16 = framework::DecideConvTransposeMmt4d({}, ::pir::Float16Type::get(ctx));
     EXPECT_EQ(f16.matrix_kernel, "spe_mmt4d");
     EXPECT_EQ(f16.tile.mb, 16);
     EXPECT_EQ(f16.tile.nb, 32);
     EXPECT_EQ(f16.tile.kb, 8);
     EXPECT_FALSE(f16.tile.perm_inner);
     EXPECT_TRUE(f16.pack_pad_row);
-    const auto f32 = framework::DecideConvTransposeMmt4d(::pir::Float32Type::get(ctx));
+    const auto f32 = framework::DecideConvTransposeMmt4d({}, ::pir::Float32Type::get(ctx));
     EXPECT_EQ(f32.matrix_kernel, "spe_mmt4d_transb");
     EXPECT_EQ(f32.tile.mb, 8);
     EXPECT_EQ(f32.tile.nb, 32);
     EXPECT_EQ(f32.tile.kb, 8);
     EXPECT_TRUE(f32.tile.perm_inner);
     EXPECT_FALSE(f32.pack_pad_row);
+
+    framework::TargetCapabilities caps;
+    caps.arch_info.fields.vector_info              = 32;
+    caps.arch_info.fields.core_ext_info.fields.rvv = 1;
+    caps.arch_info.fields.core_ext_info.fields.ime = 1;
+    caps.kernel_capabilities                       = ::cinn::backends::kSpeKernelRvv | ::cinn::backends::kSpeKernelIme1;
+    for (::pir::Type dtype : { ::pir::Type(::pir::Float16Type::get(ctx)), ::pir::Type(::pir::Float32Type::get(ctx)) }) {
+        const auto narrow = framework::DecideConvTransposeMmt4d(caps, dtype);
+        EXPECT_EQ((std::array<int64_t, 3>{ narrow.tile.mb, narrow.tile.nb, narrow.tile.kb }),
+                  (std::array<int64_t, 3>{ 8, 16, 8 }));
+        EXPECT_EQ(narrow.matrix_kernel, "spe_mmt4d_transb");
+        EXPECT_TRUE(narrow.tile.perm_inner);
+        EXPECT_FALSE(narrow.pack_pad_row);
+    }
+    const auto check_int8 = [&](std::array<int64_t, 3> expected) {
+        const auto i8 = framework::DecideConvTransposeMmt4d(caps, ::pir::Int8Type::get(ctx));
+        EXPECT_EQ((std::array<int64_t, 3>{ i8.tile.mb, i8.tile.nb, i8.tile.kb }), expected);
+        EXPECT_EQ(i8.matrix_kernel, "spe_mmt4d_quantize");
+        EXPECT_FALSE(i8.tile.perm_inner);
+        EXPECT_FALSE(i8.tile.hp_epilogue);
+        EXPECT_TRUE(i8.pack_pad_row);
+    };
+    check_int8({ 8, 16, 8 });
+    caps.kernel_capabilities = 0;
+    check_int8({ 16, 32, 16 });
+    caps.arch_info.fields.vector_info              = 128;
+    caps.arch_info.fields.core_ext_info.fields.ime = 2;
+    caps.kernel_capabilities                       = ::cinn::backends::kSpeKernelIme2;
+    check_int8({ 16, 32, 16 });
+
     EXPECT_EQ(::cinn::backends::GetKernelAbi("spekernel_ext", "spe_mmt4d_packed"), nullptr)
         << "ConvTranspose must not retain a private matrix ABI";
 }
@@ -455,7 +493,9 @@ TEST(TileCompilerConvTransposeTest, Ime2PadDeclarationMatchesPhysicalAllocationA
     EXPECT_EQ(caps.ComputeFlopsPerSecond(*op.operation()), caps.per_core_fp16_matrix_flops_per_sec);
 }
 
-TEST(TileCompilerConvTransposeTest, FrozenFamilyRejectsUnexportedDtypeAndMissingIme2Pad) {
+TEST(TileCompilerConvTransposeTest, ScheduleUsesProvidedTileDimensions) {
+    namespace spe = ::cinn::hlir::spe;
+    using ::cinn::ir::Expr;
     ::paddle::dialect::RegisterOperatorDialect();
     auto *         ctx = ::pir::IrContext::Instance();
     ::pir::Program program(ctx);
@@ -463,20 +503,18 @@ TEST(TileCompilerConvTransposeTest, FrozenFamilyRejectsUnexportedDtypeAndMissing
     const auto     arg = [&](::spacemit::core::SpineDims dims) {
         return program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), dims));
     };
-    const auto build = [&](int64_t mb, bool perm, const std::string & matrix) {
-        return builder.Build<::paddle::dialect::Conv2dTransposeMmt4dOp>(
-            arg({ 1, 1, 8, 1 }),
-            arg(perm ? std::vector<int64_t>{ 1, 1, 1, 1, 8, 32 } : std::vector<int64_t>{ 1, 1, 1, 1, 32, 8 }),
-            ::pir::Value{}, ::pir::Value{}, ::pir::Value{}, std::vector<int64_t>{ 1, 1, 8, 17 }, mb, 32, 8, perm,
-            std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 },
-            std::vector<int64_t>{ 1, 1 }, 1, matrix, false);
-    };
-    EXPECT_THROW(build(8, true, "spe_mmt4d_packed"), ::common::enforce::EnforceNotMet)
-        << "the removed private matrix layout must fail at typed-op construction";
-    EXPECT_THROW(build(8, true, "spe_mmt4d_transb"), ::common::enforce::EnforceNotMet)
-        << "the public 8x32x8 transb artifact is FP32 only";
-    EXPECT_THROW(build(16, false, "spe_mmt4d"), ::common::enforce::EnforceNotMet)
-        << "IME2 packing cannot borrow an unpriced or scalar zero row";
+    // Use a synthetic tuple to exercise the schedule independently of the matrix artifact inventory.
+    const auto op = builder.Build<::paddle::dialect::Conv2dTransposeMmt4dOp>(
+        arg({ 1, 1, 8, 1 }), arg({ 1, 1, 1, 1, 4, 24 }), ::pir::Value{}, ::pir::Value{}, ::pir::Value{},
+        std::vector<int64_t>{ 1, 1, 8, 17 }, 12, 24, 4, true, std::vector<int64_t>{ 1, 1 },
+        std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 1, 1 }, 1,
+        "spe_mmt4d_transb", false);
+    const auto decl = spe::DeclareConv2dTransposeMmt4dSchedule(
+        op, 1, { Expr(int64_t(1)), Expr(int64_t(1)), Expr(int64_t(8)), Expr(int64_t(17)) }, { 1, 1, 8, 17 }, 2);
+    EXPECT_EQ(decl.base_output_width, 12);
+    EXPECT_EQ(decl.packed_input_channels, 4);
+    EXPECT_EQ(spe::EvaluateScratchFootprint(decl.problem, {}),
+              spe::PlanConvTransposeScratch(12, 24, 4, 1, 1, 2, false).Total());
 }
 
 TEST(TileCompilerConvTransposeTest, PackedWeightRejectsUnrepresentableBlockedBytes) {

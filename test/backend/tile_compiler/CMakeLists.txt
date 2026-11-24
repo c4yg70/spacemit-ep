@@ -7,7 +7,8 @@ spine_add_executable(
   compiler/tile_compiler_ir_test.cc
   compiler/tile_compiler_target_test.cc
   compiler/tile_compiler_symbolic_shape_test.cc
-  compiler/tile_compiler_zero_copy_test.cc operator/tile_compiler_op_test.cc)
+  compiler/tile_compiler_zero_copy_test.cc
+  operator/tile_compiler_op_test.cc)
 add_subdirectory(optimizer)
 
 target_include_directories(

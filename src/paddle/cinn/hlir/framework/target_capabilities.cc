@@ -20,9 +20,12 @@ double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) co
     if (op.name() == "pd_op.conv2d_transpose_mmt4d") {
         const auto family = op.attribute<::pir::StrAttribute>("matrix_kernel");
         if (family && family.AsString() == "spe_mmt4d_quantize") {
-            const auto ns = backends::SelectSpeMmt4dQuantizeNs(KernelTarget(),
-                backends::SpeKernelDTypeId("int8_t"), backends::SpeKernelDTypeId("int8_t"),
-                backends::SpeKernelDTypeId("int32_t"), 16, 32, 16, EPILOGUE_TYPE_NONE);
+            const auto mb = op.attribute<::pir::Int64Attribute>("mb").data();
+            const auto nb = op.attribute<::pir::Int64Attribute>("nb").data();
+            const auto kb = op.attribute<::pir::Int64Attribute>("kb").data();
+            const auto ns = backends::SelectSpeMmt4dQuantizeNs(
+                KernelTarget(), backends::SpeKernelDTypeId("int8_t"), backends::SpeKernelDTypeId("int8_t"),
+                backends::SpeKernelDTypeId("int32_t"), mb, nb, kb, EPILOGUE_TYPE_NONE);
             return ns.arch == backends::SpeKernelArch::kIme2 ? per_core_int8_matrix_flops_per_sec : per_core_flops_per_sec;
         }
         const int dtype = backends::SpeKernelDTypeId("_spe_fp16_");
@@ -43,23 +46,39 @@ double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) co
     return per_core_flops_per_sec;
 }
 
-ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(::pir::Type dtype) {
-    const bool half = dtype.isa<::pir::Float16Type>();
-    PADDLE_ENFORCE_EQ(half || dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Int8Type>(), true,
-        ::common::errors::InvalidArgument("ConvTranspose requires f16/f32/i8"));
-    ConvTransposeMmt4dConfig config;
+ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & caps, ::pir::Type dtype) {
+    using backends::SpeKernelArch;
+    using backends::SpeKernelDType;
+    const auto target = caps.KernelTarget();
+
     if (dtype.isa<::pir::Int8Type>()) {
-        config.tile = {16, 32, 16, false};
-        config.matrix_kernel = "spe_mmt4d_quantize";
-        config.pack_pad_row = true;
-    } else if (half) {
-        // This public scalar/IME2 family shares its physical layout and pad
-        // contract. Schedule feasibility never changes the packed weights.
-        config.tile = {16, 32, 8, false};
-        config.matrix_kernel = "spe_mmt4d";
-        config.pack_pad_row = true;
+        // Each tap produces INT32. Requantization follows overlap accumulation.
+        const int in = static_cast<int>(SpeKernelDType::kInt8);
+        const int out = static_cast<int>(SpeKernelDType::kInt32);
+        const InnerTile ime1_tile{ 8, 16, 8, false };
+        const auto matrix = backends::SelectSpeMmt4dQuantizeNs(
+            target, in, in, out, ime1_tile.mb, ime1_tile.nb, ime1_tile.kb, EPILOGUE_TYPE_NONE);
+        const auto tile = matrix.arch == SpeKernelArch::kIme1 ? ime1_tile : InnerTile{ 16, 32, 16, false };
+        return { tile, "spe_mmt4d_quantize", true };
     }
-    return config;
+
+    const bool half = dtype.isa<::pir::Float16Type>();
+    PADDLE_ENFORCE_EQ(half || dtype.isa<::pir::Float32Type>(), true,
+        ::common::errors::InvalidArgument("ConvTranspose requires f16/f32/i8"));
+    // Both floating dtypes have an RVV transb kernel at VLEN256.
+    const int floating_dtype = static_cast<int>(half ? SpeKernelDType::kFloat16 : SpeKernelDType::kFloat32);
+    const InnerTile rvv_tile{ 8, 16, 8, true };
+    const auto matrix = backends::SelectSpeMmt4dTransbNs(
+        target, floating_dtype, floating_dtype, floating_dtype, rvv_tile.mb, rvv_tile.nb, rvv_tile.kb,
+        EPILOGUE_TYPE_NONE);
+    if (matrix.arch == SpeKernelArch::kRvv) {
+        return { rvv_tile, "spe_mmt4d_transb", false };
+    }
+    if (half) {
+        // The wide FP16 layout serves both the IME2 kernel and its scalar fallback.
+        return { { 16, 32, 8, false }, "spe_mmt4d", true };
+    }
+    return { { 8, 32, 8, true }, "spe_mmt4d_transb", false };
 }
 
 int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns) {

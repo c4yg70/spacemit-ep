@@ -17,8 +17,8 @@ using detail::Align;
 using detail::CeilDivide;
 using detail::Multiply;
 
-// Each worker owns whole output stripes: all taps complete before one epilogue.
-// Only coordinate scheduling is ND; matrix, col2im and finalize keep their ABI.
+// Each worker owns a disjoint output slice. Overlapping taps accumulate into
+// the slice before its epilogue runs.
 template <typename T> class ConvTransposeDispatch final : public ComputeDispatch {
     static constexpr bool kInteger = std::is_same_v<T, int8_t>;
     using Col                      = std::conditional_t<kInteger, int32_t, T>;
@@ -40,6 +40,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         nb_(item.GetIntAttribute("nb")),
         kb_(item.GetIntAttribute("kb")),
         groups_(item.GetIntAttribute("group")),
+        perm_inner_(item.GetBoolAttribute("perm_inner")),
         kernel_(item.GetIntsAttribute("kernel_size")),
         strides_(item.GetIntsAttribute("strides")),
         dilations_(item.GetIntsAttribute("dilations")),
@@ -51,13 +52,12 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         format_(item.GetStringAttribute("data_format")) {
         SPINE_EXPECT(inputs.size() == 9 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1),
                      "ConvTranspose requires the prepared nine-slot algorithm contract");
-        const bool half = std::is_same_v<T, _spe_fp16_>;
-        SPINE_EXPECT(nb_ == 32 && mb_ == (half || kInteger ? 16 : 8) && kb_ == (kInteger ? 16 : 8) &&
-                         item.GetBoolAttribute("perm_inner") == (!half && !kInteger) &&
-                         item.GetBoolAttribute("pack_pad_row") == (half || kInteger) &&
-                         item.GetStringAttribute("matrix_kernel") == (kInteger ? "spe_mmt4d_quantize" :
-                                                                      half     ? "spe_mmt4d" :
-                                                                                 "spe_mmt4d_transb"),
+        const bool half      = std::is_same_v<T, _spe_fp16_>;
+        const bool wide_tile = nb_ == 32 && mb_ == (half || kInteger ? 16 : 8) && kb_ == (kInteger ? 16 : 8) &&
+                               perm_inner_ == std::is_same_v<T, float>;
+        const bool narrow_tile = mb_ == 8 && nb_ == 16 && kb_ == 8 && perm_inner_ == !kInteger;
+        SPINE_EXPECT((wide_tile || narrow_tile) && item.GetBoolAttribute("pack_pad_row") == !perm_inner_ &&
+                         item.GetStringAttribute("matrix_kernel") == MatrixKernel(),
                      "ConvTranspose matrix and packed storage contract disagree");
         for (size_t i = 0; i < inputs.size(); ++i) {
             present_[i] = item.HasInput(i);
@@ -80,7 +80,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         if constexpr (kInteger) {
             matrix_ = sk::get_spe_mmt4d_quantize_function(options.arch, type, type, typeid(int32_t), block, false,
                                                           EPILOGUE_TYPE_NONE);
-        } else if constexpr (std::is_same_v<T, float>) {
+        } else if (perm_inner_) {
             matrix_ =
                 sk::get_spe_mmt4d_transb_function(options.arch, type, type, type, block, false, EPILOGUE_TYPE_NONE);
         } else {
@@ -139,11 +139,9 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                 item.GetIntsAttribute("dilations") == dilations_ && item.GetIntsAttribute("paddings") == pads_ &&
                 item.GetIntAttribute("group") == groups_ && item.GetIntAttribute("mb") == mb_ &&
                 item.GetIntAttribute("nb") == nb_ && item.GetIntAttribute("kb") == kb_ &&
-                item.GetBoolAttribute("perm_inner") == (std::is_same_v<T, float>) &&
-                item.GetBoolAttribute("pack_pad_row") == (!std::is_same_v<T, float>) &&
-                item.GetStringAttribute("matrix_kernel") == (kInteger                 ? "spe_mmt4d_quantize" :
-                                                             std::is_same_v<T, float> ? "spe_mmt4d_transb" :
-                                                                                        "spe_mmt4d") &&
+                item.GetBoolAttribute("perm_inner") == perm_inner_ &&
+                item.GetBoolAttribute("pack_pad_row") == !perm_inner_ &&
+                item.GetStringAttribute("matrix_kernel") == MatrixKernel() &&
                 item.GetIntsAttribute("logical_weight_shape") == logical_weight_ &&
                 item.GetIntsAttribute("output_padding") == output_padding_ &&
                 item.GetIntsAttribute("output_size") == output_size_ &&
@@ -168,19 +166,18 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
             "ConvTranspose output geometry mismatch");
         resolved_pads_ = geometry.pads;
         SPINE_EXPECT(kernel_ == geometry.kernel, "ConvTranspose logical and specialized kernels disagree");
-        input_          = detail::Layout(inputs[0]);
-        output_         = detail::Layout(output);
-        ic_             = inputs[0].shape.back();
-        oc_             = output.shape.back();
-        icg_            = ic_ / groups_;
-        ocg_            = oc_ / groups_;
-        nc_             = CeilDivide(ocg_, nb_);
-        kc_             = CeilDivide(icg_, kb_);
-        taps_           = detail::Product(kernel_);
-        const bool perm = std::is_same_v<T, float>;
-        SPINE_EXPECT(
-            inputs[1].shape == (core::SpineDims{ groups_, taps_, nc_, kc_, perm ? kb_ : nb_, perm ? nb_ : kb_ }),
-            "ConvTranspose packed weight layout mismatch");
+        input_  = detail::Layout(inputs[0]);
+        output_ = detail::Layout(output);
+        ic_     = inputs[0].shape.back();
+        oc_     = output.shape.back();
+        icg_    = ic_ / groups_;
+        ocg_    = oc_ / groups_;
+        nc_     = CeilDivide(ocg_, nb_);
+        kc_     = CeilDivide(icg_, kb_);
+        taps_   = detail::Product(kernel_);
+        SPINE_EXPECT(inputs[1].shape == (core::SpineDims{ groups_, taps_, nc_, kc_, perm_inner_ ? kb_ : nb_,
+                                                          perm_inner_ ? nb_ : kb_ }),
+                     "ConvTranspose packed weight layout mismatch");
         SPINE_EXPECT(!present_[2] || inputs[2].shape == core::SpineDims{ oc_ },
                      "ConvTranspose bias must cover global channels");
         for (size_t slot : { size_t(3), size_t(4) }) {
@@ -198,32 +195,37 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                              "ConvTranspose zero point must be an INT8 scalar");
             }
         }
-        hi_           = rank_ >= 2 ? inputs[0].shape[rank_ - 1] : 1;
-        wi_           = inputs[0].shape[rank_];
-        ho_           = rank_ >= 2 ? output.shape[rank_ - 1] : 1;
-        wo_           = output.shape[rank_];
-        di_           = rank_ == 3 ? inputs[0].shape[1] : 1;
-        dout_         = rank_ == 3 ? output.shape[1] : 1;
-        kh_           = rank_ >= 2 ? kernel_[rank_ - 2] : 1;
-        kw_           = kernel_.back();
-        kd_           = rank_ == 3 ? kernel_[0] : 1;
-        sh_           = rank_ >= 2 ? strides_[rank_ - 2] : 1;
-        sw_           = strides_.back();
-        dh_           = rank_ >= 2 ? dilations_[rank_ - 2] : 1;
-        dw_           = dilations_.back();
-        ph_           = rank_ >= 2 ? resolved_pads_[rank_ - 2] : 0;
-        pw_           = resolved_pads_[rank_ - 1];
-        a_block_      = Multiply(Multiply(mb_, kb_), int64_t(sizeof(T)));
-        a_bytes_      = Multiply(kc_, a_block_);
-        b_block_      = Multiply(Multiply(nb_, kb_), int64_t(sizeof(T)));
-        b_row_        = Multiply(kc_, b_block_);
-        col_offset_   = Align(a_bytes_);
-        acc_offset_   = Align(Add(col_offset_, Multiply(Multiply(mb_, nb_), int64_t(sizeof(Col)))));
-        pad_offset_   = Align(Add(acc_offset_, Multiply(Multiply(mb_, nb_), int64_t(sizeof(Acc)))));
-        worker_bytes_ = Align(Add(pad_offset_, Multiply(Multiply(kc_, kb_), int64_t(sizeof(T)))));
-        width_tiles_  = CeilDivide(wo_, mb_);
-        jobs_         = Multiply(
-            Multiply(Multiply(Multiply(Multiply(output.shape.front(), groups_), dout_), ho_), width_tiles_), nc_);
+        hi_          = rank_ >= 2 ? inputs[0].shape[rank_ - 1] : 1;
+        wi_          = inputs[0].shape[rank_];
+        ho_          = rank_ >= 2 ? output.shape[rank_ - 1] : 1;
+        wo_          = output.shape[rank_];
+        di_          = rank_ == 3 ? inputs[0].shape[1] : 1;
+        dout_        = rank_ == 3 ? output.shape[1] : 1;
+        kh_          = rank_ >= 2 ? kernel_[rank_ - 2] : 1;
+        kw_          = kernel_.back();
+        kd_          = rank_ == 3 ? kernel_[0] : 1;
+        sh_          = rank_ >= 2 ? strides_[rank_ - 2] : 1;
+        sw_          = strides_.back();
+        dh_          = rank_ >= 2 ? dilations_[rank_ - 2] : 1;
+        dw_          = dilations_.back();
+        ph_          = rank_ >= 2 ? resolved_pads_[rank_ - 2] : 0;
+        pw_          = resolved_pads_[rank_ - 1];
+        // With kernel == stride and zero resolved pads, an exactly scaled
+        // output extent rules out dilation gaps and uncovered output cells.
+        disjoint_2d_ = kInteger && rank_ == 2 && kh_ == sh_ && kw_ == sw_ && ho_ == hi_ * sh_ && wo_ == wi_ * sw_ &&
+                       std::all_of(resolved_pads_.begin(), resolved_pads_.end(), [](int64_t pad) { return pad == 0; });
+        a_block_    = Multiply(Multiply(mb_, kb_), int64_t(sizeof(T)));
+        a_bytes_    = Multiply(kc_, a_block_);
+        b_block_    = Multiply(Multiply(nb_, kb_), int64_t(sizeof(T)));
+        b_row_      = Multiply(kc_, b_block_);
+        col_offset_ = Align(a_bytes_);
+        acc_offset_ = Align(Add(col_offset_, Multiply(Multiply(mb_, nb_), int64_t(sizeof(Col)))));
+        pad_offset_ =
+            disjoint_2d_ ? acc_offset_ : Align(Add(acc_offset_, Multiply(Multiply(mb_, nb_), int64_t(sizeof(Acc)))));
+        worker_bytes_                   = Align(Add(pad_offset_, Multiply(Multiply(kc_, kb_), int64_t(sizeof(T)))));
+        width_tiles_                    = CeilDivide(disjoint_2d_ ? wi_ : wo_, mb_);
+        const auto jobs_per_batch_group = disjoint_2d_ ? hi_ : Multiply(Multiply(dout_, ho_), nc_);
+        jobs_     = Multiply(Multiply(Multiply(output.shape.front(), groups_), width_tiles_), jobs_per_batch_group);
         options_  = options;
         specs_[0] = inputs[0];
     }
@@ -249,11 +251,20 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
             zero = *static_cast<const int8_t *>(detail::BufferData(inputs[7]));
         }
         fill_pad_(pad, kc_ * kb_, &zero);
-        const auto * bias = static_cast<const float *>(detail::BufferData(inputs[2]));
-        const float  min  = present_[3] ? *static_cast<const float *>(detail::BufferData(inputs[3])) :
-                                          -std::numeric_limits<float>::infinity();
-        const float  max  = present_[4] ? *static_cast<const float *>(detail::BufferData(inputs[4])) :
-                                          std::numeric_limits<float>::infinity();
+        const auto * bias       = static_cast<const float *>(detail::BufferData(inputs[2]));
+        auto *       correction = static_cast<int32_t *>(detail::BufferData(inputs[6]));
+        if constexpr (kInteger) {
+            if (disjoint_2d_) {
+                const auto * scale = static_cast<const float *>(detail::BufferData(inputs[5]));
+                const auto   zp    = *static_cast<const int8_t *>(detail::BufferData(inputs[8]));
+                RunDisjoint2d(x, weight, y, scratch, bias, correction, scale, zp, worker_id, worker_num);
+                return;
+            }
+        }
+        const float min = present_[3] ? *static_cast<const float *>(detail::BufferData(inputs[3])) :
+                                        -std::numeric_limits<float>::infinity();
+        const float max = present_[4] ? *static_cast<const float *>(detail::BufferData(inputs[4])) :
+                                        std::numeric_limits<float>::infinity();
         SPINE_EXPECT(!std::isnan(min) && !std::isnan(max) && min <= max, "ConvTranspose invalid clip range");
         for (int64_t job = worker_id; job < jobs_; job += worker_num) {
             auto       coordinate = job;
@@ -307,17 +318,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                         }
                         pack_(const_cast<uint8_t *>(x), offset, { input_.strides[rank_], int64_t(sizeof(T)) }, scratch,
                               0, { a_bytes_, a_block_ }, { rows, icg_ }, { 1, kc_, mb_, kb_ }, pad);
-                        sk::spe_epilogue_params_t<float> ep{};
-                        if constexpr (kInteger) {
-                            ep.parameters.MMT4D.cols_sum = static_cast<int32_t *>(detail::BufferData(inputs[6])) +
-                                                           ((group * taps_ + tap) * nc_ + ni) * nb_;
-                            ep.parameters.MMT4D.cols_sum_stride_0 = nb_ * int64_t(sizeof(int32_t));
-                            ep.parameters.MMT4D.cols_sum_stride_1 = int64_t(sizeof(int32_t));
-                        }
-                        const auto * rhs = weight + ((group * taps_ + tap) * nc_ + ni) * b_row_;
-                        matrix_(scratch, 0, { a_bytes_, a_block_ }, const_cast<uint8_t *>(rhs), 0, { b_row_, b_block_ },
-                                col, 0, { mb_ * nb_ * int64_t(sizeof(Col)), nb_ * int64_t(sizeof(Col)) }, rows, columns,
-                                icg_, 0, 0, &ep);
+                        RunMatrix(scratch, weight, col, (group * taps_ + tap) * nc_ + ni, rows, columns, correction);
                         col2im_(col, acc, { hi_, wi_ }, { ih, iw }, { 1, rows }, { rows * nb_, nb_, nb_ },
                                 kh * kw_ + kw, 1, { oh, ow }, { 1, width }, { width * nb_, nb_ }, columns, kh_, kw_,
                                 sh_, sw_, dh_, dw_, ph_, pw_);
@@ -347,6 +348,74 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
     }
 
   private:
+    std::string_view MatrixKernel() const {
+        if constexpr (kInteger) {
+            return "spe_mmt4d_quantize";
+        }
+        return perm_inner_ ? "spe_mmt4d_transb" : "spe_mmt4d";
+    }
+
+    void RunMatrix(uint8_t *       packed,
+                   const uint8_t * weight,
+                   Col *           col,
+                   int64_t         panel,
+                   int64_t         rows,
+                   int64_t         columns,
+                   int32_t *       correction) const {
+        sk::spe_epilogue_params_t<float> ep{};
+        if constexpr (kInteger) {
+            ep.parameters.MMT4D.cols_sum          = correction + panel * nb_;
+            ep.parameters.MMT4D.cols_sum_stride_0 = nb_ * int64_t(sizeof(int32_t));
+            ep.parameters.MMT4D.cols_sum_stride_1 = int64_t(sizeof(int32_t));
+        }
+        auto * rhs = const_cast<uint8_t *>(weight + panel * b_row_);
+        matrix_(packed, 0, { a_bytes_, a_block_ }, rhs, 0, { b_row_, b_block_ }, col, 0,
+                { mb_ * nb_ * int64_t(sizeof(Col)), nb_ * int64_t(sizeof(Col)) }, rows, columns, icg_, 0, 0, &ep);
+    }
+
+    void RunDisjoint2d(const uint8_t * x,
+                       const uint8_t * weight,
+                       uint8_t *       y,
+                       uint8_t *       scratch,
+                       const float *   bias,
+                       int32_t *       correction,
+                       const float *   scale,
+                       int8_t          zp,
+                       int64_t         worker_id,
+                       int64_t         worker_num) const {
+        auto * col = reinterpret_cast<int32_t *>(scratch + col_offset_);
+        auto * pad = reinterpret_cast<int8_t *>(scratch + pad_offset_);
+        for (int64_t job = worker_id; job < jobs_; job += worker_num) {
+            const auto iw     = (job % width_tiles_) * mb_;
+            const auto stripe = job / width_tiles_;
+            const auto ih     = stripe % hi_;
+            const auto group  = (stripe / hi_) % groups_;
+            const auto batch  = (stripe / hi_) / groups_;
+            const auto rows   = std::min(mb_, wi_ - iw);
+            const auto offset =
+                batch * input_.strides[0] + ih * input_.strides[1] + iw * input_.strides[2] + group * icg_;
+            pack_(const_cast<uint8_t *>(x), offset, { input_.strides[2], 1 }, scratch, 0, { a_bytes_, a_block_ },
+                  { rows, icg_ }, { 1, kc_, mb_, kb_ }, pad);
+
+            // The taps of each input pixel cover its own output cell, so all
+            // phases reuse the packed input tile and write directly to output.
+            auto * cell = y + batch * output_.strides[0] + (sh_ * ih) * output_.strides[1] +
+                          (sw_ * iw) * output_.strides[2] + group * ocg_;
+            const auto pitch = rows > 1 ? sw_ * output_.strides[2] : output_.strides[2];
+            for (int64_t tap = 0; tap < taps_; ++tap) {
+                auto * phase = cell + (tap / kw_) * output_.strides[1] + (tap % kw_) * output_.strides[2];
+                for (int64_t ni = 0; ni < nc_; ++ni) {
+                    const auto channel = ni * nb_;
+                    const auto columns = std::min(nb_, ocg_ - channel);
+                    RunMatrix(scratch, weight, col, (group * taps_ + tap) * nc_ + ni, rows, columns, correction);
+                    quantize_(col, bias ? bias + group * ocg_ + channel : nullptr, scale + channel,
+                              reinterpret_cast<int8_t *>(phase + channel), { 1, rows }, { rows * nb_, nb_ },
+                              { output_.strides[1], pitch }, columns, zp);
+                }
+            }
+        }
+    }
+
     std::string                  kind_;
     std::vector<SpineTensorInfo> specs_;
     NativeKernelOptions          options_;
@@ -354,10 +423,12 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
     std::array<bool, 9>          present_{};
     TensorLayout                 input_, output_;
     int64_t                      mb_, nb_, kb_, groups_;
+    bool                         perm_inner_;
     core::SpineDims              kernel_, strides_, dilations_, pads_, logical_weight_, output_padding_, output_size_,
         resolved_pads_;
     std::string algorithm_, format_;
     size_t      rank_{};
+    bool        disjoint_2d_{};
     int64_t     ic_{}, oc_{}, icg_{}, ocg_{}, nc_{}, kc_{}, taps_{};
     int64_t hi_{}, wi_{}, ho_{}, wo_{}, di_{}, dout_{}, kh_{}, kw_{}, kd_{}, sh_{}, sw_{}, dh_{}, dw_{}, ph_{}, pw_{};
     int64_t a_block_{}, a_bytes_{}, b_block_{}, b_row_{}, col_offset_{}, acc_offset_{}, pad_offset_{}, worker_bytes_{},

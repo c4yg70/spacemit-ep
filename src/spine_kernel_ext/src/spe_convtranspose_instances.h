@@ -20,8 +20,8 @@
         const IN *, OUT *, std::array<int64_t, 2>, std::array<int64_t, 2>, std::array<int64_t, 2>, \
         std::array<int64_t, 3>, int64_t, int64_t, std::array<int64_t, 2>, std::array<int64_t, 2>,  \
         std::array<int64_t, 2>, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-#define SPE_CONVTRANSPOSE_INSTANTIATE_PACK(T, PI)                                                                 \
-    template void spe_conv2d_transpose_mmt4d_pack_weight<T, 32, 8, PI>(const T *, T *, int64_t, int64_t, int64_t, \
+#define SPE_CONVTRANSPOSE_INSTANTIATE_PACK(T, NB, PI)                                                             \
+    template void spe_conv2d_transpose_mmt4d_pack_weight<T, NB, 8, PI>(const T *, T *, int64_t, int64_t, int64_t, \
                                                                        int64_t, int64_t);
 #define SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(T)                                                                  \
     template void spe_conv2d_transpose_finalize<T>(const float *, const float *, T *, std::array<int64_t, 2>,      \
