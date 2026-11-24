@@ -237,10 +237,11 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
                     const auto   input_columns = (output_.shape[2] - 1) * config_.strides[1] + config_.kernel[1];
                     const auto * source =
                         static_cast<const uint8_t *>(detail::BufferData(inputs[0])) + batch * input_layout_.strides[0];
+                    // Both input paths contain the spatial padding already.
                     if (input_layout_.strides[2] == ic_ && rows % config_.mb == 0 &&
                         top + input_rows <= in_spatial_[0] && input_columns <= in_spatial_[1]) {
                         expanded_pack_(const_cast<uint8_t *>(source), 0, { input_layout_.strides[1], ic_ }, a, 0,
-                                          { a_row_, a_block_ }, in_spatial_.data(), out_spatial_.data(),
+                                          { a_row_, a_block_ }, in_spatial_.data(), out_spatial_.data(), 0, 0, 0, 0,
                                           (mi % output_.shape[1]) * output_.shape[2], rows, detail::BufferData(inputs[5]));
                     } else {
                         // IME2's final partial MB reads complete windows. Give
@@ -261,10 +262,11 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
                                 }
                             }
                         }
-                        const int64_t in_shape[]{ stage_h_, in_spatial_[1] };
+                        // Exclude the guard rows from the kernel's logical window.
+                        const int64_t in_shape[]{ input_rows, input_columns };
                         const int64_t out_shape[]{ rows / output_.shape[2], output_.shape[2] };
                         expanded_pack_(stage, 0, { in_spatial_[1] * ic_, ic_ }, a, 0, { a_row_, a_block_ }, in_shape,
-                                          out_shape, 0, rows, detail::BufferData(inputs[5]));
+                                          out_shape, 0, 0, 0, 0, 0, rows, detail::BufferData(inputs[5]));
                     }
                     previous_m = mi;
                 }

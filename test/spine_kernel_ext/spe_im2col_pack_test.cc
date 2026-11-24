@@ -31,10 +31,9 @@ void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
     const int64_t                out_h = (start + count + out_w - 1) / out_w;
     const std::array<int64_t, 2> in_shape{ 2 * out_h + 1, 2 * out_w + 2 }, out_shape{ out_h, out_w };
     const std::array<int64_t, 2> in_stride{ in_shape[1] * pixel_pitch + 13, pixel_pitch };
-    const int64_t                row_kc = (kw * pixel_pitch + kb - 1) / kb, mc = (count + mb - 1) / mb;
-    // The ABI advances kernel rows by row_kc*out_stride[1]; KC panels
-    // within one kernel row stay tightly packed, as in the scalar reference.
-    const std::array<int64_t, 2> out_stride{ kh * row_kc * 77 + 19, 77 };
+    const int64_t                k_width = kw * pixel_pitch, k_size = kh * k_width;
+    const int64_t                kc = (k_size + kb - 1) / kb, mc = (count + mb - 1) / mb;
+    const std::array<int64_t, 2> out_stride{ kc * mb * kb + 19, mb * kb };
     std::vector<int8_t>          input(in_offset + in_shape[0] * in_stride[0] + 23, guard);
     for (int64_t h = 0; h < in_shape[0]; ++h) {
         for (int64_t w = 0; w < in_shape[1]; ++w) {
@@ -46,27 +45,24 @@ void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
     }
     const auto          original = input;
     std::vector<int8_t> expected(out_offset + mc * out_stride[0] + 29, guard), actual = expected, scalar = expected;
-    // Independent NHWC-window oracle. Padding belongs to each kernel-row
-    // K tail and every unused M lane, even with a nonzero input zero point.
+    // Flatten each NHWC window before padding K to a full block. Unused
+    // M lanes also carry the nonzero input zero point.
     for (int64_t m = 0; m < mc * mb; ++m) {
         const int64_t pos = start + m;
-        for (int64_t h = 0; h < kh; ++h) {
-            for (int64_t k = 0; k < row_kc * kb; ++k) {
-                const int64_t dst = out_offset + m / mb * out_stride[0] + h * row_kc * out_stride[1] +
-                                    k / kb * mb * kb + m % mb * kb + k % kb;
-                expected[dst] = m < count && k < kw * pixel_pitch ?
-                                    input[in_offset + (2 * (pos / out_w) + h) * in_stride[0] +
-                                          2 * (pos % out_w) * pixel_pitch + k] :
+        for (int64_t k = 0; k < kc * kb; ++k) {
+            const int64_t dst = out_offset + m / mb * out_stride[0] + k / kb * out_stride[1] + m % mb * kb + k % kb;
+            expected[dst]     = m < count && k < k_size ?
+                                    input[in_offset + (2 * (pos / out_w) + k / k_width) * in_stride[0] +
+                                      2 * (pos % out_w) * pixel_pitch + k % k_width] :
                                     pad;
-            }
         }
     }
     int8_t padding_value = pad;
-    sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>(input.data(), in_offset, in_stride, scalar.data(),
-                                                                 out_offset, out_stride, in_shape.data(),
-                                                                 out_shape.data(), start, count, &padding_value);
+    sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>(
+        input.data(), in_offset, in_stride, scalar.data(), out_offset, out_stride, in_shape.data(), out_shape.data(), 0,
+        0, 0, 0, start, count, &padding_value);
     pack(input.data(), in_offset, in_stride, actual.data(), out_offset, out_stride, in_shape.data(), out_shape.data(),
-         start, count, &padding_value);
+         0, 0, 0, 0, start, count, &padding_value);
     EXPECT_EQ(expected, scalar);
     EXPECT_EQ(scalar, actual);
     EXPECT_EQ(original, input);
@@ -75,7 +71,7 @@ void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
 void CheckRanges(const sk::spe_im2col_pack_2d_function_def & pack) {
     CheckWindows(pack, 4, 17, 2, 19);  // Full C4 vectors, row-crossing MB, final M tail.
     CheckWindows(pack, 4, 3, 1, 10);   // One MB crosses several output rows.
-    CheckWindows(pack, 5, 5, 3, 11);   // Non-C4 pitch and a K tail in every kernel row.
+    CheckWindows(pack, 5, 5, 3, 11);   // Non-C4 pitch and a K tail after flattening the whole window.
     CheckWindows(pack, 4, 3, 2, 0);    // Empty range leaves every guard untouched.
 }
 

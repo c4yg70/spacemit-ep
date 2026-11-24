@@ -48,6 +48,16 @@ bool MatmulWithTranspose(Operation * op, bool trans_b) {
 
 bool PlainMatmul(Operation * op) { return MatmulWithTranspose(op, false); }
 
+bool SoftmaxOnLastAxis(Operation * op, int64_t rank) {
+    const auto attr = op->attribute("axis");
+    if (!attr) return true;  // The PIR Softmax default is -1.
+    int64_t axis;
+    if (const auto value = attr.dyn_cast<Int32Attribute>()) axis = value.data();
+    else if (const auto value = attr.dyn_cast<Int64Attribute>()) axis = value.data();
+    else return false;
+    return axis == -1 || axis == rank - 1;
+}
+
 bool Transpose(Operation * op, const Dims & perm) {
     return IsNamed(op, "pd_op.transpose") && IntArrayAttr(op, "perm") == perm;
 }
@@ -272,8 +282,7 @@ bool MatchQdqCore(Operation * pv, const std::vector<Value> * outputs,
         !Private(probability, outputs)) return false;
     for (const auto & item : softmax->attributes()) {
         if (item.first == "sym_shape_str" || item.first.rfind("spine.", 0) == 0) continue;
-        if (item.first != "axis" || (!item.second.isa<Int64Attribute>() && !item.second.isa<Int32Attribute>()))
-            return false;
+        if (item.first != "axis") return false;
     }
     Value score;
     if (!InternalQdq(softmax->operand_source(0), &score, &core->chain, outputs, constants)) return false;
@@ -290,10 +299,7 @@ bool MatchQdqCore(Operation * pv, const std::vector<Value> * outputs,
     const Dims scores = collapsed ? Dims{H,S,S} : Dims{B,H,S,S};
     if (ValueDims(k) != ks || ValueDims(v) != qs || ValueDims(pv->result(0)) != qs ||
         ValueDims(score) != scores || ValueDims(probability) != scores) return false;
-    const auto axis_attr = softmax->attribute("axis");
-    const int64_t axis = !axis_attr ? -1 : axis_attr.isa<Int64Attribute>() ?
-        axis_attr.dyn_cast<Int64Attribute>().data() : axis_attr.dyn_cast<Int32Attribute>().data();
-    if (axis != -1 && axis != static_cast<int64_t>(scores.size()) - 1) return false;
+    if (!SoftmaxOnLastAxis(softmax, scores.size())) return false;
     const auto dtype = ValueDtype(q);
     if ((!dtype.isa<Float32Type>() && !dtype.isa<Float16Type>()) || ValueDtype(k) != dtype ||
         ValueDtype(v) != dtype || ValueDtype(score) != dtype || ValueDtype(probability) != dtype ||
@@ -613,12 +619,9 @@ bool MatchTransposedCore(Operation * pv, const std::vector<Value> * outputs,
     if (!IsNamed(softmax, "pd_op.softmax") || softmax->num_operands() != 1 || softmax->num_results() != 1) return false;
     for (const auto & item : softmax->attributes()) {
         if (item.first == "sym_shape_str" || item.first.rfind("spine.", 0) == 0) continue;
-        if (item.first != "axis" || (!item.second.isa<Int64Attribute>() && !item.second.isa<Int32Attribute>())) return false;
+        if (item.first != "axis") return false;
     }
-    const auto axis_attr = softmax->attribute("axis");
-    const int64_t axis = !axis_attr ? -1 : axis_attr.isa<Int64Attribute>() ?
-        axis_attr.dyn_cast<Int64Attribute>().data() : axis_attr.dyn_cast<Int32Attribute>().data();
-    if (axis != -1 && axis != 3) return false;
+    if (!SoftmaxOnLastAxis(softmax, 4)) return false;
     auto score = softmax->operand_source(0);
     if (!OptionalInternalQdq(&score, &chain, outputs, constants)) return false;
     float qk_scale = 1.0f;
@@ -1091,8 +1094,7 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
         (packed && vs != qs)) return false;
     if (ValueDims(k) != key_shape || ValueDims(pv->result(0)) != vs ||
         ValueDims(score) != score_shape || ValueDims(softmax->result(0)) != score_shape) return false;
-    const auto axis = IntAttr(softmax,"axis",-1);
-    if (axis != -1 && axis != static_cast<int64_t>(score_shape.size())-1) return false;
+    if (!SoftmaxOnLastAxis(softmax, score_shape.size())) return false;
     chain.push_back(softmax);
     chain.push_back(qk);
     Value raw_q=q, raw_k, raw_v=v;

@@ -21,12 +21,14 @@ struct ConvNDExpandPrologueBase : MMT4DPrologueBase {
                                     int64_t                   mi,
                                     int64_t                   mtile) {
         auto * dispatch = static_cast<SpineConvNDExpandDispatchMMT4D *>(dispatch_raw);
+        // TransposeExpand has already materialized the spatial padding.
         dispatch->im2col_pack_function(
             a_block_ptr.GetRawPtr(), 0,
             { a_block_ptr.Stride(0) * dispatch->input_image_shape[1], a_block_ptr.Stride(0) },
             im2col_a_packed_block_ptr.GetRawPtr(), 0,
             { im2col_a_packed_block_ptr.Stride(0), im2col_a_packed_block_ptr.Stride(1) },
-            dispatch->input_image_shape.data(), dispatch->output_image_shape.data(), mi, mtile, dispatch->pad_buffer);
+            dispatch->input_image_shape.data(), dispatch->output_image_shape.data(), 0, 0, 0, 0, mi, mtile,
+            dispatch->pad_buffer);
     }
 };
 

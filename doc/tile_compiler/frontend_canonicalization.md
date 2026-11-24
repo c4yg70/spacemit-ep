@@ -736,6 +736,8 @@ fourth `attention_mask` input. A second ordered Add instead produces
 `pd_op.swin_attention` with required `attention_mask` and `shift_mask` inputs.
 Q/K geometry is `[B,H,S,Dq]`, V/output `[B,H,S,Dv]`; independent V width is
 preserved. QK may use `transB=true` or a proved `[0,1,3,2]` K transpose.
+Softmax must normalize the last score dimension. Other reduction axes keep the
+source graph unfused.
 After structural fusion, the same pass independently absorbs one eligible
 private Q/K/V scalar Multiply or exact power-of-two Divide into its existing
 scale attribute. The attribute must be omitted or equal to one; the factor

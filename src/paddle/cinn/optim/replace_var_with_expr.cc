@@ -84,11 +84,24 @@ struct ReplaceVarWithExprMutator : public ir::IRMutator<>,
   void VisitStmt(ir::stmt::For stmt) override {
     Expr min = stmt->min();
     ir::IRMutator<>::Visit(&min, &min);
+    stmt->set_min(min);
     Expr extent = stmt->extent();
     ir::IRMutator<>::Visit(&extent, &extent);
+    stmt->set_extent(extent);
     VisitBlock(stmt->body());
-    if (stmt->loop_var()->name == var_->name && expr_.as_var() && visit_all_) {
-      Expr copied = ir::ir_utils::IRCopy(expr_);
+    if (!visit_all_) {
+      return;
+    }
+    const Var& loop_var = stmt->loop_var();
+    if (loop_var->name == var_->name) {
+      if (expr_.as_var()) {
+        stmt->set_loop_var(ir::ir_utils::IRCopy(expr_).as_var_ref());
+      }
+    } else if (loop_var->lower_bound.defined() || loop_var->upper_bound.defined()) {
+      // Copy the declaration before remapping its bounds because statement
+      // IRCopy retains the original For variable.
+      Expr copied = ir::ir_utils::IRCopy(Expr(loop_var));
+      ir::IRMutator<>::Visit(&copied, &copied);
       stmt->set_loop_var(copied.as_var_ref());
     }
   }
@@ -141,12 +154,18 @@ struct ReplaceVarWithExprMutator : public ir::IRMutator<>,
 
   void VisitStmt(ir::stmt::Free stmt) override { return; }
 
-  void VisitStmt(ir::stmt::Evaluate) override { return; }
+  void VisitStmt(ir::stmt::Evaluate stmt) override {
+    Expr value = stmt->value();
+    ir::IRMutator<>::Visit(&value, &value);
+    stmt->set_value(value);
+  }
 
   void Visit(const ir::_Var_* expr, Expr* op) override {
     if (expr->name == var_->name && (do_replace_ || visit_all_)) {
       Expr copied = ir::ir_utils::IRCopy(expr_);
       *op = copied;
+    } else if (visit_all_) {
+      ir::IRMutator<>::Visit(expr, op);
     }
   }
 

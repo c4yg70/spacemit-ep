@@ -5,12 +5,16 @@ every use in generated C++. Row-pointer arrays amplify this expansion. The
 final forward pipeline therefore materializes eligible scalar expressions as
 ordinary local `Let` statements before rendering C++.
 
-`spe::ShareTileScalars` runs once on the composed forward function, after
-`RegionLoweredFuncComposer::ComposeWithMetadata` has remapped worker references
-and inserted instrumentation, and before `AddFunctionWithoutOptim`. No generic
-optimizer runs afterward. The pass synchronizes `body_block` and expression
-`body` and rechecks the existing ordinal/counter contract when it changes the
-function. Initialization is not passed through this transformation: its
+`spe::ShareTileScalars` runs once on the composed forward function, before
+`AddFunctionWithoutOptim`. Before scalar sharing,
+`RegionLoweredFuncComposer::ComposeWithMetadata` remaps worker references in
+each group, including nested arguments of kernel-call `Evaluate` statements.
+It remaps loop endpoints and output-ordinal bounds on declarations and uses
+together so they describe the same range. It then inserts instrumentation.
+No generic optimizer runs after scalar sharing.
+The pass synchronizes `body_block` and expression `body` and rechecks the
+existing ordinal/counter contract when it changes the function. Initialization
+is not passed through this transformation: its
 downstream collector accepts only its existing loop/kernel-call grammar and
 producer ordering. Init-only registry entries are also ineligible.
 

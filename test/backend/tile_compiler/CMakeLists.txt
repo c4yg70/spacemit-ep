@@ -3,7 +3,9 @@
 
 set(TARGET_TILE_COMPILER_TEST_NAME spacemit_ep_test_backend_tile_compiler)
 spine_add_executable(
-  ${TARGET_TILE_COMPILER_TEST_NAME} compiler/tile_compiler_target_test.cc
+  ${TARGET_TILE_COMPILER_TEST_NAME}
+  compiler/tile_compiler_ir_test.cc
+  compiler/tile_compiler_target_test.cc
   compiler/tile_compiler_symbolic_shape_test.cc
   operator/tile_compiler_op_test.cc)
 add_subdirectory(optimizer)

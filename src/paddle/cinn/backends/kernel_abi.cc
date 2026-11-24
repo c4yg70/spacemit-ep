@@ -479,9 +479,10 @@ const KernelAbi kEntries[] = {
     { "spekernel", "spe_cast", SelectCast, Template, 7, 7 },
     { "spekernel", "spe_permute", SelectPermute, Template, 8, 8 },
     { "spekernel", "spe_pack", SelectPack, Template, 9, 9 },
-    // Fused im2col + lhs pack (attr, in_offset, in_stride, out, out_offset,
-    // out_stride, input_shape, output_shape, output_start, output_count, pad).
-    { "spekernel", "spe_im2col_pack_2d", SelectIm2colPack2d, Template, 11, 11 },
+    // Fused im2col + lhs pack (in, in_offset, in_stride, out, out_offset,
+    // out_stride, input_shape, output_shape, pad_left, pad_right, pad_top,
+    // pad_bottom, output_start, output_count, pad_raw).
+    { "spekernel", "spe_im2col_pack_2d", SelectIm2colPack2d, Template, 15, 15 },
     { "spekernel", "spe_binary", SelectBinary, Template, 12, 12 },
     { "spekernel", "spe_unary", SelectUnary, Template, 8, 8 },
     { "spekernel", "spe_reduce_avg_cn", SelectReduceAvgCn, Template, 10, 10 },
