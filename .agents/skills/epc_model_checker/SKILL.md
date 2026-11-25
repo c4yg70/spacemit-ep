@@ -32,7 +32,7 @@ test_case_1/
 - 每组样本放在一级 `test_case_*` 子目录中；输入按模型 IO 顺序从 `input_0.npy`
   连续编号，数量、数据类型、形状匹配模型。不要从模型名的 q/f16 推断输入数据类型。
 - NPY 使用 C order、小端数值类型；支持范围和动态形状规则见
-  `tools/README.md`。已有 TensorProto 数据可按原 dtype/shape
+  `doc/tools/README.md`。已有 TensorProto 数据可按原 dtype/shape
   转为 NPY；不要仅重命名 `.pb`。
 - 参考输出同样按模型 IO 位置编号。记录模型来源/哈希、输入来源、参考后端及版本、
   预处理方式；保留原始参考数据，不能用待测结果覆盖参考来消除失败。
@@ -42,7 +42,7 @@ test_case_1/
 
 构建、安装、K3 部署和设备空闲检查遵循 `.agents/skills/build-verify/SKILL.md`。
 执行前确认 checker、依赖库和 EPC bundle 的架构及版本匹配。精确 CLI 契约以
-`epc_test_runner --help` 和 `tools/README.md` 为准。
+`epc_test_runner --help` 和 `doc/tools/README.md` 为准。
 
 | 模型参数 | 比较参考 |
 | --- | --- |

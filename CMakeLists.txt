@@ -211,8 +211,8 @@ if(SPACEMIT_EP_BUILD_SAMPLES)
 endif()
 
 install(
-  FILES samples/README.md
-        samples/README_CN.md
+  FILES doc/samples/README.md
+        doc/samples/README_CN.md
         samples/onnxruntime_ep_demo.cc
         samples/onnxruntime_ep_demo.py
         samples/onnxruntime_custom_op_demo.cc
@@ -235,7 +235,7 @@ install(FILES samples/CMakeLists.txt DESTINATION ${CMAKE_INSTALL_PREFIX})
 # ── Plugin SDK (demo sources for external plugin development) ──
 install(
   FILES samples/plugin/CMakeLists.txt
-        samples/plugin/PLUGIN.md
+        doc/plugin/PLUGIN.md
         samples/plugin/plugin_main.cc
         samples/plugin/gelu_op.h
         samples/plugin/gelu_op.cc

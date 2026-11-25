@@ -89,7 +89,7 @@ Track 1 registers under both `domain.op_type` and the bare `op_type`
 `spacemit.custom.QuantizedGELU`) resolve whether the lookup is qualified or not.
 ORT additionally needs a schema for custom-domain nodes to pass graph
 validation; the plugin supplies one through `RegisterCustomOps` (see
-`samples/plugin/PLUGIN.md`). Track 2 reuses a built-in (default-domain) type and
+`doc/plugin/PLUGIN.md`). Track 2 reuses a built-in (default-domain) type and
 needs no schema.
 
 ## 7. Performance path

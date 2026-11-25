@@ -1,7 +1,7 @@
 # 整模型 CI 测试
 
-运行与报告流程见 [CI 测试指南](../../doc/ci_test.md)，模型目录、golden 和 case 维护见
-[modelzoo 管理指南](../../doc/modelzoo_management.md)。本文保留配置字段和运行器开发说明。
+运行与报告流程见 [CI 测试指南](../ci_test.md)，模型目录、golden 和 case 维护见
+[modelzoo 管理指南](../modelzoo_management.md)。本文保留配置字段和运行器开发说明。
 
 覆盖 K1/K3 的模型输出正确性与性能，支持 EP 内部多线程和同一 Session
 并发请求。运行器使用 Python 3.12+ 标准库及 OpenSSH `ssh/scp`，不依赖 Titan。
@@ -229,7 +229,7 @@ CI 默认开启 `--cleanup-work-dir`，在正常结束及失败路径清理唯�
 工作根目录为空时也删除它。`after_script` 运行 `common/cleanup.py`，根据持久化的
 `run.json` 兜底清理并恢复报告。清理先停止未结束的进程，NFS 模式分别由板端和主控
 删除各自创建的文件，以适配 root-squash；主控输出目录保留，清理错误进入报告。
-完整的运行条件和中断清理限制见 [CI 测试指南](../../doc/ci_test.md)。
+完整的运行条件和中断清理限制见 [CI 测试指南](../ci_test.md)。
 
 ## 运行器自身测试
 

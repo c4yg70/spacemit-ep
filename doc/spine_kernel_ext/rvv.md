@@ -3,7 +3,7 @@
 On GNU ELF Linux RISC-V builds, SPE archive text has a separate aligned section
 after extension text. The shared 16 KiB virtual-PC period comes from the largest
 supported K1/K3 instruction-cache size/ways; see the runtime packaging contract
-in [INDEX.md](../../../../doc/okf-helper/references/INDEX.md). This does not
+in [INDEX.md](../okf-helper/references/INDEX.md). This does not
 guarantee physical cache coloring or fix extension function addresses.
 
 - `spe_colsum<int8_t,int32_t>` reduces contiguous channel strips across packed
@@ -107,7 +107,7 @@ guarantee physical cache coloring or fix extension function addresses.
   Neither body does vertical row reuse: the geometry is runtime, so a region
   cache would need scratch the ABI does not carry.
 
-See [OKF neural-network kernels](../../../../doc/okf-helper/references/nn.md)
+See [OKF neural-network kernels](../okf-helper/references/nn.md)
 for complete APIs, export sets and layout contracts. The RVV copy, quantized
 average, maximum-reduction and artifact unit tests exercise these exports.
 
@@ -130,7 +130,7 @@ average, maximum-reduction and artifact unit tests exercise these exports.
 
 ## Pointwise 2D families
 
-The eight pointwise 2D families own their migrated rvv arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../../../../doc/okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
+The eight pointwise 2D families own their migrated rvv arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
 
 `spe_cast_2d<int32_t/int64_t, bool>` uses a full-width RVV nonzero comparison
 and stores byte values `0` or `1`. Each row uses its own byte pitch and the final
@@ -209,7 +209,7 @@ Matrix compute uses public FP16 `spe_mmt4d` (16x32x8) or FP32
 Native INT8 uses public `spe_mmt4d_quantize` I8/I8/I32 m16n32k16/NONE with
 per-tap column correction, followed by I32 col2im and one finalize. Public
 16x16 byte feature pack receives a full Kp row filled with input zero point.
-See [the OKF contract](../../../../doc/okf-helper/references/convtranspose.md).
+See [the OKF contract](../okf-helper/references/convtranspose.md).
 
 The floating extension entries use actual dynamic-VL vector data operations at VLEN 256 and 1024;
 there is no scalar data fallback behind an RVV symbol. Horizontal multi-tap
@@ -266,7 +266,7 @@ offsets, pitched rows and vector/table tails against that explicit pipeline.
 `spe_resize1d.cc` reuses the 2D ABI through a singleton H axis.
 `spe_resize3d.cc` adds nearest and trilinear sampling with element pitches,
 global coordinates and explicit input views. FP32/FP16 linear and all three nearest dtypes use RVV; INT8 linear stays scalar.
-The existing 2D ABI is unchanged. See [the full contract](../../../../doc/okf-helper/references/resize.md).
+The existing 2D ABI is unchanged. See [the full contract](../okf-helper/references/resize.md).
 
 RSqrt in `spe_unary_2d` uses FP32 vector square root and reciprocal, including
 widened FP16 inputs and a single final FP16 narrowing. The unrefined seven-bit
@@ -288,7 +288,7 @@ Group accumulates both non-FMA moments in one input pass; Instance retains its
 centered second pass. RMS input casts, Skip FP32 sums,
 Instance centered variance and Group version-specific rounding match the scalar
 contracts. Default dispatch owns Q/DQ; these floating kernels require no scratch
-and have no IME dependency. See the [normalization contract](../../../../doc/okf-helper/references/normalization.md).
+and have no IME dependency. See the [normalization contract](../okf-helper/references/normalization.md).
 
 
 ## Compact-affine spatial normalization
@@ -304,4 +304,4 @@ NHWC Instance vectors independent channels across three spatial sweeps; NCHW
 vectors spatial samples. Group combines all channel blocks in one group's
 statistics. Layout-dependent reduction order may differ from scalar/NC; explicit
 rounding boundaries remain unchanged. No IME dependency is introduced.
-See the [spatial API contract](../../../../doc/okf-helper/references/normalization.md#compact-affine-spatial-entries).
+See the [spatial API contract](../okf-helper/references/normalization.md#compact-affine-spatial-entries).

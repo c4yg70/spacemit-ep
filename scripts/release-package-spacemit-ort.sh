@@ -69,16 +69,19 @@ cp -d "${EP_INSTALL_DIR}"/lib/libonnxruntime_ep_spacemit.so* "${PKG_DIR}/lib/"
 cp -d "${ORT_INSTALL_DIR}"/lib/libonnxruntime*.so* "${PKG_DIR}/lib/"
 cp -r "${EP_ROOT}/samples/." "${PKG_DIR}/samples/"
 mv "${PKG_DIR}/samples/CMakeLists.txt" "${PKG_DIR}/"
+cp "${EP_ROOT}/doc/samples/"{README.md,README_CN.md} "${PKG_DIR}/samples/"
+cp "${EP_ROOT}/doc/plugin/"{README.md,PLUGIN.md} "${PKG_DIR}/samples/plugin/"
 if [[ -d "${EP_INSTALL_DIR}/samples" ]]; then
     cp -r "${EP_INSTALL_DIR}/samples/." "${PKG_DIR}/samples/"
 fi
 if [[ -d "${EP_INSTALL_DIR}/plugin" ]]; then
     cp -r "${EP_INSTALL_DIR}/plugin/." "${PKG_DIR}/plugin/"
 fi
-cp "${EP_ROOT}/samples/plugin/README.md" "${EP_ROOT}/samples/plugin/"demo_*.py "${PKG_DIR}/plugin/"
+cp "${EP_ROOT}/doc/plugin/README.md" "${EP_ROOT}/samples/plugin/"demo_*.py "${PKG_DIR}/plugin/"
 cp "${EP_ROOT}/scripts/"build_samples*.sh "${EP_ROOT}/scripts/build_plugin.sh" \
     "${EP_ROOT}/scripts/run_plugin_demo.sh" "${PKG_DIR}/scripts/"
-cp "${EP_ROOT}/tools/onnx_test_runner/"{README.md,create_onnx_test_runner_cases.py} \
+cp "${EP_ROOT}/doc/tools/onnx_test_runner/README.md" \
+    "${EP_ROOT}/tools/onnx_test_runner/create_onnx_test_runner_cases.py" \
     "${PKG_DIR}/tools/onnx_test_runner/"
 if [[ -n "${TOOLCHAIN_NAME}" ]]; then
     cp "${EP_ROOT}/cmake/${TOOLCHAIN_NAME}" "${PKG_DIR}/scripts/"

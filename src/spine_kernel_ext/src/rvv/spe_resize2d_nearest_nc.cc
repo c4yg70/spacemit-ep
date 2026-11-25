@@ -51,7 +51,7 @@ template <> inline void CopyChannels<int8_t>(const int8_t * src, int8_t * dst, i
 // Per-dtype channel-vector ops for the fan-out. LMUL is m2 everywhere: on
 // the A100 a vector instruction's cost tracks the LMUL, not the active vl,
 // so an m8 load of a 64-channel block pays the full m8 price (~2x slower
-// than m2 — measured, see src/spine_kernel_ext/doc/benchmark.md).
+// than m2 — measured, see doc/spine_kernel_ext/benchmark.md).
 template <typename T> struct FanoutVecOps;
 
 template <> struct FanoutVecOps<float> {

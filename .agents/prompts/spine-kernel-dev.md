@@ -21,7 +21,7 @@ argument-hint: "<扩展内核需求>"
 ## 阶段 2：实现
 委派 `spine-kernel-dev`，任务附带侦察结论与产物路径：按 `kernel-ext-dev` 技能
 （`.agents/skills/kernel-ext-dev/SKILL.md`）的落点与流程实现（scalar 参考实现 → 架构特化 → artifact 注册 →
-CMake → 单测），同步 `doc/okf-helper/` 与 `src/<arch>/README.md`（规则 3）。产物 `<run-dir>/impl.md`。
+CMake → 单测），同步 `doc/okf-helper/` 与 `doc/spine_kernel_ext/<arch>.md`（规则 3）。产物 `<run-dir>/impl.md`。
 复杂：先委派 `spine-kernel-dev` 出设计（几何/ABI/stride 单位/连续性/注册方式），产物 `<run-dir>/design.md`，
 展示给用户确认后再实现。
 

@@ -18,7 +18,7 @@ dispatch 和布局。Default 通过 `SPACEMIT_EP_IMPL_BACKEND=default` 选择。
 常规路径先侦察、再实现和验证。较大的变更按现有流程先确认布局、资源及 ABI 设计。
 验证记录和收尾沿用项目约定。
 [算子工作流](../.agents/prompts/operator-dev.md) · [工作记录](../.agents/shared/run.md) ·
-[贡献指南](../CONTRIBUTING.md)
+[贡献指南](CONTRIBUTING.md)
 
 ## 1. 定义
 
@@ -277,7 +277,7 @@ PIR 算子定义。共享前端、内核 ABI 或编译策略变化同时更新�
 | 共享前端或 TileCompiler | 在 TileCompiler 的 `optimizer/` 从源图验证共享 Pass 的形状、匹配条件和产物，需要时选对应的 lowering 或模型用例。 |
 | 内核实现 | 选择对应的 scalar 或目标 ISA 测试，用 dtype、尾部、对齐和工作区相关组合覆盖本次内核变化。 |
 
-[测试目录与目标](../test/README.md) ·
+[测试目录与目标](testing/README.md) ·
 [Default 测试工具](../test/backend/default/operator/operator_test_utils.h) ·
 [共享 Pass 用例](../test/backend/tile_compiler/optimizer/)
 
@@ -337,7 +337,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 确认设备负载满足项目验证要求。模型的精度结果记录 case、参考输出、容差和实际后端。
 先看具体失败位置和分区，可通过子图 dump、profile 以及测试 helper 的 dispatch 名定位路径。
 [构建和板端验证](../.agents/skills/build-verify/SKILL.md) ·
-[ONNX runner 参数](../tools/onnx_test_runner/README.md) ·
+[ONNX runner 参数](tools/onnx_test_runner/README.md) ·
 [调试参数](configuration_reference.md#调试与-profile)
 
 ### 常见失败从哪里查
@@ -351,4 +351,4 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 | 多 worker 或带 pitch 才失败 | 检查逻辑坐标到字节地址的映射、输出划分、尾部读写、scratch 对齐和所有 worker 的同步顺序。 |
 
 按项目规则提交验证通过的改动。交付时列出支持范围、主要注册点、运行过的命令和仍待验证的组合。
-[贡献指南](../CONTRIBUTING.md) · [工作流收尾](../.agents/prompts/operator-dev.md)
+[贡献指南](CONTRIBUTING.md) · [工作流收尾](../.agents/prompts/operator-dev.md)

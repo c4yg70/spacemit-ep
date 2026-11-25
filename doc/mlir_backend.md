@@ -28,7 +28,7 @@ returning. Its allocation handle points to `SpineMlirRuntimeResources`, whose
 their existing signatures. ID-based frees remain deferred until module unload.
 The module is unloaded before its runtime allocations are released.
 
-Build this directory only with `SPACEMIT_EP_BUILD_WITH_MLIR=ON`. It requires the
+The `src/backend/mlir/` backend requires `SPACEMIT_EP_BUILD_WITH_MLIR=ON`. It requires the
 `thirdparty/spine-mlir` source and a matching LLVM/MLIR SDK selected through
 `SPINE_MLIR_LLVM_DIR`; external spine-mlir builds can use the existing
 `SPINE_MLIR_EXTERNAL_BUILD` option. The target remains `spine_mlir_impl` and

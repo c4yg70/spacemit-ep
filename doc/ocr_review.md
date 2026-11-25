@@ -1,7 +1,7 @@
 # OCR 审查规则
 
-项目规则保存在 [rule.json](rule.json)，以 [AGENTS.md](../AGENTS.md) 和
-[CONTRIBUTING.md](../CONTRIBUTING.md) 为准。所有审查意见使用中文。
+项目规则保存在 [rule.json](../.opencodereview/rule.json)，以 [AGENTS.md](../AGENTS.md) 和
+[CONTRIBUTING.md](CONTRIBUTING.md) 为准。所有审查意见使用中文。
 
 ## 匹配顺序
 
@@ -22,7 +22,7 @@ OCR 对每个文件只采用首个匹配的项目规则，不会累加后续匹�
 内置建议仍须结合项目的 ABI、上游约定和架构实现判断。
 
 内核专项依据见 [kernel-ext-dev](../.agents/skills/kernel-ext-dev/SKILL.md)、
-[OKF 索引](../doc/okf-helper/references/INDEX.md) 和
+[OKF 索引](okf-helper/references/INDEX.md) 和
 [构建与验证流程](../.agents/skills/build-verify/SKILL.md)。按实际变更应用检查，
 不为纯格式或文档修改要求无关运行测试。
 
@@ -46,17 +46,17 @@ OCR 对每个文件只采用首个匹配的项目规则，不会累加后续匹�
 
 操作步骤须说明工作目录、工具与版本、架构与依赖前提、变量定义、资源准备和输出位置，
 使读者更换机器或账号后仍能按相同步骤执行。
-内核和 Paddle 目录内的文档也优先命中文档规则；其中内核文档仍须核对接口、注册和 OKF 契约。
+扩展内核和 Paddle 文档优先命中文档规则。审查扩展内核文档时还须核对接口、注册和 OKF 契约。
 
 ## 修改后检查
 
 在仓库根目录执行 `ocr rules check <repo-relative-path>` 查看最终命中的规则。
-至少检查五层各一个文件，并检查模块目录内的文档，确认专项要求、中文输出及适用的注释约定同时生效。
+至少检查五层各一个文件，并检查扩展内核文档，确认专项要求、中文输出及适用的注释约定同时生效。
 例如：
 
 ```bash
-ocr rules check CONTRIBUTING.md
-ocr rules check src/spine_kernel_ext/src/ime2/README.md
+ocr rules check doc/CONTRIBUTING.md
+ocr rules check doc/spine_kernel_ext/ime2.md
 ocr rules check src/spine_kernel_ext/src/ime2/spe_kernel_ext_mv.cc
 ocr rules check src/paddle/CMakeLists.txt
 ocr rules check src/utils/utils.h
@@ -67,5 +67,5 @@ ocr rules check CMakeLists.txt
 
 ```bash
 python3 -m json.tool .opencodereview/rule.json > /dev/null
-pre-commit run --files .opencodereview/rule.json .opencodereview/README.md
+pre-commit run --files .opencodereview/rule.json doc/ocr_review.md
 ```

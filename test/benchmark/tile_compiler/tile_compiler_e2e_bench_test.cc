@@ -379,7 +379,7 @@ void RunBenchmarkPrecision(const BenchCase & bench, ModelPrecision precision) {
     std::vector<float> composite_reference;
     if (validate && bench.composite_oracle && precision == ModelPrecision::kQdqInt8) {
         // This is the unfused integer baseline, not a promoted-SE correctness
-        // gate. See the target's migration note above and test/README.md.
+        // gate. See the target's migration note above and doc/testing/README.md.
         auto         graph  = bench.build(precision);
         const auto * input  = graph->GetGraphInputs().front();
         composite_reference = test_helpers::ReferenceEfficientNetQdq(

@@ -11,7 +11,7 @@ Native RISC-V compilation also executes a warm-up run before publishing.
 Compilation success alone does not verify device numerical correctness; compare
 runner outputs with an independent reference for each model being validated.
 For real-input end-to-end validation, use
-[`epc_imagenet_test` and `epc_test_runner`](../../tools/README.md).
+[`epc_imagenet_test` and `epc_test_runner`](../tools/README.md).
 The checker consumes NPY case directories and compares EPC execution with ONNX
 execution or optional reference outputs. ONNX uses CPU by default and enables
 SpaceMIT EP with `--spacemit`. ImageNet evaluates one EPC or ONNX model per run.

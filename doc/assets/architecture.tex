@@ -1,0 +1,119 @@
+% Compile with XeLaTeX and export the single page as an outlined SVG.
+% Fonts: DejaVu Sans, DejaVu Sans Mono, and Noto Sans CJK SC.
+\documentclass[tikz,border=0pt]{standalone}
+\usepackage{xeCJK}
+\usetikzlibrary{arrows.meta}
+\setmainfont{DejaVu Sans}
+\setCJKmainfont{Noto Sans CJK SC}
+\newfontfamily\codeface{DejaVu Sans Mono}
+
+\definecolor{Ink}{HTML}{253441}
+\definecolor{Line}{HTML}{596573}
+\definecolor{Muted}{HTML}{647382}
+\definecolor{IRBlue}{HTML}{2888A9}
+\definecolor{CodeBlue}{HTML}{4178A4}
+\definecolor{Compile}{HTML}{8266A0}
+\definecolor{Runtime}{HTML}{348773}
+\definecolor{Bundle}{HTML}{A16A32}
+
+% Coloured hatching identifies concrete components within neutral subsystem frames.
+% Arguments: colour, top-left coordinate, width, height, label.
+\newcommand{\component}[5]{%
+  \begin{scope}[shift={#2}]
+    \begin{scope}
+      \clip (0,0) rectangle (#3,#4);
+      \fill[#1!4!white] (0,0) rectangle (#3,#4);
+      \pgfmathtruncatemacro{\hatchcount}{ceil((#3+#4)/0.095)}
+      \foreach \i in {0,...,\hatchcount} {
+        \draw[#1!47!white,line width=.22pt]
+          ({\i*0.095-#4},#4) -- ({\i*0.095-#4*.46},0);
+      }
+    \end{scope}
+    \draw[#1,line width=.56pt] (0,0) rectangle (#3,#4);
+    \node[module label] at ({#3/2},{#4/2}) {#5};
+  \end{scope}}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm,y=-1cm,inner sep=0pt,outer sep=0pt,text=Ink,
+  title/.style={anchor=west,font=\fontsize{12}{15}\selectfont},
+  module label/.style={font=\fontsize{10.5}{13}\selectfont},
+  detail/.style={font=\fontsize{9.2}{12}\selectfont,text=Muted},
+  frame/.style={draw=Line,line width=.48pt},
+  wire/.style={draw=Line,line width=.62pt},
+  flow/.style={wire,-{Straight Barb[length=1.9mm,width=1.5mm]}},
+]
+  \fill[white] (0,0) rectangle (18,10.63);
+
+  % Input adapters and the shared frontend representation.
+  \node[title] at (.48,.52) {前端适配};
+  \draw[frame] (.48,.91) rectangle (4.35,1.67);
+  \node[module label] at (2.415,1.29) {ONNX Runtime EP};
+  \draw[frame,dashed] (.48,2.06) rectangle (4.35,2.82);
+  \node[detail] at (2.415,2.44) {其他前端（扩展）};
+
+  \node[title] at (6.12,.52) {共享 IR};
+  \draw[frame] (6.12,.91) rectangle (17.52,3.06);
+  \component{IRBlue}{(6.56,1.19)}{3.82}{.62}{\codeface SpineGraph}
+  \component{IRBlue}{(12.92,1.19)}{4.16}{.62}{\codeface PIR}
+  \draw[flow] (4.36,1.30) -- (6.10,1.50);
+  \draw[flow,dashed] (4.36,2.44) -- (6.10,2.13);
+  \draw[flow] (10.63,1.50) -- (12.66,1.50);
+
+  % A branched graph and an operation chain illustrate the two representations.
+  \draw[wire] (7.00,2.45) -- (8.32,2.09) -- (9.90,2.45)
+              (7.00,2.45) -- (8.32,2.77) -- (9.90,2.45);
+  \foreach \pt in {(7.00,2.45),(8.32,2.09),(8.32,2.77),(9.90,2.45)}
+    \draw[IRBlue,fill=white,line width=.65pt] \pt circle (2.05pt);
+  \foreach \x in {13.37,14.69,16.01}
+    \draw[IRBlue,fill=IRBlue!7!white,line width=.6pt] (\x,2.24) rectangle ++(.58,.38);
+  \draw[flow] (13.96,2.43) -- (14.66,2.43);
+  \draw[flow] (15.28,2.43) -- (15.98,2.43);
+
+  % Both backends consume specialized PIR. Only the AOT branch exports a bundle.
+  \node[title] at (.48,4.07) {Default Eager};
+  \draw[frame] (.48,4.43) rectangle (8.44,5.97);
+  \component{CodeBlue}{(.83,4.85)}{3.43}{.70}{Default 执行器}
+  \component{CodeBlue}{(5.47,4.85)}{2.62}{.70}{算子派发}
+  \draw[flow] (4.30,5.20) -- (5.40,5.20);
+
+  \node[title] at (9.28,4.07) {EPC AOT};
+  \draw[frame] (9.28,4.43) rectangle (17.52,5.97);
+  \component{Compile}{(9.64,4.85)}{3.52}{.70}{\codeface TileCompiler}
+  \draw[flow] (13.20,5.20) -- (14.23,5.20);
+  \draw[Bundle,fill=Bundle!5!white,line width=.60pt]
+    (14.30,4.78) -- (16.79,4.78) -- (17.15,5.11) --
+    (17.15,5.62) -- (14.30,5.62) -- cycle;
+  \draw[Bundle,line width=.45pt] (16.79,4.78) -- (16.79,5.11) -- (17.15,5.11);
+  \node[module label] at (15.67,5.22) {EPC bundle};
+  \draw[wire] (15.00,3.07) -- (15.00,3.54) -- (12.40,3.54);
+  \draw[flow] (12.40,3.54) -- (3.68,3.54) -- (3.68,4.82);
+  \draw[flow] (12.40,3.54) -- (12.40,4.82);
+  \fill[Line] (12.40,3.54) circle (1.05pt);
+
+  % Device boundary: the independent runtime loads the compiled artifact.
+  \node[title] at (.48,6.65) {设备运行时};
+  \draw[frame] (.48,7.01) rectangle (17.52,9.35);
+  \draw[flow] (6.78,5.57) -- (6.78,8.37);
+  \draw[flow] (15.67,5.64) -- (15.67,7.24);
+  \node[detail,anchor=east] at (15.47,6.57) {部署};
+  \component{Runtime}{(12.25,7.26)}{4.89}{.63}{独立 EPC 运行时}
+  \draw[flow] (15.67,7.91) -- (15.67,8.37);
+
+  \draw[Runtime,line width=.62pt] (.86,8.39) rectangle (17.14,9.08);
+  \node[module label,anchor=west] at (1.13,8.735) {共享 Core};
+  \component{Runtime}{(7.53,8.48)}{3.40}{.51}{\codeface SpeRT}
+  \component{Runtime}{(11.21,8.48)}{5.59}{.51}{优化内核}
+
+  \draw[flow] (9.00,9.10) -- (9.00,9.80);
+  \begin{scope}[shift={(7.02,10.05)},draw=Ink,line width=.64pt]
+    \draw (-.19,-.19) rectangle (.19,.19);
+    \fill[Ink] (-.10,-.10) rectangle (.10,.10);
+    \foreach \pin in {-.12,0,.12} {
+      \draw (\pin,-.19) -- (\pin,-.25) (\pin,.19) -- (\pin,.25);
+      \draw (-.19,\pin) -- (-.25,\pin) (.19,\pin) -- (.25,\pin);
+    }
+  \end{scope}
+  \node[module label,anchor=west] at (7.53,10.05) {SpacemiT RISC-V · K1 / K3};
+\end{tikzpicture}
+\end{document}

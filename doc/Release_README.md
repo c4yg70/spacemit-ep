@@ -24,7 +24,8 @@
 
 ## 在目标板运行
 
-以下命令从解压后的发布包根目录执行。若 SpeRT 不在系统库目录，先将 `SPERT_LIB_DIR` 指向它的库目录。
+以下命令从解压后的发布包根目录执行。将 `MODEL_PATH` 设为 ONNX 模型路径。
+若使用独立部署的 SpeRT，将 `SPERT_LIB_DIR` 指向它的库目录。
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/lib${SPERT_LIB_DIR:+:$SPERT_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -84,7 +85,7 @@ python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL_PATH" \
 `-I` 仅推理并在用例内保存 `actual_output_N.npy`。也可以用 `--output_dir DIR`
 把结果保存到指定目录。更多参数见 `-h`。
 
-## onnxruntime_perf_test + EP
+## ONNX Runtime 性能测试
 
 工具通过标准 plugin 参数注册 EP，不使用旧的内置 provider 入口。先枚举设备：
 
@@ -224,7 +225,8 @@ bash scripts/build_plugin.sh
 perf 工具对应参数为 `--plugin_ep_options "SPACEMIT_EP_PLUGIN_LIB|共享库路径"` 和 `-R 共享库路径`。
 仅覆盖内置算子 dispatch 时不需要额外注册 schema。
 
-更多说明见包内 `plugin/README.md`、`plugin/PLUGIN.md` 和 `plugin/CMakeLists.txt`。
+更多说明见[插件快速上手](plugin/README.md)和[插件开发指南](plugin/PLUGIN.md)。
+示例构建配置位于包内的 `plugin/CMakeLists.txt`。
 
 ### TileCompiler compiler kit
 

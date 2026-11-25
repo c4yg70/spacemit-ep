@@ -34,7 +34,7 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 | `spacemit_spekernel_ext*_perf_test` | `test/benchmark/spine_kernel_ext/`：RVV/IME kernel 时延 |
 
 - 二进制在 build 根下对应的源码相对路径，例如 `test/backend/default/spacemit_ep_test_backend_default`。
-- 用 `--gtest_filter='<selection>'` 只运行相关用例；分类、CTest 名称和构建示例见 `test/README.md`。
+- 用 `--gtest_filter='<selection>'` 只运行相关用例；分类、CTest 名称和构建示例见 `doc/testing/README.md`。
 - CTest 的 TileCompiler 组只跑原先启用的 compiler / optimizer 覆盖；算子 lowering 用 `--gtest_filter` 单独选。
 - 汇总结果：`--gtest_output=json:<dir>/<name>.json`，再运行
   `python3 scripts/check_gtest_results.py <dir>`（退出码 0 = 全通过，可发现 crash 造成的缺失 JSON）。
@@ -152,7 +152,7 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
   工具链接 EPC runtime、ORT 和 EP；`--spacemit` 需要部署 EP 动态库。
   无 JSON/NPY 第三方工具库依赖；安装到 `${CMAKE_INSTALL_BINDIR}`
   （默认 `bin/`），当前 release 打包脚本不复制这两个工具。
-  数据协议、退出码与 CLI 见 `tools/README.md`。
+  数据协议、退出码与 CLI 见 `doc/tools/README.md`。
   FP32、FP16、INT8 的比较口径和工具限制见 [EPC checker](../epc_model_checker/SKILL.md)。
   无参考输出只表示推理成功，不能声称数值验证通过。
 - qemu 下的耗时与峰值内存是模拟器的数（单次推理秒级，比板端高三个数量级），只能同配置两次运行之间

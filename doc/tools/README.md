@@ -1,8 +1,8 @@
 # EPC tools
 
-This directory contains the EPC compiler and model validation tools. Keep CLI,
-dataset and exit-status contracts here; model measurements belong in
-[the model catalog](../doc/tile_compiler/model_benchmark.md).
+This guide covers the EPC compiler and model validation tools under `tools/`, including their
+CLI, dataset and exit-status contracts. Model measurements are recorded in
+[the model catalog](../tile_compiler/model_benchmark.md).
 
 ## Compiler
 
@@ -14,7 +14,7 @@ build-tree executable: `<build-dir>/tools/epc_cli/epc_cli`; installed executable
 epc_cli --model "$MODEL" --output "$BUNDLE" --threads 4 --ccpkg-dir "$CCPKG"
 ```
 
-See [the runtime contract](../doc/tile_compiler/spine_epc_runtime.md) for compiler
+See [the runtime contract](../tile_compiler/spine_epc_runtime.md) for compiler
 options, bundle ownership, deployment and concurrency. The compiler interface is
 private to this executable. Use each tool's `--help` for the current option list.
 
@@ -79,7 +79,7 @@ shapes must match the bundle exactly. Saved outputs preserve dtype and shape.
 
 ## EPC test runner
 
-The [modelzoo layout](../doc/modelzoo_management.md) is shared by both runners.
+The [modelzoo layout](../modelzoo_management.md) is shared by both runners.
 `epc_test_runner` takes model paths and the case directory independently.
 For a modelzoo dtype directory, use it as `--dataset`, pass its ONNX file
 as `--onnx_model`, and pass a sibling `epc_model_k3_t1` or
@@ -89,8 +89,8 @@ the `test_case_N` directories. Historical `case_N` names are also accepted.
 The runner loads first-level cases in lexicographic order. Input indices are
 contiguous from zero and follow model input order. Reference output files are
 optional and numbered by model output index. Empty datasets and cases without
-inputs are errors. See the [EPC runner skill](../.agents/skills/epc_model_checker/SKILL.md)
-for case provenance and the [model catalog](../doc/tile_compiler/model_benchmark.md)
+inputs are errors. See the [EPC runner skill](../../.agents/skills/epc_model_checker/SKILL.md)
+for case provenance and the [model catalog](../tile_compiler/model_benchmark.md)
 for bundle and dataset identities.
 
 ```bash

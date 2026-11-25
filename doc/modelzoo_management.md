@@ -52,8 +52,8 @@ modelzoo/
 `output_N.npy` 可选。两个运行器都可执行只有输入的用例，CI 精度配置仍要求有完整参考输出。
 EPC bundle 与 ONNX、用例共享精度目录，`epc_model_<target>_t<threads>` 标明设备和固定线程数。
 `onnx_test_runner` 从模型所在精度目录发现用例，`epc_test_runner` 的 `--dataset`
-和模型参数可以分别指向任意路径。工具用法见 [ONNX runner](../tools/onnx_test_runner/README.md)
-和 [EPC runner](../tools/README.md#epc-test-runner)。
+和模型参数可以分别指向任意路径。工具用法见 [ONNX runner](tools/onnx_test_runner/README.md)
+和 [EPC runner](tools/README.md#epc-test-runner)。
 
 只维护实际存在的精度版本。缺少 FP16/INT8 时不要创建虚假的模型路径。`.b2`、`.b4` 等特殊批大小文件
 保留在模型族根目录，不移入标准精度目录，也不会自动注册成 CI 用例。
