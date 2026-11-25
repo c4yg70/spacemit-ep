@@ -6,10 +6,14 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "paddle/common/ddim.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
@@ -80,31 +84,45 @@ inline ::pir::DenseTensorType MakeTensorType(::pir::IrContext *           ctx,
     return ::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(dims));
 }
 
-/// Read an int64 array attribute as std::vector<int64_t>; empty if absent.
-inline std::vector<int64_t> IntArrayAttr(::pir::Operation * op, const std::string & key) {
-    auto attr = op->attribute(key);
-    if (!attr) {
-        return {};
-    }
-    auto arr = attr.dyn_cast<::pir::ArrayAttribute>();
+/// Imported and builder-created PIR can use different widths for the same integer.
+inline std::optional<int64_t> ReadIntegerAttr(::pir::Attribute attr) {
+    if (auto value = attr.dyn_cast<::pir::Int64Attribute>()) return value.data();
+    if (auto value = attr.dyn_cast<::pir::Int32Attribute>()) return value.data();
+    return std::nullopt;
+}
+
+inline std::optional<std::vector<int64_t>> ReadIntegerArrayAttr(::pir::Attribute attr) {
+    if (auto values = attr.dyn_cast<::paddle::dialect::IntArrayAttribute>()) return values.data().GetData();
+    const auto arr = attr.dyn_cast<::pir::ArrayAttribute>();
     if (!arr) {
-        return {};
+        return std::nullopt;
     }
     std::vector<int64_t> out;
     out.reserve(arr.size());
     for (size_t i = 0; i < arr.size(); ++i) {
-        out.push_back(arr.at(i).dyn_cast<::pir::Int64Attribute>().data());
+        const auto value = ReadIntegerAttr(arr.at(i));
+        if (!value) return std::nullopt;
+        out.push_back(*value);
     }
     return out;
 }
 
-/// Read an int64 scalar attribute; returns `default_value` when absent.
+/// Read an integer array; an absent attribute returns an empty vector.
+inline std::vector<int64_t> IntArrayAttr(::pir::Operation * op, const std::string & key) {
+    const auto attr = op->attribute(key);
+    if (!attr) return {};
+    if (auto values = ReadIntegerArrayAttr(attr)) return std::move(*values);
+    throw std::invalid_argument(op->name() + " attribute " + key + " must be an integer array");
+}
+
+/// Read an integer scalar attribute; returns `default_value` only when absent.
 inline int64_t IntAttr(::pir::Operation * op, const std::string & key, int64_t default_value = 0) {
-    auto attr = op->attribute(key);
+    const auto attr = op->attribute(key);
     if (!attr) {
         return default_value;
     }
-    return attr.dyn_cast<::pir::Int64Attribute>().data();
+    if (const auto value = ReadIntegerAttr(attr)) return *value;
+    throw std::invalid_argument(op->name() + " attribute " + key + " must be an integer");
 }
 
 }  // namespace pir

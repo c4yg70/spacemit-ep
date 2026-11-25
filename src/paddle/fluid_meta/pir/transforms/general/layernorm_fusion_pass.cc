@@ -46,21 +46,34 @@ bool IsScalarConstant(::pir::Value value, double expected, const QuantizationCon
 std::optional<std::vector<int64_t>> ReductionAxes(::pir::Operation * op,
                                                   const std::vector<int64_t> & input_dims) {
     if (input_dims.empty()) return std::nullopt;
-    auto axes = IntArrayAttr(op, "axes");
-    if (axes.empty()) axes = IntArrayAttr(op, "axis");
-    if (axes.empty() || IntAttr(op, "keepdims", 1) == 0) return std::nullopt;
-    if (const auto keepdim = op->attribute("keepdim").dyn_cast<::pir::BoolAttribute>(); keepdim && !keepdim.data())
-        return std::nullopt;
+    const auto axes_attr = op->attribute("axes");
+    const auto axis_attr = op->attribute("axis");
+    const auto legacy_axes = ReadIntegerArrayAttr(axes_attr);
+    auto axes = ReadIntegerArrayAttr(axis_attr);
+    if ((axes_attr && !legacy_axes) || (axis_attr && !axes)) return std::nullopt;
+    if (legacy_axes && !legacy_axes->empty()) {
+        if (axes && *axes != *legacy_axes) return std::nullopt;
+        axes = legacy_axes;
+    }
+    if (!axes || axes->empty()) return std::nullopt;
+    if (const auto keepdims = op->attribute("keepdims")) {
+        const auto value = ReadIntegerAttr(keepdims);
+        if (!value || *value == 0) return std::nullopt;
+    }
+    if (const auto keepdim = op->attribute("keepdim")) {
+        const auto flag = keepdim.dyn_cast<::pir::BoolAttribute>();
+        if (flag ? !flag.data() : ReadIntegerAttr(keepdim) != 1) return std::nullopt;
+    }
     const auto rank = static_cast<int64_t>(input_dims.size());
-    for (auto & axis : axes) {
+    for (auto & axis : *axes) {
         if (axis < -rank || axis >= rank) return std::nullopt;
         if (axis < 0) axis += rank;
     }
-    std::sort(axes.begin(), axes.end());
-    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end()) return std::nullopt;
-    if (axes.size() > 1) {
-        if (axes.back() != rank - 1 || axes.size() != static_cast<size_t>(rank - axes.front())) return std::nullopt;
-        for (size_t i = 1; i < axes.size(); ++i) if (axes[i] != axes[i-1] + 1) return std::nullopt;
+    std::sort(axes->begin(), axes->end());
+    if (std::adjacent_find(axes->begin(), axes->end()) != axes->end()) return std::nullopt;
+    if (axes->size() > 1) {
+        if (axes->back() != rank - 1 || axes->size() != static_cast<size_t>(rank - axes->front())) return std::nullopt;
+        for (size_t i = 1; i < axes->size(); ++i) if ((*axes)[i] != (*axes)[i-1] + 1) return std::nullopt;
     }
     return axes;
 }
@@ -180,11 +193,12 @@ bool TryFuseLayerNorm(::pir::Operation *          candidate,
     std::vector<int64_t>    view_perm;
     if (centred.use_count() != 2) {
         auto * candidate_view = SoleConsumer(centred);
-        auto   perm = candidate_view == nullptr ? std::vector<int64_t>{} : IntArrayAttr(candidate_view, "perm");
-        if (IsNamed(candidate_view, "pd_op.transpose") && perm.size() == input_dims.size() &&
-            std::all_of(norm_axes->begin(), norm_axes->end(), [&](int64_t axis) { return perm[axis] == axis; })) {
+        auto perm = IsNamed(candidate_view, "pd_op.transpose") ?
+            ReadIntegerArrayAttr(candidate_view->attribute("perm")) : std::nullopt;
+        if (perm && perm->size() == input_dims.size() &&
+            std::all_of(norm_axes->begin(), norm_axes->end(), [&](int64_t axis) { return (*perm)[axis] == axis; })) {
             view      = candidate_view;
-            view_perm = std::move(perm);
+            view_perm = std::move(*perm);
             pivot     = view->result(0);
         }
     }

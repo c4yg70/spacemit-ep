@@ -322,9 +322,26 @@ InnerTileNC DecideInnerTileDepthwise(const TargetCapabilities & caps, pir::Opera
     PADDLE_ENFORCE_EQ(dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Float16Type>() || dtype.isa<::pir::Int8Type>(),
                       true, ::common::errors::InvalidArgument("unsupported depthwise input dtype"));
     PADDLE_ENFORCE_GT(channels, 0, ::common::errors::InvalidArgument("depthwise channels must be positive"));
-    // Midpoint between the supported channel blocks bounds padding overhead.
-    constexpr int64_t small_nb = 32, large_nb = 64;
-    tile.nb = channels <= (small_nb + large_nb) / 2 ? small_nb : large_nb;
+    if (!caps.HasRvv()) {
+        tile.nb = channels <= 48 ? 32 : 64;
+        return tile;
+    }
+
+    const int    element_bits = dtype.isa<::pir::Float32Type>() ? 32 : dtype.isa<::pir::Float16Type>() ? 16 : 8;
+    const auto   capacity     = backends::DepthwiseLmul2Capacity(caps.VlenBits(), element_bits);
+    const auto & blocks       = backends::kDepthwiseChannelBlocks;
+    PADDLE_ENFORCE_GE(capacity, blocks.front(),
+                      ::common::errors::InvalidArgument("target LMUL=2 cannot fit the minimum depthwise NB"));
+
+    // Move up a tier only after passing the midpoint to the next legal block.
+    tile.nb = blocks.front();
+    for (size_t i = 1; i < blocks.size(); ++i) {
+        const auto block = blocks[i];
+        if (block > capacity || channels <= (tile.nb + block) / 2) {
+            break;
+        }
+        tile.nb = block;
+    }
     return tile;
 }
 

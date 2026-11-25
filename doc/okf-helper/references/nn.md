@@ -581,13 +581,12 @@ union-column loads across eight adjacent outputs with f16mf2 loads and f32m1
 accumulators. Channel strip-mining keeps the eighteen live vector groups within
 the register budget at any VLEN. Each output retains ordered FP32 tap addition,
 FP32 division and a single FP16 output conversion; edge divisors are unchanged.
-Floating DW exports NB32 and NB64 for fp32/fp16 with ADD_BIAS_MINMAXCLIP
-for 3x3/s1,s2, 5x5/s1,s2, 7x7/s1 and 3x3/s1/d2. Vector capacity is checked against
-live `cin`, not a fixed block size: f32 m1/m2/m4 accumulation handles 8/4/2
-adjacent outputs, with f16 using widening mf2/m1/m2 inputs respectively.
-When none covers the full block, the checked path strip-mines the channels.
-The tile compiler selects NB32 through 48 logical channels and NB64 above it;
-packed tap pitch remains NB even when `cin` is a tail.
+Floating DW exports NB16/32/64/128 for FP32/FP16 with ADD_BIAS_MINMAXCLIP
+for 3x3/s1,s2, 5x5/s1,s2, 7x7/s1 and 3x3/s1/d2. The RVV selector and kernel
+reject a packed NB above `min(128, 2 * VLEN_bits / element_bits)`. Within a
+valid NB, live `cin` selects FP32 m1/m2 for 8/4 adjacent outputs, or FP16
+mf2/m1/m2 with widening FP32 accumulation for 8/4/2 outputs. Packed tap
+pitch remains NB for channel tails.
 
 For signed DW REQUANT, see [quantized depthwise](#dense-depthwise-and-matrix-vector-requantization).
 MaxPool classifies each output row and runs the existing paired interior loop
@@ -1505,7 +1504,7 @@ contract is [Default inplace ConvAdd](../../tile_compiler/qdq_representation.md#
   in-place-add HP epilogues. The host scalar path multiplies and adds the half
   parameters in F32; native RISC-V half scalar and IME2 round the scaled
   accumulator and bias addition to half before integer conversion.
-- Extension scalar and RVV depthwise provide i8 REQUANT for NB32/NB64, 3x3/s1,s2,
+- Extension scalar and RVV depthwise provide i8 REQUANT for NB16/32/64/128, 3x3/s1,s2,
   5x5/s1,s2, 7x7/s1 and 3x3/s1/d2. Its packed weight is `[KH,KW,NB]` for one channel
   block; `0 < cin <= NB`. Invalid image taps use the supplied per-channel i8
   feature-zero-point pad vector; null pad contributes literal integer zero.
@@ -1514,11 +1513,10 @@ contract is [Default inplace ConvAdd](../../tile_compiler/qdq_representation.md#
   interiors share union input columns and packed weights across four adjacent
   outputs. Inputs and weights sign-extend to i16 before widening multiply-add
   into exact i32 accumulators. Checked output pairs and a single odd tail retain
-  padding semantics. A live block covered by i32m1 capacity uses
-  i8mf4/i16mf2/i32m1; larger live blocks use i8mf2/i16m1/i32m2, independent of
-  NB32/NB64. Four m2 sums bound accumulator pressure at eight vector registers.
-  Strip-mining keeps the packed NB weight pitch independent of live channels
-  and vector length.
+  padding semantics. RVV rejects packed NB above `min(128, 2 * VLEN_bits / 8)`.
+  A live block covered by i32m1 uses i8mf4/i16mf2/i32m1; larger live blocks
+  use i8mf2/i16m1/i32m2. Four m2 sums use eight vector registers. The channel
+  loop keeps the packed NB weight pitch when it splits work across vectors.
   Arbitrary colsum values near the i32 limits use scalar i64 fallback, keeping
   the existing accumulator range. The requantizing epilogue uses f32 FMA as
   in the scalar RISC-V build, nearest-even rounding before output zp, and
@@ -1690,8 +1688,8 @@ MMT4D. This path passes zero for `pad_left`, `pad_right`, `pad_top`, and
 The weights require symmetric zero points. Shared prerun weight preparation
 uses `spe_conv2d_expand_mmt4d_pack_weight` on the common core, with K1 NB16/KB8
 or K3 NB32/KB16. The width alignment is KB/4: narrow 3x4, 6x6 and 7x8 fused
-packs exist in scalar, with runtime-vector-length RVV available for 3x4 and
-the existing VLEN256 RVV instance for 7x8; wide 3x4, 6x8 and 7x8 have
+packs exist in scalar. The 3x4 and 6x6 RVV versions use the runtime
+vector length, and the 7x8 RVV instance uses VLEN256. Wide 3x4, 6x8 and 7x8 have
 IME2 instances. A K1 INT8 matrix keeps m8n16k8 and never substitutes m16n32k16
 to obtain a scalar fallback. Its ordinary DEQUANT supports FP16/FP32 output;
 ConvExpand still admits integer-output artifacts only.
@@ -1714,10 +1712,11 @@ the output width and is not a valid capacity model.
 
 ### Public narrow fused im2col-pack
 
-`spekernel::rvv::spe_im2col_pack_2d<1,1,8,8,3,4,2,2,1,1>` implements the
-same public signature and `[MC,KC,8,8]` layout as its scalar reference. The
-public getter and `SelectSpeIm2colPack2dNs` select it for RVV independently of
-vector length. The outer C++ wrapper handles geometry and boundaries; an inline
+`spekernel::rvv::spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` implements the
+same public signature and `[MC,KC,8,8]` layout as its scalar reference for
+`KH, KW = (3,4)` or `(6,6)`. The public getter and `SelectSpeIm2colPack2dNs`
+select both instances for RVV independently of vector length. The outer
+C++ wrappers handle geometry and boundaries. An inline
 assembly inner kernel in `asm/spe_im2col_pack_inner_kernel.h` strip-mines its
 byte spans using the actual VL. For an already padded NHWC activation, commonly
 C4, pass zero for all four spatial padding arguments. The public ABI places
@@ -1726,13 +1725,14 @@ before `output_start`. Offsets and strides are bytes:
 input strides give physical row and pixel pitches; `out_stride[0]` gives the
 MC pitch. The shared scalar/RVV layout packs the whole window in K order
 (kernel row, kernel column, channel), then pads K to a multiple of 8. Use
-compact 64-byte KC panels (`out_stride[1]=64`) with RVV, whose C4 fast path
-stores two adjacent panels per kernel row.
+compact 64-byte KC panels (`out_stride[1]=64`) with the 3x4 C4 RVV fast path.
+The 6x6 C4 RVV path honors both the MC pitch and the KC pitch.
 
 Arbitrary valid output starts/counts can cross image rows. Complete C4/s2 MB8
-panels within one output row use the RVV assembly kernel, which copies both
-64-byte KC panels for each of the three kernel rows. Other pixel pitches,
-row-crossing blocks and partial MBs use the scalar reference, including K-tail
+panels within one output row use RVV assembly. Each kernel row contributes two
+64-byte KC panels for 3x4 or three for 6x6. The 6x6 path uses the scalar
+reference for explicit spatial padding. Other pixel pitches, row-crossing
+blocks and partial MBs also use the scalar reference, including K-tail
 padding. Unused final MB lanes use the supplied
 signed-byte pad without reading extra input windows. Byte loads/stores impose
 no alignment requirement. This narrow implementation does not relax the

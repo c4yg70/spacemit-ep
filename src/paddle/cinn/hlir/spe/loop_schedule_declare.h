@@ -335,7 +335,7 @@ struct ScheduledProblem {
 };
 
 // ============================================================================
-// Depthwise conv2d (NC kernels, nb == 32 ABI)
+// Depthwise conv2d (NC kernels with specialization-defined NB)
 // ============================================================================
 //
 // ONE problem is declared (§8.3 DIRECT): the compute kernel reads the feature

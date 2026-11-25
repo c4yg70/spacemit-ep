@@ -19,20 +19,6 @@ namespace pir {
 namespace {
 using Dims = std::vector<int64_t>;
 
-std::optional<Dims> Integers(::pir::Attribute attr) {
-    if (!attr) return std::nullopt;
-    if (auto array = attr.dyn_cast<paddle::dialect::IntArrayAttribute>()) return array.data().GetData();
-    auto array = attr.dyn_cast<::pir::ArrayAttribute>();
-    if (!array) return std::nullopt;
-    Dims values;
-    for (size_t i = 0; i < array.size(); ++i) {
-        auto v = array.at(i).dyn_cast<::pir::Int64Attribute>();
-        if (!v) return std::nullopt;
-        values.push_back(v.data());
-    }
-    return values;
-}
-
 std::optional<Dims> ConstantIntegers(::pir::Value value, const QuantizationContext * constants) {
     if (!value) return std::nullopt;
     auto type = value.type().dyn_cast<::pir::DenseTensorType>();
@@ -65,13 +51,12 @@ bool Attributes(::pir::Operation * op, std::initializer_list<const char *> allow
 bool Integer(::pir::Operation * op, const char * key, int64_t expected, int64_t fallback) {
     auto attr = op->attribute(key);
     if (!attr) return expected == fallback;
-    auto value = attr.dyn_cast<::pir::Int64Attribute>();
-    return value && value.data() == expected;
+    return ReadIntegerAttr(attr) == expected;
 }
 
 bool Axis(::pir::Operation * op, int64_t axis, int64_t rank) {
-    auto attr = op->attribute("axis").dyn_cast<::pir::Int64Attribute>();
-    return attr && (attr.data() == axis || attr.data() == axis - rank);
+    const auto value = ReadIntegerAttr(op->attribute("axis"));
+    return value == axis || value == axis - rank;
 }
 
 bool String(::pir::Operation * op, const char * key, const char * expected, const char * fallback) {
@@ -82,8 +67,7 @@ bool String(::pir::Operation * op, const char * key, const char * expected, cons
 }
 
 bool Array(::pir::Operation * op, const char * key, const Dims & expected) {
-    auto actual = Integers(op->attribute(key));
-    return actual && *actual == expected;
+    return ReadIntegerArrayAttr(op->attribute(key)) == expected;
 }
 
 bool PlainInputs(::pir::Operation * op, size_t count) {
@@ -112,7 +96,9 @@ bool SamePair(::pir::Operation * op, ::pir::Value a, ::pir::Value b) {
 bool Reshape(::pir::Operation * op, const Dims & expected, const QuantizationContext * constants) {
     if (!Attributes(op, {"shape", "allowzero"}) ||
         (!Integer(op, "allowzero", 0, 0) && !Integer(op, "allowzero", 1, 0))) return false;
-    auto target = Integers(op->attribute("shape"));
+    const auto shape = op->attribute("shape");
+    auto target = ReadIntegerArrayAttr(shape);
+    if (shape && !target) return false;
     if (op->num_operands() > 1 && op->operand_source(1)) {
         auto operand = ConstantIntegers(op->operand_source(1), constants);
         if (!operand || (target && *target != *operand)) return false;
@@ -238,8 +224,11 @@ bool TryFuse(::pir::Operation * root, ::pir::Block & block, std::vector<::pir::V
         catch (const std::invalid_argument &) { continue; }
         if (!Reshape(reshape1, {n,g,x,f}, constants) || !Reshape(reshape2, {n,g,f}, constants) ||
             !Slice(first, 0, g/2) || !Slice(second, g/2, g)) continue;
-        auto sections = Integers(split->attribute("sections"));
-        auto legacy_sections = Integers(split->attribute("split"));
+        const auto sections_attr = split->attribute("sections");
+        const auto split_attr = split->attribute("split");
+        auto sections = ReadIntegerArrayAttr(sections_attr);
+        auto legacy_sections = ReadIntegerArrayAttr(split_attr);
+        if ((sections_attr && !sections) || (split_attr && !legacy_sections)) continue;
         if (legacy_sections) {
             if (sections && *sections != *legacy_sections) continue;
             sections = legacy_sections;

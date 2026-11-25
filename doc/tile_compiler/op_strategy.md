@@ -383,7 +383,8 @@ direct/depthwise keep their separate capability decisions. Expanded Conv follows
 block on narrow targets. K1/X100 uses 8x16x8; K3 uses 16x32x16 or eligible HP
 32x32x16. Its C4-expanded kernel width aligns to KB/4, so K1's 6x6 stays 6x6
 while K3 uses 6x8. The narrow fused pack exports scalar 3x4/6x6/7x8 and RVV
-7x8; its matrix exports IME1 REQUANT/FP32 DEQUANT. A narrow INT8-to-FP16
+for the same shapes. RVV 3x4 and 6x6 use runtime VL, and RVV 7x8 uses VLEN256.
+The narrow matrix exports IME1 REQUANT/FP32 DEQUANT. A narrow INT8-to-FP16
 request is rejected before preparation; it never acquires another target's tile.
 
 `InnerTile.perm_inner` 一路 materialize 到 op 属性、再由 lowering 选 kernel 名、codegen 拼
@@ -591,16 +592,19 @@ input  Pad  [cin]              窗口填充值（逐输入通道；operand 5，�
                                 fast-path 保留给未物化槽）
 output Y    [N, oh, ow, cin]   （group == cin == cout）
 
-block = {mb, nb}（读自 Conv2dDwOp 的 mb()/nb()，DecideInnerTileDepthwise 产出：cin <= 48 时 nb = 32，否则 nb = 64；mb = 8）
+block = {mb, nb}（DecideInnerTileDepthwise 产出，mb = 8，从 Conv2dDwOp 的 mb()/nb() 读取）
 epilogue: bias+clip=136; INT8 bias+clip+REQUANT=140 (read directly from the op attribute).
 ```
 
-The fp32, fp16 and signed-i8 paths share this channel-block rule in
-`target_capabilities`. Specialization passes the same `nb` to weight packing
-and `Conv2dDwOp`; ColSum and channel-loop preparation derive their shapes and
-strides from that packed layout. Pooling retains its independent NC policy.
-The scalar/RVV instance set includes 7x7, stride 1, dilation 1 for both blocks
-and all three dtypes, with the same packed-weight and epilogue contracts.
+`DecideInnerTileDepthwise` starts with NB16 on RVV and considers NB32, NB64
+and NB128 in order. The next tier must fit `min(128, 2 * VLEN_bits / element_bits)`,
+and `cin` must exceed the midpoint between the current and next tiers.
+For example, VLEN256 allows NB16 for FP32 and NB16/32 for FP16. A target
+without RVV selects NB32 through 48 channels and NB64 above that. Specialization
+passes the same `nb` to weight packing and `Conv2dDwOp`. ColSum and channel-loop
+preparation derive their shapes and strides from that packed layout. Pooling
+uses its own NC policy. All four depthwise tiers register 7x7/s1/d1 for
+FP32, FP16 and signed INT8.
 
 `group == cin == cout`：每个输出通道是**同一**输入通道上的 `kh*kw` 窗口 gather，无跨通道规约。
 weight 在 `pd_op.conv2d_dw_pack_weight`（module_init）里从 `[ic,kh,kw]` 转置成分块的

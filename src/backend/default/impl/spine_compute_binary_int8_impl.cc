@@ -4,6 +4,7 @@
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/impl/spine_pointwise_quant_utils.h"
+#include "backend/default/impl/spine_pointwise_tcm.h"
 
 namespace spacemit::operator_impl {
 namespace {
@@ -111,11 +112,20 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end, function_ ? INT64_MAX : scratch_.Capacity());
             if (function_) {
-                function_(detail::BufferData(inputs[0]), rectangle.lhs_offset, rectangle.lhs_pitch,
-                          detail::BufferData(inputs[1]), rectangle.rhs_offset, rectangle.rhs_pitch, output,
-                          rectangle.output_offset, rectangle.output_pitch, rectangle.lhs_rows, rectangle.lhs_cols,
-                          rectangle.rhs_rows, rectangle.rhs_cols, encoding_.lhs_scale, encoding_.lhs_zero,
-                          encoding_.rhs_scale, encoding_.rhs_zero, encoding_.output_scale, encoding_.output_zero);
+                const bool staged =
+                    staging_.RunBinary(rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]), output,
+                                       context, [&](void * lhs, void * rhs, void * result, int64_t count) {
+                                           function_(lhs, 0, count, rhs, 0, count, result, 0, count, 1, count, 1, count,
+                                                     encoding_.lhs_scale, encoding_.lhs_zero, encoding_.rhs_scale,
+                                                     encoding_.rhs_zero, encoding_.output_scale, encoding_.output_zero);
+                                       });
+                if (!staged) {
+                    function_(detail::BufferData(inputs[0]), rectangle.lhs_offset, rectangle.lhs_pitch,
+                              detail::BufferData(inputs[1]), rectangle.rhs_offset, rectangle.rhs_pitch, output,
+                              rectangle.output_offset, rectangle.output_pitch, rectangle.lhs_rows, rectangle.lhs_cols,
+                              rectangle.rhs_rows, rectangle.rhs_cols, encoding_.lhs_scale, encoding_.lhs_zero,
+                              encoding_.rhs_scale, encoding_.rhs_zero, encoding_.output_scale, encoding_.output_zero);
+                }
             } else {
                 auto *        lhs       = scratch_.Buffer(storage, 0);
                 auto *        rhs       = scratch_.Buffer(storage, 1);
@@ -153,6 +163,7 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         rhs_layout_    = detail::Layout(rhs);
         output_layout_ = detail::Layout(output);
         schedule_.ScheduleTensors(lhs, rhs, output);
+        staging_.Prepare(output.dtype, options, function_ && lhs.shape == rhs.shape);
         if (!function_) {
             scratch_.Schedule(schedule_.Count(), options, 3, compute_bytes_);
         }
@@ -172,6 +183,7 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
     detail::Quantize2DFunction      encode_{ nullptr };
     detail::PointwiseQdqScratch     scratch_;
     detail::BinaryBroadcastSchedule schedule_;
+    detail::PointwiseTcmStaging     staging_;
     int64_t                         workers_{ 1 };
     bool                            prelu_{ false };
 };

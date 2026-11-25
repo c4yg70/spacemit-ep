@@ -1192,6 +1192,178 @@ TEST(DefaultInternalLayout, PitchedPermuteExpandFillsChannelsWithoutTouchingPixe
     output.ExpectGuards();
 }
 
+TEST(DefaultInternalLayout, NarrowUnaryStagesDenseInputThroughWorkerScratch) {
+    auto                   options = Options(1);
+    const SpineArchInfoDef arch{ options.arch };
+    if ((arch.fields.core_arch_id != SpineCoreArchID::CoreArchA60 || options.vector_bits != 256) &&
+        (arch.fields.core_arch_id != SpineCoreArchID::CoreArchA100 || options.vector_bits != 1024)) {
+        GTEST_SKIP() << "Unary scratch staging is specific to K1 and K3";
+    }
+    std::vector<SpineCoreInfo> cores;
+    const bool                 native =
+        SpineCoreInfo::GetSpineCoreInfo(cores) && std::any_of(cores.begin(), cores.end(), [](const auto & core) {
+            const auto id = core.arch_info.fields.core_arch_id;
+            return id == SpineCoreArchID::CoreArchX60 || id == SpineCoreArchID::CoreArchA60 ||
+                   id == SpineCoreArchID::CoreArchA100;
+        });
+    for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32, core::dtype::kInt8 }) {
+        const auto bytes = core::DTypeBytes(dtype);
+        const auto limit = options.vector_bits / 8 / bytes;
+        for (const auto columns : { limit, limit + 1 }) {
+            SCOPED_TRACE(columns);
+            const Dims shape{ 25, columns };
+            Buffer     input(dtype, shape), actual(dtype, shape, 5), expected(dtype, shape, 5);
+            Buffer     in_scale(core::dtype::kFloat32, {}), out_scale(core::dtype::kFloat32, {});
+            Buffer     in_zero(core::dtype::kInt8, {}), out_zero(core::dtype::kInt8, {});
+            in_scale.Set(0, .0758f);
+            out_scale.Set(0, .1256f);
+            in_zero.Set(0, -3);
+            out_zero.Set(0, 5);
+            for (int64_t i = 0; i < input.Count(); ++i) {
+                const auto value = (i * 13) % 256 - 128;
+                input.Set(i, dtype == core::dtype::kInt8 ? value : value / 16.0);
+            }
+            Builder builder("narrow_unary_scratch");
+            builder.AddInput("x", shape, dtype);
+            builder.AddOutput("y", shape, dtype);
+            const bool               quantized = dtype == core::dtype::kInt8;
+            std::vector<std::string> names{ "x" };
+            if (quantized) {
+                for (const auto * name : { "in_scale", "out_scale" }) {
+                    builder.AddInitializer(name, {}, core::dtype::kFloat32);
+                }
+                for (const auto * name : { "in_zero", "out_zero" }) {
+                    builder.AddInitializer(name, {}, core::dtype::kInt8);
+                }
+                names.insert(names.end(), { "in_scale", "in_zero", "out_scale", "out_zero" });
+            }
+            auto & node = builder.AddNode("unary", "pd_op.swish", names, { "y" });
+            auto   item = quantized ? Wire(node, { &input, &in_scale, &in_zero, &out_scale, &out_zero }, { &actual },
+                                           { 1, 2, 3, 4 }) :
+                                      Wire(node, { &input }, { &actual });
+            const auto make_dispatch =
+                quantized ? operator_impl::CreateUnaryInt8Dispatch : operator_impl::CreateUnaryDispatch;
+            options.shared_mem_bytes = 3 * columns * bytes;
+            auto dispatch            = make_dispatch(*item, Specs(item->GetInputs()), Spec(&actual.view), options);
+            ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
+            const auto              before = input.Snapshot();
+            std::vector<DLTensor *> reference{ &expected.view }, outputs{ &actual.view };
+            bool                    staged = false;
+            spert::Stream           stream(spert::default_backend(), 1);
+            auto                    future = stream.launch(spert::Grid(1), [&](spert::Context * context) {
+                dispatch->Run(item->GetInputs(), reference, nullptr, 0, 1, nullptr);
+                const auto shared = context->shared_buffer();
+                ASSERT_TRUE(shared);
+                ASSERT_GE(shared.size, options.shared_mem_bytes);
+                auto * scratch = static_cast<uint8_t *>(shared.data);
+                std::fill_n(scratch, options.shared_mem_bytes, uint8_t{ 0xa5 });
+                dispatch->Run(item->GetInputs(), outputs, nullptr, 0, 1, context);
+                staged = std::any_of(scratch, scratch + options.shared_mem_bytes, [](uint8_t v) { return v != 0xa5; });
+            });
+            ASSERT_TRUE(future.valid());
+            ASSERT_EQ(future.sync(), spert::Status::Ok);
+            EXPECT_EQ(staged, native && columns == limit);
+            for (int64_t i = 0; i < actual.Count(); ++i) {
+                ASSERT_EQ(actual.Get(i), expected.Get(i)) << i;
+            }
+            actual.ExpectGuards();
+            input.ExpectUnchanged(before);
+        }
+    }
+}
+
+TEST(DefaultInternalLayout, NarrowBinaryStagesOnlyPitchedOperandsAndResult) {
+    auto                   options = Options(1);
+    const SpineArchInfoDef arch{ options.arch };
+    if ((arch.fields.core_arch_id != SpineCoreArchID::CoreArchA60 || options.vector_bits != 256) &&
+        (arch.fields.core_arch_id != SpineCoreArchID::CoreArchA100 || options.vector_bits != 1024)) {
+        GTEST_SKIP() << "Binary scratch staging is specific to K1 and K3";
+    }
+    std::vector<SpineCoreInfo> cores;
+    if (!SpineCoreInfo::GetSpineCoreInfo(cores) || !std::any_of(cores.begin(), cores.end(), [](const auto & core) {
+            const auto id = core.arch_info.fields.core_arch_id;
+            return id == SpineCoreArchID::CoreArchX60 || id == SpineCoreArchID::CoreArchA60 ||
+                   id == SpineCoreArchID::CoreArchA100;
+        })) {
+        GTEST_SKIP() << "Binary scratch staging requires a native K1 or K3";
+    }
+    for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32, core::dtype::kInt8 }) {
+        const auto bytes = core::DTypeBytes(dtype);
+        const auto limit = options.vector_bits / 8 / bytes;
+        for (const auto columns : { limit, limit + 1 }) {
+            SCOPED_TRACE(columns);
+            const std::array<std::array<int64_t, 3>, 4> gaps{
+                { { 0, 0, 7 }, { 5, 0, 7 }, { 0, 3, 0 }, { 5, 3, 7 } }
+            };
+            for (const auto & [lhs_gap, rhs_gap, out_gap] : gaps) {
+                SCOPED_TRACE(::testing::Message() << lhs_gap << ',' << rhs_gap << ',' << out_gap);
+                const Dims shape{ 25, columns };
+                Buffer     lhs(dtype, shape, lhs_gap), rhs(dtype, shape, rhs_gap);
+                Buffer     actual(dtype, shape, out_gap), reference(dtype, shape, out_gap);
+                Buffer     scale(core::dtype::kFloat32, {}), zero(core::dtype::kInt8, {});
+                scale.Set(0, .125);
+                zero.Set(0, -3);
+                for (int64_t i = 0; i < lhs.Count(); ++i) {
+                    lhs.Set(i, (i * 13) % 256 - 128);
+                    rhs.Set(i, (i * 29) % 193 - 96);
+                }
+                Builder builder("narrow_binary_scratch");
+                builder.AddInput("lhs", shape, dtype);
+                builder.AddInput("rhs", shape, dtype);
+                builder.AddOutput("y", shape, dtype);
+                const bool quantized = dtype == core::dtype::kInt8;
+                if (quantized) {
+                    builder.AddInitializer("scale", {}, core::dtype::kFloat32);
+                    builder.AddInitializer("zero", {}, core::dtype::kInt8);
+                }
+                const std::vector<std::string> names =
+                    quantized ?
+                        std::vector<std::string>{ "lhs", "rhs", "scale", "zero", "scale", "zero", "scale", "zero" } :
+                        std::vector<std::string>{ "lhs", "rhs" };
+                auto & node = builder.AddNode("binary", "pd_op.add", names, { "y" });
+                auto   item = quantized ? Wire(node, { &lhs, &rhs, &scale, &zero, &scale, &zero, &scale, &zero },
+                                               { &actual }, { 2, 3, 4, 5, 6, 7 }) :
+                                          Wire(node, { &lhs, &rhs }, { &actual });
+                // Split the work into tiles and leave a singleton tail.
+                options.shared_mem_bytes = 12 * columns * bytes;
+                const auto specs         = Specs(item->GetInputs());
+                auto       dispatch      = quantized ?
+                                               operator_impl::CreateInt8BinaryDispatch(*item, specs, Spec(&actual.view), options) :
+                                               operator_impl::CreateBinaryDispatch("pd_op.add", specs[0], specs[1],
+                                                                                   Spec(&actual.view), options);
+                ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
+                const auto              lhs_before = lhs.Snapshot();
+                const auto              rhs_before = rhs.Snapshot();
+                std::vector<DLTensor *> expected{ &reference.view }, outputs{ &actual.view };
+                bool                    staged = false;
+                spert::Stream           stream(spert::default_backend(), 1);
+                auto                    future = stream.launch(spert::Grid(1), [&](spert::Context * context) {
+                    dispatch->Run(item->GetInputs(), expected, nullptr, 0, 1, nullptr);
+                    const auto shared = context->shared_buffer();
+                    ASSERT_TRUE(shared);
+                    constexpr size_t guard_bytes = 32;
+                    ASSERT_GE(shared.size, options.shared_mem_bytes + guard_bytes);
+                    auto * const scratch    = static_cast<uint8_t *>(shared.data);
+                    auto * const budget_end = scratch + options.shared_mem_bytes;
+                    std::fill(scratch, budget_end + guard_bytes, uint8_t{ 0xa5 });
+                    dispatch->Run(item->GetInputs(), outputs, nullptr, 0, 1, context);
+                    staged = std::any_of(scratch, budget_end, [](uint8_t v) { return v != 0xa5; });
+                    EXPECT_TRUE(std::all_of(budget_end, budget_end + guard_bytes, [](uint8_t v) { return v == 0xa5; }));
+                });
+                ASSERT_TRUE(future.valid());
+                ASSERT_EQ(future.sync(), spert::Status::Ok);
+                EXPECT_EQ(staged, columns == limit);
+                for (int64_t i = 0; i < actual.Count(); ++i) {
+                    ASSERT_EQ(actual.Get(i), reference.Get(i)) << i;
+                }
+                actual.ExpectGuards();
+                lhs.ExpectUnchanged(lhs_before);
+                rhs.ExpectUnchanged(rhs_before);
+            }
+        }
+    }
+}
+
 TEST(DefaultInternalLayout, PitchedInt8NativeAndFloatingBridgesKeepEachOperandMapping) {
     const Dims shape{ 2, 5, 7 }, rhs_shape{ 1, 5, 1 };
     for (const bool nonlinear : { false, true }) {
@@ -1706,7 +1878,11 @@ TEST(DefaultInternalLayout, PitchedConvRanksUseActualSpatialBatchAndOutputPitche
 TEST(DefaultInternalLayout, PitchedDepthwisePreservesPixelPitchAndChannelTails) {
     for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
         SCOPED_TRACE(core::DTypeName(dtype));
-        EXPECT_TRUE(CheckSpecializedConv({ dtype, dtype, 2, 5, 5, 5, 3, 2, 1 }, "pd_op.conv2d_dw"));
+        for (const int channels : { 5, 97, 129 }) {
+            SCOPED_TRACE(channels);
+            EXPECT_TRUE(
+                CheckSpecializedConv({ dtype, dtype, 2, channels, channels, channels, 3, 2, 1 }, "pd_op.conv2d_dw"));
+        }
     }
 }
 

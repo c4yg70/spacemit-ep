@@ -16,7 +16,11 @@ bool ReadReduction(Operation * op, std::vector<int64_t> * axes, bool * keep) {
     const auto flag = op->attribute("keepdim");
     if (flag && !flag.isa<BoolAttribute>()) return false;
     *keep = flag && flag.dyn_cast<BoolAttribute>().data();
-    *axes = IntArrayAttr(op, "axis");
+    if (const auto attr = op->attribute("axis")) {
+        auto values = ReadIntegerArrayAttr(attr);
+        if (!values) return false;
+        *axes = std::move(*values);
+    }
     const auto rank = int64_t(ValueDims(op->operand_source(0)).size());
     if (axes->empty()) {
         axes->resize(rank);

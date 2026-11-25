@@ -3,6 +3,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_pointwise_tcm.h"
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl {
@@ -61,7 +62,6 @@ class SpineBinaryDispatch final : public ComputeDispatch {
              int64_t                         worker_num,
              spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
-        UNUSED_PARAMETER(context);
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         int64_t begin = detail::PartitionStart(schedule_.Count(), worker_id, worker_num),
@@ -82,10 +82,18 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         }
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end);
-            function_(detail::BufferData(inputs[0]), rectangle.lhs_offset * bytes_, rectangle.lhs_pitch * bytes_,
-                      detail::BufferData(inputs[1]), rectangle.rhs_offset * bytes_, rectangle.rhs_pitch * bytes_,
-                      output, rectangle.output_offset * bytes_, rectangle.output_pitch * bytes_, rectangle.lhs_rows,
-                      rectangle.lhs_cols, rectangle.rhs_rows, rectangle.rhs_cols);
+            const bool staged =
+                staging_.RunBinary(rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]), output,
+                                   context, [&](void * lhs, void * rhs, void * result, int64_t count) {
+                                       const auto pitch = count * bytes_;
+                                       function_(lhs, 0, pitch, rhs, 0, pitch, result, 0, pitch, 1, count, 1, count);
+                                   });
+            if (!staged) {
+                function_(detail::BufferData(inputs[0]), rectangle.lhs_offset * bytes_, rectangle.lhs_pitch * bytes_,
+                          detail::BufferData(inputs[1]), rectangle.rhs_offset * bytes_, rectangle.rhs_pitch * bytes_,
+                          output, rectangle.output_offset * bytes_, rectangle.output_pitch * bytes_, rectangle.lhs_rows,
+                          rectangle.lhs_cols, rectangle.rhs_rows, rectangle.rhs_cols);
+            }
             begin += rectangle.rows * rectangle.cols;
         }
     }
@@ -111,6 +119,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         rhs_layout_    = detail::Layout(rhs);
         output_layout_ = detail::Layout(output);
         schedule_.ScheduleTensors(lhs, rhs, output);
+        staging_.Prepare(dtype_, options, dtype_ != core::dtype::kInt32 && lhs.shape == rhs.shape);
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("native binary kernel unavailable for current broadcast");
         }
@@ -122,6 +131,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
     uint64_t                        arch_;
     detail::Binary2DFunction        function_{ nullptr };
     detail::BinaryBroadcastSchedule schedule_;
+    detail::PointwiseTcmStaging     staging_;
     int64_t                         workers_{ 1 }, bytes_{ 0 };
     bool                            prelu_{ false };
 };

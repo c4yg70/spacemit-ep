@@ -112,8 +112,16 @@ template <int NB, int KH, int KW, int SH, int SW, int DH, int DW> void CheckGeom
 }
 
 TEST(QuantizedDepthwiseTest, K3S1D1PackedTailPaddingAndRequantization) {
+    CheckGeometry<16, 3, 3, 1, 1, 1, 1>();
     CheckGeometry<32, 3, 3, 1, 1, 1, 1>();
     CheckGeometry<64, 3, 3, 1, 1, 1, 1>();
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+    if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+        CheckGeometry<128, 3, 3, 1, 1, 1, 1>();
+    }
+#else
+    CheckGeometry<128, 3, 3, 1, 1, 1, 1>();
+#endif
 }
 
 TEST(QuantizedDepthwiseTest, K3S2D1PackedTailPaddingAndRequantization) {

@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_kernel_ext.h"
 #include <algorithm>
 #include <cassert>
 #include <limits>
 #include <riscv_vector.h>
+#include <stdexcept>
 #include <utility>
+
+#include "../spe_dwconv_instances.h"
+#include "spe_kernel_ext.h"
+#include "spine_kernel_artifacts.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
@@ -357,6 +361,9 @@ void QuantizedDepthwise(const int8_t * const * rows,
                         int64_t                ow_stride,
                         void *                 epilogue,
                         void *                 pad) {
+    if (nb > cinn::backends::DepthwiseLmul2Capacity(__riscv_vlenb() * 8, 8)) {
+        throw std::invalid_argument("depthwise NB exceeds the device LMUL=2 capacity");
+    }
     constexpr int64_t min_input = std::numeric_limits<int8_t>::min();
     constexpr int64_t max_dot   = static_cast<int64_t>(kh * kw) * min_input * min_input;
     static_assert(max_dot < std::numeric_limits<int32_t>::max());
@@ -393,26 +400,15 @@ void QuantizedDepthwise(const int8_t * const * rows,
 }
 }  // namespace
 
-#define INSTANTIATE_QUANTIZED_DW(NB, KH, KW, SH, SW, DH, DW)                                                           \
+#define INSTANTIATE_QUANTIZED_DW(T, EPILOGUE, NB, K, S, D)                                                             \
     template <>                                                                                                        \
-    void spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(              \
+    void spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>(                                                          \
         const int8_t * const * rows, void * weight, void * out, int64_t row_count, int64_t w_begin, int64_t w_end,     \
         int64_t iw_stride, int64_t cin, int64_t oh, int64_t ow, int64_t oh_stride, int64_t ow_stride, void * epilogue, \
         void * pad) {                                                                                                  \
-        QuantizedDepthwise<NB, KH, KW, SH, SW, DH, DW>(rows, weight, out, row_count, w_begin, w_end, iw_stride, cin,   \
-                                                       oh, ow, oh_stride, ow_stride, epilogue, pad);                   \
+        QuantizedDepthwise<NB, K, K, S, S, D, D>(rows, weight, out, row_count, w_begin, w_end, iw_stride, cin, oh, ow, \
+                                                 oh_stride, ow_stride, epilogue, pad);                                 \
     }
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_QUANTIZED_DW(32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 7, 7, 1, 1, 1, 1);
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_QUANTIZED_DW, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef INSTANTIATE_QUANTIZED_DW
 }  // namespace mlir::speir::spekernel_ext::rvv

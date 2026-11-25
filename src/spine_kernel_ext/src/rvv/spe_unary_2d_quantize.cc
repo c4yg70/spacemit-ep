@@ -4,6 +4,7 @@
 #include "asm/spe_unary_quantize_inner_kernel.h"
 #include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_unary_quantize_policy.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 using namespace mlir::speir::spekernel;
@@ -122,7 +123,7 @@ void spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(void *  in,
     auto *      out_ptr        = reinterpret_cast<int8_t *>(out) + out_offset;
     const float out_scale_d    = 1.0 / out_scale;
     int64_t     precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 0;
-    if (precision_mode == 1 && size >= 512 && vlenb == 128) {
+    if (UnaryQuantizeUsesLookup(spe_unary_op::Sigmoid, precision_mode, x0, x1, vlenb)) {
         _spe_unary_quantize_s8s8_sigmoid_table(in_ptr, out_ptr, size, in_scale, out_scale_d, in_zero_point,
                                                out_zero_point, x0, in_stride, out_stride);
     } else {
@@ -215,13 +216,7 @@ void spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(void *  in,
     auto *                   in_ptr         = reinterpret_cast<int8_t *>(in) + in_offset;
     auto *                   out_ptr        = reinterpret_cast<int8_t *>(out) + out_offset;
     int64_t                  precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 0;
-    // Ordinary Swish processes VLEN bytes per arithmetic iteration (e8,m1).
-    // K3 crossover measurements retain eight such iterations for short rows;
-    // table construction is shared by the rectangle, not repeated per row.
-    constexpr int64_t        kMinArithmeticVectorWork   = 8;
-    const int64_t            arithmetic_vectors_per_row = 1 + (size - 1) / static_cast<int64_t>(vlenb);
-    const bool table_amortized = size >= 512 || x0 >= 1 + (kMinArithmeticVectorWork - 1) / arithmetic_vectors_per_row;
-    if (precision_mode == 1 && table_amortized && vlenb == 128) {
+    if (UnaryQuantizeUsesLookup(spe_unary_op::Swish, precision_mode, x0, x1, vlenb)) {
         _spe_unary_quantize_s8s8_swish_table(in_ptr, out_ptr, size, in_scale, out_scale, in_zero_point, out_zero_point,
                                              alpha, x0, in_stride, out_stride);
     } else {
@@ -309,7 +304,7 @@ void spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>(void *  in,
     auto *  out_ptr        = reinterpret_cast<int8_t *>(out) + out_offset;
     size_t  vlenb          = __riscv_vlenb();
     int64_t precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 0;
-    if (precision_mode == 1 && size >= 512 && vlenb == 128) {
+    if (UnaryQuantizeUsesLookup(spe_unary_op::GeluTanh, precision_mode, x0, x1, vlenb)) {
         _spe_unary_quantize_s8s8_gelutanh_table(in_ptr, out_ptr, size, in_scale, out_scale, in_zero_point,
                                                 out_zero_point, x0, in_stride, out_stride);
     } else {
@@ -341,7 +336,7 @@ void spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>(void *  in,
     auto *  out_ptr        = reinterpret_cast<int8_t *>(out) + out_offset;
     size_t  vlenb          = __riscv_vlenb();
     int64_t precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 0;
-    if (precision_mode == 1 && size >= 512 && vlenb == 128) {
+    if (UnaryQuantizeUsesLookup(spe_unary_op::GeluErf, precision_mode, x0, x1, vlenb)) {
         _spe_unary_quantize_s8s8_geluerf_table(in_ptr, out_ptr, size, in_scale, out_scale, in_zero_point,
                                                out_zero_point, x0, in_stride, out_stride);
     } else {

@@ -402,7 +402,9 @@ reports worker execution separately from launch/sync overhead for 1/2/4/8 worker
 
 `RunPassesFrontendCommon` 在 QDQ 与卷积特化之前识别完整的 DFL decode
 结构，将 split、sigmoid、reshape、softmax、transpose、1x1 conv、slice 和框坐标
-运算融合为六输入、单输出的 `pd_op.yolo_decode`。匹配检查轴、排列、结构常量、
+运算融合为六输入、单输出的 `pd_op.yolo_decode`。匹配按整数值检查轴、排列和卷积几何，
+包括导入器以 `Int32Attribute` 表示的 DFL Softmax 轴。DFL 仍要求沿四维输入的轴 2
+归一化，等价的负轴是 -2。匹配还检查结构常量、
 卷积参数和中间值用途；无法证明等价或中间结果外逸时保留原图。
 
 The source divisor may be a logical scalar `[]` or the canonical unit vector

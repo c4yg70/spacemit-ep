@@ -362,7 +362,8 @@ TEST(SpineKernelArtifactsTest, QuantizedAveragesAndMaxReduceSelectRvvWithScalarF
     }
 }
 
-TEST(SpineKernelArtifactsTest, SignedDepthwiseSelectsOnlyExportedRvvRequantization) {
+TEST(SpineKernelArtifactsTest, DepthwiseChannelBlocksRespectTargetLmul2) {
+    using cinn::backends::kSpeKernelRvv;
     using cinn::backends::SelectSpeConv2dDwNcV2Ns;
     const int shapes[][6] = {
         { 3, 3, 1, 1, 1, 1 },
@@ -372,27 +373,55 @@ TEST(SpineKernelArtifactsTest, SignedDepthwiseSelectsOnlyExportedRvvRequantizati
         { 7, 7, 1, 1, 1, 1 },
         { 3, 3, 1, 1, 2, 2 }
     };
-    const int dtype = SpeKernelDTypeId("int8_t");
-    for (const auto & g : shapes) {
-        for (int nb : { 32, 64 }) {
-            for (const char * type : { "float", "_spe_fp16_", "int8_t" }) {
-                const auto epi = std::string(type) == "int8_t" ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
-                                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
-                ExpectExtensionArch(SelectSpeConv2dDwNcV2Ns(RvvArch().value, SpeKernelDTypeId(type), nb, g[0], g[1],
-                                                            g[2], g[3], g[4], g[5], epi),
-                                    SpeKernelArch::kRvv);
-                ExpectExtensionArch(
-                    SelectSpeConv2dDwNcV2Ns(0, SpeKernelDTypeId(type), nb, g[0], g[1], g[2], g[3], g[4], g[5], epi),
-                    SpeKernelArch::kScalar);
+
+    struct DtypeCase {
+        const char * spelling;
+        int          k1_max;
+        int          k3_max;
+        uint64_t     epilogue;
+    };
+
+    const DtypeCase types[] = {
+        { "float",      16, 64,  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP         },
+        { "_spe_fp16_", 32, 128, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP         },
+        { "int8_t",     64, 128, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT }
+    };
+    const auto k1         = RvvArch();
+    auto       k3         = k1;
+    k3.fields.vector_info = 128;
+    for (const auto & type : types) {
+        for (const auto & g : shapes) {
+            for (int nb : { 16, 32, 64, 128 }) {
+                SCOPED_TRACE(::testing::Message() << type.spelling << " nb=" << nb);
+                const auto select = [&](SpeKernelTarget target) {
+                    return SelectSpeConv2dDwNcV2Ns(target, SpeKernelDTypeId(type.spelling), nb, g[0], g[1], g[2], g[3],
+                                                   g[4], g[5], type.epilogue);
+                };
+                ExpectExtensionArch(select(0), SpeKernelArch::kScalar);
+                for (const auto & [arch, max_nb] : {
+                         std::pair{ k1.value, type.k1_max },
+                         std::pair{ k3.value, type.k3_max }
+                }) {
+                    if (nb <= max_nb) {
+                        ExpectExtensionArch(select({ arch, kSpeKernelRvv }), SpeKernelArch::kRvv);
+                        ExpectExtensionArch(select({ arch, 0 }), SpeKernelArch::kScalar);
+                    } else {
+                        EXPECT_THROW(select({ arch, kSpeKernelRvv }), std::invalid_argument);
+                        EXPECT_THROW(select({ arch, 0 }), std::invalid_argument);
+                    }
+                }
             }
         }
     }
-    ExpectExtensionArch(
-        SelectSpeConv2dDwNcV2Ns(RvvArch().value, dtype, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-        SpeKernelArch::kScalar);
-    ExpectExtensionArch(SelectSpeConv2dDwNcV2Ns(RvvArch().value, dtype, 128, 3, 3, 1, 1, 1, 1,
-                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                        SpeKernelArch::kScalar);
+
+    const auto i8 = SpeKernelDTypeId("int8_t");
+    EXPECT_THROW(
+        SelectSpeConv2dDwNcV2Ns(k3.value, i8, 256, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+        std::invalid_argument);
+    EXPECT_THROW(SelectSpeConv2dDwNcV2Ns(k3.value, i8, 24, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+                 std::invalid_argument);
+    EXPECT_THROW(SelectSpeConv2dDwNcV2Ns(k3.value, i8, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+                 std::invalid_argument);
 }
 
 }  // namespace

@@ -366,6 +366,13 @@ layouts and Run uses current data pointers from shared DLTensor descriptors. The
 and metadata belong to the region; OperatorItem does not stage or rebind them.
 Explicit PIR layout operations handle semantic data movement.
 
+Default stages narrow pitched native binary rectangles with equal input
+shapes, up to 32 bytes per logical row on K1 and 128 bytes on K3. Pitched operands
+are gathered and pitched results are scattered with memcpy2d. Compact operands
+and results participate directly in the flat native call. Staging uses the
+worker's shared buffer, which the runtime backs with TCM when available.
+Broadcast, INT32, and the INT8 floating bridge retain their existing dispatch.
+
 ## Default dynamic quantization consumer
 
 Default DynamicQuantizeLinear uses the F32 division overload of `spe_quantize_2d`

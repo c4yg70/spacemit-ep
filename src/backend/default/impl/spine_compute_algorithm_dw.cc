@@ -67,8 +67,16 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
         detail::ValidateOptions(options);
         if (inputs.size() < 6 || inputs[0].shape.size() != 4 || output.shape.size() != 4 ||
             inputs[0].dtype != inputs[1].dtype || output.dtype != inputs[0].dtype || config_.kernel.size() != 2 ||
-            (config_.nb != 32 && config_.nb != 64) || item.GetIntAttribute("epilogue") != DwEpilogue<T>()) {
+            item.GetIntAttribute("epilogue") != DwEpilogue<T>()) {
             SPINE_THROW_INVALID_ARGUMENT("invalid Stage2 depthwise contract");
+        }
+        if (!artifacts::IsDepthwiseChannelBlock(config_.nb)) {
+            SPINE_THROW_INVALID_ARGUMENT("depthwise NB must be 16, 32, 64 or 128");
+        }
+        const SpineArchInfoDef arch{ options.arch };
+        if (arch.fields.core_ext_info.fields.rvv && options.vector_bits > 0 &&
+            config_.nb > artifacts::DepthwiseLmul2Capacity(options.vector_bits, sizeof(T) * 8)) {
+            SPINE_THROW_INVALID_ARGUMENT("depthwise NB exceeds the device LMUL=2 capacity");
         }
         channels_ = inputs[0].shape[3];
         if (channels_ <= 0 || inputs[1].shape != core::SpineDims{ detail::CeilDivide(channels_, config_.nb),
@@ -87,7 +95,22 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
         const auto ns    = artifacts::SelectSpeConv2dDwNcV2Ns(options.arch, int(dtype), config_.nb, config_.kernel[0],
                                                               config_.kernel[1], config_.strides[0], config_.strides[1],
                                                               config_.dilations[0], config_.dilations[1], DwEpilogue<T>());
-        kernel_          = config_.nb == 32 ? SelectDw<T, 32>(ns.arch, config_) : SelectDw<T, 64>(ns.arch, config_);
+        switch (config_.nb) {
+            case 16:
+                kernel_ = SelectDw<T, 16>(ns.arch, config_);
+                break;
+            case 32:
+                kernel_ = SelectDw<T, 32>(ns.arch, config_);
+                break;
+            case 64:
+                kernel_ = SelectDw<T, 64>(ns.arch, config_);
+                break;
+            case 128:
+                kernel_ = SelectDw<T, 128>(ns.arch, config_);
+                break;
+            default:
+                SPINE_THROW_INVALID_ARGUMENT("depthwise NB must be 16, 32, 64 or 128");
+        }
         ReDispatch(item, inputs, output, options);
     }
 

@@ -984,7 +984,9 @@ void spe_im2col_pack_2d(void* in, int64_t in_offset, const std::array<int64_t, 2
   K 分块数符合已注册的实例；因此输入的通道数必须等于 `channel_align`（4）。
 - fused pack 会读取 `pad_raw` 的填充值，包括尾块的填充。lowering 因此传 `module_init`
   结果 buffer 的真实地址。
-- 已注册实例：`mb=16/32, kb=16`，`kh x kw` 为 `3x4 / 6x8 / 7x8`（扩展后的 kernel 宽），
+- K1 的 `mb=8, kb=8` INT8 组合支持 `3x4 / 6x6 / 7x8`。其中 `6x6` 的 RVV 路径
+  处理已补边的 C4 同行完整块，并按字节使用 MC 和 KC pitch。显式补边、跨行和尾块走 scalar。
+- K3 的 `mb=16/32, kb=16` 已注册 `3x4 / 6x8 / 7x8`（扩展后的 kernel 宽），
   `stride=2, dilation=1`，i8→i8。mb16 对应普通量化 MMT4D `m16n32k16`，
   mb32 对应 HP `m32n32k16`，两者的 kb 都等于本 kernel 的 kb。
 
@@ -1004,9 +1006,12 @@ void spe_im2col_pack_2d(void* in, int64_t in_offset, const std::array<int64_t, 2
 Pool2D / DWConv2D 的统一 compute ABI（设计：`.agents/specs/2026-08-28-pool2d-dwconv-row-table-abi-design.md`）。
 编译器路径**只发射 v2**；v1 dense-frame ABI 保留为兼容面（见下节）。
 
-DW v2 registers 7x7/s1/d1 for scalar/RVV with NB32/NB64: FP32/FP16 use
-`ADD_BIAS_MINMAXCLIP`, and int8 uses `ADD_BIAS_MINMAXCLIP_REQUANT`. The row-table
-ABI, element strides and packed `[KH,KW,NB]` weight layout are unchanged.
+DW v2 registers NB16/32/64/128 for each supported geometry, including
+7x7/s1/d1. FP32/FP16 use `ADD_BIAS_MINMAXCLIP`, and INT8 uses
+`ADD_BIAS_MINMAXCLIP_REQUANT`. An RVV target rejects NB greater than
+`min(128, 2 * VLEN_bits / element_bits)` at artifact selection. The RVV kernel
+also checks the executing core's capacity. Strides are in elements, and each
+packed weight block uses `[KH,KW,NB]`.
 
 ### 接口定义
 

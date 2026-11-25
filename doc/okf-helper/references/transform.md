@@ -161,7 +161,7 @@ row spans `c * element_bytes` bytes. The caller supplies valid non-overlapping
 source/destination regions and nonnegative dimensions; the kernel performs no
 allocation or bounds validation and does not provide memmove semantics.
 RVV uses byte loads/stores without requiring cache-line alignment or a separate
-scratch/padding buffer. Zero rows copy nothing. Contrib attention restricts its
+scratch/padding buffer. Zero rows or zero columns copy nothing. Contrib attention restricts its
 packed path to positive row strides and uses `<2>`/`<4>` for FP16/FP32 staging;
 its arbitrary-strided Reference path remains separate.
 
@@ -172,10 +172,11 @@ copy(source, head_offset_bytes, source_row_pitch_bytes,
 ```
 
 The scalar implementation copies each logical row using `spe_memcpy`. The RVV
-implementation batches short rows and otherwise uses its vector `spe_memcpy`
-per row. This preserves input gaps and does not read or write padding outside
-the requested rectangle. Evidence: public function types, public dispatcher,
-and scalar/RVV `spe_memcpy2d` definitions and instance tables agree.
+implementation uses an eight-row assembly loop with LMUL=1 when a row fits
+in one vector register. With K3's 1024-bit VLEN, the same loop uses LMUL=2 for
+rows of 129 through 256 bytes. Remaining rows use a one-row assembly loop.
+Rows wider than these limits use the existing RVV `spe_memcpy` per row. Both
+paths preserve the gaps between rows and copy only the requested rectangle.
 
 ## DepthToSpace byte-copy consumer
 

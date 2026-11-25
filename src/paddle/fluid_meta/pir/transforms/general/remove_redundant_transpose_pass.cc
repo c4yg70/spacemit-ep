@@ -69,16 +69,18 @@ bool TryRewrite(::pir::Operation * op, ::pir::Block & block, std::vector<::pir::
         return false;
     }
 
-    auto perm2 = IntArrayAttr(op, "perm");
-    if (perm2.empty()) {
+    const auto outer_perm = ReadIntegerArrayAttr(op->attribute("perm"));
+    if (!outer_perm || outer_perm->empty()) {
         return false;
     }
+    const auto & perm2 = *outer_perm;
 
     // Pattern 2: merge consecutive transposes.
     auto * inner = op->operand_source(0).defining_op();
     if (IsNamed(inner, "pd_op.transpose")) {
-        auto perm1 = IntArrayAttr(inner, "perm");
-        if (!perm1.empty() && perm1.size() == perm2.size()) {
+        const auto inner_perm = ReadIntegerArrayAttr(inner->attribute("perm"));
+        if (inner_perm && inner_perm->size() == perm2.size()) {
+            const auto & perm1 = *inner_perm;
             std::vector<int64_t> composed(perm2.size());
             bool                 valid = true;
             for (size_t i = 0; i < perm2.size(); ++i) {

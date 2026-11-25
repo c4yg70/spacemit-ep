@@ -164,6 +164,26 @@ TEST(OptimizerYoloDecodeFusion, LiveDivisorViewPreservesOtherObservers) {
     }
 }
 
+TEST(OptimizerYoloDecodeFusion, IntegerWidthsPreserveTheAxisAndGeometryChecks) {
+    for (const bool valid_axis : { true, false }) {
+        DecodeGraph graph(core::dtype::kFloat32, { 1 }, false);
+        auto *      softmax = graph.Find("pd_op.softmax").front();
+        auto *      ctx     = softmax->ir_context();
+        softmax->set_attribute("axis", valid_axis ? pir::Attribute(pir::Int64Attribute::get(ctx, -2)) :
+                                                    pir::Attribute(pir::FloatAttribute::get(ctx, 2.f)));
+        auto * conv = graph.Find("pd_op.conv2d").front();
+        conv->set_attribute("groups", pir::Int32Attribute::get(ctx, 1));
+        conv->set_attribute("strides", pir::ArrayAttribute::get(ctx, { pir::Int32Attribute::get(ctx, 1),
+                                                                       pir::Int64Attribute::get(ctx, 1) }));
+        const auto before = graph.Snapshot();
+        graph.Fuse();
+        EXPECT_EQ(graph.Find("pd_op.yolo_decode").size(), valid_axis ? 1u : 0u);
+        if (!valid_axis) {
+            EXPECT_EQ(graph.Snapshot(), before);
+        }
+    }
+}
+
 TEST(OptimizerYoloDecodeFusion, NonScalarBroadcastDivisorRemainsUnfused) {
     DecodeGraph graph(core::dtype::kFloat32, { 7 }, false);
     const auto  before = graph.Snapshot();

@@ -35,27 +35,45 @@ TEST(OptimizerConvSpecialization, Conv1dGroupedWeightsBecomeOnePrerunPack) {
 }
 
 TEST(OptimizerConvSpecialization, Conv2dDepthwiseUsesChannelwiseAlgorithmAndPack) {
-    SpineGraphTestBuilder builder("optimizer_depthwise_conv2d");
-    builder.AddInput("x", { 1, 7, 7, 5 }, core::dtype::kFloat32);
-    builder.AddInitializer("w", { 5, 1, 3, 3 }, core::dtype::kFloat32);
-    builder.AddOutput("y", { 1, 5, 5, 5 }, core::dtype::kFloat32);
-    builder.AddNode("conv", "Conv", { "x", "w" }, { "y" }).AddAttribute("group", 5);
-    OptimizedGraph optimized(builder.Build(), {
-                                                  { "w", Bytes(std::vector<float>(45, .25f)) }
-    });
-    const auto     convs = optimized.Forward("pd_op.conv2d_dw");
-    ASSERT_EQ(convs.size(), 1u);
-    auto * conv = convs.front();
-    EXPECT_EQ(conv->attribute<pir::StrAttribute>("data_format").AsString(), "NHWC");
-    EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), (SpineDims{ 5, 1, 3, 3 }));
-    ASSERT_EQ(optimized.Prepared("pd_op.conv2d_dw_pack_weight").size(), 1u);
-    EXPECT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(1)));
-    EXPECT_TRUE(optimized.Forward("pd_op.conv2d_im2col_mmt4d").empty());
-    EXPECT_TRUE(optimized.Forward("pd_op.conv2d_direct").empty());
-    EXPECT_TRUE(optimized.Forward("pd_op.conv2d").empty());
-    EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
-    EXPECT_EQ(pir::ValueDims(optimized.imported.outputs[0]), (SpineDims{ 1, 5, 5, 5 }));
-    optimized.ExpectInitIndependentOfInputs();
+    const auto caps = DefaultTestCapabilities();
+    const auto vlen = caps.VlenBits();
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        const bool fp32 = dtype == core::dtype::kFloat32;
+        for (const int channels : { 5, 24, 25, 48, 49, 96, 97, 129 }) {
+            SCOPED_TRACE(::testing::Message() << core::DTypeName(dtype) << " channels=" << channels);
+            SpineGraphTestBuilder builder("optimizer_depthwise_conv2d");
+            builder.AddInput("x", { 1, 7, 7, channels }, dtype);
+            builder.AddInitializer("w", { channels, 1, 3, 3 }, dtype);
+            builder.AddOutput("y", { 1, 5, 5, channels }, dtype);
+            builder.AddNode("conv", "Conv", { "x", "w" }, { "y" }).AddAttribute("group", channels);
+            OptimizedGraph optimized(builder.Build(),
+                                     {
+                                         { "w", std::vector<uint8_t>(channels * 9 * (fp32 ? 4 : 2), 0) }
+            });
+            const auto     convs = optimized.Forward("pd_op.conv2d_dw");
+            const auto     packs = optimized.Prepared("pd_op.conv2d_dw_pack_weight");
+            ASSERT_EQ(convs.size(), 1u);
+            ASSERT_EQ(packs.size(), 1u);
+
+            const int preferred = channels <= 24 ? 16 : channels <= 48 ? 32 : channels <= 96 ? 64 : 128;
+            const int nb        = !caps.HasRvv() ? (channels <= 48 ? 32 : 64) :
+                                  vlen == 256    ? std::min(preferred, fp32 ? 16 : 32) :
+                                                   std::min(preferred, fp32 ? 64 : 128);
+            auto *    conv      = convs.front();
+            EXPECT_EQ(pir::IntAttr(conv, "nb"), nb);
+            EXPECT_EQ(pir::IntAttr(packs.front(), "nb"), nb);
+            EXPECT_EQ(pir::ValueDims(conv->operand_source(1)), (SpineDims{ (channels + nb - 1) / nb, 3, 3, nb }));
+            EXPECT_EQ(conv->attribute<pir::StrAttribute>("data_format").AsString(), "NHWC");
+            EXPECT_EQ(pir::IntArrayAttr(conv, "logical_weight_shape"), (SpineDims{ channels, 1, 3, 3 }));
+            EXPECT_TRUE(OptimizedGraph::OwnedByInit(conv->operand_source(1)));
+            EXPECT_TRUE(optimized.Forward("pd_op.conv2d_im2col_mmt4d").empty());
+            EXPECT_TRUE(optimized.Forward("pd_op.conv2d_direct").empty());
+            EXPECT_TRUE(optimized.Forward("pd_op.conv2d").empty());
+            EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
+            EXPECT_EQ(pir::ValueDims(optimized.imported.outputs[0]), (SpineDims{ 1, 5, 5, channels }));
+            optimized.ExpectInitIndependentOfInputs();
+        }
+    }
 }
 
 TEST(OptimizerConvSpecialization, Conv3dKeepsSymbolicSpatialExtentsWithFixedReduction) {
