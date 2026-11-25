@@ -62,7 +62,11 @@ zero-stride broadcast and scalar descriptors with null shape/stride metadata.
 Prepare checks broadcast and representable byte spans and copies mask metadata;
 Forward rejects any changed metadata. Packed and reference paths apply each
 same-dtype mask addition separately after scaled QK, including the allocation-free
-reference path. Workers partition complete query rows; masks remain shared reads.
+reference path. Packed execution uses the registered elementwise ADD kernel for
+aligned mask rows with contiguous key elements when the kernel matches the score
+storage type. Adjacent query rows share one call when their mask data is also
+contiguous. Other key strides and unaligned masks use byte-safe element loads.
+Workers partition complete query rows; masks remain shared reads.
 Packed/reference Softmax retains its existing tolerance-based numerical contract,
 not a claim of bitwise equality.
 

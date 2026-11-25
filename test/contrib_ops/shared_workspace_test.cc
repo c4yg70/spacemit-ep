@@ -176,10 +176,10 @@ TEST(SharedAttentionWorkspace, PackedExtentOverflowFailsInsteadOfSilentlyUsingRe
     EXPECT_EQ(owner.allocations, 0);
 }
 
-template <typename T> void CheckAttention(uint32_t capacity) {
+template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_rows = false) {
     constexpr int64_t             B = 2, H = 2, S = 17, D = 5;
     int64_t                       shape[]{ B, H, S, D }, strides[]{ H * S * D, S * D, D, 1 };
-    int64_t                       mask_shape[]{ S, S }, mask_strides[]{ S, 1 };
+    int64_t                       mask_shape[]{ S, S }, mask_strides[]{ reverse_mask_rows ? -S : S, 1 };
     std::array<std::vector<T>, 3> data;
     for (int operand = 0; operand < 3; ++operand) {
         data[operand].resize(B * H * S * D);
@@ -216,7 +216,7 @@ template <typename T> void CheckAttention(uint32_t capacity) {
         inputs[i].data = data[i].data();
     }
     inputs[3].data                 = &scalar;
-    inputs[4].data                 = masks.data();
+    inputs[4].data                 = masks.data() + (reverse_mask_rows ? (S - 1) * S : 0);
     result.data                    = output.data() + 1;
     const auto         original    = data;
     const int          allocations = owner.allocations, frees = owner.frees;
@@ -260,6 +260,7 @@ template <typename T> void CheckAttention(uint32_t capacity) {
             EXPECT_EQ(float(output.back()), -999);
             for (int64_t head = 0; head < B * H; ++head) {
                 for (int64_t q = 0; q < S; ++q) {
+                    const int64_t        mask_row = reverse_mask_rows ? S - 1 - q : q;
                     std::array<float, S> scores{};
                     float                maximum = -INFINITY;
                     for (int64_t k = 0; k < S; ++k) {
@@ -270,7 +271,7 @@ template <typename T> void CheckAttention(uint32_t capacity) {
                         }
                         T score   = T(float(T(dot)) * float(T(.25f)));
                         score     = T(float(score) + float(scalar));
-                        score     = T(float(score) + float(masks[q * S + k]));
+                        score     = T(float(score) + float(masks[mask_row * S + k]));
                         scores[k] = float(score);
                         maximum   = std::max(maximum, scores[k]);
                     }
@@ -304,6 +305,11 @@ template <typename T> void CheckAttention(uint32_t capacity) {
 TEST(SharedAttentionWorkspace, NoTcmPackedWorkersRetainOrderedMaskAndScaleBoundaries) {
     CheckAttention<float>(3);
     CheckAttention<_Float16>(3);
+}
+
+TEST(SharedAttentionWorkspace, ConsecutiveQueriesReadMaskRowsInReverseStorageOrder) {
+    CheckAttention<float>(3, true);
+    CheckAttention<_Float16>(3, true);
 }
 
 TEST(SharedAttentionWorkspace, UnspecifiedWorkerCapacityRetainsLegacyReference) {

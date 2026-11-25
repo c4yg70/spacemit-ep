@@ -126,6 +126,10 @@ const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_b
             result.copy    = sk::get_spe_memcpy2d_function(arch, bytes);
             result.softmax = sk::get_spe_softmax_nc_function(arch, type);
             result.scale   = sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::MUL, true);
+            // The score and mask buffers contain native _Float16 or float elements.
+            if (!half || std::is_same_v<_spe_fp16_, _Float16>) {
+                result.add_mask = sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::ADD, false);
+            }
             return result;
         };
         const auto complete = [](const Kernels & k) {
@@ -388,6 +392,39 @@ template <typename T> Scratch Plan(const AttentionContext & c, int64_t row_limit
 }
 
 template <typename T>
+void AddScoreMasks(const AttentionContext & c,
+                   const DLTensor *         inputs,
+                   T *                      scores,
+                   int64_t                  b,
+                   int64_t                  h,
+                   int64_t                  q,
+                   int64_t                  rows) {
+    constexpr int64_t element = sizeof(T);
+    // Store each Add in the score dtype before applying the next mask.
+    for (int64_t i = 0; i < c.mask_count; ++i) {
+        const auto & mask    = inputs[3 + i];
+        const auto * strides = c.broadcast_strides_bytes[i];
+        const bool   contiguous =
+            c.kernels->add_mask && strides[3] == element && reinterpret_cast<uintptr_t>(mask.data) % alignof(T) == 0;
+        const auto group_rows  = contiguous && strides[2] == c.sequence * element ? rows : 1;
+        const auto count       = group_rows * c.sequence;
+        const auto head_offset = b * strides[0] + h * strides[1];
+        for (int64_t row = 0; row < rows; row += group_rows) {
+            auto *     dst    = scores + row * c.sequence;
+            const auto offset = head_offset + (q + row) * strides[2];
+            if (contiguous) {
+                c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
+                                    element, count, count, count);
+            } else {
+                for (int64_t col = 0; col < c.sequence; ++col) {
+                    dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
+                }
+            }
+        }
+    }
+}
+
+template <typename T>
 void Packed(const AttentionContext &        c,
             const DLTensor *                inputs,
             const DLTensor &                output,
@@ -471,15 +508,7 @@ void Packed(const AttentionContext &        c,
                { k.mb * score_row, score_row }, rows, c.sequence, dc * k.kb, 0, 0, &epilogue);
         auto * scores = reinterpret_cast<T *>(base + p.scores);
         multiply(scores, qk_scale, rows * c.sequence);
-        // An empty mask list must bypass the score traversal itself.
-        if (c.mask_count != 0) {
-            for (int64_t row = 0; row < rows; ++row) {
-                for (int64_t col = 0; col < c.sequence; ++col) {
-                    auto & score = scores[row * c.sequence + col];
-                    score        = ApplyMasks<T>(c, inputs, score, b, h, q + row, col);
-                }
-            }
-        }
+        AddScoreMasks(c, inputs, scores, b, h, q, rows);
         k.softmax(scores, 0, score_row, scores, 0, score_row, rows, c.sequence, base + p.softmax);
         k.pack_a(scores, 0, { score_row, element }, base + p.p, 0, { sc * ab, ab }, { rows, c.sequence },
                  { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);

@@ -124,6 +124,18 @@ class SpineGatherDispatch final : public ComputeDispatch {
         const auto * data    = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
         const auto * indices = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *       output  = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
+        if (suffix_ == 1 && input_layout_.Compact() && output_layout_.Compact()) {
+            // A worker's first and last rows can cover only part of the index tensor.
+            auto index = begin % indices_;
+            for (auto row = begin / indices_; begin < end; ++row) {
+                const auto width = std::min(end - begin, indices_ - index);
+                kernel_(data + row * axis_extent_ * bytes_, indices + index * index_bytes_, output + begin * bytes_,
+                        axis_extent_, axis_pitch_, 0, 1, 1, width);
+                begin += width;
+                index = 0;
+            }
+            return;
+        }
         while (begin < end) {
             const auto column = begin % suffix_;
             const auto index  = (begin / suffix_) % indices_;
