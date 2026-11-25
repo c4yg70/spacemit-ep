@@ -37,8 +37,6 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
   </a>
 </p>
 
-[架构设计](doc/architecture.md) · [架构图源文件（TikZ）](doc/assets/architecture.tex)
-
 ## 部署方式
 
 | 模式 | 部署产物 | 设备端运行方式 |
