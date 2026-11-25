@@ -51,15 +51,12 @@ bool PlainMatmul(Operation * op) { return MatmulWithTranspose(op, false); }
 bool SoftmaxOnLastAxis(Operation * op, int64_t rank) {
     const auto attr = op->attribute("axis");
     if (!attr) return true;  // The PIR Softmax default is -1.
-    int64_t axis;
-    if (const auto value = attr.dyn_cast<Int32Attribute>()) axis = value.data();
-    else if (const auto value = attr.dyn_cast<Int64Attribute>()) axis = value.data();
-    else return false;
+    const auto axis = ReadIntegerAttr(attr);
     return axis == -1 || axis == rank - 1;
 }
 
 bool Transpose(Operation * op, const Dims & perm) {
-    return IsNamed(op, "pd_op.transpose") && IntArrayAttr(op, "perm") == perm;
+    return IsNamed(op, "pd_op.transpose") && ReadIntegerArrayAttr(op->attribute("perm")) == perm;
 }
 
 bool Private(Value value, const std::vector<Value> * outputs) {
@@ -86,13 +83,9 @@ bool ScalarView(Operation * op, const QuantizationContext * constants) {
     // Canonical pd_op uses axis; accept older shared-PIR producers during migration.
     const auto attr = op->HasAttribute("axis") ? op->attribute("axis") : op->attribute("axes");
     if (attr) {
-        const auto array = attr.dyn_cast<ArrayAttribute>();
+        const auto array = ReadIntegerArrayAttr(attr);
         if (!array) return false;
-        for (size_t i = 0; i < array.size(); ++i) {
-            const auto axis = array.at(i).dyn_cast<Int64Attribute>();
-            if (!axis) return false;
-            axes.push_back(axis.data());
-        }
+        axes = *array;
     }
     if (op->num_operands() > 1 && op->operand_source(1)) {
         Dims values;
@@ -338,12 +331,11 @@ bool MatchPointwiseBoundary(Value value, PointwiseBoundary * boundary,
         for (const char * key : {"axis", "quant_axis"}) {
             const auto attr = op->attribute(key);
             if (!attr) continue;
-            const int64_t axis = attr.isa<Int64Attribute>() ? attr.dyn_cast<Int64Attribute>().data() :
-                                                           attr.dyn_cast<Int32Attribute>().data();
+            const auto axis = ReadIntegerAttr(attr);
             const auto rank = static_cast<int64_t>(ValueDims(value).size());
             // Scalar encodings do not use the axis. Still keep a retained
             // attribute valid for both its original and packed ranks.
-            if (axis < -rank || axis >= rank || axis < -3 || axis >= 3) return false;
+            if (!axis || *axis < -rank || *axis >= rank || *axis < -3 || *axis >= 3) return false;
         }
     } else if (IsNamed(op, "pd_op.multiply") || IsNamed(op, "pd_op.divide")) {
         if (op->num_operands() < 2 || op->num_results() != 1) return false;

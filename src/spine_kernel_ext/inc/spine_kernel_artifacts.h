@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -123,11 +124,25 @@ SpeKernelNs SelectSpeResize2dNearestNcNs(SpeKernelTarget arch,
                                          int             nb,
                                          int             coordinate_mode,
                                          int             nearest_mode);
-// v2 row-table window kernels: the selector keys on the full effective
-// geometry (dh/dw included) so a dilated call never resolves to a dense-tap
-// artifact. Only the scalar reference exists until the RVV migration phase.
-// Signature availability includes the scalar fallback. Selection alone cannot
-// prove existence because extension selectors return scalar for unknown tuples.
+// Row-table DWConv stages weight blocks of these widths on both scalar and RVV.
+inline constexpr std::array<int, 4> kDepthwiseChannelBlocks = { 16, 32, 64, 128 };
+
+constexpr bool IsDepthwiseChannelBlock(int64_t nb) {
+    for (int block : kDepthwiseChannelBlocks) {
+        if (nb == block) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr int64_t DepthwiseLmul2Capacity(int64_t vlen_bits, int element_bits) {
+    const int64_t lanes = 2 * vlen_bits / element_bits;
+    const int     limit = kDepthwiseChannelBlocks.back();
+    return lanes < limit ? lanes : limit;
+}
+
+// The inventory check is target-independent. The selector also enforces the target's LMUL=2 capacity.
 bool SupportsSpeConv2dDwNcV2(int dtype, int nb, int kh, int kw, int sh, int sw, int dh, int dw, uint64_t epilogue_type);
 SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dtype,

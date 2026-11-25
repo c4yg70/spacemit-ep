@@ -5221,6 +5221,38 @@ TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
     }
 }
 
+TEST(TileCompilerOpTest, DepthwiseEmitsTargetBoundChannelBlock) {
+    const auto option = K3Option(1);
+    const auto caps   = framework::MakeTargetCapabilities(option.target);
+    for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16, ModelPrecision::kQdqInt8 }) {
+        SCOPED_TRACE(static_cast<int>(precision));
+        auto       graph    = BuildMobileNetV2DwConvSized(precision, 9, 97);
+        const auto data     = precision == ModelPrecision::kQdqInt8 ?
+                                  BuildQdqModelInitializerData(*graph) :
+                                  std::unordered_map<std::string, std::vector<uint8_t>>{};
+        auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+        ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+        ::cinn::backends::SpineEmitCHostConfig config;
+        config.region_id                = 1;
+        config.grid_size                = option.num_threads;
+        config.arch                     = caps.arch_info.value;
+        config.input_tensor_count       = imported.inputs.size();
+        config.initializer_tensor_count = imported.initializers.size();
+        config.output_tensor_count      = imported.outputs.size();
+        ::cinn::backends::CodeGenCSpine codegen(option.target);
+        const auto                      unit =
+            codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
+        const bool fp32 = precision == ModelPrecision::kF32;
+        const bool fp16 = precision == ModelPrecision::kF16;
+        const int  nb = !caps.HasRvv() ? 64 : caps.VlenBits() == 256 ? (fp32 ? 16 : fp16 ? 32 : 64) : (fp32 ? 64 : 128);
+        const std::string element = fp32 ? "float" : fp16 ? "_spe_fp16_" : "int8_t";
+        EXPECT_NE(unit.forward_source.find("spe_conv2d_dw_nc<" + element + ", " + std::to_string(nb) + ","),
+                  std::string::npos);
+    }
+}
+
 TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     SpineGraphTestBuilder builder("legacy_log_softmax_compile");
     builder.AddInput("x", { 2, 3, 7 }, ::spacemit::core::dtype::kFloat32);

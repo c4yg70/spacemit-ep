@@ -2396,8 +2396,8 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
     // Specialization owns channel blocking; lower validates the exported
     // widths and derives every weight/tile stride from the stamped value.
     const int64_t nb = dw.nb();
-    PADDLE_ENFORCE_EQ(nb == 32 || nb == 64, true,
-                      ::common::errors::InvalidArgument("depthwise v2 kernels require nb=32 or nb=64"));
+    PADDLE_ENFORCE_EQ(backends::IsDepthwiseChannelBlock(nb), true,
+                      ::common::errors::InvalidArgument("depthwise v2 kernels require NB 16, 32, 64 or 128"));
     // Bias and clip bounds ride the trailing epilogue pointer. Specialization
     // already records the complete mask, including REQUANT for int8.
     const int64_t epilogue = dw.epilogue();

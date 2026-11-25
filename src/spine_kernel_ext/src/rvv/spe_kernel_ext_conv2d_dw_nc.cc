@@ -21,9 +21,12 @@
 #include <riscv_vector.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
+#include "../spe_dwconv_instances.h"
 #include "spe_kernel_ext.h"
+#include "spine_kernel_artifacts.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
@@ -81,34 +84,6 @@ struct F32M2Ops {
 
     static void Store(Element * destination, Accumulator value, size_t vl) {
         __riscv_vse32_v_f32m2(destination, value, vl);
-    }
-};
-
-struct F32M4Ops {
-    using Element     = float;
-    using InputVector = vfloat32m4_t;
-    using Accumulator = vfloat32m4_t;
-
-    static size_t SetVl(int64_t count) { return __riscv_vsetvl_e32m4(count); }
-
-    static Accumulator Zero(size_t vl) { return __riscv_vfmv_v_f_f32m4(0.0f, vl); }
-
-    static InputVector LoadInput(const Element * source, size_t vl) { return __riscv_vle32_v_f32m4(source, vl); }
-
-    static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle32_v_f32m4(source, vl); }
-
-    static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m4(source, vl); }
-
-    static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
-        return __riscv_vfmacc_vv_f32m4(acc, input, weight, vl);
-    }
-
-    static Accumulator Clip(Accumulator value, float min_v, float max_v, size_t vl) {
-        return __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(value, min_v, vl), max_v, vl);
-    }
-
-    static void Store(Element * destination, Accumulator value, size_t vl) {
-        __riscv_vse32_v_f32m4(destination, value, vl);
     }
 };
 
@@ -559,40 +534,6 @@ inline bool WindowFullyValid(const T * const * input_rows,
     return true;
 }
 
-// The edge path: the valid kwi range per (khi, owi) follows arithmetically
-// from [valid_w_begin, valid_w_end) — the khi loop unrolls (kh is a template
-// parameter) and the kwi loop addresses the row and its weight directly, so
-// no tap array or dependent load chain sits between the validity check and
-// the vector FMA. Row pointers are hoisted per output row, exactly like the
-// interior path.
-template <typename Ops, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
-void ConvEdge(const typename Ops::Element * const * input_rows,
-              const typename Ops::Element *         weight,
-              const float *                         bias,
-              typename Ops::Element *               output,
-              float                                 min_v,
-              float                                 max_v,
-              int64_t                               input_row_count,
-              int64_t                               valid_w_begin,
-              int64_t                               valid_w_end,
-              int64_t                               iw_stride,
-              int64_t                               cin,
-              int64_t                               oh,
-              int64_t                               ow,
-              int64_t                               oh_stride,
-              int64_t                               ow_stride,
-              const typename Ops::Element *         pad) {
-    const typename Ops::Element * rows[kh];
-    for (int64_t ohi = 0; ohi < oh; ++ohi) {
-        for (size_t khi = 0; khi < kh; ++khi) {
-            const int64_t row_index = ohi * sh + khi * dh;
-            rows[khi]               = row_index < input_row_count ? input_rows[row_index] : nullptr;
-        }
-        ConvEdgeColumns<Ops, nb, kh, kw, sw, dh, dw>(rows, weight, bias, valid_w_begin, valid_w_end, iw_stride, cin, 0,
-                                                     ow, output + ohi * oh_stride, min_v, max_v, ow_stride, pad);
-    }
-}
-
 // The mixed path: denseness is a PER-POSITION property, not a per-call one.
 // Output column owi is dense iff its whole tap span [owi*sw, owi*sw +
 // (kw-1)*dw] lies inside [valid_w_begin, valid_w_end); output row ohi is
@@ -673,8 +614,7 @@ void ConvHybrid(const typename Ops::Element * const * input_rows,
 }
 
 // Interior -> merged fast path; anything else -> the per-position hybrid. The
-// caller has already verified vsetvlmax >= 32 so ConvBlock's single SetVl(cin)
-// covers the whole channel block (cin <= nb = 32).
+// caller has already selected an LMUL that covers the live channel count.
 template <typename Ops, size_t max_outputs, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
 void Dispatch(const typename Ops::Element * const * input_rows,
               const typename Ops::Element *         weight,
@@ -724,6 +664,12 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
                       int64_t           ow_stride,
                       void *            epilogue,
                       void *            pad) {
+    if (nb > cinn::backends::DepthwiseLmul2Capacity(__riscv_vlenb() * 8, sizeof(T) * 8)) {
+        throw std::invalid_argument("depthwise NB exceeds the device LMUL=2 capacity");
+    }
+    if (cin <= 0 || cin > static_cast<int64_t>(nb)) {
+        throw std::invalid_argument("depthwise live channels must be within the packed NB");
+    }
     (void) epilogue_type;  // the ABI exposes only the ADD_BIAS_MINMAXCLIP shape
     const auto *  epi   = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
     const float * bias  = (epi != nullptr) ? epi->parameters.AddBias.bias : nullptr;
@@ -735,16 +681,8 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
             Dispatch<F32M1Ops, 8, nb, kh, kw, sh, sw, dh, dw>(
                 input_rows, static_cast<const float *>(weight), bias, static_cast<float *>(out), min_v, max_v,
                 input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
-        } else if (__riscv_vsetvlmax_e32m2() >= static_cast<size_t>(cin)) {
-            Dispatch<F32M2Ops, 4, nb, kh, kw, sh, sw, dh, dw>(
-                input_rows, static_cast<const float *>(weight), bias, static_cast<float *>(out), min_v, max_v,
-                input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
-        } else if (__riscv_vsetvlmax_e32m4() >= static_cast<size_t>(cin)) {
-            Dispatch<F32M4Ops, 2, nb, kh, kw, sh, sw, dh, dw>(
-                input_rows, static_cast<const float *>(weight), bias, static_cast<float *>(out), min_v, max_v,
-                input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
         } else {
-            ConvEdge<F32M1Ops, nb, kh, kw, sh, sw, dh, dw>(
+            Dispatch<F32M2Ops, 4, nb, kh, kw, sh, sw, dh, dw>(
                 input_rows, static_cast<const float *>(weight), bias, static_cast<float *>(out), min_v, max_v,
                 input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
         }
@@ -757,50 +695,22 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
             Dispatch<F16M1M2Ops, 4, nb, kh, kw, sh, sw, dh, dw>(
                 input_rows, static_cast<const _spe_fp16_ *>(weight), bias, static_cast<_spe_fp16_ *>(out), min_v, max_v,
                 input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
-        } else if (__riscv_vsetvlmax_e16m2() >= static_cast<size_t>(cin)) {
-            Dispatch<F16M2M4Ops, 2, nb, kh, kw, sh, sw, dh, dw>(
-                input_rows, static_cast<const _spe_fp16_ *>(weight), bias, static_cast<_spe_fp16_ *>(out), min_v, max_v,
-                input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
         } else {
-            ConvEdge<F16Mf2M1Ops, nb, kh, kw, sh, sw, dh, dw>(
+            Dispatch<F16M2M4Ops, 2, nb, kh, kw, sh, sw, dh, dw>(
                 input_rows, static_cast<const _spe_fp16_ *>(weight), bias, static_cast<_spe_fp16_ *>(out), min_v, max_v,
                 input_row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, pad_t);
         }
     }
 }
 
-#define INSTANTIATE_DW_V2(T, NB, KH, KW, SH, SW, DH, DW)                                                           \
-    template void mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW,                 \
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(            \
+#define INSTANTIATE_DW(T, EPILOGUE, NB, K, S, D)                                                                   \
+    template void mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>(            \
         const T * const *, void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, \
-        int64_t, void *, void *)
+        int64_t, void *, void *);
 
-INSTANTIATE_DW_V2(float, 32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 1, 1, 2, 2);
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
 
-INSTANTIATE_DW_V2(float, 32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 7, 7, 1, 1, 1, 1);
-
-#undef INSTANTIATE_DW_V2
+#undef INSTANTIATE_DW
 
 }  // namespace mlir::speir::spekernel_ext::rvv

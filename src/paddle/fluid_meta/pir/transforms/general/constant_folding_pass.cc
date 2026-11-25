@@ -133,9 +133,9 @@ bool TryFold(::pir::Operation * op, std::vector<::pir::Value> * outputs) {
         // A declaration is a semantic boundary even when the shape is equal.
         // Shape operands are resolved by TensorViewCanonicalizePass.
         if (paddle::dialect::GetReshapeResultRoles(op) || op->num_operands() != 1) return false;
-        auto shape   = IntArrayAttr(op, "shape");
+        auto shape   = ReadIntegerArrayAttr(op->attribute("shape"));
         auto in_dims = ValueDims(op->operand_source(0));
-        if (shape == in_dims) {
+        if (shape && *shape == in_dims) {
             FoldToInput(op, op->operand_source(0), outputs);
             return true;
         }

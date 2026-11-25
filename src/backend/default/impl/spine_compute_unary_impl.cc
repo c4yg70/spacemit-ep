@@ -6,6 +6,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_physical_row_schedule.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_pointwise_tcm.h"
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl {
@@ -62,6 +63,7 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
+        staging_.Prepare(dtype_, options);
         count_   = TensorBytes(output) / bytes_;
         workers_ = options.workers;
     }
@@ -73,7 +75,7 @@ class SpineUnaryDispatch final : public ComputeDispatch {
              int64_t                         worker_num,
              spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
-        UNUSED_PARAMETER(context);
+        void * input  = detail::BufferData(inputs[0]);
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const int64_t begin = detail::PartitionStart(count_, worker_id, worker_num);
@@ -81,12 +83,11 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         if (begin == end) {
             return;
         }
-        if (!detail::BufferData(inputs[0]) || !output) {
+        if (!input || !output) {
             SPINE_THROW_INVALID_ARGUMENT("missing unary binding");
         }
         if (!bindings_validated_) {
-            detail::ValidateElementwiseAlias(detail::BufferData(inputs[0]), input_layout_, output, output_layout_,
-                                             dtype_);
+            detail::ValidateElementwiseAlias(input, input_layout_, output, output_layout_, dtype_);
         }
         auto config = config_;
         if (min_input_ && !constant_min_) {
@@ -100,8 +101,15 @@ class SpineUnaryDispatch final : public ComputeDispatch {
         }
         for (auto pos = begin; pos < end;) {
             const auto rectangle = rows_.Slice(input_layout_, output_layout_, pos, end);
-            function_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, output,
-                      rectangle.output_offset, rectangle.output_pitch, rectangle.rows, rectangle.columns, &config);
+            const bool staged =
+                staging_.RunUnary(rectangle, output, context, [&](int64_t offset, void * scratch, int64_t count) {
+                    const auto pitch = count * bytes_;
+                    function_(input, offset, pitch, scratch, 0, pitch, 1, count, &config);
+                });
+            if (!staged) {
+                function_(input, rectangle.input_offset, rectangle.input_pitch, output, rectangle.output_offset,
+                          rectangle.output_pitch, rectangle.rows, rectangle.columns, &config);
+            }
             pos += rectangle.Count();
         }
     }
@@ -137,6 +145,7 @@ class SpineUnaryDispatch final : public ComputeDispatch {
 
     TensorLayout                input_layout_, output_layout_;
     detail::PhysicalRowSchedule rows_;
+    detail::PointwiseTcmStaging staging_;
     const std::string           kind_;
     const uint64_t              arch_;
     sk::spe_unary_config        config_{};

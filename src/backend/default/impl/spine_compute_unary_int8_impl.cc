@@ -4,7 +4,9 @@
 #include "backend/default/impl/spine_physical_row_schedule.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/impl/spine_pointwise_quant_utils.h"
+#include "backend/default/impl/spine_pointwise_tcm.h"
 #include "backend/default/impl/spine_unary_utils.h"
+#include "spe_unary_quantize_policy.h"
 
 namespace spacemit::operator_impl {
 namespace {
@@ -76,9 +78,12 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        count_   = TensorBytes(output);
-        workers_ = options.workers;
-        if (!function_) {
+        count_        = TensorBytes(output);
+        workers_      = options.workers;
+        vector_bytes_ = options.vector_bits / 8;
+        if (function_) {
+            staging_.Prepare(core::dtype::kInt8, options);
+        } else {
             scratch_.Schedule(count_, options, 2, compute_bytes_);
         }
     }
@@ -89,6 +94,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
              int64_t                         worker_id,
              int64_t                         worker_num,
              spert::Context *                context) const override {
+        void * input  = detail::BufferData(inputs[0]);
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const int64_t begin = detail::PartitionStart(count_, worker_id, worker_num),
@@ -96,20 +102,38 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
         if (begin == end) {
             return;
         }
-        if (!detail::BufferData(inputs[0]) || !output) {
+        if (!input || !output) {
             SPINE_THROW_INVALID_ARGUMENT("missing INT8 unary binding");
         }
         if (!bindings_validated_) {
-            detail::ValidateElementwiseAlias(detail::BufferData(inputs[0]), input_layout_, output, output_layout_,
-                                             core::dtype::kInt8);
+            detail::ValidateElementwiseAlias(input, input_layout_, output, output_layout_, core::dtype::kInt8);
         }
         auto config = config_;
         if (function_) {
+            const auto precision_mode = config.precision_mode;
             for (auto pos = begin; pos < end;) {
                 const auto rectangle = rows_.Slice(input_layout_, output_layout_, pos, end);
-                function_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, output,
-                          rectangle.output_offset, rectangle.output_pitch, rectangle.rows, rectangle.columns, &config,
-                          encoding_.lhs_scale, encoding_.lhs_zero, encoding_.output_scale, encoding_.output_zero);
+                const bool staged =
+                    staging_.RunUnary(rectangle, output, context, [&](int64_t offset, void * scratch, int64_t count) {
+                        if (offset == rectangle.input_offset &&
+                            precision_mode == detail::ext::kUnaryQuantizeAutoLookup) {
+                            // Freeze the original rectangle's arithmetic or LUT choice for all compact chunks.
+                            config.precision_mode =
+                                detail::ext::UnaryQuantizeUsesLookup(config.op, precision_mode, rectangle.rows,
+                                                                     rectangle.columns, vector_bytes_) ?
+                                    detail::ext::kUnaryQuantizeForceLookup :
+                                    detail::ext::kUnaryQuantizeArithmetic;
+                        }
+                        function_(input, offset, count, scratch, 0, count, 1, count, &config, encoding_.lhs_scale,
+                                  encoding_.lhs_zero, encoding_.output_scale, encoding_.output_zero);
+                    });
+                if (staged) {
+                    config.precision_mode = precision_mode;
+                } else {
+                    function_(input, rectangle.input_offset, rectangle.input_pitch, output, rectangle.output_offset,
+                              rectangle.output_pitch, rectangle.rows, rectangle.columns, &config, encoding_.lhs_scale,
+                              encoding_.lhs_zero, encoding_.output_scale, encoding_.output_zero);
+                }
                 pos += rectangle.Count();
             }
             return;
@@ -122,8 +146,8 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
             const auto length    = rectangle.Count();
             const auto bytes     = length * compute_bytes_;
             const auto pitch     = rectangle.columns * compute_bytes_;
-            decode_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, decoded, 0, pitch,
-                    rectangle.rows, rectangle.columns, encoding_.lhs_scale, encoding_.lhs_zero);
+            decode_(input, rectangle.input_offset, rectangle.input_pitch, decoded, 0, pitch, rectangle.rows,
+                    rectangle.columns, encoding_.lhs_scale, encoding_.lhs_zero);
             floating_(decoded, 0, bytes, computed, 0, bytes, 1, length, &config);
             encode_(computed, 0, pitch, output, rectangle.output_offset, rectangle.output_pitch, rectangle.rows,
                     rectangle.columns, encoding_.output_scale, encoding_.output_zero);
@@ -134,6 +158,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
   private:
     TensorLayout                       input_layout_, output_layout_;
     detail::PhysicalRowSchedule        rows_;
+    detail::PointwiseTcmStaging        staging_;
     const std::string                  kind_;
     const uint64_t                     arch_;
     const DLDataType                   compute_dtype_;
@@ -142,7 +167,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
     const std::vector<SpineTensorInfo> encoding_specs_;
     sk::spe_unary_config               config_{};
     detail::PointwiseEncoding          encoding_;
-    int64_t                            count_{ 0 }, workers_{ 1 };
+    int64_t                            count_{ 0 }, workers_{ 1 }, vector_bytes_{ 0 };
     detail::UnaryInt8_2DFunction       function_{ nullptr };
     detail::Unary2DFunction            floating_{ nullptr };
     detail::Dequantize2DFunction       decode_{ nullptr };

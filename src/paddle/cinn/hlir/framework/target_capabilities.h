@@ -157,8 +157,7 @@ InnerTileNC DecideInnerTilePool2d(const TargetCapabilities & caps, ::pir::Operat
                                   const std::vector<int64_t> & strides,
                                   const std::vector<int64_t> & dilations);
 
-/// Depthwise packs use NB32 through 48 logical channels and NB64 above it,
-/// for fp32/fp16/i8 alike.
+/// Depthwise packs select a channel block by width within the target's LMUL=2 capacity.
 InnerTileNC DecideInnerTileDepthwise(const TargetCapabilities & caps, ::pir::Operation * op, int64_t channels);
 // Geometry admission shares the published artifact inventory with dispatch.
 bool SupportsDepthwiseKernel(const TargetCapabilities & caps, ::pir::Operation * op, int64_t channels,

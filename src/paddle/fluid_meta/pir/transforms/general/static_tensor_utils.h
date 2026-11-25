@@ -56,28 +56,31 @@ inline bool Reshape(Operation * op, const QuantizationContext * constants) {
     if (!IsNamed(op, "pd_op.reshape") || op->num_results() != 1 || op->num_operands() < 1) return false;
     const auto input = ValueDims(op->operand_source(0)), output = ValueDims(op->result(0));
     if (ValueDtype(op->operand_source(0)) != ValueDtype(op->result(0))) return false;
-    Dims target = IntArrayAttr(op, "shape");
+    const auto shape_attr = op->attribute("shape");
+    auto target = ReadIntegerArrayAttr(shape_attr);
+    if (shape_attr && !target) return false;
     if (op->num_operands() > 1 && op->operand_source(1)) {
         Dims values;
         if (!Integers(op->operand_source(1), constants, &values) ||
-            (op->attribute("shape") && target != values)) return false;
+            (target && *target != values)) return false;
         target = std::move(values);
-    } else if (!op->attribute("shape")) return false;
-    if (target.size() != output.size()) return false;
-    const auto allowzero = IntAttr(op, "allowzero", 0);
+    }
+    if (!target || target->size() != output.size()) return false;
+    const auto allowzero_attr = op->attribute("allowzero");
+    const auto allowzero = allowzero_attr ? ReadIntegerAttr(allowzero_attr) : std::optional<int64_t>{0};
     if (allowzero != 0 && allowzero != 1) return false;
     int64_t count, out_count, specified = 1;
     if (!Product(input, &count) || !Product(output, &out_count) || count != out_count) return false;
     int inferred = -1;
-    for (size_t i = 0; i < target.size(); ++i) {
-        auto & d = target[i];
-        if (d == 0 && !allowzero) { if (i >= input.size()) return false; d = input[i]; }
+    for (size_t i = 0; i < target->size(); ++i) {
+        auto & d = (*target)[i];
+        if (d == 0 && *allowzero == 0) { if (i >= input.size()) return false; d = input[i]; }
         if (d == -1) { if (inferred >= 0) return false; inferred = static_cast<int>(i); }
         else { if (d <= 0 || specified > std::numeric_limits<int64_t>::max()/d) return false; specified *= d; }
     }
-    if (inferred >= 0) { if (count % specified) return false; target[inferred] = count/specified; }
+    if (inferred >= 0) { if (count % specified) return false; (*target)[inferred] = count/specified; }
     else if (count != specified) return false;
-    return target == output;
+    return *target == output;
 }
 
 inline bool Permutation(Operation * op, Dims * perm) {
@@ -85,7 +88,9 @@ inline bool Permutation(Operation * op, Dims * perm) {
     const auto input = ValueDims(op->operand_source(0)), output = ValueDims(op->result(0));
     int64_t count;
     if (!Product(input, &count) || ValueDtype(op->operand_source(0)) != ValueDtype(op->result(0))) return false;
-    *perm = IntArrayAttr(op, "perm");
+    auto permutation = ReadIntegerArrayAttr(op->attribute("perm"));
+    if (!permutation) return false;
+    *perm = std::move(*permutation);
     if (perm->size() != input.size() || output.size() != input.size()) return false;
     std::vector<bool> seen(input.size());
     for (size_t i = 0; i < perm->size(); ++i) {
@@ -107,15 +112,20 @@ inline bool Sections(Operation * split, int64_t expected_axis,
     if (shape.size() < 2 || expected_axis < 0 || expected_axis >= static_cast<int64_t>(shape.size()) ||
         !Product(shape, &count)) return false;
     const auto axis_attr = split->attribute("axis");
-    if (axis_attr && !axis_attr.isa<Int32Attribute>() && !axis_attr.isa<Int64Attribute>()) return false;
-    const auto axis = !axis_attr ? 0 : axis_attr.isa<Int64Attribute>() ?
-        axis_attr.dyn_cast<Int64Attribute>().data() : axis_attr.dyn_cast<Int32Attribute>().data();
+    const auto axis = axis_attr ? ReadIntegerAttr(axis_attr) : std::optional<int64_t>{0};
     if (axis != expected_axis && axis != expected_axis-static_cast<int64_t>(shape.size())) return false;
-    *sections = IntArrayAttr(split, "split");
+    const auto split_attr = split->attribute("split");
+    if (split_attr) {
+        auto values = ReadIntegerArrayAttr(split_attr);
+        if (!values) return false;
+        *sections = std::move(*values);
+    } else {
+        sections->clear();
+    }
     if (split->num_operands() > 1 && split->operand_source(1)) {
         Dims operand_sections;
         if (!Integers(split->operand_source(1), constants, &operand_sections) ||
-            (split->attribute("split") && *sections != operand_sections)) return false;
+            (split_attr && *sections != operand_sections)) return false;
         *sections = std::move(operand_sections);
     }
     if (sections->empty()) {

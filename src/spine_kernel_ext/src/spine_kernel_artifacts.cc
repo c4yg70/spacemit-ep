@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "spe_dwconv_instances.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
@@ -506,6 +507,7 @@ void RetainRvvKernels() {
     RetainKernel<
         &rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false, EPILOGUE_TYPE_MULSCALAR>>();
     RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
+    RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>>();
     RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 7, 8, 2, 2, 1, 1>>();
     RetainKernel<&rvv::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&rvv::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
@@ -531,6 +533,12 @@ void RetainRvvKernels() {
 }
 
 void RetainRvvExtensionKernels() {
+#define RETAIN_DEPTHWISE(T, EPILOGUE, NB, K, S, D) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>>();
+    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+#undef RETAIN_DEPTHWISE
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
@@ -538,39 +546,7 @@ void RetainRvvExtensionKernels() {
     RETAIN_CONVTRANSPOSE(rvv, float)
     RETAIN_CONVTRANSPOSE(rvv, _spe_fp16_)
     RETAIN_COL2IM(rvv, _spe_fp16_, _spe_fp16_)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
 
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_avg_quantize_nc<int8_t, float,
                                                                               EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>>();
@@ -717,46 +693,6 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<int8_t>>();
     // v2 row-table window kernels (design §10): the RVV instantiation surface
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<float, 64, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 5, 5, 1, 1, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 5, 5, 2, 2, 1, 1,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 32, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 2, 2,
-                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
     RetainKernel<
@@ -1640,96 +1576,31 @@ SpeKernelNs SelectSpeResize2dNearestNcNs(SpeKernelTarget arch,
 // shape or an arch without RVV falls back to the scalar v2 reference — never a
 // v1 dense-frame kernel, whose ABI the compiler no longer emits.
 namespace {
-const auto & Conv2dDwArtifacts() {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 7,
-                                                        7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 7,
-                                                        7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 7,
-                                                        7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 7,
-                                                        7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 7, 7,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 7, 7,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 3, 3,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 3, 3,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 3, 3,
-                                                        2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 3, 3,
-                                                        2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 5, 5,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 5, 5,
-                                                        1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 5, 5,
-                                                        2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 5, 5,
-                                                        2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 3, 3,
-                                                        1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 64, 3, 3,
-                                                        1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 3,
-                                                        3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 3,
-                                                        3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 3,
-                                                        3, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 3,
-                                                        3, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 5,
-                                                        5, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 5,
-                                                        5, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 5,
-                                                        5, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 5,
-                                                        5, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 32, 3,
-                                                        3, 1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 64, 3,
-                                                        3, 1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 3,
-                                                        3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 3,
-                                                        3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 3,
-                                                        3, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 3,
-                                                        3, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 5,
-                                                        5, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 5,
-                                                        5, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 5,
-                                                        5, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 5,
-                                                        5, 2, 2, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 3,
-                                                        3, 1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 64, 3,
-                                                        3, 1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP) };
-    return kArtifacts;
+int DepthwiseElementBits(int dtype, uint64_t epilogue) {
+    if (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP) {
+        if (dtype == DType(SpeKernelDType::kFloat32)) {
+            return 32;
+        }
+        if (dtype == DType(SpeKernelDType::kFloat16)) {
+            return 16;
+        }
+    } else if (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT && dtype == DType(SpeKernelDType::kInt8)) {
+        return 8;
+    }
+    return 0;
 }
 }  // namespace
 
-bool SupportsSpeConv2dDwNcV2(int      dtype,
-                             int      nb,
-                             int      kh,
-                             int      kw,
-                             int      sh,
-                             int      sw,
-                             int      dh,
-                             int      dw,
-                             uint64_t epilogue_type) {
-    const auto   signature = std::make_tuple(dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
-    const auto & artifacts = Conv2dDwArtifacts();
-    return std::any_of(artifacts.begin(), artifacts.end(),
-                       [&](const auto & artifact) { return artifact.params == signature; });
+bool SupportsSpeConv2dDwNcV2(int dtype, int nb, int kh, int kw, int sh, int sw, int dh, int dw, uint64_t epilogue) {
+    if (!IsDepthwiseChannelBlock(nb) || DepthwiseElementBits(dtype, epilogue) == 0 || kh != kw || sh != sw ||
+        dh != dw) {
+        return false;
+    }
+    const auto geometry = std::make_tuple(kh, sh, dh);
+#define DEPTHWISE_GEOMETRY(_, K, S, D) std::tuple{ K, S, D },
+    constexpr std::array supported = { SPE_DEPTHWISE_GEOMETRIES(DEPTHWISE_GEOMETRY, _) };
+#undef DEPTHWISE_GEOMETRY
+    return std::find(supported.begin(), supported.end(), geometry) != supported.end();
 }
 
 SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
@@ -1741,8 +1612,15 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             sw,
                                     int             dh,
                                     int             dw,
-                                    uint64_t        epilogue_type) {
-    return SelectExtensionKernelArtifact(arch, Conv2dDwArtifacts(), dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
+                                    uint64_t        epilogue) {
+    if (!SupportsSpeConv2dDwNcV2(dtype, nb, kh, kw, sh, sw, dh, dw, epilogue)) {
+        throw std::invalid_argument("unsupported depthwise v2 kernel signature");
+    }
+    if (ArchInfo(arch).fields.core_ext_info.fields.rvv &&
+        nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
+        throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
+    }
+    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 
 SpeKernelNs SelectSpePool2dAvgNcV2Ns(SpeKernelTarget arch,
@@ -3440,16 +3318,13 @@ SpeKernelNs SelectSpeIm2colPack2dNs(SpeKernelTarget arch,
         throw std::invalid_argument("unsupported fused im2col-pack blocking or geometry");
     }
     if (mb == 8 && nb == 8 && ((kh == 3 && kw == 4) || (kh == 6 && kw == 6) || (kh == 7 && kw == 8))) {
-        if (kh == 3) {
+        if (kh == 3 || kh == 6) {
             static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
             return SelectKernelArtifact(arch, artifacts);
         }
         // The existing 7x8 implementation is restricted to VLEN256.
-        if (kh == 7) {
-            static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 32) };
-            return SelectKernelArtifact(arch, artifacts);
-        }
-        return Standard();
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 32) };
+        return SelectKernelArtifact(arch, artifacts);
     }
     if ((mb != 16 && mb != 32) || nb != 16 || !((kh == 3 && kw == 4) || ((kh == 6 || kh == 7) && kw == 8))) {
         throw std::invalid_argument("unsupported fused im2col-pack kernel shape");

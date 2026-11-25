@@ -17,6 +17,15 @@ result feeds only a Cast to FP16, Default can fold that Cast into the final
 store. Other consumers and graph outputs keep their FP32 value. TileCompiler
 does not lower the runtime dynamic quantization op.
 
+## Integer attributes at the frontend
+
+ONNX import and typed PIR builders can store the same integer with different
+widths. Frontend matchers use the shared readers in `pass_utils.h` to compare
+the integer value without narrowing. The array reader accepts 32-bit and 64-bit
+elements, including mixed arrays, and can also read `IntArrayAttribute` where
+the operator uses it for parameters such as shapes. Matchers that supply
+defaults distinguish an absent attribute from a malformed one.
+
 ## Reduction normalization and adjacent fusion
 
 ReduceMean/ReduceMax/ReduceSum normalize ONNX attribute axes and immutable

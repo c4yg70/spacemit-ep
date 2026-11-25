@@ -116,8 +116,8 @@ bool MatchBranch(::pir::Value value, ::pir::Operation * consumer, const std::vec
         !SoleConsumer(*inner, branch->inner.empty() ? reshape : branch->inner.back(), outputs)) {
         return false;
     }
-    const auto perm = IntArrayAttr(transpose, "perm");
-    if (perm.size() != 4 || !std::equal(perm.begin(), perm.end(), kChannelToFirst)) return false;
+    const auto perm = ReadIntegerArrayAttr(transpose->attribute("perm"));
+    if (!perm || perm->size() != 4 || !std::equal(perm->begin(), perm->end(), kChannelToFirst)) return false;
 
     // The rewrite is exact only when the transpose is a plain NHWC -> NCHW
     // restore and the reshape only merges the two spatial axes:

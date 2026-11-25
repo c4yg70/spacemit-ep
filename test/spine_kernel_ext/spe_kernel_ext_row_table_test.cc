@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -309,7 +310,7 @@ void RunMax(const RowTable<T> &        table,
     Compare(expected, out, tol);
 }
 
-template <typename T, int64_t NB = kNb, int KH = 3, int KW = 3, int SH = 1, int SW = 1, int DH = 1, int DW = 1>
+template <typename T, int64_t NB = 16, int KH = 3, int KW = 3, int SH = 1, int SW = 1, int DH = 1, int DW = 1>
 void RunDw(const RowTable<T> &        table,
            const WindowCase &         c,
            const std::vector<float> & weight,
@@ -586,14 +587,14 @@ template <typename T> void ChannelTail(const RowTableDtypeParam & p) {
 }
 
 template <typename T> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
-    WindowCase         c  = MakeCase(6, 8, 32, -1, -1, Geometry{}, 32);
+    WindowCase         c  = MakeCase(6, 8, 16, -1, -1, Geometry{}, 16);
     const int64_t      ow = 6;
-    std::vector<float> weight(static_cast<std::size_t>(9 * 32));
+    std::vector<float> weight(static_cast<std::size_t>(9 * 16));
     for (std::size_t i = 0; i < weight.size(); ++i) {
         // signed tap: (i*13)%7 is size_t, so the -3 must happen in int domain
         weight[i] = (static_cast<int>(i % 7 * 13 % 7) - 3) * 0.25f;
     }
-    const std::vector<float> bias(static_cast<std::size_t>(32), 0.5f);
+    const std::vector<float> bias(static_cast<std::size_t>(16), 0.5f);
     const float              clip[2]       = { -1.5f, 2.5f };
     const auto               expected_bias = NaiveDwConv(c, weight, bias, 4, ow, nullptr);
     const auto               expected_clip = NaiveDwConv(c, weight, bias, 4, ow, clip);
@@ -604,7 +605,7 @@ template <typename T> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
     }
 }
 
-template <typename T, int KH, int SH, int DH, int64_t nb = 64> void DwWideChannels(const RowTableDtypeParam & p) {
+template <typename T, int KH, int SH, int DH, int64_t nb> void DwWideChannels(const RowTableDtypeParam & p) {
     constexpr int64_t oh = 3, ow = 9;
     for (int64_t channels : { nb / 4 + 1, nb / 2 + 1, 3 * nb / 4 + 1, nb - 1, nb }) {
         for (bool edge : { false, true }) {
@@ -631,17 +632,27 @@ template <typename T, int KH, int SH, int DH, int64_t nb = 64> void DwWideChanne
     }
 }
 
-template <typename T> void DwNb64GeometriesAndTails(const RowTableDtypeParam & p) {
-    DwWideChannels<T, 3, 1, 1>(p);
-    DwWideChannels<T, 3, 2, 1>(p);
-    DwWideChannels<T, 5, 1, 1>(p);
-    DwWideChannels<T, 5, 2, 1>(p);
-    DwWideChannels<T, 3, 1, 2>(p);
+template <typename T, int NB> void DwGeometriesAndTails(const RowTableDtypeParam & p) {
+    DwWideChannels<T, 3, 1, 1, NB>(p);
+    DwWideChannels<T, 3, 2, 1, NB>(p);
+    DwWideChannels<T, 5, 1, 1, NB>(p);
+    DwWideChannels<T, 5, 2, 1, NB>(p);
+    DwWideChannels<T, 3, 1, 2, NB>(p);
+    DwWideChannels<T, 7, 1, 1, NB>(p);
 }
 
-template <typename T> void Dw7x7GeometriesAndTails(const RowTableDtypeParam & p) {
+template <typename T> void DwTargetBlockAndTails(const RowTableDtypeParam & p) {
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    const auto vlen = spert::backend_info(spert::default_backend()).vlen;
+    if (vlen == 32) {
+        DwGeometriesAndTails<T, sizeof(T) == 4 ? 16 : 32>(p);
+    } else {
+        DwGeometriesAndTails<T, sizeof(T) == 4 ? 64 : 128>(p);
+    }
+#else
+    DwGeometriesAndTails<T, 64>(p);
     DwWideChannels<T, 7, 1, 1, 32>(p);
-    DwWideChannels<T, 7, 1, 1, 64>(p);
+#endif
 }
 
 #define ROW_TABLE_TYPED_BODY(fn)        \
@@ -684,13 +695,35 @@ TEST_P(RowTableKernelTest, ChannelTail) {
     ROW_TABLE_TYPED_BODY(ChannelTail);
 }
 
-TEST_P(RowTableKernelTest, DwNb64GeometriesAndTails) {
-    ROW_TABLE_TYPED_BODY(DwNb64GeometriesAndTails);
+TEST_P(RowTableKernelTest, DwTargetBlockAndTails) {
+    ROW_TABLE_TYPED_BODY(DwTargetBlockAndTails);
 }
 
-TEST_P(RowTableKernelTest, Dw7x7GeometriesAndTails) {
-    ROW_TABLE_TYPED_BODY(Dw7x7GeometriesAndTails);
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+TEST(RowTableKernelAbiTest, DwRejectsOversizedBlockWithSingleChannelTail) {
+    const auto    vlen = spert::backend_info(spert::default_backend()).vlen;
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [vlen](spert::Context *) {
+        const auto expect_invalid = [](auto kernel) {
+            EXPECT_THROW(kernel(nullptr, nullptr, nullptr, 0, 0, 0, 1, 1, 0, 0, 1, 1, nullptr, nullptr),
+                         std::invalid_argument);
+        };
+        if (vlen == 32) {
+            expect_invalid(kernel_ns::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(
+                kernel_ns::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(
+                kernel_ns::spe_conv2d_dw_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+        } else {
+            expect_invalid(
+                kernel_ns::spe_conv2d_dw_nc<float, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+        }
+    });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
 }
+#endif
 
 TEST_P(RowTableKernelTest, DwConvBiasAndClip) {
     ROW_TABLE_TYPED_BODY(DwConvBiasAndClip);
@@ -827,16 +860,16 @@ TEST(RowTableKernelAbiTest, InteriorRowsDeriveFromOh) {
     // two derivations disagree: this is the multi-row interior form the
     // macro-stepped dwconv lowering emits.
     Geometry           g;
-    WindowCase         c  = MakeCase(12, 14, 32, 2, 3, g, 32);  // window fully inside the image
+    WindowCase         c  = MakeCase(12, 14, 16, 2, 3, g, 16);  // window fully inside the image
     const int64_t      oh = 2;
     const int64_t      ow = 6;
-    std::vector<float> weight(3 * 3 * 32);
+    std::vector<float> weight(3 * 3 * 16);
     for (std::size_t i = 0; i < weight.size(); ++i) {
         weight[i] = static_cast<float>((i * 13) % 17) / 8.0f - 1.0f;
     }
-    std::vector<float> bias(32);
+    std::vector<float> bias(16);
     for (std::size_t i = 0; i < bias.size(); ++i) {
-        bias[i] = static_cast<float>(i) / 32.0f;
+        bias[i] = static_cast<float>(i) / 16.0f;
     }
     const auto expected = NaiveDwConv(c, weight, bias, oh, ow, nullptr);
     const auto table    = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
@@ -852,14 +885,14 @@ TEST(RowTableKernelAbiTest, PaddedWindowSplitsDenseMiddleFromEdgeTails) {
     // split must still reproduce the naive values everywhere (left edge
     // column, dense middle, right edge column, and the null-row output row).
     Geometry           g;
-    WindowCase         c  = MakeCase(12, 20, 32, -1, -1, g, 32);
+    WindowCase         c  = MakeCase(12, 20, 16, -1, -1, g, 16);
     const int64_t      oh = 4;
     const int64_t      ow = 20;
-    std::vector<float> weight(3 * 3 * 32);
+    std::vector<float> weight(3 * 3 * 16);
     for (std::size_t i = 0; i < weight.size(); ++i) {
         weight[i] = static_cast<float>((i * 11) % 19) / 9.0f - 1.0f;
     }
-    std::vector<float> bias(32);
+    std::vector<float> bias(16);
     for (std::size_t i = 0; i < bias.size(); ++i) {
         bias[i] = static_cast<float>(i) / 64.0f;
     }
@@ -877,18 +910,18 @@ TEST(RowTableKernelAbiTest, DwPadVectorFillsPaddingTaps) {
     // edge) — so a kernel that ignored the vector, or broadcast pad[0] across
     // channels, diverges from the naive reference immediately.
     Geometry           g;
-    WindowCase         c  = MakeCase(6, 8, 32, -1, -1, g, 32);
+    WindowCase         c  = MakeCase(6, 8, 16, -1, -1, g, 16);
     const int64_t      oh = 2;
     const int64_t      ow = 7;
-    std::vector<float> weight(3 * 3 * 32);
+    std::vector<float> weight(3 * 3 * 16);
     for (std::size_t i = 0; i < weight.size(); ++i) {
         weight[i] = static_cast<float>((i * 11) % 19) / 9.0f - 1.0f;
     }
-    std::vector<float> bias(32);
+    std::vector<float> bias(16);
     for (std::size_t i = 0; i < bias.size(); ++i) {
         bias[i] = static_cast<float>(i) / 64.0f;
     }
-    std::vector<float> pad(32);
+    std::vector<float> pad(16);
     for (std::size_t i = 0; i < pad.size(); ++i) {
         pad[i] = static_cast<float>(i) / 16.0f - 1.0f;  // per-channel, mixed sign
     }

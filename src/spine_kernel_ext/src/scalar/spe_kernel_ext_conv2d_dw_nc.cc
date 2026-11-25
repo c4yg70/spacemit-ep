@@ -7,7 +7,7 @@
 // kernel walks a precomputed valid-tap list per (ohi, owi), which is the
 // structure the RVV interior/edge paths (design §10) specialize.
 //
-// Weight stays the current channel block's [kh, kw, cin]; the epilogue stays
+// Weights stay in the current channel block's [kh, kw, nb]; the epilogue stays
 // spe_mmt4d-style (ADD_BIAS_MINMAXCLIP, bias/clip read at runtime through the
 // trailing pointer). Dilated taps land on rows khi*dh and columns kwi*dw.
 
@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "../spe_dwconv_instances.h"
 #include "spe_kernel_ext.h"
 #include "spe_quantization_utils.h"
 
@@ -131,55 +132,13 @@ inline void spe_conv2d_dw_nc(const T * const * input_rows,
 // The v1 geometries plus dilated 3x3/d2 and 7x7/s1 row-table instances.
 // The epilogue stays the single ADD_BIAS_MINMAXCLIP (136) shape: bias-only,
 // relu and clip all collapse into it at runtime.
-#define INSTANTIATE_DW_V2(T, NB, KH, KW, SH, SW, DH, DW)                                                           \
-    template void mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW,              \
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(         \
+#define INSTANTIATE_DW(T, EPILOGUE, NB, K, S, D)                                                                   \
+    template void mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>(         \
         const T * const *, void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, \
-        int64_t, void *, void *)
+        int64_t, void *, void *);
 
-INSTANTIATE_DW_V2(float, 32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_DW_V2(float, 32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(float, 64, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 3, 3, 1, 1, 2, 2);
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 
-INSTANTIATE_DW_V2(float, 32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(float, 64, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_DW_V2(_spe_fp16_, 64, 7, 7, 1, 1, 1, 1);
-
-#undef INSTANTIATE_DW_V2
-
-#define INSTANTIATE_QUANTIZED_DW(NB, KH, KW, SH, SW, DH, DW)                                                       \
-    template void mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,         \
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>( \
-        const int8_t * const *, void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,     \
-        int64_t, int64_t, void *, void *)
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 5, 5, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 5, 5, 2, 2, 1, 1);
-INSTANTIATE_QUANTIZED_DW(32, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_QUANTIZED_DW(64, 3, 3, 1, 1, 2, 2);
-INSTANTIATE_QUANTIZED_DW(32, 7, 7, 1, 1, 1, 1);
-INSTANTIATE_QUANTIZED_DW(64, 7, 7, 1, 1, 1, 1);
-#undef INSTANTIATE_QUANTIZED_DW
+#undef INSTANTIATE_DW

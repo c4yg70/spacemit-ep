@@ -19,21 +19,26 @@ namespace {
 namespace sk = mlir::speir::spekernel;
 using namespace cinn::backends;
 
+template <int64_t kh = 3, int64_t kw = 4>
 void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
                   int64_t                                     pixel_pitch,
                   int64_t                                     out_w,
                   int64_t                                     start,
-                  int64_t                                     count) {
+                  int64_t                                     count,
+                  int64_t                                     panel_pitch = 64,
+                  const std::array<int64_t, 4> &              padding     = {}) {
     SCOPED_TRACE(::testing::Message() << "pixel_pitch=" << pixel_pitch << " out_w=" << out_w << " start=" << start
                                       << " count=" << count);
-    constexpr int64_t            mb = 8, kb = 8, kh = 3, kw = 4, in_offset = 11, out_offset = 7;
-    constexpr int8_t             pad = -17, guard = 109;
-    const int64_t                out_h = (start + count + out_w - 1) / out_w;
-    const std::array<int64_t, 2> in_shape{ 2 * out_h + 1, 2 * out_w + 2 }, out_shape{ out_h, out_w };
+    constexpr int64_t mb = 8, kb = 8, in_offset = 11, out_offset = 7;
+    constexpr int8_t  pad = -17, guard = 109;
+    const auto [left, right, top, bottom] = padding;
+    const int64_t                out_h    = (start + count + out_w - 1) / out_w;
+    const std::array<int64_t, 2> in_shape{ 2 * (out_h - 1) + kh - top - bottom, 2 * (out_w - 1) + kw - left - right };
+    const std::array<int64_t, 2> out_shape{ out_h, out_w };
     const std::array<int64_t, 2> in_stride{ in_shape[1] * pixel_pitch + 13, pixel_pitch };
     const int64_t                k_width = kw * pixel_pitch, k_size = kh * k_width;
     const int64_t                kc = (k_size + kb - 1) / kb, mc = (count + mb - 1) / mb;
-    const std::array<int64_t, 2> out_stride{ kc * mb * kb + 19, mb * kb };
+    const std::array<int64_t, 2> out_stride{ kc * panel_pitch + 19, panel_pitch };
     std::vector<int8_t>          input(in_offset + in_shape[0] * in_stride[0] + 23, guard);
     for (int64_t h = 0; h < in_shape[0]; ++h) {
         for (int64_t w = 0; w < in_shape[1]; ++w) {
@@ -51,18 +56,20 @@ void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
         const int64_t pos = start + m;
         for (int64_t k = 0; k < kc * kb; ++k) {
             const int64_t dst = out_offset + m / mb * out_stride[0] + k / kb * out_stride[1] + m % mb * kb + k % kb;
-            expected[dst]     = m < count && k < k_size ?
-                                    input[in_offset + (2 * (pos / out_w) + k / k_width) * in_stride[0] +
-                                      2 * (pos % out_w) * pixel_pitch + k % k_width] :
+            const int64_t h   = 2 * (pos / out_w) + k / k_width - top;
+            const int64_t w   = 2 * (pos % out_w) + k % k_width / pixel_pitch - left;
+            const int64_t c   = k % pixel_pitch;
+            expected[dst]     = m < count && k < k_size && h >= 0 && h < in_shape[0] && w >= 0 && w < in_shape[1] ?
+                                    input[in_offset + h * in_stride[0] + w * pixel_pitch + c] :
                                     pad;
         }
     }
     int8_t padding_value = pad;
-    sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>(
-        input.data(), in_offset, in_stride, scalar.data(), out_offset, out_stride, in_shape.data(), out_shape.data(), 0,
-        0, 0, 0, start, count, &padding_value);
+    sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, kh, kw, 2, 2, 1, 1>(
+        input.data(), in_offset, in_stride, scalar.data(), out_offset, out_stride, in_shape.data(), out_shape.data(),
+        left, right, top, bottom, start, count, &padding_value);
     pack(input.data(), in_offset, in_stride, actual.data(), out_offset, out_stride, in_shape.data(), out_shape.data(),
-         0, 0, 0, 0, start, count, &padding_value);
+         left, right, top, bottom, start, count, &padding_value);
     EXPECT_EQ(expected, scalar);
     EXPECT_EQ(scalar, actual);
     EXPECT_EQ(original, input);
@@ -90,7 +97,8 @@ TEST(SpeIm2colPackTest, ArtifactSelectionUsesRvvAcrossVectorLengthsAndPreservesI
         EXPECT_EQ(selected.arch, SpeKernelArch::kRvv);
         EXPECT_EQ(SelectSpeIm2colPack2dNs({ info.value, 0 }, 1, 8, 8, 3, 4, 2, 2, 1, 1).arch, SpeKernelArch::kScalar);
         EXPECT_EQ(SelectSpeIm2colPack2dNs({ info.value, kSpeKernelRvv }, 1, 8, 8, 6, 6, 2, 2, 1, 1).arch,
-                  SpeKernelArch::kScalar);
+                  SpeKernelArch::kRvv);
+        EXPECT_EQ(SelectSpeIm2colPack2dNs({ info.value, 0 }, 1, 8, 8, 6, 6, 2, 2, 1, 1).arch, SpeKernelArch::kScalar);
         const auto wide = SelectSpeIm2colPack2dNs({ info.value, kSpeKernelIme2 }, 1, 16, 16, 3, 4, 2, 2, 1, 1);
         EXPECT_EQ(wide.arch, vector_bytes == 128 ? SpeKernelArch::kIme2 : SpeKernelArch::kScalar);
     }
@@ -109,6 +117,25 @@ TEST(SpeIm2colPackTest, PublicGetterSelectsRvvAndMatchesScalarWindows) {
     const Fn expected = &sk::rvv::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>;
     ASSERT_EQ(*selected, expected);
     CheckRanges(pack);
+}
+
+TEST(SpeIm2colPackTest, SixBySixRvvMatchesScalarAndPreservesPanelGaps) {
+    SpineArchInfoDef info{};
+    info.fields.vector_info              = __riscv_vlenb();
+    info.fields.core_ext_info.fields.rvv = 1;
+    auto pack = sk::get_spe_im2col_pack_2d_function(info.value, 1, 1, 8, 8, { 6, 6 }, { 2, 2 }, { 1, 1 });
+    ASSERT_TRUE(pack);
+    using Fn              = decltype(&sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>);
+    const auto * selected = pack.target<Fn>();
+    ASSERT_NE(selected, nullptr);
+    const Fn scalar = &sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>;
+    EXPECT_NE(*selected, scalar);
+
+    CheckWindows<6, 6>(pack, 4, 16, 0, 64);
+    CheckWindows<6, 6>(pack, 4, 17, 2, 26, 73);  // Full vector panels, row crossing and M tail.
+    CheckWindows<6, 6>(pack, 5, 9, 1, 19, 79);   // Non-C4 geometry also has a K tail.
+    CheckWindows<6, 6>(pack, 4, 13, 0, 33, 71, { 1, 2, 2, 1 });
+    CheckWindows<6, 6>(pack, 4, 3, 2, 0);
 }
 #endif
 }  // namespace

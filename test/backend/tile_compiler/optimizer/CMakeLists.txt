@@ -12,6 +12,7 @@ target_sources(
           ${CMAKE_CURRENT_LIST_DIR}/activation_fusion_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/pointwise_fusion_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/yolo_decode_fusion_test.cc
+          ${CMAKE_CURRENT_LIST_DIR}/transpose_canonicalization_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/qdq_fusion_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/qdq_propagate_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/resize_test.cc
