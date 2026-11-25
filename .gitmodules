@@ -4,7 +4,7 @@
 	branch = dev/jdsk-v1.0
 [submodule "thirdparty/onnxruntime"]
 	path = thirdparty/onnxruntime
-	url = https://gitlab.dc.com:8443/ai/inference/onnxruntime.git
+	url = https://github.com/spacemit-com/onnxruntime.git
 	branch = upstream-1.31.1
 [submodule "thirdparty/spine-runtime"]
 	path = thirdparty/spine-runtime
