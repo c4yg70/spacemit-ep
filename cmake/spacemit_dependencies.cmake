@@ -1,3 +1,4 @@
+include_guard(GLOBAL)
 cmake_minimum_required(VERSION 3.13)
 set(DOWNLOAD_EXTRACT_TIMESTAMP ON)
 

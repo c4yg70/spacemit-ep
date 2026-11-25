@@ -205,7 +205,7 @@ void VerifyBlockAccess(const OpTileInvocation &   invocation,
 // Target, frozen schedule and preparation state. All geometry belongs to the
 // explicit invocation, never to an operation/tensor-name lookup in context.
 struct TileLoweringContext {
-    common::Target                      target;
+    common::Target                      target{ common::Target() };
     // Absent means the target capacity; explicit zero means no schedule
     // headroom. Lowering must never reinterpret zero as absence.
     std::optional<std::size_t>           schedule_budget;

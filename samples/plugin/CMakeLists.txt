@@ -37,14 +37,14 @@ set(PLUGIN_INCLUDE_DIRS
     ${SPACEMIT_EP_INSTALL_DIR}/include/
     ${SPACEMIT_EP_INSTALL_DIR}/include/onnxruntime/core/session/)
 
-# Fallback: ORT session headers when the EP install does not bundle them
+# Fallback: ORT headers when the EP install does not bundle them
 # (onnxruntime_c_api.h is needed for RegisterCustomOps). The path can be
 # overridden with -DORT_FALLBACK_INCLUDE=<dir>; it MUST match the ORT runtime
 # the plugin links against so ORT_API_VERSION stays in sync (a mismatch makes
 # GetApi() fail at load time and segfault).
 if(NOT DEFINED ORT_FALLBACK_INCLUDE)
   set(ORT_FALLBACK_INCLUDE
-      "${SPACEMIT_EP_INSTALL_DIR}/../../../../thirdparty/onnxruntime/build/Linux/rv64/Release/installed/include/onnxruntime/core/session"
+      "${SPACEMIT_EP_INSTALL_DIR}/../_deps/onnxruntime_sdk-src/include/onnxruntime"
   )
 endif()
 if(EXISTS "${ORT_FALLBACK_INCLUDE}/onnxruntime_c_api.h")

@@ -104,13 +104,11 @@ std::shared_ptr<OpStrategy> StrategyForLogicalRightShift(
 
     Expr A_expr = pack_args[0];
     Expr B_expr = pack_args[1];
-    PADDLE_ENFORCE_EQ(
+    PADDLE_ENFORCE_NOT_NULL(
         A_expr.as_tensor(),
-        true,
         ::common::errors::InvalidArgument("Input is not a Tensor"));
-    PADDLE_ENFORCE_EQ(
+    PADDLE_ENFORCE_NOT_NULL(
         B_expr.as_tensor(),
-        true,
         ::common::errors::InvalidArgument("Input in not a Tensor"));
     ir::Tensor A = A_expr.as_tensor_ref();
     ir::Tensor B = B_expr.as_tensor_ref();

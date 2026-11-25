@@ -225,9 +225,9 @@ class IrNode : public cinn::common::Object {
   //! The operands of this operator.
   std::vector<Expr> operands;
 
-  IrNode() = default;
-  explicit IrNode(Type t) : type_(t) {}
-  virtual ~IrNode() = default;
+  IrNode();
+  explicit IrNode(Type t);
+  virtual ~IrNode();
 
   virtual IrNodeTy node_type() const { return IrNodeTy::kUnk; }
   virtual Type type() const { return type_; }
@@ -515,6 +515,10 @@ struct Expr : public IrNodeRef {
 
   Type type() const { return p_->type(); }
 };
+
+inline IrNode::IrNode() = default;
+inline IrNode::IrNode(Type t) : type_(t) {}
+inline IrNode::~IrNode() = default;
 
 struct IndexExpr : public IrNodeRef {
  public:

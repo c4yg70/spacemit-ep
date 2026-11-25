@@ -62,8 +62,34 @@ include(cmake/spacemit_targets.cmake)
 option(SPACEMIT_BUILD_OHOS
        "OpenHarmony (musl) build: enable the EP's dlopen-safety link flags" OFF)
 
-if(NOT DEFINED ONNXRUNTIME_INSTALL_DIR)
-  message(FATAL_ERROR "ONNXRUNTIME_INSTALL_DIR must be set.")
+set(ONNXRUNTIME_INSTALL_DIR
+    ""
+    CACHE PATH "Installed ONNX Runtime SDK prefix (auto-fetched when empty)")
+if(NOT ONNXRUNTIME_INSTALL_DIR)
+  include(cmake/spacemit_dependencies.cmake)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)" AND SPACEMIT_BUILD_OHOS)
+    set(_ort_sdk_dep onnxruntime_rv64_ohos)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)")
+    set(_ort_sdk_dep onnxruntime_rv64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_ort_sdk_dep onnxruntime_x86_64)
+  else()
+    message(
+      FATAL_ERROR
+        "No prebuilt ONNX Runtime SDK for ${CMAKE_SYSTEM_PROCESSOR} "
+        "(SPACEMIT_BUILD_OHOS=${SPACEMIT_BUILD_OHOS}); "
+        "set ONNXRUNTIME_INSTALL_DIR explicitly.")
+  endif()
+  FetchContent_Declare(
+    onnxruntime_sdk
+    URL "${DEP_URL_${_ort_sdk_dep}}"
+    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}")
+  FetchContent_MakeAvailable(onnxruntime_sdk)
+  set(ONNXRUNTIME_INSTALL_DIR
+      "${onnxruntime_sdk_SOURCE_DIR}"
+      CACHE PATH "Installed ONNX Runtime SDK prefix (auto-fetched when empty)"
+            FORCE)
+  unset(_ort_sdk_dep)
 endif()
 
 unset(ONNXRUNTIME_INCLUDE_DIR CACHE)
@@ -137,6 +163,21 @@ set(ONNX_LIB onnx onnx_proto)
 set(ONNXRUNTIME_LIB onnxruntime)
 
 # --------------------------------------------------------------------------- #
+# Paddle headers live under src/ (which is in SPACEMIT_PUBLIC_INCLUDE_DIRS), so
+# targets across src/ and test/ may include them without linking paddle_common.
+if(SPACEMIT_BUILD_OHOS)
+  # OpenHarmony uses musl libc, which does not ship <execinfo.h>.
+  add_compile_definitions(PADDLE_WITH_MUSL)
+endif()
+# Upstream Paddle dtype headers specialize std::is_{pod,floating_point,signed,
+# unsigned} for float16/bfloat16/float8/complex. Clang 20+ with libc++ diagnoses
+# these as -Winvalid-specialization errors unless explicitly disabled.
+check_cxx_compiler_flag("-Winvalid-specialization"
+                        SPACEMIT_HAS_INVALID_SPECIALIZATION_FLAG)
+if(SPACEMIT_HAS_INVALID_SPECIALIZATION_FLAG)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-invalid-specialization>)
+endif()
+
 add_subdirectory(src)
 
 install(FILES include/spacemit_ep_plugin.h
@@ -186,8 +227,11 @@ if(SPACEMIT_EP_BUILD_PYTHON)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
     DEPENDS onnxruntime_ep_spacemit spacemit_core spacemit_ep_python_dir)
 
-  install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/dist
-          DESTINATION ${CMAKE_INSTALL_PREFIX}/python)
+  install(
+    DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/dist/
+    DESTINATION ${CMAKE_INSTALL_PREFIX}/python
+    FILES_MATCHING
+    PATTERN "onnxruntime_ep_spacemit*.whl")
 endif()
 
 if(SPACEMIT_EP_BUILD_EPC_PYTHON)

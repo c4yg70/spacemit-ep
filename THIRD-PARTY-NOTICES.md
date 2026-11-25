@@ -143,11 +143,12 @@ include/dlpack/ in an installed tree.
 Copyright (c) Microsoft Corporation. All rights reserved.
 
 Upstream:  https://github.com/microsoft/onnxruntime
-License:   MIT (see thirdparty/onnxruntime/LICENSE)
+License:   MIT
+Version:   pinned in cmake/deps.txt
 
-ONNX Runtime is consumed as a git submodule under thirdparty/onnxruntime. Its
-license and third-party notices ship with the submodule and are not restated
-here.
+ONNX Runtime is consumed as a prebuilt SDK archive (configured in
+cmake/deps.txt, or supplied via ONNXRUNTIME_INSTALL_DIR) and is not vendored
+into this repository.
 
 
 ------------------------------------------------------------------------------
