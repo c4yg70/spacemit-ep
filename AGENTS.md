@@ -6,7 +6,7 @@ imports it; if the two ever disagree, this file wins.
 These rules apply to every task in this project unless explicitly overridden.
 Bias: caution over speed on non-trivial work. Use judgment on trivial tasks.
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md) for contribution workflow, development
+Follow [CONTRIBUTING.md](doc/CONTRIBUTING.md) for contribution workflow, development
 branch naming, and the fixed MR title category enumeration.
 
 ## Rule 1 - Think Before Coding

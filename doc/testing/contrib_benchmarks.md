@@ -11,7 +11,7 @@ build/x86_64/Release/test/benchmark/contrib_ops/spacemit_contrib_attention_perf_
 
 For K3, cross-build and deploy the executable with the matching fresh
 `libspacemit_core.so.2`. Set `LD_LIBRARY_PATH` to that library directory. Follow
-[build-verify](../../../.agents/skills/build-verify/SKILL.md) for deployment and
+[build-verify](../../.agents/skills/build-verify/SKILL.md) for deployment and
 device-idle checks. Host results only establish functionality; report hardware
 performance from K3. Use an optimized Release build for timing.
 

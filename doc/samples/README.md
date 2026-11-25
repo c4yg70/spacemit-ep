@@ -5,7 +5,7 @@
 ## Build the C++ samples
 
 In the source tree, configure the project with `SPACEMIT_EP_BUILD_SAMPLES=ON`
-and an installed ONNX Runtime SDK as described in the [build guide](../README.md).
+and an installed ONNX Runtime SDK. See the [documentation](../README.md) for EP build and release setup.
 Set `BUILD_DIR` to the configured build directory, then build the sample targets.
 
 ```bash
@@ -65,7 +65,7 @@ In a release package the runner is under `bin/`.
 
 Python applications can load the same library using
 `SessionOptions.register_custom_ops_library()`. For SpacemiT EP kernel plugins,
-see the [plugin SDK sample](plugin/README.md).
+see the [plugin SDK sample](../plugin/README.md).
 
 ## epc_model_runner
 

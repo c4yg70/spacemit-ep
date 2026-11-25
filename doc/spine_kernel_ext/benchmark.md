@@ -54,7 +54,7 @@ guards, exact aliasing and the new moment-variance precision contract.
 
 This migration intentionally adopts `E[x^2]-mean^2`, including its cancellation
 limitations; the former centered algorithm is not the numerical oracle for
-large-mean inputs. See the [numerical contract](../../../doc/okf-helper/references/nn.md#spe_layernorm_nc).
+large-mean inputs. See the [numerical contract](../okf-helper/references/nn.md#spe_layernorm_nc).
 Validation covers the direct kernels; no full-model speedup or full EP build is
 claimed.
 
@@ -477,8 +477,7 @@ m1 self-xors), and a vfredusum-based epilogue serialises on the reduction
 unit, costing more than the entire K loop; the slide-add epilogue replaced
 it after a measured 4-8 us regression.
 
-The measurements below were taken on board 10.3.91.178 (the idle board of
-the pair; the other board carried an unrelated workload). Each value is the
+The measurements below were taken on an idle SpacemiT K3 board. Each value is the
 median of seven repetitions of the same worker-side methodology as the
 earlier MV rerun. The rvv rows are the unchanged widening-FMA kernels; the
 ime2 rows are the matrix-engine kernel dispatched for fp16.
@@ -790,7 +789,7 @@ Run every geometry/dtype case on a freshly deployed, otherwise idle K3. Record
 board, actual worker VLEN, compiler/build, selected symbols and absolute stage latency,
 then compute scalar/RVV ratios. QEMU validates execution only; its timings must
 not be reported as K3 performance. No hardware speedup is claimed here before
-those measurements. See the [ABI contract](../../../doc/okf-helper/references/convtranspose.md).
+those measurements. See the [ABI contract](../okf-helper/references/convtranspose.md).
 
 Direct invocation on a K3 Linux X100 CPU measures VLEN256 kernels. A100
 TileCompiler execution uses SPERT compute workers with VLEN1024. Record the

@@ -34,5 +34,6 @@ target_link_libraries(onnx_test_runner PRIVATE model_test_tensors onnx_proto
                                                Threads::Threads)
 set_property(TARGET onnx_test_runner PROPERTY INSTALL_RPATH "$ORIGIN/../lib")
 install(TARGETS onnx_test_runner RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES README.md create_onnx_test_runner_cases.py
+install(FILES ../../doc/tools/onnx_test_runner/README.md
+              create_onnx_test_runner_cases.py
         DESTINATION tools/onnx_test_runner)

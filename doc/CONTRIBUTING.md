@@ -1,8 +1,8 @@
 # 贡献指南
 
 本指南适用于开发者和 Agent，说明开发分支、Merge Request（MR）、代码风格和提交要求。
-项目通用规则以 [AGENTS.md](AGENTS.md) 为准；本指南补充面向贡献者的具体约定。
-构建环境和命令见 [README](README.md#快速开始)。
+项目通用规则以 [AGENTS.md](../AGENTS.md) 为准；本指南补充面向贡献者的具体约定。
+构建环境和命令见 [开发指南](development.md#源码构建)。
 
 ## 工作范围
 
@@ -96,23 +96,23 @@ agent/perf/reduce-buffer-allocation
 
 ## 代码风格与依赖边界
 
-在编辑器中启用 EditorConfig 支持，基础设置由 [.editorconfig](.editorconfig) 提供：
+在编辑器中启用 EditorConfig 支持，基础设置由 [.editorconfig](../.editorconfig) 提供：
 
 | 范围 | 规则 |
 |------|------|
 | 默认 | UTF-8、LF、文件末尾换行、清除行尾空格、4 空格缩进 |
-| C/C++ | 4 空格、120 列，具体排版以 [.clang-format](.clang-format) 为准 |
+| C/C++ | 4 空格、120 列，具体排版以 [.clang-format](../.clang-format) 为准 |
 | Python、Shell | 4 空格缩进 |
-| CMake | 2 空格，使用 cmake-format / cmake-lint 及 [.cmake-format.py](.cmake-format.py) |
+| CMake | 2 空格，使用 cmake-format / cmake-lint 及 [.cmake-format.py](../.cmake-format.py) |
 | YAML、JSON | 2 空格缩进 |
 | Markdown | 不强制行宽，清除行尾空格，与现有 hook 保持一致 |
 | `thirdparty/`、`src/paddle/` | 取消本仓库的 EditorConfig 属性覆盖，遵循上游约定 |
 
 Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清除的行尾空格。
-格式工具的版本及检查范围统一由 [.pre-commit-config.yaml](.pre-commit-config.yaml) 定义。
+格式工具的版本及检查范围统一由 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 定义。
 
 - C++ 使用 C++17，命名遵循所在模块，代码标识符使用英文。注释重点解释原因、约束和边界条件。
-- 新代码放入职责对应的目录和命名空间，模块映射与边界见 [架构文档](doc/architecture.md)。
+- 新代码放入职责对应的目录和命名空间，模块映射与边界见 [架构文档](architecture.md)。
 - `src/frontend/onnxruntime/` 内直接使用 ORT 公开 API；共享引擎模块不得依赖 ORT SDK 或适配层头文件。
   可选 LLM vision 等独立 ORT 使用方按架构约定显式声明依赖。
 - CMake 通过目标显式声明依赖，避免向全局注入 include 路径和编译选项。
@@ -138,22 +138,23 @@ Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清�
 - 运行、数值和性能验证分别报告；仅运行成功不能表述为数值验证通过。
 - 未执行、跳过和失败的项目均须明确说明，不以部分通过代替完整结论。
 - 硬件测试前确认没有影响结果的无关负载。设备、部署和具体操作以
-  [构建与硬件验证流程](.agents/skills/build-verify/SKILL.md) 为准，不在贡献指南复制板卡信息。
+  [构建与硬件验证流程](../.agents/skills/build-verify/SKILL.md) 为准，不在贡献指南复制板卡信息。
 - 没有可用设备时，明确写出未进行硬件验证。
 
-算子开发参考 [算子开发指南](doc/operator_development_guide.md)，整模型回归参考
-[CI 测试指南](doc/ci_test.md) 和 [modelzoo 管理指南](doc/modelzoo_management.md)。
+算子开发参考 [算子开发指南](operator_development_guide.md)，整模型回归参考
+[CI 测试指南](ci_test.md) 和 [modelzoo 管理指南](modelzoo_management.md)。
 性能优化应采用可解释、可复用的规则，避免只针对某个模型的特殊分支。
 
 ## 文档与仓库内容
 
+- 产品首页介绍使用和部署方式。开发指南和设计说明放在 `doc/`，从[文档索引](README.md)进入。
 - 接口、配置、构建选项和行为变化，与描述它们的文档在同一个 MR 更新。
-- ONNX 支持变更同步更新[后端支持表](doc/supported_operators.md)。新增或修改 PIR schema 时同步更新 [PIR 算子定义](doc/pir_op_def.md)。
-- TileCompiler 设计更新在 [doc/tile_compiler](doc/tile_compiler/README.md)，
-  kernel 接口文档见 [doc/okf-helper](doc/okf-helper/SKILL.md)。
+- ONNX 支持变更同步更新[后端支持表](supported_operators.md)。新增或修改 PIR schema 时同步更新 [PIR 算子定义](pir_op_def.md)。
+- TileCompiler 设计更新在 [doc/tile_compiler](tile_compiler/README.md)，
+  kernel 接口文档见 [doc/okf-helper](okf-helper/SKILL.md)。
 - 不提交构建产物、临时报告或凭据。Agent 的计划、日志和中间产物放入忽略的 `.agents/workspace/`，不加入提交。
 - 源码、脚本、测试和文档不得写入开发机相关的绝对路径；使用仓库相对路径、构建变量、环境变量或命令行参数。
-  平台 ABI 路径及共享基础设施路径按 [AGENTS.md](AGENTS.md) 的例外规则处理。
+  平台 ABI 路径及共享基础设施路径按 [AGENTS.md](../AGENTS.md) 的例外规则处理。
 
 ## 提交与 MR 检查
 
@@ -184,4 +185,4 @@ MR 描述至少包含：
 
 关键结论写入 MR 正文，不能仅引用本机路径或忽略目录中的日志。
 合并前应通过适用的 CI 检查，并由至少一名维护者审阅。CI 的实际检查范围以
-[流水线配置](.gitlab-ci.yml) 为准。
+[流水线配置](../.gitlab-ci.yml) 为准。

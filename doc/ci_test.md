@@ -2,7 +2,7 @@
 
 本文说明如何运行 K1/K3 的模型正确性、性能测试，以及如何读取和恢复报告。
 模型目录和用例维护见 [modelzoo 管理指南](modelzoo_management.md)，
-配置字段及运行器开发说明见 [test/ci_test/README.md](../test/ci_test/README.md)。
+配置字段及运行器开发说明见 [CI 运行器配置](testing/ci_runner.md)。
 
 ## 测试范围与入口
 

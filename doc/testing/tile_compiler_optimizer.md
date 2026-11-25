@@ -1,7 +1,7 @@
 # Optimizer test contracts
 
-These sources belong to `spacemit_ep_test_backend_tile_compiler`. Select this
-folder's suites with:
+The tests in `test/backend/tile_compiler/optimizer/` belong to
+`spacemit_ep_test_backend_tile_compiler`. Select these suites with:
 
 ```sh
 build/x86_64/Debug/test/backend/tile_compiler/spacemit_ep_test_backend_tile_compiler \

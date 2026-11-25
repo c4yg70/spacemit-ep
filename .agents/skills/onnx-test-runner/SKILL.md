@@ -8,7 +8,7 @@ description: 使用 onnx_test_runner 生成 ONNX 参考输出、核查模型输�
 `onnx_test_runner` 用于生成 ONNX 参考输出、核对数据和诊断 CPU 或 Default 基线。
 用与当前构建相匹配的 ONNX Runtime 公共 SDK 和 EP 库。整模型验收走
 [build-verify 的 AOT EPC 流程](../build-verify/SKILL.md)，在导出的 bundle 上验证。
-精确参数以 [ONNX runner 文档](../../../tools/onnx_test_runner/README.md)和 `--help` 为准。
+精确参数以 [ONNX runner 文档](../../../doc/tools/onnx_test_runner/README.md)和 `--help` 为准。
 
 ## 数据和调用
 

@@ -38,7 +38,7 @@ test/
 
 ## Targets and build
 
-| Target | Sources | Contract |
+| Target | Sources under `test/` | Contract |
 |---|---|---|
 | `spacemit_ep_test_framework` | `framework/` | Core types, graph/model builders, EP partitioning, ORT import, executor factory |
 | `spacemit_ep_test_backend_default` | `backend/default/` | Default capabilities, runtime and operator correctness |
@@ -72,8 +72,8 @@ optimizer selections; operator lowering contracts remain opt-in using
 source directory under the build root; no installed test binaries are required.
 
 Build and deploy fresh RISC-V artifacts before running on K1/K3. See
-[build-verify](../.agents/skills/build-verify/SKILL.md) for deployment and
-[contrib benchmarks](benchmark/contrib_ops/README.md) for latency commands.
+[build-verify](../../.agents/skills/build-verify/SKILL.md) for deployment and
+[contrib benchmarks](contrib_benchmarks.md) for latency commands.
 
 ## Coverage
 
@@ -205,7 +205,7 @@ Conv uses `1e-5/1e-4` for FP32, pointwise uses `2e-5/2e-5`, and both use
 `2e-3/2e-3` for FP16. References decode the stored input precision before
 evaluating the formula. Quantized Conv keeps the ONNX reference (ties-to-even
 before adding the output zero point) and permits one code because the existing
-[HP epilogue contract](../doc/tile_compiler/qdq_representation.md) folds the output
+[HP epilogue contract](../tile_compiler/qdq_representation.md) folds the output
 zero point before rounding. Quantized pointwise also permits one code for
 fixed-point rounding. A failing kernel remains visible;
 these tests do not skip unsupported combinations or substitute another operator

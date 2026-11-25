@@ -17,9 +17,9 @@ description: spine-kernel-ext 扩展 kernel 的开发流程：scalar 参考 + �
 - `inc/spine_kernel_artifacts.h` + `src/spine_kernel_artifacts.cc`：artifact 注册
   （`SpeKernelScope`/`SpeKernelArch`/`SpeKernelNs`/选择器）
 - `src/scalar/`：通用 ref 实现（语义参考）
-- `src/rvv/`：RVV 模板特化；`src/ime1/`、`src/ime2/`：IM 加速特化（各自有 `README.md` 说明范围）
+- `src/rvv/`：RVV 模板特化；`src/ime1/`、`src/ime2/`：IM 加速特化（各架构范围见 `doc/spine_kernel_ext/<arch>.md`）
 - `test/spine_kernel_ext/`：单元测试；`test/benchmark/spine_kernel_ext/`：性能基准；
-  `src/spine_kernel_ext/doc/benchmark.md`：性能记录（测试路径相对仓库根目录）
+  `doc/spine_kernel_ext/benchmark.md`：性能记录（测试路径相对仓库根目录）
 
 ## 2. 新增 kernel 流程
 1. 查 `doc/okf-helper/references/INDEX.md` 确认是否已有同类条目；读 `TEMPLATE.md` 掌握条目字段
@@ -43,7 +43,7 @@ description: spine-kernel-ext 扩展 kernel 的开发流程：scalar 参考 + �
 
 ## 4. 文档同步（规则 3，强制）
 - 接口/语义变化 → 更新 `doc/okf-helper/`（按 `references/TEMPLATE.md`），状态在 `references/INDEX.md` 维护
-- 新增 kernel → 更新对应 `src/<arch>/README.md`
+- 新增 kernel → 更新对应 `doc/spine_kernel_ext/<arch>.md`
 - 不得让 okf-helper 文档滞后于实现
 
 ## 5. 验证

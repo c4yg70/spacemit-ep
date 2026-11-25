@@ -393,7 +393,7 @@ unsupported kernels or tensor views.
 Microsoft Rotary's required four-input positional schema and nonempty ONNX
 position_ids remain outside this position-free import contract.
 
-The [contrib performance fixture](../../test/benchmark/contrib_ops/README.md#rotaryembedding-lightglue)
+The [contrib performance fixture](../testing/contrib_benchmarks.md#rotaryembedding-lightglue)
 uses LightGlue's FP16 `[2,512,256]` / `[2,512,32]` signature, four heads and
 interleaved full-head rotation. It checks staged arithmetic before timing and
 reports worker execution separately from launch/sync overhead for 1/2/4/8 workers.

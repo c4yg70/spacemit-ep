@@ -4,8 +4,8 @@
 
 ## 编译 C++ 示例
 
-在源码仓库中，按[构建指南](../README.md)配置已安装的 ONNX Runtime SDK，
-并启用 `SPACEMIT_EP_BUILD_SAMPLES=ON`。将 `BUILD_DIR` 设为配置好的构建目录。
+在源码仓库中，配置已安装的 ONNX Runtime SDK 并启用 `SPACEMIT_EP_BUILD_SAMPLES=ON`。
+构建和发布包环境配置见[文档首页](../README.md)。将 `BUILD_DIR` 设为配置好的构建目录。
 
 ```bash
 cmake --build "$BUILD_DIR" --parallel --target \
@@ -58,7 +58,7 @@ python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL" \
 ```
 
 Python 应用可以通过 `SessionOptions.register_custom_ops_library()` 加载同一个库。
-SpacemiT EP 算子插件见 [插件 SDK 示例](plugin/README.md)。
+SpacemiT EP 算子插件见 [插件 SDK 示例](../plugin/README.md)。
 
 ## epc_model_runner
 

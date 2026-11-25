@@ -34,7 +34,7 @@ for the callable ABI and supported combinations.
 
 ## Pointwise 2D families
 
-The eight pointwise 2D families own their migrated scalar arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../../../../doc/okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
+The eight pointwise 2D families own their migrated scalar arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
 Scalar unary quantization builds its LUT once per rectangle; ordinary binary reads the old output only for MUL_ADD. No public row-dispatch wrappers are used.
 
 `spe_cast_2d<int32_t/int64_t, bool>` writes one byte per output, with `0` for
@@ -54,8 +54,8 @@ Maximum, sum and logarithm use double arithmetic. Scratch stores values in
 FP32 before the final output conversion. LogSoftmax computes directly from the
 centered logits, so finite log probabilities survive FP16 probability
 underflow. Empty calls leave all buffers untouched.
-[Softmax contract](../../../../doc/okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) ·
-[LogSoftmax contract](../../../../doc/okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)
+[Softmax contract](../okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) ·
+[LogSoftmax contract](../okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)
 
 ## LayerNorm workspace
 
@@ -113,7 +113,7 @@ Matrix compute uses public FP16 `spe_mmt4d` (16x32x8) or FP32
 Native INT8 uses public `spe_mmt4d_quantize` I8/I8/I32 m16n32k16/NONE with
 per-tap column correction, followed by I32 col2im and one finalize. Public
 16x16 byte feature pack receives a full Kp row filled with input zero point.
-See [the OKF contract](../../../../doc/okf-helper/references/convtranspose.md).
+See [the OKF contract](../okf-helper/references/convtranspose.md).
 
 The existing two-type `spe_quantize_2d<I,O>` uses per-tensor rounding: multiply by the f32
 reciprocal, round to nearest even, add integer zero point, then saturate.
@@ -138,7 +138,7 @@ implementation follows the same semantics using RVV byte copies. Both coalesce
 unit-stride, invariant-index stripes into one checked copy; other geometry
 retains the element loop. The public count remains an element count.
 `spacemit_spekernel_ext_gather_unit_test` covers kernel semantics and exact
-artifact selection. See [the Gather ABI](../../../../doc/okf-helper/references/gather.md).
+artifact selection. See [the Gather ABI](../okf-helper/references/gather.md).
 
 - `spe_conv2d_direct_pack_weight` exports INT8 NB16/KB8 for K1 as well as
   INT8 NB32/KB16 and FP16 NB32/KB8. Every tuple keeps KH/KW inside each
@@ -161,7 +161,7 @@ fallback on RVV targets. See the pointwise_2d OKF reference for exact selection.
 `spe_resize1d.cc` reuses the 2D ABI through a singleton H axis.
 `spe_resize3d.cc` adds nearest and trilinear sampling with element pitches,
 global coordinates and explicit input views. FP32, FP16 and INT8 have explicit NB32 instances for both coordinate modes and both nearest modes.
-The existing 2D ABI is unchanged. See [the full contract](../../../../doc/okf-helper/references/resize.md).
+The existing 2D ABI is unchanged. See [the full contract](../okf-helper/references/resize.md).
 
 - `spe_reduce_sum_quantize_nc<int8_t,int8_t,MINMAXCLIP_REQUANT>`: complete
   centered sum with the average family's byte-stride ABI, no divisor. I64
@@ -178,7 +178,7 @@ while accumulating both moments in one input pass. LayerNorm preserves FMA
 square accumulation, double variance arithmetic and the C=1 FP32 special case.
 Only Simplified/Skip expose optional statistics, and only Skip accepts residual
 operands/outputs. No workspace or Q/DQ is part of these entries; Default dispatch
-owns conversion and staging. See the [normalization contract](../../../../doc/okf-helper/references/normalization.md).
+owns conversion and staging. See the [normalization contract](../okf-helper/references/normalization.md).
 
 
 ## Compact-affine spatial normalization
@@ -193,4 +193,4 @@ Existing NC ABIs remain unchanged and share the private affine/output policy.
 The scalar traversal is the semantic reference for region ownership, compact
 affine indexing, checked byte views and exact intermediate narrowing. Independent
 naive-reference tests exercise both matrix orientations and padding guards.
-See the [spatial API contract](../../../../doc/okf-helper/references/normalization.md#compact-affine-spatial-entries).
+See the [spatial API contract](../okf-helper/references/normalization.md#compact-affine-spatial-entries).

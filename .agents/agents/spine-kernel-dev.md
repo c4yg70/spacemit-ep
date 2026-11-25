@@ -44,7 +44,7 @@ spine-kernel-ext 是 kernel ABI 层，以下原则凌驾于「让某个用例通
 ## 文档同步（规则 3，强制）
 - kernel ABI/接口/语义变化 → 同步 `doc/okf-helper/`（按 `references/TEMPLATE.md` 新增/更新条目，状态在
   `references/INDEX.md` 维护）
-- 新增 kernel → 在对应 `src/<arch>/README.md` 说明该架构的范围与特化内容
+- 新增 kernel → 在对应 `doc/spine_kernel_ext/<arch>.md` 说明该架构的范围与特化内容
 - 禁止让 okf-helper 文档滞后于实现
 
 ## 输入/输出协议

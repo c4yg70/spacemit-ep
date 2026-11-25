@@ -45,7 +45,7 @@ classification/resnet50/fp32/
 仍会执行，汇总在 `Unchecked outputs` 中。旧 `test_data_set_*` 和 PB-only 用例仍可读取，
 PB 按 TensorProto 名称匹配，空名称按编号匹配。同一用例出现 NPY 输入时使用 NPY 参考。
 
-可用同目录的 `create_onnx_test_runner_cases.py` 为静态形状的 ONNX 模型生成 NPY 输入和
+可用 `tools/onnx_test_runner/create_onnx_test_runner_cases.py` 为静态形状的 ONNX 模型生成 NPY 输入和
 CPU 参考输出。运行环境需要 Python、NumPy 和 ONNX Runtime。脚本会重建目标目录，
 请将 `OUTPUT_DIR` 设为专用目录。
 
