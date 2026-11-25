@@ -13,8 +13,16 @@ case "${ARC_PLATFORM}" in
     x86_64) EP_BUILD_ARCH=x86_64 ;;
     *) echo "Unknown platform: ${ARC_PLATFORM}" >&2; exit 1 ;;
 esac
-ORT_INSTALL_DIR=${ONNXRUNTIME_INSTALL_DIR:?Set ONNXRUNTIME_INSTALL_DIR to the SDK used to build the EP}
-EP_INSTALL_DIR="${SPACEMIT_EP_INSTALL_DIR:-${SPACEMIT_EP_BUILD_ROOT:-${EP_ROOT}/build}/${EP_BUILD_ARCH}/${BUILD_TYPE}/installed}"
+BUILD_DIR="${SPACEMIT_EP_BUILD_ROOT:-${EP_ROOT}/build}/${EP_BUILD_ARCH}/${BUILD_TYPE}"
+ORT_INSTALL_DIR="${ONNXRUNTIME_INSTALL_DIR:-}"
+if [[ -z "${ORT_INSTALL_DIR}" && -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    ORT_INSTALL_DIR="$(sed -n 's/^ONNXRUNTIME_INSTALL_DIR:[^=]*=//p' "${BUILD_DIR}/CMakeCache.txt" | tail -n 1)"
+fi
+if [[ -z "${ORT_INSTALL_DIR}" ]]; then
+    echo "Set ONNXRUNTIME_INSTALL_DIR or build with scripts/build.sh first so CMakeCache.txt records the SDK." >&2
+    exit 1
+fi
+EP_INSTALL_DIR="${SPACEMIT_EP_INSTALL_DIR:-${BUILD_DIR}/installed}"
 if [[ ! -d "${ORT_INSTALL_DIR}/include" || ! -d "${EP_INSTALL_DIR}/include" ]]; then
     echo "Both ONNXRUNTIME_INSTALL_DIR and SPACEMIT_EP_INSTALL_DIR must contain installed SDKs." >&2
     exit 1

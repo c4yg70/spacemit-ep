@@ -18,7 +18,7 @@
 
 namespace pir {
 
-inline bool IsNamed(::pir::Operation * op, const char * name) {
+inline bool IsNamed(const ::pir::Operation * op, const char * name) {
     return op != nullptr && op->name() == name;
 }
 

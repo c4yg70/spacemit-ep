@@ -61,11 +61,15 @@ struct Arch final : public ArchBase {
 
   DEFINE_MATCH_METHOD();
 
-  bool operator==(const auto& other) const {
+  template <typename T>
+  bool operator==(const T& other) const {
     return this->index() == other.index();
   }
 
-  bool operator!=(const auto& other) const { return !(*this == other); }
+  template <typename T>
+  bool operator!=(const T& other) const {
+    return !(*this == other);
+  }
 };
 
 inline bool IsDefined(Arch arch) {

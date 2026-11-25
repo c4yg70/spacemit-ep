@@ -24,61 +24,6 @@ namespace utils {
 
 void ResetDotCounters();
 
-struct DotNode;
-struct DotCluster;
-struct DotEdge;
-struct DotAttr;
-
-/*
- * A Dot template that helps to build a DOT graph definition.
- */
-class DotLang {
- public:
-  DotLang() = default;
-
-  explicit DotLang(const std::vector<DotAttr>& attrs) : attrs_(attrs) {}
-
-  /**
-   * Add a node to the DOT graph.
-   * @param id Unique ID for this node.
-   * @param attrs DOT attributes.
-   * @param label Name of the node.
-   */
-  void AddNode(const std::string& id,
-               const std::vector<DotAttr>& attrs,
-               std::string label = "",
-               std::string cluster_id = "",
-               bool allow_duplicate = false);
-
-  /**
-   * Add a subgraph to the DOT graph.
-   * @param id Unique ID for this subgraph.
-   * @param attrs DOT attributes.
-   */
-  void AddCluster(const std::string& id, const std::vector<DotAttr>& attrs);
-
-  /**
-   * Add an edge to the DOT graph.
-   * @param source The id of the source of the edge.
-   * @param target The id of the sink of the edge.
-   * @param attrs The attributes of the edge.
-   */
-  void AddEdge(const std::string& source,
-               const std::string& target,
-               const std::vector<DotAttr>& attrs);
-
-  std::string operator()() const { return Build(); }
-
- private:
-  // Compile to DOT language codes.
-  std::string Build() const;
-
-  std::map<std::string, DotNode> nodes_;
-  std::map<std::string, DotCluster> clusters_;
-  std::vector<DotEdge> edges_;
-  std::vector<DotAttr> attrs_;
-};
-
 struct DotAttr {
   std::string key;
   std::string value;
@@ -136,6 +81,56 @@ struct DotEdge {
       : source(source), target(target), attrs(attrs) {}
 
   std::string repr() const;
+};
+
+/*
+ * A Dot template that helps to build a DOT graph definition.
+ */
+class DotLang {
+ public:
+  DotLang() = default;
+
+  explicit DotLang(const std::vector<DotAttr>& attrs) : attrs_(attrs) {}
+
+  /**
+   * Add a node to the DOT graph.
+   * @param id Unique ID for this node.
+   * @param attrs DOT attributes.
+   * @param label Name of the node.
+   */
+  void AddNode(const std::string& id,
+               const std::vector<DotAttr>& attrs,
+               std::string label = "",
+               std::string cluster_id = "",
+               bool allow_duplicate = false);
+
+  /**
+   * Add a subgraph to the DOT graph.
+   * @param id Unique ID for this subgraph.
+   * @param attrs DOT attributes.
+   */
+  void AddCluster(const std::string& id, const std::vector<DotAttr>& attrs);
+
+  /**
+   * Add an edge to the DOT graph.
+   * @param source The id of the source of the edge.
+   * @param target The id of the sink of the edge.
+   * @param attrs The attributes of the edge.
+   */
+  void AddEdge(const std::string& source,
+               const std::string& target,
+               const std::vector<DotAttr>& attrs);
+
+  std::string operator()() const { return Build(); }
+
+ private:
+  // Compile to DOT language codes.
+  std::string Build() const;
+
+  std::map<std::string, DotNode> nodes_;
+  std::map<std::string, DotCluster> clusters_;
+  std::vector<DotEdge> edges_;
+  std::vector<DotAttr> attrs_;
 };
 
 }  // namespace utils

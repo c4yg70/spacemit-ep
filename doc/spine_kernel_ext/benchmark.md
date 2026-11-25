@@ -677,7 +677,6 @@ Configure and build the isolated target:
 cmake -S . -B build/rv64/Release \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=cmake/linux_riscv64.toolchain.cmake \
-  -DONNXRUNTIME_INSTALL_DIR="$PWD/thirdparty/onnxruntime/build/Linux/rv64/Release/installed" \
   -DSPACEMIT_EP_BUILD_TESTS=ON \
   -DSPACEMIT_EP_BUILD_BENCHMARKS=ON
 cmake --build build/rv64/Release \

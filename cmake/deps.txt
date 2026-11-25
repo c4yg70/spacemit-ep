@@ -41,3 +41,6 @@ kleidiai;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.co
 duktape;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_svaarala_duktape_releases_download_v2.7.0_duktape-2.7.0.tar.xz;8200c8e417dbab7adcc12c4dbdef7651cfc55794
 glog;https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz;31376c7916aee2fc6375994468744123ad6179b9
 isl;https://libisl.sourceforge.io/isl-0.25.tar.bz2;67d74a756d0f77ac93eb47cb3ff947e372e5f3ac
+onnxruntime_rv64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-1.31.1%2Bspacemit.a0.tar.gz;83775958f776c9fd9f37e5688f02716c74332a26
+onnxruntime_rv64_ohos;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-ohos-1.31.1%2Bspacemit.a0.tar.gz;fd13ca387a08850abde16cd7073edca5c0b5d3a0
+onnxruntime_x86_64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-x86_64-1.31.1%2Bspacemit.a0.tar.gz;9503584c8b99135de2ac5de504510ccc051efd25

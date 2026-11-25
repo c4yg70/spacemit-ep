@@ -159,8 +159,9 @@ session = ort.InferenceSession("model.onnx", sess_options=options)
 | `SPACEMIT_EP_BUILD_WITH_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
 | `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项。 |
 
-主项目构建 EP、CINN 和独立 EPC runtime。通过 `ONNXRUNTIME_INSTALL_DIR` 提供目标架构的
-ORT SDK 安装目录。RISC-V 交叉构建的工具链配置使用 `RISCV_ROOT_PATH`。
+主项目构建 EP、CINN 和独立 EPC runtime。未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake
+自动从 `cmake/deps.txt` 获取目标架构的预编译 ORT SDK，也可显式指定本地 SDK 目录覆盖。
+RISC-V 交叉构建的工具链配置使用 `RISCV_ROOT_PATH`。
 x86 构建所需的设备侧编译器包由 `cmake/spine_ccpkg_runtime` 子工程构建。
 主 SDK 和编译器包均带固定版本的 DLPack 头文件和许可证。
 [构建与板端部署](../.agents/skills/build-verify/SKILL.md)

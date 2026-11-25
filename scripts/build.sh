@@ -1,11 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build the EP against an installed ONNX Runtime SDK.
+# Build the EP against the prebuilt ONNX Runtime SDK (or a user-provided override).
 # bash build.sh <platform> <build_type> [--release] [extra_cmake_args...]
 usage() {
     echo "Usage: $0 <riscv64|x86_64|riscv64.clang|riscv64.ohos> <build_type> [--release] [extra_cmake_args...]" >&2
-    echo "Set ONNXRUNTIME_INSTALL_DIR or pass -DONNXRUNTIME_INSTALL_DIR=<SDK prefix>." >&2
+    echo "Optional: set ONNXRUNTIME_INSTALL_DIR or pass -DONNXRUNTIME_INSTALL_DIR=<SDK prefix> to override the prebuilt SDK." >&2
 }
 if [[ $# -lt 2 ]]; then
     usage
@@ -50,15 +50,18 @@ case "${ARC_PLATFORM}" in
     x86_64) EP_BUILD_ARCH=x86_64 ;;
     *) usage; exit 1 ;;
 esac
-if [[ -z "${ORT_INSTALL_DIR}" || ! -d "${ORT_INSTALL_DIR}" ]]; then
-    echo "ONNXRUNTIME_INSTALL_DIR must point to an installed ONNX Runtime SDK." >&2
-    exit 1
+CMAKE_ARGS=("-DCMAKE_BUILD_TYPE=${BUILD_TYPE}")
+if [[ -n "${ORT_INSTALL_DIR}" ]]; then
+    if [[ ! -d "${ORT_INSTALL_DIR}" ]]; then
+        echo "ONNXRUNTIME_INSTALL_DIR must point to an installed ONNX Runtime SDK: ${ORT_INSTALL_DIR}" >&2
+        exit 1
+    fi
+    ORT_INSTALL_DIR="$(cd "${ORT_INSTALL_DIR}" && pwd)"
+    CMAKE_ARGS+=("-DONNXRUNTIME_INSTALL_DIR=${ORT_INSTALL_DIR}")
 fi
-ORT_INSTALL_DIR="$(cd "${ORT_INSTALL_DIR}" && pwd)"
 BUILD_DIR="${SPACEMIT_EP_BUILD_ROOT:-${EP_ROOT}/build}/${EP_BUILD_ARCH}/${BUILD_TYPE}"
 mkdir -p "${BUILD_DIR}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
-CMAKE_ARGS=("-DCMAKE_BUILD_TYPE=${BUILD_TYPE}" "-DONNXRUNTIME_INSTALL_DIR=${ORT_INSTALL_DIR}")
 if [[ -n "${CMAKE_TOOLCHAIN_FILE}" ]]; then
     CMAKE_ARGS+=("-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
 fi

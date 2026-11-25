@@ -58,9 +58,9 @@ class _Block_;
  */
 class _Stmt_ : public cinn::common::Object {
  public:
-  _Stmt_() = default;
-  explicit _Stmt_(Type t) : type_(t) {}
-  virtual ~_Stmt_() = default;
+  _Stmt_();
+  explicit _Stmt_(Type t);
+  virtual ~_Stmt_();
 
   virtual StmtNodeTy stmt_type() const { return StmtNodeTy::kUnk; }
 
@@ -180,6 +180,10 @@ class BlockRef : public cinn::common::Shared<Object> {
   }
   _Block_* operator->() { return static_cast<_Block_*>(this->p_); }
 };
+
+inline _Stmt_::_Stmt_() = default;
+inline _Stmt_::_Stmt_(Type t) : type_(t) {}
+inline _Stmt_::~_Stmt_() = default;
 
 class _Let_ : public _Stmt_ {
  public:

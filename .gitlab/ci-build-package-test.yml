@@ -9,18 +9,9 @@
       when: never
     - if: $CI_PIPELINE_SOURCE == "web"
 
-.build_ort_sdk:
-  script: &build_ort_sdk |
-    if [[ -z "${ONNXRUNTIME_INSTALL_DIR:-}" ]]; then
-      ORT_BUILD_ROOT="$CI_PROJECT_DIR/build/onnxruntime/${ORT_TARGET_OS:-Linux}/rv64"
-      if ! ORT_BUILD_ROOT="$ORT_BUILD_ROOT" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-10}" \
-        bash thirdparty/onnxruntime/tools/scripts/build_riscv64.spacemit.sh \
-        "$CI_PROJECT_DIR/thirdparty/onnxruntime" rv64 "$BUILD_TYPE" "${ORT_TARGET_OS:-Linux}" >ort-build.log 2>&1; then
-        tail -n 100 ort-build.log
-        exit 1
-      fi
-      export ONNXRUNTIME_INSTALL_DIR="$ORT_BUILD_ROOT/$BUILD_TYPE/installed"
-    fi
+.mr_build_rules:
+  rules: &mr_build_rules
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
 .rv64_vars: &rv64_vars
   BUILD_TYPE: Release
@@ -29,6 +20,65 @@
 # ============================================================
 # Stage: build
 # ============================================================
+
+.mr_build_base:
+  extends: .x86-host-ci-env
+  stage: build
+  rules: *mr_build_rules
+  needs: []
+  tags:
+    - 92_13_host
+  variables:
+    GIT_STRATEGY: fetch
+    GIT_SUBMODULE_STRATEGY: none
+    BUILD_TYPE: Release
+    RISCV_ROOT_PATH: "$DEFAULT_RISCV_ROOT_PATH"
+    CMAKE_TLS_VERIFY: 0
+  script:
+    - set -euo pipefail
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule sync --recursive thirdparty/spine-runtime
+    - git submodule update --init --recursive thirdparty/spine-runtime
+    - |
+      if ! bash scripts/build.sh "$BUILD_PLATFORM" "$BUILD_TYPE" >build.log 2>&1; then
+        echo "===== last 200 lines of build.log ====="
+        tail -n 200 build.log
+        exit 1
+      fi
+    - |
+      if [ -d "build/${BUILD_ARCH_DIR}/${BUILD_TYPE}/installed" ]; then
+        echo "${BUILD_PLATFORM} build successful"
+        tail -n 80 build.log
+      else
+        echo "${BUILD_PLATFORM} build failed"
+        tail -n 200 build.log
+        exit 1
+      fi
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build.log
+
+mr-build-riscv64:
+  extends: .mr_build_base
+  variables:
+    BUILD_PLATFORM: riscv64
+    BUILD_ARCH_DIR: rv64
+
+mr-build-riscv64-ohos:
+  extends: .mr_build_base
+  variables:
+    BUILD_PLATFORM: riscv64.ohos
+    BUILD_ARCH_DIR: rv64-ohos
+    RISCV_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
+
+mr-build-x86_64:
+  extends: .mr_build_base
+  variables:
+    BUILD_PLATFORM: x86_64
+    BUILD_ARCH_DIR: x86_64
 
 build-riscv64:
   extends: .x86-host-ci-env
@@ -46,18 +96,18 @@ build-riscv64:
     CMAKE_TLS_VERIFY: 0
   script:
     - set -euo pipefail
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
     - git submodule sync --recursive thirdparty/spine-runtime
     - git submodule update --init --recursive thirdparty/spine-runtime
-    - *build_ort_sdk
     - bash scripts/build.sh riscv64 "$BUILD_TYPE" 2>&1 | tee build.log
     - |
       if [ -d "build/rv64/Release/installed" ]; then
         echo "riscv64 build successful"
         cp -r build/rv64/Release/installed ${SHARE_INSTALL_DIR}/build-riscv64
         cp "build/rv64/$BUILD_TYPE/test/backend/default/spacemit_ep_test_backend_default" "${SHARE_INSTALL_DIR}/build-riscv64/bin/"
-        cp -r "$ONNXRUNTIME_INSTALL_DIR" "${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime"
+        ORT_SDK_DIR="${ONNXRUNTIME_INSTALL_DIR:-$(sed -n 's/^ONNXRUNTIME_INSTALL_DIR:[^=]*=//p' "build/rv64/$BUILD_TYPE/CMakeCache.txt" | tail -n 1)}"
+        cp -r "$ORT_SDK_DIR" "${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime"
         bash scripts/release-package-spacemit-ort.sh riscv64 "$BUILD_TYPE" 2>&1 | tee -a build.log
         cp -r release/spacemit-ort.riscv64.*.tar.gz ${SHARE_INSTALL_DIR}/build-riscv64/
       else
@@ -69,8 +119,6 @@ build-riscv64:
     expire_in: 7 days
     paths:
       - build.log
-      - ort-build.log
-      - release/spacemit-ort.riscv64.*.tar.gz
 
 # ============================================================
 # Stage: test
@@ -138,7 +186,7 @@ test-riscv64:
   resource_group: "spacemit-model-${MODEL_TARGET}"
   needs:
     - job: build-riscv64
-      artifacts: true
+      artifacts: false
   script:
     - |
       set -euo pipefail
@@ -157,7 +205,7 @@ test-riscv64:
         --remote-work-root "${SPACEMIT_CI_REMOTE_WORK_ROOT:?Set the board work directory}"
         --cleanup-work-dir
         --modelzoo-root "${SPACEMIT_CI_MODEL_ROOT:?Set the server model root}"
-        --execute-pkg "$(ls release/spacemit-ort.riscv64.*.tar.gz | head -n 1)"
+        --execute-pkg "$(ls -t "${SHARE_INSTALL_DIR}/build-riscv64"/spacemit-ort.riscv64.*.tar.gz | head -n 1)"
         --case-filter "${SPACEMIT_CI_CASE_FILTER:-*}"
         --output-dir "$MODEL_OUTPUT"
       )
@@ -227,11 +275,10 @@ release-riscv64-linux:
     - set -euo pipefail
     - git fetch --all --tags
     - git checkout "$BUILD_COMMIT"
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
     - git submodule sync --recursive thirdparty/spine-runtime
     - git submodule update --init --recursive thirdparty/spine-runtime
-    - *build_ort_sdk
     - rm -rf release
     - |
       if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release >build.log 2>&1; then
@@ -276,7 +323,6 @@ release-riscv64-linux:
     expire_in: 7 days
     paths:
       - build.log
-      - ort-build.log
       - release/spacemit-ort.riscv64.*.tar.gz
       - release/spacemit-ort.riscv64.*.tar.gz.sha256
 
@@ -291,18 +337,16 @@ release-riscv64-ohos:
     GIT_STRATEGY: fetch
     GIT_SUBMODULE_STRATEGY: none
     BUILD_TYPE: Release
-    RISCV_ROOT_PATH: "$DEFAULT_OHOS_RISCV_ROOT_PATH"
-    ORT_TARGET_OS: OHOS
+    RISCV_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
     CMAKE_TLS_VERIFY: 0
   script:
     - set -euo pipefail
     - git fetch --all --tags
     - git checkout "$BUILD_COMMIT"
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/onnxruntime thirdparty/spine-runtime
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
     - git submodule sync --recursive thirdparty/spine-runtime
     - git submodule update --init --recursive thirdparty/spine-runtime
-    - *build_ort_sdk
     - rm -rf release
     - |
       if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release >build.log 2>&1; then
@@ -325,6 +369,5 @@ release-riscv64-ohos:
     expire_in: 7 days
     paths:
       - build.log
-      - ort-build.log
       - release/spacemit-ort.riscv64.ohos.*.tar.gz
       - release/spacemit-ort.riscv64.ohos.*.tar.gz.sha256

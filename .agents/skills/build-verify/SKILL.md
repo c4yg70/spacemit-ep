@@ -12,12 +12,12 @@ ONNX 执行可用于生成参考、数据诊断或 Default 原生基线，分别
 
 ## 1. x86 快速验证（改动后首选）
 ```bash
-export ONNXRUNTIME_INSTALL_DIR="$X86_ORT_SDK_ROOT"  # 已安装的 ONNX Runtime 1.31.1 SDK
+# 未设置 ONNXRUNTIME_INSTALL_DIR 时，CMake 自动从 cmake/deps.txt 下载匹配的预编译 ORT SDK
 bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 ```
 `scripts/build.sh <platform> <build_type>` 默认开启 `SPACEMIT_EP_BUILD_TESTS` /
 `SPACEMIT_EP_BUILD_BENCHMARKS`，CINN、EP 和 EPC runtime 固定构建，安装前缀 `installed/`；只有加
-`--release` 才关闭测试与 benchmark。先确认构建成功，再跑测试。
+`--release` 才关闭测试与 benchmark。如需使用本地 ORT SDK，可额外设置 `ONNXRUNTIME_INSTALL_DIR`。先确认构建成功，再跑测试。
 
 ## 2. 单元测试
 测试二进制在 `build/<arch>/<build_type>/test/`（例如 `build/x86_64/Debug/test/`）。主要目标：
@@ -49,7 +49,6 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 （根目录含配套 gcc/g++ 与 sysroot）：
 ```bash
 export RISCV_ROOT_PATH="${RISCV_ROOT_PATH:?请设置 RISC-V 工具链根目录}"
-export ONNXRUNTIME_INSTALL_DIR="$RISCV_ORT_SDK_ROOT"  # 已安装的目标架构 SDK
 bash scripts/build.sh riscv64 Release
 ```
 交叉构建失败（工具链头文件/ABI 问题）与 x86 语义无关，但要与 x86 结果分别报告。
