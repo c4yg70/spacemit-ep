@@ -17,7 +17,7 @@ struct AttentionKernels {
     spekernel::spe_pack_function_def     pack_a, pack_k, pack_v;
     spekernel::spe_mmt4d_function_def    gemm;
     spekernel::spe_softmax_function_def  softmax;
-    spekernel::spe_binary_function_def   scale;
+    spekernel::spe_binary_function_def   scale, add_mask;
     spekernel::spe_memcpy2d_function_def copy;
     bool                                 value_nk_view{};
 };

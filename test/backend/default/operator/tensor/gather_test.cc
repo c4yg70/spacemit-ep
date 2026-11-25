@@ -13,6 +13,33 @@ struct GatherCase {
 
 class OperatorGather : public ::testing::TestWithParam<GatherCase> {};
 
+TEST(OperatorGatherDense, LastAxisRowsSplitAcrossWorkers) {
+    GraphBuilder builder("gather_dense_rows");
+    TensorMap    initializers;
+    builder.AddInput("x", { 4, 7 }, core::dtype::kFloat16);
+    builder.AddOutput("y", { 4, 2, 3 }, core::dtype::kFloat16);
+    AddInitializer(builder, initializers, "indices", core::dtype::kInt64, { 2, 3 }, { -1, 0, 2, 2, -7, 4 });
+    auto & op = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
+    op.AddAttribute("axis", -1);
+
+    const auto           input = MakeBytePatternTensor(core::dtype::kFloat16, { 4, 7 }, 19);
+    std::vector<uint8_t> expected;
+    const auto           bytes = core::DTypeBytes(input.dtype);
+    for (int64_t row = 0; row < 4; ++row) {
+        for (int index : { 6, 0, 2, 2, 0, 4 }) {
+            const auto first = input.bytes.begin() + (row * 7 + index) * bytes;
+            expected.insert(expected.end(), first, first + bytes);
+        }
+    }
+    // Eight outputs per worker split the six-element rows at two different columns.
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 initializers, 3, "gather");
+    EXPECT_EQ(actual.at("y").bytes, expected);
+}
+
 TEST_P(OperatorGather, PreservesStorageAndLogicalIndexRank) {
     const auto test = GetParam();
     const Dims shape{ 2, 5, 67 };
