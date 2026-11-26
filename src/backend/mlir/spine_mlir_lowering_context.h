@@ -32,11 +32,13 @@ class SpineMlirBuilder;
 // by this facade and should be reduced as those operations become reusable.
 class SpineMlirLoweringContext {
   public:
-    explicit SpineMlirLoweringContext(SpineMlirBuilder & builder);
+    SpineMlirLoweringContext(SpineMlirBuilder & builder, const framework::SpineGraph & graph);
 
-    mlir::Value ValueOf(const std::string & tensor_name) const;
-    bool        IsConstant(const std::string & tensor_name) const;
-    void        BindValue(const std::string & tensor_name, mlir::Value value);
+    mlir::Value                         ValueOf(const std::string & tensor_name) const;
+    bool                                IsConstant(const std::string & tensor_name) const;
+    const ONNX_NAMESPACE::TensorProto * ConstantInitializer(const std::string & tensor_name) const;
+    bool ReadScalarInitializer(const SpineNode & node, size_t input, int64_t & value) const;
+    void BindValue(const std::string & tensor_name, mlir::Value value);
 
     mlir::RankedTensorType TensorType(const SpineDims & dims, DLDataType dtype);
     mlir::Value            MakeEmpty(mlir::RankedTensorType type);
@@ -53,7 +55,8 @@ class SpineMlirLoweringContext {
     void SetError(std::string error);
 
   private:
-    SpineMlirBuilder & builder_;
+    SpineMlirBuilder &            builder_;
+    const framework::SpineGraph & graph_;
 };
 
 }  // namespace spacemit::backend

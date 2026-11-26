@@ -23,7 +23,11 @@ bool KnownMismatch(int64_t a, int64_t b) {
     return a >= 0 && b >= 0 && a != b;
 }
 
-bool SingleInteger(const framework::SpineGraph & graph, const framework::SpineTensor * tensor, int64_t & value) {
+}  // namespace
+
+bool ReadMlirScalarInitializer(const framework::SpineGraph &  graph,
+                               const framework::SpineTensor * tensor,
+                               int64_t &                      value) {
     if (!tensor) {
         return false;
     }
@@ -55,6 +59,8 @@ bool SingleInteger(const framework::SpineGraph & graph, const framework::SpineTe
     }
     return false;
 }
+
+namespace {
 
 bool Check(const SpineNode & node, const framework::SpineGraph & graph) {
     static const std::unordered_set<std::string> ops{ "Conv",
@@ -183,8 +189,9 @@ bool Check(const SpineNode & node, const framework::SpineGraph & graph) {
             return false;
         }
         int64_t start, end, axis = 1;
-        if (!SingleInteger(graph, node.InputPtr(1), start) || !SingleInteger(graph, node.InputPtr(2), end) ||
-            (node.InputCount() == 4 && node.InputPtr(3) && !SingleInteger(graph, node.InputPtr(3), axis))) {
+        if (!ReadMlirScalarInitializer(graph, node.InputPtr(1), start) ||
+            !ReadMlirScalarInitializer(graph, node.InputPtr(2), end) ||
+            (node.InputCount() == 4 && node.InputPtr(3) && !ReadMlirScalarInitializer(graph, node.InputPtr(3), axis))) {
             return false;
         }
         if (axis < 0) {
@@ -205,15 +212,17 @@ bool Check(const SpineNode & node, const framework::SpineGraph & graph) {
             return false;
         }
         int64_t index;
-        if (!SingleInteger(graph, node.InputPtr(1), index) || output.size() + 1 != input.size()) {
+        if (!onnxruntime::spacemit::OnnxLogicalShape(node.Input(1)).empty() ||
+            !ReadMlirScalarInitializer(graph, node.InputPtr(1), index) || output.empty() ||
+            output.size() + 1 != input.size()) {
             return false;
         }
-        auto axis = Attr::GetAxis(mutable_node, 0);
+        const auto rank = static_cast<int64_t>(input.size());
+        auto       axis = Attr::GetAxis(mutable_node, 0);
         if (axis < 0) {
-            axis += input.size();
+            axis += rank;
         }
-        return axis >= 0 && axis < static_cast<int64_t>(input.size()) && index >= 0 &&
-               (input[axis] < 0 || index < input[axis]);
+        return axis >= 0 && axis < rank && (input[axis] < 0 || (index >= -input[axis] && index < input[axis]));
     }
     if (op == "Gemm" || op == "MatMul" || op == "BatchGemm") {
         if (node.InputCount() < 2 || !node.InputPtr(1) || input.size() < 2 || node.Input(1).Dim().size() < 2 ||

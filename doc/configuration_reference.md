@@ -9,7 +9,7 @@
 | --- | --- |
 | `default` | 缺省值。共享前端生成 PIR，经目标专化后由 Default 执行器直接执行。 |
 | `tile_compiler` | 共享前端生成 PIR，再进行融合分组、分块和代码生成。EPC 编译工具选择此后端。 |
-| `mlir` | 可选 MLIR 后端。构建时需要 `SPACEMIT_EP_BUILD_WITH_MLIR=ON`。 |
+| `mlir` | 可选 MLIR 后端。构建时需要 `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON`。 |
 | `default_legacy` | 旧配置兼容入口，已停止维护。现有 legacy 执行插件仍使用此入口。 |
 
 `SPACEMIT_EP_IMPL_BACKEND` 只读取 Provider Options。`SPERT_BACKEND` 独立选择 SpeRT
@@ -34,6 +34,13 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | `0` | 有 | 设为 `1` 时，Default 和 TileCompiler 的目标专化选择常规 epilogue 及匹配的分块。 |
 | `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | 空 | 有 | 按 ONNX op type 从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
+| `SPACEMIT_EP_DISABLE_PASSES_FILTER` | 空 | 有 | Default Legacy 后端按名字禁用指定的优化 pass，分号分隔，与 op 过滤同格式。 |
+| `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |
+| `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | `0` | — | 设为 `1` 时各执行器副本共享一个 EP 线程池，而不是每副本独立。 |
+| `SPACEMIT_EP_ENABLE_BLOCKLAYOUT` | `0` | 有 | 设为 `1` 时启用块布局（NCHW 变体）数据处理路径，仅 A100 类核心生效。 |
+| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `0` | 有 | Default 后端量化稠密 MatMul 的精度级别，数值越高精度越高。 |
+| `SPACEMIT_EP_DISABLE_TLS_RELEASE` | A100 为 `1`，其余 `0` | 有 | 设为 `1` 时禁用 EP 线程本地存储的运行期释放。 |
+| `SPACEMIT_EP_PLUGIN_LIB` | 空 | 有 | 额外加载的 EP 插件库路径。 |
 
 过滤列表用分号分隔，例如 `Conv;MatMul`。过滤后的节点由 ORT 继续分配。测试
 EP 覆盖时可用 `session.disable_cpu_ep_fallback=1` 检查是否仍有节点依赖 CPU EP。
@@ -48,19 +55,47 @@ EP worker 数由 Provider Options 控制，ORT SessionOptions 的 intra-op 与 i
 | 参数 | 缺省值 | 说明 |
 | --- | --- | --- |
 | `SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS` | `0` | 目标编译的主机并行度。0 自动取 `max(1, hardware_concurrency / 4)`，1 串行，大于 1 时受主机并行度限制。运行期 worker 仍由 `SPACEMIT_EP_INTRA_THREAD_NUM` 控制。 |
-| `SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` | 自动 | Device Forward 编译器的可执行文件名或路径。 |
-| `SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH` | 自动 | Device Forward 的目标 ISA 编译参数。 |
-| `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR` | 在库附近查找 | 指向包含 `include/` 和 `lib/<arch>/` 的编译器包。安装包中的 `cc_env.sh` 可设置此路径。 |
+| `SPACEMIT_EPC_DEVICE_CXX` | 自动 | 设备 C++ 编译器的可执行文件名或路径。**所有后端共用**（TileCompiler 与 spine_mlir 的目标代码装配与链接）。 |
+| `SPACEMIT_EPC_DEVICE_MARCH` | 自动 | 目标 ISA 编译参数（`-march`）。**所有后端共用**：TileCompiler 用于 Device Forward 编译，spine_mlir 用于 bundle 链接（缺省 `rv64gcv`，可覆盖）。 |
+| `SPACEMIT_EPC_DEVICE_CCPKG_DIR` | 在库附近查找 | 指向包含 `include/` 和 `lib/<arch>/` 的设备开发包（目标 core 库）。**所有后端共用**（TileCompiler 与 spine_mlir、JIT 与 EPC）。安装包中的 `cc_env.sh` 可设置此路径。 |
 
-旧名 `SPACEMIT_EP_TILE_COMPILER_CXX` 和 `SPACEMIT_EP_TILE_COMPILER_MARCH` 是兼容别名。
+`SPACEMIT_EPC_DEVICE_CXX` 的旧名 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` 与
+更早的 `SPACEMIT_EP_TILE_COMPILER_CXX`、`SPACEMIT_EPC_DEVICE_MARCH` 的旧名
+`SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH` 与更早的 `SPACEMIT_EP_TILE_COMPILER_MARCH`、
+ccpkg 的旧名 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR` 均为兼容别名。
 同一优先级的两个名字值冲突时会报错。以空 Provider Option 指定某项时采用默认解析，并遮盖同名环境值。
 JIT 中间产物使用 `TMPDIR` 指定的可写目录。
 
 EPC 通过 `epc_cli --model model.onnx --output bundle-dir` 编译。用 CLI 的
-`--threads`、`--core-arch`、`--device-cxx`、`--device-march`、`--ccpkg-dir` 指定对应配置。
-编译工具自行配置导出目录与导出 sink。生成的 bundle 将运行网格和调试插桩写入产物。
+`--threads` 和 `--target` 设置线程数和目标架构（`spacemit-k1`、`spacemit-k3` 或 `spacemit-k3-x100`）。`SPACEMIT_EPC_DEVICE_CXX`、`SPACEMIT_EPC_DEVICE_MARCH`、
+`SPACEMIT_EPC_DEVICE_CCPKG_DIR` 三个 Provider Option 配置设备工具链，两种后端通用。
+`--backend spine_mlir` 采用 MLIR，要求启用 `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR`。安装包内的 MLIR 文本工具位于
+`tools/spine_mlir/bin`，后端按自身库位置自动发现；也可用
+`SPACEMIT_EP_MLIR_GRAPH_OPT`、`SPACEMIT_EP_MLIR_TRANSLATE`、
+`SPACEMIT_EP_MLIR_LLC` 环境变量覆盖（链接编译器用共用的 `SPACEMIT_EPC_DEVICE_CXX`）。
+用 `--options 'KEY|VALUE KEY|VALUE'` 可直接传入 Provider Option，也可以用
+`--options options.txt` 读取每行一组 `KEY|VALUE` 的文件。两种形式都优先于对应的 CLI 参数，
+但 `SPACEMIT_EP_IMPL_BACKEND` 与 `SPACEMIT_EP_EPC_DIR` 由 `--backend` / `--output` 管理，
+`SPACEMIT_EP_INTRA_THREAD_NUM` 与 `--threads` 冲突时直接报错：线程网格会烧进 bundle，
+部署侧必须与编译期一致。
+编译工具通过 `--output` 管理 `SPACEMIT_EP_EPC_DIR` 与导出 sink。生成的 bundle 将运行网格和调试插桩写入产物。
 [工具链选择](../src/backend/tile_compiler/spine_tile_compiler_toolchain.cc) ·
 [EPC 编译与部署](tile_compiler/spine_epc_runtime.md)
+
+### MLIR 后端环境变量
+
+MLIR 后端的编译缓存与文本工具通过环境变量配置，不进入 Provider Options。
+
+| 环境变量 | 缺省值 | 用途 |
+| --- | --- | --- |
+| `SPACEMIT_EP_MLIR_CACHE_DIR` | `TMPDIR/spacemit_ep_mlir_modules` | JIT/EPC 中间产物（shim 源码、目标文件、bundle .so）的缓存目录。多用户共享机器时建议显式设置，避免共享默认目录的权限冲突。 |
+| `SPACEMIT_EP_MLIR_PIPELINE` | `base` | MLIR 端到端管线选择。`base` 为缺省优化管线，`ref` 切换参考管线。 |
+| `SPACEMIT_EP_MLIR_DUMP_PREVERIFY` | `0` | 设为 `1` 时在验证前额外产出文本 IR dump。 |
+| `SPACEMIT_EP_MLIR_SKIP_VERIFY` | `0` | 设为 `1` 时跳过 spine-graph-opt 产物的 verify 阶段，仅供调试。 |
+| `SPACEMIT_EP_MLIR_GRAPH_OPT` / `SPACEMIT_EP_MLIR_TRANSLATE` / `SPACEMIT_EP_MLIR_LLC` | 安装目录自动发现 | 覆盖对应 MLIR 文本工具的路径。 |
+
+[MLIR 工具解析](../src/backend/mlir/spine_mlir_env.h) ·
+[MLIR 执行器](../src/backend/mlir/spine_mlir_graph_executor.cc)
 
 ## 调试与 Profile
 
@@ -72,8 +107,12 @@ EPC 通过 `epc_cli --model model.onnx --output bundle-dir` 编译。用 CLI 的
 
 这三个选项均可通过同名环境变量设置。多 executor 时，子图和张量输出目录可带
 `_executor_<i>` 后缀。子图文件名以具体融合分区命名。
-EPC bundle 的 group dump 和 Profile 在编译时经 `epc_cli --dump` 或 `--profile` 插桩，
+EPC bundle 的 group dump 和 Profile 在编译时经 `--options` 传入
+`SPACEMIT_EP_DUMP_TENSORS` / `SPACEMIT_EP_DEBUG_PROFILE` 插桩，
 运行时通过 [EPC 调试接口](tile_compiler/spine_epc_runtime.md) 指定输出位置。
+EPC 编译还可设 `SPACEMIT_EP_EPC_KEEP_SOURCE=1`，把编译器生成的
+Forward、Init 源码和共享头文件保留在 bundle 目录内（调试用途，不属于
+bundle 格式，运行时不加载）。
 [子图导出](../src/framework/spine_graph_executor.cc) ·
 [TileCompiler 调试输出](../src/backend/tile_compiler/spine_tile_compiler_graph_executor.cc)
 
@@ -82,6 +121,7 @@ EPC bundle 的 group dump 和 Profile 在编译时经 `epc_cli --dump` 或 `--pr
 | 环境变量 | 缺省值 | 用途 |
 | --- | --- | --- |
 | `SPACEMIT_EP_DUMP_PREFIX` | 空 | TileCompiler 编译过程的 dump 前缀。设置后写出 PIR 及编译中间产物。 |
+| `SPACEMIT_EP_STAGE_LOG` | `0` | 设为 `1` 时 Default Legacy 执行器打印各编译阶段日志。 |
 | `SPERT_STACK_BYTES` | 64 KiB | SpeRT 每个 tile 的协程栈字节数，范围限制为 4～512 KiB。 |
 | `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 
@@ -156,7 +196,7 @@ session = ort.InferenceSession("model.onnx", sess_options=options)
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 编译更详细的内核 Profile 支持。 |
 | `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化。 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 构建基于 llama.cpp 的引擎。需要 `LLAMACPP_INSTALL_DIR`。 |
-| `SPACEMIT_EP_BUILD_WITH_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
+| `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
 | `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项。 |
 
 主项目构建 EP、CINN 和独立 EPC runtime。未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake

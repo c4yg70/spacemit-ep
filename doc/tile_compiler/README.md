@@ -34,7 +34,7 @@ Kernel declarations and implementations remain authoritative for ABI details.
 | --- | --- |
 | Bundle loading, compilation, concurrency, C/C++ and Python APIs | [EPC runtime](spine_epc_runtime.md) |
 | Machine-readable bundle format | [Bundle schema](spine_epc_bundle.schema.json) |
-| Supported models, hashes, validation status and performance | [Model benchmarks](model_benchmark.md) |
+| Model benchmark measurement and publication protocol | [Model benchmarks](model_benchmark.md) |
 | Compiler/checker/ImageNet CLI and dataset contracts | [EPC tools](../tools/README.md) |
 
 ## Source entry points

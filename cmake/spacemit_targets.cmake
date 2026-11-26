@@ -21,9 +21,9 @@ function(spine_set_compile_flags target_name)
     target_compile_definitions(${target_name} PRIVATE SPINE_MEMORY_OPT_ENABLE)
   endif()
 
-  if(SPACEMIT_EP_BUILD_WITH_MLIR)
+  if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
     target_compile_definitions(${target_name}
-                               PRIVATE SPACEMIT_EP_BUILD_WITH_MLIR)
+                               PRIVATE SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   endif()
 endfunction()
 

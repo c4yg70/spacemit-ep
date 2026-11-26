@@ -4,12 +4,13 @@
 
 #include <cstdio>
 #include <memory>
-#include <stdexcept>
+
+#include "core/spine_exception.h"
 
 namespace {
 void Require(bool value, const char * message) {
     if (!value) {
-        throw std::runtime_error(message);
+        SPINE_THROW_EX("{}", message);
     }
 }
 

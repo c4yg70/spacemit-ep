@@ -24,8 +24,8 @@ test_case_1/
   input_1.npy
 ```
 
-仍可读取历史模型目录的 `checker/case_N` 布局。将模型、bundle 及数据集摘要和验证状态
-记入 `doc/tile_compiler/model_benchmark.md`。
+仍可读取历史模型目录的 `checker/case_N` 布局。测量与验证结果记录在 modelzoo 的
+`_benchmarks/<run-id>/` 证据目录；`doc/tile_compiler/model_benchmark.md` 只定义协议规范。
 
 新增用例时：
 

@@ -227,7 +227,7 @@ const SpinePluginNode & SpinePluginContext::GetNode() const {
 SpineTensorDesc SpinePluginContext::GetInputTensor(size_t index) const {
     const auto & call = GetCall(internal_ptr_);
     if (index >= call.bridge.InputTensorCount()) {
-        throw std::runtime_error("Input tensor index out of range: " + std::to_string(index));
+        SPINE_THROW_EX("Input tensor index out of range: {}", index);
     }
     const auto & packed =
         call.inputs && index < call.input_count ? call.inputs[index] : call.bridge.GetInputTensor(index);
@@ -237,7 +237,7 @@ SpineTensorDesc SpinePluginContext::GetInputTensor(size_t index) const {
 SpineTensorDesc SpinePluginContext::GetOutputTensor(size_t index) {
     const auto & call = GetCall(internal_ptr_);
     if (index >= call.bridge.OutputTensorCount()) {
-        throw std::runtime_error("Output tensor index out of range: " + std::to_string(index));
+        SPINE_THROW_EX("Output tensor index out of range: {}", index);
     }
     const auto & packed =
         call.outputs && index < call.output_count ? call.outputs[index] : call.bridge.GetOutputTensor(index);
@@ -247,7 +247,7 @@ SpineTensorDesc SpinePluginContext::GetOutputTensor(size_t index) {
 void SpinePluginContext::SetOutputTensorInfo(size_t index, DLDataType dtype, const std::vector<int64_t> & shape) {
     auto & bridge = GetCall(internal_ptr_).bridge;
     if (index >= bridge.OutputTensorCount()) {
-        throw std::runtime_error("Output tensor index out of range: " + std::to_string(index));
+        SPINE_THROW_EX("Output tensor index out of range: {}", index);
     }
 
     // DispatchOnly plugins MUST NOT call SetOutputTensorInfo.

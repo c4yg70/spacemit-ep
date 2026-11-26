@@ -48,7 +48,7 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 
 - **精度**包括 FP32、FP16 和符合算子约束的 INT8 QDQ。算子、类型和形状的适用条件见 [ONNX 算子支持表](doc/supported_operators.md)。
 - **形状**方面，Default Eager 支持静态模型和符合算子条件的动态形状。EPC AOT 要求模型的输入和输出形状在编译时确定，且 TileCompiler 能编译整图。
-- **模型示例**包括图像分类的 [ResNet-18](doc/tile_compiler/model_benchmark.md#classification-case-comparisons-2026-11-18) 和[使用 EPC bundle 的 YOLO 检测示例](doc/samples/README_CN.md#epc_yolo_testpy)。具体模型变体和验证状态见[模型目录](doc/tile_compiler/model_benchmark.md)。
+- **模型示例**包括图像分类的 ResNet-18 和[使用 EPC bundle 的 YOLO 检测示例](doc/samples/README_CN.md#epc_yolo_testpy)。模型基准的测量与发布规范见[模型基准协议](doc/tile_compiler/model_benchmark.md)。
 
 ## 快速开始
 
@@ -77,9 +77,8 @@ x86_64 发布包目录，`RISCV_ROOT_PATH` 设为 RISC-V GCC 工具链根目录�
 ```bash
 LD_LIBRARY_PATH="$HOST_PACKAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$HOST_PACKAGE/bin/epc_cli" \
-    --model "$MODEL_PATH" --output bundle-k3 --threads 4 --core-arch spacemit-k3 \
-    --device-cxx "$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++" \
-    --ccpkg-dir "$HOST_PACKAGE/ccpkg"
+    --model "$MODEL_PATH" --output bundle-k3 --threads 4 --target spacemit-k3 \
+    --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
 ```
 
 **在 K3 上运行。** 解压与编译工具同版本的设备发布包，将 `bundle-k3/` 和 `input_0.npy` 放在包根目录。

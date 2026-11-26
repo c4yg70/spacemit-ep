@@ -237,7 +237,8 @@ enables tools in both developer and release builds. Packaging fails if an
 EPC/CINN install lacks this CLI; build and install it with
 `SPACEMIT_EP_BUILD_TOOLS=ON` before packaging.
 Source `cc_env.sh` from the extracted package or pass its `ccpkg/` directory to
-the EPC compiler with `--ccpkg-dir`. The x86_64 kit includes both x86_64 and
+the EPC compiler with
+`--options "SPACEMIT_EPC_DEVICE_CCPKG_DIR|$CCPKG"`. The x86_64 kit includes both x86_64 and
 riscv64 core libraries; the riscv64 kit includes the riscv64 libraries. Their
 SONAME links and `target.txt` capability records are preserved.
 Both the SDK and kit include the pinned DLPack header and license in their
@@ -248,7 +249,8 @@ with the headers from the matching release.
 The C++ toolchain is a separate dependency. SpeRT is included in the packaged
 core library. Configure the
 external RISC-V toolchain with `RISCV_ROOT_PATH` and pass its compiler through
-`--device-cxx` when cross-compiling EPC bundles.
+`--options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++"`
+when cross-compiling EPC bundles.
 EPC validation tools `epc_test_runner` and `epc_imagenet_test` are installed
 to `bin/` when EPC and tools are enabled. The release packaging script does not
 currently copy these tools into release packages.
@@ -259,9 +261,8 @@ For example, on an x86_64 host, use the packaged CLI to compile for K3:
 export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.2.1.0-a2"
 LD_LIBRARY_PATH="$HOST_PACKAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "$HOST_PACKAGE/bin/epc_cli" \
-  --model model.onnx --output bundle-t4 --threads 4 --core-arch spacemit-k3 \
-  --device-cxx "$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++" \
-  --ccpkg-dir "$HOST_PACKAGE/ccpkg"
+  --model model.onnx --output bundle-t4 --threads 4 --target spacemit-k3 \
+  --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
 ```
 
 Set `HOST_PACKAGE` to the extracted package directory for the release in use.

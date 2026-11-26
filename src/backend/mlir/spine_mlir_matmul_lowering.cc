@@ -125,15 +125,9 @@ bool ApplyImpl(SpineMlirLoweringContext & context, SpineNode * node, bool allow_
         b_type = mlir::cast<mlir::RankedTensorType>(b.getType());
     }
 
-    // A shared rank-2 weight is indexed by K,N for every batch of A. Emit
-    // the full-rank result directly: a materialized weight broadcast grows as
-    // batch*K*N, while folding A to 2-D leaves an intermediate allocation
-    // that the ref pipeline cannot prove escapes through expand_shape.
-    int64_t batch_count = 1;
-    for (int64_t d = 0; d < a_rank - 2; ++d) {
-        batch_count *= a_type.getDimSize(d);
-    }
-    if (a_rank > 2 && b_rank == 2 && batch_count > 1) {
+    // Index shared rank-2 weights by K,N and emit the full-rank result.
+    // This avoids weight broadcasts and reshape intermediates for every batch.
+    if (a_rank > 2 && b_rank == 2) {
         if (b_type.getDimSize(0) != a_type.getDimSize(a_rank - 1) || y_type.getRank() != a_rank ||
             y_type.getDimSize(a_rank - 1) != b_type.getDimSize(1)) {
             context.SetError(op_name + " '" + node->Name() + "': incompatible shared weight or output shape");

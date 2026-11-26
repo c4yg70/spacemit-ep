@@ -6,6 +6,7 @@
 #include "backend/mlir/spine_mlir_lowering_context.h"
 
 #include "backend/mlir/spine_mlir_builder.h"
+#include "backend/mlir/spine_mlir_capability.h"
 
 namespace spacemit::backend {
 
@@ -13,7 +14,9 @@ using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
 
-SpineMlirLoweringContext::SpineMlirLoweringContext(SpineMlirBuilder & builder) : builder_(builder) {}
+SpineMlirLoweringContext::SpineMlirLoweringContext(SpineMlirBuilder & builder, const framework::SpineGraph & graph) :
+    builder_(builder),
+    graph_(graph) {}
 
 mlir::Value SpineMlirLoweringContext::ValueOf(const std::string & tensor_name) const {
     return builder_.ValueOf(tensor_name);
@@ -23,6 +26,15 @@ bool SpineMlirLoweringContext::IsConstant(const std::string & tensor_name) const
     mlir::Value       value       = builder_.ValueOf(tensor_name);
     mlir::Operation * defining_op = value ? value.getDefiningOp() : nullptr;
     return defining_op != nullptr && defining_op->getName().getStringRef() == "tensor_ext.assume_const";
+}
+
+const ONNX_NAMESPACE::TensorProto * SpineMlirLoweringContext::ConstantInitializer(
+    const std::string & tensor_name) const {
+    return graph_.GetConstantInitializer(tensor_name);
+}
+
+bool SpineMlirLoweringContext::ReadScalarInitializer(const SpineNode & node, size_t input, int64_t & value) const {
+    return ReadMlirScalarInitializer(graph_, node.InputPtr(input), value);
 }
 
 void SpineMlirLoweringContext::BindValue(const std::string & tensor_name, mlir::Value value) {

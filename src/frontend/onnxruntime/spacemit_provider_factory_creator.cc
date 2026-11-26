@@ -246,23 +246,75 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         }
         return !current_value.empty() ? current_value : legacy_value;
     };
-    tile_compiler_cxx       = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,
-                                              ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
-    tile_compiler_march     = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH,
-                                              ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
-    const char * kit_env    = std::getenv(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
-    tile_compiler_ccpkg_dir = kit_env ? kit_env : "";
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR); it != po.end()) {
-        tile_compiler_ccpkg_dir = it->second;
+    // The device C++ compiler is shared by every backend (JIT and EPC): the
+    // canonical key is SPACEMIT_EPC_DEVICE_CXX; the TILE_COMPILER spellings are
+    // legacy aliases (the short TILE_COMPILER_CXX form being the older one).
+    tile_compiler_cxx           = device_override(::spacemit::core::SPACEMIT_EPC_DEVICE_CXX,
+                                                  ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX);
+    const auto legacy_short_cxx = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,
+                                                  ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
+    if (tile_compiler_cxx.empty() && !legacy_short_cxx.empty()) {
+        tile_compiler_cxx = legacy_short_cxx;
     }
+    if (!tile_compiler_cxx.empty() && !legacy_short_cxx.empty() && tile_compiler_cxx != legacy_short_cxx) {
+        SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_CXX,
+                       ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
+    }
+    // The device ISA override is shared by both backends: the canonical key is
+    // SPACEMIT_EPC_DEVICE_MARCH; the TILE_COMPILER spellings are legacy
+    // aliases (the short TILE_COMPILER_MARCH being the older one).
+    tile_compiler_march           = device_override(::spacemit::core::SPACEMIT_EPC_DEVICE_MARCH,
+                                                    ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH);
+    const auto legacy_short_march = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH,
+                                                    ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
+    if (tile_compiler_march.empty() && !legacy_short_march.empty()) {
+        tile_compiler_march = legacy_short_march;
+    }
+    if (!tile_compiler_march.empty() && !legacy_short_march.empty() && tile_compiler_march != legacy_short_march) {
+        SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_MARCH,
+                       ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
+    }
+    // ccpkg is shared by every backend (JIT and EPC): the canonical key is
+    // SPACEMIT_EPC_DEVICE_CCPKG_DIR; the TILE_COMPILER spelling is a legacy
+    // alias. Same-priority conflicts are rejected like the CXX/MARCH aliases.
+    const auto resolve_ccpkg_dir = [&po]() -> std::string {
+        const char * canonical_env = std::getenv(::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR);
+        const char * legacy_env    = std::getenv(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        const auto   canonical_po  = po.find(::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR);
+        const auto   legacy_po     = po.find(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        if (canonical_po != po.end() && legacy_po != po.end() && canonical_po->second != legacy_po->second) {
+            SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR,
+                           ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        }
+        if (canonical_env && legacy_env && std::string(canonical_env) != std::string(legacy_env)) {
+            SPINE_THROW_EX("conflicting environment variables {} and {}",
+                           ::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR,
+                           ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        }
+        if (canonical_po != po.end()) {
+            return canonical_po->second;
+        }
+        if (legacy_po != po.end()) {
+            return legacy_po->second;
+        }
+        if (canonical_env) {
+            return canonical_env;
+        }
+        return legacy_env ? legacy_env : "";
+    };
+    tile_compiler_ccpkg_dir = resolve_ccpkg_dir();
     // Plugin library path: env var is the baseline, provider_options overrides
-    plugin_lib_path = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
+    plugin_lib_path         = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
         ::spacemit::core::SPACEMIT_EP_PLUGIN_LIB, "");
     if (auto it = po.find(::spacemit::core::SPACEMIT_EP_PLUGIN_LIB); it != po.end()) {
         plugin_lib_path = it->second;
     }
-    SPINE_EXPECT(epc_dir.empty() || impl_backend == ::spacemit::backend::SpineImplBackendKind::kTileCompiler,
-                 "EPC export requires SPACEMIT_EP_IMPL_BACKEND=tile_compiler");
+    if (!epc_dir.empty()) {
+        using ::spacemit::backend::SpineImplBackendKind;
+        SPINE_EXPECT(impl_backend == SpineImplBackendKind::kTileCompiler ||
+                         impl_backend == SpineImplBackendKind::kSpineMLIRCompiler,
+                     "EPC export requires SPACEMIT_EP_IMPL_BACKEND=tile_compiler or mlir");
+    }
     SPINE_EXPECT(
         plugin_lib_path.empty() || impl_backend == ::spacemit::backend::SpineImplBackendKind::kDefaultLegacyImpl,
         "legacy operator plugins require SPACEMIT_EP_IMPL_BACKEND=default_legacy");

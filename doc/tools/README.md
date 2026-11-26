@@ -2,7 +2,7 @@
 
 This guide covers the EPC compiler and model validation tools under `tools/`, including their
 CLI, dataset and exit-status contracts. Model measurements are recorded in
-[the model catalog](../tile_compiler/model_benchmark.md).
+[the benchmark protocol](../tile_compiler/model_benchmark.md).
 
 ## Compiler
 
@@ -11,8 +11,35 @@ build-tree executable: `<build-dir>/tools/epc_cli/epc_cli`; installed executable
 `<install-prefix>/bin/epc_cli`. Enable `SPACEMIT_EP_BUILD_TOOLS`; CINN, EP and EPC runtime are always built.
 
 ```bash
-epc_cli --model "$MODEL" --output "$BUNDLE" --threads 4 --ccpkg-dir "$CCPKG"
+epc_cli --model "$MODEL" --output "$BUNDLE" --threads 4 --target spacemit-k3 \
+  --options "SPACEMIT_EPC_DEVICE_CCPKG_DIR|$CCPKG"
 ```
+
+Pass EP provider options inline or read them from a text file:
+
+```bash
+epc_cli --model "$MODEL" --output "$BUNDLE" --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPERT_BACKEND|spacemit-k3'
+epc_cli --model "$MODEL" --output "$BUNDLE" --options options.txt
+```
+
+For the same configuration, `options.txt` contains:
+
+```text
+SPACEMIT_EP_INTRA_THREAD_NUM|4
+SPERT_BACKEND|spacemit-k3
+```
+
+Use one `KEY|VALUE` per line in a file and quote the list in a shell.
+Each key may appear once across all `--options` arguments. Provider options
+take precedence over the corresponding CLI flags regardless of argument order,
+except `SPACEMIT_EP_INTRA_THREAD_NUM`: the thread count is burned into the
+bundle, so passing it together with a different `--threads` value is an error.
+`--output` owns the export directory (`SPACEMIT_EP_EPC_DIR`).
+
+`--backend tile_compiler` is the default. `--backend spine_mlir` requires
+`SPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON`. The MLIR text tools run on the build host and
+the RISC-V compiler assembles and links the target bundle. See the
+[MLIR backend documentation](../mlir_backend.md) for tool setup.
 
 See [the runtime contract](../tile_compiler/spine_epc_runtime.md) for compiler
 options, bundle ownership, deployment and concurrency. The compiler interface is
@@ -40,6 +67,10 @@ both tools into `${CMAKE_INSTALL_BINDIR}` (normally `<install-prefix>/bin`).
 The release packaging script does not currently include them. Deploy matching
 EPC runtime/core, ORT and EP shared libraries, and set `LD_LIBRARY_PATH` accordingly. K3 verification
 requires fresh builds and an idle board; see the build-verify skill.
+The MLIR text tools (`spine-graph-opt`, `mlir-translate`, `llc`, `opt`) install
+under `<install-prefix>/tools/spine_mlir/bin`; the EP finds them there
+automatically, and `PATH` or the `SPACEMIT_EP_MLIR_*` variables remain
+available as overrides.
 
 ## Shared options and execution
 
@@ -90,7 +121,7 @@ The runner loads first-level cases in lexicographic order. Input indices are
 contiguous from zero and follow model input order. Reference output files are
 optional and numbered by model output index. Empty datasets and cases without
 inputs are errors. See the [EPC runner skill](../../.agents/skills/epc_model_checker/SKILL.md)
-for case provenance and the [model catalog](../tile_compiler/model_benchmark.md)
+for case provenance and the [benchmark protocol](../tile_compiler/model_benchmark.md)
 for bundle and dataset identities.
 
 ```bash

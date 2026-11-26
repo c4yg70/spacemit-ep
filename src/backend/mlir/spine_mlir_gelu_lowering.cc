@@ -20,9 +20,6 @@ namespace spacemit::backend {
 
 using ::spacemit::framework::SpineNode;
 
-// Match DefaultLegacy: approximate="none" uses QuickGELU (x * sigmoid(1.702*x))
-// in the native kernel's default precision mode; approximate="tanh" retains
-// its separate formula. FP16 computation is widened to FP32 and rounded once.
 bool SpineMlirGeluLowering::Apply(SpineMlirLoweringContext & context, SpineNode * node) {
     if (node == nullptr) {
         context.SetError("Gelu: null node");
@@ -84,24 +81,22 @@ bool SpineMlirGeluLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
             value = builder.create<mlir::arith::ExtFOp>(context.loc(), compute_ty, value);
         }
 
-        mlir::Value result;
+        mlir::Value activation;
         if (approximate == "none") {
-            auto scaled      = builder.create<mlir::arith::MulFOp>(context.loc(), value, constant(-1.702));
-            auto exponent    = builder.create<mlir::math::ExpOp>(context.loc(), scaled);
-            auto denominator = builder.create<mlir::arith::AddFOp>(context.loc(), constant(1.0), exponent);
-            auto sigmoid     = builder.create<mlir::arith::DivFOp>(context.loc(), constant(1.0), denominator);
-            result           = builder.create<mlir::arith::MulFOp>(context.loc(), value, sigmoid);
+            constexpr double inv_sqrt_two = 0.7071067811865475;
+            auto             scaled = builder.create<mlir::arith::MulFOp>(context.loc(), value, constant(inv_sqrt_two));
+            activation              = builder.create<mlir::math::ErfOp>(context.loc(), scaled);
         } else {
-            auto x2       = builder.create<mlir::arith::MulFOp>(context.loc(), value, value);
-            auto x3       = builder.create<mlir::arith::MulFOp>(context.loc(), x2, value);
-            auto cubic    = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.044715), x3);
-            auto inner    = builder.create<mlir::arith::AddFOp>(context.loc(), value, cubic);
-            auto scaled   = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.7978845608028654), inner);
-            auto tanh     = builder.create<mlir::math::TanhOp>(context.loc(), scaled);
-            auto one_plus = builder.create<mlir::arith::AddFOp>(context.loc(), constant(1.0), tanh);
-            auto half_x   = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.5), value);
-            result        = builder.create<mlir::arith::MulFOp>(context.loc(), half_x, one_plus);
+            auto x2     = builder.create<mlir::arith::MulFOp>(context.loc(), value, value);
+            auto x3     = builder.create<mlir::arith::MulFOp>(context.loc(), x2, value);
+            auto cubic  = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.044715), x3);
+            auto inner  = builder.create<mlir::arith::AddFOp>(context.loc(), value, cubic);
+            auto scaled = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.7978845608028654), inner);
+            activation  = builder.create<mlir::math::TanhOp>(context.loc(), scaled);
         }
+        auto        one_plus = builder.create<mlir::arith::AddFOp>(context.loc(), constant(1.0), activation);
+        auto        half_x   = builder.create<mlir::arith::MulFOp>(context.loc(), constant(0.5), value);
+        mlir::Value result   = builder.create<mlir::arith::MulFOp>(context.loc(), half_x, one_plus);
         if (is_f16) {
             result = builder.create<mlir::arith::TruncFOp>(context.loc(), elem_ty, result);
         }

@@ -88,7 +88,7 @@ targets use nlohmann/json as a private, header-only build dependency.
 Init executes during compilation and packs the arena; its DSO is not shipped.
 The runtime never reruns Init or repacks weights. See [bufferization.md](bufferization.md).
 
-With `--keep-source` (`SpineEpcCompileRequest::keep_generated_source`), the bundle
+With the provider option `SPACEMIT_EP_EPC_KEEP_SOURCE=1`, the bundle
 also includes the exact `model.so.cc`, `model.init.cc`, and generated shared header
 used to compile the units. These are debugging artifacts, never loaded. Missing
 requested sources make compilation fail before publication.
@@ -382,27 +382,31 @@ developer and release builds) is a shell over `CompileSpineModel()`: every optio
 `SpineEpcCompileRequest` and every failure is the private driver's own message.
 
 ```
-epc_cli --model model.onnx --output bundle-dir [--threads N] [--core-arch NAME]
-                     [--device-cxx PATH] [--device-march FLAGS] [--ccpkg-dir DIR]
-                     [--dump] [--profile]
+epc_cli --model model.onnx --output bundle-dir [--threads N] [--target NAME]
+                     [--options 'KEY|VALUE ...' | --options FILE]
 ```
 
-`--dump` (`SpineEpcCompileRequest::enable_dump`) and `--profile`
-(`enable_profiling`) independently enable group dump and profiling hooks in the
-compiled bundle. Either flag, both flags, or neither may be supplied; enabling
-one does not enable the other. The resulting `model.json` records the effective
-settings in `instrumentation.dump` and `instrumentation.profiling`.
+`--options` supplies session-local provider options using whitespace-separated
+`KEY|VALUE` pairs or a text file with one pair per line. These values take
+precedence over the corresponding CLI flags. The driver reserves
+`SPACEMIT_EP_EPC_DIR` for the staging directory derived from `--output`.
+
+Group dump and profiling hooks in the compiled bundle are enabled
+independently through the provider options `SPACEMIT_EP_DUMP_TENSORS` and
+`SPACEMIT_EP_DEBUG_PROFILE`, passed with `--options`. Either option, both, or
+neither may be supplied; enabling one does not enable the other. The resulting
+`model.json` records the effective settings in `instrumentation.dump` and
+`instrumentation.profiling`.
 
 The compile driver passes these settings through session-local provider options;
-it does not change the process environment. An omitted flag (a false request
-field) preserves the corresponding existing `SPACEMIT_EP_DUMP_TENSORS` or
-`SPACEMIT_EP_DEBUG_PROFILE` environment setting. An explicit flag overrides that
-setting with an absolute prefix derived from the output directory: `<bundle>.dump`
-for tensor dumps and `<bundle>.profile` for profiles. These compilation-session
-diagnostics live beside the bundle, outside its staged/published contents.
-The EP writes profile JSON to `<bundle>.profile_<timestamp>.json` when the
+it does not change the process environment. An omitted option preserves the
+corresponding existing environment setting. An explicit option overrides that
+setting with its value as the diagnostic prefix (an absolute prefix such as
+`<bundle>.dump` for tensor dumps and `<bundle>.profile` for profiles keeps the
+diagnostics beside the bundle, outside its staged/published contents).
+The EP writes profile JSON to `<prefix>_<timestamp>.json` when the
 compilation session is destroyed. Native riscv64 compilation also executes its
-warm-up and can write tensor dumps under `<bundle>.dump`; x86 cross EPC does not
+warm-up and can write tensor dumps under `<prefix>`; x86 cross EPC does not
 execute the device Forward unit.
 
 These switches enable compilation instrumentation, not deployment recording.
@@ -418,37 +422,35 @@ There is no separate EPC event store, JSON writer, or clear/export API. Callers
 must provide distinct prefixes for contexts that could otherwise share a filename,
 and ensure the prefix's parent directory exists, as for ordinary profiling.
 
-`SpineEpcCompileRequest::device_cxx` / `device_march` select the device Forward
-compiler and ISA flags. The CLI uses `--device-cxx` / `--device-march`; provider
-options and environment variables use `SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` /
-`SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH`. The priority is explicit request/provider
-option, then environment, then the mode/backend default. An empty request field
-means no override; an explicitly empty provider option masks the environment and
-selects the default.
-
-The old request fields `cxx` / `march`, CLI flags `--cxx` / `--march`, and provider
-or environment names ending in `_CXX` / `_MARCH` remain device aliases. Different
-values for a canonical option and its alias at the same priority are rejected;
-matching values are accepted. Higher-priority provider options mask lower-priority
-environment settings. Compiler paths and ISA flag strings retain embedded spaces.
+The device Forward compiler and ISA flags travel as provider options
+`SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` /
+`SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH`, passed with `--options` or set as
+environment variables. The priority is an explicit provider option, then the
+environment, then the backend default. An explicitly empty provider option
+masks the environment and selects the default. Provider or environment names
+ending in `_CXX` / `_MARCH` remain device aliases; different values for a
+canonical option and its alias at the same priority are rejected, matching
+values are accepted, and compiler paths or ISA flag strings retain embedded
+spaces.
 
 There are two compiler roles: host and device. On x86 the host compiler is
 selected automatically from PATH (`g++`, then `clang++`), independently of device
 overrides. On rv64 `host_cxx = device_cxx`, including an explicit device compiler
 override, for both JIT and EPC. Host ISA flags still follow the host architecture;
 device ISA flags default to `-march=rv64gcv_zfh_zvfh_zba_zicbop_zihintpause`
-on riscv64, or use the explicit override. `ccpkg_dir` /
-`--ccpkg-dir` names the kit root with shared headers and architecture-specific
-libraries. Its provider/environment key is
-`SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR`. Each architecture's `target.txt`
-contains only `machine` and `kernel_caps`; compiler defaults are not kit metadata.
-`kernel_caps` always includes `scalar`, including accelerated kits (K3:
-`scalar,rvv,ime1,ime2`).
+on riscv64, or use the explicit override. The kit root with shared headers and
+architecture-specific libraries is the provider/environment option
+`SPACEMIT_EPC_DEVICE_CCPKG_DIR` (for example
+`--options "SPACEMIT_EPC_DEVICE_CCPKG_DIR|$CCPKG"`). Each
+architecture's `target.txt` contains only `machine` and `kernel_caps`; compiler
+defaults are not kit metadata. `kernel_caps` always includes `scalar`, including
+accelerated kits (K3: `scalar,rvv,ime1,ime2`).
 
 Release packages carry the installed `ccpkg/` and relocatable
 `cc_env.sh`. The x86_64 package includes both host and riscv64 target kits; the
 riscv64 package includes its native kit. Source `cc_env.sh` or pass the extracted
-kit to `--ccpkg-dir`. C++ toolchains and the standalone spine-runtime remain
+kit with the `SPACEMIT_EPC_DEVICE_CCPKG_DIR` option. C++ toolchains
+and the standalone spine-runtime remain
 separate dependencies; packaging the kit does not install those components.
 Both architectures also carry the precompiled
 `bin/epc_cli`. It loads the EP and ORT from the package `lib/`
@@ -457,8 +459,9 @@ Packaging an EPC/CINN install without its installed CLI fails rather than
 silently omitting the compiler. Repository-only EPC validation tools remain
 excluded.
 
-The private compile request includes independent instrumentation and device
-toolchain fields. These options do not change the generated runtime ABI.
+The private compile request carries instrumentation and device toolchain
+settings as provider options. These options do not change the generated
+runtime ABI.
 There is no public compile API; the standalone runtime client ABI is described
 in Section 4.
 
@@ -493,7 +496,7 @@ Profiles are written when the contexts are destroyed. Warmup is included, matchi
 the ordinary profiling lifecycle; timing summaries still exclude warmup. Profiling
 overhead is included in measured latency.
 
-For example, compile with `epc_cli --model model.onnx --output bundle-dir --profile`,
+For example, compile with `epc_cli --model model.onnx --output bundle-dir --options "SPACEMIT_EP_DEBUG_PROFILE|$PWD/bundle-dir.profile"`,
 then run `epc_model_runner --model bundle-dir --profile-prefix model_profile`.
 
 Compiling a whole model is what this path is for. The `test/backend/tile_compiler` e2e

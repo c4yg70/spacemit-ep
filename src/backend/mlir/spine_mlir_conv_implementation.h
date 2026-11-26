@@ -19,12 +19,17 @@ using ::spacemit::framework::SpineNode;
 class SpineMlirLoweringContext;
 
 mlir::Value CastFloatTensor(SpineMlirLoweringContext & context, mlir::Value input, mlir::Type output_elem_type);
+mlir::Value SamplePointwiseInput(SpineMlirLoweringContext & context,
+                                 mlir::Value                input,
+                                 mlir::RankedTensorType     output_type,
+                                 int64_t                    stride_h,
+                                 int64_t                    stride_w);
 mlir::Value AddChannelBias(SpineMlirLoweringContext & context,
                            mlir::RankedTensorType     output_type,
                            mlir::Value                input,
                            mlir::Value                bias,
                            const SpineNode &          node);
-mlir::Value EmitIm2ColConv2D(SpineMlirLoweringContext & context,
+mlir::Value EmitIm2ColMatmul(SpineMlirLoweringContext & context,
                              mlir::RankedTensorType     output_type,
                              mlir::Value                input,
                              mlir::Value                filter,

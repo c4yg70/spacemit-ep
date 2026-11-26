@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 // The compile driver creates a session, collects its exported region and
-// atomically publishes the bundle. Init runs on the compilation host to pack
-// weights. Native riscv64 also warms up Forward; x86 never runs device code.
+// atomically publishes the bundle. Native riscv64 also warms up Forward;
+// x86 never runs device code.
 
 // clang-format off
 #include "onnxruntime_c_api.h"
@@ -13,6 +13,7 @@
 #include "epc_cli/spine_epc_writer.h"
 #include "epc_runtime/spine_epc_format.h"
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,6 @@
 #include <mutex>
 #include <string>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
 
 #include "core/spine_exception.h"
@@ -34,7 +34,7 @@ namespace spacemit::epc {
 namespace {
 
 // One EPC compilation at a time. The export sink is process-global -- the
-// tile-compiler dispatch reaches it through ActiveSpineEpcSink() -- so two
+// ORT frontend reaches it through ActiveSpineEpcSink() -- so two
 // concurrent compilations would hand each other their artifacts.
 std::mutex g_compile_mutex;
 
@@ -120,15 +120,15 @@ void PublishStaging(const std::string & staging, const std::string & output_dir)
 }  // namespace
 
 SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, const OrtApi * ort_api) {
-    const auto device_override = [](const std::string & canonical, const std::string & alias,
-                                    const char * canonical_name, const char * alias_name) {
-        if (!canonical.empty() && !alias.empty() && canonical != alias) {
-            SPINE_THROW_EX("conflicting EPC options {} and {}", canonical_name, alias_name);
-        }
-        return !canonical.empty() ? canonical : alias;
-    };
-    const std::string device_cxx   = device_override(request.device_cxx, request.cxx, "device_cxx", "cxx");
-    const std::string device_march = device_override(request.device_march, request.march, "device_march", "march");
+    SPINE_EXPECT(request.backend == "tile_compiler" || request.backend == "spine_mlir",
+                 "--backend must be 'tile_compiler' or 'spine_mlir', got '{}'", request.backend);
+    auto provider_options = request.provider_options;
+    SPINE_EXPECT(!provider_options.count(core::SPACEMIT_EP_EPC_DIR), "{} is managed by --output",
+                 core::SPACEMIT_EP_EPC_DIR);
+    SPINE_EXPECT(!provider_options.count(core::SPACEMIT_EP_IMPL_BACKEND), "{} is managed by --backend",
+                 core::SPACEMIT_EP_IMPL_BACKEND);
+    const std::string backend  = request.backend == "spine_mlir" ? "mlir" : "tile_compiler";
+    const bool        use_mlir = backend == "mlir";
     if (ort_api == nullptr) {
         SPINE_THROW_EX("CompileSpineModel needs the caller's OrtApi");
     }
@@ -141,6 +141,21 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
     if (request.num_threads < 1) {
         SPINE_THROW_EX("SpineEpcCompileRequest::num_threads must be at least 1, got {}", request.num_threads);
     }
+    // The SPMD grid is burned into the bundle and the deployment must match it,
+    // so a --options value disagreeing with --threads is a configuration error,
+    // not something to resolve silently in favor of either side.
+    if (auto it = provider_options.find(core::SPACEMIT_EP_INTRA_THREAD_NUM); it != provider_options.end()) {
+        SPINE_THROW_EX("{} must match --threads: the grid is burned into the bundle and deployment must agree",
+                       core::SPACEMIT_EP_INTRA_THREAD_NUM);
+    }
+    const auto & threads =
+        provider_options.emplace(core::SPACEMIT_EP_INTRA_THREAD_NUM, std::to_string(request.num_threads)).first->second;
+    provider_options[core::SPACEMIT_EP_IMPL_BACKEND] = backend;
+    int32_t    count                                 = 0;
+    const auto end                                   = threads.data() + threads.size();
+    const auto parsed                                = std::from_chars(threads.data(), end, count);
+    SPINE_EXPECT(parsed.ec == std::errc{} && parsed.ptr == end && count > 0, "{} must be a positive integer",
+                 core::SPACEMIT_EP_INTRA_THREAD_NUM);
     {
         std::error_code error;
         if (!std::filesystem::exists(request.model_path, error)) {
@@ -177,46 +192,22 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
         }
     } cleanup{ staging };
 
-    SpineEpcWriter    writer(staging, request.keep_generated_source, request.bundle_core_lib);
+    // EPC-only diagnostic: keep the generated Forward, Init and shared header
+    // sources next to the bundle. Reads the provider option so the flag purge
+    // keeps a single channel for it.
+    const bool keep_generated_source = provider_options.count(core::SPACEMIT_EP_EPC_KEEP_SOURCE) > 0 &&
+                                       provider_options.at(core::SPACEMIT_EP_EPC_KEEP_SOURCE) == "1";
+
+    SpineEpcWriter    writer(staging, keep_generated_source, request.bundle_core_lib);
     SpineEpcSinkScope sink_scope(&writer);
 
     // Everything the compilation needs travels as a provider option: the export
     // staging directory, the thread count, the core arch and device
     // toolchain overrides. None of it touches the process environment, so a
     // session in this process that is not this compilation is unaffected.
-    std::unordered_map<std::string, std::string> provider_options;
-    provider_options[::spacemit::core::SPACEMIT_EP_IMPL_BACKEND]     = "tile_compiler";
-    provider_options[::spacemit::core::SPACEMIT_EP_EPC_DIR]          = staging;
-    provider_options[::spacemit::core::SPACEMIT_EP_INTRA_THREAD_NUM] = std::to_string(request.num_threads);
-    // Keep session diagnostics outside staging: the session's profile is flushed
-    // on destruction, after publication has renamed the staging directory.
-    // Unset flags retain the existing, independent environment defaults.
-    if (request.enable_dump || request.enable_profiling) {
-        auto diagnostic_prefix = std::filesystem::absolute(request.output_dir).lexically_normal();
-        if (diagnostic_prefix.filename().empty()) {
-            diagnostic_prefix = diagnostic_prefix.parent_path();
-        }
-        if (request.enable_dump) {
-            provider_options[::spacemit::core::SPACEMIT_EP_DUMP_TENSORS] = diagnostic_prefix.string() + ".dump";
-        }
-        if (request.enable_profiling) {
-            provider_options[::spacemit::core::SPACEMIT_EP_DEBUG_PROFILE] = diagnostic_prefix.string() + ".profile";
-        }
-    }
-    // The toolchain overrides are set only when the request carries one. A
-    // provider option wins over its environment variable, so setting an empty
-    // one would mask a kit the caller exported from cc_env.sh instead of
-    // deferring to it.
-    const auto set_toolchain_override = [&provider_options](const char * name, const std::string & value) {
-        if (!value.empty()) {
-            provider_options[name] = value;
-        }
-    };
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX, device_cxx);
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH, device_march);
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR, request.ccpkg_dir);
-    if (!request.prefer_core_arch.empty()) {
-        provider_options[::spacemit::core::SPERT_BACKEND] = request.prefer_core_arch;
+    provider_options[core::SPACEMIT_EP_EPC_DIR] = staging;
+    if (!request.target.empty()) {
+        provider_options.try_emplace(core::SPERT_BACKEND, request.target);
     }
 
     OrtEnv *            env     = nullptr;
@@ -434,10 +425,9 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
 
 #endif
 
-    if (!writer.Exported()) {
-        SPINE_THROW_EX(
-            "session compilation produced no region to export: the model did not partition into a TileCompiler region");
-    }
+    SPINE_EXPECT(writer.Exported(),
+                 "session compilation produced no region to export: the model did not partition into a {} region",
+                 use_mlir ? "MLIR" : "TileCompiler");
 
     PublishStaging(staging, request.output_dir);
     cleanup.armed = false;

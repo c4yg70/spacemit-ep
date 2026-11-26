@@ -117,7 +117,7 @@ void PluginRegistrar::AddImpl(const std::string & op_type,
     // 检查插件内重复注册
     std::string key = domain.empty() ? op_type : (domain + "." + op_type);
     if (ctx->registered_keys.count(key)) {
-        throw std::runtime_error("Duplicate operator registration within plugin: " + key);
+        SPINE_THROW_EX("Duplicate operator registration within plugin: {}", key);
     }
     ctx->registered_keys.insert(key);
 

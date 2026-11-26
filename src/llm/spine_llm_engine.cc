@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/spine_exception.h"
+
 namespace spacemit::llm {
 
 namespace {
@@ -55,7 +57,7 @@ bool SpineLLMEngine::InitSpineLLMEngine(SpineModelConfig config) {
     llama_sampler_chain_add(llm_smpl_, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     if (!llm_model_ptr_ || !llm_context_ptr_ || !llm_smpl_) {
-        throw std::runtime_error("Failed to load model\n");
+        SPINE_THROW_EX("Failed to load model\n");
         return 1;
     }
 
@@ -72,15 +74,14 @@ void SpineLLMEngine::SetTokenEmbeddings(SpineModelConfig config) {
 
     std::ifstream file(embedding_file_path, std::ios::binary);
     if (!file.is_open()) {
-        throw std::runtime_error("Failed to open embedding file: " + embedding_file_path);
+        SPINE_THROW_EX("Failed to open embedding file: {}", embedding_file_path);
     }
 
     file.read(reinterpret_cast<char *>(token_embeddings_.data()), total_elements * sizeof(float));
 
     if (!file) {
-        throw std::runtime_error("Error reading embedding file. Expected " +
-                                 std::to_string(total_elements * sizeof(float)) +
-                                 " bytes, but file is incomplete or corrupted.");
+        SPINE_THROW_EX("Error reading embedding file. Expected {} bytes, but file is incomplete or corrupted.",
+                       total_elements * sizeof(float));
     }
 
     file.close();
@@ -219,8 +220,7 @@ std::vector<float> & SpineLLMEngine::MultimodalEmbeddingFusion(const std::vector
 
                 // 验证 text_emb 大小是否匹配
                 if (n_text != static_cast<size_t>(n_before + n_after)) {
-                    throw std::runtime_error("Text embedding size mismatch: expected " +
-                                             std::to_string(n_before + n_after) + " but got " + std::to_string(n_text));
+                    SPINE_THROW_EX("Text embedding size mismatch: expected {} but got {}", n_before + n_after, n_text);
                 }
 
                 // 总大小：n_before + n_image + n_after
@@ -249,7 +249,7 @@ std::vector<float> & SpineLLMEngine::MultimodalEmbeddingFusion(const std::vector
                 break;
             }
         default:
-            throw std::runtime_error("We are not supporting this architecture now!");
+            SPINE_THROW_EX("We are not supporting this architecture now!");
             break;
     }
 
@@ -262,7 +262,7 @@ bool SpineLLMEngine::LLMPrefill(llama_context *      ctx,
                                 llama_pos &          n_past) {
     size_t n_tokens = embeddings.size() / hidden_size;
     if (embeddings.size() != n_tokens * hidden_size) {
-        throw std::runtime_error("Embedding size mismatch!\n");
+        SPINE_THROW_EX("Embedding size mismatch!\n");
         return false;
     }
 
@@ -285,7 +285,7 @@ bool SpineLLMEngine::LLMPrefill(llama_context *      ctx,
     int ret = llama_decode(ctx, batch);
 
     if (ret != 0) {
-        throw std::runtime_error("llama_decode failed\n");
+        SPINE_THROW_EX("llama_decode failed\n");
         return false;
     }
 
@@ -341,7 +341,7 @@ std::string SpineLLMEngine::LLMDecode(llama_context * ctx, llama_model * model, 
         batch = llama_batch_get_one(&token_id, 1);
 
         if (llama_decode(ctx, batch) != 0) {
-            throw std::runtime_error("Decode failed during generation!\n");
+            SPINE_THROW_EX("Decode failed during generation!\n");
             break;
         }
 

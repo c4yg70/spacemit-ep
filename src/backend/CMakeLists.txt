@@ -16,13 +16,13 @@ target_link_libraries(spine_compiled_runtime PRIVATE spine_framework
 add_subdirectory(default_legacy)
 add_subdirectory(default)
 add_subdirectory(tile_compiler)
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   add_subdirectory(mlir)
 endif()
 spine_add_static_library(spine_backend spine_executor_factory.cc)
 target_link_libraries(
   spine_backend PRIVATE spine_backend_capability spine_operator
                         spine_operator_impl spine_tile_compiler_impl)
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   target_link_libraries(spine_backend PRIVATE spine_mlir_impl)
 endif()
