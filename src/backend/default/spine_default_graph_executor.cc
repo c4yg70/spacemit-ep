@@ -457,7 +457,8 @@ void SpineDefaultGraphExecutor::CompileProgram() {
                      "Default source graph must leave activation fusion to the PIR frontend at {} ({})", node->Name(),
                      kind);
         SPINE_EXPECT(kind == "Gelu" ||
-                         ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul") &&
+                         ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul" ||
+                           kind == "DynamicQuantizeLSTM") &&
                           node->OpDomain() == framework::kMSDomain) ||
                          node->OpDomain().empty() || node->OpDomain() == "ai.onnx" ||
                          node->OpDomain() == "com.ms.internal.nhwc",

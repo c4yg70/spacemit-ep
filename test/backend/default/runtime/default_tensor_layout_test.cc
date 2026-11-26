@@ -2251,6 +2251,47 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
     }
 }
 
+TEST(DefaultInternalLayout, PitchedLstmRecurrenceBindingsKeepIndependentRowsAndGuards) {
+    constexpr auto dtype = core::dtype::kFloat32;
+    Buffer         xw(dtype, { 3, 2, 8 }), r(dtype, { 8, 2 }), h(dtype, { 1, 2, 2 });
+    Buffer         y(dtype, { 3, 1, 2, 2 }), yh(dtype, { 1, 2, 2 }), yc(dtype, { 1, 2, 2 });
+    Builder        builder("pitched_lstm_recurrence");
+    builder.AddInput("xw", xw.Shape(), dtype);
+    builder.AddInitializer("r", r.Shape(), dtype);
+    builder.AddInput("h", h.Shape(), dtype);
+    builder.AddOutput("y", y.Shape(), dtype);
+    builder.AddOutput("yh", yh.Shape(), dtype);
+    builder.AddOutput("yc", yc.Shape(), dtype);
+    auto & node =
+        builder.AddNode("lstm_recurrence", "pd_op.lstm_recurrence", { "xw", "r", "", "h" }, { "y", "yh", "yc" });
+    node.AddAttribute("precision", std::string("dynamic_uint8"));
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(Wire(node, { &xw, &r, nullptr, &h }, { &y, &yh, &yc }, { 1, 2 }));
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 5 - 2) * 0.0625);
+    }
+
+    CompactReference reference;
+    for (int frame = 0; frame < 2; ++frame) {
+        xw.Reset(frame * 3);
+        h.Reset(frame * 5);
+        y.Reset(frame * 7);
+        yh.Reset(frame * 11);
+        yc.Reset(frame * 13);
+        for (int64_t i = 0; i < xw.Count(); ++i) {
+            xw.Set(i, (i % 11 - 5) * 0.125);
+        }
+        for (int64_t i = 0; i < h.Count(); ++i) {
+            h.Set(i, (i - 2) * 0.25);
+        }
+        const auto xw_before = xw.Snapshot(), h_before = h.Snapshot();
+        RunItems(items, Options(), frame == 0);
+        reference.Check(frame, { &y, &yh, &yc });
+        xw.ExpectUnchanged(xw_before);
+        h.ExpectUnchanged(h_before);
+    }
+}
+
 TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGaps) {
     for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
         Buffer a(dtype, { 2, 13, 3 }, 3), b(dtype, { 2, 13, 5 }, 7), output(dtype, { 2, 13, 8 }, 11);

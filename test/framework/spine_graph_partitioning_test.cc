@@ -114,6 +114,71 @@ TEST(GraphPartitioningTest, FullOperatorPluginKeepsCompileAdmissionWhenItsNameMa
     }
 }
 
+TEST(GraphPartitioningTest, LstmCandidateHonorsBackendAndDisabledType) {
+    using Kind                 = ::spacemit::backend::SpineImplBackendKind;
+    constexpr auto        kF32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder("lstm_admission");
+    builder.AddInput("X", { 2, 1, 2 }, kF32);
+    builder.AddInitializer("W", { 1, 4, 2 }, kF32);
+    builder.AddInitializer("R", { 1, 4, 1 }, kF32);
+    builder.AddOutput("Yc", { 1, 1, 1 }, kF32);
+    auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R" }, { "", "", "Yc" });
+    node.SetSinceVersion(14);
+    node.AddAttribute("hidden_size", 1);
+    const auto           graph = builder.Build();
+    const SpineOpManager manager({}, {});
+    EXPECT_TRUE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultLegacyImpl).first);
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kTileCompiler).first);
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kSpineMLIRCompiler).first);
+    const SpineOpManager disabled({ "LSTM" }, {});
+    EXPECT_FALSE(disabled.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
+    node.AddAttribute("direction", std::string("reverse"));
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
+}
+
+TEST(GraphPartitioningTest, LstmRejectsScaleThatCanOverflowMaterializedFp32Weights) {
+    using Kind               = ::spacemit::backend::SpineImplBackendKind;
+    constexpr auto       f32 = ::spacemit::core::dtype::kFloat32;
+    constexpr auto       i8  = ::spacemit::core::dtype::kInt8;
+    const SpineOpManager manager({}, {});
+    for (bool overflow : { false, true }) {
+        SpineGraphTestBuilder builder("dynamic_lstm_encoding");
+        builder.AddInput("X", { 2, 1, 1 }, f32);
+        builder.AddInitializer("W", { 1, 1, 4 }, i8);
+        builder.AddInitializer("R", { 1, 1, 4 }, i8);
+        builder.AddInitializer("Ws", { 1 }, f32);
+        builder.AddInitializer("Wz", { 1 }, i8);
+        builder.AddInitializer("Rs", { 1 }, f32);
+        builder.AddInitializer("Rz", { 1 }, i8);
+        builder.AddOutput("Y", { 2, 1, 1, 1 }, f32);
+        auto & node     = builder.AddNode("dq_lstm", "DynamicQuantizeLSTM",
+                                          { "X", "W", "R", "", "", "", "", "", "Ws", "Wz", "Rs", "Rz" }, { "Y" });
+        node.OpDomain() = ::spacemit::framework::kMSDomain;
+        node.SetSinceVersion(1);
+        node.AddAttribute("hidden_size", 1);
+        auto       graph  = builder.Build();
+        const auto attach = [&](const char * name, bool is_float, float value) {
+            auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            data->set_name(name);
+            data->add_dims(1);
+            if (is_float) {
+                data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+                data->add_float_data(value);
+            } else {
+                data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+                data->add_int32_data(0);
+            }
+            graph->AddInitializerData(std::move(data), true);
+        };
+        attach("Ws", true, overflow ? 1e38f : 0.125f);
+        attach("Wz", false, 0);
+        attach("Rs", true, 0.125f);
+        attach("Rz", false, 0);
+        EXPECT_EQ(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first, !overflow);
+    }
+}
+
 TEST(GraphPartitioningTest, FullySupportedSharedCacheRemainsOneRegion) {
     const auto graph   = SharedCacheGraph(false);
     const auto regions = Partition(*graph, 10);

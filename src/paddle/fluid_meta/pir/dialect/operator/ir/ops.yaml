@@ -1023,3 +1023,12 @@
   output: Tensor(out), Tensor(scale), Tensor(zero_point)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # Three-result shape/dtype inference is implemented by InferMetaForOp.
+- op: lstm_recurrence
+  # Recurrence of a forward LSTM whose input projection X*W is a separate matmul.
+  # xw is [S,B,4H] in the I/O dtype, R is canonical row-major FP32 [4H,H], and the
+  # optional FP32 bias keeps both ONNX halves as [1,8H]. Initial states and all
+  # results use the I/O dtype. Absent optional inputs retain their slots.
+  args: (Tensor xw, Tensor r, Tensor bias, Tensor initial_h, Tensor initial_c, str precision = "float")
+  optional: bias, initial_h, initial_c
+  output: Tensor(y), Tensor(y_h), Tensor(y_c)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface

@@ -79,7 +79,15 @@ TileCompiler owns its import, normalization and optimization. This also applies
 to nodes left outside CINN regions: the Default graph transformer is not run on
 them after partitioning.
 
-Shared normalization expands DynamicQuantizeLSTM before backend assignment.
+The legacy graph transformer expands DynamicQuantizeLSTM on its compatibility
+path. The Default PIR importer instead lowers LSTM and DynamicQuantizeLSTM into
+independent ops: the input projection `X * W` is an ordinary `pd_op.matmul`
+(with `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` on X and
+`pd_op.dequantize_linear` on encoded W for DynamicQuantizeLSTM), so weight
+preparation follows the matmul pipeline, and `pd_op.lstm_recurrence` only runs
+the recurrence. Its dynamic UINT8 mode quantizes each previous hidden-state
+batch with its own per-tensor encoding.
+
 Nodes explicitly marked `IsFoldConstantCandidate()` retain Default compile-time
 preparation ownership, even if a compiler backend supports their operator type.
 This lets their values materialize before a downstream Default dispatch packs

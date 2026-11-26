@@ -60,7 +60,7 @@ ORT 提供输出 shape，随后才绑定输出数据。输入签名使用可选�
 1. `GetCapability` 先用 `OrtGraphImporter` 导入候选图，再按全局白名单 `SpineOpManager` 的
    域、类型、属性和 dtype 约束参与分区。标准 ONNX、`com.microsoft` 和 ORT 内部 NHWC 域
    以 op type 查表，其他域用 `domain.op_type`。用现有的 capability helper 表达全局候选条件，
-   各后端在自己的编译准入中校验执行条件。
+   各后端在自己的编译准入中校验执行条件。LSTM 族在内置候选查询中额外按 EP 实例选定的后端校验。
 2. ORT `Compile` 重新导入 fused graph，由 `CheckAndLegalizeDefaultGraph` 逐节点校验实际分区。
    此处可检查图中的 initializer 等上下文。已经分给 EP 的节点在这里失败，会报告编译错误。
    支持表中 Default 和 TileCompiler 各自的条件以各后端实际闭合的路径为准。

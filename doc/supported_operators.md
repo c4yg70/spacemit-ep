@@ -81,7 +81,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `LessOrEqual` | — | — |
 | `Log` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。相同 dtype/shape 的私有 `Log(Sigmoid(x))` 可改写为稳定形式。 |
 | `LogSoftmax` | FP16/FP32 同型同形，已知秩，支持动态或空输入。opset 13+ 按单轴归约，较早版本从指定轴起展平后归约。 | FP16/FP32 同型。算子版本 13 起在单一 `axis` 上归约（默认 -1）。早期版本采用从 `axis` 起展平的语义（默认 1），源尺寸须为静态正值。 |
-| `LSTM` | — | — |
+| `LSTM` | v7+。单向 forward、layout=0、默认激活、FP32/FP16 同型输入与输出。W/R 为常量，支持可选 bias、初始隐藏和细胞状态及三个可选输出。序列与 batch 维度可动态变化。输入投影降为普通 MatMul，FP16 时以 FP16 MatMul 计算，递推内部使用 FP32。暂不支持 sequence_lens、peephole、clip 和耦合门。 | — |
 | `MatMul` | 同型 FP16/FP32，A 至少二维。常量 B 为二维，运行时 B 至少二维且批次维右对齐广播。可融合满足编码条件的 INT8 QDQ，运行时 B 的融合使用 FP32 实域和逐张量编码。 | FP16/FP32，矩阵操作数 rank≥2。常量 rank-2 RHS 可预打包，并可参与符合条件的 有符号 INT8 QDQ 融合。运行时 RHS 要求两输入和输出同 rank、各 batch 维逐一相等，浮点计算。 |
 | `MatMulInteger` | — | — |
 | `MaxPool` | 1D/2D/3D、仅值输出、`storage_order=0`、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充，静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，仅四维二维窗口、单输出，`ceil_mode=0`、`storage_order=0`，不提供索引。窗口需匹配目标构件。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
@@ -131,7 +131,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | --- | --- | --- |
 | `com.microsoft::Attention` | — | — |
 | `com.microsoft::DequantizeLinear` | — | v1。INT8 或不可变 INT32→FP32。FP32 scale 和同型 zero point 为常量，支持隐式零、逐张量或显式静态逐轴编码。 |
-| `com.microsoft::DynamicQuantizeLSTM` | — | — |
+| `com.microsoft::DynamicQuantizeLSTM` | v1。沿用 LSTM 的方向、布局和可选槽位约定，FP32 激活及输出，常量同型 INT8/UINT8 W/R。FP32 scale 及同型 zero point 为 `[1]` 或 `[1,4H]`，逐门 INT8 zero point 为零、UINT8 zero point 相同。scale 有限且大于零，最大为 `FLT_MAX / 255`，以保证反量化权重可用 FP32 表示。整段输入采用逐张量 UINT8 动态量化后参与输入投影 MatMul，每步隐藏状态在递推内部做同样的逐张量 UINT8 动态量化。INT8 常量权重走 MatMul 常量预打包路径，UINT8 权重目前在运行时反量化。 | — |
 | `com.microsoft::DynamicQuantizeMatMul` | v1。非空 FP32 激活（秩 ≥ 2）和 FP32 ONNX 结果，激活按张量动态量化为 INT8。二维 INT8/UINT8 权重采用常量 FP32 逐张量或逐列 scale，显式 zero point 与权重同型、与 scale 同形。可选 FP32 列 bias。满足累加及 scale 范围检查的对称 INT8 常量权重可走 INT8 MMT4D。内部 FP32 结果只供 FP16 Cast 使用时可融合为 FP16 写回。其余权重编码执行浮点 MatMul。 | — |
 | `com.microsoft::Gelu` | FP16/FP32 同型同形，Microsoft schema 的精确 erf 形式，可融合符合条件的逐张量 INT8 QDQ。 | v1。FP16/FP32 同型 erf 版本。共享前端按 `Gelu` 查表。 |
 | `com.microsoft::GridSample` | v1。`bilinear` 或 `nearest`，X 和 grid 同为 FP16 或同为 FP32，其余条件同标准域二维采样。 | 相同的采样语义，要求静态正四维形状。 |

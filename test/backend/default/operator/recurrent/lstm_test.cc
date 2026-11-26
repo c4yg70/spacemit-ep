@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "operator_test_utils.h"
+
+#include <array>
+#include <cmath>
+
+#include <gtest/gtest.h>
+
+namespace spacemit::test {
+namespace {
+
+constexpr auto kF32 = core::dtype::kFloat32;
+constexpr auto kF16 = core::dtype::kFloat16;
+
+double Sigmoid(double x) {
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
+TEST(DefaultLstm, HalfPrecisionInitialStatesAndOmittedMiddleOutput) {
+    GraphBuilder builder("lstm_half");
+    TensorMap    initializers;
+    builder.AddInput("X", { 2, 1, 2 }, kF16);
+    builder.AddInput("B", { 1, 8 }, kF16);
+    builder.AddInput("H", { 1, 1, 1 }, kF16);
+    builder.AddInput("C", { 1, 1, 1 }, kF16);
+    AddInitializer(builder, initializers, "W", kF16, { 1, 4, 2 }, { 0.5, -0.5, 0.25, 0.5, 0.5, 0.5, 1, -1 });
+    AddInitializer(builder, initializers, "R", kF16, { 1, 4, 1 }, { -0.5, 0.75, -0.25, 0.5 });
+    builder.AddOutput("Y", { 2, 1, 1, 1 }, kF16);
+    builder.AddOutput("Yc", { 1, 1, 1 }, kF16);
+    auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R", "B", "", "H", "C" }, { "Y", "", "Yc" });
+    node.AddAttribute("hidden_size", 1);
+    node.SetSinceVersion(14);
+
+    const std::vector<double> x{ 0.125, -0.5, 0.75, 0.25 };
+    const std::vector<double> b{ 0.125, 0.5, -0.5, 0.25, 0.25, -0.25, 0.125, -0.375 };
+    const TensorMap           inputs{
+                  { "X", MakeTensor(kF16, { 2, 1, 2 }, x)        },
+                  { "B", MakeTensor(kF16, { 1, 8 },    b)        },
+                  { "H", MakeTensor(kF16, { 1, 1, 1 }, { 0.25 }) },
+                  { "C", MakeTensor(kF16, { 1, 1, 1 }, { -0.5 }) },
+    };
+    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 3, "lstm_recurrence");
+
+    // Distinct gate weights and both bias halves make IOFC swaps observable.
+    double              h = 0.25;
+    double              c = -0.5;
+    std::vector<double> y;
+    for (size_t step = 0; step < 2; ++step) {
+        const double x0 = x[2 * step], x1 = x[2 * step + 1];
+        const double i = Sigmoid(0.5 * x0 - 0.5 * x1 - 0.5 * h + 0.375);
+        const double o = Sigmoid(0.25 * x0 + 0.5 * x1 + 0.75 * h + 0.25);
+        const double f = Sigmoid(0.5 * x0 + 0.5 * x1 - 0.25 * h - 0.375);
+        const double g = std::tanh(x0 - x1 + 0.5 * h - 0.125);
+        c              = f * c + i * g;
+        h              = o * std::tanh(c);
+        y.push_back(h);
+    }
+    ExpectTensorNear(outputs.at("Y"), kF16, { 2, 1, 1, 1 }, y, 1e-3, 0);
+    ExpectTensorNear(outputs.at("Yc"), kF16, { 1, 1, 1 }, { c }, 1e-3, 0);
+}
+
+class DefaultDynamicQuantizeLstm : public ::testing::TestWithParam<bool> {};
+
+TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings) {
+    const bool   unsigned_weights = GetParam();
+    const auto   storage          = unsigned_weights ? core::dtype::kUInt8 : core::dtype::kInt8;
+    const double offset           = unsigned_weights ? 128 : 0;
+    auto         encode           = [&](std::vector<double> values) {
+        for (auto & value : values) {
+            value += offset;
+        }
+        return values;
+    };
+    GraphBuilder builder("dynamic_quantize_lstm");
+    TensorMap    initializers;
+    builder.AddInput("X", { 2, 2, 2 }, kF32);
+    AddInitializer(builder, initializers, "W", storage, { 1, 2, 4 }, encode({ 2, -5, 9, 4, 3, 5, -1, -3 }));
+    AddInitializer(builder, initializers, "R", storage, { 1, 1, 4 }, encode({ 9, -4, -6, 5 }));
+    AddInitializer(builder, initializers, "Ws", kF32, { 1, 4 }, { 0.18, 0.11, 0.08, 0.15 });
+    AddInitializer(builder, initializers, "Wz", storage, { 1, 4 }, encode({ 0, 0, 0, 0 }));
+    AddInitializer(builder, initializers, "Rs", kF32, { 1 }, { 0.17 });
+    AddInitializer(builder, initializers, "Rz", storage, { 1 }, encode({ -4 }));
+    AddInitializer(builder, initializers, "B", kF32, { 1, 8 }, { 0.02, 0.03, -0.05, 0.3, -0.2, 0.04, 0.1, 0.12 });
+    AddInitializer(builder, initializers, "H", kF32, { 1, 2, 1 }, { 0.4, -0.21 });
+    if (!unsigned_weights) {
+        builder.AddOutput("Y", { 2, 1, 2, 1 }, kF32);
+    }
+    builder.AddOutput("Yh", { 1, 2, 1 }, kF32);
+    builder.AddOutput("Yc", { 1, 2, 1 }, kF32);
+    auto & node     = builder.AddNode("dq_lstm", "DynamicQuantizeLSTM",
+                                      { "X", "W", "R", "B", "", "H", "", "", "Ws", "Wz", "Rs", "Rz" },
+                                      { unsigned_weights ? "" : "Y", "Yh", "Yc" });
+    node.OpDomain() = framework::kMSDomain;
+    node.SetSinceVersion(1);
+    node.AddAttribute("hidden_size", 1);
+    const TensorMap inputs{
+        { "X", MakeTensor(kF32, { 2, 2, 2 }, { 0.32, -0.82, 1.14, 0.08, 0.53, 0.75, -0.22, -0.13 }) }
+    };
+    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 4, "lstm_recurrence");
+
+    // ORT CPU's single-thread integer GEMM is the reference. These inputs
+    // change the results if either activation projection skips UINT8 rounding.
+    const double tolerance = 3e-5;
+    if (!unsigned_weights) {
+        ExpectTensorNear(outputs.at("Y"), kF32, { 2, 1, 2, 1 }, { 0.18082587, 0.10415465, 0.33919847, 0.18037397 },
+                         tolerance, 0);
+    }
+    ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 2, 1 }, { 0.33919847, 0.18037397 }, tolerance, 0);
+    ExpectTensorNear(outputs.at("Yc"), kF32, { 1, 2, 1 }, { 0.72334081, 0.35435796 }, tolerance, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(WeightEncoding, DefaultDynamicQuantizeLstm, ::testing::Bool());
+
+TEST(DefaultLstm, UpdatesSequenceAndBatchGeometryOnRebind) {
+    GraphBuilder builder("lstm_rebind");
+    TensorMap    initializers;
+    builder.AddInput("X", { -1, -1, 1 }, kF32);
+    AddInitializer(builder, initializers, "W", kF32, { 1, 4, 1 }, { 0, 0, 0, 1 });
+    AddInitializer(builder, initializers, "R", kF32, { 1, 4, 1 }, { 0, 0, 0, 0.5 });
+    builder.AddOutput("Y", { -1, 1, -1, 1 }, kF32);
+    auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R" }, { "Y" });
+    node.AddAttribute("hidden_size", 1);
+    node.SetSinceVersion(14);
+
+    const std::array<int64_t, 4>     lengths{ 2, 2, 3, 2 }, batches{ 2, 2, 1, 2 };
+    std::vector<TensorMap>           input_batches;
+    std::vector<std::vector<double>> expected;
+    for (size_t frame = 0; frame < lengths.size(); ++frame) {
+        const auto          length = lengths[frame], batch = batches[frame];
+        std::vector<double> h(batch), c(batch), x(length * batch), y(length * batch);
+        for (int64_t i = 0; i < length * batch; ++i) {
+            x[i]         = 0.125 * (1 + i + frame);
+            const auto b = i % batch;
+            c[b]         = 0.5 * (c[b] + std::tanh(x[i] + 0.5 * h[b]));
+            h[b]         = 0.5 * std::tanh(c[b]);
+            y[i]         = h[b];
+        }
+        input_batches.push_back({
+            { "X", MakeTensor(kF32, { length, batch, 1 }, x) }
+        });
+        expected.push_back(y);
+    }
+    const auto outputs = RunGraphSequence(builder.Build(), input_batches, initializers, 3, "lstm_recurrence");
+    ASSERT_EQ(outputs.size(), lengths.size());
+    for (size_t frame = 0; frame < lengths.size(); ++frame) {
+        ExpectTensorNear(outputs[frame].at("Y"), kF32, { lengths[frame], 1, batches[frame], 1 }, expected[frame], 3e-5,
+                         0);
+    }
+}
+
+}  // namespace
+}  // namespace spacemit::test

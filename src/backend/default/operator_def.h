@@ -22,6 +22,7 @@ std::unique_ptr<OperatorItem> CreateTileItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateReduceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateArgReduceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateDynamicQuantizeItem(void *, IRHandleType);
+std::unique_ptr<OperatorItem> CreateLstmRecurrenceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateDepthToSpaceItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateRotaryEmbeddingItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateSoftmaxItem(void *, IRHandleType);

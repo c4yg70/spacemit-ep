@@ -5,7 +5,9 @@
 
 #include "frontend/spacemit_op_manager.h"
 
+#include "backend/spine_executor_factory.h"
 #include "frontend/spacemit_node_capability.h"
+#include "paddle/frontend/lstm.h"
 
 namespace onnxruntime {
 namespace spacemit {
@@ -350,8 +352,10 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     }
 }
 
-std::pair<bool, int64_t> SpineOpManager::IsNodeSupported(const ::spacemit::framework::SpineNode *  node,
-                                                         const ::spacemit::framework::SpineGraph & graph) const {
+std::pair<bool, int64_t> SpineOpManager::IsNodeSupported(
+    const ::spacemit::framework::SpineNode *                 node,
+    const ::spacemit::framework::SpineGraph &                graph,
+    std::optional<::spacemit::backend::SpineImplBackendKind> backend) const {
     auto node_spec_name = GetNodeType(node);
     auto node_name      = node->Name();
     if (auto disable_it = disable_op_names_.find(node_name); disable_it != disable_op_names_.end()) {
@@ -376,6 +380,19 @@ std::pair<bool, int64_t> SpineOpManager::IsNodeSupported(const ::spacemit::frame
         return std::make_pair(false, static_cast<int64_t>(0));
     }
 
+    if (node_spec_name == "LSTM" || node_spec_name == "DynamicQuantizeLSTM") {
+        using Kind = ::spacemit::backend::SpineImplBackendKind;
+        if (!IsLstmSource(*node)) {
+            return { false, 0 };
+        }
+        if (backend == Kind::kDefaultImpl) {
+            const bool supported = ResolveDefaultLstm(*node, graph);
+            return { supported, supported ? 10 : 0 };
+        }
+        if (backend && backend != Kind::kDefaultLegacyImpl) {
+            return { false, 0 };
+        }
+    }
     return builtin_it->second->Supported(node, graph);
 }
 

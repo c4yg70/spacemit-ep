@@ -164,6 +164,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.dequantize_linear` | `x, scale, zero_point` → `out` | `quant_axis: int = -1`, `bit_length: int = 8`, `round_type: int = 0`, `data_format: str = "NCHW"`, `dtype: DataType = DataType::FLOAT32` | 将整数解码为 `(x - zero_point) * scale`。InferMeta 缺省 `dtype` 时跟随 `scale` 的类型。 |
 | `pd_op.requantize_linear` | `x, in_scale, in_zero_point, out_scale, out_zero_point` → `out` | 无 | 保持实值语义，将输入整数编码转换为输出整数编码。 |
 | `pd_op.dynamic_quantize_linear` | `x` → `out, scale, zero_point` | `dtype: DataType = DataType::UINT8` | 根据输入极值计算每张量编码，同时返回量化数据、F32 标量 scale 和整数标量 zero point。形状推断接收 F16/F32 输入，输出存储为 U8 或 I8。 |
+| `pd_op.lstm_recurrence` | `xw, r, bias?, initial_h?, initial_c? → y, y_h, y_c` | `precision: str = "float"` | 单向前向 LSTM 递推，只做逐步 R·h、门计算和状态更新。`xw` 是输入投影 X·W 的结果 `[S,B,4H]`，由独立的 `pd_op.matmul` 产生，FP32 或 FP16。`r` 为 FP32 行主序 `[4H,H]`，可选 FP32 bias 为 ONNX 原始 `[1,8H]`（Wb 与 Rb 两半在门 epilogue 相加）。初态为 `[1,B,H]`，dtype 与 `xw` 一致。固定输出 `[S,1,B,H]` 和两份 `[1,B,H]`，dtype 与 `xw` 一致，门序为 ONNX 的 IOFC。FP16 在算子内读入后以 FP32 递推，写回时转换。`dynamic_uint8` 仅对每步隐藏状态做逐张量 UINT8 Q/DQ，要求 FP32 `xw`。本算子不读取 X 和 W，也不做权重预处理。 |
 
 ### 注意力、位置编码与模型复合算子
 

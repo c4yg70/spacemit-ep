@@ -314,7 +314,7 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
             if (imported.unsupported_nodes.count(node->Index())) {
                 return std::make_pair(false, int64_t{ 0 });
             }
-            return op_manager_.IsNodeSupported(node, current);
+            return op_manager_.IsNodeSupported(node, current, info_.impl_backend);
         },
         !info_.epc_dir.empty());
     for (const auto & partition : partitions) {
