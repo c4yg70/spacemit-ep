@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "options.h"
+#include "provider_options.h"
 #include <charconv>
 #include <cmath>
 #include <iostream>
@@ -77,15 +78,7 @@ Options ParseOptions(int argc, char ** argv, bool imagenet) {
             o.intra_threads = static_cast<int>(n);
         } else if (key == "--attr") {
             std::istringstream stream(value);
-            std::string        pair;
-            while (stream >> pair) {
-                auto pos = pair.find('|');
-                Require(pos != std::string::npos && pos > 0 && pos + 1 < pair.size() &&
-                            pair.find('|', pos + 1) == std::string::npos,
-                        "Invalid provider option: " + pair);
-                Require(o.attrs.emplace(pair.substr(0, pos), pair.substr(pos + 1)).second,
-                        "Duplicate provider option: " + pair.substr(0, pos));
-            }
+            tools::ReadProviderOptions(stream, o.attrs);
         } else if (!imagenet && key == "--output_dir") {
             o.output_dir = value;
         } else if (!imagenet && key == "--atol") {

@@ -406,7 +406,14 @@ OrtStatus * SpacemitEp::DoCompile(const OrtGraph * const * graphs,
             auto       configuration = ExecutorConfiguration(info_, hash, suffix);
             configuration.tile_compiler.epc_compile_only = compile_only;
             configuration.tile_compiler.epc_sink         = epc_mode ? ::spacemit::epc::ActiveSpineEpcSink() : nullptr;
-            auto copy                                    = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
+            if (epc_mode && configuration.kind == ::spacemit::backend::SpineImplBackendKind::kSpineMLIRCompiler) {
+                configuration.mlir.epc_sink             = configuration.tile_compiler.epc_sink;
+                configuration.mlir.epc_target_core_arch = configuration.tile_compiler.epc_target_core_arch;
+                configuration.mlir.ccpkg_dir            = info_.tile_compiler_ccpkg_dir;
+                configuration.mlir.device_cxx           = info_.tile_compiler_cxx;
+                configuration.mlir.device_march         = info_.tile_compiler_march;
+            }
+            auto copy = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
             copy->SetName(name + suffix);
             auto executor = ::spacemit::backend::CreateSpineGraphExecutor(std::move(copy), configuration);
             executor->SetOrderedInputs(std::vector<std::string>(bindings.inputs));

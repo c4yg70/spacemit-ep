@@ -33,6 +33,9 @@
 // dependency of the EP, not an ONNX Runtime internal header.
 #include <onnx/onnx_pb.h>
 
+// SPINE_THROW_EX keeps the exception category and message format of ORT_THROW.
+#include "core/spine_exception.h"
+
 namespace onnxruntime {
 
 /// Node identifiers. ORT's NodeIndex is a size_t; the engine only needs the alias.
@@ -161,7 +164,7 @@ inline void _appendEnforceArgs(std::ostringstream & oss, const T & first, const 
     do {                                                                  \
         std::ostringstream _ort_throw_oss;                                \
         ::onnxruntime::_appendEnforceArgs(_ort_throw_oss, ##__VA_ARGS__); \
-        throw std::runtime_error(_ort_throw_oss.str());                   \
+        SPINE_THROW_EX("{}", _ort_throw_oss.str());                       \
     } while (false)
 
 #define ORT_UNUSED_PARAMETER(x) (void) (x)

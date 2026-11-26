@@ -81,7 +81,7 @@ TEST(SpineExecutorFactoryTest, SourceLayoutChecksPreserveGraphMetadata) {
     }
 }
 
-#ifndef SPACEMIT_EP_BUILD_WITH_MLIR
+#ifndef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
 TEST(SpineExecutorFactoryTest, UnavailableMlirFailsWithoutCreatingExecutor) {
     SpineGraphTestBuilder builder("unavailable_mlir");
     auto                  graph = builder.Build();

@@ -41,7 +41,7 @@ option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
 option(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT "build with memory optimization" ON)
 option(SPACEMIT_EP_BUILD_WITH_LLAMACPP "build with llamacpp" OFF)
-option(SPACEMIT_EP_BUILD_WITH_MLIR
+option(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
        "build with in-process MLIR (spine-mlir) lowering" OFF)
 # The EPC runtime is always built; its wheel remains independently selectable.
 # On first configure the wheel default follows the general Python option.

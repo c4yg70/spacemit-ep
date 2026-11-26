@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "backend/mlir/spine_mlir_executor_options.h"
+#include "backend/mlir/spine_mlir_shape_inference.h"
 #include "backend/mlir/spine_mlir_types.h"
 #include "framework/spine_graph_executor.h"
 #include "speir/Runtime/ABI/SpineMlir.h"
@@ -16,18 +18,20 @@ struct SpineMlirRuntimeResources;
 class SpineMlirGraphExecutor final : public framework::SpineGraphExecutor {
   public:
     SpineMlirGraphExecutor(std::unique_ptr<framework::SpineGraph>  graph,
-                           const framework::SpineExecutorOptions & options);
+                           const framework::SpineExecutorOptions & options,
+                           const SpineMlirExecutorOptions &        mlir_options = {});
     ~SpineMlirGraphExecutor() override;
     void         Compile() override;
     absl::Status Predict() override;
 
   private:
-    void         BuildAndLoadModule();
-    void         CompileMlirSo(mlir::ModuleOp module);
+    void         BuildModule(const MlirTensorInfos & infos);
+    void         CompileMlirSo(mlir::ModuleOp module, const MlirTensorInfos & infos);
     void         LoadMlirSo();
     void         UnloadMlirSo();
     absl::Status RunSynchronous(spert::Stream & stream);
 
+    SpineMlirExecutorOptions                   mlir_options_;
     std::unique_ptr<SpineMlirRuntimeResources> resources_;
     SpineMlirRuntimeContext                    runtime_ctx_{
         SPINE_MLIR_ABI_VERSION,

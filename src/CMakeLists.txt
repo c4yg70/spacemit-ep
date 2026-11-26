@@ -74,12 +74,12 @@ endif()
 
 # MLIR registries live in the final EP DSO only. Concrete executors are
 # referenced by the factory; no composite-operator registration is needed.
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   target_link_libraries(
     ${TARGET_NAME} PRIVATE -Wl,--whole-archive spine_mlir_impl
                            -Wl,--no-whole-archive)
 endif()
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   spine_link_mlir(${TARGET_NAME})
 endif()
 

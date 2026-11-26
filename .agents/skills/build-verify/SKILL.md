@@ -65,7 +65,7 @@ bash scripts/build.sh riscv64 Release
   `spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。kernel 声明由代码生成按需内联。
 - `ccpkg/lib/x86_64` / `ccpkg/lib/riscv64` — 对应架构的 `libspacemit_core.so*`、完整 SONAME 链与 `target.txt`。
   x86 CINN 产品同时携带两套 core，普通 `installed/lib` 仍为 x86 core；riscv64 产品只携带 riscv64 kit。
-- `installed/cc_env.sh` — 只导出 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
+- `installed/cc_env.sh` — 只导出 `SPACEMIT_EPC_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
 
 x86 CINN 构建要求 `RISCV_ROOT_PATH` 可用。设备 core 由内部 `cmake/spine_ccpkg_runtime` 入口的 `ccpkg-riscv64/runtime-build` 子构建生成，
 沿用项目现有 RISC-V toolchain，不接收运行时 DEVICE 编译选项。
@@ -130,11 +130,11 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
     --model "$BUNDLE_DIR" --runs 5 --warmup 1 --contexts 2
 ```
 
-- **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器，x86 Init 打包权重，
-  rv64 Forward 只编译/链接并导出，不在 x86 加载或执行。x86 JIT 单测仍生成并运行 x86 代码。
+- **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器。默认 CINN 后端在 x86 Init 打包权重，
+  MLIR 后端按 `bind_const` 槽位导出初始化器。两者都在 x86 编译、链接并导出 rv64 产物。x86 JIT 单测仍生成并运行 x86 代码。
   rv64 EPC 保留原生 warmup。设备运行可用 K3 或 qemu-user；qemu 必须带
   `-cpu max,vlen=1024,elen=64,vext_spec=v1.0`。
-- **只接受整图全静态模型**：编译工具显式选择 `SPACEMIT_EP_IMPL_BACKEND=tile_compiler`；
+- **只接受整图全静态模型**：`epc_cli --backend tile_compiler`（默认）选择 TileCompiler，启用 MLIR 构建时可用 `--backend spine_mlir`；
   ORT fused graph 整体导入并校验 I/O，不再检查或构造 CINN synthetic region。任何不支持的节点或动态 I/O 都明确失败，不切回 Default。
 - 运行面的 `NEEDED` 只有 `libspacemit_epc_runtime.so` + `libspacemit_core.so` + 系统库——该 runner
   **不链 onnxruntime，也不链 EP**，所以它跑通本身就是「产物不依赖 ORT/EP」的证据。

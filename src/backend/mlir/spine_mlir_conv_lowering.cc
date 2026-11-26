@@ -20,42 +20,13 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include <limits>
+
 namespace spacemit::backend {
 
 using ::spacemit::framework::SpineNode;
 
 using ::spacemit::core::SpineDims;
-
-// K3's native fp16 1x1 contraction consumes subnormal filter values as zero.
-// Normalize constant filters before the named convolution without modifying
-// the source ONNX initializer.
-static mlir::Value FlushF16SubnormalFilter(SpineMlirLoweringContext & context, mlir::Value filter) {
-    constexpr double kF16MinNormal = 0x1.0p-14;
-    auto &           builder       = context.builder();
-    auto             type          = mlir::cast<mlir::RankedTensorType>(filter.getType());
-    auto             elem_ty       = type.getElementType();
-    auto             map           = mlir::AffineMap::getMultiDimIdentityMap(type.getRank(), &context.mlir_context());
-    llvm::SmallVector<mlir::AffineMap, 2>        maps{ map, map };
-    llvm::SmallVector<mlir::utils::IteratorType> iterators(type.getRank(), mlir::utils::IteratorType::parallel);
-    auto                                         normalized = builder.create<mlir::linalg::GenericOp>(
-        context.loc(), mlir::TypeRange{ type }, mlir::ValueRange{ filter }, mlir::ValueRange{ context.MakeEmpty(type) },
-        llvm::ArrayRef<mlir::AffineMap>{ maps }, iterators);
-    {
-        mlir::OpBuilder::InsertionGuard guard(builder);
-        auto *                          body =
-            builder.createBlock(&normalized.getRegion(), {}, { elem_ty, elem_ty }, { context.loc(), context.loc() });
-        builder.setInsertionPointToStart(body);
-        auto zero = builder.create<mlir::arith::ConstantOp>(context.loc(), elem_ty, builder.getFloatAttr(elem_ty, 0.0));
-        auto min_normal = builder.create<mlir::arith::ConstantOp>(context.loc(), elem_ty,
-                                                                  builder.getFloatAttr(elem_ty, kF16MinNormal));
-        auto magnitude  = builder.create<mlir::math::AbsFOp>(context.loc(), body->getArgument(0));
-        auto is_subnormal =
-            builder.create<mlir::arith::CmpFOp>(context.loc(), mlir::arith::CmpFPredicate::OLT, magnitude, min_normal);
-        auto value = builder.create<mlir::arith::SelectOp>(context.loc(), is_subnormal, zero, body->getArgument(0));
-        builder.create<mlir::linalg::YieldOp>(context.loc(), value.getResult());
-    }
-    return normalized.getResult(0);
-}
 
 // Emits a linalg.generic that computes maximumf(input, 0) — the ReLU pattern
 // reused from spine_mlir_relu_lowering.cc. ORT's ConvActivationFusion folds a
@@ -296,11 +267,6 @@ bool SpineMlirConvLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
         SelectSpineMlirConvImplementation({ group, x_dim[3], w_dim[0], w_dim[2], w_dim[3], stride_h, stride_w, dil_h,
                                             dil_w, context.IsConstant(w.Name()), is_f16 });
 
-    if (is_f16 && implementation == SpineMlirConvImplementation::Direct && context.IsConstant(w.Name()) &&
-        w_dim[2] == 1 && w_dim[3] == 1) {
-        w_val = FlushF16SubnormalFilter(context, w_val);
-    }
-
     // ONNX OIHW -> FHWC for the group=1 direct/im2col implementations. Group
     // and depthwise keep OIHW for their implementation-specific transforms.
     if (implementation == SpineMlirConvImplementation::Direct ||
@@ -312,7 +278,14 @@ bool SpineMlirConvLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
     llvm::SmallVector<int64_t> pad_end   = { pads.size() > 2 ? pads[2] : 0, pads.size() > 3 ? pads[3] : 0 };
     x_val                                = context.PadSpatialNhwc(x_val, pad_begin, pad_end);
 
-    const bool wide_reduction = is_f16 && implementation != SpineMlirConvImplementation::Direct;
+    // FP16 contractions keep f32 compute through the whole epilogue: the
+    // convolution result, bias and fused activation all stay f32 with one
+    // final narrowing. Storing f16 between blocks accumulates per-block
+    // rounding that SE/h-swish chains amplify past tolerance (efficientnet
+    // drifted 0.02-0.03 vs the scalar reference; see the 2026-11-24 board
+    // evaluation). Subnormal filter weights are also only exact when the
+    // contraction widens before rounding.
+    const bool wide_reduction = is_f16;
     auto       compute_type =
         wide_reduction ? mlir::RankedTensorType::get(y_type.getShape(), context.builder().getF32Type()) : y_type;
     mlir::Value bias_val;
@@ -326,7 +299,15 @@ bool SpineMlirConvLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
             bias_val = CastFloatTensor(context, bias_val, context.builder().getF32Type());
         }
     }
-    mlir::Value conv_result;
+    auto restore_nhwc = [&](mlir::Value matrix, mlir::RankedTensorType type) -> mlir::Value {
+        llvm::SmallVector<mlir::ReassociationIndices> dimensions{
+            { 0, 1, 2 },
+            { 3 }
+        };
+        return context.builder().create<mlir::tensor::ExpandShapeOp>(context.loc(), type, matrix, dimensions);
+    };
+    constexpr int64_t channel_group = 64;
+    mlir::Value       conv_result;
     switch (implementation) {
         case SpineMlirConvImplementation::Group:
             conv_result =
@@ -348,7 +329,12 @@ bool SpineMlirConvLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
             }
         case SpineMlirConvImplementation::Im2Col:
             conv_result =
-                EmitIm2ColConv2D(context, compute_type, x_val, w_val, stride_h, stride_w, dil_h, dil_w, *node);
+                EmitIm2ColMatmul(context, compute_type, x_val, w_val, stride_h, stride_w, dil_h, dil_w, *node);
+            // Keep partial 64-channel groups in NHWC for the channel-wise epilogue.
+            if (w_dim[0] % channel_group != 0) {
+                conv_result = restore_nhwc(conv_result, compute_type);
+            }
+            compute_type = mlir::cast<mlir::RankedTensorType>(conv_result.getType());
             break;
         case SpineMlirConvImplementation::Depthwise:
             conv_result =
@@ -392,6 +378,9 @@ bool SpineMlirConvLowering::Apply(SpineMlirLoweringContext & context, SpineNode 
     }
     if (wide_reduction) {
         result = CastFloatTensor(context, result, y_type.getElementType());
+    }
+    if (compute_type.getRank() == 2) {
+        result = restore_nhwc(result, y_type);
     }
     context.BindValue(y.Name(), result);
     return true;

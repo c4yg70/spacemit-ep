@@ -69,8 +69,13 @@ bash scripts/build.sh riscv64 Release --release
 统一构建入口格式：
 
 ```text
-bash scripts/build.sh <riscv64|x86_64|riscv64.clang|riscv64.ohos> <Release|Debug|RelWithDebInfo|MinSizeRel> [--release] [extra_cmake_args...]
+bash scripts/build.sh <riscv64|x86_64|riscv64.clang|riscv64.ohos> <Release|Debug|RelWithDebInfo|MinSizeRel> [--release] [--with-spine-mlir] [extra_cmake_args...]
 ```
+
+`--with-spine-mlir` 启用 spine_mlir 后端（等价 `-DSPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON`），
+仅 x86_64 宿主构建有效；riscv64 交叉构建会忽略并提示。启用时必须提供预编译
+LLVM/MLIR 工具链路径（`SPINE_MLIR_LLVM_DIR` 环境变量或 `-DSPINE_MLIR_LLVM_DIR=<dir>`），
+且需已初始化 `thirdparty/spine-mlir` 子模块；缺失时脚本会在配置前报错。
 
 `--release` 会关闭测试、benchmark 和内核调试 Profile，保留工具和示例。
 `release-build-spacemit-ort.sh` 默认启用这些发布选项。

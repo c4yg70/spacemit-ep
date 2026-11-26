@@ -58,3 +58,13 @@ add_test(
 )
 # e2e/ and the legacy ConvTranspose/dynamic-conv harnesses still target the
 # removed mixed-backend executor; retain their sources without compiling them.
+
+# With the MLIR backend enabled, spine_backend's executor factory references
+# spine_mlir_impl symbols; the test executable needs the same MLIR/LLVM closure
+# the EP DSO links (spine_link_mlir in src/backend/mlir).
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
+  target_link_libraries(
+    ${TARGET_TILE_COMPILER_TEST_NAME}
+    PRIVATE -Wl,--whole-archive spine_mlir_impl -Wl,--no-whole-archive)
+  spine_link_mlir(${TARGET_TILE_COMPILER_TEST_NAME})
+endif()

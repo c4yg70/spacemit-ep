@@ -56,9 +56,8 @@ class SpaceMITExecutionProviderInfo {
     std::string debug_profile_prefix;
     std::string spert_backend;
     std::string plugin_lib_path;
-    // Non-empty puts the session in EPC export mode: the whole model must land
-    // on the TileCompiler region and the artifacts are handed to the registered
-    // export sink. See doc/tile_compiler/spine_epc_runtime.md.
+    // Non-empty requires the selected compiler backend to export a single
+    // whole-model region through the EPC sink.
     std::string epc_dir;
 
     ::spacemit::backend::SpineImplBackendKind impl_backend{ ::spacemit::backend::SpineImplBackendKind::kDefaultImpl };

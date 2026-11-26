@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "utils/process_runner.h"
 #include "utils/utils.h"
 
 #include "backend/mlir/spine_mlir_add_lowering.h"
@@ -53,6 +54,7 @@
 #include "core/env.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 // spine-mlir TensorExt dialect (out-of-tree frontend dialect).
@@ -435,6 +437,13 @@ bool SpineMlirBuilder::MaterializeConstant(SpineGraph &             subgraph,
         error_ = "Constant '" + name + "': unsupported element type";
         return false;
     }
+    // The target's fused scale operation reads a singleton divisor at index zero.
+    // Other consumers may depend on the ONNX scalar rank (for example Gather).
+    const auto & uses = tensor->GetConsumers();
+    if (type.getRank() == 0 && !tensor->IsGraphOutput() && !uses.empty() &&
+        llvm::all_of(uses, [](const auto & use) { return use.GetIndex() == 1 && use.GetNode()->OpType() == "Div"; })) {
+        type = mlir::RankedTensorType::get({ 1 }, type.getElementType());
+    }
 
     auto index_it = constant_indices.find(name);
     if (index_it == constant_indices.end()) {
@@ -485,13 +494,28 @@ mlir::Value SpineMlirBuilder::MakeAccInit(mlir::RankedTensorType acc_type, mlir:
     return builder_->create<mlir::linalg::BroadcastOp>(loc(), bias, empty, dims).getResult().front();
 }
 
-// Emit linalg.transpose applying `perm` to `src`.
 mlir::Value SpineMlirBuilder::Transpose(mlir::Value src, llvm::ArrayRef<int64_t> perm) {
     auto                       src_type = mlir::cast<mlir::RankedTensorType>(src.getType());
     llvm::ArrayRef<int64_t>    in_shape = src_type.getShape();
     llvm::SmallVector<int64_t> out_shape(perm.size());
     for (size_t i = 0; i < perm.size(); ++i) {
         out_shape[i] = in_shape[perm[i]];
+    }
+    // A vector with singleton spatial axes needs only a shape change between
+    // NCHW and NHWC. A materialized transpose would require an extra dispatch.
+    if (src_type.hasStaticShape() && llvm::count_if(in_shape, [](int64_t extent) { return extent != 1; }) <= 1) {
+        if (in_shape == llvm::ArrayRef<int64_t>(out_shape)) {
+            return src;
+        }
+        mlir::ReassociationIndices all_dims;
+        for (int64_t dim = 0; dim < src_type.getRank(); ++dim) {
+            all_dims.push_back(dim);
+        }
+        llvm::SmallVector<mlir::ReassociationIndices> reassociation{ all_dims };
+        auto flat_type   = mlir::RankedTensorType::get({ src_type.getNumElements() }, src_type.getElementType());
+        auto flat        = builder_->create<mlir::tensor::CollapseShapeOp>(loc(), flat_type, src, reassociation);
+        auto result_type = mlir::RankedTensorType::get(out_shape, src_type.getElementType());
+        return builder_->create<mlir::tensor::ExpandShapeOp>(loc(), result_type, flat, reassociation);
     }
     mlir::Value init = builder_->create<mlir::tensor::EmptyOp>(loc(), out_shape, src_type.getElementType());
     return builder_->create<mlir::linalg::TransposeOp>(loc(), src, init, perm).getResult().front();
@@ -720,7 +744,7 @@ mlir::ModuleOp SpineMlirBuilder::BuildModule(SpineGraph &                     su
             error_ = "Unsupported op in this cut: " + op;
             return {};
         }
-        SpineMlirLoweringContext lowering_context(*this);
+        SpineMlirLoweringContext lowering_context(*this, subgraph);
         if (!lowering(lowering_context, node)) {
             ok_ = false;
             return {};
@@ -775,12 +799,14 @@ mlir::ModuleOp SpineMlirBuilder::BuildModule(SpineGraph &                     su
                 os.flush();
 
                 if (mlir::succeeded(result)) {
-                    auto spine_graph_opt = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-                        SPACEMIT_EP_MLIR_GRAPH_OPT, "spine-graph-opt");
-                    std::string text_path = dump_path + "_text.mlir";
-                    std::string cmd       = fmt::format("{} --mlir-print-debuginfo --mlir-print-local-scope {} -o {}",
-                                                        spine_graph_opt, dump_path, text_path);
-                    if (std::system(cmd.c_str()) == 0) {
+                    auto        spine_graph_opt = ResolveMlirTool(SPACEMIT_EP_MLIR_GRAPH_OPT, "spine-graph-opt");
+                    std::string text_path       = dump_path + "_text.mlir";
+                    const auto  text_cmd =
+                        ::spacemit::utils::RunProcess({ spine_graph_opt, "--mlir-print-debuginfo",
+                                                        "--mlir-print-local-scope", dump_path, "-o", text_path });
+                    const auto cmd = fmt::format("{} --mlir-print-debuginfo --mlir-print-local-scope {} -o {}",
+                                                 spine_graph_opt, dump_path, text_path);
+                    if (text_cmd.exited && text_cmd.exit_code == 0) {
                         std::string readable_error;
                         if (!SimplifyReadableMlirDump(text_path, readable_error)) {
                             llvm::errs() << "[MLIR] pre-verify text cleanup FAILED " << readable_error << "\n";

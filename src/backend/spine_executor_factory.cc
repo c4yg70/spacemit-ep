@@ -8,7 +8,7 @@
 #include "backend/mlir/spine_mlir_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_graph_executor.h"
-#ifdef SPACEMIT_EP_BUILD_WITH_MLIR
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
 #include "backend/mlir/spine_mlir_graph_executor.h"
 #endif
 namespace spacemit::backend {
@@ -41,7 +41,7 @@ bool IsSpineBackendBuilt(SpineImplBackendKind kind) {
     if (kind != SpineImplBackendKind::kSpineMLIRCompiler) {
         return true;
     }
-#ifdef SPACEMIT_EP_BUILD_WITH_MLIR
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
     return true;
 #else
     return false;
@@ -77,8 +77,9 @@ std::unique_ptr<framework::SpineGraphExecutor> CreateSpineGraphExecutor(
             return std::make_unique<SpineTileCompilerGraphExecutor>(std::move(graph), configuration.runtime,
                                                                     configuration.tile_compiler);
         case SpineImplBackendKind::kSpineMLIRCompiler:
-#ifdef SPACEMIT_EP_BUILD_WITH_MLIR
-            return std::make_unique<SpineMlirGraphExecutor>(std::move(graph), configuration.runtime);
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
+            return std::make_unique<SpineMlirGraphExecutor>(std::move(graph), configuration.runtime,
+                                                            configuration.mlir);
 #else
             SPINE_THROW_EX("MLIR implementation backend is not built");
 #endif

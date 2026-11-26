@@ -26,13 +26,17 @@ constexpr const char * SPACEMIT_EP_IMPL_BACKEND                  = "SPACEMIT_EP_
 // compile time only -- the compiled result is the same for every value.
 constexpr const char * SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS = "SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS";
 
-// Device Forward toolchain overrides: provider options take precedence over
-// environment settings, then the mode/backend default. CXX/MARCH are legacy
-// aliases; conflicting values at the same priority are rejected.
-constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX       = "SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX";
+// Device-side toolchain configuration for EPC compilation. Provider options
+// take precedence over environment settings, then the backend default. The
+// EPC_ spelling is canonical; the TILE_COMPILER_* spellings are legacy
+// aliases and conflicting values at the same priority are rejected.
+constexpr const char * SPACEMIT_EPC_DEVICE_CXX                    = "SPACEMIT_EPC_DEVICE_CXX";
+constexpr const char * SPACEMIT_EPC_DEVICE_MARCH                  = "SPACEMIT_EPC_DEVICE_MARCH";
+constexpr const char * SPACEMIT_EPC_DEVICE_CCPKG_DIR              = "SPACEMIT_EPC_DEVICE_CCPKG_DIR";
 constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH     = "SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH";
 constexpr const char * SPACEMIT_EP_TILE_COMPILER_CXX              = "SPACEMIT_EP_TILE_COMPILER_CXX";
 constexpr const char * SPACEMIT_EP_TILE_COMPILER_MARCH            = "SPACEMIT_EP_TILE_COMPILER_MARCH";
+constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX       = "SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX";
 constexpr const char * SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR = "SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR";
 
 constexpr const char * SPACEMIT_EP_DUMP_SUBGRAPHS = "SPACEMIT_EP_DUMP_SUBGRAPHS";
@@ -48,6 +52,11 @@ constexpr const char * SPACEMIT_EP_PLUGIN_LIB          = "SPACEMIT_EP_PLUGIN_LIB
 // registered export sink. The value is the staging directory the bundle is
 // written into; CompileSpineModel() sets it and owns publishing.
 constexpr const char * SPACEMIT_EP_EPC_DIR = "SPACEMIT_EP_EPC_DIR";
+
+// EPC-only diagnostic switch ("1" keeps the generated Forward, Init and
+// shared header sources next to the bundle). The generated sources are not
+// part of the bundle format and only the EPC writer reads this key.
+constexpr const char * SPACEMIT_EP_EPC_KEEP_SOURCE = "SPACEMIT_EP_EPC_KEEP_SOURCE";
 
 constexpr const char * SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE = "SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE";
 constexpr const char * SPACEMIT_EP_ENABLE_BLOCKLAYOUT       = "SPACEMIT_EP_ENABLE_BLOCKLAYOUT";

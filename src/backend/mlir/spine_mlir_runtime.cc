@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/mlir/spine_mlir_runtime.h"
-#include "spert_abi.h"
 
 namespace spacemit::backend {
 MlirMemref::MlirMemref(const framework::SpineGraphIOTensor & tensor) {

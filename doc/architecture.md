@@ -1,7 +1,7 @@
 # SpacemiT-EP 架构
 
 SpacemiT-EP 通过 ONNX Runtime 的公开插件接口接收模型分区。Default 执行专化后的 PIR，
-TileCompiler 将 PIR 编译成目标代码。EPC 使用同一套 TileCompiler 编译链生成 bundle，
+TileCompiler 将 PIR 编译成目标代码。EPC 默认用 TileCompiler 生成 bundle，也可选择 MLIR，
 由独立运行时在部署进程中加载和执行。
 
 ## 产物与模块边界
@@ -10,7 +10,7 @@ TileCompiler 将 PIR 编译成目标代码。EPC 使用同一套 TileCompiler �
 | --- | --- | --- |
 | `libonnxruntime_ep_spacemit.so` | ORT 插件，负责设备注册、图导入、分区和后端执行器装配。 | [EP 构建目标](../src/CMakeLists.txt) |
 | `libspacemit_core.so` | 公共内存分配、SpeRT、kernel artifacts 和整算子运行时。EP、生成代码和 EPC runtime 共用此 DSO。 | [core 构建目标](../src/spine_kernel_ext/CMakeLists.txt) |
-| `epc_cli` | 通过 ORT 和 TileCompiler 编译完整的静态模型，产出 EPC bundle。 | [EPC 编译工具](../tools/epc_cli/) |
+| `epc_cli` | 通过 ORT 和所选编译后端将完整的静态模型导出为 EPC bundle。 | [EPC 编译工具](../tools/epc_cli/) |
 | `libspacemit_epc_runtime.so` | 独立加载和执行 EPC bundle。运行依赖为 core 和系统库，面向 C、C++ 及 `spacemit_epc` Python 包。 | [EPC runtime 构建目标](../src/epc_runtime/CMakeLists.txt) |
 
 主工程使用安装好的 ORT SDK 构建 EP 和工具。EP 通过加载方传入的 `OrtApiBase` 调用 ORT 公共
@@ -223,15 +223,16 @@ Device Forward 编译为部署架构的代码。
 
 ## EPC 编译与独立运行
 
-`epc_cli` 采用 TileCompiler，禁用 ORT 的 CPU fallback，要求导出一个覆盖整图的分区。
-编译阶段校验固定的正秩、正轴长 I/O 并执行 Init 以预处理常量。原生 RISC-V 编译在发布前
+`epc_cli` 默认采用 TileCompiler，`--backend spine_mlir` 选择 MLIR。编译时禁用 ORT 的 CPU fallback，
+要求导出一个覆盖整图的分区，并校验固定的正秩、正轴长 I/O。TileCompiler 在编译端预处理常量，
+MLIR 导出原始常量并在目标端绑定。原生 RISC-V 编译在发布前
 还通过 ORT 执行一次 warm-up，x86 交叉编译在校验 Forward 的目标 ELF 后发布。
 
 | 文件 | 用途 |
 | --- | --- |
 | `model.so` | 目标端生成 Forward、ForwardPrepare 和生成 ABI 标记。 |
 | `model.json` | 版本、目标、grid、内存几何、I/O 描述和产物摘要。 |
-| `weights.safetensors` | 已打包的常量 arena。零常量模型可省略此文件。 |
+| `weights.safetensors` | 后端导出的常量 arena。零常量模型可省略此文件。 |
 
 部署时，`SpineModel::Load` 解析 manifest、检查产物和目标兼容性、加载 `model.so` 并绑定常量。
 目标端按 SONAME 解析 core。权重默认只读映射，各 `SpineRunContext` 共享模型持有的常量表，

@@ -14,7 +14,7 @@ namespace {
 template <typename T> T Load(void * handle, const std::string & name) {
     void * symbol = ::dlsym(handle, name.c_str());
     if (!symbol) {
-        throw std::runtime_error(std::string("missing generated symbol ") + name);
+        SPINE_THROW_EX("missing generated symbol {}", name);
     }
     T result{};
     static_assert(sizeof(T) == sizeof(symbol));
@@ -81,12 +81,12 @@ void SpineTileCompilerEmitCArtifact::Reset() noexcept {
 void WriteSource(const std::filesystem::path & path, const std::string & text) {
     std::ofstream out(path);
     if (!out) {
-        throw std::runtime_error("cannot create generated TileCompiler source " + path.string());
+        SPINE_THROW_EX("cannot create generated TileCompiler source {}", path.string());
     }
     out << text;
     out.flush();
     if (!out) {
-        throw std::runtime_error("cannot write generated TileCompiler source " + path.string());
+        SPINE_THROW_EX("cannot write generated TileCompiler source {}", path.string());
     }
 }
 
@@ -184,19 +184,19 @@ SpineTileCompilerEmitCArtifact CompileSpineTileCompilerEmitC(cinn::backends::Spi
     if (!resolved.cross) {
         artifact.handle_ = ::dlopen(forward_so.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!artifact.handle_) {
-            throw std::runtime_error(::dlerror());
+            SPINE_THROW_EX("{}", ::dlerror());
         }
     }
     artifact.init_handle_ = options.split_units ? ::dlopen(init_so.c_str(), RTLD_NOW | RTLD_LOCAL) : artifact.handle_;
     if (!artifact.init_handle_) {
-        throw std::runtime_error(::dlerror());
+        SPINE_THROW_EX("{}", ::dlerror());
     }
     const auto hex = Hex(region_id);
     if (!resolved.cross) {
         using ABIVersion       = uint32_t (*)();
         const auto abi_version = Load<ABIVersion>(artifact.handle_, "SpineTileCompilerABIVersion_" + hex);
         if (abi_version() != mlir::speir::kSpineCompilerRuntimeABIVersion) {
-            throw std::runtime_error("generated TileCompiler ABI version mismatch");
+            SPINE_THROW_EX("generated TileCompiler ABI version mismatch");
         }
         artifact.prepare_ =
             Load<SpineTileCompilerEmitCArtifact::Prepare>(artifact.handle_, "SpineTileCompilerForwardPrepare_" + hex);

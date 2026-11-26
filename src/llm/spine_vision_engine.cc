@@ -8,13 +8,15 @@
 #include <fstream>
 #include <iostream>
 
+#include "core/spine_exception.h"
+
 namespace spacemit::llm {
 
 namespace {
 void SaveFloatTensorToBin(const std::string & filename, const float * data, size_t num_elements) {
     std::ofstream file(filename, std::ios::binary);
     if (!file.is_open()) {
-        throw std::runtime_error("Cannot open file for writing: " + filename);
+        SPINE_THROW_EX("Cannot open file for writing: {}", filename);
     }
     file.write(reinterpret_cast<const char *>(data), num_elements * sizeof(float));
     file.close();
@@ -266,25 +268,25 @@ std::vector<float> SpineVisionModelEngine::RunSession(Ort::Value & input_tensor)
             std::vector<int64_t> shape       = tensor_info.GetShape();
 
             if (tensor_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                throw std::runtime_error("Expected float32 output from Qwen3VL vision model");
+                SPINE_THROW_EX("Expected float32 output from Qwen3VL vision model");
             }
 
             if (shape.size() == 3 && shape[0] == 1) {
                 shape = { shape[1], shape[2] };
             }
             if (shape.size() != 2) {
-                throw std::runtime_error("Unexpected output shape from Qwen3VL vision encoder");
+                SPINE_THROW_EX("Unexpected output shape from Qwen3VL vision encoder");
             }
 
             const int64_t n_tokens = shape[0];
             const int64_t n_embd   = shape[1];
             if (n_tokens <= 0 || n_embd <= 0) {
-                throw std::runtime_error("Invalid output shape from Qwen3VL vision encoder");
+                SPINE_THROW_EX("Invalid output shape from Qwen3VL vision encoder");
             }
 
             const size_t n_elements = tensor_info.GetElementCount();
             if (n_elements != (size_t) n_tokens * (size_t) n_embd) {
-                throw std::runtime_error("Qwen3VL vision output element count does not match shape");
+                SPINE_THROW_EX("Qwen3VL vision output element count does not match shape");
             }
 
             outputs.push_back({ output.GetTensorData<float>(), n_tokens, n_embd, n_elements });
@@ -294,8 +296,7 @@ std::vector<float> SpineVisionModelEngine::RunSession(Ort::Value & input_tensor)
         const int64_t n_embd   = outputs[0].n_embd;
         for (size_t output_idx = 1; output_idx < outputs.size(); ++output_idx) {
             if (outputs[output_idx].n_tokens != n_tokens || outputs[output_idx].n_embd != n_embd) {
-                throw std::runtime_error(
-                    "Qwen3VL vision multi-output tensors must have identical [tokens, hidden] shape");
+                SPINE_THROW_EX("Qwen3VL vision multi-output tensors must have identical [tokens, hidden] shape");
             }
         }
 
