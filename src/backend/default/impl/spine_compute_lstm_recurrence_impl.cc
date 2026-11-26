@@ -143,9 +143,13 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             summary_offset_        = Reserve(bytes, workers_, sizeof(QuantSummary));
         }
         // One xw row (gate pre-activations) and the R*h result per worker.
-        worker_bytes_    = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
-        worker_offset_   = Reserve(bytes, workers_, worker_bytes_);
-        workspace_bytes_ = static_cast<size_t>(bytes);
+        worker_bytes_       = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
+        worker_offset_      = Reserve(bytes, workers_, worker_bytes_);
+        // Splitting hidden columns across workers needs a second hidden buffer: step
+        // t reads one and writes the other, so no worker overwrites a value another
+        // worker still reads in that step. Batch-row splits update in place.
+        hidden_next_offset_ = Reserve(bytes, batch_ < workers_ ? state_count : 0);
+        workspace_bytes_    = static_cast<size_t>(bytes);
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -159,29 +163,46 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             return;
         }
         SPINE_EXPECT(workspace, "Default LSTM recurrence requires external workspace");
-        const auto b0   = detail::PartitionStart(batch_, worker, worker_num);
-        const auto b1   = detail::PartitionStart(batch_, worker + 1, worker_num);
+        // Each worker owns a rectangle of batch rows x hidden columns. Whole batch
+        // rows need no cross-worker traffic; when there are fewer rows than workers
+        // the hidden columns (and with them the matching R rows) are split instead,
+        // at the price of one barrier per step to publish the new hidden state.
+        const bool gate_split = batch_ < worker_num;
+        const auto b0         = gate_split ? 0 : detail::PartitionStart(batch_, worker, worker_num);
+        const auto b1         = gate_split ? batch_ : detail::PartitionStart(batch_, worker + 1, worker_num);
+        const auto j0         = gate_split ? detail::PartitionStart(hidden_width_, worker, worker_num) : 0;
+        const auto j1   = gate_split ? detail::PartitionStart(hidden_width_, worker + 1, worker_num) : hidden_width_;
+        const bool owns = b0 < b1 && j0 < j1;
         auto *     base = static_cast<uint8_t *>(workspace);
         const auto at   = [&](int64_t offset) {
             return reinterpret_cast<float *>(base + offset);
         };
-        auto *     hidden = at(hidden_offset_);
-        auto *     cell   = at(cell_offset_);
-        const auto s0 = b0 * hidden_width_, s1 = b1 * hidden_width_;
-        const auto init_state = [&](size_t slot, float * state) {
-            auto * bound = slot < inputs.size() ? detail::BufferData(inputs[slot]) : nullptr;
-            if (bound && sequences_) {
-                ReadRange(bound, input_layouts_[slot], state, s0, s1);
-            } else {
-                std::fill(state + s0, state + s1, 0.0f);
+        const auto state_count = batch_ * hidden_width_;
+        // Row splits update hidden in place (hidden[1] aliases hidden[0]); column
+        // splits alternate between two buffers.
+        float *    hidden[2]   = { at(hidden_offset_), gate_split ? at(hidden_next_offset_) : at(hidden_offset_) };
+        auto *     cell        = at(cell_offset_);
+        const auto each_row    = [&](auto && fn) {
+            for (int64_t batch = b0; batch < b1; ++batch) {
+                fn(batch * hidden_width_ + j0, batch * hidden_width_ + j1);
             }
         };
-        init_state(kInitialH, hidden);
+        const auto init_state = [&](size_t slot, float * state) {
+            auto * bound = slot < inputs.size() ? detail::BufferData(inputs[slot]) : nullptr;
+            each_row([&](int64_t begin, int64_t end) {
+                if (bound && sequences_) {
+                    ReadRange(bound, input_layouts_[slot], state, begin, end);
+                } else {
+                    std::fill(state + begin, state + end, 0.0f);
+                }
+            });
+        };
+        init_state(kInitialH, hidden[0]);
         init_state(kInitialC, cell);
 
         if (sequences_ != 0) {
             auto *       xw              = detail::BufferData(inputs[kXw]);
-            auto *       r               = detail::BufferData(inputs[kR]);
+            auto *       r               = static_cast<float *>(detail::BufferData(inputs[kR]));
             auto *       scratch         = at(worker_offset_ + worker * worker_bytes_);
             auto *       gates           = scratch;
             auto *       recurrent_gates = gates + gate_width_;
@@ -189,30 +210,42 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             auto *       dynamic_hidden = dynamic_ ? at(recoded_hidden_offset_) : nullptr;
 
             for (int64_t time = 0; time < sequences_; ++time) {
+                auto * previous = hidden[time & 1];
+                auto * next     = hidden[(time + 1) & 1];
+                // Publishes the state written by the previous step (or the initial
+                // state) before any worker reads all of it.
+                if (dynamic_ || gate_split) {
+                    Sync(worker_num, context);
+                }
                 if (dynamic_) {
                     // Every recurrent projection uses the same encoding for the entire previous batch.
-                    Sync(worker_num, context);
-                    Recode(hidden, dynamic_hidden, batch_ * hidden_width_, base + encoded_offset_,
+                    Recode(previous, dynamic_hidden, state_count, base + encoded_offset_,
                            reinterpret_cast<QuantSummary *>(base + summary_offset_), worker, worker_num, context);
                 }
+                if (!owns) {
+                    continue;
+                }
                 for (int64_t batch = b0; batch < b1; ++batch) {
-                    const auto row = time * batch_ + batch;
-                    ReadGates(xw, row, gates);
-                    auto * h    = hidden + batch * hidden_width_;
-                    auto * c    = cell + batch * hidden_width_;
-                    auto * prev = dynamic_ ? dynamic_hidden + batch * hidden_width_ : h;
-                    mv_(prev, r, nullptr, recurrent_gates, hidden_width_, gate_width_, nullptr);
-                    UpdateGates(gates, recurrent_gates, bias, h, c);
-                    StoreRow(h, detail::BufferData(outputs[0]), output_layouts_[0], row * hidden_width_);
+                    const auto row    = time * batch_ + batch;
+                    const auto offset = batch * hidden_width_;
+                    ReadGates(xw, row, j0, j1, gates);
+                    auto * input = (dynamic_ ? dynamic_hidden : previous) + offset;
+                    ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                        mv_(input, r + begin * hidden_width_, nullptr, recurrent_gates + begin, hidden_width_, count,
+                            nullptr);
+                    });
+                    UpdateGates(gates, recurrent_gates, bias, next + offset, cell + offset, j0, j1);
+                    StoreRow(next + offset + j0, detail::BufferData(outputs[0]), output_layouts_[0],
+                             row * hidden_width_ + j0, j1 - j0);
                 }
             }
         }
 
-        for (int64_t batch = b0; batch < b1; ++batch) {
-            const auto offset = batch * hidden_width_;
-            StoreRow(hidden + offset, detail::BufferData(outputs[1]), output_layouts_[1], offset);
-            StoreRow(cell + offset, detail::BufferData(outputs[2]), output_layouts_[2], offset);
-        }
+        auto * final_hidden = hidden[sequences_ & 1];
+        each_row([&](int64_t begin, int64_t end) {
+            StoreRow(final_hidden + begin, detail::BufferData(outputs[1]), output_layouts_[1], begin, end - begin);
+            StoreRow(cell + begin, detail::BufferData(outputs[2]), output_layouts_[2], begin, end - begin);
+        });
     }
 
   private:
@@ -274,16 +307,33 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         Sync(workers, context);
     }
 
-    // Copies one xw row into FP32 scratch. xw is an input and must stay unchanged.
-    void ReadGates(void * xw, int64_t row, float * gates) const {
-        const auto   offset = input_layouts_[kXw].Offset(row * gate_width_);
-        const auto * source = static_cast<const uint8_t *>(xw) + offset;
-        if (read_cast_) {
-            read_cast_(const_cast<uint8_t *>(source), 0, gate_width_ * input_layouts_[kXw].element_bytes, gates, 0,
-                       gate_width_ * kFloatBytes, 1, gate_width_);
-        } else {
-            std::memcpy(gates, source, gate_width_ * kFloatBytes);
+    // Calls fn(begin, count) for the gate-row ranges owned by hidden columns
+    // [j0, j1): one range over all 4H gate rows when the columns are the full
+    // width, otherwise one range per gate. `begin` indexes gate rows and so
+    // doubles as the row index into the row-major [4H, H] recurrent matrix.
+    template <typename Fn> void ForEachGateSpan(int64_t j0, int64_t j1, Fn && fn) const {
+        if (j1 - j0 == hidden_width_) {
+            fn(int64_t(0), gate_width_);
+            return;
         }
+        for (int64_t gate = 0; gate < 4; ++gate) {
+            fn(gate * hidden_width_ + j0, j1 - j0);
+        }
+    }
+
+    // Copies the owned part of one xw row into FP32 scratch. xw is an input and
+    // must stay unchanged.
+    void ReadGates(void * xw, int64_t row, int64_t j0, int64_t j1, float * gates) const {
+        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+            const auto   offset = input_layouts_[kXw].Offset(row * gate_width_ + begin);
+            const auto * source = static_cast<const uint8_t *>(xw) + offset;
+            if (read_cast_) {
+                read_cast_(const_cast<uint8_t *>(source), 0, count * input_layouts_[kXw].element_bytes, gates + begin,
+                           0, count * kFloatBytes, 1, count);
+            } else {
+                std::memcpy(gates + begin, source, count * kFloatBytes);
+            }
+        });
     }
 
     void ReadRange(void * source, const TensorLayout & layout, float * target, int64_t begin, int64_t end) const {
@@ -301,46 +351,63 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         }
     }
 
-    void StoreRow(float * source, void * target, const TensorLayout & layout, int64_t index) const {
+    // Stores `count` FP32 values starting at flat element `index` of the output.
+    void StoreRow(float * source, void * target, const TensorLayout & layout, int64_t index, int64_t count) const {
         if (!target) {
             return;
         }
         const auto offset = layout.Offset(index);
         if (write_cast_) {
-            write_cast_(source, 0, hidden_width_ * kFloatBytes, target, offset, hidden_width_ * layout.element_bytes, 1,
-                        hidden_width_);
+            write_cast_(source, 0, count * kFloatBytes, target, offset, count * layout.element_bytes, 1, count);
         } else {
-            std::memcpy(static_cast<uint8_t *>(target) + offset, source, hidden_width_ * kFloatBytes);
+            std::memcpy(static_cast<uint8_t *>(target) + offset, source, count * kFloatBytes);
         }
     }
 
-    // gates holds the xw row and receives the activated gates. The ONNX bias is
-    // [Wb | Rb]; both halves belong to the same gate pre-activation.
-    void UpdateGates(float * gates, const float * projection, const float * bias, float * h, float * c) const {
-        for (int64_t j = 0; j < gate_width_; ++j) {
-            gates[j] += projection[j];
-        }
-        if (bias) {
-            for (int64_t j = 0; j < gate_width_; ++j) {
-                gates[j] += bias[j] + bias[j + gate_width_];
+    // Updates hidden columns [j0, j1) of one batch row. `gates` holds the xw row
+    // and receives the activated gates; `h` and `c` point at the row. The ONNX
+    // bias is [Wb | Rb]; both halves belong to the same gate pre-activation.
+    void UpdateGates(float *       gates,
+                     const float * projection,
+                     const float * bias,
+                     float *       h,
+                     float *       c,
+                     int64_t       j0,
+                     int64_t       j1) const {
+        const auto count = j1 - j0;
+        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t length) {
+            for (int64_t j = begin; j < begin + length; ++j) {
+                gates[j] += projection[j];
             }
-        }
-        const auto sigmoid_count = 3 * hidden_width_;
-        auto *     candidate     = gates + sigmoid_count;
+            if (bias) {
+                for (int64_t j = begin; j < begin + length; ++j) {
+                    gates[j] += bias[j] + bias[j + gate_width_];
+                }
+            }
+        });
+        // Gates i, o and f are consecutive rows of width H; each row's owned
+        // columns are the same [j0, j1).
         const auto activate = [](detail::Unary2DFunction kernel, sk::spe_unary_op op, float * input, float * output,
-                                 int64_t count) {
+                                 int64_t rows, int64_t cols, int64_t stride) {
             sk::spe_unary_config config{};
             config.op = op;
-            kernel(input, 0, count * kFloatBytes, output, 0, count * kFloatBytes, 1, count, &config);
+            kernel(input, 0, stride, output, 0, stride, rows, cols, &config);
         };
-        activate(sigmoid_, sk::spe_unary_op::Sigmoid, gates, gates, sigmoid_count);
-        activate(tanh_, sk::spe_unary_op::Tanh, candidate, candidate, hidden_width_);
-        for (int64_t j = 0; j < hidden_width_; ++j) {
+        const auto row_stride = hidden_width_ * kFloatBytes;
+        auto *     candidate  = gates + 3 * hidden_width_;
+        if (count == hidden_width_) {
+            // Full width: the three sigmoid gates are one contiguous run.
+            activate(sigmoid_, sk::spe_unary_op::Sigmoid, gates, gates, 1, 3 * count, 3 * count * kFloatBytes);
+        } else {
+            activate(sigmoid_, sk::spe_unary_op::Sigmoid, gates + j0, gates + j0, 3, count, row_stride);
+        }
+        activate(tanh_, sk::spe_unary_op::Tanh, candidate + j0, candidate + j0, 1, count, count * kFloatBytes);
+        for (int64_t j = j0; j < j1; ++j) {
             // ONNX orders the gates as input, output, forget, and cell.
             c[j] = gates[2 * hidden_width_ + j] * c[j] + gates[j] * candidate[j];
         }
-        activate(tanh_, sk::spe_unary_op::Tanh, c, h, hidden_width_);
-        for (int64_t j = 0; j < hidden_width_; ++j) {
+        activate(tanh_, sk::spe_unary_op::Tanh, c + j0, h + j0, 1, count, count * kFloatBytes);
+        for (int64_t j = j0; j < j1; ++j) {
             h[j] *= gates[hidden_width_ + j];
         }
     }
@@ -357,7 +424,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     std::array<TensorLayout, kInputSlots> input_layouts_;
     std::array<TensorLayout, 3>           output_layouts_;
     int64_t sequences_{ 0 }, batch_{ 0 }, hidden_width_{ 0 }, gate_width_{ 0 }, workers_{ 0 };
-    int64_t hidden_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
+    int64_t hidden_offset_{ 0 }, hidden_next_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
     int64_t recoded_hidden_offset_{ 0 }, encoded_offset_{ 0 }, summary_offset_{ 0 };
     bool    has_bias_{ false };
     size_t  workspace_bytes_{ 0 };

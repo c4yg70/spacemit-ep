@@ -149,5 +149,82 @@ TEST(DefaultLstm, UpdatesSequenceAndBatchGeometryOnRebind) {
     }
 }
 
+// The recurrence splits work over batch rows when there are enough of them and
+// over hidden columns otherwise. Both splits, with even and uneven partitions,
+// must reproduce the single-worker result exactly: the per-element arithmetic is
+// independent of who computes it.
+struct WorkerSplitCase {
+    bool    dynamic;
+    int64_t batch;
+    int64_t workers;
+};
+
+class DefaultLstmWorkerSplit : public ::testing::TestWithParam<WorkerSplitCase> {};
+
+TEST_P(DefaultLstmWorkerSplit, MatchesSingleWorkerForEveryPartition) {
+    const auto [dynamic, batch, workers] = GetParam();
+    constexpr int64_t kSteps = 5, kInput = 3, kHidden = 10;
+    const auto        pattern = [](size_t count, size_t salt, double scale) {
+        std::vector<double> values(count);
+        for (size_t i = 0; i < count; ++i) {
+            values[i] = (static_cast<double>((i * 7919 + salt * 104729) % 101) - 50.0) * scale;
+        }
+        return values;
+    };
+    const auto run = [&](int64_t worker_count) {
+        GraphBuilder builder("lstm_worker_split");
+        TensorMap    initializers;
+        builder.AddInput("X", { kSteps, batch, kInput }, kF32);
+        builder.AddOutput("Y", { kSteps, 1, batch, kHidden }, kF32);
+        builder.AddOutput("Yh", { 1, batch, kHidden }, kF32);
+        builder.AddOutput("Yc", { 1, batch, kHidden }, kF32);
+        AddInitializer(builder, initializers, "B", kF32, { 1, 8 * kHidden }, pattern(8 * kHidden, 3, 0.004));
+        if (dynamic) {
+            const auto int8 = core::dtype::kInt8;
+            AddInitializer(builder, initializers, "W", int8, { 1, kInput, 4 * kHidden },
+                           pattern(kInput * 4 * kHidden, 1, 0.5));
+            AddInitializer(builder, initializers, "R", int8, { 1, kHidden, 4 * kHidden },
+                           pattern(kHidden * 4 * kHidden, 2, 0.5));
+            AddInitializer(builder, initializers, "Ws", kF32, { 1, 4 * kHidden },
+                           std::vector<double>(4 * kHidden, 0.01));
+            AddInitializer(builder, initializers, "Wz", int8, { 1, 4 * kHidden }, std::vector<double>(4 * kHidden, 0));
+            AddInitializer(builder, initializers, "Rs", kF32, { 1 }, { 0.01 });
+            AddInitializer(builder, initializers, "Rz", int8, { 1 }, { 0 });
+            auto & node =
+                builder.AddNode("lstm", "DynamicQuantizeLSTM",
+                                { "X", "W", "R", "B", "", "", "", "", "Ws", "Wz", "Rs", "Rz" }, { "Y", "Yh", "Yc" });
+            node.OpDomain() = framework::kMSDomain;
+            node.SetSinceVersion(1);
+            node.AddAttribute("hidden_size", static_cast<int>(kHidden));
+        } else {
+            AddInitializer(builder, initializers, "W", kF32, { 1, 4 * kHidden, kInput },
+                           pattern(4 * kHidden * kInput, 1, 0.01));
+            AddInitializer(builder, initializers, "R", kF32, { 1, 4 * kHidden, kHidden },
+                           pattern(4 * kHidden * kHidden, 2, 0.01));
+            auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R", "B" }, { "Y", "Yh", "Yc" });
+            node.SetSinceVersion(14);
+            node.AddAttribute("hidden_size", static_cast<int>(kHidden));
+        }
+        const TensorMap inputs{
+            { "X", MakeTensor(kF32, { kSteps, batch, kInput }, pattern(kSteps * batch * kInput, 4, 0.02)) }
+        };
+        return RunGraph(builder.Build(), inputs, initializers, worker_count, "lstm_recurrence");
+    };
+    const auto single = run(1);
+    const auto split  = run(workers);
+    for (const auto * name : { "Y", "Yh", "Yc" }) {
+        EXPECT_EQ(single.at(name).bytes, split.at(name).bytes) << name;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Partitions,
+                         DefaultLstmWorkerSplit,
+                         ::testing::Values(WorkerSplitCase{ false, 1, 4 },
+                                           WorkerSplitCase{ false, 3, 5 },
+                                           WorkerSplitCase{ false, 6, 4 },
+                                           WorkerSplitCase{ true, 1, 4 },
+                                           WorkerSplitCase{ true, 3, 5 },
+                                           WorkerSplitCase{ true, 6, 4 }));
+
 }  // namespace
 }  // namespace spacemit::test
