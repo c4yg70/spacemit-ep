@@ -85,8 +85,10 @@ independent ops: the input projection `X * W` is an ordinary `pd_op.matmul`
 (with `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` on X and
 `pd_op.dequantize_linear` on encoded W for DynamicQuantizeLSTM), so weight
 preparation follows the matmul pipeline, and `pd_op.lstm_recurrence` only runs
-the recurrence. Its dynamic UINT8 mode quantizes each previous hidden-state
-batch with its own per-tensor encoding.
+the recurrence. Both i8 and u8 weight chains (DQ, squeeze, the recurrent
+weight's permute) are constant preparation: only the X-side quantize/DQ, the
+packed matmul and the recurrence remain in Forward. Its dynamic UINT8 mode
+quantizes each previous hidden-state batch with its own per-tensor encoding.
 
 Nodes explicitly marked `IsFoldConstantCandidate()` retain Default compile-time
 preparation ownership, even if a compiler backend supports their operator type.
@@ -188,9 +190,13 @@ the initialization `spe_memcpy` path; tiled or strided windows use
 `spe_memcpy2d` without duplicating full-buffer writes across workers.
 
 An unfused real-valued convolution may still consume constant quantized weights.
-Initializer-fed i8 and i32 dequantization belong to the same preparation DAG
+Initializer-fed i8, u8 and i32 dequantization belong to the same preparation DAG
 as their weight pack or bias consumers when the complete operand closure is
-constant. Public DQ uses f32 scale and a zero point matching integer storage.
+constant. A constant `pd_op.permute_single_axis` joins the same closure, so
+weight layout changes (for example the transposed recurrent weight of
+DynamicQuantizeLSTM) run once at init instead of on every inference. u8 storage
+is a Default-path case: TileCompiler's DQ lowering still accepts only i8 and
+constant i32. Public DQ uses f32 scale and a zero point matching integer storage.
 An explicit DQ `dtype` FLOAT16/FLOAT32 selects its real result independently
 of the f32 scale; Build and InferMeta preserve that choice. For an fp16 result,
 specialization inserts f32 DQ followed by Cast and resets the intermediate DQ
