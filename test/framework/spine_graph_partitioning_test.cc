@@ -114,8 +114,7 @@ TEST(GraphPartitioningTest, FullOperatorPluginKeepsCompileAdmissionWhenItsNameMa
     }
 }
 
-TEST(GraphPartitioningTest, LstmCandidateHonorsBackendAndDisabledType) {
-    using Kind                 = ::spacemit::backend::SpineImplBackendKind;
+TEST(GraphPartitioningTest, LstmCandidateFollowsDefaultSourceContractAndDisabledType) {
     constexpr auto        kF32 = ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("lstm_admission");
     builder.AddInput("X", { 2, 1, 2 }, kF32);
@@ -127,18 +126,14 @@ TEST(GraphPartitioningTest, LstmCandidateHonorsBackendAndDisabledType) {
     node.AddAttribute("hidden_size", 1);
     const auto           graph = builder.Build();
     const SpineOpManager manager({}, {});
-    EXPECT_TRUE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
-    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultLegacyImpl).first);
-    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kTileCompiler).first);
-    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kSpineMLIRCompiler).first);
+    EXPECT_TRUE(manager.IsNodeSupported(&node, *graph).first);
     const SpineOpManager disabled({ "LSTM" }, {});
-    EXPECT_FALSE(disabled.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
+    EXPECT_FALSE(disabled.IsNodeSupported(&node, *graph).first);
     node.AddAttribute("direction", std::string("reverse"));
-    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first);
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph).first);
 }
 
 TEST(GraphPartitioningTest, LstmRejectsScaleThatCanOverflowMaterializedFp32Weights) {
-    using Kind               = ::spacemit::backend::SpineImplBackendKind;
     constexpr auto       f32 = ::spacemit::core::dtype::kFloat32;
     constexpr auto       i8  = ::spacemit::core::dtype::kInt8;
     const SpineOpManager manager({}, {});
@@ -175,7 +170,7 @@ TEST(GraphPartitioningTest, LstmRejectsScaleThatCanOverflowMaterializedFp32Weigh
         attach("Wz", false, 0);
         attach("Rs", true, 0.125f);
         attach("Rz", false, 0);
-        EXPECT_EQ(manager.IsNodeSupported(&node, *graph, Kind::kDefaultImpl).first, !overflow);
+        EXPECT_EQ(manager.IsNodeSupported(&node, *graph).first, !overflow);
     }
 }
 

@@ -34,8 +34,8 @@ namespace spacemit {
 /// interface that a plugin library cannot link against. This class owns an OrtEp instance and
 /// implements the OrtEp C vtable declared in onnxruntime_ep_c_api.h.
 ///
-/// GetCapability selects nodes through the SpineOpManager whitelist, using
-/// backend-specific admission for the LSTM family. Compile imports each fused
+/// The engine-facing work is unchanged: GetCapability still selects nodes through
+/// the backend-independent SpineOpManager whitelist. Compile imports each fused
 /// SpineGraph, validates the chosen backend, then constructs its SpineGraphExecutor.
 class SpacemitEp : public OrtEp {
   public:

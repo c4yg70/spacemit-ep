@@ -7,13 +7,6 @@
 
 #include "frontend/spacemit_node_capability.h"
 
-#include <cstdint>
-#include <optional>
-
-namespace spacemit::backend {
-enum class SpineImplBackendKind : uint8_t;
-}
-
 namespace onnxruntime {
 
 namespace spacemit {
@@ -22,11 +15,9 @@ class SpineOpManager {
   public:
     SpineOpManager(const std::vector<std::string> disable_op_types, const std::vector<std::string> disable_op_names);
 
-    std::pair<bool, int64_t> IsNodeSupported(
-        const ::spacemit::framework::SpineNode *                 node,
-        const ::spacemit::framework::SpineGraph &                graph,
-        std::optional<::spacemit::backend::SpineImplBackendKind> backend = std::nullopt) const;
-    bool IsOpTypeAvalible(const ::spacemit::framework::SpineNode * node) const;
+    std::pair<bool, int64_t> IsNodeSupported(const ::spacemit::framework::SpineNode *  node,
+                                             const ::spacemit::framework::SpineGraph & graph) const;
+    bool                     IsOpTypeAvalible(const ::spacemit::framework::SpineNode * node) const;
 
     /// Register a plugin capability dynamically (used by PluginRegistry).
     /// Only FullOperator (AddOperator/Add) registrations are tracked here.
