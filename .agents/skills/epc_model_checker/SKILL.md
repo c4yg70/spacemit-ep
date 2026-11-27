@@ -51,7 +51,7 @@ test_case_1/
 | 两者都有 | ONNX 执行结果；忽略数据集参考输出 |
 
 至少指定一个模型。ONNX 默认走 CPU；`--spacemit` 才启用 EP，
-`--attr 'KEY|VALUE KEY|VALUE'` 只在启用 EP 时传给 provider。
+`--options 'KEY|VALUE KEY|VALUE'` 只在启用 EP 时传给 provider。
 `-x` 是 ORT intra-op 线程数；`--context` 是独立会话数，尽量等分样本，
 每个会话在自己的线程中运行。验证多进程部署时，让每个进程创建自己的会话，
 并分别记录运行结果。

@@ -18,9 +18,10 @@
 //                         while still being comparable between two runs.
 //     --runs N            timed runs per context (default 1)
 //     --warmup N          untimed runs before them (default 1)
-//     --contexts N        number of run contexts (default 1)
-//     --parallel          drive the contexts from N threads at once, which the
-//                         runtime refuses when it cannot guarantee isolation
+//     -c, --concurrency N number of concurrent run contexts (default 1); when
+//                         N > 1, drives the contexts from N threads at once,
+//                         which the runtime refuses when it cannot guarantee
+//                         isolation
 //     --info              print the IO signature and target summary, then stop
 //     --dump-dir DIR      write group dumps under DIR/ctx_<n> (only when the
 //                         bundle was compiled with dump instrumentation)
@@ -63,8 +64,7 @@ void PrintUsage(const char * program) {
         "  --output-dir DIR    where outputs are written (default: no payload files)\n"
         "  --runs N            timed runs per context (default 1)\n"
         "  --warmup N          untimed runs before them (default 1)\n"
-        "  --contexts N        number of run contexts (default 1)\n"
-        "  --parallel          run the contexts concurrently\n"
+        "  -c, --concurrency N number of concurrent run contexts (default 1)\n"
         "  --info              print the IO signature and target summary\n"
         "  --no-verify-weights skip only the weights SHA256 (trusted bundles)\n"
         "  --dump-dir DIR      group dump directory\n"
@@ -245,12 +245,11 @@ int main(int argc, char ** argv) {
     std::string                        output_dir;
     std::string                        dump_dir;
     std::string                        profile_prefix;
-    int                                runs     = 1;
-    int                                warmup   = 1;
-    int                                contexts = 1;
-    bool                               parallel = false;
-    bool                               info     = false;
-    spacemit::epc::SpineModelOptions model_options;
+    int                                runs        = 1;
+    int                                warmup      = 1;
+    int                                concurrency = 1;
+    bool                               info        = false;
+    spacemit::epc::SpineModelOptions   model_options;
 
     if (const char * value = std::getenv("SPACEMIT_EP_DUMP_TENSORS")) {
         dump_dir = value;
@@ -309,13 +308,11 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             warmup = std::atoi(value.c_str());
-        } else if (std::strcmp(flag, "--contexts") == 0) {
+        } else if (std::strcmp(flag, "-c") == 0 || std::strcmp(flag, "--concurrency") == 0) {
             if (!take(&value)) {
                 return 2;
             }
-            contexts = std::atoi(value.c_str());
-        } else if (std::strcmp(flag, "--parallel") == 0) {
-            parallel = true;
+            concurrency = std::atoi(value.c_str());
         } else if (std::strcmp(flag, "--no-verify-weights") == 0) {
             model_options.weights_verification = spacemit::epc::SpineWeightsVerification::kSkipWeights;
         } else if (std::strcmp(flag, "--info") == 0) {
@@ -331,8 +328,8 @@ int main(int argc, char ** argv) {
         PrintUsage(argv[0]);
         return 2;
     }
-    if (runs < 1 || contexts < 1) {
-        std::fprintf(stderr, "error: --runs and --contexts must be at least 1\n");
+    if (runs < 1 || concurrency < 1) {
+        std::fprintf(stderr, "error: --runs and --concurrency must be at least 1\n");
         return 2;
     }
     if (warmup < 0) {
@@ -374,7 +371,7 @@ int main(int argc, char ** argv) {
         // One set of output buffers per context, so two contexts never write the
         // same memory -- which is what makes running them in parallel a test of
         // isolation rather than a data race.
-        std::vector<std::vector<std::unique_ptr<AlignedBuffer>>> outputs(static_cast<size_t>(contexts));
+        std::vector<std::vector<std::unique_ptr<AlignedBuffer>>> outputs(static_cast<size_t>(concurrency));
         for (auto & per_context : outputs) {
             per_context.reserve(model->Outputs().size());
             for (const auto & desc : model->Outputs()) {
@@ -383,19 +380,19 @@ int main(int argc, char ** argv) {
         }
 
         spacemit::epc::SpineRunOptions run_options;
-        run_options.dump_dir = dump_dir;
+        run_options.dump_dir       = dump_dir;
         run_options.profile_prefix = profile_prefix;
 
         std::vector<std::unique_ptr<spacemit::epc::SpineRunContext>> run_contexts;
-        run_contexts.reserve(static_cast<size_t>(contexts));
-        for (int i = 0; i < contexts; ++i) {
-            if (!profile_prefix.empty() && contexts > 1) {
+        run_contexts.reserve(static_cast<size_t>(concurrency));
+        for (int i = 0; i < concurrency; ++i) {
+            if (!profile_prefix.empty() && concurrency > 1) {
                 run_options.profile_prefix = profile_prefix + "_ctx_" + std::to_string(i);
             }
             run_contexts.push_back(model->CreateRunContext(run_options));
         }
 
-        std::vector<std::vector<double>> timings(static_cast<size_t>(contexts));
+        std::vector<std::vector<double>> timings(static_cast<size_t>(concurrency));
         auto                             run_one = [&](int index) {
             auto & context = *run_contexts[static_cast<size_t>(index)];
 
@@ -434,11 +431,11 @@ int main(int argc, char ** argv) {
         };
 
         const auto wall_start = std::chrono::steady_clock::now();
-        if (parallel && contexts > 1) {
-            std::vector<std::exception_ptr> errors(static_cast<size_t>(contexts));
-            std::vector<std::thread> threads;
-            threads.reserve(static_cast<size_t>(contexts));
-            for (int i = 0; i < contexts; ++i) {
+        if (concurrency > 1) {
+            std::vector<std::exception_ptr> errors(static_cast<size_t>(concurrency));
+            std::vector<std::thread>        threads;
+            threads.reserve(static_cast<size_t>(concurrency));
+            for (int i = 0; i < concurrency; ++i) {
                 threads.emplace_back([&, i] {
                     try {
                         run_one(i);
@@ -456,9 +453,7 @@ int main(int argc, char ** argv) {
                 }
             }
         } else {
-            for (int i = 0; i < contexts; ++i) {
-                run_one(i);
-            }
+            run_one(0);
         }
         const auto wall_end = std::chrono::steady_clock::now();
 
@@ -482,10 +477,10 @@ int main(int argc, char ** argv) {
         }
         std::printf("wall         %.3f ms%s\n",
                     std::chrono::duration<double, std::milli>(wall_end - wall_start).count(),
-                    parallel && contexts > 1 ? " (contexts in parallel)" : "");
+                    concurrency > 1 ? " (contexts in parallel)" : "");
 
         // Context 0's buffer: every context computed the same thing, and
-        // --parallel is what checks that they were kept apart while doing so.
+        // --concurrency > 1 is what checks that they were kept apart while doing so.
         if (!output_dir.empty()) {
             std::filesystem::create_directories(output_dir);
         }

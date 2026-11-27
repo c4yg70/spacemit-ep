@@ -60,8 +60,8 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 ```bash
 export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SPACEMIT_EP_LIB="$PWD/lib/libonnxruntime_ep_spacemit.so"
-./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_IMPL_BACKEND|default' --runs 5
+./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_IMPL_BACKEND|default' --runs 5
 ```
 
 示例默认使用全零输入。应用接入见 [C++](doc/Release_README.md#c-接入) 和

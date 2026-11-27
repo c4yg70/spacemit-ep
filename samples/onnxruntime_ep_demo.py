@@ -29,8 +29,8 @@ def parse_args():
         prog="onnxruntime_ep_demo", description="Run an ONNX model with SpacemiT EP.",
         allow_abbrev=False,
     )
-    parser.add_argument("--onnx_model", required=True, metavar="FILE", help="ONNX model")
-    parser.add_argument("--attr", action="append", default=[], metavar="'KEY|VALUE ...'",
+    parser.add_argument("--model", required=True, metavar="FILE", help="ONNX model")
+    parser.add_argument("--options", action="append", default=[], metavar="'KEY|VALUE ...'",
                         help="SpacemiT EP options (repeatable)")
     parser.add_argument("-x", dest="intra_threads", type=positive_integer, default=1,
                         metavar="N", help="ORT intra-op threads (default 1)")
@@ -42,10 +42,10 @@ def parse_args():
     parser.add_argument("--log_level", type=int, choices=range(-1, 5), default=-1,
                         help="ORT log severity (default -1)")
     args = parser.parse_args()
-    if not args.onnx_model:
-        parser.error("--onnx_model is required")
+    if not args.model:
+        parser.error("--model is required")
     attrs = {}
-    for group in args.attr:
+    for group in args.options:
         for pair in group.split():
             fields = pair.split("|")
             if len(fields) != 2 or not all(fields):
@@ -55,7 +55,7 @@ def parse_args():
                 parser.error(f"Duplicate provider option: {key}")
             attrs[key] = value
     args.attrs = attrs
-    args.name = args.name or Path(args.onnx_model).stem
+    args.name = args.name or Path(args.model).stem
     return args
 
 
@@ -82,7 +82,7 @@ def run_demo(args):
 
     print(f"run demo [{args.name}]")
     start = time.perf_counter()
-    session = ort.InferenceSession(args.onnx_model, sess_options=options)
+    session = ort.InferenceSession(args.model, sess_options=options)
     print(f"init time cost: {(time.perf_counter() - start) * 1000} ms.")
 
     inputs = {}
