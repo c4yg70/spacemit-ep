@@ -467,12 +467,12 @@ in Section 4.
 
 `samples/epc_model_runner` is the other half, and the one that proves the
 point: it links **no onnxruntime** and no EP. It loads a bundle, runs it
-(optionally from several contexts, `--contexts N`, and optionally in parallel,
-`--parallel`), and writes each output as a raw payload.
+(optionally from several contexts in parallel with `-c` / `--concurrency N`),
+and writes each output as a raw payload.
 
 ```
 epc_model_runner --model bundle-dir [--input name=file.bin]
-                          [--runs N] [--warmup N] [--contexts N] [--parallel]
+                          [--runs N] [--warmup N] [-c|--concurrency N]
                           [--output-dir DIR] [--no-verify-weights]
                           [--dump-dir DIR] [--profile-prefix PREFIX]
 ```

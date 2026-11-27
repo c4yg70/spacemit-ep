@@ -81,13 +81,13 @@ available as overrides.
 | `--dataset DIR` | Required, nonempty dataset directory | None |
 | `--context N` | Positive number of independent sessions | 1 |
 | `--spacemit` | Enable SpaceMIT EP for the ONNX model | Disabled (ORT CPU) |
-| `--attr 'KEY\|VALUE KEY\|VALUE'` | Space-separated provider options; each pair uses one `\|` | Empty |
+| `--options 'KEY\|VALUE KEY\|VALUE'` | Space-separated provider options; each pair uses one `\|` | Empty |
 | `-x N` | Positive ORT SessionOptions intra-op thread count | 1 |
 | `--help` | Print usage | |
 
-An absent model can be omitted or supplied as an empty quoted string. `--attr`
+An absent model can be omitted or supplied as an empty quoted string. `--options`
 requires `--spacemit`; options are passed unchanged to the EP. `-x` controls ORT,
-while `SPACEMIT_EP_INTRA_THREAD_NUM` in `--attr` controls the EP. Neither changes
+while `SPACEMIT_EP_INTRA_THREAD_NUM` in `--options` controls the EP. Neither changes
 the compiled grid/thread count of an EPC bundle. `--spacemit` requires ONNX.
 
 Load selected data before execution. Each context owns its session and runs one
@@ -133,7 +133,7 @@ epc_test_runner --onnx_model "$MODEL" --dataset "$CASES" --context 4 -x 1
 epc_test_runner --epc_model "$BUNDLE" --onnx_model "$MODEL" \
   --dataset "$CASES" --context 4 --atol 0.01 --rtol 0.01 \
   --output_dir "$OUTPUTS" --spacemit \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_IMPL_BACKEND|default_legacy'
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_IMPL_BACKEND|default_legacy'
 
 epc_test_runner --epc_model "$BUNDLE" --dataset "$CASES" -I --output_dir "$OUTPUTS"
 ```
@@ -193,7 +193,7 @@ epc_imagenet_test --epc_model "$BUNDLE" --dataset "$PROFILE" --context 4 \
   --mean '128,128,128' --scale '0.0078125' --num 100
 
 epc_imagenet_test --onnx_model "$MODEL" --dataset "$PROFILE" --context 4 \
-  --spacemit --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1
+  --spacemit --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1
 ```
 
 Exactly one model must be nonempty. `--num N` selects the first N list entries

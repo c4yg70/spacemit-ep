@@ -30,11 +30,11 @@ The C++ demo loads the EP and runs an ONNX model, with zero-filled inputs by
 default. For a release package, use `./bin/onnxruntime_ep_demo` or the rebuilt binary.
 
 ```bash
-"$BUILD_DIR/samples/onnxruntime_ep_demo" --onnx_model "$MODEL" \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5 --concurrency 2
+"$BUILD_DIR/samples/onnxruntime_ep_demo" --model "$MODEL" \
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5 --concurrency 2
 ```
 
-`--concurrency` submits multiple requests to the same session. For dynamic
+`-c` / `--concurrency` submits multiple requests to the same session. For dynamic
 inputs, use `--input_shapes '1,3,224,224;1,3,32,32'` with dimensions in model
 input order. For one float32 NCHW input, `--image` accepts raw planar image bytes
 and applies the per-channel `--mean` and `--std` normalization. The demo can print
@@ -46,8 +46,8 @@ run the Python demo. It loads the EP from the installed Python package and
 makes one request at a time.
 
 ```bash
-python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL" \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5
+python3 samples/onnxruntime_ep_demo.py --model "$MODEL" \
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5
 ```
 
 ## onnxruntime_custom_op_demo

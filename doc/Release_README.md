@@ -30,20 +30,20 @@
 ```bash
 export LD_LIBRARY_PATH="$PWD/lib${SPERT_LIB_DIR:+:$SPERT_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SPACEMIT_EP_LIB="$PWD/lib/libonnxruntime_ep_spacemit.so"
-./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
+./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
 ```
 
-`--attr` 使用空格分隔的 `KEY|VALUE` 形式传递 SpacemiT EP 选项。`-x` 设置 ORT intra-op
+`--options` 使用空格分隔的 `KEY|VALUE` 形式传递 SpacemiT EP 选项。`-x` 设置 ORT intra-op
 线程数，默认 1。`--runs` 设置预热后的计时运行次数。`--profile_prefix` 加上模型名后用于
 ORT profile 和优化模型的输出路径。模型名默认取文件名去除扩展名，可用 `--name` 覆盖。
 
-C++ 示例支持在同一会话内提交并发请求。使用 `--concurrency 2` 时，EP inter 线程数默认为 2，
-也可通过 `--attr` 显式设置。
+C++ 示例支持在同一会话内提交并发请求。使用 `-c 2` 或 `--concurrency 2` 时，EP inter 线程数默认为 2，
+也可通过 `--options` 显式设置。
 
 ```bash
-./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50 --concurrency 2
+./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50 --concurrency 2
 ```
 
 C++ 示例还支持 `--image` 为单个 float32 NCHW 输入加载图像，使用逗号分隔的 `--mean`
@@ -53,8 +53,8 @@ C++ 示例还支持 `--image` 为单个 float32 NCHW 输入加载图像，使用
 安装匹配的 ONNX Runtime 和 SpacemiT EP Python 包后，可运行使用相同参数风格的 Python 单路示例。
 
 ```bash
-python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
+python3 samples/onnxruntime_ep_demo.py --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
 ```
 
 ## onnx_test_runner 精度测试
@@ -204,8 +204,8 @@ QEMU 可用于功能调试，性能数据应在目标板上测量：
 "$RISCV_QEMU_ROOT_PATH/bin/qemu-riscv64" \
     -L "$RISCV_ROOT_PATH/sysroot" \
     -cpu max,vlen=256,elen=64,vext_spec=v1.0 \
-    ./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 1
+    ./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 1
 ```
 
 ## 自定义算子插件

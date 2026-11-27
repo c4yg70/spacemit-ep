@@ -41,20 +41,20 @@ struct Options {
 };
 
 void PrintUsage() {
-    std::cout << R"(Usage: onnxruntime_ep_demo --onnx_model FILE [options]
+    std::cout << R"(Usage: onnxruntime_ep_demo --model FILE [options]
 
-  --onnx_model FILE       ONNX model
-  --attr 'KEY|VALUE ...'  SpacemiT EP options (repeatable)
-  -x N                   ORT intra-op threads (default 1)
-  --runs N               Timed runs per request (default 1)
-  --concurrency N        Concurrent requests in one session (default 1)
-  --name NAME            Model name for logging and profiling (default model stem)
-  --profile_prefix PATH  Prefix for the ORT profile and optimized model
-  --image FILE           Raw image for a single float32 NCHW input
-  --mean VALUES          Comma-separated image channel means
-  --std VALUES           Comma-separated positive image standard deviations
-  --input_shapes SHAPES  Comma-separated dimensions, semicolon-separated inputs
-  -h, --help             Show this help
+  --model FILE               ONNX model
+  --options 'KEY|VALUE ...'  SpacemiT EP options (repeatable)
+  -x N                       ORT intra-op threads (default 1)
+  --runs N                   Timed runs per request (default 1)
+  -c, --concurrency N        Concurrent requests in one session (default 1)
+  --name NAME                Model name for logging and profiling (default model stem)
+  --profile_prefix PATH      Prefix for the ORT profile and optimized model
+  --image FILE               Raw image for a single float32 NCHW input
+  --mean VALUES              Comma-separated image channel means
+  --std VALUES               Comma-separated positive image standard deviations
+  --input_shapes SHAPES      Comma-separated dimensions, semicolon-separated inputs
+  -h, --help                 Show this help
 )";
 }
 
@@ -94,7 +94,7 @@ Options ParseOptions(int argc, char ** argv) {
             throw std::runtime_error("Missing value for " + key);
         }
         const std::string value = argv[++i];
-        if (key == "--onnx_model") {
+        if (key == "--model") {
             options.model = value;
         } else if (key == "--name") {
             options.name = value;
@@ -106,7 +106,7 @@ Options ParseOptions(int argc, char ** argv) {
             options.intra_threads = PositiveInteger<int>(value, key);
         } else if (key == "--runs") {
             options.runs = PositiveInteger<int>(value, key);
-        } else if (key == "--concurrency") {
+        } else if (key == "-c" || key == "--concurrency") {
             options.concurrency = PositiveInteger<int>(value, key);
         } else if (key == "--mean") {
             options.mean = ParseChannels(value, key);
@@ -120,7 +120,7 @@ Options ParseOptions(int argc, char ** argv) {
                 }
                 options.input_shapes.push_back(std::move(dims));
             }
-        } else if (key == "--attr") {
+        } else if (key == "--options") {
             std::istringstream stream(value);
             std::string        pair;
             while (stream >> pair) {
@@ -138,7 +138,7 @@ Options ParseOptions(int argc, char ** argv) {
         }
     }
     if (options.model.empty()) {
-        throw std::runtime_error("--onnx_model is required");
+        throw std::runtime_error("--model is required");
     }
     if (options.name.empty()) {
         options.name = options.model.stem().string();

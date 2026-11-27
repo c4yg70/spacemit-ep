@@ -122,7 +122,7 @@ epc_model_checker --epc_model "$BUNDLE" \
   --dataset "$CASES" --context 1 --atol 0.0001 --rtol 0.0001
 epc_model_checker --onnx_model "$MODEL" --spacemit \
   --dataset "$CASES" --context 1 -x 1 --atol 0.0001 --rtol 0.0001 \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_DISABLE_TILE_COMPILER|1'
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_DISABLE_TILE_COMPILER|1'
 ```
 
 For timing, convert `case_0/input_0.npy` to contiguous raw bytes without
@@ -137,7 +137,7 @@ mkdir -p "$RESULT_DIR/default" "$RESULT_DIR/epc"
 taskset -c 0-7 ort_perf "$MODEL" default 4 \
   "$INPUT_DIR" "$RESULT_DIR/default/output" 100 10 0
 taskset -c 0-7 epc_perf --model "$BUNDLE" \
-  --contexts 1 --runs 100 --warmup 10 \
+  --concurrency 1 --runs 100 --warmup 10 \
   --input "input_0=$INPUT_DIR/input_0.bin" --output-dir "$RESULT_DIR/epc"
 ```
 

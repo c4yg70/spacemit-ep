@@ -127,7 +127,7 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
 
 # 2）在目标设备冒烟检查已部署的 bundle。
 "$RUNNER_BUILD_DIR/samples/epc_model_runner" \
-    --model "$BUNDLE_DIR" --runs 5 --warmup 1 --contexts 2
+    --model "$BUNDLE_DIR" --runs 5 --warmup 1 --concurrency 2
 ```
 
 - **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器。默认 CINN 后端在 x86 Init 打包权重，
@@ -142,7 +142,7 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
   真实输入数值验证使用 `epc_test_runner --epc_model <bundle> --dataset <case-dir>`：
   每个 `test_case_*` 子目录包含 `input_N.npy` 和可选的 `output_N.npy` 参考输出。
   同时传入 `--onnx_model <model>` 时以 ONNX 的运行结果为参考；加 `--spacemit`
-  才启用 SpaceMIT EP，`--attr 'KEY|VALUE ...'` 传入 provider options。
+  才启用 SpaceMIT EP，`--options 'KEY|VALUE ...'` 传入 provider options。
   `epc_imagenet_test` 使用 `img_list.txt` / `img_label.txt` 和预处理 f32 NPY，
   每次选择 EPC 或 ONNX 一个模型，报告 Top-1/Top-5；归一化由 `--mean` / `--scale` 指定。
   两个工具均支持 `--context N`，以独立会话均分样本。
