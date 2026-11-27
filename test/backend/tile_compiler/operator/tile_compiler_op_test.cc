@@ -2700,7 +2700,10 @@ TEST(TileCompilerScratchLivenessTest, ProgramOrderRetainsHaloAndLongLivedResidua
 
 TEST(TileCompilerScheduleBudgetTest, FragmentedLocalWinnerRetainsTheCompleteUniformCandidate) {
     namespace spe = ::cinn::hlir::spe;
-    ConstantScheduleFixture fixture(17, 1025, 1025);
+    // Geometry chosen so the local-headroom winner still fragments above TCM
+    // even under the two-order (largest-first + bottleneck-pressure) allocator,
+    // exercising RunGroupCluster's fallback to the complete uniform candidate.
+    ConstantScheduleFixture fixture(19, 624, 624);
     auto *                  ctx   = ::pir::IrContext::Instance();
     auto *                  block = fixture.program.block();
     auto *                  first = fixture.op.operation();
@@ -5572,6 +5575,209 @@ TEST(TileCompilerOpTest, EmptyScratchClearsReportedPeak) {
     EXPECT_EQ(peak_bytes, 0U) << "a function without scratch must report zero even with a reused sink";
 }
 
+// Full-span resident constants (e.g. group_prepare weights/biases) conflict
+// with every other buffer and must pack contiguously at offset 0 rather than
+// landing mid-arena between transient buffers and fragmenting holes.
+TEST(TileCompilerOpTest, UniversalResidentConstantsPackWithoutMidArenaWall) {
+    const std::vector<framework::SpmdScratchInterval> per_tensor = {
+        { "c_w0", 96256,  0, 3 },
+        { "c_w1", 96256,  0, 3 },
+        { "t_a",  102400, 1, 1 },
+        { "t_b",  94208,  1, 1 },
+        { "t_d",  122880, 3, 3 },
+        { "t_e",  77824,  3, 3 },
+    };
+    const std::vector<framework::SpmdScratchInterval> lumped = {
+        { "const_lumped", 192512, 0, 3 },
+        { "t_a",          102400, 1, 1 },
+        { "t_b",          94208,  1, 1 },
+        { "t_d",          122880, 3, 3 },
+        { "t_e",          77824,  3, 3 },
+    };
+    const auto per_tensor_plan = framework::SimulateSpmdAllocation(per_tensor);
+    const auto lumped_plan     = framework::SimulateSpmdAllocation(lumped);
+    EXPECT_EQ(per_tensor_plan.peak_bytes, 393216)
+        << "universal-conflict resident priority must prevent smaller constants from forming a mid-arena wall";
+    EXPECT_EQ(per_tensor_plan.peak_bytes, lumped_plan.peak_bytes);
+    const int64_t o0 = per_tensor_plan.offset_by_name.at("c_w0");
+    const int64_t o1 = per_tensor_plan.offset_by_name.at("c_w1");
+    EXPECT_EQ(std::min(o0, o1), 0);
+    EXPECT_EQ(std::max(o0, o1), 96256);
+}
+
+// When largest-first fragments a non-universal multi-epoch bottleneck above the
+// simultaneous-live lower bound, the deterministic bottleneck-pressure-first
+// order must eliminate the wasted gap.
+TEST(TileCompilerOpTest, BottleneckPressurePlacementAvoidsTwoEpochFragmentation) {
+    // None of these intervals is universal (min_death = 1, max_birth = 3).
+    // Simultaneous live bytes peak at epoch 2 = 393,216 B. Largest-first places
+    // var_116 [0,1] (107,520) and dc_pack [1,2] (101,376) ahead of epoch-2
+    // buffers, leaving a 9,216 B gap and pushing peak to 402,432 B.
+    const std::vector<framework::SpmdScratchInterval> intervals = {
+        { "residual",  98304,  0, 2 },
+        { "var_116",   107520, 0, 1 },
+        { "dc_pack",   101376, 1, 2 },
+        { "var_117",   98304,  2, 3 },
+        { "dc_weight", 95232,  2, 2 },
+        { "tail",      65536,  3, 3 },
+    };
+    const auto plan = framework::SimulateSpmdAllocation(intervals);
+    EXPECT_EQ(plan.peak_bytes, 393216)
+        << "bottleneck-pressure-first order must pack the 2-epoch bottleneck to its exact simultaneous-live bound";
+}
+
+// Rule-derived EvaluateScratchPhases must model preamble-hoisted calls (empty
+// loop_deps) as separate sequential phases ahead of the compute loop, matching
+// ApplyLoopSchedule + ComputeSpmdScratchLayout on both buffer lifetimes and
+// per-tensor Level-A residency.
+TEST(TileCompilerScratchLivenessTest, MultiPhaseEvaluateScratchPhasesMatchesLoweringLayout) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+
+    // 2D materialized 1x1 conv schedule: epilogue_init, bias_stage, and pack
+    // have empty loop_deps (hoisted to preamble); weight_copy and compute sit
+    // inside the (n, ocb) compute loop.
+    ir::Var                    n("n"), ocb("ocb");
+    std::vector<spe::LoopAxis> axes = {
+        { n,   ir::Expr(int64_t{ 1 }),  0  },
+        { ocb, ir::Expr(int64_t{ 64 }), 32 },
+    };
+    spe::SpeCallDecl pack_call{ ir::Expr(),     {},   { "temp_pack" }, {}, { 101376 }, {}, spe::kPackWriteCost,
+                                spe::kCallPack, false };
+    pack_call.tcm_tensor_reads = {
+        spe::ExternalReadAccess{ 98304, {} }
+    };
+    std::vector<spe::SpeCallDecl> calls = {
+        { ir::Expr(), {},         {},                     {},                                  {},        {}, 1, spe::kCallEpilogueInit, false },
+        { ir::Expr(), {},         { "bias_pad" },         {},                                  { 64 },    {}, 1, spe::kCallBiasStage,    false },
+        pack_call,
+        { ir::Expr(), { ocb },    { "mmt4d_weight_tcm" }, {},                                  { 95232 }, {}, 1, spe::kCallWeightCopy,   false },
+        { ir::Expr(), { n, ocb }, {},                     { "temp_pack", "mmt4d_weight_tcm" }, {},        {}, 1, spe::kCallCompute,      true  },
+    };
+    std::vector<spe::ScratchFootprint> footprints = {
+        { "bias_pad",         256,    {}, {} },
+        { "temp_pack",        101376, {}, {} },
+        { "mmt4d_weight_tcm", 95232,  {}, {} },
+    };
+    const auto problem = spe::DeclareLoopSchedule(calls, axes, footprints);
+    const auto phases  = spe::EvaluateScratchPhases(problem, spe::LoopScheduleDecision{});
+    ASSERT_EQ(phases.phase_count, 4);
+    EXPECT_EQ(phases.input_last_phase, 2) << "pack reads in-group input in preamble phase 2";
+    EXPECT_EQ(phases.output_first_phase, 3) << "compute writes output in loop phase 3";
+    ASSERT_EQ(phases.buffers.size(), 3U);
+    EXPECT_EQ(phases.buffers[0].birth_phase, 1);
+    EXPECT_EQ(phases.buffers[0].death_phase, 3) << "preamble-written bias_pad stays live through compute";
+    EXPECT_EQ(phases.buffers[1].birth_phase, 2);
+    EXPECT_EQ(phases.buffers[1].death_phase, 3) << "temp_pack bridges preamble pack and compute loop";
+    EXPECT_EQ(phases.buffers[2].birth_phase, 3);
+    EXPECT_EQ(phases.buffers[2].death_phase, 3) << "loop-local weight does not overlap preamble input read";
+
+    // Build a 3-op PIR chain [producer -> conv_2d -> consumer] whose
+    // intermediate tensors are 98,304 B each (1x384x128 fp16), plus a pair of
+    // unaligned prepared constants (96 B + 96 B -> per-tensor 2 * 128 = 256 B
+    // vs lumped 192 B).
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx     = ::pir::IrContext::Instance();
+    auto *         block   = program.block();
+    const auto     f16     = ::pir::Float16Type::get(ctx);
+    const auto     type    = ::pir::DenseTensorType::get(ctx, f16, ::common::make_ddim({ 1, 384, 128 }));
+    auto           arg0    = block->AddArg(type);
+    const auto     mk_relu = [&](::pir::Value input) {
+        ::pir::AttributeMap       attrs;
+        std::vector<::pir::Value> ins{ input };
+        ::paddle::dialect::NormalizeQuantizationOperands("pd_op.relu", &ins, &attrs, ctx);
+        auto * op = ::pir::Operation::Create(ins, attrs, { type }, ctx->GetRegisteredOpInfo("pd_op.relu"));
+        block->push_back(op);
+        return op;
+    };
+    auto *                                    prod = mk_relu(arg0);
+    auto *                                    mid  = mk_relu(prod->result(0));
+    auto *                                    cons = mk_relu(mid->result(0));
+    const std::vector<::pir::Operation *>     ops{ prod, mid, cons };
+    std::vector<framework::OperationTilePlan> plans;
+    for (auto * op : ops) {
+        framework::OperationTilePlan plan;
+        plan.source_op     = op;
+        plan.output_shape  = { 1, 384, 128 };
+        plan.tile_count    = 1;
+        plan.parallel_grid = 1;
+        plans.push_back(plan);
+    }
+    const std::vector<spe::ScheduledOpPhases> op_phases = {
+        spe::ScheduledOpPhases{},
+        phases,
+        spe::ScheduledOpPhases{},
+    };
+    // Per-tensor prepared constants (96 B + 96 B) round up individually to 128 + 128 = 256 B.
+    const std::vector<std::vector<int64_t>> prepared_per_tensor = {
+        {},
+        { 96, 96 },
+        {}
+    };
+    const int64_t multi_phase_peak =
+        framework::EvaluateUnifiedFootprint(ops, plans, op_phases, 393216, nullptr, 0, &prepared_per_tensor);
+
+    // Lower the exact same 3-op chain using ApplyLoopSchedule for the middle op
+    // and verify ComputeSpmdScratchLayout produces the identical byte peak.
+    const auto mk_buf = [](const std::string & name, int64_t bytes) {
+        const std::vector<ir::Expr> shape{ ir::Expr(bytes) };
+        auto                        t = ir::_Tensor_::Make(name, ::cinn::common::Int(8), shape, shape);
+        t->WithBuffer();
+        return t;
+    };
+    auto       c0       = mk_buf("tcm_prepared_0", 96);
+    auto       c1       = mk_buf("tcm_prepared_1", 96);
+    auto       var_in   = mk_buf("var_in", 98304);
+    auto       var_out  = mk_buf("var_out", 98304);
+    auto       bias_pad = mk_buf("bias_pad", 256);
+    auto       t_pack   = mk_buf("temp_pack", 101376);
+    auto       t_weight = mk_buf("mmt4d_weight_tcm", 95232);
+    const auto mk_call  = [](const std::string & fn, const std::vector<ir::Expr> & reads,
+                            const std::vector<ir::Expr> & writes) {
+        return ir::Call::Make(::cinn::common::Void(), fn, reads, writes, ir::CallType::Intrinsic);
+    };
+    std::vector<spe::SpeCallDecl> lowered_calls = calls;
+    lowered_calls[0].call                       = mk_call("epilogue_init", {}, {});
+    lowered_calls[1].call                       = mk_call("bias_stage", {}, { bias_pad });
+    lowered_calls[2].call                       = mk_call("spe_pack", { var_in }, { t_pack });
+    lowered_calls[3].call                       = mk_call("weight_copy", {}, { t_weight });
+    lowered_calls[4].call                   = mk_call("compute", { t_pack, t_weight, bias_pad, c0, c1 }, { var_out });
+    const ir::stmt::BlockRef       mid_body = spe::ApplyLoopSchedule(lowered_calls, axes, spe::LoopScheduleDecision{});
+    std::vector<ir::stmt::StmtRef> dispatch_stmts;
+    dispatch_stmts.push_back(ir::stmt::Evaluate(mk_call("prod_op", {}, { var_in })));
+    for (const auto & stmt : mid_body->stmts()) {
+        dispatch_stmts.push_back(stmt);
+    }
+    dispatch_stmts.push_back(ir::stmt::Evaluate(mk_call("cons_op", { var_out }, {})));
+    const ir::stmt::IfThenElse tile_guard(ir::Expr(true), ir::stmt::BlockRef(dispatch_stmts),
+                                          ir::stmt::BlockRef(std::vector<ir::stmt::StmtRef>{}));
+    const ir::stmt::For        tile_loop(ir::Var("tile_inner"), ir::Expr(0), ir::Expr(2), ir::ForType::Serial,
+                                         ir::DeviceAPI::Host, ir::stmt::BlockRef({ tile_guard }));
+    const ir::stmt::BlockRef   full_body({
+        ir::stmt::Evaluate(mk_call("prep_0", {}, { c0 })),
+        ir::stmt::Evaluate(mk_call("prep_1", {}, { c1 })),
+        tile_loop,
+    });
+    const auto                 lowered_plan = ::cinn::optim::ComputeSpmdScratchLayout(
+        { c0->buffer, c1->buffer, var_in->buffer, var_out->buffer, bias_pad->buffer, t_pack->buffer, t_weight->buffer },
+        full_body);
+    EXPECT_EQ(multi_phase_peak, lowered_plan.peak_bytes)
+        << "multi-phase EvaluateUnifiedFootprint must match ApplyLoopSchedule + ComputeSpmdScratchLayout exactly";
+
+    // Contrast with legacy single-epoch modeling: var_in and var_out falsely
+    // overlap with weight_tcm at the middle op, inflating the single-epoch peak.
+    const std::vector<std::vector<int64_t>> single_epoch_b = {
+        {},
+        { 256, 101376, 95232 },
+        {}
+    };
+    const std::vector<int64_t> lumped_a = { 0, 192, 0 };
+    const int64_t              single_epoch_peak =
+        framework::EvaluateUnifiedFootprint(ops, plans, single_epoch_b, 393216, nullptr, 0, &lumped_a);
+    EXPECT_GT(single_epoch_peak, lowered_plan.peak_bytes);
+}
+
 // Keep real source operations from the shared graph builder, but construct
 // the actual lowered writes separately from the metadata being checked.
 class TileCompilerKernelWriteTest : public ::testing::Test {
@@ -5670,6 +5876,119 @@ TEST_F(TileCompilerKernelWriteTest, EveryOperationRequiresItsOwnLoop) {
     } catch (const std::exception & error) {
         EXPECT_NE(std::string(error.what()).find("missing operation tile loop"), std::string::npos) << error.what();
     }
+}
+
+TEST(SpeIm2colScheduleTest, Pointwise1x1MaterializesWhenPrepareCapacityIsZero) {
+    namespace spe = ::cinn::hlir::spe;
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Builder builder(ctx, program.block());
+    const auto     arg = [&](::spacemit::core::SpineDims shape, ::pir::Type dtype) {
+        return program.block()->AddArg(::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(shape)));
+    };
+    const auto i8  = ::pir::Int8Type::get(ctx);
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    const auto i32 = ::pir::Int32Type::get(ctx);
+    // Stage-3 ResNet-50 1x1 s1 conv1 shape: [1, 14, 14, 1024] -> [1, 14, 14, 256],
+    // OC-tiled across 4 workers (nominal OC tile = 64).
+    auto       op  = builder.Build<::paddle::dialect::Conv2dIm2colMmt4dOp>(
+        arg({ 1, 14, 14, 1024 }, i8), arg({ 8, 64, 32, 16 }, i8), arg({ 256 }, f32), ::pir::Value{}, ::pir::Value{},
+        ::pir::Value{}, std::vector<int64_t>{ 1, 14, 14, 256 }, 16, 32, 16, 140, "NHWC", std::vector<int64_t>{ 1, 1 },
+        std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 1, 1 }, 1, false,
+        arg({ 256 }, f32), arg({ 8, 32 }, i32), arg({ 1 }, i8), "int8");
+
+    framework::OperationTilePlan plan;
+    plan.source_op    = op.operation();
+    plan.output_shape = { 1, 14, 14, 256 };
+    plan.tile_axes    = {
+        { 3, 256, 64, 4 }
+    };
+    plan.tile_count    = 4;
+    plan.parallel_grid = 4;
+
+    // prepare_capacity == 0 disables whole-weight preparation (typical for
+    // OC-split tiles), yet 2D full-window materialization must still be offered
+    // so SolveLoopScheduleCandidates arbitrates it against operation_budget.
+    const auto declared = framework::DeclareLoopSchedule(*op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    ASSERT_EQ(declared->problem.axes.size(), 4U);
+    ASSERT_EQ(declared->alternatives.size(), 1U);
+    EXPECT_EQ(declared->alternatives.front().axes.size(), 2U);
+
+    std::vector<spe::LoopScheduleProblem> problems{ declared->problem, declared->alternatives.front() };
+    // Full 384 KB budget fits temp_pack (13*64*16*16 = 212992 B) + weight (65536 B) = 278528 B.
+    const auto                            full_sel = spe::SolveLoopScheduleCandidates(problems, 393216);
+    ASSERT_TRUE(full_sel.result.solved);
+    EXPECT_EQ(full_sel.problem_index, 1U) << "2D materialized schedule should win when it fits operation_budget";
+
+    // Tighter budget (128 KB) cannot fit 2D temp_pack, so solver falls back cleanly to 4-axis.
+    const auto tight_sel = spe::SolveLoopScheduleCandidates(problems, 131072);
+    ASSERT_TRUE(tight_sel.result.solved);
+    EXPECT_EQ(tight_sel.problem_index, 0U) << "4-axis schedule must win when 2D exceeds operation_budget";
+}
+
+TEST(SpeIm2colScheduleTest, Pointwise1x1WTiledRejects2DMaterialization) {
+    namespace spe = ::cinn::hlir::spe;
+    using ::cinn::ir::Expr;
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Builder builder(ctx, program.block());
+    const auto     arg = [&](::spacemit::core::SpineDims shape, ::pir::Type dtype) {
+        return program.block()->AddArg(::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(shape)));
+    };
+    const auto i8  = ::pir::Int8Type::get(ctx);
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    const auto i32 = ::pir::Int32Type::get(ctx);
+    auto       op  = builder.Build<::paddle::dialect::Conv2dIm2colMmt4dOp>(
+        arg({ 1, 14, 14, 256 }, i8), arg({ 4, 16, 32, 16 }, i8), arg({ 128 }, f32), ::pir::Value{}, ::pir::Value{},
+        ::pir::Value{}, std::vector<int64_t>{ 1, 14, 14, 128 }, 16, 32, 16, 140, "NHWC", std::vector<int64_t>{ 1, 1 },
+        std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 1, 1 }, 1, false,
+        arg({ 128 }, f32), arg({ 4, 32 }, i32), arg({ 1 }, i8), "int8");
+
+    // W-tiled multi-row window (W=7 < in_w=14, H=14 > 1): rows are not contiguous in NHWC.
+    framework::OperationTilePlan plan;
+    plan.source_op    = op.operation();
+    plan.output_shape = { 1, 14, 14, 128 };
+    plan.tile_axes    = {
+        { 2, 14, 7, 2 }
+    };
+    plan.tile_count    = 2;
+    plan.parallel_grid = 2;
+
+    const auto declared = framework::DeclareLoopSchedule(*op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared->problem.axes.size(), 4U);
+    EXPECT_TRUE(declared->alternatives.empty()) << "W-tiled multi-row 1x1 s1 must not expose 2D materialized candidate";
+
+    const std::vector<Expr>    ext{ Expr(int64_t{ 1 }), Expr(int64_t{ 14 }), Expr(int64_t{ 7 }), Expr(int64_t{ 128 }) };
+    const std::vector<int64_t> nom{ 1, 14, 7, 128 };
+    EXPECT_ANY_THROW(spe::DeclareConv2dIm2colMmt4dSchedule(op, 256, ext, nom, 1, 393216, 0, false, false, true));
+}
+
+TEST(SpeDirectConvScheduleTest, MaterializedAlternativesAvailableWhenPrepareCapacityIsZero) {
+    namespace spe = ::cinn::hlir::spe;
+    DirectScheduleFixture        fixture(64, 128, /*quantized=*/true);
+    framework::OperationTilePlan plan;
+    plan.source_op     = fixture.op.operation();
+    plan.output_shape  = { 1, 7, 35, 128 };
+    plan.tile_count    = 1;
+    plan.parallel_grid = 1;
+
+    const auto declared =
+        framework::DeclareLoopSchedule(*fixture.op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared->problem.axes.size(), 4U);
+    // Expect 4-axis(staged) as primary, plus 2D(staged), 4-axis(ddr), 2D(ddr) as alternatives.
+    ASSERT_EQ(declared->alternatives.size(), 3U);
+    std::size_t count_2d = 0;
+    for (const auto & alt : declared->alternatives) {
+        if (alt.axes.size() == 2U) {
+            ++count_2d;
+        }
+    }
+    EXPECT_EQ(count_2d, 2U);
 }
 
 }  // namespace

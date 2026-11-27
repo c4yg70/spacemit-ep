@@ -150,22 +150,32 @@ staging + 计算。问题轴只剩 `[n, ocb]`（无 `oh/wi`），mmt4d 的 `m` �
 - `conv2d_direct`：整窗 pack 成输入行 slab `[packed_h, mc, kc, mb, kb]`
   （`packed_h = kh + (H_win−1)·sh`，`mc = ceil(W_win/mr) − 1 + mc_window`）。
 
-### 5.1 容量：求和视图（唯一合法共享视图）
+### 5.1 容量：求和视图与候选仲裁（唯一合法共享视图）
 
 per-op level-B 模型把一个 op 的**所有** buffer 放在同一 op 点上，无法表达 op 内部的相位
-生命周期。因此物化 gate 与 footprints 必须把全部相位 buffer **求和**定价：im2col 暂存 +
+生命周期。因此物化 footprints 必须把全部相位 buffer **求和**定价：im2col 暂存 +
 packed A + 一个 weight N-block（+ bias pad），weight_prepared 时再加 staged-constant 集
-（prepared weight 与两个相位共存）。物理 layout 的真实峰值更低（im2col 在 weight staging
-诞生前已死），但求和是其上界——省略暂存曾让搜索接受物理 layout 溢出的组（resnet mid s2
-f16：prepared weight 262144 + im2col 100352 + pack 106496 = 471040 > 393216）。空窗 veto
-（W-halo 等）不能漏进求和 gate：零和恒 fits，会盖出空 2D 决策。
+（prepared weight 与两个相位共存，由 Level A 扣除）。物理 layout 的真实峰值更低（im2col
+在 weight staging 诞生前已死），但求和是其上界——省略暂存曾让搜索接受物理 layout 溢出的组
+（resnet mid s2 f16：prepared weight 262144 + im2col 100352 + pack 106496 = 471040 > 393216）。
+空窗 veto（W-halo、W 切分等）不能漏进求和 gate：零和恒 fits，会盖出空 2D 决策。
+
+在图搜索侧（`DeclareLoopSchedule`），`prepare_capacity` **只**决定整权重准备开关
+`weight_prepared`（与 `DerivePreparePlan` 保持单一真源），而不再充当 2D 物化的容量门：
+当 2D 物化在几何上合法时，`DeclareLoopSchedule` 以四轴问题为主候选（最小回退占用），并将
+2D 物化问题作为预算无关的 `alternatives` 一并交给 `SolveLoopScheduleCandidates` 按实际
+`operation_budget`（`tcm - Level A - Level C`）仲裁。这样可以避免在 `prepare_capacity == 0`
+（例如 OC 切分 tile）或部分 prepare 阈值下误杀 2D 物化，同时在 Level C 占用收紧预算时安全
+回退到四轴形态。无外部决策的独立 lowering 仍走 declarer 自身基于 `ctx.TcmCapacity()` 的求和门。
 
 ### 5.2 halo 与 W 窗约束
 
 2D 问题无 `oh/wi` 轴，`WidenLoopScheduleForOutputHalo` 触碰不到它——consumer halo 经
 `DeclareLoopSchedule` 直达 declarer，gate/footprints 按 `nominal ⊕ halo` 定价。`1x1 s1`
-的平面 pack 还要求 W 窗是**一条完整图像行**（W 不被切分/halo）：W 被切时有效列不连续，
-保持四轴（im2col gather 与 direct pack 按轴越界检查，无此约束）。
+的平面 pack 还要求 W 窗是**一条完整图像行**：当展开多行（`oh_nominal + halo_h > 1`）时必须
+同时满足 `halo_w == 0` 且 `ow_nominal == in_w`（W 未被切分），由 declarer 与
+`DeclareLoopSchedule` 共同强制；W 被切或带 W-halo 时有效列不连续，保持四轴（im2col gather
+与 direct pack 按轴越界检查，无此约束）。
 
 ### 5.3 回放：stamped decision 双向钉死形态
 

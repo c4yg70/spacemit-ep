@@ -122,13 +122,14 @@ for tile_strategy in canonical_tile_strategies:
   A 使用真实 packed/padded resident bytes（含 bias、常量及各 op 的实际副本），不是原始权重大小。
   computed residents 和 prepare workspace 始终参加完整布局。
 - 最终 `GroupPlan` 冻结 residency、budget、loop decision，后续只 replay。
-- 容量循环得到每个 plan 的 prepared resident bytes 后，同一份事实同时用于
-  `prepared_A` 求和与 `EvaluateUnifiedFootprint` 的 level A。可选的
-  `prepared_bytes_by_plan` 按 `plans` 排列；未 prepare 为 0，已 prepare 为 candidates
-  的 `resident_bytes` 之和，长度与非负性由 evaluator 校验。A/B 数组均按对应
-  plan 的实际位置读取，`plans` 可与这两份数组同步重排，而 `ops` 仍保留执行顺序；
-  同一个 `source_op` 的重复 plan 显式拒绝。未提供时仍按
-  `prepare_capacity` 解析原有 prepare 规则。此复用不改变阈值、费用或 first-fit 模拟。
+- 容量循环得到每个 plan 的 prepared candidate `resident_bytes` 列表后，同一份事实同时用于
+  `prepared_A` 64 字节按 buffer 对齐求和与 `EvaluateUnifiedFootprint` 的 per-tensor level A。
+  可选的 `prepared_buffers_by_plan` 按 `plans` 排列；未 prepare 为空，已 prepare 为各 candidate
+  的 `resident_bytes`（每个 prepared tensor 一条 `[0, last_epoch]` 区间，与物化侧按 tensor 64B
+  对齐和布局一致），长度与非负性由 evaluator 校验；兼容重载仍保留标量 `prepared_bytes_by_plan`。
+  A/B 数组均按对应 plan 的实际位置读取，`plans` 可与这两份数组同步重排，而 `ops` 仍保留执行顺序；
+  同一个 `source_op` 的重复 plan 显式拒绝。未提供时仍按 `prepare_capacity` 解析原有 prepare 规则，
+  并在 `SpmdTempBufferCalibrationCache` 中同步保留 per-tensor `constant_buffers`。
 - `RunGroupCluster` 还在本次搜索内按 immutable op identity 与完整 nominal output shape
   缓存 `GetBudget`，这正是该接口消费的全部输入。缓存不跨运行，不包含求解结果，且不替代
   prepare、halo、feature source 或 schedule cache 各自的完整键。
@@ -171,15 +172,26 @@ preferences remain independent of the computed-attention cache size.
 
 `SpmdAllocTempBuffersPass` 按真实 lowering IR 的访问生命周期分配临时 buffer。
 `ComputeSpmdScratchLayout` 构造每个 buffer 的闭区间 `[first write, last read/write]`，
-再调用 `SimulateSpmdAllocation`，按 bytes 降序、birth/death/name 全序分配，采用 64 字节对齐。
-不同时存活的 buffer 可以共享字节偏移。alloc pass 对实际分配前 IR 只计算一次 layout，
+再调用 `SimulateSpmdAllocation`（64 字节对齐，不同时存活的 buffer 共享字节偏移）。
+`SimulateSpmdAllocation` / `SimulateBufferAllocation` 采用两条确定性系统规则避免碎片与口径漂移：
+1. **全局冲突驻留优先（universal-conflict first）**：任何正字节区间若与所有正字节区间均存在
+   冲突（`birth <= min_death && death >= max_birth`，如跨整个 dispatch 存活的 prepared 常量），
+   不可能与任何其他 buffer 共享偏移；将其优先连续放置于 arena 基址 `[0, sum)`，可证明不劣于
+   任意合法布局，并杜绝中小常量落入 arena 中部形成不可移动的“常量墙”割裂瞬态空洞（同时使
+   逐 tensor 常量布局与连续基址完全等价）。
+2. **两序确定性选择（largest-first + bottleneck-pressure-first）**：第一序按「全局冲突优先、
+   bytes 降序、birth/death/name 全序」做精确 first-fit；若已达到精确同时存活下界
+   （`global_max_live`）则直接返回。否则按各 `birth` epoch 的同时存活总字节计算每个区间的
+   峰值压力（`peak_pressure`），以「全局冲突优先、peak_pressure 降序、再按第一序」做第二序
+   first-fit，仅当第二序严格降低 `peak_bytes` 时采纳（平局保持第一序），消除单靠 bytes 降序
+   的贪心非单调碎片。
+
+alloc pass 对实际分配前 IR 只计算一次 layout，
 用其 offsets 分配 buffer，并通过可选的 `std::size_t* peak_bytes` 返回同一结果的 peak；
 driver 直接写入 `local_scratch_bytes`，不再另算布局。该输出由调用方持有，必须在对应
 同步 `Run` 期间保持有效；无临时 buffer 时输出 0，非空时在分配完成、清空 `temp_bufs`
 后写回。pass manager 原有的 Expr/Stmt 转换顺序保持不变，因此最终 admission 的 peak
 与物理偏移来自同一个实际分配结果；region 仍取各 group peak 的最大值。
-搜索侧仍使用 op/dataflow 与 prepare/tile 阶段估计；共享模拟器不表示任意 IR 的静态区间与
-实际语句区间都相同，需通过代表模型对照。区间细化也不保证 largest-first arena 单调变小。
 
 实际 lifetime 提取遵循以下规则（`spmd_alloc_temp_buffers_pass.cc`）：
 
@@ -202,21 +214,23 @@ driver 直接写入 `local_scratch_bytes`，不再另算布局。该输出由调
 
 同时三条预算口径与物化对齐（`spmd_temp_buffer_analysis.cc` / `spmd_temp_buffer_interface.cc`）：
 
-- **level A 只对 staged 路径计价**：RVV mmt4d（`perm_inner == true`，f32 路径）直接从 DDR 读 packed rhs，
-  weight 零驻留——level A 为空。若按整体（或 per-block 回退）计价，大 K conv（如 512 通道 3x3，
-  单个 ocb 块 ≈ 576KB）在任何策略下都超 384KB，单算子组直接 `does not fit`（resnet50 f32 曾因此挂掉）。
+- **level A 只对 staged 路径计价，且按 per-tensor 区间建模**：RVV mmt4d（`perm_inner == true`，f32 路径）直接从 DDR 读 packed rhs，
+  weight 零驻留——level A 为空。prepared 路径按每个 prepared candidate 发射一条独立区间
+  （`const_<i>_<b>`，跨 `[0, last_epoch]`），而非合并为单一 `const_buffer`，与物化侧逐 tensor
+  64B 对齐和放置口径一致。
 - **level C 按物化形状计价**：每个 in-group 值的 bytes = producer 的 nominal tile ⊕ halo
   （Phase C 重定型 PIR 结果、lowering 实际分配的就是这个形状）。halo 是**传递性**的——
   stride-2 pool 的输出经 1x1 conv 被 3x3 conv halo 读，pool 输出自身也要加宽；
   「消费者传播窗口的并集」模型漏掉这条反向传播，会把搜索放进物理布局随后拒绝的组。
-- **level B 按每 buffer 计价**：搜索分数侧把 per-op 的 level B 打包成**一个**区间喂给
-  `SimulateSpmdAllocation`，而物理 alloc pass 看到的是每 tensor 一个区间（同一 op 的
-  `_temp_im2col` 与 `_temp_pack` 同时存活，是两个独立分配）。打包视图能把 147KB 塞进某个
-  229KB 的空槽，拆开的物理视图塞不进——分数非保守，搜索放进 dispatch 时才拒绝的组
-  （resnet50 f32 曾以 `446464 > 393216` 在 dispatch 挂掉）。修复：`EvaluateScratchFootprintByBuffer`
-  按 declared scratch buffer 拆出字节数，`EvaluateUnifiedFootprint` 为每个 buffer 发一条
-  [i, i] 区间，保持与物理布局相同的每 tensor 字节粒度；实际 IR 还可保留独立准备阶段
-  （`loop_schedule.cc` / `spmd_temp_buffer_analysis.cc`）。
+- **level B 按每 buffer、多阶段计价**：搜索分数侧通过 `EvaluateScratchPhases`（`loop_schedule.cc`）
+  依据与 `ApplyLoopSchedule` 相同的 `loop_deps.empty()` 规则，将 `outermost` preamble 调用映射为
+  独立顺序阶段（`0..P-1`）、将循环内调用合为一个保守阶段（`P`），同时导出 `input_last_phase`
+  （最后一个带 `tcm_tensor_reads` 的阶段，默认末阶段）和 `output_first_phase`（首个计算/写输出阶段）。
+  `EvaluateUnifiedFootprint` 按 op 的阶段序列构建 `op_base[i]`，将 level B buffer 置于
+  `[op_base[i] + birth_phase, op_base[i] + death_phase]`，将 level C 边置于
+  `[op_base[p] + output_first_phase[p], max(op_base[c] + use_phase)]`（operand 0 用 `input_last_phase`，
+  其余 operand 保守取末阶段），使搜索侧的 2D materialized conv 等多阶段算子与物理 `WalkOps` 拥有
+  相同的每 tensor 字节粒度与阶段重叠图。
 
 后续批次又对齐了四条同构口径（effb1 f32 / irv2 t4 / 全 f16 链的根因）：
 
@@ -224,11 +238,9 @@ driver 直接写入 `local_scratch_bytes`，不再另算布局。该输出由调
   plan 向量、stamp 全部按「传入顺序」索引。多分支图（inception mixed 层）上两种顺序不同，
   某个值的 death 槽位随之漂移——irv2 t4 曾以「定价 355328 / 物化 393728」相差一个 38400B
   pack 槽。修复：score 入口先 `SortAndUniqueByProgramOrder` 一次（`spine_group_cluster_pass.cc`）。
-- **实际布局保留声明的阶段关系**：较早版本曾把 preamble 合入后续 op，以接近搜索的 op
-  粒度；当前实现已经以独立语句阶段替代该规则，保留 materialized conv 的准备/计算分离。
-  条件合并不能再丢失这些顺序关系，计算 For 则保持保守整体阶段。搜索估值与实际分配需比较
-  per-buffer 字节、依赖与阶段，不依赖语句数相同。两个调用端都使用确定性的
-  `SimulateSpmdAllocation`；其当前比较器为 bytes 降序、birth/death/name 全序。
+- **实际布局与搜索共享同一阶段语义与模拟器**：`SpmdAllocTempBuffersPass` 保留独立 preamble
+  语句阶段与保守计算 For 阶段；搜索侧通过 `EvaluateScratchPhases` 导出等价阶段图，两者共享
+  同一确定性 `SimulateSpmdAllocation`（全局冲突驻留优先 + 两序放置）。
 - **无 declarer 的 op 由静态 GetBudget 兜底，且该预算必须真实**：`se_module` 曾注册为
   identity（level B = 0），而 `DeclareLoopSchedule` 没有 se_module 分支——搜索对其 scratch
   分文不计（effb1 f32 单 op 组 622400 > 393216 直接在 dispatch 爆）。修复分两半：
