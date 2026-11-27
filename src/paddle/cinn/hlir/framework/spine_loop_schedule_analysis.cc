@@ -185,29 +185,62 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
     }
     if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
         const auto in_shape = ValueShape(op.operand_source(0));
-        const int  c_axis   = spe::LayoutAxes::From(conv.data_format()).c;
+        const auto ax       = spe::LayoutAxes::From(conv.data_format());
+        const int  c_axis   = ax.c;
         if (in_shape.size() <= static_cast<std::size_t>(c_axis)) {
             return std::nullopt;
         }
         // Two-step declare: the first call derives the whole-weight capacity
-        // rule; when it (and stage_rhs) says the weight is whole-staged, the
-        // search's problem is re-declared with weight_prepared so the solved
-        // facts carry no weight copy / footprint. The SAME rule runs in
-        // DerivePreparePlan for the execution side — one definition.
-        const int64_t staged = StagedConstantBytes(op, plan);
+        // rule under `prepare_capacity`; when it (and stage_rhs) says the
+        // weight is whole-staged, the search's problem is re-declared with
+        // weight_prepared so the solved facts carry no weight copy / footprint.
+        // The SAME rule runs in DerivePreparePlan for the execution side — one
+        // definition.
+        //
+        // Expose BOTH the four-axis problem (primary, minimal fallback
+        // footprint) and, when structurally legal, the 2D full-window
+        // materialized problem as budget-independent candidates. That lets
+        // SolveLoopScheduleCandidates arbitrate 2D materialization against the
+        // actual `operation_budget` instead of gating it on `prepare_capacity`
+        // (which is 0 whenever whole-weight preparation is disabled, e.g. on
+        // OC-split tiles or partial prepare thresholds).
+        const int64_t staged         = StagedConstantBytes(op, plan);
         const bool    feature_in_tcm = feature_source == spe::FeatureSource::kTcmScratch;
-        const int64_t group_ic = in_shape[c_axis] / ReadOperationConvGroup(op);
+        const int64_t group_ic       = in_shape[c_axis] / ReadOperationConvGroup(op);
         auto          decl           = spe::DeclareConv2dIm2colMmt4dSchedule(
             conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
-            /*weight_prepared=*/false, feature_in_tcm, std::nullopt, output_halo_before, output_halo_after);
+            /*weight_prepared=*/false, feature_in_tcm, /*a_materialized_replay=*/false, output_halo_before,
+            output_halo_after);
         bool prepared = false;
         if (decl.stage_rhs && decl.weight_full_fits) {
             decl = spe::DeclareConv2dIm2colMmt4dSchedule(
                 conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
-                /*weight_prepared=*/true, feature_in_tcm, std::nullopt, output_halo_before, output_halo_after);
+                /*weight_prepared=*/true, feature_in_tcm, /*a_materialized_replay=*/false, output_halo_before,
+                output_halo_after);
             prepared = true;
         }
-        DeclaredSchedule result{ decl.problem, {} };
+        DeclaredSchedule result{ std::move(decl.problem), {} };
+        const int64_t    halo_h =
+            (output_halo_before && output_halo_after && static_cast<std::size_t>(ax.h) < output_halo_before->size())
+                ? (*output_halo_before)[ax.h] + (*output_halo_after)[ax.h]
+                : 0;
+        const int64_t    halo_w =
+            (output_halo_before && output_halo_after && static_cast<std::size_t>(ax.w) < output_halo_before->size())
+                ? (*output_halo_before)[ax.w] + (*output_halo_after)[ax.w]
+                : 0;
+        const bool can_materialize =
+            nominal_extent[ax.n] == 1 &&
+            (!decl.is_1x1_s1 ||
+             (halo_w == 0 &&
+              (nominal_extent[ax.h] + halo_h == 1 ||
+               (static_cast<std::size_t>(ax.w) < in_shape.size() && nominal_extent[ax.w] == in_shape[ax.w]))));
+        if (can_materialize) {
+            result.alternatives.push_back(spe::DeclareConv2dIm2colMmt4dSchedule(
+                                              conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity,
+                                              staged, prepared, feature_in_tcm, /*a_materialized_replay=*/true,
+                                              output_halo_before, output_halo_after)
+                                              .problem);
+        }
         result.scheduled_read_operands = { 0 };
         if (prepared) {
             result.setup_tcm_write_bytes = staged;
@@ -255,34 +288,51 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
     }
     if (const auto direct = op.dyn_cast<::paddle::dialect::Conv2dDirectOp>()) {
         const auto in_shape = ValueShape(op.operand_source(0));
-        const int  c_axis   = spe::LayoutAxes::From(direct.data_format()).c;
+        const auto ax       = spe::LayoutAxes::From(direct.data_format());
+        const int  c_axis   = ax.c;
         if (in_shape.size() <= static_cast<std::size_t>(c_axis)) {
             return std::nullopt;
         }
-        const int64_t staged = StagedConstantBytes(op, plan);
-        const int64_t group_ic = in_shape[c_axis] / ReadOperationConvGroup(op);
-        auto          decl   = spe::DeclareConv2dDirectSchedule(
+        const int64_t staged         = StagedConstantBytes(op, plan);
+        const bool    feature_in_tcm = feature_source == spe::FeatureSource::kTcmScratch;
+        const int64_t group_ic       = in_shape[c_axis] / ReadOperationConvGroup(op);
+        auto          decl           = spe::DeclareConv2dDirectSchedule(
             direct, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
-            /*weight_prepared=*/false, std::nullopt, output_halo_before, output_halo_after, /*allow_compact_rows=*/true,
-            feature_source == spe::FeatureSource::kTcmScratch);
+            /*weight_prepared=*/false, /*a_materialized_replay=*/false, output_halo_before, output_halo_after,
+            /*allow_compact_rows=*/true, feature_in_tcm);
         bool prepared = false;
         if (decl.weight_full_fits) {
             decl = spe::DeclareConv2dDirectSchedule(
                 direct, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
-                /*weight_prepared=*/true, std::nullopt, output_halo_before, output_halo_after,
-                /*allow_compact_rows=*/true, feature_source == spe::FeatureSource::kTcmScratch);
+                /*weight_prepared=*/true, /*a_materialized_replay=*/false, output_halo_before, output_halo_after,
+                /*allow_compact_rows=*/true, feature_in_tcm);
             prepared = true;
         }
-        DeclaredSchedule result{ decl.problem, {} };
+        DeclaredSchedule result{ std::move(decl.problem), {} };
+        const bool       can_materialize = nominal_extent[ax.n] == 1 && decl.mr > 0;
+        if (can_materialize) {
+            result.alternatives.push_back(spe::DeclareConv2dDirectSchedule(
+                                              direct, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity,
+                                              staged, prepared, /*a_materialized_replay=*/true, output_halo_before,
+                                              output_halo_after, /*allow_compact_rows=*/true, feature_in_tcm)
+                                              .problem);
+        }
         result.scheduled_read_operands = { 0 };
         if (prepared) {
             result.setup_tcm_write_bytes = staged;
         } else {
             result.alternatives.push_back(spe::DeclareConv2dDirectSchedule(
                 direct, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
-                /*weight_prepared=*/false, std::nullopt, output_halo_before, output_halo_after,
-                /*allow_compact_rows=*/true, feature_source == spe::FeatureSource::kTcmScratch,
+                /*weight_prepared=*/false, /*a_materialized_replay=*/false, output_halo_before, output_halo_after,
+                /*allow_compact_rows=*/true, feature_in_tcm,
                 /*stage_rhs=*/false).problem);
+            if (can_materialize) {
+                result.alternatives.push_back(spe::DeclareConv2dDirectSchedule(
+                    direct, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
+                    /*weight_prepared=*/false, /*a_materialized_replay=*/true, output_halo_before, output_halo_after,
+                    /*allow_compact_rows=*/true, feature_in_tcm,
+                    /*stage_rhs=*/false).problem);
+            }
             result.scheduled_read_operands.push_back(1);
             result.scheduled_read_operands.push_back(2);
             if (op.HasAttribute("precision") && op.attribute("precision").dyn_cast<::pir::StrAttribute>().AsString() == "int8") {

@@ -573,7 +573,7 @@ void RunGroupCluster(::pir::Program *                      program,
             int64_t min_budget{ 0 };
             bool declared{ false };
             cinn::hlir::spe::SolvedSchedule result;
-            std::vector<int64_t> level_b;
+            cinn::hlir::spe::ScheduledOpPhases scratch_phases;
             int64_t setup_tcm_write_bytes{ 0 };
             std::vector<std::size_t> scheduled_read_operands;
             std::optional<cinn::hlir::spe::ScheduledOpPlan> feature_plan;
@@ -946,10 +946,11 @@ void RunGroupCluster(::pir::Program *                      program,
                 }
                 for (const auto & [prepare_capacity, local_budgets] : budget_strategies) {
                     cinn::hlir::framework::GroupCostFacts facts;
-                    facts.active_workers   = active_workers;
-                    int64_t prepared_total = 0;
-                    std::vector<int64_t> prepared_bytes_by_plan;
-                    prepared_bytes_by_plan.reserve(plans.size());
+                    facts.active_workers           = active_workers;
+                    int64_t prepared_total         = 0;
+                    int64_t prepared_aligned_total = 0;
+                    std::vector<std::vector<int64_t>> prepared_buffers_by_plan;
+                    prepared_buffers_by_plan.reserve(plans.size());
                     // Whether every op that COULD stage its constants at full
                     // capacity has them staged at THIS capacity.
                     bool all_preparable_prepared = true;
@@ -960,24 +961,29 @@ void RunGroupCluster(::pir::Program *                      program,
                         facts.setup_tcm_read_bytes += prep.tcm_read_bytes;
                         facts.setup_tcm_write_bytes += prep.tcm_write_bytes;
                         facts.setup_compute_ops += prep.compute_ops;
-                        const auto & prepared = prepare_threshold(plan);
-                        int64_t      prepared_bytes = 0;
+                        const auto &         prepared = prepare_threshold(plan);
+                        std::vector<int64_t> prepared_buffers;
                         if (prepared.plan.prepared && prepare_capacity >= prepared.min_capacity) {
+                            prepared_buffers.reserve(prepared.plan.candidates.size());
                             for (const auto & operand : prepared.plan.candidates) {
-                                // Level-A occupancy: the prepared buffers' resident
-                                // bytes (a misaligned-OC bias is padded).
-                                prepared_bytes += operand.resident_bytes;
+                                // Level-A occupancy: per-candidate prepared resident
+                                // buffers (matching lowering's 64B per-buffer alignment).
+                                if (operand.resident_bytes > 0) {
+                                    prepared_buffers.push_back(operand.resident_bytes);
+                                    prepared_total += operand.resident_bytes;
+                                    prepared_aligned_total += ((operand.resident_bytes + 63) / 64) * 64;
+                                }
                             }
                         } else if (preparable_ops.count(plan.source_op) != 0) {
                             all_preparable_prepared = false;
                         }
-                        prepared_total += prepared_bytes;
-                        prepared_bytes_by_plan.push_back(prepared_bytes);
+                        prepared_buffers_by_plan.push_back(std::move(prepared_buffers));
                     }
                     // Level A and C cannot shrink in the inner loop solver. Reject
                     // this residency strategy before constructing/solving level B;
                     // keep searching other tiles, prepare sets and larger groups.
-                    const int64_t resident_bytes = prepared_total + computed_resident_total + analysis.intermediate_peak;
+                    const int64_t resident_bytes =
+                        prepared_aligned_total + computed_resident_total + analysis.intermediate_peak;
                     if (resident_bytes > tcm_buffer_size) {
                         ++capacity_rejections;
                         continue;
@@ -991,7 +997,7 @@ void RunGroupCluster(::pir::Program *                      program,
                         PADDLE_ENFORCE_LE(live, analysis.intermediate_peak,
                                           ::common::errors::InvalidArgument("live intermediate bytes exceed their peak"));
                         const int64_t budget = local_budgets ?
-                            tcm_buffer_size - prepared_total - computed_resident_total - live : schedule_budget;
+                            tcm_buffer_size - prepared_aligned_total - computed_resident_total - live : schedule_budget;
                         operation_schedule_budgets.emplace(candidate[i], budget);
                     }
                     int64_t schedule_ddr_read_bytes_per_tile       = 0;
@@ -1002,17 +1008,12 @@ void RunGroupCluster(::pir::Program *                      program,
                     int64_t setup_tcm_write_bytes_per_worker       = 0;
                     std::unordered_map<const Operation *, std::unordered_set<std::size_t>> scheduled_read_operands;
                     std::unordered_set<const Operation *>                                  modeled_compute_ops;
-                    // Per-plan level-B bytes under the SOLVED macro step (the static
-                    // budget for undeclarable families) — ONE ENTRY PER DECLARED
-                    // SCRATCH BUFFER, the same per-tensor granularity the alloc pass's
-                    // physical layout lays out. Feeding the unified (lifetime-reuse)
-                    // footprint below keeps the score's budget view and the alloc
-                    // pass's physical layout on one simulator AND one granularity: a
-                    // bundled per-op interval fits inside one large free slot, while
-                    // the same bytes as same-time per-tensor intervals cannot share
-                    // it — bundling used to make the score non-conservative.
-                    std::vector<std::vector<int64_t>>                                      solved_level_b;
-                    solved_level_b.reserve(plans.size());
+                    // Per-plan rule-derived multi-phase scratch structure under
+                    // the SOLVED macro step (a 1-phase entry for undeclarable
+                    // families), matching lowering's per-tensor and preamble-vs-
+                    // loop epoch granularity.
+                    std::vector<cinn::hlir::spe::ScheduledOpPhases>                        solved_scratch_phases;
+                    solved_scratch_phases.reserve(plans.size());
                     // The per-op decisions this strategy converged on — carried to the
                     // materialization so the lowering replays them (§2.1: the decision
                     // source is the search; a re-solve under a drifted budget is what
@@ -1094,7 +1095,9 @@ void RunGroupCluster(::pir::Program *                      program,
                             if (!declared) {
                                 // Declaration absence is budget-independent. Keep
                                 // the explicit static fallback without rebuilding it.
-                                cached.level_b = { budget.temp_buffer_size };
+                                if (budget.temp_buffer_size > 0) {
+                                    cached.scratch_phases.buffers.push_back({ budget.temp_buffer_size, 0, 0 });
+                                }
                                 cache_budget = std::numeric_limits<int64_t>::max();
                             } else {
                                 cached.declared = true;
@@ -1127,11 +1130,11 @@ void RunGroupCluster(::pir::Program *                      program,
                                          [](const cinn::hlir::spe::LoopAxis & ax) { return ax.var->name == "oh"; }))) {
                                     for (const auto & ax : problem.axes) decision.axis_order.push_back(ax.var);
                                 }
-                                int64_t prefix_bytes = 0;
-                                for (const auto & buffer : cinn::hlir::spe::EvaluateScratchFootprintByBuffer(problem, decision)) {
-                                    cached.level_b.push_back(buffer.second);
+                                cached.scratch_phases = cinn::hlir::spe::EvaluateScratchPhases(problem, decision);
+                                int64_t prefix_bytes  = 0;
+                                for (const auto & buf : cached.scratch_phases.buffers) {
                                     if (cached.result.solved) {
-                                        prefix_bytes += buffer.second;
+                                        prefix_bytes += buf.bytes;
                                         cached.min_budget = std::max(cached.min_budget, prefix_bytes);
                                     }
                                 }
@@ -1150,7 +1153,7 @@ void RunGroupCluster(::pir::Program *                      program,
                             ++schedule_cache_hits;
                         }
                         const auto & cached = schedule_it->second;
-                        solved_level_b.push_back(cached.level_b);
+                        solved_scratch_phases.push_back(cached.scratch_phases);
                         if (!cached.declared) continue;
                         const auto & scored = cached.result;
                         // Suppressing the ordinary operand read is legal only
@@ -1176,15 +1179,13 @@ void RunGroupCluster(::pir::Program *                      program,
                         if (cached.feature_plan) feature_plans.emplace(plan.source_op, *cached.feature_plan);
                     }
                     // Unified budget view (§4.2): one lifetime-reuse simulation over
-                    // level A + the SOLVED level B + level C — the same construction
-                    // AnalyzeTempBuffers and the alloc pass use, replacing the
-                    // no-reuse conservative sum that used to drift from the physical
-                    // layout. Level A is the same per-plan residency just used to
-                    // derive schedule headroom, so the simulator consumes that fact
-                    // without resolving the prepare policy a second time.
-                    const int64_t unified_total =
-                        cinn::hlir::framework::EvaluateUnifiedFootprint(candidate, plans, solved_level_b, tcm_buffer_size,
-                                                                        &halos, prepare_capacity, &prepared_bytes_by_plan);
+                    // per-tensor level A + multi-phase SOLVED level B + level C —
+                    // the same construction AnalyzeTempBuffers and the alloc pass
+                    // use, keeping search and lowering on one simulator, one
+                    // per-tensor granularity, and one multi-phase epoch model.
+                    const int64_t unified_total = cinn::hlir::framework::EvaluateUnifiedFootprint(
+                        candidate, plans, solved_scratch_phases, tcm_buffer_size, &halos, prepare_capacity,
+                        &prepared_buffers_by_plan);
                     // The fits predicate is NON-STRICT, matching the two checks this
                     // gate mirrors: the solver's own budget predicate (FitsInSharedMem,
                     // `total > size` fails) and the dispatch-time physical check

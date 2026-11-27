@@ -475,11 +475,22 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
             }
             // The pointwise (1x1 s1) materialized pack reads the window as
             // ONE flat [n*h*w, ic] matrix — sound only while the W window is
-            // a single image-contained row (halo_w == 0): a W-halo'd window's
-            // valid columns are not flat-contiguous. The im2col gather and
-            // the direct-conv pack bounds-check per axis and do not need this.
-            const bool w_window_flat = !is_1x1_s1 || halo_w == 0;
-            m_full       = w_window_flat ? (oh_nominal + halo_h) * (ow_nominal + halo_w) : 0;
+            // a single contiguous image row (halo_w == 0 and, whenever
+            // multiple H rows are flattened, W is untiled so row pitch equals
+            // ow_nominal * in_iw_stride). The im2col gather and the direct-conv
+            // pack bounds-check per axis and do not need this.
+            int64_t in_w = -1;
+            if (const auto in_val = conv.operation()->operand_source(0)) {
+                if (const auto in_tensor = in_val.type().dyn_cast<::pir::DenseTensorType>()) {
+                    if (static_cast<std::size_t>(ax.w) < static_cast<std::size_t>(in_tensor.dims().size())) {
+                        in_w = in_tensor.dims()[ax.w];
+                    }
+                }
+            }
+            const int64_t oh_widened = oh_nominal + halo_h;
+            const bool    w_window_flat =
+                !is_1x1_s1 || (halo_w == 0 && (oh_widened == 1 || (in_w > 0 && ow_nominal == in_w)));
+            m_full       = w_window_flat ? oh_widened * (ow_nominal + halo_w) : 0;
             // An empty window (the veto above, or a degenerate extent) must
             // NOT fall through to the sum gate below: a zero phase_sum always
             // fits, and an empty 2D problem would be stamped as a materialized
