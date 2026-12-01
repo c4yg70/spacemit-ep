@@ -6,6 +6,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
@@ -214,6 +215,20 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
         ValidateLayerNorm(types, op->attributes());
         SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        return true;
+    }
+
+    if (name == "pd_op.grid_sample") {
+        std::vector<::pir::Type> types;
+        for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
+        ValidateGridSample(types, op->attributes(), false);
+        const auto x = GetShape(ctx, op->operand_source(0));
+        const auto grid = GetShape(ctx, op->operand_source(1));
+        if (x.size() != 4 || grid.size() != 4) return false;
+        ctx->AddEqualCstr(x[0], grid[0]);
+        ctx->AddEqualCstr(grid[3], C(2));
+        const bool channels_last = StrAttr(op, "data_format", "NCHW") == "NHWC";
+        SetShape(ctx, op->result(0), ::common::GridSampleOutputShape(x, grid, channels_last));
         return true;
     }
 
@@ -781,7 +796,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     }
 
     // TODO(shape-infer): the following pd_op have no symbolic shape inference yet —
-    //   - grid_sample / gather_nd.
+    //   - gather_nd.
     //   - SpacemiT custom: window_partition / window_reverse.
     return false;
 }

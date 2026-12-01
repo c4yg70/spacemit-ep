@@ -13,6 +13,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
@@ -219,10 +220,11 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
                                            ::common::make_ddim(dims))};
     }
 
-    if (name == "pd_op.rotary_embedding") {
+    if (name == "pd_op.grid_sample" || name == "pd_op.rotary_embedding") {
         std::vector<::pir::Type> types;
         for (auto input : inputs) types.push_back(input ? input.type() : ::pir::Type{});
-        auto dims = ValidateRotaryEmbedding(types, attrs, false);
+        auto dims = name == "pd_op.grid_sample" ? ValidateGridSample(types, attrs, false) :
+                                                  ValidateRotaryEmbedding(types, attrs, false);
         return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
                                            ::common::make_ddim(dims))};
     }
@@ -542,7 +544,7 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
     // TODO(shape-infer): the following pd_op have no static InferMeta yet —
     //   - cast: needs the output dtype,
     //     which the frontend does not yet emit as a `dtype` attribute.
-    //   - grid_sample / gather_nd.
+    //   - gather_nd.
     //   - SpacemiT custom: window_partition / window_reverse.
     return {};
 }

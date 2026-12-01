@@ -2,7 +2,7 @@
 
 TileCompiler 在同一执行区域内支持普通 tile kernel 和独立 whole operator。
 后者由 `framework/operator_call.{h,cc}` 的 `OperatorCallSpec` 注册，当前有
-`pd_op.attention`、`pd_op.swin_attention`、`pd_op.rotary_embedding`、`pd_op.yolo_decode` 与 `pd_op.permute_expand_single_axis`。它不经过 `LowerOpMulti`
+`pd_op.attention`、`pd_op.swin_attention`、`pd_op.rotary_embedding`、`pd_op.grid_sample`、`pd_op.yolo_decode` 与 `pd_op.permute_expand_single_axis`。它不经过 `LowerOpMulti`
 或 SPE kernel selector；新增复杂算子时分别注册其 PIR 校验和 operator 实现，
 不能仅凭名字绕过存储及调用契约。
 
@@ -13,6 +13,24 @@ TileCompiler 在同一执行区域内支持普通 tile kernel 和独立 whole op
 所有取值保持同一份，分叉只发生在 Prepare 内部；`data_format` 的 NCW/NWC 就是这么传的。
 `ValidateOperatorCall` 校验这条字符串存在且形态正确，`ValidateWholeOperator` 仍按 PIR
 属性做编译期校验，两边都不允许手写 PIR 绕过。
+
+## GridSample
+
+`pd_op.grid_sample` shares its sampling implementation in
+`src/contrib_ops/grid_sample.cc` between Default and EPC. EPC passes two
+inputs and one output through `GridSamplePrepare` and `GridSampleForward`.
+Default keeps the prepared sampling metadata in its dispatch and calls the same
+worker routine with the currently bound buffers. X and Y follow `data_format`
+(NCHW or NHWC), while the
+grid has shape `[N,Hout,Wout,2]` with x before y. X and grid can each be FP16
+or FP32. Y preserves X's dtype and channel count.
+
+Each worker owns a disjoint range of output pixels across batches. It reads
+the grid once per pixel and applies the same coordinates to all channels.
+Bilinear interpolation accumulates in FP32 with zero padding. Nearest rounds
+halfway positions to the even integer. Each tensor uses its own element
+strides, including pitched outputs with disjoint elements. The four taps fit on
+the worker stack, so Default requests zero bytes from the executor's shared workspace.
 
 ## Attention contract
 
@@ -531,7 +549,7 @@ L1 上），再对窗口跑通道在前的同一套 kernel。这样 raw 只被�
 
 宿主、`spacemit_core` 和 EmitC 生成源通过 `spacemit_ep_core.h`
 引用同一份 DLPack 定义。RotaryEmbedding、Attention、SwinAttention、
-YoloDecode 和 PermuteExpandSingleAxis 共用以下签名。
+GridSample、YoloDecode 和 PermuteExpandSingleAxis 共用以下签名。
 
 ```cpp
 int32_t OpPrepare(SpineCompilerRuntimeContext * runtime, int64_t site,

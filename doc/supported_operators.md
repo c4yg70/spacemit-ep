@@ -20,7 +20,7 @@ ORT 先依据共享能力表划分子图，并检查分区综合评分。EP 编�
 ## 标准域
 
 `ai.onnx` 包括 ONNX 序列化中省略域的写法。ORT 布局转换产生的 `com.ms.internal.nhwc`
-`Conv`、`ConvTranspose`、局部与全局池化、`Resize` 和 `DepthToSpace` 按相应后端的
+`Conv`、`ConvTranspose`、局部与全局池化、`Resize`、`DepthToSpace` 和 `GridSample` 按相应后端的
 几何和 dtype 约束执行。这些节点的激活布局按内部域解析。
 [布局与导入](tile_compiler/frontend_canonicalization.md)
 
@@ -68,7 +68,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `GlobalMaxPool` | 秩 3–5，非空空间维，单输出，同型 FP16/FP32。静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，实际降低只支持四维输入。完整且连续的空间平面归约。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
 | `Greater` | — | — |
 | `GreaterOrEqual` | — | — |
-| `GridSample` | — | — |
+| `GridSample` | opset 16 起。二维采样，X 和 grid 可独立使用 FP16 或 FP32，Y 与 X 同型。支持双线性（opset 16 的 `bilinear`、20 起的 `linear`）和 `nearest`、零填充、两种 `align_corners`。grid 为 `[N,Hout,Wout,2]`，与 X 同批次，运行时各维须为正。 | 相同的类型和采样语义，要求静态正四维形状。通过共享 whole operator 执行。 |
 | `GroupNormalization` | 同型 FP16/FP32，秩至少 3，单 Y 输出，通道数可被组数整除。opset 18–20 用每组 affine，opset 21+ 用每通道 affine。可融合逐张量 INT8 QDQ。 | — |
 | `HardSigmoid` | FP16/FP32 同型同形，保留 `alpha` 和 `beta`，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，同形输出。支持 `alpha`/`beta`（默认 0.2/0.5）。 |
 | `HardSwish` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型、固定斜率 1/6 与截距 0.5。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
@@ -134,6 +134,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `com.microsoft::DynamicQuantizeLSTM` | — | — |
 | `com.microsoft::DynamicQuantizeMatMul` | v1。非空 FP32 激活（秩 ≥ 2）和 FP32 ONNX 结果，激活按张量动态量化为 INT8。二维 INT8/UINT8 权重采用常量 FP32 逐张量或逐列 scale，显式 zero point 与权重同型、与 scale 同形。可选 FP32 列 bias。满足累加及 scale 范围检查的对称 INT8 常量权重可走 INT8 MMT4D。内部 FP32 结果只供 FP16 Cast 使用时可融合为 FP16 写回。其余权重编码执行浮点 MatMul。 | — |
 | `com.microsoft::Gelu` | FP16/FP32 同型同形，Microsoft schema 的精确 erf 形式，可融合符合条件的逐张量 INT8 QDQ。 | v1。FP16/FP32 同型 erf 版本。共享前端按 `Gelu` 查表。 |
+| `com.microsoft::GridSample` | v1。`bilinear` 或 `nearest`，X 和 grid 同为 FP16 或同为 FP32，其余条件同标准域二维采样。 | 相同的采样语义，要求静态正四维形状。 |
 | `com.microsoft::QuantizeLinear` | — | v1。FP32→INT8，常量 FP32 scale 和显式常量 INT8 zero point，逐张量或显式静态逐轴编码。 |
 | `com.microsoft::SkipSimplifiedLayerNormalization` | 同型 FP16/FP32、秩 2/3，末轴归一化，支持广播残差和可选通道 bias。可选 FP32 统计量与同型残差和，辅助输出不可观测时可融合逐张量 INT8 QDQ。 | — |
 | `spacemit_functions::WindowPartition` | — | — |

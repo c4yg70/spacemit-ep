@@ -4,6 +4,7 @@
 #include "backend/default/operator_manager.h"
 
 namespace spacemit::operator_impl {
+std::unique_ptr<OperatorItem> CreateGridSampleItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateResize1DItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateResize2DItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateResize3DItem(void *, IRHandleType);

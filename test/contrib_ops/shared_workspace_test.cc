@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "contrib_ops/attention_impl.h"
+#include "contrib_ops/grid_sample.h"
 #include "contrib_ops/rotary_embedding_internal.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "sched/internal.h"
@@ -120,6 +121,34 @@ template <typename Function> bool LaunchWorkers(spert::Stream & stream, uint32_t
 
 template <typename T> constexpr DLDataType Dtype() {
     return sizeof(T) == 2 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+}
+
+TEST(SharedGridSample, UsesEachDescriptorsStridesAndPreservesOutputHoles) {
+    int64_t            x_shape[]{ 1, 1, 3, 2 }, grid_shape[]{ 1, 1, 2, 2 }, y_shape[]{ 1, 1, 2, 2 };
+    int64_t            x_step[]{ 10, 10, -1, 5 }, grid_step[]{ 8, 8, 1, 3 }, y_step[]{ 9, 9, 5, 2 };
+    DLTensor           inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, x_shape, x_step),
+                                 ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, grid_shape, grid_step) };
+    auto               output  = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, y_shape, y_step);
+    constexpr uint32_t workers = 3;
+    Owner              owner(workers);
+    ASSERT_EQ(whole::GridSamplePrepare(&owner.runtime, 0, inputs, 2, &output, 1,
+                                       "align_corners=true;data_format=NHWC;mode=bilinear;padding_mode=zeros"),
+              0);
+
+    float                x[]{ 3, 2, 1, 0, 0, 13, 12, 11 };
+    float                grid[]{ 0, -1, 42, 0, 0 };
+    std::array<float, 8> values;
+    values.fill(-99);
+    inputs[0].data = x + 2;  // Logical column zero of a reversed row.
+    inputs[1].data = grid;
+    output.data    = values.data();
+    spert::Stream stream(spert::default_backend(), workers);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, workers, [&](spert::Context * worker) {
+        whole::GridSampleForward(worker, owner.slot, inputs, 2, &output, 1);
+    }));
+    const std::array<float, 8> expected{ 2, -99, 12, -99, -99, 1, -99, 11 };
+    EXPECT_EQ(values, expected);
 }
 
 std::string Inventory(const attention::AttentionContext & context) {

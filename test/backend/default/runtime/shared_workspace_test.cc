@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_def.h"
 #include "backend/default/operator_item.h"
 #include "core/memory.h"
 #include "spacemit_ep_core.h"
@@ -11,6 +12,34 @@
 #include <vector>
 
 namespace {
+
+TEST(SharedGridSampleWorkspace, DefaultAccumulatesHalfInputsWithZeroWorkspace) {
+    namespace impl = spacemit::operator_impl;
+    using Half     = _spe_fp16_;
+
+    const auto                                   dtype = spacemit::core::dtype::kFloat16;
+    onnxruntime::spacemit::SpineGraphTestBuilder builder("grid_sample_workspace");
+    builder.AddInput("x", { 1, 1, 2, 2 }, dtype);
+    builder.AddInput("grid", { 1, 1, 1, 2 }, dtype);
+    builder.AddOutput("y", { 1, 1, 1, 1 }, dtype);
+    auto & node = builder.AddNode("sample", "pd_op.grid_sample", { "x", "grid" }, { "y" });
+    auto   item = impl::CreateGridSampleItem(&node, impl::IRHandleType::kSpineNode);
+
+    int64_t x_shape[]{ 1, 1, 2, 2 }, grid_shape[]{ 1, 1, 1, 2 }, y_shape[]{ 1, 1, 1, 1 };
+    Half    x[]{ Half(2048.f), Half(1.f), Half(-2048.f), Half(3.f) }, grid[]{ Half(0.f), Half(0.f) }, y[]{ Half(-1.f) };
+    auto    image             = spacemit::core::MakeTensor(x, dtype, 4, x_shape);
+    auto    coordinates       = spacemit::core::MakeTensor(grid, dtype, 4, grid_shape);
+    auto    output            = spacemit::core::MakeTensor(y, dtype, 4, y_shape);
+    item->GetInputs()         = { &image, &coordinates };
+    item->GetOutputs()        = { &output };
+    item->GetConstantInputs() = { false, false };
+    impl::NativeKernelOptions options;
+    item->KernelDispatch(options);
+    ASSERT_EQ(item->WorkspaceBytes(), 0u);
+    // Four equally weighted taps sum to one in FP32; rounding each tap sum to FP16 loses 0.25.
+    item->Predict(0, 1, nullptr, nullptr);
+    EXPECT_EQ(static_cast<float>(y[0]), 1.f);
+}
 
 TEST(SharedAttentionWorkspace, DefaultBorrowsPlannedScratchWithoutAWorkerContext) {
     namespace impl = spacemit::operator_impl;

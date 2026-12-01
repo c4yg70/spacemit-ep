@@ -6,6 +6,7 @@
 #include "core/env.h"
 #include "framework/spine_graph.h"
 #include "optimizer/spine_graph_transformer.h"
+#include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 
 namespace spacemit::backend {
@@ -251,6 +252,9 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op) {
         op.OpType() == "Cos" || op.OpType() == "Pow") {
         return SupportsFloatPrimitive(op, op.OpType() == "Pow");
     }
+    if (op.OpType() == "GridSample") {
+        return ::onnxruntime::spacemit::ResolveGridSample(op, nullptr, true);
+    }
     if (op.OpType() == "RotaryEmbedding") {
         return ResolveRotaryEmbedding(op);
     }
@@ -309,6 +313,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
     // tile_compiler_op_test.cc checks the remaining capability closure.
     static const std::unordered_set<std::string> kSupportedOps = {
         "DepthToSpace",
+        "GridSample",
         // Convolution (im2col+mmt4d / direct)
         "Conv",
         "ConvTranspose",

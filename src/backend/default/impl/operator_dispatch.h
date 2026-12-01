@@ -59,6 +59,7 @@ std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &,
                                                           const std::vector<SpineTensorInfo> &,
                                                           const SpineTensorInfo &,
                                                           const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGridSampleDispatch();
 std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &,
                                                       const std::vector<SpineTensorInfo> &,
                                                       const SpineTensorInfo &,

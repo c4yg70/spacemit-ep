@@ -35,6 +35,7 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_matmul_rows_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_prepack_hoist_pass.h"
+#include "paddle/cinn/hlir/framework/operator_call.h"
 #include "paddle/cinn/hlir/framework/spine_group_cost_model.h"
 #include "paddle/cinn/hlir/framework/spine_group_lowering.h"
 #include "paddle/cinn/hlir/framework/spine_loop_schedule_analysis.h"
@@ -55,6 +56,7 @@
 #include "paddle/cinn/pass/pass_manager.h"
 #include "paddle/cinn/utils/task_pool.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/common_subexpression_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
@@ -79,6 +81,18 @@ framework::TileCompilerOption K3Option(uint32_t runtime_threads) {
     option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
     option.num_threads = runtime_threads;
     return option;
+}
+
+TEST(TileCompilerGridSampleTest, BuilderDerivesSpatialExtentsFromGridForWholeOperator) {
+    auto * ctx = ::pir::IrContext::Instance();
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(ctx);
+    ::pir::Builder builder(ctx, program.block());
+    const auto x    = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), { 2, 4, 3, 5 }));
+    const auto grid = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float32Type::get(ctx), { 2, 1, 7, 2 }));
+    const auto sample = builder.Build<::paddle::dialect::GridSampleOp>(x, grid);
+    EXPECT_EQ(::pir::ValueDims(sample.result(0)), (::spacemit::core::SpineDims{ 2, 4, 1, 7 }));
+    EXPECT_NO_THROW(::cinn::hlir::framework::ValidateWholeOperator(*sample.operation()));
 }
 
 TEST(TileCompilerConvTransposeTest, IntegerSafetyAccountsForDilationStridePhaseOverlap) {

@@ -114,6 +114,16 @@ inference and Default dispatch check the resulting dimensions. Default copies
 tensor data using the resolved source and destination layouts. These PIR
 operations have Default dispatches.
 
+## GridSample import
+
+The importer resolves X and Y as NCHW in ONNX graphs and NHWC in the ORT
+internal NHWC domain. The grid retains its `[N,Hout,Wout,2]` coordinates in
+both layouts. It maps ONNX `linear` (opset 20+) and `bilinear` (opset 16)
+to PIR `bilinear`, and materializes the ONNX `align_corners` flag as a boolean
+with default false. Microsoft GridSample v1 uses the opset 16 mode names and
+requires matching X and grid dtypes. Both backends consume the resulting
+`pd_op.grid_sample`.
+
 ## Native Gather logical rank
 
 ONNX Gather imports as a native operation with the original two operands and

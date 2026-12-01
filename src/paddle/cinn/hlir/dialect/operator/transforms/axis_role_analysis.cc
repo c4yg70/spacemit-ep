@@ -139,7 +139,8 @@ std::vector<AxisRole> RolesOf(const Value & value, const RoleAssignments & map) 
 std::vector<AxisRole> RankFourLayoutRoles(const Operation * op) {
     PADDLE_ENFORCE_EQ(DenseDims(op->result(0)).size(), 4U,
                       ::common::errors::InvalidArgument("{} requires rank-four layout roles", op->name()));
-    const auto layout = op->attribute<::pir::StrAttribute>("data_format").AsString();
+    const auto format = op->attribute<::pir::StrAttribute>("data_format");
+    const auto layout = format ? format.AsString() : (op->name() == "pd_op.resize2d" ? "NHWC" : "NCHW");
     PADDLE_ENFORCE_EQ(layout == "NHWC" || layout == "NCHW", true,
                       ::common::errors::InvalidArgument("{} has unsupported layout {}", op->name(), layout));
     return layout == "NHWC" ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel}
@@ -719,7 +720,7 @@ bool IsSignatureOp(const Operation * op) {
         return true;
     }
     const std::string name = op->name();
-    return name == "pd_op.resize1d" || name == "pd_op.resize3d" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d" || name == "pd_op.yolo_decode" || name == "pd_op.attention" || name == "pd_op.swin_attention" ||
+    return name == "pd_op.grid_sample" || name == "pd_op.resize1d" || name == "pd_op.resize3d" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d" || name == "pd_op.yolo_decode" || name == "pd_op.attention" || name == "pd_op.swin_attention" ||
            name == "pd_op.permute_expand_single_axis";
 }
 
@@ -763,7 +764,7 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
             return roles;
         }
     }
-    if (name == "pd_op.depth_to_space" || name == "pd_op.resize2d") {
+    if (name == "pd_op.grid_sample" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d") {
         return RankFourLayoutRoles(op);
     }
     if (name == "pd_op.attention" || name == "pd_op.swin_attention" || name == "pd_op.rotary_embedding") {

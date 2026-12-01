@@ -145,15 +145,10 @@ class SpineScatterNDNodeCapability : public SpineNodeDefaultCapability {
   private:
 };
 
-class SpineGridSampleNodeCapability : public SpineNodeDefaultCapability {
+class SpineGridSampleNodeCapability : public SpineNodeCapability {
   public:
-    SpineGridSampleNodeCapability(std::vector<ORT_DataType> input_types, std::vector<ORT_DataType> output_types = {}) :
-        SpineNodeDefaultCapability(input_types, output_types) {}
-
     std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
                                        const ::spacemit::framework::SpineGraph & graph) const override;
-
-  private:
 };
 
 class SpinePadNodeCapability : public SpineNodeDefaultCapability {

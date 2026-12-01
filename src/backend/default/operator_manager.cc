@@ -27,6 +27,7 @@ std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
         { "pd_op.argmax",                             CreateArgReduceItem                   },
         { "pd_op.argmin",                             CreateArgReduceItem                   },
         { "pd_op.dynamic_quantize_linear",            CreateDynamicQuantizeItem             },
+        { "pd_op.grid_sample",                        CreateGridSampleItem                  },
         { "pd_op.depth_to_space",                     CreateDepthToSpaceItem                },
         { "pd_op.rotary_embedding",                   CreateRotaryEmbeddingItem             },
         { "pd_op.softmax",                            CreateSoftmaxItem                     },
