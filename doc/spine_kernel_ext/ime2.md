@@ -1,13 +1,10 @@
 # IME2 extension kernels
 
-`spe_conv2d_direct_pack<T,MB,KB>` exports FP16 M16K8 and int8 M16K16.
-Both reuse public IME2 pack/pack_slide for valid image rows and RVV fill for
-invalid rows. The scalar padding value is expanded to a full channel row
-before calling the public pack kernels, including M/K tails.
-
-See [OKF direct feature pack](../okf-helper/references/nn.md#spe_conv2d_direct_pack)
-for the layout and padding contract. The RVV copy unit test compares both
-IME2 types against scalar on a SPERT compute worker.
+`spe_conv2d_direct_pack<T,MB,KB>` exports FP16 M16K8 and INT8 M16K16 on
+IME2 VLENB128. Both use typed IME2 `spe_pack_v2` and `spe_pack_slide_v2` for
+readable image rows. RVV fill handles fully padded rows and leading full M
+blocks. All three calls consume the same scalar padding value, including M/K
+tails. See the [direct feature pack contract](../okf-helper/references/nn.md#spe_conv2d_direct_pack).
 
 `spe_mv<T,nb,kb,epilogue_type,perm_inner>` exposes FP16 NONE/MINMAXCLIP
 specializations with `perm_inner=false`: `(nb,kb)=(1,1)` for row-major or

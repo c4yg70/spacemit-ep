@@ -164,7 +164,10 @@ function(spine_install_core_headers)
           ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
+          ${SPINE_TENSOR_TYPES_HEADERS}
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(FILES ${SPINE_DLPACK_FILES}
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dlpack)
+  install(FILES "${spine-tensor-types_SOURCE_DIR}/LICENSE"
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/spine-tensor-types)
 endfunction()

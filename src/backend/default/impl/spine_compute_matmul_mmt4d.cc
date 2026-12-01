@@ -3,6 +3,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
@@ -77,26 +78,22 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                 SPINE_EXPECT(!item.HasInput(i), "floating MatMul has unexpected quantization operands");
             }
         }
-        const auto &             type = detail::PointwiseType(output.dtype);
-        const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
-        matrix_ = quantized_ ?
-                      sk::get_spe_mmt4d_quantize_function(options.arch, type, type, type, block, false, flags_) :
-                  config_.perm_inner ?
-                      sk::get_spe_mmt4d_transb_function(options.arch, type, type, type, block, false, flags_) :
-                      sk::get_spe_mmt4d_function(options.arch, type, type, type, block, false, flags_);
+        matrix_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                            config_.kb, config_.perm_inner, flags_);
         // The public factory has no stride argument. A transposed LHS uses the
         // scalar strided reference; RHS axis exchange retains contiguous input.
-        pack_a_ = sk::get_spe_pack_function(trans_a_ ? 0 : options.arch, bytes_, bytes_, config_.mb, config_.kb, false,
-                                            false);
-        pack_b_ = trans_b_ ? sk::get_spe_pack_function(options.arch, bytes_, bytes_, config_.nb, config_.kb,
-                                                       config_.perm_inner, false) :
-                             sk::get_spe_pack_function(options.arch, bytes_, bytes_, config_.kb, config_.nb,
-                                                       !config_.perm_inner, true);
+        const auto lhs_tile    = detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb);
+        const auto rhs_nk_tile = detail::PackTileLayout(inputs[1].dtype, config_.nb, config_.kb, config_.perm_inner);
+        pack_a_                = sk::get_spe_pack_function_v2(trans_a_ ? 0 : options.arch, lhs_tile);
+        pack_b_                = sk::get_spe_pack_function_v2(
+            options.arch,
+            trans_b_ ? rhs_nk_tile :
+                                      detail::PackTileLayout(inputs[1].dtype, config_.kb, config_.nb, !config_.perm_inner, true));
         exchange_rhs_axes_ = !trans_b_ && pack_b_;
         if (!pack_b_) {
             // Some retained FP32 blocks expose only the direct scalar packed
             // form. Its strided [N,K] view has the same physical result.
-            pack_b_ = sk::get_spe_pack_function(0, bytes_, bytes_, config_.nb, config_.kb, config_.perm_inner, false);
+            pack_b_ = sk::get_spe_pack_function_v2(0, rhs_nk_tile);
         }
         SPINE_EXPECT(matrix_ && pack_a_ && pack_b_, "runtime MatMul MMT4D artifact unavailable");
         ReDispatch(item, inputs, output, options);
@@ -380,14 +377,13 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
     int64_t a_block_{ 0 }, b_block_{ 0 }, a_row_{ 0 }, b_row_{ 0 };
     int64_t a_bytes_{ 0 }, b_bytes_{ 0 }, metadata_bytes_{ 0 }, metadata_offset_{ 0 }, pad_offset_{ 0 },
         pad_bytes_{ 0 }, worker_bytes_{ 0 };
-    int32_t                   lhs_zp_{ 0 }, rhs_zp_{ 0 }, output_zp_{ 0 };
-    float                     scale_{ 1 }, inverse_output_scale_{ 1 };
-    core::SpineDims           batch_shape_, lhs_batch_strides_, rhs_batch_strides_;
-    detail::DenseSchedule     schedule_;
-    detail::DenseTcmLayout    tcm_;
-    sk::spe_pack_function_def pack_a_, pack_b_;
-    decltype(sk::get_spe_mmt4d_function(0, typeid(float), typeid(float), typeid(float), { 8, 16, 8 }, false, 0))
-        matrix_;
+    int32_t                    lhs_zp_{ 0 }, rhs_zp_{ 0 }, output_zp_{ 0 };
+    float                      scale_{ 1 }, inverse_output_scale_{ 1 };
+    core::SpineDims            batch_shape_, lhs_batch_strides_, rhs_batch_strides_;
+    detail::DenseSchedule      schedule_;
+    detail::DenseTcmLayout     tcm_;
+    sk::spe_pack_function_def  pack_a_, pack_b_;
+    sk::spe_mmt4d_function_def matrix_;
 };
 }  // namespace
 

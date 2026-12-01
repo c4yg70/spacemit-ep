@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_manager.h"
 #include "backend/default/runtime_memory_plan.h"
 #include "backend/default/spine_default_graph_executor.h"
@@ -1500,6 +1501,33 @@ void FillPattern(Buffer & buffer, double factor, int64_t zero = 0) {
     for (int64_t i = 0; i < buffer.Count(); ++i) {
         buffer.Set(i, ((i * 7 + i / 11) % 9 - 4) * factor + zero);
     }
+}
+
+TEST(DefaultInternalLayout, LegacyInt8MatrixBlockKeepsInt32OutputAndBothKTilePitches) {
+    // Existing PIR can carry 16x8x8 even when the current planner prefers another block.
+    constexpr int mb = 16, nb = 8, kb = 8;
+    constexpr int lhs_pitch = mb * kb + 5, rhs_pitch = nb * kb + 3;
+    auto matrix = operator_impl::detail::SelectMmt4dKernel(0, core::dtype::kInt8, core::dtype::kInt32, mb, nb, kb,
+                                                           false, EPILOGUE_TYPE_NONE);
+    ASSERT_TRUE(matrix);
+    std::array<int8_t, lhs_pitch + mb * kb> lhs{};
+    std::array<int8_t, rhs_pitch + nb * kb> rhs{};
+    lhs[0]              = 100;
+    lhs[kb]             = -100;
+    lhs[lhs_pitch]      = 3;
+    lhs[lhs_pitch + kb] = 4;
+    rhs[0]              = 2;
+    rhs[kb]             = -3;
+    rhs[rhs_pitch]      = 5;
+    rhs[rhs_pitch + kb] = 7;
+    std::array<int32_t, nb>                              cols{};
+    mlir::speir::spekernel::spe_epilogue_params_t<float> epilogue{};
+    epilogue.parameters.MMT4D.cols_sum = cols.data();
+    std::array<int32_t, 6> out;
+    out.fill(-999);
+    matrix(lhs.data(), 0, { 2 * lhs_pitch, lhs_pitch }, rhs.data(), 0, { 2 * rhs_pitch, rhs_pitch }, out.data(),
+           sizeof(int32_t), { mb * 3 * sizeof(int32_t), 3 * sizeof(int32_t) }, 2, 2, kb + 1, 0, 0, &epilogue);
+    EXPECT_EQ(out, (std::array<int32_t, 6>{ -999, 215, -279, -999, -180, 328 }));
 }
 
 TEST(DefaultInternalLayout, PitchedMatmulKeepsIndependentOperandsBroadcastAndPreparedRhs) {

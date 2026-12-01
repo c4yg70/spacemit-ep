@@ -7,10 +7,8 @@
 
 #include "spacemit_ep_core.h"
 
-// spe_unary_op / spe_unary_config: the unary-kernel ABI the config factory below
-// fills in. data_types must come first -- op_types uses its _spe_fp16_ and
-// AnyBitSet. Both are shipped in the JIT kit next to this header, so the
-// generated unit gets them through this include rather than by ordering its own.
+// The JIT kit supplies the kernel scalar types and the unary operation ABI
+// used by the config factory below.
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_op_types.h"
 

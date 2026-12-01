@@ -11,6 +11,19 @@ set(DLPACK_INCLUDE_DIR ${dlpack_SOURCE_DIR}/include)
 set(SPINE_DLPACK_FILES ${DLPACK_INCLUDE_DIR}/dlpack/dlpack.h
                        ${dlpack_SOURCE_DIR}/LICENSE)
 
+# Use the same FetchContent name as standalone spine-kernel so both builds share
+# one definition of the public scalar and packed tensor types.
+FetchContent_Declare(
+  spine-tensor-types
+  URL ${DEP_URL_spine_tensor_types}
+  URL_HASH SHA1=${DEP_SHA1_spine_tensor_types}
+  EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(spine-tensor-types)
+set(SPINE_TENSOR_TYPES_INCLUDE_DIR "${spine-tensor-types_SOURCE_DIR}/include")
+list(APPEND SPACEMIT_PUBLIC_INCLUDE_DIRS "${SPINE_TENSOR_TYPES_INCLUDE_DIR}")
+file(GLOB SPINE_TENSOR_TYPES_HEADERS CONFIGURE_DEPENDS
+     "${SPINE_TENSOR_TYPES_INCLUDE_DIR}/*.hpp")
+
 # --------------------------------------------------------------------------- #
 FetchContent_Declare(
   fmt

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_item.h"
 #include "paddle/common/conv_transpose_geometry.h"
 #include "spe_kernel_ext.h"
@@ -75,18 +76,9 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
             SPINE_EXPECT(!present_[5] && !present_[6] && !present_[7] && !present_[8],
                          "floating ConvTranspose cannot consume integer metadata");
         }
-        const auto &             type = typeid(T);
-        const std::array<int, 3> block{ int(mb_), int(nb_), int(kb_) };
-        if constexpr (kInteger) {
-            matrix_ = sk::get_spe_mmt4d_quantize_function(options.arch, type, type, typeid(int32_t), block, false,
-                                                          EPILOGUE_TYPE_NONE);
-        } else if (perm_inner_) {
-            matrix_ =
-                sk::get_spe_mmt4d_transb_function(options.arch, type, type, type, block, false, EPILOGUE_TYPE_NONE);
-        } else {
-            matrix_ = sk::get_spe_mmt4d_function(options.arch, type, type, type, block, false, EPILOGUE_TYPE_NONE);
-        }
-        pack_ = sk::get_spe_pack_function(options.arch, int64_t(sizeof(T)), int64_t(sizeof(T)), mb_, kb_, false, false);
+        matrix_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, kInteger ? core::dtype::kInt32 : dtype_, mb_,
+                                            nb_, kb_, perm_inner_, EPILOGUE_TYPE_NONE);
+        pack_   = sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, mb_, kb_));
         fill_pad_ = sk::get_spe_fill_n_function(options.arch, sizeof(T));
         fill_acc_ = sk::get_spe_fill_n_function(options.arch, sizeof(Acc));
         SPINE_EXPECT(matrix_ && pack_ && fill_pad_ && fill_acc_, "ConvTranspose public matrix/pack/fill unavailable");
@@ -435,11 +427,10 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         width_tiles_{}, jobs_{};
     sk::spe_pack_function_def   pack_{};
     sk::spe_fill_n_function_def fill_pad_{}, fill_acc_{};
-    decltype(sk::get_spe_mmt4d_function(0, typeid(float), typeid(float), typeid(float), { 8, 32, 8 }, false, 0))
-             matrix_{};
-    Col2im   col2im_{};
-    Finalize finalize_{};
-    Quantize quantize_{};
+    sk::spe_mmt4d_function_def  matrix_{};
+    Col2im                      col2im_{};
+    Finalize                    finalize_{};
+    Quantize                    quantize_{};
 };
 }  // namespace
 

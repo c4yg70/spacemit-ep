@@ -91,13 +91,15 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_cast) |
 | `spe_cast_2d<int32_t/int64_t, bool>` | `spekernel_ext` | `stable` | scalar、RVV，按整数非零转换并写入单字节 BOOL | [pointwise_2d](pointwise_2d.md#template-instances-and-selection) |
 | `spe_mmt4d<L,R,O,block,blockwise,epilogue>` | `spekernel` | `stable` | scalar、IME2 | [nn](nn.md#spe_mmt4d) |
+| MMT4D v2 matrix, transb and quantize | `spekernel` | Same registered instances as the corresponding v1 family | scalar/IME2 matrix, scalar/RVV transb, scalar/IME1/IME2 quantize | [MMT4D v2](nn.md#mmt4d-v2) |
 | `spe_mmt4d_quantize<i8,i8,f16,m8n16k8,false,DEQUANT>` | `spekernel` | scalar reference + IME1 specialization | VLEN256; FP32 scale/bias/clip, final FP16 store | [nn](nn.md#ime1-int8-matrix-with-fp16-output) |
 | `spe_mmt4d_quantize<i8,i8,i8,block,false,epilogue>` | `spekernel` | HP parameter ABI documented; targeted validation | scalar/IME2; m16n32k16/140 and m32n32k16/224 | [nn](nn.md#dense-depthwise-and-matrix-vector-requantization) |
 | `spe_mmt4d_transb<...>` | `spekernel` | `stable` | scalar、RVV | [nn](nn.md#spe_mmt4d_transb) |
-| `spe_conv2d_direct_pack<T,16,KB>` | `spekernel_ext` | `stable` | scalar/IME2 FP16 K8 and int8 K16; scalar padding expands to a channel row | [nn](nn.md#spe_conv2d_direct_pack) |
+| `spe_conv2d_direct_pack<T,MB,KB>` | `spekernel_ext` | `stable` | scalar FP16 16×8 and INT8 8×8/16×16, RVV VLENB32 INT8 8×8/16×16, IME2 VLENB128 FP16 16×8 and INT8 16×16 | [nn](nn.md#spe_conv2d_direct_pack) |
 | `spe_permute<bytes>` | `spekernel` | `stable` | scalar、RVV、IME2 | [nn](nn.md#spe_permute) |
 | `spe_memcpy2d<element_bytes>` | `spekernel` | `stable` | scalar/RVV, contiguous columns, independent byte row pitches | [transform](transform.md#spe_memcpy2d) |
 | `spe_pack<in_bytes,out_bytes,mb,nb,perm_inner,perm_outer>` | `spekernel` | `stable` | scalar/RVV/IME2; public 2/4-byte 8x8 false/false RVV supports dynamic VL and both byte strides | [transform](transform.md#spe_pack) |
+| Pack v2, slide and fused im2col | `spekernel` | Same selection keys as the corresponding v1 family | scalar/RVV/IME2 according to the family | [Pack v2](transform.md#pack-v2) |
 | `spe_mmt4d_quantize<i8,i8,i32,m16n32k16,false,NONE>` | `spekernel` | `stable` existing scalar/IME2 exports | Exact integer dot plus per-tap column correction; no requantization | [ConvTranspose](convtranspose.md#public-matrix-integration) |
 | `spe_conv2d_transpose_finalize_quantize` | `spekernel_ext` | `stable` I32/F32/I8 ABI; K3 validation separate | scalar/RVV separate F32 multiply/add, RNE before integer zero point and saturation | [ConvTranspose](convtranspose.md#spe_conv2d_transpose_finalize_quantize) |
 | `spe_col2im_2d_nc` / `spe_col2im_2d_nc_common` | `spekernel_ext` | `stable` explicit input/output types; K3 validation separate | scalar/RVV six fixed geometries and dynamic geometry; F16/F16, F16/F32, F32/F32, I32/I32 partial accumulation | [ConvTranspose](convtranspose.md#spe_col2im_2d_nc--spe_col2im_2d_nc_common) |

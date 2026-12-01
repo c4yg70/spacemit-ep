@@ -4,6 +4,7 @@
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
@@ -70,9 +71,10 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                                                                             { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
             SPINE_EXPECT(kernel2d_, "Conv1D Direct requant kernel unavailable");
         }
-        pack_         = sk::get_spe_pack_function(options.arch, 1, 1, c.mb, c.kb, false, false);
-        slide_        = sk::get_spe_pack_slide_function(options.arch, 1, 1, c.mb, c.kb, false, false);
-        scalar_slide_ = sk::get_spe_pack_slide_function(0, 1, 1, c.mb, c.kb, false, false);
+        const auto layout = detail::PackTileLayout(inputs[0].dtype, c.mb, c.kb);
+        pack_             = sk::get_spe_pack_function_v2(options.arch, layout);
+        slide_            = sk::get_spe_pack_slide_function_v2(options.arch, layout);
+        scalar_slide_     = sk::get_spe_pack_slide_function_v2(0, layout);
         SPINE_EXPECT(pack_ && slide_ && scalar_slide_, "Conv1D Direct packing artifact unavailable");
         if (dilation > 1) {
             shuffle_        = sk::get_spe_pack_slide_shuffle_function(options.arch, 1, 1, c.mb, c.kb, false, false);

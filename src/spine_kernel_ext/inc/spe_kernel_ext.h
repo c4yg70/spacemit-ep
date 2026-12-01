@@ -887,6 +887,18 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext::rvv {
 
+template <typename T, size_t mb, size_t kb>
+void spe_conv2d_direct_pack(void *                 data_im,
+                            void *                 data_col,
+                            std::array<int64_t, 2> i_size,
+                            std::array<int64_t, 2> i_stride,
+                            std::array<int64_t, 2> o_start,
+                            std::array<int64_t, 3> o_size,
+                            int64_t                pad_t,
+                            int64_t                pad_l,
+                            int64_t                input_channels,
+                            void *                 pad);
+
 // Rank-independent compact valid-tap pooling. Counts are elements; every
 // active tap addresses `channels` contiguous elements. Padding is omitted.
 // No alias, scratch or retained storage. Empty tap tables may be null.

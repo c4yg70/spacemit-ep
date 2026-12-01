@@ -17,9 +17,12 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include "core/cpu_utils.h"
 #include "spe_kernel_cxx_helper.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spert.hpp"
 #include "spine_kernel_artifacts.h"
 
@@ -92,61 +95,60 @@ const char * Parse(const char * text, Attributes * out) {
     return nullptr;
 }
 
-// The function objects are process-lifetime registry results, never members of
-// the allocator-owned POD site context. Block sizes describe registered kernels,
-// not a model shape. All packing choices follow that selected kernel's RHS ABI.
-const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
-    const auto resolve = [arch, vector_bits](bool half) {
-        namespace inventory = cinn::backends;
-        const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
-        const bool ime2 =
-            half && inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, EPILOGUE_TYPE_NONE).arch ==
-                        inventory::SpeKernelArch::kIme2;
-        // Match the registry's software-host/native-device FP16 type identity.
-        const auto & type   = half ? typeid(_spe_fp16_) : typeid(float);
-        const size_t bytes  = half ? 2 : 4;
-        const auto   lookup = [&](bool transb, int64_t mb, int64_t nb) {
-            Kernels result;
-            result.mb = mb;
-            result.nb = nb;
-            result.kb = 8;
-            const std::array<int, 3> block{ static_cast<int>(mb), static_cast<int>(nb), static_cast<int>(result.kb) };
-            const size_t             none = EPILOGUE_TYPE_NONE;
-            result.gemm   = transb ? sk::get_spe_mmt4d_transb_function(arch, type, type, type, block, false, none) :
-                                       sk::get_spe_mmt4d_function(arch, type, type, type, block, false, none);
-            result.pack_a = sk::get_spe_pack_function(arch, bytes, bytes, mb, result.kb, false, false);
-            // K is [N,K]. V is [K,N], so exchange both block axes while packing V.
-            result.pack_k = sk::get_spe_pack_function(arch, bytes, bytes, nb, result.kb, transb, false);
-            result.pack_v = sk::get_spe_pack_function(arch, bytes, bytes, result.kb, nb, !transb, true);
-            if (!result.pack_v && transb) {
-                // The equivalent NK view uses the same registered transposed RHS pack.
-                result.pack_v        = result.pack_k;
-                result.value_nk_view = true;
-            }
-            result.copy    = sk::get_spe_memcpy2d_function(arch, bytes);
-            result.softmax = sk::get_spe_softmax_nc_function(arch, type);
-            result.scale   = sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::MUL, true);
-            // The score and mask buffers contain native _Float16 or float elements.
-            if (!half || std::is_same_v<_spe_fp16_, _Float16>) {
-                result.add_mask = sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::ADD, false);
-            }
-            return result;
-        };
-        const auto complete = [](const Kernels & k) {
-            return k.gemm && k.pack_a && k.pack_k && k.pack_v && k.copy && k.softmax && k.scale;
-        };
-        auto preferred = lookup(!ime2, ime2 ? 16 : 8, ime2 || vector_bits == 1024 ? 32 : 16);
-        if (!complete(preferred)) {
-            // VLEN describes a preference, not registered dtype/block capability.
-            // The common transposed m8n16k8 ABI has scalar/RVV inventory entries;
-            // use it only when its complete real kernel tuple is available.
-            auto common = lookup(true, 8, 16);
-            if (complete(common)) {
-                return common;
-            }
-        }
-        return preferred;
+template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKernels(uint64_t arch) {
+    constexpr int KB = 8;
+    using RhsTile    = std::conditional_t<Transposed, Tile2D_T<NB, KB>, Tile2D<NB, KB>>;
+    Kernels result;
+    result.mb     = MB;
+    result.nb     = NB;
+    result.kb     = KB;
+    result.gemm   = sk::get_spe_mmt4d_function_v2<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, RhsTile>,
+                                                  PackedPtr<T, Tile2D<1, 1>>>(arch, EPILOGUE_TYPE_NONE);
+    result.pack_a = sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>, PackedPtr<T, Tile2D<MB, KB>>>(arch);
+    result.pack_k = sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>, PackedPtr<T, RhsTile>>(arch);
+    // K is [N,K]. Packing V from [K,N] exchanges both the inner and outer block axes.
+    result.pack_v = sk::get_spe_pack_function_v2<
+        ConstPackedPtr<T, Tile2D<1, 1>>,
+        PackedPtr<T, std::conditional_t<Transposed, Tile2D<KB, NB>, Tile2D_T<KB, NB>>, ColMajor>>(arch);
+    if (Transposed && !result.pack_v) {
+        result.pack_v        = result.pack_k;
+        result.value_nk_view = true;
+    }
+    result.copy    = sk::get_spe_memcpy2d_function(arch, sizeof(T));
+    result.softmax = sk::get_spe_softmax_nc_function(arch, typeid(T));
+    result.scale   = sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::MUL, true);
+    // The score and mask buffers contain native _Float16 or float elements.
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, _Float16>) {
+        result.add_mask =
+            sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::ADD, false);
+    }
+    return result;
+}
+
+template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vector_bits) {
+    namespace inventory = cinn::backends;
+    const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
+    const bool ime2     = std::is_same_v<T, _spe_fp16_> &&
+                      inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, EPILOGUE_TYPE_NONE).arch ==
+                          inventory::SpeKernelArch::kIme2;
+    const auto complete = [](const Kernels & k) {
+        return k.gemm && k.pack_a && k.pack_k && k.pack_v && k.copy && k.softmax && k.scale;
     };
+    auto preferred = ime2                ? LookupAttentionKernels<T, 16, 32, false>(arch) :
+                     vector_bits == 1024 ? LookupAttentionKernels<T, 8, 32, true>(arch) :
+                                           LookupAttentionKernels<T, 8, 16, true>(arch);
+    if (!complete(preferred) && (ime2 || vector_bits == 1024)) {
+        // The common transposed block can be available even if the wide candidate is incomplete.
+        auto common = LookupAttentionKernels<T, 8, 16, true>(arch);
+        if (complete(common)) {
+            return common;
+        }
+    }
+    return preferred;
+}
+
+// The function objects are process-lifetime registry results, never members of the allocator-owned POD site context.
+const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
     // Map nodes are never erased: prepared POD sites borrow stable immutable
     // kernel tuples, including when distinct executor targets coexist.
     using Key = std::tuple<uint64_t, int64_t, uint32_t>;
@@ -158,7 +160,9 @@ const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_b
     if (found != registry.end()) {
         return found->second;
     }
-    return registry.emplace(key, resolve(dtype == ::spacemit::core::dtype::kFloat16)).first->second;
+    auto kernels = dtype == ::spacemit::core::dtype::kFloat16 ? ResolveAttentionKernels<_spe_fp16_>(arch, vector_bits) :
+                                                                ResolveAttentionKernels<float>(arch, vector_bits);
+    return registry.emplace(key, std::move(kernels)).first->second;
 }
 
 static_assert(std::is_trivially_copyable_v<AttentionContext>);

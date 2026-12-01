@@ -162,6 +162,11 @@ Item 用 IR adapter 读取属性和操作数信息，再创建 `ComputeDispatch`
 | `KernelReDispatch` | 更新运行布局和调度，按生命周期规划中间缓冲区，并为该 executor 的运行 Item 保留一块共享工作区。支持的 shape 更新复用准备好的常量及 dispatch。 |
 | `Predict` | 校验调用方边界与容量，绑定本次地址和依赖视图，通过 SpeRT 执行前向 Item 序列并等待完成。 |
 
+MatMul、卷积和权重预打包在创建 dispatch 时，把 PIR 的 `mb/nb/kb` 和 dtype 映射为 v2 kernel 的布局类型。
+`perm_inner` 决定已打包 RHS 的块内顺序，`transB` 决定从原始权重的哪个轴读取 K。运行时 MatMul 可以从
+`[K,N]` 打包，也可以用带步长的 `[N,K]` 视图生成同一份 RHS。执行时使用所选工厂返回的 memref callable，
+传入当前地址、有符号字节步长和 epilogue 偏移。[MMT4D v2](okf-helper/references/nn.md#mmt4d-v2) · [Pack v2](okf-helper/references/transform.md#pack-v2)
+
 [Default 执行器](../src/backend/default/spine_default_graph_executor.cc) ·
 [Item 注册](../src/backend/default/operator_manager.cc) ·
 [ComputeDispatch](../src/backend/default/impl/operator_dispatch.h)

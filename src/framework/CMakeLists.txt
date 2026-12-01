@@ -12,5 +12,5 @@ target_include_directories(${TARGET_NAME} PUBLIC ${SPINE_KERNEL_SRC_DIR}/inc)
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(
   ${TARGET_NAME}
-  PUBLIC absl::status
+  PUBLIC absl::status spine::tensor_types
   PRIVATE spine_utils ${SPINE_RUNTIME_TARGET} ${CMAKE_DL_LIBS})

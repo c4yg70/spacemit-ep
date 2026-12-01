@@ -539,6 +539,8 @@ void RetainRvvExtensionKernels() {
     SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
@@ -1280,6 +1282,8 @@ SpeKernelNs SelectSpeConv2dDirectPackNs(SpeKernelTarget arch, int dtype, int mb,
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8), 16, 16),
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), 16, 8),
+        Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kInt8), 8, 8),
+        Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kInt8), 16, 16),
     };
     return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, mb, kb);
 }

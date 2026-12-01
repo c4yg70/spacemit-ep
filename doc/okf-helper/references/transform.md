@@ -79,13 +79,8 @@ packed 布局分配足够空间。越界输入元素使用 `pad_raw` 指向的�
 直接调用该 selector 默认 `contiguous_inner=true`，调用者需满足既有连续性前提。
 公共 runtime factory 没有 stride 参数，其 legacy 实例的连续性前提仍由调用者保证。
 
-scalar 实现即使 M/K 整除也会读取 `pad_raw`，因此不能传空指针；需要零填充时
-传入一个有效的零值对象。IME2 的 FP16 `16x8` / `32x8`、
-`perm_inner=false, perm_outer=false` 特化会把缺失输入行的地址替换成
-`pad_raw`，随后读取整行。因此这些特化要求 `pad_raw` 指向至少
-`in_size[1] * in_element_bytes` 字节的填充值行，不能仅传一个标量。
-调用方可以按 K block 向上对齐该行，并把它计入 workspace；例如 Attention
-复用长度为 `max(padded sequence_length,padded head_size)` 的零行供 Q/K/P pack 使用。
+scalar 实现即使 M/K 整除也会读取 `pad_raw`。调用方传入一个有效的填充值元素。
+IME2 的 FP16 行优先 `16x8` 和 `32x8` 内核会广播该值，填充缺失的行和列。
 
 #### 参考语义（ref）
 
@@ -133,13 +128,72 @@ scalar 负责参考和 fallback。
 
 #### 已知陷阱（Known pitfalls）
 
-- `pad_raw == nullptr` 对 scalar 实现无效；IME2 FP16 非转置 pack 的缺行路径还要求完整填充值行。
+- `pad_raw` 须指向一个有效的填充值元素。
 - stride 单位是字节，与扩展计算 kernel 的元素 stride 不同。
 - `out_size` 描述 packed 分配，不只是逻辑 `[M,K]` 范围，尾块必须有空间。
 
 #### 证据
 
 声明、布局语义、目标特化和注册调度结果已完成交叉核对。
+
+## Pack v2
+
+`spe_kernel_cxx_v2.h` 提供普通 pack、slide 和 fused im2col 的直接入口和工厂。
+三个直接入口均按值接收输入、输出视图，步长按字节计。
+对应的直接函数类型为 `spekernel::spe_pack_v2_function_def<Src,Dst>`、`spekernel::spe_pack_slide_v2_function_def<Src,Dst>` 和
+`spekernel::spe_im2col_pack_2d_v2_function_def<Src,Dst>`，由 `spe_kernel_func_types_v2.h` 声明。工厂按 `march` 和视图类型选取架构实例。
+fused im2col 的模板工厂接受编译期卷积几何，其输入可以写成 NHWC 的元素类型或对应的 1×1 行优先视图。
+Default 的 expanded Conv 使用同一工厂的运行时重载，传入目标布局的类型标识、PIR 扩宽后的卷积窗口、步长和膨胀率。
+各架构的实现和工厂位于 `src/<arch>/spe_pack_v2.cc`、`spe_pack_slide_v2.cc` 和 `spe_im2col_pack_v2.cc`。
+普通 pack、slide 和 im2col 的直接入口均要求有对应的已编译实例。每个架构在本算子的 `.cc` 中登记布局，im2col 还登记卷积核、步长和膨胀率。等价的折叠布局和更强对齐复用同一实例。运行时用工厂查询支持情况，未登记组合返回空。
+
+| 工厂 | 函数类型 | 架构 |
+|---|---|---|
+| `get_spe_pack_function_v2<Src,Dst>` | `spe_pack_function_def` | scalar、RVV、IME2 |
+| `get_spe_pack_slide_function_v2<Src,Dst>` | `spe_pack_slide_function_def` | scalar、RVV、IME2 |
+| `get_spe_im2col_pack_2d_function_v2<In,Dst,KH,KW,SH,SW,DH,DW>` | `spe_im2col_pack_2d_function_def` | scalar、RVV、IME2 |
+
+已知目标架构时，也可在相应的架构命名空间绑定 typed 实现，例如
+`rvv::spe_pack_v2<Src,Dst>`。直接绑定须满足该架构实例的几何和 ISA 条件。
+运行时工厂负责检查这些条件并选择回退实现。
+
+直接调用 `spe_pack_v2` 或 `spe_pack_slide_v2` 时，`in_size` 是有效输入的行数和列数，
+`out_size` 是两条物理外轴上的块数。行优先网格传 `{行块数, 列块数}`，列优先网格传
+`{列块数, 行块数}`。目标视图确定块内尺寸和排列。工厂返回的 memref 入口沿用四维
+`out_size`，取前两维传给直接入口，并把各自的有符号字节 offset 加到基址。
+下例将 31×5 个 FP32 权重打包为一个 32×8 的 transb 块。
+
+```cpp
+#include "spe_kernel_cxx_v2.h"
+
+using namespace mlir::speir;
+void pack_weights(const float *weights, float *packed) {
+    float pad = 0;
+    spekernel::spe_pack_v2(ConstPackedPtr<float, Tile2D<1, 1>>(weights), {5 * sizeof(float), sizeof(float)},
+                           PackedPtr<float, Tile2D_T<32, 8>>(packed), {256 * sizeof(float), 256 * sizeof(float)},
+                           {31, 5}, {1, 1}, &pad);
+}
+```
+
+按 `out_size` 传入完整物理分配，包括额外的全 padding 块。填充值保持原始位模式。
+这三类 pack 搬运等字节宽度的完整存储单元。已打包的 INT4 数组可用 `std::byte` 视图按字节原样搬运。
+字节内重新配对 nibble 属于独立的 `spe_shuffle_pack_x4` 操作。
+行主序输入 `T[M,N]` 按字节传 `in_stride = {P, sizeof(T)}`，其中 `P >= N * sizeof(T)`。
+RVV/IME2 的普通 pack 和 slide 用实际行距读取有效列，按请求的物理网格写入紧排的输出块，多出的块填入 `pad_raw` 的值。
+水平或反向 slide 以及原生内核无法表示的步长由 scalar v2 处理。各特化按实际访存宽度检查对齐。
+例如 RVV INT8 的 8×8 和 16×16 slide 对未按 8 字节对齐的输出使用字节向量写入，输入行距可以是奇数。
+RVV 行优先 8×8 的 x16/x32 普通 pack 还支持独立的列和块步长。
+slide 的偏移按逻辑输入元素计。按 dilation 分组打包继续调用原有 `spe_pack_slide_shuffle`。
+fused im2col 的两组二维尺寸分别传 `{输入高, 输入宽}` 和 `{输出高, 输出宽}`，
+`output_start/output_count` 选定要打包的输出位置。NHWC 行和像素的步长仍按字节计，
+块内尺寸由目标视图提供。IME2 的 INT8 IC4 3×4、6×8 和 7×8 窗口在输出宽度对齐且从行首打包完整行时可用整行汇编。
+非整块宽度、行中起点和跨行区间可用向量 intrinsic 打包完整 M 块，最后一个不满的 M 块由 scalar 填充。
+RVV VLEN256 的 7×8 IC4 窗口支持行中切片，在输入行或输出块无法满足 64 位访存对齐时使用字节向量搬运。
+长度为零时不写输出。RVV 的 INT8 8×8 块在 3×4、stride 2 的窗口上支持显式空间
+padding。v2 的边界处理使用实例自身的 3×4 几何。v1 的这个实例需使用预先填充的图像并传入零 padding。
+
+scalar slide 的 v2 对已登记的混合 `perm_inner/perm_outer` 组合按布局填充。
+v1 scalar 对这些组合在启用断言时报告未实现，关闭断言时跳过写入。
 
 ## spe_memcpy2d
 
