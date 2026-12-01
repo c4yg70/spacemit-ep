@@ -65,11 +65,13 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         dynamic_(precision_ == "dynamic_uint8"),
         mv_(SelectMv(arch_)),
         sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
-        tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)) {
+        tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
+        add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
+        multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
         SPINE_EXPECT((precision_ == "float" || dynamic_) &&
                          (io_dtype_ == dtype::kFloat32 || (!dynamic_ && io_dtype_ == dtype::kFloat16)),
                      "Default LSTM recurrence precision or I/O dtype is unsupported");
-        SPINE_EXPECT(sigmoid_ && tanh_, "Default LSTM recurrence activation kernel unavailable");
+        SPINE_EXPECT(sigmoid_ && tanh_ && add_ && multiply_, "Default LSTM recurrence pointwise kernel unavailable");
         if (io_dtype_ == dtype::kFloat16) {
             read_cast_  = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
             write_cast_ = detail::SelectCast2D(arch_, dtype::kFloat32, dtype::kFloat16);
@@ -410,23 +412,28 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     // and receives the activated gates; `h` and `c` point at the row. The ONNX
     // bias is [Wb | Rb]; both halves belong to the same gate pre-activation.
     void UpdateGates(float *       gates,
-                     const float * projection,
+                     float *       projection,
                      const float * bias,
                      float *       h,
                      float *       c,
                      int64_t       j0,
                      int64_t       j1) const {
-        const auto count = j1 - j0;
-        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t length) {
-            for (int64_t j = begin; j < begin + length; ++j) {
-                gates[j] += projection[j];
-            }
-            if (bias) {
-                for (int64_t j = begin; j < begin + length; ++j) {
-                    gates[j] += bias[j] + bias[j + gate_width_];
-                }
-            }
-        });
+        const auto count     = j1 - j0;
+        // Use the same four gate rectangles as MV, preserving the original
+        // addition order. Projection scratch is dead after the first addition
+        // and can hold Wb + Rb without another allocation.
+        const auto rows      = count == hidden_width_ ? 1 : 4;
+        const auto cols      = count == hidden_width_ ? gate_width_ : count;
+        const auto stride    = (rows == 1 ? gate_width_ : hidden_width_) * kFloatBytes;
+        const auto add_gates = [&](const float * lhs, const float * rhs, float * out) {
+            add_(const_cast<float *>(lhs) + j0, 0, stride, const_cast<float *>(rhs) + j0, 0, stride, out + j0, 0,
+                 stride, rows, cols, rows, cols);
+        };
+        add_gates(gates, projection, gates);
+        if (bias) {
+            add_gates(bias, bias + gate_width_, projection);
+            add_gates(gates, projection, gates);
+        }
         // Gates i, o and f are consecutive rows of width H; each row's owned
         // columns are the same [j0, j1).
         const auto activate = [](detail::Unary2DFunction kernel, sk::spe_unary_op op, float * input, float * output,
@@ -449,9 +456,8 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             c[j] = gates[2 * hidden_width_ + j] * c[j] + gates[j] * candidate[j];
         }
         activate(tanh_, sk::spe_unary_op::Tanh, c + j0, h + j0, 1, count, count * kFloatBytes);
-        for (int64_t j = j0; j < j1; ++j) {
-            h[j] *= gates[hidden_width_ + j];
-        }
+        const auto pitch = count * kFloatBytes;
+        multiply_(h + j0, 0, pitch, gates + hidden_width_ + j0, 0, pitch, h + j0, 0, pitch, 1, count, 1, count);
     }
 
     const uint64_t                        arch_;
@@ -460,6 +466,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     const bool                            dynamic_;
     const Mv                              mv_;
     const detail::Unary2DFunction         sigmoid_, tanh_;
+    const detail::Binary2DFunction        add_, multiply_;
     detail::Cast2DFunction                read_cast_{ nullptr }, write_cast_{ nullptr };
     detail::Quantize2DFunction            quantize_{ nullptr };
     detail::Dequantize2DFunction          dequantize_{ nullptr };
