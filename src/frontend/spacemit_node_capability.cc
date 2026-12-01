@@ -4,6 +4,7 @@
 #include "utils/utils.h"
 
 #include "frontend/spacemit_node_capability.h"
+#include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 #include "utils/node_helper.h"
 
@@ -466,23 +467,10 @@ std::pair<bool, int64_t> SpineScatterNDNodeCapability::Supported(
     return std::make_pair<bool, int64_t>(std::move(supported), std::move(score));
 }
 
-std::pair<bool, int64_t> SpineGridSampleNodeCapability::Supported(
-    const ::spacemit::framework::SpineNode *  node,
-    const ::spacemit::framework::SpineGraph & graph) const {
-    bool    supported          = false;
-    int64_t score              = 0;
-    std::tie(supported, score) = SpineNodeDefaultCapability::Supported(node, graph);
-
-    if (supported) {
-        auto node_inputs = node->Inputs();
-        if (node_inputs.empty() || node_inputs[0] == nullptr || node_inputs[0]->GetShape() == nullptr) {
-            supported = false;
-        } else {
-            supported = node_inputs[0]->GetShape()->dim_size() == 4;
-        }
-    }
-
-    return std::make_pair<bool, int64_t>(std::move(supported), std::move(score));
+std::pair<bool, int64_t> SpineGridSampleNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                                  const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveGridSample(*node);
+    return { supported, supported ? 1 : 0 };
 }
 
 std::pair<bool, int64_t> SpinePadNodeCapability::Supported(const ::spacemit::framework::SpineNode *  node,

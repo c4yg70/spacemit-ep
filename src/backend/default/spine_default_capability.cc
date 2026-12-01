@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_capability.h"
 #include "backend/spine_graph_validation.h"
+#include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 #include "utils/spine_node_attributes.h"
@@ -53,6 +54,9 @@ bool ConstantInput(const framework::SpineNode & node, size_t index, const framew
 }  // namespace
 
 bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.OpType() == "GridSample") {
+        return onnxruntime::spacemit::ResolveGridSample(node);
+    }
     if (node.OpType() == "DynamicQuantizeMatMul") {
         return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);
     }

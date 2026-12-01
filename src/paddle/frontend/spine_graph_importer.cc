@@ -4,6 +4,7 @@
 #include "core/spine_exception.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/tensor_movement.h"
+#include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 
 #include <algorithm>
@@ -928,6 +929,15 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         attrs["strides"] = array(steps);
         attrs.erase("steps");
         operands.resize(1);
+    }
+
+    if (pd_op_name == "pd_op.grid_sample") {
+        onnxruntime::spacemit::GridSampleConfig config;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveGridSample(node, &config), "Unsupported GridSample schema or geometry");
+        attrs["mode"] = ::pir::StrAttribute::get(ctx, config.mode);
+        attrs["padding_mode"] = ::pir::StrAttribute::get(ctx, "zeros");
+        attrs["align_corners"] = ::pir::BoolAttribute::get(ctx, config.align_corners);
+        attrs["data_format"] = ::pir::StrAttribute::get(ctx, config.channels_last ? "NHWC" : "NCHW");
     }
 
     if (pd_op_name == "pd_op.depth_to_space") {

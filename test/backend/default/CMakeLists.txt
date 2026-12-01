@@ -30,6 +30,7 @@ spine_add_executable(
   operator/tensor/concat_test.cc
   operator/tensor/depth_to_space_test.cc
   operator/tensor/gather_test.cc
+  operator/tensor/grid_sample_test.cc
   operator/tensor/resize_test.cc
   operator/tensor/slice_test.cc
   operator/tensor/split_test.cc

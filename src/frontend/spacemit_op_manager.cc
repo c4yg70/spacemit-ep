@@ -218,8 +218,7 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
         "spacemit_functions.WindowReverse",
         std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability({ type_float32, type_float16 }))));
 
-    ops_map_.emplace(std::make_pair(
-        "GridSample", std::unique_ptr<SpineNodeCapability>(new SpineGridSampleNodeCapability(float_dtype))));
+    ops_map_.emplace("GridSample", std::make_unique<SpineGridSampleNodeCapability>());
 
     ops_map_.emplace(std::make_pair("Resize", std::unique_ptr<SpineNodeCapability>(new SpineResizeNodeCapability(
                                                   { type_float32, type_float16, type_int8 }))));

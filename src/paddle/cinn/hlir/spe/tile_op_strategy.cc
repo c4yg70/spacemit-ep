@@ -555,6 +555,9 @@ bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
         return false;
     }
     const auto & name = op.name();
+    if (name == "pd_op.grid_sample") {
+        return shape.size() == 4;
+    }
     if (name == "pd_op.permute_expand_single_axis") {
         // PermuteExpandSingleAxisForward supports pitched pixels via per-column
         // fill_n and passes out.strides[2] to permute; only the innermost

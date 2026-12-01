@@ -137,7 +137,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.gather` | `x, index` → `out` | `axis: int64_t = 0`, `index_is_scalar: bool = false` | 沿 `axis` 选取 INT32 或 INT64 索引指定的元素。标量索引由 `index_is_scalar` 表达。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |
-| `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true` | 按坐标网格重采样，属性控制插值、边界和坐标对齐。 |
+| `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true`, `data_format: str = "NCHW"` | 二维双线性或最近邻采样。X 和 out 同为 NCHW 或 NHWC，out 的批次、通道和类型取自 X，高宽取自 `grid[N,Hout,Wout,2]`。网格尾轴为 (x,y)。ONNX 导入显式写入其缺省值 `align_corners=false`。 |
 | `pd_op.depth_to_space` | `x` → `out` | `blocksize: int64_t`, `mode: str = "DCR"`, `data_format: str = "NCHW"`, `out_shape: int64_t[] = {}` | 按 `blocksize` 把通道数据重排到两个空间轴，排列由 `mode` 选择。 |
 | `pd_op.resize1d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在一维空间轴上重采样，目标尺寸来自 `out_shape`。 |
 | `pd_op.resize2d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NHWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在二维空间轴上重采样，目标尺寸来自 `out_shape`。 |
