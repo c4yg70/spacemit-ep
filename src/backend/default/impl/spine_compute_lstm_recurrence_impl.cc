@@ -61,15 +61,13 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                                 const NativeKernelOptions &          options) :
         arch_(options.arch),
         io_dtype_(inputs.at(kXw).dtype),
-        precision_(item.GetStringAttribute("precision", "float")),
-        dynamic_(precision_ == "dynamic_uint8"),
+        dynamic_(item.GetDataTypeAttribute("dtype") == dtype::kUInt8),
         mv_(SelectMv(arch_)),
         sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
         tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
         add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
         multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
-        SPINE_EXPECT((precision_ == "float" || dynamic_) &&
-                         (io_dtype_ == dtype::kFloat32 || (!dynamic_ && io_dtype_ == dtype::kFloat16)),
+        SPINE_EXPECT(io_dtype_ == dtype::kFloat32 || (!dynamic_ && io_dtype_ == dtype::kFloat16),
                      "Default LSTM recurrence precision or I/O dtype is unsupported");
         SPINE_EXPECT(sigmoid_ && tanh_ && add_ && multiply_, "Default LSTM recurrence pointwise kernel unavailable");
         if (io_dtype_ == dtype::kFloat16) {
@@ -94,7 +92,8 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_ && item.GetStringAttribute("precision", "float") == precision_,
+        SPINE_EXPECT(options.arch == arch_ && item.GetStringAttribute("precision", "float") == "float" &&
+                         item.GetDataTypeAttribute("dtype") == (dynamic_ ? dtype::kUInt8 : dtype::kUndefined),
                      "Default LSTM recurrence dispatch identity changed");
         SPINE_EXPECT(inputs.size() >= 2 && inputs.size() <= kInputSlots && outputs.size() == 3 && item.HasInput(kXw) &&
                          item.HasInput(kR) && inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
@@ -462,7 +461,6 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
 
     const uint64_t                        arch_;
     const DLDataType                      io_dtype_;
-    const std::string                     precision_;
     const bool                            dynamic_;
     const Mv                              mv_;
     const detail::Unary2DFunction         sigmoid_, tanh_;

@@ -140,6 +140,7 @@ kernel 按自身 ABI 计算给定的区间或 tile。推荐沿同族代码落地
 
 `OperatorItem` 支持 `kPirOperation` 和 `kSpineNode` 两种 IR handle。端到端 Default 算子测试
 构造 ONNX 语义的 SpineGraph。直接测试 Item 时传入符合相同 `pd_op.*` schema 的节点。
+DataType 属性用 `GetDataTypeAttribute` 读取为 `DLDataType`；适配器按 IR 来源解析 PIR 类型属性或 ONNX 元素类型枚举。
 可选输入用 `HasInput` 判断，保持原有槽位和常量标记。单结果使用单输出重载，多结果实现
 接收输出规格数组的 `CreateDispatch` 和 `ReDispatch`。例如 `DynamicQuantizeLinear`
 同时产出量化值、scale 和 zero point，所有结果都要绑定并验证。

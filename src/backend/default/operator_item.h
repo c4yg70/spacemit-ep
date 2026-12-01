@@ -40,6 +40,7 @@ class OperatorItem {
     std::string          Domain() const;
     int64_t              Version() const;
     bool                 HasAttribute(const std::string &) const;
+    DLDataType           GetDataTypeAttribute(const std::string &, DLDataType fallback = core::dtype::kUndefined) const;
     int64_t              GetIntAttribute(const std::string &, int64_t fallback = 0) const;
     float                GetFloatAttribute(const std::string &, float fallback = 0) const;
     double               GetDoubleAttribute(const std::string &, double fallback = 0) const;

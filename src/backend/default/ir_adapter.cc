@@ -3,9 +3,12 @@
 #include "backend/default/ir_adapter.h"
 #include "framework/spine_graph.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/dialect/operator/utils/utils.h"
+#include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
+#include <climits>
 
 namespace spacemit::operator_impl {
 namespace {
@@ -51,6 +54,27 @@ bool IRAdapter::HasExact(const std::string & k) const {
 
 bool IRAdapter::Has(const std::string & k) const {
     return HasExact(k);
+}
+
+DLDataType IRAdapter::DataType(const std::string & name, DLDataType fallback) const {
+    if (!HasExact(name)) {
+        return fallback;
+    }
+    if (type_ == IRHandleType::kSpineNode) {
+        const auto value = Int(name, 0);
+        SPINE_EXPECT(value >= 0 && value <= INT_MAX, "Invalid ONNX dtype attribute {}", name);
+        // Preserve logical BOOL; SpineTensor represents its storage as bytes.
+        return value == ONNX_NAMESPACE::TensorProto_DataType_BOOL ?
+                   core::dtype::kBool :
+                   framework::SpineTensor::ConvertToDType(static_cast<int>(value));
+    }
+    const auto attr = Op(handle_).attribute(name).dyn_cast<paddle::dialect::DataTypeAttribute>();
+    if (!attr) {
+        WrongType(name);
+    }
+    return attr.data() == phi::DataType::UNDEFINED ?
+               core::dtype::kUndefined :
+               cinn::tile_compiler::PirTypeToDType(paddle::dialect::TransToIrDataType(attr.data()));
 }
 
 int64_t IRAdapter::Int(const std::string & name, int64_t fallback) const {

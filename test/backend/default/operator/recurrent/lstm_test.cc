@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
+#include "paddle/pir/include/core/program.h"
 
 #include <array>
 #include <cmath>
@@ -15,6 +18,36 @@ constexpr auto kF16 = core::dtype::kFloat16;
 
 double Sigmoid(double x) {
     return 1.0 / (1.0 + std::exp(-x));
+}
+
+TEST(DefaultLstm, HiddenEncodingDoesNotChangeResultTypes) {
+    namespace pd = paddle::dialect;
+    auto * ctx   = pir::IrContext::Instance();
+    pd::RegisterOperatorDialect();
+    pir::Program program(ctx);
+    pir::Builder builder(ctx, program.block());
+    const auto   f32   = pir::Float32Type::get(ctx);
+    const auto   xw    = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 2, 1, 4 })));
+    const auto   r     = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 4, 1 })));
+    const auto   plain = builder.Build<pd::LstmRecurrenceOp>(xw, r);
+    for (const auto dtype : { phi::DataType::UNDEFINED, phi::DataType::UINT8 }) {
+        const auto op = builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("float"), dtype);
+        ASSERT_EQ(op.operation()->attribute<pd::DataTypeAttribute>("dtype").data(), dtype);
+        for (unsigned i = 0; i < 3; ++i) {
+            EXPECT_EQ(op.result(i).type(), plain.result(i).type());
+            EXPECT_EQ(op.result(i).type().cast<pir::DenseTensorType>().dtype(), f32);
+        }
+    }
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("dynamic_uint8")), std::exception);
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("float"), phi::DataType::INT8), std::exception);
+    const pir::AttributeMap wrong_type{
+        { "dtype", pir::StrAttribute::get(ctx, "uint8") }
+    };
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, wrong_type), std::exception);
+    const auto half = program.block()->AddArg(
+        pir::DenseTensorType::get(ctx, pir::Float16Type::get(ctx), common::make_ddim({ 2, 1, 4 })));
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(half, r, std::string("float"), phi::DataType::UINT8),
+                 std::exception);
 }
 
 TEST(DefaultLstm, HalfPrecisionInitialStatesAndOmittedMiddleOutput) {

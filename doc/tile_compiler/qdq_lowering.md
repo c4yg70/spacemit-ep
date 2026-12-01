@@ -87,8 +87,9 @@ independent ops: the input projection `X * W` is an ordinary `pd_op.matmul`
 preparation follows the matmul pipeline, and `pd_op.lstm_recurrence` only runs
 the recurrence. Both i8 and u8 weight chains (DQ, squeeze, the recurrent
 weight's permute) are constant preparation: only the X-side quantize/DQ, the
-packed matmul and the recurrence remain in Forward. Its dynamic UINT8 mode
-quantizes each previous hidden-state batch with its own per-tensor encoding.
+packed matmul and the recurrence remain in Forward. The recurrence keeps
+`precision="float"`; its optional `dtype=UINT8` attribute requests per-tensor
+Q/DQ of each previous hidden-state batch without changing the output dtype.
 
 Nodes explicitly marked `IsFoldConstantCandidate()` retain Default compile-time
 preparation ownership, even if a compiler backend supports their operator type.

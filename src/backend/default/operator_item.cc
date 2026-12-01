@@ -149,6 +149,10 @@ bool OperatorItem::HasAttribute(const std::string & k) const {
     return impl_->ir.Has(k);
 }
 
+DLDataType OperatorItem::GetDataTypeAttribute(const std::string & k, DLDataType fallback) const {
+    return impl_->ir.DataType(k, fallback);
+}
+
 int64_t OperatorItem::GetIntAttribute(const std::string & k, int64_t d) const {
     return impl_->ir.Int(k, d);
 }

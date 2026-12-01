@@ -14,6 +14,7 @@ class IRAdapter {
     std::string                    Domain() const;
     int64_t                        Version() const;
     bool                           Has(const std::string &) const;
+    DLDataType                     DataType(const std::string &, DLDataType fallback) const;
     int64_t                        Int(const std::string &, int64_t) const;
     float                          Float(const std::string &, float) const;
     double                         Double(const std::string &, double) const;
