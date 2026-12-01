@@ -145,6 +145,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         // One xw row (gate pre-activations) and the R*h result per worker.
         worker_bytes_       = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
         worker_offset_      = Reserve(bytes, workers_, worker_bytes_);
+        tcm_budget_         = options.shared_mem_bytes;
         // Splitting hidden columns across workers needs a second hidden buffer: step
         // t reads one and writes the other, so no worker overwrites a value another
         // worker still reads in that step. Batch-row splits update in place.
@@ -201,11 +202,42 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         init_state(kInitialC, cell);
 
         if (sequences_ != 0) {
-            auto *       xw              = detail::BufferData(inputs[kXw]);
-            auto *       r               = static_cast<float *>(detail::BufferData(inputs[kR]));
-            auto *       scratch         = at(worker_offset_ + worker * worker_bytes_);
-            auto *       gates           = scratch;
-            auto *       recurrent_gates = gates + gate_width_;
+            auto *     xw              = detail::BufferData(inputs[kXw]);
+            auto *     r               = static_cast<float *>(detail::BufferData(inputs[kR]));
+            auto *     scratch         = at(worker_offset_ + worker * worker_bytes_);
+            // A barrier may resume this tile on another physical worker. Borrow
+            // TCM only for an uninterrupted slice, and keep shared state in DDR.
+            const bool synchronizes    = worker_num > 1 && (dynamic_ || gate_split);
+            float *    cached_r        = nullptr;
+            const auto prepare_scratch = [&] {
+                scratch  = at(worker_offset_ + worker * worker_bytes_);
+                cached_r = nullptr;
+                if (!owns || !context || tcm_budget_ < static_cast<size_t>(worker_bytes_)) {
+                    return;
+                }
+                const auto shared   = context->shared_buffer();
+                const auto capacity = std::min(tcm_budget_, shared.size);
+                if (!shared.data || reinterpret_cast<uintptr_t>(shared.data) % core::kSpineMemoryAlignment != 0 ||
+                    capacity < static_cast<size_t>(worker_bytes_)) {
+                    return;
+                }
+                scratch               = static_cast<float *>(shared.data);
+                const auto owned_rows = 4 * (j1 - j0);
+                const auto row_bytes  = static_cast<size_t>(hidden_width_) * sizeof(float);
+                // Reuse R across batch rows, or across time only without barriers.
+                if ((b1 - b0 > 1 || (!synchronizes && sequences_ > 1)) &&
+                    static_cast<size_t>(owned_rows) <= (capacity - worker_bytes_) / row_bytes) {
+                    cached_r   = scratch + worker_bytes_ / kFloatBytes;
+                    auto * dst = cached_r;
+                    ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                        std::memcpy(dst, r + begin * hidden_width_, count * row_bytes);
+                        dst += count * hidden_width_;
+                    });
+                }
+            };
+            if (!synchronizes) {
+                prepare_scratch();
+            }
             const auto * bias = has_bias_ ? static_cast<const float *>(detail::BufferData(inputs[kBias])) : nullptr;
             auto *       dynamic_hidden = dynamic_ ? at(recoded_hidden_offset_) : nullptr;
 
@@ -225,14 +257,24 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 if (!owns) {
                     continue;
                 }
+                // Reacquire after every barrier, including the three in Recode.
+                if (synchronizes) {
+                    prepare_scratch();
+                }
+                auto * gates           = scratch;
+                auto * recurrent_gates = gates + gate_width_;
                 for (int64_t batch = b0; batch < b1; ++batch) {
                     const auto row    = time * batch_ + batch;
                     const auto offset = batch * hidden_width_;
                     ReadGates(xw, row, j0, j1, gates);
-                    auto * input = (dynamic_ ? dynamic_hidden : previous) + offset;
+                    auto * input  = (dynamic_ ? dynamic_hidden : previous) + offset;
+                    auto * next_r = cached_r;
                     ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                        mv_(input, r + begin * hidden_width_, nullptr, recurrent_gates + begin, hidden_width_, count,
-                            nullptr);
+                        mv_(input, next_r ? next_r : r + begin * hidden_width_, nullptr, recurrent_gates + begin,
+                            hidden_width_, count, nullptr);
+                        if (next_r) {
+                            next_r += count * hidden_width_;
+                        }
                     });
                     UpdateGates(gates, recurrent_gates, bias, next + offset, cell + offset, j0, j1);
                     StoreRow(next + offset + j0, detail::BufferData(outputs[0]), output_layouts_[0],
@@ -427,6 +469,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     int64_t hidden_offset_{ 0 }, hidden_next_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
     int64_t recoded_hidden_offset_{ 0 }, encoded_offset_{ 0 }, summary_offset_{ 0 };
     bool    has_bias_{ false };
+    size_t  tcm_budget_{ 0 };
     size_t  workspace_bytes_{ 0 };
 };
 
