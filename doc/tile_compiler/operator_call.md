@@ -292,7 +292,10 @@ site context without tensor bases. `AttentionForward` validates live descriptors
 against that context, partitions complete `(batch, head, query tile)` work among
 workers, and allocates nothing. Each worker uses its existing shared buffer to
 scale and pack K/V, scale and pack Q, compute QK, run full-sequence Softmax, pack P and
-compute PV directly into the final head placement. Registered kernel availability,
+compute PV directly into the final head placement. Default, Attention and SwinAttention share
+the v2 MMT4D and pack factory selection. K is packed from an `[N,K]` view. V is packed
+from `[K,N]` with both block axes exchanged, or from a strided `[N,K]` view when the
+transposed RHS pack is the available instance. Registered kernel availability,
 including the existing same-dtype vector-scalar `spe_binary<MUL,true>`,
 strides and scratch capacity determine whether the packed path is legal; otherwise
 a scalar path uses one score row. Output strides must satisfy the runtime's

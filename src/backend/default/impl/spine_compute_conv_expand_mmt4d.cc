@@ -4,6 +4,7 @@
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
@@ -38,19 +39,17 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
             SPINE_THROW_INVALID_ARGUMENT("expanded Conv MMT4D requires INT8 prepared operands");
         }
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb);
-        bytes_                        = core::DTypeBytes(inputs[0].dtype);
-        const auto &             type = detail::PointwiseType(inputs[0].dtype);
-        const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
-        matrix_kernel_ = sk::get_spe_mmt4d_quantize_function(
-            options.arch, type, type, detail::PointwiseType(output.dtype), block, false, epilogue_.flags);
+        bytes_         = core::DTypeBytes(inputs[0].dtype);
+        matrix_kernel_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                                   config_.kb, config_.perm_inner, epilogue_.flags);
         if (config_.kernel.size() != 2 || config_.groups != 1 || config_.paddings != core::SpineDims{ 0, 0, 0, 0 } ||
             config_.dilations != core::SpineDims{ 1, 1 } || config_.strides != core::SpineDims{ 2, 2 } ||
             inputs[0].shape.back() != 4) {
             SPINE_THROW_INVALID_ARGUMENT("expanded algorithm requires padded NHWC/C4 input and stride two");
         }
-        expanded_pack_ =
-            sk::get_spe_im2col_pack_2d_function(options.arch, 1, 1, config_.mb, config_.kb,
-                                                { int(config_.kernel[0]), int(config_.kernel[1]) }, { 2, 2 }, { 1, 1 });
+        expanded_pack_ = sk::get_spe_im2col_pack_2d_function_v2(
+            options.arch, detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb),
+            { int(config_.kernel[0]), int(config_.kernel[1]) }, { 2, 2 }, { 1, 1 });
         if (!matrix_kernel_ || !expanded_pack_) {
             SPINE_THROW_INVALID_ARGUMENT("native packed dense artifact unavailable");
         }
@@ -308,9 +307,8 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
     int64_t               a_block_, b_block_, a_row_, b_row_, b_group_, worker_bytes_, stage_h_{ 0 }, stage_bytes_{ 0 };
     core::SpineDims       in_spatial_, out_spatial_;
     detail::DenseSchedule schedule_;
-    decltype(sk::get_spe_im2col_pack_2d_function(0, 1, 1, 8, 8, { 3, 4 }, { 2, 2 }, { 1, 1 })) expanded_pack_;
-    decltype(sk::get_spe_mmt4d_function(0, typeid(float), typeid(float), typeid(float), { 8, 16, 8 }, false, 0))
-        matrix_kernel_;
+    sk::spe_im2col_pack_2d_function_def expanded_pack_;
+    sk::spe_mmt4d_function_def          matrix_kernel_;
 };
 }  // namespace
 

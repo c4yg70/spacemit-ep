@@ -188,6 +188,8 @@ IME2 和其他目标的 block 组合不同，不能在 pack 之后随意复用�
 
 offset 和 stride 仍是字节。RHS 的 packed 布局为 `[nc,kc,kb,nb]`，
 普通 `spe_mmt4d` 的 `[nc,kc,nb,kb]` 缓冲区不能直接复用。
+`rvv` 的部分 transb 特化按固定步进跨 NC 块。例如 FP32 的 m8n32k8 要求
+相邻 NC 块的字节距为 `ceil(k/kb)*kb*nb*sizeof(float)`。Default pack 提供这种紧凑 RHS。
 `blockwise_output=false` 的输出仍使用 `{mb*row_bytes,row_bytes}`；
 列方向连续，支持三维 Attention 合头输出的跨 head 行跨度。
 
@@ -225,6 +227,64 @@ safe for every registered matrix instance.
 #### 证据
 
 转置 RHS 语义、模板组合和目标调度结果已完成交叉核对。
+
+### MMT4D v2
+
+`spe_kernel_cxx_v2.h` 提供直接调用和工厂入口，`spe_kernel_func_types_v2.h` 集中定义函数签名。
+`get_spe_mmt4d_function_v2<Lhs,Rhs,Out>(march, epilogue)` 从三个 `PackedPtr` 类型取得
+元素类型、MB/NB/KB、RHS 块内顺序和输出布局。它按 RHS 类型选择普通矩阵或 transb。
+量化矩阵使用独立的 `get_spe_mmt4d_quantize_function_v2`。
+普通矩阵工厂返回 `spe_mmt4d_function_def`，量化工厂返回 `spe_mmt4d_quantize_function_def`。两者的 memref 签名相同，同一变量可以持有不同块的入口。
+普通矩阵使用 scalar 或 IME2，transb 使用 scalar 或 RVV，量化矩阵使用 scalar、IME1 或 IME2。
+工厂按架构、VLEN 和 epilogue 查询对应的 v2 实例，找不到实例时返回空。
+浮点实现统一放在 `src/<arch>/spe_mmt4d_v2.cc`。scalar 的同一乘加循环按 RHS 布局处理普通矩阵和 transb，
+RVV 提供 transb，IME2 提供普通矩阵。量化实现位于 `spe_mmt4d_quantize_v2.cc`。
+scalar 在同一张 `func_table` 中登记两种 RHS 顺序。各架构的 `spe_kernel_helper.h` 将 v2 工厂声明集中在一起。
+`inc/spe_kernel_cxx_v2.h` 按 scalar、RVV、IME1、IME2 集中列出各架构支持的直接入口。函数类型和声明宏在 `inc/spe_kernel_func_types_v2.h`，内核共用的字节寻址与量化块映射在 `src/spe_kernel_common_inner_v2.h`。
+
+`spe_mmt4d_v2` 和 `spe_mmt4d_quantize_v2` 的直接入口使用相同的参数顺序。
+LHS、RHS、输出三个 `PackedPtr` 各自后跟一个 `STATIC_RANGE_ARGS(..., 2)`，
+即 `const std::array<int64_t, 2>&`，元素是有符号字节步长。最后依次传 M、N、K、epilogue 的行列起点和参数指针。
+两个直接入口的模板参数依次为 LHS、RHS、输出视图类型和 epilogue 位掩码。
+两者的函数指针类型同为 `spekernel::spe_mmt4d_v2_function_def<Lhs,Rhs,Out>*`。
+顶层同名函数调用已编译的 scalar 实例。块尺寸、RHS 顺序、输出布局和 epilogue 的组合必须有对应实现。
+等价的折叠布局和更强的对齐沿用同一个实例。运行时需要探测支持情况时使用工厂。
+已知目标架构时也可以在对应架构命名空间内直调已提供的实例。
+旧调用方通过 `spe_mmt4d_entry_v2<Lhs,Rhs,Out,Kernel>` 传入原有 15 个 memref 实参。
+它将每个有符号字节 offset 加到基址上，构造视图，并将原来的三组步长直接传给指定的 `Kernel`。
+RVV transb 在 RHS 的 N 块紧凑时可连续处理多个块。非紧凑或反向的 N 块按传入的字节步长分别定位。
+IME1 的 requant 内核按 RHS、输出和元数据的实际步长一次处理多个 N 块。
+DEQUANT 汇编每次接收一个 N 块。HP requant 在 bias 指针为空且 bias 块步长非零时也逐块调用，保持空 bias 语义。
+scalar 的普通整元素量化路径先完成整数点积及行列零点修正，再转为 FP32。requant 在转换到整数输出前作饱和处理。
+scalar 浮点内核分别使用 LHS、RHS 的 K 块字节步长。要求紧凑 K 块的架构内核使用单个 tile 的字节数作为 K 块步长。
+对于普通整元素输入，LHS 使用逻辑轴 (M,K)，RHS 使用
+(N,K)。transb 在行优先块网格中使用 `TileLayout<C<kb>,R<nb>>`，物理布局为
+`[nc,kc,kb,nb]`。相邻同轴折叠可以使用上游类型库的等价转换。
+
+平铺输出用 `Tile2D<1,1>`。对行主序 `C[M,N]`，列连续，物理行距
+`P >= N * sizeof(T)`，传入 `out_stride = {MB * P, P}`。两个步长分别跨 M 块和块内一行。原有
+`blockwise_output=true` 使用完整的 MB×NB 输出块，两个步长分别跨 M 块和 N 块。
+固定 8×8 的 repack 系列有自己的 v1 接口。亚字节类型的 tile 尺寸按存储单元
+书写，x4×x4 输入沿 K 成对，x8×x4 的 RHS 沿 N 成对。原有 K 尾块、对齐、
+全局 `m_start/n_start` 以及 `spe_epilogue_params_t` 的要求同样适用于 v2。
+
+以下调用直接计算一个 8×32 的输出块。RHS 的每个 8×32 小块按 K、N 顺序存储。
+
+```cpp
+#include "spe_kernel_cxx_v2.h"
+
+using namespace mlir::speir;
+namespace sk = mlir::speir::spekernel;
+void multiply_tile(ConstPackedPtr<float, Tile2D<8, 8>> lhs,
+                   ConstPackedPtr<float, TileLayout<C<8>, R<32>>> rhs,
+                   PackedPtr<float, Tile2D<1, 1>> out) {
+    sk::spe_mmt4d_v2<ConstPackedPtr<float, Tile2D<8, 8>>,
+                     ConstPackedPtr<float, TileLayout<C<8>, R<32>>>,
+                     PackedPtr<float, Tile2D<1, 1>>, EPILOGUE_TYPE_NONE>(
+        lhs, {lhs.tile_bytes, lhs.tile_bytes}, rhs, {rhs.tile_bytes, rhs.tile_bytes},
+        out, {8 * 32 * sizeof(float), 32 * sizeof(float)}, 8, 32, 8, 0, 0, nullptr);
+}
+```
 
 ### `spe_permute`
 
@@ -1163,22 +1223,36 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 
 ## spe_conv2d_direct_pack
 
-- **Scope / status:** `spekernel_ext`, scalar and IME2 FP16 `mb=16, kb=8`
-  and int8 `mb=16, kb=16`. IME2 selection requires vector_info=128.
-- **Layout:** NHWC input to `[packed_h, mc, kc, mb, kb]`; image strides are in elements.
-- **Padding contract:** `pad` points to one scalar value; null means zero. The
-  wrapper handles invalid image rows and left/right/channel tails. IME2's
-  underlying `spe_pack` / `spe_pack_slide` may read a complete input-channel
-  row through their padding pointer, so the wrapper materializes a repeated
-  scalar row before calling them. Passing a stack scalar directly to those
-  wide-vector kernels is unsafe, even for block-aligned channel counts.
-- **Temporary storage:** the IME2 wrapper owns a per-call padding row of
-  `max(input_channels, 1)` elements. It is reused across all packed height
-  slices and released when the call returns.
-- **Verification:** the copy unit test's
-  `Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker` compares scalar
-  and IME2 on a SPERT worker, covering 64/72/128 channels, both horizontal
-  boundaries, invalid height rows, null padding and nonzero scalar padding.
+**Scope** `spekernel_ext`, **status** `stable`. Selection requires the target
+capability and vector register width shown for each specialized instance.
+
+| Element type | MB × KB | Available implementations |
+| --- | --- | --- |
+| INT8 | 8 × 8 | scalar, RVV VLENB32 |
+| INT8 | 16 × 16 | scalar, RVV VLENB32, IME2 VLENB128 |
+| FP16 | 16 × 8 | scalar, IME2 VLENB128 |
+
+```cpp
+template <typename T, size_t mb, size_t kb>
+void spe_conv2d_direct_pack(void *data_im, void *data_col,
+                            std::array<int64_t, 2> i_size, std::array<int64_t, 2> i_stride,
+                            std::array<int64_t, 2> o_start, std::array<int64_t, 3> o_size,
+                            int64_t pad_t, int64_t pad_l, int64_t input_channels, void *pad);
+```
+
+`data_im` addresses one NHWC plane with `i_size = {ih, iw}`, contiguous
+channels and H/W pitches in elements. `data_col` owns a disjoint, contiguous
+`[kh, mc, kc, mb, kb]` buffer with `o_size = {kh, mc, kc}`. The packed element
+`[y, m, k, i, j]` reads image coordinates
+`(o_start[0] - pad_t + y, o_start[1] - pad_l + m*mb + i, k*kb + j)`.
+Coordinates outside the input use the single `T` at `pad`, or zero when it
+is null. This includes every lane of extra physical blocks. An empty output
+accesses neither buffer. A window with no readable input only fills its output.
+
+The wrapper passes byte pitches and the two physical block counts to its
+architecture's typed `spe_pack_v2` or `spe_pack_slide_v2`. A whole left-padding
+block is filled directly, so the slide covers only the remaining partial
+block. Each instance consumes a scalar padding value without allocating scratch.
 
 ### QDQ extension kernels
 
@@ -1536,7 +1610,7 @@ contract is [Default inplace ConvAdd](../../tile_compiler/qdq_representation.md#
   this call's first channel and their lane arrays are contiguous. MV's separate
   non-null bias argument overrides `AddBias.bias`, and is f32 for i8 REQUANT;
   the existing floating MV bias remains the floating data dtype.
-- Scalar i8 movement kernels cover direct feature pack `<int8_t,16,16>`,
+- Scalar i8 movement kernels cover direct feature pack `<int8_t,8,8>` / `<int8_t,16,16>`,
   direct weight pack `<int8_t,16,8>` / `<int8_t,32,16>`, MMT4D weight pack `<int8_t,32,8/16,
   true/false>`, depthwise pack, im2col/common im2col and rank-2 tile copy.
   Their existing element-stride, scalar-pad and packed-layout contracts apply.
@@ -1932,8 +2006,8 @@ turn the null sentinel into a low address that the inner kernel dereferences.
 
 ### Direct convolution physical tail and existing K1 packing
 
-The scalar `spe_conv2d_direct_pack<int8_t,8,8>` instance provides the existing
-K1 feature layout; the signature and element-unit geometric strides match the
+Scalar and RVV VLENB32 `spe_conv2d_direct_pack<int8_t,8,8>` provide the K1
+feature layout. Its signature and element-unit geometric strides match the
 16x16 INT8 and 16x8 FP16 instances. Unregistered dtype/block tuples are rejected.
 Quantized Direct2D artifact selection checks input/output dtype, MB/NB/KB,
 KH/KW, SH/SW and epilogue together. K1 m8n16k8 supports ordinary REQUANT INT8

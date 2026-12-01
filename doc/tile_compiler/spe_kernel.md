@@ -440,10 +440,10 @@ using namespace mlir::speir::spekernel;
   模板声明由 `SpeKernelEmitCDecls()` 内联在生成源里，随 codegen 一起维护——改 kernel ABI
   （`spe_kernel_func_types.h` / `spe_kernel_ext.h` / kEntries registry）时必须同步
   `spe_kernel_emitc_prologue.cc` 里对应的声明，否则 JIT 链接步骤会失败。
-- `spe_kernel_op_types.h` 依赖 `spe_kernel_data_types.h` 先引入（`_spe_fp16_` /
-  `AnyBitSet` / `<type_traits>`）。生成源按 data_types → op_types 顺序 include，
-  `spacemit_epc_core.h` 内也按同一顺序 include，两处都不能调换。
-- `_spe_fp16_` = `_Float16`（`spe_kernel_data_types.h`）。
+- `spe_kernel_op_types.h` 自行引入标量类型，定义 `IsBitSet/AnyBitSet`。
+  `spe_kernel_data_types.h` 从 `spine-tensor-types` 引入类型并提供
+  `numeric_limits_min/max`。两种包含顺序均可使用。启用 Zfh 的 RISC-V 构建
+  使用原生 `_Float16`，x86 使用上游的软件 FP16 类型。
 - Kernel-ext pointer types follow each declared ABI: existing entries commonly
   use `void*`; the ConvTranspose extension entries below use typed pointers
   with independent col input and accumulator output types. Implementations live in

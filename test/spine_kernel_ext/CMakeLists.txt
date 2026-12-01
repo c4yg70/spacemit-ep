@@ -232,6 +232,17 @@ endif()
 add_test(NAME ${SPINE_KERNEL_EXT_IM2COL_PACK_TEST}
          COMMAND ${SPINE_KERNEL_EXT_IM2COL_PACK_TEST})
 
+set(SPINE_KERNEL_MMT4D_PACK_V2_TEST
+    spacemit_spekernel_ext_mmt4d_pack_v2_unit_test)
+add_executable(${SPINE_KERNEL_MMT4D_PACK_V2_TEST} spe_mmt4d_pack_v2_test.cc)
+target_include_directories(${SPINE_KERNEL_MMT4D_PACK_V2_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${SPINE_KERNEL_MMT4D_PACK_V2_TEST} PRIVATE cxx_std_17)
+target_link_libraries(${SPINE_KERNEL_MMT4D_PACK_V2_TEST}
+                      PRIVATE spacemit_core GTest::gtest_main)
+add_test(NAME ${SPINE_KERNEL_MMT4D_PACK_V2_TEST}
+         COMMAND ${SPINE_KERNEL_MMT4D_PACK_V2_TEST})
+
 # ConvTranspose partial-column accumulation, grouped IOHW packing and
 # finalization.
 set(SPINE_KERNEL_EXT_COL2IM_TEST spacemit_spekernel_ext_col2im_unit_test)

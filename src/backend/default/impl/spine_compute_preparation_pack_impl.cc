@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_item.h"
 #include "spe_kernel_ext.h"
 #include "spine_kernel_artifacts.h"
@@ -195,7 +196,8 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     void SelectKernel() {
         if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
-            auto pack = sk::get_spe_pack_function(trans_ ? arch_ : 0, bytes_, bytes_, nb_, kb_, perm_, false);
+            auto pack =
+                sk::get_spe_pack_function_v2(trans_ ? arch_ : 0, detail::PackTileLayout(dtype_, nb_, kb_, perm_));
             SPINE_EXPECT(pack, "Default matmul weight pack kernel unavailable");
             function_ = [this, pack](void * input, void * output) {
                 const uint64_t pad         = 0;

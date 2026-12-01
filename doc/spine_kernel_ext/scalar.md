@@ -143,6 +143,10 @@ artifact selection. See [the Gather ABI](../okf-helper/references/gather.md).
 - `spe_conv2d_direct_pack_weight` exports INT8 NB16/KB8 for K1 as well as
   INT8 NB32/KB16 and FP16 NB32/KB8. Every tuple keeps KH/KW inside each
   channel block and pads group-local N/K tails independently.
+- `spe_conv2d_direct_pack` uses typed scalar pack and slide for INT8 M8K8,
+  INT8 M16K16 and FP16 M16K8. Every spatial or channel tail takes the
+  caller's scalar pad, including complete blocks beyond the image.
+  [Direct feature pack contract](../okf-helper/references/nn.md#spe_conv2d_direct_pack)
 
 The 2D scalar instance set includes FP32/FP16 Celu and UINT8-to-FP16
 Dequantize for Default compatibility. Celu reuses its existing scalar formula;

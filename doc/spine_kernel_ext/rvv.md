@@ -12,6 +12,11 @@ guarantee physical cache coloring or fix extension function addresses.
 - `spe_col_scale<float,float>` applies f32 multiplication and division to
   contiguous channel vectors. Broadcast inputs compute the combined scale once
   before filling the output with vector stores.
+- `spe_conv2d_direct_pack<int8_t,MB,KB>` uses typed RVV pack and slide on
+  VLENB32 for M8K8 and M16K16. Image H/W pitches are in elements and channels
+  are contiguous. The RVV fill writes fully padded rows and leading full M
+  blocks with the same scalar pad as the pack kernels.
+  [Direct feature pack contract](../okf-helper/references/nn.md#spe_conv2d_direct_pack)
 
 - `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` uses packed column reductions
   and separate F32 operations before narrowing bias and scale to FP16.

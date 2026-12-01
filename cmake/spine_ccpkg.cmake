@@ -1,6 +1,7 @@
 # The generated source uses these type/runtime headers and DLPack. Kernel
 # declarations are emitted inline, so aggregate kernel headers stay out.
 set(_spine_ccpkg_headers
+    ${SPINE_TENSOR_TYPES_HEADERS}
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
     ${SPERT_INCLUDE_DIR}/spert.hpp
@@ -18,6 +19,9 @@ foreach(_file IN LISTS SPINE_DLPACK_FILES)
   configure_file("${_file}" "${SPINE_CCPKG_BUILD_DIR}/include/dlpack/${_name}"
                  COPYONLY)
 endforeach()
+configure_file(
+  "${spine-tensor-types_SOURCE_DIR}/LICENSE"
+  "${SPINE_CCPKG_BUILD_DIR}/include/spine-tensor-types/LICENSE" COPYONLY)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)")
   set(_spine_machine riscv64)
@@ -54,6 +58,10 @@ install(
 install(
   FILES ${SPINE_DLPACK_FILES}
   DESTINATION ccpkg/include/dlpack
+  COMPONENT SpineCcpkg)
+install(
+  FILES "${spine-tensor-types_SOURCE_DIR}/LICENSE"
+  DESTINATION ccpkg/include/spine-tensor-types
   COMPONENT SpineCcpkg)
 install(TARGETS spacemit_core LIBRARY DESTINATION ccpkg/lib/${_spine_machine}
                                       COMPONENT SpineCcpkg)
@@ -102,6 +110,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     -DSPACEMIT_EP_BUILD_BENCHMARKS:BOOL=OFF
     -DSPINE_RUNTIME_SOURCE_DIR:PATH=${SPINE_RUNTIME_SOURCE_DIR}
     -DSPINE_KERNEL_SRC_DIR:PATH=${SPINE_KERNEL_SRC_DIR}
+    "-DFETCHCONTENT_SOURCE_DIR_SPINE-TENSOR-TYPES:PATH=${spine-tensor-types_SOURCE_DIR}"
     -DCMAKE_BUILD_TYPE:STRING=$<CONFIG>
     -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${SPACEMIT_EP_ROOT_DIR}/cmake/linux_riscv64.toolchain.cmake
     -DCMAKE_INSTALL_PREFIX:PATH=${CMAKE_BINARY_DIR}/ccpkg-riscv64/staging)

@@ -596,15 +596,41 @@ TEST(SpeKernelExtQuantizationTest, NarrowExpandedArtifactsMatchLegacyBlocks) {
               SpeKernelArch::kIme1);
 }
 
+TEST(QuantizedKernelTest, DirectFeaturePackSelectsOnlyMatchingPackAndSlideArtifacts) {
+    using namespace cinn::backends;
+    const int        i8 = SpeKernelDTypeId("int8_t"), f16 = SpeKernelDTypeId("_spe_fp16_");
+    SpineArchInfoDef target{};
+    target.fields.core_ext_info.fields.rvv = 1;
+    target.fields.vector_info              = 32;
+    for (int block : { 8, 16 }) {
+        const auto selected = SelectSpeConv2dDirectPackNs({ target.value, kSpeKernelRvv }, i8, block, block);
+        EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernelExt);
+        EXPECT_EQ(selected.arch, SpeKernelArch::kRvv);
+        EXPECT_EQ(SelectSpeConv2dDirectPackNs({ target.value, 0 }, i8, block, block).arch, SpeKernelArch::kScalar);
+    }
+    EXPECT_EQ(SelectSpeConv2dDirectPackNs({ target.value, kSpeKernelRvv }, f16, 16, 8).arch, SpeKernelArch::kScalar);
+    target.fields.vector_info              = 128;
+    target.fields.core_ext_info.fields.ime = 2;
+    for (int block : { 8, 16 }) {
+        EXPECT_EQ(SelectSpeConv2dDirectPackNs({ target.value, kSpeKernelRvv }, i8, block, block).arch,
+                  SpeKernelArch::kScalar);
+    }
+    const SpeKernelTarget wide{ target.value, kSpeKernelRvv | kSpeKernelIme2 };
+    EXPECT_EQ(SelectSpeConv2dDirectPackNs(wide, i8, 8, 8).arch, SpeKernelArch::kScalar);
+    EXPECT_EQ(SelectSpeConv2dDirectPackNs(wide, i8, 16, 16).arch, SpeKernelArch::kIme2);
+    EXPECT_EQ(SelectSpeConv2dDirectPackNs(wide, f16, 16, 8).arch, SpeKernelArch::kIme2);
+}
+
 TEST(QuantizedKernelTest, K1DirectFeaturePackingFillsFullPhysicalTailPanels) {
     constexpr int       mb = 8, kb = 8, channels = 13, kc = 2, mc = 3;
-    std::vector<int8_t> input(channels), pad(16, 3);
+    std::vector<int8_t> input(channels);
+    int8_t              pad = 3;
     for (int i = 0; i < channels; ++i) {
         input[i] = int8_t(i - 6);
     }
     std::vector<int8_t> output(mc * kc * mb * kb + 2, 77);
     scalar::spe_conv2d_direct_pack<int8_t, mb, kb>(input.data(), output.data() + 1, { 1, 1 }, { channels, channels },
-                                                   { 0, 0 }, { 1, mc, kc }, 0, 1, channels, pad.data());
+                                                   { 0, 0 }, { 1, mc, kc }, 0, 1, channels, &pad);
     for (int x = 0; x < mc * mb; ++x) {
         for (int c = 0; c < kc * kb; ++c) {
             const auto offset = (((x / mb) * kc + c / kb) * mb + x % mb) * kb + c % kb;
@@ -613,6 +639,44 @@ TEST(QuantizedKernelTest, K1DirectFeaturePackingFillsFullPhysicalTailPanels) {
     }
     EXPECT_EQ(output.front(), 77);
     EXPECT_EQ(output.back(), 77);
+}
+
+TEST(QuantizedKernelTest, DirectFeaturePackFillsWindowsWithoutReadableInput) {
+    constexpr int64_t mb = 8, kb = 8, kh = 2, mc = 2, kc = 1;
+
+    struct Window {
+        int64_t ih, iw, ic, start_h, start_w;
+    };
+
+    constexpr Window windows[] = {
+        { 2, 3, 4, -kh, 0        },
+        { 2, 3, 4, 2,   0        },
+        { 2, 3, 4, 0,   -mc * mb },
+        { 2, 3, 4, 0,   3        },
+        { 0, 3, 4, 0,   0        },
+        { 2, 0, 4, 0,   0        },
+        { 2, 3, 0, 0,   0        }
+    };
+    int8_t              pad = -7;
+    std::vector<int8_t> expected(kh * mc * kc * mb * kb + 2, pad);
+    expected.front() = expected.back() = 99;
+    for (const auto & w : windows) {
+        SCOPED_TRACE(::testing::Message()
+                     << "input=" << w.ih << "," << w.iw << "," << w.ic << " start=" << w.start_h << "," << w.start_w);
+        std::vector<int8_t> actual(expected.size(), 99);
+        scalar::spe_conv2d_direct_pack<int8_t, mb, kb>(nullptr, actual.data() + 1, { w.ih, w.iw }, { 31, 9 },
+                                                       { w.start_h, w.start_w }, { kh, mc, kc }, 0, 0, w.ic, &pad);
+        ASSERT_EQ(actual, expected);
+    }
+}
+
+TEST(QuantizedKernelTest, DirectFeaturePackAllowsNullBuffersForEmptyOutput) {
+    for (size_t axis = 0; axis < 3; ++axis) {
+        std::array<int64_t, 3> size{ 2, 2, 1 };
+        size[axis] = 0;
+        scalar::spe_conv2d_direct_pack<int8_t, 8, 8>(nullptr, nullptr, { 2, 3 }, { 31, 9 }, { 0, 0 }, size, 0, 0, 4,
+                                                     nullptr);
+    }
 }
 
 TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipSeparate) {

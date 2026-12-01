@@ -48,6 +48,7 @@ target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
 # pool's allocator is mimalloc; fmt is header-only (FMT_HEADER_ONLY).
 target_link_libraries(
   ${TARGET_NAME}
+  PUBLIC spine::tensor_types
   PRIVATE -Wl,--whole-archive
           ${SPINE_KERNEL_TARGET}
           -Wl,--no-whole-archive

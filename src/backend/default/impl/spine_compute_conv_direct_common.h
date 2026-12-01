@@ -5,6 +5,7 @@
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_item.h"
 #include "spert.hpp"
 #include <cstring>
@@ -30,9 +31,9 @@ inline bool ResolveDirectPacking(const SpineTensorInfo &     input,
     if (c.paddings[1] > c.mb) {
         return false;
     }
-    const int64_t bytes = core::DTypeBytes(input.dtype);
-    s.pack              = sk::get_spe_pack_function(options.arch, bytes, bytes, c.mb, c.kb, false, false);
-    s.slide             = sk::get_spe_pack_slide_function(options.arch, bytes, bytes, c.mb, c.kb, false, false);
+    const auto layout = PackTileLayout(input.dtype, c.mb, c.kb);
+    s.pack            = sk::get_spe_pack_function_v2(options.arch, layout);
+    s.slide           = sk::get_spe_pack_slide_function_v2(options.arch, layout);
     return s.pack && s.slide;
 }
 

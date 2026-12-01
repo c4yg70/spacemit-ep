@@ -3,6 +3,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
@@ -37,19 +38,11 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                              (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
                              (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb, dequant);
-        bytes_                        = core::DTypeBytes(inputs[0].dtype);
-        const auto &             type = detail::PointwiseType(inputs[0].dtype);
-        const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
-        if (quantized_) {
-            matrix_kernel_ = sk::get_spe_mmt4d_quantize_function(
-                options.arch, type, type, detail::PointwiseType(output.dtype), block, false, epilogue_.flags);
-        } else if (config_.perm_inner) {
-            matrix_kernel_ =
-                sk::get_spe_mmt4d_transb_function(options.arch, type, type, type, block, false, epilogue_.flags);
-        } else {
-            matrix_kernel_ = sk::get_spe_mmt4d_function(options.arch, type, type, type, block, false, epilogue_.flags);
-        }
-        pack_ = sk::get_spe_pack_function(options.arch, bytes_, bytes_, config_.mb, config_.kb, false, false);
+        bytes_         = core::DTypeBytes(inputs[0].dtype);
+        matrix_kernel_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                                   config_.kb, config_.perm_inner, epilogue_.flags);
+        pack_ =
+            sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb));
         if (!matrix_kernel_ || !pack_) {
             SPINE_THROW_INVALID_ARGUMENT("native constant MatMul MMT4D artifact unavailable");
         }
@@ -244,8 +237,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
     int64_t                      a_block_, b_block_, a_row_, b_row_, worker_bytes_;
     detail::DenseSchedule        schedule_;
     sk::spe_pack_function_def    pack_;
-    decltype(sk::get_spe_mmt4d_function(0, typeid(float), typeid(float), typeid(float), { 8, 16, 8 }, false, 0))
-        matrix_kernel_;
+    sk::spe_mmt4d_function_def   matrix_kernel_;
 };
 }  // namespace
 

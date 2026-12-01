@@ -21,8 +21,10 @@ target_include_directories(
          $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>)
 
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
-target_link_libraries(${TARGET_NAME} PRIVATE ${SPINE_RUNTIME_TARGET}
-                                             ${CMAKE_DL_LIBS})
+target_link_libraries(
+  ${TARGET_NAME}
+  PUBLIC spine::tensor_types
+  PRIVATE ${SPINE_RUNTIME_TARGET} ${CMAKE_DL_LIBS})
 
 set_target_properties(
   ${TARGET_NAME}
