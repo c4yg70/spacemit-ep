@@ -27,6 +27,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/transpose_rewrite_pass.h"
+#include "paddle/phi_meta/core/dim_utils.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -183,6 +184,46 @@ bool GemmScalesAreUnit(::pir::Operation * op) {
         return static_cast<bool>(value) ? value.data() : 1.0F;
     };
     return read_scale("alpha") == 1.0F && read_scale("beta") == 1.0F;
+}
+
+// Lower vector promotion after QDQ binding so both input decodes and the
+// original output quantizer stay adjacent to the semantic MatMul.
+::pir::Operation * PromoteMatmulVectors(::pir::Builder & builder, ::pir::Operation * matmul,
+                                        std::vector<::pir::Value> * outputs) {
+    const bool lhs_vector = ValueShape(matmul->operand_source(0)).size() == 1;
+    const bool rhs_vector = ValueShape(matmul->operand_source(1)).size() == 1;
+    if (!lhs_vector && !rhs_vector) return matmul;
+
+    builder.set_insertion_point(matmul);
+    auto * ctx = builder.ir_context();
+    const auto build = [&](const std::string & name, const std::vector<::pir::Value> & inputs,
+                           const ::pir::AttributeMap & attrs) {
+        return builder.Build(inputs, attrs, ::paddle::dialect::InferMetaForOp(name, inputs, attrs),
+                             ctx->GetRegisteredOpInfo(name));
+    };
+    const auto view = [&](const char * name, ::pir::Value input, const std::vector<::pir::Attribute> & axes) {
+        return build(name, {input}, {{"axis", ::pir::ArrayAttribute::get(ctx, axes)}})->result(0);
+    };
+    auto operands = matmul->operands_source();
+    auto attrs = matmul->attributes();
+    attrs.erase("sym_shape_str");
+    std::vector<::pir::Attribute> squeeze_axes;
+    if (lhs_vector) {
+        operands[0] = view("pd_op.unsqueeze", operands[0], {::pir::Int64Attribute::get(ctx, 0)});
+        attrs["transA"] = ::pir::BoolAttribute::get(ctx, false);
+        squeeze_axes.push_back(::pir::Int64Attribute::get(ctx, -2));
+    }
+    if (rhs_vector) {
+        operands[1] = view("pd_op.unsqueeze", operands[1], {::pir::Int64Attribute::get(ctx, 1)});
+        attrs["transB"] = ::pir::BoolAttribute::get(ctx, false);
+        squeeze_axes.push_back(::pir::Int64Attribute::get(ctx, -1));
+    }
+    auto * promoted = build(matmul->name(), operands, attrs);
+    ::pir::CopySourceProvenance(matmul->result(0), promoted->result(0));
+    const auto result = view("pd_op.squeeze", promoted->result(0), squeeze_axes);
+    ::pir::ReplaceValueAndOutputs(matmul->result(0), result, outputs);
+    matmul->Erase();
+    return promoted;
 }
 
 // The generic pd_op.conv2d carries its conv geometry as ONNX-style attributes
@@ -1018,6 +1059,13 @@ class OpSpecializationPass : public ::pir::Pass {
                           ::common::errors::InvalidArgument("ConvTranspose input/weight/output group mismatch"));
         const auto type = input.type().dyn_cast<DenseTensorType>();
         const bool integer = type.dtype().isa<::pir::Int8Type>();
+        const auto output_dtype = conv->result(0).type().cast<DenseTensorType>().dtype();
+        const bool real_output = integer && !output_dtype.isa<::pir::Int8Type>();
+        PADDLE_ENFORCE_EQ(!real_output || default_consumer_, true,
+                          ::common::errors::InvalidArgument("real-output INT8 ConvTranspose requires the Default consumer"));
+        PADDLE_ENFORCE_EQ(output_dtype == ::paddle::dialect::QuantizedDenseResultDtype(
+                              conv->operands_source(), conv->attributes()), true,
+                          ::common::errors::InvalidArgument("ConvTranspose result disagrees with its output encoding"));
         PADDLE_ENFORCE_EQ(type.dtype().isa<::pir::Float16Type>() || type.dtype().isa<::pir::Float32Type>() || integer, true,
                           ::common::errors::InvalidArgument("ConvTranspose supports FP16/FP32/INT8"));
         PADDLE_ENFORCE_EQ((ReadStrOrDefault(conv, "precision", "float") == "int8") == integer, true,
@@ -1045,25 +1093,28 @@ class OpSpecializationPass : public ::pir::Pass {
                 ReadStrOrDefault(conv, "quantize_type_out", "pertensor") == "pertensor" &&
                 (weight_encoding == "pertensor" || weight_encoding == "perchannel"), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose encoding granularity is unsupported"));
-            PADDLE_ENFORCE_EQ(!conv->operand_source(2) ||
-                conv->operand_source(2).type().cast<DenseTensorType>().dtype().isa<::pir::Float32Type>(), true,
-                ::common::errors::InvalidArgument("INT8 ConvTranspose bias must be real-domain F32"));
+            PADDLE_ENFORCE_EQ(!bias || bias.type().cast<DenseTensorType>().dtype().isa<::pir::Float32Type>(), true,
+                ::common::errors::InvalidArgument("INT8 ConvTranspose bias must be real-domain F32 after widening"));
             auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
             const auto xs = context.Read(conv->operand_source(3)), xz = context.Read(conv->operand_source(4));
             const auto ws = context.Read(conv->operand_source(5)), wz = context.Read(conv->operand_source(6));
-            const auto ys = context.Read(conv->operand_source(7)), yz = context.Read(conv->operand_source(8));
-            PADDLE_ENFORCE_EQ(xz.size() == 1 && yz.size() == 1 && !wz.empty() &&
+            auto output_scale = conv->operand_source(7);
+            output_zp = conv->operand_source(8);
+            const auto ys = real_output ? std::vector<double>{1.0} : context.Read(output_scale);
+            PADDLE_ENFORCE_EQ(xz.size() == 1 && (real_output || context.Read(output_zp).size() == 1) && !wz.empty() &&
                 (ws.size() == 1 || ws.size() == static_cast<size_t>(weight_shape[1])) &&
                 (wz.size() == 1 || wz.size() == ws.size()) &&
                 std::all_of(wz.begin(), wz.end(), [](double v) { return v == 0; }) &&
                 ::common::conv_transpose::QuantizedScaleSafe(xs, ws, ys), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose requires valid per-tensor x/y and symmetric output-channel weight encoding"));
             for (int slot : {0, 1, 4, 6, 8}) {
+                if (real_output && slot == 8) continue;
                 const auto t = conv->operand_source(slot).type().dyn_cast<DenseTensorType>();
                 PADDLE_ENFORCE_EQ(t && t.dtype().isa<::pir::Int8Type>(), true,
                     ::common::errors::InvalidArgument("INT8 ConvTranspose storage/zero-points must be i8"));
             }
             for (int slot : {3, 5, 7}) {
+                if (real_output && slot == 7) continue;
                 const auto t = conv->operand_source(slot).type().dyn_cast<DenseTensorType>();
                 PADDLE_ENFORCE_EQ(t && t.dtype().isa<::pir::Float32Type>(), true,
                     ::common::errors::InvalidArgument("INT8 ConvTranspose scales must be f32"));
@@ -1082,14 +1133,16 @@ class OpSpecializationPass : public ::pir::Pass {
                     strides, ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)), xz[0]), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose cannot prove matrix/correction/overlap fits INT32"));
             input_zp = conv->operand_source(4);
-            output_zp = conv->operand_source(8);
             correction = builder.Build<::paddle::dialect::ColSumOp>(pack, input_zp, "nc_kc_nb_kb").result(0);
-            scale = builder.Build<::paddle::dialect::ColScaleOp>(conv->operand_source(3), conv->operand_source(5),
-                conv->operand_source(7), weight_shape[1]).result(0);
-            if (bias) {
-                const auto one = ::paddle::dialect::BuildAssignValue(
+            ::pir::Value one;
+            if (real_output || bias) {
+                one = ::paddle::dialect::BuildAssignValue(
                     builder, 1.0, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
-                bias = builder.Build<::paddle::dialect::ColScaleOp>(one, bias, conv->operand_source(7), output_shape.back()).result(0);
+            }
+            scale = builder.Build<::paddle::dialect::ColScaleOp>(conv->operand_source(3), conv->operand_source(5),
+                real_output ? one : output_scale, weight_shape[1]).result(0);
+            if (bias && !real_output) {
+                bias = builder.Build<::paddle::dialect::ColScaleOp>(one, bias, output_scale, output_shape.back()).result(0);
             }
         }
         // The semantic schema permits one symmetric pad per spatial axis;
@@ -1106,7 +1159,7 @@ class OpSpecializationPass : public ::pir::Pass {
                                       tile.kb, tile.perm_inner, strides, paddings,
                                       ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
                                       kernel_size, group, config.matrix_kernel, config.pack_pad_row, scale, correction,
-                                      input_zp, output_zp)
+                                      input_zp, output_zp, output_dtype)
                 .operation();
         };
         auto * specialized = spatial == 1 ? build_algorithm(::paddle::dialect::Conv1dTransposeMmt4dOp{}) :
@@ -1459,26 +1512,35 @@ class OpSpecializationPass : public ::pir::Pass {
         matmul->Erase();
     }
 
-    void RewriteMatmul(::pir::Builder & builder, ::pir::Operation * matmul, std::vector<::pir::Value> * outputs) {
-        const ::pir::Value lhs = matmul->operand_source(0);
-        const ::pir::Value rhs = matmul->operand_source(1);
-        // The constant-rhs path targets a pre-packed weight; a runtime rhs is the
-        // other algorithm and gets its own op (see RewriteMatmulRuntime).
+    bool CanPrepackMatmulRhs(::pir::Operation * matmul) {
+        const auto rhs = matmul->operand_source(1);
+        if (default_consumer_ && !::phi::IsFixedPositiveMatrix(ValueShape(rhs))) return false;
+        if (!Has(::pir::kQuantizationContextAttr)) return !rhs.defining_op();
+        auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+        // Quantized prepack reads the logical initializer's bytes to validate
+        // its scales and column corrections. A prepared view has no such data.
+        if (default_consumer_ && ReadStrOrDefault(matmul, "precision", "float") == "int8")
+            return ::pir::HasPackedMatmulWeight(rhs, matmul->operand_source(6), context);
+        if (context.IsInitializer(rhs)) return true;
         std::unordered_set<::pir::Value> constants;
-        if (!Has(::pir::kQuantizationContextAttr) && !rhs.defining_op()) constants.insert(rhs);
-        if (Has(::pir::kQuantizationContextAttr)) {
-            auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
-            for (auto arg : matmul->GetParent()->args()) if (context.IsInitializer(arg)) constants.insert(arg);
-            for (auto & previous : *matmul->GetParent()) {
-                if (&previous == matmul) break;
-                if (HasConstantPreparationInputs(&previous, constants))
-                    for (auto result : previous.results()) constants.insert(result);
-            }
+        for (auto arg : matmul->GetParent()->args()) if (context.IsInitializer(arg)) constants.insert(arg);
+        for (auto & previous : *matmul->GetParent()) {
+            if (&previous == matmul) break;
+            if (HasConstantPreparationInputs(&previous, constants))
+                for (auto result : previous.results()) constants.insert(result);
         }
-        if (!constants.count(rhs)) {
+        return constants.count(rhs) != 0;
+    }
+
+    void RewriteMatmul(::pir::Builder & builder, ::pir::Operation * matmul, std::vector<::pir::Value> * outputs) {
+        const bool prepack = CanPrepackMatmulRhs(matmul);
+        if (default_consumer_) matmul = PromoteMatmulVectors(builder, matmul, outputs);
+        if (!prepack) {
             RewriteMatmulRuntime(builder, matmul, outputs);
             return;
         }
+        const auto lhs = matmul->operand_source(0);
+        const auto rhs = matmul->operand_source(1);
         // Only persistent weight preparation fixes the reduction dimensions.
         // Runtime operands resolve M/N/K and broadcast extents at redispatch.
         if (!HasFixedReduction(matmul)) return;

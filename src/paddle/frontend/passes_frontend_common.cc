@@ -157,7 +157,8 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
         auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
                            const ::pir::Operation * compute, const ::pir::Operation * q) {
             return default_consumer && constants &&
-                   (pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
+                   ((!q && pir::IsQdqConvolution(compute)) ||
+                    pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
                     (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
                     pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||
                     pir::SupportsDefaultPointwiseQdq(compute, q, *constants));

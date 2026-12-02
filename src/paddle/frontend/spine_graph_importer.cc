@@ -535,7 +535,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     }
     if (op_type == "ConvTranspose") {
         ::common::ConvTransposeGeometry geometry;
-        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph)) {
+        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph, /*allow_half_weight_scale=*/true)) {
             throw std::invalid_argument("SpineGraphImporter: unsupported ConvTranspose geometry or operand schema");
         }
         const auto array = [&](const char * name, const auto & values) {
@@ -579,6 +579,9 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     // Matrix flags keep the same transA/transB names across SpineGraph and PIR.
     // Only their representation changes from integer attributes to booleans.
     if (op_type == "MatMul" || op_type == "DynamicQuantizeMatMul" || op_type == "Gemm" || op_type == "BatchGemm") {
+        if (op_type == "Gemm" && node.Input(1).Dim().size() != 2) {
+            throw std::invalid_argument("Gemm requires a rank-two B operand");
+        }
         for (const char * name : { "transA", "transB" }) {
             const auto it = attrs.find(name);
             bool flag = false;

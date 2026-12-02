@@ -31,8 +31,9 @@ inline bool IsConstantPreparationOp(::pir::Operation * op) {
         }
         const auto out = dtype(op->result(0));
         const auto integer = dtype(op->operand_source(0));
+        const auto scale = dtype(op->operand_source(1));
         return (integer.isa<::pir::Int8Type>() || integer.isa<::pir::Int32Type>()) &&
-               dtype(op->operand_source(1)).isa<::pir::Float32Type>() &&
+               (scale.isa<::pir::Float32Type>() || (integer.isa<::pir::Int8Type>() && scale.isa<::pir::Float16Type>())) &&
                dtype(op->operand_source(2)) == integer &&
                (out.isa<::pir::Float32Type>() || out.isa<::pir::Float16Type>());
     }

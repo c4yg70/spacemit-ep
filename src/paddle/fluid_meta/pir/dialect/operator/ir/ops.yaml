@@ -480,7 +480,7 @@
 - op: conv1d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1}, int64_t[] paddings={0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1}, str
-    data_format="NCW", str weight_format="IOW", str precision="float")
+    data_format="NCW", str weight_format="IOW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv1dTransposeInferMeta, spmd_rule: Conv1dTransposeInferSpmd}
@@ -490,7 +490,7 @@
 - op: conv2d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1, 1}, int64_t[] paddings={0, 0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1, 1}, str
-    data_format="NCHW", str weight_format="IOHW", str precision="float")
+    data_format="NCHW", str weight_format="IOHW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv2dTransposeInferMeta, spmd_rule: Conv2dTransposeInferSpmd}
@@ -500,7 +500,7 @@
 - op: conv3d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1, 1, 1}, int64_t[] paddings={0, 0, 0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1, 1, 1}, str
-    data_format="NCDHW", str weight_format="IODHW", str precision="float")
+    data_format="NCDHW", str weight_format="IODHW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv3dTransposeInferMeta, spmd_rule: Conv3dTransposeInferSpmd}

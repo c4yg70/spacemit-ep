@@ -5,6 +5,7 @@
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
+#include "paddle/phi_meta/core/dim_utils.h"
 #include "utils/spine_node_attributes.h"
 
 namespace spacemit::operator_impl {
@@ -32,24 +33,35 @@ bool SupportsCast(DLDataType input, DLDataType output) {
 }
 
 bool ConstantInput(const framework::SpineNode & node, size_t index, const framework::SpineGraph & graph) {
-    const auto * tensor = index < node.InputCount() ? node.InputPtr(index) : nullptr;
-    if (!tensor) {
-        return false;
-    }
-    if (graph.IsConstantInitializer(tensor->Name())) {
-        return true;
-    }
-    const auto & producer = tensor->GetProducer();
-    const auto * dq       = producer.Exists() ? producer.GetNode() : nullptr;
-    if (!dq || dq->OpType() != "DequantizeLinear" || dq->InputCount() < 2 || !dq->InputPtr(0) || !dq->InputPtr(1)) {
-        return false;
-    }
-    for (const auto * input : dq->Inputs()) {
-        if (input && !graph.IsConstantInitializer(input->Name())) {
+    const auto * weight = index < node.InputCount() ? node.InputPtr(index) : nullptr;
+    const bool   gemm   = node.OpType() == "Gemm";
+    while (weight && !graph.IsConstantInitializer(weight->Name())) {
+        const auto * producer = weight->GetProducer().GetNode();
+        if (!producer || !producer->Input(0).Exists() ||
+            (!producer->OpDomain().empty() && producer->OpDomain() != framework::kOnnxDomainAlias)) {
             return false;
         }
+        if (producer->OpType() == "DequantizeLinear") {
+            if (!producer->Input(1).Exists()) {
+                return false;
+            }
+        } else if (!gemm || producer->OpType() != "Unsqueeze") {
+            return false;
+        }
+        // A vector initializer can be presented to ONNX Gemm as a matrix
+        // through Unsqueeze. Its axes and any DQ parameters must be immutable.
+        for (size_t slot = 1; slot < producer->InputCount(); ++slot) {
+            const auto * parameter = producer->InputPtr(slot);
+            if (parameter && parameter->Exists() && !graph.IsConstantInitializer(parameter->Name())) {
+                return false;
+            }
+        }
+        weight = producer->InputPtr(0);
+        if (!gemm) {
+            return graph.IsConstantInitializer(weight->Name());
+        }
     }
-    return dq->InputCount() >= 2;
+    return weight != nullptr;
 }
 }  // namespace
 
@@ -177,7 +189,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         return onnxruntime::spacemit::ResolveRotaryEmbedding(node);
     }
     if (op == "ConvTranspose") {
-        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph);
+        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true);
     }
     if (op == "Resize") {
         const auto & in   = node.Input(0).Dim();
@@ -311,8 +323,26 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     if (op == "Tile" || op == "Expand") {
         return onnxruntime::spacemit::ResolveTile(node, graph);
     }
-    if (op == "Conv" || op == "MatMul" || op == "Gemm") {
-        if (op != "MatMul" && !ConstantInput(node, 1, graph)) {
+    if (op == "MatMul") {
+        if (node.InputCount() != 2 || !node.InputPtr(1) || node.OutputCount() != 1) {
+            return false;
+        }
+        const auto dtype = node.Input(0).Type();
+        if ((dtype != core::dtype::kFloat16 && dtype != core::dtype::kFloat32) || node.Input(1).Type() != dtype ||
+            node.Output(0).Type() != dtype) {
+            return false;
+        }
+        try {
+            const auto output =
+                phi::MatMulOutputDims(onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)),
+                                      onnxruntime::spacemit::OnnxLogicalShape(node.Input(1)), false, false);
+            return onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), output);
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    }
+    if (op == "Conv" || op == "Gemm") {
+        if (!ConstantInput(node, 1, graph)) {
             return false;
         }
         const auto weight = node.Input(1).Dim();
@@ -320,38 +350,17 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         if (op == "Conv") {
             return input.size() >= 3 && input.size() <= 5 && weight.size() == input.size();
         }
-        if (op == "MatMul") {
-            if (input.size() < 2 || weight.size() < 2) {
-                return false;
-            }
-            if (input.back() >= 0 && weight[weight.size() - 2] >= 0 && input.back() != weight[weight.size() - 2]) {
-                return false;
-            }
-            const auto batch_rank = std::max(input.size(), weight.size()) - 2;
-            for (size_t rev = 0; rev < batch_rank; ++rev) {
-                const auto a = rev + 2 < input.size() ? input[input.size() - 3 - rev] : 1;
-                const auto b = rev + 2 < weight.size() ? weight[weight.size() - 3 - rev] : 1;
-                if (a >= 0 && b >= 0 && a != b && a != 1 && b != 1) {
-                    return false;
-                }
-            }
-            return true;
-        }
         if (weight.size() != 2 || input.size() < 2) {
             return false;
         }
-        if (op == "Gemm") {
-            const auto trans_a = attrs.find("transA");
-            if (trans_a != attrs.end() && trans_a->second.i() != 0) {
-                return false;
-            }
-            const auto trans_b = attrs.find("transB");
-            const auto columns = weight[trans_b != attrs.end() && trans_b->second.i() ? 0 : 1];
-            if (node.InputCount() > 2 && node.InputPtr(2) && node.Input(2).Dim() != core::SpineDims{ columns }) {
-                return false;
-            }
+        const auto trans_a = attrs.find("transA");
+        if (trans_a != attrs.end() && trans_a->second.i() != 0) {
+            return false;
         }
-        return true;
+        const auto trans_b = attrs.find("transB");
+        const auto columns = weight[trans_b != attrs.end() && trans_b->second.i() ? 0 : 1];
+        return !node.Input(2).Exists() ||
+               onnxruntime::spacemit::OnnxLogicalShape(node.Input(2)) == core::SpineDims{ columns };
     }
     if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Split" || op == "Slice") {
         for (size_t i = 1; i < node.InputCount(); ++i) {

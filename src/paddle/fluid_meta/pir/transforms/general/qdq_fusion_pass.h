@@ -33,12 +33,17 @@ bool EvaluateBias(::pir::Value bias,
                   std::vector<float> * folded,
                   bool allow_extended_dq = false);
 
+bool IsQdqConvolution(const ::pir::Operation * op);
+
+bool HasPackedMatmulWeight(::pir::Value weight, ::pir::Value zero_point, const QuantizationContext & constants);
+
 // Consumer-scoped Conv contract: signed integer payloads, fixed encodings,
 // per-tensor activation/output and scalar or symmetric channel weight encoding.
 // A null output retains the real result dtype and leaves output slots empty.
 bool SupportsConvQdq(const ::pir::Operation * compute,
                      const ::pir::Operation * output,
-                     const QuantizationContext & constants);
+                     const QuantizationContext & constants,
+                     bool default_consumer = false);
 
 // Distinct execution-consumer pointwise contracts. Default covers every
 // registered unary/binary using native quantized kernels or a bounded FP32 QDQ
@@ -58,9 +63,9 @@ bool SupportsDefaultReductionQdq(const ::pir::Operation * compute,
                                  const ::pir::Operation * output,
                                  const QuantizationContext & constants);
 
-// Default's runtime-RHS MatMul consumer. Both payloads remain runtime INT8
-// data with immutable per-tensor encodings, including nonzero RHS zero point.
-// The shared unscoped binder deliberately retains its constant-weight rule.
+// Default's unpacked MatMul uses immutable per-tensor encodings, including
+// nonzero RHS zero point. A vector, batched or empty RHS uses the same
+// contract whether it is an initializer or a runtime input.
 bool SupportsRuntimeMatmulQdq(const ::pir::Operation * compute,
                               const ::pir::Operation * output,
                               const QuantizationContext & constants);

@@ -193,15 +193,6 @@ void InferBlock(Block & block) {
             for (uint32_t i = 0; i < op.num_results(); ++i) op.result(i).set_type(yield.operand_source(i).type());
             continue;
         }
-        if (op.name() == "pd_op.matmul" && op.num_operands() >= 2) {
-            const auto lhs = ValueDims(op.operand_source(0)), rhs = ValueDims(op.operand_source(1));
-            if (lhs.size() >= 2 && rhs.size() >= 2) {
-                const auto tx = op.attribute<BoolAttribute>("transA"), ty = op.attribute<BoolAttribute>("transB");
-                const auto kx = lhs[lhs.size() - (tx && tx.data() ? 2 : 1)];
-                const auto ky = rhs[rhs.size() - (ty && ty.data() ? 1 : 2)];
-                SPINE_EXPECT(kx < 0 || ky < 0 || kx == ky, "MatMul has inconsistent known contraction extents");
-            }
-        }
         if (InferAlgorithmShape(op)) continue;
         auto interface = op.dyn_cast<paddle::dialect::InferMetaInterface>();
         if (!interface) continue;

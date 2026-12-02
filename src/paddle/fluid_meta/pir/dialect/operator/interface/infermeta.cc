@@ -363,6 +363,7 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
                                     IntAttr(attrs, "groups", 1), IntArrayAttr(attrs, "dilations"),
                                     IntArrayAttr(attrs, "output_size"), StrAttr(attrs, "data_format", "NCHW"),
                                     StrAttr(attrs, "padding_algorithm", "NOTSET"), &out);
+        out.set_dtype(PirToPhiDtype(QuantizedDenseResultDtype(inputs, attrs)));
         return make_single(out);
     }
 

@@ -1003,7 +1003,7 @@ void BuildConvTransposeMmt4d(
     bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
     const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
     const std::string & matrix_kernel, bool pack_pad_row, pir::Value scale, pir::Value correction,
-    pir::Value input_zp, pir::Value output_zp) {
+    pir::Value input_zp, pir::Value output_zp, pir::Type output_dtype) {
     auto * ctx = ::pir::IrContext::Instance();
     const auto input_type = input.type().dyn_cast<DenseTensorType>();
     PADDLE_ENFORCE_EQ(input_type && (input_type.dtype().isa<pir::Float16Type>() ||
@@ -1017,6 +1017,10 @@ void BuildConvTransposeMmt4d(
                       output_shape.back() % group == 0, true,
                       ::common::errors::InvalidArgument("ConvTranspose group geometry is invalid"));
     const bool integer = input_type.dtype().isa<pir::Int8Type>();
+    if (!output_dtype) output_dtype = input_type.dtype();
+    const bool real_output = output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>();
+    PADDLE_ENFORCE_EQ(output_dtype == input_type.dtype() || (integer && real_output), true,
+                      ::common::errors::InvalidArgument("ConvTranspose output must match the input dtype or dequantize to f16/f32"));
     if (bias) {
         const auto type = bias.type().dyn_cast<DenseTensorType>();
         PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Float32Type>() && type.dims().size() == 1 &&
@@ -1027,8 +1031,8 @@ void BuildConvTransposeMmt4d(
     PADDLE_ENFORCE_EQ(weight_type && weight_type.dtype() == input_type.dtype() && weight_type.dims().size() == 6,
         true, ::common::errors::InvalidArgument("ConvTranspose requires a six-axis packed weight with the input dtype"));
     if (integer) {
-        PADDLE_ENFORCE_EQ(scale && correction && input_zp && output_zp && !min && !max, true,
-            ::common::errors::InvalidArgument("INT8 ConvTranspose requires scale/correction/zero-points and no real clip"));
+        PADDLE_ENFORCE_EQ(scale && correction && input_zp && bool(output_zp) == !real_output && !min && !max, true,
+            ::common::errors::InvalidArgument("INT8 ConvTranspose requires scale, correction, input zp and an output zp only for i8 results"));
         const auto st = scale.type().dyn_cast<DenseTensorType>();
         const auto ct = correction.type().dyn_cast<DenseTensorType>();
         PADDLE_ENFORCE_EQ(st && st.dtype().isa<pir::Float32Type>() && st.dims().size() == 1 &&
@@ -1036,6 +1040,7 @@ void BuildConvTransposeMmt4d(
             ct.dims().size() == 2, true,
             ::common::errors::InvalidArgument("INT8 ConvTranspose scale/correction shape mismatch"));
         for (auto zp : {input_zp, output_zp}) {
+            if (!zp) continue;
             const auto zt = zp.type().dyn_cast<DenseTensorType>();
             PADDLE_ENFORCE_EQ(zt && zt.dtype().isa<pir::Int8Type>() && ::common::product(zt.dims()) == 1, true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose zero-points must be scalar i8"));
@@ -1047,7 +1052,7 @@ void BuildConvTransposeMmt4d(
     for (auto value : {input, packed_weight, bias, min, max, scale, correction, input_zp, output_zp}) {
         argument.AddInput(value);
     }
-    argument.AddOutput(DenseTensorType::get(ctx, input_type.dtype(), ::common::make_ddim(output_shape),
+    argument.AddOutput(DenseTensorType::get(ctx, output_dtype, ::common::make_ddim(output_shape),
                                             input_type.data_layout(), input_type.lod(), input_type.offset()));
     for (const auto & item : std::vector<std::pair<const char *, int64_t>>{
              {"mb", mb}, {"nb", nb}, {"kb", kb}, {"group", group}, {"output_channels", output_shape.back()}}) {
@@ -1069,11 +1074,11 @@ void Conv2dTransposeMmt4dOp::Build(
     bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
     const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
     const std::string & matrix_kernel, bool pack_pad_row, pir::Value scale, pir::Value correction,
-    pir::Value input_zp, pir::Value output_zp) {
+    pir::Value input_zp, pir::Value output_zp, pir::Type output_dtype) {
     PADDLE_ENFORCE_EQ(kernel_size.size(), 2U, ::common::errors::InvalidArgument("ConvTranspose semantic rank mismatch"));
     BuildConvTransposeMmt4d(builder, argument, input, packed_weight, bias, min, max, output_shape,
         mb, nb, kb, perm_inner, strides, paddings, dilations, kernel_size, group,
-        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp);
+        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp, output_dtype);
 }
 
 bool Conv2dTransposeMmt4dOp::quantized() const {
@@ -1157,11 +1162,11 @@ void Conv1dTransposeMmt4dOp::Build(
     bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
     const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
     const std::string & matrix_kernel, bool pack_pad_row, pir::Value scale, pir::Value correction,
-    pir::Value input_zp, pir::Value output_zp) {
+    pir::Value input_zp, pir::Value output_zp, pir::Type output_dtype) {
     PADDLE_ENFORCE_EQ(kernel_size.size(), 1U, ::common::errors::InvalidArgument("ConvTranspose semantic rank mismatch"));
     BuildConvTransposeMmt4d(builder, argument, input, packed_weight, bias, min, max, output_shape,
         mb, nb, kb, perm_inner, strides, paddings, dilations, kernel_size, group,
-        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp);
+        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp, output_dtype);
 }
 
 bool Conv1dTransposeMmt4dOp::quantized() const {
@@ -1215,11 +1220,11 @@ void Conv3dTransposeMmt4dOp::Build(
     bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
     const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
     const std::string & matrix_kernel, bool pack_pad_row, pir::Value scale, pir::Value correction,
-    pir::Value input_zp, pir::Value output_zp) {
+    pir::Value input_zp, pir::Value output_zp, pir::Type output_dtype) {
     PADDLE_ENFORCE_EQ(kernel_size.size(), 3U, ::common::errors::InvalidArgument("ConvTranspose semantic rank mismatch"));
     BuildConvTransposeMmt4d(builder, argument, input, packed_weight, bias, min, max, output_shape,
         mb, nb, kb, perm_inner, strides, paddings, dilations, kernel_size, group,
-        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp);
+        matrix_kernel, pack_pad_row, scale, correction, input_zp, output_zp, output_dtype);
 }
 
 bool Conv3dTransposeMmt4dOp::quantized() const {
