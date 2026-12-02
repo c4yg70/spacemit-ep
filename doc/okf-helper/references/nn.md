@@ -1151,13 +1151,12 @@ spe_tile_cpy_nc<float, 2>(
 
 ### `spe_layernorm_nc`
 
-The floating implementation shares compile-time normalization policies in private
-`spe_norm_policy.h`; its public entry point and paired-row RVV specialization
-remain unchanged. See [the shared implementation](normalization.md).
+The floating implementation uses compile-time normalization policies defined in
+`spe_kernel_ext_common_inner.h`. See [the shared implementation](normalization.md).
 - 状态（Status）：`stable`
 - Scope：`spekernel_ext`
 - 证据：`inc/spe_kernel_ext.h` 声明、`src/scalar/spe_norm_nc.cc` 与 `src/rvv/spe_norm_nc.cc` 实现、
-  `spine_kernel_artifacts.cc` 对 `float` / `_spe_fp16_` 两个实参在 scalar 与 rvv 两个命名空间下的注册一致
+  `spe_kernel_artifacts.cc` 对 `float` / `_spe_fp16_` 两个实参在 scalar 与 rvv 两个命名空间下的注册一致
 - 语义分类：nn
 
 #### 架构（Arch）
@@ -1219,7 +1218,7 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 - `in` 与 `out` 不得部分重叠（写回会覆盖尚未读到的行数据）。
 
 #### 证据
-- 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spine_kernel_artifacts.cc`）三者已交叉核对。
+- 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spe_kernel_artifacts.cc`）三者已交叉核对。
 
 ## spe_conv2d_direct_pack
 

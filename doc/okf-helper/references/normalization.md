@@ -7,9 +7,9 @@
 - Arch: `scalar` and `rvv`, with runtime vector length and FP32 accumulation.
 - Each normalization family retains its own public entry point. The six floating
   families, including LayerNorm, share `scalar/spe_norm_nc.cc` and
-  `rvv/spe_norm_nc.cc`. Private `spe_norm_policy.h` template specializations retain
-  each family's statistics and narrowing boundaries; architecture-local row
-  engines share address handling, reduction traversal and affine stores.
+  `rvv/spe_norm_nc.cc`. Template specializations in `spe_kernel_ext_common_inner.h`
+  retain each family's statistics and narrowing boundaries. Architecture-local
+  row engines share address handling, reduction traversal and affine stores.
   No runtime normalization mode or quantization wrapper is part of these
   floating kernel contracts. LayerNorm retains its separate existing quantized
   entry point for TileCompiler callers.

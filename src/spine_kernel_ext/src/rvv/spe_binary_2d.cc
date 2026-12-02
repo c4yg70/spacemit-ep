@@ -4,8 +4,8 @@
 // dimension becomes row-local broadcast geometry; row math stays architecture specific.
 
 #include "asm/spe_binary_inner_kernel.h"
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 using namespace mlir::speir::spekernel;

@@ -3,8 +3,8 @@
 // Migrated from spine-kernel spe_cast.cc, with independent byte row pitches.
 
 #include "asm/spe_cast_inner_kernel.h"
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <riscv_vector.h>
 #include <type_traits>
 

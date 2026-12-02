@@ -16,9 +16,9 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "../spe_dwconv_instances.h"
 #include "spe_kernel_ext.h"
-#include "spe_quantization_utils.h"
+#include "spe_kernel_ext_common_inner.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace mlir::speir::spekernel_ext {
 namespace scalar {

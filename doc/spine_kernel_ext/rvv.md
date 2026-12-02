@@ -285,11 +285,11 @@ public legacy estimate is not accurate enough for the Default QDQ bridge.
 `spe_norm_nc.cc` retains `spe_layernorm_nc`, `spe_rms_norm_nc`,
 `spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,
 `spe_instance_norm_nc` and `spe_group_norm_nc` public entries through typed row
-engines with byte row/channel pitches and runtime VL. Private shared helpers
-handle channel loads/stores, reduction and explicit narrowing; compile-time
-`spe_norm_policy.h` specializations retain each family's statistics and affine
-boundaries. LayerNorm keeps paired rows, FMA moments and shared affine loads;
-Group accumulates both non-FMA moments in one input pass; Instance retains its
+engines with byte row/channel pitches and runtime VL. `spe_normalization_rvv_utils.h`
+handles channel loads and stores, reduction and explicit narrowing.
+Policy specializations in `spe_kernel_ext_common_inner.h` retain each family's
+statistics and affine boundaries. LayerNorm keeps paired rows, FMA moments and shared affine loads.
+Group accumulates both non-FMA moments in one input pass, and Instance retains its
 centered second pass. RMS input casts, Skip FP32 sums,
 Instance centered variance and Group version-specific rounding match the scalar
 contracts. Default dispatch owns Q/DQ; these floating kernels require no scratch

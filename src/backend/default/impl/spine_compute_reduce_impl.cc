@@ -4,7 +4,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/operator_item.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace {

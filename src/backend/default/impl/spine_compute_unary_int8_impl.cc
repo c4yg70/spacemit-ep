@@ -6,7 +6,7 @@
 #include "backend/default/impl/spine_pointwise_quant_utils.h"
 #include "backend/default/impl/spine_pointwise_tcm.h"
 #include "backend/default/impl/spine_unary_utils.h"
-#include "spe_unary_quantize_policy.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace spacemit::operator_impl {
 namespace {

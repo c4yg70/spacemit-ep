@@ -3,7 +3,7 @@
 #pragma once
 
 #include "spe_kernel_data_types.h"
-#include "spe_norm_policy.h"
+#include <cstddef>
 #include <cstdint>
 #include <riscv_vector.h>
 #include <type_traits>

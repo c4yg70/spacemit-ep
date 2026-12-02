@@ -6,8 +6,8 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 #include "spe_kernel_func_types.h"
-#include "spe_quantization_utils.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 template <typename in_type, typename out_type, size_t epilogue_type>

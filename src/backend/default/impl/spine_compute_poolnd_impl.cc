@@ -5,9 +5,9 @@
 #include "backend/default/impl/spine_compute_pool_schedule.h"
 #include "backend/default/operator_item.h"
 #include "paddle/common/pool_geometry.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include "spert.hpp"
-#include "spine_kernel_artifacts.h"
 #include <tuple>
 
 namespace spacemit::operator_impl {

@@ -21,7 +21,7 @@ endif()
 
 add_library(
   ${TARGET_NAME} SHARED
-  src/spine_kernel_artifacts.cc
+  src/spe_kernel_artifacts.cc
   ${SPINE_KERNEL_EXT_SCALAR_SRCS}
   ${SPINE_KERNEL_EXT_RVV_SRCS}
   ${SPINE_KERNEL_EXT_IME2_SRCS}

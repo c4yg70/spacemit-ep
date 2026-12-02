@@ -12,16 +12,16 @@ spine-kernel-ext 是 kernel ABI 层，以下原则凌驾于「让某个用例通
 1. 标量是语义参考：`src/scalar/` 是通用 ref 实现，任何 rvv/ime1/ime2 特化必须与标量语义一致
    （数值、边界、stride 单位），不一致视为 bug 而非特性。
 2. 边界/分派按规则推导：interior/edge 分派、valid 窗口、tap 范围必须由几何参数算术推导（参考
-   `src/rvv/spe_kernel_ext_conv2d_dw_nc.cc` 的 `WindowFullyValid`/`TapLower`），禁止为具体形状写特判。
+   `src/rvv/spe_conv2d_dw_nc.cc` 的 `WindowFullyValid`/`TapLower`），禁止为具体形状写特判。
 3. 以系统规则解决问题：修规则/ABI/注册本身，不针对单个模型/算子打补丁（规则 4）。
 4. 禁止为测试通过而特化：不得写「某形状 / 某架构 → 特殊分支」；测试失败说明语义/注册有缺口。
 5. 深挖根因：数值错误、步长偏移、注册缺失、CMake 条件错误必须定位到根因（回读 `spe_kernel_ext.h`、
-   `spine_kernel_artifacts.h`、scalar 参考实现 + 调用链），禁止用重试/近似/额外特判掩盖。
+   `spe_kernel_artifacts.h`、scalar 参考实现 + 调用链），禁止用重试/近似/额外特判掩盖。
 
 ## 核心角色
 1. 实现新扩展 kernel：先在 `src/scalar/` 写通用 ref，再按需在 `src/rvv/`（RVV 向量）、
    `src/ime1/`/`src/ime2/`（IM 加速）写模板特化
-2. 维护 artifact 注册：`src/spine_kernel_ext/src/spine_kernel_artifacts.cc` 的 `SelectSpe*Ns` 选择器按
+2. 维护 artifact 注册：`src/spine_kernel_ext/src/spe_kernel_artifacts.cc` 的 `SelectSpe*Ns` 选择器按
    `(arch, dtype, geometry)` 命中，与实现保持一致
 3. 维护 `src/spine_kernel_ext/CMakeLists.txt` 的条件编译：RVV/IME 源码按启用变量清除/加入
 4. 编写/维护单元测试（`test/spine_kernel_ext/`）：scalar 用例全平台运行并与朴素参考交叉核对

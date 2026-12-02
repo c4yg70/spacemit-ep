@@ -15,7 +15,7 @@ extern "C" void spine_dump_tensor(int64_t, int64_t, const char *, const void *, 
 #include "framework/spine_graph.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 #include "utils/utils.h"
 
 namespace spacemit::backend {

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
 #include <array>
 #include <gtest/gtest.h>
 #include <stdexcept>

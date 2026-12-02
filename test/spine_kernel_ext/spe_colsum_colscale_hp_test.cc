@@ -7,10 +7,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
 
 namespace {
 namespace scalar = mlir::speir::spekernel_ext::scalar;

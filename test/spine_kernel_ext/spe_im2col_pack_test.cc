@@ -7,10 +7,10 @@
 #include <cstdint>
 #include <vector>
 
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
 #if defined(SPINE_KERNEL_PUBLIC_IM2COL_PACK_TEST_RVV)
 #include <riscv_vector.h>
 #endif

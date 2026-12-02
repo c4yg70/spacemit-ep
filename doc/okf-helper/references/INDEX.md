@@ -9,13 +9,17 @@ OpenKernelFormat 是描述 `spine-kernel` 和 `spine-kernel-ext` 的文档规范
 
 ## Public header boundary
 
-`src/spine_kernel_ext/inc/` contains only `spe_kernel_ext.h` (kernel declarations,
-required ABI types and public allocation contracts) and
-`spine_kernel_artifacts.h` (artifact selection API).
-Shared implementation helpers belong under `src/spine_kernel_ext/src/`, including
-`spe_quantization_utils.h` and `spe_kernel_ext_utils.h`. That directory is a
-private include path for the library and targets compiling its implementation
-sources; downstream users must not rely on these helpers. The public kernel
+`src/spine_kernel_ext/inc/spe_kernel_ext.h` provides the kernel declarations,
+required ABI types and public allocation contracts. `spe_kernel_artifacts.h`
+in the same directory provides the artifact selection API.
+`src/spine_kernel_ext/inc/spe_kernel_ext_utils.h` defines quantization helpers
+and policies shared by extension kernels and the Default backend.
+
+`src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h` defines portable
+helpers and instance lists shared by extension implementations.
+Architecture-specific helpers live alongside their callers, including
+`spe_normalization_rvv_utils.h` in `src/spine_kernel_ext/src/rvv/`.
+These private headers use the source tree's implementation include paths. The public kernel
 header depends only on the SPE data and operation types, not internal block
 implementations or the aggregate public SPE function declarations. Explicit
 instantiation and specialization definitions belong in implementation files.

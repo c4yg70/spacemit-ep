@@ -12,7 +12,7 @@
 #include "paddle/pir/include/core/operation.h"
 #include "spert.hpp"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 namespace cinn::hlir::framework {
 

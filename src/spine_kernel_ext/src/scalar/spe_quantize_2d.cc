@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 // Arithmetic migrated from thirdparty/spine-kernel; see pointwise_2d.md.
 
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_common_inner.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <cmath>
 #include <type_traits>
 
