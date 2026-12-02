@@ -130,7 +130,11 @@ TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings
     const TensorMap inputs{
         { "X", MakeTensor(kF32, { 2, 2, 2 }, { 0.32, -0.82, 1.14, 0.08, 0.53, 0.75, -0.22, -0.13 }) }
     };
-    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 4, "lstm_recurrence");
+    // INT8 weights must reach the projection as an integer matmul: the weight
+    // dequantization is fused into it instead of being materialized as FP32.
+    // UINT8 weights have no integer path and keep the FP32 projection.
+    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 4,
+                                  unsigned_weights ? "matmul_mmt4d_constant" : "matmul_mmt4d_constant_int8");
 
     // ORT CPU's single-thread integer GEMM is the reference. These inputs
     // change the results if either activation projection skips UINT8 rounding.

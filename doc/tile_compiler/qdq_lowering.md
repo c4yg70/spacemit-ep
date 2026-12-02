@@ -85,9 +85,19 @@ independent ops: the input projection `X * W` is an ordinary `pd_op.matmul`
 (with `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` on X and
 `pd_op.dequantize_linear` on encoded W for DynamicQuantizeLSTM), so weight
 preparation follows the matmul pipeline, and `pd_op.lstm_recurrence` only runs
-the recurrence. Both i8 and u8 weight chains (DQ, squeeze, the recurrent
-weight's permute) are constant preparation: only the X-side quantize/DQ, the
-packed matmul and the recurrence remain in Forward. The recurrence keeps
+the recurrence. X is quantized as i8, which is the ONNX u8 encoding with the
+zero point shifted by 128 and the same scale, so the dequantized values are
+identical. The importer declares W and its per-gate scale and zero point
+without the unit direction axis (`[K,4H]` and `[4H]`; the bytes are
+unchanged) when every consumer reads them in those roles, so no squeeze sits
+between the W dequantization and the matmul. For an i8 W that satisfies the
+dynamic matmul QDQ conditions the dequantization then fuses into the matmul,
+which runs as an integer `matmul_mmt4d_constant` on packed i8 W and no FP32
+copy of W exists. A u8 W has no integer path: its dequantization stays in
+constant preparation and the projection is an FP32 matmul. The recurrent
+weight's chain (DQ, squeeze, permute) is constant preparation in both cases:
+only the X-side quantize, the packed matmul and the recurrence remain in
+Forward. The recurrence keeps
 `precision="float"`; its optional `dtype=UINT8` attribute requests per-tensor
 Q/DQ of each previous hidden-state batch without changing the output dtype.
 

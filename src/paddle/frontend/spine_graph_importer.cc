@@ -1019,17 +1019,30 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             block->push_back(cast);
             return cast->result(0);
         };
+        const auto rank_of = [](::pir::Value value) {
+            return value.type().dyn_cast<::pir::DenseTensorType>().dims().size();
+        };
+        // The importer declares the input-projection weight and its encoding
+        // without the unit direction axis (see DirectionFreeLstmWeights); any
+        // operand that still carries it loses it here.
+        const auto without_direction = [&](::pir::Value value, size_t onnx_rank) {
+            return static_cast<size_t>(rank_of(value)) == onnx_rank ? squeeze_direction(value) : value;
+        };
         // Dequantizes an encoded weight with the encoding the ONNX schema carries.
+        // The result has the weight's own rank: a weight declared without the
+        // direction axis stays a matrix, so matmul can fuse the dequantization.
         const auto dequantize_weight = [&](size_t slot, size_t scale_slot) {
             const bool per_gate = node.Input(scale_slot).Dim().size() == 2;
-            const auto scale = per_gate ? squeeze_direction(operands[scale_slot]) : operands[scale_slot];
-            const auto zero = per_gate ? squeeze_direction(operands[scale_slot + 1]) : operands[scale_slot + 1];
+            const auto scale = per_gate ? without_direction(operands[scale_slot], 2) : operands[scale_slot];
+            const auto zero = per_gate ? without_direction(operands[scale_slot + 1], 2) : operands[scale_slot + 1];
+            const auto weight = operands[slot];
             ::pir::AttributeMap dequantize{
                 {"quantize_type", ::pir::StrAttribute::get(ctx, per_gate ? "perchannel" : "pertensor")},
                 {"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)},
             };
-            if (per_gate) dequantize["axis"] = ::pir::Int64Attribute::get(ctx, 2);
-            return emit("pd_op.dequantize_linear", {operands[slot], scale, zero}, dequantize)->result(0);
+            // Gates run along the last axis of both [K,4H] and [1,K,4H].
+            if (per_gate) dequantize["axis"] = ::pir::Int64Attribute::get(ctx, rank_of(weight) - 1);
+            return emit("pd_op.dequantize_linear", {weight, scale, zero}, dequantize)->result(0);
         };
         const auto optional = [&](size_t slot) { return slot < operands.size() ? operands[slot] : ::pir::Value{}; };
 
@@ -1037,9 +1050,12 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         // matmul transB absorbs the former, so no transpose op is needed here.
         ::pir::Value activation = operands[0];
         if (dynamic_quantized) {
-            // Same activation encoding as DynamicQuantizeMatMul, but UINT8.
+            // Same activation encoding as DynamicQuantizeMatMul. INT8 is the
+            // UINT8 encoding of ONNX with the zero point shifted by 128 and the
+            // same scale, so every dequantized value is identical, and an INT8
+            // weight lets QDQ fusion run the projection as an integer matmul.
             const auto quantize = emit("pd_op.dynamic_quantize_linear", {activation},
-                                       {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::UINT8)}});
+                                       {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::INT8)}});
             activation = emit("pd_op.dequantize_linear",
                               {quantize->result(0), quantize->result(1), quantize->result(2)},
                               {{"quantize_type", ::pir::StrAttribute::get(ctx, "pertensor")},
@@ -1047,7 +1063,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
                              ->result(0);
         }
         const ::pir::Value input_weight =
-            squeeze_direction(dynamic_quantized ? dequantize_weight(1, 8) : operands[1]);
+            without_direction(dynamic_quantized ? dequantize_weight(1, 8) : operands[1], 3);
         std::vector<::pir::Value> projection_operands{activation, input_weight};
         ::pir::AttributeMap projection_attrs{
             {"transA", ::pir::BoolAttribute::get(ctx, false)},
@@ -1319,6 +1335,44 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     return op;
 }
 
+
+// DynamicQuantizeLSTM stores the input-projection weight W [1,K,4H] and its
+// per-gate encoding [1,4H] with a unit direction axis. Declaring those
+// initializers without it lets the projection's DequantizeLinear feed matmul
+// directly, which is what QDQ fusion needs to run an INT8 W as an integer
+// matmul; a squeeze between them would block it. The stored bytes are the same.
+// An initializer qualifies only if every consumer reads it in one of those roles.
+std::unordered_set<std::string> DirectionFreeLstmWeights(const ::spacemit::framework::SpineGraph & graph) {
+    constexpr int kWeight = 1, kWeightScale = 8, kWeightZeroPoint = 9;
+    std::unordered_set<std::string> candidates, others;
+    for (auto index : graph.GetSpineNodesInTopologicalOrder()) {
+        const auto * node = graph.GetSpineNode(index);
+        if (node == nullptr) {
+            continue;
+        }
+        const bool lstm = node->OpType() == "DynamicQuantizeLSTM" &&
+                          onnxruntime::spacemit::ResolveDefaultLstm(*node, graph);
+        for (size_t slot = 0; slot < node->InputCount(); ++slot) {
+            const auto * input = node->InputPtr(static_cast<int>(slot));
+            if (input == nullptr || input->Name().empty()) {
+                continue;
+            }
+            const bool role = lstm && (slot == kWeight || slot == kWeightScale || slot == kWeightZeroPoint);
+            const auto dims = input->Dim();
+            (role && dims.size() >= 2 && dims.front() == 1 ? candidates : others).insert(input->Name());
+        }
+    }
+    for (const auto & name : others) {
+        candidates.erase(name);
+    }
+    return candidates;
+}
+
+::pir::DenseTensorType DropLeadingUnitAxis(::pir::DenseTensorType type, ::pir::IrContext * ctx) {
+    auto dims = ::common::vectorize(type.dims());
+    dims.erase(dims.begin());
+    return ::pir::DenseTensorType::get(ctx, type.dtype(), ::common::make_ddim(dims));
+}
 }  // namespace
 
 const std::string * SpineGraphImporter::LookupPdOp(const std::string & onnx_op_type) {
@@ -1353,11 +1407,16 @@ SpineGraphImportResult SpineGraphImporter::Import(
         }
         value_map[tensor->Name()] = block->AddArg(ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar));
     }
+    const auto direction_free = DirectionFreeLstmWeights(graph);
     for (auto * tensor : graph.GetGraphInitializers()) {
         if (tensor == nullptr || tensor->Name().empty()) {
             continue;
         }
-        value_map[tensor->Name()] = block->AddArg(ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar));
+        auto type = ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar);
+        if (direction_free.count(tensor->Name()) != 0) {
+            type = DropLeadingUnitAxis(type, ctx);
+        }
+        value_map[tensor->Name()] = block->AddArg(type);
     }
 
     // Resolve original bindings before importing nodes that can append constants.
