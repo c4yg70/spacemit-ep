@@ -17,6 +17,7 @@
 #include "paddle/common/pad_geometry.h"
 #include "paddle/common/slice_geometry.h"
 #include "paddle/common/tile_geometry.h"
+#include "paddle/phi_meta/core/dim_utils.h"
 
 #include <algorithm>
 #include <optional>
@@ -333,34 +334,12 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     }
 
     if (name == "pd_op.matmul") {
-        auto x = GetShape(ctx, op->operand_source(0));
-        auto y = GetShape(ctx, op->operand_source(1));
-        if (x.size() < 2 || y.size() < 2) {
-            return false;
-        }
-        const size_t         rank = std::max(x.size(), y.size());
-        std::vector<DimExpr> out(rank);
-        // batch dims (broadcast of x[0:-2] and y[0:-2]).
-        std::vector<DimExpr> xb(x.begin(), x.end() - 2);
-        std::vector<DimExpr> yb(y.begin(), y.end() - 2);
-        auto                 batch = BroadcastDims(xb, yb);
-        for (size_t i = 0; i < batch.size(); ++i) {
-            out[i] = batch[i];
-        }
-        out[rank - 2]        = x[x.size() - 2];
-        // transA / transB pick which axis
-        // is contracted, so they decide where M and N live. Ignoring them makes
-        // a transB=true weight ([n,k]) report N = k, which then drives the mmt4d N
-        // loop past the packed rhs and reads out of bounds.
-        const auto read_bool = [op](const char * attr_name) {
-            const auto attribute = op->attribute(attr_name);
-            return static_cast<bool>(attribute) && attribute.dyn_cast<::pir::BoolAttribute>().data();
-        };
-        const bool transA = read_bool("transA");
-        const bool transB = read_bool("transB");
-        out[rank - 2]          = transA ? x[x.size() - 1] : x[x.size() - 2];
-        out[rank - 1]          = transB ? y[y.size() - 2] : y[y.size() - 1];
-        SetShape(ctx, op->result(0), out);
+        const auto trans_a = op->attribute<::pir::BoolAttribute>("transA");
+        const auto trans_b = op->attribute<::pir::BoolAttribute>("transB");
+        SetShape(ctx, op->result(0), phi::MatMulOutputDims(
+            GetShape(ctx, op->operand_source(0)), GetShape(ctx, op->operand_source(1)),
+            trans_a && trans_a.data(), trans_b && trans_b.data(), BroadcastDims,
+            [ctx](const DimExpr & a, const DimExpr & b) { ctx->AddEqualCstr(a, b); }));
         return true;
     }
 

@@ -244,29 +244,7 @@ void ConvTransposeInferMeta(const MetaTensor & x,
 }
 
 void MatMulInferMeta(const MetaTensor & x, const MetaTensor & y, bool transA, bool transB, MetaTensor * out) {
-    auto xd = ToVec(x.dims());
-    auto yd = ToVec(y.dims());
-    if (xd.empty() || yd.empty()) {
-        SetOut(out, xd, x.dtype());
-        return;
-    }
-    const int64_t xk = transA ? xd[xd.size() - 2] : xd.back();
-    const int64_t yn = transB ? yd[yd.size() - 2] : yd.back();
-    if (xd.size() == 2 && yd.size() == 2) {
-        const int64_t m = transA ? xd[1] : xd[0];
-        const int64_t n = transB ? yd[0] : yn;
-        SetOut(out, { m, n }, x.dtype());
-    } else {
-        // batched matmul: broadcast the batch dims.
-        auto xb = std::vector<int64_t>(xd.begin(), xd.end() - 2);
-        auto yb = std::vector<int64_t>(yd.begin(), yd.end() - 2);
-        auto batch = BroadcastDims(xb, yb);
-        const int64_t m = transA ? xd.back() : xd[xd.size() - 2];
-        const int64_t n = transB ? yd[yd.size() - 2] : yd.back();
-        batch.push_back(m);
-        batch.push_back(n);
-        SetOut(out, batch, x.dtype());
-    }
+    SetOut(out, MatMulOutputDims(ToVec(x.dims()), ToVec(y.dims()), transA, transB), x.dtype());
 }
 
 void GemmInferMeta(const MetaTensor & x, const MetaTensor & y, bool transA, bool transB, MetaTensor * out) {

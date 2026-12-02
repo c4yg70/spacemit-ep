@@ -480,7 +480,8 @@ class Conv2dTransposeMmt4dOp
                       const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
                       const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size,
                       int64_t group, const std::string & matrix_kernel, bool pack_pad_row,
-                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {});
+                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {},
+                      pir::Type output_dtype = {});
     static constexpr uint32_t kScale = 5, kCorrection = 6, kInputZp = 7, kOutputZp = 8;
     bool quantized() const;
     std::string matrix_kernel() const;
@@ -531,7 +532,8 @@ class Conv1dTransposeMmt4dOp
                       const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
                       const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size,
                       int64_t group, const std::string & matrix_kernel, bool pack_pad_row,
-                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {});
+                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {},
+                      pir::Type output_dtype = {});
     static constexpr uint32_t kScale = 5, kCorrection = 6, kInputZp = 7, kOutputZp = 8;
     bool quantized() const;
     std::string matrix_kernel() const;
@@ -582,7 +584,8 @@ class Conv3dTransposeMmt4dOp
                       const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
                       const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size,
                       int64_t group, const std::string & matrix_kernel, bool pack_pad_row,
-                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {});
+                      pir::Value scale = {}, pir::Value correction = {}, pir::Value input_zp = {}, pir::Value output_zp = {},
+                      pir::Type output_dtype = {});
     static constexpr uint32_t kScale = 5, kCorrection = 6, kInputZp = 7, kOutputZp = 8;
     bool quantized() const;
     std::string matrix_kernel() const;

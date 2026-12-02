@@ -20,13 +20,14 @@ using detail::Multiply;
 
 // Each worker owns a disjoint output slice. Overlapping taps accumulate into
 // the slice before its epilogue runs.
-template <typename T> class ConvTransposeDispatch final : public ComputeDispatch {
-    static constexpr bool kInteger = std::is_same_v<T, int8_t>;
-    using Col                      = std::conditional_t<kInteger, int32_t, T>;
-    using Acc                      = std::conditional_t<kInteger, int32_t, float>;
-    using Col2im                   = decltype(&ext::scalar::spe_col2im_2d_nc_common<Col, Acc>);
-    using Finalize                 = decltype(&ext::scalar::spe_conv2d_transpose_finalize<T>);
-    using Quantize                 = decltype(&ext::scalar::spe_conv2d_transpose_finalize_quantize);
+template <typename T, typename Output = T> class ConvTransposeDispatch final : public ComputeDispatch {
+    static constexpr bool kInteger    = std::is_same_v<T, int8_t>;
+    static constexpr bool kRequantize = std::is_same_v<Output, int8_t>;
+    using Col                         = std::conditional_t<kInteger, int32_t, T>;
+    using Acc                         = std::conditional_t<kInteger, int32_t, float>;
+    using Col2im                      = decltype(&ext::scalar::spe_col2im_2d_nc_common<Col, Acc>);
+    using Finalize                    = decltype(&ext::scalar::spe_conv2d_transpose_finalize<T>);
+    using Quantize                    = decltype(&ext::scalar::spe_conv2d_transpose_finalize_quantize);
 
   public:
     ConvTransposeDispatch(const OperatorItem &                 item,
@@ -70,8 +71,9 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         }
         SPINE_EXPECT(!present_[2] || inputs[2].dtype == core::dtype::kFloat32, "ConvTranspose bias must be FP32");
         if constexpr (kInteger) {
-            SPINE_EXPECT(present_[5] && present_[6] && present_[7] && present_[8] && !present_[3] && !present_[4],
-                         "INT8 ConvTranspose requires scale/correction and zero points without real clip");
+            SPINE_EXPECT(
+                present_[5] && present_[6] && present_[7] && present_[8] == kRequantize && !present_[3] && !present_[4],
+                "INT8 ConvTranspose requires scale, correction, input zp and an output zp for I8 results");
         } else {
             SPINE_EXPECT(!present_[5] && !present_[6] && !present_[7] && !present_[8],
                          "floating ConvTranspose cannot consume integer metadata");
@@ -94,7 +96,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
             col2im_ = ext::rvv::spe_col2im_2d_nc_common<Col, Acc>;
         }
 #endif
-        if constexpr (kInteger) {
+        if constexpr (kRequantize) {
             const auto ns = artifacts::SelectSpeConv2dTransposeFinalizeQuantizeNs(options.arch);
             quantize_     = ext::scalar::spe_conv2d_transpose_finalize_quantize;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
@@ -102,7 +104,7 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                 quantize_ = ext::rvv::spe_conv2d_transpose_finalize_quantize;
             }
 #endif
-        } else {
+        } else if constexpr (!kInteger) {
             const auto ns = artifacts::SelectSpeConv2dTransposeFinalizeNs(options.arch, col_dtype);
             finalize_     = ext::scalar::spe_conv2d_transpose_finalize<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
@@ -148,7 +150,8 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         rank_ = kernel_.size();
         SPINE_EXPECT(rank_ >= 1 && rank_ <= 3 && logical_weight_.size() == rank_ + 2 &&
                          inputs[0].shape.size() == rank_ + 2 && output.shape.size() == rank_ + 2 &&
-                         inputs[0].dtype == dtype_ && output.dtype == dtype_ && inputs[1].dtype == dtype_,
+                         inputs[0].dtype == specs_[0].dtype && inputs[1].dtype == inputs[0].dtype &&
+                         output.dtype == dtype_,
                      "ConvTranspose activation rank/dtype mismatch");
         ::common::ConvTransposeGeometry geometry;
         SPINE_EXPECT(
@@ -183,6 +186,9 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                              inputs[6].shape == (core::SpineDims{ Multiply(Multiply(groups_, taps_), nc_), nb_ }),
                          "ConvTranspose quantization metadata layout mismatch");
             for (size_t slot : { size_t(7), size_t(8) }) {
+                if (!present_[slot]) {
+                    continue;
+                }
                 SPINE_EXPECT(inputs[slot].dtype == core::dtype::kInt8 && detail::Product(inputs[slot].shape) == 1,
                              "ConvTranspose zero point must be an INT8 scalar");
             }
@@ -245,11 +251,11 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
         fill_pad_(pad, kc_ * kb_, &zero);
         const auto * bias       = static_cast<const float *>(detail::BufferData(inputs[2]));
         auto *       correction = static_cast<int32_t *>(detail::BufferData(inputs[6]));
+        const auto * scale      = static_cast<const float *>(detail::BufferData(inputs[5]));
+        const int8_t output_zp  = kRequantize ? *static_cast<const int8_t *>(detail::BufferData(inputs[8])) : 0;
         if constexpr (kInteger) {
             if (disjoint_2d_) {
-                const auto * scale = static_cast<const float *>(detail::BufferData(inputs[5]));
-                const auto   zp    = *static_cast<const int8_t *>(detail::BufferData(inputs[8]));
-                RunDisjoint2d(x, weight, y, scratch, bias, correction, scale, zp, worker_id, worker_num);
+                RunDisjoint2d(x, weight, y, scratch, bias, correction, scale, output_zp, worker_id, worker_num);
                 return;
             }
         }
@@ -318,20 +324,19 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
                 }
             }
             const auto channel = group * ocg_ + ni * nb_;
-            int64_t    offset = batch * output_.strides[0] + ow * output_.strides[rank_] + channel * int64_t(sizeof(T));
+            int64_t    offset =
+                batch * output_.strides[0] + ow * output_.strides[rank_] + channel * int64_t(sizeof(Output));
             if (rank_ >= 2) {
                 offset += oh * output_.strides[rank_ - 1];
             }
             if (rank_ == 3) {
                 offset += od * output_.strides[1];
             }
-            auto *     destination = reinterpret_cast<T *>(y + offset);
-            const auto pitch       = output_.strides[rank_] / int64_t(sizeof(T));
+            auto *     destination = reinterpret_cast<Output *>(y + offset);
+            const auto pitch       = output_.strides[rank_] / int64_t(sizeof(Output));
             if constexpr (kInteger) {
-                quantize_(acc, bias ? bias + channel : nullptr,
-                          static_cast<const float *>(detail::BufferData(inputs[5])) + ni * nb_, destination,
-                          { 1, width }, { width * nb_, nb_ }, { width * pitch, pitch }, columns,
-                          *static_cast<const int8_t *>(detail::BufferData(inputs[8])));
+                StoreIntegerTile(acc, bias ? bias + channel : nullptr, scale + ni * nb_, destination, width, pitch,
+                                 columns, output_zp);
             } else {
                 finalize_(acc, bias ? bias + channel : nullptr, destination, { 1, width }, { width * nb_, nb_ },
                           { width * pitch, pitch }, columns, min, max);
@@ -340,6 +345,27 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
     }
 
   private:
+    void StoreIntegerTile(const int32_t * acc,
+                          const float *   bias,
+                          const float *   scale,
+                          Output *        destination,
+                          int64_t         rows,
+                          int64_t         pitch,
+                          int64_t         channels,
+                          int8_t          output_zp) const {
+        if constexpr (kRequantize) {
+            quantize_(acc, bias, scale, destination, { 1, rows }, { 0, nb_ }, { 0, pitch }, channels, output_zp);
+        } else {
+            for (int64_t row = 0; row < rows; ++row) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    // Keep the scale multiply and the real bias addition in F32 before the final store.
+                    volatile float product       = static_cast<float>(acc[row * nb_ + c]) * scale[c];
+                    destination[row * pitch + c] = static_cast<Output>(bias ? product + bias[c] : product);
+                }
+            }
+        }
+    }
+
     std::string_view MatrixKernel() const {
         if constexpr (kInteger) {
             return "spe_mmt4d_quantize";
@@ -392,17 +418,16 @@ template <typename T> class ConvTransposeDispatch final : public ComputeDispatch
             // The taps of each input pixel cover its own output cell, so all
             // phases reuse the packed input tile and write directly to output.
             auto * cell = y + batch * output_.strides[0] + (sh_ * ih) * output_.strides[1] +
-                          (sw_ * iw) * output_.strides[2] + group * ocg_;
-            const auto pitch = rows > 1 ? sw_ * output_.strides[2] : output_.strides[2];
+                          (sw_ * iw) * output_.strides[2] + group * ocg_ * int64_t(sizeof(Output));
+            const auto pitch = (rows > 1 ? sw_ : 1) * (output_.strides[2] / int64_t(sizeof(Output)));
             for (int64_t tap = 0; tap < taps_; ++tap) {
                 auto * phase = cell + (tap / kw_) * output_.strides[1] + (tap % kw_) * output_.strides[2];
                 for (int64_t ni = 0; ni < nc_; ++ni) {
                     const auto channel = ni * nb_;
                     const auto columns = std::min(nb_, ocg_ - channel);
                     RunMatrix(scratch, weight, col, (group * taps_ + tap) * nc_ + ni, rows, columns, correction);
-                    quantize_(col, bias ? bias + group * ocg_ + channel : nullptr, scale + channel,
-                              reinterpret_cast<int8_t *>(phase + channel), { 1, rows }, { rows * nb_, nb_ },
-                              { output_.strides[1], pitch }, columns, zp);
+                    StoreIntegerTile(col, bias ? bias + group * ocg_ + channel : nullptr, scale + channel,
+                                     reinterpret_cast<Output *>(phase) + channel, rows, pitch, columns, zp);
                 }
             }
         }
@@ -438,14 +463,24 @@ std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem 
                                                              const std::vector<SpineTensorInfo> & inputs,
                                                              const SpineTensorInfo &              output,
                                                              const NativeKernelOptions &          options) {
-    if (output.dtype == core::dtype::kFloat32) {
+    SPINE_EXPECT(!inputs.empty(), "ConvTranspose requires an activation input");
+    const auto dtype = inputs[0].dtype;
+    if (dtype == core::dtype::kInt8) {
+        if (output.dtype == core::dtype::kFloat32) {
+            return std::make_unique<ConvTransposeDispatch<int8_t, float>>(item, inputs, output, options);
+        }
+        if (output.dtype == core::dtype::kFloat16) {
+            return std::make_unique<ConvTransposeDispatch<int8_t, _spe_fp16_>>(item, inputs, output, options);
+        }
+        if (output.dtype == core::dtype::kInt8) {
+            return std::make_unique<ConvTransposeDispatch<int8_t>>(item, inputs, output, options);
+        }
+    }
+    if (dtype == output.dtype && dtype == core::dtype::kFloat32) {
         return std::make_unique<ConvTransposeDispatch<float>>(item, inputs, output, options);
     }
-    if (output.dtype == core::dtype::kFloat16) {
+    if (dtype == output.dtype && dtype == core::dtype::kFloat16) {
         return std::make_unique<ConvTransposeDispatch<_spe_fp16_>>(item, inputs, output, options);
-    }
-    if (output.dtype == core::dtype::kInt8) {
-        return std::make_unique<ConvTransposeDispatch<int8_t>>(item, inputs, output, options);
     }
     SPINE_THROW_INVALID_ARGUMENT("Default ConvTranspose requires FP32, FP16 or INT8");
 }

@@ -38,7 +38,7 @@ std::vector<double> Reference(const ConvTransposeCase &   test,
     const Dims   output_spatial(output_shape.begin() + 1, output_shape.end() - 1);
     const auto   iv = Count(test.spatial), ov = Count(output_spatial), kv = Count(test.kernel);
     const auto   ic = test.input_channels, oc = test.output_channels, ig = ic / test.groups, og = oc / test.groups;
-    const bool   quantized = test.precision == Precision::StaticInt8;
+    const bool   quantized = test.precision == Precision::StaticInt8 || test.precision == Precision::DynamicInt8;
     std::vector<double> result(Count(output_shape), 0);
     for (int64_t batch = 0; batch < test.batch; ++batch) {
         for (int64_t position = 0; position < iv; ++position) {
@@ -78,7 +78,7 @@ std::vector<double> Reference(const ConvTransposeCase &   test,
             result[index] *= 0.125 * weight_scales[channel % og];
         }
         result[index] += bias[channel];
-        if (quantized) {
+        if (test.precision == Precision::StaticInt8) {
             result[index] = std::clamp(std::nearbyint(result[index] / 0.125) - 11, -128.0, 127.0);
         }
     }
@@ -86,6 +86,170 @@ std::vector<double> Reference(const ConvTransposeCase &   test,
 }
 
 class OperatorConvTranspose : public ::testing::TestWithParam<ConvTransposeCase> {};
+
+TEST(OperatorConvolutionQdq, NonzeroWeightZeroPointPreservesFloatingComputeWithAndWithoutOutputQ) {
+    using namespace core::dtype;
+    for (const bool transpose : { false, true }) {
+        for (const bool tail_q : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << "transpose=" << transpose << " output_q=" << tail_q);
+            const Dims   input{ 1, 2, 2, 1 }, output{ 1, 2, 2, 2 };
+            const Dims   weights = transpose ? Dims{ 1, 2, 1, 1 } : Dims{ 2, 1, 1, 1 };
+            GraphBuilder builder("asymmetric_conv_weight");
+            TensorMap    initializers;
+            builder.AddInput("x", input, kInt8);
+            builder.AddInput("b", { 2 }, kFloat32);
+            AddInitializer(builder, initializers, "w", kInt8, weights, { 2, 5 });
+            AddInitializer(builder, initializers, "xs", kFloat32, {}, { .5 });
+            AddInitializer(builder, initializers, "xz", kInt8, {}, { 2 });
+            AddInitializer(builder, initializers, "ws", kFloat32, { 2 }, { .5, 1 });
+            AddInitializer(builder, initializers, "wz", kInt8, { 2 }, { 0, 3 });
+            builder.AddTensor("xr", input, kFloat32);
+            builder.AddTensor("wr", weights, kFloat32);
+            builder.AddNode("xdq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+            builder.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" })
+                .AddAttribute("axis", transpose ? 1 : 0);
+            builder.AddOutput("y", output, tail_q ? kInt8 : kFloat32);
+            if (tail_q) {
+                builder.AddTensor("yr", output, kFloat32);
+            }
+            auto & conv     = builder.AddNode("conv", transpose ? "ConvTranspose" : "Conv", { "xr", "wr", "b" },
+                                              { tail_q ? "yr" : "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", Dims{ 1, 1 });
+            if (tail_q) {
+                AddInitializer(builder, initializers, "ys", kFloat32, {}, { 1 });
+                AddInitializer(builder, initializers, "yz", kInt8, {}, { 0 });
+                builder.AddNode("q", "QuantizeLinear", { "yr", "ys", "yz" }, { "y" });
+            }
+            const auto result = RunGraph(builder.Build(),
+                                         {
+                                             { "x", MakeTensor(kInt8,    input, { 4, 6, 8, 10 }) },
+                                             { "b", MakeTensor(kFloat32, { 2 }, { 1, -1 })       }
+            },
+                                         initializers, 2, transpose ? "conv_transpose_nd_mmt4d" : "conv_nd_mmt4d");
+            ExpectTensorNear(result.at("y"), tail_q ? kInt8 : kFloat32, output, { 2, 1, 3, 3, 4, 5, 5, 7 }, 0);
+        }
+    }
+}
+
+TEST(OperatorConvTransposeRealOutput, AppliesChannelScaleAndRuntimeBiasAfterIntegerAccumulation) {
+    using namespace core::dtype;
+    const std::vector<double> x{ 5, 1, 7, 5 }, w{ 1, 2, 3, -1, -2, 1, 4, 2 }, scales{ .5, .25 };
+    for (int rank : { 1, 2, 3 }) {
+        SCOPED_TRACE(rank);
+        // Exercise both overlapping taps and the 2D disjoint-tap path. The
+        // per-group output scales repeat, while each bias channel is distinct.
+        const auto dtype = rank == 1 ? kFloat32 : kFloat16;
+        Dims       spatial(rank, 1), kernel(rank, 1), strides(rank, 1);
+        spatial.back() = kernel.back() = 2;
+        strides.back()                 = rank == 2 ? 2 : 1;
+        const ConvTransposeCase test{ "real_output",
+                                      Precision::DynamicInt8,
+                                      spatial,
+                                      kernel,
+                                      strides,
+                                      Dims(rank, 1),
+                                      Dims(2 * rank, 0),
+                                      Dims(rank, 0),
+                                      {},
+                                      1,
+                                      2,
+                                      4,
+                                      2 };
+        Dims                    input(rank + 2, 1), output(rank + 2, 1), weight{ 2, 2 };
+        input[rank]   = 2;
+        input.back()  = 2;
+        output[rank]  = 2 + strides.back();
+        output.back() = 4;
+        weight.insert(weight.end(), kernel.begin(), kernel.end());
+
+        GraphBuilder builder("conv_transpose_real_output");
+        TensorMap    initializers;
+        builder.AddInput("x", input, kInt8);
+        builder.AddInput("bias", { 4 }, dtype);
+        AddInitializer(builder, initializers, "w", kInt8, weight, w);
+        AddInitializer(builder, initializers, "xs", dtype, {}, { .125 });
+        AddInitializer(builder, initializers, "xz", kInt8, {}, { 7 });
+        AddInitializer(builder, initializers, "ws", dtype, { 2 }, scales);
+        AddInitializer(builder, initializers, "wz", kInt8, { 2 }, { 0, 0 });
+        builder.AddTensor("xr", input, dtype);
+        builder.AddTensor("wr", weight, dtype);
+        builder.AddOutput("y", output, dtype);
+        builder.AddNode("xdq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" }).SetSinceVersion(19);
+        auto & wdq = builder.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" });
+        wdq.SetSinceVersion(19);
+        wdq.AddAttribute("axis", 1);
+        auto & conv     = builder.AddNode("conv", "ConvTranspose", { "xr", "wr", "bias" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", 2);
+        conv.AddAttribute("strides", strides);
+        const std::vector<std::vector<double>> biases{
+            { .25, -.5, 150,  -2   },
+            { -2,  5,   -200, .125 }
+        };
+        std::vector<TensorMap> frames;
+        for (const auto & bias : biases) {
+            frames.push_back({
+                { "x",    MakeTensor(kInt8, input, x)    },
+                { "bias", MakeTensor(dtype, { 4 }, bias) }
+            });
+        }
+        const auto actual = RunGraphSequence(builder.Build(), frames, initializers, 2, "conv_transpose_nd_mmt4d_int8");
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto expected = Reference(test, output, x, w, biases[i], scales);
+            ExpectTensorNear(actual.at(i).at("y"), dtype, output, Values(MakeTensor(dtype, output, expected)), 0);
+        }
+    }
+}
+
+TEST(OperatorConvolutionQdq, HalfDecodesKeepTheirRoundingAndAsymmetricWeightsInTheRealDomain) {
+    using namespace core::dtype;
+    const Dims input{ 1, 1, 1, 1 }, output{ 1, 1, 1, 2 };
+    for (bool transpose : { false, true }) {
+        for (const auto & encoding : {
+                 std::pair<double, int>{ .125, 0 },
+                  { .1,   0 },
+                  { .5,   1 }
+        }) {
+            const auto [input_scale, weight_zero] = encoding;
+            SCOPED_TRACE(::testing::Message()
+                         << "transpose=" << transpose << " xs=" << input_scale << " wz=" << weight_zero);
+            const Dims   weight = transpose ? Dims{ 1, 2, 1, 1 } : Dims{ 2, 1, 1, 1 };
+            GraphBuilder builder("conv_half_decode");
+            TensorMap    initializers;
+            builder.AddInput("x", input, kInt8);
+            AddInitializer(builder, initializers, "w", kInt8, weight, { 2, 6 });
+            AddInitializer(builder, initializers, "xs", kFloat16, {}, { input_scale });
+            AddInitializer(builder, initializers, "xz", kInt8, {}, { 0 });
+            AddInitializer(builder, initializers, "ws", kFloat16, { 2 }, { .5, .25 });
+            AddInitializer(builder, initializers, "wz", kInt8, { 2 }, { double(weight_zero), 0 });
+            builder.AddTensor("xr", input, kFloat16);
+            builder.AddTensor("wr", weight, kFloat16);
+            builder.AddOutput("y", output, kFloat16);
+            builder.AddNode("xdq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" }).SetSinceVersion(19);
+            auto & wdq = builder.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" });
+            wdq.SetSinceVersion(19);
+            wdq.AddAttribute("axis", transpose ? 1 : 0);
+            auto & conv     = builder.AddNode("conv", transpose ? "ConvTranspose" : "Conv", { "xr", "wr" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", Dims{ 1, 1 });
+
+            std::string dispatch = transpose ? "conv_transpose_nd_mmt4d" : "conv_nd_mmt4d";
+            if (input_scale == .125 && weight_zero == 0) {
+                dispatch += "_int8";
+            }
+            const auto   result   = RunGraph(builder.Build(),
+                                             {
+                                             { "x", MakeTensor(kInt8, input, { 3 }) }
+            },
+                                             initializers, 2, dispatch);
+            const double xs       = Values(initializers.at("xs")).front();
+            const double x        = Values(MakeTensor(kFloat16, {}, { 3 * xs })).front();
+            const auto   expected = Values(MakeTensor(kFloat16, output, { x * (2 - weight_zero) * .5, x * 1.5 }));
+            ExpectTensorNear(result.at("y"), kFloat16, output, expected, 0);
+        }
+    }
+}
 
 TEST_P(OperatorConvTranspose, PreservesScatterGeometryAndFinalizesOverlapsOnce) {
     const auto   test      = GetParam();

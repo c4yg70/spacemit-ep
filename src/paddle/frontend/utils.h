@@ -246,7 +246,9 @@ inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, bool defaul
 // list. Boundary inputs may be marked IsConstant, so that flag is not proof
 // once graph context is available. Only the existing init-time DQ preparation
 // is admitted here, not arbitrary producer chains or runtime weight packing.
-inline bool IsConstantOrDequantizedInitializer(const ::spacemit::framework::SpineTensor & weight, const ::spacemit::framework::SpineGraph * graph = nullptr) {
+inline bool IsConstantOrDequantizedInitializer(const ::spacemit::framework::SpineTensor & weight,
+                                               const ::spacemit::framework::SpineGraph * graph = nullptr,
+                                               bool allow_half_weight_scale = false) {
     const auto initializer = [graph](const ::spacemit::framework::SpineTensor & tensor) {
         return graph ? graph->IsInitializer(tensor.Name()) : tensor.IsConstant();
     };
@@ -254,7 +256,10 @@ inline bool IsConstantOrDequantizedInitializer(const ::spacemit::framework::Spin
     if (!producer) return initializer(weight);
     if (producer->OpType() != "DequantizeLinear" ||
         (!producer->OpDomain().empty() && producer->OpDomain() != ::spacemit::framework::kOnnxDomainAlias) ||
-        !SupportsQdq(*producer) || producer->OutputPtr(0) != &weight ||
+        producer->OutputCount() != 1 || producer->OutputPtr(0) != &weight || producer->InputCount() < 2) return false;
+    const bool signed_half_scale = allow_half_weight_scale && producer->Input(0).Type() == ::spacemit::core::dtype::kInt8 &&
+                                   producer->Input(1).Type() == ::spacemit::core::dtype::kFloat16;
+    if (!SupportsQdq(*producer, signed_half_scale) ||
         producer->Input(0).Dim() != weight.Dim()) return false;
     for (size_t i = 0; i < producer->InputCount(); ++i) {
         const auto * input = producer->InputPtr(i);
@@ -264,11 +269,11 @@ inline bool IsConstantOrDequantizedInitializer(const ::spacemit::framework::Spin
 }
 
 inline bool ResolveConvTranspose(const ::spacemit::framework::SpineNode & op, ::common::ConvTransposeGeometry * resolved = nullptr,
-                                 const ::spacemit::framework::SpineGraph * graph = nullptr) {
+                                 const ::spacemit::framework::SpineGraph * graph = nullptr, bool allow_half_weight_scale = false) {
     const bool ort_nhwc = op.OpDomain() == ::spacemit::framework::kMSInternalNHWCDomain;
     if ((op.InputCount() != 2 && op.InputCount() != 3) || op.OutputCount() != 1 ||
         !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0) ||
-        !IsConstantOrDequantizedInitializer(op.Input(1), graph) ||
+        !IsConstantOrDequantizedInitializer(op.Input(1), graph, allow_half_weight_scale) ||
         (!ort_nhwc && !op.OpDomain().empty() && op.OpDomain() != ::spacemit::framework::kOnnxDomainAlias)) return false;
     const auto dtype = op.Input(0).Type();
     if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) ||
