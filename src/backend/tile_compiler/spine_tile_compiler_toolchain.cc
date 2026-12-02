@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #include "backend/tile_compiler/spine_tile_compiler_emitc_compiler.h"
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 namespace spacemit::backend {
 namespace {

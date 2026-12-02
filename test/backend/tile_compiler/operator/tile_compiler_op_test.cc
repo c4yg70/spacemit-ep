@@ -66,9 +66,9 @@
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/program.h"
 #include "paddle/pir/include/pass/pass_manager.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spine_graph_test_builder.h"
-#include "spine_kernel_artifacts.h"
 #include "spine_model_test_builder.h"
 
 namespace onnxruntime::spacemit {

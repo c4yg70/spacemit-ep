@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "backend/default/impl/native_kernel_utils.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
 
 namespace spacemit::operator_impl::detail {
 class StridedIm2col {

@@ -4,8 +4,8 @@
 
 #include <type_traits>
 
-#include "spe_colsum_colscale_hp_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 template <typename T, typename C>

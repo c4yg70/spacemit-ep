@@ -5,7 +5,7 @@
 #include "backend/default/impl/spine_physical_row_reduction.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/operator_item.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace ext       = mlir::speir::spekernel_ext;

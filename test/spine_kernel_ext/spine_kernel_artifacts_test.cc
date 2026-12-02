@@ -3,10 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_op_types.h"
 #include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
 
 namespace {
 

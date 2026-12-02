@@ -215,7 +215,7 @@ INT64 位模式直接保留。forward 的 pad 槽读取准备后的 buffer。`sp
 > - codegen 发射：`src/paddle/cinn/backends/codegen_c_spine_ir.cc`（`PrintSpeKernelCall`）
 > - lowering 装配：`src/paddle/cinn/hlir/spe/tile_op_strategy.cc`（`MakeSpeCall` 共享装配）与
 >   `eltwise.cc` / `nn.cc` / `transform.cc`（各 op 类别的 lowering）
-> - kernel-ext 实现：`src/spine_kernel_ext/inc/*.h`（模板定义由共享库聚合实例）
+> - kernel-ext 声明见 `src/spine_kernel_ext/inc/spe_kernel_ext.h`，实现和模板实例见 `src/spine_kernel_ext/src/`。
 > - scalar 实现：`thirdparty/spine-kernel/src/scalar/*.cc`（聚合进 `libspacemit_core.so`）
 
 ## Kernel 总表
@@ -528,7 +528,7 @@ tuples are in [the extension API reference](../okf-helper/references/convtranspo
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext_im2col_2d_nc.h
+// src/spine_kernel_ext/inc/spe_kernel_ext.h
 // 特化形式：kh/kw/sh/sw 模板参，dilation 固定 1（常见 conv 场景，便于未来特化向量化）
 template <typename T, size_t kh, size_t kw, size_t sh, size_t sw>
 void spe_im2col_2d_nc(void* data_im,   // NHWC [N, ih, iw, input_channels]
@@ -621,7 +621,7 @@ void spe_permute(MEMREF_ARGDEF_STRIDEN_CXX(uint8_t, in, 2),
                  STATIC_RANGE_ARGS(in_size, 2), void *cache_buffer);
 ```
 
-`spine_kernel_artifacts` 按元素字节数 `1/2/4` 选择实现；IME2 对特定 tile 形状走专用路径，其余情况回退到 RVV 实现。
+`spe_kernel_artifacts.cc` 按元素字节数 `1/2/4` 选择实现；IME2 对特定 tile 形状走专用路径，其余情况回退到 RVV 实现。
 
 Tile byte-transpose staging uses three independent 16,384-byte TCM buffers:
 A (input), B (output), C (the existing cache pointer). Both `spe_memcpy2d` and
@@ -887,7 +887,7 @@ window and the logical tensor end; padded `nc*nb` never enlarges that tail.
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext_conv2d_mmt4d_pack_weight.h
+// src/spine_kernel_ext/inc/spe_kernel_ext.h
 template <typename T, size_t nb, size_t kb, bool perm_inner>
 void spe_conv2d_mmt4d_pack_weight(void* weight,   // [oc, ic, kh, kw]
                                   void* packed,   // [g, nc, kc, nb, kb] 或 [g, nc, kc, kb, nb]
@@ -1106,8 +1106,8 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
 
 > **legacy 兼容面**：编译器路径已全部迁移到 v2 行表 ABI（见上节），本 kernel 与其
 > `row_offsets` 参数只为已存在的 v1 生成物保留（kernel_abi 注册表条目仍在）；
-> artifact selector 对新代码不再解析到这里。`WindowRowOffset` is an internal helper in
-> `src/spine_kernel_ext/src/spe_kernel_ext_utils.h`, not part of the public kernel API.
+> artifact selector 对新代码不再解析到这里。`WindowRowOffset` 位于内部实现头
+> `src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h`。
 
 ### 接口定义
 
@@ -1410,7 +1410,7 @@ round_prefer_floor : floordiv(2*num + den - 1, 2*den)   // ties→floor（半下
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext_conv2d_dw_pack_weight.h
+// src/spine_kernel_ext/inc/spe_kernel_ext.h
 template <typename T>
 void spe_conv2d_dw_pack_weight(void* weight,   // [ic, kh, kw]
                                void* packed,   // [nc, kh, kw, nb]

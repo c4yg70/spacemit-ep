@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "quantized_average.h"
 #include "spe_kernel_ext.h"
-#include "spe_quantization_utils.h"
+#include "spe_kernel_ext_utils.h"
 #include <cassert>
 #include <limits>
 #include <riscv_vector.h>

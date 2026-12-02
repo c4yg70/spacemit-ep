@@ -7,9 +7,9 @@
 #include <stdexcept>
 #include <utility>
 
-#include "../spe_dwconv_instances.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {

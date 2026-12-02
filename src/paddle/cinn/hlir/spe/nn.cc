@@ -26,7 +26,7 @@
 #include "paddle/common/enforce.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_convtranspose_instances.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <algorithm>
 #include <cassert>
 

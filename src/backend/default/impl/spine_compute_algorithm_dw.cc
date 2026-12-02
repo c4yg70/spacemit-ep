@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace {

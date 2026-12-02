@@ -12,10 +12,10 @@
 #include <type_traits>
 #include <vector>
 
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spe_kernel_cxx_v2.h"
 #include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
 #if defined(__riscv)
 #include "spert.hpp"
 #endif

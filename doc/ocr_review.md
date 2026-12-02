@@ -57,7 +57,7 @@ OCR 对每个文件只采用首个匹配的项目规则，不会累加后续匹�
 ```bash
 ocr rules check doc/CONTRIBUTING.md
 ocr rules check doc/spine_kernel_ext/ime2.md
-ocr rules check src/spine_kernel_ext/src/ime2/spe_kernel_ext_mv.cc
+ocr rules check src/spine_kernel_ext/src/ime2/spe_mv.cc
 ocr rules check src/paddle/CMakeLists.txt
 ocr rules check src/utils/utils.h
 ocr rules check CMakeLists.txt
