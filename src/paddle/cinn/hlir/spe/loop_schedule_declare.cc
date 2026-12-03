@@ -3,7 +3,7 @@
 
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>

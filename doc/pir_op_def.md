@@ -78,7 +78,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.swish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x * sigmoid(x)`。Default 的推理属性 `beta` 可将 sigmoid 的输入改为 `beta * x`，缺省为 `1`。 [Default 一元算子] |
 | `pd_op.tan` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正切。 |
 | `pd_op.tanh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正切。 |
-| `pd_op.where` | `condition, x, y` → `out` | 无 | 按布尔 `condition` 在 `x`、`y` 中逐元素选择。 |
+| `pd_op.where` | `condition, x, y` → `out` | 无 | 三个输入按尾轴进行多向广播，按布尔 `condition` 在同型的 `x`、`y` 中逐元素选择，保持数据类型。 |
 
 ### 归约与归一化
 

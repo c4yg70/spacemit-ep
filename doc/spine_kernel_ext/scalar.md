@@ -140,6 +140,14 @@ retains the element loop. The public count remains an element count.
 `spacemit_spekernel_ext_gather_unit_test` covers kernel semantics and exact
 artifact selection. See [the Gather ABI](../okf-helper/references/gather.md).
 
+## Where blocks
+
+`spe_where_1d` selects opaque 1/2/4/8-byte elements with a byte condition.
+Each input stays constant across the block or advances one element at a time.
+A constant condition selects one contiguous copy or one repeated element.
+Varying conditions select the source per element. The scalar and RVV instances
+share the output alignment and aliasing contract. [Where ABI](../okf-helper/references/where.md)
+
 - `spe_conv2d_direct_pack_weight` exports INT8 NB16/KB8 for K1 as well as
   INT8 NB32/KB16 and FP16 NB32/KB8. Every tuple keeps KH/KW inside each
   channel block and pads group-local N/K tails independently.
@@ -175,9 +183,9 @@ The existing 2D ABI is unchanged. See [the full contract](../okf-helper/referenc
 `spe_norm_nc.cc` retains the `spe_layernorm_nc`, `spe_rms_norm_nc`,
 `spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,
 `spe_instance_norm_nc` and `spe_group_norm_nc` public floating entries through
-one typed row engine and private `spe_norm_policy.h` specializations. RMS narrows normalized
-values before affine; Simplified/Skip retain FP32 intermediates; Instance uses
-centered two-pass variance; Group preserves opset 18/20 or 21 raw-moment rounding
+one typed row engine and policy specializations in `spe_kernel_ext_common_inner.h`.
+RMS narrows normalized values before affine. Simplified/Skip retain FP32 intermediates,
+and Instance uses centered two-pass variance. Group preserves opset 18/20 or 21 raw-moment rounding
 while accumulating both moments in one input pass. LayerNorm preserves FMA
 square accumulation, double variance arithmetic and the C=1 FP32 special case.
 Only Simplified/Skip expose optional statistics, and only Skip accepts residual

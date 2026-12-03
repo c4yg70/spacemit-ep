@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>

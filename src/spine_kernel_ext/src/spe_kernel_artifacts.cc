@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <tuple>
 
-#include "spe_dwconv_instances.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include "spine_arch_info.h"
 
 namespace cinn {
@@ -1346,7 +1346,7 @@ bool IsSpeIm2col2dNcSpecialized(int dtype, int kh, int kw, int sh, int sw) {
         return false;
     }
     // All three dtypes have these explicit scalar instantiations in
-    // scalar/spe_kernel_ext_im2col_2d_nc.cc. An architecture selector's scalar
+    // scalar/spe_im2col_2d_nc.cc. An architecture selector's scalar
     // fallback alone does not establish that a template symbol exists.
     static constexpr std::array kGeometries = {
         std::array{ 1, 1, 1, 1 },
@@ -1454,6 +1454,24 @@ SpeKernelNs SelectSpeGatherNs(SpeKernelTarget target, int element_bytes, int ind
     // Capabilities describe the target package, including cross-EPC targets.
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
     return SelectExtensionKernelArtifact(target, kArtifacts);
+}
+
+SpeKernelNs SelectSpeWhere1dNs(SpeKernelTarget target, int element_bytes) {
+    if (element_bytes != 1 && element_bytes != 2 && element_bytes != 4 && element_bytes != 8) {
+        throw std::invalid_argument("unregistered Where element width");
+    }
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_where_1d<1>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_where_1d<2>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_where_1d<4>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_where_1d<8>>();
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_where_1d<1>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_where_1d<2>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_where_1d<4>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_where_1d<8>>();
+#endif
+    static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
+    return SelectExtensionKernelArtifact(target, artifacts);
 }
 
 SpeKernelNs SelectSpeTileCpyNcNs(SpeKernelTarget arch, int dtype, int rank) {

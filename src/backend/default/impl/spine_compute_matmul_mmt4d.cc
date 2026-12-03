@@ -78,8 +78,6 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                 SPINE_EXPECT(!item.HasInput(i), "floating MatMul has unexpected quantization operands");
             }
         }
-        matrix_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
-                                            config_.kb, config_.perm_inner, flags_);
         // The public factory has no stride argument. A transposed LHS uses the
         // scalar strided reference; RHS axis exchange retains contiguous input.
         const auto lhs_tile    = detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb);
@@ -95,7 +93,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
             // form. Its strided [N,K] view has the same physical result.
             pack_b_ = sk::get_spe_pack_function_v2(0, rhs_nk_tile);
         }
-        SPINE_EXPECT(matrix_ && pack_a_ && pack_b_, "runtime MatMul MMT4D artifact unavailable");
+        SPINE_EXPECT(pack_a_ && pack_b_, "runtime MatMul pack artifact unavailable");
         ReDispatch(item, inputs, output, options);
     }
 
@@ -135,6 +133,13 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         k_             = a[a.size() - (trans_a_ ? 2 : 1)];
         n_             = b[b.size() - (trans_b_ ? 2 : 1)];
         SPINE_EXPECT(k_ == b[b.size() - (trans_b_ ? 1 : 2)], "runtime MatMul contraction mismatch");
+        // The IME2 one-panel requantizer with a bias and zero output point only
+        // applies column corrections. Asymmetric B also needs a row correction.
+        const bool needs_full_epilogue = has_bias_ && rhs_zp_ != 0 && output_zp_ == 0 && k_ <= config_.kb &&
+                                         (SpineArchInfoDef{ options.arch }.fields.core_ext_info.fields.ime & 2U);
+        matrix_ = detail::SelectMmt4dKernel(needs_full_epilogue ? 0 : options.arch, inputs[0].dtype, output.dtype,
+                                            config_.mb, config_.nb, config_.kb, config_.perm_inner, flags_);
+        SPINE_EXPECT(matrix_, "runtime MatMul MMT4D artifact unavailable");
         const auto batch_rank = std::max(a.size(), b.size()) - 2;
         batch_shape_.assign(batch_rank, 1);
         lhs_batch_strides_.assign(batch_rank, 0);
@@ -230,8 +235,12 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         const auto np     = CeilDivide(schedule_.n_tile, config_.nb) * config_.nb;
         auto *     cols   = quantized_ ? reinterpret_cast<int32_t *>(metadata) : nullptr;
         auto *     scales = quantized_ ? reinterpret_cast<float *>(cols + np) : nullptr;
-        auto *     biases = quantized_ ? scales + np : has_bias_ ? reinterpret_cast<float *>(metadata) : nullptr;
-        auto *     rows   = quantized_ ? reinterpret_cast<int32_t *>(biases + np) : nullptr;
+        auto *     biases = has_bias_ ? (quantized_ ? scales + np : reinterpret_cast<float *>(metadata)) : nullptr;
+        auto *     rows   = rhs_zp_ != 0 ? reinterpret_cast<int32_t *>(scales + 2 * np) : nullptr;
+        // A zero bias enables the one-panel fast path for symmetric weights.
+        if (quantized_ && !rows && !has_bias_) {
+            biases = scales + np;
+        }
         for (auto batch = range.group_begin; batch < batches_; batch += range.group_step) {
             int64_t remaining = batch, ai = 0, bi = 0;
             for (size_t rev = 0; rev < batch_shape_.size(); ++rev) {
@@ -276,7 +285,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                     pack_a_(a, a_base + mi * a_m_stride, { a_m_stride, a_k_stride }, packed_a, 0, { a_row_, a_block_ },
                             { mt, k_ }, { CeilDivide(mt, config_.mb), kp_ / config_.kb, config_.mb, config_.kb },
                             pad_a);
-                    if (quantized_) {
+                    if (rows) {
                         for (int64_t i = 0; i < mt; ++i) {
                             int64_t sum = (kp_ - k_) * lhs_zp_;
                             for (int64_t k = 0; k < k_; ++k) {

@@ -20,6 +20,7 @@ spine_add_executable(
   operator/operator_test_utils.cc
   operator/pointwise/binary_test.cc
   operator/pointwise/unary_test.cc
+  operator/pointwise/where_test.cc
   operator/pooling/pool_test.cc
   operator/quantization/dequantize_linear_test.cc
   operator/quantization/dynamic_quantize_linear_test.cc

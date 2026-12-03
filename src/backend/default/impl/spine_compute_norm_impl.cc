@@ -3,7 +3,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_normalization_rows.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace {

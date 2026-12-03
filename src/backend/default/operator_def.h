@@ -29,6 +29,7 @@ std::unique_ptr<OperatorItem> CreateSoftmaxItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateSEModuleItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateUnaryItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateBinaryItem(void *, IRHandleType);
+std::unique_ptr<OperatorItem> CreateWhereItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreatePermuteItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateCastItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateFlattenItem(void *, IRHandleType);

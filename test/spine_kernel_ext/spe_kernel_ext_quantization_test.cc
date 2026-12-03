@@ -11,12 +11,12 @@
 #include <unistd.h>
 #include <vector>
 
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
 #if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
 #include "spert.hpp"
 #endif

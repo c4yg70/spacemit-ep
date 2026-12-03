@@ -3,7 +3,7 @@
 #pragma once
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
-#include "spine_kernel_ext/src/spe_quantization_utils.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace spacemit::operator_impl::detail {
 // Global pooling and SE share one bounded physical-row reduction. Never cast

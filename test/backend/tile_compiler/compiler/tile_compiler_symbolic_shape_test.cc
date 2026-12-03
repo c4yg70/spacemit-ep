@@ -23,6 +23,7 @@
 #include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/dialect/shape/utils/shape_or_data_expr.h"
 #include "paddle/pir/include/pass/pass_manager.h"
+#include "spine_graph_test_builder.h"
 #include "spine_model_test_builder.h"
 
 namespace onnxruntime {
@@ -133,6 +134,33 @@ TEST(TileCompilerSymbolicShapeTest, BinaryBroadcastSymbolic) {
     ASSERT_EQ(shape.size(), 2u);
     EXPECT_FALSE(shape[0].isa<int64_t>());  // symbolic batch
     EXPECT_EQ(shape[1].dyn_cast<int64_t>(), 4);
+}
+
+TEST(TileCompilerSymbolicShapeTest, WhereBroadcastsConditionSymbolsAndEmptyExtents) {
+    using namespace ::spacemit::core;
+    SpineGraphTestBuilder builder("where_symbolic");
+    builder.AddInput("condition", { kSpineDynamicDim, 1, kSpineDynamicDim }, dtype::kBool);
+    builder.AddInput("x", { 2, 1 }, dtype::kFloat32);
+    builder.AddInput("y", { 0 }, dtype::kFloat32);
+    builder.AddOutput("out", { kSpineDynamicDim, 2, 0 }, dtype::kFloat32);
+    builder.AddNode("where", "Where", { "condition", "x", "y" }, { "out" }).SetSinceVersion(16);
+    auto   graph  = builder.Build();
+    auto   result = SpineGraphImporter::Import(*graph);
+    auto * where  = FindOp(*result.program, "pd_op.where");
+    ASSERT_NE(where, nullptr);
+
+    ::pir::PassManager pm(result.program->module_op().ir_context());
+    pm.AddPass(::pir::CreateShapeOptimizationPass());
+    ASSERT_TRUE(pm.Run(result.program.get()));
+
+    auto &     analysis  = ::pir::ShapeAnalysisManager::Instance().Get(result.program.get());
+    const auto condition = analysis.GetShapeOrDataForValue(where->operand_source(0)).shape();
+    const auto output    = analysis.GetShapeOrDataForValue(where->result(0)).shape();
+    ASSERT_EQ(condition.size(), 3u);
+    ASSERT_EQ(output.size(), 3u);
+    EXPECT_EQ(output[0], condition[0]);
+    EXPECT_EQ(output[1].dyn_cast<int64_t>(), 2);
+    EXPECT_EQ(output[2].dyn_cast<int64_t>(), 0);
 }
 
 }  // namespace

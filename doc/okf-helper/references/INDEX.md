@@ -9,13 +9,17 @@ OpenKernelFormat 是描述 `spine-kernel` 和 `spine-kernel-ext` 的文档规范
 
 ## Public header boundary
 
-`src/spine_kernel_ext/inc/` contains only `spe_kernel_ext.h` (kernel declarations,
-required ABI types and public allocation contracts) and
-`spine_kernel_artifacts.h` (artifact selection API).
-Shared implementation helpers belong under `src/spine_kernel_ext/src/`, including
-`spe_quantization_utils.h` and `spe_kernel_ext_utils.h`. That directory is a
-private include path for the library and targets compiling its implementation
-sources; downstream users must not rely on these helpers. The public kernel
+`src/spine_kernel_ext/inc/spe_kernel_ext.h` provides the kernel declarations,
+required ABI types and public allocation contracts. `spe_kernel_artifacts.h`
+in the same directory provides the artifact selection API.
+`src/spine_kernel_ext/inc/spe_kernel_ext_utils.h` defines quantization helpers
+and policies shared by extension kernels and the Default backend.
+
+`src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h` defines portable
+helpers and instance lists shared by extension implementations.
+Architecture-specific helpers live alongside their callers, including
+`spe_normalization_rvv_utils.h` in `src/spine_kernel_ext/src/rvv/`.
+These private headers use the source tree's implementation include paths. The public kernel
 header depends only on the SPE data and operation types, not internal block
 implementations or the aggregate public SPE function declarations. Explicit
 instantiation and specialization definitions belong in implementation files.
@@ -83,6 +87,7 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 |---|---|---|---|---|
 | `spe_resize{1,2,3}d_linear_nc` / `spe_resize{1,2,3}d_nearest_nc` | `spekernel_ext` | explicit registered instances | scalar / RVV; INT8 linear scalar; Default 1D/2D/3D, TileCompiler 2D only | [Resize](resize.md) |
 | `spe_gather<element_bytes,Index>` | `spekernel_ext` | `stable` eight instances per architecture; hardware verification separate | scalar / RVV contiguous stripes with per-element fallback, signed element strides, INT32/INT64 indices, negative-index checks | [Gather](gather.md) |
+| `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable` explicit instances | scalar / RVV, opaque 1/2/4/8-byte elements and independent broadcasts | [Where](where.md) |
 | `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | stable explicit FP32/FP16 instances; workspace changes not execution-verified | scalar/RVV, independent byte row pitches, shared Softmax workspace contract with null compatibility; unaligned RVV calls fall back to scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
 | `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16, scalar/RVV, independent byte pitches and shared workspace. Default and TileCompiler use `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
 | `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` and fused `_2d_quantize` | `spekernel_ext` | `stable` explicit instance sets; hardware verification is separate | scalar/RVV, independent byte row pitches and binary two-axis broadcast | [pointwise_2d](pointwise_2d.md) |

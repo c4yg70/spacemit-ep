@@ -12,9 +12,10 @@ description: spine-kernel-ext 扩展 kernel 的开发流程：scalar 参考 + �
 ## 1. 落点与分层
 - `inc/spe_kernel_ext.h`：公共 kernel 声明及必要的 ABI 类型，例如 `spe_resize2d_nearest_mode`。
   CodeGenCSpine 直接生成用到的声明。
-- `src/*.h`：量化和缩放计算等共享辅助实现。库和实现测试通过私有包含路径引用。
-  `inc/` 只放 `spe_kernel_ext.h` 和 `spine_kernel_artifacts.h`。
-- `inc/spine_kernel_artifacts.h` + `src/spine_kernel_artifacts.cc`：artifact 注册
+- 扩展内核与 Default 后端通过 `inc/spe_kernel_ext_utils.h` 共用量化辅助函数和策略。
+- `src/spe_kernel_ext_common_inner.h`：直接定义扩展实现与白盒测试共用的辅助函数、模板和实例化列表。
+  架构专用辅助头与调用方同目录。
+- `inc/spe_kernel_artifacts.h` + `src/spe_kernel_artifacts.cc`：artifact 注册
   （`SpeKernelScope`/`SpeKernelArch`/`SpeKernelNs`/选择器）
 - `src/scalar/`：通用 ref 实现（语义参考）
 - `src/rvv/`：RVV 模板特化；`src/ime1/`、`src/ime2/`：IM 加速特化（各架构范围见 `doc/spine_kernel_ext/<arch>.md`）
@@ -27,8 +28,8 @@ description: spine-kernel-ext 扩展 kernel 的开发流程：scalar 参考 + �
 2. 在 `src/scalar/` 写通用 ref（命名空间 `mlir::speir::spekernel_ext::scalar`）
 3. 按需在 `src/rvv/`（或 `ime1/ime2`）写模板特化（命名空间 `...::rvv` 等），语义与 scalar 参考实现一致，
    边界/分派由几何算术推导
-4. 在 `src/spine_kernel_artifacts.cc` 注册选择器，按 `(arch, dtype, geometry)` 命中；同步
-   `inc/spine_kernel_artifacts.h` 声明
+4. 在 `src/spe_kernel_artifacts.cc` 注册选择器，按 `(arch, dtype, geometry)` 命中；同步
+   `inc/spe_kernel_artifacts.h` 声明
 5. 维护 `src/spine_kernel_ext/CMakeLists.txt`：确认 `file(GLOB ... CONFIGURE_DEPENDS src/<arch>/*.cc)`
    覆盖新文件；RVV/IME2 源码仅在启用变量成立时编译，且与编译宏
    `SPINE_KERNEL_ARTIFACTS_HAS_RVV/IME1/IME2` 同步

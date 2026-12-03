@@ -1193,6 +1193,62 @@ TEST(DefaultInternalLayout, PitchedPermuteExpandFillsChannelsWithoutTouchingPixe
     output.ExpectGuards();
 }
 
+TEST(DefaultInternalLayout, PitchedWhereUsesIndependentBroadcastAndOutputPitches) {
+    constexpr auto dtype = core::dtype::kInt32;
+    Buffer         condition(core::dtype::kUInt8, { 2, 1, 5 }, 2), x(dtype, { 2, 3, 1 }, 3), y(dtype, { 3, 5 }, 5);
+    Buffer         output(dtype, { 2, 3, 5 }, 7);
+    for (int64_t i = 0; i < condition.Count(); ++i) {
+        condition.Set(i, i % 3 == 1);
+    }
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, 100 + i);
+    }
+    for (int64_t i = 0; i < y.Count(); ++i) {
+        y.Set(i, -100 - i);
+    }
+
+    Builder builder("internal_where_pitch");
+    builder.AddInput("condition", condition.Shape(), condition.Type());
+    builder.AddInput("x", x.Shape(), dtype);
+    builder.AddInput("y", y.Shape(), dtype);
+    builder.AddOutput("out", output.Shape(), dtype);
+    auto & node = builder.AddNode("where", "pd_op.where", { "condition", "x", "y" }, { "out" });
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(Wire(node, { &condition, &x, &y }, { &output }));
+    RunItems(items, Options(4));
+
+    const auto width = output.Shape().back();
+    const auto plane = y.Count();
+    for (int64_t i = 0; i < output.Count(); ++i) {
+        const auto mask_index = (i / plane) * width + i % width;
+        EXPECT_EQ(output.Get(i), condition.Get(mask_index) ? x.Get(i / width) : y.Get(i % plane));
+    }
+    output.ExpectGuards();
+}
+
+TEST(DefaultInternalLayout, WhereRedispatchPreservesKernelElementWidth) {
+    constexpr auto dtype      = core::dtype::kInt32;
+    constexpr auto wide_dtype = core::dtype::kInt64;
+    const Dims     shape{ 2 };
+    Buffer         condition(core::dtype::kUInt8, shape), x(dtype, shape), y(dtype, shape), output(dtype, shape);
+    Buffer         wide_x(wide_dtype, shape), wide_y(wide_dtype, shape), wide_output(wide_dtype, shape);
+
+    Builder builder("where_kernel_width");
+    builder.AddInput("condition", shape, condition.Type());
+    builder.AddInput("x", shape, dtype);
+    builder.AddInput("y", shape, dtype);
+    builder.AddOutput("out", shape, dtype);
+    auto &     node    = builder.AddNode("where", "pd_op.where", { "condition", "x", "y" }, { "out" });
+    auto       item    = Wire(node, { &condition, &x, &y }, { &output });
+    const auto options = Options();
+    item->KernelDispatch(options);
+
+    item->GetInputs()[1]  = &wide_x.view;
+    item->GetInputs()[2]  = &wide_y.view;
+    item->GetOutputs()[0] = &wide_output.view;
+    EXPECT_THROW(item->KernelReDispatch(options), std::runtime_error);
+}
+
 TEST(DefaultInternalLayout, NarrowUnaryStagesDenseInputThroughWorkerScratch) {
     auto                   options = Options(1);
     const SpineArchInfoDef arch{ options.arch };

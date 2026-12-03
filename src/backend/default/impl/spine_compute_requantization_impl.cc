@@ -6,8 +6,8 @@
 #include "backend/default/impl/spine_pointwise_quant_utils.h"
 #include "backend/default/impl/tensor_copy_utils.h"
 #include "backend/default/operator_item.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace {

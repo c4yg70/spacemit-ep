@@ -227,7 +227,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.conv2d_transpose")
     return {{"strides", Kind::kInt64Array},
             {"paddings", Kind::kInt64Array},
@@ -238,7 +239,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.conv3d_transpose")
     return {{"strides", Kind::kInt64Array},
             {"paddings", Kind::kInt64Array},
@@ -249,7 +251,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.cos")
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.cosh")

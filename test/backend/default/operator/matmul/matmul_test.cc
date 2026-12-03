@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
+#include "paddle/frontend/spine_graph_importer.h"
 #include "spe_kernel_data_types.h"
 
 #include <gtest/gtest.h>
@@ -93,6 +95,146 @@ struct RuntimeMatmulCase {
 };
 
 class OperatorMatmulRuntime : public ::testing::TestWithParam<RuntimeMatmulCase> {};
+
+TEST(OperatorMatmulRank, PromotesOnlyVectorAxesAndBroadcastsConstantBatches) {
+    using namespace core::dtype;
+
+    const auto run = [](const char * name, DType dtype, const Dims & a_shape, const Dims & b_shape,
+                        const Dims & y_shape, const std::vector<double> & lhs, std::vector<double> rhs,
+                        const std::vector<double> & expected, bool constant_b) {
+        SCOPED_TRACE(name);
+        const bool   quantized = dtype == kInt8;
+        GraphBuilder builder(name);
+        TensorMap    inputs, initializers;
+        if (quantized) {
+            for (auto & value : rhs) {
+                value -= 3;
+            }
+        }
+        builder.AddInput("a", a_shape, dtype);
+        inputs.emplace("a", MakeTensor(dtype, a_shape, lhs));
+        if (constant_b) {
+            AddInitializer(builder, initializers, "b", dtype, b_shape, rhs);
+        } else {
+            builder.AddInput("b", b_shape, dtype);
+            inputs.emplace("b", MakeTensor(dtype, b_shape, rhs));
+        }
+        builder.AddOutput("y", y_shape, dtype);
+        if (quantized) {
+            AddInitializer(builder, initializers, "scale", kFloat32, {}, { 1 });
+            AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+            AddInitializer(builder, initializers, "bz", kInt8, {}, { -3 });
+            builder.AddTensor("ar", a_shape, kFloat32);
+            builder.AddTensor("br", b_shape, kFloat32);
+            builder.AddTensor("yr", y_shape, kFloat32);
+            builder.AddNode("da", "DequantizeLinear", { "a", "scale", "zero" }, { "ar" });
+            builder.AddNode("db", "DequantizeLinear", { "b", "scale", "bz" }, { "br" });
+            builder.AddNode("mm", "MatMul", { "ar", "br" }, { "yr" });
+            builder.AddNode("q", "QuantizeLinear", { "yr", "scale", "zero" }, { "y" });
+        } else {
+            builder.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
+        }
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+        const auto outputs = RunGraph(std::move(graph), inputs, initializers, 2, quantized ? "matmul_mmt4d_int8" : "");
+        ExpectTensorNear(outputs.at("y"), dtype, y_shape, expected, 0);
+    };
+    run("dot", kFloat32, { 3 }, { 3 }, {}, { 1, 2, 3 }, { 2, -1, 3 }, { 9 }, false);
+    run("vector_batch", kFloat16, { 3 }, { 1, 3, 2 }, { 1, 2 }, { 1, 2, -1 }, { 2, -1, 3, 4, 5, -2 }, { 3, 9 }, true);
+    run("vector_matrix_asymmetric", kInt8, { 3 }, { 3, 2 }, { 2 }, { 1, 2, -1 }, { 2, -1, 3, 4, 5, -2 }, { 3, 9 },
+        true);
+    run("batch_vector", kInt8, { 1, 2, 3 }, { 3 }, { 1, 2 }, { 1, 2, 3, 4, 5, 6 }, { 2, -1, 3 }, { 9, 21 }, true);
+    run("constant_cross_broadcast", kInt8, { 2, 1, 1, 2 }, { 1, 2, 2, 1 }, { 2, 2, 1, 1 }, { 1, 2, 3, 4 },
+        { 1, 0, 2, -1 }, { 1, 0, 3, 2 }, true);
+    run("quantized_dot", kInt8, { 3 }, { 3 }, {}, { 1, 2, 3 }, { 2, -1, 3 }, { 9 }, false);
+    run("empty_reduction", kFloat32, { 2, 0 }, { 0, 3 }, { 2, 3 }, {}, {}, { 0, 0, 0, 0, 0, 0 }, true);
+    run("rank_nine_weight", kFloat32, { 2 }, { 2, 1, 1, 1, 1, 1, 1, 2, 1 }, { 2, 1, 1, 1, 1, 1, 1, 1 }, { 1, 2 },
+        { 2, -1, 3, 4 }, { 0, 11 }, true);
+}
+
+TEST(OperatorMatmulRank, ConstantAndRuntimeWeightsShareShapeValidation) {
+    using namespace core::dtype;
+    for (bool constant_b : { false, true }) {
+        SCOPED_TRACE(constant_b);
+        const auto admitted = [constant_b](const Dims & a, const Dims & b, const Dims & y) {
+            GraphBuilder builder("matmul_shape_validation");
+            builder.AddInput("a", a, kFloat32);
+            if (constant_b) {
+                builder.AddInitializer("b", b, kFloat32);
+            } else {
+                builder.AddInput("b", b, kFloat32);
+            }
+            builder.AddOutput("y", y, kFloat32);
+            auto & node  = builder.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
+            auto   graph = builder.Build();
+            return operator_impl::IsDefaultNodeSupported(node, *graph);
+        };
+        EXPECT_TRUE(admitted({ 3 }, { 2, 3, 1 }, { 2, 1 }));
+        EXPECT_FALSE(admitted({ 3 }, {}, { 3 }));
+        EXPECT_FALSE(admitted({ 2, 3 }, { 4 }, { 2 }));
+        EXPECT_FALSE(admitted({ 2, 1, 3 }, { 4, 3, 1 }, { 2, 1, 1 }));
+        EXPECT_FALSE(admitted({ 3 }, { 3 }, { 1 }));
+    }
+}
+
+TEST(OperatorMatmulRank, AsymmetricConstantGemmAppliesRowCorrectionAndColumnBiasBeforeRounding) {
+    using namespace core::dtype;
+    GraphBuilder builder("asymmetric_gemm_bias");
+    TensorMap    initializers;
+    builder.AddInput("a", { 2, 3 }, kInt8);
+    AddInitializer(builder, initializers, "b", kInt8, { 3, 2 }, { -1, -4, 0, 1, 2, -5 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 2 }, { .5, -1.5 });
+    AddInitializer(builder, initializers, "scale", kFloat32, {}, { 1 });
+    AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+    AddInitializer(builder, initializers, "bz", kInt8, {}, { -3 });
+    builder.AddTensor("ar", { 2, 3 }, kFloat32);
+    builder.AddTensor("br", { 3, 2 }, kFloat32);
+    builder.AddTensor("yr", { 2, 2 }, kFloat32);
+    builder.AddOutput("y", { 2, 2 }, kInt8);
+    builder.AddNode("da", "DequantizeLinear", { "a", "scale", "zero" }, { "ar" });
+    builder.AddNode("db", "DequantizeLinear", { "b", "scale", "bz" }, { "br" });
+    builder.AddNode("gemm", "Gemm", { "ar", "br", "bias" }, { "yr" });
+    builder.AddNode("q", "QuantizeLinear", { "yr", "scale", "zero" }, { "y" });
+    const TensorMap inputs{
+        { "a", MakeTensor(kInt8, { 2, 3 }, { 1, 2, -1, 0, -1, 2 }) }
+    };
+    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 2, "matmul_mmt4d_int8");
+    ExpectTensorNear(outputs.at("y"), kInt8, { 2, 2 }, { 4, 8, 8, -10 }, 0);
+}
+
+TEST(OperatorGemmVectorWeight, BareVectorIsOnlyAMatMulOperand) {
+    using namespace core::dtype;
+    GraphBuilder builder("gemm_rank_one_rhs");
+    builder.AddInput("a", { 2, 3 }, kFloat32);
+    builder.AddInitializer("b", { 3 }, kFloat32);
+    builder.AddOutput("y", { 2, 1 }, kFloat32);
+    auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "b" }, { "y" });
+    auto   graph = builder.Build();
+    EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
+    EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph), std::invalid_argument);
+}
+
+TEST(OperatorGemmVectorWeight, UnsqueezeInitializesOneOutputColumn) {
+    using namespace core::dtype;
+    GraphBuilder builder("gemm_with_promoted_weight");
+    TensorMap    initializers;
+    builder.AddInput("a", { 2, 3 }, kFloat32);
+    AddInitializer(builder, initializers, "b", kFloat32, { 3 }, { 2, -1, 3 });
+    AddInitializer(builder, initializers, "axis", kInt64, { 1 }, { 1 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 1 }, { .5 });
+    builder.AddTensor("column", { 3, 1 }, kFloat32);
+    builder.AddOutput("y", { 2, 1 }, kFloat32);
+    builder.AddNode("unsqueeze", "Unsqueeze", { "b", "axis" }, { "column" }).SetSinceVersion(13);
+    auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "column", "bias" }, { "y" });
+    auto   graph = builder.Build();
+    ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
+    const auto result = RunGraph(std::move(graph),
+                                 {
+                                     { "a", MakeTensor(kFloat32, { 2, 3 }, { 1, 2, 3, 4, 5, 6 }) }
+    },
+                                 initializers, 2, "matmul_mmt4d_constant");
+    ExpectTensorNear(result.at("y"), kFloat32, { 2, 1 }, { 9.5, 21.5 }, 0);
+}
 
 TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
     const auto   test      = GetParam();

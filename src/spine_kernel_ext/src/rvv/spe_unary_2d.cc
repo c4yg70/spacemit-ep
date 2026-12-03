@@ -4,8 +4,8 @@
 // Row kernels preserve byte pitches; config preparation is per call.
 
 #include "asm/spe_unary_inner_kernel.h"
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <riscv_vector.h>
 #include <type_traits>
 

@@ -745,6 +745,52 @@ TEST(OptimizerQdqFusion, PropagatedClipEncodingKeepsConvAndDepthwiseQuantized) {
     }
 }
 
+TEST(OptimizerQdqFusion, RealOutputConvTransposeChecksOverlapAndPreservesAnObservedQuantizer) {
+    for (const auto & [stride, add_quantizer] : {
+             std::pair<int, bool>{ 1, false },
+              { 4, false },
+              { 4, true  }
+    }) {
+        SCOPED_TRACE(::testing::Message() << "stride=" << stride << " quantizer=" << add_quantizer);
+        constexpr int64_t     channels = 20000;
+        const SpineDims       input{ 1, 5, channels }, weight{ channels, 1, 4 }, output{ 1, 4 * stride + 4, 1 };
+        SpineGraphTestBuilder builder("conv_transpose_real_overlap");
+        InitializerData       data;
+        builder.AddInput("x", input, core::dtype::kInt8);
+        builder.AddInitializer("w", weight, core::dtype::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(channels * 4, 127));
+        AddEncoding(builder, data, "x", .125f, -128);
+        AddEncoding(builder, data, "w", .25f, 0);
+        builder.AddTensor("xr", input, core::dtype::kFloat32);
+        builder.AddTensor("wr", weight, core::dtype::kFloat32);
+        builder.AddOutput("real", output, core::dtype::kFloat32);
+        builder.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xr" });
+        builder.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wr" });
+        auto & conv     = builder.AddNode("conv", "ConvTranspose", { "xr", "wr" }, { "real" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("strides", SpineDims{ stride });
+        if (add_quantizer) {
+            AddEncoding(builder, data, "y", .5f, 1);
+            builder.AddOutput("codes", output, core::dtype::kInt8);
+            builder.AddNode("quantize", "QuantizeLinear", { "real", "y_scale", "y_zero" }, { "codes" });
+        }
+        auto graph  = builder.Build();
+        auto shared = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+        cinn::tile_compiler::RunPassesFrontendCommon(shared);
+        EXPECT_TRUE(pir::ValueDtype(shared.outputs.front().defining_op()->operand_source(0)).isa<pir::Float32Type>());
+
+        OptimizedGraph optimized(std::move(graph), data, true);
+        const auto     algorithms = optimized.Forward("pd_op.conv1d_transpose_mmt4d");
+        ASSERT_EQ(algorithms.size(), 1U);
+        // At unit stride the four tap bounds can overlap above INT32_MAX.
+        // A separate Q observing the real output must also retain its boundary.
+        EXPECT_EQ(pir::ValueDtype(algorithms.front()->operand_source(0)).isa<pir::Int8Type>(),
+                  stride == 4 && !add_quantizer);
+        EXPECT_TRUE(pir::ValueDtype(algorithms.front()->result(0)).isa<pir::Float32Type>());
+        EXPECT_EQ(optimized.Forward("pd_op.quantize_linear").size(), size_t(add_quantizer));
+    }
+}
+
 TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBoundary) {
     for (int rank : { 1, 3 }) {
         for (int8_t weight_zero : { int8_t(0), int8_t(1) }) {

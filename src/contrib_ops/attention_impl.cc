@@ -21,10 +21,10 @@
 #include <utility>
 
 #include "core/cpu_utils.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spe_kernel_cxx_v2.h"
 #include "spert.hpp"
-#include "spine_kernel_artifacts.h"
 
 namespace mlir::speir::speoperator::detail {
 

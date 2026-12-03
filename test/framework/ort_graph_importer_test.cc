@@ -252,6 +252,51 @@ TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
     }
 }
 
+TEST_F(OrtGraphImportTest, WhereUnionAdmissionDoesNotDependOnSelectedBackend) {
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    constexpr size_t where_count = 10;
+    for (const auto dtype : { ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
+                              ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 }) {
+        SCOPED_TRACE(dtype);
+        graph            = {};
+        auto * condition = Value("condition", { 2 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+        auto * x         = Value("x", { 2 }, {}, dtype);
+        auto * y         = Value("y", { 2 }, {}, dtype);
+        graph.inputs     = { condition, x, y };
+        // Each Where has score one. A connected chain reaches the partition
+        // threshold without depending on another operator's admission.
+        std::vector<const OrtNode *> chain;
+        for (size_t i = 0; i < where_count; ++i) {
+            const auto name = "where_" + std::to_string(i);
+            auto *     next = Value(name + "_out", { 2 }, {}, dtype);
+            auto *     node = Node(i, { condition, x, y }, { next });
+            node->name      = name;
+            node->op        = "Where";
+            node->version   = 16;
+            chain.push_back(reinterpret_cast<const OrtNode *>(node));
+            x = next;
+        }
+        graph.outputs = { x };
+        for (const auto * backend : { "default", "tile_compiler", "default_legacy" }) {
+            SCOPED_TRACE(backend);
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, chain);
+        }
+    }
+}
+
 TEST_F(OrtGraphImportTest, UnionNodeUnsupportedByBackendFailsDuringCompile) {
     auto * x      = Value("x", { 2, 3 });
     auto * y      = Value("y", { 2, 3 });

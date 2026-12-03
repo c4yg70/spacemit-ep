@@ -123,7 +123,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Tile` | FP32/FP16、INT8/UINT8、INT32/INT64 或 BOOL 同型，使用与输入秩等长的不可变 INT64 `repeats` 向量。每轴重复次数非负。 | — |
 | `Transpose` | FP16/FP32 或 INT8 同型，固定且合法的 `perm`，可由单轴搬移或形状视图实现。 | FP16/FP32、INT8 同型，有效 perm，省略时反转各轴。一般轴置换分解为单轴移动或复制。 |
 | `Unsqueeze` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。常量 axes 属性或输入，支持负轴、动态维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型，输入/输出逻辑 rank≤4、静态正尺寸，允许逻辑标量输入。必需 axes 属性或可折叠常量 INT64 轴向量，按结果 rank 归一化并插入不重复单例轴。 |
-| `Where` | — | — |
+| `Where` | 标准 ONNX 算子版本 9 起，BOOL 条件，X、Y 和输出同型，支持 FP16/FP32、INT8/UINT8、INT16/INT32/INT64 或 BOOL。三个输入按尾轴进行多向广播，支持已知秩的动态维度、标量及空张量，秩上限为 9。 | — |
 
 ## 扩展域
 
