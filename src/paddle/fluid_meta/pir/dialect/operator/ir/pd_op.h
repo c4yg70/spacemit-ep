@@ -457,9 +457,6 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"out_format", Kind::kString}};
   if (op_name == "pd_op.dynamic_quantize_linear")
     return {{"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.lstm_recurrence")
-    return {{"precision", Kind::kString},
-            {"dtype", Kind::kDataType}};
   return {};
 }
 

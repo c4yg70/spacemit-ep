@@ -20,34 +20,27 @@ double Sigmoid(double x) {
     return 1.0 / (1.0 + std::exp(-x));
 }
 
-TEST(DefaultLstm, HiddenEncodingDoesNotChangeResultTypes) {
+TEST(DefaultLstm, RecurrenceTakesNoAttributesAndPropagatesIoDtype) {
     namespace pd = paddle::dialect;
     auto * ctx   = pir::IrContext::Instance();
     pd::RegisterOperatorDialect();
     pir::Program program(ctx);
     pir::Builder builder(ctx, program.block());
-    const auto   f32   = pir::Float32Type::get(ctx);
-    const auto   xw    = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 2, 1, 4 })));
-    const auto   r     = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 4, 1 })));
-    const auto   plain = builder.Build<pd::LstmRecurrenceOp>(xw, r);
-    for (const auto dtype : { phi::DataType::UNDEFINED, phi::DataType::UINT8 }) {
-        const auto op = builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("float"), dtype);
-        ASSERT_EQ(op.operation()->attribute<pd::DataTypeAttribute>("dtype").data(), dtype);
-        for (unsigned i = 0; i < 3; ++i) {
-            EXPECT_EQ(op.result(i).type(), plain.result(i).type());
-            EXPECT_EQ(op.result(i).type().cast<pir::DenseTensorType>().dtype(), f32);
-        }
+    const auto   f32 = pir::Float32Type::get(ctx);
+    const auto   f16 = pir::Float16Type::get(ctx);
+    const auto   r   = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 4, 1 })));
+    for (const auto io : { pir::Type(f32), pir::Type(f16) }) {
+        const auto xw = program.block()->AddArg(pir::DenseTensorType::get(ctx, io, common::make_ddim({ 2, 1, 4 })));
+        const auto op = builder.Build<pd::LstmRecurrenceOp>(xw, r);
+        EXPECT_TRUE(op.operation()->attributes().empty());
+        EXPECT_EQ(op.result(0).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 2, 1, 1, 1 })));
+        EXPECT_EQ(op.result(1).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
+        EXPECT_EQ(op.result(2).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
     }
-    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("dynamic_uint8")), std::exception);
-    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, std::string("float"), phi::DataType::INT8), std::exception);
-    const pir::AttributeMap wrong_type{
-        { "dtype", pir::StrAttribute::get(ctx, "uint8") }
-    };
-    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, r, wrong_type), std::exception);
-    const auto half = program.block()->AddArg(
-        pir::DenseTensorType::get(ctx, pir::Float16Type::get(ctx), common::make_ddim({ 2, 1, 4 })));
-    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(half, r, std::string("float"), phi::DataType::UINT8),
-                 std::exception);
+    EXPECT_TRUE(pd::GetPdAttributeSpecs("pd_op.lstm_recurrence").empty());
+    const auto xw     = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 2, 1, 4 })));
+    const auto half_r = program.block()->AddArg(pir::DenseTensorType::get(ctx, f16, common::make_ddim({ 4, 1 })));
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, half_r), std::exception);
 }
 
 TEST(DefaultLstm, HalfPrecisionInitialStatesAndOmittedMiddleOutput) {
@@ -127,8 +120,9 @@ TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings
     node.OpDomain() = framework::kMSDomain;
     node.SetSinceVersion(1);
     node.AddAttribute("hidden_size", 1);
-    const TensorMap inputs{
-        { "X", MakeTensor(kF32, { 2, 2, 2 }, { 0.32, -0.82, 1.14, 0.08, 0.53, 0.75, -0.22, -0.13 }) }
+    const std::vector<double> x_values{ 0.32, -0.82, 1.14, 0.08, 0.53, 0.75, -0.22, -0.13 };
+    const TensorMap           inputs{
+                  { "X", MakeTensor(kF32, { 2, 2, 2 }, x_values) }
     };
     // INT8 weights must reach the projection as an integer matmul: the weight
     // dequantization is fused into it instead of being materialized as FP32.
@@ -136,15 +130,53 @@ TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings
     const auto outputs = RunGraph(builder.Build(), inputs, initializers, 4,
                                   unsigned_weights ? "matmul_mmt4d_constant" : "matmul_mmt4d_constant_int8");
 
-    // ORT CPU's single-thread integer GEMM is the reference. These inputs
-    // change the results if either activation projection skips UINT8 rounding.
+    // Reference: X is dynamically per-tensor quantized before X*W; W and R are
+    // decoded with their ONNX gate encodings; recurrence keeps FP32 hidden state.
+    const std::vector<double> w_int{ 2, -5, 9, 4, 3, 5, -1, -3 };
+    const std::vector<double> w_scale{ 0.18, 0.11, 0.08, 0.15 };
+    const std::vector<double> r_int{ 9, -4, -6, 5 };
+    const std::vector<double> bias{ 0.02, 0.03, -0.05, 0.3, -0.2, 0.04, 0.1, 0.12 };
+    double                    low = 0.0, high = 0.0;
+    for (double value : x_values) {
+        low  = std::min(low, value);
+        high = std::max(high, value);
+    }
+    const double        x_scale = (high - low) / 255.0;
+    const double        x_zp    = std::nearbyint(std::clamp(-low / x_scale, 0.0, 255.0));
+    std::vector<double> x_hat(x_values.size());
+    for (size_t i = 0; i < x_values.size(); ++i) {
+        const double q = std::clamp(std::nearbyint(x_values[i] / x_scale) + x_zp, 0.0, 255.0);
+        x_hat[i]       = (q - x_zp) * x_scale;
+    }
+    std::array<double, 2> h{ 0.4, -0.21 };
+    std::array<double, 2> c{ 0.0, 0.0 };
+    std::vector<double>   expected_y;
+    for (size_t step = 0; step < 2; ++step) {
+        for (size_t batch = 0; batch < 2; ++batch) {
+            std::array<double, 4> gate{};
+            const double          x0 = x_hat[(step * 2 + batch) * 2];
+            const double          x1 = x_hat[(step * 2 + batch) * 2 + 1];
+            for (size_t g = 0; g < 4; ++g) {
+                const double w0 = w_int[g] * w_scale[g];
+                const double w1 = w_int[4 + g] * w_scale[g];
+                const double rg = (r_int[g] - (-4.0)) * 0.17;
+                gate[g]         = x0 * w0 + x1 * w1 + h[batch] * rg + bias[g] + bias[4 + g];
+            }
+            const double i = Sigmoid(gate[0]);
+            const double o = Sigmoid(gate[1]);
+            const double f = Sigmoid(gate[2]);
+            const double g = std::tanh(gate[3]);
+            c[batch]       = f * c[batch] + i * g;
+            h[batch]       = o * std::tanh(c[batch]);
+            expected_y.push_back(h[batch]);
+        }
+    }
     const double tolerance = 3e-5;
     if (!unsigned_weights) {
-        ExpectTensorNear(outputs.at("Y"), kF32, { 2, 1, 2, 1 }, { 0.18082587, 0.10415465, 0.33919847, 0.18037397 },
-                         tolerance, 0);
+        ExpectTensorNear(outputs.at("Y"), kF32, { 2, 1, 2, 1 }, expected_y, tolerance, 0);
     }
-    ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 2, 1 }, { 0.33919847, 0.18037397 }, tolerance, 0);
-    ExpectTensorNear(outputs.at("Yc"), kF32, { 1, 2, 1 }, { 0.72334081, 0.35435796 }, tolerance, 0);
+    ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 2, 1 }, { h[0], h[1] }, tolerance, 0);
+    ExpectTensorNear(outputs.at("Yc"), kF32, { 1, 2, 1 }, { c[0], c[1] }, tolerance, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(WeightEncoding, DefaultDynamicQuantizeLstm, ::testing::Bool());

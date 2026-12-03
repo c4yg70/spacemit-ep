@@ -315,25 +315,11 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         // Optional bias/initial_h/initial_c slots may be omitted or null placeholders.
         if (inputs.size() < 2 || inputs.size() > 5 || !inputs[0] || !inputs[1])
             SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires xw, r and at most 5 operands");
-        if (const auto it = attrs.find("precision"); it != attrs.end()) {
-            const auto attr = it->second.dyn_cast<::pir::StrAttribute>();
-            if (!attr || attr.AsString() != "float")
-                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence precision must be float");
-        }
-        auto hidden_dtype = phi::DataType::UNDEFINED;
-        if (const auto it = attrs.find("dtype"); it != attrs.end()) {
-            const auto attr = it->second.dyn_cast<DataTypeAttribute>();
-            if (!attr || (attr.data() != phi::DataType::UNDEFINED && attr.data() != phi::DataType::UINT8))
-                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence dtype must be UNDEFINED or UINT8");
-            hidden_dtype = attr.data();
-        }
         const auto xw = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
         const auto r = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
         if (!xw || !r || (!xw.dtype().isa<::pir::Float32Type>() && !xw.dtype().isa<::pir::Float16Type>()) ||
             !r.dtype().isa<::pir::Float32Type>())
             SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires FP32/FP16 xw and FP32 r");
-        if (hidden_dtype == phi::DataType::UINT8 && !xw.dtype().isa<::pir::Float32Type>())
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence UINT8 hidden-state quantization requires FP32 xw");
         const auto xd = ::common::vectorize(xw.dims());
         const auto rd = ::common::vectorize(r.dims());
         if (xd.size() != 3 || rd.size() != 2)

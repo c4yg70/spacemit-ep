@@ -7,8 +7,6 @@
 #include "spine_kernel_artifacts.h"
 
 #include <array>
-#include <cmath>
-#include <cstring>
 
 namespace spacemit::operator_impl {
 namespace {
@@ -61,24 +59,20 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                                 const NativeKernelOptions &          options) :
         arch_(options.arch),
         io_dtype_(inputs.at(kXw).dtype),
-        dynamic_(item.GetDataTypeAttribute("dtype") == dtype::kUInt8),
         mv_(SelectMv(arch_)),
+        copy_(sk::get_spe_memcpy_function(arch_)),
         sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
         tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
         add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
         multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
-        SPINE_EXPECT(io_dtype_ == dtype::kFloat32 || (!dynamic_ && io_dtype_ == dtype::kFloat16),
-                     "Default LSTM recurrence precision or I/O dtype is unsupported");
-        SPINE_EXPECT(sigmoid_ && tanh_ && add_ && multiply_, "Default LSTM recurrence pointwise kernel unavailable");
+        SPINE_EXPECT(io_dtype_ == dtype::kFloat32 || io_dtype_ == dtype::kFloat16,
+                     "Default LSTM recurrence I/O dtype is unsupported");
+        SPINE_EXPECT(copy_ && sigmoid_ && tanh_ && add_ && multiply_,
+                     "Default LSTM recurrence helper kernel unavailable");
         if (io_dtype_ == dtype::kFloat16) {
             read_cast_  = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
             write_cast_ = detail::SelectCast2D(arch_, dtype::kFloat32, dtype::kFloat16);
             SPINE_EXPECT(read_cast_ && write_cast_, "Default LSTM recurrence FP16 cast kernel unavailable");
-        }
-        if (dynamic_) {
-            quantize_   = detail::SelectQuantize2D(arch_, dtype::kFloat32, dtype::kUInt8, dtype::kFloat32);
-            dequantize_ = detail::SelectDequantize2D(arch_, dtype::kUInt8, dtype::kFloat32);
-            SPINE_EXPECT(quantize_ && dequantize_, "Default LSTM recurrence dynamic UINT8 kernels unavailable");
         }
         ReDispatch(item, inputs, outputs, options);
     }
@@ -92,9 +86,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_ && item.GetStringAttribute("precision", "float") == "float" &&
-                         item.GetDataTypeAttribute("dtype") == (dynamic_ ? dtype::kUInt8 : dtype::kUndefined),
-                     "Default LSTM recurrence dispatch identity changed");
+        SPINE_EXPECT(options.arch == arch_, "Default LSTM recurrence dispatch identity changed");
         SPINE_EXPECT(inputs.size() >= 2 && inputs.size() <= kInputSlots && outputs.size() == 3 && item.HasInput(kXw) &&
                          item.HasInput(kR) && inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
                      "Default LSTM recurrence requires rank-3 xw, rank-2 r and three output slots");
@@ -138,20 +130,15 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         int64_t    bytes       = 0;
         hidden_offset_         = Reserve(bytes, state_count);
         cell_offset_           = Reserve(bytes, state_count);
-        if (dynamic_) {
-            recoded_hidden_offset_ = Reserve(bytes, state_count);
-            encoded_offset_        = Reserve(bytes, state_count, sizeof(uint8_t));
-            summary_offset_        = Reserve(bytes, workers_, sizeof(QuantSummary));
-        }
         // One xw row (gate pre-activations) and the R*h result per worker.
-        worker_bytes_       = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
-        worker_offset_      = Reserve(bytes, workers_, worker_bytes_);
-        tcm_budget_         = options.shared_mem_bytes;
+        worker_bytes_          = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
+        worker_offset_         = Reserve(bytes, workers_, worker_bytes_);
+        tcm_budget_            = options.shared_mem_bytes;
         // Splitting hidden columns across workers needs a second hidden buffer: step
         // t reads one and writes the other, so no worker overwrites a value another
         // worker still reads in that step. Batch-row splits update in place.
-        hidden_next_offset_ = Reserve(bytes, batch_ < workers_ ? state_count : 0);
-        workspace_bytes_    = static_cast<size_t>(bytes);
+        hidden_next_offset_    = Reserve(bytes, batch_ < workers_ ? state_count : 0);
+        workspace_bytes_       = static_cast<size_t>(bytes);
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -179,12 +166,11 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         const auto at   = [&](int64_t offset) {
             return reinterpret_cast<float *>(base + offset);
         };
-        const auto state_count = batch_ * hidden_width_;
         // Row splits update hidden in place (hidden[1] aliases hidden[0]); column
         // splits alternate between two buffers.
-        float *    hidden[2]   = { at(hidden_offset_), gate_split ? at(hidden_next_offset_) : at(hidden_offset_) };
-        auto *     cell        = at(cell_offset_);
-        const auto each_row    = [&](auto && fn) {
+        float *    hidden[2] = { at(hidden_offset_), gate_split ? at(hidden_next_offset_) : at(hidden_offset_) };
+        auto *     cell      = at(cell_offset_);
+        const auto each_row  = [&](auto && fn) {
             for (int64_t batch = b0; batch < b1; ++batch) {
                 fn(batch * hidden_width_ + j0, batch * hidden_width_ + j1);
             }
@@ -208,7 +194,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             auto *     scratch         = at(worker_offset_ + worker * worker_bytes_);
             // A barrier may resume this tile on another physical worker. Borrow
             // TCM only for an uninterrupted slice, and keep shared state in DDR.
-            const bool synchronizes    = worker_num > 1 && (dynamic_ || gate_split);
+            const bool synchronizes    = worker_num > 1 && gate_split;
             float *    cached_r        = nullptr;
             const auto prepare_scratch = [&] {
                 scratch  = at(worker_offset_ + worker * worker_bytes_);
@@ -231,7 +217,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     cached_r   = scratch + worker_bytes_ / kFloatBytes;
                     auto * dst = cached_r;
                     ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                        std::memcpy(dst, r + begin * hidden_width_, count * row_bytes);
+                        copy_(dst, r + begin * hidden_width_, static_cast<int64_t>(count * row_bytes));
                         dst += count * hidden_width_;
                     });
                 }
@@ -240,25 +226,19 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 prepare_scratch();
             }
             const auto * bias = has_bias_ ? static_cast<const float *>(detail::BufferData(inputs[kBias])) : nullptr;
-            auto *       dynamic_hidden = dynamic_ ? at(recoded_hidden_offset_) : nullptr;
 
             for (int64_t time = 0; time < sequences_; ++time) {
                 auto * previous = hidden[time & 1];
                 auto * next     = hidden[(time + 1) & 1];
                 // Publishes the state written by the previous step (or the initial
                 // state) before any worker reads all of it.
-                if (dynamic_ || gate_split) {
+                if (gate_split) {
                     Sync(worker_num, context);
-                }
-                if (dynamic_) {
-                    // Every recurrent projection uses the same encoding for the entire previous batch.
-                    Recode(previous, dynamic_hidden, state_count, base + encoded_offset_,
-                           reinterpret_cast<QuantSummary *>(base + summary_offset_), worker, worker_num, context);
                 }
                 if (!owns) {
                     continue;
                 }
-                // Reacquire after every barrier, including the three in Recode.
+                // Reacquire after every barrier.
                 if (synchronizes) {
                     prepare_scratch();
                 }
@@ -268,7 +248,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const auto row    = time * batch_ + batch;
                     const auto offset = batch * hidden_width_;
                     ReadGates(xw, row, j0, j1, gates);
-                    auto * input  = (dynamic_ ? dynamic_hidden : previous) + offset;
+                    auto * input  = previous + offset;
                     auto * next_r = cached_r;
                     ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
                         mv_(input, next_r ? next_r : r + begin * hidden_width_, nullptr, recurrent_gates + begin,
@@ -292,64 +272,6 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     }
 
   private:
-    struct QuantSummary {
-        float low{ 0.0f }, high{ 0.0f }, scale{ 1.0f };
-        bool  finite{ true };
-    };
-
-    // Per-tensor UINT8 quantize then dequantize of `source` into `target`. All
-    // workers cooperate so the encoding does not depend on the worker count.
-    void Recode(float *          source,
-                float *          target,
-                int64_t          count,
-                uint8_t *        encoded,
-                QuantSummary *   summaries,
-                int64_t          worker,
-                int64_t          workers,
-                spert::Context * context) const {
-        const auto   start = detail::PartitionStart(count, worker, workers);
-        const auto   end   = detail::PartitionStart(count, worker + 1, workers);
-        QuantSummary local;
-        for (auto pos = start; pos < end; ++pos) {
-            local.finite &= std::isfinite(source[pos]);
-            local.low  = std::min(local.low, source[pos]);
-            local.high = std::max(local.high, source[pos]);
-        }
-        summaries[worker] = local;
-        Sync(workers, context);
-        if (worker == 0) {
-            for (int64_t i = 1; i < workers; ++i) {
-                local.low  = std::min(local.low, summaries[i].low);
-                local.high = std::max(local.high, summaries[i].high);
-                local.finite &= summaries[i].finite;
-            }
-            if (local.low != local.high) {
-                const auto range = local.high - local.low;
-                local.scale      = std::isfinite(range) ?
-                                       range / 255.0f :
-                                       static_cast<float>((static_cast<double>(local.high) - local.low) / 255.0);
-            }
-            local.finite &= local.scale > 0.0f && std::isfinite(1.0f / local.scale);
-            summaries[0] = local;
-        }
-        Sync(workers, context);
-        const auto encoding = summaries[0];
-        const auto length   = end - start;
-        if (length != 0) {
-            if (encoding.finite) {
-                const auto zero = int32_t(std::nearbyintf(std::clamp(-encoding.low / encoding.scale, 0.0f, 255.0f)));
-                quantize_(source + start, 0, length * kFloatBytes, encoded + start, 0, length, 1, length,
-                          encoding.scale, zero);
-                dequantize_(encoded + start, 0, length, target + start, 0, length * kFloatBytes, 1, length,
-                            encoding.scale, zero);
-            } else if (source != target) {
-                // Keep floating propagation when the tensor has no representable UINT8 encoding.
-                std::copy(source + start, source + end, target + start);
-            }
-        }
-        Sync(workers, context);
-    }
-
     // Calls fn(begin, count) for the gate-row ranges owned by hidden columns
     // [j0, j1): one range over all 4H gate rows when the columns are the full
     // width, otherwise one range per gate. `begin` indexes gate rows and so
@@ -374,7 +296,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 read_cast_(const_cast<uint8_t *>(source), 0, count * input_layouts_[kXw].element_bytes, gates + begin,
                            0, count * kFloatBytes, 1, count);
             } else {
-                std::memcpy(gates + begin, source, count * kFloatBytes);
+                copy_(gates + begin, source, count * kFloatBytes);
             }
         });
     }
@@ -388,7 +310,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                            length);
             } else {
                 const auto * data = static_cast<const uint8_t *>(source) + offset;
-                std::memcpy(target + pos, data, length * kFloatBytes);
+                copy_(target + pos, data, length * kFloatBytes);
             }
             pos += length;
         }
@@ -403,7 +325,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         if (write_cast_) {
             write_cast_(source, 0, count * kFloatBytes, target, offset, count * layout.element_bytes, 1, count);
         } else {
-            std::memcpy(static_cast<uint8_t *>(target) + offset, source, count * kFloatBytes);
+            copy_(static_cast<uint8_t *>(target) + offset, source, count * kFloatBytes);
         }
     }
 
@@ -461,18 +383,15 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
 
     const uint64_t                        arch_;
     const DLDataType                      io_dtype_;
-    const bool                            dynamic_;
     const Mv                              mv_;
+    const sk::spe_memcpy_function_def     copy_;
     const detail::Unary2DFunction         sigmoid_, tanh_;
     const detail::Binary2DFunction        add_, multiply_;
     detail::Cast2DFunction                read_cast_{ nullptr }, write_cast_{ nullptr };
-    detail::Quantize2DFunction            quantize_{ nullptr };
-    detail::Dequantize2DFunction          dequantize_{ nullptr };
     std::array<TensorLayout, kInputSlots> input_layouts_;
     std::array<TensorLayout, 3>           output_layouts_;
     int64_t sequences_{ 0 }, batch_{ 0 }, hidden_width_{ 0 }, gate_width_{ 0 }, workers_{ 0 };
     int64_t hidden_offset_{ 0 }, hidden_next_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
-    int64_t recoded_hidden_offset_{ 0 }, encoded_offset_{ 0 }, summary_offset_{ 0 };
     bool    has_bias_{ false };
     size_t  tcm_budget_{ 0 };
     size_t  workspace_bytes_{ 0 };

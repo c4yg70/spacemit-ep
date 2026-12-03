@@ -2251,44 +2251,6 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
     }
 }
 
-// Hidden encoding selects additional kernels and workspace. Redispatch may
-// change geometry, but cannot silently switch between encoded and plain state.
-TEST(DefaultInternalLayout, LstmHiddenEncodingIsFixedAcrossRedispatch) {
-    constexpr auto dtype = core::dtype::kFloat32;
-    Buffer         xw(dtype, { 2, 1, 4 }), r(dtype, { 4, 1 });
-    Buffer         y(dtype, { 2, 1, 1, 1 }), yh(dtype, { 1, 1, 1 }), yc(dtype, { 1, 1, 1 });
-    Builder        builder("lstm_hidden_encoding");
-    builder.AddInput("xw", xw.Shape(), dtype);
-    builder.AddInitializer("r", r.Shape(), dtype);
-    builder.AddOutput("y", y.Shape(), dtype);
-    builder.AddOutput("yh", yh.Shape(), dtype);
-    builder.AddOutput("yc", yc.Shape(), dtype);
-    auto &     node   = builder.AddNode("recurrence", "pd_op.lstm_recurrence", { "xw", "r" }, { "y", "yh", "yc" });
-    auto       item   = Wire(node, { &xw, &r }, { &y, &yh, &yc }, { 1 });
-    const auto inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
-    const auto options   = Options(1);
-    const auto set_dtype = [&](int encoding) {
-        node.Attributes().erase("dtype");
-        node.AddAttribute("dtype", encoding);
-    };
-    for (bool dynamic : { false, true }) {
-        SCOPED_TRACE(dynamic);
-        const auto encoding =
-            dynamic ? ONNX_NAMESPACE::TensorProto_DataType_UINT8 : ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
-        if (dynamic) {
-            set_dtype(encoding);
-        }
-        auto dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
-        set_dtype(encoding);
-        EXPECT_NO_THROW(dispatch->ReDispatch(*item, inputs, outputs, options));
-        set_dtype(dynamic ? ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED :
-                            ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-        EXPECT_THROW(dispatch->ReDispatch(*item, inputs, outputs, options), std::exception);
-        set_dtype(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
-        EXPECT_THROW(operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options), std::exception);
-    }
-}
-
 TEST(DefaultInternalLayout, LstmRecurrenceUsesOnlyAvailableWorkerScratch) {
     constexpr auto    dtype      = core::dtype::kFloat32;
     constexpr int64_t h          = 4;
@@ -2366,42 +2328,36 @@ TEST(DefaultInternalLayout, LstmRecurrenceReacquiresScratchAfterCooperativeBarri
     for (int64_t i = 0; i < r.Count(); ++i) {
         r.Set(i, (i % 11 - 5) * 0.0625);
     }
-    for (bool dynamic : { false, true }) {
-        SCOPED_TRACE(dynamic);
-        Builder builder("lstm_cooperative_scratch");
-        builder.AddInput("xw", xw.Shape(), dtype);
-        builder.AddInitializer("r", r.Shape(), dtype);
-        builder.AddOutput("y", y.Shape(), dtype);
-        builder.AddOutput("yh", yh.Shape(), dtype);
-        builder.AddOutput("yc", yc.Shape(), dtype);
-        auto & node = builder.AddNode("recurrence", "pd_op.lstm_recurrence", { "xw", "r" }, { "y", "yh", "yc" });
-        if (dynamic) {
-            node.AddAttribute("dtype", ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-        }
-        auto item    = Wire(node, { &xw, &r }, { &y, &yh, &yc }, { 1 });
-        auto options = Options(3);
-        auto inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
-        auto dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
-        std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
-            core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
-        ASSERT_TRUE(workspace);
-        std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
-        spert::Stream           stream(spert::default_backend(), 1);
-        const auto              capacity = options.shared_mem_bytes;
-        for (size_t budget : { size_t(0), capacity }) {
-            options.shared_mem_bytes = budget;
-            dispatch->ReDispatch(*item, inputs, outputs, options);
-            auto future = stream.launch(spert::Grid(3), [&](spert::Context * context) {
-                dispatch->Run(item->GetInputs(), budget ? item->GetOutputs() : reference, workspace.get(),
-                              context->program_id(0), 3, context);
-            });
-            ASSERT_TRUE(future.valid());
-            ASSERT_EQ(future.sync(), spert::Status::Ok);
-        }
-        EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
-        EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
-        EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
+    Builder builder("lstm_cooperative_scratch");
+    builder.AddInput("xw", xw.Shape(), dtype);
+    builder.AddInitializer("r", r.Shape(), dtype);
+    builder.AddOutput("y", y.Shape(), dtype);
+    builder.AddOutput("yh", yh.Shape(), dtype);
+    builder.AddOutput("yc", yc.Shape(), dtype);
+    auto & node    = builder.AddNode("recurrence", "pd_op.lstm_recurrence", { "xw", "r" }, { "y", "yh", "yc" });
+    auto   item    = Wire(node, { &xw, &r }, { &y, &yh, &yc }, { 1 });
+    auto   options = Options(3);
+    auto   inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
+    auto   dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
+        core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
+    ASSERT_TRUE(workspace);
+    std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
+    spert::Stream           stream(spert::default_backend(), 1);
+    const auto              capacity = options.shared_mem_bytes;
+    for (size_t budget : { size_t(0), capacity }) {
+        options.shared_mem_bytes = budget;
+        dispatch->ReDispatch(*item, inputs, outputs, options);
+        auto future = stream.launch(spert::Grid(3), [&](spert::Context * context) {
+            dispatch->Run(item->GetInputs(), budget ? item->GetOutputs() : reference, workspace.get(),
+                          context->program_id(0), 3, context);
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
     }
+    EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
+    EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
+    EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
 }
 
 TEST(DefaultInternalLayout, PitchedLstmRecurrenceBindingsKeepIndependentRowsAndGuards) {
@@ -2417,7 +2373,6 @@ TEST(DefaultInternalLayout, PitchedLstmRecurrenceBindingsKeepIndependentRowsAndG
     builder.AddOutput("yc", yc.Shape(), dtype);
     auto & node =
         builder.AddNode("lstm_recurrence", "pd_op.lstm_recurrence", { "xw", "r", "", "h" }, { "y", "yh", "yc" });
-    node.AddAttribute("dtype", ONNX_NAMESPACE::TensorProto_DataType_UINT8);
     std::vector<std::unique_ptr<Item>> items;
     items.push_back(Wire(node, { &xw, &r, nullptr, &h }, { &y, &yh, &yc }, { 1, 2 }));
     for (int64_t i = 0; i < r.Count(); ++i) {

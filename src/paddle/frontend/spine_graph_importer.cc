@@ -1075,14 +1075,11 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
         // Recurrent weight: canonical row-major FP32 [4H,H].
         ::pir::Value recurrent_weight = squeeze_direction(dynamic_quantized ? dequantize_weight(2, 10) : cast_f32(operands[2]));
-        ::pir::AttributeMap recurrence_attrs{{"precision", ::pir::StrAttribute::get(ctx, "float")}};
         if (dynamic_quantized) {
             recurrent_weight = emit("pd_op.transpose", {recurrent_weight}, {{"perm", int_array({1, 0})}})->result(0);
-            recurrence_attrs["dtype"] = paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::UINT8);
         }
         return emit("pd_op.lstm_recurrence",
-                    {projection, recurrent_weight, cast_f32(optional(3)), optional(5), optional(6)},
-                    recurrence_attrs);
+                    {projection, recurrent_weight, cast_f32(optional(3)), optional(5), optional(6)}, {});
     }
 
     if (node.OpType() == "DynamicQuantizeMatMul") {
