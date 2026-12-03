@@ -68,6 +68,7 @@ std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
         { "pd_op.subtract",                           CreateBinaryItem                      },
         { "pd_op.multiply",                           CreateBinaryItem                      },
         { "pd_op.divide",                             CreateBinaryItem                      },
+        { "pd_op.where",                              CreateWhereItem                       },
         { "pd_op.pow",                                CreateBinaryItem                      },
         { "pd_op.prelu",                              CreateBinaryItem                      },
         { "pd_op.quantize_linear",                    CreateQuantizeLinearItem              },

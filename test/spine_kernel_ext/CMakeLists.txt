@@ -295,6 +295,20 @@ endif()
 add_test(NAME ${SPINE_KERNEL_EXT_GATHER_TEST}
          COMMAND ${SPINE_KERNEL_EXT_GATHER_TEST})
 
+set(SPINE_KERNEL_EXT_WHERE_TEST spacemit_spekernel_ext_where_unit_test)
+add_executable(${SPINE_KERNEL_EXT_WHERE_TEST} spe_where_test.cc)
+target_include_directories(${SPINE_KERNEL_EXT_WHERE_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${SPINE_KERNEL_EXT_WHERE_TEST} PRIVATE cxx_std_17)
+target_link_libraries(${SPINE_KERNEL_EXT_WHERE_TEST} PRIVATE spacemit_core
+                                                             GTest::gtest_main)
+if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
+  target_compile_definitions(${SPINE_KERNEL_EXT_WHERE_TEST}
+                             PRIVATE SPINE_WHERE_TEST_HAS_RVV=1)
+endif()
+add_test(NAME ${SPINE_KERNEL_EXT_WHERE_TEST}
+         COMMAND ${SPINE_KERNEL_EXT_WHERE_TEST})
+
 # Link the shipped core, not private implementation objects.
 set(SPINE_KERNEL_EXT_POOLND_TEST spacemit_spekernel_ext_poolnd_unit_test)
 add_executable(${SPINE_KERNEL_EXT_POOLND_TEST} spe_kernel_ext_poolnd_test.cc)

@@ -314,8 +314,7 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Ceil", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Where", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(full_dtype))));
+    ops_map_.emplace("Where", std::make_unique<SpineWhereNodeCapability>());
 
     ops_map_.emplace(std::make_pair(
         "IsNaN", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype, { type_bool }))));

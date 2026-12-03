@@ -33,6 +33,12 @@ guarantee physical cache coloring or fix extension function addresses.
   must be disjoint, and independent workers must own disjoint output elements.
   No measured performance claim is made.
 
+- `spe_where_1d<ElementBytes>` selects opaque 1/2/4/8-byte elements with a
+  byte condition. The mask and data vector groups share VLMAX. Mask-undisturbed
+  loads preserve selected lanes before one output store per vector. A constant
+  condition selects one RVV byte copy or vector fill. The loop uses the
+  current VL for the final partial block. [Where ABI](../okf-helper/references/where.md)
+
 - `spe_softmax_nc<T>` and `spe_softmax_cn<T>` use the migrated RVV
   Softmax kernels for FP32 and FP16. Both subtract the reduction maximum
   before exponentiation, accept independent byte row pitches and write

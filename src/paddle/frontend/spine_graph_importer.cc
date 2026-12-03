@@ -6,6 +6,7 @@
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
+#include "paddle/frontend/where.h"
 
 #include <algorithm>
 #include <cmath>
@@ -932,6 +933,10 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         attrs["strides"] = array(steps);
         attrs.erase("steps");
         operands.resize(1);
+    }
+
+    if (pd_op_name == "pd_op.where") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveWhere(node), "Unsupported Where schema or geometry at {}", node.Name());
     }
 
     if (pd_op_name == "pd_op.grid_sample") {

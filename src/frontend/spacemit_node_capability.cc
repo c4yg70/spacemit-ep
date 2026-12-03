@@ -6,6 +6,7 @@
 #include "frontend/spacemit_node_capability.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
+#include "paddle/frontend/where.h"
 #include "utils/node_helper.h"
 
 #include "backend/default_legacy/spine_default_legacy_capability.h"
@@ -133,7 +134,7 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
 
 bool SpineNodeDefaultCapability::IsTypeSupported(const ::spacemit::framework::SpineNode *  node,
                                                  const ::spacemit::framework::SpineGraph & graph) const {
-    const auto * input       = node->InputPtr(node->OpType() == "Where" ? 1 : 0);
+    const auto * input       = node->InputPtr(0);
     const auto * output      = node->OutputCount() ? node->OutputPtr(0) : nullptr;
     const auto * input_type  = input ? input->GetDeclaredType() : nullptr;
     const auto * output_type = output ? output->GetDeclaredType() : nullptr;
@@ -470,6 +471,12 @@ std::pair<bool, int64_t> SpineScatterNDNodeCapability::Supported(
 std::pair<bool, int64_t> SpineGridSampleNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
                                                                   const ::spacemit::framework::SpineGraph &) const {
     const bool supported = ResolveGridSample(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineWhereNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                             const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveWhere(*node);
     return { supported, supported ? 1 : 0 };
 }
 
