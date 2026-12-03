@@ -61,13 +61,14 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         io_dtype_(inputs.at(kXw).dtype),
         mv_(SelectMv(arch_)),
         copy_(sk::get_spe_memcpy_function(arch_)),
+        fill_(sk::get_spe_fill_n_function(arch_, kFloatBytes)),
         sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
         tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
         add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
         multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
         SPINE_EXPECT(io_dtype_ == dtype::kFloat32 || io_dtype_ == dtype::kFloat16,
                      "Default LSTM recurrence I/O dtype is unsupported");
-        SPINE_EXPECT(copy_ && sigmoid_ && tanh_ && add_ && multiply_,
+        SPINE_EXPECT(copy_ && fill_ && sigmoid_ && tanh_ && add_ && multiply_,
                      "Default LSTM recurrence helper kernel unavailable");
         if (io_dtype_ == dtype::kFloat16) {
             read_cast_  = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
@@ -171,17 +172,21 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         float *    hidden[2] = { at(hidden_offset_), gate_split ? at(hidden_next_offset_) : at(hidden_offset_) };
         auto *     cell      = at(cell_offset_);
         const auto each_row  = [&](auto && fn) {
+            if (!owns) {
+                return;
+            }
             for (int64_t batch = b0; batch < b1; ++batch) {
                 fn(batch * hidden_width_ + j0, batch * hidden_width_ + j1);
             }
         };
         const auto init_state = [&](size_t slot, float * state) {
             auto * bound = slot < inputs.size() ? detail::BufferData(inputs[slot]) : nullptr;
+            float  zero  = 0.0f;
             each_row([&](int64_t begin, int64_t end) {
                 if (bound && sequences_) {
                     ReadRange(bound, input_layouts_[slot], state, begin, end);
                 } else {
-                    std::fill(state + begin, state + end, 0.0f);
+                    fill_(state + begin, end - begin, &zero);
                 }
             });
         };
@@ -385,6 +390,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     const DLDataType                      io_dtype_;
     const Mv                              mv_;
     const sk::spe_memcpy_function_def     copy_;
+    const sk::spe_fill_n_function_def     fill_;
     const detail::Unary2DFunction         sigmoid_, tanh_;
     const detail::Binary2DFunction        add_, multiply_;
     detail::Cast2DFunction                read_cast_{ nullptr }, write_cast_{ nullptr };
