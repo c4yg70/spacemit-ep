@@ -16,12 +16,31 @@ namespace sk                  = mlir::speir::spekernel;
 namespace artifacts           = cinn::backends;
 namespace dtype               = core::dtype;
 constexpr int64_t kFloatBytes = sizeof(float);
+constexpr int64_t kHalfBytes  = sizeof(_spe_fp16_);
 using Mv                      = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
 
 // Operand slots of pd_op.lstm_recurrence.
 enum Slot : size_t { kXw = 0, kR = 1, kBias = 2, kInitialH = 3, kInitialC = 4, kInputSlots = 5 };
 
-Mv SelectMv(uint64_t arch) {
+Mv SelectMv(uint64_t arch, DLDataType r_dtype) {
+    if (r_dtype == dtype::kFloat16) {
+        const auto selected = artifacts::SelectSpeMvNs(arch, static_cast<int>(artifacts::SpeKernelDType::kFloat16),
+                                                       EPILOGUE_TYPE_NONE, 1, 1, false)
+                                  .arch;
+#ifdef SPINE_OPERATOR_IMPL_HAS_IME2
+        if (selected == artifacts::SpeKernelArch::kIme2) {
+            return ext::ime2::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
+        }
+#endif
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+        if (selected == artifacts::SpeKernelArch::kRvv) {
+            return ext::rvv::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
+        }
+#endif
+        SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar,
+                     "Default LSTM recurrence row-major FP16 MV unavailable");
+        return ext::scalar::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
+    }
     const auto selected = artifacts::SelectSpeMvNs(arch, static_cast<int>(artifacts::SpeKernelDType::kFloat32),
                                                    EPILOGUE_TYPE_NONE, 1, 1, false)
                               .arch;
@@ -64,21 +83,26 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                                 const NativeKernelOptions &          options) :
         arch_(options.arch),
         io_dtype_(inputs.at(kXw).dtype),
-        mv_(SelectMv(arch_)),
+        r_dtype_(inputs.at(kR).dtype),
+        io_half_(io_dtype_ == dtype::kFloat16),
+        r_half_(r_dtype_ == dtype::kFloat16),
+        r_bytes_(r_half_ ? kHalfBytes : kFloatBytes),
+        mv_(SelectMv(arch_, r_dtype_)),
         copy_(sk::get_spe_memcpy_function(arch_)),
         fill_(sk::get_spe_fill_n_function(arch_, kFloatBytes)),
         sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
         tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
         add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
         multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
-        SPINE_EXPECT(io_dtype_ == dtype::kFloat32 || io_dtype_ == dtype::kFloat16,
-                     "Default LSTM recurrence I/O dtype is unsupported");
+        SPINE_EXPECT((io_dtype_ == dtype::kFloat32 || io_dtype_ == dtype::kFloat16) &&
+                         (r_dtype_ == dtype::kFloat32 || r_dtype_ == dtype::kFloat16),
+                     "Default LSTM recurrence I/O or R dtype is unsupported");
         SPINE_EXPECT(copy_ && fill_ && sigmoid_ && tanh_ && add_ && multiply_,
                      "Default LSTM recurrence helper kernel unavailable");
-        if (io_dtype_ == dtype::kFloat16) {
-            read_cast_  = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
-            write_cast_ = detail::SelectCast2D(arch_, dtype::kFloat32, dtype::kFloat16);
-            SPINE_EXPECT(read_cast_ && write_cast_, "Default LSTM recurrence FP16 cast kernel unavailable");
+        if (io_half_ || r_half_) {
+            f16_to_f32_ = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
+            f32_to_f16_ = detail::SelectCast2D(arch_, dtype::kFloat32, dtype::kFloat16);
+            SPINE_EXPECT(f16_to_f32_ && f32_to_f16_, "Default LSTM recurrence FP16 cast kernel unavailable");
         }
         ReDispatch(item, inputs, outputs, options);
     }
@@ -96,7 +120,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() >= 2 && inputs.size() <= kInputSlots && outputs.size() == 3 && item.HasInput(kXw) &&
                          item.HasInput(kR) && inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
                      "Default LSTM recurrence requires rank-3 xw, rank-2 r and three output slots");
-        SPINE_EXPECT(inputs[kXw].dtype == io_dtype_ && inputs[kR].dtype == dtype::kFloat32,
+        SPINE_EXPECT(inputs[kXw].dtype == io_dtype_ && inputs[kR].dtype == r_dtype_,
                      "Default LSTM recurrence xw/r dtype mismatch");
         sequences_    = inputs[kXw].shape[0];
         batch_        = inputs[kXw].shape[1];
@@ -136,8 +160,12 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         int64_t    bytes       = 0;
         hidden_offset_         = Reserve(bytes, state_count);
         cell_offset_           = Reserve(bytes, state_count);
-        // One xw row (gate pre-activations) and the R*h result per worker.
-        worker_bytes_          = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
+        // One xw row (gate pre-activations) and the R*h result per worker, plus
+        // small FP16 staging buffers for h and R*h when R is FP16.
+        int64_t worker_bytes   = detail::Align(detail::Multiply(detail::Multiply(gate_width_, 2), kFloatBytes));
+        h_half_offset_         = r_half_ ? Reserve(worker_bytes, hidden_width_, kHalfBytes) : 0;
+        mv_half_offset_        = r_half_ ? Reserve(worker_bytes, gate_width_, kHalfBytes) : 0;
+        worker_bytes_          = worker_bytes;
         worker_offset_         = Reserve(bytes, workers_, worker_bytes_);
         tcm_budget_            = options.shared_mem_bytes;
         // Splitting hidden columns across workers needs a second hidden buffer: step
@@ -200,12 +228,13 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
 
         if (sequences_ != 0) {
             auto *     xw              = detail::BufferData(inputs[kXw]);
-            auto *     r               = static_cast<float *>(detail::BufferData(inputs[kR]));
+            auto *     r               = static_cast<uint8_t *>(detail::BufferData(inputs[kR]));
+            const auto row_bytes       = static_cast<size_t>(hidden_width_) * static_cast<size_t>(r_bytes_);
             auto *     scratch         = at(worker_offset_ + worker * worker_bytes_);
             // A barrier may resume this tile on another physical worker. Borrow
             // TCM only for an uninterrupted slice, and keep shared state in DDR.
             const bool synchronizes    = worker_num > 1 && gate_split;
-            float *    cached_r        = nullptr;
+            uint8_t *  cached_r        = nullptr;
             const auto prepare_scratch = [&] {
                 scratch  = at(worker_offset_ + worker * worker_bytes_);
                 cached_r = nullptr;
@@ -220,15 +249,14 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 }
                 scratch               = static_cast<float *>(shared.data);
                 const auto owned_rows = 4 * (j1 - j0);
-                const auto row_bytes  = static_cast<size_t>(hidden_width_) * sizeof(float);
                 // Reuse R across batch rows, or across time only without barriers.
                 if ((b1 - b0 > 1 || (!synchronizes && sequences_ > 1)) &&
                     static_cast<size_t>(owned_rows) <= (capacity - worker_bytes_) / row_bytes) {
-                    cached_r   = scratch + worker_bytes_ / kFloatBytes;
+                    cached_r   = reinterpret_cast<uint8_t *>(scratch) + worker_bytes_;
                     auto * dst = cached_r;
                     ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                        copy_(dst, r + begin * hidden_width_, static_cast<int64_t>(count * row_bytes));
-                        dst += count * hidden_width_;
+                        copy_(dst, r + begin * row_bytes, static_cast<int64_t>(count * row_bytes));
+                        dst += count * row_bytes;
                     });
                 }
             };
@@ -252,21 +280,38 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 if (synchronizes) {
                     prepare_scratch();
                 }
+                auto * scratch_bytes   = reinterpret_cast<uint8_t *>(scratch);
                 auto * gates           = scratch;
                 auto * recurrent_gates = gates + gate_width_;
+                auto * h_half          = r_half_ ? scratch_bytes + h_half_offset_ : nullptr;
+                auto * mv_half = r_half_ ? reinterpret_cast<_spe_fp16_ *>(scratch_bytes + mv_half_offset_) : nullptr;
                 for (int64_t batch = b0; batch < b1; ++batch) {
                     const auto row    = time * batch_ + batch;
                     const auto offset = batch * hidden_width_;
                     ReadGates(xw, row, j0, j1, gates);
                     auto * input  = previous + offset;
                     auto * next_r = cached_r;
-                    ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                        mv_(input, next_r ? next_r : r + begin * hidden_width_, nullptr, recurrent_gates + begin,
-                            hidden_width_, count, nullptr);
-                        if (next_r) {
-                            next_r += count * hidden_width_;
-                        }
-                    });
+                    if (r_half_) {
+                        f32_to_f16_(input, 0, hidden_width_ * kFloatBytes, h_half, 0, hidden_width_ * kHalfBytes, 1,
+                                    hidden_width_);
+                        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                            mv_(h_half, next_r ? next_r : r + begin * row_bytes, nullptr, mv_half + begin,
+                                hidden_width_, count, nullptr);
+                            f16_to_f32_(mv_half + begin, 0, count * kHalfBytes, recurrent_gates + begin, 0,
+                                        count * kFloatBytes, 1, count);
+                            if (next_r) {
+                                next_r += count * row_bytes;
+                            }
+                        });
+                    } else {
+                        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                            mv_(input, next_r ? next_r : r + begin * row_bytes, nullptr, recurrent_gates + begin,
+                                hidden_width_, count, nullptr);
+                            if (next_r) {
+                                next_r += count * row_bytes;
+                            }
+                        });
+                    }
                     UpdateGates(gates, recurrent_gates, bias, next + offset, cell + offset, j0, j1);
                     StoreRow(next + offset + j0, detail::BufferData(outputs[0]), output_layouts_[0],
                              row * hidden_width_ + j0, j1 - j0);
@@ -302,9 +347,9 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
             const auto   offset = input_layouts_[kXw].Offset(row * gate_width_ + begin);
             const auto * source = static_cast<const uint8_t *>(xw) + offset;
-            if (read_cast_) {
-                read_cast_(const_cast<uint8_t *>(source), 0, count * input_layouts_[kXw].element_bytes, gates + begin,
-                           0, count * kFloatBytes, 1, count);
+            if (io_half_) {
+                f16_to_f32_(const_cast<uint8_t *>(source), 0, count * input_layouts_[kXw].element_bytes, gates + begin,
+                            0, count * kFloatBytes, 1, count);
             } else {
                 copy_(gates + begin, source, count * kFloatBytes);
             }
@@ -315,9 +360,9 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         for (auto pos = begin; pos < end;) {
             const auto length = layout.Run(pos, end);
             const auto offset = layout.Offset(pos);
-            if (read_cast_) {
-                read_cast_(source, offset, length * layout.element_bytes, target + pos, 0, length * kFloatBytes, 1,
-                           length);
+            if (io_half_) {
+                f16_to_f32_(source, offset, length * layout.element_bytes, target + pos, 0, length * kFloatBytes, 1,
+                            length);
             } else {
                 const auto * data = static_cast<const uint8_t *>(source) + offset;
                 copy_(target + pos, data, length * kFloatBytes);
@@ -332,8 +377,8 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             return;
         }
         const auto offset = layout.Offset(index);
-        if (write_cast_) {
-            write_cast_(source, 0, count * kFloatBytes, target, offset, count * layout.element_bytes, 1, count);
+        if (io_half_) {
+            f32_to_f16_(source, 0, count * kFloatBytes, target, offset, count * layout.element_bytes, 1, count);
         } else {
             copy_(static_cast<uint8_t *>(target) + offset, source, count * kFloatBytes);
         }
@@ -392,17 +437,20 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     }
 
     const uint64_t                        arch_;
-    const DLDataType                      io_dtype_;
+    const DLDataType                      io_dtype_, r_dtype_;
+    const bool                            io_half_, r_half_;
+    const int64_t                         r_bytes_;
     const Mv                              mv_;
     const sk::spe_memcpy_function_def     copy_;
     const sk::spe_fill_n_function_def     fill_;
     const detail::Unary2DFunction         sigmoid_, tanh_;
     const detail::Binary2DFunction        add_, multiply_;
-    detail::Cast2DFunction                read_cast_{ nullptr }, write_cast_{ nullptr };
+    detail::Cast2DFunction                f16_to_f32_{ nullptr }, f32_to_f16_{ nullptr };
     std::array<TensorLayout, kInputSlots> input_layouts_;
     std::array<TensorLayout, 3>           output_layouts_;
     int64_t sequences_{ 0 }, batch_{ 0 }, hidden_width_{ 0 }, gate_width_{ 0 }, workers_{ 0 };
     int64_t hidden_offset_{ 0 }, hidden_next_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
+    int64_t h_half_offset_{ 0 }, mv_half_offset_{ 0 };
     bool    has_bias_{ false };
     size_t  tcm_budget_{ 0 };
     size_t  workspace_bytes_{ 0 };

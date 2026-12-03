@@ -1031,14 +1031,15 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         // Dequantizes an encoded weight with the encoding the ONNX schema carries.
         // The result has the weight's own rank: a weight declared without the
         // direction axis stays a matrix, so matmul can fuse the dequantization.
-        const auto dequantize_weight = [&](size_t slot, size_t scale_slot) {
+        const auto dequantize_weight = [&](size_t slot, size_t scale_slot,
+                                           phi::DataType out_dtype = phi::DataType::FLOAT32) {
             const bool per_gate = node.Input(scale_slot).Dim().size() == 2;
             const auto scale = per_gate ? without_direction(operands[scale_slot], 2) : operands[scale_slot];
             const auto zero = per_gate ? without_direction(operands[scale_slot + 1], 2) : operands[scale_slot + 1];
             const auto weight = operands[slot];
             ::pir::AttributeMap dequantize{
                 {"quantize_type", ::pir::StrAttribute::get(ctx, per_gate ? "perchannel" : "pertensor")},
-                {"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)},
+                {"dtype", paddle::dialect::DataTypeAttribute::get(ctx, out_dtype)},
             };
             // Gates run along the last axis of both [K,4H] and [1,K,4H].
             if (per_gate) dequantize["axis"] = ::pir::Int64Attribute::get(ctx, rank_of(weight) - 1);
@@ -1073,8 +1074,15 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         const ::pir::Value projection =
             emit("pd_op.matmul", projection_operands, projection_attrs)->result(0);
 
-        // Recurrent weight: canonical row-major FP32 [4H,H].
-        ::pir::Value recurrent_weight = squeeze_direction(dynamic_quantized ? dequantize_weight(2, 10) : cast_f32(operands[2]));
+        // Recurrent weight: canonical row-major FP32 or FP16 [4H,H].
+        // FP16 LSTM keeps its native FP16 R; DynamicQuantizeLSTM decodes 8-bit R
+        // to FP16 when every encoded value fits in normal FP16 range, cutting R
+        // bandwidth in half and enabling the IME2 FP16 MV kernel.
+        const auto r_dtype = dynamic_quantized && onnxruntime::spacemit::CanDecodeLstmRecurrentWeightAsFp16(node, graph)
+                                 ? phi::DataType::FLOAT16
+                                 : phi::DataType::FLOAT32;
+        ::pir::Value recurrent_weight =
+            squeeze_direction(dynamic_quantized ? dequantize_weight(2, 10, r_dtype) : operands[2]);
         if (dynamic_quantized) {
             recurrent_weight = emit("pd_op.transpose", {recurrent_weight}, {{"perm", int_array({1, 0})}})->result(0);
         }

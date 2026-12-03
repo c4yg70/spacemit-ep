@@ -28,19 +28,22 @@ TEST(DefaultLstm, RecurrenceTakesNoAttributesAndPropagatesIoDtype) {
     pir::Builder builder(ctx, program.block());
     const auto   f32 = pir::Float32Type::get(ctx);
     const auto   f16 = pir::Float16Type::get(ctx);
-    const auto   r   = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 4, 1 })));
+    const auto   i8  = pir::Int8Type::get(ctx);
     for (const auto io : { pir::Type(f32), pir::Type(f16) }) {
         const auto xw = program.block()->AddArg(pir::DenseTensorType::get(ctx, io, common::make_ddim({ 2, 1, 4 })));
-        const auto op = builder.Build<pd::LstmRecurrenceOp>(xw, r);
-        EXPECT_TRUE(op.operation()->attributes().empty());
-        EXPECT_EQ(op.result(0).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 2, 1, 1, 1 })));
-        EXPECT_EQ(op.result(1).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
-        EXPECT_EQ(op.result(2).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
+        for (const auto r_type : { pir::Type(f32), pir::Type(f16) }) {
+            const auto r = program.block()->AddArg(pir::DenseTensorType::get(ctx, r_type, common::make_ddim({ 4, 1 })));
+            const auto op = builder.Build<pd::LstmRecurrenceOp>(xw, r);
+            EXPECT_TRUE(op.operation()->attributes().empty());
+            EXPECT_EQ(op.result(0).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 2, 1, 1, 1 })));
+            EXPECT_EQ(op.result(1).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
+            EXPECT_EQ(op.result(2).type(), pir::DenseTensorType::get(ctx, io, common::make_ddim({ 1, 1, 1 })));
+        }
     }
     EXPECT_TRUE(pd::GetPdAttributeSpecs("pd_op.lstm_recurrence").empty());
-    const auto xw     = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 2, 1, 4 })));
-    const auto half_r = program.block()->AddArg(pir::DenseTensorType::get(ctx, f16, common::make_ddim({ 4, 1 })));
-    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, half_r), std::exception);
+    const auto xw    = program.block()->AddArg(pir::DenseTensorType::get(ctx, f32, common::make_ddim({ 2, 1, 4 })));
+    const auto bad_r = program.block()->AddArg(pir::DenseTensorType::get(ctx, i8, common::make_ddim({ 4, 1 })));
+    EXPECT_THROW(builder.Build<pd::LstmRecurrenceOp>(xw, bad_r), std::exception);
 }
 
 TEST(DefaultLstm, HalfPrecisionInitialStatesAndOmittedMiddleOutput) {
@@ -143,6 +146,38 @@ TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings
 }
 
 INSTANTIATE_TEST_SUITE_P(WeightEncoding, DefaultDynamicQuantizeLstm, ::testing::Bool());
+
+// A recurrent scale whose decoded 8-bit values exceed finite FP16 must fall back
+// to FP32 R instead of overflowing to Inf/NaN.
+TEST(DefaultLstm, DynamicQuantizeFallsBackToFp32RWhenScaleExceedsFp16Range) {
+    GraphBuilder builder("dq_lstm_large_r_scale");
+    TensorMap    initializers;
+    builder.AddInput("X", { 2, 1, 1 }, kF32);
+    AddInitializer(builder, initializers, "W", core::dtype::kInt8, { 1, 1, 4 }, { 1, 1, 1, 1 });
+    AddInitializer(builder, initializers, "R", core::dtype::kInt8, { 1, 1, 4 }, { 127, 127, 127, 127 });
+    AddInitializer(builder, initializers, "Ws", kF32, { 1 }, { 0.25 });
+    AddInitializer(builder, initializers, "Wz", core::dtype::kInt8, { 1 }, { 0 });
+    AddInitializer(builder, initializers, "Rs", kF32, { 1 }, { 600.0 });
+    AddInitializer(builder, initializers, "Rz", core::dtype::kInt8, { 1 }, { 0 });
+    builder.AddOutput("Yh", { 1, 1, 1 }, kF32);
+    auto & node     = builder.AddNode("dq_lstm", "DynamicQuantizeLSTM",
+                                      { "X", "W", "R", "", "", "", "", "", "Ws", "Wz", "Rs", "Rz" }, { "", "Yh" });
+    node.OpDomain() = framework::kMSDomain;
+    node.SetSinceVersion(1);
+    node.AddAttribute("hidden_size", 1);
+    const TensorMap inputs{
+        { "X", MakeTensor(kF32, { 2, 1, 1 }, { 0.5, 0.25 }) }
+    };
+    // Step 0 starts from h=0 (0 * Inf would be NaN if R overflowed FP16).
+    const auto   outputs = RunGraph(builder.Build(), inputs, initializers, 2, "lstm_recurrence");
+    const double g0      = 0.5 * 0.25;
+    const double c1      = Sigmoid(g0) * std::tanh(g0);
+    const double h1      = Sigmoid(g0) * std::tanh(c1);
+    const double g1      = 0.25 * 0.25 + 127.0 * 600.0 * h1;
+    const double c2      = Sigmoid(g1) * c1 + Sigmoid(g1) * std::tanh(g1);
+    const double h2      = Sigmoid(g1) * std::tanh(c2);
+    ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 1, 1 }, { h2 }, 5e-4, 0);
+}
 
 TEST(DefaultLstm, UpdatesSequenceAndBatchGeometryOnRebind) {
     GraphBuilder builder("lstm_rebind");

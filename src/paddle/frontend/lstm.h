@@ -124,4 +124,30 @@ inline bool ResolveDefaultLstm(const ::spacemit::framework::SpineNode & node,
     return has_output;
 }
 
+// Returns true when every possible 8-bit decoded value of DynamicQuantizeLSTM's
+// recurrent weight R fits in full-precision normal FP16 without overflow or
+// subnormal underflow. Callers must already have validated the node via
+// ResolveDefaultLstm.
+inline bool CanDecodeLstmRecurrentWeightAsFp16(const ::spacemit::framework::SpineNode & node,
+                                               const ::spacemit::framework::SpineGraph & graph) {
+    if (node.OpType() != "DynamicQuantizeLSTM" || node.InputCount() <= 10) return false;
+    const auto * scale = node.InputPtr(10);
+    if (!scale || !scale->Exists() || scale->Type() != ::spacemit::core::dtype::kFloat32) return false;
+    const auto * scales = graph.GetConstantInitializer(scale->Name());
+    if (!scales) return false;
+    const auto dims = OnnxLogicalShape(*scale);
+    if (dims.empty()) return false;
+    const auto count = static_cast<size_t>(dims.back());
+    const auto & bytes = scales->raw_data();
+    if (count == 0 || count > SIZE_MAX / sizeof(float) || bytes.size() != count * sizeof(float)) return false;
+    constexpr double kFp16NormalMin = 6.103515625e-5;  // 2^-14
+    constexpr double kFp16MaxScale  = 65504.0 / 255.0;
+    for (size_t i = 0; i < count; ++i) {
+        float value;
+        std::memcpy(&value, bytes.data() + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(value) || value < kFp16NormalMin || value > kFp16MaxScale) return false;
+    }
+    return true;
+}
+
 }  // namespace onnxruntime::spacemit

@@ -96,8 +96,11 @@ which runs as an integer `matmul_mmt4d_constant` on packed i8 W and no FP32
 copy of W exists. A u8 W has no integer path: its dequantization stays in
 constant preparation and the projection is an FP32 matmul. The recurrent
 weight's chain (DQ, squeeze, permute) is constant preparation in both cases:
-only the X-side quantize, the packed matmul (producing FP32 `xw`) and the
-attribute-free floating-point `pd_op.lstm_recurrence` remain in Forward.
+when R's scale keeps all 8-bit decoded values in normal FP16 range, R decodes
+directly to FP16 so `pd_op.lstm_recurrence` runs `R * h` with the FP16 MV
+kernel while keeping gate and cell arithmetic in FP32; otherwise R decodes to
+FP32. Only the X-side quantize, the packed matmul (producing FP32 `xw`) and the
+attribute-free `pd_op.lstm_recurrence` remain in Forward.
 
 Nodes explicitly marked `IsFoldConstantCandidate()` retain Default compile-time
 preparation ownership, even if a compiler backend supports their operator type.

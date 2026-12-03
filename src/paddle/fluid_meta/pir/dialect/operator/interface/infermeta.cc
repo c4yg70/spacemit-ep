@@ -318,8 +318,8 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         const auto xw = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
         const auto r = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
         if (!xw || !r || (!xw.dtype().isa<::pir::Float32Type>() && !xw.dtype().isa<::pir::Float16Type>()) ||
-            !r.dtype().isa<::pir::Float32Type>())
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires FP32/FP16 xw and FP32 r");
+            (!r.dtype().isa<::pir::Float32Type>() && !r.dtype().isa<::pir::Float16Type>()))
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires FP32/FP16 xw and r");
         const auto xd = ::common::vectorize(xw.dims());
         const auto rd = ::common::vectorize(r.dims());
         if (xd.size() != 3 || rd.size() != 2)
