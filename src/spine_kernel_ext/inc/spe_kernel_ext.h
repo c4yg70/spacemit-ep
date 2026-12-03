@@ -108,6 +108,20 @@ void spe_gather(const void * data,
                 int64_t      output_step,
                 int64_t      count);
 
+// Select opaque 1/2/4/8-byte elements using a byte mask. Each broadcast flag
+// fixes that input at element zero. Other inputs and output are contiguous.
+// Caller proves the ranges and natural alignment. Output may alias an input
+// at the same element positions. Nonpositive count accesses no buffers.
+template <size_t ElementBytes>
+void spe_where_1d(const uint8_t * condition,
+                  const void *    x,
+                  const void *    y,
+                  void *          output,
+                  int64_t         count,
+                  bool            condition_broadcast,
+                  bool            x_broadcast,
+                  bool            y_broadcast);
+
 // Stable log-softmax. Offsets and row pitches are bytes. Non-null workspace
 // holds SoftmaxWorkspaceElements(nc, n, c) float-aligned float elements and
 // must be disjoint from input/output. Null retains the streaming ABI for old
@@ -929,6 +943,16 @@ void spe_gather(const void * data,
                 int64_t      index_step,
                 int64_t      output_step,
                 int64_t      count);
+
+template <size_t ElementBytes>
+void spe_where_1d(const uint8_t * condition,
+                  const void *    x,
+                  const void *    y,
+                  void *          output,
+                  int64_t         count,
+                  bool            condition_broadcast,
+                  bool            x_broadcast,
+                  bool            y_broadcast);
 
 // Stable log-softmax. Offsets and row pitches are bytes. If provided,
 // workspace follows SoftmaxWorkspaceElements(nc, n, c) and is float-aligned.

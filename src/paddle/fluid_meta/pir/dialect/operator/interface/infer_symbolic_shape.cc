@@ -278,9 +278,20 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
     if (name == "pd_op.where" && op->num_operands() >= 3) {
-        auto x = GetShape(ctx, op->operand_source(1));
-        auto y = GetShape(ctx, op->operand_source(2));
-        SetShape(ctx, op->result(0), BroadcastDims(x, y));
+        const auto condition = GetShape(ctx, op->operand_source(0));
+        const auto x = GetShape(ctx, op->operand_source(1));
+        const auto y = GetShape(ctx, op->operand_source(2));
+        const auto rank = std::max({condition.size(), x.size(), y.size()});
+        std::vector<DimExpr> output(rank, C(1));
+        symbol::DimExprBuilder builder;
+        for (const auto * shape : {&condition, &x, &y}) {
+            const auto leading = rank - shape->size();
+            for (size_t i = 0; i < shape->size(); ++i) {
+                auto & dim = output[leading + i];
+                dim = builder.Broadcast(dim, (*shape)[i]);
+            }
+        }
+        SetShape(ctx, op->result(0), output);
         return true;
     }
 

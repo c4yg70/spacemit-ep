@@ -140,6 +140,14 @@ retains the element loop. The public count remains an element count.
 `spacemit_spekernel_ext_gather_unit_test` covers kernel semantics and exact
 artifact selection. See [the Gather ABI](../okf-helper/references/gather.md).
 
+## Where blocks
+
+`spe_where_1d` selects opaque 1/2/4/8-byte elements with a byte condition.
+Each input stays constant across the block or advances one element at a time.
+A constant condition selects one contiguous copy or one repeated element.
+Varying conditions select the source per element. The scalar and RVV instances
+share the output alignment and aliasing contract. [Where ABI](../okf-helper/references/where.md)
+
 - `spe_conv2d_direct_pack_weight` exports INT8 NB16/KB8 for K1 as well as
   INT8 NB32/KB16 and FP16 NB32/KB8. Every tuple keeps KH/KW inside each
   channel block and pads group-local N/K tails independently.

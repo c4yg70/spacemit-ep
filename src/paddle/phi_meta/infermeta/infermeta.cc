@@ -56,6 +56,8 @@ void PreluInferMeta(const MetaTensor & x, const MetaTensor & alpha, MetaTensor *
 
 void WhereInferMeta(const MetaTensor & cond, const MetaTensor & x, const MetaTensor & y, MetaTensor * out) {
     auto dims = BroadcastDims(BroadcastDims(ToVec(cond.dims()), ToVec(x.dims())), ToVec(y.dims()));
+    // Normalize the imported dynamic-dimension sentinel for PIR shape checks.
+    std::replace_if(dims.begin(), dims.end(), IsDynamicDim, int64_t{-1});
     SetOut(out, dims, x.dtype());
 }
 
