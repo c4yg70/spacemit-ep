@@ -179,6 +179,84 @@ TEST(DefaultLstm, DynamicQuantizeFallsBackToFp32RWhenScaleExceedsFp16Range) {
     ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 1, 1 }, { h2 }, 5e-4, 0);
 }
 
+// An 8-bit R whose decoded values all fit in normal FP16 is decoded to FP16, so
+// the recurrence rounds h and R*h to FP16 at every step. The expected value is
+// computed in FP32 with R kept at full precision; the tolerance covers that
+// rounding and nothing larger.
+TEST(DefaultLstm, DynamicQuantizeDecodesRecurrentWeightAsFp16WhenItFits) {
+    GraphBuilder builder("dq_lstm_fp16_r");
+    TensorMap    initializers;
+    builder.AddInput("X", { 3, 1, 1 }, kF32);
+    AddInitializer(builder, initializers, "W", core::dtype::kInt8, { 1, 1, 4 }, { 4, -3, 2, 5 });
+    AddInitializer(builder, initializers, "R", core::dtype::kInt8, { 1, 1, 4 }, { 9, -7, 3, -11 });
+    AddInitializer(builder, initializers, "Ws", kF32, { 1 }, { 0.05 });
+    AddInitializer(builder, initializers, "Wz", core::dtype::kInt8, { 1 }, { 0 });
+    AddInitializer(builder, initializers, "Rs", kF32, { 1 }, { 0.02 });
+    AddInitializer(builder, initializers, "Rz", core::dtype::kInt8, { 1 }, { 0 });
+    builder.AddOutput("Yh", { 1, 1, 1 }, kF32);
+    auto & node     = builder.AddNode("dq_lstm", "DynamicQuantizeLSTM",
+                                      { "X", "W", "R", "", "", "", "", "", "Ws", "Wz", "Rs", "Rz" }, { "", "Yh" });
+    node.OpDomain() = framework::kMSDomain;
+    node.SetSinceVersion(1);
+    node.AddAttribute("hidden_size", 1);
+    const TensorMap inputs{
+        { "X", MakeTensor(kF32, { 3, 1, 1 }, { 0.4, -0.3, 0.6 }) }
+    };
+    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 1, "lstm_recurrence");
+
+    // Reference keeps R at full precision and only rounds the hidden state to
+    // FP16 between steps, matching the recurrence's FP16 R path.
+    double h = 0.0, c = 0.0;
+    for (double value : { 0.4, -0.3, 0.6 }) {
+        const double i = Sigmoid(value * 0.2 + h * 0.18);
+        const double o = Sigmoid(value * -0.15 + h * -0.14);
+        const double f = Sigmoid(value * 0.1 + h * 0.06);
+        const double g = std::tanh(value * 0.25 + h * -0.22);
+        c              = f * c + i * g;
+        h              = static_cast<double>(static_cast<_Float16>(o * std::tanh(c)));
+    }
+    ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 1, 1 }, { h }, 5e-5, 0);
+
+}
+
+// H > 1 forces the gate-column split, which copies a subset of R rows per worker.
+// FP16 R changes that copy from elements to bytes, so the split must still match
+// the single-worker result exactly.
+TEST(DefaultLstm, Fp16RecurrentWeightMatchesAcrossGateSplit) {
+    constexpr int64_t kSteps = 4, kInput = 2, kHidden = 3;
+    const auto        pattern = [](size_t count, size_t salt) {
+        std::vector<double> values(count);
+        for (size_t i = 0; i < count; ++i) {
+            values[i] = (static_cast<double>((i * 7919 + salt * 104729) % 101) - 50.0) * 0.01;
+        }
+        return values;
+    };
+    const auto run = [&](int64_t workers) {
+        GraphBuilder builder("lstm_fp16_r_gate_split");
+        TensorMap    initializers;
+        builder.AddInput("X", { kSteps, 1, kInput }, kF16);
+        builder.AddOutput("Yh", { 1, 1, kHidden }, kF16);
+        builder.AddOutput("Yc", { 1, 1, kHidden }, kF16);
+        AddInitializer(builder, initializers, "W", kF16, { 1, 4 * kHidden, kInput }, pattern(4 * kHidden * kInput, 1));
+        AddInitializer(builder, initializers, "R", kF16, { 1, 4 * kHidden, kHidden }, pattern(4 * kHidden * kHidden, 2));
+        AddInitializer(builder, initializers, "B", kF16, { 1, 8 * kHidden }, pattern(8 * kHidden, 3));
+        auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R", "B" }, { "", "Yh", "Yc" });
+        node.AddAttribute("hidden_size", static_cast<int>(kHidden));
+        node.SetSinceVersion(14);
+        std::vector<double> x(kSteps * kInput);
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = 0.05 * static_cast<double>(i) - 0.1;
+        }
+        return RunGraph(builder.Build(), { { "X", MakeTensor(kF16, { kSteps, 1, kInput }, x) } }, initializers, workers,
+                        "lstm_recurrence");
+    };
+    const auto single = run(1);
+    const auto split  = run(4);
+    for (const auto * name : { "Yh", "Yc" }) {
+        EXPECT_EQ(single.at(name).bytes, split.at(name).bytes) << name;
+    }
+}
+
 TEST(DefaultLstm, UpdatesSequenceAndBatchGeometryOnRebind) {
     GraphBuilder builder("lstm_rebind");
     TensorMap    initializers;
