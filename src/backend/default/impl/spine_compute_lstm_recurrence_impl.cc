@@ -51,6 +51,11 @@ void Sync(int64_t workers, spert::Context * context) {
 // matmul that already produced `xw`, so this dispatch reads no X and no W and
 // prepares no data. Each step adds R*h to the matching xw row, applies both bias
 // halves as part of the gate epilogue, and updates the cell and hidden state.
+//
+// The hidden state stays FP32 for DynamicQuantizeLSTM too. ORT re-quantizes it to
+// UINT8 at every step, so results differ from ORT by a rounding-level amount
+// (about 3e-4 in DefaultDynamicQuantizeLstm); that deviation is accepted in
+// exchange for dropping three barriers per step and the extra workspace.
 class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
   public:
     SpineLstmRecurrenceDispatch(const OperatorItem &                 item,
