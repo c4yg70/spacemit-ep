@@ -2243,6 +2243,52 @@ TEST(TileCompilerMatmulRowsTest, RestoredRoleDeclarationsAreChecked) {
     EXPECT_FALSE(::paddle::dialect::GetReshapeResultRoles(matrix->operand_source(0).defining_op()).has_value());
 }
 
+TEST(TileCompilerMatmulRowsTest, SequenceFirstProducerPreservesSpatialRoleAcrossResidualAdd) {
+    using Role                = ::paddle::dialect::AxisRole;
+    const auto            f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder("sequence_first_matmul_rows_residual");
+    builder.AddInput("x4", { 1, 1, 197, 768 }, f32);
+    builder.AddTensor("x_bsc", { 1, 197, 768 }, f32);
+    builder.AddTensor("x_act", { 1, 197, 768 }, f32);
+    builder.AddTensor("x_sbc", { 197, 1, 768 }, f32);
+    builder.AddTensor("proj", { 197, 1, 768 }, f32);
+    builder.AddTensor("skip", { 197, 1, 768 }, f32);
+    builder.AddOutput("y", { 197, 1, 768 }, f32);
+    builder.AddInitializer("weight", { 768, 768 }, f32);
+    auto & sq = builder.AddNode("sq", "Squeeze", { "x4" }, { "x_bsc" });
+    sq.SetSinceVersion(11);
+    sq.AddAttribute("axes", std::vector<int64_t>{ 1 });
+    builder.AddNode("act", "Relu", { "x_bsc" }, { "x_act" });
+    builder.AddNode("to_sbc", "Transpose", { "x_act" }, { "x_sbc" })
+        .AddAttribute("perm", std::vector<int64_t>{ 1, 0, 2 });
+    builder.AddNode("mm", "MatMul", { "x_sbc", "weight" }, { "proj" });
+    builder.AddNode("skip_t", "Transpose", { "x_bsc" }, { "skip" })
+        .AddAttribute("perm", std::vector<int64_t>{ 1, 0, 2 });
+    builder.AddNode("residual", "Add", { "proj", "skip" }, { "y" });
+
+    auto graph    = builder.Build();
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    framework::RunPassesTargetSpecialization(imported, K3Option(4));
+
+    auto * add = imported.outputs[0].defining_op();
+    ASSERT_NE(add, nullptr);
+    ASSERT_EQ(add->name(), "pd_op.add");
+    auto * restored = add->operand_source(0).defining_op();
+    ASSERT_NE(restored, nullptr);
+    ASSERT_EQ(restored->name(), "pd_op.reshape");
+    EXPECT_FALSE(::paddle::dialect::GetReshapeResultRoles(restored).has_value())
+        << "single non-singleton row prefix [197, 1, 768] must not overwrite spatial axis 0 with a batch fallback";
+    auto * folded = restored->operand_source(0).defining_op();
+    ASSERT_NE(folded, nullptr);
+    ASSERT_TRUE(folded->isa<::paddle::dialect::MatmulMmt4dConstantOp>());
+    EXPECT_EQ(::pir::ValueDims(folded->result(0)), (::spacemit::core::SpineDims{ 197, 768 }));
+
+    const auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
+    EXPECT_EQ(roles.at(add)[0], Role::kSpatial);
+    EXPECT_EQ(roles.at(add)[2], Role::kChannel);
+}
+
 // These frontend normal forms follow index order and broadcast semantics, not
 // a model name or a kernel tile size.
 class FrontendCanonicalGraph {
@@ -5314,6 +5360,7 @@ TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
     EXPECT_NE(unit.forward_source.find("spe_log_softmax_nc"), std::string::npos);
     EXPECT_EQ(unit.forward_source.find("spe_softmax_nc"), std::string::npos);
+    EXPECT_EQ(unit.forward_source.find("BindContribOperatorWorkspace"), std::string::npos);
 }
 
 TEST(TileCompilerResizeTest, OnlyTwoDimensionalResizeIsAdmitted) {
@@ -6003,6 +6050,54 @@ TEST(SpeDirectConvScheduleTest, MaterializedAlternativesAvailableWhenPrepareCapa
         }
     }
     EXPECT_EQ(count_2d, 2U);
+}
+
+TEST(TileCompilerOpTest, WholeOperatorForwardPrepareEmitsSharedWorkspaceBinding) {
+    SpineGraphTestBuilder builder("whole_op_shared_workspace_codegen");
+    builder.AddInput("x", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("cos", { 1, 7, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("sin", { 1, 7, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("h", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    auto & rot0 = builder.AddNode("rot0", "RotaryEmbedding", { "x", "cos", "sin" }, { "h" });
+    rot0.SetSinceVersion(23);
+    rot0.AddAttribute("num_heads", 2);
+    rot0.AddAttribute("interleaved", 1);
+    auto & rot1 = builder.AddNode("rot1", "RotaryEmbedding", { "h", "cos", "sin" }, { "y" });
+    rot1.SetSinceVersion(23);
+    rot1.AddAttribute("num_heads", 2);
+    rot1.AddAttribute("interleaved", 0);
+
+    auto graph    = builder.Build();
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    const auto option  = K3Option(4);
+    const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+    ::cinn::backends::SpineEmitCHostConfig config;
+    config.region_id = 1;
+    config.grid_size = option.num_threads;
+    SpineArchInfoDef arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(
+        arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
+    config.arch                     = arch.value;
+    config.input_tensor_count       = imported.inputs.size();
+    config.initializer_tensor_count = imported.initializers.size();
+    config.output_tensor_count      = imported.outputs.size();
+    ::cinn::backends::CodeGenCSpine codegen(option.target);
+    const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
+
+    const auto        site0_pos = unit.forward_source.find("RotaryEmbeddingPrepare(runtime, 0ll,");
+    const auto        site1_pos = unit.forward_source.find("RotaryEmbeddingPrepare(runtime, 1ll,");
+    const std::string bind_call = "mlir::speir::speoperator::BindContribOperatorWorkspace(runtime, " +
+                                  std::to_string(::cinn::backends::kContribOperatorWorkspace) + "ll)";
+    const auto bind_pos = unit.forward_source.find(bind_call);
+    ASSERT_NE(site0_pos, std::string::npos);
+    ASSERT_NE(site1_pos, std::string::npos);
+    ASSERT_NE(bind_pos, std::string::npos);
+    EXPECT_LT(site0_pos, site1_pos);
+    EXPECT_LT(site1_pos, bind_pos);
+    EXPECT_EQ(unit.forward_source.find("BindContribOperatorWorkspace", bind_pos + bind_call.size()), std::string::npos);
 }
 
 }  // namespace

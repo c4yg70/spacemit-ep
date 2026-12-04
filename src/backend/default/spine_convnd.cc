@@ -23,10 +23,10 @@ class Conv1DMmt4dPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv1d_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -59,10 +59,10 @@ class Conv2DMmt4dPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv2d_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -83,10 +83,10 @@ class Conv3DMmt4dPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv3d_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -107,10 +107,10 @@ class Conv1DDirectPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv1d_direct_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -131,10 +131,10 @@ class Conv2DDirectPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv2d_direct_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -155,10 +155,10 @@ class Conv2DDwPackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv2d_dw_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -179,10 +179,10 @@ class ColSumItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreateColSumDispatch();
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreateColSumDispatch(*this, inputs, output, options);
     }
 };
 
@@ -191,10 +191,22 @@ class ColScaleItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreateColScaleDispatch();
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreateColScaleDispatch(*this, inputs, output, options);
+    }
+};
+
+class ColsumColscaleHpItem final : public OperatorItem {
+  public:
+    using OperatorItem::OperatorItem;
+
+  protected:
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const std::vector<SpineTensorInfo> & outputs,
+                                                    const NativeKernelOptions &          options) override {
+        return CreateColsumColscaleHpDispatch(*this, inputs, outputs, options);
     }
 };
 
@@ -258,6 +270,10 @@ std::unique_ptr<OperatorItem> CreateColSumItem(void * handle, IRHandleType type)
 
 std::unique_ptr<OperatorItem> CreateColScaleItem(void * handle, IRHandleType type) {
     return std::make_unique<ColScaleItem>(handle, type);
+}
+
+std::unique_ptr<OperatorItem> CreateColsumColscaleHpItem(void * handle, IRHandleType type) {
+    return std::make_unique<ColsumColscaleHpItem>(handle, type);
 }
 
 }  // namespace spacemit::operator_impl

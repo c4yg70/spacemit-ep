@@ -139,6 +139,15 @@ static_assert(std::is_trivially_copyable_v<SpineCompilerRuntimeContext>);
 //     Runs once per launch worker, after Prepare, with the slot's value. The context
 //     metadata is read-only here; a worker may write its exclusive planned scratch.
 //     Forward may not write the slot, allocate, or free.
+namespace speoperator {
+// Generic whole-operator shared-workspace binder. Scans every prepared site in
+// runtime->contrib_operator_ctx[0..contrib_operator_ctx_count), allocates at
+// most one id-keyed shared per-worker workspace sized to the maximum demand
+// across sites (via runtime->alloc_with_id_fn using allocation_id), and binds
+// every site to that aligned base and uniform per-worker stride. Returns 0 on
+// success, -1 on contract/validation error, and -2 on allocation failure.
+int32_t BindContribOperatorWorkspace(SpineCompilerRuntimeContext * runtime, int64_t allocation_id);
+}  // namespace speoperator
 
 // Kernel ABI params that take a decayed pointer to per-call runtime data — the
 // v2 window kernels' `const T* const*` input row tables and spe_unary's

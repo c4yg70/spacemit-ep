@@ -1154,37 +1154,41 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if ((pd_op_name == "pd_op.softmax" || pd_op_name == "pd_op.log_softmax") && node.SinceVersion() > 0 &&
         node.SinceVersion() < 13) {
-        // Old ONNX schemas reduce the complete suffix. Keep the backend IR
-        // single-axis by expressing that domain with ordinary shape views.
+        // Old ONNX schemas reduce the complete suffix. When axis is already the
+        // last dimension, single-axis semantics match directly without wrapping
+        // in redundant identity views (which would otherwise block downstream
+        // Attention fusion before identity cleanup runs).
         const auto source = operands[0];
         const auto source_type = source.type().dyn_cast<::pir::DenseTensorType>();
         const auto source_shape = ::common::vectorize(source_type.dims());
         const auto axis = attrs.at("axis").dyn_cast<::pir::Int32Attribute>().data();
-        const auto shape_attr = [&](const std::vector<int64_t> & shape) {
-            std::vector<::pir::Attribute> values;
-            for (auto dim : shape) values.push_back(::pir::Int64Attribute::get(ctx, dim));
-            return ::pir::ArrayAttribute::get(ctx, values);
-        };
-        const auto append = [&](const char * name, const std::vector<::pir::Value> & inputs,
-                                const ::pir::AttributeMap & attributes) {
-            const auto types = paddle::dialect::InferMetaForOp(name, inputs, attributes);
-            SPINE_EXPECT(types.size() == 1, "Softmax canonicalization requires one inferred result");
-            auto * op = ::pir::Operation::Create(inputs, attributes, types, ctx->GetRegisteredOpInfo(name));
-            block->push_back(op);
-            return op;
-        };
-        std::vector<int64_t> collapsed(axis, 0);
-        collapsed.push_back(-1);
-        auto * reshape = append("pd_op.reshape", {source}, {{"shape", shape_attr(collapsed)}});
-        auto * softmax = append(pd_op_name.c_str(), {reshape->result(0)},
-                               {{"axis", ::pir::Int32Attribute::get(ctx, -1)}});
-        if (std::all_of(source_shape.begin(), source_shape.end(), [](int64_t dim) { return dim >= 0; })) {
-            return append("pd_op.reshape", {softmax->result(0)},
-                          {{"shape", shape_attr(source_shape)}, {"allowzero", ::pir::Int64Attribute::get(ctx, 1)}});
+        if (axis + 1 < static_cast<int64_t>(source_shape.size())) {
+            const auto shape_attr = [&](const std::vector<int64_t> & shape) {
+                std::vector<::pir::Attribute> values;
+                for (auto dim : shape) values.push_back(::pir::Int64Attribute::get(ctx, dim));
+                return ::pir::ArrayAttribute::get(ctx, values);
+            };
+            const auto append = [&](const char * name, const std::vector<::pir::Value> & inputs,
+                                    const ::pir::AttributeMap & attributes) {
+                const auto types = paddle::dialect::InferMetaForOp(name, inputs, attributes);
+                SPINE_EXPECT(types.size() == 1, "Softmax canonicalization requires one inferred result");
+                auto * op = ::pir::Operation::Create(inputs, attributes, types, ctx->GetRegisteredOpInfo(name));
+                block->push_back(op);
+                return op;
+            };
+            std::vector<int64_t> collapsed(axis, 0);
+            collapsed.push_back(-1);
+            auto * reshape = append("pd_op.reshape", {source}, {{"shape", shape_attr(collapsed)}});
+            auto * softmax = append(pd_op_name.c_str(), {reshape->result(0)},
+                                   {{"axis", ::pir::Int32Attribute::get(ctx, -1)}});
+            if (std::all_of(source_shape.begin(), source_shape.end(), [](int64_t dim) { return dim >= 0; })) {
+                return append("pd_op.reshape", {softmax->result(0)},
+                              {{"shape", shape_attr(source_shape)}, {"allowzero", ::pir::Int64Attribute::get(ctx, 1)}});
+            }
+            auto * shape = append("pd_op.shape64", {source}, {});
+            return append("pd_op.reshape", {softmax->result(0), shape->result(0)},
+                          {{"allowzero", ::pir::Int64Attribute::get(ctx, 1)}});
         }
-        auto * shape = append("pd_op.shape64", {source}, {});
-        return append("pd_op.reshape", {softmax->result(0), shape->result(0)},
-                      {{"allowzero", ::pir::Int64Attribute::get(ctx, 1)}});
     }
 
     if (pd_op_name == "pd_op.flatten") {

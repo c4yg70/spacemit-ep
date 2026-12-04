@@ -25,7 +25,7 @@ class GridSampleDispatch final : public ComputeDispatch {
                                            item.GetStringAttribute("data_format", "NCHW"),
                                            item.GetBoolAttribute("align_corners", true) };
         if (const char * reason =
-                grid::Configure(item.GetInput(0), item.GetInput(1), item.GetOutput(0), attributes, plan_)) {
+                grid::PreparePlan(item.GetInput(0), item.GetInput(1), item.GetOutput(0), attributes, plan_)) {
             SPINE_THROW_INVALID_ARGUMENT("Default GridSample: {}", reason);
         }
         spans_   = { detail::Layout(inputs[0]).span, detail::Layout(inputs[1]).span, detail::Layout(output).span };
@@ -47,11 +47,11 @@ class GridSampleDispatch final : public ComputeDispatch {
                              "Default GridSample requires distinct output storage");
             }
         }
-        grid::Execute(plan_, inputs[0]->data, inputs[1]->data, outputs[0]->data, worker_id, worker_num);
+        grid::Forward(plan_, inputs[0]->data, inputs[1]->data, outputs[0]->data, worker_id, worker_num);
     }
 
   private:
-    grid::Plan             plan_{};
+    grid::Context          plan_{};
     int64_t                workers_{ 1 };
     std::array<int64_t, 3> spans_{};
 };

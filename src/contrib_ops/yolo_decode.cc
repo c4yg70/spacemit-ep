@@ -29,9 +29,6 @@
 
 #include "spe_kernel_cxx_helper.h"
 #include "spert.hpp"
-// Provides SPINE_CACHE_LINE and, through it, the SpineCoreInfo lookup that maps
-// the Spert backend to the kernel registry's `march` word.
-#include "core/cpu_utils.h"
 
 namespace mlir::speir::speoperator {
 
@@ -72,7 +69,7 @@ bool ReadOperands(const DLTensor * tensors,
         const int32_t rank    = i < 6 ? kYoloDecodeRanks[i] : 3;
         auto &        operand = i < 6 ? inputs[i] : output;
         if (tensor.ndim != rank || tensor.dtype != dtype || bool(tensor.data) != live ||
-            !tensor_detail::ReadByteStrides(tensor, operand.strides_bytes, i == 6)) {
+            !tensor_detail::ReadByteStrides(tensor, operand.strides_bytes, i == 6 && !live)) {
             return false;
         }
         operand.data  = tensor.data;
@@ -361,7 +358,6 @@ const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype);
 // trivially copyable members are legal -- which is why the sigmoid kernel is
 // held as a POINTER to the process-wide std::function rather than by value.
 struct YoloDecodeContext {
-    int64_t                            version;
     bool                               row_dense;
     FusedGeometry                      geometry;  // meaningful only when row_dense
     DLDataType                         dtype;
@@ -370,10 +366,8 @@ struct YoloDecodeContext {
     const sk::spe_unary_function_def * sigmoid;
 };
 
-constexpr int64_t kYoloDecodeContextVersion = 1;
-
 bool CacheMatches(const YoloOperand * inputs, const YoloOperand & output, const YoloDecodeContext & context) {
-    if (context.version != kYoloDecodeContextVersion || !context.sigmoid || inputs[0].dtype != context.dtype) {
+    if (!context.sigmoid || inputs[0].dtype != context.dtype) {
         return false;
     }
     for (int i = 0; i <= 6; ++i) {
@@ -966,10 +960,9 @@ void DecodeRowDense(const FusedGeometry &              g,
 // change), so it happens once rather than once per operator call.
 const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype) {
     const auto resolve = [](DLDataType wanted) {
-        SpineArchInfoDef arch{};
-        SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(spert::backend_info().core_arch_id));
         const std::type_info & type = wanted == ::spacemit::core::dtype::kFloat16 ? typeid(_Float16) : typeid(float);
-        return sk::get_spe_unary_function(arch.value, type, type, sk::spe_unary_op::Sigmoid);
+        return sk::get_spe_unary_function(workspace_detail::DefaultBackendArch(), type, type,
+                                          sk::spe_unary_op::Sigmoid);
     };
     static const sk::spe_unary_function_def fp32 = resolve(::spacemit::core::dtype::kFloat32);
     static const sk::spe_unary_function_def fp16 = resolve(::spacemit::core::dtype::kFloat16);
@@ -989,14 +982,8 @@ void YoloDecodeWorker(const DLTensor *                input_tensors,
         !CacheMatches(inputs, output, context)) {
         Fail("the live descriptors do not match the prepared geometry");
     }
-    if (worker_count <= 0 || worker_id < 0 || worker_id >= worker_count) {
-        Fail("invalid worker ordinal or worker count");
-    }
-    const int64_t total     = inputs[0].shape[0] * inputs[0].shape[PositionAxis(context.geometry.position_major)];
-    const int64_t quotient  = total / worker_count;
-    const int64_t remainder = total % worker_count;
-    const int64_t begin     = worker_id * quotient + std::min(worker_id, remainder);
-    const int64_t end       = begin + quotient + (worker_id < remainder ? 1 : 0);
+    const auto [begin, end] = workspace_detail::PartitionWork(
+        inputs[0].shape[0] * inputs[0].shape[PositionAxis(context.geometry.position_major)], worker_id, worker_count);
 
     if (context.row_dense) {
         // Geometry and kernel come from the site's context; the staging view does
@@ -1034,8 +1021,7 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
                           const DLTensor *              outputs,
                           int64_t                       output_size,
                           const char *                  attributes) {
-    if (rt_ctx == nullptr || rt_ctx->contrib_operator_ctx == nullptr || rt_ctx->alloc_fn == nullptr ||
-        rt_ctx->free_fn == nullptr || site < 0 || site >= rt_ctx->contrib_operator_ctx_count) {
+    if (!workspace_detail::ValidSiteSlot(rt_ctx, site)) {
         return -1;
     }
     YoloDecodeAttributes parsed;
@@ -1053,7 +1039,6 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
         return -1;
     }
     YoloDecodeContext context{};
-    context.version   = kYoloDecodeContextVersion;
     context.dtype     = operands[0].dtype;
     context.row_dense = BuildFusedGeometry(operands, result, parsed.position_major, &context.geometry);
     context.sigmoid   = &SigmoidKernel(context.dtype);
@@ -1078,12 +1063,12 @@ void YoloDecodeForward(spert::Context * ctx,
                        int64_t          input_size,
                        const DLTensor * outputs,
                        int64_t          output_size) {
-    if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || operator_ctx == nullptr) {
-        Fail("a real Spert Context, a prepared site context and a one-dimensional worker grid are required");
+    const workspace_detail::Site<YoloDecodeContext> * site = nullptr;
+    int64_t                                           id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(ctx, operator_ctx, &site, &id, &workers)) {
+        Fail(error);
     }
-    const auto & site = *static_cast<const workspace_detail::Site<YoloDecodeContext> *>(operator_ctx);
-    YoloDecodeWorker(inputs, input_size, outputs, output_size, site.context, ctx->program_id(0), ctx->grid_dim(0),
-                     ctx->shared_buffer());
+    YoloDecodeWorker(inputs, input_size, outputs, output_size, site->context, id, workers, ctx->shared_buffer());
 }
 
 }  // namespace mlir::speir::speoperator

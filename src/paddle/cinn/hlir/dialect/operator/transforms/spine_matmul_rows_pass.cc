@@ -150,14 +150,23 @@ class MatmulRowsPass : public Pass {
             }
             builder.set_insertion_point(endpoint);
             const auto restored = builder.Build<paddle::dialect::ReshapeOp>(folded->result(0), original_shape);
-            // Preserve the removed MatMul's semantic boundary. Expanding a
-            // flat spatial row axis alone cannot recover the original batch
-            // roles, which remain observable at residual consumers.
-            using Role = paddle::dialect::AxisRole;
-            std::vector<Role> roles(original_shape.size(), Role::kBatch);
-            roles[roles.size() - 2] = Role::kSpatial;
-            roles.back() = Role::kChannel;
-            paddle::dialect::SetReshapeResultRoles(restored.operation(), roles);
+            // Only an external activation with multiple non-singleton row axes
+            // needs the rank-default [batch..., spatial, channel] boundary on
+            // the restoring reshape. Single non-singleton row axes (such as
+            // sequence-first [S, 1, C]) and producer-defined activations must
+            // keep their proven row roles through ordinary reshape propagation
+            // instead of overwriting them with a batch/spatial fallback.
+            size_t non_singleton_row_axes = 0;
+            for (size_t i = 0; i + 1 < original_shape.size(); ++i) {
+                if (original_shape[i] > 1) ++non_singleton_row_axes;
+            }
+            if (non_singleton_row_axes > 1 && !mm->operand_source(0).defining_op()) {
+                using Role = paddle::dialect::AxisRole;
+                std::vector<Role> roles(original_shape.size(), Role::kBatch);
+                roles[roles.size() - 2] = Role::kSpatial;
+                roles.back() = Role::kChannel;
+                paddle::dialect::SetReshapeResultRoles(restored.operation(), roles);
+            }
             ReplaceValueAndOutputs(endpoint->result(0), restored.result(0), outputs);
             if (activation) activation->Erase();
             mm->Erase();

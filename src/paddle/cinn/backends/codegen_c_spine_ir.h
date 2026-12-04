@@ -52,6 +52,7 @@ inline constexpr int64_t kConstantArena = 2000;
 inline constexpr int64_t kConstantPointerTable = 3000;
 inline constexpr int64_t kIntermediatePointerTable = 4000;
 inline constexpr int64_t kContribOperatorCtxTable = 5000;
+inline constexpr int64_t kContribOperatorWorkspace = 6000;
 
 /// One operator invocation emitted inside the generated Forward scheduler.
 struct SpineEmitCOperatorCall {

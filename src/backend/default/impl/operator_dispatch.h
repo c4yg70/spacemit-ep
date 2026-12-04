@@ -206,10 +206,23 @@ std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &
                                                             const NativeKernelOptions &);
 
 std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string &);
-std::unique_ptr<ComputeDispatch> CreateColSumDispatch();
-std::unique_ptr<ComputeDispatch> CreateColScaleDispatch();
+std::unique_ptr<ComputeDispatch> CreateColSumDispatch(const OperatorItem &,
+                                                      const std::vector<SpineTensorInfo> &,
+                                                      const SpineTensorInfo &,
+                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateColScaleDispatch(const OperatorItem &,
+                                                        const std::vector<SpineTensorInfo> &,
+                                                        const SpineTensorInfo &,
+                                                        const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateColsumColscaleHpDispatch(const OperatorItem &,
+                                                                const std::vector<SpineTensorInfo> &,
+                                                                const std::vector<SpineTensorInfo> &,
+                                                                const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateAssignValueDispatch(std::vector<uint8_t>);
-std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const std::string &);
+std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const OperatorItem &,
+                                                               const std::vector<SpineTensorInfo> &,
+                                                               const SpineTensorInfo &,
+                                                               const NativeKernelOptions &);
 
 std::unique_ptr<ComputeDispatch> CreateRequantizationDispatch(const OperatorItem &,
                                                               const std::vector<SpineTensorInfo> &,

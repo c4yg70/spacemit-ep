@@ -20,8 +20,8 @@ namespace {
 namespace dtype = ::spacemit::core::dtype;
 
 using grid_sample_detail::Attributes;
+using grid_sample_detail::Context;
 using grid_sample_detail::Layout;
-using grid_sample_detail::Plan;
 
 bool ParseAttributes(const char * text, Attributes & attributes) {
     if (!text) {
@@ -127,7 +127,7 @@ template <typename T> float Load(const uint8_t * address) {
 }
 
 template <typename T, typename Grid>
-void Sample(const Plan &    plan,
+void Sample(const Context & plan,
             const uint8_t * image_data,
             const uint8_t * grid_data,
             uint8_t *       output_data,
@@ -168,11 +168,11 @@ void Sample(const Plan &    plan,
 }  // namespace
 
 namespace grid_sample_detail {
-const char * Configure(const DLTensor &   x,
-                       const DLTensor &   coordinates,
-                       const DLTensor &   output,
-                       const Attributes & attributes,
-                       Plan &             plan) {
+const char * PreparePlan(const DLTensor &   x,
+                         const DLTensor &   coordinates,
+                         const DLTensor &   output,
+                         const Attributes & attributes,
+                         Context &          plan) {
     if ((attributes.mode != "bilinear" && attributes.mode != "nearest") || attributes.padding_mode != "zeros" ||
         (attributes.data_format != "NCHW" && attributes.data_format != "NHWC")) {
         return "unsupported interpolation, padding or layout";
@@ -192,26 +192,24 @@ const char * Configure(const DLTensor &   x,
     return nullptr;
 }
 
-bool MatchesBindings(const Plan & plan, const DLTensor & x, const DLTensor & grid, const DLTensor & output) {
+bool MatchesBindings(const Context & plan, const DLTensor & x, const DLTensor & grid, const DLTensor & output) {
     std::array<Layout, 3> live;
     return ReadLayouts({ &x, &grid, &output }, plan.channels_first, true, live) && live == plan.layouts;
 }
 
-void Execute(const Plan & plan,
-             const void * image,
-             const void * coordinates,
-             void *       output,
-             int64_t      id,
-             int64_t      workers) {
-    const auto *  image_data  = static_cast<const uint8_t *>(image);
-    const auto *  grid_data   = static_cast<const uint8_t *>(coordinates);
-    auto *        output_data = static_cast<uint8_t *>(output);
-    const auto &  grid        = plan.layouts[1];
-    const int64_t pixels      = grid.shape[0] * grid.shape[1] * grid.shape[2];
-    const int64_t per_worker = pixels / workers, extra = pixels % workers;
-    const int64_t begin = id * per_worker + std::min(id, extra);
-    const int64_t end   = begin + per_worker + (id < extra);
-    const auto    run   = [&](auto data_type) {
+void Forward(const Context & plan,
+             const void *    image,
+             const void *    coordinates,
+             void *          output,
+             int64_t         id,
+             int64_t         workers) {
+    const auto * image_data  = static_cast<const uint8_t *>(image);
+    const auto * grid_data   = static_cast<const uint8_t *>(coordinates);
+    auto *       output_data = static_cast<uint8_t *>(output);
+    const auto & grid        = plan.layouts[1];
+    const auto [begin, end] =
+        workspace_detail::PartitionWork(grid.shape[0] * grid.shape[1] * grid.shape[2], id, workers);
+    const auto run = [&](auto data_type) {
         using T = decltype(data_type);
         if (grid.dtype == dtype::kFloat32) {
             Sample<T, float>(plan, image_data, grid_data, output_data, begin, end);
@@ -240,8 +238,9 @@ int32_t GridSamplePrepare(SpineCompilerRuntimeContext * runtime,
         std::fprintf(stderr, "GridSamplePrepare: expected two metadata-only inputs, one output and valid attributes\n");
         return -1;
     }
-    Plan plan{};
-    if (const char * reason = grid_sample_detail::Configure(inputs[0], inputs[1], *outputs, attributes_parsed, plan)) {
+    Context plan{};
+    if (const char * reason =
+            grid_sample_detail::PreparePlan(inputs[0], inputs[1], *outputs, attributes_parsed, plan)) {
         std::fprintf(stderr, "GridSamplePrepare: %s\n", reason);
         return -1;
     }
@@ -254,18 +253,15 @@ void GridSampleForward(spert::Context * worker,
                        int64_t          input_size,
                        const DLTensor * outputs,
                        int64_t          output_size) {
-    if (!worker || !site_ptr || worker->grid_dim(1) != 1 || worker->grid_dim(2) != 1) {
-        Fail("a prepared site and one-dimensional Spert grid are required");
+    const workspace_detail::Site<Context> * site = nullptr;
+    int64_t                                 id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(worker, site_ptr, &site, &id, &workers)) {
+        Fail(error);
     }
-    const auto & site = *static_cast<const workspace_detail::Site<Plan> *>(site_ptr);
     if (!inputs || input_size != 2 || !outputs || output_size != 1 ||
-        !grid_sample_detail::MatchesBindings(site.context, inputs[0], inputs[1], *outputs)) {
+        !grid_sample_detail::MatchesBindings(site->context, inputs[0], inputs[1], *outputs)) {
         Fail("live descriptor metadata differs from Prepare");
     }
-    const int64_t workers = worker->grid_dim(0), id = worker->program_id(0);
-    if (workers <= 0 || id < 0 || id >= workers || (site.workers && uint64_t(workers) > site.workers)) {
-        Fail("invalid worker index or grid size");
-    }
-    grid_sample_detail::Execute(site.context, inputs[0].data, inputs[1].data, outputs->data, id, workers);
+    grid_sample_detail::Forward(site->context, inputs[0].data, inputs[1].data, outputs->data, id, workers);
 }
 }  // namespace mlir::speir::speoperator

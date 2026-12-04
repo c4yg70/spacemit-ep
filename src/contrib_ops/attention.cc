@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "attention.h"
-#include "attention_impl.h"
+#include "contrib_ops/attention.h"
 
 namespace mlir::speir::speoperator {
 
@@ -12,7 +11,7 @@ int32_t AttentionPrepare(SpineCompilerRuntimeContext * runtime,
                          const DLTensor *              outputs,
                          int64_t                       output_size,
                          const char *                  attributes) {
-    return detail::PrepareAttention(runtime, site, inputs, input_size, outputs, output_size, attributes, false);
+    return attention_detail::Prepare(runtime, site, inputs, input_size, outputs, output_size, attributes, false);
 }
 
 void AttentionForward(spert::Context * worker,
@@ -21,6 +20,6 @@ void AttentionForward(spert::Context * worker,
                       int64_t          input_size,
                       const DLTensor * outputs,
                       int64_t          output_size) {
-    detail::ForwardAttention(worker, context, inputs, input_size, outputs, output_size, false);
+    attention_detail::Forward(worker, context, inputs, input_size, outputs, output_size, false);
 }
 }  // namespace mlir::speir::speoperator

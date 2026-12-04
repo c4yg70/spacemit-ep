@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "spacemit_ep_core.h"
+#include "spacemit_epc_core.h"
 
 #include <array>
 #include <string>
@@ -10,12 +10,10 @@ namespace spert {
 class Context;
 }
 
-namespace mlir::speir {
-struct SpineCompilerRuntimeContext;
-}
-
 namespace mlir::speir::speoperator {
 namespace grid_sample_detail {
+// Shared by the Default and whole-operator paths. Callers own their tensor
+// descriptors and prepared metadata.
 struct Attributes {
     std::string mode{ "bilinear" }, padding_mode{ "zeros" }, data_format{ "NCHW" };
     bool        align_corners{ true };
@@ -34,16 +32,16 @@ struct Layout {
     }
 };
 
-struct Plan {
+struct Context {
     std::array<Layout, 3> layouts;
     bool                  nearest, align_corners, channels_first;
 };
 
-// Configure copies metadata only. Each worker computes a disjoint set of pixels
-// and its four taps fit on the stack, so Execute needs no external workspace.
-const char * Configure(const DLTensor &, const DLTensor &, const DLTensor &, const Attributes &, Plan &);
-bool         MatchesBindings(const Plan &, const DLTensor &, const DLTensor &, const DLTensor &);
-void Execute(const Plan &, const void * image, const void * grid, void * output, int64_t worker_id, int64_t workers);
+// PreparePlan copies metadata only. Each worker computes a disjoint set of pixels
+// and its four taps fit on the stack, so Forward needs no external workspace.
+const char * PreparePlan(const DLTensor &, const DLTensor &, const DLTensor &, const Attributes &, Context &);
+bool         MatchesBindings(const Context &, const DLTensor &, const DLTensor &, const DLTensor &);
+void Forward(const Context &, const void * image, const void * grid, void * output, int64_t worker_id, int64_t workers);
 }  // namespace grid_sample_detail
 
 int32_t GridSamplePrepare(SpineCompilerRuntimeContext *,

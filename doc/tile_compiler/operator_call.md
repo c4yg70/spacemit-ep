@@ -280,9 +280,11 @@ generic reshape analysis continues to reject unproved mixed-role folding.
 Reshape shape operands must resolve to compile-time integer constants.
 
 Default consumes the same `pd_op.attention` schema and contrib core through
-`spine_compute_attention_impl.cc`. Its private metadata-only Configure helper
-accepts the executor-selected architecture and VLEN, resolving an immutable
-kernel tuple keyed by architecture/VLEN/dtype. FP16 registry lookup uses SPE's
+`spine_compute_attention_impl.cc`. Its private metadata-and-workspace
+`attention_detail::PreparePlan` helper in `contrib_ops/attention.h` accepts the
+executor-selected architecture and VLEN, resolving an immutable kernel tuple
+keyed by architecture/VLEN/dtype and returning both `attention_detail::Context`
+and aligned per-worker workspace bytes in one call. FP16 registry lookup uses SPE's
 `_spe_fp16_` type identity: software FP16 on hosts and native half on devices.
 The target/VLEN tuple remains preferred, but it must have a complete registered
 GEMM, Q/K/V pack, copy, Softmax and scale tuple. If any entry is absent, selection
@@ -347,8 +349,7 @@ Q/K packing and QK reduction use Dq; V packing, PV output columns and V/output
 head offsets use Dv. Q staging uses `rows*Dq` elements. Padding covers the
 longest padded reduction row (Dq or S): the selected transposed V pack reads a
 scalar pad, while its NK-view fallback has source row width S. Dv therefore
-does not enlarge the padding region. The private prepared-context version tracks
-changes to its dimension fields. Prepare and Forward receive DLTensor arrays and
+does not enlarge the padding region. Prepare and Forward receive DLTensor arrays and
 use attributes for the operator's semantic configuration.
 
 
@@ -400,8 +401,9 @@ loads/stores. Cache packing and suffix copies also use the registered
 `spe_memcpy`. Calls use the existing whole-operator ABI and launch.
 
 Default reuses the same private staged-arithmetic implementation through
-`rotary_embedding_internal.h`, with no change to the public Prepare/Forward
-or kernel ABI. Kernel tuples are selected once using the item's architecture,
+`contrib_ops/rotary_embedding.h` and its unified
+`rotary_embedding_detail::PreparePlan` / `Forward` helpers, with no change to
+the public Prepare/Forward or kernel ABI. Kernel tuples are cached by `(dtype, arch)`
 including the common-core preparation architecture. FP16 selection uses SPE's
 software-host/native-device `_spe_fp16_` registry identity. Redispatch snapshots checked
 positive physical pitches and prices aligned external per-worker scratch using
@@ -578,28 +580,37 @@ Prepare 读取元数据和属性字符串，Forward 每个 worker 调用一次�
    最终上下文块（executor 析构时的 tracked-allocation 回收只是兜底），
    再按本次调用点数用独立的 allocation id 申请表、**显式清零**（`AllocateData` 不清零，
    同 id 复用会把上一代的内存还回来）并发布。
-2. **Prepare**（生成代码 → 每个 site 的 `XXXPrepare`）：宿主线程、单线程、早于任何 launch。
-   生成代码校验表后按序号调用每个 site 的 Prepare，任一返回非 0 就让整个 Prepare 失败，
-   宿主 `SPINE_EXPECT` 报错并且不会进入 launch。算子在**首次**调用时用
-   `rt_ctx->alloc_fn` 申请自己的单块上下文并写入槽位。块可包含 POD header、对齐空隙
-   和互不重叠的 worker scratch slices；header 只保留 extent、capacity、stride 与 offset。
-   后续 Prepare 先在局部完成验证和容量规划；容量足够时一次更新 metadata，否则成功分配、
-   构造 replacement 后才发布新 slot 并以匹配的 `free_fn` 释放旧块。失败保留旧 slot 和
-   metadata。成功重新 Prepare 后调用者必须重读 slot；这不承诺整个 region 的跨 site 回滚。
+2. **Prepare 与公共工作区绑定**（生成代码 → 每个 site 的 `XXXPrepare` → `BindContribOperatorWorkspace`）：
+   宿主线程、单线程、早于任何 launch。生成代码校验表后，按序号调用每个 site 的 Prepare，任一返回非 0
+   即让整个 Prepare 失败，宿主 `SPINE_EXPECT` 报错且不会进入 launch。
+   所有 whole operator 站点统一以标准布局 `SiteHeader` 为首成员（与 `Site<Context>` 指针可互转）：
+   - 各站点 `Prepare` 只通过 `rt_ctx->alloc_fn` 申请自己的元数据块 `Site<Context>`（并在重准备时原地复用已有块，
+     校验失败时保留旧 slot 与旧元数据），在 `SiteHeader::worker_bytes` 中记录对齐后的单 worker 外部工作区需求，
+     不单独分配站点私有 scratch。
+   - 全部站点准备完成后，生成代码调用与具体算子无关的通用基建入口
+     `mlir::speir::speoperator::BindContribOperatorWorkspace(runtime, kContribOperatorWorkspace)`，
+     汇总所有站点的 `max(worker_bytes)`；若 `num_threads > 0 && max > 0`，通过 `alloc_with_id_fn`
+     按 `num_threads * max + 63` 分配一块 64 字节对齐的公共外部工作区，并将统一基址和统一 stride（`max`）
+     写入各需要工作区站点的 `SiteHeader`。因此不同 worker 即使同时执行不同算子组，其工作区切片
+     `[base + id * max, base + id * max + site.worker_bytes)` 仍严格互斥；而同一 worker 跨多个
+     Attention / SwinAttention / RotaryEmbedding 及未来新增 contrib op 复用同一块切片，容量从求和降为取最大。
+     需求全为 0 的站点集合不触发公共工作区分配。
 3. **Forward**（算子）：**metadata 只读，独占 worker scratch 可写**。生成代码在 launch 前逐站点判空并把槽位读进局部量
-   （`operator_ctx_<site>`），由 launch lambda 按值捕获后传给算子；算子不得写槽位、
-   不得申请或释放内存。
-4. **下一代 Init**：回到第 1 步。
+   （`operator_ctx_<site>`），由 launch lambda 按值捕获后传给算子；算子校验 `SiteHeader` 魔数与公共工作区绑定状态
+   （未绑定时 loud fail），不得写槽位、不得申请或释放内存。
+4. **下一代 Init**：回到第 1 步。公共工作区由 `alloc_with_id_fn` 管理（ID 6000），在重准备时按 ID 复用或替换，
+   在 executor / `SpineRunContext` 析构时统一释放。
 
-因此 `XXXCtx` 必须是**单块、可整体释放的 POD**：不能有虚表或非平凡析构（内存来自裸
+因此 `XXXCtx` 必须是**单块、可整体释放的标准布局 POD**：不能有虚表或非平凡析构（内存来自裸
 分配器，析构永远不会被调用），不能指向另一块需要单独释放的内存，也**不能保存任何
-张量基址**——见下一条。scratch 通过单块内 offset 定位，不保存另一份 owning pointer。
+张量基址**——见下一条。公共工作区指针是借用视图（由 id 键控分配器持有），站点块本身不拥有嵌套分配。
 
-Attention/SwinAttention 和 Rotary 的正 `runtime.num_threads` 是已准备的 worker 容量，
+Attention/SwinAttention、Rotary 及后续使用该基建的 contrib op 中，正 `runtime.num_threads` 是已准备的 worker 容量，
 Forward 的 grid 不能超过它。零保留旧的未指定容量语义：不拥有外部 worker pool，继续
-使用 TCM、reference 或 scalar 路径。Default
-通过私有 Configure/Plan/Execute helper 内嵌 metadata，并借用 `WorkspaceBytes()` 对应的
-item workspace；它不使用拥有 site allocation 的公共 wrapper。Forward 不分配或释放。
+使用 TCM、reference 或 scalar 路径。Default 通过各算子统一的 `<op>_detail::PreparePlan` / `Forward`
+（如 `attention_detail::PreparePlan`、`rotary_embedding_detail::PreparePlan`、`grid_sample_detail::PreparePlan`）
+在单次调用中得到 metadata 与 `worker_bytes`，并借用 `SpineDefaultGraphExecutor` 按全图最大需求分配的
+item workspace；Forward 不分配或释放。
 
 ### Prepare 的描述符只有元数据
 

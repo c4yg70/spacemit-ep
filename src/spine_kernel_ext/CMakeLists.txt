@@ -30,6 +30,7 @@ add_library(
   ../contrib_ops/attention.cc
   ../contrib_ops/attention_impl.cc
   ../contrib_ops/swin_attention.cc
+  ../contrib_ops/whole_operator_workspace.cc
   ../contrib_ops/yolo_decode.cc
   ../contrib_ops/permute_expand_single_axis.cc
   $<TARGET_OBJECTS:spacemit_spert_objects>)

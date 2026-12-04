@@ -386,15 +386,21 @@ consumers remain observable. SPMD and the existing schedule/lowering support
 both the natural batch frame and a normalized matrix; kernel ABI and K
 contraction remain unchanged.
 
-The restoring reshape preserves the original MatMul output's semantic signature
-`[batch..., spatial, channel]` in `result_axis_roles`. The shared dialect
+When collapsing multiple non-singleton row axes of an external activation, the
+restoring reshape preserves the original MatMul output's rank-default semantic
+signature `[batch..., spatial, channel]` in `result_axis_roles`. Single
+non-singleton row prefixes (such as sequence-first `[S, 1, C]`) and
+producer-defined activations leave the restoring reshape unannotated so
+`RunAxisRoleAnalysis` preserves the producer's proven row-axis roles instead of
+overwriting them with a batch/spatial fallback. The shared dialect
 setter/reader validates a single dense reshape result, matching rank and legal
-role enums. Only this reshape result is a semantic boundary; its declared roles
-are not propagated backward onto the flat matrix. Shape-changing rewrites must
-update or remove this declaration, rather than copy stale roles. Ordinary
-unannotated reshapes retain the existing fold/unfold relation. Constant-matmul
-operand zero also uses the ordinary matrix input signature when resolving a
-mixed-role input fold; its packed RHS is never interpreted as an activation.
+role enums. Only an annotated reshape result is a semantic boundary; its
+declared roles are not propagated backward onto the flat matrix. Shape-changing
+rewrites must update or remove this declaration, rather than copy stale roles.
+Ordinary unannotated reshapes retain the existing fold/unfold relation.
+Constant-matmul operand zero also uses the ordinary matrix input signature when
+resolving a mixed-role input fold; its packed RHS is never interpreted as an
+activation.
 
 The inserted reshapes use the existing stride proof and copy fallback; the
 pass does not infer physical contiguity from logical dimensions. They also

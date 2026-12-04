@@ -25,7 +25,7 @@ int64_t PadSource(const common::PadAxis & axis, int64_t index, common::PadMode m
 
 class SpinePadDispatch final : public ComputeDispatch {
   public:
-    SpinePadDispatch(const OperatorItem & item, DLDataType dtype) :
+    SpinePadDispatch(const OperatorItem & item, DLDataType dtype, uint64_t arch) :
         dtype_(dtype),
         mode_(common::ParsePadMode(item.GetStringAttribute("mode", "constant"))),
         paddings_(item.GetIntsAttribute("paddings")) {
@@ -59,6 +59,8 @@ class SpinePadDispatch final : public ComputeDispatch {
             SPINE_EXPECT(dtype_ == core::dtype::kUInt8, "Pad fill dtype is unsupported");
             SetFill(static_cast<uint8_t>(item.GetIntAttribute("pad_value", 0)));
         }
+        fill_kernel_ = mlir::speir::spekernel::get_spe_fill_n_function(arch, core::DTypeBytes(dtype_));
+        SPINE_EXPECT(fill_kernel_, "Pad fill kernel is unavailable");
     }
 
     std::string_view Name() const override { return "pad"; }
@@ -82,10 +84,6 @@ class SpinePadDispatch final : public ComputeDispatch {
         source_      = detail::Layout(inputs[0]);
         destination_ = detail::Layout(output);
         workers_     = options.workers;
-        if (mode_ == common::PadMode::kConstant) {
-            fill_kernel_ = mlir::speir::spekernel::get_spe_fill_n_function(options.arch, destination_.element_bytes);
-            SPINE_EXPECT(fill_kernel_, "Pad fill kernel is unavailable");
-        }
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -164,8 +162,8 @@ class SpinePadDispatch final : public ComputeDispatch {
 
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem & item,
                                                    const std::vector<SpineTensorInfo> &,
-                                                   const SpineTensorInfo & output,
-                                                   const NativeKernelOptions &) {
-    return std::make_unique<SpinePadDispatch>(item, output.dtype);
+                                                   const SpineTensorInfo &     output,
+                                                   const NativeKernelOptions & options) {
+    return std::make_unique<SpinePadDispatch>(item, output.dtype, options.arch);
 }
 }  // namespace spacemit::operator_impl
