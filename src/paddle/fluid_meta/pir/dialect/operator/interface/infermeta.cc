@@ -19,6 +19,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -309,6 +310,48 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return {::pir::DenseTensorType::get(ctx, quantized, input.dims()),
                 ::pir::DenseTensorType::get(ctx, ::pir::Float32Type::get(ctx), common::make_ddim({})),
                 ::pir::DenseTensorType::get(ctx, quantized, common::make_ddim({}))};
+    }
+
+    if (name == "pd_op.lstm_recurrence") {
+        // Optional bias/initial_h/initial_c slots may be omitted or null placeholders.
+        if (inputs.size() < 2 || inputs.size() > 5 || !inputs[0] || !inputs[1])
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires xw, r and at most 5 operands");
+        const auto xw = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        const auto r = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
+        if (!xw || !r || (!xw.dtype().isa<::pir::Float32Type>() && !xw.dtype().isa<::pir::Float16Type>()) ||
+            (!r.dtype().isa<::pir::Float32Type>() && !r.dtype().isa<::pir::Float16Type>()))
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires FP32/FP16 xw and r");
+        const auto xd = ::common::vectorize(xw.dims());
+        const auto rd = ::common::vectorize(r.dims());
+        if (xd.size() != 3 || rd.size() != 2)
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires rank-3 xw[S,B,4H] and rank-2 r[4H,H]");
+        const int64_t hidden = rd[1];
+        if (hidden <= 0 || hidden > std::numeric_limits<int64_t>::max() / 8)
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires positive non-overflowing hidden_size");
+        const int64_t gate = hidden * 4;
+        if (rd[0] != gate || (xd[2] >= 0 && xd[2] != gate))
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence xw/r dimensions mismatch hidden_size");
+        if (inputs.size() > 2 && inputs[2]) {
+            const auto b = inputs[2].type().dyn_cast<::pir::DenseTensorType>();
+            const auto bd = b ? ::common::vectorize(b.dims()) : std::vector<int64_t>{};
+            if (!b || !b.dtype().isa<::pir::Float32Type>() || bd != std::vector<int64_t>{1, hidden * 8})
+                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence bias must be FP32 [1,8*hidden_size]");
+        }
+        int64_t batch = xd[1];
+        for (size_t slot : {size_t(3), size_t(4)}) {
+            if (inputs.size() > slot && inputs[slot]) {
+                const auto s = inputs[slot].type().dyn_cast<::pir::DenseTensorType>();
+                const auto sd = s ? ::common::vectorize(s.dims()) : std::vector<int64_t>{};
+                if (!s || s.dtype() != xw.dtype() || sd.size() != 3 || sd[0] != 1 || sd[2] != hidden ||
+                    (batch >= 0 && sd[1] >= 0 && batch != sd[1]))
+                    SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence initial state must be [1, batch, hidden_size]");
+                if (batch < 0 && sd[1] >= 0) batch = sd[1];
+            }
+        }
+        auto * ctx = xw.ir_context();
+        const auto y_type = ::pir::DenseTensorType::get(ctx, xw.dtype(), ::common::make_ddim({xd[0], 1, batch, hidden}));
+        const auto state_type = ::pir::DenseTensorType::get(ctx, xw.dtype(), ::common::make_ddim({1, batch, hidden}));
+        return {y_type, state_type, state_type};
     }
 
     if ((name == "pd_op.argmax" || name == "pd_op.argmin") && inputs.size() >= 1) {

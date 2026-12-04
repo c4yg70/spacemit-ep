@@ -3,6 +3,7 @@
 #include "backend/default/spine_default_capability.h"
 #include "backend/spine_graph_validation.h"
 #include "paddle/frontend/grid_sample.h"
+#include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
@@ -72,6 +73,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (node.OpType() == "GridSample") {
         return onnxruntime::spacemit::ResolveGridSample(node);
+    }
+    if (onnxruntime::spacemit::IsLstmSource(node)) {
+        return onnxruntime::spacemit::ResolveDefaultLstm(node, graph);
     }
     if (node.OpType() == "DynamicQuantizeMatMul") {
         return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);

@@ -969,7 +969,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (op_name == "pd_op.assign_value" ||
       op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
-      op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
+      op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
       op_name == "pd_op.gather" || op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
@@ -1196,6 +1196,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.swin_attention") return 5;
   if (op_name == "pd_op.rotary_embedding") return 3;
   if (op_name == "pd_op.yolo_decode") return 6;
+  if (op_name == "pd_op.lstm_recurrence") return 5;
   return 1;
 }
 
@@ -1366,6 +1367,7 @@ PD_DEFINE_GENERIC_OP(WindowPartitionOp, "window_partition");
 PD_DEFINE_GENERIC_OP(WindowReverseOp, "window_reverse");
 PD_DEFINE_GENERIC_OP(YoloDecodeOp, "yolo_decode");
 PD_DEFINE_GENERIC_OP(DynamicQuantizeLinearOp, "dynamic_quantize_linear");
+PD_DEFINE_GENERIC_OP(LstmRecurrenceOp, "lstm_recurrence");
 
 #undef PD_DEFINE_GENERIC_OP
 
@@ -1510,6 +1512,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowPartitionOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowReverseOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::YoloDecodeOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
 
 #define SPACEMIT_PD_OP_LIST(X) \
   X(AccuracyCheckOp) \
@@ -1641,4 +1644,5 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
   X(WindowPartitionOp) \
   X(WindowReverseOp) \
   X(YoloDecodeOp) \
-  X(DynamicQuantizeLinearOp)
+  X(DynamicQuantizeLinearOp) \
+  X(LstmRecurrenceOp)

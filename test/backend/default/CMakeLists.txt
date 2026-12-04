@@ -25,6 +25,7 @@ spine_add_executable(
   operator/quantization/dequantize_linear_test.cc
   operator/quantization/dynamic_quantize_linear_test.cc
   operator/quantization/quantize_linear_test.cc
+  operator/recurrent/lstm_test.cc
   operator/reduction/arg_reduce_test.cc
   operator/reduction/reduce_test.cc
   operator/tensor/cast_test.cc

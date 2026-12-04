@@ -252,6 +252,10 @@ std::unique_ptr<ComputeDispatch> CreateDynamicQuantizeDispatch(const OperatorIte
                                                                const std::vector<SpineTensorInfo> &,
                                                                const std::vector<SpineTensorInfo> &,
                                                                const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateLstmRecurrenceDispatch(const OperatorItem &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &,
                                                             const std::vector<SpineTensorInfo> &,
                                                             const SpineTensorInfo &,

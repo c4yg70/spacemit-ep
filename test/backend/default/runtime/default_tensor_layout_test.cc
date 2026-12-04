@@ -11,7 +11,11 @@
 #include "spacemit_ep_core.h"
 #include "spine_arch_info.h"
 #include "spine_graph_test_builder.h"
+#include <algorithm>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <memory>
+#include <vector>
 
 namespace spacemit::test::internal_layout {
 namespace {
@@ -2304,6 +2308,155 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
                 }
             }
         }
+    }
+}
+
+TEST(DefaultInternalLayout, LstmRecurrenceUsesOnlyAvailableWorkerScratch) {
+    constexpr auto    dtype      = core::dtype::kFloat32;
+    constexpr int64_t h          = 4;
+    constexpr size_t  gate_bytes = 2 * 4 * h * sizeof(float), r_bytes = 4 * h * h * sizeof(float);
+    constexpr size_t  total = gate_bytes + r_bytes, guard = 64;
+    auto              options = Options(1);
+    Buffer            xw(dtype, { 3, 1, 4 * h }), r(dtype, { 4 * h, h });
+    Buffer            y(dtype, { 3, 1, 1, h }), yh(dtype, { 1, 1, h }), yc(dtype, { 1, 1, h });
+    Buffer            ref_y(dtype, y.Shape()), ref_h(dtype, yh.Shape()), ref_c(dtype, yc.Shape());
+    for (int64_t i = 0; i < xw.Count(); ++i) {
+        xw.Set(i, (i % 11 - 4) * 0.125);
+    }
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 7 - 2) * 0.0625);
+    }
+    Builder builder("lstm_worker_scratch");
+    builder.AddInput("xw", xw.Shape(), dtype);
+    builder.AddInitializer("r", r.Shape(), dtype);
+    builder.AddOutput("y", y.Shape(), dtype);
+    builder.AddOutput("yh", yh.Shape(), dtype);
+    builder.AddOutput("yc", yc.Shape(), dtype);
+    auto & node   = builder.AddNode("recurrence", "pd_op.lstm_recurrence", { "xw", "r" }, { "y", "yh", "yc" });
+    auto   item   = Wire(node, { &xw, &r }, { &y, &yh, &yc }, { 1 });
+    auto   inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
+    auto   dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
+        core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
+    ASSERT_TRUE(workspace);
+    std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
+    spert::Stream           stream(spert::default_backend(), 1);
+    auto                    future = stream.launch(spert::Grid(1), [&](spert::Context * context) {
+        dispatch->Run(item->GetInputs(), reference, workspace.get(), 0, 1, nullptr);
+        const auto shared = context->shared_buffer();
+        ASSERT_TRUE(shared);
+        ASSERT_GE(shared.size, total + guard);
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(shared.data) % core::kSpineMemoryAlignment, 0u);
+        auto * bytes = static_cast<uint8_t *>(shared.data);
+        for (size_t budget : { gate_bytes - 1, gate_bytes, total - 1, total, total }) {
+            SCOPED_TRACE(budget);
+            options.shared_mem_bytes = budget;
+            dispatch->ReDispatch(*item, inputs, outputs, options);
+            // Another item may overwrite the entire worker buffer between inferences.
+            std::fill_n(bytes, total + guard, uint8_t{ 0xa5 });
+            dispatch->Run(item->GetInputs(), item->GetOutputs(), workspace.get(), 0, 1, context);
+            const auto untouched = [](uint8_t byte) {
+                return byte == 0xa5;
+            };
+            const bool used_gates = !std::all_of(bytes, bytes + gate_bytes, untouched);
+            EXPECT_EQ(used_gates, budget >= gate_bytes);
+            if (budget == total) {
+                EXPECT_EQ(std::memcmp(bytes + gate_bytes, r.view.data, r_bytes), 0);
+            }
+            const size_t end = budget == total ? total : used_gates ? gate_bytes : 0;
+            EXPECT_TRUE(std::all_of(bytes + end, bytes + total + guard, untouched));
+            EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
+            EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
+            EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
+        }
+    });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+}
+
+// Three logical workers on one physical core force cooperative barriers to
+// reuse worker-local TCM. No borrowed scratch or cached R may survive a yield.
+TEST(DefaultInternalLayout, LstmRecurrenceReacquiresScratchAfterCooperativeBarriers) {
+    constexpr auto    dtype = core::dtype::kFloat32;
+    constexpr int64_t h     = 7;
+    Buffer            xw(dtype, { 4, 2, 4 * h }), r(dtype, { 4 * h, h });
+    Buffer            y(dtype, { 4, 1, 2, h }), yh(dtype, { 1, 2, h }), yc(dtype, { 1, 2, h });
+    Buffer            ref_y(dtype, y.Shape()), ref_h(dtype, yh.Shape()), ref_c(dtype, yc.Shape());
+    for (int64_t i = 0; i < xw.Count(); ++i) {
+        xw.Set(i, (i % 13 - 6) * 0.125);
+    }
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 11 - 5) * 0.0625);
+    }
+    Builder builder("lstm_cooperative_scratch");
+    builder.AddInput("xw", xw.Shape(), dtype);
+    builder.AddInitializer("r", r.Shape(), dtype);
+    builder.AddOutput("y", y.Shape(), dtype);
+    builder.AddOutput("yh", yh.Shape(), dtype);
+    builder.AddOutput("yc", yc.Shape(), dtype);
+    auto & node    = builder.AddNode("recurrence", "pd_op.lstm_recurrence", { "xw", "r" }, { "y", "yh", "yc" });
+    auto   item    = Wire(node, { &xw, &r }, { &y, &yh, &yc }, { 1 });
+    auto   options = Options(3);
+    auto   inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
+    auto   dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
+        core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
+    ASSERT_TRUE(workspace);
+    std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
+    spert::Stream           stream(spert::default_backend(), 1);
+    const auto              capacity = options.shared_mem_bytes;
+    for (size_t budget : { size_t(0), capacity }) {
+        options.shared_mem_bytes = budget;
+        dispatch->ReDispatch(*item, inputs, outputs, options);
+        auto future = stream.launch(spert::Grid(3), [&](spert::Context * context) {
+            dispatch->Run(item->GetInputs(), budget ? item->GetOutputs() : reference, workspace.get(),
+                          context->program_id(0), 3, context);
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+    }
+    EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
+    EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
+    EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
+}
+
+TEST(DefaultInternalLayout, PitchedLstmRecurrenceBindingsKeepIndependentRowsAndGuards) {
+    constexpr auto dtype = core::dtype::kFloat32;
+    Buffer         xw(dtype, { 3, 2, 8 }), r(dtype, { 8, 2 }), h(dtype, { 1, 2, 2 });
+    Buffer         y(dtype, { 3, 1, 2, 2 }), yh(dtype, { 1, 2, 2 }), yc(dtype, { 1, 2, 2 });
+    Builder        builder("pitched_lstm_recurrence");
+    builder.AddInput("xw", xw.Shape(), dtype);
+    builder.AddInitializer("r", r.Shape(), dtype);
+    builder.AddInput("h", h.Shape(), dtype);
+    builder.AddOutput("y", y.Shape(), dtype);
+    builder.AddOutput("yh", yh.Shape(), dtype);
+    builder.AddOutput("yc", yc.Shape(), dtype);
+    auto & node =
+        builder.AddNode("lstm_recurrence", "pd_op.lstm_recurrence", { "xw", "r", "", "h" }, { "y", "yh", "yc" });
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(Wire(node, { &xw, &r, nullptr, &h }, { &y, &yh, &yc }, { 1, 2 }));
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 5 - 2) * 0.0625);
+    }
+
+    CompactReference reference;
+    for (int frame = 0; frame < 2; ++frame) {
+        xw.Reset(frame * 3);
+        h.Reset(frame * 5);
+        y.Reset(frame * 7);
+        yh.Reset(frame * 11);
+        yc.Reset(frame * 13);
+        for (int64_t i = 0; i < xw.Count(); ++i) {
+            xw.Set(i, (i % 11 - 5) * 0.125);
+        }
+        for (int64_t i = 0; i < h.Count(); ++i) {
+            h.Set(i, (i - 2) * 0.25);
+        }
+        const auto xw_before = xw.Snapshot(), h_before = h.Snapshot();
+        RunItems(items, Options(), frame == 0);
+        reference.Check(frame, { &y, &yh, &yc });
+        xw.ExpectUnchanged(xw_before);
+        h.ExpectUnchanged(h_before);
     }
 }
 

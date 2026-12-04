@@ -79,7 +79,29 @@ TileCompiler owns its import, normalization and optimization. This also applies
 to nodes left outside CINN regions: the Default graph transformer is not run on
 them after partitioning.
 
-Shared normalization expands DynamicQuantizeLSTM before backend assignment.
+The legacy graph transformer expands DynamicQuantizeLSTM on its compatibility
+path. The Default PIR importer instead lowers LSTM and DynamicQuantizeLSTM into
+independent ops: the input projection `X * W` is an ordinary `pd_op.matmul`
+(with `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` on X and
+`pd_op.dequantize_linear` on encoded W for DynamicQuantizeLSTM), so weight
+preparation follows the matmul pipeline, and `pd_op.lstm_recurrence` only runs
+the recurrence. X is quantized as i8, which is the ONNX u8 encoding with the
+zero point shifted by 128 and the same scale, so the dequantized values are
+identical. The importer declares W and its per-gate scale and zero point
+without the unit direction axis (`[K,4H]` and `[4H]`; the bytes are
+unchanged) when every consumer reads them in those roles, so no squeeze sits
+between the W dequantization and the matmul. For an i8 W that satisfies the
+dynamic matmul QDQ conditions the dequantization then fuses into the matmul,
+which runs as an integer `matmul_mmt4d_constant` on packed i8 W and no FP32
+copy of W exists. A u8 W has no integer path: its dequantization stays in
+constant preparation and the projection is an FP32 matmul. The recurrent
+weight's chain (DQ, squeeze, permute) is constant preparation in both cases:
+when R's scale keeps all 8-bit decoded values in normal FP16 range, R decodes
+directly to FP16 so `pd_op.lstm_recurrence` runs `R * h` with the FP16 MV
+kernel while keeping gate and cell arithmetic in FP32; otherwise R decodes to
+FP32. Only the X-side quantize, the packed matmul (producing FP32 `xw`) and the
+attribute-free `pd_op.lstm_recurrence` remain in Forward.
+
 Nodes explicitly marked `IsFoldConstantCandidate()` retain Default compile-time
 preparation ownership, even if a compiler backend supports their operator type.
 This lets their values materialize before a downstream Default dispatch packs
@@ -180,9 +202,13 @@ the initialization `spe_memcpy` path; tiled or strided windows use
 `spe_memcpy2d` without duplicating full-buffer writes across workers.
 
 An unfused real-valued convolution may still consume constant quantized weights.
-Initializer-fed i8 and i32 dequantization belong to the same preparation DAG
+Initializer-fed i8, u8 and i32 dequantization belong to the same preparation DAG
 as their weight pack or bias consumers when the complete operand closure is
-constant. Public DQ uses f32 scale and a zero point matching integer storage.
+constant. A constant `pd_op.permute_single_axis` joins the same closure, so
+weight layout changes (for example the transposed recurrent weight of
+DynamicQuantizeLSTM) run once at init instead of on every inference. u8 storage
+is a Default-path case: TileCompiler's DQ lowering still accepts only i8 and
+constant i32. Public DQ uses f32 scale and a zero point matching integer storage.
 An explicit DQ `dtype` FLOAT16/FLOAT32 selects its real result independently
 of the f32 scale; Build and InferMeta preserve that choice. For an fp16 result,
 specialization inserts f32 DQ followed by Cast and resets the intermediate DQ

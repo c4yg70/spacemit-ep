@@ -5,6 +5,7 @@
 
 #include "frontend/spacemit_node_capability.h"
 #include "paddle/frontend/grid_sample.h"
+#include "paddle/frontend/lstm.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
 #include "utils/node_helper.h"
@@ -67,7 +68,13 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
                                                                const ::spacemit::framework::SpineGraph & graph) const {
     // A plugin EP is only shown nodes that are not yet assigned, so there is no
     // EProvider-type pre-check here.
-    UNUSED_PARAMETER(graph);
+    // The LSTM family is implemented by the Default backend. Its source contract
+    // checks every dtype itself, and the generic check below would reject a node
+    // that omits Y and keeps only Y_h or Y_c.
+    if (node->OpType() == "LSTM" || node->OpType() == "DynamicQuantizeLSTM") {
+        return ResolveDefaultLstm(*node, graph) ? std::make_pair<bool, int64_t>(true, 10) :
+                                                  std::make_pair<bool, int64_t>(false, 0);
+    }
     if (!IsTypeSupported(node, graph)) {
         return std::make_pair<bool, int64_t>(false, 0);
     }
@@ -120,13 +127,6 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         if (eq_it == attrs.end() || !::spacemit::operators::IsEinsumOuterProductEquation(eq_it->second.s())) {
             return std::make_pair<bool, int64_t>(false, 0);
         }
-    }
-
-    if (node_type == "DynamicQuantizeLSTM" && !::spacemit::operators::IsDynamicQuantizeLstmSupported(node, graph)) {
-        return std::make_pair<bool, int64_t>(false, 0);
-    }
-    if (node_type == "LSTM" && !::spacemit::operators::IsLstmSupported(node, graph)) {
-        return std::make_pair<bool, int64_t>(false, 0);
     }
 
     return std::make_pair<bool, int64_t>(true, std::move(score));
