@@ -817,7 +817,8 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     // Reject malformed plans before generating any allocation or pointer access.
     // Count validation precedes coverage checks so a corrupt count cannot request
     // a huge validation container. Slots are stored only for actual planned views.
-    std::unordered_set<int64_t> allocation_ids{ kConstantPointerTable, kIntermediatePointerTable };
+    std::unordered_set<int64_t> allocation_ids{ kConstantPointerTable, kIntermediatePointerTable,
+                                                kContribOperatorCtxTable, kContribOperatorWorkspace };
     const auto                  validate_allocations = [&](const auto & blocks, int64_t count) {
         PADDLE_ENFORCE_EQ(count >= 0 &&
                                                static_cast<uint64_t>(count) <= std::numeric_limits<int64_t>::max() / sizeof(void *) &&
@@ -1351,8 +1352,15 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     // this entry point fail, so the host never reaches a launch with a half-built
     // context set.
     table_check("contrib_operator_ctx", operator_site_count);
-    for (const auto * site : operator_sites_) {
-        EmitOperatorPrepare(site);
+    if (!operator_sites_.empty()) {
+        // Prepare every whole-operator site to allocate its metadata and record
+        // its aligned per-worker scratch demand, then allocate and bind one
+        // shared per-worker workspace sized to the maximum across all sites.
+        for (const auto * site : operator_sites_) {
+            EmitOperatorPrepare(site);
+        }
+        str_ += "if (const int32_t bind_status = mlir::speir::speoperator::BindContribOperatorWorkspace(runtime, " +
+                std::to_string(kContribOperatorWorkspace) + "ll); bind_status != 0) return bind_status;\n";
     }
     str_ += "return 0; } catch (...) { return -8; } }\n\n";
     str_ += "extern \"C\" int SpineTileCompilerForward_" + hex +

@@ -3,11 +3,12 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
-#include "contrib_ops/attention_impl.h"
+#include "contrib_ops/attention.h"
 
 namespace spacemit::operator_impl {
 namespace {
-namespace whole = mlir::speir::speoperator;
+namespace attention = mlir::speir::speoperator::attention_detail;
+namespace workspace = mlir::speir::speoperator::workspace_detail;
 
 constexpr size_t kOutputPort = 5;
 
@@ -69,15 +70,15 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         }
         SetDescriptor(kOutputPort, output, item.GetOutput(0), descriptors[kOutputPort]);
         workers_ = options.workers;
-        whole::detail::AttentionContext candidate{};
-        const char *                    error =
-            whole::detail::ConfigureAttention(descriptors.data(), input_count_, &descriptors[kOutputPort], 1,
-                                              attributes_.c_str(), swin_, arch_, vector_bits_, &candidate);
+        workspace::Prepared<attention::Context> prepared{};
+        const char *                            error =
+            attention::PreparePlan(descriptors.data(), input_count_, &descriptors[kOutputPort], 1, attributes_.c_str(),
+                                   swin_, arch_, vector_bits_, /*plan_workspace=*/true, &prepared);
         SPINE_EXPECT(!error, "Default Attention metadata preparation failed: {}", error ? error : "");
-        const size_t bytes = whole::detail::AttentionWorkspaceBytes(candidate);
-        SPINE_EXPECT(bytes > 0 && bytes <= size_t(INT64_MAX), "Default Attention workspace overflow");
-        geometry_     = candidate;
-        worker_bytes_ = static_cast<int64_t>(bytes);
+        SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
+                     "Default Attention workspace overflow");
+        geometry_     = prepared.context;
+        worker_bytes_ = static_cast<int64_t>(prepared.worker_bytes);
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -100,10 +101,10 @@ class SpineAttentionDispatch final : public ComputeDispatch {
                 bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[kOutputPort]),
                 "Default Attention input/output must not overlap");
         }
-        whole::detail::ExecuteAttention(
-            geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id, worker_num,
-            context ? context->shared_buffer() : spert::SharedBufferView{},
-            { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) }, swin_);
+        attention::Forward(geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id,
+                           worker_num, context ? context->shared_buffer() : spert::SharedBufferView{},
+                           { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) },
+                           swin_);
     }
 
   private:
@@ -122,7 +123,7 @@ class SpineAttentionDispatch final : public ComputeDispatch {
     const bool                          swin_;
     const std::string                   attributes_;
     std::array<size_t, kOutputPort + 1> ranks_{}, bytes_{};
-    whole::detail::AttentionContext     geometry_{};
+    attention::Context                  geometry_{};
     int64_t                             worker_bytes_{ 0 };
     int64_t                             workers_{ 1 };
 };

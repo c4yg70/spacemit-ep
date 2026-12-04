@@ -45,6 +45,13 @@ void * Allocate(int64_t, int64_t bytes, int64_t) noexcept {
     return std::malloc(bytes);
 }
 
+void * AllocateWithId(int64_t handle, int64_t, int64_t bytes, int64_t) noexcept {
+    auto * holder = reinterpret_cast<std::unique_ptr<void, decltype(&std::free)> *>(handle);
+    void * ptr    = bytes > 0 ? std::malloc(static_cast<size_t>(bytes)) : nullptr;
+    holder->reset(ptr);
+    return ptr;
+}
+
 void Release(int64_t, void * pointer, int64_t) noexcept {
     std::free(pointer);
 }
@@ -71,7 +78,9 @@ class Fixture {
         SpineCompilerRuntimeContext runtime{};
         runtime.abi_version                = kSpineCompilerRuntimeABIVersion;
         runtime.struct_size                = sizeof(runtime);
+        runtime.executor_handle            = reinterpret_cast<int64_t>(&workspace_);
         runtime.num_threads                = workers;
+        runtime.alloc_with_id_fn           = AllocateWithId;
         runtime.alloc_fn                   = Allocate;
         runtime.free_fn                    = Release;
         void * slot                        = nullptr;
@@ -83,6 +92,9 @@ class Fixture {
         site_.reset(slot);
         if (status != 0) {
             throw std::runtime_error("RotaryEmbeddingPrepare rejected benchmark metadata");
+        }
+        if (BindContribOperatorWorkspace(&runtime, 6000) != 0) {
+            throw std::runtime_error("BindContribOperatorWorkspace failed for benchmark");
         }
         for (int operand = 0; operand < 3; ++operand) {
             inputs_[operand].data = data_[operand].data();
@@ -151,6 +163,7 @@ class Fixture {
     std::array<DLTensor, 3>                     inputs_;
     DLTensor                                    output_;
     std::unique_ptr<void, decltype(&std::free)> site_{ nullptr, &std::free };
+    std::unique_ptr<void, decltype(&std::free)> workspace_{ nullptr, &std::free };
 };
 
 struct Timing {

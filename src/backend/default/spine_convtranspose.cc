@@ -23,10 +23,10 @@ class Conv1DTransposePackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv1d_transpose_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -47,10 +47,10 @@ class Conv2DTransposePackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv2d_transpose_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 
@@ -71,10 +71,10 @@ class Conv3DTransposePackWeightItem final : public OperatorItem {
     using OperatorItem::OperatorItem;
 
   protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return CreatePreparationPackDispatch("pd_op.conv3d_transpose_mmt4d_pack_weight");
+    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &          options) override {
+        return CreatePreparationPackDispatch(*this, inputs, output, options);
     }
 };
 }  // namespace

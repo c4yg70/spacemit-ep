@@ -345,9 +345,10 @@ const std::vector<SpineTensorDesc> & SpineRunContext::Outputs() const {
 }
 
 size_t SpineRunContext::ArenaBytes() const {
-    // Only allocation id 1000, the intermediate arena. The pointer tables, the
-    // site table and every site's own context are additional per-context memory
-    // that this number does not cover.
+    // Total bytes managed by alloc_with_id_fn (the intermediate arena, its
+    // pointer table, and any shared whole-operator workspace). Plain-family
+    // allocations (the site table and per-site metadata blocks) are tracked
+    // separately.
     return state_->arena_bytes;
 }
 

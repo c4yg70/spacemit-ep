@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "attention_impl.h"
+#include "contrib_ops/attention.h"
 #include "contrib_ops/tensor_layout.h"
-#include "whole_operator_workspace.h"
+#include "contrib_ops/whole_operator_workspace.h"
 
 #include <algorithm>
 #include <array>
@@ -20,13 +20,12 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/cpu_utils.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spe_kernel_cxx_v2.h"
 #include "spert.hpp"
 
-namespace mlir::speir::speoperator::detail {
+namespace mlir::speir::speoperator::attention_detail {
 
 namespace {
 namespace sk = mlir::speir::spekernel;
@@ -36,9 +35,11 @@ namespace sk = mlir::speir::spekernel;
     std::abort();
 }
 
-using Attributes = AttentionAttributes;
-using Kernels    = AttentionKernels;
-using Scratch    = AttentionWorkspace;
+struct Scratch {
+    size_t  k{}, v{}, kv{}, q{}, a{}, scores{}, p{}, softmax{}, pad{}, bytes{};
+    int64_t rows{};
+    bool    overflow{};
+};
 
 const char * Parse(const char * text, Attributes * out) {
     if (!text) {
@@ -165,15 +166,13 @@ const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_b
     return registry.emplace(key, std::move(kernels)).first->second;
 }
 
-static_assert(std::is_trivially_copyable_v<AttentionContext>);
-constexpr uint64_t kVersion = 5;
+static_assert(std::is_trivially_copyable_v<Context>);
 
 const char * Validate(const DLTensor *   inputs,
                       int64_t            input_size,
                       const DLTensor *   outputs,
                       int64_t            output_size,
                       const Attributes & attributes,
-                      bool               live,
                       bool               swin,
                       int64_t (&pitches)[4][4],
                       int64_t (&mask_pitches)[2][4]) {
@@ -190,7 +189,7 @@ const char * Validate(const DLTensor *   inputs,
     }
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
-        if (value.ndim != rank || value.dtype != dtype || bool(value.data) != live ||
+        if (value.ndim != rank || value.dtype != dtype || value.data ||
             !tensor_detail::ReadByteStrides(value, pitches[i], i == 3)) {
             return "invalid descriptor or byte span";
         }
@@ -204,8 +203,7 @@ const char * Validate(const DLTensor *   inputs,
     }
     for (int64_t i = 3; i < input_size; ++i) {
         const auto & mask = inputs[i];
-        if (mask.dtype != dtype || bool(mask.data) != live ||
-            !tensor_detail::ReadByteStrides(mask, mask_pitches[i - 3])) {
+        if (mask.dtype != dtype || mask.data || !tensor_detail::ReadByteStrides(mask, mask_pitches[i - 3])) {
             return "invalid mask descriptor or byte span";
         }
         const int64_t score_shape[]{ inputs[0].shape[0], attributes.heads, inputs[0].shape[2], inputs[0].shape[2] };
@@ -222,7 +220,7 @@ const char * Validate(const DLTensor *   inputs,
     return nullptr;
 }
 
-int64_t Offset(const AttentionContext & c, int operand, int64_t b, int64_t h, int64_t s, int64_t d) {
+int64_t Offset(const Context & c, int operand, int64_t b, int64_t h, int64_t s, int64_t d) {
     const auto * stride = c.strides_bytes[operand];
     const auto   depth  = operand < 2 ? c.qk_dimension : c.value_dimension;
     return c.rank == 3 ? b * stride[0] + s * stride[1] + (h * depth + d) * stride[2] :
@@ -242,7 +240,7 @@ template <typename T> void Store(const DLTensor & value, int64_t offset, float r
 
 // Each Add stores a same-dtype score before the next arithmetic stage.
 template <typename T>
-T ApplyMasks(const AttentionContext & c, const DLTensor * inputs, T score, int64_t b, int64_t h, int64_t q, int64_t k) {
+T ApplyMasks(const Context & c, const DLTensor * inputs, T score, int64_t b, int64_t h, int64_t q, int64_t k) {
     const int64_t point[]{ b, h, q, k };
     for (int64_t mask = 0; mask < c.mask_count; ++mask) {
         int64_t offset = 0;
@@ -255,7 +253,7 @@ T ApplyMasks(const AttentionContext & c, const DLTensor * inputs, T score, int64
 }
 
 template <typename T>
-float Score(const AttentionContext & c, const DLTensor * inputs, int64_t b, int64_t h, int64_t q, int64_t k) {
+float Score(const Context & c, const DLTensor * inputs, int64_t b, int64_t h, int64_t q, int64_t k) {
     const float qs = static_cast<T>(c.attributes.q_scale), ks = static_cast<T>(c.attributes.k_scale);
     const float ss  = static_cast<T>(c.attributes.qk_scale);
     float       sum = 0;
@@ -270,7 +268,7 @@ float Score(const AttentionContext & c, const DLTensor * inputs, int64_t b, int6
 // No allocation is needed even if a worker has no shared memory. A row-sized
 // buffer avoids repeated dot products when it is available.
 template <typename T>
-void Reference(const AttentionContext &        c,
+void Reference(const Context &                 c,
                const DLTensor *                inputs,
                const DLTensor &                output,
                int64_t                         begin,
@@ -329,7 +327,7 @@ bool AddRegion(size_t capacity, size_t * cursor, size_t * offset, std::initializ
         }
         bytes *= factor;
     }
-    constexpr size_t alignment = SPINE_CACHE_LINE;
+    constexpr size_t alignment = workspace_detail::kAlignment;
     const size_t     padding   = (alignment - *cursor % alignment) % alignment;
     if (padding > capacity - *cursor) {
         return false;
@@ -343,7 +341,7 @@ bool AddRegion(size_t capacity, size_t * cursor, size_t * offset, std::initializ
     return true;
 }
 
-template <typename T> Scratch Plan(const AttentionContext & c, int64_t row_limit, size_t capacity) {
+template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t capacity) {
     Scratch      plan;
     const auto & k = *c.kernels;
     if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale || row_limit <= 0) {
@@ -396,13 +394,13 @@ template <typename T> Scratch Plan(const AttentionContext & c, int64_t row_limit
 }
 
 template <typename T>
-void AddScoreMasks(const AttentionContext & c,
-                   const DLTensor *         inputs,
-                   T *                      scores,
-                   int64_t                  b,
-                   int64_t                  h,
-                   int64_t                  q,
-                   int64_t                  rows) {
+void AddScoreMasks(const Context &  c,
+                   const DLTensor * inputs,
+                   T *              scores,
+                   int64_t          b,
+                   int64_t          h,
+                   int64_t          q,
+                   int64_t          rows) {
     constexpr int64_t element = sizeof(T);
     // Store each Add in the score dtype before applying the next mask.
     for (int64_t i = 0; i < c.mask_count; ++i) {
@@ -429,7 +427,7 @@ void AddScoreMasks(const AttentionContext & c,
 }
 
 template <typename T>
-void Packed(const AttentionContext &        c,
+void Packed(const Context &                 c,
             const DLTensor *                inputs,
             const DLTensor &                output,
             int64_t                         begin,
@@ -522,32 +520,29 @@ void Packed(const AttentionContext &        c,
         task += rows;
     }
 }
-}  // namespace
 
-const char * ConfigureAttention(const DLTensor *   inputs,
-                                int64_t            input_size,
-                                const DLTensor *   outputs,
-                                int64_t            output_size,
-                                const char *       attributes,
-                                bool               swin,
-                                uint64_t           arch,
-                                int64_t            vector_bits,
-                                AttentionContext * result) {
+const char * ConfigureAttention(const DLTensor * inputs,
+                                int64_t          input_size,
+                                const DLTensor * outputs,
+                                int64_t          output_size,
+                                const char *     attributes,
+                                bool             swin,
+                                uint64_t         arch,
+                                int64_t          vector_bits,
+                                Context *        result) {
     if (!result || vector_bits <= 0) {
         return "invalid target or context";
     }
-    AttentionContext c{};
-    Attributes       parsed{};
-    const char *     error = Parse(attributes, &parsed);
+    Context      c{};
+    Attributes   parsed{};
+    const char * error = Parse(attributes, &parsed);
     if (!error) {
-        error = Validate(inputs, input_size, outputs, output_size, parsed, false, swin, c.strides_bytes,
-                         c.mask_strides_bytes);
+        error = Validate(inputs, input_size, outputs, output_size, parsed, swin, c.strides_bytes, c.mask_strides_bytes);
     }
     if (error) {
         return error;
     }
     const auto & kernels = ResolveKernels(inputs[0].dtype, arch, vector_bits);
-    c.version            = kVersion;
     c.attributes         = parsed;
     c.rank               = inputs[0].ndim;
     c.dtype              = inputs[0].dtype;
@@ -574,13 +569,13 @@ const char * ConfigureAttention(const DLTensor *   inputs,
     return nullptr;
 }
 
-AttentionWorkspace PlanAttention(const AttentionContext & c, int64_t row_limit, size_t budget) {
+Scratch PlanAttention(const Context & c, int64_t row_limit, size_t budget = 0) {
     const size_t capacity = budget ? std::min(budget, workspace_detail::kLimit) : workspace_detail::kLimit;
     return c.dtype == ::spacemit::core::dtype::kFloat16 ? Plan<_Float16>(c, row_limit, capacity) :
                                                           Plan<float>(c, row_limit, capacity);
 }
 
-size_t AttentionWorkspaceBytes(const AttentionContext & c) {
+size_t AttentionWorkspaceBytes(const Context & c) {
     const auto plan = PlanAttention(c, std::min(c.sequence, c.kernels->mb));
     if (plan.overflow) {
         return 0;
@@ -591,70 +586,93 @@ size_t AttentionWorkspaceBytes(const AttentionContext & c) {
         plan.rows ? plan.bytes : size_t(c.sequence) * (c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4);
     return workspace_detail::Align(bytes, &result) ? result : 0;
 }
+}  // namespace
 
-int32_t PrepareAttention(SpineCompilerRuntimeContext * runtime,
-                         int64_t                       site,
-                         const DLTensor *              inputs,
-                         int64_t                       input_size,
-                         const DLTensor *              outputs,
-                         int64_t                       output_size,
-                         const char *                  attributes,
-                         bool                          swin) {
-    if (!runtime) {
+const char * PreparePlan(const DLTensor *                      inputs,
+                         int64_t                               input_size,
+                         const DLTensor *                      outputs,
+                         int64_t                               output_size,
+                         const char *                          attributes,
+                         bool                                  swin,
+                         uint64_t                              arch,
+                         int64_t                               vector_bits,
+                         bool                                  plan_workspace,
+                         workspace_detail::Prepared<Context> * result) {
+    if (!result) {
+        return "invalid prepared result";
+    }
+    Context context{};
+    if (const char * error = ConfigureAttention(inputs, input_size, outputs, output_size, attributes, swin, arch,
+                                                vector_bits, &context)) {
+        return error;
+    }
+    const size_t bytes = plan_workspace ? AttentionWorkspaceBytes(context) : 0;
+    if (plan_workspace && !bytes) {
+        return "attention workspace overflow";
+    }
+    result->context      = context;
+    result->worker_bytes = bytes;
+    return nullptr;
+}
+
+int32_t Prepare(SpineCompilerRuntimeContext * runtime,
+                int64_t                       site,
+                const DLTensor *              inputs,
+                int64_t                       input_size,
+                const DLTensor *              outputs,
+                int64_t                       output_size,
+                const char *                  attributes,
+                bool                          swin) {
+    if (!workspace_detail::ValidSiteSlot(runtime, site)) {
         return -1;
     }
-    const auto       backend = spert::backend_info();
-    SpineArchInfoDef arch{};
-    SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(backend.core_arch_id));
-    AttentionContext context{};
-    if (const char * error = ConfigureAttention(inputs, input_size, outputs, output_size, attributes, swin, arch.value,
-                                                backend.vlen * 8, &context)) {
+    workspace_detail::Prepared<Context> prepared{};
+    if (const char * error = PreparePlan(inputs, input_size, outputs, output_size, attributes, swin,
+                                         workspace_detail::DefaultBackendArch(), spert::backend_info().vlen * 8,
+                                         runtime->num_threads != 0, &prepared)) {
         std::fprintf(stderr, "AttentionPrepare: %s\n", error);
         return -1;
     }
-    const size_t bytes = runtime->num_threads ? AttentionWorkspaceBytes(context) : 0;
-    if (runtime->num_threads && !bytes) {
-        return -1;
-    }
-    return workspace_detail::Prepare(runtime, site, context, bytes);
+    return workspace_detail::Prepare(runtime, site, prepared.context, prepared.worker_bytes);
 }
 
-void ExecuteAttention(const AttentionContext & c,
-                      const DLTensor *         inputs,
-                      int64_t                  input_size,
-                      const DLTensor *         outputs,
-                      int64_t                  output_size,
-                      int64_t                  id,
-                      int64_t                  workers,
-                      spert::SharedBufferView  shared,
-                      spert::SharedBufferView  external,
-                      bool                     swin) {
-    if (c.version != kVersion || !c.kernels || c.mask_count != input_size - 3) {
+void Forward(const Context &         c,
+             const DLTensor *        inputs,
+             int64_t                 input_size,
+             const DLTensor *        outputs,
+             int64_t                 output_size,
+             int64_t                 id,
+             int64_t                 workers,
+             spert::SharedBufferView shared,
+             spert::SharedBufferView external,
+             bool                    swin) {
+    if (!c.kernels || (swin ? c.mask_count != 2 : (c.mask_count != 0 && c.mask_count != 1))) {
         Fail("invalid prepared context");
     }
-    int64_t pitches[4][4]{}, mask_pitches[2][4]{};
-    if (const char * error =
-            Validate(inputs, input_size, outputs, output_size, c.attributes, true, swin, pitches, mask_pitches)) {
-        Fail(error);
+    if (!inputs || !outputs || input_size != 3 + c.mask_count || output_size != 1) {
+        Fail("Attention requires 3/4 inputs; SwinAttention requires 5 inputs; each requires one output");
     }
+    // Prepare already verified shape relationships, mask broadcast and output
+    // non-overlap. Forward checks only live bases, pointer bounds and exact
+    // metadata equality against the prepared snapshot.
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
-        if (value.ndim != c.rank || value.dtype != c.dtype ||
+        int64_t      pitches[4]{};
+        if (!value.data || value.ndim != c.rank || value.dtype != c.dtype ||
+            !tensor_detail::ReadByteStrides(value, pitches) ||
             !std::equal(value.shape, value.shape + c.rank, c.shapes[i]) ||
-            !std::equal(pitches[i], pitches[i] + c.rank, c.strides_bytes[i])) {
+            !std::equal(pitches, pitches + c.rank, c.strides_bytes[i])) {
             Fail("live metadata differs from Prepare");
         }
     }
     for (int64_t mask = 0; mask < c.mask_count; ++mask) {
         const auto & value = inputs[3 + mask];
-        if (value.ndim != c.mask_ranks[mask]) {
-            Fail("live mask rank differs from Prepare");
-        }
-        for (int64_t axis = 0; axis < value.ndim; ++axis) {
-            if (value.shape[axis] != c.mask_shapes[mask][axis] ||
-                mask_pitches[mask][axis] != c.mask_strides_bytes[mask][axis]) {
-                Fail("live mask metadata differs from Prepare");
-            }
+        int64_t      pitches[4]{};
+        if (!value.data || value.ndim != c.mask_ranks[mask] || value.dtype != c.dtype ||
+            !tensor_detail::ReadByteStrides(value, pitches) ||
+            !std::equal(value.shape, value.shape + value.ndim, c.mask_shapes[mask]) ||
+            !std::equal(pitches, pitches + value.ndim, c.mask_strides_bytes[mask])) {
+            Fail("live mask metadata differs from Prepare");
         }
     }
     if (workers <= 0 || id < 0 || id >= workers) {
@@ -662,18 +680,16 @@ void ExecuteAttention(const AttentionContext & c,
     }
     // Consecutive output rows keep K/V packing local to a head. Workers sharing
     // a head duplicate its pack, but never synchronize or share temporary storage.
-    const int64_t total    = c.batch * c.attributes.heads * c.sequence;
-    const int64_t quotient = total / workers, remainder = total % workers;
-    const int64_t begin = id * quotient + std::min(id, remainder), end = begin + quotient + (id < remainder);
-    bool          aligned = true;
-    const int64_t element = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
+    const auto [begin, end] = workspace_detail::PartitionWork(c.batch * c.attributes.heads * c.sequence, id, workers);
+    bool          aligned   = true;
+    const int64_t element   = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
         aligned &= reinterpret_cast<uintptr_t>(value.data) % element == 0;
     }
     Scratch    plan{};
     const auto packed_view = [&](spert::SharedBufferView view, int64_t rows) {
-        return aligned && view.data && reinterpret_cast<uintptr_t>(view.data) % SPINE_CACHE_LINE == 0 ?
+        return aligned && view.data && workspace_detail::AlignPadding(reinterpret_cast<uintptr_t>(view.data)) == 0 ?
                    PlanAttention(c, rows, view.size) :
                    Scratch{};
     };
@@ -705,24 +721,19 @@ void ExecuteAttention(const AttentionContext & c,
     }
 }
 
-void ForwardAttention(spert::Context * worker,
-                      void *           operator_ctx,
-                      const DLTensor * inputs,
-                      int64_t          input_size,
-                      const DLTensor * outputs,
-                      int64_t          output_size,
-                      bool             swin) {
-    if (!worker || !operator_ctx || worker->grid_dim(1) != 1 || worker->grid_dim(2) != 1) {
-        Fail("a prepared context and one-dimensional worker grid are required");
+void Forward(spert::Context * worker,
+             void *           operator_ctx,
+             const DLTensor * inputs,
+             int64_t          input_size,
+             const DLTensor * outputs,
+             int64_t          output_size,
+             bool             swin) {
+    const workspace_detail::Site<Context> * site = nullptr;
+    int64_t                                 id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(worker, operator_ctx, &site, &id, &workers)) {
+        Fail(error);
     }
-    const auto & site    = *static_cast<const workspace_detail::Site<AttentionContext> *>(operator_ctx);
-    const auto   workers = worker->grid_dim(0), id = worker->program_id(0);
-    // workers and id are unsigned, so `workers <= 0` and `id < 0` were always
-    // false. Drop them; `id >= workers` is the check that actually holds.
-    if (id >= workers || (site.workers && uint64_t(workers) > site.workers)) {
-        Fail("worker grid exceeds prepared capacity");
-    }
-    ExecuteAttention(site.context, inputs, input_size, outputs, output_size, id, workers, worker->shared_buffer(),
-                     workspace_detail::Worker(site, id), swin);
+    Forward(site->context, inputs, input_size, outputs, output_size, id, workers, worker->shared_buffer(),
+            workspace_detail::Worker(*site, id), swin);
 }
-}  // namespace mlir::speir::speoperator::detail
+}  // namespace mlir::speir::speoperator::attention_detail

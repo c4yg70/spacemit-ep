@@ -495,6 +495,7 @@ ABI 戳放在 Forward 源里而不是共享头里：它必须在 loader 打开�
 | Constant 指针表 | `kConstantPointerTable = 3000` | `constant_count * sizeof(void*)` |
 | Intermediate 指针表 | `kIntermediatePointerTable = 4000` | `intermediate_count * sizeof(void*)` |
 | Whole-operator 槽位表 | `kContribOperatorCtxTable = 5000` | `contrib_operator_ctx_count * sizeof(void*)` |
+| Whole-operator 公共工作区 | `kContribOperatorWorkspace = 6000` | `grid_size * max(site.worker_bytes) + 63`（仅当存在非零外部工作区需求） |
 
 ID 在每个 region executor 内独立，互不推导。codegen 验证 arena 与指针表 ID 全局唯一、
 每张表 `[0, count)` 的绑定完整且唯一、视图偏移合法，并拒绝无视图或非正容量的 arena。
@@ -508,7 +509,10 @@ count 非负，表大小同时受 `INT64_MAX` 和目标 `SIZE_MAX` 限制；目�
 - ForwardPrepare 失效 intermediate 表，验证 constant 表与槽位表，分配或复用 forward
   指针表及 arena；每次都重新绑定全部视图，成功后才发布 intermediate 指针和 count。
   随后按站点序号调用每个 whole operator 的 Prepare（宿主线程、早于任何 launch），
-  任一返回非 0 即整体失败并返回 `-3`。
+  每个站点只分配自身元数据块并记录对齐后的单 worker 外部工作区需求，任一返回非 0 即整体失败并返回 `-3`。
+  全部站点成功后调用通用基建入口
+  `mlir::speir::speoperator::BindContribOperatorWorkspace(runtime, kContribOperatorWorkspace)`，
+  按全部站点的最大单 worker 需求一次性通过 `alloc_with_id_fn` 分配并绑定共享外部工作区（需求全为 0 时不分配）。
 - Forward 校验 ABI、执行参数和三表 count/空指针条件，逐站点校验槽位非空并把槽位读进
   局部量。lambda 只捕获两张表地址、槽位局部量和输入输出参数；不复制整表，也不提前
   展开每个 tensor 指针。

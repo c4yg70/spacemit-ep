@@ -243,14 +243,22 @@ block from `alloc_fn` is tracked in its own ledger and released by whoever owns
 it. Merging them would lose the generation-reuse semantics of one and the
 owner-releases discipline of the other.
 
-A whole-operator site is one raw block, including any aligned worker scratch.
-Serialized Prepare may grow it transactionally: validate and configure a local
-candidate, allocate a replacement, publish the slot, then release the old block
-through the matching plain hook. Failure preserves the old slot and metadata.
-The plain ledger removes successfully released blocks, so teardown releases only
-the final published site block. Forward never allocates or frees. Positive
-`num_threads` is prepared worker capacity for Attention and Rotary; zero retains
-the legacy TCM/reference path without an owned external worker pool.
+A whole-operator site is one raw metadata block (owned via `alloc_fn`), and
+generated `ForwardPrepare` entry points prepare every site and then call
+`BindContribOperatorWorkspace(runtime, 6000)` once. That generic infrastructure
+computes the maximum per-worker external scratch demand across all contrib sites
+(Attention, SwinAttention, RotaryEmbedding, and any future contrib operator) and
+allocates at most one shared id-keyed block (`kContribOperatorWorkspace = 6000`)
+through `alloc_with_id_fn`, binding every site to a uniform per-worker stride so
+workers remain disjoint across groups while reusing one pool per context.
+Serialized Prepare validates and configures a local candidate before publishing
+the slot, reusing the existing metadata block when already large enough; failure
+preserves the old slot and metadata. The plain ledger
+removes successfully released blocks, so teardown releases only the final
+published site block, while the managed ledger releases the shared workspace.
+Forward never allocates or frees. Positive `num_threads` is prepared worker
+capacity for Attention, Rotary, and other workspace-using contrib ops; zero
+retains the legacy TCM/reference path without an owned external worker pool.
 
 Teardown is reached even when construction fails part-way: the run context's
 state is owned before the first allocation happens, so a failing
