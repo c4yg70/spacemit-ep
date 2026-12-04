@@ -304,6 +304,8 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
     if (name == "pd_op.lstm_recurrence") {
+        SPINE_EXPECT(op->num_operands() >= 2 && op->operand_source(0) && op->operand_source(1) && op->num_results() == 3,
+                     "pd_op.lstm_recurrence requires xw, r and three results");
         const auto xw = GetShape(ctx, op->operand_source(0));
         const auto r = GetShape(ctx, op->operand_source(1));
         SPINE_EXPECT(xw.size() == 3 && r.size() == 2, "pd_op.lstm_recurrence requires rank-3 xw and rank-2 r");
@@ -312,6 +314,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                 const auto state = GetShape(ctx, op->operand_source(slot));
                 SPINE_EXPECT(state.size() == 3, "pd_op.lstm_recurrence requires rank-3 initial states");
                 ctx->AddEqualCstr(xw[1], state[1]);
+                ctx->AddEqualCstr(r[1], state[2]);
             }
         }
         SetShape(ctx, op->result(0), {xw[0], C(1), xw[1], r[1]});

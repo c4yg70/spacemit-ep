@@ -19,6 +19,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>

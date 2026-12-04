@@ -11,7 +11,11 @@
 #include "spacemit_ep_core.h"
 #include "spine_arch_info.h"
 #include "spine_graph_test_builder.h"
+#include <algorithm>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <memory>
+#include <vector>
 
 namespace spacemit::test::internal_layout {
 namespace {

@@ -216,7 +216,6 @@ TEST(DefaultLstm, DynamicQuantizeDecodesRecurrentWeightAsFp16WhenItFits) {
         h              = static_cast<double>(static_cast<_Float16>(o * std::tanh(c)));
     }
     ExpectTensorNear(outputs.at("Yh"), kF32, { 1, 1, 1 }, { h }, 5e-5, 0);
-
 }
 
 // H > 1 forces the gate-column split, which copies a subset of R rows per worker.
@@ -238,7 +237,8 @@ TEST(DefaultLstm, Fp16RecurrentWeightMatchesAcrossGateSplit) {
         builder.AddOutput("Yh", { 1, 1, kHidden }, kF16);
         builder.AddOutput("Yc", { 1, 1, kHidden }, kF16);
         AddInitializer(builder, initializers, "W", kF16, { 1, 4 * kHidden, kInput }, pattern(4 * kHidden * kInput, 1));
-        AddInitializer(builder, initializers, "R", kF16, { 1, 4 * kHidden, kHidden }, pattern(4 * kHidden * kHidden, 2));
+        AddInitializer(builder, initializers, "R", kF16, { 1, 4 * kHidden, kHidden },
+                       pattern(4 * kHidden * kHidden, 2));
         AddInitializer(builder, initializers, "B", kF16, { 1, 8 * kHidden }, pattern(8 * kHidden, 3));
         auto & node = builder.AddNode("lstm", "LSTM", { "X", "W", "R", "B" }, { "", "Yh", "Yc" });
         node.AddAttribute("hidden_size", static_cast<int>(kHidden));
@@ -247,8 +247,11 @@ TEST(DefaultLstm, Fp16RecurrentWeightMatchesAcrossGateSplit) {
         for (size_t i = 0; i < x.size(); ++i) {
             x[i] = 0.05 * static_cast<double>(i) - 0.1;
         }
-        return RunGraph(builder.Build(), { { "X", MakeTensor(kF16, { kSteps, 1, kInput }, x) } }, initializers, workers,
-                        "lstm_recurrence");
+        return RunGraph(builder.Build(),
+                        {
+                            { "X", MakeTensor(kF16, { kSteps, 1, kInput }, x) }
+        },
+                        initializers, workers, "lstm_recurrence");
     };
     const auto single = run(1);
     const auto split  = run(4);
