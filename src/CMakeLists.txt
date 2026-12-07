@@ -52,25 +52,7 @@ target_link_libraries(
           ${SPINE_RUNTIME_TARGET}
           ${CMAKE_DL_LIBS}
           ${MIMALLOC_LIB})
-if(SPACEMIT_BUILD_OHOS)
-  # Bind the EP's own references to its own definitions.
-  #
-  # libc++ is linked statically into the EP, so the EP carries its own copy of
-  # std::locale::use_facet, std::ios_base::Init, __stdinbuf::imbue and friends.
-  # libspert carries another copy of the same symbols. When a host dlopen()s
-  # libspert first (llama.cpp 0.1.9 links libspert from libggml-cpu.so) that
-  # copy lands earlier in the global lookup scope, so the EP's *internal*
-  # references are interposed by libspert's libc++: the EP's static
-  # ios_base::Init hands its own std::locale to libspert's use_facet, whose
-  # facet ids belong to a different libc++ instance -> __throw_bad_cast -> abort
-  # while loading the model. Without libspert in the process (e.g. the ROM
-  # llama-server) the references resolve to the EP's own copy and nothing goes
-  # wrong, which is why this only shows up with the newer llama.cpp.
-  # -Bsymbolic-functions keeps function references bound to the definitions
-  # inside the EP, so its libc++ stays self-consistent no matter what is already
-  # loaded.
-  target_link_options(${TARGET_NAME} PRIVATE "LINKER:-Bsymbolic-functions")
-endif()
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 # MLIR registries live in the final EP DSO only. Concrete executors are
 # referenced by the factory; no composite-operator registration is needed.

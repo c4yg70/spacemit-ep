@@ -141,6 +141,31 @@ function(spine_add_static_library target_name)
   spine_configure_target(${target_name})
 endfunction()
 
+function(spine_apply_ohos_shared_link_options target_name)
+  if(NOT SPACEMIT_BUILD_OHOS)
+    return()
+  endif()
+  # OpenHarmony (musl) DSO safety:
+  #
+  # -Bsymbolic-functions binds each DSO's internal function references to its
+  # own definitions. On OHOS, libc++ and libc++abi are linked statically into
+  # each shared library; without this flag, a later-loaded DSO's internal libc++
+  # calls (such as std::locale::use_facet, std::ios_base::Init, or
+  # __cxa_thread_atexit) get interposed by an earlier DSO's copy of libc++ (e.g.
+  # libspert or the EP), causing ABI mismatches or aborts.
+  #
+  # -z,nodelete (DF_1_NODELETE) prevents OpenHarmony musl's do_dlclose() from
+  # unmapping the DSO when a host (such as ONNX Runtime) calls dlclose(). Unlike
+  # glibc, OHOS musl's atexit() registers with dso=NULL so
+  # __cxa_finalize(&__dso_handle) does not remove atexit() callbacks (such as
+  # mimalloc's mi_process_done and spine-runtime's shutdown), and
+  # pthread_key_create() destructors (mimalloc and static libc++/libc++abi) do
+  # not pin the DSO either. Unmapping the DSO leaves those callbacks pointing
+  # into unmapped .text, crashing at thread or process exit.
+  target_link_options(${target_name} PRIVATE "LINKER:-Bsymbolic-functions"
+                      "LINKER:-z,nodelete")
+endfunction()
+
 function(spine_add_shared_library target_name)
   add_library(${target_name} SHARED ${ARGN})
   spine_configure_target(${target_name})
