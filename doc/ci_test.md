@@ -260,13 +260,13 @@ commit SHA。web pipeline 将运行 `release-riscv64-linux`、`release-riscv64-o
 `release-x86_64-linux` 同时配置 `RISCV_ROOT_PATH` 与 `RISCV_OHOS_ROOT_PATH`，在包内一并
 产出 `x86_64`、`riscv64` 与 `riscv64_ohos` 三套 `ccpkg`。常规构建和模型测试任务不参与该发布流程。
 
-需要上传 Nexus 时，在 Run pipeline 页面开启 `UPLOAD_EP_NEXUS=1`（或 `true`），并通过 CI secret 提供 `NEXUS_USER`（格式为 `username:password`）。
+需要上传 Nexus 时，通过 CI secret 或 Run pipeline 变量提供非空的 `NEXUS_USER`（格式为 `username:password`）。
 三个发布任务会将本次生成的 `.tar.gz` 和对应 `.tar.gz.sha256` 分别上传到
 `https://nexus.bianbu.xyz/repository/ai/spacemit-ep/`，保留原文件名；包名中分别含
 `riscv64`、`riscv64.ohos`、`x86_64` 以区分平台。
 
-未开启 `UPLOAD_EP_NEXUS` 时跳过上传；CI artifacts 仅保留 `build.log`（保留 7 天），不再保留发布压缩包。
-开启上传后，缺失 `NEXUS_USER`、缺失压缩包或校验文件、网络请求失败、HTTP 状态不是 200/201 都会使发布任务失败。
+未设置或留空 `NEXUS_USER` 时跳过上传；CI artifacts 仅保留 `build.log`（保留 7 天），不再保留发布压缩包。
+提供 `NEXUS_USER` 后，缺失压缩包或校验文件、网络请求失败、HTTP 状态不是 200/201 都会使发布任务失败。
 
 常见问题可先按以下顺序定位：零匹配检查完整用例键和过滤条件；精度预检失败检查
 模型摘要、数据目录和 `config.txt`；ERROR 查看设备/进程日志；FAIL/WARN 展开原始比较日志。
