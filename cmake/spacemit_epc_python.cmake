@@ -31,6 +31,6 @@ add_custom_target(
   VERBATIM)
 install(
   DIRECTORY "${EPC_PYTHON_DIR}/dist/"
-  DESTINATION "${CMAKE_INSTALL_PREFIX}/python"
+  DESTINATION python
   FILES_MATCHING
   PATTERN "spacemit_epc*.whl")

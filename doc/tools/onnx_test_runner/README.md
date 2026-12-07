@@ -2,7 +2,7 @@
 
 基于 ONNX Runtime **公共 C++ API** 的精简精度测试工具，仅支持 CPU 和标准 plugin EP。
 不编译、包含或链接 ONNX Runtime 的内部源码；TensorProto 解析使用独立的 ONNX/protobuf。
-当前匹配本项目的 ONNX Runtime 1.31.1 SDK。
+最低支持 ONNX Runtime 1.31.1 SDK（默认使用项目配置的预编译 SDK）。
 
 ## 构建
 

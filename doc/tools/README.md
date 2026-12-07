@@ -8,7 +8,7 @@ CLI, dataset and exit-status contracts. Model measurements are recorded in
 
 `epc_cli` compiles a static ONNX model into a schema-version-1 EPC bundle. Build target: `epc_cli`;
 build-tree executable: `<build-dir>/tools/epc_cli/epc_cli`; installed executable:
-`<install-prefix>/bin/epc_cli`. Enable `SPACEMIT_EP_BUILD_TOOLS`; CINN, EP and EPC runtime are always built.
+`<install-prefix>/tools/epc_aot/epc_cli`. Enable `SPACEMIT_EP_BUILD_TOOLS`; CINN, EP and EPC runtime are always built.
 
 ```bash
 epc_cli --model "$MODEL" --output "$BUNDLE" --threads 4 --target spacemit-k3 \

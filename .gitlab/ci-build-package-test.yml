@@ -72,13 +72,14 @@ mr-build-riscv64-ohos:
   variables:
     BUILD_PLATFORM: riscv64.ohos
     BUILD_ARCH_DIR: rv64-ohos
-    RISCV_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
+    RISCV_OHOS_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
 
 mr-build-x86_64:
   extends: .mr_build_base
   variables:
     BUILD_PLATFORM: x86_64
     BUILD_ARCH_DIR: x86_64
+    RISCV_OHOS_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
 
 build-riscv64:
   extends: .x86-host-ci-env
@@ -295,9 +296,14 @@ release-riscv64-linux:
         tail -n 200 build.log
         exit 1
       fi
-    - &upload_ort_nexus |
-      if [ -n "${NEXUS_USER:-}" ]; then
-        NEXUS_BASE="https://nexus.bianbu.xyz/repository/ai/onnxruntime"
+    - &upload_ep_nexus |
+      UPLOAD_FLAG="${UPLOAD_EP_NEXUS:-${upload_ep_nexus:-}}"
+      if [ "${UPLOAD_FLAG}" = "1" ] || [ "${UPLOAD_FLAG}" = "true" ]; then
+        if [ -z "${NEXUS_USER:-}" ]; then
+          echo "ERROR: UPLOAD_EP_NEXUS is enabled, but NEXUS_USER is not set"
+          exit 1
+        fi
+        NEXUS_BASE="https://nexus.bianbu.xyz/repository/ai/spacemit-ep"
         for archive in release/*.tar.gz; do
           if [ ! -f "$archive" ] || [ ! -f "${archive}.sha256" ]; then
             echo "ERROR: Release archive or checksum is missing: $archive"
@@ -316,15 +322,13 @@ release-riscv64-linux:
           done
         done
       else
-        echo "NEXUS_USER not set, skipping Nexus upload"
+        echo "UPLOAD_EP_NEXUS not enabled, skipping Nexus upload"
       fi
   artifacts:
     when: always
     expire_in: 7 days
     paths:
       - build.log
-      - release/spacemit-ort.riscv64.*.tar.gz
-      - release/spacemit-ort.riscv64.*.tar.gz.sha256
 
 release-riscv64-ohos:
   extends: .x86-host-ci-env
@@ -337,7 +341,7 @@ release-riscv64-ohos:
     GIT_STRATEGY: fetch
     GIT_SUBMODULE_STRATEGY: none
     BUILD_TYPE: Release
-    RISCV_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
+    RISCV_OHOS_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
     CMAKE_TLS_VERIFY: 0
   script:
     - set -euo pipefail
@@ -363,11 +367,61 @@ release-riscv64-ohos:
         tail -n 200 build.log
         exit 1
       fi
-    - *upload_ort_nexus
+    - *upload_ep_nexus
   artifacts:
     when: always
     expire_in: 7 days
     paths:
       - build.log
-      - release/spacemit-ort.riscv64.ohos.*.tar.gz
-      - release/spacemit-ort.riscv64.ohos.*.tar.gz.sha256
+
+release-x86_64-linux:
+  extends: .x86-host-ci-env
+  stage: build
+  rules: *release_riscv64_rules
+  needs: []
+  tags:
+    - 92_13_host
+  variables:
+    GIT_STRATEGY: fetch
+    GIT_SUBMODULE_STRATEGY: none
+    BUILD_TYPE: Release
+    RISCV_ROOT_PATH: "$DEFAULT_RISCV_ROOT_PATH"
+    RISCV_OHOS_ROOT_PATH: "/home/share/nfs_share/ci-node-compiler-env/spacemit-toolchain-linux-musl-x86_64-oh-20260630"
+    CMAKE_TLS_VERIFY: 0
+  script:
+    - set -euo pipefail
+    - git fetch --all --tags
+    - git checkout "$BUILD_COMMIT"
+    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
+    - git submodule sync --recursive thirdparty/spine-runtime
+    - git submodule update --init --recursive thirdparty/spine-runtime
+    - rm -rf release
+    - |
+      if ! bash scripts/release-build-spacemit-ort.sh x86_64 Release >build.log 2>&1; then
+        echo "===== last 200 lines of build.log ====="
+        tail -n 200 build.log
+        exit 1
+      fi
+    - |
+      if [ -d "build/x86_64/Release/installed" ]; then
+        for kit in x86_64 riscv64 riscv64_ohos; do
+          if [ ! -f "build/x86_64/Release/installed/ccpkg/lib/${kit}/target.txt" ]; then
+            echo "ERROR: missing ccpkg kit: ${kit}"
+            tail -n 200 build.log
+            exit 1
+          fi
+        done
+        bash scripts/release-package-spacemit-ort.sh x86_64 Release >>build.log 2>&1
+        tail -n 80 build.log
+      else
+        echo "x86_64 linux release build failed"
+        tail -n 200 build.log
+        exit 1
+      fi
+    - *upload_ep_nexus
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build.log

@@ -7,8 +7,9 @@
 <p align="center">
   <a href="VERSION_NUMBER"><img src="https://img.shields.io/badge/version-2.1.0--a2-blue" alt="Version 2.1.0-a2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
-  <a href="doc/Release_README.md"><img src="https://img.shields.io/badge/ONNX%20Runtime-1.31.1-purple" alt="ONNX Runtime 1.31.1"></a>
+  <a href="doc/Release_README.md"><img src="https://img.shields.io/badge/ONNX%20Runtime-%3E%3D1.31.1-purple" alt="ONNX Runtime >= 1.31.1"></a>
   <a href="doc/configuration_reference.md#常用-provider-options"><img src="https://img.shields.io/badge/RISC--V-K1%20%2F%20K3-orange?logo=riscv&amp;logoColor=white" alt="RISC-V K1 / K3"></a>
+  <a href="doc/Release_README.md#包形态与目录"><img src="https://img.shields.io/badge/OS-Linux%20%7C%20OpenHarmony%20-0078D4" alt="OS: Linux | OpenHarmony (OHOS)"></a>
 </p>
 
 <p align="center">
@@ -23,7 +24,7 @@
 
 ## 简介
 
-SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速。当前接入 ONNX Runtime，
+SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速，支持 Linux 与 OpenHarmony 系统。当前接入 ONNX Runtime，
 支持通过 SpacemiT EP 直接运行 ONNX 模型，也支持将模型编译成 EPC bundle 后独立部署。
 
 前端适配层负责将模型图导入共享图表示。执行后端和底层运行时独立于前端框架接口，
@@ -54,7 +55,7 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 
 ### Default Eager
 
-在目标设备上解压匹配架构和操作系统的 Linux 发布包，从包根目录执行。
+在目标设备上解压匹配架构与操作系统（Linux / OpenHarmony）的发布包，从包根目录执行。
 将 `MODEL_PATH` 设为待运行的 ONNX 模型路径。
 
 ```bash
@@ -75,8 +76,7 @@ export SPACEMIT_EP_LIB="$PWD/lib/libonnxruntime_ep_spacemit.so"
 x86_64 发布包目录，`RISCV_ROOT_PATH` 设为 RISC-V GCC 工具链根目录，`MODEL_PATH` 设为静态 ONNX 模型路径。
 
 ```bash
-LD_LIBRARY_PATH="$HOST_PACKAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$HOST_PACKAGE/bin/epc_cli" \
+"$HOST_PACKAGE/tools/epc_aot/epc_cli" \
     --model "$MODEL_PATH" --output bundle-k3 --threads 4 --target spacemit-k3 \
     --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
 ```
@@ -100,10 +100,10 @@ with spacemit_epc.InferenceSession("bundle-k3") as session:
     outputs = session.run(None, {input_name: np.load("input_0.npy")})
 ```
 
-编译工具链、C++ 部署和 Python 运行约束见
-[EPC 编译器工具包](doc/Release_README.md#tilecompiler-compiler-kit)、
-[C++ 运行示例](doc/samples/README_CN.md#epc_model_runner)和
-[EPC Python API](doc/Release_README.md#standalone-epc-python-inference)。
+编译工具链（含 Linux 与 OpenHarmony 交叉编译）、C++ 独立部署和 Python 运行约束见
+[EPC 编译工具与 Kit](doc/Release_README.md#编译工具与-kit)、
+[C++ 独立部署](doc/Release_README.md#c-独立部署)和
+[Python 独立推理](doc/Release_README.md#python-独立推理)。
 
 ## 文档列表
 

@@ -19,7 +19,11 @@ if [[ ! -f "${TOOLCHAIN_FILE}" ]]; then
     echo "Set CMAKE_TOOLCHAIN_FILE or use a release package containing its RISC-V toolchain." >&2
     exit 1
 fi
+SAMPLES_SRC_DIR="${RELEASE_ROOT}/samples"
+if [[ ! -f "${SAMPLES_SRC_DIR}/CMakeLists.txt" ]]; then
+    SAMPLES_SRC_DIR="${RELEASE_ROOT}"
+fi
 BUILD_DIR="${RELEASE_ROOT}/build/riscv64"
-cmake -S "${RELEASE_ROOT}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+cmake -S "${SAMPLES_SRC_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN_FILE}" "$@"
 cmake --build "${BUILD_DIR}" --config "${BUILD_TYPE}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(getconf _NPROCESSORS_ONLN)}"

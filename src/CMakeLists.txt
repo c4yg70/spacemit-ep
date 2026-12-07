@@ -30,7 +30,10 @@ spine_add_shared_library(
 
 target_compile_definitions(${TARGET_NAME}
                            PRIVATE SPACEMIT_EP_VERSION="${SPACEMIT_EP_VERSION}")
-target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(
+  ${TARGET_NAME}
+  PRIVATE ${CMAKE_SOURCE_DIR}/include
+  INTERFACE $<INSTALL_INTERFACE:${SPACEMIT_EP_INSTALL_INCLUDEDIR}>)
 
 target_link_libraries(
   ${TARGET_NAME}
@@ -67,6 +70,7 @@ endif()
 
 install(
   TARGETS ${TARGET_NAME}
+  EXPORT spacemit_epTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

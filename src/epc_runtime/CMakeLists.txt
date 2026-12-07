@@ -16,20 +16,24 @@ target_link_libraries(${TARGET_NAME} PRIVATE nlohmann_json::nlohmann_json)
 
 target_include_directories(
   ${TARGET_NAME}
-  PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
-         ${SPINE_KERNEL_SRC_DIR}/inc ${SPERT_INCLUDE_DIR}
-         $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>)
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
+         $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
+         $<BUILD_INTERFACE:${SPINE_KERNEL_SRC_DIR}/inc>
+         $<BUILD_INTERFACE:${SPERT_INCLUDE_DIR}>
+         $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${SPACEMIT_EP_INSTALL_INCLUDEDIR}>)
 
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
 target_link_libraries(
   ${TARGET_NAME}
-  PUBLIC spine::tensor_types
+  PUBLIC $<BUILD_INTERFACE:spine::tensor_types>
   PRIVATE ${SPINE_RUNTIME_TARGET} ${CMAKE_DL_LIBS})
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 set_target_properties(
   ${TARGET_NAME}
   PROPERTIES OUTPUT_NAME spacemit_epc_runtime
+             EXPORT_NAME spacemit_epc_runtime
              VERSION ${SPACEMIT_EP_VERSION}
              SOVERSION ${SPACEMIT_EP_SOVERSION}
              INSTALL_RPATH "$ORIGIN"
@@ -37,6 +41,7 @@ set_target_properties(
 
 install(
   TARGETS ${TARGET_NAME}
+  EXPORT spacemit_epTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

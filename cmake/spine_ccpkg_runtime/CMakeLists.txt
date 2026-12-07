@@ -28,6 +28,9 @@ option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE "build kernel debug profile" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
 option(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT "build with memory optimization" ON)
+option(SPACEMIT_BUILD_OHOS
+       "OpenHarmony (musl) build: enable OHOS link flags and riscv64_ohos kit"
+       OFF)
 
 get_filename_component(SPACEMIT_EP_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/../.."
                        ABSOLUTE)

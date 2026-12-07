@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@SPACEMIT_EP_INSTALL_INCLUDEDIR@
+
+Name: spacemit_core
+Description: SpacemiT Core Kernels and Runtime
+Version: @SPACEMIT_EP_VERSION@
+Libs: -L${libdir} -lspacemit_core
+Cflags: -I${includedir}

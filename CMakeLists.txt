@@ -50,9 +50,13 @@ option(SPACEMIT_EP_BUILD_EPC_PYTHON "build standalone EPC Python wheel"
 
 set(SPACEMIT_EP_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR})
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+set(SPACEMIT_EP_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}/spacemit_ep")
 file(READ "${SPACEMIT_EP_ROOT_DIR}/VERSION_NUMBER" SPACEMIT_EP_VERSION)
 string(STRIP "${SPACEMIT_EP_VERSION}" SPACEMIT_EP_VERSION)
 string(REGEX MATCH "^[0-9]+" SPACEMIT_EP_SOVERSION "${SPACEMIT_EP_VERSION}")
+string(REGEX MATCH "^[0-9]+(\\.[0-9]+)*" SPACEMIT_EP_CMAKE_VERSION
+             "${SPACEMIT_EP_VERSION}")
 set(SPACEMIT_PUBLIC_INCLUDE_DIRS
     ${CMAKE_CURRENT_BINARY_DIR}/include ${SPACEMIT_EP_ROOT_DIR}/include
     ${SPACEMIT_EP_ROOT_DIR}/src)
@@ -182,15 +186,46 @@ add_subdirectory(src)
 
 install(FILES include/spacemit_ep_plugin.h
               ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+        DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
 
-install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
-              src/llm/spine_vision_engine.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
+  install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
+                src/llm/spine_vision_engine.h
+          DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
+endif()
 
 # Install the public core/context and EPC runtime headers.
 spine_install_core_headers()
-install(FILES include/spacemit_epc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/spacemit_epc.h
+        DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
+
+# ── CMake package config and pkg-config files (mirrors ORT SDK layout) ──
+set(SPACEMIT_EP_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/spacemit_ep")
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/spacemit_epConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfig.cmake"
+  INSTALL_DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfigVersion.cmake"
+  VERSION "${SPACEMIT_EP_CMAKE_VERSION}"
+  COMPATIBILITY SameMajorVersion)
+
+install(
+  EXPORT spacemit_epTargets
+  FILE spacemit_epTargets.cmake
+  NAMESPACE spacemit_ep::
+  DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfigVersion.cmake"
+        DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+
+foreach(_pc_name IN ITEMS spacemit_ep spacemit_core spacemit_epc_runtime)
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/${_pc_name}.pc.in"
+                 "${CMAKE_CURRENT_BINARY_DIR}/${_pc_name}.pc" @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_pc_name}.pc"
+          DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+endforeach()
+unset(_pc_name)
 
 # --------------------------------------------------------------------------- #
 # The internal export sink is needed by the EP even without product tools.
@@ -229,7 +264,7 @@ if(SPACEMIT_EP_BUILD_PYTHON)
 
   install(
     DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/dist/
-    DESTINATION ${CMAKE_INSTALL_PREFIX}/python
+    DESTINATION python
     FILES_MATCHING
     PATTERN "onnxruntime_ep_spacemit*.whl")
 endif()
@@ -257,6 +292,7 @@ endif()
 install(
   FILES doc/samples/README.md
         doc/samples/README_CN.md
+        samples/CMakeLists.txt
         samples/onnxruntime_ep_demo.cc
         samples/onnxruntime_ep_demo.py
         samples/onnxruntime_custom_op_demo.cc
@@ -270,11 +306,10 @@ install(
 install(FILES tools/epc_imagenet_test/create_imagenet_test_list.py
         DESTINATION tools/epc_imagenet_test)
 
-install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
-              src/llm/spine_vision_engine.cc
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/samples)
-
-install(FILES samples/CMakeLists.txt DESTINATION ${CMAKE_INSTALL_PREFIX})
+if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
+  install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
+                src/llm/spine_vision_engine.cc DESTINATION samples)
+endif()
 
 # ── Plugin SDK (demo sources for external plugin development) ──
 install(
@@ -287,11 +322,10 @@ install(
         samples/plugin/layernorm_op.cc
         samples/plugin/qgelu_op.h
         samples/plugin/qgelu_op.cc
-  DESTINATION ${CMAKE_INSTALL_PREFIX}/plugin)
+  DESTINATION plugin)
 
 install(FILES test/plugin_test_model.py test/test_files/ln_qgelu.onnx
-              test/test_files/qdq_blk.onnx
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/plugin/test_files)
+              test/test_files/qdq_blk.onnx DESTINATION plugin/test_files)
 
 # Build-tree and installed kits share the same architecture-specific layout.
 include(cmake/spine_ccpkg.cmake)

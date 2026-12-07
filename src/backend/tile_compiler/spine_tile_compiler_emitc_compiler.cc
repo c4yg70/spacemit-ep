@@ -95,8 +95,13 @@ void WriteSource(const std::filesystem::path & path, const std::string & text) {
 void CompileUnit(const SpineEmitCToolchain &   toolchain,
                  const std::filesystem::path & source,
                  const std::filesystem::path & object) {
-    RunSpineCompiler(toolchain, { "-std=c++17", "-fPIC", "-O2", "-c", "-I", toolchain.include, source.string(), "-o",
-                                  object.string() });
+    std::vector<std::string> args;
+    if (toolchain.machine == "riscv64_ohos") {
+        args.insert(args.end(), { "-D__OHOS__", "-stdlib=libc++", "-Wno-unused-command-line-argument" });
+    }
+    args.insert(args.end(), { "-std=c++17", "-fPIC", "-O2", "-c", "-I", toolchain.include, source.string(), "-o",
+                              object.string() });
+    RunSpineCompiler(toolchain, args);
     VerifySpineElfMachine(object, toolchain.machine);
 }
 
@@ -104,7 +109,12 @@ void LinkUnit(const SpineEmitCToolchain &                toolchain,
               const std::vector<std::filesystem::path> & objects,
               const std::filesystem::path &              shared_object,
               bool                                       local_runtime) {
-    std::vector<std::string> args{ "-shared", "-Wl,-z,defs" };
+    std::vector<std::string> args;
+    if (toolchain.machine == "riscv64_ohos") {
+        args.insert(args.end(), { "-fuse-ld=lld", "-stdlib=libc++", "-static-libgcc", "-static-libstdc++",
+                                  "-Wl,--push-state,-Bstatic", "-lgcc", "-lc++", "-lc++abi", "-Wl,--pop-state" });
+    }
+    args.insert(args.end(), { "-shared", "-Wl,-z,defs" });
     for (const auto & object : objects) {
         args.push_back(object.string());
     }

@@ -157,7 +157,11 @@ std::string SpineEmitCHostMachine() {
 #if defined(__x86_64__)
     return "x86_64";
 #elif defined(__riscv) && __riscv_xlen == 64
+#if defined(__OHOS__)
+    return "riscv64_ohos";
+#else
     return "riscv64";
+#endif
 #else
     SPINE_THROW_EX("unsupported TileCompiler host machine");
 #endif
@@ -215,11 +219,15 @@ std::string RunSpineCompiler(const SpineEmitCToolchain & tc, const std::vector<s
     return result;
 }
 
+bool IsRiscv64Machine(const std::string & machine) {
+    return machine == "riscv64" || machine == "riscv64_ohos";
+}
+
 void VerifySpineElfMachine(const Path & path, const std::string & machine) {
     std::ifstream                 in(path, std::ios::binary);
     std::array<unsigned char, 20> elf{};
     in.read(reinterpret_cast<char *>(elf.data()), elf.size());
-    const unsigned expected = machine == "x86_64" ? 62 : machine == "riscv64" ? 243 : 0;
+    const unsigned expected = machine == "x86_64" ? 62 : IsRiscv64Machine(machine) ? 243 : 0;
     if (!in || !expected || elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2 ||
         elf[5] != 1 || (elf[18] | (unsigned(elf[19]) << 8)) != expected) {
         SPINE_THROW_EX("TileCompiler ELF machine mismatch (expected {}): {}", machine, path.string());
@@ -227,52 +235,70 @@ void VerifySpineElfMachine(const Path & path, const std::string & machine) {
 }
 
 SpineEmitCToolchains ResolveSpineEmitCToolchains(const SpineEmitCCompileOptions & options) {
-    const auto host_machine   = SpineEmitCHostMachine();
-    const auto output_machine = options.split_units && host_machine == "x86_64" ? "riscv64" : host_machine;
-    const auto root           = LocateKit(options.ccpkg_dir);
-    const auto host           = ReadKit(root, host_machine);
-    const auto device         = ReadKit(root, output_machine);
-    if (host.capabilities != cinn::backends::NativeSpeKernelCapabilities()) {
-        SPINE_THROW_EX("host kit and loaded host core capabilities do not match");
-    }
-    SpineEmitCToolchains result{ host, device, host_machine != output_machine };
+    const auto  host_machine = SpineEmitCHostMachine();
+    const bool  cross        = options.split_units && host_machine == "x86_64";
+    std::string host_compiler;
     // On rv64 an explicit device compiler also compiles host Init. It must
     // not require an additional native compiler on PATH.
-    if (host_machine != "riscv64" || options.cxx_override.empty()) {
-        result.host.compiler = FindCompiler("g++");
-        if (result.host.compiler.empty()) {
-            result.host.compiler = FindCompiler("clang++");
+    if (!IsRiscv64Machine(host_machine) || options.cxx_override.empty()) {
+        host_compiler = FindCompiler("g++");
+        if (host_compiler.empty()) {
+            host_compiler = FindCompiler("clang++");
         }
-        if (result.host.compiler.empty()) {
+        if (host_compiler.empty()) {
             SPINE_THROW_EX("TileCompiler needs a host g++ or clang++ on PATH");
         }
     }
-    result.host.march = host_machine == "riscv64" ? kDeviceMarch : "";
+    std::string device_compiler;
     if (!options.cxx_override.empty()) {
-        result.device.compiler = FindCompiler(options.cxx_override);
-    } else if (!result.cross) {
-        result.device.compiler = result.host.compiler;
+        device_compiler = FindCompiler(options.cxx_override);
+    } else if (!cross) {
+        device_compiler = host_compiler;
     } else {
         if (const char * root_path = std::getenv("RISCV_ROOT_PATH")) {
-            result.device.compiler = FindCompiler((Path(root_path) / "bin" / kRiscvCxx).string());
+            device_compiler = FindCompiler((Path(root_path) / "bin" / kRiscvCxx).string());
         }
-        if (result.device.compiler.empty()) {
-            result.device.compiler = FindCompiler(kRiscvCxx);
+        if (device_compiler.empty()) {
+            device_compiler = FindCompiler(kRiscvCxx);
         }
     }
-    if (result.device.compiler.empty()) {
+    if (device_compiler.empty()) {
         SPINE_THROW_EX("device compiler not found; set SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX or RISCV_ROOT_PATH");
     }
-    if (host_machine == "riscv64") {
-        result.host.compiler = result.device.compiler;
+    if (IsRiscv64Machine(host_machine)) {
+        host_compiler = device_compiler;
     }
-    result.device.march = output_machine == "riscv64" ? kDeviceMarch : "";
+
+    std::string output_machine = host_machine;
+    if (cross) {
+        SpineEmitCToolchain probe;
+        probe.compiler    = device_compiler;
+        const auto triple = RunSpineCompiler(probe, { "-dumpmachine" });
+        if (triple.find("musl") != std::string::npos || triple.find("ohos") != std::string::npos) {
+            output_machine = "riscv64_ohos";
+        } else {
+            output_machine = "riscv64";
+        }
+    }
+
+    const auto root   = LocateKit(options.ccpkg_dir);
+    const auto host   = ReadKit(root, host_machine);
+    const auto device = ReadKit(root, output_machine);
+    if (host.capabilities != cinn::backends::NativeSpeKernelCapabilities()) {
+        SPINE_THROW_EX("host kit and loaded host core capabilities do not match");
+    }
+    SpineEmitCToolchains result{ host, device, cross };
+    result.host.compiler   = host_compiler;
+    result.device.compiler = device_compiler;
+    result.host.march      = IsRiscv64Machine(host_machine) ? kDeviceMarch : "";
+    result.device.march    = IsRiscv64Machine(output_machine) ? kDeviceMarch : "";
     if (!options.march_override.empty()) {
         result.device.march = options.march_override;
     }
     for (const auto * tc : { &result.host, &result.device }) {
-        const auto triple = RunSpineCompiler(*tc, { "-dumpmachine" });
-        if (triple.rfind(tc->machine, 0) != 0) {
+        const auto        triple          = RunSpineCompiler(*tc, { "-dumpmachine" });
+        const std::string expected_prefix = IsRiscv64Machine(tc->machine) ? "riscv64" : tc->machine;
+        if (triple.rfind(expected_prefix, 0) != 0) {
             SPINE_THROW_EX("compiler output architecture is incompatible with mode: expected {}, got {}", tc->machine,
                            triple);
         }
