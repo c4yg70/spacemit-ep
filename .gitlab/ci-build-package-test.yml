@@ -297,12 +297,7 @@ release-riscv64-linux:
         exit 1
       fi
     - &upload_ep_nexus |
-      UPLOAD_FLAG="${UPLOAD_EP_NEXUS:-${upload_ep_nexus:-}}"
-      if [ "${UPLOAD_FLAG}" = "1" ] || [ "${UPLOAD_FLAG}" = "true" ]; then
-        if [ -z "${NEXUS_USER:-}" ]; then
-          echo "ERROR: UPLOAD_EP_NEXUS is enabled, but NEXUS_USER is not set"
-          exit 1
-        fi
+      if [ -n "${NEXUS_USER:-}" ]; then
         NEXUS_BASE="https://nexus.bianbu.xyz/repository/ai/spacemit-ep"
         for archive in release/*.tar.gz; do
           if [ ! -f "$archive" ] || [ ! -f "${archive}.sha256" ]; then
@@ -322,7 +317,7 @@ release-riscv64-linux:
           done
         done
       else
-        echo "UPLOAD_EP_NEXUS not enabled, skipping Nexus upload"
+        echo "NEXUS_USER not set, skipping Nexus upload"
       fi
   artifacts:
     when: always
