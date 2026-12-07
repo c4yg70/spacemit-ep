@@ -47,25 +47,15 @@ std::string VecIntToStr(const std::vector<int> & str_vec) {
     return VecToStr<int>(str_vec, [](const int v) { return std::to_string(v); });
 }
 
-static const std::unordered_map<std::string, SpineCoreArchID> spine_core_arch_mapping_ = {
-    { "spacemit-k1",      SpineCoreArchID::CoreArchA60  },
-    { "spacemit-k3",      SpineCoreArchID::CoreArchA100 },
-    { "spacemit-k3-x100", SpineCoreArchID::CoreArchX100 },
-};
-
 const char * SpineCoreArchName(SpineCoreArchID arch) {
-    for (const auto & [name, mapped] : spine_core_arch_mapping_) {
-        if (mapped == arch) {
-            return name.c_str();
-        }
-    }
-    return nullptr;
+    return ::spacemit::core::SpineCoreArchName(arch);
 }
 
 SpineCoreArchID ParseSpertBackend(const std::string & prefer_core_arch) {
-    auto it = spine_core_arch_mapping_.find(prefer_core_arch);
-    if (it != spine_core_arch_mapping_.end()) {
-        return it->second;
+    for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
+        if (target.name == prefer_core_arch) {
+            return target.arch;
+        }
     }
     SPINE_THROW_EX("Unsupported prefer core arch id: {0}", prefer_core_arch);
 }

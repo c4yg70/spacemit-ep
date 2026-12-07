@@ -62,8 +62,8 @@
 #include "speir/Frontend/Dialect/TensorExt/IR/TensorExtOps.h"
 
 // spine-mlir LinalgExt dialect (out-of-tree).
-#include "speir/Midend/Dialect/LinalgExt/IR/LinalgExtDialect.h"
-#include "speir/Midend/Dialect/LinalgExt/IR/LinalgExtOps.h"
+#include "speir/Midend/Shared/Dialect/LinalgExt/IR/LinalgExtDialect.h"
+#include "speir/Midend/Shared/Dialect/LinalgExt/IR/LinalgExtOps.h"
 
 // Static attribute/shape helpers (GetKernelShape/GetStrides/GetPads/... ).
 #include "backend/mlir/spine_mlir_attributes.h"
