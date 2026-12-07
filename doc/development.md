@@ -53,7 +53,7 @@ bash scripts/build.sh riscv64.clang Release --release
 将 `OHOS_TOOLCHAIN_ROOT` 设为 OpenHarmony 工具链根目录。
 
 ```bash
-export RISCV_ROOT_PATH="$OHOS_TOOLCHAIN_ROOT"
+export RISCV_OHOS_ROOT_PATH="$OHOS_TOOLCHAIN_ROOT"
 bash scripts/build.sh riscv64.ohos Release --release
 ```
 

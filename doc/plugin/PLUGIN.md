@@ -170,7 +170,7 @@ cmake --build build -j"$(nproc)"
 Key points from the build template:
 
 - `SPACEMIT_EP_INSTALL_DIR` is **required**; it provides
-  `include/spacemit_ep_plugin.h`, `include/spacemit_ep_core.h` and `lib/libonnxruntime_ep_spacemit.so`.
+  `include/spacemit_ep/spacemit_ep_plugin.h`, `include/spacemit_ep/spacemit_ep_core.h` and `lib/libonnxruntime_ep_spacemit.so`.
 - The plugin links `libonnxruntime_ep_spacemit.so` so its symbols resolve at `dlopen` time.
 - Internal symbols are hidden (`CXX_VISIBILITY_PRESET hidden`); only the
   `extern "C"` entry points are exported.

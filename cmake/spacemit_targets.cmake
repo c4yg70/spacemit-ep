@@ -184,15 +184,18 @@ endfunction()
 
 # Public core/context headers are shared by the EP and runtime kit.
 function(spine_install_core_headers)
+  set(_install_includedir "${CMAKE_INSTALL_INCLUDEDIR}/spacemit_ep")
+  if(DEFINED SPACEMIT_EP_INSTALL_INCLUDEDIR)
+    set(_install_includedir "${SPACEMIT_EP_INSTALL_INCLUDEDIR}")
+  endif()
   install(
     FILES ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
           ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
           ${SPINE_TENSOR_TYPES_HEADERS}
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-  install(FILES ${SPINE_DLPACK_FILES}
-          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dlpack)
+    DESTINATION ${_install_includedir})
+  install(FILES ${SPINE_DLPACK_FILES} DESTINATION ${_install_includedir}/dlpack)
   install(FILES "${spine-tensor-types_SOURCE_DIR}/LICENSE"
-          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/spine-tensor-types)
+          DESTINATION ${_install_includedir}/spine-tensor-types)
 endfunction()

@@ -8,9 +8,9 @@
 # Usage: cmake -DSPACEMIT_EP_INSTALL_DIR=<prefix> -B build && cmake --build
 # build
 #
-# <prefix>/include/spacemit_ep_plugin.h   plugin API (includes
-# spacemit_ep_core.h) <prefix>/lib/libonnxruntime_ep_spacemit.so linked so
-# plugin symbols resolve
+# <prefix>/include/spacemit_ep/spacemit_ep_plugin.h  plugin API (includes
+# spacemit_ep_core.h) <prefix>/lib/libonnxruntime_ep_spacemit.so         linked
+# so plugin symbols resolve
 #
 # Product: libcustom_plugin.so Load via provider option
 # SPACEMIT_EP_PLUGIN_LIB=<path>/libcustom_plugin.so, and pass the same path to
@@ -32,10 +32,12 @@ if(NOT DEFINED SPACEMIT_EP_INSTALL_DIR)
   )
 endif()
 
-# Public plugin header + bundled ORT session headers.
+# Public plugin headers + bundled ORT session headers.
 set(PLUGIN_INCLUDE_DIRS
-    ${SPACEMIT_EP_INSTALL_DIR}/include/
-    ${SPACEMIT_EP_INSTALL_DIR}/include/onnxruntime/core/session/)
+    ${SPACEMIT_EP_INSTALL_DIR}/include/spacemit_ep
+    ${SPACEMIT_EP_INSTALL_DIR}/include/onnxruntime
+    ${SPACEMIT_EP_INSTALL_DIR}/include/onnxruntime/core/session
+    ${SPACEMIT_EP_INSTALL_DIR}/include)
 
 # Fallback: ORT headers when the EP install does not bundle them
 # (onnxruntime_c_api.h is needed for RegisterCustomOps). The path can be

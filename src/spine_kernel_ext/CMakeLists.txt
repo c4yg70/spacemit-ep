@@ -38,9 +38,12 @@ spine_configure_core_target(${TARGET_NAME})
 
 target_include_directories(
   ${TARGET_NAME}
-  PUBLIC ${CMAKE_CURRENT_LIST_DIR}/inc ${SPINE_KERNEL_SRC_DIR}/inc
-         ${SPERT_INCLUDE_DIR} ${CMAKE_CURRENT_LIST_DIR}/..
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/inc>
+         $<BUILD_INTERFACE:${SPINE_KERNEL_SRC_DIR}/inc>
+         $<BUILD_INTERFACE:${SPERT_INCLUDE_DIR}>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/..>
          $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/spacemit_ep>
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${SPINE_KERNEL_SRC_DIR}/src
           ${SPINE_KERNEL_SRC_DIR}/utils ${SPINE_ARCH_INCLUDE_DIR})
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
@@ -50,7 +53,7 @@ target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
 # pool's allocator is mimalloc; fmt is header-only (FMT_HEADER_ONLY).
 target_link_libraries(
   ${TARGET_NAME}
-  PUBLIC spine::tensor_types
+  PUBLIC $<BUILD_INTERFACE:spine::tensor_types>
   PRIVATE -Wl,--whole-archive
           ${SPINE_KERNEL_TARGET}
           -Wl,--no-whole-archive
@@ -112,8 +115,17 @@ if(SPINE_KERNEL_ENABLE_RVV
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME2=1)
 endif()
 
-install(
-  TARGETS ${TARGET_NAME}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(PROJECT_NAME STREQUAL "onnxruntime_ep_spacemit")
+  install(
+    TARGETS ${TARGET_NAME}
+    EXPORT spacemit_epTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+else()
+  install(
+    TARGETS ${TARGET_NAME}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

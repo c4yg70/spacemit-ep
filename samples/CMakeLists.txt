@@ -37,31 +37,59 @@ if(DEFINED ONNXRUNTIME_PUBLIC_INCLUDE_DIRS)
     FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR})
   add_executable(onnxruntime_ep_demo onnxruntime_ep_demo.cc)
   spine_configure_target(onnxruntime_ep_demo)
+  target_include_directories(onnxruntime_ep_demo
+                             PRIVATE ${CMAKE_SOURCE_DIR}/include)
   add_library(onnxruntime_custom_op_demo SHARED onnxruntime_custom_op_demo.cc)
   target_include_directories(onnxruntime_custom_op_demo
                              PRIVATE ${ONNXRUNTIME_PUBLIC_INCLUDE_DIRS})
 else()
-  add_executable(onnxruntime_ep_demo samples/onnxruntime_ep_demo.cc)
-  add_library(onnxruntime_custom_op_demo SHARED
-              samples/onnxruntime_custom_op_demo.cc)
-  target_link_directories(onnxruntime_ep_demo PRIVATE
-                          ${CMAKE_CURRENT_LIST_DIR}/lib)
-  target_include_directories(onnxruntime_custom_op_demo
-                             PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include)
+  # Standalone build from an installed SDK or release package: cmake -S
+  # <sdk_root>/samples -B build
+  get_filename_component(SPACEMIT_SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/.."
+                         ABSOLUTE)
+  set(_sdk_include_dirs
+      "${SPACEMIT_SDK_ROOT}/include/spacemit_ep"
+      "${SPACEMIT_SDK_ROOT}/include/onnxruntime" "${SPACEMIT_SDK_ROOT}/include")
+  find_package(Threads REQUIRED)
+  if(EXISTS "${SPACEMIT_SDK_ROOT}/include/spacemit_ep/spacemit_epc.h"
+     AND EXISTS "${SPACEMIT_SDK_ROOT}/lib/libspacemit_epc_runtime.so")
+    add_executable(epc_model_runner epc_model_runner.cc)
+    target_include_directories(epc_model_runner PRIVATE ${_sdk_include_dirs})
+    target_link_directories(epc_model_runner PRIVATE "${SPACEMIT_SDK_ROOT}/lib")
+    target_link_libraries(
+      epc_model_runner PRIVATE spacemit_epc_runtime spacemit_core
+                               Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(EXISTS "${SPACEMIT_SDK_ROOT}/include/onnxruntime/onnxruntime_c_api.h"
+     OR EXISTS "${SPACEMIT_SDK_ROOT}/include/onnxruntime_c_api.h")
+    add_executable(onnxruntime_ep_demo onnxruntime_ep_demo.cc)
+    add_library(onnxruntime_custom_op_demo SHARED onnxruntime_custom_op_demo.cc)
+    target_include_directories(onnxruntime_ep_demo PRIVATE ${_sdk_include_dirs})
+    target_link_directories(onnxruntime_ep_demo PRIVATE
+                            "${SPACEMIT_SDK_ROOT}/lib")
+    target_include_directories(onnxruntime_custom_op_demo
+                               PRIVATE ${_sdk_include_dirs})
+    target_link_libraries(onnxruntime_ep_demo PRIVATE onnxruntime
+                                                      Threads::Threads)
+    target_link_libraries(onnxruntime_custom_op_demo PRIVATE Threads::Threads)
+    set_target_properties(
+      onnxruntime_custom_op_demo PROPERTIES CXX_VISIBILITY_PRESET hidden
+                                            VISIBILITY_INLINES_HIDDEN ON)
+  endif()
 endif()
 
-find_package(Threads REQUIRED)
-target_include_directories(onnxruntime_ep_demo
-                           PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(onnxruntime_ep_demo PRIVATE onnxruntime Threads::Threads)
-target_link_libraries(onnxruntime_custom_op_demo PRIVATE Threads::Threads)
-set_target_properties(
-  onnxruntime_custom_op_demo PROPERTIES CXX_VISIBILITY_PRESET hidden
-                                        VISIBILITY_INLINES_HIDDEN ON)
-
-install(
-  TARGETS onnxruntime_ep_demo onnxruntime_custom_op_demo
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(DEFINED ONNXRUNTIME_PUBLIC_INCLUDE_DIRS)
+  find_package(Threads REQUIRED)
+  target_link_libraries(onnxruntime_ep_demo PRIVATE onnxruntime
+                                                    Threads::Threads)
+  target_link_libraries(onnxruntime_custom_op_demo PRIVATE Threads::Threads)
+  set_target_properties(
+    onnxruntime_custom_op_demo PROPERTIES CXX_VISIBILITY_PRESET hidden
+                                          VISIBILITY_INLINES_HIDDEN ON)
+  # Install only the runnable demo binary; keep the sample custom-op DSO out of
+  # production lib/.
+  install(
+    TARGETS onnxruntime_ep_demo
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/spacemit_epTargets.cmake")
+
+check_required_components(spacemit_ep)

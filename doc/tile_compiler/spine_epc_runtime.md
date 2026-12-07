@@ -461,8 +461,8 @@ kit with the `SPACEMIT_EPC_DEVICE_CCPKG_DIR` option. C++ toolchains
 and the standalone spine-runtime remain
 separate dependencies; packaging the kit does not install those components.
 Both architectures also carry the precompiled
-`bin/epc_cli`. It loads the EP and ORT from the package `lib/`
-directory via `LD_LIBRARY_PATH`; consumers do not need to build a CLI wrapper.
+`tools/epc_aot/epc_cli`. It loads the EP and ORT from the package `lib/`
+directory via `LD_LIBRARY_PATH` (or `$ORIGIN/../../lib`); consumers do not need to build a CLI wrapper.
 Packaging an EPC/CINN install without its installed CLI fails rather than
 silently omitting the compiler. Repository-only EPC validation tools remain
 excluded.

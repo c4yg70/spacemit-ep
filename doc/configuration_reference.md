@@ -197,9 +197,11 @@ session = ort.InferenceSession("model.onnx", sess_options=options)
 | `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化。 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 构建基于 llama.cpp 的引擎。需要 `LLAMACPP_INSTALL_DIR`。 |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
-| `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项。 |
+| `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项及 `ccpkg/lib/riscv64_ohos` 布局。 |
+| `RISCV_OHOS_ROOT_PATH` | 空 | OpenHarmony RISC-V 工具链根目录（`oh_riscv64.toolchain.cmake` 使用；在 x86_64 构建中指定时会一并编译 `ccpkg/lib/riscv64_ohos`）。 |
 
-主项目构建 EP、CINN 和独立 EPC runtime。未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake
+主项目构建 EP、CINN 和独立 EPC runtime，安装目录提供 `include/spacemit_ep/`、
+`lib/cmake/spacemit_ep/` 与 `lib/pkgconfig/`。未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake
 自动从 `cmake/deps.txt` 获取目标架构的预编译 ORT SDK，也可显式指定本地 SDK 目录覆盖。
 RISC-V 交叉构建的工具链配置使用 `RISCV_ROOT_PATH`。
 x86 构建所需的设备侧编译器包由 `cmake/spine_ccpkg_runtime` 子工程构建。
