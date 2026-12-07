@@ -25,6 +25,7 @@ target_link_libraries(
   ${TARGET_NAME}
   PUBLIC spine::tensor_types
   PRIVATE ${SPINE_RUNTIME_TARGET} ${CMAKE_DL_LIBS})
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 set_target_properties(
   ${TARGET_NAME}

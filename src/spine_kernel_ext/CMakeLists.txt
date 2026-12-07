@@ -94,6 +94,7 @@ set_target_properties(
   ${TARGET_NAME} PROPERTIES VERSION ${SPACEMIT_EP_VERSION}
                             SOVERSION ${SPACEMIT_EP_SOVERSION})
 set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN")
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   target_compile_definitions(${TARGET_NAME}
