@@ -15,8 +15,7 @@ namespace onnxruntime {
 
 namespace spacemit {
 // The spert backend name a core arch was resolved from, or nullptr when this
-// build has no name for it. Declared next to the forward mapping so the two
-// cannot drift apart.
+// build has no name for it. Uses the shared mapping in core/cpu_utils.h.
 const char * SpineCoreArchName(SpineCoreArchID arch);
 }  // namespace spacemit
 

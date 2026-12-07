@@ -6,6 +6,12 @@
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "spine_graph_test_builder.h"
 
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
+#include "backend/mlir/spine_mlir_env.h"
+#include <cstdlib>
+#include <optional>
+#endif
+
 namespace onnxruntime::spacemit {
 namespace {
 using ::spacemit::backend::CheckAndLegalizeGraph;
@@ -81,7 +87,69 @@ TEST(SpineExecutorFactoryTest, SourceLayoutChecksPreserveGraphMetadata) {
     }
 }
 
-#ifndef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
+class ScopedMlirEnvironment {
+  public:
+    ScopedMlirEnvironment(const char * name, const char * value) : name_(name) {
+        if (const char * old = std::getenv(name)) {
+            previous_ = old;
+        }
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    ~ScopedMlirEnvironment() {
+        if (previous_) {
+            setenv(name_, previous_->c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+
+  private:
+    const char *               name_;
+    std::optional<std::string> previous_;
+};
+
+TEST(SpineExecutorFactoryTest, MlirCompilerReceivesSelectedDeviceTarget) {
+    using namespace ::spacemit::backend;
+    // Stop at the subprocess boundary. The exception reports the actual argv;
+    // no host execution of the generated RISC-V module is needed.
+    ScopedMlirEnvironment compiler(SPACEMIT_EP_MLIR_GRAPH_OPT, "false");
+    ScopedMlirEnvironment cache(SPACEMIT_EP_MLIR_CACHE_DIR, testing::TempDir().c_str());
+    ScopedMlirEnvironment pipeline(SPACEMIT_EP_MLIR_PIPELINE, nullptr);
+    for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
+        SCOPED_TRACE(target.name);
+        SpineGraphTestBuilder builder("mlir_target");
+        builder.AddInput("x", { 4 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddOutput("y", { 4 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddNode("relu", "Relu", { "x" }, { "y" });
+        SpineExecutorConfiguration configuration;
+        configuration.kind                                       = Kind::kSpineMLIRCompiler;
+        configuration.runtime.core_arch_info.fields.core_arch_id = target.arch;
+        auto     executor = CreateSpineGraphExecutor(builder.Build(), configuration);
+        float    data[4]{};
+        int64_t  shape[]{ 4 };
+        DLTensor input{
+            data, { kDLCPU, 0 },
+             1, ::spacemit::core::dtype::kFloat32, shape, nullptr, 0
+        };
+        executor->BindInputs({ &input });
+        try {
+            executor->Compile();
+            FAIL() << "The compiler stub must stop compilation";
+        } catch (const std::exception & error) {
+            const std::string message = error.what();
+            EXPECT_NE(message.find("failed to lower MLIR module"), std::string::npos) << message;
+            EXPECT_NE(message.find("--spine-graph-e2e-ref-pipeline"), std::string::npos) << message;
+            EXPECT_NE(message.find("-mtarget=" + std::string(target.name)), std::string::npos) << message;
+        }
+    }
+}
+#else
 TEST(SpineExecutorFactoryTest, UnavailableMlirFailsWithoutCreatingExecutor) {
     SpineGraphTestBuilder builder("unavailable_mlir");
     auto                  graph = builder.Build();

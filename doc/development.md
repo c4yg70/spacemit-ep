@@ -77,6 +77,15 @@ bash scripts/build.sh <riscv64|x86_64|riscv64.clang|riscv64.ohos> <Release|Debug
 LLVM/MLIR 工具链路径（`SPINE_MLIR_LLVM_DIR` 环境变量或 `-DSPINE_MLIR_LLVM_DIR=<dir>`），
 且需已初始化 `thirdparty/spine-mlir` 子模块；缺失时脚本会在配置前报错。
 
+MLIR 后端从 executor 的目标架构解析规范名称，向 `spine-graph-opt` 的编译和能力探测
+传入 `-mtarget=<target>`。`SPERT_BACKEND` 的 `spacemit-k1`、
+`spacemit-k3`、`spacemit-k3-x100` 分别选择 A60、A100、X100；llc 使用匹配的 CPU
+和矩阵指令特性，EPC 元数据记录同一目标。所用 spine-mlir 工具须支持该选项；
+工具路径仍可通过 `SPACEMIT_EP_MLIR_GRAPH_OPT` 指定。
+固定的 spine-mlir 版本提供 reference Graph 流水线，默认使用 `ref`。
+`SPACEMIT_EP_MLIR_PIPELINE=base` 保留完整优化流水线入口，需配合提供
+`--spine-graph-e2e-pipeline` 的编译器。
+
 `--release` 会关闭测试、benchmark 和内核调试 Profile，保留工具和示例。
 `release-build-spacemit-ort.sh` 默认启用这些发布选项。
 构建目录为 `build/<平台目录>/<config>`，平台目录依次为 `rv64`、`x86_64`、

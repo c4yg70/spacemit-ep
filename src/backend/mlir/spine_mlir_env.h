@@ -21,9 +21,9 @@ constexpr const char * SPACEMIT_EP_MLIR_GRAPH_OPT = "SPACEMIT_EP_MLIR_GRAPH_OPT"
 constexpr const char * SPACEMIT_EP_MLIR_TRANSLATE = "SPACEMIT_EP_MLIR_TRANSLATE";
 constexpr const char * SPACEMIT_EP_MLIR_LLC       = "SPACEMIT_EP_MLIR_LLC";
 
-// spine-graph-opt e2e pipeline selection. Values: "base" (default,
-// --spine-graph-e2e-pipeline, full optimization) or "ref" (simplified
-// --spine-graph-e2e-ref-pipeline, skips deep tile / pack / spestruct).
+// spine-graph-opt e2e pipeline selection. The pinned compiler supports "ref"
+// (default, --spine-graph-e2e-ref-pipeline). "base" selects the full optimization
+// pipeline and requires a compiler providing --spine-graph-e2e-pipeline.
 constexpr const char * SPACEMIT_EP_MLIR_PIPELINE = "SPACEMIT_EP_MLIR_PIPELINE";
 
 // Debug/diagnostic env vars (boolean: set to any value to enable).
