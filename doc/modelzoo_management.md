@@ -210,6 +210,10 @@ cosine 判断，整数输出仍精确比较。精度与性能使用同一个模�
 
 需要并发测试时，新增显式配置项，设置 `concurrency`、`executors`、线程数和独立 `id`，
 并保证数据集数量及设备核心数足够。可选的 `tags` 是字符串列表，用于 CLI 的 `--tag` 选择。
+同一模型下可通过配置项的 `backend`（默认 `ort_default`，可选 `epc_tile`、`epc_mlir`）和
+`bundle_path`（仅 EPC 后端使用，相对 `MODELZOO_ROOT` 指向 `epc_model_<target>_t<threads>`）
+统一维护 ORT 与 AOT EPC 用例；预编译 bundle 尚未入库时可显式标记 `skip: true`，或运行时提供
+`--epc-cli` 现场编译。
 
 ## Skip 的维护
 

@@ -620,3 +620,68 @@ def test_entry_file_is_required_even_when_fragments_exist(tmp_path):
 
     with pytest.raises(ConfigError, match="models.json"):
         load_cases(tmp_path / "models.json", "accuracy")
+
+
+def test_backend_defaults_to_ort_default_and_filters_epc_cases(tmp_path):
+    path = write_config(
+        tmp_path,
+        document(
+            accuracy=[
+                accuracy_config("k3_t4", target="k3", threads=4),
+                accuracy_config(
+                    "epc_tile_k3_t4",
+                    backend="epc_tile",
+                    bundle_path="vision/net/epc_model_k3_t4",
+                    target="k3",
+                    threads=4,
+                ),
+            ],
+            performance=[],
+        ),
+    )
+
+    ort_cases = load_cases(path, "accuracy", backends=("ort_default",))["cases"]
+    epc_cases = load_cases(path, "accuracy", backends=("epc_tile",))["cases"]
+    assert [c["config_id"] for c in ort_cases] == ["k3_t4"]
+    assert ort_cases[0]["backend"] == "ort_default"
+    assert [c["config_id"] for c in epc_cases] == ["epc_tile_k3_t4"]
+    assert epc_cases[0]["backend"] == "epc_tile"
+    assert epc_cases[0]["test_config"]["bundle_path"] == "vision/net/epc_model_k3_t4"
+
+
+def test_invalid_backend_or_bundle_path_produces_case_config_error(tmp_path):
+    path = write_config(
+        tmp_path,
+        document(
+            accuracy=[
+                accuracy_config("bad_backend", backend="ort_tile"),
+                accuracy_config("ort_with_bundle", bundle_path="vision/net/epc_model_k3_t4"),
+                accuracy_config("abs_bundle", backend="epc_tile", bundle_path="/abs/bundle"),
+            ],
+            performance=[],
+        ),
+    )
+
+    cases = load_cases(path, "accuracy")["cases"]
+    assert [c["status"] for c in cases] == ["ERROR", "ERROR", "ERROR"]
+    assert "backend" in cases[0]["message"]
+    assert "bundle_path" in cases[1]["message"]
+    assert "bundle_path" in cases[2]["message"]
+
+
+def test_k3_x100_target_is_accepted_and_filtered(tmp_path):
+    path = write_config(
+        tmp_path,
+        document(
+            accuracy=[
+                accuracy_config("k3_t8", target="k3", threads=8),
+                accuracy_config("k3-x100_t4", target="k3-x100", threads=4),
+            ],
+            performance=[],
+        ),
+    )
+
+    x100_cases = load_cases(path, "accuracy", targets=("k3-x100",))["cases"]
+    assert [c["config_id"] for c in x100_cases] == ["k3-x100_t4"]
+    assert x100_cases[0]["target"] == "k3-x100"
+    assert x100_cases[0]["status"] == "PENDING"

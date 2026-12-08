@@ -8,6 +8,7 @@ release
 demo/plugin/build/
 .agents/workspace/
 .agents/history/
+.agents/ci-test/
 .claude/
 .codegraph/
 src/.tile_compiler/
@@ -17,3 +18,5 @@ core
 core.*
 # Runtime source headers are not crash dumps.
 !/src/core/
+__pycache__/
+*.py[cod]

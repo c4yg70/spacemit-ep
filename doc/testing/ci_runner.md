@@ -78,6 +78,12 @@
 
 - `threads` 是 EP 内部线程数，`concurrency` 是同时执行的请求数，
   `executors` 是 EP 执行器数。后两者默认分别为 1 和 concurrency；执行器最多 4 个。
+- `backend` 为可选字段，默认为 `ort_default`，支持 `ort_default`、`epc_tile`、`epc_mlir`。
+  运行器通过 `--backend` 选择后端（省略时默认仅执行 `ort_default`，保证既有 ORT CI 行为不变）。
+- `bundle_path` 仅允许用于 `epc_tile` / `epc_mlir` 用例，相对 `--modelzoo-root` 指向预编译 EPC
+  bundle 目录（如 `classification/resnet50/fp16/epc_model_k3_t4`）。目录存在且包含完整产物
+  （`model.json`、`model.so`、`weights.safetensors`）时直接使用；不存在时由 `--epc-cli`
+  （可配合 `--epc-options`）在主控现场编译并缓存到本次运行目录。
 - 性能支持 `mode=times` 配合 `iterations`，或 `mode=duration` 配合
   `duration_seconds`；`samples` 指完整采样次数。times 模式完成请求数必须等于
   iterations；两种模式均拒绝工具记录的推理异常，即使进程退出码为 0。

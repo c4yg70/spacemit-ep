@@ -187,11 +187,12 @@ class SSHDevice:
             [value for value in evidence[3].strip("\n\x00").split("\x00") if value]
             if len(evidence) > 3 else []
         )
+        expected_chip = "k3" if target == "k3-x100" else target
         known_targets = {
             chip for chip in ("k1", "k3")
             if any(value.startswith(f"spacemit,{chip}-") for value in compatible)
         }
-        if known_targets and known_targets != {target}:
+        if known_targets and known_targets != {expected_chip}:
             raise DeviceError(
                 f"device compatible target {', '.join(sorted(known_targets))} "
                 f"does not match requested target {target}", unavailable=True,
@@ -199,7 +200,7 @@ class SSHDevice:
         return {
             "target": target, "machine": evidence[0].strip(),
             "hostname": evidence[1].strip(), "cores": cores,
-            "compatible": compatible, "target_verified": known_targets == {target},
+            "compatible": compatible, "target_verified": known_targets == {expected_chip},
         }
 
     def validate_accuracy(self, data_path, min_datasets, expected_sha256):

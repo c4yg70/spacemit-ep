@@ -8,6 +8,7 @@ import math
 from pathlib import Path, PurePosixPath
 import re
 import statistics
+import subprocess
 import sys
 import tarfile
 import time
@@ -27,9 +28,56 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build_command(case, package_root, model_path):
+def _is_epc_backend(case):
+    backend = case.get("backend") or (case.get("test_config") or {}).get("backend", "ort_default")
+    return backend in ("epc_tile", "epc_mlir")
+
+
+def _bundle_ready(path):
+    path = Path(path)
+    return all((path / name).is_file() for name in ("model.json", "model.so", "weights.safetensors"))
+
+
+def _bundle_digest(bundle_dir):
+    bundle_dir = Path(bundle_dir)
+    lines = []
+    for file_path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+        rel = file_path.relative_to(bundle_dir).as_posix()
+        if rel == "SHA256SUMS":
+            continue
+        lines.append(f"{_digest(file_path)}  {rel}\n")
+    lines.sort(key=lambda line: line.split("  ", 1)[1])
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def build_command(case, package_root, model_path, data_path=None):
     """Keep ORT threads, EP threads, and simultaneous requests distinct."""
     config = case["test_config"]
+    if _is_epc_backend(case):
+        if case["suite"] == "performance":
+            if config["mode"] != "times":
+                raise ValueError("EPC performance runner currently supports only mode=times")
+            return [
+                str(PurePosixPath(package_root) / "bin" / "epc_model_runner"),
+                "--model", str(model_path),
+                "--runs", str(config["iterations"]),
+                "--warmup", "10",
+                "-c", str(config.get("concurrency", 1)),
+            ]
+        if not data_path:
+            raise ValueError("EPC accuracy runner requires a dataset directory")
+        argv = [
+            str(PurePosixPath(package_root) / "bin" / "epc_test_runner"),
+            "--epc_model", str(model_path),
+            "--dataset", str(data_path),
+            "--context", str(config.get("concurrency", 1)),
+        ]
+        if "cosine" in config:
+            argv += ["--atol", "nan", "--rtol", "nan"]
+        else:
+            argv += ["--atol", str(config["atol"]), "--rtol", str(config["rtol"])]
+        return argv
+
     options = " ".join((
         f"SPACEMIT_EP_INTRA_THREAD_NUM|{config['threads']}",
         f"SPACEMIT_EP_INTER_THREAD_NUM|{config.get('executors', 1)}",
@@ -85,6 +133,70 @@ def parse_performance(text):
     metrics["completed_requests"] = int(requests)
     metrics["throughput_rps"] = requests / duration
     return metrics
+
+
+def parse_epc_performance(text):
+    """Parse epc_model_runner latency, wall-clock throughput, and peak working set."""
+    number = r"([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)"
+    row_pattern = (
+        r"^(?:all ctxs|ctx\s+[0-9]+)\s+"
+        + r"min\s+" + number + r"\s+"
+        + r"mean\s+" + number + r"\s+"
+        + r"median\s+" + number + r"\s+"
+        + r"p90\s+" + number + r"\s+"
+        + r"max\s+" + number + r"\s+ms\s+\(([0-9]+)\s+runs"
+    )
+    matches = re.findall(row_pattern, text, re.MULTILINE)
+    if not matches:
+        raise ValueError("Missing latency summary from epc_model_runner output")
+    min_ms, mean_ms, median_ms, p90_ms, max_ms, runs_str = matches[-1]
+    values = [float(v) for v in (min_ms, mean_ms, median_ms, p90_ms, max_ms)]
+    if any(not math.isfinite(v) or v < 0 for v in values):
+        raise ValueError("Nonfinite or negative EPC latency metric")
+    completed = int(runs_str)
+    wall_ms = _number(text, r"^wall\s+" + number + r"\s*ms")
+    if completed <= 0 or wall_ms <= 0:
+        raise ValueError("EPC performance sample did not complete requests")
+    metrics = {
+        "min_latency_ms": values[0],
+        "avg_latency_ms": values[1],
+        "p50_latency_ms": values[2],
+        "p90_latency_ms": values[3],
+        "max_latency_ms": values[4],
+        "completed_requests": completed,
+        "throughput_rps": completed / (wall_ms / 1000.0),
+    }
+    ws_matches = re.findall(r"^peak ws\s+" + number + r"\s*MiB\s*\(VmHWM\)", text, re.MULTILINE)
+    if ws_matches:
+        ws = float(ws_matches[-1])
+        if not math.isfinite(ws) or ws < 0:
+            raise ValueError("Nonfinite or negative EPC working set metric")
+        metrics["working_set_mib"] = ws
+    return metrics
+
+
+def parse_epc_accuracy(text):
+    """Parse epc_test_runner summary line and reject unchecked outputs."""
+    match = re.findall(
+        r"^(OK|FAIL)\s+samples=([0-9]+)\s+compared=([0-9]+)\s+failed=([0-9]+)\s+unchecked=([0-9]+)$",
+        text,
+        re.MULTILINE,
+    )
+    if not match:
+        raise ValueError("Missing summary from epc_test_runner output")
+    _, samples_s, compared_s, failed_s, unchecked_s = match[-1]
+    samples, compared, failed, unchecked = int(samples_s), int(compared_s), int(failed_s), int(unchecked_s)
+    if samples <= 0 or compared <= 0:
+        raise ValueError("EPC accuracy runner compared zero outputs")
+    if unchecked != 0:
+        raise ValueError("EPC accuracy runner left outputs without references")
+    return {
+        "models": 1,
+        "total": samples,
+        "succeeded": max(0, samples - failed),
+        "failed": failed,
+        "not_implemented": 0,
+    }
 
 
 def parse_accuracy(text):
@@ -157,14 +269,15 @@ def _prepare(device, target, args, output, run):
             libraries.append(_shared_path(runtime / "lib", mapping))
         libraries.append(_shared_path(package / "lib", mapping))
         deployed = {"package_root": _shared_path(package, mapping),
-                    "library_path": ":".join(libraries), "mapping": mapping}
+                    "library_path": ":".join(libraries), "mapping": mapping,
+                    "shared_work_dir": shared}
     else:
         deployed = device.deploy(args.execute_pkg, args.runtime_pkg)
     info["package_sha256"] = _digest(args.execute_pkg)
     if args.runtime_pkg:
         info["runtime_sha256"] = _digest(args.runtime_pkg)
     run.setdefault("devices", {})[target] = info
-    return dict(deployed, cores=info["cores"], uploaded={})
+    return dict(deployed, cores=info["cores"], uploaded={}, compiled_bundles={})
 
 
 def _case_input(case, args, device, prepared):
@@ -218,10 +331,96 @@ def _case_input(case, args, device, prepared):
     return prepared["uploaded"][key]
 
 
-def _execute_case(case, args, device, prepared, output):
-    model_path = _case_input(case, args, device, prepared)
+def _compile_epc_bundle(case, args, prepared, output):
+    """Compile an EPC bundle on demand when prebuilt bundle_path is absent."""
+    if not args.epc_cli or not Path(args.epc_cli).is_file():
+        raise ValueError("Prebuilt EPC bundle is missing; provide --epc-cli to compile on demand")
+    if args.modelzoo_root is None:
+        raise ValueError("On-demand EPC compilation requires --modelzoo-root")
+    local_onnx = args.modelzoo_root / case["model_path"]
+    if not local_onnx.is_file():
+        raise ValueError(f"ONNX model does not exist for EPC compilation: {local_onnx}")
+
     config = case["test_config"]
-    command = build_command(case, prepared["package_root"], model_path)
+    backend = case.get("backend") or config.get("backend", "epc_tile")
+    cache_key = (case["model_path"], backend, case["target"], config["threads"])
+    cached = prepared["compiled_bundles"].get(cache_key)
+    if cached is not None and _bundle_ready(cached):
+        return cached
+
+    base_dir = prepared.get("shared_work_dir") or output
+    bundle_name = f"{case['model_id']}__{backend}__{case['target']}_t{config['threads']}"
+    bundle_dir = Path(base_dir) / "epc_bundles" / bundle_name
+    bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    cli_backend = "tile_compiler" if backend == "epc_tile" else "spine_mlir"
+    cmd = [
+        str(args.epc_cli),
+        "--model", str(local_onnx),
+        "--output", str(bundle_dir),
+        "--threads", str(config["threads"]),
+        "--target", "spacemit-" + case["target"],
+        "--backend", cli_backend,
+    ]
+    if getattr(args, "epc_options", None):
+        cmd += ["--options", args.epc_options]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0 or not _bundle_ready(bundle_dir):
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ValueError(
+            f"On-demand epc_cli compilation failed (exit {result.returncode}): {detail}"
+        )
+    prepared["compiled_bundles"][cache_key] = bundle_dir
+    return bundle_dir
+
+
+def _resolve_epc_inputs(case, args, device, prepared, output):
+    """Resolve prebuilt EPC bundle or compile on demand, plus accuracy dataset if needed."""
+    config = case["test_config"]
+    if config.get("input_shapes"):
+        raise ValueError("Prepare fixed-shape models and golden datasets for input_shapes configurations")
+    if config["threads"] * config["executors"] > prepared["cores"]:
+        raise ValueError("Requested EP threads/executors exceed the device's available cores")
+
+    local_bundle = None
+    bundle_path = config.get("bundle_path")
+    if bundle_path and args.modelzoo_root is not None:
+        candidate = args.modelzoo_root / bundle_path
+        if _bundle_ready(candidate):
+            local_bundle = candidate
+            case["bundle_source"] = "prebuilt"
+
+    if local_bundle is None:
+        local_bundle = _compile_epc_bundle(case, args, prepared, output)
+        case["bundle_source"] = "compiled"
+
+    case["bundle_sha256"] = _bundle_digest(local_bundle)
+    if prepared.get("mapping"):
+        remote_bundle = _shared_path(local_bundle, prepared["mapping"])
+    else:
+        key = ("epc_bundle", str(local_bundle.resolve()))
+        if key not in prepared["uploaded"]:
+            suffix = hashlib.sha256(key[1].encode()).hexdigest()[:16]
+            prepared["uploaded"][key] = device.upload_path(
+                local_bundle, f"inputs/epc_bundles/{case['model_id']}-{suffix}"
+            )
+        remote_bundle = prepared["uploaded"][key]
+
+    remote_data = None
+    if case["suite"] == "accuracy":
+        remote_data = _case_input(case, args, device, prepared)
+    return remote_bundle, remote_data
+
+
+def _execute_case(case, args, device, prepared, output):
+    is_epc = _is_epc_backend(case)
+    if is_epc:
+        model_path, data_path = _resolve_epc_inputs(case, args, device, prepared, output)
+        command = build_command(case, prepared["package_root"], model_path, data_path=data_path)
+    else:
+        model_path = _case_input(case, args, device, prepared)
+        command = build_command(case, prepared["package_root"], model_path)
+    config = case["test_config"]
     case["command"] = command
     samples = []
     case["samples"] = samples
@@ -237,7 +436,7 @@ def _execute_case(case, args, device, prepared, output):
         case.update({field: result.get(field) for field in ("returncode", "stdout_log", "stderr_log")})
         text = result["stdout"] + "\n" + result["stderr"]
         if case["suite"] == "accuracy":
-            metrics = parse_accuracy(text)
+            metrics = parse_epc_accuracy(text) if is_epc else parse_accuracy(text)
             if metrics["total"] != case["expected_datasets"] or metrics["total"] < config["concurrency"]:
                 raise ValueError("Runner did not exercise the expected number of distinct datasets")
             case["metrics"] = metrics
@@ -247,8 +446,9 @@ def _execute_case(case, args, device, prepared, output):
         else:
             if result["returncode"]:
                 raise ValueError(f"Performance process exited with status {result['returncode']}")
-            metrics = parse_performance(text)
-            if config["mode"] == "times" and metrics["completed_requests"] != config["iterations"]:
+            metrics = parse_epc_performance(text) if is_epc else parse_performance(text)
+            expected_reqs = config["iterations"] * (config.get("concurrency", 1) if is_epc else 1)
+            if config["mode"] == "times" and metrics["completed_requests"] != expected_reqs:
                 raise ValueError("Performance runner did not complete the requested iterations")
             status = "PASS"
         samples.append(dict(metrics=metrics, sample=index + 1,
@@ -259,7 +459,8 @@ def _execute_case(case, args, device, prepared, output):
     case["status"] = status
     if case["suite"] == "performance":
         case["metrics"] = {key: statistics.median(sample["metrics"][key] for sample in samples) for key in samples[0]["metrics"]}
-        case["metrics"]["working_set_mib"] = max(sample["metrics"]["working_set_mib"] for sample in samples)
+        if "working_set_mib" in samples[0]["metrics"]:
+            case["metrics"]["working_set_mib"] = max(sample["metrics"]["working_set_mib"] for sample in samples)
     else:
         case["metrics"] = {key: sum(sample["metrics"][key] for sample in samples)
                            for key in ("total", "succeeded", "failed", "not_implemented")}
@@ -271,7 +472,8 @@ def _parser(suite):
     parser = argparse.ArgumentParser(description=f"Run whole-model {suite} tests over SSH")
     parser.add_argument("--cases", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--target", action="append", choices=("k1", "k3"), default=[])
+    parser.add_argument("--target", action="append", choices=("k1", "k3", "k3-x100"), default=[])
+    parser.add_argument("--backend", action="append", choices=("ort_default", "epc_tile", "epc_mlir"), default=[])
     parser.add_argument("--case-filter", action="append", default=[])
     parser.add_argument("--tag", action="append", default=[])
     parser.add_argument("--device", action="append", default=[], metavar="TARGET=SSH_HOST")
@@ -284,6 +486,8 @@ def _parser(suite):
     parser.add_argument("--nfs-map", metavar="SERVER_ROOT=BOARD_ROOT")
     parser.add_argument("--execute-pkg", type=Path)
     parser.add_argument("--runtime-pkg", type=Path)
+    parser.add_argument("--epc-cli", type=Path, help="Host epc_cli binary for on-demand EPC bundle compilation")
+    parser.add_argument("--epc-options", default="", help="Provider options passed to epc_cli --options")
     parser.add_argument("--modelzoo-root", type=Path)
     parser.add_argument("--test-data-root", type=Path, help="Accuracy data root (default: --modelzoo-root)")
     parser.add_argument("--remote-modelzoo-root")
@@ -298,16 +502,17 @@ def main(suite, argv=None, device_factory=None):
     if any(output.iterdir()):
         print("Output directory must be empty; choose a new directory or use report.py --recover", file=sys.stderr)
         return 2
+    selected_backends = args.backend or ["ort_default"]
     run_id = "ci-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     run = {"suite": suite, "run_id": run_id, "started_at": _now(), "errors": [],
-           "case_filters": args.case_filter, "targets": args.target}
+           "case_filters": args.case_filter, "targets": args.target, "backends": selected_backends}
     plan = {"cases": [], "discovered": 0, "filtered_out": 0}
     devices, prepared, unavailable = {}, {}, {}
     interrupted = False
     write_json(output / "run.json", run)
     write_json(output / "plan.json", plan)
     try:
-        plan = load_cases(args.cases, suite, args.target, args.case_filter, args.tag)
+        plan = load_cases(args.cases, suite, args.target, args.case_filter, args.tag, selected_backends)
         run["cases_sha256"] = plan["cases_sha256"]
         run["case_files"] = plan["source_files"]
         write_json(output / "plan.json", plan)

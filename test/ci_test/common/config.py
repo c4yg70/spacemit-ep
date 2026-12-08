@@ -16,10 +16,12 @@ class ConfigError(ValueError):
 
 
 _SUITES = ("accuracy", "performance")
-_TARGETS = ("k1", "k3")
+_TARGETS = ("k1", "k3", "k3-x100")
+_BACKENDS = ("ort_default", "epc_tile", "epc_mlir")
+_EPC_BACKENDS = ("epc_tile", "epc_mlir")
 _MODEL_FIELDS = {"model_path", "data_type", "skip", "skip_reason", *_SUITES}
 _COMMON_FIELDS = {
-    "id", "target", "threads", "concurrency", "executors", "timeout_seconds",
+    "id", "backend", "bundle_path", "target", "threads", "concurrency", "executors", "timeout_seconds",
     "tags", "skip", "skip_reason", "input_shapes",
 }
 _SUITE_FIELDS = {
@@ -142,8 +144,14 @@ def _validate_case(config, suite):
     required = {"id", "target", "threads", "timeout_seconds"}
     required |= _SUITE_FIELDS[suite] - {"cosine"} if suite == "accuracy" else {"mode", "samples"}
     _fields(config, _COMMON_FIELDS | _SUITE_FIELDS[suite], required, suite)
+    if config["backend"] not in _BACKENDS:
+        raise ConfigError(f"backend must be one of {', '.join(_BACKENDS)}")
+    if "bundle_path" in config:
+        if config["backend"] not in _EPC_BACKENDS:
+            raise ConfigError("bundle_path is only valid for epc_tile or epc_mlir backends")
+        _relative_path(config["bundle_path"], "bundle_path")
     if config["target"] not in _TARGETS:
-        raise ConfigError("target must be k1 or k3")
+        raise ConfigError(f"target must be one of {', '.join(_TARGETS)}")
     for field in ("threads", "concurrency", "executors"):
         _positive_integer(config[field], field)
     if config["executors"] > 4:
@@ -190,6 +198,7 @@ def _validate_case(config, suite):
 
 def _make_case(model_id, model, suite, config):
     normalized = dict(config)
+    normalized.setdefault("backend", "ort_default")
     normalized.setdefault("concurrency", 1)
     normalized.setdefault("executors", normalized["concurrency"])
     normalized.setdefault("tags", [])
@@ -200,6 +209,7 @@ def _make_case(model_id, model, suite, config):
         "model_path": model["model_path"],
         "data_type": model["data_type"],
         "suite": suite,
+        "backend": normalized["backend"],
         "config_id": config["id"],
         "target": config.get("target"),
         "test_config": normalized,
@@ -221,11 +231,14 @@ def _make_case(model_id, model, suite, config):
     return case
 
 
-def _matches(case, targets, patterns, tags):
+def _matches(case, targets, patterns, tags, backends=()):
     if patterns and not any(fnmatch.fnmatchcase(case["case_key"], pattern) for pattern in patterns):
         return False
     target = case["target"]
     if targets and target in _TARGETS and target not in targets:
+        return False
+    backend = case["backend"]
+    if backends and backend in _BACKENDS and backend not in backends:
         return False
     case_tags = case["test_config"]["tags"]
     valid_tags = isinstance(case_tags, list) and all(isinstance(tag, str) for tag in case_tags)
@@ -234,7 +247,7 @@ def _matches(case, targets, patterns, tags):
     return True
 
 
-def load_cases(path, suite, targets=(), patterns=(), tags=()):
+def load_cases(path, suite, targets=(), patterns=(), tags=(), backends=()):
     """Return the selected plan and discovery counts for one test suite.
 
     Merge the entry file and same-directory numbered JSON fragments first.
@@ -282,7 +295,7 @@ def load_cases(path, suite, targets=(), patterns=(), tags=()):
         for config in model.get(suite, []):
             discovered += 1
             case = _make_case(model_id, model, suite, config)
-            if _matches(case, targets, patterns, tags):
+            if _matches(case, targets, patterns, tags, backends):
                 cases.append(case)
     return {"cases": cases, "discovered": discovered, "filtered_out": discovered - len(cases),
             "source_files": sources, "cases_sha256": digest}

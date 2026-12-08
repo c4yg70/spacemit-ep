@@ -21,12 +21,8 @@ endif()
 # The ORT adapter is built alongside the engine and standalone runtime.
 
 set(TARGET_NAME onnxruntime_ep_spacemit)
-spine_add_shared_library(
-  ${TARGET_NAME}
-  frontend/onnxruntime/spacemit_ep.cc
-  frontend/onnxruntime/spacemit_ep_lib_entry.cc
-  frontend/onnxruntime/spacemit_provider_factory_creator.cc
-  frontend/onnxruntime/ort_executor_pool.cc)
+spine_add_shared_library(${TARGET_NAME}
+                         frontend/onnxruntime/spacemit_ep_lib_entry.cc)
 
 target_compile_definitions(${TARGET_NAME}
                            PRIVATE SPACEMIT_EP_VERSION="${SPACEMIT_EP_VERSION}")
@@ -55,6 +51,13 @@ target_link_libraries(
           ${SPINE_RUNTIME_TARGET}
           ${CMAKE_DL_LIBS}
           ${MIMALLOC_LIB})
+set(SPACEMIT_EP_VERSION_SCRIPT "${CMAKE_SOURCE_DIR}/cmake/spacemit_ep.lds")
+target_link_options(${TARGET_NAME} PRIVATE
+                    "LINKER:--version-script=${SPACEMIT_EP_VERSION_SCRIPT}")
+set_property(
+  TARGET ${TARGET_NAME}
+  APPEND
+  PROPERTY LINK_DEPENDS "${SPACEMIT_EP_VERSION_SCRIPT}")
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 # MLIR registries live in the final EP DSO only. Concrete executors are

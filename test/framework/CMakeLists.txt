@@ -25,7 +25,7 @@ target_link_libraries(
           spine_framework
           spine_frontend
           spine_frontend_onnxruntime
-          onnxruntime_ep_spacemit
+          spine_epc_export
           spine_backend
           ${SPINE_RUNTIME_TARGET}
           spine_utils
@@ -38,5 +38,12 @@ target_link_libraries(
           ${PROTOBUF_LIB}
           ${MIMALLOC_LIB}
           ${ABSEIL_LIBS})
+
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
+  target_link_libraries(
+    ${TARGET_FRAMEWORK_TEST_NAME} PRIVATE -Wl,--whole-archive spine_mlir_impl
+                                          -Wl,--no-whole-archive)
+  spine_link_mlir(${TARGET_FRAMEWORK_TEST_NAME})
+endif()
 
 add_test(NAME framework.spacemit_ep COMMAND ${TARGET_FRAMEWORK_TEST_NAME})
