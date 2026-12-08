@@ -247,6 +247,7 @@ def test_probe_reports_missing_nproc_as_unavailable_device_prerequisite(tmp_path
 
 @pytest.mark.parametrize("target, compatible", [
     ("k1", "spacemit,k1-x"), ("k3", "spacemit,k3-pico-itx"),
+    ("k3-x100", "spacemit,k3-pico-itx"),
 ])
 def test_probe_verifies_target_from_known_board_compatible(tmp_path, target, compatible):
     class KnownBoard(SSHDevice):
@@ -264,6 +265,7 @@ def test_probe_verifies_target_from_known_board_compatible(tmp_path, target, com
 
 @pytest.mark.parametrize("target, compatible", [
     ("k1", "spacemit,k3-pico-itx"), ("k3", "spacemit,k1-x"),
+    ("k3-x100", "spacemit,k1-x"),
     ("k1", "spacemit,k1-x\0spacemit,k3-pico-itx"),
 ])
 def test_probe_blocks_known_chip_mismatch_before_results_can_be_mislabeled(tmp_path, target, compatible):

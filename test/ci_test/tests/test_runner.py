@@ -430,3 +430,162 @@ def test_performance_shape_override_reaches_native_input_generator():
     }}
     argv = build_command(case, "package", "model.onnx")
     assert argv[argv.index("--data_shape") + 1] == "image:[1,3,640,640]"
+
+
+def test_epc_command_and_metric_parsers():
+    from common.runner import parse_epc_accuracy, parse_epc_performance
+
+    perf_case = {
+        "suite": "performance",
+        "backend": "epc_tile",
+        "test_config": {"backend": "epc_tile", "threads": 4, "mode": "times", "iterations": 100, "concurrency": 1},
+    }
+    perf_argv = build_command(perf_case, "package", "/remote/epc_model_k3_t4")
+    assert perf_argv == [
+        "package/bin/epc_model_runner",
+        "--model", "/remote/epc_model_k3_t4",
+        "--runs", "100",
+        "--warmup", "10",
+        "-c", "1",
+    ]
+    perf_metrics = parse_epc_performance(
+        "ctx 0        min 3.100  mean 3.500  median 3.400  p90 3.900  max 4.200 ms  (100 runs, 10 warmup)\n"
+        "wall         350.000 ms\n"
+        "peak ws     128.5 MiB (VmHWM)\n"
+    )
+    assert perf_metrics["p50_latency_ms"] == 3.4
+    assert perf_metrics["avg_latency_ms"] == 3.5
+    assert perf_metrics["p90_latency_ms"] == 3.9
+    assert perf_metrics["working_set_mib"] == 128.5
+    assert perf_metrics["completed_requests"] == 100
+
+    acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0, "atol": 0, "cosine": 0.999,
+        },
+    }
+    acc_argv = build_command(acc_case, "package", "/remote/bundle", data_path="/remote/data")
+    assert acc_argv == [
+        "package/bin/epc_test_runner",
+        "--epc_model", "/remote/bundle",
+        "--dataset", "/remote/data",
+        "--context", "1",
+        "--atol", "nan",
+        "--rtol", "nan",
+    ]
+    fp16_acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0.001, "atol": 0.001, "cosine": 0.999,
+        },
+    }
+    assert build_command(fp16_acc_case, "package", "/remote/bundle", data_path="/remote/data")[-4:] == [
+        "--atol", "nan", "--rtol", "nan",
+    ]
+    fp32_acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0.0001, "atol": 0.0001,
+        },
+    }
+    assert build_command(fp32_acc_case, "package", "/remote/bundle", data_path="/remote/data")[-4:] == [
+        "--atol", "0.0001", "--rtol", "0.0001",
+    ]
+    acc_metrics = parse_epc_accuracy("OK samples=5 compared=5 failed=0 unchecked=0\n")
+    assert acc_metrics == {"models": 1, "total": 5, "succeeded": 5, "failed": 0, "not_implemented": 0}
+
+
+def test_epc_uses_prebuilt_bundle_or_compiles_on_demand_when_missing(tmp_path):
+    modelzoo = tmp_path / "modelzoo"
+    onnx_file = modelzoo / "classification" / "net" / "fp16" / "net.fp16.onnx"
+    onnx_file.parent.mkdir(parents=True)
+    onnx_file.write_bytes(b"onnx-bytes")
+
+    # Fake host epc_cli script that publishes a bundle when invoked
+    fake_epc_cli = tmp_path / "fake_epc_cli.py"
+    fake_epc_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for name in ('model.json', 'model.so', 'weights.safetensors'):\n"
+        "    (out / name).write_bytes(b'compiled-' + name.encode())\n",
+        encoding="utf-8",
+    )
+    fake_epc_cli.chmod(0o755)
+
+    # Prebuilt t4 exists; t8 is absent and must be compiled on demand.
+    prebuilt = onnx_file.parent / "epc_model_k3_t4"
+    prebuilt.mkdir()
+    for name in ("model.json", "model.so", "weights.safetensors"):
+        (prebuilt / name).write_bytes(b"prebuilt-" + name.encode())
+
+    document = {
+        "schema_version": 1,
+        "models": {
+            "net_fp16": {
+                "model_path": "classification/net/fp16/net.fp16.onnx",
+                "data_type": "fp16",
+                "accuracy": [],
+                "performance": [
+                    {
+                        "id": "epc_tile_k3_t4",
+                        "backend": "epc_tile",
+                        "target": "k3",
+                        "threads": 4,
+                        "bundle_path": "classification/net/fp16/epc_model_k3_t4",
+                        "mode": "times",
+                        "iterations": 10,
+                        "samples": 1,
+                        "timeout_seconds": 30,
+                    },
+                    {
+                        "id": "epc_tile_k3_t8",
+                        "backend": "epc_tile",
+                        "target": "k3",
+                        "threads": 8,
+                        "bundle_path": "classification/net/fp16/epc_model_k3_t8",
+                        "mode": "times",
+                        "iterations": 10,
+                        "samples": 1,
+                        "timeout_seconds": 30,
+                    },
+                ],
+            }
+        },
+    }
+    FakeDevice.instances = []
+    FakeDevice.responses = [
+        (0, "ctx 0 min 1.0 mean 1.2 median 1.1 p90 1.3 max 1.4 ms (10 runs, 10 warmup)\nwall 12.0 ms\npeak ws 32.0 MiB (VmHWM)\n"),
+        (0, "ctx 0 min 0.8 mean 0.9 median 0.9 p90 1.0 max 1.1 ms (10 runs, 10 warmup)\nwall 9.0 ms\npeak ws 36.0 MiB (VmHWM)\n"),
+    ]
+    cases_path = tmp_path / "cases.json"
+    cases_path.write_text(json.dumps(document), encoding="utf-8")
+    pkg = tmp_path / "ort.tar.gz"
+    pkg.write_bytes(b"package")
+    argv = [
+        "--cases", str(cases_path),
+        "--output-dir", str(tmp_path / "report"),
+        "--target", "k3",
+        "--backend", "epc_tile",
+        "--device", "k3=board",
+        "--remote-work-root", "/remote/work",
+        "--modelzoo-root", str(modelzoo),
+        "--execute-pkg", str(pkg),
+        "--epc-cli", str(fake_epc_cli),
+    ]
+    assert main("performance", argv, device_factory=FakeDevice) == 0
+    report = results(tmp_path)
+    by_id = {c["config_id"]: c for c in report["cases"]}
+    assert by_id["epc_tile_k3_t4"]["status"] == "PASS"
+    assert by_id["epc_tile_k3_t4"]["bundle_source"] == "prebuilt"
+    assert by_id["epc_tile_k3_t8"]["status"] == "PASS"
+    assert by_id["epc_tile_k3_t8"]["bundle_source"] == "compiled"
+    assert by_id["epc_tile_k3_t4"]["bundle_sha256"] != by_id["epc_tile_k3_t8"]["bundle_sha256"]
