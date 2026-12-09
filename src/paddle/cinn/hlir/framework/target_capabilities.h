@@ -115,8 +115,8 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation
                                Mmt4dAlgorithm algorithm = Mmt4dAlgorithm::kStandard,
                                bool int8_hp_scale_safe = false, bool disable_float16_epilogue = false);
 
-// Existing INT8 inplace-add artifacts. K1 has HP only; K3 keeps ordinary/HP
-// blocking coupled to the final Add encoding's legacy HP-scale admission.
+// Both targets check HP eligibility against the final Add encoding and input channel count.
+// Both keep the fused Add with an FP32 epilogue when HP is ineligible.
 std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
                                                   int64_t                    input_channels,
                                                   bool                       hp_scale_safe,

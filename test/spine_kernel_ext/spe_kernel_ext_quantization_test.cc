@@ -682,14 +682,12 @@ TEST(QuantizedKernelTest, DirectFeaturePackAllowsNullBuffersForEmptyOutput) {
 TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipSeparate) {
     namespace sk = mlir::speir::spekernel;
     cinn::backends::InitSpeKernelContext();
-    uint64_t arch   = 0;
-    bool     narrow = false;
+    uint64_t arch = 0;
 #if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
     const auto       backend = spert::backend_info(spert::default_backend());
     SpineArchInfoDef info{};
     SpineCoreInfo::GetSpineCoreArchInfo(info, SpineCoreArchID(backend.core_arch_id));
-    arch   = info.value;
-    narrow = backend.vlen == 32;
+    arch = info.value;
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
 #endif
@@ -709,22 +707,39 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
     ASSERT_NE(mapping.base, MAP_FAILED);
     ASSERT_EQ(mprotect(static_cast<char *>(mapping.base) + page, page, PROT_NONE), 0);
     const std::array<int8_t, 7> residual_codes{ -128, -1, 0, 7, 8, 63, 127 };
-    for (bool hp : { false, true }) {
-        if (narrow && !hp) {
-            continue;  // The narrow target exposes only HP inplace Add.
+    const int                   i8 = cinn::backends::SpeKernelDTypeId("int8_t");
+
+    struct Block {
+        int  mb, nb, kb;
+        bool hp;
+    };
+
+    for (const Block block : {
+             Block{ 8,  16, 8,  false },
+             Block{ 8,  16, 8,  true  },
+             Block{ 16, 32, 16, false },
+             Block{ 32, 32, 16, true  }
+    }) {
+        const int  mb = block.mb, nb = block.nb, kb = block.kb;
+        const bool hp = block.hp;
+#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+        if ((mb == 8) != (backend.vlen == 32)) {
+            continue;
         }
-        const int    mb = narrow ? 8 : hp ? 32 : 16, nb = narrow ? 16 : 32, kb = narrow ? 8 : 16;
-        const size_t flags  = hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
-                                   EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-        const auto   kernel = sk::get_spe_mmt4d_quantize_function(arch, typeid(int8_t), typeid(int8_t), typeid(int8_t),
-                                                                  { mb, nb, kb }, false, flags);
+#endif
+        const size_t flags    = hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
+                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
+        const auto   artifact = cinn::backends::SelectSpeMmt4dQuantizeNs(arch, i8, i8, i8, mb, nb, kb, flags);
+        EXPECT_EQ(artifact.scope, cinn::backends::SpeKernelScope::kSpeKernel);
+        const auto kernel = sk::get_spe_mmt4d_quantize_function(arch, typeid(int8_t), typeid(int8_t), typeid(int8_t),
+                                                                { mb, nb, kb }, false, flags);
         ASSERT_TRUE(kernel);
         for (int64_t m : { 1, 8, 9, 12, 15, 16, 17, 31, 32, 33 }) {
             // Each eight-byte segment boundary must retain row/column order.
             for (int64_t n : { 1, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 37, 63, 64 }) {
                 for (int64_t row_padding : { 0, 3 }) {
-                    SCOPED_TRACE(::testing::Message()
-                                 << "hp=" << hp << " m=" << m << " n=" << n << " row_padding=" << row_padding);
+                    SCOPED_TRACE(::testing::Message() << "mb=" << mb << " hp=" << hp << " m=" << m << " n=" << n
+                                                      << " row_padding=" << row_padding);
                     const int64_t pitch = n + row_padding;
                     const int64_t span  = (m - 1) * pitch + n;
                     ASSERT_LE(static_cast<size_t>(span), page);
@@ -742,8 +757,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                     const auto          channels = (n + nb - 1) / nb * nb;
                     const int64_t       k = kb + 3, kc = 2;
                     std::vector<int8_t> a((m + mb - 1) / mb * kc * mb * kb, 0), b(channels * kc * kb, 0);
-                    // Two packed K blocks exercise real IME2 accumulation;
-                    // zero A/B would only check the epilogue's constant output.
+                    // Nonzero products in both packed K blocks exercise the matrix accumulator.
                     for (int64_t r = 0; r < m; ++r) {
                         a[(r / mb * kc * mb + r % mb) * kb]           = int8_t(r % 5 - 2);
                         a[((r / mb * kc + 1) * mb + r % mb) * kb + 1] = 1;
@@ -754,6 +768,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                     }
                     std::vector<float>      bias(channels), scale(channels);
                     std::vector<_spe_fp16_> half_bias(channels), half_scale(channels);
+                    std::vector<int32_t>    correction(channels);
                     // Distinguish metadata across N blocks as well as the
                     // per-element residual values across both dimensions.
                     for (int64_t c = 0; c < channels; ++c) {
@@ -761,8 +776,14 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                         scale[c]      = (c / nb) % 2 ? .03125f : .0625f;
                         half_bias[c]  = _spe_fp16_(bias[c]);
                         half_scale[c] = _spe_fp16_(scale[c]);
+                        correction[c] = hp ? 0 : c % 5 - 2;
                     }
-                    std::vector<int32_t>             correction(channels, 0);
+                    if (!hp) {
+                        // This column contributes one output code. Its scale would round to zero in FP16.
+                        scale[0]      = 0x1p-26f;
+                        correction[0] = 1 << 23;
+                        bias[0]       = 0.f;
+                    }
                     sk::spe_epilogue_params_t<float> ep{};
                     ep.parameters.AddBias.bias = hp ? reinterpret_cast<float *>(half_bias.data()) : bias.data();
                     ep.parameters.AddBias.bias_stride_0 = nb * (hp ? 2 : 4);
@@ -790,7 +811,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                     for (int64_t r = 0; r < m; ++r) {
                         for (int64_t c = 0; c < n; ++c) {
                             const float dot  = float((r % 5 - 2) * (c % 3 - 1) + 1);
-                            const float conv = std::clamp(dot * scale[c] + bias[c], -.125f, .125f);
+                            const float conv = std::clamp((dot + correction[c]) * scale[c] + bias[c], -.125f, .125f);
                             const float residual =
                                 float(residual_codes[(r * n + c) % residual_codes.size()] - 7) * .125f;
                             EXPECT_EQ(out[r * pitch + c], ReferenceQuantize((conv + residual) * 8.f - 8.f, 0))
@@ -807,4 +828,47 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
         }
     }
 }
+
+#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) {
+    namespace sk = mlir::speir::spekernel;
+    cinn::backends::InitSpeKernelContext();
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(info, SpineCoreArchID(backend.core_arch_id));
+    const int  mb = backend.vlen == 32 ? 8 : 16, nb = 2 * mb, kb = mb;
+    const int  i8    = cinn::backends::SpeKernelDTypeId("int8_t");
+    const auto flags = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
+    if (cinn::backends::SelectSpeMmt4dQuantizeNs(info.value, i8, i8, i8, mb, nb, kb, flags).arch ==
+        cinn::backends::SpeKernelArch::kScalar) {
+        GTEST_SKIP() << "Requires a native IME ordinary inplace Add";
+    }
+    const auto kernel = sk::get_spe_mmt4d_quantize_function(info.value, typeid(int8_t), typeid(int8_t), typeid(int8_t),
+                                                            { mb, nb, kb }, false, flags);
+    ASSERT_TRUE(kernel);
+    std::vector<int8_t>              lhs(mb * kb), rhs(nb * kb);
+    std::vector<float>               scale(nb, .01f);
+    std::vector<int32_t>             correction(nb);
+    int8_t                           residual = 6;
+    sk::spe_epilogue_params_t<float> ep{};
+    lhs[0]                                       = 2;
+    rhs[0]                                       = 3;
+    ep.parameters.MMT4D.cols_sum                 = correction.data();
+    ep.parameters.ReQuantAndDeQuant.scale        = scale.data();
+    ep.parameters.MinMaxClip.f_min_value         = -1.f;
+    ep.parameters.MinMaxClip.f_max_value         = 1.f;
+    ep.parameters.InplaceAddOrMul.rhs_scale      = .01f;
+    ep.parameters.InplaceAddOrMul.rhs_zero_point = -3;
+    ep.parameters.InplaceAddOrMul.out_scale      = 10.f;
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
+        kernel(lhs.data(), 0, { mb * kb, mb * kb }, rhs.data(), 0, { nb * kb, nb * kb }, &residual, 0, { mb, 1 }, 1, 1,
+               1, 0, 0, &ep);
+    });
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+    // The two FP32 FMAs yield exactly 1.5. Scaling after the real-domain sum yields one ULP below.
+    EXPECT_EQ(residual, 2);
+}
+#endif
 }  // namespace

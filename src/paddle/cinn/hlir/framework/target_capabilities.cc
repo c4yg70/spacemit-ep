@@ -15,6 +15,9 @@
 #include "spe_kernel_artifacts.h"
 
 namespace cinn::hlir::framework {
+namespace {
+constexpr int64_t kHpMaxInputChannels = 256;
+}  // namespace
 
 double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) const {
     if (op.name() == "pd_op.conv2d_transpose_mmt4d") {
@@ -95,21 +98,22 @@ std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & cap
                                                   int64_t                    input_channels,
                                                   bool                       hp_scale_safe,
                                                   bool                       disable_float16_epilogue) {
+    const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= kHpMaxInputChannels &&
+                    hp_scale_safe;
     if (caps.HasIme2() && caps.VlenBits() == 1024) {
-        const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= 256 && hp_scale_safe;
-        InnerTile  tile;
+        InnerTile tile;
         tile.mb          = hp ? 32 : 16;
         tile.nb          = 32;
         tile.kb          = 16;
         tile.hp_epilogue = hp;
         return tile;
     }
-    if (caps.HasIme1() && caps.VlenBits() == 256 && !disable_float16_epilogue) {
+    if (caps.HasIme1() && caps.VlenBits() == 256) {
         InnerTile tile;
         tile.mb          = 8;
         tile.nb          = 16;
         tile.kb          = 8;
-        tile.hp_epilogue = true;
+        tile.hp_epilogue = hp;
         return tile;
     }
     return {};
@@ -147,7 +151,6 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
         PADDLE_ENFORCE_GT(input_tensor.dims().size(), channel_axis,
                           ::common::errors::InvalidArgument("conv input must contain its channel axis"));
         // Use the original total IC, not the per-group or expanded reduction.
-        constexpr int64_t kHpMaxInputChannels = 256;
         int64_t channels = input_tensor.dims()[channel_axis];
         if (channels < 0) {
             const auto weight = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
