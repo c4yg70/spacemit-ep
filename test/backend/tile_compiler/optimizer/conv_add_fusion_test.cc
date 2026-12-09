@@ -180,7 +180,7 @@ TEST(OptimizerConvAddFusion, QuantizedPointwiseConvPreservesBothEncodings) {
         const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
         EXPECT_EQ(pir::IntAttr(op, "nb"), narrow ? 16 : 32);
         EXPECT_EQ(pir::IntAttr(op, "kb"), narrow ? 8 : 16);
-        EXPECT_NE(pir::IntAttr(op, "epilogue") & 256, 0);
+        EXPECT_EQ(pir::IntAttr(op, "epilogue"), 480);
     }
 }
 
@@ -302,18 +302,36 @@ TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite)
     EXPECT_TRUE(Before(main_conv, fused.front()));
 }
 
-TEST(OptimizerConvAddFusion, DisabledHpKeepsOnlyAvailableTargetEpilogues) {
+TEST(OptimizerConvAddFusion, DisabledHpKeepsOrdinaryResidualFusion) {
     auto       source   = MakeResidualGraph();
     auto       imported = OptimizeResidual(source, true, true);
     const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
-    if (DefaultTestCapabilities().VlenBits() == 256) {
-        EXPECT_TRUE(fused.empty());
-        EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
-    } else {
-        ASSERT_EQ(fused.size(), 1u);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), 16);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
-    }
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), DefaultTestCapabilities().VlenBits() == 256 ? 8 : 16);
+    EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
+}
+
+TEST(OptimizerConvAddFusion, UnsafeFinalAddScaleRejectsHp) {
+    auto source       = MakeResidualGraph();
+    // The Conv requantization scale is safe at 1/8. The final Add encoding lowers it to 1/512.
+    source.data["ys"] = Bytes<float>({ 32.f });
+    auto   imported   = OptimizeResidual(source, true);
+    auto * output     = Output(imported, "y").defining_op();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->name(), "pd_op.conv2d_im2col_mmt4d_with_binary");
+    EXPECT_EQ(pir::IntAttr(output, "epilogue"), 396);
+}
+
+TEST(OptimizerConvAddFusion, SafeScaleAllowsHpThrough256InputChannels) {
+    using cinn::hlir::framework::DecideConvInplaceAddTile;
+    const auto caps     = DefaultTestCapabilities();
+    const auto at_limit = DecideConvInplaceAddTile(caps, 256, true, false);
+    ASSERT_TRUE(at_limit);
+    EXPECT_TRUE(at_limit->hp_epilogue);
+
+    const auto above_limit = DecideConvInplaceAddTile(caps, 257, true, false);
+    ASSERT_TRUE(above_limit);
+    EXPECT_FALSE(above_limit->hp_epilogue);
 }
 
 TEST(OptimizerConvAddFusion, LateViewReaderPreventsDestructiveFusion) {

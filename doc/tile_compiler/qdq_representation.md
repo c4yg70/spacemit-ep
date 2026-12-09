@@ -226,12 +226,16 @@ stays after Add. The arithmetic intentionally follows legacy fused ConvAdd:
 clip the real Conv result, add decoded residual, then apply the existing final
 inplace quantization. Intermediate Conv integer rounding is omitted.
 
-K1/VLEN256 uses existing `8x16x8` HP480 when HP is enabled; disabling HP leaves
-Conv/Add separate. K3/VLEN1024 chooses `16x32x16` ordinary396 or `32x32x16`
-HP480 using final Add output scale. Packing retains NB/KB; real-domain
-preparation does not apply the ordinary normalized-scale lower bound a second
-time. The native runtime owns these buffers and aliases; there is no
-TileCompiler lowering or code-generation contract for this operation.
+K1/VLEN256 and K3/VLEN1024 select HP480 when HP is enabled, the Conv has
+1 to 256 input channels, and every output channel's
+`input_scale * weight_scale / final_add_scale` passes the
+[HP scale check](#dense-hp-epilogue-contract) for the pointwise Conv's logical K.
+The HP blocks are `8x16x8` on K1 and `32x32x16` on K3. When HP is ineligible,
+both targets keep Conv and Add fused with the FP32 epilogue (396), using
+`8x16x8` on K1 and `16x32x16` on K3.
+Weight packing retains NB/KB. The pass checks HP eligibility once, in the final
+Add encoding, before preparing the real-domain bias and column scale. The Default
+runtime owns the fused buffers and aliases.
 Residual/output storage need not be padded to NB: the K3 HP kernel loads only
 the logical M/N extent, including N tails, and continues IME2 execution at the
 same output address. Packed feature/weight padding is a separate contract.

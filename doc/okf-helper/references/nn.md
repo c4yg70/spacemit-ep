@@ -1514,8 +1514,8 @@ No other integer-output block or epilogue is admitted by this selector.
 
 #### Dense, depthwise and matrix-vector requantization
 
-Default inplace ConvAdd retains the existing signed-I8 matrix artifacts:
-VLEN256/IME1 `m8n16k8` HP480, VLEN1024/IME2 `m16n32k16` ordinary396 and
+Default inplace ConvAdd uses these signed-I8 matrix artifacts:
+VLEN256/IME1 `m8n16k8` ordinary396 and HP480, VLEN1024/IME2 `m16n32k16` ordinary396 and
 `m32n32k16` HP480, with scalar fallbacks for the same exact tuples. They read
 the residual from the output address, so caller alias planning must establish
 that address before execution. Bias and column scale are in real units; ordinary
@@ -1525,6 +1525,14 @@ reciprocal final output scale and final zero point. Pre-Add clipping reads
 `MinMaxClip.f_min_value/f_max_value`, including the IME2 HP480 wrapper. Ordinary
 HP224 retains encoded integer clip fields. HP480 applies fixed `[-128,127]`
 saturation after final quantization, independently of its real pre-Add clip.
+For ordinary396, IME1 and IME2 combine the residual scale and reciprocal output
+scale into one FP32 multiplier and fold both zero points into one offset. They
+apply two FP32 fused multiply-adds to the clipped Conv value and the original
+residual code before rounding once and saturating to INT8. The scalar reference
+adds the decoded residual in real units before applying the final scale, which
+can round differently near a half-integer.
+The ordinary IME1 epilogue reads only the logical residual rows and columns,
+including partial `m8n16` tiles and outputs with a padded row pitch.
 IME2 full-column HP tiles bound both sixteen-row residual loads by logical M.
 For partial N, strided byte vector loads read only valid columns and rows, then
 zero-extension/shift/OR reconstructs the same eight-byte-per-row register segments.

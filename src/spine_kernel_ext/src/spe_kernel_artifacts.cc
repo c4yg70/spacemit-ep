@@ -186,6 +186,8 @@ void RetainScalarKernels() {
         &scalar::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
                                              EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
+    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
+                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
     RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n32k16, false,
                                              EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
     RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
@@ -914,6 +916,8 @@ void RetainIme1Kernels() {
                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
     RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
+    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
+                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
     RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
                                            EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
     RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, uint8_t, spe_kernel_block_m8n16k8, false,
@@ -3360,6 +3364,7 @@ SelectSpeMmt4dQuantizeNs(SpeKernelTarget arch, int lhs, int rhs, int out, int mb
     if (lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && mb == 8 && nb == 16 && kb == 8) {
         const bool integer = out == DType(SpeKernelDType::kInt32) && epilogue == EPILOGUE_TYPE_NONE;
         const bool requant = out == lhs && (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
+                                            epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT ||
                                             epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT ||
                                             epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT);
         const bool dequant = (out == DType(SpeKernelDType::kFloat32) || out == DType(SpeKernelDType::kFloat16)) &&
