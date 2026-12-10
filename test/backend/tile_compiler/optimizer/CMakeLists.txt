@@ -24,4 +24,5 @@ target_sources(
           ${CMAKE_CURRENT_LIST_DIR}/se_module_fusion_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/layernorm_test.cc
           ${CMAKE_CURRENT_LIST_DIR}/normalization_test.cc
-          ${CMAKE_CURRENT_LIST_DIR}/constant_preparation_test.cc)
+          ${CMAKE_CURRENT_LIST_DIR}/constant_preparation_test.cc
+          ${CMAKE_CURRENT_LIST_DIR}/shared_weight_batch_merge_test.cc)

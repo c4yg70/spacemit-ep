@@ -787,34 +787,86 @@ These operations survive frontend optimization and use independently validated
 contrib lowering. Their shape and arithmetic
 contract is documented in [operator_call.md](operator_call.md#attention-contract).
 
-## Concat–Slice whole-operand elimination
+## Shared-weight dual-branch batch merge
 
-`ConcatSliceEliminationPass` runs once after the first tensor-view
-canonicalization and immediately before the existing output-aware DCE, before
-external-port copies. It replaces a static unit-stride Slice only when its ND
-region selects one complete operand through one or more nested Concats. The
-operand can be first, middle or last, and successive Concats may use different
-axes. A complete intermediate Concat result is also a valid replacement.
+`SharedWeightBatchMergePass` runs in `RunPassesFrontendStructure` immediately
+after the first `TensorViewCanonicalizePass` and before
+`ConcatSliceEliminationPass`, `GraphDeadCodeEliminationPass`, and
+`ExternalPortCopyPass`, so both Default and TileCompiler share the rewrite.
+
+It detects connected isomorphic dual branches that share constant weights
+(seeded by `pd_op.conv1d/2d/3d`, `pd_op.conv1d/2d/3d_transpose`, and constant-RHS
+`pd_op.matmul`) and merges each region along batch axis `0`
+(`2 x [B, ...] -> 1 x [2B, ...]`) so shared weights are loaded once per merged
+invocation instead of twice. Single-branch models with unique weights return in
+linear time with no IR changes.
+
+Only an explicit fail-closed whitelist of batch-independent operations may join
+a region (conv/conv_transpose/constant-RHS matmul, normalizations with
+normalized reduction/channel axis `!= 0`, elementwise unary/binary with
+batch-broadcastable shared parameters, spatial pooling, `pad` with zero batch
+paddings, non-batch `split`/`concat`/`slice`/`softmax`, `transpose` with
+`perm[0] == 0`, and `depth_to_space`). Every merged pair must agree on semantic
+attributes, metadata, non-batch dimensions, and shared parameters/QDQ encodings.
+Before rewriting, the pass verifies:
+1. **Distinct inputs**: at least one external paired activation input has
+   `va != vb` (identical-input duplicates remain CSE candidates).
+2. **Quotient-graph acyclicity**: contracting every merged pair in the block DAG
+   must remain acyclic (verified via Kahn's algorithm) so SSA dominance holds
+   after emitting merged operations.
+3. **Profitability and peak memory**: unique shared weight bytes must meet both
+   `min_shared_weight_bytes` (default 32 KiB) and
+   `min_weight_to_boundary_ratio` (default `1.0`) against entry/exit boundary
+   bytes, and no single merged activation tensor may exceed
+   `max_merged_tensor_bytes` (default 64 MiB).
+
+Entry boundaries emit deduplicated `pd_op.concat(axis=0)` nodes, internal edges
+connect directly without intermediate views, and escaping outputs emit
+`pd_op.split(axis=0)` when both halves escape or single-sided
+`pd_op.slice(axis=0)` when only one branch has an extra external consumer (for
+example, a left-image attention head). All graph-output handles are updated via
+`ReplaceValueAndOutputs`; adjacent inverse views are then folded by
+`ConcatSliceEliminationPass` and caller-port copies are inserted by
+`ExternalPortCopyPass`.
+
+## Concat–Slice and Split–Concat view elimination
+
+`ConcatSliceEliminationPass` runs once after `SharedWeightBatchMergePass` and
+immediately before the existing output-aware DCE, before external-port copies.
+It iterates to a fixed point over three exact element-selection identities:
+1. **Concat–Slice whole-operand elimination**: replaces a static unit-stride
+   Slice when its ND region selects one complete operand through one or more
+   nested Concats. The operand can be first, middle or last, and successive
+   Concats may use different axes. A complete intermediate Concat result is also
+   a valid replacement.
+2. **Split–Concat inverse elimination**: replaces `Concat(Split(X, axis=a),
+   axis=a)` with `X` when all split outputs appear in exact order along the same
+   normalized axis and reconstruct the entire tensor with matching metadata.
+3. **Concat–Split inverse elimination**: replaces `Split(Concat(...), axis=a)`
+   with the matching source operands when every split result selects a complete
+   operand through one or more nested Concats with matching `DenseTensorType`.
 
 The admitted PIR is a one-input Slice with explicit typed
-`starts`/`ends`/`axes`/`strides` arrays and flat-input Concat with a typed `axis`
+`starts`/`ends`/`axes`/`strides` arrays, a one-input static Split with validated
+`split`/`num`/`num_outputs` sections, and flat-input Concat with a typed `axis`
 attribute. Bounds must already be normalized and within the input dimensions;
 all strides are one. Negative axes are normalized after range checking, but
 negative/sentinel bounds, runtime parameters and alternate generic-builder
 forms are left unchanged. Tensor dimensions must be static and positive.
-Every traversed Concat is checked for equal rank, dtype, layout, LoD/offset,
-non-concat dimensions and overflow-safe axis sums matching its declared result.
-Slice's derived result shape must match its declaration, and the final selected
-operand type must exactly equal the Slice result type.
+Every traversed Concat and Split is checked for equal rank, dtype, layout,
+LoD/offset, non-axis dimensions and overflow-safe axis sums matching its
+declared results. Slice's derived result shape must match its declaration, and
+every final selected operand type must exactly equal the replaced result type.
 
 At each Concat the full selected interval must lie in one operand interval;
 subtract its prefix offset and continue. A crossing interval or partial region
-at a non-Concat endpoint is not rewritten. This is an element-selection identity:
-no data payload assumptions, new partial views, reshapes or numerical changes.
-Only the matched Slice is replaced and erased, using graph-output-aware SSA
-replacement. Shared/exported Concats remain intact; existing DCE removes only
-those no longer needed. The pass neither requires exclusive Concat users nor
-changes backend view ownership or port-copy policy.
+at a non-Concat endpoint is not rewritten. These are element-selection
+identities: no data payload assumptions, new partial views, reshapes or
+numerical changes. Only the matched consumer (`Slice`, `Concat`, or `Split`) is
+replaced and erased, using graph-output-aware SSA replacement. Shared/exported
+producers remain intact; existing DCE removes only those no longer needed. The
+pass neither requires exclusive producer users nor changes backend view
+ownership or port-copy policy.
 
 ### Native Attention semantic view boundaries
 

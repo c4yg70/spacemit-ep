@@ -29,6 +29,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/swish_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/yolo_decode_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/yolo_decode_transpose_elimination_pass.h"
@@ -96,6 +97,7 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     // Preserve native Gather through attention matching and scale absorption.
     pm.AddPass(with_outputs(pir::CreateScalarGatherToSlicePass()));
     pm.AddPass(with_outputs(pir::CreateTensorViewCanonicalizePass()));
+    pm.AddPass(with_outputs(pir::CreateSharedWeightBatchMergePass()));
     pm.AddPass(with_outputs(pir::CreateConcatSliceEliminationPass()));
     pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
     // Bias fusion exposes terminal Split views for whole-chain folding.

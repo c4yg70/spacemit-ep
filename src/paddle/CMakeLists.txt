@@ -123,6 +123,7 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/adjacent_reduction_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/pool_global_canonicalize_pass.cc
