@@ -2137,6 +2137,15 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
         SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
                                     int(SpeKernelDType::kUInt8), int(spe_binary_op::MUL)),
         SpeKernelArch::kScalar);
+    ExportedArtifact<&ext::scalar::spe_cast_2d<int8_t, int32_t>>(
+        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt32)),
+        SpeKernelArch::kScalar);
+    {
+        std::array<int8_t, 4>  in{ -128, -1, 0, 127 };
+        std::array<int32_t, 4> out{};
+        ext::scalar::spe_cast_2d<int8_t, int32_t>(in.data(), 0, 4, out.data(), 0, 16, 1, 4);
+        EXPECT_EQ(out, (std::array<int32_t, 4>{ -128, -1, 0, 127 }));
+    }
     ExportedArtifact<&ext::scalar::spe_cast_2d<uint8_t, float>>(
         SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)),
         SpeKernelArch::kScalar);
@@ -2679,6 +2688,8 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
         SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)), SpeKernelArch::kRvv);
     ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, _spe_fp16_>>(
         SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat16)), SpeKernelArch::kRvv);
+    ExportedArtifact<&ext::rvv::spe_cast_2d<int8_t, int32_t>>(
+        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
     ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, int32_t>>(
         SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
     ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, int64_t>>(

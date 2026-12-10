@@ -90,6 +90,37 @@ TEST(OperatorMatMulInteger, AdmitsOnlyExactlyRepresentablePartialSums) {
     }
 }
 
+TEST(OperatorMatMulInteger, AdmitsLargeKWhenFusedWithDynamicQuantizeLinear) {
+    using namespace core::dtype;
+    constexpr int64_t k = 512;
+    GraphBuilder      builder("large_k_dynq_matmul_integer");
+    TensorMap         initializers;
+    builder.AddInput("x", { 1, k }, kFloat32);
+    builder.AddTensor("q", { 1, k }, kUInt8);
+    builder.AddTensor("xs", {}, kFloat32);
+    builder.AddTensor("xz", {}, kUInt8);
+    builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "q", "xs", "xz" });
+    std::vector<double> weights(k * 2, 1.0);
+    AddInitializer(builder, initializers, "w", kInt8, { k, 2 }, weights);
+    AddInitializer(builder, initializers, "ws", kFloat32, { 2 }, { 0.5, 0.25 });
+    builder.AddTensor("acc", { 1, 2 }, kInt32);
+    builder.AddTensor("acc_f", { 1, 2 }, kFloat32);
+    builder.AddTensor("scale", { 2 }, kFloat32);
+    builder.AddOutput("y", { 1, 2 }, kFloat32);
+    const auto & dot = builder.AddNode("dot", "MatMulInteger", { "q", "w", "xz" }, { "acc" });
+    builder.AddNode("cast", "Cast", { "acc" }, { "acc_f" }).AddAttribute("to", 1);
+    builder.AddNode("mul_s", "Mul", { "xs", "ws" }, { "scale" });
+    builder.AddNode("mul_y", "Mul", { "acc_f", "scale" }, { "y" });
+    auto graph = builder.Build();
+    ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(dot, *graph));
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+    const TensorMap inputs{
+        { "x", MakeTensor(kFloat32, { 1, k }, std::vector<double>(k, 1.0)) }
+    };
+    const auto outputs = RunGraph(std::move(graph), inputs, initializers);
+    ExpectTensorNear(outputs.at("y"), kFloat32, { 1, 2 }, { k * 0.5, k * 0.25 }, 1e-2);
+}
+
 TEST(OperatorMatMulInteger, FusesPrivateDotWhilePreservingSharedUnsignedEncodingAndScale) {
     using namespace core::dtype;
     GraphBuilder builder("private_integer_projection");

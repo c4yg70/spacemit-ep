@@ -63,6 +63,7 @@ void spe_cast_2d(void *  in,
 #define INSTANTIATE_CAST(I, O) \
     template void spe_cast_2d<I, O>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t);
 
+INSTANTIATE_CAST(int8_t, int32_t)
 INSTANTIATE_CAST(uint8_t, float)
 INSTANTIATE_CAST(uint8_t, _spe_fp16_)
 INSTANTIATE_CAST(uint8_t, int32_t)

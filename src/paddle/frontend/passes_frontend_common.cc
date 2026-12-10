@@ -28,6 +28,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/gelu_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/layernorm_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.h"
@@ -45,7 +46,8 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
                                 ::pir::QuantizationContext *      constants,
                                 std::vector<::pir::Value> *       initializers,
                                 const std::vector<::pir::Value> * graph_inputs,
-                                const QdqFusionOptions &         options) {
+                                const QdqFusionOptions &         options,
+                                bool                             fp32_attention_to_fp16) {
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
 
@@ -65,6 +67,10 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
         }
         return pass;
     };
+
+    // Fold Shape/Slice/Concat-derived Reshape targets before composite matching
+    // so downstream passes observe concrete head/channel extents.
+    pm.AddPass(with_outputs(pir::CreateShapeReshapeFoldPass()));
 
     // Lower source contractions before composite matching and QDQ binding.
     pm.AddPass(with_outputs(pir::CreateEinsumLegalizePass()));
@@ -121,7 +127,7 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     }
     pm.AddPass(with_outputs(pir::CreateIdentityOpCleanPass()));
     // Precision policy follows structural/QDQ binding, before the final shape pass.
-    pm.AddPass(with_outputs(pir::CreateAttentionPrecisionPass()));
+    pm.AddPass(with_outputs(pir::CreateAttentionPrecisionPass(fp32_attention_to_fp16)));
     pm.AddPass(with_outputs(pir::CreateMatmulDequantFusionPass()));
     // Real-output MatMul fusion can expose a new floating Split at a caller port.
     if (graph_inputs != nullptr) {
@@ -138,8 +144,22 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
                              std::vector<::pir::Value> *       initializers,
                              const std::vector<::pir::Value> * graph_inputs,
                              const FrontendPassOptions &      options) {
+    // Fold Shape/Slice/Gather/Concat-derived Reshape targets before the initial
+    // symbolic shape pass so copied dynamic axes keep their original symbols
+    // instead of minting fresh Broadcast trees across deep residual chains.
+    {
+        ::pir::PassManager pm(program->module_op().ir_context());
+        auto fold = pir::CreateShapeReshapeFoldPass();
+        fold->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
+                                                     const_cast<std::vector<::pir::Value> *>(&graph_outputs));
+        if (constants) fold->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, constants);
+        if (initializers) fold->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
+        pm.AddPass(std::move(fold));
+        pm.Run(program);
+    }
     if (options.infer_shapes) RunPassesInferShape(program);
-    RunPassesFrontendStructure(program, graph_outputs, constants, initializers, graph_inputs, options.qdq_fusion);
+    RunPassesFrontendStructure(program, graph_outputs, constants, initializers, graph_inputs, options.qdq_fusion,
+                               options.fp32_attention_to_fp16);
     if (options.infer_shapes) RunPassesInferShape(program);
 
     const bool consumer_fusion = options.qdq_fusion.enabled &&

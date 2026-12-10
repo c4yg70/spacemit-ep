@@ -55,6 +55,9 @@ struct SpineGraphImportResult {
     std::vector<std::string> input_names;
     std::vector<std::string> initializer_names;
     std::vector<std::string> output_names;
+    // Maps canonical PIR symbol names (e.g. "S0") allocated for ONNX input
+    // dim_param annotations back to their original ONNX symbolic dim names.
+    std::unordered_map<std::string, std::string> symbolic_dim_names;
     // Source graph must outlive this result. IDs avoid allocator-address reuse
     // after structural passes erase operations; semantic compute clones preserve
     // the original source while synthesized auxiliary operations have no source.

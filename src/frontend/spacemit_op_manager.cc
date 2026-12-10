@@ -160,14 +160,17 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
                                     std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
     // Tensors
-    //   ops_map_.emplace(std::make_pair("Shape", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-    //                                                full_dtype, {type_int64}))));
+    std::vector<ORT_DataType> full_with_int64(full_dtype);
+    full_with_int64.push_back(type_int64);
+
+    ops_map_.emplace(std::make_pair("Shape", std::unique_ptr<SpineNodeCapability>(
+                                                 new SpineNodeDefaultCapability(full_with_int64, { type_int64 }))));
 
     ops_map_.emplace(std::make_pair(
         "Cast", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(full_dtype, full_dtype))));
 
     ops_map_.emplace(
-        std::make_pair("Concat", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+        std::make_pair("Concat", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
     ops_map_.emplace(
         std::make_pair("Split", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
@@ -181,8 +184,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Squeeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Reshape", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Reshape", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
     ops_map_.emplace(
         std::make_pair("Identity", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
@@ -191,7 +194,7 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
         std::make_pair("Flatten", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
     ops_map_.emplace(
-        std::make_pair("Gather", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+        std::make_pair("Gather", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
     ops_map_.emplace(std::make_pair(
         "ScatterND", std::unique_ptr<SpineNodeCapability>(new SpineScatterNDNodeCapability(full_dtype))));
@@ -200,15 +203,13 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
         std::make_pair("GatherND", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
     ops_map_.emplace(
-        std::make_pair("Slice", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+        std::make_pair("Slice", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
     ops_map_.emplace("Pad",
                      std::make_unique<SpinePadNodeCapability>(std::vector<ORT_DataType>{
                          type_float32, type_float16, type_int32, type_int8, type_uint8, type_int64, type_bool }));
-    std::vector<ORT_DataType> tile_types(full_dtype);
-    tile_types.push_back(type_int64);
-    ops_map_.emplace("Tile", std::make_unique<SpineTensorNodeCapability>(tile_types));
-    ops_map_.emplace("Expand", std::make_unique<SpineTensorNodeCapability>(tile_types));
+    ops_map_.emplace("Tile", std::make_unique<SpineTensorNodeCapability>(full_with_int64));
+    ops_map_.emplace("Expand", std::make_unique<SpineTensorNodeCapability>(full_with_int64));
 
     ops_map_.emplace(std::make_pair(
         "spacemit_functions.WindowPartition",

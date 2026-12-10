@@ -13,6 +13,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_registry.h"
 
 namespace pir {
@@ -971,6 +972,77 @@ bool FloatingAdd(Operation * op) {
     return true;
 }
 
+bool MaskRespectsStaticSingletons(const Dims & mask_shape, const Dims & score_shape) {
+    if (mask_shape.size() > score_shape.size()) return false;
+    const size_t offset = score_shape.size() - mask_shape.size();
+    for (size_t i = 0; i < mask_shape.size(); ++i) {
+        if (score_shape[offset + i] == 1 && mask_shape[i] != 1) return false;
+    }
+    return true;
+}
+
+bool ReadSymbolicShape(ShapeConstraintIRAnalysis & analysis, Value value, std::vector<symbol::DimExpr> * out) {
+    if (!value) return false;
+    try {
+        const auto & entry = analysis.GetShapeOrDataForValue(value);
+        if (!entry.isa<symbol::TensorShapeOrDataDimExprs>()) return false;
+        *out = entry.shape();
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+bool StaticDimEquals(const symbol::DimExpr & expr, int64_t expected) {
+    return expr.isa<int64_t>() && expr.Get<int64_t>() == expected;
+}
+
+bool MatchDynamicNativeSymbolicShapes(ShapeConstraintIRAnalysis & analysis,
+                                      Value q, Value k, Value v, Value score, Value prob, Value pv_out,
+                                      bool trans_b, int64_t H, int64_t D, int64_t Dv, bool masked) {
+    std::vector<symbol::DimExpr> sym_q, sym_k, sym_v, sym_score, sym_prob, sym_pv;
+    if (!ReadSymbolicShape(analysis, q, &sym_q) || !ReadSymbolicShape(analysis, k, &sym_k) ||
+        !ReadSymbolicShape(analysis, v, &sym_v) || !ReadSymbolicShape(analysis, score, &sym_score) ||
+        !ReadSymbolicShape(analysis, prob, &sym_prob) || !ReadSymbolicShape(analysis, pv_out, &sym_pv)) {
+        return false;
+    }
+    if (sym_q.size() != 4 || sym_k.size() != 4 || sym_v.size() != 4 ||
+        sym_score.size() != 4 || sym_prob.size() != 4 || sym_pv.size() != 4) {
+        return false;
+    }
+    const auto & sym_B = sym_q[0];
+    const auto & sym_S = sym_q[2];
+    if (!StaticDimEquals(sym_q[1], H) || !StaticDimEquals(sym_q[3], D)) return false;
+    if (trans_b) {
+        if (!analysis.IsEqual(sym_k[0], sym_B) || !StaticDimEquals(sym_k[1], H) ||
+            !analysis.IsEqual(sym_k[2], sym_S) || !StaticDimEquals(sym_k[3], D)) {
+            return false;
+        }
+    } else {
+        if (!analysis.IsEqual(sym_k[0], sym_B) || !StaticDimEquals(sym_k[1], H) ||
+            !StaticDimEquals(sym_k[2], D) || !analysis.IsEqual(sym_k[3], sym_S)) {
+            return false;
+        }
+    }
+    if (!analysis.IsEqual(sym_v[0], sym_B) || !StaticDimEquals(sym_v[1], H) ||
+        !analysis.IsEqual(sym_v[2], sym_S) || !StaticDimEquals(sym_v[3], Dv)) {
+        return false;
+    }
+    if (!analysis.IsEqual(sym_score[0], sym_B) || !StaticDimEquals(sym_score[1], H) ||
+        !analysis.IsEqual(sym_score[2], sym_S) || !analysis.IsEqual(sym_score[3], sym_S)) {
+        return false;
+    }
+    if (!StaticDimEquals(sym_prob[1], H) || !analysis.IsEqual(sym_prob[3], sym_S) ||
+        !StaticDimEquals(sym_pv[1], H) || !StaticDimEquals(sym_pv[3], Dv)) {
+        return false;
+    }
+    if (!masked) {
+        return analysis.IsEqual(sym_prob[0], sym_B) && analysis.IsEqual(sym_prob[2], sym_S) &&
+               analysis.IsEqual(sym_pv[0], sym_B) && analysis.IsEqual(sym_pv[2], sym_S);
+    }
+    return analysis.IsEqual(sym_pv[0], sym_prob[0]) && analysis.IsEqual(sym_pv[2], sym_prob[2]);
+}
+
 // This bounded score walk reuses the existing core matcher. Only an exact
 // leading singleton insertion/Add/removal may bridge a five-dimensional view.
 bool MatchAttentionScores(Value value, int remaining, const QuantizationContext * constants,
@@ -1015,9 +1087,13 @@ bool MatchAttentionScores(Value value, int remaining, const QuantizationContext 
         }
         if (ValueDims(previous) != shape || ValueDtype(previous) != dtype ||
             ValueDtype(add->result(0)) != dtype) continue;
+        const bool dynamic_scores = shape[0] < 0 || shape[2] < 0 || shape[3] < 0;
+        if (restore && dynamic_scores) continue;
+        if (!MaskRespectsStaticSingletons(mask_shape, shape)) continue;
         try {
-            paddle::dialect::ValidateAttentionMask(mask.type(),dtype,ValueDims(add->result(0)));
-            paddle::dialect::ValidateAttentionMask(MakeTensorType(add->ir_context(),dtype,mask_shape),dtype,shape);
+            paddle::dialect::ValidateAttentionMask(mask.type(), dtype, ValueDims(add->result(0)), !dynamic_scores);
+            paddle::dialect::ValidateAttentionMask(MakeTensorType(add->ir_context(), dtype, mask_shape), dtype, shape,
+                                                   !dynamic_scores);
         } catch (const std::invalid_argument &) { continue; }
         AttentionScores candidate;
         if (!MatchAttentionScores(previous,remaining-1,constants,&candidate)) continue;
@@ -1078,7 +1154,13 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     const bool collapsed = qs.size() == 3;
     if (qs.size() != 4 && !(packed && collapsed)) return false;
     const int64_t B = collapsed ? 1 : qs[0], H = qs[qs.size()-3], S = qs[qs.size()-2], D = qs.back();
-    if (B <= 0 || H <= 0 || S <= 0 || D <= 0 || H > INT64_MAX / D || B > INT64_MAX / S) return false;
+    const bool dynamic_4d = !packed && qs.size() == 4 && (B < 0 || S < 0);
+    if (H <= 0 || D <= 0 || H > INT64_MAX / D) return false;
+    if (!dynamic_4d) {
+        if (B <= 0 || S <= 0 || B > INT64_MAX / S) return false;
+    } else if (B == 0 || S == 0) {
+        return false;
+    }
     const Dims key_shape = trans_b ? qs : collapsed ? Dims{H,D,S} : Dims{B,H,D,S};
     const Dims score_shape = collapsed ? Dims{H,S,S} : Dims{B,H,S,S};
     const auto vs = ValueDims(v);
@@ -1087,6 +1169,16 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     if (ValueDims(k) != key_shape || ValueDims(pv->result(0)) != vs ||
         ValueDims(score) != score_shape || ValueDims(softmax->result(0)) != score_shape) return false;
     if (!SoftmaxOnLastAxis(softmax, score_shape.size())) return false;
+    ShapeConstraintIRAnalysis * shape_analysis = nullptr;
+    if (dynamic_4d) {
+        auto * program = candidate->GetParentProgram();
+        if (!program) return false;
+        shape_analysis = &ShapeAnalysisManager::Instance().Get(program);
+        if (!MatchDynamicNativeSymbolicShapes(*shape_analysis, q, k, v, score, softmax->result(0), pv->result(0),
+                                              trans_b, H, D, vs.back(), !scores.masks.empty())) {
+            return false;
+        }
+    }
     chain.push_back(softmax);
     chain.push_back(qk);
     Value raw_q=q, raw_k, raw_v=v;
@@ -1110,6 +1202,15 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
             if (scores.masks.empty() && !key_scaled_after_transpose &&
                 !MatchScale(&raw_k, &k_scale, &chain, constants)) return false;
             if (ValueDims(raw_k) != qs) return false;
+            if (shape_analysis) {
+                std::vector<symbol::DimExpr> sym_q, sym_raw_k;
+                if (!ReadSymbolicShape(*shape_analysis, q, &sym_q) ||
+                    !ReadSymbolicShape(*shape_analysis, raw_k, &sym_raw_k) || sym_raw_k.size() != 4 ||
+                    !shape_analysis->IsEqual(sym_raw_k[0], sym_q[0]) || !StaticDimEquals(sym_raw_k[1], H) ||
+                    !shape_analysis->IsEqual(sym_raw_k[2], sym_q[2]) || !StaticDimEquals(sym_raw_k[3], D)) {
+                    return false;
+                }
+            }
             chain.push_back(trans);
         } else {
             // MatMul already proves K is [B,H,D,S]. Its producer need not
@@ -1140,14 +1241,20 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     const bool swin = scores.masks.size() == 2;
     // Validate before creating mask views or replacing any observable value.
     try {
-        if (swin) paddle::dialect::ValidateSwinAttention(input_types,attrs);
-        else paddle::dialect::ValidateAttention(input_types,attrs);
+        if (swin) paddle::dialect::ValidateSwinAttention(input_types, attrs, !dynamic_4d);
+        else paddle::dialect::ValidateAttention(input_types, attrs, !dynamic_4d);
     } catch (const std::invalid_argument &) { return false; }
     std::vector<Value> args{raw_q,raw_k,raw_v};
     if (transpose_native_key) {
         AttributeMap permutation{{"perm",ArrayAttribute::get(ctx,{Int64Attribute::get(ctx,0),
             Int64Attribute::get(ctx,1),Int64Attribute::get(ctx,3),Int64Attribute::get(ctx,2)})}};
         args[1] = CreateOpBefore(candidate,block,"pd_op.transpose",{raw_k},permutation,input_types[1])->result(0);
+        if (shape_analysis) {
+            std::vector<symbol::DimExpr> sym_q;
+            if (ReadSymbolicShape(*shape_analysis, q, &sym_q)) {
+                shape_analysis->SetShapeOrDataForValue(args[1], symbol::TensorShapeOrDataDimExprs(std::move(sym_q)));
+            }
+        }
     }
     for (auto & arg : args) {
         if (packed && ValueDims(arg)!=fused_shape) {
@@ -1171,6 +1278,12 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     }
     auto * fused=CreateOpBefore(candidate,block,swin ? "pd_op.swin_attention" : "pd_op.attention",args,attrs,fused_type);
     Value result=fused->result(0);
+    if (shape_analysis) {
+        std::vector<symbol::DimExpr> sym_v;
+        if (ReadSymbolicShape(*shape_analysis, raw_v, &sym_v)) {
+            shape_analysis->SetShapeOrDataForValue(result, symbol::TensorShapeOrDataDimExprs(std::move(sym_v)));
+        }
+    }
     if (ValueDims(candidate->result(0))!=fused_shape) {
         auto * view=CreateOpBefore(candidate,block,"pd_op.reshape",{result},
                                    ShapeAttrs(ctx,ValueDims(candidate->result(0))),candidate->result(0).type());

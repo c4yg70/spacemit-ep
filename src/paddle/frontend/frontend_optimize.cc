@@ -14,7 +14,7 @@ void FrontendOptimizer::InferShape(::pir::Program * program) {
 }
 
 void FrontendOptimizer::Optimize(SpineGraphImportResult & imported, const common::Target & target,
-                                 bool disable_float16_epilogue) {
+                                 bool disable_float16_epilogue, int64_t dense_accuracy_level) {
     for (auto & op : *imported.program->block()) {
         const auto source = imported.operation_sources.find(op.id());
         if (source == imported.operation_sources.end()) continue;
@@ -25,6 +25,7 @@ void FrontendOptimizer::Optimize(SpineGraphImportResult & imported, const common
     }
     FrontendPassOptions frontend_options;
     frontend_options.default_qdq_propagation = true;
+    frontend_options.fp32_attention_to_fp16 = (dense_accuracy_level == 1);
     frontend_options.qdq_fusion.default_consumer = true;
     frontend_options.qdq_fusion.dynamic_matmul = true;
     RunPassesFrontendCommon(imported, frontend_options);

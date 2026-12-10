@@ -16,7 +16,8 @@ class FrontendOptimizer {
     // Run once before retaining operation handles. Includes module_init hoisting.
     static void Optimize(SpineGraphImportResult & imported,
                          const common::Target & target = common::MakeSpacemiTTarget(),
-                         bool disable_float16_epilogue = false);
+                         bool disable_float16_epilogue = false,
+                         int64_t dense_accuracy_level = 0);
 };
 
 }  // namespace cinn::tile_compiler

@@ -4,6 +4,7 @@
 
 #include "paddle/common/ddim.h"
 #include "paddle/common/pad_geometry.h"
+#include "paddle/common/slice_geometry.h"
 #include "paddle/common/tile_geometry.h"
 #include "paddle/frontend/utils.h"
 
@@ -119,6 +120,258 @@ inline bool ResolveTile(const ::spacemit::framework::SpineNode & node,
         return false;
     }
     if (config) *config = std::move(repeats);
+    return true;
+}
+
+inline bool ResolveShape(const ::spacemit::framework::SpineNode & node,
+                         int64_t *                                start_out = nullptr,
+                         int64_t *                                end_out   = nullptr) {
+    const auto & domain = node.OpDomain();
+    if (node.OpType() != "Shape" || (!domain.empty() && domain != "ai.onnx") || node.InputCount() != 1 ||
+        !node.InputPtr(0) || node.OutputCount() != 1 || !node.OutputPtr(0) || !HasKnownLogicalRank(node.Input(0))) {
+        return false;
+    }
+    const auto input_dims = OnnxLogicalShape(node.Input(0));
+    if (input_dims.size() > ::common::DDim::kMaxRank) {
+        return false;
+    }
+    const auto * output_type = node.Output(0).GetDeclaredType();
+    if (node.Output(0).Type() != ::spacemit::core::dtype::kInt64 ||
+        (output_type && (!output_type->has_tensor_type() ||
+                         output_type->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64))) {
+        return false;
+    }
+    const auto rank  = static_cast<int64_t>(input_dims.size());
+    int64_t    start = 0;
+    int64_t    end   = rank;
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (name == "start" && attr.type() == ONNX_NAMESPACE::AttributeProto::INT) {
+            start = attr.i();
+        } else if (name == "end" && attr.type() == ONNX_NAMESPACE::AttributeProto::INT) {
+            end = attr.i();
+        } else {
+            return false;
+        }
+    }
+    if (start < 0) start += rank;
+    if (end < 0) end += rank;
+    start = std::clamp<int64_t>(start, 0, rank);
+    end   = std::clamp<int64_t>(end, 0, rank);
+    const int64_t size = std::max<int64_t>(0, end - start);
+    if (!MatchesLogicalShape(node.Output(0), { size })) {
+        return false;
+    }
+    if (start_out) *start_out = start;
+    if (end_out) *end_out = end;
+    return true;
+}
+
+namespace detail {
+struct ShapeDimTerm {
+    bool                                       is_const{ false };
+    int64_t                                    value{ 0 };
+    const ::spacemit::framework::SpineTensor * source{ nullptr };
+    int64_t                                    axis{ -1 };
+};
+
+inline bool ReadIntegerVectorInitializer(const ::spacemit::framework::SpineTensor & tensor,
+                                         const ::spacemit::framework::SpineGraph &  graph,
+                                         std::vector<int64_t> *                     values) {
+    if (ReadInt64VectorInitializer(tensor, graph, values)) {
+        return true;
+    }
+    const auto * data = graph.GetConstantInitializer(tensor.Name());
+    if (!data || data->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT32 ||
+        tensor.Type() != ::spacemit::core::dtype::kInt32 || data->dims_size() != 1 || data->dims(0) < 0 ||
+        OnnxLogicalShape(tensor) != std::vector<int64_t>{ data->dims(0) }) {
+        return false;
+    }
+    const auto size = static_cast<uint64_t>(data->dims(0));
+    values->resize(static_cast<size_t>(size));
+    if (data->has_raw_data()) {
+        if (data->raw_data().size() != size * sizeof(int32_t)) return false;
+        for (size_t i = 0; i < size; ++i) {
+            int32_t v = 0;
+            std::memcpy(&v, data->raw_data().data() + i * sizeof(int32_t), sizeof(v));
+            (*values)[i] = v;
+        }
+        return true;
+    }
+    if (static_cast<uint64_t>(data->int32_data_size()) != size) return false;
+    for (size_t i = 0; i < size; ++i) (*values)[i] = data->int32_data(static_cast<int>(i));
+    return true;
+}
+
+inline bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
+                            const ::spacemit::framework::SpineGraph &  graph,
+                            std::vector<ShapeDimTerm> &                out,
+                            int                                        depth = 0) {
+    if (depth > 16 || tensor.Type() != ::spacemit::core::dtype::kInt64) {
+        return false;
+    }
+    if (graph.IsConstantInitializer(tensor.Name())) {
+        std::vector<int64_t> vals;
+        if (!ReadInt64VectorInitializer(tensor, graph, &vals)) return false;
+        for (int64_t v : vals) out.push_back({ true, v, nullptr, -1 });
+        return true;
+    }
+    const auto * producer = tensor.GetProducer().GetNode();
+    if (!producer) return false;
+    const auto & op = producer->OpType();
+    if (op == "Shape") {
+        int64_t start = 0, end = 0;
+        if (!ResolveShape(*producer, &start, &end)) return false;
+        const auto & src      = producer->Input(0);
+        const auto   src_dims = OnnxLogicalShape(src);
+        for (int64_t axis = start; axis < end; ++axis) {
+            if (src_dims[axis] >= 0) {
+                out.push_back({ true, src_dims[axis], nullptr, -1 });
+            } else {
+                out.push_back({ false, 0, &src, axis });
+            }
+        }
+        return true;
+    }
+    if (op == "Concat") {
+        const auto & domain = producer->OpDomain();
+        if ((!domain.empty() && domain != "ai.onnx") || producer->InputCount() == 0) return false;
+        const auto axis_it = producer->Attributes().find("axis");
+        if (axis_it == producer->Attributes().end() ||
+            axis_it->second.type() != ONNX_NAMESPACE::AttributeProto::INT ||
+            (axis_it->second.i() != 0 && axis_it->second.i() != -1)) {
+            return false;
+        }
+        for (size_t i = 0; i < producer->InputCount(); ++i) {
+            if (!producer->InputPtr(i) || !EvalShapeVector(producer->Input(i), graph, out, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Slice") {
+        const auto & domain = producer->OpDomain();
+        if ((!domain.empty() && domain != "ai.onnx") || producer->InputCount() < 3 || producer->InputCount() > 5 ||
+            !producer->InputPtr(0) || !producer->InputPtr(1) || !producer->InputPtr(2)) {
+            return false;
+        }
+        std::vector<ShapeDimTerm> base;
+        if (!EvalShapeVector(producer->Input(0), graph, base, depth + 1)) return false;
+        std::vector<int64_t> starts, ends, axes, steps;
+        if (!ReadIntegerVectorInitializer(producer->Input(1), graph, &starts) ||
+            !ReadIntegerVectorInitializer(producer->Input(2), graph, &ends)) {
+            return false;
+        }
+        if (producer->InputCount() > 3 && producer->InputPtr(3) && producer->Input(3).Exists()) {
+            if (!ReadIntegerVectorInitializer(producer->Input(3), graph, &axes)) return false;
+        } else {
+            axes = { 0 };
+        }
+        if (producer->InputCount() > 4 && producer->InputPtr(4) && producer->Input(4).Exists()) {
+            if (!ReadIntegerVectorInitializer(producer->Input(4), graph, &steps)) return false;
+        } else {
+            steps = { 1 };
+        }
+        if (starts.size() != 1 || ends.size() != 1 || axes.size() != 1 || steps.size() != 1 ||
+            (axes[0] != 0 && axes[0] != -1) || steps[0] == 0) {
+            return false;
+        }
+        const auto range = ::common::NormalizeSliceRange(static_cast<int64_t>(base.size()), starts[0], ends[0], steps[0]);
+        for (int64_t k = 0; k < range.size; ++k) {
+            out.push_back(base[static_cast<size_t>(range.start + k * steps[0])]);
+        }
+        return true;
+    }
+    if (op == "Gather") {
+        const auto & domain = producer->OpDomain();
+        if ((!domain.empty() && domain != "ai.onnx") || producer->InputCount() != 2 || !producer->InputPtr(0) ||
+            !producer->InputPtr(1)) {
+            return false;
+        }
+        int64_t axis = 0;
+        if (const auto it = producer->Attributes().find("axis"); it != producer->Attributes().end()) {
+            if (it->second.type() != ONNX_NAMESPACE::AttributeProto::INT) return false;
+            axis = it->second.i();
+        }
+        if (axis != 0 && axis != -1) return false;
+        std::vector<ShapeDimTerm> base;
+        if (!EvalShapeVector(producer->Input(0), graph, base, depth + 1)) return false;
+        std::vector<int64_t> indices;
+        if (!ReadIntegerVectorInitializer(producer->Input(1), graph, &indices)) return false;
+        const auto len = static_cast<int64_t>(base.size());
+        for (int64_t idx : indices) {
+            if (idx < 0) idx += len;
+            if (idx < 0 || idx >= len) return false;
+            out.push_back(base[static_cast<size_t>(idx)]);
+        }
+        return true;
+    }
+    return false;
+}
+
+inline std::pair<const ::spacemit::framework::SpineTensor *, int64_t> CanonicalizeDimSource(
+    const ::spacemit::framework::SpineTensor * tensor,
+    int64_t                                    axis,
+    int                                        depth = 0) {
+    while (tensor && depth++ < 8) {
+        const auto * prod = tensor->GetProducer().GetNode();
+        if (!prod || prod->OpType() != "Transpose" || prod->InputCount() != 1 || !prod->InputPtr(0)) {
+            break;
+        }
+        const auto it = prod->Attributes().find("perm");
+        if (it == prod->Attributes().end() || axis < 0 || axis >= it->second.ints_size()) {
+            break;
+        }
+        axis   = it->second.ints(static_cast<int>(axis));
+        tensor = prod->InputPtr(0);
+    }
+    return { tensor, axis };
+}
+}  // namespace detail
+
+// Resolve an ONNX Reshape whose second operand is derived from Shape/Slice/Concat
+// into an equivalent static Reshape shape vector (using 0 to copy matching input dims).
+inline bool ResolveShapeDerivedReshape(const ::spacemit::framework::SpineNode &  node,
+                                       const ::spacemit::framework::SpineGraph & graph,
+                                       std::vector<int64_t> *                    resolved_shape = nullptr) {
+    const auto & domain = node.OpDomain();
+    if (node.OpType() != "Reshape" || (!domain.empty() && domain != "ai.onnx") || node.InputCount() != 2 ||
+        !node.InputPtr(0) || !node.InputPtr(1) || node.OutputCount() != 1 || !node.OutputPtr(0) ||
+        !HasKnownLogicalRank(node.Input(0))) {
+        return false;
+    }
+    bool allowzero = false;
+    if (const auto it = node.Attributes().find("allowzero"); it != node.Attributes().end()) {
+        if (it->second.type() != ONNX_NAMESPACE::AttributeProto::INT) return false;
+        allowzero = it->second.i() != 0;
+    }
+    std::vector<detail::ShapeDimTerm> terms;
+    if (!detail::EvalShapeVector(node.Input(1), graph, terms) || terms.size() > ::common::DDim::kMaxRank) {
+        return false;
+    }
+    const auto           data_dims = OnnxLogicalShape(node.Input(0));
+    std::vector<int64_t> shape;
+    shape.reserve(terms.size());
+    int infer_count = 0;
+    for (size_t i = 0; i < terms.size(); ++i) {
+        if (terms[i].is_const) {
+            const int64_t v = terms[i].value;
+            if (v < -1) return false;
+            if (v == -1 && ++infer_count > 1) return false;
+            if (v == 0 && !allowzero && (i >= data_dims.size() || data_dims[i] != 0)) return false;
+            shape.push_back(v);
+        } else {
+            if (allowzero || i >= data_dims.size()) {
+                return false;
+            }
+            const auto lhs = detail::CanonicalizeDimSource(terms[i].source, terms[i].axis);
+            const auto rhs = detail::CanonicalizeDimSource(&node.Input(0), static_cast<int64_t>(i));
+            if (lhs != rhs) {
+                return false;
+            }
+            shape.push_back(0);
+        }
+    }
+    if (resolved_shape) *resolved_shape = std::move(shape);
     return true;
 }
 

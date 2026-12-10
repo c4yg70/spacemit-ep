@@ -22,6 +22,7 @@ struct QuantizedDenseRecipe {
     ::pir::Value feature_scale, weight_scale, output_scale, feature_zero, output_zero;
     int64_t      channels{ 0 };
     std::string  weight_format;
+    bool         dynamic_feature_zero{ false };
 };
 
 std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *                 op,
@@ -30,6 +31,16 @@ std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *  
 struct PreparedDenseParameters {
     ::pir::Value bias, scale, correction, output_zero;
 };
+
+// Builds zero-point column correction. When feature_zero is a runtime scalar
+// (dynamic quantization), emits a constant ColSumOp(packed_weight, +1) that
+// PrepackHoistPass hoists into module_init, followed by runtime
+// CastOp(feature_zero -> int32) + MultiplyOp.
+::pir::Value BuildColSum(::pir::Builder &    builder,
+                         ::pir::Value        packed_weight,
+                         ::pir::Value        feature_zero,
+                         const std::string & weight_format,
+                         bool                dynamic_feature_zero);
 
 PreparedDenseParameters BuildDenseQuantization(::pir::Builder &             builder,
                                                const QuantizedDenseRecipe & recipe,

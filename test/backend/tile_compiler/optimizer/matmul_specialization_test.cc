@@ -68,14 +68,20 @@ TEST(OptimizerDynamicQuantizeMatMul, ImportConnectsDynamicActivationAndColumnWei
     ASSERT_NE(forward_dynq, nullptr);
     EXPECT_EQ(forward_dynq->name(), "pd_op.dynamic_quantize_linear");
     const auto * col_scale = fused->operand_source(6).defining_op();
-    const auto * col_sum   = fused->operand_source(7).defining_op();
+    const auto * col_mul   = fused->operand_source(7).defining_op();
     ASSERT_NE(col_scale, nullptr);
-    ASSERT_NE(col_sum, nullptr);
+    ASSERT_NE(col_mul, nullptr);
     ASSERT_EQ(col_scale->name(), "pd_op.col_scale");
-    ASSERT_EQ(col_sum->name(), "pd_op.col_sum");
+    ASSERT_EQ(col_mul->name(), "pd_op.multiply");
     EXPECT_EQ(col_scale->operand_source(0), forward_dynq->result(1));
-    EXPECT_EQ(col_sum->operand_source(1), forward_dynq->result(2));
-    EXPECT_EQ(col_sum->operand_source(0), fused->operand_source(1));
+    EXPECT_TRUE(OptimizedGraph::OwnedByInit(col_mul->operand_source(0)));
+    const auto * zp_cast = col_mul->operand_source(1).defining_op();
+    ASSERT_NE(zp_cast, nullptr);
+    EXPECT_EQ(zp_cast->name(), "pd_op.cast");
+    EXPECT_EQ(zp_cast->operand_source(0), forward_dynq->result(2));
+    EXPECT_TRUE(pir::ValueDtype(zp_cast->result(0)).isa<pir::Int32Type>());
+    EXPECT_EQ(optimized.Prepared("pd_op.col_sum").size(), 1U);
+    EXPECT_TRUE(optimized.Forward("pd_op.col_sum").empty());
     EXPECT_TRUE(optimized.Forward("pd_op.dequantize_linear").empty());
 }
 

@@ -4,10 +4,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <unordered_map>
+#include <vector>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_registry.h"
 
 namespace pir {
@@ -53,7 +57,8 @@ DenseTensorType HalfType(Value value) {
                                 type.data_layout(), type.lod(), type.offset());
 }
 
-bool Convert(Operation * attention, const QuantizationContext & constants, const std::vector<Value> & outputs) {
+bool ConvertClosedQuantized(Operation * attention, const QuantizationContext & constants,
+                            const std::vector<Value> & outputs) {
     if (!IsNamed(attention, "pd_op.attention") || attention->num_operands() != 3 || attention->num_results() != 1 ||
         !ValueDtype(attention->result(0)).isa<Float32Type>() ||
         !static_tensor::Private(attention->result(0), &outputs)) return false;
@@ -84,18 +89,113 @@ bool Convert(Operation * attention, const QuantizationContext & constants, const
     return true;
 }
 
-}  // namespace
-
-AttentionPrecisionPass::AttentionPrecisionPass() : Pass("attention_precision_pass", 1) {}
-
-void AttentionPrecisionPass::Run(Operation * op) {
-    if (!Has(kQuantizationContextAttr) || !Has(kGraphOutputsAttr)) return;
-    const auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-    const auto & outputs = Get<std::vector<Value>>(kGraphOutputsAttr);
-    for (auto & candidate : op->dyn_cast<ModuleOp>().block()) Convert(&candidate, constants, outputs);
+Operation * CreateCastBefore(Operation * anchor, Block & block, Value src, phi::DataType target_dtype, Type out_type) {
+    auto * ctx = anchor->ir_context();
+    auto * cast = Operation::Create(
+        {src}, {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, target_dtype)}}, {out_type},
+        ctx->GetRegisteredOpInfo("pd_op.cast"));
+    block.insert(Block::Iterator(*anchor), cast);
+    return cast;
 }
 
-std::unique_ptr<Pass> CreateAttentionPrecisionPass() { return std::make_unique<AttentionPrecisionPass>(); }
+bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Value> * outputs,
+                           std::unordered_map<Value, Value> * f32_to_f16_cache,
+                           ShapeConstraintIRAnalysis * shape_analysis) {
+    const bool swin = IsNamed(attention, "pd_op.swin_attention");
+    if (!swin && !IsNamed(attention, "pd_op.attention")) return false;
+    const uint32_t n_in = attention->num_operands();
+    if ((swin ? n_in != 5 : (n_in != 3 && n_in != 4)) || attention->num_results() != 1) return false;
+    Value result = attention->result(0);
+    if (!ValueDtype(result).isa<Float32Type>()) return false;
+
+    std::vector<Type> half_types;
+    half_types.reserve(n_in);
+    for (uint32_t i = 0; i < n_in; ++i) {
+        const Value input = attention->operand_source(i);
+        if (!input || !ValueDtype(input).isa<Float32Type>()) return false;
+        half_types.push_back(HalfType(input));
+    }
+    try {
+        const auto shape = swin ? paddle::dialect::ValidateSwinAttention(half_types, attention->attributes(), false)
+                                : paddle::dialect::ValidateAttention(half_types, attention->attributes(), false);
+        if (shape != ValueDims(result)) return false;
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+
+    // All operands and the FP16 contract are validated before mutating IR.
+    // Reuse casts per source value across topologically ordered attention ops
+    // so shared masks (e.g. a graph-level attention_mask) are cast once.
+    for (uint32_t i = 0; i < n_in; ++i) {
+        const Value src = attention->operand_source(i);
+        Value half_val;
+        if (auto it = f32_to_f16_cache->find(src); it != f32_to_f16_cache->end()) {
+            half_val = it->second;
+        } else {
+            auto * in_cast = CreateCastBefore(attention, block, src, phi::DataType::FLOAT16, half_types[i]);
+            half_val = in_cast->result(0);
+            if (shape_analysis) shape_analysis->ShareShapeOrData(src, half_val);
+            f32_to_f16_cache->emplace(src, half_val);
+        }
+        attention->operand(i).set_source(half_val);
+    }
+
+    std::vector<OpOperand> old_uses;
+    for (auto it = result.use_begin(); it != result.use_end(); ++it) old_uses.push_back(*it);
+    const Type original_type = result.type();
+    result.set_type(HalfType(result));
+
+    auto * ctx = attention->ir_context();
+    auto * out_cast = Operation::Create(
+        {result}, {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)}}, {original_type},
+        ctx->GetRegisteredOpInfo("pd_op.cast"));
+    block.insert(std::next(Block::Iterator(*attention)), out_cast);
+    const Value restored = out_cast->result(0);
+    if (shape_analysis) shape_analysis->ShareShapeOrData(result, restored);
+    for (auto & use : old_uses) use.set_source(restored);
+    if (outputs != nullptr) {
+        for (auto & out : *outputs) {
+            if (out == result) out = restored;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+AttentionPrecisionPass::AttentionPrecisionPass(bool cast_fp32_to_fp16)
+    : Pass("attention_precision_pass", 1), cast_fp32_to_fp16_(cast_fp32_to_fp16) {}
+
+void AttentionPrecisionPass::Run(Operation * op) {
+    const auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    if (!cast_fp32_to_fp16_ && (!constants || !outputs)) return;
+
+    Block & block = op->dyn_cast<ModuleOp>().block();
+    std::vector<Operation *> candidates;
+    for (auto & candidate : block) {
+        if (IsNamed(&candidate, "pd_op.attention") || IsNamed(&candidate, "pd_op.swin_attention")) {
+            candidates.push_back(&candidate);
+        }
+    }
+    if (candidates.empty()) return;
+
+    ShapeConstraintIRAnalysis * shape_analysis = nullptr;
+    if (auto * program = op->GetParentProgram()) {
+        shape_analysis = &ShapeAnalysisManager::Instance().Get(program);
+    }
+    std::unordered_map<Value, Value> f32_to_f16_cache;
+    for (auto * candidate : candidates) {
+        if (constants && outputs && ConvertClosedQuantized(candidate, *constants, *outputs)) continue;
+        if (cast_fp32_to_fp16_) {
+            ConvertFloatingToHalf(candidate, block, outputs, &f32_to_f16_cache, shape_analysis);
+        }
+    }
+}
+
+std::unique_ptr<Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16) {
+    return std::make_unique<AttentionPrecisionPass>(cast_fp32_to_fp16);
+}
 
 }  // namespace pir
 

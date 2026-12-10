@@ -242,6 +242,9 @@ Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) 
     }
     const auto ns = artifacts::SelectSpeCast2DNs(arch, KernelDType(input), KernelDType(output));
     UNUSED_PARAMETER(ns);
+    if (input == core::dtype::kInt8 && output == core::dtype::kInt32) {
+        return SPINE_2D_KERNEL(spe_cast_2d, int8_t, int32_t);
+    }
     if (input == core::dtype::kUInt8 && output == core::dtype::kFloat32) {
         return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, float);
     }
