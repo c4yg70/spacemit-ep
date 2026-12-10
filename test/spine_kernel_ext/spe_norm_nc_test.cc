@@ -465,5 +465,71 @@ TEST(NormalizationSpatial, WorkspaceSizeIsCheckedBeforeBytesOverflow) {
     EXPECT_THROW(ext::SpatialNormWorkspaceElements(INT64_MAX), std::overflow_error);
 }
 
+template <typename T> void CheckBatchNormSpatial() {
+    const int64_t      spatial = 5, channels = 19;
+    std::vector<float> alpha(channels), beta(channels);
+    for (int64_t c = 0; c < channels; ++c) {
+        alpha[c] = 0.75f + float(c % 5) * 0.25f;
+        beta[c]  = float((c % 7) - 3) * 0.125f;
+    }
+    for (const bool in_nhwc : { true, false }) {
+        for (const bool out_nhwc : { true, false }) {
+            const int64_t      xc = in_nhwc ? 1 : spatial + 2, xs = in_nhwc ? channels + 3 : 1;
+            const int64_t      yc = out_nhwc ? 1 : spatial + 4, ys = out_nhwc ? channels + 5 : 1;
+            std::vector<T>     x(2 + (spatial - 1) * xs + (channels - 1) * xc + 1, T(11.f));
+            std::vector<T>     y(3 + (spatial - 1) * ys + (channels - 1) * yc + 1, T(17.f));
+            std::vector<float> expected(spatial * channels);
+            for (int64_t sp = 0; sp < spatial; ++sp) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    const T v                   = T(float(((sp * 17 + c * 11) % 37) - 18) / 8.f);
+                    x[2 + sp * xs + c * xc]     = v;
+                    expected[sp * channels + c] = float(T(alpha[c] * float(v) + beta[c]));
+                }
+            }
+            const auto original = x;
+            for (auto kernel : KERNELS(spe_batch_norm_spatial, T)) {
+                std::fill(y.begin(), y.end(), T(17.f));
+                kernel(x.data(), 2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), alpha.data(), beta.data(), y.data(),
+                       3 * sizeof(T), ys * sizeof(T), yc * sizeof(T), spatial, channels);
+                std::vector<bool> active(y.size(), false);
+                for (int64_t sp = 0; sp < spatial; ++sp) {
+                    for (int64_t c = 0; c < channels; ++c) {
+                        const auto idx = 3 + sp * ys + c * yc;
+                        active[idx]    = true;
+                        EXPECT_NEAR(float(y[idx]), expected[sp * channels + c], sizeof(T) == 2 ? .002 : 1e-6);
+                    }
+                }
+                for (size_t i = 0; i < y.size(); ++i) {
+                    if (!active[i]) {
+                        EXPECT_EQ(float(y[i]), 17.f);
+                    }
+                }
+                EXPECT_EQ(x, original);
+                if (in_nhwc == out_nhwc) {
+                    kernel(x.data(), 2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), alpha.data(), beta.data(), x.data(),
+                           2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), spatial, channels);
+                    for (int64_t sp = 0; sp < spatial; ++sp) {
+                        for (int64_t c = 0; c < channels; ++c) {
+                            EXPECT_NEAR(float(x[2 + sp * xs + c * xc]), expected[sp * channels + c],
+                                        sizeof(T) == 2 ? .002 : 1e-6);
+                        }
+                    }
+                    x = original;
+                }
+                // Empty geometry must touch no buffers.
+                kernel(nullptr, 0, sizeof(T), sizeof(T), nullptr, nullptr, nullptr, 0, sizeof(T), sizeof(T), 0,
+                       channels);
+                kernel(nullptr, 0, sizeof(T), sizeof(T), nullptr, nullptr, nullptr, 0, sizeof(T), sizeof(T), spatial,
+                       0);
+            }
+        }
+    }
+}
+
+TEST(NormalizationSpatial, BatchNormSpatialPreservesAffineAcrossLayoutsAndPitches) {
+    CheckBatchNormSpatial<float>();
+    CheckBatchNormSpatial<_spe_fp16_>();
+}
+
 #undef KERNELS
 }  // namespace

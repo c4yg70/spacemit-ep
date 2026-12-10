@@ -44,6 +44,10 @@ std::unique_ptr<OperatorItem> CreateInstanceNormItem(void * handle, IRHandleType
     return std::make_unique<NormItem<CreateInstanceNormDispatch>>(handle, type);
 }
 
+std::unique_ptr<OperatorItem> CreateBatchNormItem(void * handle, IRHandleType type) {
+    return std::make_unique<NormItem<CreateBatchNormDispatch>>(handle, type);
+}
+
 std::unique_ptr<OperatorItem> CreateGroupNormItem(void * handle, IRHandleType type) {
     return std::make_unique<NormItem<CreateGroupNormDispatch>>(handle, type);
 }

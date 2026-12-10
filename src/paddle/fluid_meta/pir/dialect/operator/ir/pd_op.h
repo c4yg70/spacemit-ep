@@ -397,7 +397,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"epsilon", Kind::kFloat},
             {"momentum", Kind::kFloat},
             {"is_test", Kind::kBool},
-            {"use_global_stats", Kind::kBool}};
+            {"use_global_stats", Kind::kBool},
+            {"channel_axis", Kind::kInt64}};
   if (op_name == "pd_op.hard_sigmoid")
     return {{"slope", Kind::kFloat},
             {"offset", Kind::kFloat},

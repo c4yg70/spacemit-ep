@@ -81,6 +81,10 @@ std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &
                                                             const std::vector<SpineTensorInfo> &,
                                                             const SpineTensorInfo &,
                                                             const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateBatchNormDispatch(const OperatorItem &,
+                                                         const std::vector<SpineTensorInfo> &,
+                                                         const SpineTensorInfo &,
+                                                         const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &,
                                                          const std::vector<SpineTensorInfo> &,
                                                          const SpineTensorInfo &,

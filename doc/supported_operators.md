@@ -36,7 +36,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `ArgMin` | FP16/FP32 或 INT8 输入，INT64 输出。已知秩、单固定轴，支持动态维度、标量结果和首个或末个并列索引，归约轴非空。 | — |
 | `Attention` | **仅融合**符合条件的自注意力子图。FP16/FP32，等 Q/KV 头数与序列长度，支持独立 V head 宽度。四维 Q/K/V 可带一个同型广播加性 mask，Swin 融合携带两个按序相加的同型广播 mask。 | **仅融合**匹配的自注意力原语子图。融合后要求静态形状并满足整算子约束。 |
 | `AveragePool` | 1D/2D/3D、单输出、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充及 `count_include_pad=0/1`，静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，仅四维二维窗口、单输出及 `ceil_mode=0`。有 padding（含 `SAME_*`）须 `count_include_pad=1`。dilation 为 `[1,1]`，也支持 3×3、stride 1、dilation 2 的组合，具体窗口须有目标构件。符合条件的逐张量 INT8 Q/DQ 可融合。 |
-| `BatchNormalization` | — | — |
+| `BatchNormalization` | opset 7+ 推理模式（`training_mode=0`、单 Y 输出），同型 FP16/FP32 输入输出，支持秩 1 及以上与 NCHW/NHWC（含 ORT `com.ms.internal.nhwc`）。opset 14+ 允许 `scale`/`B` 与 `mean`/`var` 独立使用 FP16/FP32，FP32 累加。 | — |
 | `Cast` | 保持形状，支持 BOOL→FP16/FP32、UINT8→FP16/FP32/INT32、INT32→FP16/FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。INT32/INT64→BOOL 按非零转换，BOOL 结果使用一个字节。 | 保持形状，支持 UINT8→FP32/INT32、INT32→FP32/UINT8、FP32→FP16/INT32、FP16→FP32/INT32。 |
 | `Ceil` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Celu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |

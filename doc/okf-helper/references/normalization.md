@@ -150,6 +150,13 @@ region-length affine contract are unchanged. New named entries are:
 
 ```cpp
 template <typename T>
+void spe_batch_norm_spatial(
+    void* x, int64_t x_offset, int64_t x_spatial_stride, int64_t x_channel_stride,
+    const float* alpha, const float* beta,
+    void* y, int64_t y_offset, int64_t y_spatial_stride, int64_t y_channel_stride,
+    int64_t spatial, int64_t channels);
+
+template <typename T>
 void spe_instance_norm_spatial(
     void* x, int64_t x_offset, int64_t x_spatial_stride, int64_t x_channel_stride,
     void* gamma, void* beta,
@@ -173,7 +180,10 @@ implementation checks geometry, alignment and representable signed address spans
 Empty S/C touches no buffers. Nonempty calls require valid gamma, X/Y, finite
 nonnegative epsilon, and `C%G==0` for Group. Beta is optional.
 
-Instance normalizes S positions independently for each channel and indexes compact
+BatchNorm applies precomputed compact FP32 channel coefficients `y(s,c) =
+T(alpha[c] * float(x(s,c)) + beta[c])` with `SelectSpeBatchNormSpatialNs`,
+requiring no workspace and supporting exact same-view X/Y alias. Instance
+normalizes S positions independently for each channel and indexes compact
 gamma/beta by C. Group normalizes all S*C/G values of one complete group;
 `group_affine=true` indexes a compact G-vector, otherwise a compact C-vector.
 `input_precision` retains the exact existing Group version policy independently

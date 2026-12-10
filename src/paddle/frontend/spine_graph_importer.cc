@@ -321,6 +321,15 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             attrs["round_normalized"] = ::pir::Int64Attribute::get(ctx, legacy_affine ? 0 : 1);
         }
     }
+    if (op_type == "BatchNormalization") {
+        SPINE_EXPECT(onnxruntime::spacemit::SupportsBatchNormalization(node),
+                     "Unsupported BatchNormalization schema");
+        if (!attrs.count("epsilon")) attrs["epsilon"] = ::pir::FloatAttribute::get(ctx, 1e-5f);
+        attrs["channel_axis"] = ::pir::Int64Attribute::get(ctx, onnxruntime::spacemit::BatchNormChannelAxis(node));
+        attrs.erase("training_mode");
+        attrs.erase("spatial");
+        attrs.erase("data_format");
+    }
     if (op_type == "Squeeze" || op_type == "Unsqueeze") {
         const auto axes = attrs.find("axes");
         if (axes != attrs.end()) {
@@ -1204,6 +1213,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         std::vector<::pir::Type> input_types;
         for (auto input : operands) input_types.push_back(input ? input.type() : ::pir::Type{});
         result_types = paddle::dialect::InferExtendedNormalization(pd_op_name, input_types, attrs);
+    } else if (pd_op_name == "pd_op.batch_norm") {
+        result_types = { operands[0].type() };
     }
 
     if (scalar_view && node.Output(0).Dim().empty()) {

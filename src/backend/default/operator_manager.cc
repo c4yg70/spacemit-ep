@@ -15,6 +15,7 @@ std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
         { "pd_op.simplified_layer_norm",              CreateSimplifiedLayerNormItem         },
         { "pd_op.skip_simplified_layer_norm",         CreateSkipSimplifiedLayerNormItem     },
         { "pd_op.instance_norm",                      CreateInstanceNormItem                },
+        { "pd_op.batch_norm",                         CreateBatchNormItem                   },
         { "pd_op.group_norm",                         CreateGroupNormItem                   },
         { "pd_op.layer_norm",                         CreateLayerNormItem                   },
         { "pd_op.gather",                             CreateGatherItem                      },

@@ -579,6 +579,37 @@ struct SpatialArgs {
     float *      workspace;
 };
 
+struct BatchNormSpatialArgs {
+    NormView      input, output;  // Row is the spatial coordinate, channel is C.
+    const float * alpha;
+    const float * beta;
+    int64_t       spatial, channels;
+};
+
+template <typename T>
+inline bool ValidateSpatialViews(const NormView & input, const NormView & output, int64_t spatial, int64_t channels) {
+    for (const auto & view : { input, output }) {
+        if (!view.data || view.offset < 0 || view.offset % sizeof(T) || view.row_stride <= 0 ||
+            view.channel_stride <= 0 || view.row_stride % sizeof(T) || view.channel_stride % sizeof(T) ||
+            reinterpret_cast<uintptr_t>(view.data) % alignof(T)) {
+            throw std::invalid_argument("Invalid spatial normalization byte view");
+        }
+        int64_t remaining = PTRDIFF_MAX - int64_t(sizeof(T));
+        if (view.offset > remaining) {
+            throw std::overflow_error("Spatial normalization view overflows");
+        }
+        remaining -= view.offset;
+        if (spatial - 1 > remaining / view.row_stride) {
+            throw std::overflow_error("Spatial normalization spatial pitch overflows");
+        }
+        remaining -= (spatial - 1) * view.row_stride;
+        if (channels - 1 > remaining / view.channel_stride) {
+            throw std::overflow_error("Spatial normalization channel pitch overflows");
+        }
+    }
+    return true;
+}
+
 template <typename T> inline bool ValidateSpatial(const SpatialArgs & args) {
     if (args.spatial <= 0 || args.channels <= 0) {
         return false;
@@ -591,26 +622,18 @@ template <typename T> inline bool ValidateSpatial(const SpatialArgs & args) {
     if (args.spatial > INT64_MAX / (args.channels / args.groups)) {
         throw std::overflow_error("Spatial normalization reduction size overflows");
     }
-    for (const auto & view : { args.input, args.output }) {
-        if (!view.data || view.offset < 0 || view.offset % sizeof(T) || view.row_stride <= 0 ||
-            view.channel_stride <= 0 || view.row_stride % sizeof(T) || view.channel_stride % sizeof(T) ||
-            reinterpret_cast<uintptr_t>(view.data) % alignof(T)) {
-            throw std::invalid_argument("Invalid spatial normalization byte view");
-        }
-        int64_t remaining = PTRDIFF_MAX - int64_t(sizeof(T));
-        if (view.offset > remaining) {
-            throw std::overflow_error("Spatial normalization view overflows");
-        }
-        remaining -= view.offset;
-        if (args.spatial - 1 > remaining / view.row_stride) {
-            throw std::overflow_error("Spatial normalization spatial pitch overflows");
-        }
-        remaining -= (args.spatial - 1) * view.row_stride;
-        if (args.channels - 1 > remaining / view.channel_stride) {
-            throw std::overflow_error("Spatial normalization channel pitch overflows");
-        }
+    return ValidateSpatialViews<T>(args.input, args.output, args.spatial, args.channels);
+}
+
+template <typename T> inline bool ValidateBatchNormSpatial(const BatchNormSpatialArgs & args) {
+    if (args.spatial <= 0 || args.channels <= 0) {
+        return false;
     }
-    return true;
+    if (!args.alpha || !args.beta || reinterpret_cast<uintptr_t>(args.alpha) % alignof(float) ||
+        reinterpret_cast<uintptr_t>(args.beta) % alignof(float)) {
+        throw std::invalid_argument("Invalid batch normalization coefficients");
+    }
+    return ValidateSpatialViews<T>(args.input, args.output, args.spatial, args.channels);
 }
 
 }  // namespace mlir::speir::spekernel_ext::norm_detail

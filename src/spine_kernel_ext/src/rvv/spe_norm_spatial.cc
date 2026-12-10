@@ -129,6 +129,103 @@ void SpatialRegions(const SpatialArgs & args) {
 }  // namespace
 
 template <typename T>
+void spe_batch_norm_spatial(void *        x,
+                            int64_t       xo,
+                            int64_t       xs,
+                            int64_t       xc,
+                            const float * alpha,
+                            const float * beta,
+                            void *        y,
+                            int64_t       yo,
+                            int64_t       ys,
+                            int64_t       yc,
+                            int64_t       spatial,
+                            int64_t       channels) {
+    const BatchNormSpatialArgs args{
+        { x, xo, xs, xc },
+        { y, yo, ys, yc },
+        alpha, beta, spatial, channels
+    };
+    if (!ValidateBatchNormSpatial<T>(args)) {
+        return;
+    }
+    constexpr int64_t elem_bytes = int64_t(sizeof(T));
+    if (args.input.channel_stride == elem_bytes && args.output.channel_stride == elem_bytes) {
+        const size_t max_vl = __riscv_vsetvlmax_e32m4();
+        if (static_cast<size_t>(args.channels) <= max_vl) {
+            const size_t vl      = __riscv_vsetvl_e32m4(args.channels);
+            const auto   v_alpha = __riscv_vle32_v_f32m4(args.alpha, vl);
+            const auto   v_beta  = __riscv_vle32_v_f32m4(args.beta, vl);
+            for (int64_t sp = 0; sp < args.spatial; ++sp) {
+                const auto v_in  = LoadChannels<T, true>(args.input.Row(sp), 0, elem_bytes, vl);
+                const auto v_out = __riscv_vfmacc_vv_f32m4(v_beta, v_alpha, v_in, vl);
+                StoreChannels<T, true>(args.output.Row(sp), 0, elem_bytes, v_out, vl);
+            }
+            return;
+        }
+        for (int64_t sp = 0; sp < args.spatial; ++sp) {
+            const auto * in_row  = args.input.Row(sp);
+            auto *       out_row = args.output.Row(sp);
+            for (int64_t c = 0; c < args.channels;) {
+                const size_t vl      = __riscv_vsetvl_e32m4(args.channels - c);
+                const auto   v_in    = LoadChannels<T, true>(in_row, c, elem_bytes, vl);
+                const auto   v_alpha = __riscv_vle32_v_f32m4(args.alpha + c, vl);
+                const auto   v_beta  = __riscv_vle32_v_f32m4(args.beta + c, vl);
+                const auto   v_out   = __riscv_vfmacc_vv_f32m4(v_beta, v_alpha, v_in, vl);
+                StoreChannels<T, true>(out_row, c, elem_bytes, v_out, vl);
+                c += vl;
+            }
+        }
+        return;
+    }
+    if (args.input.row_stride == elem_bytes && args.output.row_stride == elem_bytes) {
+        for (int64_t c = 0; c < args.channels; ++c) {
+            const float  a       = args.alpha[c];
+            const float  b       = args.beta[c];
+            const auto * in_col  = args.input.Row(0) + c * args.input.channel_stride;
+            auto *       out_col = args.output.Row(0) + c * args.output.channel_stride;
+            for (int64_t sp = 0; sp < args.spatial;) {
+                const size_t vl    = __riscv_vsetvl_e32m4(args.spatial - sp);
+                const auto   v_in  = LoadChannels<T, true>(in_col, sp, elem_bytes, vl);
+                const auto   v_out = __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(b, vl), a, v_in, vl);
+                StoreChannels<T, true>(out_col, sp, elem_bytes, v_out, vl);
+                sp += vl;
+            }
+        }
+        return;
+    }
+    if (args.input.channel_stride <= args.input.row_stride) {
+        for (int64_t sp = 0; sp < args.spatial; ++sp) {
+            const auto * in_row  = args.input.Row(sp);
+            auto *       out_row = args.output.Row(sp);
+            for (int64_t c = 0; c < args.channels;) {
+                const size_t vl      = __riscv_vsetvl_e32m4(args.channels - c);
+                const auto   v_in    = LoadChannels<T, false>(in_row, c, args.input.channel_stride, vl);
+                const auto   v_alpha = __riscv_vle32_v_f32m4(args.alpha + c, vl);
+                const auto   v_beta  = __riscv_vle32_v_f32m4(args.beta + c, vl);
+                const auto   v_out   = __riscv_vfmacc_vv_f32m4(v_beta, v_alpha, v_in, vl);
+                StoreChannels<T, false>(out_row, c, args.output.channel_stride, v_out, vl);
+                c += vl;
+            }
+        }
+    } else {
+        for (int64_t c = 0; c < args.channels; ++c) {
+            const float  a       = args.alpha[c];
+            const float  b       = args.beta[c];
+            const auto * in_col  = args.input.Row(0) + c * args.input.channel_stride;
+            auto *       out_col = args.output.Row(0) + c * args.output.channel_stride;
+            for (int64_t sp = 0; sp < args.spatial;) {
+                const size_t vl    = __riscv_vsetvl_e32m4(args.spatial - sp);
+                const auto   v_in  = LoadChannels<T, false>(in_col, sp, args.input.row_stride, vl);
+                const auto   v_out = __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(b, vl), a, v_in, vl);
+                StoreChannels<T, false>(out_col, sp, args.output.row_stride, v_out, vl);
+                sp += vl;
+            }
+        }
+    }
+}
+
+template <typename T>
 void spe_instance_norm_spatial(void *  x,
                                int64_t xo,
                                int64_t xs,
@@ -199,10 +296,12 @@ void spe_group_norm_spatial(void *  x,
 #define INSTANTIATE_GROUP(T, P, A)                                                                                    \
     template void spe_group_norm_spatial<T, P, A>(void *, int64_t, int64_t, int64_t, void *, void *, void *, int64_t, \
                                                   int64_t, int64_t, int64_t, int64_t, int64_t, float, void *);
-#define INSTANTIATE(T)                                                                                             \
-    template void spe_instance_norm_spatial<T>(void *, int64_t, int64_t, int64_t, void *, void *, void *, int64_t, \
-                                               int64_t, int64_t, int64_t, int64_t, float, void *);                 \
-    INSTANTIATE_GROUP(T, false, false)                                                                             \
+#define INSTANTIATE(T)                                                                                               \
+    template void spe_batch_norm_spatial<T>(void *, int64_t, int64_t, int64_t, const float *, const float *, void *, \
+                                            int64_t, int64_t, int64_t, int64_t, int64_t);                            \
+    template void spe_instance_norm_spatial<T>(void *, int64_t, int64_t, int64_t, void *, void *, void *, int64_t,   \
+                                               int64_t, int64_t, int64_t, int64_t, float, void *);                   \
+    INSTANTIATE_GROUP(T, false, false)                                                                               \
     INSTANTIATE_GROUP(T, false, true) INSTANTIATE_GROUP(T, true, false) INSTANTIATE_GROUP(T, true, true)
 INSTANTIATE(float)
 INSTANTIATE(_spe_fp16_)

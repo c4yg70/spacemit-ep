@@ -439,7 +439,7 @@ class BatchMergeContext {
             if (name == "pd_op.layer_norm" || name == "pd_op.rms_norm" || name == "pd_op.simplified_layer_norm") {
                 int64_t axis = IntAttr(a, "axis", -1);
                 if (!NormalizeAxis(&axis, in_dims.size()) || axis == 0) return false;
-            } else if (name == "pd_op.instance_norm" || name == "pd_op.group_norm") {
+            } else if (name == "pd_op.batch_norm" || name == "pd_op.instance_norm" || name == "pd_op.group_norm") {
                 int64_t ch = IntAttr(a, "channel_axis", static_cast<int64_t>(in_dims.size()) - 1);
                 if (!NormalizeAxis(&ch, in_dims.size()) || ch == 0) return false;
             }

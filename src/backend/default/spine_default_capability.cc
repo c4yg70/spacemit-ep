@@ -259,6 +259,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
                                                       "SimplifiedLayerNormalization",
                                                       "SkipSimplifiedLayerNormalization",
                                                       "InstanceNormalization",
+                                                      "BatchNormalization",
                                                       "GroupNormalization",
                                                       "Gather",
                                                       "MaxPool",
@@ -360,6 +361,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (onnxruntime::spacemit::IsExtendedNormalization(op)) {
         return onnxruntime::spacemit::SupportsExtendedNormalization(node);
+    }
+    if (op == "BatchNormalization") {
+        return onnxruntime::spacemit::SupportsBatchNormalization(node);
     }
     if (op == "LayerNormalization") {
         if (node.InputCount() < 2 || node.InputCount() > 3 || !node.InputPtr(1) || node.OutputCount() != 1 ||

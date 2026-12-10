@@ -257,6 +257,7 @@ SpeKernelNs SelectSpeRmsNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dty
 SpeKernelNs SelectSpeSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeSkipSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeInstanceNormNcNs(SpeKernelTarget arch, int dtype);
+SpeKernelNs SelectSpeBatchNormSpatialNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeInstanceNormSpatialNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeGroupNormSpatialNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeGroupNormNcNs(SpeKernelTarget arch, int dtype);
