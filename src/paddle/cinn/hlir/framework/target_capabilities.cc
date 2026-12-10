@@ -360,10 +360,13 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, pir::Operation * o
     const int kind = backends::SpeKernelDTypeId(dtype.isa<::pir::Float32Type>() ? "float" :
         dtype.isa<::pir::Float16Type>() ? "_spe_fp16_" : dtype.isa<::pir::Int8Type>() ? "int8_t" : "unknown");
     if (kind == static_cast<int>(backends::SpeKernelDType::kUnknown)) return false;
-    const auto tile = DecideInnerTileDepthwise(caps, op, channels);
+    const auto tile     = DecideInnerTileDepthwise(caps, op, channels);
+    const auto epilogue = dtype.isa<::pir::Int8Type>() ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
+                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
     return backends::SupportsSpeConv2dDwNcV2(kind, tile.nb, kernel[0], kernel[1], strides[0], strides[1],
-        dilations[0], dilations[1], dtype.isa<::pir::Int8Type>() ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
-                                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+                                             dilations[0], dilations[1], epilogue) ||
+           backends::SupportsSpeConv2dDwNcCommon(kind, tile.nb, kernel[0], kernel[1], strides[0], strides[1],
+                                                 dilations[0], dilations[1], epilogue);
 }
 
 TargetCapabilities MakeTargetCapabilities(const common::Target & target) {

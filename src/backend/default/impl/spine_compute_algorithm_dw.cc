@@ -17,6 +17,33 @@ template <typename T> constexpr int DwEpilogue() {
 template <typename T>
 using DwKernel = decltype(&ext::scalar::spe_conv2d_dw_nc<T, 32, 3, 3, 1, 1, 1, 1, DwEpilogue<T>()>);
 
+template <typename T> using DwCommonKernel = decltype(&ext::scalar::spe_conv2d_dw_nc_common<T, 32, DwEpilogue<T>()>);
+
+template <typename T, int NB> DwCommonKernel<T> DwCommonArtifact(artifacts::SpeKernelArch arch) {
+#ifdef __riscv_v
+    if (arch == artifacts::SpeKernelArch::kRvv) {
+        return ext::rvv::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
+    }
+#endif
+    SPINE_EXPECT(arch == artifacts::SpeKernelArch::kScalar, "depthwise common artifact unavailable");
+    return ext::scalar::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
+}
+
+template <typename T> DwCommonKernel<T> SelectDwCommon(artifacts::SpeKernelArch arch, int64_t nb) {
+    switch (nb) {
+        case 16:
+            return DwCommonArtifact<T, 16>(arch);
+        case 32:
+            return DwCommonArtifact<T, 32>(arch);
+        case 64:
+            return DwCommonArtifact<T, 64>(arch);
+        case 128:
+            return DwCommonArtifact<T, 128>(arch);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("depthwise NB must be 16, 32, 64 or 128");
+    }
+}
+
 template <typename T, int NB, int K, int S, int Dil> DwKernel<T> DwArtifact(artifacts::SpeKernelArch arch) {
 #ifdef __riscv_v
     if (arch == artifacts::SpeKernelArch::kRvv) {
@@ -92,24 +119,33 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
         const auto dtype = std::is_same_v<T, float>  ? artifacts::SpeKernelDType::kFloat32 :
                            std::is_same_v<T, int8_t> ? artifacts::SpeKernelDType::kInt8 :
                                                        artifacts::SpeKernelDType::kFloat16;
-        const auto ns    = artifacts::SelectSpeConv2dDwNcV2Ns(options.arch, int(dtype), config_.nb, config_.kernel[0],
-                                                              config_.kernel[1], config_.strides[0], config_.strides[1],
-                                                              config_.dilations[0], config_.dilations[1], DwEpilogue<T>());
-        switch (config_.nb) {
-            case 16:
-                kernel_ = SelectDw<T, 16>(ns.arch, config_);
-                break;
-            case 32:
-                kernel_ = SelectDw<T, 32>(ns.arch, config_);
-                break;
-            case 64:
-                kernel_ = SelectDw<T, 64>(ns.arch, config_);
-                break;
-            case 128:
-                kernel_ = SelectDw<T, 128>(ns.arch, config_);
-                break;
-            default:
-                SPINE_THROW_INVALID_ARGUMENT("depthwise NB must be 16, 32, 64 or 128");
+        const bool fixed = artifacts::SupportsSpeConv2dDwNcV2(
+            int(dtype), config_.nb, config_.kernel[0], config_.kernel[1], config_.strides[0], config_.strides[1],
+            config_.dilations[0], config_.dilations[1], DwEpilogue<T>());
+        if (fixed) {
+            const auto ns = artifacts::SelectSpeConv2dDwNcV2Ns(
+                options.arch, int(dtype), config_.nb, config_.kernel[0], config_.kernel[1], config_.strides[0],
+                config_.strides[1], config_.dilations[0], config_.dilations[1], DwEpilogue<T>());
+            switch (config_.nb) {
+                case 16:
+                    kernel_ = SelectDw<T, 16>(ns.arch, config_);
+                    break;
+                case 32:
+                    kernel_ = SelectDw<T, 32>(ns.arch, config_);
+                    break;
+                case 64:
+                    kernel_ = SelectDw<T, 64>(ns.arch, config_);
+                    break;
+                case 128:
+                    kernel_ = SelectDw<T, 128>(ns.arch, config_);
+                    break;
+                default:
+                    SPINE_THROW_INVALID_ARGUMENT("depthwise NB must be 16, 32, 64 or 128");
+            }
+        } else {
+            const auto ns =
+                artifacts::SelectSpeConv2dDwNcCommonNs(options.arch, int(dtype), config_.nb, DwEpilogue<T>());
+            common_kernel_ = SelectDwCommon<T>(ns.arch, config_.nb);
         }
         ReDispatch(item, inputs, output, options);
     }
@@ -195,16 +231,25 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
                                   channel :
                                    nullptr;
             }
-            auto ep = epilogue_.Bind(inputs, channel, config_.nb, metadata);
-            kernel_(rows,
-                    static_cast<T *>(detail::BufferData(inputs[1])) +
-                        block * config_.kernel[0] * config_.kernel[1] * config_.nb,
-                    static_cast<T *>(detail::BufferData(outputs[0])) +
-                        (batch * output_layout_.strides[0] + row * output_layout_.strides[1]) / sizeof(T) + channel,
-                    row_count_, config_.paddings[1], config_.paddings[1] + in[2], input_layout_.strides[2] / sizeof(T),
-                    std::min(config_.nb, channels_ - channel), 1, out[2], output_layout_.strides[1] / sizeof(T),
-                    output_layout_.strides[2] / sizeof(T), &ep,
-                    static_cast<T *>(detail::BufferData(inputs[5])) + channel);
+            auto   ep         = epilogue_.Bind(inputs, channel, config_.nb, metadata);
+            auto * weight_ptr = static_cast<T *>(detail::BufferData(inputs[1])) +
+                                block * config_.kernel[0] * config_.kernel[1] * config_.nb;
+            auto * out_ptr = static_cast<T *>(detail::BufferData(outputs[0])) +
+                             (batch * output_layout_.strides[0] + row * output_layout_.strides[1]) / sizeof(T) +
+                             channel;
+            const auto live_cin = std::min(config_.nb, channels_ - channel);
+            auto *     pad_ptr  = static_cast<T *>(detail::BufferData(inputs[5])) + channel;
+            if (kernel_ != nullptr) {
+                kernel_(rows, weight_ptr, out_ptr, row_count_, config_.paddings[1], config_.paddings[1] + in[2],
+                        input_layout_.strides[2] / sizeof(T), live_cin, 1, out[2],
+                        output_layout_.strides[1] / sizeof(T), output_layout_.strides[2] / sizeof(T), &ep, pad_ptr);
+            } else {
+                common_kernel_(rows, weight_ptr, out_ptr, row_count_, config_.paddings[1], config_.paddings[1] + in[2],
+                               input_layout_.strides[2] / sizeof(T), live_cin, 1, out[2],
+                               output_layout_.strides[1] / sizeof(T), output_layout_.strides[2] / sizeof(T),
+                               config_.kernel[0], config_.kernel[1], config_.strides[0], config_.strides[1],
+                               config_.dilations[0], config_.dilations[1], &ep, pad_ptr);
+            }
         }
     }
 
@@ -217,6 +262,7 @@ template <typename T> class SpineAlgorithmDepthwiseDispatch final : public Compu
     std::string                  padding_algorithm_;
     detail::AlgorithmEpilogue    epilogue_;
     DwKernel<T>                  kernel_{};
+    DwCommonKernel<T>            common_kernel_{};
     int64_t                      channels_{}, row_count_{}, rows_bytes_{}, worker_bytes_{};
 };
 }  // namespace

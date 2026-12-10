@@ -166,6 +166,42 @@ TEST(OptimizerConvSpecialization, Conv2dDepthwiseUsesChannelwiseAlgorithmAndPack
     }
 }
 
+TEST(OptimizerConvSpecialization, Conv2dDilatedDepthwiseUsesChannelwiseAlgorithm) {
+    struct DilatedCase {
+        int kh, kw, dh, dw, pad_h, pad_w, channels;
+    };
+
+    for (const auto & tc : {
+             DilatedCase{ 5, 5, 2,  2,  4,  4,  64 },
+             DilatedCase{ 3, 3, 6,  6,  6,  6,  64 },
+             DilatedCase{ 3, 3, 18, 18, 18, 18, 32 }
+    }) {
+        SCOPED_TRACE(::testing::Message() << tc.kh << "x" << tc.kw << " d=" << tc.dh << "x" << tc.dw);
+        SpineGraphTestBuilder builder("optimizer_dilated_depthwise_conv2d");
+        builder.AddInput("x", { 1, 16, 16, tc.channels }, core::dtype::kFloat16);
+        builder.AddInitializer("w", { tc.channels, 1, tc.kh, tc.kw }, core::dtype::kFloat16);
+        builder.AddOutput("y", { 1, 16, 16, tc.channels }, core::dtype::kFloat16);
+        auto & node = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        node.AddAttribute("group", tc.channels);
+        node.AddAttribute("kernel_shape", std::vector<int64_t>{ tc.kh, tc.kw });
+        node.AddAttribute("strides", std::vector<int64_t>{ 1, 1 });
+        node.AddAttribute("dilations", std::vector<int64_t>{ tc.dh, tc.dw });
+        node.AddAttribute("pads", std::vector<int64_t>{ tc.pad_h, tc.pad_w, tc.pad_h, tc.pad_w });
+        OptimizedGraph optimized(builder.Build(),
+                                 {
+                                     { "w", std::vector<uint8_t>(tc.channels * tc.kh * tc.kw * 2, 0) }
+        });
+        const auto     convs = optimized.Forward("pd_op.conv2d_dw");
+        const auto     packs = optimized.Prepared("pd_op.conv2d_dw_pack_weight");
+        ASSERT_EQ(convs.size(), 1u);
+        ASSERT_EQ(packs.size(), 1u);
+        EXPECT_EQ(pir::IntArrayAttr(convs.front(), "dilations"), (SpineDims{ tc.dh, tc.dw }));
+        EXPECT_TRUE(optimized.Forward("pd_op.conv2d_im2col_mmt4d").empty());
+        EXPECT_EQ(pir::ValueDims(optimized.imported.outputs[0]), (SpineDims{ 1, 16, 16, tc.channels }));
+        optimized.ExpectInitIndependentOfInputs();
+    }
+}
+
 TEST(OptimizerConvSpecialization, Conv3dKeepsSymbolicSpatialExtentsWithFixedReduction) {
     SpineGraphTestBuilder builder("optimizer_symbolic_conv3d");
     constexpr auto        dynamic = core::kSpineDynamicDim;

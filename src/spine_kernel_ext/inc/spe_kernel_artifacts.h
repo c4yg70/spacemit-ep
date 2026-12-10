@@ -145,6 +145,15 @@ constexpr int64_t DepthwiseLmul2Capacity(int64_t vlen_bits, int element_bits) {
 
 // The inventory check is target-independent. The selector also enforces the target's LMUL=2 capacity.
 bool SupportsSpeConv2dDwNcV2(int dtype, int nb, int kh, int kw, int sh, int sw, int dh, int dw, uint64_t epilogue_type);
+bool SupportsSpeConv2dDwNcCommon(int      dtype,
+                                 int      nb,
+                                 int      kh,
+                                 int      kw,
+                                 int      sh,
+                                 int      sw,
+                                 int      dh,
+                                 int      dw,
+                                 uint64_t epilogue_type);
 SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dtype,
                                     int             nb,
@@ -155,6 +164,7 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dh,
                                     int             dw,
                                     uint64_t        epilogue_type);
+SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb, uint64_t epilogue_type);
 SpeKernelNs SelectSpePool2dAvgNcV2Ns(SpeKernelTarget arch,
                                      int             dtype,
                                      int             nb,

@@ -592,8 +592,20 @@ void spe_conv2d_dw_nc(const T *const *input_rows, void *weight, void *out,
                          int64_t oh, int64_t ow,
                          int64_t oh_stride, int64_t ow_stride,
                          void *epilogue, void *pad);
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T *const *input_rows, void *weight, void *out,
+                             int64_t input_row_count,
+                             int64_t valid_w_begin, int64_t valid_w_end,
+                             int64_t iw_stride, int64_t cin,
+                             int64_t oh, int64_t ow,
+                             int64_t oh_stride, int64_t ow_stride,
+                             int64_t kh, int64_t kw,
+                             int64_t sh, int64_t sw,
+                             int64_t dh, int64_t dw,
+                             void *epilogue, void *pad);
 // pad：[cin] 逐通道窗口填充值（nullptr = 字面 0；QDQ zero-point 轮之前的
-// 编译态恒为 nullptr）。dw arity 14。
+// 编译态恒为 nullptr）。dw arity 14；dw_common arity 20（将 kh/kw/sh/sw/dh/dw
+// 移至运行时参数，支持任意 dilation 与非对称几何）。
 // spe_pool2d_avg_nc：尾部多 int64_t count_include_pad（arity 12）；
 // spe_pool2d_max_nc：无 epilogue（arity 11）。
 ```
@@ -692,6 +704,9 @@ historical and do not describe current int8 performance.
 - `iw_stride` 是相邻逻辑 W 列的元素 stride（staged 帧 = c_count；直连视图 = 物理 W stride），
   与 v1 的 gather stride 含义不同。
 - dilation（`dh/dw`）是模板参；selector 以完整有效几何键控，膨胀调用不会落到 dense-tap 实例。
+  对于上述 6 组固定几何之外的任意正整数 `(kh, kw, sh, sw, dh, dw)`（含任意 `dilation` 与非对称几何），
+  `SupportsSpeConv2dDwNcCommon` / `SelectSpeConv2dDwNcCommonNs` 路由到 `spe_conv2d_dw_nc_common<T, nb, epilogue_type>`，
+  在 RVV 侧按水平有效 tap 区间 `[k_lo, k_hi)` 的分段常量 run 分解执行，单 run 内提升 padding 贡献并走无边界分支的多输出向量块。
 
 #### 证据
 
