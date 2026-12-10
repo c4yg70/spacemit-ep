@@ -154,9 +154,8 @@ git add "$SUBMODULE_PATH"
 git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 ```
 
-`spine-arch-info` 和 `spine-tcm` 由 `spine-runtime` 递归管理。更新这两个依赖时，
-应先在 `spine-runtime` 仓库中提交对应的嵌套 gitlink，再在本仓库更新并提交
-`thirdparty/spine-runtime` gitlink。
+架构信息由 `spine-runtime` 提供。更新其子模块 `spine-tcm` 时，先在 `spine-runtime`
+仓库提交新的嵌套 gitlink，再在本仓库更新并提交 `thirdparty/spine-runtime` gitlink。
 
 同时需更新 `cmake/spacemit_extern.cmake` 中对应的注释（如有）。
 
@@ -166,7 +165,7 @@ git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 |------|------|------|------|
 | **onnxruntime** | 1.31.1+spacemit.a0 | FetchContent | 预编译 ONNX Runtime SDK（`cmake/deps.txt`） |
 | **spine-kernel** | 内部 | submodule | SpacemiT 高性能 RVV 内核库 |
-| **spine-runtime** | 内部 | submodule | 执行运行时（递归包含 spine-arch-info 与 spine-tcm） |
+| **spine-runtime** | 内部 | submodule | 执行运行时及架构信息（递归包含 spine-tcm） |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
 | mimalloc | 2.1.1 | FetchContent | 高性能内存分配器 |

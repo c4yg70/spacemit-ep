@@ -22,7 +22,6 @@ target_include_directories(
           ${SPINE_KERNEL_SRC_DIR}/inc
           ${SPINE_KERNEL_SRC_DIR}/src
           ${SPINE_KERNEL_SRC_DIR}/utils
-          ${SPINE_ARCH_INCLUDE_DIR}
           ${SPERT_INCLUDE_DIR})
 target_compile_features(${SPINE_KERNEL_EXT_PERF_TEST} PRIVATE cxx_std_17)
 target_link_libraries(${SPINE_KERNEL_EXT_PERF_TEST}

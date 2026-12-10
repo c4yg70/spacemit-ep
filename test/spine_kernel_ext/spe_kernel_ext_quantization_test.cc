@@ -16,7 +16,7 @@
 #include "spe_kernel_cxx_helper.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
 #include "spert.hpp"
 #endif

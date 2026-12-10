@@ -28,7 +28,7 @@
 #include "paddle/cinn/runtime/backend_api.h"
 #include "paddle/cinn/runtime/cinn_runtime.h"
 #include "paddle/common/enforce.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #ifdef CINN_WITH_CUSTOM_DEVICE
 #include "paddle/phi_meta/backends/device_manager.h"
 #endif

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
 #include "spert.hpp"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 #include <gtest/gtest.h>
 

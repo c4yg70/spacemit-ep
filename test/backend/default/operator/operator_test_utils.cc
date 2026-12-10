@@ -8,7 +8,7 @@
 #include "backend/spine_executor_factory.h"
 #include "core/memory.h"
 #include "spe_kernel_cxx.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::test {

@@ -5,7 +5,7 @@
 
 #include "backend/default/native_kernel.h"
 #include "spe_kernel_cxx_helper.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace spacemit::operator_impl::detail {
 inline TensorLayout Layout(const SpineTensorInfo & spec) {
