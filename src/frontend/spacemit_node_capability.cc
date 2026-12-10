@@ -10,8 +10,6 @@
 #include "paddle/frontend/where.h"
 #include "utils/node_helper.h"
 
-#include "backend/default_legacy/spine_default_legacy_capability.h"
-
 namespace onnxruntime {
 
 namespace spacemit {
@@ -86,6 +84,7 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         { "ConvTranspose",         10 },
         { "Gemm",                  10 },
         { "MatMul",                10 },
+        { "Einsum",                10 },
         { "DynamicQuantizeMatMul", 10 },
         { "DynamicQuantizeLSTM",   10 },
         { "LSTM",                  10 },
@@ -120,15 +119,6 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         }
     }
 
-    // Claim only outer-product Einsum; other equations stay on ORT CPU.
-    if (node_type == "Einsum") {
-        const auto & attrs = node->Attributes();
-        auto         eq_it = attrs.find("equation");
-        if (eq_it == attrs.end() || !::spacemit::operators::IsEinsumOuterProductEquation(eq_it->second.s())) {
-            return std::make_pair<bool, int64_t>(false, 0);
-        }
-    }
-
     return std::make_pair<bool, int64_t>(true, std::move(score));
 }
 
@@ -153,27 +143,23 @@ std::pair<bool, int64_t> SpineConvNodeCapability::Supported(const ::spacemit::fr
     bool    supported          = false;
     int64_t score              = 0;
     std::tie(supported, score) = SpineNodeDefaultCapability::Supported(node, graph);
-    auto node_type             = node->OpType();
-
     if (supported) {
-        const auto & attrs = node->Attributes();
-        // kernel rank should be less than 1 or 2
+        const auto & attrs  = node->Attributes();
+        const auto * weight = node->InputPtr(1);
         if (attrs.find("kernel_shape") != attrs.end()) {
             auto & kernel_shape_attr = attrs.at("kernel_shape");
             if (kernel_shape_attr.ints_size() > 3) {
                 supported = false;
             }
-        } else if (node_type == "ConvTranspose" && node->Inputs().size() > 1 && node->Inputs()[1]) {
-            // Initializer membership (including constant-fed DQ) is checked
-            // below; both forms retain IO[spatial] shape without kernel_shape.
-            const auto & dims = node->Inputs()[1]->Dim();
+        } else if (weight && weight->Exists()) {
+            // ONNX defaults kernel_shape to the spatial dimensions of W for both convolutions.
+            const auto & dims = weight->Dim();
             supported         = dims.size() >= 3 && dims.size() <= 5 &&
                         std::all_of(dims.begin(), dims.end(), [](int64_t dim) { return dim > 0; });
         } else {
             supported = false;
         }
-        const auto * weight           = node->InputPtr(1);
-        bool         check_b_constant = weight && weight->Exists() && graph.IsConstantInitializer(weight->Name());
+        bool check_b_constant = weight && weight->Exists() && graph.IsConstantInitializer(weight->Name());
         if (weight && weight->GetProducer().Exists()) {
             const auto * producer = weight->GetProducer().GetNode();
             check_b_constant =

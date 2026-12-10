@@ -64,9 +64,9 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         for (size_t i = 0; i < inputs.size(); ++i) {
             present_[i] = item.HasInput(i);
             if (i > 0 && present_[i]) {
-                SPINE_EXPECT(i == 2 || item.IsConstantInput(i), "ConvTranspose metadata must be prepared");
-                SPINE_EXPECT(detail::Layout(inputs[i]).Compact(),
-                             "ConvTranspose prepared parameters must be contiguous");
+                const bool frame_parameter = kInteger && !kRequantize && i >= 5 && i <= 7;
+                SPINE_EXPECT(i == 2 || frame_parameter || item.IsConstantInput(i),
+                             "ConvTranspose metadata must be prepared");
             }
         }
         SPINE_EXPECT(!present_[2] || inputs[2].dtype == core::dtype::kFloat32, "ConvTranspose bias must be FP32");
@@ -146,6 +146,9 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
             SPINE_EXPECT(present_[i] == item.HasInput(i) && inputs[i].dtype == specs_[i].dtype &&
                              (i == 0 || inputs[i].shape == specs_[i].shape),
                          "ConvTranspose prepared operand changed");
+            if (i > 0 && present_[i]) {
+                SPINE_EXPECT(detail::Layout(inputs[i]).Compact(), "ConvTranspose parameters must be contiguous");
+            }
         }
         rank_ = kernel_.size();
         SPINE_EXPECT(rank_ >= 1 && rank_ <= 3 && logical_weight_.size() == rank_ + 2 &&

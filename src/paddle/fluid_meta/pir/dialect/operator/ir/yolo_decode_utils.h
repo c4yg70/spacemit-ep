@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <limits>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "paddle/common/ddim.h"
+#include "paddle/common/yolo_decode_geometry.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 
@@ -51,9 +52,6 @@ inline std::vector<int64_t> ValidateYoloDecode(const std::vector<::pir::Type> & 
         return value.data();
     };
     const int64_t c = integer("classnum", 0), g = integer("gridnum", 4);
-    require(c > 0, "classnum is required and must be positive");
-    require(g > 0 && g % 2 == 0, "gridnum must be a positive even number");
-    require(c <= std::numeric_limits<int64_t>::max() - g, "output channels overflow");
     // data_format describes the RAW input's axis order: NCW is
     // [N, G*X+C, F] (channel major), NWC is [N, F, G*X+C] (position major).
     // out_format describes the OUTPUT's axis order and is pinned to NCW: the
@@ -71,49 +69,18 @@ inline std::vector<int64_t> ValidateYoloDecode(const std::vector<::pir::Type> & 
     const bool position_major = YoloDecodePositionMajor(attrs);
     const std::string out_format = format("out_format", "NCW");
     require(out_format == "NCW", "only out_format NCW is supported");
-    std::vector<std::vector<int64_t>> dims;
+    std::array<std::vector<int64_t>, 6> dims;
     ::pir::Type dtype;
-    for (auto input : inputs) {
-        auto tensor = input.dyn_cast<::pir::DenseTensorType>();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto tensor = inputs[i].dyn_cast<::pir::DenseTensorType>();
         require(static_cast<bool>(tensor), "every input must be a tensor");
         require(tensor.dtype().isa<::pir::Float16Type>() || tensor.dtype().isa<::pir::Float32Type>(),
                 "only f16 and f32 are supported");
         if (!dtype) dtype = tensor.dtype();
         require(dtype == tensor.dtype(), "input dtypes must agree");
-        dims.push_back(::common::vectorize(tensor.dims()));
-        for (auto d : dims.back()) require((!require_static && d < 0) || d > 0, "requires positive static dimensions");
+        dims[i] = ::common::vectorize(tensor.dims());
     }
-    const auto equal = [](int64_t a, int64_t b) { return a < 0 || b < 0 || a == b; };
-    const auto & raw = dims[0];
-    const auto & weight = dims[1];
-    require(raw.size() == 3, "raw must have rank three");
-    require(weight.size() == 4 && equal(weight[0], 1) && equal(weight[2], 1) && equal(weight[3], 1),
-            "projection must be [1, X, 1, 1]");
-    require(weight[1] <= (std::numeric_limits<int64_t>::max() - c) / g, "input channels overflow");
-    const int64_t channels = raw[position_major ? 2 : 1];
-    const int64_t features = raw[position_major ? 1 : 2];
-    require(weight[1] < 0 || equal(channels, g * weight[1] + c), "raw channels must equal gridnum * X + classnum");
-    require(channels < 0 || (channels > c && (channels - c) % g == 0), "raw channels must encode a positive projection width");
-    int64_t known_batch = raw[0], known_features = features;
-    const auto constrain = [&](int64_t value, int64_t & dimension) {
-        if (value < 0 || value == 1) return;
-        require(dimension < 0 || dimension == value, "broadcast tensors have inconsistent known dimensions");
-        if (dimension < 0) dimension = value;
-    };
-    // The offsets, the scale and the output all index the position axis the same
-    // way the raw does, so F is the one extent every tensor agrees on.
-    for (size_t i : {size_t{2}, size_t{3}}) {
-        const auto & offset = dims[i];
-        require(offset.size() == 3 && (offset[0] == 1 || equal(offset[0], raw[0])) && equal(offset[1], g / 2) &&
-                    (offset[2] == 1 || equal(offset[2], features)), "offset must be [1 or N, G/2, 1 or F]");
-        constrain(offset[0], known_batch);
-        constrain(offset[2], known_features);
-    }
-    require(dims[4].size() == 1 && equal(dims[4][0], 1), "divisor must be [1]");
-    require(dims[5].size() == 2 && equal(dims[5][0], 1) && (dims[5][1] == 1 || equal(dims[5][1], features)),
-            "scale must be [1, 1 or F]");
-    constrain(dims[5][1], known_features);
-    return {known_batch, g + c, known_features};
+    return ::common::YoloDecodeOutputShape(dims, c, g, position_major, require_static);
 }
 
 }  // namespace paddle::dialect

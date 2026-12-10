@@ -9,6 +9,156 @@
 
 namespace spacemit::test {
 namespace {
+TEST(OperatorMatMulInteger, PreservesExposedAccumulatorAndSharedScale) {
+    using namespace core::dtype;
+    GraphBuilder builder("scaled_integer_matmul");
+    TensorMap    initializers;
+    const Dims   shape{ 1, 2, 2 };
+    builder.AddInput("x", shape, kFloat32);
+    builder.AddTensor("q", shape, kUInt8);
+    builder.AddTensor("scale", {}, kFloat32);
+    builder.AddTensor("zp", {}, kUInt8);
+    builder.AddNode("quantize", "DynamicQuantizeLinear", { "x" }, { "q", "scale", "zp" });
+    AddInitializer(builder, initializers, "weight_scale", kFloat32, { 2 }, { -.5, .25 });
+    builder.AddOutput("combined_scale", { 2 }, kFloat32);
+    builder.AddNode("scales", "Mul", { "weight_scale", "scale" }, { "combined_scale" });
+
+    const auto add_projection = [&](const std::string & name, const std::vector<double> & weight,
+                                    const std::vector<double> & zero) {
+        AddInitializer(builder, initializers, name + "_weight", kInt8, { 2, 2 }, weight);
+        AddInitializer(builder, initializers, name + "_zero", kInt8, { 2 }, zero);
+        builder.AddTensor(name + "_acc", shape, kInt32);
+        builder.AddTensor(name + "_cast", shape, kFloat32);
+        builder.AddOutput(name, shape, kFloat32);
+        builder.AddNode(name + "_dot", "MatMulInteger", { "q", name + "_weight", "zp", name + "_zero" },
+                        { name + "_acc" });
+        builder.AddNode(name + "_float", "Cast", { name + "_acc" }, { name + "_cast" })
+            .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+        builder.AddNode(name + "_rescale", "Mul", { "combined_scale", name + "_cast" }, { name });
+    };
+    add_projection("left", { 1, 2, 3, 4 }, { 0, 0 });
+    add_projection("right", { 4, 2, 1, -2 }, { 1, -1 });
+    builder.MarkOutput("left_acc");
+    auto graph = builder.Build();
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+    const TensorMap inputs{
+        { "x", MakeTensor(kFloat32, shape, { -64, -.125, 1.125, 63.5 }) }
+    };
+    const auto outputs = RunGraph(std::move(graph), inputs, initializers);
+    // The centered activation codes are [-128, 0, 2, 127]. Both projections
+    // use the same encoding, but each column subtracts its own weight zero point.
+    ExpectTensorNear(outputs.at("left_acc"), kInt32, shape, { -128, -256, 383, 512 }, 0);
+    ExpectTensorNear(outputs.at("left"), kFloat32, shape, { 32, -32, -95.75, 64 }, 0);
+    ExpectTensorNear(outputs.at("right"), kFloat32, shape, { 96, -48, -1.5, -15.125 }, 0);
+    ExpectTensorNear(outputs.at("combined_scale"), kFloat32, { 2 }, { -.25, .125 }, 0);
+}
+
+TEST(OperatorMatMulInteger, AdmitsOnlyExactlyRepresentablePartialSums) {
+    using namespace core::dtype;
+    // With both zero points omitted, 258 unsigned byte products fit in the
+    // FP32 significand. 259 products of 255*255 sum to an unrepresentable odd integer.
+    for (int64_t k : { 258, 259 }) {
+        SCOPED_TRACE(k);
+        GraphBuilder builder("integer_dot");
+        builder.AddInput("a", { 1, k }, kUInt8);
+        builder.AddInput("b", { k, 1 }, kUInt8);
+        builder.AddOutput("sum", { 1, 1 }, kInt32);
+        const auto & dot      = builder.AddNode("dot", "MatMulInteger", { "a", "b" }, { "sum" });
+        auto         graph    = builder.Build();
+        auto         imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        ASSERT_EQ(imported.program->block()->size(), 1u);
+        auto * integer = imported.outputs.at(0).defining_op();
+        ASSERT_EQ(integer->name(), "pd_op.matmul_integer");
+        ASSERT_EQ(integer->num_operands(), 4u);
+        EXPECT_EQ(integer->operand_source(0), imported.inputs.at(0));
+        EXPECT_EQ(integer->operand_source(1), imported.inputs.at(1));
+        EXPECT_FALSE(integer->operand_source(2));
+        EXPECT_FALSE(integer->operand_source(3));
+        EXPECT_TRUE(integer->result(0).type().cast<pir::DenseTensorType>().dtype().isa<pir::Int32Type>());
+        if (k == 259) {
+            EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(dot, *graph));
+            continue;
+        }
+        ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(dot, *graph));
+        const std::vector<double> codes(k, 255);
+        const TensorMap           inputs{
+                      { "a", MakeTensor(kUInt8, { 1, k }, codes) },
+                      { "b", MakeTensor(kUInt8, { k, 1 }, codes) }
+        };
+        const auto outputs = RunGraph(std::move(graph), inputs, {});
+        ExpectTensorNear(outputs.at("sum"), kInt32, { 1, 1 }, { double(k * 255 * 255) }, 0);
+    }
+}
+
+TEST(OperatorMatMulInteger, FusesPrivateDotWhilePreservingSharedUnsignedEncodingAndScale) {
+    using namespace core::dtype;
+    GraphBuilder builder("private_integer_projection");
+    TensorMap    initializers;
+    const Dims   shape{ 2, 2 };
+    builder.AddInput("x", shape, kFloat32);
+    builder.AddOutput("q", shape, kUInt8);
+    builder.AddTensor("xs", {}, kFloat32);
+    builder.AddTensor("xz", {}, kUInt8);
+    builder.AddNode("encode", "DynamicQuantizeLinear", { "x" }, { "q", "xs", "xz" });
+    AddInitializer(builder, initializers, "w", kInt8, shape, { 1, 2, 3, 4 });
+    AddInitializer(builder, initializers, "ws", kFloat32, { 2 }, { .5, .25 });
+    builder.AddOutput("scale", { 2 }, kFloat32);
+    builder.AddNode("weight_scale", "Mul", { "ws", "xs" }, { "scale" });
+    builder.AddTensor("acc", shape, kInt32);
+    builder.AddNode("dot", "MatMulInteger", { "q", "w", "xz" }, { "acc" });
+    builder.AddTensor("cast", shape, kFloat32);
+    builder.AddNode("as_float", "Cast", { "acc" }, { "cast" })
+        .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+    builder.AddOutput("y", shape, kFloat32);
+    builder.AddNode("rescale", "Mul", { "scale", "cast" }, { "y" });
+    const TensorMap first{
+        { "x", MakeTensor(kFloat32, shape, { 0, .25, 1.75, 255 }) }
+    };
+    const TensorMap second{
+        { "x", MakeTensor(kFloat32, shape, { -64, -.125, 1.125, 63.5 }) }
+    };
+    const auto outputs =
+        RunGraphSequence(builder.Build(), { first, second }, initializers, 2, "matmul_mmt4d_constant_int8");
+    ExpectTensorNear(outputs[0].at("q"), kUInt8, shape, { 0, 0, 2, 255 }, 0);
+    ExpectTensorNear(outputs[0].at("scale"), kFloat32, { 2 }, { .5, .25 }, 0);
+    ExpectTensorNear(outputs[0].at("y"), kFloat32, shape, { 0, 0, 383.5, 256 }, 0);
+    ExpectTensorNear(outputs[1].at("q"), kUInt8, shape, { 0, 128, 130, 255 }, 0);
+    ExpectTensorNear(outputs[1].at("scale"), kFloat32, { 2 }, { .25, .125 }, 0);
+    ExpectTensorNear(outputs[1].at("y"), kFloat32, shape, { -32, -32, 95.75, 64 }, 0);
+}
+
+TEST(OperatorMatMulInteger, KeepsTheExplicitMultiplierOrderForRealOutputs) {
+    using namespace core::dtype;
+    for (const float scale : { .125f, -std::ldexp(1.f, -30) }) {
+        GraphBuilder builder("scaled_integer_half");
+        TensorMap    initializers;
+        builder.AddInput("x", { 1, 2 }, kFloat32);
+        builder.AddTensor("q", { 1, 2 }, kUInt8);
+        builder.AddTensor("xs", {}, kFloat32);
+        builder.AddTensor("xz", {}, kUInt8);
+        builder.AddNode("encode", "DynamicQuantizeLinear", { "x" }, { "q", "xs", "xz" });
+        AddInitializer(builder, initializers, "w", kInt8, { 2, 1 }, { 1, 3 });
+        AddInitializer(builder, initializers, "ws", kFloat32, {}, { scale });
+        builder.AddTensor("multiplier", {}, kFloat32);
+        builder.AddNode("combine", "Mul", { "ws", "xs" }, { "multiplier" });
+        builder.AddTensor("acc", { 1, 1 }, kInt32);
+        builder.AddNode("dot", "MatMulInteger", { "q", "w", "xz" }, { "acc" });
+        builder.AddTensor("cast", { 1, 1 }, kFloat32);
+        builder.AddNode("as_float", "Cast", { "acc" }, { "cast" }).AddAttribute("to", 1);
+        builder.AddTensor("real", { 1, 1 }, kFloat32);
+        builder.AddNode("rescale", "Mul", { "cast", "multiplier" }, { "real" });
+        builder.AddOutput("y", { 1, 1 }, kFloat16);
+        builder.AddNode("half", "Cast", { "real" }, { "y" }).AddAttribute("to", 10);
+        // A signed source Mul is legal even though its multiplier is not a DQ scale.
+        const float     step = scale < 0 ? std::ldexp(1.f, 30) : 1.f;
+        const TensorMap frame{
+            { "x", MakeTensor(kFloat32, { 1, 2 }, { 0, 255 * step }) }
+        };
+        const auto result = RunGraph(builder.Build(), frame, initializers, 2, "matmul_mmt4d_constant_int8");
+        ExpectTensorNear(result.at("y"), kFloat16, { 1, 1 }, { 765 * (step * scale) }, 0);
+    }
+}
+
 TEST(OperatorDynamicQuantizeMatMul, RefreshesActivationEncodingAndAppliesWeightScaleAndBias) {
     using namespace core::dtype;
     GraphBuilder builder("dynamic_quantize_matmul");
@@ -84,6 +234,167 @@ TEST(OperatorDynamicQuantizeMatMul, ConvertsF32EpilogueToFp16WithRuntimeEncoding
                      half({ 1.0003, -2.0005, 3.0006, 513.0003, 382.4995, 68.7506 }), 0);
     ExpectTensorNear(outputs[1].at("y"), kFloat16, { 2, 3 },
                      half({ -62.9997, -66.0005, -60.9994, 129.0003, 94.2495, 19.8756 }), 0);
+}
+
+TEST(OperatorDynamicQuantizeMatMul, AppliesTinyWeightScaleBeforeTheLiveActivationScale) {
+    using namespace core::dtype;
+    for (const float scale : { .5f, std::ldexp(1.f, -30) }) {
+        SCOPED_TRACE(scale);
+        GraphBuilder builder("decoded_matrix");
+        TensorMap    initializers;
+        builder.AddInput("x", { 2, 2 }, kFloat32);
+        AddInitializer(builder, initializers, "codes", kInt8, { 2, 1 }, { 2, 4 });
+        AddInitializer(builder, initializers, "ws", kFloat32, {}, { scale });
+        AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+        builder.AddTensor("weight", { 2, 1 }, kFloat32);
+        builder.AddNode("decode", "DequantizeLinear", { "codes", "ws", "zero" }, { "weight" });
+        builder.AddOutput("y", { 2, 1 }, kFloat32);
+        builder.AddNode("dot", "MatMul", { "x", "weight" }, { "y" });
+        const TensorMap frame{
+            { "x", MakeTensor(kFloat32, { 2, 2 }, { 0, .25, 1.75, 255 }) }
+        };
+        const float step =
+            std::nextafter(1.f / std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity());
+        const TensorMap tiny{
+            { "x", MakeTensor(kFloat32, { 2, 2 }, { 0, step, 127 * step, 255 * step }) }
+        };
+        const auto results =
+            RunGraphSequence(builder.Build(), { frame, tiny }, initializers, 2, "matmul_mmt4d_constant_int8");
+        ExpectTensorNear(results[0].at("y"), kFloat32, { 2, 1 }, { 0, 1024 * scale }, 0);
+        // A precombined step * 2^-30 is zero, but the larger dot has a nonzero FP32 result.
+        const auto scaled = [&](float dot) {
+            return scale == .5f ? dot * (step * scale) : (dot * scale) * step;
+        };
+        ExpectTensorNear(results[1].at("y"), kFloat32, { 2, 1 }, { scaled(4), scaled(1274) }, 0);
+    }
+}
+
+TEST(OperatorDynamicQuantizeMatMul, QuantizesTransposedHalfActivationAndStoresAfterRealBias) {
+    using namespace core::dtype;
+    GraphBuilder builder("half_transposed_matmul");
+    TensorMap    initializers;
+    builder.AddInput("x", { 2, 3 }, kFloat16);
+    AddInitializer(builder, initializers, "w", kInt8, { 2, 1 }, { 2, 4 });
+    AddInitializer(builder, initializers, "s", kFloat16, {}, { .5 });
+    AddInitializer(builder, initializers, "z", kInt8, {}, { 0 });
+    AddInitializer(builder, initializers, "bias", kFloat16, { 1 }, { .5 });
+    builder.AddTensor("weight", { 2, 1 }, kFloat16);
+    builder.AddNode("decode", "DequantizeLinear", { "w", "s", "z" }, { "weight" }).SetSinceVersion(19);
+    builder.AddOutput("y", { 3, 1 }, kFloat16);
+    builder.AddNode("dot", "Gemm", { "x", "weight", "bias" }, { "y" }).AddAttribute("transA", 1);
+    const TensorMap frame{
+        { "x", MakeTensor(kFloat16, { 2, 3 }, { 0, 1.75, 254, .25, 255, 1.25 }) }
+    };
+    const auto result = RunGraph(builder.Build(), frame, initializers, 2, "matmul_mmt4d_constant_int8");
+    ExpectTensorNear(result.at("y"), kFloat16, { 3, 1 }, { .5, 512.5, 256.5 }, 0);
+}
+
+TEST(OperatorMatmulDequant, RuntimeAsymmetricRhsKeepsRealRangeAndBothZeroPointCorrections) {
+    using namespace core::dtype;
+    for (const auto dtype : { kFloat16, kFloat32 }) {
+        for (const bool per_column : { false, true }) {
+            GraphBuilder builder("runtime_rhs_real_output");
+            TensorMap    initializers;
+            builder.AddInput("a", { 2, 3 }, kInt8);
+            builder.AddInput("b", { 3, 2 }, kInt8);
+            AddInitializer(builder, initializers, "as", dtype, {}, { 4 });
+            AddInitializer(builder, initializers, "az", kInt8, {}, { -3 });
+            if (per_column) {
+                AddInitializer(builder, initializers, "bs", dtype, { 2 }, { 2, .5 });
+                AddInitializer(builder, initializers, "bz", kInt8, { 2 }, { -1, -1 });
+            } else {
+                AddInitializer(builder, initializers, "bs", dtype, {}, { 2 });
+                AddInitializer(builder, initializers, "bz", kInt8, {}, { -1 });
+            }
+            builder.AddTensor("ar", { 2, 3 }, dtype);
+            builder.AddTensor("br", { 3, 2 }, dtype);
+            builder.AddNode("decode_a", "DequantizeLinear", { "a", "as", "az" }, { "ar" }).SetSinceVersion(19);
+            auto & wdq = builder.AddNode("decode_b", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
+            wdq.SetSinceVersion(19);
+            if (per_column) {
+                wdq.AddAttribute("axis", 1);
+            }
+            builder.AddOutput("y", { 2, 2 }, dtype);
+            builder.AddNode("dot", "MatMul", { "ar", "br" }, { "y" });
+            const TensorMap first{
+                { "a", MakeTensor(kInt8, { 2, 3 }, { 1, 2, 3, 4, 5, 6 })   },
+                { "b", MakeTensor(kInt8, { 3, 2 }, { 2, 1, 4, 7, -4, -2 }) }
+            };
+            auto second    = first;
+            second.at("b") = MakeTensor(kInt8, { 3, 2 }, { -4, -3, -6, -9, 2, 0 });
+            const auto results =
+                RunGraphSequence(builder.Build(), { first, second }, initializers, 2, "matmul_mmt4d_int8");
+            const double second_channel = per_column ? 2 : 8;
+            ExpectTensorNear(results[0].at("y"), dtype, { 2, 2 },
+                             { 152, 42 * second_channel, 272, 69 * second_channel }, 0);
+            ExpectTensorNear(results[1].at("y"), dtype, { 2, 2 },
+                             { -152, -42 * second_channel, -272, -69 * second_channel }, 0);
+        }
+    }
+}
+
+TEST(OperatorMatmulDequant, LiveActivationAndRhsRefreshWhileTheSharedFloatOutputKeepsItsPrecision) {
+    using namespace core::dtype;
+    GraphBuilder builder("runtime_two_frames");
+    TensorMap    initializers;
+    builder.AddInput("a", { 2, 2 }, kFloat32);
+    builder.AddInput("b", { 2, 1 }, kInt8);
+    constexpr float scale = .501f;
+    AddInitializer(builder, initializers, "bs", kFloat32, {}, { scale });
+    AddInitializer(builder, initializers, "bz", kInt8, {}, { -2 });
+    builder.AddTensor("br", { 2, 1 }, kFloat32);
+    builder.AddNode("decode_b", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
+    builder.AddOutput("y", { 2, 1 }, kFloat32);
+    builder.AddNode("dot", "MatMul", { "a", "br" }, { "y" });
+    builder.AddOutput("half", { 2, 1 }, kFloat16);
+    builder.AddNode("cast", "Cast", { "y" }, { "half" }).AddAttribute("to", 10);
+    const TensorMap first{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { 0, .25, 1.75, 255 }) },
+        { "b", MakeTensor(kInt8,    { 2, 1 }, { 0, 2 })              }
+    };
+    const TensorMap second{
+        { "a", MakeTensor(kFloat32, { 2, 2 }, { -64, -.125, 1.125, 63.5 }) },
+        { "b", MakeTensor(kInt8,    { 2, 1 }, { 2, 0 })                    }
+    };
+    const auto result = RunGraphSequence(builder.Build(), { first, second }, initializers, 2, "matmul_mmt4d_int8");
+    const std::array<std::vector<double>, 2> expected{
+        { { 0, 1024 * scale }, { -256 * scale, 131 * scale } }
+    };
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ExpectTensorNear(result[i].at("y"), kFloat32, { 2, 1 }, expected[i], 0);
+        ExpectTensorNear(result[i].at("half"), kFloat16, { 2, 1 }, Values(MakeTensor(kFloat16, { 2, 1 }, expected[i])),
+                         0);
+    }
+}
+
+TEST(OperatorMatmulDequant, PreservesRuntimeColumnDecodesThatCannotMoveAfterTheDot) {
+    using namespace core::dtype;
+    for (const bool differing_zeros : { false, true }) {
+        GraphBuilder builder("per_column_decode");
+        TensorMap    initializers;
+        builder.AddInput("a", { 1, 2 }, kFloat16);
+        builder.AddInput("b", { 2, 2 }, kInt8);
+        const float scale       = static_cast<float>(_spe_fp16_(differing_zeros ? .5f : .1f));
+        const int   second_zero = differing_zeros ? -2 : 0;
+        AddInitializer(builder, initializers, "s", kFloat16, { 2 }, { 1, scale });
+        AddInitializer(builder, initializers, "z", kInt8, { 2 }, { 0, double(second_zero) });
+        builder.AddTensor("br", { 2, 2 }, kFloat16);
+        auto & dq = builder.AddNode("decode", "DequantizeLinear", { "b", "s", "z" }, { "br" });
+        dq.SetSinceVersion(19);
+        dq.AddAttribute("axis", 1);
+        builder.AddOutput("y", { 1, 2 }, kFloat16);
+        builder.AddNode("dot", "MatMul", { "a", "br" }, { "y" });
+        const TensorMap frame{
+            { "a", MakeTensor(kFloat16, { 1, 2 }, { .5, 1.5 })       },
+            { "b", MakeTensor(kInt8,    { 2, 2 }, { 3, 11, -1, 13 }) }
+        };
+        const auto result = RunGraph(builder.Build(), frame, initializers, 2, "matmul_mmt4d");
+        const auto decode = [&](int code) {
+            return static_cast<float>(_spe_fp16_((code - second_zero) * scale));
+        };
+        ExpectTensorNear(result.at("y"), kFloat16, { 1, 2 },
+                         Values(MakeTensor(kFloat16, { 1, 2 }, { 0, .5 * decode(11) + 1.5 * decode(13) })), 0);
+    }
 }
 
 struct RuntimeMatmulCase {

@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_capability.h"
 #include "backend/spine_graph_validation.h"
+#include "paddle/common/einsum_contraction.h"
+#include "paddle/common/matmul_integer.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
+#include "paddle/frontend/yolo_decode.h"
 #include "paddle/phi_meta/core/dim_utils.h"
 #include "utils/spine_node_attributes.h"
 
@@ -65,9 +68,109 @@ bool ConstantInput(const framework::SpineNode & node, size_t index, const framew
     }
     return weight != nullptr;
 }
+
+bool SupportsEinsum(const framework::SpineNode & node) {
+    namespace dtype = core::dtype;
+    if (node.OpType() != "Einsum" || (!node.OpDomain().empty() && node.OpDomain() != "ai.onnx") ||
+        (node.SinceVersion() > 0 && node.SinceVersion() < 12) || node.InputCount() != 2 || node.OutputCount() != 1 ||
+        !node.Input(0).Exists() || !node.Input(1).Exists() || !node.OutputPtr(0)) {
+        return false;
+    }
+    const auto float_width = [](const framework::SpineTensor & tensor) {
+        if (const auto * declared = tensor.GetDeclaredType()) {
+            const auto type = declared->tensor_type().elem_type();
+            return type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT   ? 4 :
+                   type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? 2 :
+                                                                          0;
+        }
+        const auto type = tensor.Type();
+        return type == dtype::kFloat32 ? 4 : type == dtype::kFloat16 ? 2 : 0;
+    };
+    const auto width = float_width(node.Input(0));
+    if (!width || float_width(node.Input(1)) != width || !node.Output(0).Exists() ||
+        float_width(node.Output(0)) != width) {
+        return false;
+    }
+    const auto attr = node.Attributes().find("equation");
+    if (node.Attributes().size() != 1 || attr == node.Attributes().end() ||
+        attr->second.type() != ONNX_NAMESPACE::AttributeProto::STRING) {
+        return false;
+    }
+    auto plan = ::common::PlanEinsumContraction(attr->second.s(),
+                                                { onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)),
+                                                  onnxruntime::spacemit::OnnxLogicalShape(node.Input(1)) },
+                                                width);
+    return plan && onnxruntime::spacemit::HasKnownLogicalRank(node.Output(0)) &&
+           onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), plan->output_shape);
+}
+
+// Admit a node independently of its consumers when the PIR legalization has an exact fallback.
+bool SupportsMatMulInteger(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    namespace dtype = core::dtype;
+    if (node.OpType() != "MatMulInteger" ||
+        (!node.OpDomain().empty() && node.OpDomain() != framework::kOnnxDomainAlias) ||
+        (node.SinceVersion() > 0 && node.SinceVersion() < 10) || !node.Attributes().empty() || node.InputCount() < 2 ||
+        node.InputCount() > 4 || !node.Input(0).Exists() || !node.Input(1).Exists() || node.OutputCount() != 1 ||
+        !node.OutputPtr(0) || !node.Output(0).Exists() || node.Output(0).Type() != dtype::kInt32) {
+        return false;
+    }
+
+    const auto lhs = onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)),
+               rhs = onnxruntime::spacemit::OnnxLogicalShape(node.Input(1));
+    if (lhs.size() < 2 || lhs.size() > ::common::DDim::kMaxRank || rhs.size() != 2 || rhs[0] <= 0 || rhs[1] <= 0 ||
+        (lhs.back() >= 0 && lhs.back() != rhs[0])) {
+        return false;
+    }
+    auto result   = lhs;
+    result.back() = rhs[1];
+    if (!onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), result)) {
+        return false;
+    }
+
+    const auto constant_bytes = [&](const std::string & name) -> std::string_view {
+        // SpineGraph normalizes TensorProto's typed fields to raw bytes.
+        const auto * initializer = graph.GetConstantInitializer(name);
+        return initializer ? std::string_view(initializer->raw_data()) : std::string_view{};
+    };
+
+    int max_product = 1;
+    for (int slot = 0; slot < 2; ++slot) {
+        const auto type = node.Input(slot).Type();
+        if (type != dtype::kUInt8 && type != dtype::kInt8) {
+            return false;
+        }
+        const auto & zero = node.Input(slot + 2);
+        if (!zero.Exists()) {
+            max_product *= ::common::matmul_integer::Magnitude(type == dtype::kInt8, false, {});
+            continue;
+        }
+        if (zero.Type() != type || (zero.GetDeclaredType() && !onnxruntime::spacemit::HasKnownLogicalRank(zero))) {
+            return false;
+        }
+        const auto shape    = onnxruntime::spacemit::OnnxLogicalShape(zero);
+        const bool constant = graph.IsConstantInitializer(zero.Name());
+        // The DQ dispatch accepts runtime scalar and immutable per-column encodings.
+        if (shape.size() > 1 || (!shape.empty() && shape[0] != 1 && (slot == 0 || shape[0] != rhs[1] || !constant))) {
+            return false;
+        }
+
+        const auto bytes = constant ? constant_bytes(zero.Name()) : std::string_view{};
+        if (!bytes.empty() && bytes.size() != static_cast<uint64_t>(shape.empty() ? 1 : shape.front())) {
+            return false;
+        }
+        max_product *= ::common::matmul_integer::Magnitude(type == dtype::kInt8, true, bytes);
+    }
+    return ::common::matmul_integer::ExactInFloat(rhs[0], max_product);
+}
 }  // namespace
 
 bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.OpType() == "Einsum") {
+        return SupportsEinsum(node);
+    }
+    if (onnxruntime::spacemit::IsYoloDecodeSource(node)) {
+        return onnxruntime::spacemit::ResolveYoloDecode(node);
+    }
     if (node.OpType() == "Where") {
         return onnxruntime::spacemit::ResolveWhere(node);
     }
@@ -79,6 +182,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (node.OpType() == "DynamicQuantizeMatMul") {
         return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);
+    }
+    if (node.OpType() == "MatMulInteger") {
+        return SupportsMatMulInteger(node, graph);
     }
     if (node.OpType() != "Gelu" &&
         !(node.OpType() == "SkipSimplifiedLayerNormalization" && node.OpDomain() == "com.microsoft") &&

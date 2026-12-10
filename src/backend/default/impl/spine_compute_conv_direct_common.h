@@ -53,33 +53,34 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         options_(options),
         selection_(std::move(selection)),
         has_bias_(item.HasInput(2)) {
-        const auto & c = selection_.config;
-        bytes_         = core::DTypeBytes(inputs[0].dtype);
-        ic_            = inputs[0].shape.back();
-        oc_            = output.shape.back();
-        icg_           = inputs[0].shape.back() / c.groups;
-        n_             = oc_ / c.groups;
-        ih_            = inputs[0].shape[1];
-        iw_            = inputs[0].shape[2];
-        oh_            = output.shape[1];
-        ow_            = output.shape[2];
-        kh_            = c.kernel[0];
-        kw_            = c.kernel.back();
-        sh_            = c.strides[0];
-        sw_            = c.strides.back();
-        ph_            = c.paddings[0];
-        pw_            = c.paddings[1];
-        dw_            = c.dilations.back();
-        nc_            = CeilDivide(n_, c.nb);
-        kc_            = CeilDivide(icg_, c.kb);
-        b_block_       = Multiply(Multiply(c.nb, c.kb), bytes_);
-        b_row_         = Multiply(Multiply(kc_, Multiply(kh_, kw_)), b_block_);
-        b_group_       = Multiply(nc_, b_row_);
-        epilogue_.Initialize(item, inputs, output.shape.back(), c.groups, c.nb);
+        const auto & c     = selection_.config;
+        bytes_             = core::DTypeBytes(inputs[0].dtype);
+        ic_                = inputs[0].shape.back();
+        oc_                = output.shape.back();
+        icg_               = inputs[0].shape.back() / c.groups;
+        n_                 = oc_ / c.groups;
+        ih_                = inputs[0].shape[1];
+        iw_                = inputs[0].shape[2];
+        oh_                = output.shape[1];
+        ow_                = output.shape[2];
+        kh_                = c.kernel[0];
+        kw_                = c.kernel.back();
+        sh_                = c.strides[0];
+        sw_                = c.strides.back();
+        ph_                = c.paddings[0];
+        pw_                = c.paddings[1];
+        dw_                = c.dilations.back();
+        nc_                = CeilDivide(n_, c.nb);
+        kc_                = CeilDivide(icg_, c.kb);
+        b_block_           = Multiply(Multiply(c.nb, c.kb), bytes_);
+        b_row_             = Multiply(Multiply(kc_, Multiply(kh_, kw_)), b_block_);
+        b_group_           = Multiply(nc_, b_row_);
+        const bool dequant = inputs[0].dtype == core::dtype::kInt8 && output.dtype == core::dtype::kFloat32 &&
+                             (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
+        epilogue_.Initialize(item, inputs, output.shape.back(), c.groups, c.nb, dequant);
         meta_bytes_ = epilogue_.MetadataBytes();
-        if (inputs.size() <= 5 || inputs[5].dtype != inputs[0].dtype ||
-            TensorBytes(inputs[5]) < size_t(Multiply(Multiply(kc_, c.kb), bytes_))) {
-            SPINE_THROW_INVALID_ARGUMENT("DirectConv requires an explicit aligned-channel padding row");
+        if (inputs.size() <= 5 || !ValidDenseConvPad(inputs[0], inputs[5], epilogue_.flags, Multiply(kc_, c.kb))) {
+            SPINE_THROW_INVALID_ARGUMENT("DirectConv pad requires an aligned channel row or a 2D INT8 DEQUANT scalar");
         }
         MakeSchedule();
     }

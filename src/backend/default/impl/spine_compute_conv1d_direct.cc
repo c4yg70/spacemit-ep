@@ -56,9 +56,9 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         kc_  = detail::CeilDivide(icg_, c.kb);
         const SpineDims packed{ c.groups, detail::CeilDivide(n_, c.nb), kc_, kw, c.nb, c.kb };
         SPINE_EXPECT(inputs[1].shape == packed, "Conv1D Direct packed weight must be [G,NC,KC,KW,NB,KB]");
-        SPINE_EXPECT(item.HasInput(5) && inputs[5].dtype == core::dtype::kInt8 &&
-                         TensorBytes(inputs[5]) >= size_t(detail::Multiply(kc_, c.kb)),
-                     "Conv1D Direct requires an explicit aligned-channel padding row");
+        SPINE_EXPECT(
+            item.HasInput(5) && detail::ValidDenseConvPad(inputs[0], inputs[5], flags, detail::Multiply(kc_, c.kb)),
+            "Conv1D Direct requires an aligned-channel padding row or an INT8 DEQUANT scalar");
         SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv1D Direct requires prepared scale and correction");
         const std::array<int, 3> block{ int(c.mb), int(c.nb), int(c.kb) };
         if (dequant_) {
@@ -85,7 +85,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         b_row_    = detail::Multiply(detail::Multiply(kc_, kw), b_block_);
         b_group_  = detail::Multiply(detail::CeilDivide(n_, c.nb), b_row_);
         has_bias_ = item.HasInput(2);
-        epilogue_.Initialize(item, inputs, oc_, c.groups, c.nb);
+        epilogue_.Initialize(item, inputs, oc_, c.groups, c.nb, dequant_);
         ReDispatch(item, inputs, output, options);
     }
 
@@ -112,6 +112,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
             SPINE_EXPECT(inputs[i].shape == specs_[i].shape && inputs[i].dtype == specs_[i].dtype,
                          "Conv1D Direct redispatch changes a prepared operand");
         }
+        epilogue_.CheckRuntimeDequantLayouts(item, inputs);
         TensorBytes(inputs[0]);
         TensorBytes(output);
         const auto effective = detail::Add(detail::Multiply(next.kernel[0] - 1, next.dilations[0]), 1);
@@ -153,6 +154,12 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         auto *       metadata  = tcm && p.tcm.bias_offset >= 0 ? shared + p.tcm.bias_offset : scratch + p.bias_offset;
         const auto   out_bytes = core::DTypeBytes(output_.dtype);
         const auto   width     = output_.shape[1];
+        void *       pad       = detail::BufferData(inputs[5]);
+        if (shuffle_pad_bytes_) {
+            // The dilation shuffle selects a whole padding row for missing input positions.
+            pad = std::memset(scratch + p.worker_bytes - shuffle_pad_bytes_, *static_cast<const uint8_t *>(pad),
+                              shuffle_pad_bytes_);
+        }
         for (int64_t group = range.group_begin; group < c.groups; group += range.group_step) {
             epilogue_.CopyGroup(metadata, group, inputs);
             auto ep = epilogue_.Bind(inputs, 0, c.nb, metadata);
@@ -164,7 +171,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                     const auto a_mc          = detail::Multiply(kc_, detail::Multiply(c.mb, c.kb));
                     const auto residue_bytes = detail::Multiply(mc, a_mc);
                     if (m != previous_m) {
-                        PackA(inputs, batch, group, m, mt, mc, residue_bytes, a);
+                        PackA(inputs, batch, group, m, mt, mc, residue_bytes, a, pad);
                         previous_m = m;
                     }
                     auto * weight = const_cast<uint8_t *>(static_cast<const uint8_t *>(detail::BufferData(inputs[1])) +
@@ -267,9 +274,10 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         p.tcm        = detail::PlaceDenseStorage(p.a_bytes, p.b_bytes, metadata, capacity, arch.fields.core_arch_id);
         p.order = detail::CeilDivide(n_, detail::Multiply(p.n_tile, p.n_threads)) > 1 ? detail::DenseLoopOrder::NM :
                                                                                         detail::DenseLoopOrder::MN;
-        p.bias_offset     = p.a_bytes;
-        p.worker_bytes    = detail::Align(detail::Add(p.a_bytes, metadata));
-        p.workspace_bytes = detail::Multiply(p.worker_bytes, p.workers);
+        p.bias_offset      = p.a_bytes;
+        shuffle_pad_bytes_ = specs_[5].shape.empty() && c.dilations[0] > 1 ? detail::Multiply(kc_, c.kb) : 0;
+        p.worker_bytes     = detail::Align(detail::Add(detail::Add(p.a_bytes, metadata), shuffle_pad_bytes_));
+        p.workspace_bytes  = detail::Multiply(p.worker_bytes, p.workers);
     }
 
     void PackA(const std::vector<DLTensor *> & inputs,
@@ -279,7 +287,8 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                int64_t                         count,
                int64_t                         mc,
                int64_t                         residue_bytes,
-               uint8_t *                       output) const {
+               uint8_t *                       output,
+               void *                          pad) const {
         const auto & c         = config_;
         const auto   dilation  = c.dilations[0];
         const auto   start     = m - c.paddings[0];
@@ -287,7 +296,6 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         const auto   first     = std::clamp<int64_t>(start, 0, specs_[0].shape[1]);
         const auto   end       = start > 0 ? detail::Add(start, span) : span + start;
         const auto   available = std::max<int64_t>(0, std::min(specs_[0].shape[1], end) - first);
-        auto *       pad       = detail::BufferData(inputs[5]);
         if (!available) {
             sk::scalar::spe_fill_n<1>(output, detail::Multiply(residue_bytes, dilation), pad);
             return;
@@ -326,6 +334,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
     detail::DenseSchedule        schedule_;
     std::string                  padding_algorithm_;
     bool                         dequant_{ false }, has_bias_{ false };
+    int64_t                      shuffle_pad_bytes_{ 0 };
     int64_t ic_{ 0 }, oc_{ 0 }, icg_{ 0 }, n_{ 0 }, kc_{ 0 }, b_block_{ 0 }, b_row_{ 0 }, b_group_{ 0 };
     sk::spe_direct_conv1d_quantize_channel_function_def kernel1d_;
     sk::spe_direct_conv2d_function_def                  kernel2d_;

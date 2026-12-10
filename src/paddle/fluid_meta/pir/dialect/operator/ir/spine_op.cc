@@ -119,7 +119,7 @@ const char * Conv1dDirectPackWeightOp::attributes_name[Conv1dDirectPackWeightOp:
 const char * Conv2dDirectPackWeightOp::attributes_name[Conv2dDirectPackWeightOp::attributes_num] = { "nb", "kb", "group" };
 const char * Conv2dDwPackWeightOp::attributes_name[Conv2dDwPackWeightOp::attributes_num] = { "nb" };
 const char * MatmulMmt4dConstantOp::attributes_name[MatmulMmt4dConstantOp::attributes_num]       = {
-    "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision"
+    "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision", "transA"
 };
 const char * MatmulMmt4dOp::attributes_name[MatmulMmt4dOp::attributes_num] = {
     "mb", "nb", "kb", "transA", "transB", "perm_inner", "epilogue", "precision"
@@ -776,8 +776,8 @@ static void BuildConvIm2colMmt4d(pir::Builder &               builder,   // NOLI
     argument.AddInput(input);
     argument.AddInput(packed_weight);
     argument.AddInput(bias);
-    // Epilogue slots: bias / min / max always present, null when absent. The
-    // pad slot is an explicit fill tensor covering channels and rounded K.
+    // Bias and clip slots may be null. The pad slot holds an aligned fill row
+    // or the per-tensor zero point for Default INT8 Conv with DEQUANT.
     argument.AddInput(min);
     argument.AddInput(max);
     argument.AddInput(pad);
@@ -2489,7 +2489,8 @@ void MatmulMmt4dConstantOp::Build(pir::Builder &               builder,   // NOL
                                   pir::Value                   col_sum,
                                   pir::Value                   out_zp,
                                   const std::string &          precision,
-                                  pir::Type                    output_dtype) {
+                                  pir::Type                    output_dtype,
+                                  bool                         transA) {
     argument.AddInput(lhs);
     argument.AddInput(packed_rhs);
     // bias / min / max are the three epilogue slots: always present, null when
@@ -2522,6 +2523,7 @@ void MatmulMmt4dConstantOp::Build(pir::Builder &               builder,   // NOL
     argument.AddAttribute("nb", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), nb));
     argument.AddAttribute("kb", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), kb));
     argument.AddAttribute("epilogue", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), epilogue));
+    if (transA) argument.AddAttribute("transA", ::pir::BoolAttribute::get(builder.ir_context(), true));
     argument.AddAttribute("transB", ::pir::BoolAttribute::get(::pir::IrContext::Instance(), transB));
     argument.AddAttribute("perm_inner", ::pir::BoolAttribute::get(::pir::IrContext::Instance(), perm_inner));
 }
@@ -2543,10 +2545,12 @@ bool MatmulMmt4dConstantOp::InferSymbolicShape(pir::InferSymbolicShapeContext * 
     // N from nc*nb would over-count when N is not a multiple of nb. Mirror the
     // static result type, letting only a dynamic leading dim (symbolic batch)
     // follow the lhs.
-    const auto x = GetSymShape(infer_context, operand_source(0));
+    auto x = GetSymShape(infer_context, operand_source(0));
     if (x.size() < 2) {
         return false;
     }
+    const auto trans_a = operation()->attribute<pir::BoolAttribute>("transA");
+    if (trans_a && trans_a.data()) std::iter_swap(x.end() - 2, x.end() - 1);
     SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
     return true;
 }
@@ -2571,10 +2575,13 @@ void MatmulMmt4dOp::Build(pir::Builder &               builder,   // NOLINT
                           pir::Value                   weight_zp,
                           pir::Value                   out_scale,
                           pir::Value                   out_zp,
-                          const std::string &          precision) {
+                          const std::string &          precision,
+                          pir::Type                    output_dtype) {
     PADDLE_ENFORCE_EQ(precision == "float" || precision == "int8", true,
                       ::common::errors::InvalidArgument("matmul_mmt4d precision must be float or int8"));
-    const bool encoded = feature_scale && feature_zp && weight_scale && weight_zp && out_scale && out_zp;
+    const bool dequant = (epilogue & SpineEpilogue::kDequant) != 0;
+    const bool encoded = feature_scale && feature_zp && weight_scale && weight_zp &&
+                         (dequant ? !out_scale && !out_zp : out_scale && out_zp);
     PADDLE_ENFORCE_EQ(precision == "int8" ? encoded : !(feature_scale || feature_zp || weight_scale || weight_zp || out_scale || out_zp), true,
                       ::common::errors::InvalidArgument("matmul_mmt4d encodings must match precision"));
     // The operand contract is pd_op.matmul's, verbatim: the same nine slots in
@@ -2617,7 +2624,12 @@ void MatmulMmt4dOp::Build(pir::Builder &               builder,   // NOLINT
     }
     output_shape.push_back(lhs_dims[lhs_dims.size() - (transA ? 1 : 2)]);
     output_shape.push_back(rhs_dims[rhs_dims.size() - (transB ? 2 : 1)]);
-    auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), lhs_type.dtype(),
+    if (!output_dtype) output_dtype = lhs_type.dtype();
+    PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" &&
+                                (output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>())) :
+                               output_dtype == lhs_type.dtype(), true,
+                      ::common::errors::InvalidArgument("runtime MatMul output dtype must agree with its epilogue"));
+    auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), output_dtype,
                                             ::common::make_ddim(output_shape), lhs_type.data_layout(), lhs_type.lod(),
                                             lhs_type.offset());
     argument.AddOutput(output_type);

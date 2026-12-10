@@ -354,6 +354,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.divide")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.einsum")
+    return {{"equation", Kind::kString}};
   if (op_name == "pd_op.matmul")
     return {{"transA", Kind::kBool},
             {"transB", Kind::kBool},
@@ -459,7 +461,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"data_format", Kind::kString},
             {"out_format", Kind::kString}};
   if (op_name == "pd_op.dynamic_quantize_linear")
-    return {{"dtype", Kind::kDataType}};
+    return {{"dtype", Kind::kDataType},
+            {"min_scale", Kind::kFloat}};
   return {};
 }
 
@@ -767,6 +770,7 @@ inline ::pir::Type InferPdOutputType(
       dtype = TransToIrDataType(requested);
   }
   if (op_name == "pd_op.matmul") dtype = MatmulResultDtype(argument.inputs, argument.attributes);
+  if (op_name == "pd_op.matmul_integer") dtype = ::pir::Int32Type::get(ctx);
   // Q produces the zero-point storage type. DQ may explicitly select its
   // real result precision independently of its scale's dtype.
   if ((op_name == "pd_op.quantize_linear" ||
@@ -969,6 +973,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (op_name == "pd_op.assign_value" ||
       op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
+      op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
@@ -1180,6 +1185,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.minimum") return 2;
   if (op_name == "pd_op.floor_divide") return 2;
   if (op_name == "pd_op.remainder") return 2;
+  if (op_name == "pd_op.matmul_integer") return 4;
   if (op_name == "pd_op.matmul") return 9;
   if (op_name == "pd_op.arange") return 0;
   if (op_name == "pd_op.assign_value") return 0;
@@ -1337,6 +1343,8 @@ PD_DEFINE_GENERIC_OP(MaximumOp, "maximum");
 PD_DEFINE_GENERIC_OP(MinimumOp, "minimum");
 PD_DEFINE_GENERIC_OP(FloorDivideOp, "floor_divide");
 PD_DEFINE_GENERIC_OP(RemainderOp, "remainder");
+PD_DEFINE_GENERIC_OP(EinsumOp, "einsum");
+PD_DEFINE_GENERIC_OP(MatmulIntegerOp, "matmul_integer");
 PD_DEFINE_GENERIC_OP(MatmulOp, "matmul");
 PD_DEFINE_GENERIC_OP(MinOp, "min");
 PD_DEFINE_GENERIC_OP(ArangeOp, "arange");
@@ -1482,6 +1490,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaximumOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinimumOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FloorDivideOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RemainderOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EinsumOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArangeOp)
@@ -1615,6 +1625,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
   X(MinimumOp) \
   X(FloorDivideOp) \
   X(RemainderOp) \
+  X(EinsumOp) \
+  X(MatmulIntegerOp) \
   X(MatmulOp) \
   X(MinOp) \
   X(ArangeOp) \

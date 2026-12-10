@@ -8,6 +8,7 @@
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
+#include "paddle/frontend/yolo_decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -170,6 +171,8 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "InstanceNormalization",              "pd_op.instance_norm"           },
         // MatMul / Gemm / Conv
         { "MatMul",                             "pd_op.matmul"                  },
+        { "Einsum",                             "pd_op.einsum"                  },
+        { "MatMulInteger",                      "pd_op.matmul_integer"          },
         { "LSTM",                             "pd_op.lstm_recurrence"         },
         { "DynamicQuantizeLSTM",              "pd_op.lstm_recurrence"         },
         { "DynamicQuantizeMatMul",              "pd_op.matmul"                  },
@@ -666,7 +669,11 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
                                const std::unordered_map<std::string, ::pir::Value> & value_map,
                                SpineGraphImportResult *                             imported,
                                SpineGraphImportOptions options) {
-    std::string pd_op_name = *SpineGraphImporter::LookupPdOp(node.OpType());
+    const std::string source_op = onnxruntime::spacemit::IsYoloDecodeSource(node)
+                                      ? node.OpDomain() + "." + node.OpType() : node.OpType();
+    const auto * mapped = SpineGraphImporter::LookupPdOp(source_op);
+    if (!mapped) throw std::invalid_argument("SpineGraphImporter: unsupported op type '" + source_op + "'");
+    std::string pd_op_name = *mapped;
     if (node.OpType() == "AveragePool" || node.OpType() == "MaxPool") {
         const auto rank = node.Input(0).Dim().size();
         SPINE_EXPECT(rank >= 3 && rank <= 5, "SpineGraphImporter: local Pool requires rank 3/4/5");
@@ -994,6 +1001,55 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         operands.resize(1);
     }
 
+    const auto emit = [&](const char * name, const std::vector<::pir::Value> & inputs,
+                          const ::pir::AttributeMap & attributes) {
+        const auto types = paddle::dialect::InferMetaForOp(name, inputs, attributes);
+        auto * op = ::pir::Operation::Create(inputs, attributes, types, ctx->GetRegisteredOpInfo(name));
+        block->push_back(op);
+        return op;
+    };
+    const auto int_array = [&](const std::vector<int64_t> & values) {
+        std::vector<::pir::Attribute> attrs;
+        for (auto value : values) attrs.push_back(::pir::Int64Attribute::get(ctx, value));
+        return ::pir::ArrayAttribute::get(ctx, attrs);
+    };
+    const auto cast_to = [&](::pir::Value value, ::pir::Type dtype) {
+        if (!value) return value;
+        const auto type = value.type().cast<::pir::DenseTensorType>();
+        if (type.dtype() == dtype) return value;
+        auto * cast = ::pir::Operation::Create(
+            {value}, {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, paddle::dialect::TransToPhiDataType(dtype))}},
+            {::pir::DenseTensorType::get(ctx, dtype, type.dims())}, ctx->GetRegisteredOpInfo("pd_op.cast"));
+        block->push_back(cast);
+        return cast->result(0);
+    };
+
+    if (pd_op_name == "pd_op.matmul_integer") {
+        SPINE_EXPECT((node.OpDomain().empty() || node.OpDomain() == ::spacemit::framework::kOnnxDomainAlias) &&
+                         (node.SinceVersion() <= 0 || node.SinceVersion() >= 10) && node.Attributes().empty() &&
+                         operands.size() >= 2 && operands.size() <= 4 && operands[0] && operands[1] &&
+                         node.OutputCount() == 1,
+                     "SpineGraphImporter: invalid ONNX MatMulInteger signature");
+        operands.resize(4);
+    }
+
+    if (onnxruntime::spacemit::IsYoloDecodeSource(node)) {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveYoloDecode(node),
+                     "SpineGraphImporter: unsupported YoloDecode schema at {}", node.Name());
+        const auto dtype = operands[0].type().cast<::pir::DenseTensorType>().dtype();
+        for (size_t i = 1; i < operands.size(); ++i) operands[i] = cast_to(operands[i], dtype);
+        const auto bins = attrs.at("reg_max").dyn_cast<::pir::Int64Attribute>().data();
+        operands[1] = emit("pd_op.reshape", {operands[1]}, {{"shape", int_array({1, bins, 1, 1})}})->result(0);
+        auto & constants = imported->quantization_context;
+        const auto divisor = dtype.isa<::pir::Float16Type>()
+            ? constants.RegisterF16(block, &imported->initializers, {1}, {phi::dtype::float16(2.f)})
+            : constants.RegisterF32(block, &imported->initializers, {1}, {2.f});
+        operands.insert(operands.begin() + 4, divisor);
+        return emit("pd_op.yolo_decode", operands,
+                    {{"classnum", attrs.at("num_class")}, {"gridnum", ::pir::Int64Attribute::get(ctx, 4)},
+                     {"data_format", ::pir::StrAttribute::get(ctx, "NCW")}, {"out_format", ::pir::StrAttribute::get(ctx, "NCW")}});
+    }
+
     // LSTM lowers to independent ops: the input projection X*W is an ordinary
     // matmul (so weight preparation reuses the matmul pipeline) and only the
     // recurrence is the LSTM-specific op.
@@ -1001,31 +1057,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         SPINE_EXPECT(onnxruntime::spacemit::ResolveDefaultLstm(node, graph),
                      "SpineGraphImporter: unsupported LSTM schema at {}", node.Name());
         const bool dynamic_quantized = node.OpType() == "DynamicQuantizeLSTM";
-        const auto emit = [&](const char * name, const std::vector<::pir::Value> & inputs,
-                              const ::pir::AttributeMap & attributes) {
-            const auto types = paddle::dialect::InferMetaForOp(name, inputs, attributes);
-            auto * op = ::pir::Operation::Create(inputs, attributes, types, ctx->GetRegisteredOpInfo(name));
-            block->push_back(op);
-            return op;
-        };
-        const auto int_array = [&](std::initializer_list<int64_t> values) {
-            std::vector<::pir::Attribute> attrs;
-            for (auto value : values) attrs.push_back(::pir::Int64Attribute::get(ctx, value));
-            return ::pir::ArrayAttribute::get(ctx, attrs);
-        };
         const auto squeeze_direction = [&](::pir::Value value) {
             return emit("pd_op.squeeze", {value}, {{"axis", int_array({0})}})->result(0);
-        };
-        const auto cast_f32 = [&](::pir::Value value) {
-            if (!value) return value;
-            const auto type = value.type().dyn_cast<::pir::DenseTensorType>();
-            if (type.dtype().isa<::pir::Float32Type>()) return value;
-            const auto fp32 = ::pir::DenseTensorType::get(ctx, ::pir::Float32Type::get(ctx), type.dims());
-            auto * cast = ::pir::Operation::Create(
-                {value}, {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)}},
-                {fp32}, ctx->GetRegisteredOpInfo("pd_op.cast"));
-            block->push_back(cast);
-            return cast->result(0);
         };
         const auto rank_of = [](::pir::Value value) {
             return value.type().dyn_cast<::pir::DenseTensorType>().dims().size();
@@ -1095,7 +1128,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             recurrent_weight = emit("pd_op.transpose", {recurrent_weight}, {{"perm", int_array({1, 0})}})->result(0);
         }
         return emit("pd_op.lstm_recurrence",
-                    {projection, recurrent_weight, cast_f32(optional(3)), optional(5), optional(6)}, {});
+                    {projection, recurrent_weight, cast_to(optional(3), ::pir::Float32Type::get(ctx)), optional(5), optional(6)}, {});
     }
 
     if (node.OpType() == "DynamicQuantizeMatMul") {
@@ -1461,10 +1494,6 @@ SpineGraphImportResult SpineGraphImporter::Import(
         auto * node = graph.GetSpineNode(index);
         if (node == nullptr) {
             continue;
-        }
-        const std::string * pd_op = LookupPdOp(node->OpType());
-        if (pd_op == nullptr) {
-            throw std::invalid_argument("SpineGraphImporter: unsupported op type '" + node->OpType() + "'");
         }
         ::pir::Operation * op = ConvertNode(*node, graph, block, ctx, value_map, &result, options);
         result.operation_sources.emplace(op->id(), node);

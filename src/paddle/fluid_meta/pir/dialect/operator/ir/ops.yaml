@@ -843,6 +843,15 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
   kernel: {func: remainder}
+- op: einsum
+  args: (Tensor[] operands, str equation)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: matmul_integer
+  args: (Tensor a, Tensor b, Tensor a_zero_point, Tensor b_zero_point)
+  optional: a_zero_point, b_zero_point
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: matmul
   args: (Tensor x, Tensor y, Tensor bias, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, bool transA=false, bool transB=false, str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
@@ -1019,7 +1028,8 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # InferMetaForOp validates the whole-operator contract; no phi/SPE kernel dispatch.
 - op: dynamic_quantize_linear
-  args: (Tensor x, DataType dtype = DataType::UINT8)
+  # A weight-DQ rewrite can request a representable lower bound for the activation scale.
+  args: (Tensor x, DataType dtype = DataType::UINT8, float min_scale = 0.0)
   output: Tensor(out), Tensor(scale), Tensor(zero_point)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # Three-result shape/dtype inference is implemented by InferMetaForOp.

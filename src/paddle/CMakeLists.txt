@@ -121,6 +121,8 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/layernorm_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/einsum_legalize_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_integer_legalize_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.cc

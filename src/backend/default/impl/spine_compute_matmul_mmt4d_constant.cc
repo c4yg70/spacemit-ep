@@ -25,6 +25,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         specs_(inputs),
         output_(output),
         options_(options),
+        trans_a_(item.GetBoolAttribute("transA")),
         padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")) {
         if (inputs.size() < 6 || !item.HasInput(0) || !item.HasInput(1)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm requires activation and packed weight");
@@ -61,13 +62,18 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto next_config = detail::AlgorithmConfigForShape(item, inputs.at(0));
+        const auto rank        = inputs[0].shape.size();
+        SPINE_EXPECT(rank >= 2, "constant MatMul requires a matrix activation");
+        const auto k_axis = rank - (trans_a_ ? 2 : 1);
+        const auto m_axis = rank - (trans_a_ ? 1 : 2);
         if (padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
             !detail::SameAlgorithmConfig(config_, next_config, detail::AlgorithmRuntimePadding(item)) ||
             item.GetIntAttribute("epilogue") != epilogue_.flags || options.arch != options_.arch ||
             options.vector_bits != options_.vector_bits || inputs.size() != specs_.size() ||
             inputs[0].dtype != specs_[0].dtype || output.dtype != output_.dtype ||
             inputs[0].shape.size() != specs_[0].shape.size() || output.shape.size() != output_.shape.size() ||
-            inputs[0].shape.back() != specs_[0].shape.back() || output.shape.back() != output_.shape.back()) {
+            trans_a_ != item.GetBoolAttribute("transA") || inputs[0].shape[k_axis] != specs_[0].shape[k_axis] ||
+            output.shape.back() != output_.shape.back()) {
             SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes immutable selection");
         }
         for (size_t i = 1; i < inputs.size(); ++i) {
@@ -75,22 +81,19 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
             }
         }
-        for (const size_t slot : { 6, 7 }) {
-            if (slot < inputs.size() && item.HasInput(slot) && !item.IsConstantInput(slot)) {
-                SPINE_EXPECT(detail::Layout(inputs[slot]).Compact(), "runtime dequant parameters must be compact");
-            }
-        }
+        epilogue_.CheckRuntimeDequantLayouts(item, inputs);
         config_ = next_config;
         TensorBytes(inputs[0]);
         TensorBytes(output);
-        ic_ = inputs[0].shape.back();
+        ic_ = inputs[0].shape[k_axis];
         oc_ = output.shape.back();
         if (ic_ <= 0 || oc_ <= 0 || ic_ % config_.groups || oc_ % config_.groups) {
             SPINE_THROW_INVALID_ARGUMENT("packed dense channel/group mismatch");
         }
         n_ = oc_ / config_.groups;
         if (config_.groups != 1 || output.shape.size() < 2 || inputs[0].shape.size() != output.shape.size() ||
-            !std::equal(inputs[0].shape.begin(), inputs[0].shape.end() - 1, output.shape.begin())) {
+            inputs[0].shape[m_axis] != output.shape[rank - 2] ||
+            !std::equal(inputs[0].shape.begin(), inputs[0].shape.end() - 2, output.shape.begin())) {
             SPINE_THROW_INVALID_ARGUMENT("constant MatMul requires matching batch/row dimensions");
         }
         k_  = ic_;
@@ -119,11 +122,12 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         schedule_      = detail::MakeDenseSchedule(
             m_, n_, k_, config_.groups, bytes_, [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, false,
             config_, options);
-        if (!input_layout_.Compact() || !output_layout_.Compact()) {
+        if (!input_layout_.Compact() || !output_layout_.Compact() || (trans_a_ && rank > 2)) {
             schedule_.a_cache_bytes = 0;
         }
         stage_offset_ = schedule_.worker_bytes;
-        stage_bytes_  = input_layout_.Compact() ? 0 : Align(Multiply(Multiply(schedule_.m_tile, k_), bytes_));
+        stage_bytes_ =
+            trans_a_ || input_layout_.Compact() ? 0 : Align(Multiply(Multiply(schedule_.m_tile, k_), bytes_));
         worker_bytes_ = Add(stage_offset_, stage_bytes_);
     }
 
@@ -156,9 +160,13 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         epilogue_.CopyGroup(metadata, 0, inputs);
         int64_t previous_m = -1, previous_n = -1;
         auto    tile = [&](int64_t mi, int64_t ni) {
-            auto       rows         = std::min(schedule_.m_tile, output_layout_.RowRun(mi, range.m_end));
-            auto       linear_m     = mi;
-            const auto cols         = std::min(schedule_.n_tile, range.n_end - ni);
+            auto       rows     = std::min(schedule_.m_tile, output_layout_.RowRun(mi, range.m_end));
+            auto       linear_m = mi;
+            const auto cols     = std::min(schedule_.n_tile, range.n_end - ni);
+            const auto matrix_m = output_.shape[output_.shape.size() - 2];
+            if (trans_a_) {
+                rows = std::min(rows, matrix_m - mi % matrix_m);
+            }
             const auto packed_bytes = Multiply(CeilDivide(rows, config_.mb), a_row_);
             if (mi != previous_m) {
                 auto * cache = schedule_.a_cache_bytes ?
@@ -171,7 +179,13 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                     const auto * x      = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
                     const void * source = x;
                     int64_t      offset = input_layout_.Offset(linear_m * ic_), stride = input_layout_.RowStride();
-                    if (input_layout_.RowRun(linear_m, linear_m + rows) < rows) {
+                    int64_t      k_stride = bytes_;
+                    if (trans_a_) {
+                        // Pack the logical [M,K] directly from each physical [K,M] matrix.
+                        offset   = input_layout_.Offset((mi / matrix_m) * matrix_m * k_ + mi % matrix_m);
+                        stride   = input_layout_.strides.back();
+                        k_stride = input_layout_.strides[input_layout_.shape.size() - 2];
+                    } else if (input_layout_.RowRun(linear_m, linear_m + rows) < rows) {
                         auto * stage = scratch + stage_offset_;
                         for (int64_t row = 0; row < rows; ++row) {
                             spe_memcpy(stage + row * k_ * bytes_, x + input_layout_.Offset((linear_m + row) * ic_),
@@ -181,7 +195,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                         offset = 0;
                         stride = k_ * bytes_;
                     }
-                    pack_(const_cast<void *>(source), offset, { stride, bytes_ }, a, 0, { a_row_, a_block_ },
+                    pack_(const_cast<void *>(source), offset, { stride, k_stride }, a, 0, { a_row_, a_block_ },
                              { rows, k_ }, { CeilDivide(rows, config_.mb), kc_, config_.mb, config_.kb },
                              detail::BufferData(inputs[5]));
                     if (schedule_.a_cache_bytes) {
@@ -231,7 +245,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
     SpineTensorInfo              output_;
     NativeKernelOptions          options_;
     detail::AlgorithmEpilogue    epilogue_;
-    bool                         quantized_;
+    bool                         quantized_, trans_a_;
     std::string                  padding_algorithm_;
     int64_t                      bytes_, ic_, oc_, n_, k_, m_, nc_, kc_;
     int64_t                      a_block_, b_block_, a_row_, b_row_, worker_bytes_;

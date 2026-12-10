@@ -132,6 +132,49 @@ TEST(OperatorConvolutionQdq, NonzeroWeightZeroPointPreservesFloatingComputeWithA
     }
 }
 
+TEST(OperatorConvTransposeRealOutput, UsesEachFramesZeroPointForOverlappingTaps) {
+    using namespace core::dtype;
+    for (int rank : { 1, 2, 3 }) {
+        for (auto dtype : { kFloat16, kFloat32 }) {
+            SCOPED_TRACE(::testing::Message() << "rank=" << rank << " dtype=" << core::DTypeName(dtype));
+            GraphBuilder builder("runtime_transpose_encoding");
+            TensorMap    initializers;
+            Dims         input(rank + 2, 1), weights(rank + 2, 1);
+            input[rank]     = 3;
+            input.back()    = 2;
+            weights.front() = 2;
+            weights.back()  = 2;
+            auto output     = input;
+            output[rank]    = 4;
+            builder.AddInput("x", input, dtype);
+            builder.AddInput("bias", { 2 }, dtype);
+            AddInitializer(builder, initializers, "codes", kInt8, weights, { 2, 4, -2, 2 });
+            AddInitializer(builder, initializers, "ws", dtype, {}, { .5 });
+            AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+            builder.AddTensor("weight", weights, dtype);
+            builder.AddNode("decode", "DequantizeLinear", { "codes", "ws", "zero" }, { "weight" }).SetSinceVersion(19);
+            builder.AddOutput("y", output, dtype);
+            auto & conv     = builder.AddNode("transpose", "ConvTranspose", { "x", "weight", "bias" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", 2);
+            const TensorMap first{
+                { "x",    MakeTensor(dtype, input, { 0, .25, 1.75, 255, 4, 8 }) },
+                { "bias", MakeTensor(dtype, { 2 }, { .5, -.25 })                }
+            };
+            const TensorMap second{
+                { "x",    MakeTensor(dtype, input, { -64, -.125, 1.125, 63.5, 2.5, -1.5 }) },
+                { "bias", MakeTensor(dtype, { 2 }, { -1, 2 })                              }
+            };
+            const auto actual =
+                RunGraphSequence(builder.Build(), { first, second }, initializers, 2, "conv_transpose_nd_mmt4d_int8");
+            // The frames have (scale, signed zero point) of (1, -128) and (0.5, 0).
+            // Each overlapping tap contributes its own correction before the bias is added once.
+            ExpectTensorNear(actual[0].at("y"), dtype, output, { .5, -.25, 2.5, -255.25, 8.5, 246.75, 8.5, 7.75 }, 0);
+            ExpectTensorNear(actual[1].at("y"), dtype, output, { -65, 2, -128, -61.5, 3.5, 67, 4, .5 }, 0);
+        }
+    }
+}
+
 TEST(OperatorConvTransposeRealOutput, AppliesChannelScaleAndRuntimeBiasAfterIntegerAccumulation) {
     using namespace core::dtype;
     const std::vector<double> x{ 5, 1, 7, 5 }, w{ 1, 2, 3, -1, -2, 1, 4, 2 }, scales{ .5, .25 };
