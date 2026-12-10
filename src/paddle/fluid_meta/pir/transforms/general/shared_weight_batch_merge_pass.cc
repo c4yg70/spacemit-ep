@@ -20,6 +20,7 @@
 
 #include "paddle/common/enforce.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
@@ -160,10 +161,15 @@ bool IsSpatialPoolOp(std::string_view name) {
            name == "pd_op.poolnd_global_max" || name == "pd_op.poolnd_global_avg";
 }
 
+bool IsQuantOp(std::string_view name) {
+    return name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear" ||
+           name == "pd_op.requantize_linear";
+}
+
 bool IsSupportedOpName(std::string_view name) {
     return IsConvSeedOp(name) || IsConvTransposeSeedOp(name) || name == "pd_op.matmul" ||
            IsNormOp(name) || IsUnaryElementwiseOp(name) || IsBinaryElementwiseOp(name) ||
-           IsSpatialPoolOp(name) || name == "pd_op.pad" || name == "pd_op.split" ||
+           IsSpatialPoolOp(name) || IsQuantOp(name) || name == "pd_op.pad" || name == "pd_op.split" ||
            name == "pd_op.concat" || name == "pd_op.slice" || name == "pd_op.transpose" ||
            name == "pd_op.softmax" || name == "pd_op.log_softmax" || name == "pd_op.depth_to_space";
 }
@@ -502,6 +508,54 @@ class BatchMergeContext {
             const auto perm = ReadIntegerArrayAttr(a->attribute("perm"));
             if (!perm || perm->size() != in_dims.size() || (*perm)[0] != 0) return false;
             out.roles[0] = OperandRole::kPairedActivation;
+        } else if (name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear") {
+            Dims in_dims;
+            if (a->num_operands() != 3 || !check_activation(0, &in_dims) || !check_tail_shared(1)) return false;
+            const auto scale_dims    = ValueDims(a->operand_source(1));
+            const auto zp_dims       = ValueDims(a->operand_source(2));
+            const bool scalar_scale  = scale_dims.empty() || (scale_dims.size() == 1 && scale_dims[0] == 1);
+            const bool scalar_zp     = zp_dims.empty() || (zp_dims.size() == 1 && zp_dims[0] == 1);
+            std::string qtype;
+            try {
+                qtype = paddle::dialect::QuantizationType(a->attributes(), scalar_scale);
+            } catch (const std::invalid_argument &) {
+                return false;
+            }
+            if (qtype == "pertensor") {
+                if (!scalar_scale || !scalar_zp) return false;
+            } else if (qtype == "perchannel") {
+                const auto axis_attr = paddle::dialect::QuantizationAxisAttribute(a->attributes());
+                const auto axis_opt  = axis_attr ? ReadIntegerAttr(axis_attr) : std::optional<int64_t>{};
+                if (!axis_opt) return false;
+                int64_t axis = *axis_opt;
+                if (!NormalizeAxis(&axis, in_dims.size()) || axis == 0) return false;
+                if (scale_dims.size() != 1 || scale_dims[0] <= 0 ||
+                    in_dims[static_cast<size_t>(axis)] != scale_dims[0] || zp_dims != scale_dims) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            out.roles[0] = OperandRole::kPairedActivation;
+        } else if (name == "pd_op.requantize_linear") {
+            if (a->num_operands() != 5 || !check_activation(0) || !check_tail_shared(1)) return false;
+            auto is_scalar_param = [](Value v) {
+                const auto dims = ValueDims(v);
+                return dims.empty() || (dims.size() == 1 && dims[0] == 1);
+            };
+            if (!is_scalar_param(a->operand_source(1)) || !is_scalar_param(a->operand_source(2)) ||
+                !is_scalar_param(a->operand_source(3)) || !is_scalar_param(a->operand_source(4))) {
+                return false;
+            }
+            if (paddle::dialect::QuantizationAxisAttribute(a->attributes())) return false;
+            std::string qtype;
+            try {
+                qtype = paddle::dialect::QuantizationType(a->attributes(), /*scalar_parameters=*/true);
+            } catch (const std::invalid_argument &) {
+                return false;
+            }
+            if (qtype != "pertensor") return false;
+            out.roles[0] = OperandRole::kPairedActivation;
         } else if (name == "pd_op.softmax" || name == "pd_op.log_softmax") {
             Dims in_dims;
             if (a->num_operands() < 1 || !check_activation(0, &in_dims) || !check_tail_shared(1)) return false;
@@ -562,6 +616,7 @@ class BatchMergeContext {
 
                     Region region;
                     GrowRegion(seed_a, seed_b, seed_spec, &region);
+                    TrimDtypeWideningFringe(&region);
 
                     std::vector<size_t> topo_nodes;
                     std::vector<int>    op_to_node;
@@ -698,6 +753,75 @@ class BatchMergeContext {
                         add_pair(ua.op, best_b, std::move(best_spec));
                     }
                 }
+            }
+        }
+    }
+
+    // Trim pure entry/exit fringe pairs that would widen the boundary element
+    // size (e.g., entry QuantizeLinear f32->i8 or exit DequantizeLinear
+    // i8->f32). Interior Q/DQ/Cast pairs stay inside the merged region, while
+    // keeping fringe conversions outside keeps boundary Concats/Splits on the
+    // narrower dtype (up to 4x less boundary traffic). Each iteration drops at
+    // least one non-seed pair, so convergence is bounded by O(|pairs|) rounds
+    // (typically 1-2 rounds in practice).
+    static void TrimDtypeWideningFringe(Region * region) {
+        auto rebuild_maps = [&]() {
+            region->a_to_pair.clear();
+            region->b_to_pair.clear();
+            for (size_t i = 0; i < region->pairs.size(); ++i) {
+                region->a_to_pair[region->pairs[i].a] = i;
+                region->b_to_pair[region->pairs[i].b] = i;
+            }
+        };
+
+        bool changed = true;
+        while (changed && region->pairs.size() > 1) {
+            changed = false;
+            std::vector<bool> drop(region->pairs.size(), false);
+            for (size_t p = 0; p < region->pairs.size(); ++p) {
+                const auto & entry = region->pairs[p];
+                if (entry.spec.is_seed || entry.a->num_results() != 1) continue;
+                int paired_idx   = -1;
+                int paired_count = 0;
+                for (uint32_t i = 0; i < entry.spec.roles.size(); ++i) {
+                    if (entry.spec.roles[i] == OperandRole::kPairedActivation) {
+                        paired_idx = static_cast<int>(i);
+                        ++paired_count;
+                    }
+                }
+                if (paired_count != 1) continue;
+                const Value   va     = entry.a->operand_source(static_cast<uint32_t>(paired_idx));
+                const Value   vb     = entry.b->operand_source(static_cast<uint32_t>(paired_idx));
+                const Value   ra     = entry.a->result(0);
+                const Value   rb     = entry.b->result(0);
+                const int64_t in_eb  = ElementBytes(ValueDtype(va));
+                const int64_t out_eb = ElementBytes(ValueDtype(ra));
+                if (in_eb <= 0 || out_eb <= 0 || in_eb == out_eb) continue;
+                const bool in_internal =
+                    region->Contains(va.defining_op()) || region->Contains(vb.defining_op());
+                bool out_internal = false;
+                for (Value r : { ra, rb }) {
+                    for (auto it = r.use_begin(); it != r.use_end(); ++it) {
+                        if (region->Contains(it->owner())) {
+                            out_internal = true;
+                            break;
+                        }
+                    }
+                    if (out_internal) break;
+                }
+                if ((in_eb > out_eb && !in_internal) || (out_eb > in_eb && !out_internal)) {
+                    drop[p] = true;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                std::vector<PairEntry> kept;
+                kept.reserve(region->pairs.size());
+                for (size_t p = 0; p < region->pairs.size(); ++p) {
+                    if (!drop[p]) kept.push_back(std::move(region->pairs[p]));
+                }
+                region->pairs = std::move(kept);
+                rebuild_maps();
             }
         }
     }
@@ -1050,8 +1174,11 @@ class BatchMergeContext {
 
 class SharedWeightBatchMergePass : public Pass {
   public:
-    explicit SharedWeightBatchMergePass(SharedWeightBatchMergeOptions options = {})
-        : Pass("shared_weight_batch_merge_pass", /*opt_level=*/2), options_(options) {
+    explicit SharedWeightBatchMergePass(SharedWeightBatchMergeOptions options            = {},
+                                        int64_t *                     merged_regions_out = nullptr)
+        : Pass("shared_weight_batch_merge_pass", /*opt_level=*/2),
+          options_(options),
+          merged_regions_out_(merged_regions_out) {
         PADDLE_ENFORCE_GE(options_.min_shared_weight_bytes, 0,
                           ::common::errors::InvalidArgument("min_shared_weight_bytes must be >= 0"));
         PADDLE_ENFORCE_EQ(std::isfinite(options_.min_weight_to_boundary_ratio) &&
@@ -1069,6 +1196,7 @@ class SharedWeightBatchMergePass : public Pass {
         if (!ctx->GetRegisteredOpInfo("pd_op.concat") || !ctx->GetRegisteredOpInfo("pd_op.split") ||
             !ctx->GetRegisteredOpInfo("pd_op.slice")) {
             VLOG(1) << "shared_weight_batch_merge: skip, concat/split/slice op not registered";
+            if (merged_regions_out_ != nullptr) *merged_regions_out_ = 0;
             return;
         }
         auto & block   = module->dyn_cast<ModuleOp>().block();
@@ -1089,17 +1217,20 @@ class SharedWeightBatchMergePass : public Pass {
         while (merge_ctx.TryMergeOneRegion(&skipped_seeds)) {
             ++merged_regions;
         }
+        if (merged_regions_out_ != nullptr) *merged_regions_out_ = merged_regions;
         AddStatistics(merged_regions);
     }
 
   private:
     SharedWeightBatchMergeOptions options_;
+    int64_t *                     merged_regions_out_ = nullptr;
 };
 
 }  // namespace
 
-std::unique_ptr<Pass> CreateSharedWeightBatchMergePass(SharedWeightBatchMergeOptions options) {
-    return std::make_unique<SharedWeightBatchMergePass>(options);
+std::unique_ptr<Pass> CreateSharedWeightBatchMergePass(SharedWeightBatchMergeOptions options,
+                                                       int64_t *                     merged_regions_out) {
+    return std::make_unique<SharedWeightBatchMergePass>(options, merged_regions_out);
 }
 
 }  // namespace pir

@@ -451,4 +451,173 @@ TEST(OptimizerSharedWeightBatchMerge, RejectsInvalidNonProfitableCyclicAndCseBra
     }
 }
 
+TEST(OptimizerSharedWeightBatchMerge, MergesMatchingQdqSiameseChainAndPreservesMismatchedInt8Fusion) {
+    // 1. Matching QDQ scales across two branches (including an unfused
+    // DQ -> Gelu -> Q interior): both Default and TileCompiler bind INT8
+    // convs first, then merge the entire Q -> Conv(i8) -> DQ -> Gelu -> Q ->
+    // Conv(i8) chain into one batch=2 region without breaking at DQ/Q.
+    auto make_qdq_chain = [](InitializerData * data) {
+        SpineGraphTestBuilder b("siamese_qdq_chain");
+        b.AddInput("left", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+        b.AddInput("right", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+
+        b.AddInitializer("w1", { 64, 64, 3, 3 }, core::dtype::kInt8);
+        b.AddInitializer("w2", { 64, 64, 3, 3 }, core::dtype::kInt8);
+        b.AddInitializer("ws", { 1 }, core::dtype::kFloat32);
+        b.AddInitializer("wz", { 1 }, core::dtype::kInt8);
+        b.AddInitializer("as", { 1 }, core::dtype::kFloat32);
+        b.AddInitializer("az", { 1 }, core::dtype::kInt8);
+        data->emplace("w1", Bytes(std::vector<int8_t>(64 * 64 * 9, 1)));
+        data->emplace("w2", Bytes(std::vector<int8_t>(64 * 64 * 9, 2)));
+        data->emplace("ws", Bytes<float>({ 0.01f }));
+        data->emplace("wz", Bytes<int8_t>({ 0 }));
+        data->emplace("as", Bytes<float>({ 0.05f }));
+        data->emplace("az", Bytes<int8_t>({ 0 }));
+
+        auto add_branch = [&](const std::string & pfx, const std::string & in_name) {
+            b.AddTensor(pfx + "_q0", { 1, 4, 4, 64 }, core::dtype::kInt8);
+            b.AddTensor(pfx + "_dq0", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_w1_dq", { 64, 64, 3, 3 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_c1", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_q1", { 1, 4, 4, 64 }, core::dtype::kInt8);
+            b.AddTensor(pfx + "_dq1", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_gelu", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_q2", { 1, 4, 4, 64 }, core::dtype::kInt8);
+            b.AddTensor(pfx + "_dq2", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_w2_dq", { 64, 64, 3, 3 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_c2", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddOutput(pfx + "_out", { 1, 4, 4, 64 }, core::dtype::kInt8);
+
+            b.AddNode(pfx + "_q0_op", "QuantizeLinear", { in_name, "as", "az" }, { pfx + "_q0" });
+            b.AddNode(pfx + "_dq0_op", "DequantizeLinear", { pfx + "_q0", "as", "az" }, { pfx + "_dq0" });
+            b.AddNode(pfx + "_w1_dq_op", "DequantizeLinear", { "w1", "ws", "wz" }, { pfx + "_w1_dq" });
+            auto & c1 = b.AddNode(pfx + "_conv1", "Conv", { pfx + "_dq0", pfx + "_w1_dq" }, { pfx + "_c1" });
+            c1.AddAttribute("strides", SpineDims{ 1, 1 });
+            c1.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            c1.AddAttribute("dilations", SpineDims{ 1, 1 });
+            c1.AddAttribute("group", 1);
+            b.AddNode(pfx + "_q1_op", "QuantizeLinear", { pfx + "_c1", "as", "az" }, { pfx + "_q1" });
+            b.AddNode(pfx + "_dq1_op", "DequantizeLinear", { pfx + "_q1", "as", "az" }, { pfx + "_dq1" });
+            b.AddNode(pfx + "_gelu_op", "Gelu", { pfx + "_dq1" }, { pfx + "_gelu" });
+            b.AddNode(pfx + "_q2_op", "QuantizeLinear", { pfx + "_gelu", "as", "az" }, { pfx + "_q2" });
+            b.AddNode(pfx + "_dq2_op", "DequantizeLinear", { pfx + "_q2", "as", "az" }, { pfx + "_dq2" });
+            b.AddNode(pfx + "_w2_dq_op", "DequantizeLinear", { "w2", "ws", "wz" }, { pfx + "_w2_dq" });
+            auto & c2 = b.AddNode(pfx + "_conv2", "Conv", { pfx + "_dq2", pfx + "_w2_dq" }, { pfx + "_c2" });
+            c2.AddAttribute("strides", SpineDims{ 1, 1 });
+            c2.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            c2.AddAttribute("dilations", SpineDims{ 1, 1 });
+            c2.AddAttribute("group", 1);
+            b.AddNode(pfx + "_q3_op", "QuantizeLinear", { pfx + "_c2", "as", "az" }, { pfx + "_out" });
+        };
+
+        add_branch("l", "left");
+        add_branch("r", "right");
+        return b.Build();
+    };
+
+    for (bool default_consumer : { false, true }) {
+        SCOPED_TRACE(default_consumer ? "default" : "tile_compiler");
+        InitializerData data;
+        OptimizedGraph  opt(make_qdq_chain(&data), data, default_consumer);
+        EXPECT_TRUE(HasValidSsaOrder(*opt.imported.program->block()));
+
+        size_t total_convs = 0;
+        for (auto & op : *opt.imported.program->block()) {
+            if (op.name().rfind("pd_op.conv2d", 0) == 0) {
+                ++total_convs;
+                EXPECT_EQ(pir::ValueDims(op.result(0))[0], 2);
+                const auto prec = op.attribute("precision").dyn_cast<pir::StrAttribute>();
+                ASSERT_TRUE(prec) << op.name();
+                EXPECT_EQ(prec.AsString(), "int8");
+            }
+        }
+        EXPECT_EQ(total_convs, 2u);
+        const auto gelus = FindOps(*opt.imported.program, "pd_op.gelu");
+        ASSERT_EQ(gelus.size(), 1u) << "matching DQ -> Gelu -> Q must merge without splitting the region";
+        EXPECT_EQ(pir::ValueDims(gelus[0]->result(0))[0], 2);
+        const auto concats = FindOps(*opt.imported.program, "pd_op.concat");
+        ASSERT_EQ(concats.size(), 1u);
+        EXPECT_TRUE(pir::ValueDtype(concats[0]->result(0)).isa<pir::Int8Type>())
+            << "entry fringe QuantizeLinear(f32->i8) should stay outside so entry Concat runs on narrow int8";
+        ASSERT_EQ(opt.imported.outputs.size(), 2u);
+        EXPECT_NE(opt.imported.outputs[0], opt.imported.outputs[1]);
+        auto unwrap_port_copy = [](pir::Value v) {
+            while (v && v.defining_op() && v.defining_op()->name() == "pd_op.copy" &&
+                   v.defining_op()->num_operands() == 1) {
+                v = v.defining_op()->operand_source(0);
+            }
+            return v;
+        };
+        const pir::Value out0 = unwrap_port_copy(opt.imported.outputs[0]);
+        const pir::Value out1 = unwrap_port_copy(opt.imported.outputs[1]);
+        ASSERT_NE(out0.defining_op(), nullptr);
+        ASSERT_NE(out1.defining_op(), nullptr);
+        EXPECT_EQ(out0.defining_op()->name(), "pd_op.split");
+        EXPECT_EQ(out0.defining_op(), out1.defining_op());
+        EXPECT_EQ(out0, out0.defining_op()->result(0));
+        EXPECT_EQ(out1, out0.defining_op()->result(1));
+        ASSERT_NE(out0.defining_op()->operand_source(0).defining_op(), nullptr);
+        EXPECT_EQ(out0.defining_op()->operand_source(0).defining_op()->name().rfind("pd_op.conv2d", 0), 0u);
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[0]), (SpineDims{ 1, 4, 4, 64 }));
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[1]), (SpineDims{ 1, 4, 4, 64 }));
+        EXPECT_TRUE(pir::ValueDtype(opt.imported.outputs[0]).isa<pir::Int8Type>());
+        EXPECT_TRUE(pir::ValueDtype(opt.imported.outputs[1]).isa<pir::Int8Type>());
+    }
+
+    // 2. Mismatched activation scales on Default round-2 real-output INT8 Conv:
+    // running batch merge after all QDQ rounds ensures both branches stay INT8
+    // (never demoted to float by a premature axis-0 Concat) and stay unmerged.
+    {
+        SpineGraphTestBuilder b("siamese_qdq_mismatched_scale");
+        InitializerData       data;
+        b.AddInput("left", { 1, 4, 4, 64 }, core::dtype::kInt8);
+        b.AddInput("right", { 1, 4, 4, 64 }, core::dtype::kInt8);
+        b.AddInitializer("w1", { 64, 64, 3, 3 }, core::dtype::kInt8);
+        b.AddInitializer("ws", { 1 }, core::dtype::kFloat32);
+        b.AddInitializer("wz", { 1 }, core::dtype::kInt8);
+        b.AddInitializer("as_l", { 1 }, core::dtype::kFloat32);
+        b.AddInitializer("as_r", { 1 }, core::dtype::kFloat32);
+        b.AddInitializer("az", { 1 }, core::dtype::kInt8);
+        data.emplace("w1", Bytes(std::vector<int8_t>(64 * 64 * 9, 1)));
+        data.emplace("ws", Bytes<float>({ 0.01f }));
+        data.emplace("wz", Bytes<int8_t>({ 0 }));
+        data.emplace("as_l", Bytes<float>({ 0.05f }));
+        data.emplace("as_r", Bytes<float>({ 0.09f }));
+        data.emplace("az", Bytes<int8_t>({ 0 }));
+
+        auto add_real_out_branch = [&](const std::string & pfx, const std::string & in_name, const std::string & s) {
+            b.AddTensor(pfx + "_dq", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_w_dq", { 64, 64, 3, 3 }, core::dtype::kFloat32);
+            b.AddOutput(pfx + "_out", { 1, 4, 4, 64 }, core::dtype::kFloat32);
+            b.AddNode(pfx + "_dq_op", "DequantizeLinear", { in_name, s, "az" }, { pfx + "_dq" });
+            b.AddNode(pfx + "_wdq_op", "DequantizeLinear", { "w1", "ws", "wz" }, { pfx + "_w_dq" });
+            auto & c = b.AddNode(pfx + "_conv", "Conv", { pfx + "_dq", pfx + "_w_dq" }, { pfx + "_out" });
+            c.AddAttribute("strides", SpineDims{ 1, 1 });
+            c.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            c.AddAttribute("dilations", SpineDims{ 1, 1 });
+            c.AddAttribute("group", 1);
+        };
+        add_real_out_branch("l", "left", "as_l");
+        add_real_out_branch("r", "right", "as_r");
+
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        EXPECT_TRUE(HasValidSsaOrder(*opt.imported.program->block()));
+        size_t total_convs = 0;
+        for (auto & op : *opt.imported.program->block()) {
+            if (op.name().rfind("pd_op.conv2d", 0) == 0) {
+                ++total_convs;
+                EXPECT_EQ(pir::ValueDims(op.result(0))[0], 1);
+                const auto prec = op.attribute("precision").dyn_cast<pir::StrAttribute>();
+                ASSERT_TRUE(prec) << "mismatched-scale branch must retain INT8 fusion, not demote to float";
+                EXPECT_EQ(prec.AsString(), "int8");
+            }
+        }
+        EXPECT_EQ(total_convs, 2u);
+        EXPECT_TRUE(FindOps(*opt.imported.program, "pd_op.concat").empty())
+            << "mismatched scales must not be packed via an axis-0 Concat";
+        EXPECT_TRUE(FindOps(*opt.imported.program, "pd_op.split").empty());
+        EXPECT_TRUE(FindOps(*opt.imported.program, "pd_op.slice").empty());
+    }
+}
+
 }  // namespace spacemit::optimizer_test

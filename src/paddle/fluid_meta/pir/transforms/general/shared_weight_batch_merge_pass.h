@@ -26,6 +26,9 @@ struct SharedWeightBatchMergeOptions {
 // Siamese encoders) along batch axis 0: 2 x [B, ...] -> 1 x [2B, ...].
 // Boundary axis-0 Concats and Splits/Slices are emitted around the merged
 // region; adjacent inverse views are cleaned up by ConcatSliceEliminationPass.
-std::unique_ptr<Pass> CreateSharedWeightBatchMergePass(SharedWeightBatchMergeOptions options = {});
+// When `merged_regions_out` is non-null, it receives the number of merged
+// regions rewritten during Run().
+std::unique_ptr<Pass> CreateSharedWeightBatchMergePass(SharedWeightBatchMergeOptions options            = {},
+                                                       int64_t *                     merged_regions_out = nullptr);
 
 }  // namespace pir

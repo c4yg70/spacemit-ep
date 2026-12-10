@@ -103,7 +103,6 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     // Preserve native Gather through attention matching and scale absorption.
     pm.AddPass(with_outputs(pir::CreateScalarGatherToSlicePass()));
     pm.AddPass(with_outputs(pir::CreateTensorViewCanonicalizePass()));
-    pm.AddPass(with_outputs(pir::CreateSharedWeightBatchMergePass()));
     pm.AddPass(with_outputs(pir::CreateConcatSliceEliminationPass()));
     pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
     // Bias fusion exposes terminal Split views for whole-chain folding.
@@ -144,11 +143,7 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
 
     const bool consumer_fusion = options.qdq_fusion.enabled &&
                                  (options.qdq_fusion.default_consumer || options.qdq_fusion.dynamic_matmul);
-    if (!options.default_qdq_propagation && !consumer_fusion) return;
 
-    // Keep consumer extensions after the second inference: moving them into
-    // the structural binder changes Default's canonicalization order.
-    ::pir::PassManager pm(program->module_op().ir_context());
     auto with_outputs = [&](std::unique_ptr<::pir::Pass> pass) {
         pass->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
                                                      const_cast<std::vector<::pir::Value> *>(&graph_outputs));
@@ -156,28 +151,59 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
         if (initializers) pass->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
         return pass;
     };
-    if (options.default_qdq_propagation) {
-        pm.AddPass(with_outputs(pir::CreateQdqPropagatePass(/*default_consumer=*/true)));
+
+    if (options.default_qdq_propagation || consumer_fusion) {
+        // Keep consumer extensions after the second inference: moving them into
+        // the structural binder changes Default's canonicalization order.
+        ::pir::PassManager pm(program->module_op().ir_context());
+        if (options.default_qdq_propagation) {
+            pm.AddPass(with_outputs(pir::CreateQdqPropagatePass(/*default_consumer=*/true)));
+        }
+        if (consumer_fusion) {
+            // A nonempty rejecting predicate keeps dynamic-only binding scoped;
+            // an empty predicate would select the ordinary binder instead.
+            auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
+                               const ::pir::Operation * compute, const ::pir::Operation * q) {
+                return default_consumer && constants &&
+                       ((!q && (pir::IsQdqConvolution(compute) || (compute && compute->name() == "pd_op.matmul"))) ||
+                        pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
+                        (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
+                        pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||
+                        pir::SupportsDefaultPointwiseQdq(compute, q, *constants));
+            };
+            pm.AddPass(with_outputs(pir::CreateQdqFusionPass(std::move(accepts), options.qdq_fusion.dynamic_matmul)));
+        }
+        // Max transport may expose a different output encoding; the ordinary
+        // binder folds that DQ/Q to requantize without widening its compute set.
+        if (options.qdq_fusion.enabled) pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
+        pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+        pm.Run(program);
     }
-    if (consumer_fusion) {
-        // A nonempty rejecting predicate keeps dynamic-only binding scoped;
-        // an empty predicate would select the ordinary binder instead.
-        auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
-                           const ::pir::Operation * compute, const ::pir::Operation * q) {
-            return default_consumer && constants &&
-                   ((!q && (pir::IsQdqConvolution(compute) || (compute && compute->name() == "pd_op.matmul"))) ||
-                    pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
-                    (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
-                    pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||
-                    pir::SupportsDefaultPointwiseQdq(compute, q, *constants));
-        };
-        pm.AddPass(with_outputs(pir::CreateQdqFusionPass(std::move(accepts), options.qdq_fusion.dynamic_matmul)));
+
+    // Run shared-weight batch merge after every QDQ propagation/fusion round
+    // (both structural and Default consumer-specific) so inserted axis-0
+    // Concat/Split views never block Q/DQ binding or demote INT8 ops to float.
+    // AttentionPrecisionPass and MatmulDequantFusionPass already ran in
+    // RunPassesFrontendStructure before batch merge and need not re-run: batch
+    // merge only combines already-fused ops in its batch-independent whitelist
+    // (which excludes Attention) and does not expose new MatMul+DQ patterns.
+    int64_t            merged_regions = 0;
+    ::pir::PassManager merge_pm(program->module_op().ir_context());
+    merge_pm.AddPass(with_outputs(pir::CreateSharedWeightBatchMergePass({}, &merged_regions)));
+    merge_pm.Run(program);
+
+    if (merged_regions > 0) {
+        ::pir::PassManager cleanup_pm(program->module_op().ir_context());
+        cleanup_pm.AddPass(with_outputs(pir::CreateConcatSliceEliminationPass()));
+        cleanup_pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+        if (graph_inputs != nullptr) {
+            cleanup_pm.AddPass(with_outputs(pir::CreateExternalPortCopyPass(*graph_inputs)));
+        }
+        cleanup_pm.AddPass(with_outputs(pir::CreateIdentityOpCleanPass()));
+        cleanup_pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+        cleanup_pm.Run(program);
+        if (options.infer_shapes) RunPassesInferShape(program);
     }
-    // Max transport may expose a different output encoding; the ordinary
-    // binder folds that DQ/Q to requantize without widening its compute set.
-    if (options.qdq_fusion.enabled) pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
-    pm.Run(program);
 }
 
 void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {

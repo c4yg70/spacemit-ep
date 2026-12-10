@@ -789,25 +789,30 @@ contract is documented in [operator_call.md](operator_call.md#attention-contract
 
 ## Shared-weight dual-branch batch merge
 
-`SharedWeightBatchMergePass` runs in `RunPassesFrontendStructure` immediately
-after the first `TensorViewCanonicalizePass` and before
-`ConcatSliceEliminationPass`, `GraphDeadCodeEliminationPass`, and
-`ExternalPortCopyPass`, so both Default and TileCompiler share the rewrite.
+`SharedWeightBatchMergePass` runs at the end of `RunPassesFrontendCommon`,
+after every QDQ propagation and fusion round (both structural and
+Default-consumer-specific) so inserted axis-0 `Concat`/`Split` views never
+interfere with Q/DQ binding or demote INT8 ops to floating point. When at least
+one region is merged, a scoped cleanup runs `ConcatSliceEliminationPass`,
+`GraphDeadCodeEliminationPass`, `ExternalPortCopyPass`, `IdentityOpCleanPass`,
+and (when `infer_shapes` is enabled) `RunPassesInferShape`; single-branch models
+with unique weights return in linear time with no IR changes and no extra passes.
 
 It detects connected isomorphic dual branches that share constant weights
 (seeded by `pd_op.conv1d/2d/3d`, `pd_op.conv1d/2d/3d_transpose`, and constant-RHS
 `pd_op.matmul`) and merges each region along batch axis `0`
 (`2 x [B, ...] -> 1 x [2B, ...]`) so shared weights are loaded once per merged
-invocation instead of twice. Single-branch models with unique weights return in
-linear time with no IR changes.
+invocation instead of twice.
 
 Only an explicit fail-closed whitelist of batch-independent operations may join
 a region (conv/conv_transpose/constant-RHS matmul, normalizations with
 normalized reduction/channel axis `!= 0`, elementwise unary/binary with
-batch-broadcastable shared parameters, spatial pooling, `pad` with zero batch
-paddings, non-batch `split`/`concat`/`slice`/`softmax`, `transpose` with
-`perm[0] == 0`, and `depth_to_space`). Every merged pair must agree on semantic
-attributes, metadata, non-batch dimensions, and shared parameters/QDQ encodings.
+batch-broadcastable shared parameters, spatial pooling, per-tensor or non-batch
+per-channel `quantize_linear`/`dequantize_linear`/`requantize_linear` with
+matching encodings, `pad` with zero batch paddings, non-batch
+`split`/`concat`/`slice`/`softmax`, `transpose` with `perm[0] == 0`, and
+`depth_to_space`). Every merged pair must agree on semantic attributes,
+metadata, non-batch dimensions, and shared parameters/QDQ encodings.
 Before rewriting, the pass verifies:
 1. **Distinct inputs**: at least one external paired activation input has
    `va != vb` (identical-input duplicates remain CSE candidates).
@@ -824,15 +829,20 @@ Entry boundaries emit deduplicated `pd_op.concat(axis=0)` nodes, internal edges
 connect directly without intermediate views, and escaping outputs emit
 `pd_op.split(axis=0)` when both halves escape or single-sided
 `pd_op.slice(axis=0)` when only one branch has an extra external consumer (for
-example, a left-image attention head). All graph-output handles are updated via
+example, a left-image attention head). Pure entry/exit fringe conversions that
+would widen boundary element bytes (such as an entry `quantize_linear` `f32->i8`
+or exit `dequantize_linear` `i8->f32`) are trimmed from the region so boundary
+`Concat`/`Split` views operate on the narrower dtype while interior `DQ/Q/Cast`
+chains stay merged. All graph-output handles are updated via
 `ReplaceValueAndOutputs`; adjacent inverse views are then folded by
 `ConcatSliceEliminationPass` and caller-port copies are inserted by
 `ExternalPortCopyPass`.
 
 ## Concat–Slice and Split–Concat view elimination
 
-`ConcatSliceEliminationPass` runs once after `SharedWeightBatchMergePass` and
-immediately before the existing output-aware DCE, before external-port copies.
+`ConcatSliceEliminationPass` runs in `RunPassesFrontendStructure` immediately
+before the existing output-aware DCE (and again in the post-batch-merge cleanup
+when `SharedWeightBatchMergePass` rewrites a region).
 It iterates to a fixed point over three exact element-selection identities:
 1. **Concat–Slice whole-operand elimination**: replaces a static unit-stride
    Slice when its ND region selects one complete operand through one or more
@@ -848,7 +858,7 @@ It iterates to a fixed point over three exact element-selection identities:
 
 The admitted PIR is a one-input Slice with explicit typed
 `starts`/`ends`/`axes`/`strides` arrays, a one-input static Split with validated
-`split`/`num`/`num_outputs` sections, and flat-input Concat with a typed `axis`
+`split`/`sections`/`num`/`num_outputs` sections, and flat-input Concat with a typed `axis`
 attribute. Bounds must already be normalized and within the input dimensions;
 all strides are one. Negative axes are normalized after range checking, but
 negative/sentinel bounds, runtime parameters and alternate generic-builder
