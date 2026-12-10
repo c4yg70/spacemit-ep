@@ -11,7 +11,7 @@
 #include <sys/mman.h>
 
 #include "core/memory.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace spacemit::epc::detail {
 namespace {

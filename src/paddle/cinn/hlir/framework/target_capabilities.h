@@ -10,7 +10,7 @@
 
 #include "paddle/cinn/common/target.h"
 #include "paddle/pir/include/core/operation.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace cinn::hlir::framework {
 

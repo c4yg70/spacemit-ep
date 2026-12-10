@@ -107,8 +107,7 @@ function(spine_configure_core_target target_name)
   target_include_directories(
     ${target_name}
     PRIVATE ${SPACEMIT_PUBLIC_INCLUDE_DIRS} ${FMT_INCLUDE_DIR}
-            ${MIMALLOC_INCLUDE_DIR} ${SPINE_ARCH_INCLUDE_DIR}
-            ${SPERT_INCLUDE_DIR} ${DLPACK_INCLUDE_DIR})
+            ${MIMALLOC_INCLUDE_DIR} ${SPERT_INCLUDE_DIR} ${DLPACK_INCLUDE_DIR})
 endfunction()
 
 function(spine_configure_target target_name)
@@ -132,7 +131,6 @@ function(spine_configure_target target_name)
             ${GBench_INCLUDE_DIR}/
             ${FMT_INCLUDE_DIR}/
             ${MIMALLOC_INCLUDE_DIR}/
-            ${SPINE_ARCH_INCLUDE_DIR}/
             ${SPERT_INCLUDE_DIR}/)
 endfunction()
 

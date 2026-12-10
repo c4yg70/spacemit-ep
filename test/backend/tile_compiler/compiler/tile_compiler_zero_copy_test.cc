@@ -38,7 +38,7 @@
 #include "paddle/pir/include/core/operation.h"
 #include "spacemit_ep_core.h"
 #include "spert.hpp"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
 #include "spine_model_test_builder.h"
 

@@ -12,7 +12,7 @@
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace cinn {
 namespace backends {

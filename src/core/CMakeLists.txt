@@ -17,8 +17,4 @@ set_target_properties(${TARGET_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(${TARGET_NAME} PUBLIC ${SPACEMIT_EP_ROOT_DIR}/src)
 target_include_directories(${TARGET_NAME} PRIVATE ${SPINE_KERNEL_SRC_DIR}/inc)
 
-# cpu_utils.h uses spine_arch_info; the memory pools use threading primitives.
-target_link_libraries(
-  ${TARGET_NAME}
-  PUBLIC ${SPINE_ARCH_LIB}
-  PRIVATE Threads::Threads)
+target_link_libraries(${TARGET_NAME} PRIVATE Threads::Threads)

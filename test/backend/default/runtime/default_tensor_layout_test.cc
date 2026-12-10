@@ -9,7 +9,7 @@
 #include "backend/spine_executor_factory.h"
 #include "core/memory.h"
 #include "spacemit_ep_core.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
 #include <algorithm>
 #include <cstring>

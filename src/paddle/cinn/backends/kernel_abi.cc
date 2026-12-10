@@ -9,7 +9,7 @@
 #include "paddle/cinn/ir/ir.h"
 #include "paddle/common/enforce.h"
 #include "spe_kernel_cxx.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace cinn::backends {
 

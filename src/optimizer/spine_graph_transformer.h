@@ -6,7 +6,7 @@
 
 #include "backend/default_legacy/impl/spine_kernel_def.h"
 #include "framework/spine_graph.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "utils/utils.h"
 
 namespace spacemit::optimizer {

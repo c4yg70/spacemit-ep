@@ -9,7 +9,7 @@
 #include "executor/spine_execution_plan.h"
 #include "executor/spine_legacy_execution_plan.h"
 #include "executor/spine_onnx_graph_executor.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
 
 #include <gtest/gtest.h>

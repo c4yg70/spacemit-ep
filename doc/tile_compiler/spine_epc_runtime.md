@@ -44,8 +44,8 @@ archive. It is excluded from the standalone runtime and its JIT kit.
 The layer has a dependency budget that is enforced mechanically, not by
 convention:
 
-* allowed: the C/C++ standard library, pthread/rt/atomic/dl, fmt, mimalloc,
-  `spine_arch_info`;
+* Allowed dependencies include the C/C++ standard library, pthread/rt/atomic/dl,
+  fmt, mimalloc, and `spert_objs` from `spine-runtime`.
 * forbidden: onnxruntime, absl, Paddle, onnx/protobuf, glog/gflags.
 
 To audit this boundary, inspect the runtime core includes in `src/core/` for

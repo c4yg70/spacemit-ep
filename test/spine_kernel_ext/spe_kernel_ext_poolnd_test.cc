@@ -3,7 +3,7 @@
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include <array>
 #include <cfenv>
 #include <cmath>

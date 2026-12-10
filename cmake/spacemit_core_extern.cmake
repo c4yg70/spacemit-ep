@@ -90,13 +90,10 @@ FetchContent_Declare(spine-runtime SOURCE_DIR "${SPINE_RUNTIME_SOURCE_DIR}"
                                    EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(spine-runtime)
 FetchContent_GetProperties(spine-runtime SOURCE_DIR SPINE_RUNTIME_SOURCE_DIR)
-FetchContent_GetProperties(spine-arch-info
-                           SOURCE_DIR SPINE_ARCH_INFO_SOURCE_DIR)
 
 # Make sure submodules have been checked out before configuring.
 set(_required_spine_sources
     "${SPACEMIT_THIRDPARTY_DIR}/spine-kernel" "${SPINE_RUNTIME_SOURCE_DIR}"
-    "${SPINE_ARCH_INFO_SOURCE_DIR}"
     "${SPINE_RUNTIME_SOURCE_DIR}/thirdparty/spine-tcm")
 foreach(_source IN LISTS _required_spine_sources)
   if(NOT _source OR NOT EXISTS "${_source}/CMakeLists.txt")
@@ -109,21 +106,6 @@ endforeach()
 unset(_source)
 unset(_required_spine_sources)
 
-set(SPINE_ARCH_INCLUDE_DIR "${SPINE_ARCH_INFO_SOURCE_DIR}/inc")
-set(SPINE_ARCH_LIB spine_arch_info)
-# Spert currently exposes a shared target only. Reuse its configured sources and
-# build properties as PIC objects in our single runtime/kernel/operator DSO. No
-# EP or JIT target links the upstream shared target, avoiding two runtimes.
-add_library(spacemit_spert_objects OBJECT $<TARGET_PROPERTY:spert,SOURCES>)
-foreach(_property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
-  set_property(TARGET spacemit_spert_objects
-               PROPERTY ${_property} "$<TARGET_PROPERTY:spert,${_property}>")
-endforeach()
-target_compile_features(spacemit_spert_objects PRIVATE cxx_std_17)
-set_target_properties(spacemit_spert_objects
-                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(spacemit_spert_objects
-                      PRIVATE $<TARGET_PROPERTY:spert,LINK_LIBRARIES>)
 set(SPINE_RUNTIME_TARGET spacemit_core)
 set(SPERT_INCLUDE_DIR "${SPINE_RUNTIME_SOURCE_DIR}/include")
 

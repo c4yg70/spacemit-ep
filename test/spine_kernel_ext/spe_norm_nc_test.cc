@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>
