@@ -157,6 +157,10 @@ SpeKernelNs SelectDwV2(SpeKernelTarget arch, const ir::Call * op) {
                                    IntAttr(op, "spe.sh", 1), IntAttr(op, "spe.sw", 1), IntAttr(op, "spe.dh", 1),
                                    IntAttr(op, "spe.dw", 1), IntAttr(op, "spe.epilogue_type", 0));
 }
+SpeKernelNs SelectDwCommon(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeConv2dDwNcCommonNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
+                                       IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.epilogue_type", 0));
+}
 SpeKernelNs SelectPoolAvgV2(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpePool2dAvgNcV2Ns(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
                                     IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kh", 1), IntAttr(op, "spe.kw", 1),
@@ -413,6 +417,7 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_pack") out << bytes << ", " << bytes << ", " << IntAttr(op, "spe.mb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << BoolToken(IntAttr(op, "spe.perm_inner", 0)) << ", " << BoolToken(IntAttr(op, "spe.perm_outer", 0));
     else if (fn == "spe_conv2d_direct_pack") out << dtype << ", " << IntAttr(op, "spe.mb", 16) << ", " << IntAttr(op, "spe.kb", 8);
     else if (fn == "spe_pool2d_avg_quantize_nc" || fn == "spe_pool2d_avg_nc" || fn == "spe_pool2d_max_nc" || fn == "spe_conv2d_dw_nc") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kh", 1) << ", " << IntAttr(op, "spe.kw", 1) << ", " << IntAttr(op, "spe.sh", 1) << ", " << IntAttr(op, "spe.sw", 1) << ", " << IntAttr(op, "spe.dh", 1) << ", " << IntAttr(op, "spe.dw", 1) << ", " << EpilogueToken(op);
+    else if (fn == "spe_conv2d_dw_nc_common") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << EpilogueToken(op);
     else if (fn == "spe_layernorm_nc" || fn == "spe_layernorm_quantize_nc") out << dtype;
     else if (fn == "spe_reduce_avg_cn" || fn == "spe_reduce_avg_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_MINMAXCLIP";
     else if (fn == "spe_reduce_max_cn" || fn == "spe_reduce_max_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_NONE";
@@ -520,6 +525,7 @@ const KernelAbi kEntries[] = {
     // while the pad slot carries the shared zero vector; avg 12 with
     // count_include_pad, max 11).
     { "spekernel_ext", "spe_conv2d_dw_nc", SelectDwV2, Template, 14, 14 },
+    { "spekernel_ext", "spe_conv2d_dw_nc_common", SelectDwCommon, Template, 20, 20 },
     { "spekernel_ext", "spe_pool2d_avg_nc", SelectPoolAvgV2, Template, 12, 12 },
     { "spekernel_ext", "spe_pool2d_max_nc", SelectPoolMaxV2, Template, 11, 11 },
     { "spekernel_ext", "spe_mv", SelectMv, Template, 7, 7 },

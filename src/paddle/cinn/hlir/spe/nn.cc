@@ -2631,16 +2631,32 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
             ? ir::Add::Make(ir::Expr(weight_tcm),
                             ir::Mul::Make(ir::Div::Make(ch_global, ir::Expr(nb)), ir::Expr(kh * kw * nb)))
             : ir::Expr(weight_tcm);
-    const ir::Expr dwconv_call = MakeSpeCall(
-        "spe_conv2d_dw_nc",
-        { row_table.input_rows, weight_arg, dwconv_out_ptr, row_table.input_row_count,
-          row_table.valid_w_begin, row_table.valid_w_end, row_table.iw_stride, c_count, h_count, w_count,
-          oh_stride, ow_stride, epilogue_update, PadFillArgument(padf) },
-        { ir::Expr(out), out_base },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) }, { "spe.kh", static_cast<int>(kh) },
-          { "spe.kw", static_cast<int>(kw) }, { "spe.sh", static_cast<int>(sh) }, { "spe.sw", static_cast<int>(sw) },
-          { "spe.dh", static_cast<int>(dil_h) }, { "spe.dw", static_cast<int>(dil_w) },
-          { "spe.epilogue_type", static_cast<int>(epilogue) } });
+    const bool use_fixed_dw = backends::SupportsSpeConv2dDwNcV2(
+        backends::SpeKernelDTypeId(dtype), static_cast<int>(nb), static_cast<int>(kh), static_cast<int>(kw),
+        static_cast<int>(sh), static_cast<int>(sw), static_cast<int>(dil_h), static_cast<int>(dil_w),
+        static_cast<uint64_t>(epilogue));
+    const ir::Expr dwconv_call =
+        use_fixed_dw
+            ? MakeSpeCall(
+                  "spe_conv2d_dw_nc",
+                  { row_table.input_rows, weight_arg, dwconv_out_ptr, row_table.input_row_count,
+                    row_table.valid_w_begin, row_table.valid_w_end, row_table.iw_stride, c_count, h_count, w_count,
+                    oh_stride, ow_stride, epilogue_update, PadFillArgument(padf) },
+                  { ir::Expr(out), out_base },
+                  { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
+                    { "spe.kh", static_cast<int>(kh) }, { "spe.kw", static_cast<int>(kw) },
+                    { "spe.sh", static_cast<int>(sh) }, { "spe.sw", static_cast<int>(sw) },
+                    { "spe.dh", static_cast<int>(dil_h) }, { "spe.dw", static_cast<int>(dil_w) },
+                    { "spe.epilogue_type", static_cast<int>(epilogue) } })
+            : MakeSpeCall(
+                  "spe_conv2d_dw_nc_common",
+                  { row_table.input_rows, weight_arg, dwconv_out_ptr, row_table.input_row_count,
+                    row_table.valid_w_begin, row_table.valid_w_end, row_table.iw_stride, c_count, h_count, w_count,
+                    oh_stride, ow_stride, ir::Expr(kh), ir::Expr(kw), ir::Expr(sh), ir::Expr(sw), ir::Expr(dil_h),
+                    ir::Expr(dil_w), epilogue_update, PadFillArgument(padf) },
+                  { ir::Expr(out), out_base },
+                  { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
+                    { "spe.epilogue_type", static_cast<int>(epilogue) } });
 
     // Attach the real kernel calls to the problem's facts by id — deps / writes
     // / reads / numel / scale stay the declarer's single source of truth. The

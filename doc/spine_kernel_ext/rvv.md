@@ -133,11 +133,18 @@ average, maximum-reduction and artifact unit tests exercise these exports.
   scalar i64 accumulation. The quantized implementation is separate from
   floating DW dispatch and uses the same row-table ABI.
 
-- Floating `spe_conv2d_dw_nc` exports NB32/NB64 for the same six geometries.
+- Floating `spe_conv2d_dw_nc` exports NB16/NB32/NB64/NB128 (within LMUL=2 capacity) for the same six geometries.
   Live-channel capacity selects f32 m1/m2/m4 accumulation with 8/4/2 spatial
   outputs; fp16 inputs widen to the same accumulators. Quantized DW uses
   an m2 accumulator when live channels exceed m1 capacity; otherwise it uses
-  m1, independently of NB32/NB64. Packed tap strides always use NB.
+  m1, independently of NB. Packed tap strides always use NB.
+
+- `spe_conv2d_dw_nc_common<T,NB,epilogue>` exports NB16/NB32/NB64/NB128 (within
+  LMUL=2 capacity) for fp32/fp16 `ADD_BIAS_MINMAXCLIP` and int8
+  `ADD_BIAS_MINMAXCLIP_REQUANT` with runtime `(kh, kw, sh, sw, dh, dw)`. It
+  decomposes each output row into piecewise-constant valid-tap column runs,
+  hoisting null-row and out-of-bounds pad contributions once per run and running
+  unchecked multi-output RVV blocks (8/4/2/1 for float/fp16, 4/2/1 for int8).
 
 ## Pointwise 2D families
 

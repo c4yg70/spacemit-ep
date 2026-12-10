@@ -154,6 +154,12 @@ template <auto Fn> void RetainKernel() {
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>>();
 
 void RetainScalarKernels() {
+#define RETAIN_DEPTHWISE_COMMON_SCALAR(T, EPILOGUE, NB) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE>>();
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+#undef RETAIN_DEPTHWISE_COMMON_SCALAR
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_sum_quantize_nc<int8_t, int8_t,
                                                                                  EPILOGUE_TYPE_MINMAXCLIP_REQUANT>>();
     RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
@@ -541,6 +547,12 @@ void RetainRvvExtensionKernels() {
     SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE
+#define RETAIN_DEPTHWISE_COMMON(T, EPILOGUE, NB) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE>>();
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+#undef RETAIN_DEPTHWISE_COMMON
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
@@ -1629,6 +1641,11 @@ bool SupportsSpeConv2dDwNcV2(int dtype, int nb, int kh, int kw, int sh, int sw, 
     return std::find(supported.begin(), supported.end(), geometry) != supported.end();
 }
 
+bool SupportsSpeConv2dDwNcCommon(int dtype, int nb, int kh, int kw, int sh, int sw, int dh, int dw, uint64_t epilogue) {
+    return IsDepthwiseChannelBlock(nb) && DepthwiseElementBits(dtype, epilogue) != 0 && kh > 0 && kw > 0 && sh > 0 &&
+           sw > 0 && dh > 0 && dw > 0;
+}
+
 SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dtype,
                                     int             nb,
@@ -1641,6 +1658,17 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     uint64_t        epilogue) {
     if (!SupportsSpeConv2dDwNcV2(dtype, nb, kh, kw, sh, sw, dh, dw, epilogue)) {
         throw std::invalid_argument("unsupported depthwise v2 kernel signature");
+    }
+    if (ArchInfo(arch).fields.core_ext_info.fields.rvv &&
+        nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
+        throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
+    }
+    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+}
+
+SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb, uint64_t epilogue) {
+    if (!IsDepthwiseChannelBlock(nb) || DepthwiseElementBits(dtype, epilogue) == 0) {
+        throw std::invalid_argument("unsupported depthwise common kernel signature");
     }
     if (ArchInfo(arch).fields.core_ext_info.fields.rvv &&
         nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {

@@ -424,6 +424,37 @@ TEST(SpineKernelArtifactsTest, DepthwiseChannelBlocksRespectTargetLmul2) {
                  std::invalid_argument);
 }
 
+TEST(SpineKernelArtifactsTest, DepthwiseCommonSupportsArbitraryDilationAndRespectsLmul2) {
+    using cinn::backends::kSpeKernelRvv;
+    using cinn::backends::SelectSpeConv2dDwNcCommonNs;
+    using cinn::backends::SupportsSpeConv2dDwNcCommon;
+    const auto k1         = RvvArch();
+    auto       k3         = k1;
+    k3.fields.vector_info = 128;
+
+    const auto f16 = SpeKernelDTypeId("_spe_fp16_");
+    const auto i8  = SpeKernelDTypeId("int8_t");
+    EXPECT_TRUE(SupportsSpeConv2dDwNcCommon(f16, 128, 5, 5, 1, 1, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+    EXPECT_TRUE(SupportsSpeConv2dDwNcCommon(i8, 128, 3, 3, 1, 1, 18, 18, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT));
+    EXPECT_TRUE(SupportsSpeConv2dDwNcCommon(f16, 32, 3, 5, 1, 2, 3, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+    EXPECT_FALSE(SupportsSpeConv2dDwNcCommon(f16, 32, 3, 3, 1, 1, 0, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+    EXPECT_FALSE(SupportsSpeConv2dDwNcCommon(i8, 32, 3, 3, 1, 1, 6, 6, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+
+    ExpectExtensionArch(
+        SelectSpeConv2dDwNcCommonNs({ k3.value, kSpeKernelRvv }, f16, 128, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+        SpeKernelArch::kRvv);
+    ExpectExtensionArch(
+        SelectSpeConv2dDwNcCommonNs({ k3.value, kSpeKernelRvv }, i8, 128, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+        SpeKernelArch::kRvv);
+    ExpectExtensionArch(SelectSpeConv2dDwNcCommonNs(0, i8, 128, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+                        SpeKernelArch::kScalar);
+    EXPECT_THROW(SelectSpeConv2dDwNcCommonNs({ k1.value, kSpeKernelRvv }, f16, 64, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        SelectSpeConv2dDwNcCommonNs({ k3.value, kSpeKernelRvv }, i8, 24, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+        std::invalid_argument);
+}
+
 }  // namespace
 
 TEST(SpineKernelArtifactsTest, QuantizedAverageRejectsMismatchedEpiloguesAndInput) {

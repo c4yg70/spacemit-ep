@@ -350,6 +350,28 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
                       void *            epilogue,
                       void *            pad);
 
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T * const * input_rows,
+                             void *            weight,
+                             void *            out,
+                             int64_t           input_row_count,
+                             int64_t           valid_w_begin,
+                             int64_t           valid_w_end,
+                             int64_t           iw_stride,
+                             int64_t           cin,
+                             int64_t           oh,
+                             int64_t           ow,
+                             int64_t           oh_stride,
+                             int64_t           ow_stride,
+                             int64_t           kh,
+                             int64_t           kw,
+                             int64_t           sh,
+                             int64_t           sw,
+                             int64_t           dh,
+                             int64_t           dw,
+                             void *            epilogue,
+                             void *            pad);
+
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,
                        void *            out,
@@ -1238,6 +1260,28 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
                       int64_t           ow_stride,
                       void *            epilogue,
                       void *            pad);
+
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T * const * input_rows,
+                             void *            weight,
+                             void *            out,
+                             int64_t           input_row_count,
+                             int64_t           valid_w_begin,
+                             int64_t           valid_w_end,
+                             int64_t           iw_stride,
+                             int64_t           cin,
+                             int64_t           oh,
+                             int64_t           ow,
+                             int64_t           oh_stride,
+                             int64_t           ow_stride,
+                             int64_t           kh,
+                             int64_t           kw,
+                             int64_t           sh,
+                             int64_t           sw,
+                             int64_t           dh,
+                             int64_t           dw,
+                             void *            epilogue,
+                             void *            pad);
 
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,

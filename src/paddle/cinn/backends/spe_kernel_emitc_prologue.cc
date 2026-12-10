@@ -315,6 +315,14 @@ constexpr KernelDecl kKernelDecls[] = {
       "                         int64_t input_row_count, int64_t valid_w_begin, int64_t valid_w_end,\n"
       "                         int64_t iw_stride, int64_t cin, int64_t oh, int64_t ow,\n"
       "                         int64_t oh_stride, int64_t ow_stride, void * epilogue, void * pad);" },
+    { "spe_conv2d_dw_nc_common",
+      "template <typename T, size_t nb, size_t epilogue_type>\n"
+      "void spe_conv2d_dw_nc_common(const T * const * input_rows, void * weight, void * out,\n"
+      "                             int64_t input_row_count, int64_t valid_w_begin, int64_t valid_w_end,\n"
+      "                             int64_t iw_stride, int64_t cin, int64_t oh, int64_t ow,\n"
+      "                             int64_t oh_stride, int64_t ow_stride, int64_t kh, int64_t kw,\n"
+      "                             int64_t sh, int64_t sw, int64_t dh, int64_t dw,\n"
+      "                             void * epilogue, void * pad);" },
     { "spe_pool2d_avg_nc",
       "template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh,\n"
       "          size_t dw, size_t epilogue_type>\n"

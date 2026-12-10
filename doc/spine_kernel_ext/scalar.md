@@ -28,9 +28,11 @@ contracts, including odd output zero points, nonzero input padding, physical
 strides and packed tails. See `doc/okf-helper/references/nn.md` and `unary.md`
 for the callable ABI and supported combinations.
 
-- `spe_conv2d_dw_nc`: NB32/NB64 references for fp32/fp16 ADD_BIAS_MINMAXCLIP
+- `spe_conv2d_dw_nc`: NB16/32/64/128 references for fp32/fp16 ADD_BIAS_MINMAXCLIP
   and i8 ADD_BIAS_MINMAXCLIP_REQUANT; 3x3 s1/s2, 5x5 s1/s2, 7x7 s1 and 3x3 s1 d2.
-  Both widths use the same row-table, packed-weight and channel-tail contracts.
+  `spe_conv2d_dw_nc_common` exports the matching NB16/32/64/128 references for
+  arbitrary positive runtime `(kh, kw, sh, sw, dh, dw)`. Both use the same
+  row-table, packed-weight and channel-tail contracts.
 
 ## Pointwise 2D families
 

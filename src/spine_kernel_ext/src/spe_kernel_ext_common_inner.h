@@ -641,6 +641,27 @@ template <typename T> inline bool ValidateSpatial(const SpatialArgs & args) {
                                                    std::array<int64_t, 2>, std::array<int64_t, 2>, int64_t, float, \
                                                    float);
 
+// Smallest kwi with `w + kwi*dw >= bound` (dw > 0), clamped into [0, kw].
+inline int64_t DepthwiseTapLower(int64_t bound, int64_t w, int64_t dw, int64_t kw) {
+    const int64_t num = bound - w;
+    const int64_t k   = num >= 0 ? (num + dw - 1) / dw : -((-num) / dw);
+    return k < 0 ? 0 : (k > kw ? kw : k);
+}
+
+// First output column strictly after `owi` where DepthwiseTapLower(bound, col*sw, dw, kw)
+// can decrease below `k`, clamped to `ow`. When k == 0, it never decreases further.
+inline int64_t DepthwiseNextTapChange(int64_t bound, int64_t k, int64_t owi, int64_t sw, int64_t dw, int64_t ow) {
+    if (k <= 0) {
+        return ow;
+    }
+    const int64_t max_w = bound - 1 - (k - 1) * dw;
+    if (max_w < owi * sw) {
+        return owi + 1 < ow ? owi + 1 : ow;
+    }
+    const int64_t next = max_w / sw + 1;
+    return next < ow ? next : ow;
+}
+
 // Row-table DWConv exports only square, symmetric geometries.
 #define SPE_DEPTHWISE_GEOMETRIES(VISIT, ...) \
     VISIT(__VA_ARGS__, 3, 1, 1)              \
@@ -655,3 +676,9 @@ template <typename T> inline bool ValidateSpatial(const SpatialArgs & args) {
     SPE_DEPTHWISE_GEOMETRIES(VISIT, TYPE, EPILOGUE, 32) \
     SPE_DEPTHWISE_GEOMETRIES(VISIT, TYPE, EPILOGUE, 64) \
     SPE_DEPTHWISE_GEOMETRIES(VISIT, TYPE, EPILOGUE, 128)
+
+#define SPE_DEPTHWISE_COMMON_INSTANCES(VISIT, TYPE, EPILOGUE) \
+    VISIT(TYPE, EPILOGUE, 16)                                 \
+    VISIT(TYPE, EPILOGUE, 32)                                 \
+    VISIT(TYPE, EPILOGUE, 64)                                 \
+    VISIT(TYPE, EPILOGUE, 128)

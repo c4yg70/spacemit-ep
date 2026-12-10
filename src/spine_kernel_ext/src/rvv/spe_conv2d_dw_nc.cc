@@ -643,6 +643,213 @@ void Dispatch(const typename Ops::Element * const * input_rows,
     }
 }
 
+// One unchecked W-block of `outputs` adjacent output columns for runtime
+// (kh, kw, sw, dh, dw) over a piecewise-constant valid tap range [k_lo, k_hi).
+template <typename Ops, size_t outputs, size_t nb>
+__attribute__((noinline)) void ConvRunBlockCommon(const typename Ops::Element * const * input_rows,
+                                                  int64_t                               input_row_count,
+                                                  int64_t                               row_start,
+                                                  int64_t                               kh,
+                                                  int64_t                               kw,
+                                                  int64_t                               dh,
+                                                  int64_t                               dw,
+                                                  int64_t                               sw,
+                                                  int64_t                               k_lo,
+                                                  int64_t                               k_hi,
+                                                  int64_t                               valid_w_begin,
+                                                  int64_t                               owi,
+                                                  int64_t                               iw_stride,
+                                                  const typename Ops::Element *         weight,
+                                                  typename Ops::Accumulator             run_init,
+                                                  typename Ops::Element *               output,
+                                                  float                                 min_v,
+                                                  float                                 max_v,
+                                                  int64_t                               ow_stride,
+                                                  size_t                                vl) {
+    static_assert(outputs == 1 || outputs == 2 || outputs == 4 || outputs == 8);
+    const int64_t tap_step = dw * iw_stride;
+    const int64_t out_step = sw * iw_stride;
+    const int64_t col_off0 = (owi * sw + k_lo * dw - valid_w_begin) * iw_stride;
+
+    auto sum0 = run_init;
+    auto sum1 = run_init;
+    auto sum2 = run_init;
+    auto sum3 = run_init;
+    auto sum4 = run_init;
+    auto sum5 = run_init;
+    auto sum6 = run_init;
+    auto sum7 = run_init;
+
+    for (int64_t khi = 0; khi < kh; ++khi) {
+        const int64_t row_index = row_start + khi * dh;
+        const auto *  row       = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
+        if (row == nullptr) {
+            continue;
+        }
+        const auto * w_row = weight + khi * kw * static_cast<int64_t>(nb);
+        const auto * p     = row + col_off0;
+        for (int64_t kwi = k_lo; kwi < k_hi; ++kwi, p += tap_step) {
+            const auto w = Ops::LoadWeight(w_row + kwi * static_cast<int64_t>(nb), vl);
+            sum0         = Ops::Fma(sum0, Ops::LoadInput(p, vl), w, vl);
+            if constexpr (outputs > 1) {
+                sum1 = Ops::Fma(sum1, Ops::LoadInput(p + 1 * out_step, vl), w, vl);
+            }
+            if constexpr (outputs > 2) {
+                sum2 = Ops::Fma(sum2, Ops::LoadInput(p + 2 * out_step, vl), w, vl);
+                sum3 = Ops::Fma(sum3, Ops::LoadInput(p + 3 * out_step, vl), w, vl);
+            }
+            if constexpr (outputs > 4) {
+                sum4 = Ops::Fma(sum4, Ops::LoadInput(p + 4 * out_step, vl), w, vl);
+                sum5 = Ops::Fma(sum5, Ops::LoadInput(p + 5 * out_step, vl), w, vl);
+                sum6 = Ops::Fma(sum6, Ops::LoadInput(p + 6 * out_step, vl), w, vl);
+                sum7 = Ops::Fma(sum7, Ops::LoadInput(p + 7 * out_step, vl), w, vl);
+            }
+        }
+    }
+
+    Ops::Store(output, Ops::Clip(sum0, min_v, max_v, vl), vl);
+    if constexpr (outputs > 1) {
+        Ops::Store(output + ow_stride, Ops::Clip(sum1, min_v, max_v, vl), vl);
+    }
+    if constexpr (outputs > 2) {
+        Ops::Store(output + 2 * ow_stride, Ops::Clip(sum2, min_v, max_v, vl), vl);
+        Ops::Store(output + 3 * ow_stride, Ops::Clip(sum3, min_v, max_v, vl), vl);
+    }
+    if constexpr (outputs > 4) {
+        Ops::Store(output + 4 * ow_stride, Ops::Clip(sum4, min_v, max_v, vl), vl);
+        Ops::Store(output + 5 * ow_stride, Ops::Clip(sum5, min_v, max_v, vl), vl);
+        Ops::Store(output + 6 * ow_stride, Ops::Clip(sum6, min_v, max_v, vl), vl);
+        Ops::Store(output + 7 * ow_stride, Ops::Clip(sum7, min_v, max_v, vl), vl);
+    }
+}
+
+// Piecewise-constant valid-tap run decomposition for arbitrary (kh, kw, sh,
+// sw, dh, dw): every contiguous column run sharing the same valid tap interval
+// [k_lo, k_hi) hoists all padding contributions once and executes unchecked
+// multi-output RVV blocks.
+template <typename Ops, size_t max_outputs, size_t nb>
+void DispatchCommon(const typename Ops::Element * const * input_rows,
+                    const typename Ops::Element *         weight,
+                    const float *                         bias,
+                    typename Ops::Element *               output,
+                    float                                 min_v,
+                    float                                 max_v,
+                    int64_t                               input_row_count,
+                    int64_t                               valid_w_begin,
+                    int64_t                               valid_w_end,
+                    int64_t                               iw_stride,
+                    int64_t                               cin,
+                    int64_t                               oh,
+                    int64_t                               ow,
+                    int64_t                               oh_stride,
+                    int64_t                               ow_stride,
+                    int64_t                               kh,
+                    int64_t                               kw,
+                    int64_t                               sh,
+                    int64_t                               sw,
+                    int64_t                               dh,
+                    int64_t                               dw,
+                    const typename Ops::Element *         pad) {
+    static_assert(max_outputs == 2 || max_outputs == 4 || max_outputs == 8);
+    const size_t vl      = Ops::SetVl(cin);
+    const auto   initial = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
+    const auto   pad_vec = pad != nullptr ? Ops::LoadInput(pad, vl) : Ops::LoadInput(weight, vl);
+
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        const int64_t row_start     = ohi * sh;
+        auto          row_base_acc  = initial;
+        bool          has_valid_row = false;
+        for (int64_t khi = 0; khi < kh; ++khi) {
+            const int64_t row_index = row_start + khi * dh;
+            const auto *  row       = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
+            if (row != nullptr) {
+                has_valid_row = true;
+            } else if (pad != nullptr) {
+                const auto * w_row = weight + khi * kw * static_cast<int64_t>(nb);
+                for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                    row_base_acc = Ops::Fma(row_base_acc, pad_vec,
+                                            Ops::LoadWeight(w_row + kwi * static_cast<int64_t>(nb), vl), vl);
+                }
+            }
+        }
+
+        typename Ops::Element * row_output = output + ohi * oh_stride;
+        if (!has_valid_row) {
+            const auto clipped = Ops::Clip(row_base_acc, min_v, max_v, vl);
+            for (int64_t owi = 0; owi < ow; ++owi) {
+                Ops::Store(row_output + owi * ow_stride, clipped, vl);
+            }
+            continue;
+        }
+
+        int64_t owi = 0;
+        while (owi < ow) {
+            const int64_t w        = owi * sw;
+            const int64_t k_lo     = DepthwiseTapLower(valid_w_begin, w, dw, kw);
+            const int64_t k_hi     = DepthwiseTapLower(valid_w_end, w, dw, kw);
+            const int64_t next_lo  = DepthwiseNextTapChange(valid_w_begin, k_lo, owi, sw, dw, ow);
+            const int64_t next_hi  = DepthwiseNextTapChange(valid_w_end, k_hi, owi, sw, dw, ow);
+            const int64_t run_end  = next_lo < next_hi ? next_lo : next_hi;
+            const int64_t k_hi_eff = k_hi > k_lo ? k_hi : k_lo;
+
+            auto run_init = row_base_acc;
+            if (pad != nullptr && (k_lo > 0 || k_hi_eff < kw)) {
+                for (int64_t khi = 0; khi < kh; ++khi) {
+                    const int64_t row_index = row_start + khi * dh;
+                    const auto *  row = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
+                    if (row == nullptr) {
+                        continue;
+                    }
+                    const auto * w_row = weight + khi * kw * static_cast<int64_t>(nb);
+                    for (int64_t kwi = 0; kwi < k_lo; ++kwi) {
+                        run_init = Ops::Fma(run_init, pad_vec,
+                                            Ops::LoadWeight(w_row + kwi * static_cast<int64_t>(nb), vl), vl);
+                    }
+                    for (int64_t kwi = k_hi_eff; kwi < kw; ++kwi) {
+                        run_init = Ops::Fma(run_init, pad_vec,
+                                            Ops::LoadWeight(w_row + kwi * static_cast<int64_t>(nb), vl), vl);
+                    }
+                }
+            }
+
+            if (k_lo == k_hi_eff) {
+                const auto clipped = Ops::Clip(run_init, min_v, max_v, vl);
+                for (; owi < run_end; ++owi) {
+                    Ops::Store(row_output + owi * ow_stride, clipped, vl);
+                }
+                continue;
+            }
+
+            while (owi + static_cast<int64_t>(max_outputs) <= run_end) {
+                ConvRunBlockCommon<Ops, max_outputs, nb>(
+                    input_rows, input_row_count, row_start, kh, kw, dh, dw, sw, k_lo, k_hi_eff, valid_w_begin, owi,
+                    iw_stride, weight, run_init, row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += static_cast<int64_t>(max_outputs);
+            }
+            if constexpr (max_outputs == 8) {
+                if (owi + 4 <= run_end) {
+                    ConvRunBlockCommon<Ops, 4, nb>(input_rows, input_row_count, row_start, kh, kw, dh, dw, sw, k_lo,
+                                                   k_hi_eff, valid_w_begin, owi, iw_stride, weight, run_init,
+                                                   row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                    owi += 4;
+                }
+            }
+            if (owi + 2 <= run_end) {
+                ConvRunBlockCommon<Ops, 2, nb>(input_rows, input_row_count, row_start, kh, kw, dh, dw, sw, k_lo,
+                                               k_hi_eff, valid_w_begin, owi, iw_stride, weight, run_init,
+                                               row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += 2;
+            }
+            if (owi < run_end) {
+                ConvRunBlockCommon<Ops, 1, nb>(input_rows, input_row_count, row_start, kh, kw, dh, dw, sw, k_lo,
+                                               k_hi_eff, valid_w_begin, owi, iw_stride, weight, run_init,
+                                               row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                ++owi;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // The trailing `void*`s are the spe_mmt4d-style epilogue (AddBias.bias (f32,
@@ -712,5 +919,86 @@ SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP
 SPE_DEPTHWISE_INSTANCES(INSTANTIATE_DW, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
 
 #undef INSTANTIATE_DW
+
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T * const * input_rows,
+                             void *            weight,
+                             void *            out,
+                             int64_t           input_row_count,
+                             int64_t           valid_w_begin,
+                             int64_t           valid_w_end,
+                             int64_t           iw_stride,
+                             int64_t           cin,
+                             int64_t           oh,
+                             int64_t           ow,
+                             int64_t           oh_stride,
+                             int64_t           ow_stride,
+                             int64_t           kh,
+                             int64_t           kw,
+                             int64_t           sh,
+                             int64_t           sw,
+                             int64_t           dh,
+                             int64_t           dw,
+                             void *            epilogue,
+                             void *            pad) {
+    if (nb > cinn::backends::DepthwiseLmul2Capacity(__riscv_vlenb() * 8, sizeof(T) * 8)) {
+        throw std::invalid_argument("depthwise NB exceeds the device LMUL=2 capacity");
+    }
+    if (cin <= 0 || cin > static_cast<int64_t>(nb)) {
+        throw std::invalid_argument("depthwise live channels must be within the packed NB");
+    }
+    if (kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0) {
+        throw std::invalid_argument("depthwise geometry parameters must be positive");
+    }
+    if (oh <= 0 || ow <= 0) {
+        return;
+    }
+    (void) epilogue_type;
+    const auto *  epi   = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
+    const float * bias  = (epi != nullptr) ? epi->parameters.AddBias.bias : nullptr;
+    const float   min_v = (epi != nullptr) ? epi->parameters.MinMaxClip.f_min_value : numeric_limits_min<T>();
+    const float   max_v = (epi != nullptr) ? epi->parameters.MinMaxClip.f_max_value : numeric_limits_max<T>();
+    const T *     pad_t = static_cast<const T *>(pad);
+    if constexpr (std::is_same<T, float>::value) {
+        if (__riscv_vsetvlmax_e32m1() >= static_cast<size_t>(cin)) {
+            DispatchCommon<F32M1Ops, 8, nb>(input_rows, static_cast<const float *>(weight), bias,
+                                            static_cast<float *>(out), min_v, max_v, input_row_count, valid_w_begin,
+                                            valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, kh, kw, sh, sw,
+                                            dh, dw, pad_t);
+        } else {
+            DispatchCommon<F32M2Ops, 4, nb>(input_rows, static_cast<const float *>(weight), bias,
+                                            static_cast<float *>(out), min_v, max_v, input_row_count, valid_w_begin,
+                                            valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, kh, kw, sh, sw,
+                                            dh, dw, pad_t);
+        }
+    } else {
+        if (__riscv_vsetvlmax_e16mf2() >= static_cast<size_t>(cin)) {
+            DispatchCommon<F16Mf2M1Ops, 8, nb>(input_rows, static_cast<const _spe_fp16_ *>(weight), bias,
+                                               static_cast<_spe_fp16_ *>(out), min_v, max_v, input_row_count,
+                                               valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride,
+                                               kh, kw, sh, sw, dh, dw, pad_t);
+        } else if (__riscv_vsetvlmax_e16m1() >= static_cast<size_t>(cin)) {
+            DispatchCommon<F16M1M2Ops, 4, nb>(input_rows, static_cast<const _spe_fp16_ *>(weight), bias,
+                                              static_cast<_spe_fp16_ *>(out), min_v, max_v, input_row_count,
+                                              valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride,
+                                              kh, kw, sh, sw, dh, dw, pad_t);
+        } else {
+            DispatchCommon<F16M2M4Ops, 2, nb>(input_rows, static_cast<const _spe_fp16_ *>(weight), bias,
+                                              static_cast<_spe_fp16_ *>(out), min_v, max_v, input_row_count,
+                                              valid_w_begin, valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride,
+                                              kh, kw, sh, sw, dh, dw, pad_t);
+        }
+    }
+}
+
+#define INSTANTIATE_DW_COMMON(T, EPILOGUE, NB)                                                                     \
+    template void mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE>(                       \
+        const T * const *, void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, \
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void *, void *);
+
+SPE_DEPTHWISE_COMMON_INSTANCES(INSTANTIATE_DW_COMMON, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+SPE_DEPTHWISE_COMMON_INSTANCES(INSTANTIATE_DW_COMMON, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+
+#undef INSTANTIATE_DW_COMMON
 
 }  // namespace mlir::speir::spekernel_ext::rvv

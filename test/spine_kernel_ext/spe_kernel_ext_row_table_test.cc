@@ -1080,6 +1080,112 @@ TEST(RowTableKernelAbiTest, SignedInt8MaxDoesNotReadOrWritePastTailAllocation) {
     EXPECT_EQ(munmap(mapping, 4 * page), 0);
 }
 
+template <typename T, size_t NB>
+void CheckDwConvCommonCase(int64_t kh,
+                           int64_t kw,
+                           int64_t sh,
+                           int64_t sw,
+                           int64_t dh,
+                           int64_t dw,
+                           int64_t oh,
+                           int64_t ow,
+                           int64_t pad_t,
+                           int64_t pad_l,
+                           int64_t cin,
+                           bool    with_pad) {
+    const int64_t ih            = oh * sh;
+    const int64_t iw            = ow * sw;
+    const int64_t row_count     = (oh - 1) * sh + (kh - 1) * dh + 1;
+    const int64_t iw_stride     = cin + 3;
+    const int64_t ow_stride     = cin + 2;
+    const int64_t oh_stride     = ow * ow_stride + 5;
+    const int64_t valid_w_begin = pad_l;
+    const int64_t valid_w_end   = pad_l + iw;
+
+    std::vector<T>         input(static_cast<size_t>(ih * iw * iw_stride + cin));
+    std::vector<T>         weights(static_cast<size_t>(kh * kw * NB));
+    std::vector<T>         pad_vec(static_cast<size_t>(cin));
+    std::vector<float>     bias(static_cast<size_t>(cin));
+    std::vector<const T *> rows(static_cast<size_t>(row_count), nullptr);
+
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<T>(0.03f * static_cast<float>((static_cast<int>(i) * 17) % 29 - 14));
+    }
+    for (int64_t r = 0; r < row_count; ++r) {
+        const int64_t y = r - pad_t;
+        rows[r]         = y >= 0 && y < ih ? input.data() + y * iw * iw_stride : nullptr;
+    }
+    for (int64_t tap = 0; tap < kh * kw; ++tap) {
+        for (int64_t c = 0; c < static_cast<int64_t>(NB); ++c) {
+            weights[static_cast<size_t>(tap * static_cast<int64_t>(NB) + c)] =
+                c < cin ? static_cast<T>(0.05f * static_cast<float>(((tap * 7 + c * 11) % 19) - 9)) : static_cast<T>(0);
+        }
+    }
+    for (int64_t c = 0; c < cin; ++c) {
+        pad_vec[c] = static_cast<T>(0.1f * static_cast<float>((c % 5) - 2));
+        bias[c]    = 0.15f * static_cast<float>((c % 7) - 3);
+    }
+
+    mlir::speir::spekernel::spe_epilogue_params_t<float> epi{};
+    epi.parameters.AddBias.bias           = bias.data();
+    epi.parameters.MinMaxClip.f_min_value = -2.5f;
+    epi.parameters.MinMaxClip.f_max_value = 2.5f;
+
+    std::vector<T> actual(static_cast<size_t>(oh * oh_stride), static_cast<T>(0));
+    std::vector<T> expected(actual.size(), static_cast<T>(0));
+
+    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows.data(), weights.data(), expected.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
+        oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
+    kernel_ns::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows.data(), weights.data(), actual.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
+        oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
+
+    const float tol = std::is_same_v<T, float> ? 1e-5f : 2e-3f;
+    for (int64_t h = 0; h < oh; ++h) {
+        for (int64_t w = 0; w < ow; ++w) {
+            for (int64_t c = 0; c < cin; ++c) {
+                const size_t idx = static_cast<size_t>(h * oh_stride + w * ow_stride + c);
+                EXPECT_NEAR(static_cast<float>(actual[idx]), static_cast<float>(expected[idx]), tol)
+                    << "h=" << h << " w=" << w << " c=" << c;
+            }
+        }
+    }
+}
+
+TEST(RowTableKernelAbiTest, DwConvCommonArbitraryDilationAndAsymmetricGeometry) {
+    auto run_all = []() {
+        for (bool with_pad : { false, true }) {
+            CheckDwConvCommonCase<float, 16>(5, 5, 1, 1, 2, 2, 4, 15, 4, 4, 13, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 16, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 9, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 5, 2, 1, 2, 3, 3, 11, 2, 6, 16, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(5, 5, 1, 1, 2, 2, 4, 32, 4, 4, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 21, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 5, 1, 2, 3, 2, 3, 11, 3, 4, 19, with_pad);
+        }
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+            CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+            CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+        }
+#else
+        CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+        CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+#endif
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_all(); });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run_all();
+#endif
+}
+
 INSTANTIATE_TEST_SUITE_P(F32, RowTableKernelTest, ::testing::Values(kF32));
 INSTANTIATE_TEST_SUITE_P(F16, RowTableKernelTest, ::testing::Values(kF16));
 
