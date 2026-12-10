@@ -347,7 +347,12 @@ epilogue bounds. Bias, scale, and ColSum retain their channel-vector preparation
 `pd_op.col_sum(packed_W, F_zp) {weight_format}` directly computes the signed
 input zero-point correction. It consumes i8 packed weight and a scalar/per-tensor
 i8 feature zero-point; its result is s32[nc,nb]. The same packed weight value
-feeds both ColSum and the specialized compute operation.
+feeds both ColSum and the specialized compute operation. When `F_zp` is a
+runtime dynamic scalar (e.g., from `pd_op.dynamic_quantize_linear`), specialization
+emits a constant `pd_op.col_sum(packed_W, +1)` that `PrepackHoistPass` hoists
+into `pd_op.module_init` to compute `-sum(packed_W)` once, followed by runtime
+`pd_op.cast(F_zp -> i32)` (deduplicated by CSE across shared producers) and
+`pd_op.multiply(-sum(packed_W), i32(F_zp))`.
 
 | weight_format | Packed input | Reduced axes | Output |
 | --- | --- | --- | --- |

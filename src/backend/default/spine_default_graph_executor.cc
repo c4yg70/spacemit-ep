@@ -481,7 +481,7 @@ void SpineDefaultGraphExecutor::CompileProgram() {
     next->imported                       = frontend::SpineGraphImporter::Import(*region, constants, options);
     frontend::FrontendOptimizer::Optimize(
         next->imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),
-        compile_options_.disable_float16_epilogue);
+        compile_options_.disable_float16_epilogue, compile_options_.dense_accuracy_level);
     next->MaterializeOutputAliases();
     next->layout_plan.Analyze(next->imported);
     // Add provenance only after structural passes: existing TileCompiler

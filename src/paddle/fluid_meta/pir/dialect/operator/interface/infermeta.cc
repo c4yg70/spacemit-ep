@@ -609,9 +609,19 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
+    if (name == "pd_op.cast" && inputs.size() >= 1 && inputs[0]) {
+        const auto input = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        const auto it    = attrs.find("dtype");
+        if (!input || it == attrs.end()) return {};
+        const auto dtype_attr = it->second.dyn_cast<paddle::dialect::DataTypeAttribute>();
+        if (!dtype_attr) return {};
+        const auto out_dtype = PhiToPirDtype(dtype_attr.data(), ctx);
+        if (!out_dtype) return {};
+        return { ::pir::DenseTensorType::get(ctx, out_dtype, input.dims(), input.data_layout(),
+                                             input.lod(), input.offset()) };
+    }
+
     // TODO(shape-infer): the following pd_op have no static InferMeta yet —
-    //   - cast: needs the output dtype,
-    //     which the frontend does not yet emit as a `dtype` attribute.
     //   - gather_nd.
     //   - SpacemiT custom: window_partition / window_reverse.
     return {};

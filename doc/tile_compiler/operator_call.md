@@ -234,7 +234,14 @@ Attention head count and every q/k/v/qk scale attribute remain unchanged; no
 new Attention attribute or cast is inserted. Shapes/layout metadata are retained.
 This is a precision adjustment, not numerical equivalence to the FP32 closure,
 and does not change global floating defaults or the earlier fusion pass's dtype
-policy. Already-FP16 and partially shared/mixed closures remain unchanged.
+policy. Already-FP16 and partially shared/mixed closures remain unchanged by
+default. When `SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1` enables explicit FP32-to-FP16
+Attention lowering (`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true)`),
+any remaining FP32 `pd_op.attention` (3 or 4 operands) or `pd_op.swin_attention`
+(5 operands) that passes half-precision validation is wrapped with FP32->FP16
+`pd_op.cast` on its operands (reusing one cast per shared source value within
+the block, such as a shared attention mask) and FP16->FP32 `pd_op.cast` on its
+result, updating graph outputs and symbolic shape analysis accordingly.
 
 For ordinary floating patterns, the pass absorbs split-head reshape/transposes,
 independent Q/K/V and score scaling, QK MatMul,

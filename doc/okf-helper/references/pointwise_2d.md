@@ -133,7 +133,7 @@ selects a public 1D function with an incompatible ABI.
 | binary | f32 to f32/f16, f16 to f16/f32, i32 to i32, i64 to i64: ADD/SUB/MUL/DIV/MUL_ADD/POW; same f32/f16 PReLU | Same f32/f16: seven operations; f32 to f16 MUL |
 | unary quantize | i8/u8 same-type Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, GeluTanh, GeluErf, Abs, Erf; i8 to f32 Exp | Same set except Abs/Erf |
 | binary quantize | i8 ADD/MUL/PReLU; u8 ADD/MUL, same-type | Same sets, all legal broadcast directions |
-| cast | u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64/bool, i64 to f32/f16/u8/i32/bool, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
+| cast | i8 to i32, u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64/bool, i64 to f32/f16/u8/i32/bool, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
 | quantize | f32 to i8/u8/i16/i32; f16 to i8/u8, always f32 scale | Same |
 | dequantize | i8/u8/i16/i32 to f32; i8/u8 to f16 with f32 scale | Same except u8 to f16 falls back to ext scalar |
 | requantize | i8 to i8; u8 to u8 | Same |

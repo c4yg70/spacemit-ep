@@ -160,12 +160,17 @@ void FillTypeFromTensor(const SpineTensor & tensor, ONNX_NAMESPACE::TypeProto * 
 
     auto * shape_proto = tensor_type->mutable_shape();
     shape_proto->clear_dim();
-    const auto dims = tensor.Dim();
+    const auto * declared_shape = tensor.GetShape();
+    const auto   dims           = tensor.Dim();
     for (size_t i = 0; i < dims.size(); ++i) {
         auto * dim_proto = shape_proto->add_dim();
         auto   dim_value = dims[i];
         if (dim_value < 0) {
-            dim_proto->set_dim_param("unk_" + std::to_string(i));
+            if (declared_shape != nullptr && static_cast<int>(i) < declared_shape->dim_size() &&
+                declared_shape->dim(static_cast<int>(i)).has_dim_param() &&
+                !declared_shape->dim(static_cast<int>(i)).dim_param().empty()) {
+                dim_proto->set_dim_param(declared_shape->dim(static_cast<int>(i)).dim_param());
+            }
         } else {
             dim_proto->set_dim_value(dim_value);
         }

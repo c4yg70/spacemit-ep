@@ -882,6 +882,7 @@ class OpSpecializationPass : public ::pir::Pass {
         recipe.output_zero = dequant ? ::pir::Value{} : op->operand_source(8);
         recipe.channels       = channels;
         recipe.weight_format  = weight_format;
+        recipe.dynamic_feature_zero = dynamic_zero;
         const auto parameters = BuildDenseQuantization(builder, recipe, hp_bias, bias && !dequant);
         prepared.bias         = parameters.bias;
         prepared.scale        = parameters.scale;
@@ -1150,7 +1151,7 @@ class OpSpecializationPass : public ::pir::Pass {
                     strides, ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
                     live_zero ? ::common::conv_transpose::kWorstCaseInputZeroPoint : xz.front()), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose cannot prove matrix/correction/overlap fits INT32"));
-            correction = builder.Build<::paddle::dialect::ColSumOp>(pack, input_zp, "nc_kc_nb_kb").result(0);
+            correction = BuildColSum(builder, pack, input_zp, "nc_kc_nb_kb", live_zero);
             ::pir::Value one;
             if (real_output || bias) {
                 one = ::paddle::dialect::BuildAssignValue(

@@ -36,6 +36,7 @@
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/ir_context.h"
 #include "paddle/pir/include/core/operation.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 
 namespace cinn {
 namespace tile_compiler {
@@ -186,6 +187,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "GlobalMaxPool",                      "pd_op.poolnd_global_max"                  },
         { "GlobalAveragePool",                  "pd_op.poolnd_global_avg"                  },
         // Tensor
+        { "Shape",                              "pd_op.shape64"                 },
         { "Cast",                               "pd_op.cast"                    },
         { "Concat",                             "pd_op.concat"                  },
         { "Split",                              "pd_op.split"                   },
@@ -795,6 +797,36 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             op_info = ctx->GetRegisteredOpInfo(pd_op_name);
             attrs.clear();
         }
+    }
+
+    if (pd_op_name == "pd_op.shape64") {
+        int64_t start = 0, end = 0;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveShape(node, &start, &end),
+                     "SpineGraphImporter: unsupported Shape schema");
+        const auto rank = static_cast<int64_t>(onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)).size());
+        attrs.erase("start");
+        attrs.erase("end");
+        const auto full_type = ::pir::DenseTensorType::get(ctx, ::pir::Int64Type::get(ctx), ::common::make_ddim({ rank }));
+        auto * shape_op = ::pir::Operation::Create({ operands[0] }, attrs, { full_type }, op_info);
+        block->push_back(shape_op);
+        if (start == 0 && end == rank) {
+            return shape_op;
+        }
+        const auto array = [&](int64_t v) {
+            return ::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, v) });
+        };
+        ::pir::AttributeMap slice_attrs{
+            { "axes", array(0) },
+            { "starts", array(start) },
+            { "ends", array(end) },
+            { "strides", array(1) },
+        };
+        auto * slice_op =
+            ::pir::Operation::Create({ shape_op->result(0) }, slice_attrs,
+                                     { ConvertTensorType(node.Output(0), ctx, options.preserve_logical_scalar) },
+                                     ctx->GetRegisteredOpInfo("pd_op.slice"));
+        block->push_back(slice_op);
+        return slice_op;
     }
 
     if (pd_op_name == "pd_op.reshape" && operands.size() == 2 && operands[1] &&
@@ -1434,6 +1466,102 @@ std::unordered_set<std::string> DirectionFreeLstmWeights(const ::spacemit::frame
     dims.erase(dims.begin());
     return ::pir::DenseTensorType::get(ctx, type.dtype(), ::common::make_ddim(dims));
 }
+
+bool IsSemanticOnnxDimParam(const std::string & param) {
+    return !param.empty() && param != "?" && param != "*" && param != "None";
+}
+
+void SeedInputSymbolicShape(const ::spacemit::framework::SpineTensor & tensor,
+                            ::pir::Value                               arg,
+                            ::pir::ShapeConstraintIRAnalysis &         shape_analysis,
+                            std::unordered_map<std::string, std::string> & param_to_sym,
+                            std::unordered_map<std::string, std::string> & sym_to_param) {
+    const auto type = arg.type().dyn_cast<::pir::DenseTensorType>();
+    if (!type) {
+        return;
+    }
+    const auto * declared_shape = tensor.GetShape();
+    const int    rank           = type.dims().size();
+    std::vector<symbol::DimExpr> sym_dims;
+    sym_dims.reserve(static_cast<size_t>(rank));
+    for (int i = 0; i < rank; ++i) {
+        const int64_t dim = type.dims()[i];
+        if (dim >= 0) {
+            sym_dims.emplace_back(dim);
+            continue;
+        }
+        std::string param;
+        if (declared_shape != nullptr && declared_shape->dim_size() == rank &&
+            declared_shape->dim(i).has_dim_param()) {
+            param = declared_shape->dim(i).dim_param();
+        }
+        if (IsSemanticOnnxDimParam(param)) {
+            auto [it, inserted] = param_to_sym.emplace(param, std::string{});
+            if (inserted) {
+                it->second             = shape_analysis.GetNextSymName();
+                sym_to_param[it->second] = param;
+            }
+            sym_dims.emplace_back(it->second);
+        } else {
+            sym_dims.emplace_back(shape_analysis.GetNextSymName());
+        }
+    }
+    shape_analysis.SetShapeOrDataForValue(arg, symbol::TensorShapeOrDataDimExprs(std::move(sym_dims)));
+}
+
+void SeedSmallIntInitializerData(const ::spacemit::framework::SpineTensor &                             tensor,
+                                 const ::spacemit::framework::SpineGraph &                              graph,
+                                 const std::unordered_map<std::string, std::vector<uint8_t>> &          initializer_data,
+                                 ::pir::Value                                                           arg,
+                                 ::pir::ShapeConstraintIRAnalysis &                                     shape_analysis) {
+    constexpr size_t kMaxShapeConstantElems = 16;
+    const auto       type                   = arg.type().dyn_cast<::pir::DenseTensorType>();
+    if (!type || type.dims().size() > 1 ||
+        (!type.dtype().isa<::pir::Int64Type>() && !type.dtype().isa<::pir::Int32Type>())) {
+        return;
+    }
+    std::vector<int64_t> values;
+    if (!onnxruntime::spacemit::detail::ReadIntegerVectorInitializer(tensor, graph, &values)) {
+        const auto it = initializer_data.find(tensor.Name());
+        if (it == initializer_data.end()) {
+            return;
+        }
+        const size_t width = type.dtype().isa<::pir::Int64Type>() ? sizeof(int64_t) : sizeof(int32_t);
+        if (it->second.size() % width != 0) {
+            return;
+        }
+        const size_t count = it->second.size() / width;
+        if (count > kMaxShapeConstantElems) {
+            return;
+        }
+        values.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (width == sizeof(int64_t)) {
+                int64_t v = 0;
+                std::memcpy(&v, it->second.data() + i * width, width);
+                values[i] = v;
+            } else {
+                int32_t v = 0;
+                std::memcpy(&v, it->second.data() + i * width, width);
+                values[i] = v;
+            }
+        }
+    }
+    if (values.size() > kMaxShapeConstantElems) {
+        return;
+    }
+    std::vector<symbol::DimExpr> shape;
+    for (int i = 0; i < type.dims().size(); ++i) {
+        if (type.dims()[i] < 0) return;
+        shape.emplace_back(type.dims()[i]);
+    }
+    std::vector<symbol::DimExpr> data;
+    data.reserve(values.size());
+    for (int64_t v : values) {
+        data.emplace_back(v);
+    }
+    shape_analysis.SetShapeOrDataForValue(arg, symbol::TensorShapeOrDataDimExprs(std::move(shape), std::move(data)));
+}
 }  // namespace
 
 const std::string * SpineGraphImporter::LookupPdOp(const std::string & onnx_op_type) {
@@ -1462,11 +1590,16 @@ SpineGraphImportResult SpineGraphImporter::Import(
 
     // ONNX includes initializers in graph inputs. Give every external tensor
     // exactly one block argument and one role in SpineGraphImportResult.
+    auto & shape_analysis = ::pir::ShapeAnalysisManager::Instance().Get(program.get());
+    std::unordered_map<std::string, std::string> onnx_param_to_sym;
+    std::unordered_map<std::string, std::string> sym_to_onnx_param;
     for (auto * tensor : graph.GetGraphInputs()) {
         if (tensor == nullptr || tensor->Name().empty() || initializer_names.count(tensor->Name()) != 0) {
             continue;
         }
-        value_map[tensor->Name()] = block->AddArg(ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar));
+        auto arg = block->AddArg(ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar));
+        value_map[tensor->Name()] = arg;
+        SeedInputSymbolicShape(*tensor, arg, shape_analysis, onnx_param_to_sym, sym_to_onnx_param);
     }
     const auto direction_free = DirectionFreeLstmWeights(graph);
     for (auto * tensor : graph.GetGraphInitializers()) {
@@ -1477,12 +1610,15 @@ SpineGraphImportResult SpineGraphImporter::Import(
         if (direction_free.count(tensor->Name()) != 0) {
             type = DropLeadingUnitAxis(type, ctx);
         }
-        value_map[tensor->Name()] = block->AddArg(type);
+        auto arg = block->AddArg(type);
+        value_map[tensor->Name()] = arg;
+        SeedSmallIntInitializerData(*tensor, graph, initializer_data, arg, shape_analysis);
     }
 
     // Resolve original bindings before importing nodes that can append constants.
     SpineGraphImportResult result;
     result.program = std::move(program);
+    result.symbolic_dim_names = std::move(sym_to_onnx_param);
     for (auto * tensor : graph.GetGraphInputs()) {
         if (tensor != nullptr && !tensor->Name().empty() && initializer_names.count(tensor->Name()) == 0) {
             result.inputs.push_back(value_map.at(tensor->Name()));

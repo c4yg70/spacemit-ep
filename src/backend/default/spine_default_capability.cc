@@ -139,28 +139,93 @@ bool SupportsMatMulInteger(const framework::SpineNode & node, const framework::S
         if (type != dtype::kUInt8 && type != dtype::kInt8) {
             return false;
         }
-        const auto & zero = node.Input(slot + 2);
-        if (!zero.Exists()) {
-            max_product *= ::common::matmul_integer::Magnitude(type == dtype::kInt8, false, {});
-            continue;
+        const auto &     zero = node.Input(slot + 2);
+        std::string_view bytes;
+        if (zero.Exists()) {
+            if (zero.Type() != type || (zero.GetDeclaredType() && !onnxruntime::spacemit::HasKnownLogicalRank(zero))) {
+                return false;
+            }
+            const auto shape    = onnxruntime::spacemit::OnnxLogicalShape(zero);
+            const bool constant = graph.IsConstantInitializer(zero.Name());
+            // The DQ dispatch accepts runtime scalar and immutable per-column encodings.
+            if (shape.size() > 1 ||
+                (!shape.empty() && shape[0] != 1 && (slot == 0 || shape[0] != rhs[1] || !constant))) {
+                return false;
+            }
+            bytes = constant ? constant_bytes(zero.Name()) : std::string_view{};
+            if (!bytes.empty() && bytes.size() != static_cast<uint64_t>(shape.empty() ? 1 : shape.front())) {
+                return false;
+            }
         }
-        if (zero.Type() != type || (zero.GetDeclaredType() && !onnxruntime::spacemit::HasKnownLogicalRank(zero))) {
-            return false;
-        }
-        const auto shape    = onnxruntime::spacemit::OnnxLogicalShape(zero);
-        const bool constant = graph.IsConstantInitializer(zero.Name());
-        // The DQ dispatch accepts runtime scalar and immutable per-column encodings.
-        if (shape.size() > 1 || (!shape.empty() && shape[0] != 1 && (slot == 0 || shape[0] != rhs[1] || !constant))) {
-            return false;
-        }
-
-        const auto bytes = constant ? constant_bytes(zero.Name()) : std::string_view{};
-        if (!bytes.empty() && bytes.size() != static_cast<uint64_t>(shape.empty() ? 1 : shape.front())) {
-            return false;
-        }
-        max_product *= ::common::matmul_integer::Magnitude(type == dtype::kInt8, true, bytes);
+        max_product *= ::common::matmul_integer::Magnitude(type == dtype::kInt8, zero.Exists(), bytes);
     }
-    return ::common::matmul_integer::ExactInFloat(rhs[0], max_product);
+    if (::common::matmul_integer::ExactInFloat(rhs[0], max_product)) {
+        return true;
+    }
+    // Larger K exceeds FP32 exact integer fallback, so admit only the dynamic
+    // quantized pattern that MatmulIntegerLegalizePass::FuseScaledDot lowers to
+    // exact INT32 accumulation (DynamicQuantizeLinear -> MatMulInteger(const I8 W)
+    // -> Cast(f32) -> Mul(Mul(act_scale, const weight_scale))).
+    constexpr int64_t kMaxSafeInt32K = std::numeric_limits<int32_t>::max() / (255 * 128);
+    if (rhs[0] > kMaxSafeInt32K || node.Input(1).Type() != dtype::kInt8 ||
+        !graph.IsConstantInitializer(node.Input(1).Name()) || !node.Input(2).Exists()) {
+        return false;
+    }
+    if (node.Input(3).Exists()) {
+        const auto zero_bytes = constant_bytes(node.Input(3).Name());
+        if (zero_bytes.empty() || !std::all_of(zero_bytes.begin(), zero_bytes.end(), [](char c) { return c == 0; })) {
+            return false;
+        }
+    }
+    const auto & lhs_prod = node.Input(0).GetProducer();
+    const auto & zp_prod  = node.Input(2).GetProducer();
+    const auto * dql      = lhs_prod.GetNode();
+    if (!dql || dql != zp_prod.GetNode() || lhs_prod.GetIndex() != 0 || zp_prod.GetIndex() != 2 ||
+        dql->OpType() != "DynamicQuantizeLinear" ||
+        (!dql->OpDomain().empty() && dql->OpDomain() != framework::kOnnxDomainAlias) || dql->OutputCount() != 3 ||
+        !dql->Output(1).Exists() || dql->Output(1).Type() != dtype::kFloat32) {
+        return false;
+    }
+    auto * dot_out = node.Outputs()[0];
+    if (!dot_out || dot_out->IsGraphOutput() || dot_out->GetConsumers().size() != 1) {
+        return false;
+    }
+    const auto * cast = dot_out->GetConsumers()[0].GetNode();
+    if (!cast || cast->OpType() != "Cast" ||
+        (!cast->OpDomain().empty() && cast->OpDomain() != framework::kOnnxDomainAlias) || cast->InputCount() != 1 ||
+        cast->OutputCount() != 1 || !cast->Output(0).Exists() || cast->Output(0).Type() != dtype::kFloat32) {
+        return false;
+    }
+    auto * cast_out = cast->Outputs()[0];
+    if (!cast_out || cast_out->IsGraphOutput() || cast_out->GetConsumers().size() != 1) {
+        return false;
+    }
+    const auto other_mul_input = [&](const framework::SpineNode *   op,
+                                     const framework::SpineTensor * known) -> const framework::SpineTensor * {
+        if (!op || op->OpType() != "Mul" ||
+            (!op->OpDomain().empty() && op->OpDomain() != framework::kOnnxDomainAlias) || op->InputCount() != 2 ||
+            op->OutputCount() != 1 || !op->Output(0).Exists() || op->Output(0).Type() != dtype::kFloat32) {
+            return nullptr;
+        }
+        if (op->InputPtr(0) == known) {
+            return op->InputPtr(1);
+        }
+        if (op->InputPtr(1) == known) {
+            return op->InputPtr(0);
+        }
+        return nullptr;
+    };
+    const auto * scaled     = cast_out->GetConsumers()[0].GetNode();
+    const auto * multiplier = other_mul_input(scaled, cast_out);
+    if (!multiplier || !onnxruntime::spacemit::MatchesLogicalShape(scaled->Output(0), result)) {
+        return false;
+    }
+    const auto * w_scale = other_mul_input(multiplier->GetProducer().GetNode(), dql->OutputPtr(1));
+    if (!w_scale || w_scale->Type() != dtype::kFloat32 || !graph.IsConstantInitializer(w_scale->Name())) {
+        return false;
+    }
+    const auto scale_shape = onnxruntime::spacemit::OnnxLogicalShape(*w_scale);
+    return scale_shape.empty() || (scale_shape.size() == 1 && (scale_shape[0] == 1 || scale_shape[0] == rhs[1]));
 }
 }  // namespace
 
@@ -240,6 +305,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
                                                       "QuantizeLinear",
                                                       "DequantizeLinear",
                                                       "Cast",
+                                                      "Shape",
                                                       "Flatten",
                                                       "Reshape",
                                                       "Squeeze",
@@ -281,6 +347,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     if (binary && (attrs.count("axis") || attrs.count("broadcast") ||
                    (op != "PRelu" && node.SinceVersion() > 0 && node.SinceVersion() < 7))) {
         return false;
+    }
+    if (op == "Shape") {
+        return onnxruntime::spacemit::ResolveShape(node);
     }
     if (op == "ReduceMean" || op == "ReduceMax" || op == "ReduceSum") {
         return onnxruntime::spacemit::ResolveReduction(node, nullptr, &graph);
@@ -481,7 +550,12 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
                onnxruntime::spacemit::OnnxLogicalShape(node.Input(2)) == core::SpineDims{ columns };
     }
     if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Split" || op == "Slice") {
+        const bool shape_derived_reshape =
+            op == "Reshape" && onnxruntime::spacemit::ResolveShapeDerivedReshape(node, graph);
         for (size_t i = 1; i < node.InputCount(); ++i) {
+            if (shape_derived_reshape && i == 1) {
+                continue;
+            }
             if (node.InputPtr(i) && !graph.IsConstantInitializer(node.Input(i).Name())) {
                 return false;
             }
@@ -489,7 +563,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (op == "Split" || op == "Slice" || op == "Concat") {
         const auto width = core::DTypeBytes(node.Input(0).Type());
-        if (width != 1 && width != 2 && width != 4) {
+        if (width != 1 && width != 2 && width != 4 && width != 8) {
             return false;
         }
     }

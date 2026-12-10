@@ -17,6 +17,7 @@ struct QdqFusionOptions {
 struct FrontendPassOptions {
     bool infer_shapes{true};
     bool default_qdq_propagation{false};
+    bool fp32_attention_to_fp16{false};
     QdqFusionOptions qdq_fusion;
 };
 
@@ -27,7 +28,8 @@ void RunPassesFrontendStructure(::pir::Program * program,
                                 ::pir::QuantizationContext * constants = nullptr,
                                 std::vector<::pir::Value> * initializers = nullptr,
                                 const std::vector<::pir::Value> * graph_inputs = nullptr,
-                                const QdqFusionOptions & options = {});
+                                const QdqFusionOptions & options = {},
+                                bool fp32_attention_to_fp16 = false);
 
 // Shared semantic pipeline: optional shape inference, structural optimization,
 // optional shape inference, then the requested consumer-specific QDQ tail.

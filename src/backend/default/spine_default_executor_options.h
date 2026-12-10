@@ -5,6 +5,7 @@
 
 namespace spacemit::operator_impl {
 struct SpineDefaultExecutorOptions {
-    bool disable_float16_epilogue{ false };
+    bool    disable_float16_epilogue{ false };
+    int64_t dense_accuracy_level{ 0 };
 };
 }  // namespace spacemit::operator_impl

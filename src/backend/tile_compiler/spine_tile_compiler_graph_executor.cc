@@ -111,7 +111,8 @@ void SpineTileCompilerGraphExecutor::CompileProgram() {
     }
     session_->imported = cinn::tile_compiler::SpineGraphImporter::Import(*subgraph_, constants);
     cinn::tile_compiler::FrontendPassOptions frontend_options;
-    frontend_options.infer_shapes = false;
+    frontend_options.infer_shapes           = false;
+    frontend_options.fp32_attention_to_fp16 = (compile_options_.dense_accuracy_level == 1);
     cinn::tile_compiler::RunPassesFrontendCommon(session_->imported, frontend_options);
     for (size_t i = 0; i < session_->imported.inputs.size(); ++i) {
         const auto & name = session_->imported.input_names.at(i);

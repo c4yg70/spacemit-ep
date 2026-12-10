@@ -6,6 +6,7 @@
 #include "frontend/spacemit_node_capability.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/lstm.h"
+#include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
 #include "utils/node_helper.h"
@@ -117,6 +118,11 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         if (softcap_it != attrs.end() && softcap_it->second.f() != 0.0f) {
             return std::make_pair<bool, int64_t>(false, 0);
         }
+    }
+
+    if (node_type == "Shape") {
+        return ResolveShape(*node) ? std::make_pair<bool, int64_t>(true, std::move(score)) :
+                                     std::make_pair<bool, int64_t>(false, 0);
     }
 
     return std::make_pair<bool, int64_t>(true, std::move(score));
@@ -401,11 +407,12 @@ std::pair<bool, int64_t> SpineTensorNodeCapability::Supported(const ::spacemit::
         auto & op_name = node->Name();
         if (op_type == "Reshape" || op_type == "Squeeze" || op_type == "Unsqueeze" || op_type == "Split" ||
             op_type == "Slice" || op_type == "Tile" || op_type == "Expand") {
-            int  input_idx   = 0;
-            auto node_inputs = node->Inputs();
+            const bool shape_derived_reshape = op_type == "Reshape" && ResolveShapeDerivedReshape(*node, graph);
+            int        input_idx             = 0;
+            auto       node_inputs           = node->Inputs();
             for (auto input_def : node_inputs) {
                 auto input_name = input_def ? input_def->Name() : std::string();
-                if (input_idx != 0) {
+                if (input_idx != 0 && !(shape_derived_reshape && input_idx == 1)) {
                     supported = supported && (!input_def || graph.IsConstantInitializer(input_name));
                 }
                 ++input_idx;

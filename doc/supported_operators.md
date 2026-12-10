@@ -41,7 +41,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Ceil` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Celu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Clip` | FP16/FP32 同型同形，支持属性或同型标量输入形式的可选上下界。上下界可静态确定时支持逐张量 INT8 QDQ 融合。 | FP16/FP32 同型。支持算子版本 11 起的可选标量上下界（常量或运行时）。常量界限及满足编码约束的 有符号 INT8 QDQ 可融合。 |
-| `Concat` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型输入和输出。固定轴可为负，支持动态数据维度和空分段，其他轴匹配。 | FP16/FP32、INT8/UINT8、INT32 同型拼接。支持负轴。其余各轴尺寸须一致，端口需要时物化复制。符合条件的相同 INT8 编码可跨视图保留。 |
+| `Concat` | FP16/FP32、INT8/UINT8、INT32、INT64（形状路径）或 BOOL 同型输入和输出。固定轴可为负，支持动态数据维度和空分段，其他轴匹配。 | FP16/FP32、INT8/UINT8、INT32 同型拼接。支持负轴。其余各轴尺寸须一致，端口需要时物化复制。符合条件的相同 INT8 编码可跨视图保留。 |
 | `Constant` | — | — |
 | `Conv` | 1D/2D/3D 同型 FP16/FP32，`kernel_shape` 与不可变 OI[spatial] 权重一致，支持分组、动态空间尺寸和合规的 有符号 INT8 QDQ 融合。权重可由不可变参数的 DQ 产生。 | FP16/FP32，仅二维。ONNX 入口要求 `kernel_shape` 和不可变 OIHW 权重（允许全常量 DQ）。偏置可省。支持合法分组、步长、dilation 和 pad，具体算法依目标构件与 TCM 预算。符合条件的 有符号 INT8 QDQ 可融合。 |
 | `ConvInteger` | — | — |
@@ -60,7 +60,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Expand` | 不可变 INT64 `shape` 按尾轴广播，目标秩不超过输入秩。重复次数能在导入时确定的广播归一为 `pd_op.tile`，数据类型与 Tile 相同。 | — |
 | `Flatten` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。已知逻辑秩、轴在 `[-rank, rank]` 内，支持符号维度及标量输入 `axis=0`，输出为二维。 | FP16/FP32、INT8/UINT8、INT32 同型视图。输入需已知逻辑 rank，`axis` 可为负或等于 rank，按 ONNX 语义分别合并两段维度。 |
 | `Floor` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
-| `Gather` | FP16/FP32、INT8/UINT8 或 INT32 同型数据。静态正形状，INT32/INT64 initializer 索引可为逻辑标量或正尺寸张量，支持负索引，输出至少一维。 | FP16/FP32、INT8/UINT8、INT32 同型数据，静态正尺寸。常量 INT32/INT64 标量或张量索引，支持负轴与合法负索引，结果须为非标量。 |
+| `Gather` | FP16/FP32、INT8/UINT8、INT32 或 INT64（1D 形状路径）同型数据。静态正形状，INT32/INT64 initializer 索引可为逻辑标量或正尺寸张量，支持负索引，输出至少一维（INT64 形状路径允许标量索引）。 | FP16/FP32、INT8/UINT8、INT32 同型数据，静态正尺寸。常量 INT32/INT64 标量或张量索引，支持负轴与合法负索引，结果须为非标量。 |
 | `GatherND` | — | — |
 | `Gelu` | FP16/FP32 同型同形，支持 `approximate=none/tanh`，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持 `approximate=none/tanh`。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Gemm` | 同型 FP16/FP32 二维矩阵，B 恒定，`transA=0`、`alpha=beta=1`，可选 `transB` 和 N 元素列 bias。可融合满足常量权重与编码条件的 INT8 QDQ。 | FP16/FP32 二维矩阵，`alpha=beta=1`、`transA=0`，`transB` 可选。可省略 C，提供时为长度 N 的列偏置向量。常量 RHS 可预打包并参与符合条件的 有符号 INT8 QDQ 融合。 |
@@ -83,7 +83,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `LogSoftmax` | FP16/FP32 同型同形，已知秩，支持动态或空输入。opset 13+ 按单轴归约，较早版本从指定轴起展平后归约。 | FP16/FP32 同型。算子版本 13 起在单一 `axis` 上归约（默认 -1）。早期版本采用从 `axis` 起展平的语义（默认 1），源尺寸须为静态正值。 |
 | `LSTM` | v7+。单向 forward、layout=0、默认激活、FP32/FP16 同型输入与输出。W/R 为常量，支持可选 bias、初始隐藏和细胞状态及三个可选输出。序列与 batch 维度可动态变化。输入投影降为普通 MatMul，FP16 时以 FP16 MatMul 计算、循环权重 R 保持 FP16 并走 FP16 `spe_mv`，门更新与细胞状态保持 FP32。暂不支持 sequence_lens、peephole、clip 和耦合门。 | — |
 | `MatMul` | 同型 FP16/FP32，A 至少二维。常量 B 为二维，运行时 B 至少二维且批次维右对齐广播。可融合满足编码条件的 INT8 QDQ，运行时 B 的融合使用 FP32 实域和逐张量编码。 | FP16/FP32，矩阵操作数 rank≥2。常量 rank-2 RHS 可预打包，并可参与符合条件的 有符号 INT8 QDQ 融合。运行时 RHS 要求两输入和输出同 rank、各 batch 维逐一相等，浮点计算。 |
-| `MatMulInteger` | — | — |
+| `MatMulInteger` | opset 10+，A/B 为 INT8/UINT8（矩阵秩≥2，支持静态与动态维度及可选标量/逐通道零点），输出 INT32。独立算子须满足 FP32 精确累积范围；配合 `DynamicQuantizeLinear`、常量 INT8 权重及 `Cast(FP32)->Mul` 反量化缩放时可解除 FP32 精确范围限制，融合成精确 INT32 累积的 INT8 `matmul_mmt4d_constant`。 | — |
 | `MaxPool` | 1D/2D/3D、仅值输出、`storage_order=0`、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充，静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，仅四维二维窗口、单输出，`ceil_mode=0`、`storage_order=0`，不提供索引。窗口需匹配目标构件。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
 | `Mul` | FP16/FP32 同型，按尾轴进行多向广播。可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Neg` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
@@ -97,18 +97,18 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `ReduceMin` | — | — |
 | `ReduceSum` | 同型 FP16/FP32。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。可融合合规的 FP32 实域逐张量 INT8 QDQ。 | — |
 | `Relu` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。满足条件时可吸收到卷积等算子的激活后处理。 |
-| `Reshape` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。不可变形状向量，允许 `0` 复制维度、一个 `-1` 推导，以及 `allowzero`，支持动态数据维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型视图。shape 为不可变整数向量，必须解析为保持元素总数的形状，`0` 按 `allowzero` 解释。 |
+| `Reshape` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。支持不可变形状向量，或由 `Shape`/`Slice`/`Gather`/`Concat` 派生的形状表达式（由 `ShapeReshapeFoldPass` 折为规范形状属性），允许 `0` 复制维度、一个 `-1` 推导以及 `allowzero`，支持动态数据维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型视图。shape 为不可变整数向量，必须解析为保持元素总数的形状，`0` 按 `allowzero` 解释。 |
 | `Resize` | 同型 FP16/FP32 或 INT8。静态 1D/2D/3D，常量全秩 FP32 `scales`，只放大空间轴且倍率为 1–32 的整数。nearest/linear，asymmetric/half_pixel，nearest 仅 floor/round_prefer_floor。 | FP16/FP32 静态四维，执行时 NHWC。常量 FP32 scales 仅沿 H/W 按整数 1–32 放大，N/C 不变。`nearest`/`linear`、`asymmetric`/`half_pixel`。nearest 限 `floor`/`round_prefer_floor`。使用全秩 scales，要求 `antialias=exclude_outside=0`、比例策略为 `stretch`。 |
 | `RMSNormalization` | FP16/FP32，按 `axis` 归一化尾段，scale 可广播到输入形状且与 Y 同型。`stash_type=1`，单 Y 输出，可融合逐张量 INT8 QDQ。 | — |
 | `RotaryEmbedding` | opset 23+ 的三输入形式，FP16/FP32 同型、X 为静态正三维或四维，cos/sin 为正三维。支持分半或交错旋转及偶数宽度的部分前缀，三维 X 须指定 `num_heads`。 | 标准算子版本 23，限 X/cos/sin 三输入、FP16/FP32 同型静态 rank 3/4。缓存为 `[B,S,R/2]`，rank 3 需 `num_heads`，偶数 rotary 前缀可交错或分半旋转。无 position_ids。 |
 | `ScatterND` | — | — |
 | `Selu` | FP16/FP32 同型同形，保留 `alpha` 和 `gamma`，可融合符合条件的逐张量 INT8 QDQ。 | — |
-| `Shape` | — | — |
+| `Shape` | 已知秩输入，输出一维 INT64 形状向量（支持 `start`/`end` 切片属性与动态维度；可与 `Slice`/`Gather`/`Concat`/`Reshape` 组合折叠）。 | — |
 | `Sigmoid` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。匹配的私有 Sigmoid+Mul 可融合 Swish。 |
 | `SimplifiedLayerNormalization` | ORT 在标准域注册的实验算子。FP16/FP32，按 `axis` 归一化尾段，scale 广播到输入且与 Y 同型，`stash_type=1`。可选 FP32 逆 RMS，辅助输出不可观测时可融合逐张量 INT8 QDQ。 | — |
 | `Sin` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Sinh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
-| `Slice` | opset 10+，FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。INT32/INT64 边界和轴为不可变 initializer，支持负轴、正负非零步长、动态数据维度和空结果。 | 算子版本 10 起。FP16/FP32、INT8/UINT8、INT32 同型，静态正尺寸。starts/ends 及可选 axes/steps 为常量 INT32/INT64 向量，步长为正且结果非空。 |
+| `Slice` | opset 10+，FP16/FP32、INT8/UINT8、INT32、INT64（1D 形状路径）或 BOOL 同型。INT32/INT64 边界和轴为不可变 initializer，支持负轴、正负非零步长、动态数据维度和空结果。 | 算子版本 10 起。FP16/FP32、INT8/UINT8、INT32 同型，静态正尺寸。starts/ends 及可选 axes/steps 为常量 INT32/INT64 向量，步长为正且结果非空。 |
 | `Softmax` | FP16/FP32 同型同形，支持动态维度。opset 13+ 按单轴归约（默认 `axis=-1`），旧版从指定轴起展平后归约（默认 `axis=1`）。量化图保留显式 Q/DQ。 | FP16/FP32 同型，算子版本 13 起按单轴归约（默认 `axis=-1`）。静态正尺寸的旧版节点从指定轴起展平后归约（默认 `axis=1`）。 |
 | `Softplus` | FP16/FP32 同型同形，支持 ONNX 无属性形式，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Softsign` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |

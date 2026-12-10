@@ -93,6 +93,12 @@ class IR_API InferSymbolicShapeContext {
 
   const std::string GetNextSymName();
 
+  void AdvanceNextSymIdx(int64_t min_next_idx) {
+    if (min_next_idx > next_sym_idx_) {
+      next_sym_idx_ = min_next_idx;
+    }
+  }
+
   bool HasShapeOrDataForValue(Value val) const;
 
   const symbol::ShapeOrDataDimExprs& GetShapeOrDataForValue(Value val) const;
