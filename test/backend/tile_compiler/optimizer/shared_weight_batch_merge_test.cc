@@ -1,0 +1,454 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
+#include "paddle/pir/include/core/builtin_type.h"
+#include "paddle/pir/include/core/operation.h"
+#include "paddle/pir/include/pass/pass_manager.h"
+
+namespace spacemit::optimizer_test {
+namespace {
+
+std::vector<pir::Operation *> FindOps(const pir::Program & program, const std::string & name) {
+    std::vector<pir::Operation *> found;
+    for (auto & op : *program.block()) {
+        if (op.name() == name) {
+            found.push_back(&op);
+        }
+    }
+    return found;
+}
+
+struct BatchMergeIrFixture {
+    cinn::tile_compiler::SpineGraphImportResult imported;
+    pir::IrContext *                            ctx = pir::IrContext::Instance();
+
+    BatchMergeIrFixture() {
+        paddle::dialect::RegisterOperatorDialect();
+        imported.program = std::make_unique<pir::Program>(ctx);
+    }
+
+    pir::Type MakeType(const SpineDims & dims, bool fp16 = false) const {
+        return pir::MakeTensorType(
+            ctx, fp16 ? pir::Type(pir::Float16Type::get(ctx)) : pir::Type(pir::Float32Type::get(ctx)), dims);
+    }
+
+    pir::ArrayAttribute IntArray(const SpineDims & vals) const {
+        std::vector<pir::Attribute> items;
+        items.reserve(vals.size());
+        for (auto v : vals) {
+            items.push_back(pir::Int64Attribute::get(ctx, v));
+        }
+        return pir::ArrayAttribute::get(ctx, items);
+    }
+
+    pir::Value AddInput(const SpineDims & dims, bool fp16 = false) {
+        auto v = imported.program->block()->AddArg(MakeType(dims, fp16));
+        imported.inputs.push_back(v);
+        return v;
+    }
+
+    pir::Value AddWeight(const SpineDims & dims, float seed_val = 0.25f) {
+        int64_t count = 1;
+        for (auto d : dims) {
+            count *= d;
+        }
+        std::vector<float> vals(static_cast<size_t>(count));
+        for (int64_t i = 0; i < count; ++i) {
+            vals[static_cast<size_t>(i)] = seed_val + static_cast<float>(i % 7) * 0.01f;
+        }
+        return imported.quantization_context.RegisterF32(imported.program->block(), &imported.initializers, dims, vals);
+    }
+
+    pir::Operation * Append(const std::string &             name,
+                            const std::vector<pir::Value> & operands,
+                            const std::vector<pir::Type> &  result_types,
+                            const pir::AttributeMap &       attrs = {}) {
+        auto * op = pir::Operation::Create(operands, attrs, result_types, ctx->GetRegisteredOpInfo(name));
+        imported.program->block()->push_back(op);
+        return op;
+    }
+
+    pir::Value Conv2dNHWC(pir::Value x, pir::Value w, const SpineDims & out_dims, const SpineDims & pads = { 0, 0 }) {
+        pir::AttributeMap attrs{
+            { "strides", IntArray({ 1, 1 }) },
+            { "paddings", IntArray(pads) },
+            { "dilations", IntArray({ 1, 1 }) },
+            { "groups", pir::Int64Attribute::get(ctx, 1) },
+            { "data_format", pir::StrAttribute::get(ctx, "NHWC") },
+            { "padding_algorithm", pir::StrAttribute::get(ctx, "NOTSET") },
+        };
+        return Append("pd_op.conv2d", { x, w }, { MakeType(out_dims) }, attrs)->result(0);
+    }
+
+    void RunBatchMerge(pir::SharedWeightBatchMergeOptions opts = {}) {
+        pir::PassManager pm(ctx);
+        auto             pass = pir::CreateSharedWeightBatchMergePass(opts);
+        pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+        pass->SetNotOwned<pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
+        pass->SetNotOwned<std::vector<pir::Value>>(pir::kQuantizationInitializersAttr, &imported.initializers);
+        pm.AddPass(std::move(pass));
+        pm.Run(imported.program.get());
+    }
+
+    void RunConcatSlice() {
+        pir::PassManager pm(ctx);
+        auto             pass = pir::CreateConcatSliceEliminationPass();
+        pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+        pm.AddPass(std::move(pass));
+        pm.Run(imported.program.get());
+    }
+};
+
+}  // namespace
+
+TEST(OptimizerConcatSliceElimination, EliminatesInverseSplitConcatAndConcatSplit) {
+    // 1. Concat(Split(X, axis=0), axis=0) -> X (positive/negative axis, both "split" and "sections" attrs).
+    for (const auto & [axis, size_attr] : std::vector<std::pair<int64_t, const char *>>{
+             { 0,  "split"    },
+             { -4, "sections" }
+    }) {
+        BatchMergeIrFixture f;
+        auto                x = f.AddInput({ 2, 4, 8, 8 });
+        auto *              split =
+            f.Append("pd_op.split",
+                     {
+                         x
+        },
+                     { f.MakeType({ 1, 4, 8, 8 }), f.MakeType({ 1, 4, 8, 8 }) },
+                     { { "axis", pir::Int64Attribute::get(f.ctx, axis) }, { size_attr, f.IntArray({ 1, 1 }) } });
+        auto * concat      = f.Append("pd_op.concat",
+                                      {
+                                     split->result(0), split->result(1)
+        },
+                                      { f.MakeType({ 2, 4, 8, 8 }) }, { { "axis", pir::Int64Attribute::get(f.ctx, 0) } });
+        f.imported.outputs = { concat->result(0) };
+
+        f.RunConcatSlice();
+
+        EXPECT_TRUE(HasValidSsaOrder(*f.imported.program->block()));
+        EXPECT_EQ(f.imported.outputs[0], x);
+        EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.concat").empty());
+    }
+
+    // 2. Cascaded Split(Concat(Split(Concat(A, B)))) -> (A, B).
+    {
+        BatchMergeIrFixture f;
+        auto                a  = f.AddInput({ 1, 4, 8, 8 });
+        auto                b  = f.AddInput({ 1, 4, 8, 8 });
+        auto *              c1 = f.Append("pd_op.concat",
+                                          {
+                                 a, b
+        },
+                                          { f.MakeType({ 2, 4, 8, 8 }) }, { { "axis", pir::Int64Attribute::get(f.ctx, 0) } });
+        auto *              s1 = f.Append("pd_op.split",
+                                          {
+                                 c1->result(0)
+        },
+                                          { f.MakeType({ 1, 4, 8, 8 }), f.MakeType({ 1, 4, 8, 8 }) },
+                                          { { "axis", pir::Int64Attribute::get(f.ctx, 0) }, { "split", f.IntArray({ 1, 1 }) } });
+        auto *              c2 = f.Append("pd_op.concat",
+                                          {
+                                 s1->result(0), s1->result(1)
+        },
+                                          { f.MakeType({ 2, 4, 8, 8 }) }, { { "axis", pir::Int64Attribute::get(f.ctx, 0) } });
+        auto *              s2 = f.Append("pd_op.split",
+                                          {
+                                 c2->result(0)
+        },
+                                          { f.MakeType({ 1, 4, 8, 8 }), f.MakeType({ 1, 4, 8, 8 }) },
+                                          { { "axis", pir::Int64Attribute::get(f.ctx, 0) }, { "split", f.IntArray({ 1, 1 }) } });
+        f.imported.outputs     = { s2->result(0), s2->result(1) };
+
+        f.RunConcatSlice();
+
+        EXPECT_TRUE(HasValidSsaOrder(*f.imported.program->block()));
+        EXPECT_EQ(f.imported.outputs[0], a);
+        EXPECT_EQ(f.imported.outputs[1], b);
+        EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.split").empty());
+    }
+
+    // 3. Negative cases: reversed order or mismatched axis must not be rewritten.
+    for (const std::string kind : { "reversed_order", "mismatched_axis" }) {
+        SCOPED_TRACE(kind);
+        BatchMergeIrFixture           f;
+        auto                          x           = f.AddInput({ 2, 4, 8, 8 });
+        auto *                        split       = f.Append("pd_op.split",
+                                                             {
+                                    x
+        },
+                                                             { f.MakeType({ 1, 4, 8, 8 }), f.MakeType({ 1, 4, 8, 8 }) },
+                                                             { { "axis", pir::Int64Attribute::get(f.ctx, 0) }, { "split", f.IntArray({ 1, 1 }) } });
+        const std::vector<pir::Value> operands    = kind == "reversed_order" ?
+                                                        std::vector<pir::Value>{ split->result(1), split->result(0) } :
+                                                        std::vector<pir::Value>{ split->result(0), split->result(1) };
+        const int64_t                 concat_axis = kind == "mismatched_axis" ? 1 : 0;
+        const SpineDims out_shape = kind == "mismatched_axis" ? SpineDims{ 1, 8, 8, 8 } : SpineDims{ 2, 4, 8, 8 };
+        auto *          concat    = f.Append("pd_op.concat", operands,
+                                             {
+                                     f.MakeType(out_shape)
+        },
+                                             { { "axis", pir::Int64Attribute::get(f.ctx, concat_axis) } });
+        f.imported.outputs        = { concat->result(0) };
+
+        f.RunConcatSlice();
+
+        EXPECT_EQ(f.imported.outputs[0], concat->result(0));
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.concat").size(), 1u);
+    }
+}
+
+TEST(OptimizerSharedWeightBatchMerge, MergesSiamesePConvChainForBothDefaultAndTileCompiler) {
+    // Build a FasterNet-style Siamese dual branch via SpineGraphTestBuilder so
+    // both Default (FrontendOptimizer) and TileCompiler (FrontendCommon +
+    // TargetSpecialization) execute the real importer + full frontend pipeline.
+    auto make_siamese_graph = [](InitializerData * data) {
+        SpineGraphTestBuilder b("siamese_pconv");
+        b.AddInput("left", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+        b.AddInput("right", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+        b.AddInitializer("w1", { 32, 32, 3, 3 }, core::dtype::kFloat32);
+        b.AddInitializer("w_pconv", { 16, 16, 3, 3 }, core::dtype::kFloat32);
+        b.AddInitializer("w2", { 32, 32, 1, 1 }, core::dtype::kFloat32);
+        b.AddInitializer("split_c", { 2 }, core::dtype::kInt64);
+        data->emplace("w1", Bytes(std::vector<float>(32 * 32 * 9, 0.05f)));
+        data->emplace("w_pconv", Bytes(std::vector<float>(16 * 16 * 9, 0.05f)));
+        data->emplace("w2", Bytes(std::vector<float>(32 * 32, 0.05f)));
+        data->emplace("split_c", Bytes<int64_t>({ 16, 16 }));
+
+        auto add_branch = [&](const std::string & pfx, const std::string & in_name) {
+            b.AddTensor(pfx + "_c1", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_r1", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_s0", { 1, 8, 8, 16 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_s1", { 1, 8, 8, 16 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_pc", { 1, 8, 8, 16 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_cat", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+            b.AddTensor(pfx + "_c2", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+            b.AddOutput(pfx + "_out", { 1, 8, 8, 32 }, core::dtype::kFloat32);
+
+            auto & c1 = b.AddNode(pfx + "_conv1", "Conv", { in_name, "w1" }, { pfx + "_c1" });
+            c1.AddAttribute("strides", SpineDims{ 1, 1 });
+            c1.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            c1.AddAttribute("dilations", SpineDims{ 1, 1 });
+            c1.AddAttribute("group", 1);
+
+            b.AddNode(pfx + "_relu1", "Relu", { pfx + "_c1" }, { pfx + "_r1" });
+
+            auto & sp = b.AddNode(pfx + "_split", "Split", { pfx + "_r1", "split_c" }, { pfx + "_s0", pfx + "_s1" });
+            sp.AddAttribute("axis", 3);
+
+            auto & pc = b.AddNode(pfx + "_pconv", "Conv", { pfx + "_s0", "w_pconv" }, { pfx + "_pc" });
+            pc.AddAttribute("strides", SpineDims{ 1, 1 });
+            pc.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            pc.AddAttribute("dilations", SpineDims{ 1, 1 });
+            pc.AddAttribute("group", 1);
+
+            auto & cat = b.AddNode(pfx + "_concat", "Concat", { pfx + "_pc", pfx + "_s1" }, { pfx + "_cat" });
+            cat.AddAttribute("axis", 3);
+
+            auto & c2 = b.AddNode(pfx + "_conv2", "Conv", { pfx + "_cat", "w2" }, { pfx + "_c2" });
+            c2.AddAttribute("strides", SpineDims{ 1, 1 });
+            c2.AddAttribute("pads", SpineDims{ 0, 0, 0, 0 });
+            c2.AddAttribute("dilations", SpineDims{ 1, 1 });
+            c2.AddAttribute("group", 1);
+
+            b.AddNode(pfx + "_add", "Add", { pfx + "_c2", pfx + "_r1" }, { pfx + "_out" });
+        };
+
+        add_branch("l", "left");
+        add_branch("r", "right");
+        return b.Build();
+    };
+
+    // Default consumer path: shared frontend + Default target specialization.
+    {
+        InitializerData data;
+        OptimizedGraph  opt(make_siamese_graph(&data), data, /*default_consumer=*/true);
+        EXPECT_TRUE(HasValidSsaOrder(*opt.imported.program->block()));
+        size_t total_convs = 0;
+        for (auto & op : *opt.imported.program->block()) {
+            if (op.name().rfind("pd_op.conv2d", 0) == 0) {
+                ++total_convs;
+                EXPECT_EQ(pir::ValueDims(op.result(0))[0], 2);
+            }
+        }
+        EXPECT_EQ(total_convs, 3u);
+        ASSERT_EQ(opt.imported.outputs.size(), 2u);
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[0]), (SpineDims{ 1, 8, 8, 32 }));
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[1]), (SpineDims{ 1, 8, 8, 32 }));
+    }
+
+    // TileCompiler path: shared frontend + target specialization succeed cleanly.
+    {
+        InitializerData data;
+        OptimizedGraph  opt(make_siamese_graph(&data), data, /*default_consumer=*/false);
+        EXPECT_TRUE(HasValidSsaOrder(*opt.imported.program->block()));
+        size_t total_convs = 0;
+        for (auto & op : *opt.imported.program->block()) {
+            if (op.name().rfind("pd_op.conv2d", 0) == 0) {
+                ++total_convs;
+                EXPECT_EQ(pir::ValueDims(op.result(0))[0], 2);
+            }
+        }
+        EXPECT_EQ(total_convs, 3u);
+        ASSERT_EQ(opt.imported.outputs.size(), 2u);
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[0]), (SpineDims{ 1, 8, 8, 32 }));
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[1]), (SpineDims{ 1, 8, 8, 32 }));
+    }
+}
+
+TEST(OptimizerSharedWeightBatchMerge, PreservesSingleSideBranchEscapeWithSlice) {
+    BatchMergeIrFixture f;
+    auto                left  = f.AddInput({ 1, 8, 8, 32 });
+    auto                right = f.AddInput({ 1, 8, 8, 32 });
+    auto                w1    = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+    auto                w2    = f.AddWeight({ 32, 32, 3, 3 }, 0.2f);
+
+    auto l1            = f.Conv2dNHWC(left, w1, { 1, 8, 8, 32 }, { 1, 1 });
+    auto r1            = f.Conv2dNHWC(right, w1, { 1, 8, 8, 32 }, { 1, 1 });
+    // Left intermediate feeds an extra side head while both branches continue through w2.
+    auto left_side     = f.Append("pd_op.relu", { l1 }, { f.MakeType({ 1, 8, 8, 32 }) })->result(0);
+    auto l2            = f.Conv2dNHWC(l1, w2, { 1, 8, 8, 32 }, { 1, 1 });
+    auto r2            = f.Conv2dNHWC(r1, w2, { 1, 8, 8, 32 }, { 1, 1 });
+    f.imported.outputs = { left_side, l2, r2 };
+
+    f.RunBatchMerge();
+
+    EXPECT_TRUE(HasValidSsaOrder(*f.imported.program->block()));
+    const auto convs = FindOps(*f.imported.program, "pd_op.conv2d");
+    ASSERT_EQ(convs.size(), 2u) << "single-side escape must not stop downstream batch merging";
+    for (auto * conv : convs) {
+        EXPECT_EQ(pir::ValueDims(conv->result(0))[0], 2);
+    }
+    const auto slices = FindOps(*f.imported.program, "pd_op.slice");
+    ASSERT_EQ(slices.size(), 1u);
+    EXPECT_EQ(pir::IntArrayAttr(slices[0], "axes"), (SpineDims{ 0 }));
+    EXPECT_EQ(pir::IntArrayAttr(slices[0], "starts"), (SpineDims{ 0 }));
+    EXPECT_EQ(pir::IntArrayAttr(slices[0], "ends"), (SpineDims{ 1 }));
+    EXPECT_EQ(left_side.defining_op()->operand_source(0), slices[0]->result(0));
+}
+
+TEST(OptimizerSharedWeightBatchMerge, CancelsOuterSplitAndConcatThroughFrontendPipeline) {
+    BatchMergeIrFixture f;
+    auto                packed = f.AddInput({ 2, 8, 8, 32 });
+    auto                w1     = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+    auto                w2     = f.AddWeight({ 32, 32, 3, 3 }, 0.2f);
+    auto *              sp     = f.Append("pd_op.split",
+                                          {
+                             packed
+    },
+                                          { f.MakeType({ 1, 8, 8, 32 }), f.MakeType({ 1, 8, 8, 32 }) },
+                                          { { "axis", pir::Int64Attribute::get(f.ctx, 0) }, { "split", f.IntArray({ 1, 1 }) } });
+    auto                l1     = f.Conv2dNHWC(sp->result(0), w1, { 1, 8, 8, 32 }, { 1, 1 });
+    auto                r1     = f.Conv2dNHWC(sp->result(1), w1, { 1, 8, 8, 32 }, { 1, 1 });
+    auto                l2     = f.Conv2dNHWC(l1, w2, { 1, 8, 8, 32 }, { 1, 1 });
+    auto                r2     = f.Conv2dNHWC(r1, w2, { 1, 8, 8, 32 }, { 1, 1 });
+    auto                merged = f.Append("pd_op.concat",
+                                          {
+                               l2, r2
+    },
+                                          { f.MakeType({ 2, 8, 8, 32 }) }, { { "axis", pir::Int64Attribute::get(f.ctx, 0) } })
+                      ->result(0);
+    f.imported.outputs = { merged };
+
+    cinn::tile_compiler::RunPassesFrontendCommon(f.imported);
+
+    EXPECT_TRUE(HasValidSsaOrder(*f.imported.program->block()));
+    const auto convs = FindOps(*f.imported.program, "pd_op.conv2d");
+    ASSERT_EQ(convs.size(), 2u);
+    EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.concat").empty());
+    EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.split").empty());
+    EXPECT_EQ(convs[0]->operand_source(0), packed);
+}
+
+TEST(OptimizerSharedWeightBatchMerge, RejectsInvalidNonProfitableCyclicAndCseBranches) {
+    // 1. Different weights must not merge.
+    {
+        BatchMergeIrFixture f;
+        auto                left  = f.AddInput({ 1, 8, 8, 32 });
+        auto                right = f.AddInput({ 1, 8, 8, 32 });
+        auto                w1    = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+        auto                w2    = f.AddWeight({ 32, 32, 3, 3 }, 0.9f);
+        auto                l1    = f.Conv2dNHWC(left, w1, { 1, 8, 8, 32 }, { 1, 1 });
+        auto                r1    = f.Conv2dNHWC(right, w2, { 1, 8, 8, 32 }, { 1, 1 });
+        f.imported.outputs        = { l1, r1 };
+        f.RunBatchMerge();
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.conv2d").size(), 2u);
+    }
+
+    // 2. Cyclic cross-branch dependency (second conv depends on first conv) must be rejected.
+    {
+        BatchMergeIrFixture f;
+        auto                x  = f.AddInput({ 1, 8, 8, 32 });
+        auto                w  = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+        auto                c1 = f.Conv2dNHWC(x, w, { 1, 8, 8, 32 }, { 1, 1 });
+        auto                r  = f.Append("pd_op.relu", { c1 }, { f.MakeType({ 1, 8, 8, 32 }) })->result(0);
+        auto                c2 = f.Conv2dNHWC(r, w, { 1, 8, 8, 32 }, { 1, 1 });
+        f.imported.outputs     = { c2 };
+        f.RunBatchMerge();
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.conv2d").size(), 2u);
+    }
+
+    // 3. Identical inputs (CSE candidates, not dual branches) must not be concatenated.
+    {
+        BatchMergeIrFixture f;
+        auto                x  = f.AddInput({ 1, 8, 8, 32 });
+        auto                w  = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+        auto                c1 = f.Conv2dNHWC(x, w, { 1, 8, 8, 32 }, { 1, 1 });
+        auto                c2 = f.Conv2dNHWC(x, w, { 1, 8, 8, 32 }, { 1, 1 });
+        f.imported.outputs     = { c1, c2 };
+        f.RunBatchMerge();
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.conv2d").size(), 2u);
+        EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.concat").empty());
+    }
+
+    // 4. Tiny weights below boundary copy cost must be skipped by profitability guard.
+    {
+        BatchMergeIrFixture f;
+        auto                left  = f.AddInput({ 1, 32, 32, 8 });
+        auto                right = f.AddInput({ 1, 32, 32, 8 });
+        auto                w     = f.AddWeight({ 8, 8, 1, 1 }, 0.1f);  // 256 B << boundary
+        auto                l1    = f.Conv2dNHWC(left, w, { 1, 32, 32, 8 }, { 0, 0 });
+        auto                r1    = f.Conv2dNHWC(right, w, { 1, 32, 32, 8 }, { 0, 0 });
+        f.imported.outputs        = { l1, r1 };
+        f.RunBatchMerge();
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.conv2d").size(), 2u);
+    }
+
+    // 5. Batch-moving Transpose (perm[0] != 0) stops merging at the boundary.
+    {
+        BatchMergeIrFixture f;
+        auto                left  = f.AddInput({ 1, 8, 8, 32 });
+        auto                right = f.AddInput({ 1, 8, 8, 32 });
+        auto                w     = f.AddWeight({ 32, 32, 3, 3 }, 0.1f);
+        auto                l1    = f.Conv2dNHWC(left, w, { 1, 8, 8, 32 }, { 1, 1 });
+        auto                r1    = f.Conv2dNHWC(right, w, { 1, 8, 8, 32 }, { 1, 1 });
+        auto                lt    = f.Append("pd_op.transpose",
+                                             {
+                               l1
+        },
+                                             { f.MakeType({ 8, 1, 8, 32 }) }, { { "perm", f.IntArray({ 1, 0, 2, 3 }) } })
+                      ->result(0);
+        auto rt = f.Append("pd_op.transpose",
+                           {
+                               r1
+        },
+                           { f.MakeType({ 8, 1, 8, 32 }) }, { { "perm", f.IntArray({ 1, 0, 2, 3 }) } })
+                      ->result(0);
+        f.imported.outputs = { lt, rt };
+        f.RunBatchMerge();
+        EXPECT_TRUE(HasValidSsaOrder(*f.imported.program->block()));
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.conv2d").size(), 1u);
+        EXPECT_EQ(FindOps(*f.imported.program, "pd_op.transpose").size(), 2u);
+    }
+}
+
+}  // namespace spacemit::optimizer_test
