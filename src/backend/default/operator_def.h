@@ -14,6 +14,7 @@ std::unique_ptr<OperatorItem> CreateRmsNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateSimplifiedLayerNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateSkipSimplifiedLayerNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateInstanceNormItem(void *, IRHandleType);
+std::unique_ptr<OperatorItem> CreateBatchNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateGroupNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateLayerNormItem(void *, IRHandleType);
 std::unique_ptr<OperatorItem> CreateGatherItem(void *, IRHandleType);

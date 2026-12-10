@@ -917,7 +917,7 @@
   kernel: {func: dequantize_linear}
 - op: batch_norm
   args: (Tensor x, Tensor scale, Tensor bias, Tensor mean, Tensor variance, float epsilon=1e-5, float
-    momentum=0.9, bool is_test=true, bool use_global_stats=false)
+    momentum=0.9, bool is_test=true, bool use_global_stats=false, int64_t channel_axis=-1)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: BatchNormInferMeta}

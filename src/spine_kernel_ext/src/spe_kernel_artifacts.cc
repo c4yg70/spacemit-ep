@@ -2043,6 +2043,16 @@ SpeKernelNs SelectSpeSkipSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dt
     return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
 }
 
+SpeKernelNs SelectSpeBatchNormSpatialNs(SpeKernelTarget arch, int dtype) {
+    static constexpr std::array kArtifacts = {
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)),
+        Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16)),
+        Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32)),
+    };
+    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype);
+}
+
 SpeKernelNs SelectSpeInstanceNormSpatialNs(SpeKernelTarget arch, int dtype) {
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),

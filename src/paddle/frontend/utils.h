@@ -33,6 +33,101 @@ inline int64_t NormalizationChannelAxis(const ::spacemit::framework::SpineNode &
     return node.OpDomain() == "com.ms.internal.nhwc" ? node.Input(0).Dim().size() - 1 : 1;
 }
 
+inline int64_t BatchNormChannelAxis(const ::spacemit::framework::SpineNode & node) {
+    const int64_t rank  = static_cast<int64_t>(node.Input(0).Dim().size());
+    const auto &  attrs = node.Attributes();
+    if (auto it = attrs.find("channel_axis"); it != attrs.end()) {
+        int64_t axis = it->second.i();
+        if (axis < 0) axis += rank;
+        return axis;
+    }
+    if (rank == 1) return 0;
+    if (rank == 2) return 1;
+    if (auto it = attrs.find("data_format"); it != attrs.end()) {
+        const auto & f = it->second.s();
+        return f == "NHWC" || f == "NWC" || f == "NDHWC" ? rank - 1 : 1;
+    }
+    return node.OpDomain() == "com.ms.internal.nhwc" ? rank - 1 : 1;
+}
+
+inline bool SupportsBatchNormalization(const ::spacemit::framework::SpineNode & node) {
+    const auto floating = [](DLDataType t) {
+        return t == ::spacemit::core::dtype::kFloat32 || t == ::spacemit::core::dtype::kFloat16;
+    };
+    if (node.OpType() != "BatchNormalization" ||
+        (!node.OpDomain().empty() && node.OpDomain() != "ai.onnx" && node.OpDomain() != "com.ms.internal.nhwc") ||
+        (node.SinceVersion() > 0 && node.SinceVersion() < 7) || node.InputCount() != 5 || !node.OutputCount() ||
+        !node.OutputPtr(0) || !node.Output(0).Exists()) {
+        return false;
+    }
+    for (size_t i = 0; i < 5; ++i) {
+        if (!node.InputPtr(i) || !node.Input(i).Exists()) return false;
+    }
+    for (size_t i = 1; i < node.OutputCount(); ++i) {
+        if (node.OutputPtr(i) && !node.Output(i).Name().empty()) return false;
+    }
+    const auto &  dims = node.Input(0).Dim();
+    const int64_t rank = static_cast<int64_t>(dims.size());
+    if (rank < 1) return false;
+    const auto x_dtype     = node.Input(0).Type();
+    const auto y_dtype     = node.Output(0).Type();
+    const auto scale_dtype = node.Input(1).Type();
+    const auto bias_dtype  = node.Input(2).Type();
+    const auto mean_dtype  = node.Input(3).Type();
+    const auto var_dtype   = node.Input(4).Type();
+    if (!floating(x_dtype) || x_dtype != y_dtype || !floating(scale_dtype) || scale_dtype != bias_dtype ||
+        !floating(mean_dtype) || mean_dtype != var_dtype) {
+        return false;
+    }
+    if (node.SinceVersion() > 0 && node.SinceVersion() < 14 && (scale_dtype != x_dtype || mean_dtype != x_dtype)) {
+        return false;
+    }
+    const auto   output_dims  = node.Output(0).Dim();
+    const auto * output_shape = node.Output(0).GetShape();
+    if (output_shape && output_shape->dim_size() != rank) return false;
+    if (output_shape || !output_dims.empty()) {
+        if (output_dims.size() != dims.size()) return false;
+        for (size_t i = 0; i < dims.size(); ++i) {
+            if (dims[i] >= 0 && output_dims[i] >= 0 && dims[i] != output_dims[i]) return false;
+        }
+    }
+    for (const auto & [key, attr] : node.Attributes()) {
+        if (key == "epsilon") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f()) || attr.f() < 0.f) {
+                return false;
+            }
+        } else if (key == "momentum") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f())) return false;
+        } else if (key == "training_mode") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || attr.i() != 0) return false;
+        } else if (key == "spatial") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || attr.i() != 1) return false;
+        } else if (key == "channel_axis") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT) return false;
+        } else if (key == "data_format") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::STRING || rank < 3) return false;
+            const auto & f = attr.s();
+            if (f != "NCW" && f != "NCHW" && f != "NCDHW" && f != "NWC" && f != "NHWC" && f != "NDHWC") return false;
+        } else {
+            return false;
+        }
+    }
+    const int64_t channel = BatchNormChannelAxis(node);
+    const bool valid_axis = (rank == 1 && channel == 0) || (rank == 2 && channel == 1) ||
+                            (rank >= 3 && (channel == 1 || channel == rank - 1));
+    if (!valid_axis) return false;
+    int64_t expected_c = dims[channel];
+    for (size_t i = 1; i < 5; ++i) {
+        const auto & pdims = node.Input(i).Dim();
+        if (pdims.size() != 1) return false;
+        if (pdims[0] >= 0) {
+            if (expected_c >= 0 && pdims[0] != expected_c) return false;
+            expected_c = pdims[0];
+        }
+    }
+    return true;
+}
+
 inline bool SupportsExtendedNormalization(const ::spacemit::framework::SpineNode & node) {
     const auto floating = [](DLDataType t) {
         return t == ::spacemit::core::dtype::kFloat32 || t == ::spacemit::core::dtype::kFloat16;

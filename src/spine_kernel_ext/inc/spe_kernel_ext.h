@@ -708,6 +708,19 @@ void spe_reduce_max_nc(void *                         in,
 // disjoint from operands. Exact same-view X/Y alias is allowed; partial overlap
 // or output/affine alias is not. Empty S/C touches no buffers. No Q/DQ is owned.
 template <typename T>
+void spe_batch_norm_spatial(void *        x,
+                            int64_t       x_offset,
+                            int64_t       x_spatial_stride,
+                            int64_t       x_channel_stride,
+                            const float * alpha,
+                            const float * beta,
+                            void *        y,
+                            int64_t       y_offset,
+                            int64_t       y_spatial_stride,
+                            int64_t       y_channel_stride,
+                            int64_t       spatial,
+                            int64_t       channels);
+template <typename T>
 void spe_instance_norm_spatial(void *  x,
                                int64_t x_offset,
                                int64_t x_spatial_stride,
@@ -1427,6 +1440,19 @@ void spe_reduce_max_nc(void *                         in,
 // Nonempty calls require float-aligned SpatialNormWorkspaceElements(C) scratch,
 // disjoint from operands. Exact same-view X/Y alias is allowed; partial overlap
 // or output/affine alias is not. Empty S/C touches no buffers. No Q/DQ is owned.
+template <typename T>
+void spe_batch_norm_spatial(void *        x,
+                            int64_t       x_offset,
+                            int64_t       x_spatial_stride,
+                            int64_t       x_channel_stride,
+                            const float * alpha,
+                            const float * beta,
+                            void *        y,
+                            int64_t       y_offset,
+                            int64_t       y_spatial_stride,
+                            int64_t       y_channel_stride,
+                            int64_t       spatial,
+                            int64_t       channels);
 template <typename T>
 void spe_instance_norm_spatial(void *  x,
                                int64_t x_offset,

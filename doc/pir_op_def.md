@@ -95,7 +95,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.reduce_as` | `x, target` → `out` | 无 | 归约广播产生的维度，将结果形状匹配到 `target`。 |
 | `pd_op.sum` | `x` → `out` | `axis: IntArray = {}`\*, `dtype: DataType = DataType::UNDEFINED`, `keepdim: bool = false` | 沿 `axis` 求和，`dtype` 指定结果类型，可带 INT8 输入和输出编码。 |
 | `pd_op.variance` | `x` → `out` | `axis: int64_t[] = {}`, `keepdim: bool = false` | 沿 `axis` 求方差。 |
-| `pd_op.batch_norm` | `x, scale, bias, mean, variance` → `out` | `epsilon: float = 1e-5`, `momentum: float = 0.9`, `is_test: bool = true`, `use_global_stats: bool = false` | 使用给定均值、方差、缩放和偏置完成推理批归一化。 |
+| `pd_op.batch_norm` | `x, scale, bias, mean, variance` → `out` | `epsilon: float = 1e-5`, `momentum: float = 0.9`, `is_test: bool = true`, `use_global_stats: bool = false`, `channel_axis: int64_t = -1` | 沿 `channel_axis` 使用给定均值、方差、缩放和偏置完成推理批归一化。 |
 | `pd_op.group_norm` | `x, scale, bias, x_scale, x_zp, out_scale, out_zp` → `y` | `epsilon: float = 1e-5`, `groups: int64_t = 1`, `channel_axis: int64_t = -1`, `group_affine: int64_t = 0`, `round_normalized: int64_t = 1`, `stash_type: int64_t = 1`, `precision: str = "float"` | 按组归一化空间和通道，`group_affine` 选择按组或按通道的仿射参数。 |
 | `pd_op.instance_norm` | `x, scale, bias, x_scale, x_zp, out_scale, out_zp` → `y` | `epsilon: float = 1e-5`, `channel_axis: int64_t = -1`, `stash_type: int64_t = 1`, `precision: str = "float"` | 对每个实例的各通道分别归一化，再施加仿射参数。 |
 | `pd_op.layer_norm` | `x, scale, bias?, x_scale?, x_zp?, out_scale?, out_zp?` → `out` | `epsilon: double = 1e-5`, `axis: int64_t = -1`, `precision: str = "float"`, `stash_type: int = 1` | 归一化从 `axis` 起的轴后缀，乘 `scale` 并可加 `bias`。推理接口返回主结果。 |

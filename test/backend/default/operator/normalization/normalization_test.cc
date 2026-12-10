@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
 #include "spe_kernel_data_types.h"
 #include <gtest/gtest.h>
@@ -337,6 +338,192 @@ TEST(OperatorNormalizationOutputs, SimplifiedMixedScaleTypeAndSuffixStatistics) 
                                  initializers, 3, "simplified_layer_norm");
     ExpectTensorNear(actual.at("y"), core::dtype::kFloat32, shape, expected, 2e-6);
     ExpectTensorNear(actual.at("inverse"), core::dtype::kFloat32, stats, inverse, 2e-6);
+}
+
+TEST(OperatorBatchNorm, PreservesInferenceSemanticsAcrossDtypesAndLayouts) {
+    struct Case {
+        DType       x_dtype;
+        DType       param_dtype;
+        Dims        shape;
+        std::string domain;
+        int64_t     version;
+        int64_t     channel_axis;
+    };
+
+    const std::vector<Case> cases{
+        { core::dtype::kFloat32, core::dtype::kFloat32, { 2, 5, 7, 13 }, "com.ms.internal.nhwc", 11, 3 },
+        { core::dtype::kFloat16, core::dtype::kFloat16, { 2, 5, 7, 13 }, "com.ms.internal.nhwc", 17, 3 },
+        { core::dtype::kFloat32, core::dtype::kFloat32, { 2, 13, 5, 7 }, "",                     11, 1 },
+        { core::dtype::kFloat16, core::dtype::kFloat16, { 2, 13, 5, 7 }, "",                     17, 1 },
+        { core::dtype::kFloat16, core::dtype::kFloat32, { 1, 4, 3, 19 }, "com.ms.internal.nhwc", 15, 3 },
+        { core::dtype::kFloat32, core::dtype::kFloat32, { 5, 17 },       "",                     11, 1 },
+        { core::dtype::kFloat16, core::dtype::kFloat16, { 19 },          "",                     15, 0 },
+    };
+    constexpr float kEpsilon = 1e-4f;
+    for (const auto & tc : cases) {
+        const int64_t channels = tc.shape[tc.channel_axis];
+        const int64_t total    = core::ShapeSize(tc.shape);
+        int64_t       divisor  = 1;
+        for (size_t d = static_cast<size_t>(tc.channel_axis) + 1; d < tc.shape.size(); ++d) {
+            divisor *= tc.shape[d];
+        }
+        std::vector<double> x_vals(total), scale(channels), bias(channels), mean(channels), var(channels);
+        for (int64_t i = 0; i < total; ++i) {
+            x_vals[i] = (int((i * 19) % 73) - 36) / 16.;
+        }
+        for (int64_t c = 0; c < channels; ++c) {
+            scale[c] = 0.5 + (c % 7) * 0.25;
+            bias[c]  = (int(c % 9) - 4) * 0.125;
+            mean[c]  = (int(c % 11) - 5) * 0.25;
+            var[c]   = 0.05 + (c % 5) * 0.3;
+        }
+        const auto x_t    = MakeTensor(tc.x_dtype, tc.shape, x_vals);
+        const auto s_t    = MakeTensor(tc.param_dtype, { channels }, scale);
+        const auto b_t    = MakeTensor(tc.param_dtype, { channels }, bias);
+        const auto m_t    = MakeTensor(tc.param_dtype, { channels }, mean);
+        const auto v_t    = MakeTensor(tc.param_dtype, { channels }, var);
+        const auto x_real = Values(x_t);
+        const auto s_real = Values(s_t);
+        const auto b_real = Values(b_t);
+        const auto m_real = Values(m_t);
+        const auto v_real = Values(v_t);
+
+        std::vector<double> expected(total);
+        for (int64_t i = 0; i < total; ++i) {
+            const int64_t c = (i / divisor) % channels;
+            const double  y = (x_real[i] - m_real[c]) / std::sqrt(v_real[c] + kEpsilon) * s_real[c] + b_real[c];
+            expected[i]     = tc.x_dtype == core::dtype::kFloat16 ? double(float(_spe_fp16_(float(y)))) : y;
+        }
+
+        GraphBuilder builder("batch_norm");
+        TensorMap    initializers;
+        builder.AddInput("x", tc.shape, tc.x_dtype);
+        builder.AddOutput("y", tc.shape, tc.x_dtype);
+        AddInitializer(builder, initializers, "scale", tc.param_dtype, { channels }, scale);
+        AddInitializer(builder, initializers, "bias", tc.param_dtype, { channels }, bias);
+        AddInitializer(builder, initializers, "mean", tc.param_dtype, { channels }, mean);
+        AddInitializer(builder, initializers, "var", tc.param_dtype, { channels }, var);
+        auto & op     = builder.AddNode("bn", "BatchNormalization", { "x", "scale", "bias", "mean", "var" }, { "y" });
+        op.OpDomain() = tc.domain;
+        op.SetSinceVersion(tc.version);
+        op.AddAttribute("epsilon", kEpsilon);
+        op.AddAttribute("momentum", 0.9f);
+
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x", x_t }
+        },
+                                     initializers, 4, "batch_norm");
+        const bool half   = tc.x_dtype == core::dtype::kFloat16;
+        ExpectTensorNear(actual.at("y"), tc.x_dtype, tc.shape, expected, half ? 2e-3 : 1e-5, half ? 2e-3 : 1e-5);
+    }
+}
+
+TEST(OperatorBatchNorm, RuntimeParametersAndDynamicShapesRebindCleanly) {
+    GraphBuilder builder("batch_norm_dynamic");
+    builder.AddInput("x", { -1, -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddInput("scale", { -1 }, core::dtype::kFloat32);
+    builder.AddInput("bias", { -1 }, core::dtype::kFloat32);
+    builder.AddInput("mean", { -1 }, core::dtype::kFloat32);
+    builder.AddInput("var", { -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1, -1 }, core::dtype::kFloat32);
+    auto & op     = builder.AddNode("bn", "BatchNormalization", { "x", "scale", "bias", "mean", "var" }, { "y" });
+    op.OpDomain() = "com.ms.internal.nhwc";
+    op.SetSinceVersion(15);
+    op.AddAttribute("epsilon", 1e-5f);
+
+    const std::vector<Dims> shapes{
+        { 1, 3, 4, 8  },
+        { 1, 3, 4, 8  },
+        { 2, 5, 3, 12 },
+        { 1, 3, 4, 8  },
+    };
+    std::vector<TensorMap>           runs;
+    std::vector<std::vector<double>> expected_list;
+    for (size_t r = 0; r < shapes.size(); ++r) {
+        const auto &        shape    = shapes[r];
+        const int64_t       channels = shape.back();
+        const int64_t       total    = core::ShapeSize(shape);
+        std::vector<double> x(total), scale(channels), bias(channels), mean(channels), var(channels), expected(total);
+        for (int64_t i = 0; i < total; ++i) {
+            x[i] = (int((i * 11 + int(r) * 7) % 41) - 20) / 8.;
+        }
+        for (int64_t c = 0; c < channels; ++c) {
+            scale[c] = 0.5 + ((c + int(r)) % 5) * 0.25;
+            bias[c]  = (int((c + int(r)) % 7) - 3) * 0.1;
+            mean[c]  = (int((c + int(r)) % 9) - 4) * 0.2;
+            var[c]   = 0.1 + ((c + int(r)) % 4) * 0.25;
+        }
+        for (int64_t i = 0; i < total; ++i) {
+            const int64_t c = i % channels;
+            expected[i]     = (x[i] - mean[c]) / std::sqrt(var[c] + 1e-5) * scale[c] + bias[c];
+        }
+        runs.push_back({
+            { "x",     MakeTensor(core::dtype::kFloat32, shape,        x)     },
+            { "scale", MakeTensor(core::dtype::kFloat32, { channels }, scale) },
+            { "bias",  MakeTensor(core::dtype::kFloat32, { channels }, bias)  },
+            { "mean",  MakeTensor(core::dtype::kFloat32, { channels }, mean)  },
+            { "var",   MakeTensor(core::dtype::kFloat32, { channels }, var)   },
+        });
+        expected_list.push_back(std::move(expected));
+    }
+
+    const auto results = RunGraphSequence(builder.Build(), runs, {}, 4, "batch_norm");
+    ASSERT_EQ(results.size(), shapes.size());
+    for (size_t r = 0; r < shapes.size(); ++r) {
+        ExpectTensorNear(results[r].at("y"), core::dtype::kFloat32, shapes[r], expected_list[r], 1e-5, 1e-5);
+    }
+}
+
+TEST(OperatorBatchNorm, CapabilityAdmitsValidAndRejectsInvalidSchemas) {
+    const auto make_graph = [](DType x_dtype, DType param_dtype, const Dims & x_shape, int64_t param_c,
+                               const std::string & domain, int64_t version, bool extra_out,
+                               std::function<void(framework::SpineNode &)> configure) {
+        GraphBuilder builder("bn_cap");
+        builder.AddInput("x", x_shape, x_dtype);
+        builder.AddInput("s", { param_c }, param_dtype);
+        builder.AddInput("b", { param_c }, param_dtype);
+        builder.AddInput("m", { param_c }, param_dtype);
+        builder.AddInput("v", { param_c }, param_dtype);
+        builder.AddOutput("y", x_shape, x_dtype);
+        std::vector<std::string> outs{ "y" };
+        if (extra_out) {
+            builder.AddOutput("rm", { param_c }, param_dtype);
+            outs.push_back("rm");
+        }
+        auto & node     = builder.AddNode("bn", "BatchNormalization", { "x", "s", "b", "m", "v" }, outs);
+        node.OpDomain() = domain;
+        node.SetSinceVersion(version);
+        if (configure) {
+            configure(node);
+        }
+        return builder.Build();
+    };
+    const auto supported = [](const std::unique_ptr<framework::SpineGraph> & graph) {
+        return operator_impl::IsDefaultNodeSupported(*graph->GetSpineNodes().front(), *graph);
+    };
+
+    EXPECT_TRUE(supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8,
+                                     "com.ms.internal.nhwc", 11, false, nullptr)));
+    EXPECT_TRUE(
+        supported(make_graph(core::dtype::kFloat16, core::dtype::kFloat16, { 1, 8, 4, 4 }, 8, "", 17, false, nullptr)));
+    EXPECT_TRUE(supported(make_graph(core::dtype::kFloat16, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8,
+                                     "com.ms.internal.nhwc", 14, false, nullptr)));
+    EXPECT_FALSE(supported(make_graph(core::dtype::kFloat16, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8,
+                                      "com.ms.internal.nhwc", 9, false, nullptr)));
+    EXPECT_FALSE(
+        supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8, "com.ms.internal.nhwc",
+                             15, false, [](auto & n) { n.AddAttribute("training_mode", 1); })));
+    EXPECT_FALSE(supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8,
+                                      "com.ms.internal.nhwc", 15, true, nullptr)));
+    EXPECT_FALSE(
+        supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8, "com.ms.internal.nhwc", 7,
+                             false, [](auto & n) { n.AddAttribute("spatial", 0); })));
+    EXPECT_FALSE(
+        supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 8, "com.ms.internal.nhwc",
+                             15, false, [](auto & n) { n.AddAttribute("epsilon", -1e-5f); })));
+    EXPECT_FALSE(supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 6,
+                                      "com.ms.internal.nhwc", 15, false, nullptr)));
 }
 }  // namespace
 }  // namespace spacemit::test
