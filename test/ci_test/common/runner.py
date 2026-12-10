@@ -282,8 +282,8 @@ def _prepare(device, target, args, output, run):
 
 def _case_input(case, args, device, prepared):
     config = case["test_config"]
-    if config.get("input_shapes"):
-        raise ValueError("Prepare fixed-shape models and golden datasets for input_shapes configurations")
+    if config.get("input_shapes") and case["suite"] != "performance":
+        raise ValueError("input_shapes is only supported for ort_default performance cases; accuracy uses golden NPY shapes")
     if config["threads"] * config["executors"] > prepared["cores"]:
         raise ValueError("Requested EP threads/executors exceed the device's available cores")
     remote = args.remote_modelzoo_root if case["suite"] == "performance" else args.remote_test_data_root

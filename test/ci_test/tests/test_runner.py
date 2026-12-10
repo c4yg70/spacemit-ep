@@ -432,6 +432,53 @@ def test_performance_shape_override_reaches_native_input_generator():
     assert argv[argv.index("--data_shape") + 1] == "image:[1,3,640,640]"
 
 
+def test_input_shapes_allowed_only_for_ort_default_performance(tmp_path):
+    from types import SimpleNamespace
+    from common.runner import _case_input, _resolve_epc_inputs
+
+    model = tmp_path / "m.onnx"
+    model.write_bytes(b"onnx")
+    args = SimpleNamespace(
+        remote_modelzoo_root="/remote/mz",
+        remote_test_data_root="/remote/mz",
+        modelzoo_root=tmp_path,
+        test_data_root=None,
+    )
+    prepared = {"cores": 8, "uploaded": {}, "compiled_bundles": {}}
+    perf_case = {
+        "suite": "performance",
+        "model_path": "m.onnx",
+        "test_config": {
+            "threads": 4, "executors": 1,
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    assert _case_input(perf_case, args, None, prepared) == "/remote/mz/m.onnx"
+
+    acc_case = {
+        "suite": "accuracy",
+        "model_path": "m.onnx",
+        "test_config": {
+            "threads": 4, "executors": 1, "data_path": ".",
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    with pytest.raises(ValueError, match="ort_default performance"):
+        _case_input(acc_case, args, None, prepared)
+
+    epc_case = {
+        "suite": "performance",
+        "backend": "epc_tile",
+        "model_path": "m.onnx",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "executors": 1,
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    with pytest.raises(ValueError, match="fixed-shape"):
+        _resolve_epc_inputs(epc_case, args, None, prepared, tmp_path)
+
+
 def test_epc_command_and_metric_parsers():
     from common.runner import parse_epc_accuracy, parse_epc_performance
 
