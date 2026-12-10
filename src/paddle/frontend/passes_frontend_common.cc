@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "paddle/frontend/passes_frontend_common.h"
+#include "paddle/fluid_meta/pir/transforms/general/einsum_legalize_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/matmul_integer_legalize_pass.h"
 #include "paddle/frontend/passes_infer_shape.h"
 
 #include <vector>
@@ -62,6 +64,10 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
         }
         return pass;
     };
+
+    // Lower source contractions before composite matching and QDQ binding.
+    pm.AddPass(with_outputs(pir::CreateEinsumLegalizePass()));
+    pm.AddPass(with_outputs(pir::CreateMatmulIntegerLegalizePass(options.dynamic_matmul)));
 
     // Expose global reductions before composite matching and QDQ binding.
     pm.AddPass(with_outputs(pir::CreateAdjacentReductionFusionPass()));
@@ -157,7 +163,7 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
         auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
                            const ::pir::Operation * compute, const ::pir::Operation * q) {
             return default_consumer && constants &&
-                   ((!q && pir::IsQdqConvolution(compute)) ||
+                   ((!q && (pir::IsQdqConvolution(compute) || (compute && compute->name() == "pd_op.matmul"))) ||
                     pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
                     (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
                     pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||

@@ -50,7 +50,9 @@ inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const
         const auto kind   = item.OpType();
         if (kind == "pd_op.matmul_mmt4d_constant") {
             const auto trans_b = item.GetBoolAttribute("transB");
-            if (weight.size() != 2 || input.shape.back() != weight[trans_b ? 1 : 0]) {
+            if (weight.size() != 2 || input.shape.size() < 2 ||
+                input.shape[input.shape.size() - (item.GetBoolAttribute("transA") ? 2 : 1)] !=
+                    weight[trans_b ? 1 : 0]) {
                 SPINE_THROW_INVALID_ARGUMENT("algorithm activation contraction differs from immutable weight");
             }
         } else if (kind == "pd_op.conv2d_dw") {
@@ -96,6 +98,15 @@ inline bool SameAlgorithmConfig(const ConvKernelConfig & a, const ConvKernelConf
            (runtime_padding || a.paddings == b.paddings);
 }
 
+inline bool ValidDenseConvPad(const SpineTensorInfo & input,
+                              const SpineTensorInfo & pad,
+                              int64_t                 epilogue,
+                              int64_t                 aligned_elements) {
+    const bool scalar_dequant =
+        input.dtype == core::dtype::kInt8 && pad.shape.empty() && (epilogue & (1u << sk::spe_epilogue_type::DEQUANT));
+    return pad.dtype == input.dtype && pad.ElementCount() >= (scalar_dequant ? 1 : aligned_elements);
+}
+
 // Binds epilogue values prepared by module_init or by earlier forward ops.
 class AlgorithmEpilogue {
   public:
@@ -125,7 +136,7 @@ class AlgorithmEpilogue {
         for (size_t i = 1; i < inputs.size(); ++i) {
             if (item.HasInput(i)) {
                 const bool runtime_quant_param =
-                    runtime_dequant_parameters && (i == scale_.slot || i == cols_sum_.slot);
+                    runtime_dequant_parameters && (i == 5 || i == scale_.slot || i == cols_sum_.slot);
                 if (!item.IsConstantInput(i) && i != 2 && !(inplace_add && i == 9) && !runtime_quant_param) {
                     SPINE_THROW_INVALID_ARGUMENT("native algorithm parameter {} must be prepared", i);
                 }
@@ -159,6 +170,14 @@ class AlgorithmEpilogue {
         bias_     = field(2, half_bias_ ? 2 : 4, bias);
         scale_    = field(6, half_scale_ ? 2 : 4, ordinary_quant || half_scale_);
         cols_sum_ = field(7, sizeof(int32_t), ordinary_quant);
+    }
+
+    static void CheckRuntimeDequantLayouts(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) {
+        for (const size_t slot : { 5, 6, 7 }) {
+            if (slot < inputs.size() && item.HasInput(slot) && !item.IsConstantInput(slot)) {
+                SPINE_EXPECT(Layout(inputs[slot]).Compact(), "runtime dequant parameters must be compact");
+            }
+        }
     }
 
     float Scalar(const std::vector<DLTensor *> & inputs, size_t i, float fallback) const {

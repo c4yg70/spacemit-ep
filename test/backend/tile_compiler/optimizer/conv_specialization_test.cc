@@ -4,6 +4,96 @@
 #include "paddle/frontend/passes_infer_shape.h"
 
 namespace spacemit::optimizer_test {
+TEST(OptimizerConvSpecialization, ReusedQuantizerScaleFloorParticipatesInDequantFusion) {
+    using namespace core::dtype;
+    const SpineDims       shape{ 1, 1, 1, 1 };
+    SpineGraphTestBuilder builder("input_scale_floor");
+    builder.AddInput("x", shape, kFloat32);
+    builder.AddTensor("codes", shape, kInt8);
+    builder.AddTensor("xs", {}, kFloat32);
+    builder.AddTensor("xz", {}, kInt8);
+    builder.AddNode("encode", "DynamicQuantizeLinear", { "x" }, { "codes", "xs", "xz" })
+        .AddAttribute("dtype", int(ONNX_NAMESPACE::TensorProto_DataType_INT8));
+    builder.AddTensor("xr", shape, kFloat32);
+    builder.AddNode("decode_x", "DequantizeLinear", { "codes", "xs", "xz" }, { "xr" });
+    builder.AddInitializer("w", shape, kInt8);
+    builder.AddInitializer("ws", {}, kFloat32);
+    builder.AddTensor("wr", shape, kFloat32);
+    builder.AddNode("decode_w", "DequantizeLinear", { "w", "ws" }, { "wr" });
+    builder.AddOutput("y", shape, kFloat32);
+    builder.AddNode("conv", "Conv", { "xr", "wr" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    auto graph                                                          = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(
+        *graph, {
+                    { "w",  Bytes<int8_t>({ 1 })  },
+                    { "ws", Bytes<float>({ 2.f }) }
+    });
+    pir::Value live_scale;
+    for (auto & op : *imported.program->block()) {
+        if (op.name() == "pd_op.dynamic_quantize_linear") {
+            op.set_attribute("min_scale", pir::FloatAttribute::get(op.ir_context(), std::numeric_limits<float>::max()));
+            live_scale = op.result(1);
+        }
+    }
+    ASSERT_TRUE(live_scale);
+    cinn::tile_compiler::FrontendPassOptions options;
+    options.qdq_fusion.default_consumer = true;
+    cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+    auto * scale_output = imported.outputs.front().defining_op();
+    ASSERT_NE(scale_output, nullptr);
+    ASSERT_EQ(scale_output->name(), "pd_op.multiply");
+    EXPECT_EQ(scale_output->operand_source(1), live_scale);
+    // Combining FLT_MAX with the weight scale of 2 produces infinity even for a zero dot.
+    auto * conv = scale_output->operand_source(0).defining_op();
+    ASSERT_NE(conv, nullptr);
+    ASSERT_EQ(conv->name(), "pd_op.conv2d");
+    EXPECT_TRUE(pir::ValueDtype(conv->operand_source(0)).isa<pir::Int8Type>());
+}
+
+TEST(OptimizerConvSpecialization, DynamicConv2dUsesTheFramesScalarZeroPointForPadding) {
+    for (const bool expose_f32 : { false, true }) {
+        SCOPED_TRACE(expose_f32);
+        SpineGraphTestBuilder builder("dynamic_conv2d_padding");
+        builder.AddInput("x", { 1, 2, 2, 3 }, core::dtype::kFloat32);
+        builder.AddInitializer("w", { 2, 3, 3, 3 }, core::dtype::kInt8);
+        builder.AddInitializer("scale", {}, core::dtype::kFloat32);
+        builder.AddTensor("weight", { 2, 3, 3, 3 }, core::dtype::kFloat32);
+        builder.AddNode("decode", "DequantizeLinear", { "w", "scale" }, { "weight" });
+        builder.AddTensor("real", { 1, 2, 2, 2 }, core::dtype::kFloat32);
+        auto & conv     = builder.AddNode("conv", "Conv", { "x", "weight" }, { "real" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+        builder.AddOutput("y", { 1, 2, 2, 2 }, core::dtype::kFloat16);
+        builder.AddNode("round", "Cast", { "real" }, { "y" })
+            .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+        if (expose_f32) {
+            builder.MarkOutput("real");
+        }
+        OptimizedGraph optimized(builder.Build(),
+                                 {
+                                     { "w", Bytes(std::vector<int8_t>(54, 1)) },
+                                     { "scale", Bytes<float>({ .25f }) }
+        },
+                                 true);
+
+        const auto quantizers = optimized.Forward("pd_op.dynamic_quantize_linear");
+        ASSERT_EQ(quantizers.size(), 1u);
+        auto algorithms = optimized.Forward("pd_op.conv2d_im2col_mmt4d");
+        if (algorithms.empty()) {
+            algorithms = optimized.Forward("pd_op.conv2d_direct");
+        }
+        ASSERT_EQ(algorithms.size(), 1u);
+        auto * algorithm = algorithms.front();
+        EXPECT_EQ(pir::ValueDtype(algorithm->result(0)).isa<pir::Float32Type>(), expose_f32);
+        EXPECT_EQ(pir::ValueDtype(algorithm->result(0)).isa<pir::Float16Type>(), !expose_f32);
+        const auto casts = optimized.Forward("pd_op.cast");
+        EXPECT_EQ(casts.size(), expose_f32 ? 1u : 0u);
+        EXPECT_EQ(algorithm->operand_source(0), quantizers.front()->result(0));
+        EXPECT_EQ(algorithm->operand_source(5), quantizers.front()->result(2));
+        EXPECT_TRUE(pir::ValueDims(algorithm->operand_source(5)).empty());
+    }
+}
+
 TEST(OptimizerConvSpecialization, Conv1dGroupedWeightsBecomeOnePrerunPack) {
     SpineGraphTestBuilder builder("optimizer_grouped_conv1d");
     builder.AddInput("x", { 1, 9, 6 }, core::dtype::kFloat32);

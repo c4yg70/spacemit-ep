@@ -94,7 +94,8 @@ class StridedIm2col {
              int64_t                  first,
              int64_t                  rows,
              void *                   destination,
-             void *                   pad) const {
+             void *                   pad,
+             bool                     scalar_pad) const {
         const auto rank   = config.kernel.size();
         const auto bytes  = input.element_bytes;
         const auto k      = Product(config.kernel) * group_channels;
@@ -148,8 +149,13 @@ class StridedIm2col {
                         offset += point * input.strides[axis + 1];
                     }
                 }
-                spe_memcpy(result + (row * k + tap * group_channels) * bytes,
-                           inside ? static_cast<const uint8_t *>(source) + offset : pad, group_channels * bytes);
+                auto * dst = result + (row * k + tap * group_channels) * bytes;
+                if (!inside && scalar_pad) {
+                    std::memset(dst, *static_cast<const uint8_t *>(pad), group_channels);
+                } else {
+                    spe_memcpy(dst, inside ? static_cast<const uint8_t *>(source) + offset : pad,
+                               group_channels * bytes);
+                }
             }
         }
     }

@@ -11,13 +11,14 @@ namespace sk = mlir::speir::spekernel;
 
 class DynamicQuantizeDispatch final : public ComputeDispatch {
   public:
-    DynamicQuantizeDispatch(const OperatorItem &,
+    DynamicQuantizeDispatch(const OperatorItem &                 item,
                             const std::vector<SpineTensorInfo> & inputs,
                             const std::vector<SpineTensorInfo> & outputs,
                             const NativeKernelOptions &          options) :
         input_dtype_(inputs.at(0).dtype),
         dtype_(outputs.at(0).dtype),
-        arch_(options.arch) {
+        arch_(options.arch),
+        min_scale_(item.GetFloatAttribute("min_scale", 0.f)) {
         SPINE_EXPECT(dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8,
                      "DynamicQuantizeLinear requires U8 or I8 output");
         minmax_   = sk::get_spe_reduce_function(arch_, detail::FloatingType(input_dtype_),
@@ -110,7 +111,15 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                 low  = std::min(low, value.low);
                 high = std::max(high, value.high);
             }
-            const float scale = low == high ? 1.f : (high - low) / 255.f;
+            float scale = low == high ? 1.f : (high - low) / 255.f;
+            if (min_scale_ > 0.f) {
+                // An implicit dense encoding must keep a finite reciprocal even
+                // for subnormal activations. Preserve ordinary FP32 rounding.
+                if (valid && !std::isfinite(scale)) {
+                    scale = static_cast<float>((static_cast<double>(high) - low) / 255.0);
+                }
+                scale = std::max(scale, min_scale_);
+            }
             valid &= std::isfinite(scale) && scale > 0 && std::isfinite(1.f / scale);
             slot(0).valid = valid;
             if (valid) {
@@ -160,6 +169,7 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
 
     DLDataType                  input_dtype_, dtype_;
     uint64_t                    arch_;
+    float                       min_scale_;
     TensorLayout                input_;
     std::array<TensorLayout, 3> output_;
     int64_t                     workers_{ 1 };

@@ -11,6 +11,10 @@
 
 namespace common::conv_transpose {
 
+// This signed zero point bounds both the tap correction and the centered
+// overlap sum for every zero point a dynamic quantizer can produce.
+constexpr int kWorstCaseInputZeroPoint = std::numeric_limits<int8_t>::min();
+
 // Match ColScale's F32 multiply, then divide (not a double intermediate).
 inline bool QuantizedScaleSafe(const std::vector<double> & xs, const std::vector<double> & ws,
                                const std::vector<double> & ys) {

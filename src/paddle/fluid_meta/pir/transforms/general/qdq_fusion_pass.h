@@ -35,7 +35,15 @@ bool EvaluateBias(::pir::Value bias,
 
 bool IsQdqConvolution(const ::pir::Operation * op);
 
+// A private FP32-to-FP16 cast can be the DEQUANT kernel's final store.
+Operation * DenseRealOutput(Operation * compute, const std::vector<Value> * outputs);
+float MaxDynamicActivationScale(const Operation * quantizer);
+
 bool HasPackedMatmulWeight(::pir::Value weight, ::pir::Value zero_point, const QuantizationContext & constants);
+
+// Bound the centered s32 dot separately from the FP32 DEQUANT multiplier.
+bool MatmulInt32AccumulationSafe(Value weight, bool transposed, const QuantizationContext & constants);
+bool DynamicDenseScaleSafe(double weight_scale, float max_activation_scale);
 
 // Consumer-scoped Conv contract: signed integer payloads, fixed encodings,
 // per-tensor activation/output and scalar or symmetric channel weight encoding.

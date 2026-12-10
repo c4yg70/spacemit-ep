@@ -47,6 +47,33 @@ TEST(OptimizerPassOptions, DynamicMatmulCanBeEnabledWithoutDefaultConsumer) {
     }
 }
 
+TEST(OptimizerPassOptions, BindingAnExistingDynamicEncodingDoesNotAuthorizeQuantizingFloatInput) {
+    SpineGraphTestBuilder builder("matrix_weight_decode");
+    builder.AddInput("x", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("codes", { 2, 2 }, core::dtype::kInt8);
+    builder.AddInitializer("scale", {}, core::dtype::kFloat32);
+    builder.AddInitializer("zero", {}, core::dtype::kInt8);
+    builder.AddTensor("weight", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "codes", "scale", "zero" }, { "weight" });
+    builder.AddOutput("y", { 2, 2 }, core::dtype::kFloat32);
+    builder.AddNode("dot", "MatMul", { "x", "weight" }, { "y" });
+    const InitializerData data{
+        { "codes", Bytes<int8_t>({ 1, 2, 3, 4 }) },
+        { "scale", Bytes<float>({ .25f })        },
+        { "zero",  Bytes<int8_t>({ 0 })          }
+    };
+    auto                                     graph    = builder.Build();
+    auto                                     imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+    cinn::tile_compiler::FrontendPassOptions options;
+    options.qdq_fusion.dynamic_matmul = true;
+    cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+    auto * dot = imported.outputs.front().defining_op();
+    ASSERT_NE(dot, nullptr);
+    ASSERT_EQ(dot->name(), "pd_op.matmul");
+    EXPECT_EQ(dot->operand_source(0), imported.inputs.front());
+    EXPECT_EQ(dot->operand_source(1).defining_op()->name(), "pd_op.dequantize_linear");
+}
+
 TEST(OptimizerPassOptions, FusionSwitchControlsSharedAndDefaultBinders) {
     for (const bool shared : { false, true }) {
         SpineGraphTestBuilder builder("frontend_qdq_fusion_options");

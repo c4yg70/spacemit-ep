@@ -243,7 +243,10 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
             (quantized_ && config_.perm_inner)) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
-        epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb);
+        const bool dequant = quantized_ &&
+                             (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
+                             (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
+        epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb, dequant);
         bytes_         = core::DTypeBytes(inputs[0].dtype);
         matrix_kernel_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
                                                    config_.kb, config_.perm_inner, epilogue_.flags);
@@ -295,6 +298,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
             }
         }
+        epilogue_.CheckRuntimeDequantLayouts(item, inputs);
         config_ = next_config;
         TensorBytes(inputs[0]);
         TensorBytes(output);
@@ -326,9 +330,8 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         m_        = Multiply(output.shape[0], output_m_);
         nc_       = CeilDivide(n_, config_.nb);
         kc_       = CeilDivide(k_, config_.kb);
-        if (inputs[5].dtype != inputs[0].dtype ||
-            TensorBytes(inputs[5]) < size_t(Multiply(Multiply(kc_, config_.kb), bytes_))) {
-            SPINE_THROW_INVALID_ARGUMENT("packed dense requires an explicit aligned-K padding row");
+        if (!detail::ValidDenseConvPad(inputs[0], inputs[5], epilogue_.flags, Multiply(kc_, config_.kb))) {
+            SPINE_THROW_INVALID_ARGUMENT("Conv MMT4D pad requires an aligned K row or an INT8 DEQUANT scalar");
         }
         core::SpineDims expected{ nc_, kc_, config_.perm_inner ? config_.kb : config_.nb,
                                   config_.perm_inner ? config_.nb : config_.kb };
@@ -550,7 +553,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                     row, count, destination, detail::BufferData(inputs[5]));
         } else {
             physical_im2col_.Run(source, input_layout_, out_spatial_, config_, icg_, row, count, destination,
-                                 detail::BufferData(inputs[5]));
+                                 detail::BufferData(inputs[5]), quantized_ && specs_[5].shape.empty());
         }
     }
 

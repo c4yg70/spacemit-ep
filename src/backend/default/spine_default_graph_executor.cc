@@ -17,6 +17,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/frontend/frontend_optimize.h"
 #include "paddle/frontend/spine_graph_importer.h"
+#include "paddle/frontend/yolo_decode.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -456,7 +457,7 @@ void SpineDefaultGraphExecutor::CompileProgram() {
         SPINE_EXPECT(!attrs.count("activation") && !attrs.count("fused_activation"),
                      "Default source graph must leave activation fusion to the PIR frontend at {} ({})", node->Name(),
                      kind);
-        SPINE_EXPECT(kind == "Gelu" ||
+        SPINE_EXPECT(kind == "Gelu" || onnxruntime::spacemit::IsYoloDecodeSource(*node) ||
                          ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul" ||
                            kind == "DynamicQuantizeLSTM") &&
                           node->OpDomain() == framework::kMSDomain) ||

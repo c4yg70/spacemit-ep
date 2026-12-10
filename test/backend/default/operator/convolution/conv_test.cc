@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
 #include "spert.hpp"
+#include "spine_arch_info.h"
 
 #include <gtest/gtest.h>
 
@@ -9,6 +10,276 @@ namespace spacemit::test {
 namespace {
 constexpr double kInputScale = 1.0 / 8, kOutputScale = 1.0 / 8;
 constexpr int    kInputZeroPoint = 3, kOutputZeroPoint = -9;
+
+TEST(OperatorDynamicConv, PreservesRealOutputWhenAViewFeedsAnExplicitQuantizer) {
+    using namespace core::dtype;
+    GraphBuilder builder("rounding_boundary");
+    TensorMap    initializers;
+    const Dims   shape{ 1, 1, 4, 1 }, view_shape{ 1, 4, 1, 1 }, joined_shape{ 1, 5, 1, 1 };
+    builder.AddInput("x", shape, kFloat32);
+    AddInitializer(builder, initializers, "prefix", kFloat32, { 1, 1, 1, 1 }, { 1 });
+    AddInitializer(builder, initializers, "codes", kInt8, { 1, 1, 1, 1 }, { 2 });
+    AddInitializer(builder, initializers, "ws", kFloat32, {}, { .5 });
+    AddInitializer(builder, initializers, "ys", kFloat32, {}, { .25 });
+    AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+    builder.AddTensor("weight", { 1, 1, 1, 1 }, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "codes", "ws", "zero" }, { "weight" });
+    builder.AddOutput("real", shape, kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "weight" }, { "real" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    builder.AddTensor("view", view_shape, kFloat32);
+    builder.AddNode("permute", "Transpose", { "real" }, { "view" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+    builder.AddTensor("joined", joined_shape, kFloat32);
+    builder.AddNode("join", "Concat", { "prefix", "view" }, { "joined" }).AddAttribute("axis", 1);
+    builder.AddOutput("q", joined_shape, kInt8);
+    builder.AddNode("round", "QuantizeLinear", { "joined", "ys", "zero" }, { "q" });
+    const TensorMap frame{
+        { "x", MakeTensor(kFloat32, shape, { 0, .25, 1.75, 255 }) }
+    };
+    const auto result = RunGraph(builder.Build(), frame, initializers, 2, "conv_nd_mmt4d");
+    ExpectTensorNear(result.at("real"), kFloat32, shape, { 0, .25, 1.75, 255 }, 0);
+    ExpectTensorNear(result.at("q"), kInt8, joined_shape, { 4, 0, 1, 7, 127 }, 0);
+}
+
+TEST(OperatorDynamicConv, ReusesOnlyTheMatchingSignedActivationEncoding) {
+    using namespace core::dtype;
+    for (const bool shared_encoding : { false, true }) {
+        SCOPED_TRACE(shared_encoding);
+        GraphBuilder builder("live_conv_encoding");
+        TensorMap    initializers;
+        const Dims   shape{ 1, 1, 4, 1 };
+        builder.AddInput("x", shape, kFloat32);
+        builder.AddOutput("codes", shape, kInt8);
+        builder.AddTensor("xs", {}, kFloat32);
+        builder.AddTensor("xz", {}, kInt8);
+        builder.AddNode("encode", "DynamicQuantizeLinear", { "x" }, { "codes", "xs", "xz" })
+            .AddAttribute("dtype", int(ONNX_NAMESPACE::TensorProto_DataType_INT8));
+        if (!shared_encoding) {
+            builder.AddInput("alternate_scale", {}, kFloat32);
+        }
+        builder.AddTensor("real", shape, kFloat32);
+        builder.AddNode("decode_x", "DequantizeLinear", { "codes", shared_encoding ? "xs" : "alternate_scale", "xz" },
+                        { "real" });
+        AddInitializer(builder, initializers, "w", kInt8, { 1, 1, 1, 1 }, { 2 });
+        AddInitializer(builder, initializers, "ws", kFloat32, {}, { .5 });
+        AddInitializer(builder, initializers, "wz", kInt8, {}, { 0 });
+        builder.AddTensor("weight", { 1, 1, 1, 1 }, kFloat32);
+        builder.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "weight" });
+        builder.AddOutput("y", shape, kFloat32);
+        builder.AddNode("conv", "Conv", { "real", "weight" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
+        TensorMap frame{
+            { "x", MakeTensor(kFloat32, shape, { 0, .25, 1.75, 255 }) }
+        };
+        if (!shared_encoding) {
+            frame.emplace("alternate_scale", MakeTensor(kFloat32, {}, { .5 }));
+        }
+        const auto result =
+            RunGraph(builder.Build(), frame, initializers, 2, shared_encoding ? "conv_nd_mmt4d_int8" : "conv_nd_mmt4d");
+        ExpectTensorNear(result.at("codes"), kInt8, shape, { -128, -128, -126, 127 }, 0);
+        const auto expected =
+            shared_encoding ? std::vector<double>{ 0, 0, 2, 255 } : std::vector<double>{ 0, 0, 1, 127.5 };
+        ExpectTensorNear(result.at("y"), kFloat32, shape, expected, 0);
+    }
+}
+
+TEST(OperatorDynamicConv, UsesEachFramesActivationEncodingForWeightsBiasAndPadding) {
+    using namespace core::dtype;
+    GraphBuilder builder("dynamic_conv");
+    TensorMap    initializers;
+    const Dims   x_shape{ 1, 2, 2, 1 }, y_shape{ 1, 2, 2, 2 }, w_shape{ 2, 1, 3, 3 };
+    builder.AddInput("x", x_shape, kFloat32);
+    builder.AddOutput("y", y_shape, kFloat32);
+    std::vector<double> weights(18, 1);
+    std::fill(weights.begin() + 9, weights.end(), -1);
+    weights[13] = 3;
+    AddInitializer(builder, initializers, "w", kInt8, w_shape, weights);
+    AddInitializer(builder, initializers, "scales", kFloat32, { 2 }, { .25, .5 });
+    AddInitializer(builder, initializers, "zeros", kInt8, { 2 }, { 0, 0 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 2 }, { .5, -1 });
+    builder.AddTensor("weight", w_shape, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "w", "scales", "zeros" }, { "weight" }).AddAttribute("axis", 0);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "weight", "bias" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("kernel_shape", Dims{ 3, 3 });
+    conv.AddAttribute("pads", Dims{ 1, 1, 1, 1 });
+    auto            graph = builder.Build();
+    const TensorMap first{
+        { "x", MakeTensor(kFloat32, x_shape, { 0, .25, 1.75, 255 }) }
+    };
+    const TensorMap second{
+        { "x", MakeTensor(kFloat32, x_shape, { -64, -.125, 1.125, 63.5 }) }
+    };
+
+    const auto dynamic = RunGraphSequence(std::move(graph), { first, second }, initializers, 3, "conv_nd_mmt4d_int8");
+    // Reconstructed activations are [0,0,2,255] and [-64,0,1,63.5].
+    // Their signed zero points (-128 and 0) must also fill every spatial padding tap.
+    ExpectTensorNear(dynamic[0].at("y"), kFloat32, y_shape,
+                     { 64.75, -129.5, 64.75, -129.5, 64.75, -125.5, 64.75, 380.5 }, 0);
+    ExpectTensorNear(dynamic[1].at("y"), kFloat32, y_shape, { .625, -129.25, .625, -1.25, .625, .75, .625, 125.75 }, 0);
+}
+
+TEST(OperatorDynamicConv, DequantizesDilatedWindowsInTheDeclaredRealType) {
+    using namespace core::dtype;
+    const auto backend = spert::backend_info(spert::default_backend());
+    const bool k3      = SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA100 && backend.vlen == 128;
+    for (size_t rank : { 1u, 2u, 3u }) {
+        for (const auto dtype : { kFloat16, kFloat32 }) {
+            SCOPED_TRACE(::testing::Message() << "rank=" << rank << " dtype=" << core::DTypeName(dtype));
+            GraphBuilder builder("dynamic_conv_dilated");
+            TensorMap    initializers;
+            Dims         x(rank + 2, 1), w(rank + 2, 1), y(rank + 2, 1);
+            x[rank] = y[rank] = 4;
+            x.back() = w[1] = w.back() = 3;
+            builder.AddInput("x", x, dtype);
+            AddInitializer(builder, initializers, "w", kInt8, w, { 0, 0, 0, 0, 0, 0, 2, 1, -1 });
+            AddInitializer(builder, initializers, "scale", dtype, {}, { .5 });
+            AddInitializer(builder, initializers, "bias", dtype, { 1 }, { .25 });
+            builder.AddTensor("weight", w, dtype);
+            builder.AddNode("decode", "DequantizeLinear", { "w", "scale" }, { "weight" }).SetSinceVersion(19);
+            builder.AddOutput("y", y, dtype);
+            auto & conv     = builder.AddNode("conv", "Conv", { "x", "weight", "bias" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            Dims dilations(rank, 1), pads(2 * rank, 0);
+            dilations.back() = pads[rank - 1] = pads.back() = 3;
+            conv.AddAttribute("dilations", dilations);
+            conv.AddAttribute("pads", pads);
+            const TensorMap first{
+                { "x", MakeTensor(dtype, x, { 0, 0, 0, .25, .25, .25, 1.75, 1.75, 1.75, 255, 255, 255 }) }
+            };
+            const TensorMap second{
+                { "x",
+                 MakeTensor(dtype, x, { -64, -64, -64, -.125, -.125, -.125, 1.125, 1.125, 1.125, 63.5, 63.5, 63.5 }) }
+            };
+            const bool direct = k3 && rank == 1 && dtype == kFloat32 && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
+            const auto frames = RunGraphSequence(builder.Build(), { first, second }, initializers, 3,
+                                                 direct ? "conv1d_direct_int8" : "conv_nd_mmt4d_int8");
+            // Only the third input channel contributes. Its centered values reconstruct
+            // as [0, 0, 2, 255] and [-64, 0, 1, 63.5], with real zero at both boundaries.
+            ExpectTensorNear(frames[0].at("y"), dtype, y, { -127.25, .25, 1.25, 127.75 }, 0);
+            ExpectTensorNear(frames[1].at("y"), dtype, y, { -63.5, .25, .75, -32 }, 0);
+        }
+    }
+}
+
+TEST(OperatorDynamicConv, RoundsToHalfAfterApplyingTheDeferredScaleAndBias) {
+    using namespace core::dtype;
+    GraphBuilder builder("split_dequant_to_half");
+    TensorMap    initializers;
+    const Dims   shape{ 1, 1, 3, 1 }, weight{ 1, 1, 1, 1 };
+    builder.AddInput("x", shape, kFloat32);
+    AddInitializer(builder, initializers, "w", kInt8, weight, { 1 });
+    AddInitializer(builder, initializers, "scale", kFloat32, {}, { std::ldexp(1.f, -30) });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 1 }, { .25 });
+    builder.AddTensor("weight", weight, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "w", "scale" }, { "weight" });
+    builder.AddTensor("real", shape, kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "weight", "bias" }, { "real" }).OpDomain() =
+        framework::kMSInternalNHWCDomain;
+    builder.AddOutput("y", shape, kFloat16);
+    builder.AddNode("round", "Cast", { "real" }, { "y" })
+        .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+    const double step   = std::ldexp(1., 22);
+    const auto   result = RunGraph(builder.Build(),
+                                   {
+                                     { "x", MakeTensor(kFloat32, shape, { 0, step, 255 * step }) }
+    },
+                                   initializers, 2, "conv_nd_mmt4d_int8");
+    // Casting the inner dot times 2^-30 to half would zero the second element before scaling by 2^22.
+    ExpectTensorNear(result.at("y"), kFloat16, shape, { .25, .25 + 1. / 256, .25 + 255. / 256 }, 0);
+}
+
+TEST(OperatorConvolutionQdq, PreservesSubnormalResultsWithFixedInputScales) {
+    using namespace core::dtype;
+    const Dims  shape{ 1, 1, 1, 1 };
+    const float xs = std::ldexp(1.f, -125), ws = std::ldexp(1.f, -30);
+    for (const bool transpose : { false, true }) {
+        SCOPED_TRACE(transpose);
+        GraphBuilder builder("fixed_subnormal_scale");
+        TensorMap    initializers;
+        builder.AddInput("x", shape, kInt8);
+        AddInitializer(builder, initializers, "w", kInt8, shape, { 127 });
+        AddInitializer(builder, initializers, "xs", kFloat32, {}, { xs });
+        AddInitializer(builder, initializers, "ws", kFloat32, {}, { ws });
+        AddInitializer(builder, initializers, "zero", kInt8, {}, { 0 });
+        builder.AddTensor("xr", shape, kFloat32);
+        builder.AddTensor("wr", shape, kFloat32);
+        builder.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "zero" }, { "xr" });
+        builder.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "zero" }, { "wr" });
+        builder.AddOutput("y", shape, kFloat32);
+        auto & conv     = builder.AddNode("conv", transpose ? "ConvTranspose" : "Conv", { "xr", "wr" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        const auto result =
+            RunGraph(builder.Build(),
+                     {
+                         { "x", MakeTensor(kInt8, shape, { 127 }) }
+        },
+                     initializers, 2, transpose ? "conv_transpose_nd_mmt4d_int8" : "conv_nd_mmt4d_int8");
+        // Combining the scales first returns zero. The centered dot times both scales rounds to 252 FP32 denorm_min.
+        ExpectTensorNear(result.at("y"), kFloat32, shape, { 252 * std::numeric_limits<float>::denorm_min() }, 0, 0);
+    }
+}
+
+TEST(OperatorDynamicConv, AppliesSmallWeightScaleBeforeTheRuntimeScaleAndBias) {
+    using namespace core::dtype;
+    GraphBuilder builder("small_weight_scale");
+    TensorMap    initializers;
+    builder.AddInput("x", { 1, 1, 3, 1 }, kFloat32);
+    builder.AddOutput("y", { 1, 1, 3, 2 }, kFloat32);
+    AddInitializer(builder, initializers, "w", kInt8, { 2, 1, 1, 1 }, { 2, 127 });
+    const float small_weight_scale = std::ldexp(1.f, -30);
+    AddInitializer(builder, initializers, "scales", kFloat32, { 2 }, { .5, small_weight_scale });
+    AddInitializer(builder, initializers, "zeros", kInt8, { 2 }, { 0, 0 });
+    AddInitializer(builder, initializers, "bias", kFloat32, { 2 }, { .25, 0 });
+    builder.AddTensor("weight", { 2, 1, 1, 1 }, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "w", "scales", "zeros" }, { "weight" }).AddAttribute("axis", 0);
+    builder.AddNode("conv", "Conv", { "x", "weight", "bias" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    auto            graph                                                          = builder.Build();
+    const float     tiny                                                           = std::ldexp(1.f, -125);
+    const TensorMap first{
+        { "x", MakeTensor(kFloat32, { 1, 1, 3, 1 }, { 0, tiny, 255 * tiny }) }
+    };
+    const TensorMap second{
+        { "x", MakeTensor(kFloat32, { 1, 1, 3, 1 }, { -64, -.125, 63.5 }) }
+    };
+    const auto  outputs = RunGraphSequence(std::move(graph), { first, second }, initializers, 2, "conv_nd_mmt4d_int8");
+    // tiny * small_weight_scale rounds to zero. The centered dot products
+    // 127 and 255*127 still produce nonzero representable FP32 results.
+    const float projected = 127 * small_weight_scale;
+    ExpectTensorNear(outputs[0].at("y"), kFloat32, { 1, 1, 3, 2 },
+                     { .25, 0, .25, projected * tiny, .25, (255 * projected) * tiny }, 0);
+    ExpectTensorNear(outputs[1].at("y"), kFloat32, { 1, 1, 3, 2 },
+                     { -63.75, -64 * projected, .25, 0, 63.75, 63.5 * projected }, 0);
+}
+
+TEST(OperatorDynamicConv, HandlesExtremeFiniteActivationRangesOnTwoWorkers) {
+    using namespace core::dtype;
+    GraphBuilder builder("finite_activation_ranges");
+    TensorMap    initializers;
+    const Dims   shape{ 1, 1, 3, 2 };
+    builder.AddInput("x", shape, kFloat32);
+    builder.AddOutput("y", shape, kFloat32);
+    AddInitializer(builder, initializers, "w", kInt8, { 2, 2, 1, 1 }, { 1, 0, 1, -1 });
+    AddInitializer(builder, initializers, "scales", kFloat32, { 2 }, { .25, 200 });
+    AddInitializer(builder, initializers, "zeros", kInt8, { 2 }, { 0, 0 });
+    builder.AddTensor("weight", { 2, 2, 1, 1 }, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "w", "scales", "zeros" }, { "weight" }).AddAttribute("axis", 0);
+    builder.AddNode("conv", "Conv", { "x", "weight" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    auto            graph                                                  = builder.Build();
+    const float     max                                                    = std::numeric_limits<float>::max();
+    const float     step = std::nextafter(1.f / max, std::numeric_limits<float>::infinity());
+    const TensorMap tiny{
+        { "x", MakeTensor(kFloat32, shape, { 0, 0, step, step, 3 * step, 3 * step }) }
+    };
+    const TensorMap wide{
+        { "x", MakeTensor(kFloat32, shape, { -max, -max, 0, 0, max, max }) }
+    };
+
+    const auto outputs = RunGraphSequence(std::move(graph), { tiny, wide }, initializers, 2, "conv_nd_mmt4d_int8");
+    // The tiny frame still distinguishes adjacent codes despite the FP32 reciprocal bound.
+    ExpectTensorNear(outputs[0].at("y"), kFloat32, shape, { 0, 0, .25f * step, 0, .75f * step, 0 }, 0);
+    // In the wide frame the range overflows FP32, but both the first channel
+    // and the second channel's exact cancellation are representable.
+    ExpectTensorNear(outputs[1].at("y"), kFloat32, shape, { -.25f * max, 0, 0, 0, .25f * max, 0 }, 0, .005);
+}
 
 struct ConvProfile {
     int64_t                batch, input_channels, output_channels, groups;

@@ -14,6 +14,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/common/conv_transpose_geometry.h"
 #include "paddle/common/ddim.h"
+#include "paddle/common/einsum_shape.h"
 #include "paddle/common/pad_geometry.h"
 #include "paddle/common/slice_geometry.h"
 #include "paddle/common/tile_geometry.h"
@@ -197,6 +198,37 @@ bool IsBinary(const std::string & n) {
 bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeContext * ctx) {
     const std::string & name = op->name();
 
+    if (name == "pd_op.einsum") {
+        const auto equation = op->attribute<::pir::StrAttribute>("equation");
+        if (!equation || !op->num_operands() || op->num_results() != 1) return false;
+        std::vector<std::vector<DimExpr>> shapes;
+        for (auto input : op->operands_source()) {
+            if (!input) return false;
+            shapes.push_back(GetShape(ctx, input));
+        }
+        auto dims = ::common::EinsumOutputShape(equation.AsString(), shapes,
+            [ctx](const DimExpr & a, const DimExpr & b) {
+                ctx->AddBroadcastableCstr(a, b);
+                return symbol::DimExprBuilder().Broadcast(a, b);
+            },
+            [ctx](const DimExpr & a, const DimExpr & b) {
+                ctx->AddEqualCstr(a, b);
+                return b.isa<int64_t>() ? b : a;
+            });
+        if (!dims) return PreserveDeclaredShape(op, ctx);
+        const auto declared = op->result(0).type().dyn_cast<::pir::DenseTensorType>();
+        if (declared && dims->size() == static_cast<size_t>(declared.dims().size())) {
+            for (size_t i = 0; i < dims->size(); ++i) {
+                if (declared.dims()[i] >= 0) {
+                    ctx->AddEqualCstr((*dims)[i], C(declared.dims()[i]));
+                    (*dims)[i] = C(declared.dims()[i]);
+                }
+            }
+        }
+        SetShape(ctx, op->result(0), *dims);
+        return true;
+    }
+
     if (IsExtendedNormalization(name)) {
         std::vector<::pir::Type> types;
         for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
@@ -363,7 +395,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
-    if (name == "pd_op.matmul") {
+    if (name == "pd_op.matmul" || name == "pd_op.matmul_integer") {
         const auto trans_a = op->attribute<::pir::BoolAttribute>("transA");
         const auto trans_b = op->attribute<::pir::BoolAttribute>("transB");
         SetShape(ctx, op->result(0), phi::MatMulOutputDims(

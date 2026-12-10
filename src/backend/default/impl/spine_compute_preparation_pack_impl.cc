@@ -188,8 +188,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     void SelectKernel(uint64_t arch) {
         if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
-            auto pack =
-                sk::get_spe_pack_function_v2(trans_ ? arch : 0, detail::PackTileLayout(dtype_, nb_, kb_, perm_));
+            auto pack = sk::get_spe_pack_function_v2(arch, detail::PackTileLayout(dtype_, nb_, kb_, perm_));
             SPINE_EXPECT(pack, "Default matmul weight pack kernel unavailable");
             function_ = [this, pack](void * input, void * output) {
                 const uint64_t pad         = 0;

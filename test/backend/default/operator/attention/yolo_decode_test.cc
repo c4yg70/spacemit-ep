@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
 #include <gtest/gtest.h>
 
@@ -15,6 +16,37 @@ float RoundDecode(double value, DType dtype) {
 }
 
 class OperatorYoloDecode : public ::testing::TestWithParam<DecodeCase> {};
+
+TEST(OperatorYoloDecodeImport, UsesFunctionProjectionOffsetsAndCenterDivisor) {
+    using namespace core::dtype;
+    GraphBuilder builder("custom_yolo_decode");
+    TensorMap    initializers;
+    builder.AddInput("raw", { 1, 9, 2 }, kFloat16);
+    AddInitializer(builder, initializers, "projection", kFloat32, { 2 }, { 1, 3 });
+    builder.AddInput("left", { 1, 2, 2 }, kFloat32);
+    builder.AddInput("right", { 1, 2, 2 }, kFloat32);
+    builder.AddInput("scale", { 1, 2 }, kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, kFloat16);
+    auto & node = builder.AddNode("decode", "YoloDecode", { "raw", "projection", "left", "right", "scale" }, { "y" });
+    node.OpDomain() = "spacemit_functions";
+    node.SetSinceVersion(1);
+    node.AddAttribute("num_class", 1);
+    node.AddAttribute("reg_max", 2);
+
+    // Equal bin logits project to (1 + 3) / 2 on all four sides.
+    std::vector<double> raw(18, 0.);
+    raw.back() = std::log(3.);
+    TensorMap inputs{
+        { "raw",   MakeTensor(kFloat16, { 1, 9, 2 }, raw)              },
+        { "left",  MakeTensor(kFloat32, { 1, 2, 2 }, { 2, 4, 7, 9 })   },
+        { "right", MakeTensor(kFloat32, { 1, 2, 2 }, { 5, 9, 11, 15 }) },
+        { "scale", MakeTensor(kFloat32, { 1, 2 },    { .5, 2 })        },
+    };
+    auto graph = builder.Build();
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+    const auto outputs = RunGraph(std::move(graph), inputs, initializers, 2, "yolo_decode");
+    ExpectTensorNear(outputs.at("y"), kFloat16, { 1, 5, 2 }, { 1.75, 13, 4.5, 24, 3.5, 18, 4, 20, .5, .75 }, .001);
+}
 
 TEST_P(OperatorYoloDecode, FusedDflMatchesReferenceWithLiveBroadcastOperands) {
     const auto    test = GetParam();

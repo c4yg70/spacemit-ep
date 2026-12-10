@@ -25,7 +25,9 @@
 #include <vector>
 
 #include "paddle/common/ddim.h"
+#include "paddle/common/einsum_shape.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
+#include "paddle/phi_meta/core/dim_utils.h"
 #include "paddle/phi_meta/core/meta_tensor.h"
 #include "paddle/phi_meta/core/tensor_meta.h"
 #include "paddle/phi_meta/infermeta/infermeta.h"
@@ -201,6 +203,28 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
     auto   make_single = [&](const phi::MetaTensor & m) -> std::vector<::pir::Type> {
         return { MakeType(m, ctx) };
     };
+
+    if (name == "pd_op.einsum") {
+        const auto eq = attrs.find("equation");
+        if (inputs.empty() || eq == attrs.end() || !eq->second.isa<::pir::StrAttribute>()) return {};
+        ::pir::Type dtype;
+        std::vector<std::vector<int64_t>> shapes;
+        for (auto input : inputs) {
+            if (!input) return {};
+            const auto type = input.type().dyn_cast<::pir::DenseTensorType>();
+            if (!type || (dtype && type.dtype() != dtype)) return {};
+            dtype = type.dtype();
+            shapes.push_back(::common::vectorize(type.dims()));
+        }
+        const auto dims = ::common::EinsumOutputShape(eq->second.dyn_cast<::pir::StrAttribute>().AsString(), shapes,
+            [](int64_t a, int64_t b) { return phi::BroadcastDims({a}, {b}).front(); },
+            [](int64_t a, int64_t b) {
+                if (a >= 0 && b >= 0 && a != b) throw std::invalid_argument("Einsum diagonal extents must agree");
+                return a < 0 ? b : a;
+            });
+        if (!dims || dims->size() > ::common::DDim::kMaxRank) return {};
+        return {::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(*dims))};
+    }
 
     if (name == "pd_op.assign_value") {
         if (!inputs.empty()) throw std::invalid_argument("pd_op.assign_value takes no operands");
@@ -457,14 +481,14 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
-    if (name == "pd_op.matmul" && inputs.size() >= 2) {
+    if ((name == "pd_op.matmul" || name == "pd_op.matmul_integer") && inputs.size() >= 2) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor y = MakeMeta(inputs[1]);
         phi::MetaTensor out;
         // InferMeta and InferSymbolicShape share the canonical transpose flags;
         // RHS logical N is its free axis, not always the trailing physical dim.
         phi::MatMulInferMeta(x, y, BoolAttr(attrs, "transA", false), BoolAttr(attrs, "transB", false), &out);
-        out.set_dtype(PirToPhiDtype(MatmulResultDtype(inputs, attrs)));
+        out.set_dtype(name == "pd_op.matmul_integer" ? ::phi::DataType::INT32 : PirToPhiDtype(MatmulResultDtype(inputs, attrs)));
         return make_single(out);
     }
 

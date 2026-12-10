@@ -14,6 +14,30 @@
 namespace onnxruntime::spacemit {
 namespace {
 
+TEST(GraphPartitioningTest, ConvInfersOmittedKernelShapeFromDequantizedWeights) {
+    using namespace ::spacemit::core::dtype;
+    SpineGraphTestBuilder builder("conv_implicit_kernel");
+    auto &                x = builder.AddInput("x", { 1, 1, 1, 4 }, kFloat32);
+    builder.AddInitializer("codes", { 1, 1, 1, 2 }, kInt8);
+    builder.AddInitializer("scale", {}, kFloat32);
+    builder.AddTensor("weight", { 1, 1, 1, 2 }, kFloat32);
+    builder.AddNode("decode", "DequantizeLinear", { "codes", "scale" }, { "weight" });
+    auto & y = builder.AddOutput("y", { 1, 1, 1, 3 }, kFloat32);
+    for (auto * tensor : { &x, &y }) {
+        ONNX_NAMESPACE::TypeProto type;
+        auto *                    declared = type.mutable_tensor_type();
+        declared->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        for (auto dim : tensor->Dim()) {
+            declared->mutable_shape()->add_dim()->set_dim_value(dim);
+        }
+        tensor->SetDeclaredType(std::move(type));
+    }
+    auto &               conv  = builder.AddNode("conv", "Conv", { "x", "weight" }, { "y" });
+    auto                 graph = builder.Build();
+    const SpineOpManager manager({}, {});
+    EXPECT_TRUE(manager.IsNodeSupported(&conv, *graph).first);
+}
+
 std::vector<std::vector<size_t>> Partition(::spacemit::framework::SpineGraph & graph,
                                            int                                 score,
                                            bool                                barrier            = false,

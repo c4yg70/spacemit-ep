@@ -12,6 +12,7 @@ spine_add_executable(
   operator/convolution/conv_expand_test.cc
   operator/convolution/conv_test.cc
   operator/convolution/conv_transpose_test.cc
+  operator/matmul/einsum_test.cc
   operator/matmul/matmul_test.cc
   operator/normalization/layernorm_test.cc
   operator/normalization/log_softmax_test.cc

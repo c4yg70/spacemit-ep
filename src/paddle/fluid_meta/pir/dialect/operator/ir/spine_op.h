@@ -246,13 +246,12 @@ class ColSumOp : public pir::Op<ColSumOp, pir::InferSymbolicShapeInterface> {
 //
 // Clip slots are f32 scalars: real-domain bounds for float precision, encoded
 // i8 bounds for int8 precision (null means -128/127 in the integer epilogue).
-// Operand layout: (input, packed_weight, bias, min, max, pad, scale, col_sum, out_zp). The `pad`
-// operand is the window-padding FILL VALUE tensor in the input dtype: pad[c]
-// fills out-of-image taps for channel c. Geometry stays in `paddings` (all
-// leading sides, then all trailing sides). Constant preparation creates zero
-// fills for floating inputs or encoded zero-point fills for INT8. Its storage
-// also covers ceil(K/KB)*KB entries because native missing-row pack kernels can
-// read a whole rounded reduction row. CSE may share identical fill results.
+// Operand layout: (input, packed_weight, bias, min, max, pad, scale, col_sum, out_zp).
+// `pad` supplies the out-of-image fill in the input dtype. Constant fill rows
+// cover channels and ceil(K/KB)*KB entries for pack kernels that read a whole
+// reduction row. Default INT8 Conv with DEQUANT can also broadcast a rank-zero
+// activation zero point for spatial padding and packing tails. Geometry stays
+// in `paddings` (all leading sides, then all trailing sides).
 class Conv1dIm2colMmt4dOp
     : public pir::Op<Conv1dIm2colMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
@@ -707,7 +706,8 @@ class Conv2dExpandIm2colMmt4dOp
 // Target capabilities select the registered block and output/epilogue tuple:
 // K1 INT8 uses m8n16k8; K3 INT8 uses m16n32k16, FP16 uses m16n32k8.
 // Operand layout: (input, packed_weight, bias, min, max, pad, scale, col_sum, out_zp).
-// The pad operand owns a complete aligned-channel fill row; DEQUANT has no out_zp.
+// The pad operand supplies an aligned-channel fill row or a rank-zero activation
+// zero point for Default INT8 Direct with DEQUANT. DEQUANT has no out_zp.
 // Direct1D retains rank-three activations even when its native dispatch reuses
 // a 1xKW Direct2D kernel. See target_capabilities for the exact support list.
 class Conv1dDirectOp
@@ -1400,7 +1400,7 @@ class MatmulMmt4dConstantOp
 
     static const char * name() { return "pd_op.matmul_mmt4d_constant"; }
 
-    static constexpr uint32_t attributes_num = 7;
+    static constexpr uint32_t attributes_num = 8;
     static const char *       attributes_name[attributes_num];
 
     static void Build(pir::Builder &               builder,   // NOLINT
@@ -1422,7 +1422,8 @@ class MatmulMmt4dConstantOp
                       pir::Value                   col_sum   = {},
                       pir::Value                   out_zp    = {},
                       const std::string &          precision = "float",
-                      pir::Type                    output_dtype = {});
+                      pir::Type                    output_dtype = {},
+                      bool                         transA = false);
 
     int64_t mb() const;
     int64_t nb() const;
@@ -1452,7 +1453,8 @@ class MatmulMmt4dConstantOp
 // which stage the matmul has reached, not to change what it computes:
 //
 //   operands: (lhs, rhs, bias, feature_scale, feature_zp, weight_scale,
-//              weight_zp, out_scale, out_zp)   -- slots 3..8 empty unless int8
+//              weight_zp, out_scale, out_zp). A real-output INT8 MatMul
+//              carries the two input encodings and leaves both output slots empty.
 //   result:   the ordinary matmul result, [..., M, N]
 //
 // The blocking the algorithm will use is decided once, at specialization, and
@@ -1484,7 +1486,8 @@ class MatmulMmt4dOp : public pir::Op<MatmulMmt4dOp, pir::InferSymbolicShapeInter
                       pir::Value                   weight_zp     = {},
                       pir::Value                   out_scale     = {},
                       pir::Value                   out_zp        = {},
-                      const std::string &          precision     = "float");
+                      const std::string &          precision     = "float",
+                      pir::Type                    output_dtype  = {});
 
     int64_t mb() const;
     int64_t nb() const;

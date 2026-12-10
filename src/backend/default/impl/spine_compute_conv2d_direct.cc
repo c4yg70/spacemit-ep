@@ -120,6 +120,7 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         }
         TensorBytes(inputs[0]);
         TensorBytes(output);
+        epilogue_.CheckRuntimeDequantLayouts(item, inputs);
         selection_.config = next_config;
         const auto & c    = selection_.config;
         for (size_t d = 0; d < 2; ++d) {
