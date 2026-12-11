@@ -54,9 +54,10 @@ struct OpPairSpec {
 
 int64_t ElementBytes(Type dtype) {
     if (dtype.isa<Int8Type>() || dtype.isa<UInt8Type>() || dtype.isa<BoolType>()) return 1;
-    if (dtype.isa<Float16Type>() || dtype.isa<BFloat16Type>() || dtype.isa<Int16Type>()) return 2;
-    if (dtype.isa<Float32Type>() || dtype.isa<Int32Type>()) return 4;
-    if (dtype.isa<Float64Type>() || dtype.isa<Int64Type>()) return 8;
+    if (dtype.isa<Float16Type>() || dtype.isa<BFloat16Type>() || dtype.isa<Int16Type>() || dtype.isa<UInt16Type>())
+        return 2;
+    if (dtype.isa<Float32Type>() || dtype.isa<Int32Type>() || dtype.isa<UInt32Type>()) return 4;
+    if (dtype.isa<Float64Type>() || dtype.isa<Int64Type>() || dtype.isa<UInt64Type>()) return 8;
     return 0;
 }
 

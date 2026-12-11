@@ -133,12 +133,20 @@ int ConvertToOnnxDataType(DLDataType data_type) {
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
         case core::DTypeKey(core::dtype::kFloat32):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+        case core::DTypeKey(core::dtype::kFloat64):
+            return ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
         case core::DTypeKey(core::dtype::kInt64):
             return ONNX_NAMESPACE::TensorProto_DataType_INT64;
+        case core::DTypeKey(core::dtype::kUInt64):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT64;
         case core::DTypeKey(core::dtype::kInt32):
             return ONNX_NAMESPACE::TensorProto_DataType_INT32;
+        case core::DTypeKey(core::dtype::kUInt32):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT32;
         case core::DTypeKey(core::dtype::kInt16):
             return ONNX_NAMESPACE::TensorProto_DataType_INT16;
+        case core::DTypeKey(core::dtype::kUInt16):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT16;
         case core::DTypeKey(core::dtype::kInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_INT8;
         case core::DTypeKey(core::dtype::kUInt8):
@@ -258,12 +266,20 @@ DLDataType SpineTensor::ConvertToDType(int data_type) {
             return core::dtype::kFloat16;
         case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
             return core::dtype::kFloat32;
+        case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
+            return core::dtype::kFloat64;
         case ONNX_NAMESPACE::TensorProto_DataType_INT64:
             return core::dtype::kInt64;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
+            return core::dtype::kUInt64;
         case ONNX_NAMESPACE::TensorProto_DataType_INT32:
             return core::dtype::kInt32;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
+            return core::dtype::kUInt32;
         case ONNX_NAMESPACE::TensorProto_DataType_INT16:
             return core::dtype::kInt16;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
+            return core::dtype::kUInt16;
         case ONNX_NAMESPACE::TensorProto_DataType_INT8:
             return core::dtype::kInt8;
         case ONNX_NAMESPACE::TensorProto_DataType_UINT8:

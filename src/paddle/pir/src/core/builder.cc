@@ -62,7 +62,10 @@ BoolType Builder::bool_type() { return BoolType::get(context_); }
 UInt8Type Builder::uint8_type() { return UInt8Type::get(context_); }
 Int8Type Builder::int8_type() { return Int8Type::get(context_); }
 Int16Type Builder::int16_type() { return Int16Type::get(context_); }
+UInt16Type Builder::uint16_type() { return UInt16Type::get(context_); }
 Int32Type Builder::int32_type() { return Int32Type::get(context_); }
+UInt32Type Builder::uint32_type() { return UInt32Type::get(context_); }
+UInt64Type Builder::uint64_type() { return UInt64Type::get(context_); }
 VectorType Builder::vec_type(const std::vector<Type> &value) {
   return VectorType::get(context_, value);
 }

@@ -62,10 +62,16 @@ void BasicIrPrinter::PrintType(Type type) {
     os << "u8";
   } else if (type.isa<Int16Type>()) {
     os << "i16";
+  } else if (type.isa<UInt16Type>()) {
+    os << "u16";
   } else if (type.isa<Int32Type>()) {
     os << "i32";
+  } else if (type.isa<UInt32Type>()) {
+    os << "u32";
   } else if (type.isa<Int64Type>()) {
     os << "i64";
+  } else if (type.isa<UInt64Type>()) {
+    os << "u64";
   } else if (type.isa<IndexType>()) {
     os << "index";
   } else if (type.isa<Complex64Type>()) {

@@ -28,7 +28,8 @@ Dialect &Type::dialect() const { return storage_->abstract_type().dialect(); }
 
 bool Type::IsIntOrIndex() const {
   return isa<IndexType>() || isa<Int8Type>() || isa<UInt8Type>() ||
-         isa<Int16Type>() || isa<Int32Type>() || isa<Int64Type>();
+         isa<Int16Type>() || isa<UInt16Type>() || isa<Int32Type>() ||
+         isa<UInt32Type>() || isa<Int64Type>() || isa<UInt64Type>();
 }
 
 bool Type::IsIndex() const { return isa<IndexType>(); }

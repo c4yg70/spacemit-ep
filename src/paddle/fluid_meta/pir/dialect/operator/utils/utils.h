@@ -42,10 +42,16 @@ static inline phi::DataType TransToPhiDataType(pir::Type dtype) {
         return phi::DataType::INT8;
     } else if (dtype.isa<pir::Int16Type>()) {
         return phi::DataType::INT16;
+    } else if (dtype.isa<pir::UInt16Type>()) {
+        return phi::DataType::UINT16;
     } else if (dtype.isa<pir::Int32Type>()) {
         return phi::DataType::INT32;
+    } else if (dtype.isa<pir::UInt32Type>()) {
+        return phi::DataType::UINT32;
     } else if (dtype.isa<pir::Int64Type>()) {
         return phi::DataType::INT64;
+    } else if (dtype.isa<pir::UInt64Type>()) {
+        return phi::DataType::UINT64;
     } else if (dtype.isa<pir::IndexType>()) {
         return phi::DataType::INT32;
     } else if (dtype.isa<pir::BoolType>()) {
@@ -86,10 +92,16 @@ static inline pir::Type TransToIrDataType(phi::DataType dtype, pir::IrContext * 
             return pir::Int8Type::get(ctx);
         case phi::DataType::INT16:
             return pir::Int16Type::get(ctx);
+        case phi::DataType::UINT16:
+            return pir::UInt16Type::get(ctx);
         case phi::DataType::INT32:
             return pir::Int32Type::get(ctx);
+        case phi::DataType::UINT32:
+            return pir::UInt32Type::get(ctx);
         case phi::DataType::INT64:
             return pir::Int64Type::get(ctx);
+        case phi::DataType::UINT64:
+            return pir::UInt64Type::get(ctx);
         case phi::DataType::BOOL:
             return pir::BoolType::get(ctx);
         case phi::DataType::COMPLEX64:

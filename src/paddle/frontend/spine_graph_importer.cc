@@ -57,14 +57,20 @@ using ::spacemit::framework::SpineTensor;
             return ::pir::Float16Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt32):
             return ::pir::Int32Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt32):
+            return ::pir::UInt32Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt8):
             return ::pir::Int8Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt8):
             return ::pir::UInt8Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt16):
             return ::pir::Int16Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt16):
+            return ::pir::UInt16Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt64):
             return ::pir::Int64Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt64):
+            return ::pir::UInt64Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kBool):
             return ::pir::BoolType::get(ctx);
         default:
@@ -86,6 +92,9 @@ DLDataType PirTypeToDType(::pir::Type dtype) {
     if (dtype.isa<::pir::Int32Type>()) {
         return ::spacemit::core::dtype::kInt32;
     }
+    if (dtype.isa<::pir::UInt32Type>()) {
+        return ::spacemit::core::dtype::kUInt32;
+    }
     if (dtype.isa<::pir::Int8Type>()) {
         return ::spacemit::core::dtype::kInt8;
     }
@@ -95,8 +104,14 @@ DLDataType PirTypeToDType(::pir::Type dtype) {
     if (dtype.isa<::pir::Int16Type>()) {
         return ::spacemit::core::dtype::kInt16;
     }
+    if (dtype.isa<::pir::UInt16Type>()) {
+        return ::spacemit::core::dtype::kUInt16;
+    }
     if (dtype.isa<::pir::Int64Type>()) {
         return ::spacemit::core::dtype::kInt64;
+    }
+    if (dtype.isa<::pir::UInt64Type>()) {
+        return ::spacemit::core::dtype::kUInt64;
     }
     if (dtype.isa<::pir::BoolType>()) {
         return ::spacemit::core::dtype::kBool;
