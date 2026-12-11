@@ -256,5 +256,36 @@ TEST(SpineModelTestBuilderTest, DumpPresetModelBlocks) {
     }
 }
 
+TEST(SpineGraphTestBuilderTest, ReorderGraphPortsRequiresExactPermutation) {
+    SpineGraphTestBuilder builder("reorder_ports");
+    builder.AddInput("in0", { 1, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("in1", { 1, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out0", { 1, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("out1", { 1, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddNode("n0", "Add", { "in0", "in1" }, { "out0" });
+    builder.AddNode("n1", "Relu", { "out0" }, { "out1" });
+
+    auto graph = builder.Build();
+    ASSERT_NE(graph, nullptr);
+
+    // Non-permutations (wrong size, duplicate, unknown) leave ports unchanged.
+    graph->ReorderGraphOutputs({ "out1" });
+    graph->ReorderGraphOutputs({ "out1", "out1" });
+    graph->ReorderGraphOutputs({ "out1", "missing" });
+    ASSERT_EQ(graph->GetGraphOutputs().size(), 2u);
+    EXPECT_EQ(graph->GetGraphOutputs()[0]->Name(), "out0");
+    EXPECT_EQ(graph->GetGraphOutputs()[1]->Name(), "out1");
+
+    // Exact permutations reorder both inputs and outputs deterministically.
+    graph->ReorderGraphInputs({ "in1", "in0" });
+    graph->ReorderGraphOutputs({ "out1", "out0" });
+    ASSERT_EQ(graph->GetGraphInputs().size(), 2u);
+    EXPECT_EQ(graph->GetGraphInputs()[0]->Name(), "in1");
+    EXPECT_EQ(graph->GetGraphInputs()[1]->Name(), "in0");
+    ASSERT_EQ(graph->GetGraphOutputs().size(), 2u);
+    EXPECT_EQ(graph->GetGraphOutputs()[0]->Name(), "out1");
+    EXPECT_EQ(graph->GetGraphOutputs()[1]->Name(), "out0");
+}
+
 }  // namespace spacemit
 }  // namespace onnxruntime

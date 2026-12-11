@@ -179,7 +179,7 @@ selected 区间重叠，R/R 重叠不是写冲突。普通 producer 仍写完整
 - `pd_op.permute_expand_single_axis` 的输入 slot `0`：要求 rank 4、末轴步长为 `1` 且外轴步长正且无重叠。
 - `pd_op.permute_single_axis` 的输入 slot `0`：当命中转置微核路径（`PermuteMoveAdmissible`）时，
   要求矩阵输入行轴 `max(from, to)` 步长为 `1`（或长度为 `1`）且外轴步长正且无重叠。
-- `pd_op.mean` 的输入 slot `0`：归约轴区间需保持物理连续。
+- `pd_op.mean` / `pd_op.sum` 的输入 slot `0`：归约轴区间需保持物理连续。
 - `Softmax`/`log_softmax` 输入 slot `0` 从规范化后的 axis 开始（含 axis）需连续；
   `YoloDecode` 输入 slot `0` 从 axis 1 起连续——这是布局无关的「除 batch 外全密」，
   `data_format` 的 NCW 与 NWC 都满足，算子自己按声明的轴序解释这两根轴。前缀轴可以有 padding；

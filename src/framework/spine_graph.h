@@ -308,6 +308,8 @@ class SpineGraph {
     void AddGraphInputs(SpineTensor *);
     void AddGraphOutputs(SpineTensor *);
     void AddGraphInitializers(SpineTensor *);
+    void ReorderGraphInputs(const std::vector<std::string> & order);
+    void ReorderGraphOutputs(const std::vector<std::string> & order);
     // check whether the subgraph is dynamic
     void TopoSort();
     bool IsDynamic();

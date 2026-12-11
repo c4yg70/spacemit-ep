@@ -44,22 +44,22 @@ template <typename T> void RunContractCase() {
         }
     };
 
-#define RUN_EXT_REDUCE_AVG_NC(arch)                                                                                  \
-    mlir::speir::spekernel_ext::arch::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>(                             \
+#define RUN_EXT_REDUCE_AVG_CN(arch)                                                                                  \
+    mlir::speir::spekernel_ext::arch::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>(                             \
         input.data(), sizeof(T), { kRowPitch * static_cast<int64_t>(sizeof(T)), static_cast<int64_t>(sizeof(T)) },   \
         output.data(), sizeof(T), { static_cast<int64_t>(sizeof(T)), static_cast<int64_t>(sizeof(T)) }, kReduceSize, \
         kChannels, 0, &params)
 
-    RUN_EXT_REDUCE_AVG_NC(scalar);
+    RUN_EXT_REDUCE_AVG_CN(scalar);
     check_output();
 
 #if defined(SPINE_KERNEL_EXT_REDUCE_AVG_NC_TEST_RVV)
     std::fill(output.begin() + 1, output.end(), static_cast<T>(-77.0f));
-    RUN_EXT_REDUCE_AVG_NC(rvv);
+    RUN_EXT_REDUCE_AVG_CN(rvv);
     check_output();
 #endif
 
-#undef RUN_EXT_REDUCE_AVG_NC
+#undef RUN_EXT_REDUCE_AVG_CN
 }
 
 TEST(SpeReduceAvgNcTest, F32ReducesSpatialRowsAndClipsEachChannel) {

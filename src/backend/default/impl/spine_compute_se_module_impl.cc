@@ -15,7 +15,7 @@ namespace artifacts = cinn::backends;
 namespace {
 using Arch           = artifacts::SpeKernelArch;
 using MVFunction     = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
-using ReduceFunction = decltype(&ext::scalar::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>);
+using ReduceFunction = decltype(&ext::scalar::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>);
 using QuantizedReduceFunction =
     decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>);
 
@@ -69,11 +69,11 @@ template <typename T> MVFunction SelectPermutedMV(Arch arch) {
 template <typename T> ReduceFunction SelectReduce(Arch arch) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (arch == Arch::kRvv) {
-        return ext::rvv::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
+        return ext::rvv::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
     }
 #endif
     SPINE_EXPECT(arch == Arch::kScalar, "Default SE reduce artifact unavailable");
-    return ext::scalar::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
+    return ext::scalar::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
 }
 
 class SpineSEModuleDispatch final : public ComputeDispatch {
@@ -149,7 +149,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
             quantize_           = detail::SelectQuantize2D(arch_, core::dtype::kFloat16, core::dtype::kInt8);
             quantized_multiply_ = detail::SelectBinaryInt8_2D(arch_, sk::spe_binary_op::MUL);
         } else {
-            const auto reduce = artifacts::SelectSpeReduceAvgNcExtNs(arch_, id, id, EPILOGUE_TYPE_MINMAXCLIP).arch;
+            const auto reduce = artifacts::SelectSpeReduceAvgCnExtNs(arch_, id, id, EPILOGUE_TYPE_MINMAXCLIP).arch;
             reduce_ = dtype_ == core::dtype::kFloat32 ? SelectReduce<float>(reduce) : SelectReduce<_spe_fp16_>(reduce);
             multiply_ = detail::SelectBinary2D(arch_, dtype_, sk::spe_binary_op::MUL);
         }

@@ -14,7 +14,14 @@ using cinn::backends::SelectSpeConv2dDirectPackNs;
 using cinn::backends::SelectSpeIm2col2dNcCommonNs;
 using cinn::backends::SelectSpeIm2col2dNcNs;
 using cinn::backends::SelectSpeMvNs;
+using cinn::backends::SelectSpeReduceAvgCnExtNs;
 using cinn::backends::SelectSpeReduceAvgNcExtNs;
+using cinn::backends::SelectSpeReduceMaxCnExtNs;
+using cinn::backends::SelectSpeReduceMaxNcExtNs;
+using cinn::backends::SelectSpeReduceMinCnExtNs;
+using cinn::backends::SelectSpeReduceMinNcExtNs;
+using cinn::backends::SelectSpeReduceSumCnExtNs;
+using cinn::backends::SelectSpeReduceSumNcExtNs;
 using cinn::backends::SelectSpeResize2dLinearNcNs;
 using cinn::backends::SelectSpeResize2dNearestNcNs;
 using cinn::backends::SelectSpeTileCpyNcNs;
@@ -298,12 +305,16 @@ TEST(SpineKernelArtifactsTest, SelectsPublicUnaryFamilyForSigmoidAndSwish) {
 TEST(SpineKernelArtifactsTest, SelectsExtensionReduceAverageNcForNhwcTypes) {
     const auto arch = RvvArch().value;
     for (const auto dtype : { SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_") }) {
-        ExpectExtensionArch(SelectSpeReduceAvgNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP),
-                            SpeKernelArch::kRvv);
-        ExpectExtensionArch(SelectSpeReduceAvgNcExtNs(0, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP),
-                            SpeKernelArch::kScalar);
+        for (auto selector : { SelectSpeReduceSumNcExtNs, SelectSpeReduceSumCnExtNs, SelectSpeReduceAvgNcExtNs,
+                               SelectSpeReduceAvgCnExtNs }) {
+            ExpectExtensionArch(selector(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP), SpeKernelArch::kRvv);
+            ExpectExtensionArch(selector(0, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP), SpeKernelArch::kScalar);
+        }
     }
     ExpectExtensionArch(SelectSpeReduceAvgNcExtNs(arch, SpeKernelDTypeId("int8_t"), SpeKernelDTypeId("int8_t"),
+                                                  EPILOGUE_TYPE_MINMAXCLIP),
+                        SpeKernelArch::kScalar);
+    ExpectExtensionArch(SelectSpeReduceSumCnExtNs(arch, SpeKernelDTypeId("int8_t"), SpeKernelDTypeId("int8_t"),
                                                   EPILOGUE_TYPE_MINMAXCLIP),
                         SpeKernelArch::kScalar);
 }
@@ -336,9 +347,11 @@ TEST(SpineKernelArtifactsTest, QuantizedAveragesAndMaxReduceSelectRvvWithScalarF
     using namespace cinn::backends;
     for (auto name : { "int8_t", "float", "_spe_fp16_" }) {
         const int dtype = SpeKernelDTypeId(name);
-        ExpectExtensionArch(SelectSpeReduceMaxNcExtNs(RvvArch().value, dtype, dtype, EPILOGUE_TYPE_NONE),
-                            SpeKernelArch::kRvv);
-        ExpectExtensionArch(SelectSpeReduceMaxNcExtNs(0, dtype, dtype, EPILOGUE_TYPE_NONE), SpeKernelArch::kScalar);
+        for (auto selector : { SelectSpeReduceMaxNcExtNs, SelectSpeReduceMaxCnExtNs, SelectSpeReduceMinNcExtNs,
+                               SelectSpeReduceMinCnExtNs }) {
+            ExpectExtensionArch(selector(RvvArch().value, dtype, dtype, EPILOGUE_TYPE_NONE), SpeKernelArch::kRvv);
+            ExpectExtensionArch(selector(0, dtype, dtype, EPILOGUE_TYPE_NONE), SpeKernelArch::kScalar);
+        }
         ExpectExtensionArch(
             SelectSpeReduceAvgQuantizeNcNs(RvvArch().value, SpeKernelDTypeId("int8_t"), dtype,
                                            dtype == SpeKernelDTypeId("int8_t") ? EPILOGUE_TYPE_MINMAXCLIP_REQUANT :

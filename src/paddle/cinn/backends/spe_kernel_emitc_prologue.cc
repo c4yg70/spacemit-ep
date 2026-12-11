@@ -154,9 +154,19 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_reduce_avg_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_sum_cn",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_sum_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
     { "spe_reduce_max_cn",
       "template <typename in_type, typename out_type, size_t epilogue_type>\n"
       "void spe_reduce_max_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_min_cn",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_min_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
     { "spe_layernorm_nc",
@@ -177,9 +187,19 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_reduce_avg_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_sum_nc",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_sum_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
     { "spe_reduce_max_nc",
       "template <typename in_type, typename out_type, size_t epilogue_type>\n"
       "void spe_reduce_max_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_min_nc",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_min_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
     { "spe_log_softmax_nc",
@@ -380,29 +400,7 @@ constexpr KernelDecl kKernelDecls[] = {
       "                                         int64_t nc_count, void * pad);" },
 };
 
-// Public and extension `_nc` kernels share C++ types but different layout
-// contracts. Keep their parameter names scoped as well as their ABI lookup.
-constexpr KernelDecl kExtensionKernelDecls[] = {
-    { "spe_reduce_avg_nc",
-      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
-      "void spe_reduce_avg_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
-      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t n, int64_t c,\n"
-      "                       int64_t c_start, void * epilogue);" },
-    { "spe_reduce_max_nc",
-      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
-      "void spe_reduce_max_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
-      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t n, int64_t c,\n"
-      "                       int64_t c_start, void * epilogue);" },
-};
-
-std::string_view FindKernelDecl(std::string_view func_name, SpeKernelScope scope) {
-    if (scope == SpeKernelScope::kSpeKernelExt) {
-        for (const auto & entry : kExtensionKernelDecls) {
-            if (entry.func_name == func_name) {
-                return entry.decl;
-            }
-        }
-    }
+std::string_view FindKernelDecl(std::string_view func_name, SpeKernelScope) {
     for (const auto & entry : kKernelDecls) {
         if (entry.func_name == func_name) {
             return entry.decl;

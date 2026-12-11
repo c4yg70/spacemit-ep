@@ -695,9 +695,35 @@ void spe_resize2d_nearest_nc(void *                 in,
                              std::array<int64_t, 2> i_stride,
                              std::array<int64_t, 2> o_stride);
 
-// NHWC global-average reduction: input [N, C] -> output [1, C].
-// n is the reduction-window element count, c is the channel count.
-// Strides and offsets are bytes; c_start does not offset positioned pointers.
+// Trailing-axis (`_nc`, [N, C] -> [N, 1]) and non-trailing-axis (`_cn`,
+// [C, N] -> [1, N]) reductions. `c` is the reduction extent and `n` is the
+// output extent; `in_stride[1] == sizeof(in_type)` and
+// `out_stride[0] == sizeof(out_type)`. Strides and offsets are bytes;
+// `n_start` does not offset already-positioned pointers.
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_sum_nc(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_sum_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
 template <typename in_type, typename out_type, size_t epilogue_type>
 void spe_reduce_avg_nc(void *                         in,
                        int64_t                        in_offset,
@@ -705,12 +731,23 @@ void spe_reduce_avg_nc(void *                         in,
                        void *                         out,
                        int64_t                        out_offset,
                        const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
                        int64_t                        c,
-                       int64_t                        c_start,
+                       int64_t                        n,
+                       int64_t                        n_start,
                        void *                         epilogue);
 
-// NHWC [spatial, channels] -> [1, channels], matching spe_reduce_avg_nc.
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_avg_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
 template <typename in_type, typename out_type, size_t epilogue_type>
 void spe_reduce_max_nc(void *                         in,
                        int64_t                        in_offset,
@@ -718,9 +755,45 @@ void spe_reduce_max_nc(void *                         in,
                        void *                         out,
                        int64_t                        out_offset,
                        const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
                        int64_t                        c,
-                       int64_t                        c_start,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_max_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_min_nc(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_min_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
                        void *                         epilogue);
 
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;
@@ -1455,15 +1528,51 @@ void spe_tile_cpy_nc(void *                    in,
                      std::array<int64_t, rank> tile_size);
 
 template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_sum_nc(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_sum_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
 void spe_reduce_avg_nc(void *                         in,
                        int64_t                        in_offset,
                        const std::array<int64_t, 2> & in_stride,
                        void *                         out,
                        int64_t                        out_offset,
                        const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
                        int64_t                        c,
-                       int64_t                        c_start,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_avg_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
                        void *                         epilogue);
 
 template <typename in_type, typename out_type, size_t epilogue_type>
@@ -1473,9 +1582,45 @@ void spe_reduce_max_nc(void *                         in,
                        void *                         out,
                        int64_t                        out_offset,
                        const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
                        int64_t                        c,
-                       int64_t                        c_start,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_max_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_min_nc(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
+                       void *                         epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_min_cn(void *                         in,
+                       int64_t                        in_offset,
+                       const std::array<int64_t, 2> & in_stride,
+                       void *                         out,
+                       int64_t                        out_offset,
+                       const std::array<int64_t, 2> & out_stride,
+                       int64_t                        c,
+                       int64_t                        n,
+                       int64_t                        n_start,
                        void *                         epilogue);
 
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;

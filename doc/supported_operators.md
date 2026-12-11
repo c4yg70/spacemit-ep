@@ -95,7 +95,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `ReduceMax` | 同型 FP16/FP32 或 INT8。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。INT8 可保持量化编码。 | — |
 | `ReduceMean` | 同型 FP16/FP32。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。可融合合规的 FP32 实域逐张量 INT8 QDQ。 | FP16/FP32 同型，静态正尺寸、输入 rank 1–4、输出非标量。负轴归一化后须是连续轴。可用旧 axes 属性或可折叠的常量 INT64 axes 输入。空轴表示全规约，`noop_with_empty_axes=1` 时为复制。 |
 | `ReduceMin` | — | — |
-| `ReduceSum` | 同型 FP16/FP32。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。可融合合规的 FP32 实域逐张量 INT8 QDQ。 | — |
+| `ReduceSum` | 同型 FP16/FP32。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。可融合合规的 FP32 实域逐张量 INT8 QDQ。 | FP16/FP32 同型，静态正尺寸、输入 rank 1–4、输出非标量。负轴归一化后须是连续轴。可用旧 axes 属性或可折叠的常量 INT64 axes 输入（opset >= 13）。空轴表示全规约，`noop_with_empty_axes=1` 时为复制。 |
 | `Relu` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。满足条件时可吸收到卷积等算子的激活后处理。 |
 | `Reshape` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。支持不可变形状向量，或由 `Shape`/`Slice`/`Gather`/`Concat` 派生的形状表达式（由 `ShapeReshapeFoldPass` 折为规范形状属性），允许 `0` 复制维度、一个 `-1` 推导以及 `allowzero`，支持动态数据维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型视图。shape 为不可变整数向量，必须解析为保持元素总数的形状，`0` 按 `allowzero` 解释。 |
 | `Resize` | 同型 FP16/FP32 或 INT8。静态 1D/2D/3D，常量全秩 FP32 `scales`，只放大空间轴且倍率为 1–32 的整数。nearest/linear，asymmetric/half_pixel，nearest 仅 floor/round_prefer_floor。 | FP16/FP32 静态四维，执行时 NHWC。常量 FP32 scales 仅沿 H/W 按整数 1–32 放大，N/C 不变。`nearest`/`linear`、`asymmetric`/`half_pixel`。nearest 限 `floor`/`round_prefer_floor`。使用全秩 scales，要求 `antialias=exclude_outside=0`、比例策略为 `stretch`。 |

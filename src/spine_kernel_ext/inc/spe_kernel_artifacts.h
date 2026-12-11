@@ -251,6 +251,7 @@ SpeKernelNs SelectSpeBinaryNs(SpeKernelTarget arch,
                               bool            vector_scalar);
 SpeKernelNs SelectSpeReduceMaxCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceAvgCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceSumCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceMaxNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 // Row-wise LayerNorm: dtype-keyed only (geometry is runtime).
 SpeKernelNs SelectSpeRmsNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
@@ -264,8 +265,15 @@ SpeKernelNs SelectSpeGroupNormNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLayernormNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLayernormQuantizeNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceSumNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceSumNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceSumCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceAvgNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceAvgCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceMaxCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceMinNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceMinCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype);
 // Extension Softmax NC/CN share an exact FP16/FP32 inventory.

@@ -131,6 +131,10 @@ class SpacemitEp : public OrtEp {
 
     /// Plugin libraries loaded by this EP instance, released after owned executors die.
     std::vector<std::pair<std::string, std::string>> loaded_plugins_;
+
+    /// Whole-model ONNX I/O order captured unconditionally in GetCapability for downstream consumers.
+    std::vector<std::string> model_inputs_;
+    std::vector<std::string> model_outputs_;
 };
 
 }  // namespace spacemit

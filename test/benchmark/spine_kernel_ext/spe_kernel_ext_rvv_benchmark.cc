@@ -730,8 +730,8 @@ template <typename T, bool baseline, bool quantized> void SpeReduceNc(benchmark:
                                nullptr);
                     } else {
                         auto kernel =
-                            baseline ? mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE> :
-                                       mlir::speir::spekernel_ext::rvv::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>;
+                            baseline ? mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE> :
+                                       mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
                         kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, n, c, 0,
                                nullptr);
                     }

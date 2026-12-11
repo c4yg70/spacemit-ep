@@ -15,15 +15,15 @@ namespace {
 using QuantReduce =
     decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>);
 
-template <typename T, bool average> sk::spe_reduce_max_nc_function_def SelectReduction(uint64_t arch, int dtype) {
-    const auto ns = average ? artifacts::SelectSpeReduceAvgNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                              artifacts::SelectSpeReduceMaxNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
+template <typename T, bool average> sk::spe_reduce_max_cn_function_def SelectReduction(uint64_t arch, int dtype) {
+    const auto ns = average ? artifacts::SelectSpeReduceAvgCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
+                              artifacts::SelectSpeReduceMaxCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
 #ifdef __riscv_v
     if (ns.arch == artifacts::SpeKernelArch::kRvv) {
         if constexpr (average) {
-            return ext::rvv::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
+            return ext::rvv::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
         } else {
-            return ext::rvv::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>;
+            return ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
         }
     }
 #endif
@@ -31,9 +31,9 @@ template <typename T, bool average> sk::spe_reduce_max_nc_function_def SelectRed
         SPINE_THROW_INVALID_ARGUMENT("global pool reduction artifact unavailable");
     }
     if constexpr (average) {
-        return ext::scalar::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
+        return ext::scalar::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
     } else {
-        return ext::scalar::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>;
+        return ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
     }
 }
 

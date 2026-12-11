@@ -8,9 +8,7 @@ QDQ support uses signed i8 boundaries and f32 quantization parameters:
   include/exclude-pad divisors, NB32/NB128. MaxPool reuses the existing i8 API.
 - `spe_reduce_avg_quantize_nc.cc`: i8 spatial reduction to i8 with MINMAXCLIP_REQUANT,
   or f32/fp16 with MINMAXCLIP_DEQUANT; optional real-domain clip.
-- `spe_reduce_max_nc.cc`: NHWC spatial maximum for f32, fp16 and signed i8;
-  same byte-stride contract as the extension `spe_reduce_avg_nc`, with no
-  encoding conversion.
+- `spe_reduce_{sum,avg,max,min}` (`spe_reduce_sum.cc`, `spe_reduce_avg_nc.cc`, `spe_reduce_max_nc.cc`, `spe_reduce_min.cc`): unified trailing (`_nc`, `[N,C]->[N,1]`) and non-trailing (`_cn`, `[C,N]->[1,N]`) reduction references. `sum`/`avg` cover f32 and fp16 with `double` accumulation and optional `MINMAXCLIP`; `max`/`min` cover f32, fp16, and signed i8 with `NONE` epilogue and first-element seeding.
 - `spe_col_scale.cc`: f32 input × weight / output scale, with scalar weight
   scale broadcast to the full logical output-channel vector.
 - `spe_colsum.cc`: canonical five-dimensional packed weight correction with

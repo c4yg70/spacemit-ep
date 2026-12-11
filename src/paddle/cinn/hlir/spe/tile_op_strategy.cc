@@ -641,7 +641,7 @@ bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool outp
         }
         return HasNonOverlappingPositiveStrides(shape, strides_elements);
     }
-    if (op.name() == "pd_op.mean") {
+    if (op.name() == "pd_op.mean" || op.name() == "pd_op.sum") {
         // Multi-axis reduction is one accumulation. A section with row gaps
         // must be materialized by bufferization before its axes can flatten.
         if (shape.size() != strides_elements.size()) return false;
@@ -827,7 +827,7 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
         return LowerLayerNormalization(invocation, ctx);
     }
 
-    if (op->name() == "pd_op.mean") { return LowerMean(invocation, ctx); }
+    if (op->name() == "pd_op.mean" || op->name() == "pd_op.sum") { return LowerMean(invocation, ctx); }
 
     // Both variants share partitioning, worker geometry and workspace; only
     // their final numerical kernels differ.

@@ -23,7 +23,7 @@ Whole operator 的独立注册、分组、memref ABI 和 JIT 打包见
 
 ## Standalone normalization primitives
 
-Capability claims for `Erf`, `Sqrt`, `Log`, `Sin`, `Cos`, `Neg`, `Softplus`, `Pow`, and `ReduceMean` do not depend on
+Capability claims for `Erf`, `Sqrt`, `Log`, `Sin`, `Cos`, `Neg`, `Softplus`, `Pow`, `ReduceMean`, and `ReduceSum` do not depend on
 frontend fusion succeeding. They require static positive dimensions, matching
 FP16/FP32 feature and output types, and output ranks one through four (the
 current input axis-role contract). Scalar Pow
@@ -43,7 +43,8 @@ Its scalar artifact computes `max(x,0) + log1p(exp(-abs(x)))`; Neg can select
 scalar or RVV. No new kernel ABI is required.
 
 TileCompiler's `ResolveReduceMean` adapter retains its positive-static rank<=4,
-consecutive-axis and non-scalar-output admission. Its existing graph transformer
+consecutive-axis and non-scalar-output admission for both `ReduceMean` and `ReduceSum`
+(enforcing the ONNX input-axes opset floor: opset >= 13 for `ReduceSum`, opset >= 18 for `ReduceMean`). Its existing graph transformer
 may supply folded axes metadata. Shared import uses `ResolveReduction` for
 Mean/Max/Sum semantics and reads actual immutable initializer bytes directly;
 Default never enables SpineGraphTransformer. Canonical PIR has `axis` and
@@ -54,18 +55,15 @@ Shared inference preserves logical rank-zero results without backend-specific
 shape rules. Default additionally executes nonconsecutive axes and known-rank
 dynamic extents; these do not expand TileCompiler admission.
 
-`pd_op.mean` maps to the existing `reduce_mean` access interface. Reduction
+`pd_op.mean` and `pd_op.sum` map to the existing `reduce_mean` / `reduce_sum` access interfaces. Reduction
 input axes remain full reads; independent axes map to output tiles, including
 rank changes when dimensions are dropped. `LowerMean` in `eltwise.cc` proves
 physical continuity of the full reduction span before flattening it into one
 kernel reduction. `AcceptsSectionStorage` applies the same condition before
 Split/Concat section aliases are committed; rejected pitched reduction spans
-use the existing bufferization copy materialization. It uses public `spe_reduce_avg_nc` for a contiguous trailing
-reduction, or public `spe_reduce_avg_cn` for a strided reduction. CN calls batch
-only a physically contiguous output last axis; other output coordinates keep
-explicit loops. Input/output byte offsets and pitches come from bound storage
+use the existing bufferization copy materialization. Both `pd_op.mean` and `pd_op.sum` lower to `spekernel_ext`: trailing contiguous reductions select `spe_reduce_{avg,sum}_nc` (`[N,C]->[N,1]`), and non-trailing reductions select `spe_reduce_{avg,sum}_cn` (`[C,N]->[1,N]`, batching a physically contiguous mapped output last axis, or single-element strided loops otherwise). Both `_nc` and `_cn` have full scalar and RVV implementations for f32 and f16 with fp32 accumulation for fp16. Input/output byte offsets and pitches come from bound storage
 views. Multiple reduced axes use one accumulation, with no intermediate FP16
-means. No scratch allocation or mathematical kernel is added.
+rounding. No scratch allocation is required.
 
 ## Static Squeeze and Unsqueeze views
 

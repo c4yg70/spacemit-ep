@@ -2245,15 +2245,16 @@ artifacts; `pd_op.pow` uses `spe_binary_2d(POW)` with ordered operands and
 ordinary broadcast strides. Their explicit temporary-buffer declarations are
 zero: these kernels do not allocate compiler-owned scratch.
 
-`pd_op.mean` owns its complete reduction domain on each worker. Contiguous
+`pd_op.mean` and `pd_op.sum` own their complete reduction domain on each worker. Contiguous
 reduction axes are collapsed only after proving the corresponding physical
-strides. Nontrailing reductions whose last input axis maps to the last output
-axis with unit input/output element strides use `spekernel_ext::spe_reduce_avg_nc`.
-This vectorizes continuous channels, including channel tiles with nonzero origins
-and rows with padding. Architecture selection remains artifact-driven: RVV on K3,
-scalar on the host. Trailing contiguous reductions keep public
-`spekernel::spe_reduce_avg_nc`; other layouts keep the per-output public
-`spe_reduce_avg_cn` fallback. No shape or model identity participates in dispatch.
+strides. Both ops lower uniformly to `spekernel_ext`: trailing contiguous reductions
+use `spekernel_ext::spe_reduce_{avg,sum}_nc` (`[N,C]->[N,1]`), and non-trailing
+reductions use `spekernel_ext::spe_reduce_{avg,sum}_cn` (`[C,N]->[1,N]`, vectorizing
+contiguous output last axes when available or per-element strided loops otherwise).
+All four extension reduction families (`sum`/`avg`/`max`/`min`) provide full scalar
+and RVV implementations in both `_nc` and `_cn` geometries (f32/f16 for `sum`/`avg`,
+f32/f16/i8 for `max`/`min`). Architecture selection remains artifact-driven: RVV on
+K3, scalar on the host. No shape or model identity participates in dispatch.
 
 The existing reduction calls receive
 input pointer, byte offset, byte strides, output pointer, byte offset, byte

@@ -454,6 +454,7 @@ ir::stmt::BlockRef LowerPoolNdGlobalAvg(const OpTileInvocation & invocation, con
 /// pd_op.poolnd_global_max: spe_reduce_max_cn over the spatial axes.
 ir::stmt::BlockRef LowerPoolNdGlobalMax(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
+/// pd_op.mean / pd_op.sum: worker-owned complete contiguous reductions.
 ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.softmax / pd_op.log_softmax: worker-owned complete distributions,

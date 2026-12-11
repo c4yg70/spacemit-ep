@@ -121,8 +121,8 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_pool2d_avg_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（v1 legacy，编译器不再发射） | RVV 特化、scalar 参考 | [nn](nn.md#spe_pool2d_avg_nc) |
 | `spe_pool2d_max_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（v1 legacy，编译器不再发射） | RVV 特化、scalar 参考 | [nn](nn.md#spe_pool2d_max_nc) |
 | `spe_reduce<Tin,Tout,op>` | `spekernel` | listed source-verified instances; hardware evidence separate | scalar/RVV contiguous vectors only; F32/F16 reductions and F32/F16/I8 to I64 Arg; F16 Mean/Arg caveats | [nn](nn.md#spe_reduce) |
-| `spe_reduce_sum_cn<T,T,MINMAXCLIP>` | `spekernel` | F32/F16 source-verified instances | scalar selector; byte row pitch, contiguous surviving columns, explicit neutral infinity clip bounds | [nn](nn.md#spe_reduce_sum_cn) |
-| `spe_reduce_avg_nc<T,T,epilogue>` | `spekernel_ext` | float/fp16 MINMAXCLIP 为 `stable` | scalar 参考、RVV 通道向量化；NHWC GlobalAveragePool 默认调度 | [nn](nn.md#spe_reduce_avg_nc) |
+| `spe_reduce_sum_{nc,cn}<T,T,MINMAXCLIP>` | `spekernel_ext` | `stable` scalar/RVV（float/fp16） | `_nc` 末轴规约 `[N,C]->[N,1]`，`_cn` 非末轴规约 `[C,N]->[1,N]`；fp16 宽累加至 fp32 | [nn](nn.md#spe_reduce_sum_nc--spe_reduce_sum_cn) |
+| `spe_reduce_avg_{nc,cn}<T,T,MINMAXCLIP>` | `spekernel_ext` | `stable` scalar/RVV（float/fp16） | `_nc` 末轴规约 `[N,C]->[N,1]`，`_cn` 非末轴规约 `[C,N]->[1,N]`；NHWC GlobalAveragePool / ReduceMean 调度 | [nn](nn.md#spe_reduce_avg_nc--spe_reduce_avg_cn) |
 | `spe_reduce_sum_quantize_nc<I,O,EPI>` | `spekernel_ext` | scalar/RVV registered | signed I8 complete centered sum with final requantization, byte pitches | [nn](nn.md#quantized-sum-reduction) |
 | `spe_reduce_avg_quantize_nc<I,O,EPI>` | `spekernel_ext` | `stable` scalar/RVV | i8 NHWC window average to i8/f32/f16; prepared scale and zp correction | [nn](nn.md#quantized-average-pooling-and-reduction) |
 | `spe_pool2d_avg_quantize_nc` | `spekernel_ext` | `stable` scalar/RVV | i8 NB32/NB128; NONE/MINMAXCLIP; valid-count padding correction | [nn](nn.md#quantized-average-pooling-and-reduction) |
@@ -131,7 +131,8 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_batch_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | independent positive byte S/C pitches, compact FP32 per-channel alpha/beta, no workspace | [normalization](normalization.md#compact-affine-spatial-entries) |
 | `spe_instance_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | independent positive byte S/C pitches, compact channel affine, centered variance, checked 2*C-float scratch | [normalization](normalization.md#compact-affine-spatial-entries) |
 | `spe_group_norm_spatial<T,input_precision,group_affine>` | `spekernel_ext` | experimental scalar/RVV | complete groups, compact C/G affine, version-specific rounding, checked 2*C-float scratch | [normalization](normalization.md#compact-affine-spatial-entries) |
-| `spe_reduce_max_nc<T,T,NONE>` | `spekernel_ext` | `stable` scalar/RVV | f32/fp16/i8 NHWC spatial maximum; no encoding conversion | [nn](nn.md#spe_reduce_max_nc) |
+| `spe_reduce_max_{nc,cn}<T,T,NONE>` | `spekernel_ext` | `stable` scalar/RVV（float/fp16/i8） | `_nc` 末轴规约，`_cn` 非末轴规约；无编码转换 | [nn](nn.md#spe_reduce_max_nc--spe_reduce_max_cn) |
+| `spe_reduce_min_{nc,cn}<T,T,NONE>` | `spekernel_ext` | `stable` scalar/RVV（float/fp16/i8） | `_nc` 末轴规约，`_cn` 非末轴规约；无编码转换 | [nn](nn.md#spe_reduce_min_nc--spe_reduce_min_cn) |
 | `spe_mv<T,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | Explicit row-major / packed layout contracts | RVV F32 `[nc,kc,8,16]`, F16 `[nc,kc,8,32]`; IME2 F16 `[nc,kc,32,8]` (VLEN=1024); scalar references | [nn](nn.md#spe_mv) |
 | `spe_tile_cpy_nc<T,rank>` | `spekernel_ext` | rank 2 float/fp16 为 `stable` | RVV、scalar | [nn](nn.md#spe_tile_cpy_nc) |
 | `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | `stable` registered combinations | i8 ADD/MUL scalar and RVV, contiguous vectors or one scalar | [unary](unary.md#spe_binary_quantize) |
