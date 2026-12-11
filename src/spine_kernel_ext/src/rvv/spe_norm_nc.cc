@@ -15,16 +15,13 @@ using namespace normalization_detail;
 template <NormKind kind, typename InT, typename OutT, bool input_precision = false> struct NormRows {
     using Policy = NormPolicy<kind, InT, input_precision>;
 
-    static void Run(const NormArgs & args) {
-        if (args.n <= 0 || args.c <= 0) {
-            return;
-        }
+    template <bool input_contiguous, bool output_contiguous> static void RunRows(const NormArgs & args) {
         const size_t max_vl = __riscv_vsetvlmax_e32m4();
         for (int64_t row = 0; row < args.n; ++row) {
             const auto * input  = args.input.Row(row);
             auto *       output = args.output.Row(row);
             const auto   value  = [&](int64_t index, size_t vl) {
-                auto v = LoadChannels<InT, false>(input, index, args.input.channel_stride, vl);
+                auto v = LoadChannels<InT, input_contiguous>(input, index, args.input.channel_stride, vl);
                 if constexpr (Policy::skip_input) {
                     if (args.skip) {
                         v = __riscv_vfadd_vv_f32m4(
@@ -88,6 +85,8 @@ template <NormKind kind, typename InT, typename OutT, bool input_precision = fal
                     args.mean[row] = 0.f;
                 }
             }
+            const auto v_mean = __riscv_vfmv_v_f_f32m4(statistics.mean, max_vl);
+            const auto v_norm = __riscv_vfmv_v_f_f32m4(statistics.normalizer, max_vl);
             for (int64_t i = 0; i < args.c;) {
                 const size_t vl = __riscv_vsetvl_e32m4(args.c - i);
                 auto         v  = value(i, vl);
@@ -102,12 +101,27 @@ template <NormKind kind, typename InT, typename OutT, bool input_precision = fal
                 const auto beta =
                     args.beta ? LoadChannels<OutT, true>(static_cast<const int8_t *>(args.beta), i, sizeof(OutT), vl) :
                                 gamma;
-                v = NormalizeChannels<Policy, InT>(v, __riscv_vfmv_v_f_f32m4(statistics.mean, vl),
-                                                   __riscv_vfmv_v_f_f32m4(statistics.normalizer, vl), gamma, beta,
-                                                   args.beta != nullptr, vl);
-                StoreChannels<OutT, false>(output, i, args.output.channel_stride, v, vl);
+                v = NormalizeChannels<Policy, InT>(v, v_mean, v_norm, gamma, beta, args.beta != nullptr, vl);
+                StoreChannels<OutT, output_contiguous>(output, i, args.output.channel_stride, v, vl);
                 i += vl;
             }
+        }
+    }
+
+    static void Run(const NormArgs & args) {
+        if (args.n <= 0 || args.c <= 0) {
+            return;
+        }
+        const bool in_c  = args.input.channel_stride == int64_t(sizeof(InT));
+        const bool out_c = args.output.channel_stride == int64_t(sizeof(OutT));
+        if (in_c && out_c) {
+            RunRows<true, true>(args);
+        } else if (in_c) {
+            RunRows<true, false>(args);
+        } else if (out_c) {
+            RunRows<false, true>(args);
+        } else {
+            RunRows<false, false>(args);
         }
     }
 };
