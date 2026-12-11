@@ -110,6 +110,26 @@ bool InferAlgorithmShape(Operation & op) {
         }
         return true;
     }
+    if (name == "pd_op.conv1d_transpose_mmt4d" || name == "pd_op.conv2d_transpose_mmt4d" ||
+        name == "pd_op.conv3d_transpose_mmt4d") {
+        const auto input_shape = ValueDims(op.operand_source(0));
+        SPINE_EXPECT(input_shape.size() >= 3 && input_shape.size() <= 5,
+                     "Algorithm ConvTranspose activation rank is invalid");
+        const auto weight_shape = IntArrayAttr(&op, "logical_weight_shape");
+        SPINE_EXPECT(weight_shape.size() == input_shape.size(),
+                     "Algorithm ConvTranspose logical_weight_shape rank mismatch");
+        const auto format_attr = op.attribute<StrAttribute>("data_format");
+        const std::string format = format_attr ? format_attr.AsString() : "NHWC";
+        const auto padding_attr = op.attribute<StrAttribute>("padding_algorithm");
+        const std::string padding = padding_attr ? padding_attr.AsString() : "NOTSET";
+        phi::MetaTensor output;
+        phi::ConvTransposeInferMeta(ShapeMeta(input_shape), ShapeMeta(weight_shape), IntArrayAttr(&op, "strides"),
+                                    IntArrayAttr(&op, "paddings"), IntArrayAttr(&op, "output_padding"),
+                                    IntAttr(&op, "group", 1), IntArrayAttr(&op, "dilations"),
+                                    IntArrayAttr(&op, "output_size"), format, padding, &output);
+        SetResultShape(op, ::common::vectorize(output.dims()));
+        return true;
+    }
     if (name == "pd_op.matmul_mmt4d_constant" || name == "pd_op.matmul_mmt4d") {
         const auto lhs = ValueDims(op.operand_source(0));
         auto rhs = name == "pd_op.matmul_mmt4d" ? ValueDims(op.operand_source(1)) : IntArrayAttr(&op, "logical_weight_shape");

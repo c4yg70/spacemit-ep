@@ -4,6 +4,7 @@
 #include "backend/spine_graph_validation.h"
 #include "paddle/common/einsum_contraction.h"
 #include "paddle/common/matmul_integer.h"
+#include "paddle/frontend/compare.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
@@ -239,6 +240,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     if (node.OpType() == "Where") {
         return onnxruntime::spacemit::ResolveWhere(node);
     }
+    if (onnxruntime::spacemit::IsCompareOp(node.OpType())) {
+        return onnxruntime::spacemit::ResolveCompare(node);
+    }
     if (node.OpType() == "GridSample") {
         return onnxruntime::spacemit::ResolveGridSample(node);
     }
@@ -373,7 +377,8 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         return onnxruntime::spacemit::ResolveRotaryEmbedding(node);
     }
     if (op == "ConvTranspose") {
-        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true);
+        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true,
+                                                             /*allow_dynamic=*/true);
     }
     if (op == "Resize") {
         const auto & in   = node.Input(0).Dim();
@@ -426,7 +431,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         return onnxruntime::spacemit::ResolveFlatten(node);
     }
     if (op == "Gather") {
-        return onnxruntime::spacemit::ResolveGather(node);
+        return onnxruntime::spacemit::ResolveGather(node, nullptr, /*allow_dynamic=*/true);
     }
     if (onnxruntime::spacemit::IsExtendedNormalization(op)) {
         return onnxruntime::spacemit::SupportsExtendedNormalization(node);

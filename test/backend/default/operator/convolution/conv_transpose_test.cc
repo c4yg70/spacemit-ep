@@ -489,5 +489,67 @@ INSTANTIATE_TEST_SUITE_P(All,
                          [](const ::testing::TestParamInfo<ConvTransposeCase> & info) {
                              return info.param.name + "_" + PrecisionName(info.param.precision);
                          });
+
+TEST(OperatorConvTransposeDynamic, DynamicSpatial1DRebindsAcrossLengths) {
+    constexpr auto dynamic = core::kSpineDynamicDim;
+    const int64_t  ic = 4, oc = 4, k = 4;
+    GraphBuilder   builder("conv1d_transpose_dynamic");
+    TensorMap      initializers;
+    builder.AddInput("x", { dynamic, dynamic, ic }, core::dtype::kFloat32);
+    std::vector<double> weight(ic * oc * k);
+    for (size_t i = 0; i < weight.size(); ++i) {
+        weight[i] = static_cast<double>(static_cast<int>(i % 7) - 3) * 0.25;
+    }
+    const std::vector<double> bias{ 0.1, -0.2, 0.3, -0.4 };
+    AddInitializer(builder, initializers, "w", core::dtype::kFloat32, { ic, oc, k }, weight);
+    AddInitializer(builder, initializers, "b", core::dtype::kFloat32, { oc }, bias);
+    builder.AddOutput("y", { dynamic, dynamic, oc }, core::dtype::kFloat32);
+    auto & conv     = builder.AddNode("ct", "ConvTranspose", { "x", "w", "b" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("data_format", std::string("NWC"));
+    conv.AddAttribute("kernel_shape", Dims{ k });
+    conv.AddAttribute("strides", Dims{ 2 });
+    conv.AddAttribute("dilations", Dims{ 1 });
+    conv.AddAttribute("pads", Dims{ 1, 1 });
+    conv.AddAttribute("group", 1);
+
+    const auto make_input = [&](int64_t batch, int64_t length) {
+        std::vector<double> vals(batch * length * ic);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = static_cast<double>(static_cast<int>(i % 11) - 5) * 0.125;
+        }
+        return vals;
+    };
+    const std::vector<std::pair<int64_t, int64_t>> frames{
+        { 1, 5 },
+        { 2, 9 },
+        { 1, 5 }
+    };
+    std::vector<TensorMap>           inputs;
+    std::vector<std::vector<double>> raw_inputs;
+    for (const auto & [batch, length] : frames) {
+        raw_inputs.push_back(make_input(batch, length));
+        inputs.push_back({
+            { "x", MakeTensor(core::dtype::kFloat32, { batch, length, ic }, raw_inputs.back()) }
+        });
+    }
+    const auto results = RunGraphSequence(builder.Build(), inputs, initializers);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const auto [batch, length] = frames[i];
+        const ConvTransposeCase spec{
+            "dyn", Precision::F32, { length },
+              { k },
+              { 2 },
+              { 1 },
+              { 1, 1 },
+              { 0 },
+              {},
+              batch, ic, oc, 1
+        };
+        const Dims out_shape{ batch, length * 2, oc };
+        const auto expected = Reference(spec, out_shape, raw_inputs[i], weight, bias, {});
+        ExpectTensorNear(results[i].at("y"), core::dtype::kFloat32, out_shape, expected, 1e-4);
+    }
+}
 }  // namespace
 }  // namespace spacemit::test

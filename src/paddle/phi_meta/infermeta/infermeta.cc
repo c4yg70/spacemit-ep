@@ -230,11 +230,12 @@ void ConvTransposeInferMeta(const MetaTensor & x,
         in.erase(in.begin() + 1);
         in.push_back(channels);
     }
+    const bool allow_dynamic = std::any_of(in.begin(), in.end(), [](int64_t dim) { return dim < 0; });
     common::ConvTransposeGeometry geometry;
     if ((!last && !first) ||
         !common::ResolveConvTransposeGeometry(in, wt, strides, dilations, paddings, output_padding,
-                                             output_size, groups, padding_algorithm, &geometry)) {
-        throw std::invalid_argument("ConvTransposeInferMeta requires valid static 1D/2D/3D geometry");
+                                             output_size, groups, padding_algorithm, &geometry, allow_dynamic)) {
+        throw std::invalid_argument("ConvTransposeInferMeta requires valid 1D/2D/3D geometry");
     }
     auto out_dims = geometry.output_shape;
     if (first) {

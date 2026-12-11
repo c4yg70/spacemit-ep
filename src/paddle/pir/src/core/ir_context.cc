@@ -162,8 +162,11 @@ class IrContextImpl {
   UInt8Type uint8_type;
   Int8Type int8_type;
   Int16Type int16_type;
+  UInt16Type uint16_type;
   Int32Type int32_type;
+  UInt32Type uint32_type;
   Int64Type int64_type;
+  UInt64Type uint64_type;
   BoolType bool_type;
   Complex64Type complex64_type;
   Complex128Type complex128_type;
@@ -208,8 +211,11 @@ IrContext::IrContext() : impl_(new IrContextImpl()) {
   impl_->uint8_type = TypeManager::get<UInt8Type>(this);
   impl_->int8_type = TypeManager::get<Int8Type>(this);
   impl_->int16_type = TypeManager::get<Int16Type>(this);
+  impl_->uint16_type = TypeManager::get<UInt16Type>(this);
   impl_->int32_type = TypeManager::get<Int32Type>(this);
+  impl_->uint32_type = TypeManager::get<UInt32Type>(this);
   impl_->int64_type = TypeManager::get<Int64Type>(this);
+  impl_->uint64_type = TypeManager::get<UInt64Type>(this);
   impl_->index_type = TypeManager::get<IndexType>(this);
   impl_->bool_type = TypeManager::get<BoolType>(this);
   impl_->complex64_type = TypeManager::get<Complex64Type>(this);
@@ -360,9 +366,15 @@ Float64Type Float64Type::get(IrContext *ctx) { return ctx->impl().fp64_type; }
 
 Int16Type Int16Type::get(IrContext *ctx) { return ctx->impl().int16_type; }
 
+UInt16Type UInt16Type::get(IrContext *ctx) { return ctx->impl().uint16_type; }
+
 Int32Type Int32Type::get(IrContext *ctx) { return ctx->impl().int32_type; }
 
+UInt32Type UInt32Type::get(IrContext *ctx) { return ctx->impl().uint32_type; }
+
 Int64Type Int64Type::get(IrContext *ctx) { return ctx->impl().int64_type; }
+
+UInt64Type UInt64Type::get(IrContext *ctx) { return ctx->impl().uint64_type; }
 
 IndexType IndexType::get(IrContext *ctx) { return ctx->impl().index_type; }
 

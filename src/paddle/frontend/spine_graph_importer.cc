@@ -5,6 +5,7 @@
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/tensor_movement.h"
+#include "paddle/frontend/compare.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
@@ -56,14 +57,20 @@ using ::spacemit::framework::SpineTensor;
             return ::pir::Float16Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt32):
             return ::pir::Int32Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt32):
+            return ::pir::UInt32Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt8):
             return ::pir::Int8Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt8):
             return ::pir::UInt8Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt16):
             return ::pir::Int16Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt16):
+            return ::pir::UInt16Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt64):
             return ::pir::Int64Type::get(ctx);
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt64):
+            return ::pir::UInt64Type::get(ctx);
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kBool):
             return ::pir::BoolType::get(ctx);
         default:
@@ -85,6 +92,9 @@ DLDataType PirTypeToDType(::pir::Type dtype) {
     if (dtype.isa<::pir::Int32Type>()) {
         return ::spacemit::core::dtype::kInt32;
     }
+    if (dtype.isa<::pir::UInt32Type>()) {
+        return ::spacemit::core::dtype::kUInt32;
+    }
     if (dtype.isa<::pir::Int8Type>()) {
         return ::spacemit::core::dtype::kInt8;
     }
@@ -94,8 +104,14 @@ DLDataType PirTypeToDType(::pir::Type dtype) {
     if (dtype.isa<::pir::Int16Type>()) {
         return ::spacemit::core::dtype::kInt16;
     }
+    if (dtype.isa<::pir::UInt16Type>()) {
+        return ::spacemit::core::dtype::kUInt16;
+    }
     if (dtype.isa<::pir::Int64Type>()) {
         return ::spacemit::core::dtype::kInt64;
+    }
+    if (dtype.isa<::pir::UInt64Type>()) {
+        return ::spacemit::core::dtype::kUInt64;
     }
     if (dtype.isa<::pir::BoolType>()) {
         return ::spacemit::core::dtype::kBool;
@@ -553,7 +569,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     }
     if (op_type == "ConvTranspose") {
         ::common::ConvTransposeGeometry geometry;
-        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph, /*allow_half_weight_scale=*/true)) {
+        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph, /*allow_half_weight_scale=*/true,
+                                                           /*allow_dynamic=*/true)) {
             throw std::invalid_argument("SpineGraphImporter: unsupported ConvTranspose geometry or operand schema");
         }
         const auto array = [&](const char * name, const auto & values) {
@@ -635,34 +652,38 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     return attrs;
 }
 
-// Preserve native Gather and its original constant operand. Logical scalar
+// Preserve native Gather and its original index operand. Logical scalar
 // rank is explicit because the EP can store a scalar initializer as [1].
-::pir::Operation * ImportConstantGather(const ::spacemit::framework::SpineNode & node, ::pir::Block * block,
-                                      ::pir::IrContext * ctx, ::pir::Value data,
-                                      ::pir::Value indices, SpineGraphImportResult * imported,
-                                      int64_t axis, SpineGraphImportOptions options) {
-    const auto * bytes = imported->quantization_context.Find(indices);
+::pir::Operation * ImportGather(const ::spacemit::framework::SpineNode & node, ::pir::Block * block,
+                                ::pir::IrContext * ctx, ::pir::Value data,
+                                ::pir::Value indices, SpineGraphImportResult * imported,
+                                int64_t axis, SpineGraphImportOptions options) {
     const auto index_shape = onnxruntime::spacemit::OnnxLogicalShape(node.Input(1));
-    const size_t width = node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
-    int64_t count = 1;
-    for (const auto extent : index_shape) {
-        if (extent <= 0 || extent > std::numeric_limits<int64_t>::max() / count) {
-            throw std::invalid_argument("Gather index element count overflows");
+    if (imported->quantization_context.IsInitializer(indices)) {
+        const auto * bytes = imported->quantization_context.Find(indices);
+        const size_t width =
+            node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
+        int64_t count = 1;
+        for (const auto extent : index_shape) {
+            if (extent < 0 || (extent > 0 && extent > std::numeric_limits<int64_t>::max() / count)) {
+                throw std::invalid_argument("Gather index element count overflows");
+            }
+            count *= extent;
         }
-        count *= extent;
-    }
-    if (!imported->quantization_context.IsInitializer(indices) || !bytes ||
-        static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / width ||
-        bytes->size() != static_cast<size_t>(count) * width) {
-        throw std::invalid_argument("Gather requires the complete constant index payload");
-    }
-    const auto shape = node.Input(0).Dim();
-    for (size_t i = 0; i < bytes->size(); i += width) {
-        int64_t index;
-        if (width == sizeof(int64_t)) std::memcpy(&index, bytes->data() + i, width);
-        else { int32_t value; std::memcpy(&value, bytes->data() + i, width); index = value; }
-        if (index < -shape[axis] || index >= shape[axis]) {
-            throw std::invalid_argument("Gather constant index is out of bounds");
+        if (!bytes || static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / width ||
+            bytes->size() != static_cast<size_t>(count) * width) {
+            throw std::invalid_argument("Gather requires the complete constant index payload");
+        }
+        const auto shape = node.Input(0).Dim();
+        if (shape[axis] > 0) {
+            for (size_t i = 0; i < bytes->size(); i += width) {
+                int64_t index;
+                if (width == sizeof(int64_t)) std::memcpy(&index, bytes->data() + i, width);
+                else { int32_t value; std::memcpy(&value, bytes->data() + i, width); index = value; }
+                if (index < -shape[axis] || index >= shape[axis]) {
+                    throw std::invalid_argument("Gather constant index is out of bounds");
+                }
+            }
         }
     }
     ::pir::AttributeMap attrs{{"axis", ::pir::Int64Attribute::get(ctx, axis)},
@@ -837,10 +858,10 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if (pd_op_name == "pd_op.gather") {
         int64_t axis;
-        if (!onnxruntime::spacemit::ResolveGather(node, &axis)) {
-            throw std::invalid_argument("Gather requires static geometry and constant integer indices");
+        if (!onnxruntime::spacemit::ResolveGather(node, &axis, /*allow_dynamic=*/true)) {
+            throw std::invalid_argument("Gather requires valid geometry and integer indices");
         }
-        return ImportConstantGather(node, block, ctx, operands[0], operands[1], imported, axis, options);
+        return ImportGather(node, block, ctx, operands[0], operands[1], imported, axis, options);
     }
 
     // Scalar logical rank is distinct from the EP's unit-element backing.
@@ -988,6 +1009,12 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if (pd_op_name == "pd_op.where") {
         SPINE_EXPECT(onnxruntime::spacemit::ResolveWhere(node), "Unsupported Where schema or geometry at {}", node.Name());
+    }
+
+    if (pd_op_name == "pd_op.equal" || pd_op_name == "pd_op.greater_than" || pd_op_name == "pd_op.greater_equal" ||
+        pd_op_name == "pd_op.less_than" || pd_op_name == "pd_op.less_equal") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveCompare(node), "Unsupported compare schema or geometry at {}",
+                     node.Name());
     }
 
     if (pd_op_name == "pd_op.grid_sample") {

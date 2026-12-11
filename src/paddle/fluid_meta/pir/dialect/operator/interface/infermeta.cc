@@ -61,11 +61,20 @@ phi::DataType PirToPhiDtype(::pir::Type t) {
     if (t.isa<::pir::Int16Type>()) {
         return phi::DataType::INT16;
     }
+    if (t.isa<::pir::UInt16Type>()) {
+        return phi::DataType::UINT16;
+    }
     if (t.isa<::pir::Int32Type>()) {
         return phi::DataType::INT32;
     }
+    if (t.isa<::pir::UInt32Type>()) {
+        return phi::DataType::UINT32;
+    }
     if (t.isa<::pir::Int64Type>()) {
         return phi::DataType::INT64;
+    }
+    if (t.isa<::pir::UInt64Type>()) {
+        return phi::DataType::UINT64;
     }
     if (t.isa<::pir::BoolType>()) {
         return phi::DataType::BOOL;
@@ -87,10 +96,16 @@ phi::DataType PirToPhiDtype(::pir::Type t) {
             return ::pir::UInt8Type::get(ctx);
         case phi::DataType::INT16:
             return ::pir::Int16Type::get(ctx);
+        case phi::DataType::UINT16:
+            return ::pir::UInt16Type::get(ctx);
         case phi::DataType::INT32:
             return ::pir::Int32Type::get(ctx);
+        case phi::DataType::UINT32:
+            return ::pir::UInt32Type::get(ctx);
         case phi::DataType::INT64:
             return ::pir::Int64Type::get(ctx);
+        case phi::DataType::UINT64:
+            return ::pir::UInt64Type::get(ctx);
         case phi::DataType::BOOL:
             return ::pir::BoolType::get(ctx);
         default:
@@ -388,6 +403,17 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
                 SPINE_THROW_INVALID_ARGUMENT("Arg output dtype must be I32 or I64");
             out.set_dtype(dtype.data());
         }
+        return make_single(out);
+    }
+
+    if ((name == "pd_op.equal" || name == "pd_op.greater_than" || name == "pd_op.greater_equal" ||
+         name == "pd_op.less_than" || name == "pd_op.less_equal") &&
+        inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor y = MakeMeta(inputs[1]);
+        phi::MetaTensor out;
+        phi::BinaryInferMeta(x, y, &out);
+        out.set_dtype(phi::DataType::BOOL);
         return make_single(out);
     }
 

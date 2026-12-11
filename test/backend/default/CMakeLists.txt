@@ -20,6 +20,7 @@ spine_add_executable(
   operator/normalization/softmax_test.cc
   operator/operator_test_utils.cc
   operator/pointwise/binary_test.cc
+  operator/pointwise/compare_test.cc
   operator/pointwise/unary_test.cc
   operator/pointwise/where_test.cc
   operator/pooling/pool_test.cc

@@ -298,24 +298,41 @@ TEST_F(OrtGraphImportTest, WhereUnionAdmissionDoesNotDependOnSelectedBackend) {
 }
 
 TEST_F(OrtGraphImportTest, UnionNodeUnsupportedByBackendFailsDuringCompile) {
-    auto * x      = Value("x", { 2, 3 });
-    auto * y      = Value("y", { 2, 3 });
-    auto * result = Value("result", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
-    graph.inputs  = { x, y };
-    graph.outputs = { result };
-    auto * equal  = Node(0, { x, y }, { result });
-    equal->op     = "Equal";
-    equal->name   = "equal";
-    ImportNode fused;
-    fused.name    = "fused_equal";
-    fused.inputs  = graph.inputs;
-    fused.outputs = graph.outputs;
-    const OrtGraph * graphs[]{ reinterpret_cast<const OrtGraph *>(&graph) };
-    const OrtNode *  fused_nodes[]{ reinterpret_cast<const OrtNode *>(&fused) };
-    for (const auto * backend : { "default", "tile_compiler" }) {
-        SCOPED_TRACE(backend);
+    struct Case {
+        const char *              backend;
+        const char *              op;
+        ONNXTensorElementDataType out_type;
+    };
+
+    const std::vector<Case> cases{
+        { "default",       "IsNaN", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL },
+        { "tile_compiler", "Equal", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL },
+    };
+    for (const auto & test : cases) {
+        SCOPED_TRACE(test.backend);
+        graph               = {};
+        auto *       x      = Value("x", { 2, 3 });
+        auto *       result = Value("result", { 2, 3 }, {}, test.out_type);
+        ImportNode * node   = nullptr;
+        if (std::string(test.op) == "Equal") {
+            auto * y     = Value("y", { 2, 3 });
+            graph.inputs = { x, y };
+            node         = Node(0, { x, y }, { result });
+        } else {
+            graph.inputs = { x };
+            node         = Node(0, { x }, { result });
+        }
+        graph.outputs = { result };
+        node->op      = test.op;
+        node->name    = std::string("rejected_") + test.op;
+        ImportNode fused;
+        fused.name    = std::string("fused_") + test.op;
+        fused.inputs  = graph.inputs;
+        fused.outputs = graph.outputs;
+        const OrtGraph *              graphs[]{ reinterpret_cast<const OrtGraph *>(&graph) };
+        const OrtNode *               fused_nodes[]{ reinterpret_cast<const OrtNode *>(&fused) };
         SpaceMITExecutionProviderInfo info({
-            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            { "SPACEMIT_EP_IMPL_BACKEND", test.backend }
         });
         OrtEpApi                      ep_api{};
         SpacemitEp                    provider(api, ep_api, info);
@@ -326,9 +343,9 @@ TEST_F(OrtGraphImportTest, UnionNodeUnsupportedByBackendFailsDuringCompile) {
         const std::string message = Api().GetErrorMessage(status);
         Api().ReleaseStatus(status);
         EXPECT_EQ(code, ORT_EP_FAIL);
-        EXPECT_NE(message.find(backend), std::string::npos);
-        EXPECT_NE(message.find("equal"), std::string::npos);
-        EXPECT_NE(message.find("Equal"), std::string::npos);
+        EXPECT_NE(message.find(test.backend), std::string::npos);
+        EXPECT_NE(message.find(node->name), std::string::npos);
+        EXPECT_NE(message.find(test.op), std::string::npos);
         EXPECT_EQ(compute_info, nullptr);
     }
 }

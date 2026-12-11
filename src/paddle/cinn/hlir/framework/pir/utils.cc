@@ -820,8 +820,11 @@ cinn::common::Type CompatibleInfo::ConvertIRType(::pir::Type type) {
     CASE_TYPE(Int8Type, I8)
     CASE_TYPE(UInt8Type, UI8)
     CASE_TYPE(Int16Type, I16)
+    CASE_TYPE(UInt16Type, UI16)
     CASE_TYPE(Int32Type, I32)
+    CASE_TYPE(UInt32Type, UI32)
     CASE_TYPE(Int64Type, I64)
+    CASE_TYPE(UInt64Type, UI64)
     CASE_TYPE(IndexType, I32)
     CASE_TYPE(BoolType, UI1)
 
