@@ -4,6 +4,7 @@
 #include "operator_test_utils.h"
 
 #include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -128,6 +129,57 @@ TEST(OperatorCompare, SupportsBoolEqualFloat16AndScalarOutput) {
                                      {}, 2, "compare");
         EXPECT_EQ(actual.at("y").bytes, (std::vector<uint8_t>{ 1, 1, 0 }));
     }
+}
+
+TEST(OperatorCompare, ExtendedNumericDTypesPreserveSignedUnsignedAndFloat64Semantics) {
+    auto run_typed = []<typename T>(const char * op, DLDataType dt, int onnx_dt, const std::vector<T> & a,
+                                    const std::vector<T> & b) {
+        const Dims   shape{ static_cast<int64_t>(a.size()) };
+        GraphBuilder builder(std::string("compare_ext_") + op);
+        DeclareType(builder.AddInput("a", shape, dt), onnx_dt, shape);
+        DeclareType(builder.AddInput("b", shape, dt), onnx_dt, shape);
+        DeclareType(builder.AddOutput("y", shape, core::dtype::kBool), ONNX_NAMESPACE::TensorProto_DataType_BOOL,
+                    shape);
+        auto & node = builder.AddNode("cmp", op, { "a", "b" }, { "y" });
+        node.SetSinceVersion(13);
+        auto graph = builder.Build();
+        EXPECT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+        Tensor ta{ dt, shape, std::vector<uint8_t>(a.size() * sizeof(T)) };
+        Tensor tb{ dt, shape, std::vector<uint8_t>(b.size() * sizeof(T)) };
+        std::memcpy(ta.bytes.data(), a.data(), ta.bytes.size());
+        std::memcpy(tb.bytes.data(), b.data(), tb.bytes.size());
+        return RunGraph(std::move(graph),
+                        {
+                            { "a", std::move(ta) },
+                            { "b", std::move(tb) }
+        },
+                        {}, 2, "compare")
+            .at("y")
+            .bytes;
+    };
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(run_typed("Less", core::dtype::kFloat64, ONNX_NAMESPACE::TensorProto_DataType_DOUBLE,
+                        std::vector<double>{ -1.5, 2.0, nan, 3.0 }, std::vector<double>{ 0.5, 2.0, 1.0, 2.5 }),
+              (std::vector<uint8_t>{ 1, 0, 0, 0 }));
+    EXPECT_EQ(run_typed("Equal", core::dtype::kFloat64, ONNX_NAMESPACE::TensorProto_DataType_DOUBLE,
+                        std::vector<double>{ 1.25, nan, -0.0 }, std::vector<double>{ 1.25, nan, 0.0 }),
+              (std::vector<uint8_t>{ 1, 0, 1 }));
+    // Signed INT16 orders negative values below zero.
+    EXPECT_EQ(run_typed("Less", core::dtype::kInt16, ONNX_NAMESPACE::TensorProto_DataType_INT16,
+                        std::vector<int16_t>{ -32768, -1, 0, 100 }, std::vector<int16_t>{ 0, 1, 0, -5 }),
+              (std::vector<uint8_t>{ 1, 1, 0, 0 }));
+    // Unsigned integer types must treat high-bit values as larger than zero.
+    EXPECT_EQ(run_typed("Greater", core::dtype::kUInt16, ONNX_NAMESPACE::TensorProto_DataType_UINT16,
+                        std::vector<uint16_t>{ 65535, 0, 40000 }, std::vector<uint16_t>{ 1, 1, 40000 }),
+              (std::vector<uint8_t>{ 1, 0, 0 }));
+    EXPECT_EQ(run_typed("GreaterOrEqual", core::dtype::kUInt32, ONNX_NAMESPACE::TensorProto_DataType_UINT32,
+                        std::vector<uint32_t>{ 0xFFFFFFFFu, 10u, 5u }, std::vector<uint32_t>{ 0u, 10u, 6u }),
+              (std::vector<uint8_t>{ 1, 1, 0 }));
+    EXPECT_EQ(run_typed("LessOrEqual", core::dtype::kUInt64, ONNX_NAMESPACE::TensorProto_DataType_UINT64,
+                        std::vector<uint64_t>{ 0ULL, 0xFFFFFFFFFFFFFFFFULL, 42ULL },
+                        std::vector<uint64_t>{ 0xFFFFFFFFFFFFFFFFULL, 1ULL, 42ULL }),
+              (std::vector<uint8_t>{ 1, 0, 1 }));
 }
 
 TEST(OperatorCompare, CapabilityRejectsInvalidSchemas) {

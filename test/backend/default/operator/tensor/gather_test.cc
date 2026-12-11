@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
+
+#include <cstring>
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
@@ -133,6 +136,49 @@ TEST(OperatorGatherDynamic, ScalarGatherFromShapeVectorProducesRankZeroOutput) {
                                  initializers, 2, "gather");
     ASSERT_EQ(actual.at("dim").shape, Dims{});
     ExpectTensorNear(actual.at("dim"), core::dtype::kInt64, {}, { 7 }, 0);
+}
+
+TEST(OperatorGatherDynamic, ExtendedNumericDTypesRunOnDefault) {
+    auto verify_dtype = []<typename T>(DLDataType dt, const std::vector<T> & table, const std::vector<T> & expected) {
+        GraphBuilder builder("gather_ext_dtype");
+        builder.AddInput("data", { 3, 2 }, dt);
+        builder.AddInput("idx", { -1 }, core::dtype::kInt64);
+        builder.AddOutput("y", { -1, 2 }, dt);
+        auto & node = builder.AddNode("gather", "Gather", { "data", "idx" }, { "y" });
+        node.AddAttribute("axis", 0);
+        auto graph = builder.Build();
+        EXPECT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+
+        Tensor data_tensor{
+            dt, { 3, 2 },
+             std::vector<uint8_t>(table.size() * sizeof(T))
+        };
+        std::memcpy(data_tensor.bytes.data(), table.data(), data_tensor.bytes.size());
+        const auto actual = RunGraph(
+            std::move(graph),
+            {
+                { "data", std::move(data_tensor) },
+                { "idx", MakeTensor(core::dtype::kInt64, { 2 }, { -1, 0 }) }
+        },
+            {}, 2, "gather");
+        ASSERT_EQ(actual.at("y").shape, (Dims{ 2, 2 }));
+        ASSERT_EQ(actual.at("y").bytes.size(), expected.size() * sizeof(T));
+        std::vector<T> got(expected.size());
+        std::memcpy(got.data(), actual.at("y").bytes.data(), actual.at("y").bytes.size());
+        EXPECT_EQ(got, expected);
+    };
+
+    verify_dtype(core::dtype::kFloat64, std::vector<double>{ 1.25, -2.5, 3.75, 4.0, 5.5, -6.25 },
+                 std::vector<double>{ 5.5, -6.25, 1.25, -2.5 });
+    verify_dtype(core::dtype::kInt16, std::vector<int16_t>{ -1000, 2, 3, 4, -500, 32767 },
+                 std::vector<int16_t>{ -500, 32767, -1000, 2 });
+    verify_dtype(core::dtype::kUInt16, std::vector<uint16_t>{ 1, 2, 3, 4, 60000, 65535 },
+                 std::vector<uint16_t>{ 60000, 65535, 1, 2 });
+    verify_dtype(core::dtype::kUInt32, std::vector<uint32_t>{ 10u, 20u, 30u, 40u, 0x80000000u, 0xFFFFFFFFu },
+                 std::vector<uint32_t>{ 0x80000000u, 0xFFFFFFFFu, 10u, 20u });
+    verify_dtype(core::dtype::kUInt64,
+                 std::vector<uint64_t>{ 1ULL, 2ULL, 3ULL, 4ULL, 0x100000000ULL, 0xFFFFFFFFFFFFFFFFULL },
+                 std::vector<uint64_t>{ 0x100000000ULL, 0xFFFFFFFFFFFFFFFFULL, 1ULL, 2ULL });
 }
 }  // namespace
 }  // namespace spacemit::test

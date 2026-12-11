@@ -128,14 +128,24 @@ CompareRectFn SelectCompareKernel(CompareOp op, DLDataType dtype) {
             return SelectCompareOp<float>(op);
         case core::DTypeKey(core::dtype::kFloat16):
             return SelectCompareOp<_spe_fp16_>(op);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return SelectCompareOp<double>(op);
         case core::DTypeKey(core::dtype::kInt8):
             return SelectCompareOp<int8_t>(op);
         case core::DTypeKey(core::dtype::kUInt8):
             return SelectCompareOp<uint8_t>(op);
+        case core::DTypeKey(core::dtype::kInt16):
+            return SelectCompareOp<int16_t>(op);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return SelectCompareOp<uint16_t>(op);
         case core::DTypeKey(core::dtype::kInt32):
             return SelectCompareOp<int32_t>(op);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return SelectCompareOp<uint32_t>(op);
         case core::DTypeKey(core::dtype::kInt64):
             return SelectCompareOp<int64_t>(op);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return SelectCompareOp<uint64_t>(op);
         case core::DTypeKey(core::dtype::kBool):
             SPINE_EXPECT(op == CompareOp::kEqual, "Default BOOL compare supports only Equal");
             return RunCompareRect<uint8_t, CmpBoolEq>;

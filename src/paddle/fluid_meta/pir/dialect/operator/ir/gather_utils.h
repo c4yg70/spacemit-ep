@@ -52,9 +52,10 @@ inline void ValidateGatherOperation(const ::pir::Operation & op, bool require_st
         (!index.dtype().isa<::pir::Int32Type>() && !index.dtype().isa<::pir::Int64Type>()))
         throw std::invalid_argument("Gather data/result dtype or layout and index type violate its schema");
     const auto dtype = data.dtype();
-    const int64_t bytes = dtype.isa<::pir::Float16Type>() ? 2 :
-        (dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Int32Type>()) ? 4 :
-        dtype.isa<::pir::Int64Type>() ? 8 :
+    const int64_t bytes =
+        (dtype.isa<::pir::Float16Type>() || dtype.isa<::pir::Int16Type>() || dtype.isa<::pir::UInt16Type>()) ? 2 :
+        (dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Int32Type>() || dtype.isa<::pir::UInt32Type>()) ? 4 :
+        (dtype.isa<::pir::Float64Type>() || dtype.isa<::pir::Int64Type>() || dtype.isa<::pir::UInt64Type>()) ? 8 :
         (dtype.isa<::pir::Int8Type>() || dtype.isa<::pir::UInt8Type>() || dtype.isa<::pir::BoolType>()) ? 1 : 0;
     if (!bytes) throw std::invalid_argument("Gather data dtype is unsupported");
     const auto checked = [require_static](const std::vector<int64_t> & shape, int64_t width) {

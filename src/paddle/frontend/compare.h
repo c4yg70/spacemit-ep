@@ -49,8 +49,10 @@ inline bool ResolveCompare(const ::spacemit::framework::SpineNode & node) {
     if (lhs_dtype != rhs_dtype) {
         return false;
     }
-    const bool numeric = lhs_dtype == dtype::kFloat32 || lhs_dtype == dtype::kFloat16 || lhs_dtype == dtype::kInt8 ||
-                         lhs_dtype == dtype::kUInt8 || lhs_dtype == dtype::kInt32 || lhs_dtype == dtype::kInt64;
+    const bool numeric = lhs_dtype == dtype::kFloat32 || lhs_dtype == dtype::kFloat16 || lhs_dtype == dtype::kFloat64 ||
+                         lhs_dtype == dtype::kInt8 || lhs_dtype == dtype::kUInt8 || lhs_dtype == dtype::kInt16 ||
+                         lhs_dtype == dtype::kUInt16 || lhs_dtype == dtype::kInt32 || lhs_dtype == dtype::kUInt32 ||
+                         lhs_dtype == dtype::kInt64 || lhs_dtype == dtype::kUInt64;
     if (!numeric && !(op == "Equal" && lhs_dtype == dtype::kBool)) {
         return false;
     }

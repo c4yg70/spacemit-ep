@@ -580,11 +580,15 @@ inline bool ResolveGather(const ::spacemit::framework::SpineNode & node, int64_t
         !node.InputPtr(1) || !node.OutputPtr(0)) return false;
     if (!allow_dynamic && !node.Input(1).IsConstant()) return false;
     const auto dtype = node.Input(0).Type();
-    if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32 &&
-         dtype != ::spacemit::core::dtype::kInt8 && dtype != ::spacemit::core::dtype::kUInt8 &&
-         dtype != ::spacemit::core::dtype::kInt32 && dtype != ::spacemit::core::dtype::kInt64 &&
-         !(allow_dynamic && dtype == ::spacemit::core::dtype::kBool)) ||
-        node.Output(0).Type() != dtype) {
+    const bool static_dtype =
+        dtype == ::spacemit::core::dtype::kFloat16 || dtype == ::spacemit::core::dtype::kFloat32 ||
+        dtype == ::spacemit::core::dtype::kInt8 || dtype == ::spacemit::core::dtype::kUInt8 ||
+        dtype == ::spacemit::core::dtype::kInt32 || dtype == ::spacemit::core::dtype::kInt64;
+    const bool dynamic_only_dtype =
+        dtype == ::spacemit::core::dtype::kFloat64 || dtype == ::spacemit::core::dtype::kInt16 ||
+        dtype == ::spacemit::core::dtype::kUInt16 || dtype == ::spacemit::core::dtype::kUInt32 ||
+        dtype == ::spacemit::core::dtype::kUInt64 || dtype == ::spacemit::core::dtype::kBool;
+    if ((!static_dtype && !(allow_dynamic && dynamic_only_dtype)) || node.Output(0).Type() != dtype) {
         return false;
     }
     if (node.Input(1).Type() != ::spacemit::core::dtype::kInt32 &&

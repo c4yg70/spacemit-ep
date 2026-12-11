@@ -193,8 +193,10 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Flatten", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
+    std::vector<ORT_DataType> gather_dtype(full_with_int64);
+    gather_dtype.insert(gather_dtype.end(), { type_double, type_int16, type_uint16, type_uint32, type_uint64 });
     ops_map_.emplace(
-        std::make_pair("Gather", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
+        std::make_pair("Gather", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(gather_dtype))));
 
     ops_map_.emplace(std::make_pair(
         "ScatterND", std::unique_ptr<SpineNodeCapability>(new SpineScatterNDNodeCapability(full_dtype))));
