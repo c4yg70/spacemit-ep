@@ -88,7 +88,9 @@ def build_command(case, package_root, model_path, data_path=None):
     if case["suite"] == "performance":
         argv += ["--plugin_ep_libs", "spacemit_ep|" + library,
                  "--plugin_eps", "SpacemiTExecutionProvider", "--plugin_ep_options", options]
-        argv += ["-x", "1", "-m", config["mode"], "-s", "-I"]
+        argv += ["-x", "1", "-m", config["mode"], "-s"]
+        if not config.get("use_dataset_inputs"):
+            argv.append("-I")
         if config.get("input_shapes"):
             shapes = " ".join(f"{name}:[{','.join(map(str, shape))}]"
                               for name, shape in config["input_shapes"].items())
@@ -324,11 +326,14 @@ def _case_input(case, args, device, prepared):
                 raise ValueError(f"Golden input/output is missing or invalid: {dataset.name}")
     if prepared.get("mapping"):
         return _shared_path(local, prepared["mapping"])
-    key = (case["suite"], str(local.resolve()))
+    use_dataset_inputs = config.get("use_dataset_inputs", False)
+    upload = local.parent if use_dataset_inputs else local
+    key = (case["suite"], str(upload.resolve()))
     if key not in prepared["uploaded"]:
         suffix = hashlib.sha256(key[1].encode()).hexdigest()[:16]
-        prepared["uploaded"][key] = device.upload_path(local, f"inputs/{case['suite']}/{case['model_id']}-{suffix}")
-    return prepared["uploaded"][key]
+        prepared["uploaded"][key] = device.upload_path(upload, f"inputs/{case['suite']}/{case['model_id']}-{suffix}")
+    remote_path = prepared["uploaded"][key]
+    return str(PurePosixPath(remote_path) / local.name) if use_dataset_inputs else remote_path
 
 
 def _compile_epc_bundle(case, args, prepared, output):

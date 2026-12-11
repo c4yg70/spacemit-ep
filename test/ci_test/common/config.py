@@ -26,7 +26,7 @@ _COMMON_FIELDS = {
 }
 _SUITE_FIELDS = {
     "accuracy": {"data_path", "rtol", "atol", "cosine", "repeat"},
-    "performance": {"mode", "iterations", "duration_seconds", "samples"},
+    "performance": {"mode", "iterations", "duration_seconds", "samples", "use_dataset_inputs"},
 }
 
 
@@ -179,6 +179,11 @@ def _validate_case(config, suite):
                 raise ConfigError("cosine must be a finite number in [-1, 1]")
         _positive_integer(config["repeat"], "repeat")
     else:
+        if "use_dataset_inputs" in config:
+            if not isinstance(config["use_dataset_inputs"], bool):
+                raise ConfigError("use_dataset_inputs must be boolean")
+            if config["backend"] != "ort_default":
+                raise ConfigError("use_dataset_inputs is only valid for ort_default performance")
         _positive_integer(config["samples"], "samples")
         if config["mode"] == "times":
             if "duration_seconds" in config:

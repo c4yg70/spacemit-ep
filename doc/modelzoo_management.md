@@ -79,9 +79,12 @@ case 的 `model_path`、`data_path` 都相对这一根目录。独立 golden 根
 
 数据集数量至少为配置的 concurrency，并应让 runner 摘要覆盖全部目录。
 精度目录不允许 `config.txt`，包括同名符号链接，避免工具覆盖 case 中声明的容差或后处理。
-`ort_default` 的 performance 配置可通过 `input_shapes` 为动态形状模型显式指定 `--data_shape`；
-accuracy 用例的输入形状由各 `test_case_N/input_*.npy` 驱动（可包含多组不同形状的用例以验证动态 shape）；
-AOT EPC 仍仅支持静态形状模型，配置非空 `input_shapes` 会在运行阶段报 ERROR。
+`ort_default` 的 performance 配置可通过 `input_shapes` 为动态形状模型显式指定 `--data_shape`。
+对依赖输入值的模型，设置 `use_dataset_inputs: true`，使 `onnxruntime_perf_test` 读取 ONNX 同目录下的
+`test_case_N/input_*.pb`。TensorProto 的名称、dtype、形状和值应与对应的 NPY 一致。
+`input_shapes` 此时用于选择形状匹配的数据集。accuracy 仍使用各 `test_case_N` 中的 NPY 输入与参考输出，
+一组数据的两种输入格式应放在同一个用例目录。AOT EPC 仅支持静态形状模型，配置非空 `input_shapes`
+会在运行阶段报 ERROR。
 
 同名模型若 SHA-256 不同，保留独立变体及其数据。例如 `yolo12n` 与
 `yolo12n_runner` 使用不同目录和模型 ID，不把后者的 golden 直接挂到前者。
