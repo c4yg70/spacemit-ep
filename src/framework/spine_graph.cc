@@ -231,7 +231,6 @@ SpineDims SpineTensor::Dim() const {
     }
     const auto * shape_proto = GetShape();
     if (!shape_proto) {
-        std::cerr << "nullptr shape for " << onnx_type << ": " << tensor_name_;
         return {};
     }
     SpineDims    shape;
@@ -239,7 +238,6 @@ SpineDims SpineTensor::Dim() const {
     for (const auto & dim : dims) {
         bool has_dim_value = dim.value_case() == dim.kDimValue;
         if (!has_dim_value) {
-            std::cerr << "Dynamic shape for " << onnx_type << ": " << tensor_name_;
             shape.push_back(::spacemit::core::kSpineDynamicDim);
         } else {
             shape.push_back(dim.dim_value());
