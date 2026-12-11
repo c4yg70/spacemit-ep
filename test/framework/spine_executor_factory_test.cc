@@ -18,29 +18,35 @@ using ::spacemit::backend::CheckAndLegalizeGraph;
 using Kind = ::spacemit::backend::SpineImplBackendKind;
 
 TEST(SpineExecutorFactoryTest, TileCompilerMaterializesConstantAxesBeforeChecking) {
-    SpineGraphTestBuilder builder("constant_axes");
-    builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
-    builder.AddInitializer("axes", { 1 }, ::spacemit::core::dtype::kInt64);
-    builder.AddOutput("y", { 1, 3 }, ::spacemit::core::dtype::kFloat32);
-    auto & node = builder.AddNode("reduce", "ReduceMean", { "x", "axes" }, { "y" });
-    node.SetSinceVersion(18);
-    auto graph = builder.Build();
-    auto axes  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
-    axes->set_name("axes");
-    axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    axes->add_dims(1);
-    axes->add_int64_data(0);
-    graph->AddInitializerData(axes, true);
-    // TC cannot accept this input-based form until its immutable axes have
-    // been materialized. Default reads the initializer directly.
-    EXPECT_FALSE(::spacemit::backend::SpineTileCompilerCapability::Support(node));
-    auto source = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
-    EXPECT_NO_THROW(CheckAndLegalizeGraph(Kind::kDefaultImpl, *source));
-    EXPECT_EQ(source->GetSpineNodes().front()->Attributes().count("axes"), 0U);
-    EXPECT_NO_THROW(CheckAndLegalizeGraph(Kind::kTileCompiler, *graph));
-    ASSERT_EQ(node.Attributes().count("axes"), 1U);
-    ASSERT_EQ(node.Attributes().at("axes").ints_size(), 1);
-    EXPECT_EQ(node.Attributes().at("axes").ints(0), 0);
+    for (const auto & [op_type, version] : std::vector<std::pair<const char *, int>>{
+             { "ReduceMean", 18 },
+             { "ReduceSum",  13 },
+    }) {
+        SCOPED_TRACE(op_type);
+        SpineGraphTestBuilder builder(std::string("constant_axes_") + op_type);
+        builder.AddInput("x", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
+        builder.AddInitializer("axes", { 1 }, ::spacemit::core::dtype::kInt64);
+        builder.AddOutput("y", { 1, 3 }, ::spacemit::core::dtype::kFloat32);
+        auto & node = builder.AddNode("reduce", op_type, { "x", "axes" }, { "y" });
+        node.SetSinceVersion(version);
+        auto graph = builder.Build();
+        auto axes  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        axes->set_name("axes");
+        axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+        axes->add_dims(1);
+        axes->add_int64_data(0);
+        graph->AddInitializerData(axes, true);
+        // TC cannot accept this input-based form until its immutable axes have
+        // been materialized. Default reads the initializer directly.
+        EXPECT_FALSE(::spacemit::backend::SpineTileCompilerCapability::Support(node));
+        auto source = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
+        EXPECT_NO_THROW(CheckAndLegalizeGraph(Kind::kDefaultImpl, *source));
+        EXPECT_EQ(source->GetSpineNodes().front()->Attributes().count("axes"), 0U);
+        EXPECT_NO_THROW(CheckAndLegalizeGraph(Kind::kTileCompiler, *graph));
+        ASSERT_EQ(node.Attributes().count("axes"), 1U);
+        ASSERT_EQ(node.Attributes().at("axes").ints_size(), 1);
+        EXPECT_EQ(node.Attributes().at("axes").ints(0), 0);
+    }
 }
 
 TEST(SpineExecutorFactoryTest, ReportsUnsupportedNodeAfterSupportedPrefix) {

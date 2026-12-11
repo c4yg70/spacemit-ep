@@ -190,6 +190,10 @@ SpeKernelNs SelectReduceAvgCn(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceAvgCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
+SpeKernelNs SelectReduceSumCn(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceSumCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
 SpeKernelNs SelectReduceMaxCn(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceMaxCnNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
@@ -198,9 +202,25 @@ SpeKernelNs SelectReduceAvgNc(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceAvgNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
+SpeKernelNs SelectReduceSumNc(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceSumNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
+SpeKernelNs SelectReduceSumNcExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceSumNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
+SpeKernelNs SelectReduceSumCnExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceSumCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
 SpeKernelNs SelectReduceAvgNcExt(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceAvgNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
+SpeKernelNs SelectReduceAvgCnExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceAvgCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
 SpeKernelNs SelectReduceMaxNc(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
@@ -209,6 +229,18 @@ SpeKernelNs SelectReduceMaxNc(SpeKernelTarget arch, const ir::Call * op) {
 SpeKernelNs SelectReduceMaxNcExt(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceMaxNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
+}
+SpeKernelNs SelectReduceMaxCnExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceMaxCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
+}
+SpeKernelNs SelectReduceMinNcExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceMinNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
+}
+SpeKernelNs SelectReduceMinCnExt(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceMinCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
 }
 SpeKernelNs SelectSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeSoftmaxNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
@@ -419,8 +451,12 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_pool2d_avg_quantize_nc" || fn == "spe_pool2d_avg_nc" || fn == "spe_pool2d_max_nc" || fn == "spe_conv2d_dw_nc") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kh", 1) << ", " << IntAttr(op, "spe.kw", 1) << ", " << IntAttr(op, "spe.sh", 1) << ", " << IntAttr(op, "spe.sw", 1) << ", " << IntAttr(op, "spe.dh", 1) << ", " << IntAttr(op, "spe.dw", 1) << ", " << EpilogueToken(op);
     else if (fn == "spe_conv2d_dw_nc_common") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << EpilogueToken(op);
     else if (fn == "spe_layernorm_nc" || fn == "spe_layernorm_quantize_nc") out << dtype;
-    else if (fn == "spe_reduce_avg_cn" || fn == "spe_reduce_avg_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_MINMAXCLIP";
-    else if (fn == "spe_reduce_max_cn" || fn == "spe_reduce_max_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_NONE";
+    else if (fn == "spe_reduce_avg_cn" || fn == "spe_reduce_avg_nc" || fn == "spe_reduce_sum_cn" ||
+             fn == "spe_reduce_sum_nc")
+        out << dtype << ", " << dtype << ", EPILOGUE_TYPE_MINMAXCLIP";
+    else if (fn == "spe_reduce_max_cn" || fn == "spe_reduce_max_nc" || fn == "spe_reduce_min_cn" ||
+             fn == "spe_reduce_min_nc")
+        out << dtype << ", " << dtype << ", EPILOGUE_TYPE_NONE";
     else if (fn == "spe_softmax_nc" || fn == "spe_softmax_cn" || fn == "spe_log_softmax_nc" || fn == "spe_log_softmax_cn") out << dtype;
     else if (fn == "spe_mv") {
         out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << EpilogueToken(op);
@@ -491,8 +527,10 @@ const KernelAbi kEntries[] = {
     { "spekernel", "spe_binary", SelectBinary, Template, 12, 12 },
     { "spekernel", "spe_unary", SelectUnary, Template, 8, 8 },
     { "spekernel", "spe_reduce_avg_cn", SelectReduceAvgCn, Template, 10, 10 },
+    { "spekernel", "spe_reduce_sum_cn", SelectReduceSumCn, Template, 10, 10 },
     { "spekernel", "spe_reduce_max_cn", SelectReduceMaxCn, Template, 10, 10 },
     { "spekernel", "spe_reduce_avg_nc", SelectReduceAvgNc, Template, 10, 10 },
+    { "spekernel", "spe_reduce_sum_nc", SelectReduceSumNc, Template, 10, 10 },
     { "spekernel", "spe_reduce_max_nc", SelectReduceMaxNc, Template, 10, 10 },
     { "spekernel_ext", "spe_log_softmax_nc", SelectLogSoftmaxNc, Template, 9, 9 },
     { "spekernel_ext", "spe_log_softmax_cn", SelectLogSoftmaxCn, Template, 9, 9 },
@@ -529,11 +567,17 @@ const KernelAbi kEntries[] = {
     { "spekernel_ext", "spe_pool2d_avg_nc", SelectPoolAvgV2, Template, 12, 12 },
     { "spekernel_ext", "spe_pool2d_max_nc", SelectPoolMaxV2, Template, 11, 11 },
     { "spekernel_ext", "spe_mv", SelectMv, Template, 7, 7 },
-    // NHWC [N,C] -> [1,C] global average. This intentionally shares the
-    // legacy function spelling with the core row; scope is part of the ABI
-    // key and selects the extension's channel-vectorized implementation.
+    // Extension reductions follow the same `_nc` (trailing [N,C] -> [N,1]) and
+    // `_cn` (non-trailing [C,N] -> [1,N]) ABI as core spekernel, with full
+    // scalar + RVV coverage across sum/avg/max/min.
+    { "spekernel_ext", "spe_reduce_sum_nc", SelectReduceSumNcExt, Template, 10, 10 },
+    { "spekernel_ext", "spe_reduce_sum_cn", SelectReduceSumCnExt, Template, 10, 10 },
     { "spekernel_ext", "spe_reduce_avg_nc", SelectReduceAvgNcExt, Template, 10, 10 },
+    { "spekernel_ext", "spe_reduce_avg_cn", SelectReduceAvgCnExt, Template, 10, 10 },
     { "spekernel_ext", "spe_reduce_max_nc", SelectReduceMaxNcExt, Template, 10, 10 },
+    { "spekernel_ext", "spe_reduce_max_cn", SelectReduceMaxCnExt, Template, 10, 10 },
+    { "spekernel_ext", "spe_reduce_min_nc", SelectReduceMinNcExt, Template, 10, 10 },
+    { "spekernel_ext", "spe_reduce_min_cn", SelectReduceMinCnExt, Template, 10, 10 },
     // Precise sigmoid/swish (Sigmoid/Swish x f32/f16; see doc/tile_compiler/
     // spe_kernel.md). Same 8-arg OP_DECL_UNARY shape as the spekernel row —
     // the selector is what routes those four instantiations to the ext

@@ -800,9 +800,9 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
     if (name == "pd_op.softmax" || name == "pd_op.log_softmax") {
         return SoftmaxRoles(op, map);
     }
-    // Mean removes reduced axes (or keeps singleton outputs); independent
+    // Mean/Sum remove reduced axes (or keep singleton outputs); independent
     // output coordinates inherit the corresponding input roles.
-    if (name == "pd_op.mean") {
+    if (name == "pd_op.mean" || name == "pd_op.sum") {
         const auto input = RolesOf(op->operand_source(0), map);
         const auto axes = ReadAxesAttr(op);
         const bool keep = op->attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();

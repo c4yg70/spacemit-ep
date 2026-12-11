@@ -303,6 +303,18 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
         return status;
     }
     const auto & spine_graph = *imported.graph;
+    model_inputs_.clear();
+    for (const auto * input : spine_graph.GetGraphInputs()) {
+        if (input && !spine_graph.IsInitializer(input->Name())) {
+            model_inputs_.push_back(input->Name());
+        }
+    }
+    model_outputs_.clear();
+    for (const auto * output : spine_graph.GetGraphOutputs()) {
+        if (output) {
+            model_outputs_.push_back(output->Name());
+        }
+    }
     for (const auto * node : spine_graph.GetSpineNodes()) {
         const auto & op = node->OpType();
         if (op == "DequantizeLinear" || op == "QuantizeLinear" || op == "DynamicQuantizeLinear" ||
@@ -388,6 +400,8 @@ OrtStatus * SpacemitEp::DoCompile(const OrtGraph * const * graphs,
         const std::string name = node_name && *node_name ? node_name : "FusedNode_" + std::to_string(graph_index);
         graph->SetName(name);
         if (epc_mode) {
+            graph->ReorderGraphInputs(model_inputs_);
+            graph->ReorderGraphOutputs(model_outputs_);
             ValidateEpcRegion(*graph);
         }
         if (info_.dump_subgraphs) {

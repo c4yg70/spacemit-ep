@@ -181,9 +181,24 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::scalar::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_sum_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::scalar::spe_reduce_sum_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_nc<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_cn<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_min_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
     using namespace mlir::speir::spekernel;
 
     RetainKernel<
@@ -305,13 +320,20 @@ void RetainScalarKernels() {
     RetainKernel<&scalar::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&scalar::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&scalar::spe_reduce_avg_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&scalar::spe_reduce_sum_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&scalar::spe_reduce_sum_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&scalar::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&scalar::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&scalar::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&scalar::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&scalar::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&scalar::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::scalar::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::scalar::spe_reduce_avg_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<float, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<_spe_fp16_, float>>();
@@ -523,6 +545,8 @@ void RetainRvvKernels() {
     RetainKernel<&rvv::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&rvv::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&rvv::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&rvv::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&rvv::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RETAIN_CAST(rvv, uint8_t, float);
     RETAIN_CAST(rvv, uint8_t, int32_t);
     RETAIN_CAST(rvv, uint8_t, int64_t);
@@ -563,6 +587,12 @@ void RetainRvvExtensionKernels() {
     RETAIN_CONVTRANSPOSE(rvv, _spe_fp16_)
     RETAIN_COL2IM(rvv, _spe_fp16_, _spe_fp16_)
 
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_sum_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_reduce_sum_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_avg_quantize_nc<int8_t, float,
                                                                               EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>>();
@@ -570,6 +600,15 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_,
                                                                               EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_nc<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_cn<float, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_min_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<_spe_fp16_, float>>();
@@ -675,6 +714,9 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_reduce_avg_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<float, 16, 8, EPILOGUE_TYPE_NONE, true>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true>>();
@@ -2021,6 +2063,10 @@ SpeKernelNs SelectSpeReduceAvgCnNs(SpeKernelTarget, int, int, uint64_t) {
     return Standard();
 }
 
+SpeKernelNs SelectSpeReduceSumCnNs(SpeKernelTarget, int, int, uint64_t) {
+    return Standard();
+}
+
 SpeKernelNs SelectSpeReduceMaxNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
                                                         DType(SpeKernelDType::kFloat16), EPILOGUE_TYPE_NONE),
@@ -2151,6 +2197,30 @@ SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_d
     return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
 }
 
+SpeKernelNs SelectSpeReduceSumNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
+    static constexpr std::array kArtifacts = {
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                 EPILOGUE_TYPE_MINMAXCLIP),
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                 EPILOGUE_TYPE_MINMAXCLIP),
+    };
+    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
+}
+
+SpeKernelNs SelectSpeReduceSumNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
+    static constexpr std::array kArtifacts = {
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                 EPILOGUE_TYPE_MINMAXCLIP),
+        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                 EPILOGUE_TYPE_MINMAXCLIP),
+    };
+    return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
+}
+
+SpeKernelNs SelectSpeReduceSumCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
+    return SelectSpeReduceSumNcExtNs(arch, in_dtype, out_dtype, epilogue_type);
+}
+
 SpeKernelNs SelectSpeReduceAvgNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
@@ -2159,6 +2229,10 @@ SpeKernelNs SelectSpeReduceAvgNcExtNs(SpeKernelTarget arch, int in_dtype, int ou
                  EPILOGUE_TYPE_MINMAXCLIP),
     };
     return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
+}
+
+SpeKernelNs SelectSpeReduceAvgCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
+    return SelectSpeReduceAvgNcExtNs(arch, in_dtype, out_dtype, epilogue_type);
 }
 
 SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue) {
@@ -2171,6 +2245,18 @@ SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int ou
                  EPILOGUE_TYPE_NONE),
     };
     return SelectExtensionKernelArtifact(arch, artifacts, in_dtype, out_dtype, epilogue);
+}
+
+SpeKernelNs SelectSpeReduceMaxCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue) {
+    return SelectSpeReduceMaxNcExtNs(arch, in_dtype, out_dtype, epilogue);
+}
+
+SpeKernelNs SelectSpeReduceMinNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue) {
+    return SelectSpeReduceMaxNcExtNs(arch, in_dtype, out_dtype, epilogue);
+}
+
+SpeKernelNs SelectSpeReduceMinCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue) {
+    return SelectSpeReduceMaxNcExtNs(arch, in_dtype, out_dtype, epilogue);
 }
 
 SpeKernelNs SelectSpeSoftmaxExtNs(SpeKernelTarget arch, int dtype) {

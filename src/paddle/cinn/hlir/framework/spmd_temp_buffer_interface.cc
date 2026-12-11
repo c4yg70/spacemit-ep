@@ -588,7 +588,7 @@ struct SpmdTempBufferInterfaceRegistrar {
         // registers the conv interface below.
         for (const char * name :
              { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "sigmoid", "tanh", "exp", "clip",
-               "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos", "pow", "prelu", "reduce_mean", "quantize_linear", "dequantize_linear",
+               "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos", "pow", "prelu", "reduce_mean", "reduce_sum", "quantize_linear", "dequantize_linear",
                "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer

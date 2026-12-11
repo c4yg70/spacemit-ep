@@ -88,6 +88,20 @@ target_link_libraries(${SPINE_KERNEL_EXT_REDUCE_MAX_NC_TEST}
 add_test(NAME ${SPINE_KERNEL_EXT_REDUCE_MAX_NC_TEST}
          COMMAND ${SPINE_KERNEL_EXT_REDUCE_MAX_NC_TEST})
 
+set(SPINE_KERNEL_EXT_REDUCE_TEST spacemit_spekernel_ext_reduce_unit_test)
+add_executable(${SPINE_KERNEL_EXT_REDUCE_TEST} spe_kernel_ext_reduce_test.cc)
+target_include_directories(${SPINE_KERNEL_EXT_REDUCE_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${SPINE_KERNEL_EXT_REDUCE_TEST} PRIVATE cxx_std_17)
+target_link_libraries(${SPINE_KERNEL_EXT_REDUCE_TEST} PRIVATE spacemit_core
+                                                              GTest::gtest_main)
+if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
+  target_compile_definitions(${SPINE_KERNEL_EXT_REDUCE_TEST}
+                             PRIVATE SPINE_KERNEL_EXT_REDUCE_TEST_RVV=1)
+endif()
+add_test(NAME ${SPINE_KERNEL_EXT_REDUCE_TEST}
+         COMMAND ${SPINE_KERNEL_EXT_REDUCE_TEST})
+
 set(SPINE_KERNEL_EXT_LOG_SOFTMAX_TEST
     spacemit_spekernel_ext_log_softmax_unit_test)
 add_executable(${SPINE_KERNEL_EXT_LOG_SOFTMAX_TEST} spe_log_softmax_test.cc)
@@ -519,8 +533,10 @@ add_executable(
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_quantize_2d.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_dequantize_2d.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_requantize_2d.cc
+  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_sum.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_avg_nc.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_max_nc.cc
+  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_min.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_col_scale.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum.cc
   ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum_colscale_hp.cc

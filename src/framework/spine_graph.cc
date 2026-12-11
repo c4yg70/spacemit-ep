@@ -860,6 +860,40 @@ void SpineGraph::AddGraphInitializers(SpineTensor * tensor) {
     }
 }
 
+namespace {
+void ReorderTensorPorts(std::vector<SpineTensor *> & ports, const std::vector<std::string> & order) {
+    if (ports.size() != order.size() || ports.size() < 2) {
+        return;
+    }
+    std::unordered_map<std::string, SpineTensor *> by_name;
+    by_name.reserve(ports.size());
+    for (auto * tensor : ports) {
+        if (!tensor || !by_name.emplace(tensor->Name(), tensor).second) {
+            return;
+        }
+    }
+    std::vector<SpineTensor *> reordered;
+    reordered.reserve(order.size());
+    for (const auto & name : order) {
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second == nullptr) {
+            return;
+        }
+        reordered.push_back(it->second);
+        it->second = nullptr;
+    }
+    ports = std::move(reordered);
+}
+}  // namespace
+
+void SpineGraph::ReorderGraphInputs(const std::vector<std::string> & order) {
+    ReorderTensorPorts(inputs_, order);
+}
+
+void SpineGraph::ReorderGraphOutputs(const std::vector<std::string> & order) {
+    ReorderTensorPorts(outputs_, order);
+}
+
 void SpineGraph::RemoveNode(size_t node_index) {
     graph_nodes_[node_index].reset(nullptr);
 }

@@ -2907,14 +2907,14 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
     const auto input_point = framework::MapInputPoint(access, output_point, zero, zero);
     const auto in_offset = in_view.ByteOffset(input_point);
     const auto out_offset = out_view.ByteOffset(output_point);
-    // The public NCHW contract reduces contiguous spatial values per channel;
-    // the extension NHWC contract reduces rows of contiguous channel values.
+    // Trailing-axis `_nc` reduces contiguous spatial values per channel (NCHW);
+    // non-trailing-axis `_cn` reduces strided spatial rows per channel (NHWC).
     const auto stride0 = ir::Mul::Make(in_view.strides_elements[nhwc ? ax.w : ax.c], ir::Expr(elem_bytes));
     PADDLE_ENFORCE_EQ(in_view.strides_elements[nhwc ? ax.c : ax.w].as_int64(), 1,
         ::common::errors::InvalidArgument("global pooling kernel requires contiguous inner values"));
     PADDLE_ENFORCE_EQ(out_view.strides_elements[ax.c].as_int64(), 1,
         ::common::errors::InvalidArgument("global pooling output channels must be contiguous"));
-    const bool is_avg = kernel == "spe_reduce_avg_nc";
+    const bool is_avg = kernel == "spe_reduce_avg_nc" || kernel == "spe_reduce_avg_cn";
     std::vector<ir::Expr> reads = {
         ir::Expr(in), in_offset, MakeSpeArray({ stride0, ir::Expr(elem_bytes) }), ir::Expr(out), out_offset,
         MakeSpeArray({ ir::Expr(elem_bytes), ir::Expr(elem_bytes) }), spatial,
@@ -2943,16 +2943,16 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
 ir::stmt::BlockRef LowerPoolNdGlobalAvg(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     const auto op = invocation.op->dyn_cast<::paddle::dialect::PoolNdGlobalAvgOp>();
     const bool nhwc = (op.data_format() != "NCHW");
-    return LowerGlobalPool(nhwc ? "spekernel_ext" : "spekernel", "spe_reduce_avg_nc", op.nb(), op.data_format(),
-                           invocation, ctx, op.precision() == "int8");
+    return LowerGlobalPool("spekernel_ext", nhwc ? "spe_reduce_avg_cn" : "spe_reduce_avg_nc", op.nb(),
+                           op.data_format(), invocation, ctx, op.precision() == "int8");
 }
 
 // pd_op.poolnd_global_max.
 ir::stmt::BlockRef LowerPoolNdGlobalMax(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     const auto op = invocation.op->dyn_cast<::paddle::dialect::PoolNdGlobalMaxOp>();
     const bool nhwc = (op.data_format() != "NCHW");
-    return LowerGlobalPool(nhwc ? "spekernel_ext" : "spekernel", "spe_reduce_max_nc", op.nb(), op.data_format(),
-                           invocation, ctx, op.precision() == "int8");
+    return LowerGlobalPool("spekernel_ext", nhwc ? "spe_reduce_max_cn" : "spe_reduce_max_nc", op.nb(),
+                           op.data_format(), invocation, ctx, op.precision() == "int8");
 }
 
 // LayerNorm owns each complete logical suffix. Physical suffix axes must
@@ -3302,7 +3302,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
     const auto in_offset = x_view.ByteOffset({ ir::Expr(prepare_batch), ir::Expr(int64_t(0)),
         ir::Expr(int64_t(0)), ir::Expr(int64_t(0)) });
     ir::Expr gap_call   = MakeSpeCall(
-        "spe_reduce_avg_nc", { ir::Expr(x), in_offset, MakeSpeArray({ ir::Mul::Make(x_view.strides_elements[2], ir::Expr(elem_bytes)), ir::Expr(elem_bytes) }), ir::Expr(temp_vec), ir::Expr(int64_t(0)), MakeSpeArray({ ir::Expr(elem_bytes), ir::Expr(elem_bytes) }), ir::Expr(spatial), ir::Expr(C), ir::Expr(int64_t(0)), ir::Expr(int64_t(0)) },
+        "spe_reduce_avg_cn", { ir::Expr(x), in_offset, MakeSpeArray({ ir::Mul::Make(x_view.strides_elements[2], ir::Expr(elem_bytes)), ir::Expr(elem_bytes) }), ir::Expr(temp_vec), ir::Expr(int64_t(0)), MakeSpeArray({ ir::Expr(elem_bytes), ir::Expr(elem_bytes) }), ir::Expr(spatial), ir::Expr(C), ir::Expr(int64_t(0)), ir::Expr(int64_t(0)) },
         { ir::Expr(temp_vec), ir::Expr(int64_t(0)) },
         { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
     if (quantized) {

@@ -270,7 +270,7 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op) {
         }
         return true;
     }
-    if (op.OpType() == "ReduceMean") {
+    if (op.OpType() == "ReduceMean" || op.OpType() == "ReduceSum") {
         return ResolveReduceMean(op);
     }
     if (op.OpType() == "Squeeze" || op.OpType() == "Unsqueeze") {
@@ -308,7 +308,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
     // audited one by one; the false ones removed:
     //   ConvInteger / ReduceMin        — not importable (no importer mapping)
     //   LeakyRelu / BatchNormalization / InstanceNormalization /
-    //   ReduceSum / ReduceMax
+    //   ReduceMax
     //                                 — importable but no spine-kernel lowering
     // tile_compiler_op_test.cc checks the remaining capability closure.
     static const std::unordered_set<std::string> kSupportedOps = {
@@ -339,6 +339,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Pow",
         "Sqrt",
         "ReduceMean",
+        "ReduceSum",
         "LayerNormalization",
 
         // Unary dtype conversion (guarded by the registered pair matrix)

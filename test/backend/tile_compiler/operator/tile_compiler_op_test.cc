@@ -832,8 +832,8 @@ TEST(TileCompilerMeanTest, PhysicalChannelContiguitySelectsExtension) {
         });
         ASSERT_EQ(calls.size(), 1U);
         const auto * call = calls.begin()->As<ir::Call>();
-        EXPECT_EQ(call->name, layout == 0 || trailing ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn");
-        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.name_space")), layout == 0 ? "spekernel_ext" : "spekernel");
+        EXPECT_EQ(call->name, trailing ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn");
+        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.name_space")), "spekernel_ext");
         ASSERT_EQ(call->read_args.size(), 10U);
         EXPECT_EQ(call->read_args[6].as_int64(), trailing ? 7 : 5);
         EXPECT_EQ(call->read_args[7].as_int64(), layout == 0 ? 3 : 1);
@@ -842,6 +842,74 @@ TEST(TileCompilerMeanTest, PhysicalChannelContiguitySelectsExtension) {
             ASSERT_NE(strides, nullptr);
             EXPECT_EQ(strides->read_args[0].as_int64(), 10 * sizeof(float));
             EXPECT_EQ(strides->read_args[1].as_int64(), sizeof(float));
+        }
+    }
+}
+
+TEST(TileCompilerSumTest, LoweringAndEmitCSelectSumKernelsByLayout) {
+    namespace codegen = ::cinn::backends;
+    const auto option = K3Option(2);
+    for (bool fp16 : { false, true }) {
+        const auto   dtype   = fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const char * storage = fp16 ? "_spe_fp16_" : "float";
+        for (const int axis : { 1, 2 }) {
+            SCOPED_TRACE(axis);
+            SCOPED_TRACE(storage);
+            const ::spacemit::core::SpineDims in_shape{ 2, 5, 7 };
+            const ::spacemit::core::SpineDims out_shape =
+                axis == 2 ? ::spacemit::core::SpineDims{ 2, 5, 1 } : ::spacemit::core::SpineDims{ 2, 1, 7 };
+            SpineGraphTestBuilder builder("reduce_sum_emitc");
+            builder.AddInput("x", in_shape, dtype);
+            builder.AddInitializer("axes", { 1 }, ::spacemit::core::dtype::kInt64);
+            builder.AddOutput("y", out_shape, dtype);
+            auto & node = builder.AddNode("sum", "ReduceSum", { "x", "axes" }, { "y" });
+            node.SetSinceVersion(13);
+            node.AddAttribute("keepdims", 1);
+            auto graph = builder.Build();
+            auto axes  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            axes->set_name("axes");
+            axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+            axes->add_dims(1);
+            axes->add_int64_data(axis);
+            graph->AddInitializerData(axes, true);
+
+            // Opset < 13 cannot spell ReduceSum axes as input 1.
+            node.SetSinceVersion(11);
+            EXPECT_ANY_THROW(::spacemit::backend::SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph));
+            node.SetSinceVersion(13);
+            EXPECT_NO_THROW(::spacemit::backend::SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph));
+            EXPECT_TRUE(::spacemit::backend::SpineTileCompilerCapability::Support(node));
+
+            std::unordered_map<std::string, std::vector<uint8_t>> constants;
+            const auto &                                          raw = graph->Initializers().at("axes").RawData();
+            constants.emplace("axes", std::vector<uint8_t>(raw.begin(), raw.end()));
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, constants);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+            const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.initializers.size();
+            config.output_tensor_count      = imported.outputs.size();
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            config.arch                          = arch.value;
+            const bool        trailing           = axis == 2;
+            const std::string kernel             = trailing ? "spe_reduce_sum_nc" : "spe_reduce_sum_cn";
+            for (bool rvv : { false, true }) {
+                SCOPED_TRACE(rvv);
+                config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+                codegen::CodeGenCSpine emitter(option.target);
+                const auto             unit =
+                    emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+                const std::string ns = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+                EXPECT_NE(unit.forward_source.find(ns + kernel + "<" + storage + ", " + storage +
+                                                   ", EPILOGUE_TYPE_MINMAXCLIP>("),
+                          std::string::npos);
+            }
         }
     }
 }

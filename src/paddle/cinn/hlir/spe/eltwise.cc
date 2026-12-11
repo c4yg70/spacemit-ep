@@ -415,6 +415,12 @@ ir::stmt::BlockRef LowerRequantizeLinear(const OpTileInvocation & invocation, co
 // address arithmetic uses the bound physical views, including pitched tiles.
 ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     (void) ctx;
+    PADDLE_ENFORCE_NOT_NULL(invocation.op,
+                            ::common::errors::InvalidArgument("reduction lowering requires a source op"));
+    const std::string & op_name = invocation.op->name();
+    PADDLE_ENFORCE_EQ(op_name == "pd_op.mean" || op_name == "pd_op.sum", true,
+                      ::common::errors::InvalidArgument("unsupported reduction op %s", op_name));
+    const bool is_sum = op_name == "pd_op.sum";
     const auto & operand = RequireTensorOperand(invocation, 0);
     const auto & input = *operand.tensor;
     const auto & access = RequireOperandAccess(operand, 0);
@@ -423,39 +429,39 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
     VerifyOperandAccess(invocation, 0, 0);
     PADDLE_ENFORCE_EQ(input.tensor->type() == out.tensor->type() &&
                       (out.tensor->type().is_float(32) || out.tensor->type().is_float16()), true,
-                      ::common::errors::InvalidArgument("mean requires matching f16/f32 storage"));
+                      ::common::errors::InvalidArgument("reduction requires matching f16/f32 storage"));
     std::vector<size_t> reduced;
     for (size_t axis = 0; axis < access.input_axes.size(); ++axis) {
         if (access.input_axes[axis].kind == framework::AxisAccessKind::kFull) reduced.push_back(axis);
     }
     PADDLE_ENFORCE_EQ(reduced.empty(), false,
-                      ::common::errors::InvalidArgument("mean requires explicit full reduction axes"));
+                      ::common::errors::InvalidArgument("reduction requires explicit full reduction axes"));
     int64_t count = 1;
     for (size_t i = 0; i < reduced.size(); ++i) {
         const auto axis = reduced[i];
         const int64_t extent = input.logical_domain.axes[axis].size.as_int64();
-        PADDLE_ENFORCE_GT(extent, 0, ::common::errors::InvalidArgument("mean requires positive extents"));
+        PADDLE_ENFORCE_GT(extent, 0, ::common::errors::InvalidArgument("reduction requires positive extents"));
         PADDLE_ENFORCE_LE(extent, std::numeric_limits<int64_t>::max() / count,
-                          ::common::errors::InvalidArgument("mean reduction extent overflows"));
+                          ::common::errors::InvalidArgument("reduction extent overflows"));
         count *= extent;
         if (i > 0) {
             PADDLE_ENFORCE_EQ(axis, reduced[i - 1] + 1,
-                              ::common::errors::InvalidArgument("mean axes must be contiguous"));
+                              ::common::errors::InvalidArgument("reduction axes must be contiguous"));
             const auto expected = Fold(ir::Mul::Make(E(extent), input.strides_elements[axis]));
             const auto equal = Fold(ir::EQ::Make(input.strides_elements[axis - 1], expected));
             const auto * proof = equal.As<ir::UIntImm>();
             PADDLE_ENFORCE_EQ(proof != nullptr && proof->value != 0, true,
-                              ::common::errors::InvalidArgument("mean reduction has discontinuous physical axes"));
+                              ::common::errors::InvalidArgument("reduction has discontinuous physical axes"));
         }
     }
     const int64_t bytes = out.tensor->type().bytes();
     PADDLE_ENFORCE_LE(count, std::numeric_limits<int64_t>::max() / bytes,
-                      ::common::errors::InvalidArgument("mean reduction bytes overflow"));
+                      ::common::errors::InvalidArgument("reduction bytes overflow"));
     const auto reduce_stride = input.strides_elements[reduced.back()];
     const bool nc = reduced.back() + 1 == input.logical_domain.axes.size() &&
                     reduce_stride.is_constant() && reduce_stride.as_int64() == 1;
     const size_t rank = output.iteration_region.axes.size();
-    PADDLE_ENFORCE_GT(rank, 0U, ::common::errors::InvalidArgument("mean requires positive output rank"));
+    PADDLE_ENFORCE_GT(rank, 0U, ::common::errors::InvalidArgument("reduction requires positive output rank"));
     const auto & last = access.input_axes.back();
     const bool vector = !nc && last.kind == framework::AxisAccessKind::kMapped &&
         last.output_axis == static_cast<int64_t>(rank - 1) && input.strides_elements.back().is_constant() &&
@@ -468,8 +474,9 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
     };
     auto point = begin(output.iteration_region);
     std::vector<ir::Var> ordinals;
+    const std::string prefix = is_sum ? "sum_axis_" : "mean_axis_";
     for (size_t axis = 0; axis < rank - (vector ? 1 : 0); ++axis) {
-        ir::Var ordinal("mean_axis_" + std::to_string(axis), common::Int(64));
+        ir::Var ordinal(prefix + std::to_string(axis), common::Int(64));
         point[axis] = MakeOutputAxisBlock(output.iteration_region.axes[axis], ir::Expr(ordinal), 1).logical_begin;
         ordinals.push_back(ordinal);
     }
@@ -478,16 +485,21 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
     const auto input_offset = input.ByteOffset(input_point);
     const auto output_offset = out.ByteOffset(point);
     const auto n = vector ? output.iteration_region.axes.back().size : E(1);
-    // The extension reduces rows while vectorizing contiguous output channels.
-    // Public nc instead reduces the trailing contiguous dimension. Keep that
-    // path and the one-output strided fallback separate despite the shared name.
-    const auto call = MakeSpeCall(nc || vector ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn",
+    // Extension `_nc` reduces the trailing contiguous dimension ([N,C]->[N,1]);
+    // extension `_cn` reduces strided rows across either a contiguous output
+    // vector or one scalar element ([C,N]->[1,N]). Both provide scalar and RVV
+    // implementations with fp32 accumulation for fp16.
+    const std::string kernel =
+        is_sum ? (nc ? "spe_reduce_sum_nc" : "spe_reduce_sum_cn")
+               : (nc ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn");
+    const std::string ns = "spekernel_ext";
+    const auto call = MakeSpeCall(kernel,
         { ir::Expr(input.tensor), input_offset,
           MakeSpeArray({ nc ? E(count * bytes) : Fold(ir::Mul::Make(reduce_stride, E(bytes))), E(bytes) }),
           ir::Expr(out.tensor), output_offset, MakeSpeArray({ E(bytes), E(bytes) }),
           E(count), n, E(0), E(0) },
         { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", vector ? "spekernel_ext" : "spekernel" },
+        { { "spe.name_space", ns },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });
     if (vector) body = ir::stmt::BlockRef({ ir::stmt::IfThenElse(ir::GT::Make(n, E(0)), body) });

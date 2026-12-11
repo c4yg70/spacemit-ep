@@ -928,58 +928,63 @@ RVV 向量化通道维度；dense tile 让内层循环不需要边界判断。
 
 最大值语义、零截断、stride 单位和目标特化已完成核对。
 
-### `spe_reduce_max_nc`
+### `spe_reduce_max_nc` / `spe_reduce_max_cn`
 
-- Status: `stable`; scalar and RVV exports cover all three types below.
+- Status: `stable`; scalar and RVV exports cover all three types below and are verified on K3 hardware.
 - Scope: `spekernel_ext`.
-- Registered types: matching `float`, `_spe_fp16_`, or `int8_t` input/output;
-  `EPILOGUE_TYPE_NONE` only.
+- Registered types: matching `float`, `_spe_fp16_`, or `int8_t` input/output; `EPILOGUE_TYPE_NONE` only.
 
 ```cpp
 template <typename in_type, typename out_type, size_t epilogue_type>
 void spe_reduce_max_nc(
     MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
     MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-    int64_t n, int64_t c, int64_t c_start, void *epilogue);
+    int64_t c, int64_t n, int64_t n_start, void *epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_max_cn(
+    MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+    int64_t c, int64_t n, int64_t n_start, void *epilogue);
 ```
 
-This follows the extension `spe_reduce_avg_nc` layout: input `[spatial,channel]`
-to output `[1,channel]`, with `n=window_elements` and `c=channel_count`. Offsets and strides
-are bytes; channels are contiguous (`in_stride[1]=sizeof(T)`), spatial rows may
-have a larger pitch, and `out_stride[0]=sizeof(T)`. Positive `c` and `n` are
-required. `c_start` does not offset already positioned pointers; epilogue is
-unused. The first spatial row seeds the maximum, preserving negative values
-and infinities. Floating comparisons follow `fmax`; int8 uses signed integer
-comparison, without dequantization, scale, zero point, or requantization.
-No scratch or special alignment is required beyond the element alignment;
-input/output must not overlap. NHWC GlobalMaxPool selects this extension;
-NCHW keeps the public `_nc` implementation with its different layout contract.
+- `_nc` (trailing-axis): input `[N, C]` to output `[N, 1]`, reducing `c` contiguous trailing elements along `in_stride[1] == sizeof(T)` for each of `n` rows along `in_stride[0]`.
+- `_cn` (non-trailing-axis): input `[C, N]` to output `[1, N]`, reducing `c` strided rows along `in_stride[0]` for each of `n` contiguous columns along `in_stride[1] == sizeof(T)`.
+- Offsets and strides are bytes; `out_stride[0] == sizeof(T)`; positive `c` and `n` are required; `n_start` does not offset already-positioned pointers; `epilogue` is unused.
+- Seeded from the first element along the reduction axis, preserving `-infinity`, negative int8 values, and IEEE `fmax` NaN semantics. No scratch required; input/output must not overlap.
 
-### `spe_reduce_avg_nc`
+### `spe_reduce_min_nc` / `spe_reduce_min_cn`
+
+- Status: `stable`; scalar and RVV exports cover `float`, `_spe_fp16_`, and `int8_t` with `EPILOGUE_TYPE_NONE`, verified on K3 hardware.
+- Scope: `spekernel_ext`.
+- Identical 10-argument `_nc` (trailing `[N, C] -> [N, 1]`) and `_cn` (non-trailing `[C, N] -> [1, N]`) ABI and invariants as `spe_reduce_max_{nc,cn}`, using `fmin` for floating types and signed `min` for `int8_t`, seeded from the first element along the reduction axis (preserving `+infinity` and all-NaN windows).
+
+### `spe_reduce_sum_nc` / `spe_reduce_sum_cn`
+
+- Status: `stable`; scalar and RVV exports cover `float` and `_spe_fp16_` with `EPILOGUE_TYPE_MINMAXCLIP`, verified on K3 hardware.
+- Scope: `spekernel_ext`.
+- Identical 10-argument `_nc` (trailing `[N, C] -> [N, 1]`) and `_cn` (non-trailing `[C, N] -> [1, N]`) ABI as `spe_reduce_avg_{nc,cn}` without division by `c`. Scalar accumulates in `double`; RVV widens `fp16` loads to `fp32` (`e16m2 -> f32m4`), accumulates in `fp32` (`vfredusum` for `_nc`, two-chain unrolled column accumulation for `_cn`), applies optional `MINMAXCLIP` (null disables clipping; NaN is preserved), and narrows once at store.
+
+### `spe_reduce_avg_nc` / `spe_reduce_avg_cn`
 
 - 状态（Status）：float/fp16 的 `EPILOGUE_TYPE_MINMAXCLIP` 组合为 `stable`
 - Scope：`spekernel_ext`
-- 证据：声明、scalar/RVV 实现、artifact/ABI 注册与 NHWC lowering 一致；RVV
-  已通过 A100 QEMU 执行
+- 证据：声明、scalar/RVV 实现、artifact/ABI 注册与 Default/TileCompiler lowering 一致；RVV 已通过 K3 实机测试（`spacemit_spekernel_ext_reduce_unit_test`）
 - 语义分类：nn
 
 #### 架构（Arch）
 
-- `scalar`：float/fp16；按通道逐个计算，作为参考实现。
-- `rvv`：float/fp16；沿连续通道维向量化，在空间规约维逐行累加。fp16 加载后
-  扩展到 f32，最终写回时窄化一次。
+- `scalar`：float/fp16；`double` 累加并除以 `c`，作为参考实现。
+- `rvv`：float/fp16；`_nc` 沿末轴连续规约维向量化并在末尾执行一次 `vfredusum`，`_cn` 沿连续输出列维向量化并对规约行做双链展开累加。fp16 加载后均扩展到 f32 累加与除法，最终写回时窄化一次（避免 fp16 中间和溢出）。
 
 两种架构均显式实例化：
 
 ```cpp
 template void spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>(...);
 template void spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(...);
+template void spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>(...);
+template void spe_reduce_avg_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(...);
 ```
-
-#### 模板参数（Template）
-
-- `in_type` / `out_type`：必须相同，已实现 `float` 和 `_spe_fp16_`。
-- `epilogue_type`：仅实现 `EPILOGUE_TYPE_MINMAXCLIP`。
 
 #### 接口（API）
 
@@ -988,40 +993,18 @@ template <typename in_type, typename out_type, size_t epilogue_type>
 void spe_reduce_avg_nc(
     MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
     MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-    int64_t n, int64_t c, int64_t c_start, void *epilogue);
+    int64_t c, int64_t n, int64_t n_start, void *epilogue);
+
+template <typename in_type, typename out_type, size_t epilogue_type>
+void spe_reduce_avg_cn(
+    MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+    int64_t c, int64_t n, int64_t n_start, void *epilogue);
 ```
 
-Input is `[N,C]`, output is `[1,C]`: `n` is the reduction-window element
-count and `c` is the channel count. Arguments remain ordered as window size,
-channel count, channel start. Offsets and strides are bytes. Channels must be
-contiguous (`in_stride[1] == sizeof(in_type)`), and
-`out_stride[0] == sizeof(out_type)`; `in_stride[0]` may include row padding.
-`c_start` does not offset already positioned pointers. A null epilogue disables
-clipping; otherwise it points to `spe_epilogue_params_t<float>`.
-
-#### 参考语义（ref）
-
-```text
-for channel in [0,c):
-  sum = 0
-  for reduce_index in [0,n):
-    sum += in[reduce_index, channel]
-  out[channel] = clip(sum / n)
-```
-
-#### 示例（example）
-
-```cpp
-spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>(
-    in, in_offset, {full_channels * sizeof(float), sizeof(float)},
-    out, out_offset, {sizeof(float), sizeof(float)},
-    spatial_size, channel_count, 0, epilogue);
-```
-
-#### 性能说明（Performance notes）
-
-RVV 一次处理一组连续通道，并复用同一个 f32 向量累加器遍历全部空间行；这与
-NHWC 的连续维一致，避免逐通道的 strided reduction。
+- `_nc`：输入 `[N, C]` -> 输出 `[N, 1]`（末轴规约），`c` 为规约长度，`n` 为外层行数。
+- `_cn`：输入 `[C, N]` -> 输出 `[1, N]`（非末轴规约），`c` 为规约行数，`n` 为连续输出列数。
+- 偏移与步长均为字节，`in_stride[1] == sizeof(in_type)`，`out_stride[0] == sizeof(out_type)`，`n_start` 不移动已偏移指针。`epilogue == nullptr` 不裁剪；否则指向 `spe_epilogue_params_t<float>`。
 
 #### 已知陷阱（Known pitfalls）
 

@@ -77,8 +77,8 @@ guarantee physical cache coloring or fix extension function addresses.
   Large-mean cancellation is an explicit numerical limitation. The direct
   `spacemit_spekernel_ext_layernorm_nc_unit_test` covers this contract.
 
-- `spe_reduce_max_nc<T,T,NONE>`: f32/f16/i8, contiguous channels and byte
-  strides. Two spatial reduction chains, first-row seeding, no epilogue.
+- `spe_reduce_{sum,avg}_{nc,cn}<T,T,MINMAXCLIP>`: f32/f16 trailing (`_nc`, `[N,C]->[N,1]`) and non-trailing (`_cn`, `[C,N]->[1,N]`) reductions. Both widen fp16 to fp32 (`e16m2 -> f32m4`) and narrow once after optional NaN-preserving clip; `_nc` uses tail-undisturbed accumulation with one `vfredusum` per row, `_cn` uses two-chain row accumulation across contiguous output columns.
+- `spe_reduce_{max,min}_{nc,cn}<T,T,NONE>`: f32/f16/i8 trailing (`_nc`) and non-trailing (`_cn`) reductions with first-element seeding; `_nc` uses tail-undisturbed vector compare + `vfredmax`/`vfredmin`/`vredmax`/`vredmin`, `_cn` uses two-chain row reduction across contiguous columns.
 - `spe_reduce_avg_quantize_nc<int8_t,O,EPI>`: i8 input; i8 REQUANT or f32/f16 DEQUANT output,
   both with optional real-domain MINMAXCLIP. Prepared
   scale and input-zero-point compensation, i32 channel accumulators, and

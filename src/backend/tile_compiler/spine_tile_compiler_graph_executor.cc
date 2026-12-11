@@ -69,7 +69,7 @@ DLDataType ToSpineType(::pir::Type dtype) {
 // Their initializers are small (a scalar or a per-channel vector), so
 // retaining them costs nothing next to the weights the non-QDQ path skips.
 const std::unordered_set<std::string> kScalarParameterOps = {
-    "Add", "Sub", "Mul", "Div", "Pow", "Sqrt", "Erf", "ReduceMean",
+    "Add", "Sub", "Mul", "Div", "Pow", "Sqrt", "Erf", "ReduceMean", "ReduceSum",
 };
 
 ::spacemit::core::SpineDims ShapeKey(const std::vector<SpineTileCompilerSession::Binding> & inputs) {

@@ -56,12 +56,12 @@ template <typename T> void CheckSpatialReduction(int64_t rows) {
             }
         }
     };
-    check(mlir::speir::spekernel_ext::scalar::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>);
+    check(mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>);
 #if defined(SPINE_KERNEL_EXT_REDUCE_MAX_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        check(mlir::speir::spekernel_ext::rvv::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>);
+        check(mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>);
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);

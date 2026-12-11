@@ -905,11 +905,14 @@ inline bool ResolveReduceMean(const ::spacemit::framework::SpineNode & node, Red
         !read_bool("noop_with_empty_axes", false, &noop_empty)) return false;
     const auto axes = attrs.find("axes");
     if (node.InputCount() == 2 && node.InputPtr(1) && !node.Input(1).Name().empty()) {
-        if (!node.Input(1).IsConstant() || axes == attrs.end() ||
-            node.Input(1).Type() != ::spacemit::core::dtype::kInt64 || node.Input(1).Dim().size() != 1) {
+        const int input_axes_version = node.OpType() == "ReduceSum" ? 13 : 18;
+        if ((node.SinceVersion() > 0 && node.SinceVersion() < input_axes_version) ||
+            !node.Input(1).IsConstant() || axes == attrs.end() ||
+            node.Input(1).Type() != ::spacemit::core::dtype::kInt64 ||
+            OnnxLogicalShape(node.Input(1)).size() != 1) {
             return false;
         }
-        if (node.Input(1).Dim()[0] != axes->second.ints_size()) return false;
+        if (OnnxLogicalShape(node.Input(1))[0] != axes->second.ints_size()) return false;
     }
     if (axes != attrs.end()) {
         if (axes->second.type() != ONNX_NAMESPACE::AttributeProto::INTS) return false;
