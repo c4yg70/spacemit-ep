@@ -4,6 +4,7 @@
 #include "backend/spine_graph_validation.h"
 #include "paddle/common/einsum_contraction.h"
 #include "paddle/common/matmul_integer.h"
+#include "paddle/frontend/compare.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
@@ -238,6 +239,9 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
     }
     if (node.OpType() == "Where") {
         return onnxruntime::spacemit::ResolveWhere(node);
+    }
+    if (onnxruntime::spacemit::IsCompareOp(node.OpType())) {
+        return onnxruntime::spacemit::ResolveCompare(node);
     }
     if (node.OpType() == "GridSample") {
         return onnxruntime::spacemit::ResolveGridSample(node);

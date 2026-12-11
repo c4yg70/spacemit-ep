@@ -54,7 +54,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `DynamicQuantizeLinear` | 非空、有限的 FP32 输入，UINT8 数据与标量 zero point，FP32 标量 scale。项目扩展支持 FP16 输入及 `dtype=INT8`，scale 和倒数须可表示。 | — |
 | `Einsum` | — | — |
 | `Elu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
-| `Equal` | — | — |
+| `Equal` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32、INT8/UINT8、INT32/INT64 或 BOOL），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Erf` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Exp` | — | — |
 | `Expand` | 不可变 INT64 `shape` 按尾轴广播，目标秩不超过输入秩。重复次数能在导入时确定的广播归一为 `pd_op.tile`，数据类型与 Tile 相同。 | — |
@@ -66,8 +66,8 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Gemm` | 同型 FP16/FP32 二维矩阵，B 恒定，`transA=0`、`alpha=beta=1`，可选 `transB` 和 N 元素列 bias。可融合满足常量权重与编码条件的 INT8 QDQ。 | FP16/FP32 二维矩阵，`alpha=beta=1`、`transA=0`，`transB` 可选。可省略 C，提供时为长度 N 的列偏置向量。常量 RHS 可预打包并参与符合条件的 有符号 INT8 QDQ 融合。 |
 | `GlobalAveragePool` | 秩 3–5，非空空间维，单输出，同型 FP16/FP32。静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，实际降低只支持四维输入。完整且连续的空间平面归约。NHWC 下符合条件的逐张量 INT8 Q/DQ 可融合。 |
 | `GlobalMaxPool` | 秩 3–5，非空空间维，单输出，同型 FP16/FP32。静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，实际降低只支持四维输入。完整且连续的空间平面归约。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
-| `Greater` | — | — |
-| `GreaterOrEqual` | — | — |
+| `Greater` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32、INT8/UINT8、INT32/INT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
+| `GreaterOrEqual` | opset 12+ 无旧广播属性，两输入同型（FP16/FP32、INT8/UINT8、INT32/INT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `GridSample` | opset 16 起。二维采样，X 和 grid 可独立使用 FP16 或 FP32，Y 与 X 同型。支持双线性（opset 16 的 `bilinear`、20 起的 `linear`）和 `nearest`、零填充、两种 `align_corners`。grid 为 `[N,Hout,Wout,2]`，与 X 同批次，运行时各维须为正。 | 相同的类型和采样语义，要求静态正四维形状。通过共享 whole operator 执行。 |
 | `GroupNormalization` | 同型 FP16/FP32，秩至少 3，单 Y 输出，通道数可被组数整除。opset 18–20 用每组 affine，opset 21+ 用每通道 affine。可融合逐张量 INT8 QDQ。 | — |
 | `HardSigmoid` | FP16/FP32 同型同形，保留 `alpha` 和 `beta`，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，同形输出。支持 `alpha`/`beta`（默认 0.2/0.5）。 |
@@ -77,8 +77,8 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `IsNaN` | — | — |
 | `LayerNormalization` | FP16/FP32 同型，单 Y 输出，归一化尾段的维度静态且为正。scale 和可选 bias 与该尾段形状一致，允许前置单位维。`stash_type=0/1`，可融合逐张量 INT8 QDQ。 | FP16/FP32 同型，仅主结果 Y，使用 FP32 统计（`stash_type=1`）。`axis`（默认 -1）定义完整归一化后缀，gamma 与可选 beta 同型且覆盖后缀（可带前导单例维）。要求静态正尺寸、`epsilon` 有限非负、归一化存储可合并。符合条件的逐张量 INT8 Q/DQ 可融合，仿射参数使用 FP32。 |
 | `LeakyRelu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
-| `Less` | — | — |
-| `LessOrEqual` | — | — |
+| `Less` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32、INT8/UINT8、INT32/INT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
+| `LessOrEqual` | opset 12+ 无旧广播属性，两输入同型（FP16/FP32、INT8/UINT8、INT32/INT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Log` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。相同 dtype/shape 的私有 `Log(Sigmoid(x))` 可改写为稳定形式。 |
 | `LogSoftmax` | FP16/FP32 同型同形，已知秩，支持动态或空输入。opset 13+ 按单轴归约，较早版本从指定轴起展平后归约。 | FP16/FP32 同型。算子版本 13 起在单一 `axis` 上归约（默认 -1）。早期版本采用从 `axis` 起展平的语义（默认 1），源尺寸须为静态正值。 |
 | `LSTM` | v7+。单向 forward、layout=0、默认激活、FP32/FP16 同型输入与输出。W/R 为常量，支持可选 bias、初始隐藏和细胞状态及三个可选输出。序列与 batch 维度可动态变化。输入投影降为普通 MatMul，FP16 时以 FP16 MatMul 计算、循环权重 R 保持 FP16 并走 FP16 `spe_mv`，门更新与细胞状态保持 FP32。暂不支持 sequence_lens、peephole、clip 和耦合门。 | — |

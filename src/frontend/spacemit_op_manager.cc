@@ -320,21 +320,15 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(std::make_pair(
         "IsNaN", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype, { type_bool }))));
 
-    ops_map_.emplace(std::make_pair("Equal", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-                                                 { full_dtype }, { type_uint8, type_bool }))));
+    ops_map_.emplace("Equal", std::make_unique<SpineCompareNodeCapability>());
 
-    ops_map_.emplace(std::make_pair("Greater", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-                                                   { full_dtype }, { type_uint8, type_bool }))));
+    ops_map_.emplace("Greater", std::make_unique<SpineCompareNodeCapability>());
 
-    ops_map_.emplace(
-        std::make_pair("GreaterOrEqual", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-                                             { full_dtype }, { type_uint8, type_bool }))));
+    ops_map_.emplace("GreaterOrEqual", std::make_unique<SpineCompareNodeCapability>());
 
-    ops_map_.emplace(std::make_pair("Less", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-                                                { full_dtype }, { type_uint8, type_bool }))));
+    ops_map_.emplace("Less", std::make_unique<SpineCompareNodeCapability>());
 
-    ops_map_.emplace(std::make_pair("LessOrEqual", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(
-                                                       { full_dtype }, { type_uint8, type_bool }))));
+    ops_map_.emplace("LessOrEqual", std::make_unique<SpineCompareNodeCapability>());
     ops_map_.emplace(
         std::make_pair("Attention", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 

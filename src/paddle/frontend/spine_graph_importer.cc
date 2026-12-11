@@ -5,6 +5,7 @@
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/tensor_movement.h"
+#include "paddle/frontend/compare.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
@@ -988,6 +989,12 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if (pd_op_name == "pd_op.where") {
         SPINE_EXPECT(onnxruntime::spacemit::ResolveWhere(node), "Unsupported Where schema or geometry at {}", node.Name());
+    }
+
+    if (pd_op_name == "pd_op.equal" || pd_op_name == "pd_op.greater_than" || pd_op_name == "pd_op.greater_equal" ||
+        pd_op_name == "pd_op.less_than" || pd_op_name == "pd_op.less_equal") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveCompare(node), "Unsupported compare schema or geometry at {}",
+                     node.Name());
     }
 
     if (pd_op_name == "pd_op.grid_sample") {

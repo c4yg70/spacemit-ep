@@ -4,6 +4,7 @@
 #include "utils/utils.h"
 
 #include "frontend/spacemit_node_capability.h"
+#include "paddle/frontend/compare.h"
 #include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
@@ -471,6 +472,15 @@ std::pair<bool, int64_t> SpineWhereNodeCapability::Supported(const ::spacemit::f
                                                              const ::spacemit::framework::SpineGraph &) const {
     const bool supported = ResolveWhere(*node);
     return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineCompareNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveCompare(*node);
+    if (!supported) {
+        return { false, 0 };
+    }
+    return { true, node->OpType() == "Equal" ? 10 : 1 };
 }
 
 std::pair<bool, int64_t> SpinePadNodeCapability::Supported(const ::spacemit::framework::SpineNode *  node,

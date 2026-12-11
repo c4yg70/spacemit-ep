@@ -391,6 +391,17 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
+    if ((name == "pd_op.equal" || name == "pd_op.greater_than" || name == "pd_op.greater_equal" ||
+         name == "pd_op.less_than" || name == "pd_op.less_equal") &&
+        inputs.size() >= 2) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor y = MakeMeta(inputs[1]);
+        phi::MetaTensor out;
+        phi::BinaryInferMeta(x, y, &out);
+        out.set_dtype(phi::DataType::BOOL);
+        return make_single(out);
+    }
+
     if (name == "pd_op.where" && inputs.size() >= 3) {
         phi::MetaTensor cond = MakeMeta(inputs[0]);
         phi::MetaTensor x    = MakeMeta(inputs[1]);
