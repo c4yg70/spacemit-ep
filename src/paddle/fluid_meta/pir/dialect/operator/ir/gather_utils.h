@@ -55,11 +55,12 @@ inline void ValidateGatherOperation(const ::pir::Operation & op, bool require_st
     const int64_t bytes = dtype.isa<::pir::Float16Type>() ? 2 :
         (dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Int32Type>()) ? 4 :
         dtype.isa<::pir::Int64Type>() ? 8 :
-        (dtype.isa<::pir::Int8Type>() || dtype.isa<::pir::UInt8Type>()) ? 1 : 0;
+        (dtype.isa<::pir::Int8Type>() || dtype.isa<::pir::UInt8Type>() || dtype.isa<::pir::BoolType>()) ? 1 : 0;
     if (!bytes) throw std::invalid_argument("Gather data dtype is unsupported");
     const auto checked = [require_static](const std::vector<int64_t> & shape, int64_t width) {
         for (auto dim : shape) {
             if (!require_static && dim < 0) continue;
+            if (!require_static && dim == 0) continue;
             if (dim <= 0 || width > std::numeric_limits<int64_t>::max() / dim)
                 throw std::invalid_argument("Gather requires positive static non-overflowing storage");
             width *= dim;
@@ -75,8 +76,8 @@ inline void ValidateGatherOperation(const ::pir::Operation & op, bool require_st
     if (GatherIndexIsScalar(op.attributes(), index_shape)) index_shape.clear();
     expected.erase(expected.begin() + axis);
     expected.insert(expected.begin() + axis, index_shape.begin(), index_shape.end());
-    if (output_shape.empty() || output_shape.size() != expected.size())
-        throw std::invalid_argument("Gather result must match prefix + logical indices + suffix and be non-scalar");
+    if ((require_static && output_shape.empty()) || output_shape.size() != expected.size())
+        throw std::invalid_argument("Gather result must match prefix + logical indices + suffix");
     for (size_t i = 0; i < expected.size(); ++i)
         if (output_shape[i] >= 0 && expected[i] >= 0 && output_shape[i] != expected[i])
             throw std::invalid_argument("Gather result has inconsistent known dimensions");

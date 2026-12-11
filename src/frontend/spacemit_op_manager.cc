@@ -178,11 +178,11 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(std::make_pair("Transpose", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(
                                                      { type_float32, type_int8, type_float16 }))));
 
-    ops_map_.emplace(
-        std::make_pair("Unsqueeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Unsqueeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
-    ops_map_.emplace(
-        std::make_pair("Squeeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Squeeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
 
     ops_map_.emplace(std::make_pair(
         "Reshape", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));

@@ -24,7 +24,57 @@ struct ShapeDimTerm {
 };
 
 bool EvalShapeVector(Value value, const QuantizationContext * constants, std::vector<ShapeDimTerm> & out,
-                     int depth = 0) {
+                     int depth = 0);
+
+bool ReadScalarInt(Value value, const QuantizationContext * constants, int64_t * out) {
+    if (!constants || !constants->IsInitializer(value)) return false;
+    const auto * bytes = constants->Find(value);
+    const auto   dtype = ValueDtype(value);
+    const auto   dims  = ValueDims(value);
+    if (!bytes || (!dims.empty() && dims != std::vector<int64_t>{ 1 })) return false;
+    if (dtype.isa<Int64Type>() && bytes->size() == sizeof(int64_t)) {
+        std::memcpy(out, bytes->data(), sizeof(int64_t));
+        return true;
+    }
+    if (dtype.isa<Int32Type>() && bytes->size() == sizeof(int32_t)) {
+        int32_t small = 0;
+        std::memcpy(&small, bytes->data(), sizeof(int32_t));
+        *out = small;
+        return true;
+    }
+    return false;
+}
+
+bool EvalShapeScalar(Value value, const QuantizationContext * constants, ShapeDimTerm & out, int depth) {
+    if (!value || depth > 16 || !ValueDtype(value).isa<Int64Type>()) return false;
+    const auto dims = ValueDims(value);
+    if (!dims.empty()) return false;
+    int64_t const_val = 0;
+    if (ReadScalarInt(value, constants, &const_val)) {
+        out = { true, const_val, {}, -1 };
+        return true;
+    }
+    auto * op = value.defining_op();
+    if (!op || op->name() != "pd_op.gather" || op->num_operands() != 2 || !op->operand_source(0) ||
+        !op->operand_source(1)) {
+        return false;
+    }
+    const auto scalar = op->attribute("index_is_scalar").dyn_cast<BoolAttribute>();
+    if (!scalar || !scalar.data()) return false;
+    const int64_t axis = IntAttr(op, "axis", 0);
+    if (axis != 0 && axis != -1) return false;
+    std::vector<ShapeDimTerm> base;
+    if (!EvalShapeVector(op->operand_source(0), constants, base, depth + 1)) return false;
+    int64_t idx = 0;
+    if (!ReadScalarInt(op->operand_source(1), constants, &idx)) return false;
+    const auto len = static_cast<int64_t>(base.size());
+    if (idx < 0) idx += len;
+    if (idx < 0 || idx >= len) return false;
+    out = base[static_cast<size_t>(idx)];
+    return true;
+}
+
+bool EvalShapeVector(Value value, const QuantizationContext * constants, std::vector<ShapeDimTerm> & out, int depth) {
     if (!value || depth > 16 || !ValueDtype(value).isa<Int64Type>()) return false;
     const auto dims = ValueDims(value);
     if (dims.size() != 1 || dims[0] < 0) return false;
@@ -111,6 +161,14 @@ bool EvalShapeVector(Value value, const QuantizationContext * constants, std::ve
             if (idx < 0 || idx >= len) return false;
             out.push_back(base[static_cast<size_t>(idx)]);
         }
+        return true;
+    }
+    if (name == "pd_op.unsqueeze" && op->num_operands() >= 1 && op->operand_source(0)) {
+        const auto axes = IntArrayAttr(op, "axis");
+        if (axes.size() != 1 || (axes[0] != 0 && axes[0] != -1)) return false;
+        ShapeDimTerm term;
+        if (!EvalShapeScalar(op->operand_source(0), constants, term, depth + 1)) return false;
+        out.push_back(term);
         return true;
     }
     return false;

@@ -636,34 +636,38 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     return attrs;
 }
 
-// Preserve native Gather and its original constant operand. Logical scalar
+// Preserve native Gather and its original index operand. Logical scalar
 // rank is explicit because the EP can store a scalar initializer as [1].
-::pir::Operation * ImportConstantGather(const ::spacemit::framework::SpineNode & node, ::pir::Block * block,
-                                      ::pir::IrContext * ctx, ::pir::Value data,
-                                      ::pir::Value indices, SpineGraphImportResult * imported,
-                                      int64_t axis, SpineGraphImportOptions options) {
-    const auto * bytes = imported->quantization_context.Find(indices);
+::pir::Operation * ImportGather(const ::spacemit::framework::SpineNode & node, ::pir::Block * block,
+                                ::pir::IrContext * ctx, ::pir::Value data,
+                                ::pir::Value indices, SpineGraphImportResult * imported,
+                                int64_t axis, SpineGraphImportOptions options) {
     const auto index_shape = onnxruntime::spacemit::OnnxLogicalShape(node.Input(1));
-    const size_t width = node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
-    int64_t count = 1;
-    for (const auto extent : index_shape) {
-        if (extent <= 0 || extent > std::numeric_limits<int64_t>::max() / count) {
-            throw std::invalid_argument("Gather index element count overflows");
+    if (imported->quantization_context.IsInitializer(indices)) {
+        const auto * bytes = imported->quantization_context.Find(indices);
+        const size_t width =
+            node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
+        int64_t count = 1;
+        for (const auto extent : index_shape) {
+            if (extent < 0 || (extent > 0 && extent > std::numeric_limits<int64_t>::max() / count)) {
+                throw std::invalid_argument("Gather index element count overflows");
+            }
+            count *= extent;
         }
-        count *= extent;
-    }
-    if (!imported->quantization_context.IsInitializer(indices) || !bytes ||
-        static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / width ||
-        bytes->size() != static_cast<size_t>(count) * width) {
-        throw std::invalid_argument("Gather requires the complete constant index payload");
-    }
-    const auto shape = node.Input(0).Dim();
-    for (size_t i = 0; i < bytes->size(); i += width) {
-        int64_t index;
-        if (width == sizeof(int64_t)) std::memcpy(&index, bytes->data() + i, width);
-        else { int32_t value; std::memcpy(&value, bytes->data() + i, width); index = value; }
-        if (index < -shape[axis] || index >= shape[axis]) {
-            throw std::invalid_argument("Gather constant index is out of bounds");
+        if (!bytes || static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / width ||
+            bytes->size() != static_cast<size_t>(count) * width) {
+            throw std::invalid_argument("Gather requires the complete constant index payload");
+        }
+        const auto shape = node.Input(0).Dim();
+        if (shape[axis] > 0) {
+            for (size_t i = 0; i < bytes->size(); i += width) {
+                int64_t index;
+                if (width == sizeof(int64_t)) std::memcpy(&index, bytes->data() + i, width);
+                else { int32_t value; std::memcpy(&value, bytes->data() + i, width); index = value; }
+                if (index < -shape[axis] || index >= shape[axis]) {
+                    throw std::invalid_argument("Gather constant index is out of bounds");
+                }
+            }
         }
     }
     ::pir::AttributeMap attrs{{"axis", ::pir::Int64Attribute::get(ctx, axis)},
@@ -838,10 +842,10 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if (pd_op_name == "pd_op.gather") {
         int64_t axis;
-        if (!onnxruntime::spacemit::ResolveGather(node, &axis)) {
-            throw std::invalid_argument("Gather requires static geometry and constant integer indices");
+        if (!onnxruntime::spacemit::ResolveGather(node, &axis, /*allow_dynamic=*/true)) {
+            throw std::invalid_argument("Gather requires valid geometry and integer indices");
         }
-        return ImportConstantGather(node, block, ctx, operands[0], operands[1], imported, axis, options);
+        return ImportGather(node, block, ctx, operands[0], operands[1], imported, axis, options);
     }
 
     // Scalar logical rank is distinct from the EP's unit-element backing.

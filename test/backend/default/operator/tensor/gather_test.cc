@@ -94,5 +94,45 @@ std::vector<GatherCase> GatherCases() {
 }
 
 INSTANTIATE_TEST_SUITE_P(SourceGraphs, OperatorGather, ::testing::ValuesIn(GatherCases()));
+
+TEST(OperatorGatherDynamic, RuntimeIndicesAndDynamicShapesRebind) {
+    constexpr auto dynamic = core::kSpineDynamicDim;
+    GraphBuilder   builder("gather_runtime_indices");
+    TensorMap      initializers;
+    AddInitializer(builder, initializers, "table", core::dtype::kFloat32, { 4, 3 },
+                   { 10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42 });
+    builder.AddInput("ids", { dynamic, dynamic }, core::dtype::kInt64);
+    builder.AddOutput("y", { dynamic, dynamic, 3 }, core::dtype::kFloat32);
+    builder.AddNode("gather", "Gather", { "table", "ids" }, { "y" }).AddAttribute("axis", 0);
+
+    const auto results = RunGraphSequence(builder.Build(),
+                                          {
+                                              { { "ids", MakeTensor(core::dtype::kInt64, { 1, 2 }, { 2, -1 }) } },
+                                              { { "ids", MakeTensor(core::dtype::kInt64, { 2, 2 }, { 0, 3, -4, 1 }) } },
+                                              { { "ids", MakeTensor(core::dtype::kInt64, { 1, 2 }, { 1, 0 }) } },
+                                          },
+                                          initializers);
+    ExpectTensorNear(results[0].at("y"), core::dtype::kFloat32, { 1, 2, 3 }, { 30, 31, 32, 40, 41, 42 }, 0);
+    ExpectTensorNear(results[1].at("y"), core::dtype::kFloat32, { 2, 2, 3 },
+                     { 10, 11, 12, 40, 41, 42, 10, 11, 12, 20, 21, 22 }, 0);
+    ExpectTensorNear(results[2].at("y"), core::dtype::kFloat32, { 1, 2, 3 }, { 20, 21, 22, 10, 11, 12 }, 0);
+}
+
+TEST(OperatorGatherDynamic, ScalarGatherFromShapeVectorProducesRankZeroOutput) {
+    GraphBuilder builder("gather_shape_scalar");
+    TensorMap    initializers;
+    builder.AddInput("shape_vec", { 3 }, core::dtype::kInt64);
+    AddInitializer(builder, initializers, "idx", core::dtype::kInt64, {}, { 1 });
+    builder.AddOutput("dim", {}, core::dtype::kInt64);
+    builder.AddNode("gather", "Gather", { "shape_vec", "idx" }, { "dim" }).AddAttribute("axis", 0);
+
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "shape_vec", MakeTensor(core::dtype::kInt64, { 3 }, { 2, 7, 560 }) }
+    },
+                                 initializers, 2, "gather");
+    ASSERT_EQ(actual.at("dim").shape, Dims{});
+    ExpectTensorNear(actual.at("dim"), core::dtype::kInt64, {}, { 7 }, 0);
+}
 }  // namespace
 }  // namespace spacemit::test

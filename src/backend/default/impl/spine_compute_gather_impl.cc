@@ -52,8 +52,8 @@ class SpineGatherDispatch final : public ComputeDispatch {
         scalar_(item.GetBoolAttribute("index_is_scalar")),
         bytes_(core::DTypeBytes(dtype_)),
         index_bytes_(core::DTypeBytes(index_dtype_)) {
-        SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1),
-                     "Gather requires immutable indices");
+        SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1),
+                     "Gather requires data and index inputs");
         if (index_dtype_ == core::dtype::kInt32) {
             kernel_ = SelectWidth<int32_t>(arch_, bytes_, artifacts::SpeKernelDType::kInt32);
         } else if (index_dtype_ == core::dtype::kInt64) {
@@ -87,25 +87,29 @@ class SpineGatherDispatch final : public ComputeDispatch {
         if (!scalar_) {
             expected.insert(expected.begin() + axis, inputs[1].shape.begin(), inputs[1].shape.end());
         }
-        SPINE_EXPECT(!expected.empty() && expected == output.shape, "Gather output must preserve logical index rank");
+        SPINE_EXPECT(expected == output.shape, "Gather output must preserve logical index rank");
         const auto indices = detail::Product(inputs[1].shape);
         SPINE_EXPECT(!scalar_ || indices == 1, "Gather scalar index requires one element");
         input_layout_  = detail::Layout(inputs[0]);
+        index_layout_  = detail::Layout(inputs[1]);
         output_layout_ = detail::Layout(output);
         axis_pitch_    = input_layout_.strides[axis] / bytes_;
         axis_extent_   = shape[axis];
         outer_         = detail::Product(core::SpineDims(shape.begin(), shape.begin() + axis));
         suffix_        = detail::Product(core::SpineDims(shape.begin() + axis + 1, shape.end()));
-        SPINE_EXPECT(axis_extent_ > 0 && outer_ > 0 && suffix_ > 0 && indices > 0, "Gather requires positive geometry");
-        indices_          = indices;
-        count_            = detail::Multiply(detail::Multiply(outer_, indices_), suffix_);
-        const auto * data = static_cast<const uint8_t *>(item.GetInput(1).data);
-        SPINE_EXPECT(data, "Gather constant indices are unavailable");
-        // Validate immutable controls once for each resolved geometry, before launching workers.
-        for (int64_t i = 0; i < indices_; ++i) {
-            const int64_t index = index_dtype_ == core::dtype::kInt64 ? reinterpret_cast<const int64_t *>(data)[i] :
-                                                                        reinterpret_cast<const int32_t *>(data)[i];
-            SPINE_EXPECT(index >= -axis_extent_ && index < axis_extent_, "Gather index out of bounds");
+        indices_       = indices;
+        count_         = detail::Multiply(detail::Multiply(outer_, indices_), suffix_);
+        SPINE_EXPECT(count_ == 0 || axis_extent_ > 0, "Gather requires positive axis extent for nonempty output");
+        if (count_ > 0 && item.IsConstantInput(1)) {
+            const auto * data = static_cast<const uint8_t *>(item.GetInput(1).data);
+            SPINE_EXPECT(data, "Gather constant indices are unavailable");
+            // Validate immutable controls once for each resolved geometry, before launching workers.
+            for (int64_t i = 0; i < indices_; ++i) {
+                const auto *  ptr   = data + index_layout_.Offset(i);
+                const int64_t index = index_dtype_ == core::dtype::kInt64 ? *reinterpret_cast<const int64_t *>(ptr) :
+                                                                            *reinterpret_cast<const int32_t *>(ptr);
+                SPINE_EXPECT(index >= -axis_extent_ && index < axis_extent_, "Gather index out of bounds");
+            }
         }
         workers_ = options.workers;
     }
@@ -119,12 +123,15 @@ class SpineGatherDispatch final : public ComputeDispatch {
         UNUSED_PARAMETER(workspace);
         UNUSED_PARAMETER(context);
         detail::ValidateWorker(worker_id, worker_num, workers_);
-        auto         begin   = detail::PartitionStart(count_, worker_id, worker_num);
-        const auto   end     = detail::PartitionStart(count_, worker_id + 1, worker_num);
+        auto       begin = detail::PartitionStart(count_, worker_id, worker_num);
+        const auto end   = detail::PartitionStart(count_, worker_id + 1, worker_num);
+        if (begin == end) {
+            return;
+        }
         const auto * data    = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
         const auto * indices = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *       output  = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
-        if (suffix_ == 1 && input_layout_.Compact() && output_layout_.Compact()) {
+        if (suffix_ == 1 && input_layout_.Compact() && index_layout_.Compact() && output_layout_.Compact()) {
             // A worker's first and last rows can cover only part of the index tensor.
             auto index = begin % indices_;
             for (auto row = begin / indices_; begin < end; ++row) {
@@ -144,14 +151,14 @@ class SpineGatherDispatch final : public ComputeDispatch {
             const auto width =
                 std::min({ end - begin, suffix_ - column, input_layout_.Run(source, source + suffix_ - column),
                            output_layout_.Run(begin, end) });
-            kernel_(data + input_layout_.Offset(source), indices + index * index_bytes_,
+            kernel_(data + input_layout_.Offset(source), indices + index_layout_.Offset(index),
                     output + output_layout_.Offset(begin), axis_extent_, axis_pitch_, 1, 0, 1, width);
             begin += width;
         }
     }
 
   private:
-    TensorLayout     input_layout_, output_layout_;
+    TensorLayout     input_layout_, index_layout_, output_layout_;
     int64_t          axis_pitch_{ 0 };
     const DLDataType dtype_, index_dtype_;
     const uint64_t   arch_;

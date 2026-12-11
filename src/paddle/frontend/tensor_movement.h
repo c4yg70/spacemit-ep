@@ -202,10 +202,85 @@ inline bool ReadIntegerVectorInitializer(const ::spacemit::framework::SpineTenso
     return true;
 }
 
+inline bool ReadIntegerScalarInitializer(const ::spacemit::framework::SpineTensor & tensor,
+                                         const ::spacemit::framework::SpineGraph &  graph,
+                                         int64_t *                                  value) {
+    const auto * data = graph.GetConstantInitializer(tensor.Name());
+    if (!data || data->dims_size() != 0 || !OnnxLogicalShape(tensor).empty()) {
+        return false;
+    }
+    if (data->data_type() == ONNX_NAMESPACE::TensorProto_DataType_INT64 &&
+        tensor.Type() == ::spacemit::core::dtype::kInt64) {
+        if (data->has_raw_data()) {
+            if (data->raw_data().size() != sizeof(int64_t)) return false;
+            std::memcpy(value, data->raw_data().data(), sizeof(int64_t));
+            return true;
+        }
+        if (data->int64_data_size() != 1) return false;
+        *value = data->int64_data(0);
+        return true;
+    }
+    if (data->data_type() == ONNX_NAMESPACE::TensorProto_DataType_INT32 &&
+        tensor.Type() == ::spacemit::core::dtype::kInt32) {
+        int32_t v = 0;
+        if (data->has_raw_data()) {
+            if (data->raw_data().size() != sizeof(int32_t)) return false;
+            std::memcpy(&v, data->raw_data().data(), sizeof(int32_t));
+            *value = v;
+            return true;
+        }
+        if (data->int32_data_size() != 1) return false;
+        *value = data->int32_data(0);
+        return true;
+    }
+    return false;
+}
+
 inline bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
                             const ::spacemit::framework::SpineGraph &  graph,
                             std::vector<ShapeDimTerm> &                out,
-                            int                                        depth = 0) {
+                            int                                        depth = 0);
+
+inline bool EvalShapeScalar(const ::spacemit::framework::SpineTensor & tensor,
+                            const ::spacemit::framework::SpineGraph &  graph,
+                            ShapeDimTerm &                             out,
+                            int                                        depth) {
+    if (depth > 16 || tensor.Type() != ::spacemit::core::dtype::kInt64 || !OnnxLogicalShape(tensor).empty()) {
+        return false;
+    }
+    int64_t const_val = 0;
+    if (graph.IsConstantInitializer(tensor.Name()) && ReadIntegerScalarInitializer(tensor, graph, &const_val)) {
+        out = { true, const_val, nullptr, -1 };
+        return true;
+    }
+    const auto * producer = tensor.GetProducer().GetNode();
+    if (!producer || producer->OpType() != "Gather") return false;
+    const auto & domain = producer->OpDomain();
+    if ((!domain.empty() && domain != "ai.onnx") || producer->InputCount() != 2 || !producer->InputPtr(0) ||
+        !producer->InputPtr(1)) {
+        return false;
+    }
+    int64_t axis = 0;
+    if (const auto it = producer->Attributes().find("axis"); it != producer->Attributes().end()) {
+        if (it->second.type() != ONNX_NAMESPACE::AttributeProto::INT) return false;
+        axis = it->second.i();
+    }
+    if (axis != 0 && axis != -1) return false;
+    std::vector<ShapeDimTerm> base;
+    if (!EvalShapeVector(producer->Input(0), graph, base, depth + 1)) return false;
+    int64_t idx = 0;
+    if (!ReadIntegerScalarInitializer(producer->Input(1), graph, &idx)) return false;
+    const auto len = static_cast<int64_t>(base.size());
+    if (idx < 0) idx += len;
+    if (idx < 0 || idx >= len) return false;
+    out = base[static_cast<size_t>(idx)];
+    return true;
+}
+
+inline bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
+                            const ::spacemit::framework::SpineGraph &  graph,
+                            std::vector<ShapeDimTerm> &                out,
+                            int                                        depth) {
     if (depth > 16 || tensor.Type() != ::spacemit::core::dtype::kInt64) {
         return false;
     }
@@ -303,6 +378,27 @@ inline bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
             if (idx < 0 || idx >= len) return false;
             out.push_back(base[static_cast<size_t>(idx)]);
         }
+        return true;
+    }
+    if (op == "Unsqueeze") {
+        const auto & domain = producer->OpDomain();
+        if ((!domain.empty() && domain != "ai.onnx") || producer->InputCount() < 1 || producer->InputCount() > 2 ||
+            !producer->InputPtr(0)) {
+            return false;
+        }
+        std::vector<int64_t> axes;
+        if (producer->InputCount() == 2 && producer->InputPtr(1) && producer->Input(1).Exists()) {
+            if (!ReadInt64VectorInitializer(producer->Input(1), graph, &axes)) return false;
+        } else if (const auto it = producer->Attributes().find("axes"); it != producer->Attributes().end()) {
+            if (it->second.type() != ONNX_NAMESPACE::AttributeProto::INTS) return false;
+            axes.assign(it->second.ints().begin(), it->second.ints().end());
+        } else {
+            return false;
+        }
+        if (axes.size() != 1 || (axes[0] != 0 && axes[0] != -1)) return false;
+        ShapeDimTerm term;
+        if (!EvalShapeScalar(producer->Input(0), graph, term, depth + 1)) return false;
+        out.push_back(term);
         return true;
     }
     return false;

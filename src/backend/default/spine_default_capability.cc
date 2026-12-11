@@ -430,7 +430,7 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         return onnxruntime::spacemit::ResolveFlatten(node);
     }
     if (op == "Gather") {
-        return onnxruntime::spacemit::ResolveGather(node);
+        return onnxruntime::spacemit::ResolveGather(node, nullptr, /*allow_dynamic=*/true);
     }
     if (onnxruntime::spacemit::IsExtendedNormalization(op)) {
         return onnxruntime::spacemit::SupportsExtendedNormalization(node);
