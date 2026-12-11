@@ -377,6 +377,11 @@ bool IsConv(::pir::Operation * op) {
     return op->name() == "pd_op.conv1d" || op->name() == "pd_op.conv2d" || op->name() == "pd_op.conv3d";
 }
 
+bool IsConvTranspose(::pir::Operation * op) {
+    return op->name() == "pd_op.conv1d_transpose" || op->name() == "pd_op.conv2d_transpose" ||
+           op->name() == "pd_op.conv3d_transpose";
+}
+
 const ::pir::Operation * ActivationQuantizer(::pir::Value codes, ::pir::Value zero_point) {
     const auto * producer = codes.defining_op();
     return producer && producer->name() == "pd_op.dynamic_quantize_linear" &&
@@ -407,6 +412,21 @@ bool HasFixedReduction(::pir::Operation * op) {
         }
         // The immutable filter proves the only legal runtime IC even when the
         // graph input declares that axis symbolically. Do not freeze its type.
+        return true;
+    }
+    if (IsConvTranspose(op)) {
+        if (x.size() < 3 || x.size() > 5 || w.size() != x.size()) return false;
+        const auto axis = ChannelsLast(ReadStrOrDefault(op, "data_format", "NHWC")) ? x.size() - 1 : 1;
+        const auto group = ReadIntOrDefault(op, "groups", ReadIntOrDefault(op, "group", 1));
+        PADDLE_ENFORCE_GT(group, 0, ::common::errors::InvalidArgument("ConvTranspose groups must be positive"));
+        PADDLE_ENFORCE_EQ(w[0] % group, 0,
+                          ::common::errors::InvalidArgument("ConvTranspose weight channels must divide by group"));
+        PADDLE_ENFORCE_LE(w[1], std::numeric_limits<int64_t>::max() / group,
+                          ::common::errors::InvalidArgument("ConvTranspose output channel constraint overflows"));
+        if (x[axis] >= 0) {
+            PADDLE_ENFORCE_EQ(x[axis], w[0],
+                              ::common::errors::InvalidArgument("ConvTranspose input channels differ from weight"));
+        }
         return true;
     }
     if (op->isa<MatmulOp>()) {
@@ -532,12 +552,13 @@ class OpSpecializationPass : public ::pir::Pass {
             // deliberately keeps dynamic moves instead of freezing a reshape.
             const auto & name = sub.name();
             if (IsConv(&sub) && !HasFixedReduction(&sub)) continue;
+            if (IsConvTranspose(&sub) && (!HasFixedReduction(&sub) || (!default_consumer_ && !HasConcreteGeometry(sub))))
+                continue;
             if (!HasConcreteGeometry(sub) &&
-                (sub.isa<SEModuleOp>() ||
-                 (name == "pd_op.conv1d_transpose" || name == "pd_op.conv2d_transpose" || name == "pd_op.conv3d_transpose") || name == "pd_op.softmax" || name == "pd_op.log_softmax")) continue;
+                (sub.isa<SEModuleOp>() || name == "pd_op.softmax" || name == "pd_op.log_softmax")) continue;
             if (IsConv(&sub)) {
                 conv_ops.push_back(&sub);
-            } else if ((sub.name() == "pd_op.conv1d_transpose" || sub.name() == "pd_op.conv2d_transpose" || sub.name() == "pd_op.conv3d_transpose")) {
+            } else if (IsConvTranspose(&sub)) {
                 conv_transpose_ops.push_back(&sub);
             } else if (sub.isa<MatmulOp>()) {
                 matmul_ops.push_back(&sub);

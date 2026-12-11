@@ -554,7 +554,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     }
     if (op_type == "ConvTranspose") {
         ::common::ConvTransposeGeometry geometry;
-        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph, /*allow_half_weight_scale=*/true)) {
+        if (!::onnxruntime::spacemit::ResolveConvTranspose(node, &geometry, &graph, /*allow_half_weight_scale=*/true,
+                                                           /*allow_dynamic=*/true)) {
             throw std::invalid_argument("SpineGraphImporter: unsupported ConvTranspose geometry or operand schema");
         }
         const auto array = [&](const char * name, const auto & values) {

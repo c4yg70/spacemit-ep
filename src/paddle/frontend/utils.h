@@ -388,7 +388,8 @@ inline bool MatchesLogicalShape(const ::spacemit::framework::SpineTensor & tenso
 }
 
 inline bool ResolveConvTranspose(const ::spacemit::framework::SpineNode & op, ::common::ConvTransposeGeometry * resolved = nullptr,
-                                 const ::spacemit::framework::SpineGraph * graph = nullptr, bool allow_half_weight_scale = false) {
+                                 const ::spacemit::framework::SpineGraph * graph = nullptr, bool allow_half_weight_scale = false,
+                                 bool allow_dynamic = false) {
     const bool ort_nhwc = op.OpDomain() == ::spacemit::framework::kMSInternalNHWCDomain;
     if ((op.InputCount() != 2 && op.InputCount() != 3) || op.OutputCount() != 1 ||
         !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0) ||
@@ -430,12 +431,20 @@ inline bool ResolveConvTranspose(const ::spacemit::framework::SpineNode & op, ::
     }
     ::common::ConvTransposeGeometry geometry;
     if (!::common::ResolveConvTransposeGeometry(op.Input(0).Dim(), op.Input(1).Dim(), strides, dilations,
-                                                  pads, adjustment, output, groups, auto_pad, &geometry)) return false;
+                                                  pads, adjustment, output, groups, auto_pad, &geometry,
+                                                  allow_dynamic)) return false;
     if (!kernel.empty() && kernel != std::vector<int64_t>(geometry.kernel.begin(), geometry.kernel.end())) return false;
-    if (op.Output(0).Dim() != ::spacemit::core::SpineDims(geometry.output_shape.begin(), geometry.output_shape.end())) return false;
+    const ::spacemit::core::SpineDims expected_output(geometry.output_shape.begin(), geometry.output_shape.end());
+    if (allow_dynamic ? !MatchesLogicalShape(op.Output(0), expected_output) : op.Output(0).Dim() != expected_output) {
+        return false;
+    }
     for (const auto * tensor : { &op.Input(0), &op.Input(1), &op.Output(0) }) {
         int64_t bytes = ::spacemit::core::DTypeBytes(dtype);
         for (auto dim : tensor->Dim()) {
+            if (dim < 0) {
+                if (!allow_dynamic) return false;
+                continue;
+            }
             if (dim > std::numeric_limits<int64_t>::max() / bytes) return false;
             bytes *= dim;
         }

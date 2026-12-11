@@ -45,7 +45,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Constant` | — | — |
 | `Conv` | 1D/2D/3D 同型 FP16/FP32，`kernel_shape` 与不可变 OI[spatial] 权重一致，支持分组、动态空间尺寸和合规的 有符号 INT8 QDQ 融合。权重可由不可变参数的 DQ 产生。 | FP16/FP32，仅二维。ONNX 入口要求 `kernel_shape` 和不可变 OIHW 权重（允许全常量 DQ）。偏置可省。支持合法分组、步长、dilation 和 pad，具体算法依目标构件与 TCM 预算。符合条件的 有符号 INT8 QDQ 可融合。 |
 | `ConvInteger` | — | — |
-| `ConvTranspose` | 静态 1D/2D/3D 同型 FP16/FP32，IO[spatial] 权重为不可变 initializer 或通过验证的常量 DQ，可带同型通道 bias。支持合法分组、膨胀、非对称填充、`output_padding` 和 `output_shape`，可融合符合条件的对称 INT8 QDQ。 | FP16/FP32，仅静态二维、执行时 NHWC。常量 IOHW 权重（允许全常量标准 DQ）与可选同型通道偏置。支持可解析的 group、dilation、非对称 padding、`output_padding` 和 `output_shape`，受 TCM 预算约束。符合条件的对称 有符号 INT8 QDQ 可融合。 |
+| `ConvTranspose` | 1D/2D/3D 同型 FP16/FP32（支持动态 batch 和空间维），IO[spatial] 权重为不可变 initializer 或通过验证的常量 DQ，可带同型通道 bias。支持合法分组、膨胀、非对称填充、`output_padding` 和 `output_shape`，可融合符合条件的对称 INT8 QDQ。 | FP16/FP32，仅静态二维、执行时 NHWC。常量 IOHW 权重（允许全常量标准 DQ）与可选同型通道偏置。支持可解析的 group、dilation、非对称 padding、`output_padding` 和 `output_shape`，受 TCM 预算约束。符合条件的对称 有符号 INT8 QDQ 可融合。 |
 | `Cos` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Cosh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `DepthToSpace` | 静态正四维，输入输出同型 FP16/FP32、INT8/UINT8 或 INT32。DCR/CRD，通道能被 `blocksize²` 整除，输出形状匹配。标准域按 NCHW，ORT 内部 NHWC 变体按 NHWC。 | FP16/FP32、INT8/UINT8、INT32 同型。静态正尺寸四维 NCHW，`blocksize>0` 且通道数可被其平方整除。支持 DCR（默认）/CRD。 |

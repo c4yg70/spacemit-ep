@@ -1098,11 +1098,51 @@ std::vector<int64_t> Conv2dTransposeMmt4dOp::kernel_size() const { return ReadIn
 int64_t Conv2dTransposeMmt4dOp::group() const { return ReadInt64Attr(*operation(), "group"); }
 int64_t Conv2dTransposeMmt4dOp::output_channels() const { return ReadInt64Attr(*operation(), "output_channels"); }
 
-bool Conv2dTransposeMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
-    const auto x = GetSymShape(infer_context, operand_source(0));
-    if (x.size() < 3 || x.size() > 5) { return false; }
-    SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
+bool InferConvTransposeAlgorithmShape(pir::Operation * op, pir::InferSymbolicShapeContext * infer_context) {
+    const auto x = GetSymShape(infer_context, op->operand_source(0));
+    if (x.size() < 3 || x.size() > 5) {
+        return false;
+    }
+    const size_t spatial = x.size() - 2;
+    const auto   strides = ReadInt64Array(*op, "strides");
+    const auto   pads = ReadInt64Array(*op, "paddings");
+    const auto   dilations = ReadInt64Array(*op, "dilations");
+    const auto   kernels = ReadInt64Array(*op, "kernel_size");
+    const auto   output_padding = op->HasAttribute("output_padding") ? ReadInt64Array(*op, "output_padding")
+                                                                     : std::vector<int64_t>(spatial, 0);
+    const auto   output_size = op->HasAttribute("output_size") ? ReadInt64Array(*op, "output_size")
+                                                               : std::vector<int64_t>{};
+    const std::string algorithm = op->HasAttribute("padding_algorithm") ? ReadStrAttr(*op, "padding_algorithm")
+                                                                        : std::string("NOTSET");
+    const auto        output_channels = ReadInt64Attr(*op, "output_channels");
+    if (strides.size() != spatial || dilations.size() != spatial || kernels.size() != spatial ||
+        pads.size() != 2 * spatial || output_padding.size() != spatial ||
+        (!output_size.empty() && output_size.size() != spatial)) {
+        return false;
+    }
+    std::vector<symbol::DimExpr> out(x.size());
+    out.front() = x.front();
+    out.back()  = symbol::DimExpr{ output_channels };
+    const bool same = algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER";
+    for (size_t axis = 0; axis < spatial; ++axis) {
+        if (!output_size.empty()) {
+            out[axis + 1] = symbol::DimExpr{ output_size[axis] };
+        } else if (same) {
+            out[axis + 1] = x[axis + 1] * symbol::DimExpr{ strides[axis] };
+        } else {
+            const int64_t head = algorithm == "VALID" ? 0 : pads[axis];
+            const int64_t tail = algorithm == "VALID" ? 0 : pads[axis + spatial];
+            const int64_t delta = (kernels[axis] - 1) * dilations[axis] + 1 + output_padding[axis] - head - tail;
+            out[axis + 1] = (x[axis + 1] - symbol::DimExpr{ 1 }) * symbol::DimExpr{ strides[axis] } +
+                            symbol::DimExpr{ delta };
+        }
+    }
+    SetSymShape(infer_context, op->result(0), out);
     return true;
+}
+
+bool Conv2dTransposeMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    return InferConvTransposeAlgorithmShape(operation(), infer_context);
 }
 
 void BuildConvTransposeMmt4dPackWeight(pir::Builder & builder, pir::OperationArgument & argument,
@@ -1187,10 +1227,7 @@ int64_t Conv1dTransposeMmt4dOp::group() const { return ReadInt64Attr(*operation(
 int64_t Conv1dTransposeMmt4dOp::output_channels() const { return ReadInt64Attr(*operation(), "output_channels"); }
 
 bool Conv1dTransposeMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
-    const auto x = GetSymShape(infer_context, operand_source(0));
-    if (x.size() < 3 || x.size() > 5) { return false; }
-    SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
-    return true;
+    return InferConvTransposeAlgorithmShape(operation(), infer_context);
 }
 
 void Conv1dTransposeMmt4dPackWeightOp::Build(pir::Builder & builder, pir::OperationArgument & argument,
@@ -1245,10 +1282,7 @@ int64_t Conv3dTransposeMmt4dOp::group() const { return ReadInt64Attr(*operation(
 int64_t Conv3dTransposeMmt4dOp::output_channels() const { return ReadInt64Attr(*operation(), "output_channels"); }
 
 bool Conv3dTransposeMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
-    const auto x = GetSymShape(infer_context, operand_source(0));
-    if (x.size() < 3 || x.size() > 5) { return false; }
-    SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
-    return true;
+    return InferConvTransposeAlgorithmShape(operation(), infer_context);
 }
 
 void Conv3dTransposeMmt4dPackWeightOp::Build(pir::Builder & builder, pir::OperationArgument & argument,

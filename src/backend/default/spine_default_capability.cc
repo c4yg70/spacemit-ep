@@ -377,7 +377,8 @@ bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::
         return onnxruntime::spacemit::ResolveRotaryEmbedding(node);
     }
     if (op == "ConvTranspose") {
-        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true);
+        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true,
+                                                             /*allow_dynamic=*/true);
     }
     if (op == "Resize") {
         const auto & in   = node.Input(0).Dim();

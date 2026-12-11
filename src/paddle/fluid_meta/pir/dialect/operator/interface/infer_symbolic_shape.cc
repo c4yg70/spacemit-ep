@@ -423,31 +423,52 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
 
     if ((name == "pd_op.conv1d_transpose" || name == "pd_op.conv2d_transpose" || name == "pd_op.conv3d_transpose")) {
         if (op->num_operands() < 2) return false;
-        const auto x_type = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+        const auto x_sym = GetShape(ctx, op->operand_source(0));
         const auto w_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
-        if (!x_type || !w_type) return false;
-        auto x = ::common::vectorize<int64_t>(x_type.dims());
+        if (!w_type || x_sym.size() < 3 || x_sym.size() > 5 ||
+            static_cast<size_t>(w_type.dims().size()) != x_sym.size()) return false;
         const auto w = ::common::vectorize<int64_t>(w_type.dims());
+        const size_t spatial = x_sym.size() - 2;
         const auto format = StrAttr(op, "data_format", "NCHW");
         const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
-        if (!last && x.size() >= 3) {
-            const auto channels = x[1];
-            x.erase(x.begin() + 1);
-            x.push_back(channels);
+        const auto strides = IntArrayAttr(op, "strides");
+        const auto dilations = IntArrayAttr(op, "dilations");
+        const auto pads = IntArrayAttr(op, "paddings");
+        const auto output_padding = IntArrayAttr(op, "output_padding");
+        const auto output_size = IntArrayAttr(op, "output_size");
+        const int64_t groups = IntAttr(op, "groups", 1);
+        const auto algorithm = StrAttr(op, "padding_algorithm", "NOTSET");
+        std::vector<int64_t> x_static(x_sym.size());
+        for (size_t i = 0; i < x_sym.size(); ++i) {
+            x_static[i] = x_sym[i].isa<int64_t>() ? x_sym[i].dyn_cast<int64_t>() : -1;
+        }
+        auto x_cl = x_static;
+        if (!last) {
+            const auto channels = x_cl[1];
+            x_cl.erase(x_cl.begin() + 1);
+            x_cl.push_back(channels);
         }
         ::common::ConvTransposeGeometry geometry;
-        if (!::common::ResolveConvTransposeGeometry(x, w, IntArrayAttr(op, "strides"),
-                IntArrayAttr(op, "dilations"), IntArrayAttr(op, "paddings"),
-                IntArrayAttr(op, "output_padding"), IntArrayAttr(op, "output_size"),
-                IntAttr(op, "groups", 1), StrAttr(op, "padding_algorithm", "NOTSET"), &geometry)) return false;
-        auto out = geometry.output_shape;
-        if (!last) {
-            const auto channels = out.back();
-            out.pop_back();
-            out.insert(out.begin() + 1, channels);
+        if (!::common::ResolveConvTransposeGeometry(x_cl, w, strides, dilations, pads, output_padding, output_size,
+                                                    groups, algorithm, &geometry, /*allow_dynamic=*/true)) return false;
+        std::vector<DimExpr> shape(x_sym.size());
+        shape.front() = x_sym.front();
+        const size_t ch_axis = last ? x_sym.size() - 1 : 1;
+        shape[ch_axis] = C(geometry.output_shape.back());
+        const bool same = algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER";
+        for (size_t axis = 0; axis < spatial; ++axis) {
+            const size_t idx = last ? axis + 1 : axis + 2;
+            if (geometry.output_shape[axis + 1] > 0) {
+                shape[idx] = C(geometry.output_shape[axis + 1]);
+            } else if (same) {
+                shape[idx] = x_sym[idx] * C(geometry.strides[axis]);
+            } else {
+                const int64_t delta = (geometry.kernel[axis] - 1) * geometry.dilations[axis] + 1 +
+                                      geometry.output_padding[axis] - geometry.pads[axis] -
+                                      geometry.pads[axis + spatial];
+                shape[idx] = (x_sym[idx] - C(1)) * C(geometry.strides[axis]) + C(delta);
+            }
         }
-        std::vector<DimExpr> shape;
-        for (auto dim : out) shape.push_back(C(dim));
         SetShape(ctx, op->result(0), shape);
         return true;
     }
