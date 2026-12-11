@@ -669,6 +669,20 @@ def test_invalid_backend_or_bundle_path_produces_case_config_error(tmp_path):
     assert "bundle_path" in cases[2]["message"]
 
 
+@pytest.mark.parametrize(
+    "options, expected_message",
+    [
+        ({"use_dataset_inputs": "false"}, "must be boolean"),
+        ({"use_dataset_inputs": True, "backend": "epc_tile"}, "only valid for ort_default"),
+    ],
+)
+def test_dataset_inputs_are_an_ort_default_performance_option(tmp_path, options, expected_message):
+    path = write_config(tmp_path, document(performance=[performance_config(**options)]))
+    case, = load_cases(path, "performance")["cases"]
+    assert case["status"] == "ERROR"
+    assert expected_message in case["message"]
+
+
 def test_k3_x100_target_is_accepted_and_filtered(tmp_path):
     path = write_config(
         tmp_path,

@@ -93,6 +93,8 @@ NFS 模式直接使用共享模型、golden 和工作目录，不上传模型。
 精度用例优先读取 NPY 输入与参考输出。尚未迁移的用例继续读取 PB，精度 CI 要求每个输出有参考。
 精度和性能默认共用主控的 `--modelzoo-root`：性能读取 case 的 `model_path`，
 精度读取 `data_path`，再通过 NFS 映射转换为板端路径。
+`ort_default` 性能用例默认生成输入。设置 `use_dataset_inputs: true` 时读取 ONNX 同目录中的
+TensorProto 输入，独立上传模式会部署整个精度目录。可用 `input_shapes` 选择匹配的样本。
 `--test-data-root` 仅用于兼容独立存放 golden 的手动运行，指定时覆盖精度数据根目录。
 手动运行默认保留工作目录；添加 `--cleanup-work-dir` 后只删除本次运行目录，保留主控报告。
 

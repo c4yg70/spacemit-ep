@@ -429,7 +429,34 @@ def test_performance_shape_override_reaches_native_input_generator():
         "input_shapes": {"image": [1, 3, 640, 640]},
     }}
     argv = build_command(case, "package", "model.onnx")
+    assert "-I" in argv
     assert argv[argv.index("--data_shape") + 1] == "image:[1,3,640,640]"
+
+
+def test_performance_uses_dataset_values_and_uploads_them_with_the_model(tmp_path):
+    content = configuration()
+    model = content["models"]["model"]
+    model["model_path"] = "speech/model/int8/model.onnx"
+    config = model["performance"][0]
+    config["use_dataset_inputs"] = True
+    config["input_shapes"] = {"tokens": [1, 16]}
+    model["performance"] = [config]
+    dataset = tmp_path / "speech" / "model" / "int8" / "test_case_0"
+    dataset.mkdir(parents=True)
+    (dataset.parent / "model.onnx").write_bytes(b"model")
+    (dataset / "input_0.pb").write_bytes(b"tokens")
+
+    class DatasetDevice(FakeDevice):
+        def upload_path(self, local, relative):
+            assert local == dataset.parent
+            return super().upload_path(local, relative)
+
+    FakeDevice.responses = [(0, PERFORMANCE)]
+    assert main("performance", invocation(tmp_path, content), device_factory=DatasetDevice) == 0
+    command = FakeDevice.instances[0].calls[0]["argv"]
+    assert "-I" not in command
+    assert command[command.index("--data_shape") + 1] == "tokens:[1,16]"
+    assert Path(command[-1]).name == "model.onnx"
 
 
 def test_input_shapes_allowed_only_for_ort_default_performance(tmp_path):
