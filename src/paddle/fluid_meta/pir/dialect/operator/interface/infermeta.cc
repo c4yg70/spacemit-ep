@@ -196,15 +196,16 @@ bool IsUnary(const std::string & n) {
         "pd_op.swish",    "pd_op.hard_sigmoid",  "pd_op.hard_swish", "pd_op.elu",        "pd_op.celu",
         "pd_op.selu",     "pd_op.softplus",      "pd_op.softsign",   "pd_op.is_nan",     "pd_op.clip",
         "pd_op.softmax",  "pd_op.log_softmax",   "pd_op.layer_norm", "pd_op.batch_norm", "pd_op.group_norm",
-        "pd_op.rms_norm", "pd_op.instance_norm", "pd_op.scatter_nd", "pd_op.assign",
+        "pd_op.rms_norm", "pd_op.instance_norm", "pd_op.scatter_nd", "pd_op.assign", "pd_op.bitwise_not",
     };
     return ops.count(n) > 0;
 }
 
 bool IsBinary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
-        "pd_op.add", "pd_op.subtract",        "pd_op.multiply", "pd_op.divide",
-        "pd_op.pow", "pd_op.elementwise_pow", "pd_op.add_n", "pd_op.prelu",
+        "pd_op.add",          "pd_op.subtract",     "pd_op.multiply", "pd_op.divide",
+        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.add_n", "pd_op.prelu",
+        "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
     };
     return ops.count(n) > 0;
 }
@@ -213,7 +214,8 @@ bool IsBinary(const std::string & n) {
 
 std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
                                         const std::vector<::pir::Value> & inputs,
-                                        const ::pir::AttributeMap &       attrs) {
+                                        const ::pir::AttributeMap &       attrs,
+                                        ::pir::AttributeMap *             refined) {
     auto * ctx         = ::pir::IrContext::Instance();
     auto   make_single = [&](const phi::MetaTensor & m) -> std::vector<::pir::Type> {
         return { MakeType(m, ctx) };
@@ -406,8 +408,17 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
+    if (name == "pd_op.logical_not" && inputs.size() >= 1) {
+        phi::MetaTensor x = MakeMeta(inputs[0]);
+        phi::MetaTensor out;
+        phi::UnaryInferMeta(x, &out);
+        out.set_dtype(phi::DataType::BOOL);
+        return make_single(out);
+    }
+
     if ((name == "pd_op.equal" || name == "pd_op.greater_than" || name == "pd_op.greater_equal" ||
-         name == "pd_op.less_than" || name == "pd_op.less_equal") &&
+         name == "pd_op.less_than" || name == "pd_op.less_equal" || name == "pd_op.logical_and" ||
+         name == "pd_op.logical_or" || name == "pd_op.logical_xor") &&
         inputs.size() >= 2) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor y = MakeMeta(inputs[1]);
@@ -476,6 +487,25 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
+    if (name == "pd_op.gather_elements") {
+        if (inputs.size() != 2 || !inputs[0] || !inputs[1])
+            throw std::invalid_argument("GatherElements requires data and index operands");
+        const auto data_type  = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        const auto index_type = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
+        if (!data_type || !index_type ||
+            (!index_type.dtype().isa<::pir::Int32Type>() && !index_type.dtype().isa<::pir::Int64Type>())) {
+            throw std::invalid_argument("GatherElements indices must be an INT32 or INT64 tensor");
+        }
+        const auto data_rank  = static_cast<int64_t>(data_type.dims().size());
+        const auto index_rank = static_cast<int64_t>(index_type.dims().size());
+        if (data_rank <= 0 || data_rank != index_rank) {
+            throw std::invalid_argument("GatherElements requires matching rank >= 1");
+        }
+        (void) GatherAxis(attrs, data_rank);
+        return { ::pir::DenseTensorType::get(ctx, data_type.dtype(), index_type.dims(), data_type.data_layout(),
+                                             data_type.lod(), data_type.offset()) };
+    }
+
     if (name == "pd_op.slice" && inputs.size() >= 1) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor out;
@@ -526,9 +556,15 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         if (x.dims().size() != expected_rank || w.dims().size() != expected_rank)
             throw std::invalid_argument("Conv operand ranks must match the semantic op's spatial rank");
         phi::MetaTensor out;
+        std::vector<int64_t> pads;
         phi::ConvInferMeta(x, w, IntArrayAttr(attrs, "strides"), IntArrayAttr(attrs, attrs.count("paddings") ? "paddings" : "pads"),
                              IntArrayAttr(attrs, "dilations"), static_cast<int>(IntAttr(attrs, "groups", IntAttr(attrs, "group", 1))),
-                             StrAttr(attrs, "data_format", "NCHW"), &out, StrAttr(attrs, "padding_algorithm", "NOTSET"));
+                             StrAttr(attrs, "data_format", "NCHW"), &out, StrAttr(attrs, "padding_algorithm", "NOTSET"), &pads);
+        if (refined && !pads.empty()) {
+            std::vector<::pir::Attribute> values;
+            for (auto pad : pads) values.push_back(::pir::Int64Attribute::get(ctx, pad));
+            (*refined)["paddings"] = (*refined)["pads"] = ::pir::ArrayAttribute::get(ctx, values);
+        }
         out.set_dtype(PirToPhiDtype(QuantizedDenseResultDtype(inputs, attrs)));
         return make_single(out);
     }

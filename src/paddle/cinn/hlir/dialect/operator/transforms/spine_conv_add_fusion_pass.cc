@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
@@ -17,7 +18,7 @@ using ::paddle::dialect::Conv2dIm2colMmt4dOp;
 using ::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp;
 using ::paddle::dialect::SpineEpilogue;
 
-std::optional<double> ReadScalar(::pir::Value value, const ::pir::QuantizationContext & constants) {
+std::optional<double> ReadScalar(::pir::Value value, const ::pir::TensorDataContext & constants) {
     if (!value) {
         return {};
     }
@@ -38,19 +39,19 @@ std::optional<double> ReadScalar(::pir::Value value, const ::pir::QuantizationCo
 bool SameEncoding(::pir::Value                       scale,
                   ::pir::Value                       zero,
                   const DenseOutputEncoding &        other,
-                  const ::pir::QuantizationContext & constants) {
+                  const ::pir::TensorDataContext & constants) {
     const auto a = ReadScalar(scale, constants), b = ReadScalar(zero, constants);
     const auto c = ReadScalar(other.scale, constants), d = ReadScalar(other.zero_point, constants);
     return a && b && c && d && *a == *c && *b == *d;
 }
 
-bool PositiveScalar(::pir::Value value, const ::pir::QuantizationContext & constants) {
+bool PositiveScalar(::pir::Value value, const ::pir::TensorDataContext & constants) {
     const auto scalar = ReadScalar(value, constants);
     return ::pir::ValueDtype(value).isa<::pir::Float32Type>() && scalar && std::isfinite(*scalar) && *scalar > 0 &&
            std::isfinite(1.f / static_cast<float>(*scalar));
 }
 
-bool IntegerZero(::pir::Value value, const ::pir::QuantizationContext & constants) {
+bool IntegerZero(::pir::Value value, const ::pir::TensorDataContext & constants) {
     const auto scalar = ReadScalar(value, constants);
     return ::pir::ValueDtype(value).isa<::pir::Int8Type>() && scalar && *scalar >= -128 && *scalar <= 127 &&
            std::trunc(*scalar) == *scalar;
@@ -66,14 +67,13 @@ class ConvAddFusionPass final : public ::pir::Pass {
     bool CanApplyOn(::pir::Operation * op) const override { return op->isa<::pir::ModuleOp>(); }
 
     void Run(::pir::Operation * module) override {
-        if (!Has(::pir::kGraphOutputsAttr) || !Has(::pir::kQuantizationContextAttr) || !Has(::pir::kGraphInputsAttr) ||
-            !Has(::pir::kQuantizationInitializersAttr)) {
+        if (!::pir::GraphOutputs(*this) || !::pir::GraphTensors(*this) || !::pir::GraphInputs(*this)) {
             return;
         }
         auto &       block        = module->dyn_cast<::pir::ModuleOp>().block();
-        auto &       outputs      = Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr);
-        auto &       context      = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
-        const auto & initializers = Get<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr);
+        auto &       outputs      = *::pir::GraphOutputs(*this);
+        auto &       context      = *::pir::GraphTensors(*this);
+        const auto & initializers = *::pir::GraphInitializers(*this);
         std::unordered_set<::pir::Value> constants(initializers.begin(), initializers.end());
         for (auto & op : block) {
             if (HasConstantPreparationInputs(&op, constants)) {
@@ -83,7 +83,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
         }
         auto immutable = constants;
-        for (auto input : Get<std::vector<::pir::Value>>(::pir::kGraphInputsAttr)) {
+        for (auto input : (*::pir::GraphInputs(*this))) {
             immutable.insert(input);
         }
         std::vector<::pir::Operation *> adds;
@@ -104,7 +104,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
                  size_t                                   side,
                  ::pir::Block &                           block,
                  std::vector<::pir::Value> &              outputs,
-                 const ::pir::QuantizationContext &       context,
+                 const ::pir::TensorDataContext &       context,
                  const std::unordered_set<::pir::Value> & constants,
                  const std::unordered_set<::pir::Value> & immutable) const {
         if (add->num_operands() != 8 || add->num_results() != 1 || !add->attribute<::pir::StrAttribute>("precision") ||

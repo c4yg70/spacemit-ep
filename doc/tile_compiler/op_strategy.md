@@ -61,7 +61,12 @@ rank changes when dimensions are dropped. `LowerMean` in `eltwise.cc` proves
 physical continuity of the full reduction span before flattening it into one
 kernel reduction. `AcceptsSectionStorage` applies the same condition before
 Split/Concat section aliases are committed; rejected pitched reduction spans
-use the existing bufferization copy materialization. Both `pd_op.mean` and `pd_op.sum` lower to `spekernel_ext`: trailing contiguous reductions select `spe_reduce_{avg,sum}_nc` (`[N,C]->[N,1]`), and non-trailing reductions select `spe_reduce_{avg,sum}_cn` (`[C,N]->[1,N]`, batching a physically contiguous mapped output last axis, or single-element strided loops otherwise). Both `_nc` and `_cn` have full scalar and RVV implementations for f32 and f16 with fp32 accumulation for fp16. Input/output byte offsets and pitches come from bound storage
+use the existing bufferization copy materialization. Contiguous trailing
+reductions select `spekernel_ext::spe_reduce_cn<T,T,op>` (`ReduceMean`/`ReduceSum`) over `[c,n]`.
+Other reductions select `spe_reduce_nc<T,T,op>` over `[n,c]`, batching a
+physically contiguous mapped output last axis or looping over single elements
+for strided views. Both layouts pass the output count `c` followed by the
+reduction length `n`. Input/output byte offsets and pitches come from bound storage
 views. Multiple reduced axes use one accumulation, with no intermediate FP16
 rounding. No scratch allocation is required.
 
@@ -78,21 +83,14 @@ Unsqueeze requires an axes attribute.
 
 For input-based axes, `FoldShapeOpConstantAttrs` must have produced an INTS
 attribute from a constant, one-dimensional INT64 initializer with matching
-length. Axes rank is checked logically: a scalar INT64 initializer is rejected
-even when its unit-element backing reports `{1}`. Runtime or unresolved axes
-are rejected by the TileCompiler check after ORT graph import. The
-importer removes the folded axes tensor operand and reuses the existing shape
-view bufferization and `LowerFlatten` path. These operations introduce no
-mathematical kernel or kernel ABI. ONNX scalar rank is read from `GetShape()`
-when present, because `SpineTensor::Dim()` supplies a unit-element storage shape
-for scalar tensors; logical axis validation must not mistake that backing for
-an ONNX axis. Region extraction preserves the original declared type/shape via
-`CopyDeclaredTypeFrom`, independently of its current storage dimensions.
-Only a shape view with a logical scalar input or output imports as Reshape with
-nonempty unit-element backing and explicit singleton result roles. Ordinary
-Squeeze/Unsqueeze preserve their existing axis-role propagation. TileCompiler capability uses `ResolveShapeView`; shared import accepts symbolic
-activation extents, emits canonical `axis`, and preserves logical scalars when
-requested by Default. Generic inference validates the canonical view schema.
+length. A scalar INT64 initializer cannot supply the required axis vector.
+Runtime or unresolved axes are rejected by the TileCompiler check after ORT
+graph import. The importer removes the folded axes operand and emits the
+canonical `axis` attribute. `ResolveShapeView` checks static geometry for
+TileCompiler. Shared import also accepts symbolic extents and validates axes
+with generic inference. Both backends retain native Squeeze/Unsqueeze and
+their axis-role propagation for BOOL and other supported types, including
+scalar endpoints. Bufferization and `LowerFlatten` handle physical storage.
 
 ## Native constant Gather import
 
@@ -105,8 +103,8 @@ unit vectors and ND indices remain native. See [scalar canonicalization](fronten
 bool index_is_scalar=false)`. The generic builder also emits exactly two tensor
 operands and uses attributes for axis and scalar metadata.
 
-`index_is_scalar` distinguishes an ONNX rank-zero index stored as `[1]` from a
-true length-one index vector. True requires rank-zero or `[1]` index storage and
+Imported scalar indices have rank zero and `index_is_scalar=true`. The
+marker also distinguishes a legacy scalar carrier from a true unit vector. True requires rank-zero or `[1]` index storage and
 suppresses index dimensions in the output shape. False or absent preserves all
 index dimensions; a naturally rank-zero index already has no dimensions to
 insert. An index tensor with shape `[1]` or `[1,1]` is never inferred to be scalar
@@ -194,11 +192,29 @@ ordered `MakeSpeCall` reads/writes contract or any kernel ABI.
 `LowerOpMulti` preserves every result and dispatches split/concat explicitly.
 Single-output dispatch through `LowerOp` throws for unsupported operations.
 
+`src/core/pointwise_ops.h` maps PIR names to data arity, axis propagation,
+operation family and independent Default, Tile and native QDQ candidates.
+The table also supplies the enum spelling for EmitC and the typed opcode used
+during dispatch. The provider's public candidate set remains independent.
+A descriptor does not establish a registered kernel, legal dtype, safe
+quantization encoding or valid broadcast. For instance, `pd_op.exp` takes
+the Tile unary route only. Default may bind quantized Sub or PRelu, while
+Tile binds only Add and Mul among the binary operations. PRelu still
+broadcasts slope to data in that order.
+
+Axis propagation follows only the main data operands. Clip has one, even
+with both bounds present. Copy, Cast and Requantize preserve the input axes
+and retain their separate lowerings. `pd_op.gelu_tanh` is a lowering tag
+selected by the `approximate` attribute of `pd_op.gelu`. Logical and bitwise
+operations share broadcast geometry and have distinct enum types and kernels.
+
 | pd_op | 判断方式 | kernel 调用序列 |
 |---|---|---|
-| `pd_op.tanh` / `sigmoid` / `relu` / `exp` / `clip` / `swish` / `hard_sigmoid` / `hard_swish` | `op->name()` | `spekernel_ext::spe_unary_2d` |
+| `pd_op.tanh` / `sigmoid` / `relu` / `exp` / `swish` / `hard_sigmoid` / `hard_swish` / `gelu` / `abs` / `erf` / `sqrt` / `log` / `neg` / `softplus` / `sin` / `cos` | `FindPointwise` | `spekernel_ext::spe_unary_2d` |
+| `pd_op.clip` | `FindPointwise`、dtype 和编码 | 非编码形式（全部 11 种数值类型，含 FP16 / FP32）统一走 `spe_clip_2d`，编码形式走 `spe_unary_2d_quantize` |
+| `pd_op.logical_*` / `pd_op.bitwise_*` | `FindPointwise`、数据输入数 | 各自的 `spe_{logical,bitwise}_{unary,binary}_2d` |
 | `pd_op.cast` | `op->name()` | `spekernel_ext::spe_cast_2d` |
-| `pd_op.add` / `subtract` / `multiply` / `divide` / `pow` / `prelu` | `op->name()` | `spekernel_ext::spe_binary_2d` |
+| `pd_op.add` / `subtract` / `multiply` / `divide` / `pow` / `prelu` | `FindPointwise` | `spekernel_ext::spe_binary_2d` |
 | `pd_op.conv2d_transpose_mmt4d` | `dyn_cast<Conv2dTransposeMmt4dOp>` | `spe_pack` → public MMT4D → `spe_col2im_2d_nc[_common]` → `spe_conv2d_transpose_finalize` |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `dyn_cast<Conv2dTransposeMmt4dPackWeightOp>` | `spe_conv2d_transpose_mmt4d_pack_weight` (module init) |
 | `pd_op.conv2d_im2col_mmt4d` | `dyn_cast<Conv2dIm2colMmt4dOp>` | `spe_im2col_2d_nc` → `spe_pack` → `spe_mmt4d` |
@@ -210,8 +226,8 @@ Single-output dispatch through `LowerOp` throws for unsupported operations.
 | `pd_op.conv2d_direct_pack_weight` | `dyn_cast<Conv2dDirectPackWeightOp>` | `spe_conv2d_direct_pack_weight` |
 | `pd_op.pool2d_avg`（窗口） | `dyn_cast<Pool2DAvgOp>` | 直接构造输入行表 → `spe_pool2d_avg_nc` |
 | `pd_op.pool2d_max`（窗口） | `dyn_cast<Pool2DMaxOp>` | 直接构造输入行表 → `spe_pool2d_max_nc` |
-| `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel_ext::spe_reduce_avg_nc`（NHWC） |
-| `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spe_reduce_max_cn` |
+| `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMean>`（浮点 NHWC） |
+| `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMax>`（NHWC） |
 | `pd_op.se_module` | `dyn_cast<SEModuleOp>` | 扩展 GAP → `spe_mv` → Activation0 → `spe_mv` → Activation1 → tiled `spe_binary_2d(MUL)` |
 | `pd_op.matmul_mmt4d_pack_weight` | `dyn_cast<MatmulMmt4dPackWeightOp>` | `spe_pack` |
 | `pd_op.layer_norm` | `op->name()` | `spekernel_ext::spe_layernorm_nc` / `spe_layernorm_quantize_nc`（按 worker 的完整归约行调用；见 [layer_norm 一节](#pd_oplayer_norm)） |
@@ -223,7 +239,7 @@ Single-output dispatch through `LowerOp` throws for unsupported operations.
 
 > SpineGraph 导入时按 ONNX Pool 类型直接选择上表四类 op，动态维度不影响此分类。
 > `SpineOpSpecializationPass` 只补充 `mb`/`nb` 和 pad 准备，保留类型及固定输入槽位。
-> 窗口 avg/max 走 `_nc` 窗口 kernel；NHWC global avg 走扩展 `_nc`，global max 走 `_cn`。
+> 窗口 avg/max 使用 `_nc` 行表。普通和量化全局池化在 NHWC 下按行归约，在 NCHW 下沿尾轴归约。
 > `pd_op.conv2d_dw` 的 weight 由 `Conv2dDwPackWeightOp` 先转置+分块成 `[NC,KH,KW,NB]`，
 > 与 mmt4d pack 一样由 `PrepackHoist` 提升进 `pd_op.module_init`。
 
@@ -345,8 +361,13 @@ for selection, half-parameter preparation and per-group byte strides.
 runtime initializer bound 按原值填入。lowering 对非空 min/max 槽一律 `Load(tensor,0)` 运行时
 读取，恒不再有 forward 侧常量折叠形态）。
 
-Clip fusion covers Conv1D/2D/3D MMT4D, expanded Conv2D, Direct1D/2D and
-depthwise Conv2D. INT8 producers may consume a five-slot encoded Clip or the
+The local `EpilogueSlots` table admits ReLU on floating Direct2D, Conv2D
+MMT4D and constant MatMul. Clip fusion covers Conv1D/2D/3D MMT4D, expanded
+Conv2D, Direct1D/2D and depthwise Conv2D. Both patterns require a private
+producer result and rebuild at the activation, retaining all algorithm
+attributes, input preparation edges and the original producer provenance.
+ReLU supplies a zero lower bound. Each exported occurrence of the activation
+result follows the replacement. INT8 producers may consume a five-slot encoded Clip or the
 private `Conv -> DQ -> Clip -> Q` form. Bounds must be compile-time scalars;
 Conv output, Clip input and Clip output must have equal per-tensor F32 scale
 and I8 zero point. The typed preparation DAG supplies the original encoding,
@@ -358,8 +379,10 @@ Each real bound becomes
 reciprocal arithmetic, then occupies an existing F32 scalar min/max slot.
 Successive clamps compose in execution order, including disjoint intervals;
 they are not intersected. Reversed bounds normalize to the maximum bound.
-Dynamic bounds or changed encodings retain an explicit Clip. Floating Clip
-keeps its real bounds. INT8 lowering loads code bounds into
+Quantized Clip keeps dynamic bounds or changed encodings explicit.
+Floating Clip can forward one or both runtime tensor bounds when no earlier
+clamp requires composition and no attribute-only bound would be lost.
+Invalid constants never become runtime bounds. INT8 lowering loads code bounds into
 `MinMaxClip.min_value/max_value`; omitted bounds use -128/127. Preparation,
 scale, correction and scheduling are preserved by activation fusion.
 
@@ -382,8 +405,17 @@ block on narrow targets. K1/X100 uses 8x16x8; K3 uses 16x32x16 or eligible HP
 32x32x16. Its C4-expanded kernel width aligns to KB/4, so K1's 6x6 stays 6x6
 while K3 uses 6x8. The narrow fused pack exports scalar 3x4/6x6/7x8 and RVV
 for the same shapes. RVV 3x4 and 6x6 use runtime VL, and RVV 7x8 uses VLEN256.
-The narrow matrix exports IME1 REQUANT/FP32 DEQUANT. A narrow INT8-to-FP16
-request is rejected before preparation; it never acquires another target's tile.
+The narrow matrix exports IME1 REQUANT and FP16/FP32 DEQUANT on its own
+8x16x8 block.
+
+Before preparation, the decision checks the selected block, inner order,
+output dtype and epilogue against the artifacts used by dispatch. Conv and
+MatMul use their respective weight pack contracts. ConvTranspose checks
+its own weight pack and the tap matrix with the NONE epilogue. Accelerated
+selection uses the target architecture and device kit capabilities. When
+a selector returns a scalar namespace, the matrix and pack checks consult
+the corresponding scalar factories. An unavailable HP tuple falls back to
+the ordinary block and epilogue together.
 
 `InnerTile.perm_inner` 一路 materialize 到 op 属性、再由 lowering 选 kernel 名、codegen 拼
 模板名的完整链条。
@@ -440,6 +472,8 @@ is unaffected. The pass also checks the existing
 per-group feature residency floor. Ordinary epilogues are selected explicitly;
 output offsets and pitches use output storage width independently of INT8 input.
 Quantized artifact lookup validates the complete block/geometry/output/epilogue tuple.
+Weight and feature packing must both be available before Direct is chosen.
+An unavailable Direct candidate leaves the ordinary MMT4D path eligible.
 
 Shared Stage2 also defines `pd_op.conv1d_direct` with NWC/NCW rank-three
 activations and `pd_op.conv1d_direct_pack_weight` producing
@@ -585,13 +619,11 @@ bias/scale 稠密而 correction 分块，所以两者在 `nb ∤ ocg` 时的 gro
 input  X    [N, ih, iw, cin]   （NHWC）
 input  Wp   [nc, kh, kw, nb]   已 pack（转置+分块）的 weight（Conv2dDwPackWeightOp 产出 [NC,KH,KW,NB]）
 input  B    [cin]              bias（specialized 路径固定存在）
-input  Pad  [cin]              窗口填充值（逐输入通道；operand 5，同 im2col 的共享零向量约定；
-                                v2 kernel 的尾参 pad 读 init 填好的 buffer（恒零），nullptr=字面零
-                                fast-path 保留给未物化槽）
+input  Pad  [cin]              逐通道填充值（operand 5），INT8 按输入零点填充，nullptr 表示存储值 0
 output Y    [N, oh, ow, cin]   （group == cin == cout）
 
 block = {mb, nb}（DecideInnerTileDepthwise 产出，mb = 8，从 Conv2dDwOp 的 mb()/nb() 读取）
-epilogue: bias+clip=136; INT8 bias+clip+REQUANT=140 (read directly from the op attribute).
+epilogue = ADD_BIAS_MINMAXCLIP (float) or ADD_BIAS_MINMAXCLIP_REQUANT (INT8)
 ```
 
 `DecideInnerTileDepthwise` starts with NB16 on RVV and considers NB32, NB64
@@ -599,7 +631,9 @@ and NB128 in order. The next tier must fit `min(128, 2 * VLEN_bits / element_bit
 and `cin` must exceed the midpoint between the current and next tiers.
 For example, VLEN256 allows NB16 for FP32 and NB16/32 for FP16. A target
 without RVV selects NB32 through 48 channels and NB64 above that. Specialization
-passes the same `nb` to weight packing and `Conv2dDwOp`. ColSum and channel-loop
+checks the weight pack, target LMUL capacity and either the fixed or
+runtime-geometry compute instance before passing the same `nb` to weight
+packing and `Conv2dDwOp`. ColSum and channel-loop
 preparation derive their shapes and strides from that packed layout. Pooling
 uses its own NC policy. All four depthwise tiers register 7x7/s1/d1 for
 FP32, FP16 and signed INT8.
@@ -652,16 +686,17 @@ for n   in [0, n_ext):
         # 行表长度 = (h_tile-1)*sh + (kh-1)*dh + 1：一个指针指一行 [W, C] 输入，
         #   **可超过 kernel h**（kernel 按 input_rows[ohi*sh + khi*dh] 索引，
         #   多行调用与历史 oh==1 调用同一 ABI）。
-        input_rows[i] = valid_row ? (行 i 的 valid_w_begin 列指针) : nullptr
         valid_w_begin/end = NormalizeWindow2D 给出的 requested-frame 语义有效列范围
+        input_rows[i] = valid_row && valid_w_begin < valid_w_end ? (行 i 的 valid_w_begin 列指针) : nullptr
+        pad_ptr = Pad ? Pad + ch_global : nullptr
 
-        # 计算：v2 行表 ABI（arity 13）
+        # v2 行表 ABI 共 14 个参数
         n_point = MakeOutputAxisBlock(Y.iteration_region.axes[N], n, 1).logical_begin
         out_base = Y.storage.ElemOffset({n_point, oh_base, w_block.logical_begin, ch_global})
         spe_conv2d_dw_nc<nb, kh, kw, sh, sw, dh, dw, epilogue>(
             input_rows, weight_ptr, Y + out_base,
             (h_tile-1)*sh+(kh-1)*dh+1, valid_w_begin, valid_w_end,
-            iw_stride, c_count, h_count, w_count, oh_stride, ow_stride, epilogue_ptr)
+            iw_stride, c_count, h_count, w_count, oh_stride, ow_stride, epilogue_ptr, pad_ptr)
 ```
 
 - weight 驻留三态：per-block 经 `spe_memcpy`（scalar，字节单位）一次拷贝——packed `[NC,KH,KW,NB]`
@@ -843,22 +878,30 @@ executes floating/static INT8 ceil and non-square geometry without extending
 the compiler kernel contract; the existing2D row-table fast path remains. Symbolic C
 leaves the optional pad operand empty; no persistent dynamic-size pad is built.
 
+`DecideInnerTilePool2d` and Default's row-table dispatch consult
+`SupportsSpePool2dNcV2` for the complete window and epilogue. The decision
+tries one vector first, then the fixed NB32 and NB64 exports. Floating
+3×3 stride-two AveragePool is scalar-only with NB32 for FP32 and NB64 for
+FP16. A missing row-table template still permits Default's ND fallback.
+Tile validates the fixed instance before EmitC can name a scalar template.
+
 ### profile
 
 ```
 input  X    [N, H, W, C]     （NHWC）
-input  Pad  [c]              窗口填充值（operand 1，预留槽：v2 pool kernel 尚不消费，
-                              lowering 见到非零值 fail loud；恒为共享零向量）
+input  Pad  [c]              operand 1 预留给填充值，行表内核按有效性处理边界
 output Y    [N, OH, OW, C]   （窗口池化，非 global）
 
 kernel = {kh, kw}（读自 op 的 kernel_size()），strides = {sh, sw}，paddings = [pt, pl, pb, pr]
-block = {mb, nb}（DecideInnerTileNC 产出，同 dwconv）
+block = {mb, nb}（DecideInnerTilePool2d 产出）
 ```
 
 与 dwconv 同一套 **direct row-table + v2 行表 ABI** 结构：kDdr 与 kTcmScratch 输入都在原
 allocation 上直接构造行表，不产生 feature copy/temp，也没有 staging variant；FeatureSource
 只校验 residency/topology 一致。计算走 `spe_pool2d_{avg,max}_nc`（行表 ABI，arity 12/11），
-gather/write 坐标同样靠 stride 解耦。
+gather/write 坐标同样靠 stride 解耦。普通平均池化以 `NONE` 保留负均值。
+历史 `MINMAXCLIP` 实例仅支持实域 ReLU，无法表示 `Clip[-1,2]`。
+有界 Clip 保持为独立算子。量化平均使用同一行表，追加输入输出各自的 scale 和 zero point。
 
 ### strategy
 
@@ -891,8 +934,7 @@ one padding edge no longer sends the entire macro tile through edge handling.
   import, backend validation restricts this case to Default; TileCompiler, MLIR
   and DefaultLegacy reject it during Compile. SAME_UPPER/SAME_LOWER follow the
   same backend restriction. The existing FP16 AveragePool kernel and schedule are unchanged.
-- max 用 `numeric_limits<T>::lowest()` 起步，padding tap 按语义忽略（全 padding 窗得 `lowest()`，
-  不再是 v1 的「零填充不影响」的隐式假设）。
+- max 忽略无效 tap，浮点从负无穷开始，整数从类型最小值开始。
 
 ---
 
@@ -907,9 +949,10 @@ output Y    [N, 1, 1, C]     （全局池化：H/W 规约到 1）
 block = {nb}（DecideInnerTileNC 产出，仅通道分块，无 mb）
 ```
 
-全局池化规约整个空间平面（`spatial = H*W`），逐通道输出。NHWC avg 走
-`spekernel_ext::spe_reduce_avg_nc`（scalar fallback / RVV，epilogue `MINMAXCLIP`）；
-max 保持第三方 `spe_reduce_max_cn`（epilogue `NONE`）。
+全局池化规约整个空间平面（`spatial = H*W`），逐通道输出。全局池化与 SE
+共用 `MakePoolReduction`，分别按输入、输出类型计算字节步长。NHWC 走
+`spekernel_ext::spe_reduce_nc<in, out, op>`（`ReduceMean`/`ReduceMax`），NCHW 走 `_cn` 尾轴版本。
+量化平均按同一布局选择 `spe_reduce_quantize_{nc,cn}<int8_t, out, ReduceMean>`，在 `c, n` 之后传入四个编码标量。
 H/W 是 reduce 轴（SPMD 里读完整 extent，从不 tile），通道轴按 `nb` 分块 + 可 SPMD-tile。
 
 ### strategy
@@ -923,18 +966,19 @@ for n in [0, n_ext):
   for ci in [0, ceil(C_ext / nb)):
     ch_start = ci * nb                        # 通道元素索引（块起始）
     c_count  = min(nb, C_ext - ci*nb)         # 尾块
-    in_offset  = (n_global*H*W + ch_start) * elem      # 字节 offset，proxy 换算（H/W 从 0 规约读）
-    out_offset = (n_global + ch_start) * elem           # out [N,1,1,C]，proxy 换算
-    spekernel_ext::spe_reduce_avg_nc<in, out, MINMAXCLIP>(
-        X, in_offset, {C*elem, elem}, Y, out_offset, {elem, elem},
-        c=spatial, n=c_count, n_start=0, nullptr) -> Y
-    # max 使用相同 runtime 参数，但调用 spekernel::spe_reduce_max_cn<..., NONE>
+    ch_global = channel_origin + ch_start
+    in_offset  = X.storage.ByteOffset({n_global, 0, 0, ch_global})
+    out_offset = Y.storage.ByteOffset({n_global, 0, 0, ch_global})
+    spekernel_ext::spe_reduce_nc<in, out, spe_reduce_op::ReduceMean>(
+        X, in_offset, {X.stride_w*elem, elem}, Y, out_offset, {elem, elem},
+        c=c_count, n=spatial) -> Y
+    # max 使用相同 runtime 参数，模板参数改为 spe_reduce_op::ReduceMax
 ```
 
-- `in_stride[0] = full_c * elem`、`in_stride[1] = elem`：使空间位置（相距 `full_c` 通道）沿规约轴相加，
-  `n` 走通道轴。avg 的 epilogue 固定 `EPILOGUE_TYPE_MINMAXCLIP`，max 固定 `EPILOGUE_TYPE_NONE`。
-- avg 的函数名与第三方 `_nc` 同名，但 `(scope, func_name)` ABI key 不同；lowering 必须显式写
-  `spe.name_space=spekernel_ext`，不能依赖 name-only 查找顺序。
+- NHWC 的 `in_stride[0]` 表示相邻空间位置的字节距离，`in_stride[1]` 为单个通道的元素宽度。
+  NCHW 的 `in_stride[0]` 是输入通道间距，`in_stride[1]` 为单个空间元素的宽度。
+- Avg 和 Max 的扩展核均无 epilogue。lowering 显式写 `spe.name_space=spekernel_ext` 和
+  `spe.semantic`（`pd_op.mean` / `pd_op.max`），EmitC 据此生成 `spe_reduce_op` 模板实参。
 - 规约轴（H/W）在 `spine_op_lowering_impl` 的 isolation view 里按 `out==1 && in>1` 标记为 `kReduce`，
   读完整 extent，SPMD 不 tile；`spatial = H*W` 从 reduce 轴的输入 extent 乘积读出。
 
@@ -968,10 +1012,11 @@ The two FC weights use plain `[m,k,1,1]` storage or a shared init pack.
 FP16 uses NB=32/KB=8: an IME2/VLEN1024 target chooses `perm_inner=false`, stored as
 `[1,ceil(m/32),ceil(k/8),32,8]`; other targets choose `perm_inner=true`, stored as
 `[1,ceil(m/32),ceil(k/8),8,32]`. FP32 uses RVV NB=16/KB=8 with `perm_inner=true`,
-stored as `[1,ceil(m/16),ceil(k/8),8,16]`. Specialization reads target capabilities
-only, without querying compiled kernel artifacts. Downstream dispatch must honor
-the prepared layout; scalar references cover the same layouts when an accelerated
-artifact is unavailable.
+stored as `[1,ceil(m/16),ceil(k/8),8,16]`. `DecideSEWeightTile` verifies
+the two activation instances, GAP and the Multiply gate, including the
+quantization step on INT8. Both FCs use one layout with matching pack and
+MV instances. The prepared layout survives scalar fallback. If the packed
+pair is unavailable, a supported row-major MV can consume plain weights.
 Lowering validates dtype, group=1, both logical block counts and the full inner
 layout, then passes `spe.nb`, `spe.kb` and `spe.perm_inner` to both MV calls.
 Inconsistent layouts fail before code generation.
@@ -984,8 +1029,8 @@ not the whole model batch count. An untiled batch axis covers all N batches.
 Floating SE keeps `[B,C]` attention in the output dtype. GAP uses `[C]` workspace,
 FC1/Activation0 use `[c0]`, and FC2/Activation1 write the persistent attention row directly.
 FC weights and biases stream from their existing DDR operands. GAP uses
-`spekernel_ext::spe_reduce_avg_nc` with `element_window=H*W`, `channels=C`, and
-byte strides `{C*elem, elem}`.
+`spekernel_ext::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>` with `c=C`, `n=H*W` and input byte
+strides `{X.stride_w*elem, elem}`.
 
 Multiply derives logical points from the output iteration interval, maps the
 feature with its gate access, and uses each view's `ByteOffset` independently. Its attention byte offset is
@@ -1034,8 +1079,9 @@ operands directly, with no bias scratch or runtime cast. MV accumulates in f32
 and stores fp16; both selected activations also store fp16. Internal QDQ operations
 inside the matched SE are intentionally not replayed.
 
-GAP calls `spekernel_ext::spe_reduce_avg_quantize_nc<int8_t,_spe_fp16_,
-EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>`. Both unary activations use
+GAP reduces rows through `spekernel_ext::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>`.
+The four encoding arguments are the feature scale, feature zero point, `1.f`
+and `0`. Both unary activations use
 `spekernel_ext::spe_unary_2d`; prepared gate Q uses
 `spe_quantize_2d<_spe_fp16_,int8_t>` with f32 scale, followed by
 `spe_binary_2d_quantize` Multiply. These ext kernels preserve the corresponding
@@ -1073,7 +1119,7 @@ output Y    [s0, ..., s_{r-1}]    （同 shape）
 
 semantic → spe_unary_op 枚举：
   tanh→Tanh, sigmoid→Sigmoid, relu→Relu, exp→Exp, neg→Neg, softplus→Softplus
-  clip→Clip（参数化，带 min/max）
+  clip：非编码形式（含 FP16 / FP32 / FP64 / 整数）统一走 `spe_clip_2d<T>`；编码 INT8 走 `spe_unary_2d_quantize<..., Clip>`
   swish→Swish（固定 alpha=1）
   hard_sigmoid→HardSigmoid（参数化，带 slope/offset）
   hard_swish→HardSwish（固定 alpha=1/6, beta=0.5）
@@ -1211,6 +1257,11 @@ quantized binary arithmetic with the independent requantize formula.
 Binary lowering uses the shared 2D normalization with original operand order.
 The 13 reads carry three pointer/offset/pitch triples followed by lhs rows/cols
 and rhs rows/cols. The quantized form appends six encoding values (19 reads).
+`Binary2DCall::Encode` and `Decode` use the same namespace-aware `KernelAbi`
+lookup and require the binary 2D family. Ordinary, logical and bitwise calls
+use 13 reads. The quantized unary ABI also has 13 reads and belongs to a
+different family. Both writes must match the output tensor and byte offset
+in the third triple.
 Both row and column broadcasts are runtime shapes; there is no vector_scalar
 attribute or template argument. Repeated sub-vectors stop only the fold that
 would mix broadcast and mapped non-singleton axes.

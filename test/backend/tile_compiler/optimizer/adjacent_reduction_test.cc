@@ -49,7 +49,7 @@ TEST(OptimizerAdjacentReduction, RemapsAxesOnlyForUnobservedDirectSameKindAndMod
                 builder.AddNode("side_observer", "Relu", { "mid" }, { "other" });
             }
             auto graph    = builder.Build();
-            auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             cinn::tile_compiler::RunPassesFrontendCommon(imported);
             size_t count = 0;
             for (const auto & op : *imported.program->block()) {
@@ -74,7 +74,7 @@ TEST(OptimizerAdjacentReduction, KeepsIndividuallyLegalTileCompilerMeansWhenUnio
     auto & second = builder.AddNode("second", "ReduceMean", { "mid" }, { "y" });
     second.AddAttribute("axes", SpineDims{ 2 });
     auto graph    = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     cinn::tile_compiler::RunPassesFrontendCommon(imported);
     size_t count = 0;
     for (const auto & op : *imported.program->block()) {

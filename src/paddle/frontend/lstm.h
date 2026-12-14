@@ -75,11 +75,11 @@ inline bool ResolveDefaultLstm(const ::spacemit::framework::SpineNode & node,
             if (!present(slot) || !present(slot + 1)) return false;
             const auto & scale = node.Input(slot);
             const auto & zero = node.Input(slot + 1);
-            const auto dims = OnnxLogicalShape(scale);
+            const auto dims = scale.Dim();
             const auto * scales = graph.GetConstantInitializer(scale.Name());
             const auto * zeros = graph.GetConstantInitializer(zero.Name());
             if (!scales || !zeros || scale.Type() != dtype::kFloat32 || zero.Type() != type ||
-                (dims != SpineDims{1} && dims != (SpineDims{1, gates})) || OnnxLogicalShape(zero) != dims) {
+                (dims != SpineDims{1} && dims != (SpineDims{1, gates})) || zero.Dim() != dims) {
                 return false;
             }
             const auto count = static_cast<size_t>(dims.back());
@@ -135,7 +135,7 @@ inline bool CanDecodeLstmRecurrentWeightAsFp16(const ::spacemit::framework::Spin
     if (!scale || !scale->Exists() || scale->Type() != ::spacemit::core::dtype::kFloat32) return false;
     const auto * scales = graph.GetConstantInitializer(scale->Name());
     if (!scales) return false;
-    const auto dims = OnnxLogicalShape(*scale);
+    const auto dims = scale->Dim();
     if (dims.empty()) return false;
     const auto count = static_cast<size_t>(dims.back());
     const auto & bytes = scales->raw_data();

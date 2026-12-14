@@ -163,6 +163,30 @@ class SpineCompareNodeCapability : public SpineNodeCapability {
                                        const ::spacemit::framework::SpineGraph & graph) const override;
 };
 
+class SpineLogicalNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineBitwiseNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineConstantOfShapeNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineGatherElementsNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
 class SpinePadNodeCapability : public SpineNodeDefaultCapability {
   public:
     SpinePadNodeCapability(std::vector<ORT_DataType> input_types, std::vector<ORT_DataType> output_types = {}) :

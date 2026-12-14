@@ -16,7 +16,7 @@
 #include "paddle/common/ddim.h"
 #include "paddle/common/einsum_shape.h"
 #include "paddle/common/pad_geometry.h"
-#include "paddle/common/slice_geometry.h"
+#include "paddle/common/shape_expression.h"
 #include "paddle/common/tile_geometry.h"
 #include "paddle/phi_meta/core/dim_utils.h"
 
@@ -40,6 +40,7 @@ namespace dialect {
 namespace {
 
 using symbol::DimExpr;
+namespace expr = ::common::shape_expr;
 
 DimExpr C(int64_t v) {
     return DimExpr{ v };
@@ -62,10 +63,37 @@ std::optional<std::vector<DimExpr>> GetData(::pir::InferSymbolicShapeContext * c
         return std::nullopt;
     }
     const auto & entry = ctx->GetShapeOrDataForValue(v);
-    if (!entry.isa<symbol::TensorShapeOrDataDimExprs>() || !entry.data().has_value()) {
+    if (!entry.isa<symbol::TensorShapeOrDataDimExprs>() || !entry.data() ||
+        entry.shape().size() > 1 || entry.data()->size() > expr::kMaxElements) {
         return std::nullopt;
     }
     return entry.data().value();
+}
+
+std::optional<int64_t> Integer(const DimExpr & term) {
+    if (!term.isa<int64_t>()) return std::nullopt;
+    return term.Get<int64_t>();
+}
+
+void SetViewShape(::pir::InferSymbolicShapeContext * ctx, ::pir::Operation * op, const std::vector<DimExpr> & dims) {
+    const auto input = op->operand_source(0);
+    const auto result = op->result(0);
+    const auto type = result.type().dyn_cast<::pir::DenseTensorType>();
+    if (type && (type.dtype().isa<::pir::Int32Type>() || type.dtype().isa<::pir::Int64Type>()) && dims.size() <= 1) {
+        if (auto values = GetData(ctx, input)) {
+            const bool narrow = type.dtype().isa<::pir::Int32Type>() &&
+                                input.type().cast<::pir::DenseTensorType>().dtype().isa<::pir::Int64Type>();
+            const bool fits = !narrow || std::all_of(values->begin(), values->end(), [](const DimExpr & d) {
+                return d.isa<int64_t>() && expr::FitsInt32(d.Get<int64_t>());
+            });
+            const auto count = dims.empty() ? std::optional<int64_t>{1} : Integer(dims[0]);
+            if (fits && count == static_cast<int64_t>(values->size())) {
+                ctx->SetShapeOrDataForValue(result, symbol::TensorShapeOrDataDimExprs(dims, *values));
+                return;
+            }
+        }
+    }
+    SetShape(ctx, result, dims);
 }
 
 bool PreserveDeclaredShape(::pir::Operation * op, ::pir::InferSymbolicShapeContext * ctx) {
@@ -195,6 +223,7 @@ bool IsUnary(const std::string & n) {
         "pd_op.selu",     "pd_op.softplus",      "pd_op.softsign",   "pd_op.is_nan",     "pd_op.clip",
         "pd_op.softmax",  "pd_op.log_softmax",   "pd_op.layer_norm", "pd_op.batch_norm", "pd_op.group_norm",
         "pd_op.rms_norm", "pd_op.instance_norm", "pd_op.scatter_nd", "pd_op.assign",
+        "pd_op.logical_not", "pd_op.bitwise_not",
     };
     return ops.count(n) > 0;
 }
@@ -204,7 +233,8 @@ bool IsBinary(const std::string & n) {
         "pd_op.add",          "pd_op.subtract",     "pd_op.multiply",      "pd_op.divide",
         "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.add_n",      "pd_op.prelu",
         "pd_op.equal",        "pd_op.greater_than", "pd_op.greater_equal", "pd_op.less_than",
-        "pd_op.less_equal",
+        "pd_op.less_equal",   "pd_op.logical_and",  "pd_op.logical_or",    "pd_op.logical_xor",
+        "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
     };
     return ops.count(n) > 0;
 }
@@ -315,14 +345,28 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
 
     if (IsUnary(name)) {
         auto in = GetShape(ctx, op->operand_source(0));
-        SetShape(ctx, op->result(0), in);
+        if (name == "pd_op.assign") SetViewShape(ctx, op, in);
+        else SetShape(ctx, op->result(0), in);
         return true;
     }
 
     if (IsBinary(name)) {
         auto x = GetShape(ctx, op->operand_source(0));
         auto y = GetShape(ctx, op->operand_source(1));
-        SetShape(ctx, op->result(0), BroadcastDims(x, y));
+        auto result = BroadcastDims(x, y);
+        const auto type = op->result(0).type().dyn_cast<::pir::DenseTensorType>();
+        if (type && result.size() <= 1 && (type.dtype().isa<::pir::Int32Type>() || type.dtype().isa<::pir::Int64Type>()) &&
+            (name == "pd_op.add" || name == "pd_op.subtract" || name == "pd_op.multiply" || name == "pd_op.divide")) {
+            const auto lhs = GetData(ctx, op->operand_source(0)), rhs = GetData(ctx, op->operand_source(1));
+            if (lhs && rhs) {
+                if (auto values = expr::BroadcastBinary(name, *lhs, *rhs, type.dtype().isa<::pir::Int32Type>(), Integer)) {
+                    std::vector<DimExpr> data(values->begin(), values->end());
+                    ctx->SetShapeOrDataForValue(op->result(0), symbol::TensorShapeOrDataDimExprs(result, data));
+                    return true;
+                }
+            }
+        }
+        SetShape(ctx, op->result(0), result);
         return true;
     }
     if (name == "pd_op.where" && op->num_operands() >= 3) {
@@ -574,7 +618,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
             bool                 all_have_data = true;
             for (uint32_t i = 0; i < op->num_operands(); ++i) {
                 auto part = GetData(ctx, op->operand_source(i));
-                if (!part) {
+                if (!part || out_data.size() + part->size() > expr::kMaxElements) {
                     all_have_data = false;
                     break;
                 }
@@ -660,106 +704,62 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     }
 
     if (name == "pd_op.reshape") {
-        if (!op->HasAttribute("shape") && op->num_operands() == 2 && op->operand_source(1)) {
-            if (auto target_data = GetData(ctx, op->operand_source(1))) {
-                const auto in         = GetShape(ctx, op->operand_source(0));
-                const auto allow_attr = op->attribute("allowzero");
-                const bool allow_zero = allow_attr && (allow_attr.isa<::pir::BoolAttribute>() ?
-                    allow_attr.dyn_cast<::pir::BoolAttribute>().data() : IntAttr(op, "allowzero", 0) != 0);
-                int64_t              infer_idx = -1;
-                std::vector<DimExpr> out;
-                std::vector<bool>    copied_axis(target_data->size(), false);
-                out.reserve(target_data->size());
-                for (size_t i = 0; i < target_data->size(); ++i) {
-                    const DimExpr & d = (*target_data)[i];
-                    if (d.isa<int64_t>()) {
-                        const int64_t v = d.dyn_cast<int64_t>();
-                        if (v < -1) return false;
-                        if (v == -1) {
-                            if (infer_idx >= 0) return false;
-                            infer_idx = static_cast<int64_t>(i);
-                            out.push_back(C(1));
-                        } else if (v == 0 && !allow_zero) {
-                            if (i >= in.size()) return false;
-                            out.push_back(in[i]);
-                            copied_axis[i] = true;
-                        } else {
-                            out.push_back(C(v));
-                        }
-                    } else if (allow_zero) {
-                        out.push_back(d);
-                        if (i < in.size() && ctx->IsEqual(d, in[i])) copied_axis[i] = true;
-                    } else if (i < in.size() && ctx->IsEqual(d, in[i])) {
-                        // Even if this symbolic axis evaluates to 0 at runtime,
-                        // allowzero=0 replaces 0 with in[i] == d, preserving d.
-                        out.push_back(in[i]);
-                        copied_axis[i] = true;
-                    } else {
-                        // An unknown runtime shape value not provably equal to in[i]
-                        // may become zero; only literal-shape mode can propagate it.
-                        return PreserveDeclaredShape(op, ctx);
-                    }
-                }
-                if (infer_idx >= 0) {
-                    DimExpr known = C(1);
-                    for (size_t i = 0; i < out.size(); ++i) {
-                        if (static_cast<int64_t>(i) != infer_idx && !copied_axis[i]) known = known * out[i];
-                    }
-                    if (known == C(0)) return false;
-                    DimExpr total = C(1);
-                    for (size_t i = 0; i < in.size(); ++i) {
-                        if (i >= copied_axis.size() || !copied_axis[i]) total = total * in[i];
-                    }
-                    out[infer_idx] = total / known;
-                }
-                SetShape(ctx, op->result(0), out);
+        (void)GetReshapeResultRoles(op);
+        const auto input = GetShape(ctx, op->operand_source(0));
+        std::vector<DimExpr> target;
+        if (op->HasAttribute("shape")) {
+            for (auto value : IntArrayAttr(op, "shape")) target.emplace_back(value);
+        } else if (op->num_operands() == 2 && op->operand_source(1)) {
+            auto data = GetData(ctx, op->operand_source(1));
+            if (!data || data->size() > ::common::DDim::kMaxRank) {
+                // No proof for this frame. Old bound extents may still be on
+                // the result type and cannot be used to fold another target.
+                const auto shape = GetShape(ctx, op->operand_source(1));
+                const auto length = shape.size() == 1 ? Integer(shape[0]) : std::nullopt;
+                const int rank = length && *length >= 0 && *length <= ::common::DDim::kMaxRank ?
+                                 static_cast<int>(*length) : op->result(0).type().cast<::pir::DenseTensorType>().dims().size();
+                if (rank < 0) return true;
+                std::vector<DimExpr> unresolved;
+                for (int i = 0; i < rank; ++i) unresolved.emplace_back(ctx->GetNextSymName());
+                SetShape(ctx, op->result(0), unresolved);
                 return true;
             }
-        }
-        (void)GetReshapeResultRoles(op);
-        auto in       = GetShape(ctx, op->operand_source(0));
-        auto argument = ViewArgument(op, "shape");
-        if (!argument) {
-            return PreserveDeclaredShape(op, ctx);
-        }
-        const auto & shape = *argument;
-        const auto allow_attr = op->attribute("allowzero");
-        const bool allow_zero = allow_attr && (allow_attr.isa<::pir::BoolAttribute>() ?
-            allow_attr.dyn_cast<::pir::BoolAttribute>().data() : IntAttr(op, "allowzero", 0) != 0);
-        int64_t infer_idx = -1;
-        DimExpr known = C(1);
-        std::vector<DimExpr> out;
-        for (size_t i = 0; i < shape.size(); ++i) {
-            if (shape[i] < -1) return false;
-            if (shape[i] == -1) {
-                if (infer_idx >= 0) return false;
-                infer_idx = static_cast<int64_t>(i);
-                out.push_back(C(1));
-            } else if (shape[i] == 0 && !allow_zero) {
-                if (i >= in.size()) return false;
-                out.push_back(in[i]);
-                known = known * in[i];
-            } else {
-                out.push_back(C(shape[i]));
-                known = known * C(shape[i]);
-            }
-        }
-        if (infer_idx >= 0) {
-            // Cancel copied axes structurally before constructing a quotient;
-            // otherwise a zero copied extent produces an artificial 0 / 0.
-            known = C(1);
-            for (size_t i = 0; i < shape.size(); ++i) {
-                if (static_cast<int64_t>(i) != infer_idx && (allow_zero || shape[i] != 0)) known = known * out[i];
-            }
-            if (known == C(0)) return false;
-            DimExpr total = C(1);
-            for (size_t i = 0; i < in.size(); ++i) {
-                if (allow_zero || i >= shape.size() || shape[i] != 0) total = total * in[i];
-            }
-            out[infer_idx] = total / known;
-        }
+            target = std::move(*data);
+        } else return false;
+        if (target.size() > ::common::DDim::kMaxRank) return false;
 
-        SetShape(ctx, op->result(0), out);
+        const auto attr = op->attribute("allowzero");
+        const bool literal_zero = attr && (attr.isa<::pir::BoolAttribute>() ?
+            attr.dyn_cast<::pir::BoolAttribute>().data() : IntAttr(op, "allowzero") != 0);
+        std::vector<DimExpr> out = target;
+        std::vector<bool> copied(target.size());
+        std::optional<size_t> infer;
+        for (size_t i = 0; i < target.size(); ++i) {
+            if (const auto d = Integer(target[i])) {
+                if (*d < -1 || (*d == -1 && infer)) return false;
+                if (*d == -1) infer = i;
+                if (*d == 0 && !literal_zero) {
+                    if (i >= input.size()) return false;
+                    out[i] = input[i];
+                    copied[i] = true;
+                }
+            } else {
+                const bool same = i < input.size() && ctx->IsEqual(target[i], input[i]);
+                if (!expr::PreservesDimension(literal_zero, same)) out[i] = DimExpr(ctx->GetNextSymName());
+                copied[i] = same && !literal_zero;
+            }
+        }
+        if (infer) {
+            // Remove copied axes before division, even for a copied zero.
+            DimExpr numerator = C(1), denominator = C(1);
+            for (size_t i = 0; i < input.size(); ++i)
+                if (i >= copied.size() || !copied[i]) numerator = numerator * input[i];
+            for (size_t i = 0; i < out.size(); ++i)
+                if (i != *infer && !copied[i]) denominator = denominator * out[i];
+            if (denominator == C(0)) return false;
+            out[*infer] = numerator / denominator;
+        }
+        SetViewShape(ctx, op, out);
         return true;
     }
 
@@ -807,7 +807,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                 out.erase(out.begin() + *it);
             }
         }
-        SetShape(ctx, op->result(0), out);
+        SetViewShape(ctx, op, out);
         return true;
     }
 
@@ -835,7 +835,8 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     if (name == "pd_op.cast" || name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear" ||
         name == "pd_op.requantize_linear") {
         auto in = GetShape(ctx, op->operand_source(0));
-        SetShape(ctx, op->result(0), in);
+        if (name == "pd_op.cast") SetViewShape(ctx, op, in);
+        else SetShape(ctx, op->result(0), in);
         return true;
     }
 
@@ -844,25 +845,15 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
     if (name == "pd_op.full" || name == "pd_op.assign_value") {
         if (name == "pd_op.assign_value") {
             const auto type = op->result(0).type().dyn_cast<::pir::DenseTensorType>();
-            if (type && type.dims().size() <= 1) {
-                if (auto ints = ReadAssignValueIntegers(op->result(0)); ints && ints->size() <= 16) {
+            if (type && (type.dims().size() == 0 ||
+                         (type.dims().size() == 1 && type.dims()[0] >= 0 &&
+                          type.dims()[0] <= static_cast<int64_t>(expr::kMaxElements)))) {
+                if (auto ints = ReadAssignValueIntegers(op->result(0), /*allow_scalar=*/true)) {
                     std::vector<DimExpr> shape;
-                    bool                 static_shape = true;
-                    for (int i = 0; i < type.dims().size(); ++i) {
-                        if (type.dims()[i] < 0) {
-                            static_shape = false;
-                            break;
-                        }
-                        shape.push_back(C(type.dims()[i]));
-                    }
-                    if (static_shape) {
-                        std::vector<DimExpr> data;
-                        data.reserve(ints->size());
-                        for (int64_t v : *ints) data.push_back(C(v));
-                        ctx->SetShapeOrDataForValue(
-                            op->result(0), symbol::TensorShapeOrDataDimExprs(std::move(shape), std::move(data)));
-                        return true;
-                    }
+                    if (type.dims().size() == 1) shape.emplace_back(type.dims()[0]);
+                    std::vector<DimExpr> data(ints->begin(), ints->end());
+                    ctx->SetShapeOrDataForValue(op->result(0), symbol::TensorShapeOrDataDimExprs(shape, data));
+                    return true;
                 }
             }
         }
@@ -897,13 +888,8 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         if (shape.size() == 1 && axes.size() == 1) {
             if (auto in_data = GetData(ctx, op->operand_source(0))) {
                 const auto step  = strides.empty() ? 1 : strides[0];
-                const auto range = common::NormalizeSliceRange(
-                    static_cast<int64_t>(in_data->size()), starts[0], ends[0], step);
                 std::vector<DimExpr> out_data;
-                out_data.reserve(static_cast<size_t>(range.size));
-                for (int64_t k = 0; k < range.size; ++k) {
-                    out_data.push_back((*in_data)[static_cast<size_t>(range.start + k * step)]);
-                }
+                if (!expr::AppendSlice(*in_data, starts[0], ends[0], step, out_data)) return false;
                 ctx->SetShapeOrDataForValue(
                     op->result(0), symbol::TensorShapeOrDataDimExprs(std::move(shape), std::move(out_data)));
                 return true;
@@ -930,11 +916,10 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         std::vector<DimExpr> result(shape.begin(), shape.begin() + axis);
         result.insert(result.end(), indices.begin(), indices.end());
         result.insert(result.end(), shape.begin() + axis + 1, shape.end());
-        if (shape.size() == 1 && axis == 0) {
+        if (shape.size() == 1 && axis == 0 && indices.size() <= 1) {
             auto in_data  = GetData(ctx, op->operand_source(0));
             auto idx_data = GetData(ctx, op->operand_source(1));
             if (in_data && idx_data) {
-                const int64_t        n = static_cast<int64_t>(in_data->size());
                 std::vector<DimExpr> out_data;
                 out_data.reserve(idx_data->size());
                 bool ok = true;
@@ -943,13 +928,12 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                         ok = false;
                         break;
                     }
-                    int64_t idx = idx_expr.dyn_cast<int64_t>();
-                    if (idx < 0) idx += n;
-                    if (idx < 0 || idx >= n) {
+                    const auto idx = expr::Index(idx_expr.Get<int64_t>(), in_data->size());
+                    if (!idx) {
                         ok = false;
                         break;
                     }
-                    out_data.push_back((*in_data)[static_cast<size_t>(idx)]);
+                    out_data.push_back((*in_data)[*idx]);
                 }
                 if (ok) {
                     ctx->SetShapeOrDataForValue(
@@ -959,6 +943,24 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
             }
         }
         SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
+    if (name == "pd_op.gather_elements") {
+        if (op->num_operands() != 2 || !op->operand_source(0) || !op->operand_source(1))
+            throw std::invalid_argument("GatherElements requires data and index operands");
+        const auto index_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
+        if (!index_type || (!index_type.dtype().isa<::pir::Int32Type>() &&
+                            !index_type.dtype().isa<::pir::Int64Type>())) {
+            throw std::invalid_argument("GatherElements indices must be an INT32 or INT64 tensor");
+        }
+        const auto data_shape  = GetShape(ctx, op->operand_source(0));
+        const auto index_shape = GetShape(ctx, op->operand_source(1));
+        if (data_shape.empty() || data_shape.size() != index_shape.size()) {
+            throw std::invalid_argument("GatherElements requires matching rank >= 1");
+        }
+        (void) GatherAxis(op->attributes(), static_cast<int64_t>(data_shape.size()));
+        SetShape(ctx, op->result(0), index_shape);
         return true;
     }
 

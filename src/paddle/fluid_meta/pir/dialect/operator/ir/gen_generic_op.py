@@ -668,6 +668,7 @@ inline ::pir::Type InferPdOutputType(
       op_name == "pd_op.less_equal" ||
       op_name == "pd_op.greater_than" ||
       op_name == "pd_op.greater_equal" ||
+      op_name == "pd_op.logical_not" ||
       op_name == "pd_op.logical_and" ||
       op_name == "pd_op.logical_or" ||
       op_name == "pd_op.logical_xor" ||
@@ -722,6 +723,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
   if (op_name == "pd_op.gather") {
     add_if_missing("axis", ::pir::Int64Attribute::get(builder.ir_context(), 0));
     add_if_missing("index_is_scalar", boolean(false));
+  } else if (op_name == "pd_op.gather_elements") {
+    add_if_missing("axis", ::pir::Int64Attribute::get(builder.ir_context(), 0));
   } else if (op_name == "pd_op.concat") {
     if (argument.inputs.size() < 2) argument.AddInput(scalar_input(0.0));
   } else if (op_name == "pd_op.empty" ||
@@ -761,7 +764,11 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
-      op_name == "pd_op.gather" || op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
+      op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
+      op_name == "pd_op.logical_not" || op_name == "pd_op.logical_and" || op_name == "pd_op.logical_or" ||
+      op_name == "pd_op.logical_xor" || op_name == "pd_op.bitwise_not" || op_name == "pd_op.bitwise_and" ||
+      op_name == "pd_op.bitwise_or" || op_name == "pd_op.bitwise_xor" ||
+      op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
       op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {
     const auto types = InferMetaForOp(op_name, argument.inputs, argument.attributes);
@@ -925,7 +932,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
         const std::vector<::pir::Value>& input_values,                     \
         ::pir::AttributeMap* p_attributes) {                               \
       return paddle::dialect::InferMetaForOp(                              \
-          name(), input_values, *p_attributes);                            \
+          name(), input_values, *p_attributes, p_attributes);              \
     }                                                                      \
     bool InferSymbolicShape(::pir::InferSymbolicShapeContext* ctx) {       \
       return paddle::dialect::RunInferSymbolicShape(operation(), ctx);    \

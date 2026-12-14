@@ -6,7 +6,6 @@
 
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
-#include "paddle/cinn/backends/kernel_abi.h"
 #include "paddle/cinn/hlir/spe/tile_access_lowering.h"
 
 #include "paddle/cinn/hlir/framework/spine_operation_tile_plan.h"
@@ -26,6 +25,7 @@
 #include "paddle/common/enforce.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 #include "spe_kernel_artifacts.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
@@ -273,14 +273,14 @@ bool IsZeroInitFill(::pir::Value operand) {
 struct PadFillVector { ir::Expr pointer; };
 
 PadFillVector ResolvePadFillVector(const OpTileInvocation & invocation, uint32_t slot,
-                                    const char * op_name) {
+                                    const char * op_name, ir::Expr channel = ir::Expr(int64_t(0))) {
     auto operand = invocation.op->operand_source(slot);
     if (!operand) { return {}; }
     operand = PadViewSourceValue(operand);
     const auto * def = operand.defining_op();
     PADDLE_ENFORCE_EQ(def != nullptr && def->isa<::paddle::dialect::ModuleInitOp>(), true,
         ::common::errors::InvalidArgument("%s: pad must reference a module_init result", op_name));
-    const auto pointer = ParameterPointer(invocation, slot);
+    const auto pointer = ParameterPointer(invocation, slot, channel);
     return IsZeroInitFill(operand) ? PadFillVector{} : PadFillVector{ pointer };
 }
 
@@ -1994,7 +1994,7 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     // Preserve the quantized specialization's complete mask (requant, HP or
     // dequant). Float dispatch retains its universal bias+clip instance;
     // absent parameters become a null bias and an unbounded clip.
-    const int epilogue = quant.enabled ? static_cast<int>(mm.epilogue()) : (8 | 128);
+    const int epilogue = quant.enabled ? static_cast<int>(mm.epilogue()) : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
     // The mmt4d epilogue reads nb bias values per n-block REGARDLESS of the
     // tail clamp (only the output writes are clamped to valid_n) — that is the
     // kernel ABI, so the CALLER must hand it a bias readable to the nb block
@@ -2283,7 +2283,7 @@ ir::stmt::BlockRef LowerMatmulMmt4d(const OpTileInvocation & invocation, const T
     const ir::Expr bias_arg = bias_operand.defined()
                                   ? (bias_stage_call.defined() ? ir::Expr(bias_operand) : ParameterPointer(invocation, 2))
                                   : ir::Expr(int64_t(0));
-    const int kUniversalEpilogue = 8 | 128;  // ADD_BIAS | MINMAXCLIP, no-op clip
+    constexpr int kUniversalEpilogue = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
     const std::string epi_name   = TempName("mmt4d_epi", op);
     const ir::Expr    epilogue_base   = MakeSpeEpilogue("bias_minmax", "float", epi_name);
     const ir::Expr    epilogue_bias   = MakeSpeEpilogueUpdate(epilogue_base, "AddBias.bias", bias_arg);
@@ -2405,10 +2405,9 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
     // Epilogue clip slots min(3) / max(4), null until relu/clip is fused.
     const EpilogueBound minb = ResolveEpilogueBound(invocation, 3);
     const EpilogueBound maxb = ResolveEpilogueBound(invocation, 4);
-    // Pad fill-value slot (5): the init buffer the module_init allocated and
-    // filled (zero today), or the null pointer for the literal-zero fast path.
-    const PadFillVector padf = ResolvePadFillVector(invocation, 5, "pd_op.conv2d_dw");
     const auto quant = ResolveDenseQuantization(invocation, minb, maxb);
+    PADDLE_ENFORCE_EQ(epilogue, static_cast<int64_t>(::mlir::speir::spekernel_ext::DepthwiseEpilogue(quant.enabled)),
+                      ::common::errors::InvalidArgument("depthwise epilogue does not match its precision"));
     const auto    kernel   = dw.kernel_size();
     const auto    strides  = dw.strides();
     const auto    paddings = dw.paddings();
@@ -2617,8 +2616,10 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
     // The compile-time table still covers h_tile rows. Entries beyond the
     // runtime active block are null; every actual kernel tap keeps its index.
     const auto row_table = InvocationWindowRows(invocation, window, window_geometry, h_tile, w_count, dtype);
+    // The pad, like the bias, starts at the live block's channel origin.
+    const auto padf = ResolvePadFillVector(invocation, 5, "pd_op.conv2d_dw", ch_global);
     // read: [input_rows, weight, out, input_row_count, valid_w_begin,
-    // valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, epilogue];
+    // valid_w_end, iw_stride, cin, oh, ow, oh_stride, ow_stride, epilogue, pad];
     // write: [out, out_base]. The trailing epilogue carries bias/clip. The row
     // table points each LOGICAL window row at the input in place; semantic
     // validity — null rows and the W range — derives from the IMAGE placement,
@@ -2793,7 +2794,8 @@ static ir::stmt::BlockRef LowerWindowPool(bool                            is_avg
     // A plain window pool has no activation. In particular, AveragePool must
     // preserve negative values; MINMAXCLIP is a separate kernel instantiation
     // that implements ReLU and cannot stand in for an absent epilogue.
-    constexpr int epilogue = 1;  // EPILOGUE_TYPE_NONE
+    namespace ext = ::mlir::speir::spekernel_ext;
+    const int epilogue = is_avg ? ext::AveragePoolEpilogue(ext::EpilogueKind::kNone).value() : EPILOGUE_TYPE_NONE;
     const WindowGeometry window_geometry{ kh, kw, sh, sw, dil_h, dil_w, pt, pl };
     const auto row_table = InvocationWindowRows(invocation, window, window_geometry, h_tile, w_count, dtype);
     // read: [input_rows, out, input_row_count, valid_w_begin, valid_w_end,
@@ -2869,14 +2871,50 @@ ir::stmt::BlockRef LowerPool2dMax(const OpTileInvocation & invocation, const Til
                            op.data_format());
 }
 
+namespace {
+
+enum class ReductionAxis { kRows, kTrailing };
+
+struct ReductionOperand {
+    ir::Tensor tensor;
+    ir::Expr offset_bytes;
+};
+
+// Both global pooling and SE reduce an affine spatial plane into a contiguous
+// channel vector. The SE result can be FP16 even when its source is INT8.
+ir::Expr MakePoolReduction(bool average, ReductionAxis axis,
+                           const ReductionOperand & input, const ReductionOperand & output,
+                           const ir::Expr & row_pitch_elements, const ir::Expr & spatial,
+                           const ir::Expr & channels, const std::vector<ir::Expr> & encoding) {
+    const bool rows = axis == ReductionAxis::kRows;
+    const auto input_type = input.tensor->type();
+    const auto output_type = output.tensor->type();
+    const ir::Expr in_bytes(int64_t(input_type.bytes())), out_bytes(int64_t(output_type.bytes()));
+    const auto pitch = input_type.bytes() == 1 ? row_pitch_elements : ir::Mul::Make(row_pitch_elements, in_bytes);
+    std::vector<ir::Expr> reads{
+        ir::Expr(input.tensor), input.offset_bytes, MakeSpeArray({ pitch, in_bytes }),
+        ir::Expr(output.tensor), output.offset_bytes, MakeSpeArray({ out_bytes, out_bytes }),
+        channels, spatial };
+    const char * kernel   = rows ? "spe_reduce_nc" : "spe_reduce_cn";
+    const char * semantic = average ? "pd_op.mean" : "pd_op.max";
+    if (!encoding.empty()) {
+        PADDLE_ENFORCE_EQ(average && input_type.is_int(8) && encoding.size() == 4, true,
+            ::common::errors::InvalidArgument("quantized average requires INT8 input and four encoding scalars"));
+        kernel = rows ? "spe_reduce_quantize_nc" : "spe_reduce_quantize_cn";
+        reads.insert(reads.end(), encoding.begin(), encoding.end());
+    }
+    return MakeSpeCall(kernel, std::move(reads), { ir::Expr(output.tensor), output.offset_bytes },
+        { { "spe.name_space", "spekernel_ext" }, { "spe.semantic", semantic },
+          { "spe.dtype", SpeDtypeName(input_type) }, { "spe.out_dtype", SpeDtypeName(output_type) } });
+}
+
+}  // namespace
+
 // Shared lowering for global avg/max pooling: reduce the whole spatial plane per
 // channel, tiling the channel axis by `nb`. The reduce axes (H/W) are read off
 // the isolation view; the spatial reduce extent is the product of those axes'
-// input extents. `kernel_scope` is explicit because NHWC avg/max uses the
-// extension [N,C] -> [1,C] `_nc` contract while NCHW average keeps the
-// third-party [C,N] implementation under the same function spelling.
-static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
-                                          const std::string & kernel, int64_t nb,
+// input extents. NHWC reduces rows (NC), NCHW the trailing axis (CN).
+static ir::stmt::BlockRef LowerGlobalPool(bool is_avg, int64_t nb,
                                           const std::string & data_format,
                                           const OpTileInvocation & invocation,
                                           const TileLoweringContext & ctx, bool quantized = false) {
@@ -2889,6 +2927,8 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
     const auto & access = RequireOperandAccess(RequireTensorOperand(invocation, 0), 0);
     const auto ax = LayoutAxes::From(data_format);
     const bool nhwc = data_format != "NCHW";
+    PADDLE_ENFORCE_EQ(in->type() == out->type(), true,
+        ::common::errors::InvalidArgument("global pooling requires matching input and output storage types"));
     PADDLE_ENFORCE_EQ(access.input_axes.size() == 4 &&
         access.input_axes[ax.h].kind == framework::AxisAccessKind::kFull &&
         access.input_axes[ax.w].kind == framework::AxisAccessKind::kFull, true,
@@ -2897,8 +2937,6 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
         ::common::errors::InvalidArgument("global pooling requires a contiguous spatial plane"));
     const auto spatial = framework::SimplifyTileExpr(ir::Mul::Make(
         in_view.logical_domain.axes[ax.h].size, in_view.logical_domain.axes[ax.w].size));
-    const int64_t elem_bytes = out->type().bytes();
-    const std::string dtype = SpeDtypeName(out->type());
     ir::Var n("n"), ci("ci");
     const auto block = MakeWindowOutputBlock(tile_output, ax, ir::Expr(n), ir::Expr(int64_t(0)), 1,
         ir::Expr(int64_t(0)), 1, ir::Expr(ci), nb);
@@ -2907,31 +2945,22 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
     const auto input_point = framework::MapInputPoint(access, output_point, zero, zero);
     const auto in_offset = in_view.ByteOffset(input_point);
     const auto out_offset = out_view.ByteOffset(output_point);
-    // Trailing-axis `_nc` reduces contiguous spatial values per channel (NCHW);
-    // non-trailing-axis `_cn` reduces strided spatial rows per channel (NHWC).
-    const auto stride0 = ir::Mul::Make(in_view.strides_elements[nhwc ? ax.w : ax.c], ir::Expr(elem_bytes));
+    // Trailing-axis `_cn` reduces contiguous spatial values per channel (NCHW);
+    // non-trailing-axis `_nc` reduces strided spatial rows per channel (NHWC).
     PADDLE_ENFORCE_EQ(in_view.strides_elements[nhwc ? ax.c : ax.w].as_int64(), 1,
         ::common::errors::InvalidArgument("global pooling kernel requires contiguous inner values"));
     PADDLE_ENFORCE_EQ(out_view.strides_elements[ax.c].as_int64(), 1,
         ::common::errors::InvalidArgument("global pooling output channels must be contiguous"));
-    const bool is_avg = kernel == "spe_reduce_avg_nc" || kernel == "spe_reduce_avg_cn";
-    std::vector<ir::Expr> reads = {
-        ir::Expr(in), in_offset, MakeSpeArray({ stride0, ir::Expr(elem_bytes) }), ir::Expr(out), out_offset,
-        MakeSpeArray({ ir::Expr(elem_bytes), ir::Expr(elem_bytes) }), spatial,
-        block.axes[ax.c].size, ir::Expr(int64_t(0)) };
+    std::vector<ir::Expr> encoding;
     if (quantized && is_avg) {
-        PADDLE_ENFORCE_EQ(nhwc, true, ::common::errors::InvalidArgument("quantized global pool requires NHWC"));
         for (uint32_t slot = 1; slot < 5; ++slot) {
             const auto value = ScalarLoad(invocation, slot);
-            reads.push_back(slot % 2 == 1 ? value : ir::Cast::Make(common::I32(), value));
+            encoding.push_back(slot % 2 == 1 ? value : ir::Cast::Make(common::I32(), value));
         }
     }
-    reads.push_back(ir::Expr(int64_t(0)));
-    const auto call = MakeSpeCall(quantized && is_avg ? "spe_reduce_avg_quantize_nc" : kernel, reads,
-        { ir::Expr(out), out_offset },
-        { { "spe.name_space", quantized && is_avg ? "spekernel_ext" : kernel_scope }, { "spe.dtype", dtype },
-          { "spe.out_dtype", dtype }, { "spe.epilogue_type", static_cast<int>(quantized && is_avg ?
-            EPILOGUE_TYPE_MINMAXCLIP_REQUANT : is_avg ? EPILOGUE_TYPE_MINMAXCLIP : EPILOGUE_TYPE_NONE) } });
+    const auto call = MakePoolReduction(is_avg, nhwc ? ReductionAxis::kRows : ReductionAxis::kTrailing,
+        { in, in_offset }, { out, out_offset }, in_view.strides_elements[nhwc ? ax.w : ax.c],
+        spatial, block.axes[ax.c].size, encoding);
     auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });
     body = ir::stmt::BlockRef({ ir::stmt::For(ci, ir::Expr(int64_t(0)),
         CeilDivExpr(tile_output.iteration_region.axes[ax.c].size, nb), ir::ForType::Serial, ir::DeviceAPI::Host, body) });
@@ -2942,17 +2971,13 @@ static ir::stmt::BlockRef LowerGlobalPool(const std::string & kernel_scope,
 // pd_op.poolnd_global_avg.
 ir::stmt::BlockRef LowerPoolNdGlobalAvg(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     const auto op = invocation.op->dyn_cast<::paddle::dialect::PoolNdGlobalAvgOp>();
-    const bool nhwc = (op.data_format() != "NCHW");
-    return LowerGlobalPool("spekernel_ext", nhwc ? "spe_reduce_avg_cn" : "spe_reduce_avg_nc", op.nb(),
-                           op.data_format(), invocation, ctx, op.precision() == "int8");
+    return LowerGlobalPool(/*is_avg=*/true, op.nb(), op.data_format(), invocation, ctx, op.precision() == "int8");
 }
 
 // pd_op.poolnd_global_max.
 ir::stmt::BlockRef LowerPoolNdGlobalMax(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     const auto op = invocation.op->dyn_cast<::paddle::dialect::PoolNdGlobalMaxOp>();
-    const bool nhwc = (op.data_format() != "NCHW");
-    return LowerGlobalPool("spekernel_ext", nhwc ? "spe_reduce_max_cn" : "spe_reduce_max_nc", op.nb(),
-                           op.data_format(), invocation, ctx, op.precision() == "int8");
+    return LowerGlobalPool(/*is_avg=*/false, op.nb(), op.data_format(), invocation, ctx, op.precision() == "int8");
 }
 
 // LayerNorm owns each complete logical suffix. Physical suffix axes must
@@ -3156,7 +3181,7 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
 // the final mul iterates the (tiled) spatial plane.
 //
 //   worker_prepare, for b in owned batches:
-//     spekernel_ext::spe_reduce_avg_nc(x[b], -> scale[C]) # GAP
+//     spekernel_ext::spe_reduce_nc<..., ReduceMean>(x[b], -> scale[C]) # GAP
 //     spe_mv(scale, W0, B0, -> hidden[c0])          # FC1
 //     spe_unary(swish, hidden -> hidden)
 //     spe_mv(hidden, W1, B1, -> scale[c1])          # FC2
@@ -3301,20 +3326,13 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
     // of tile iteration. Its entire spatial plane was proved readable above.
     const auto in_offset = x_view.ByteOffset({ ir::Expr(prepare_batch), ir::Expr(int64_t(0)),
         ir::Expr(int64_t(0)), ir::Expr(int64_t(0)) });
-    ir::Expr gap_call   = MakeSpeCall(
-        "spe_reduce_avg_cn", { ir::Expr(x), in_offset, MakeSpeArray({ ir::Mul::Make(x_view.strides_elements[2], ir::Expr(elem_bytes)), ir::Expr(elem_bytes) }), ir::Expr(temp_vec), ir::Expr(int64_t(0)), MakeSpeArray({ ir::Expr(elem_bytes), ir::Expr(elem_bytes) }), ir::Expr(spatial), ir::Expr(C), ir::Expr(int64_t(0)), ir::Expr(int64_t(0)) },
-        { ir::Expr(temp_vec), ir::Expr(int64_t(0)) },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
+    std::vector<ir::Expr> gap_encoding;
     if (quantized) {
-        gap_call = MakeSpeCall("spe_reduce_avg_quantize_nc",
-            { ir::Expr(x), in_offset, MakeSpeArray({ x_view.strides_elements[2], ir::Expr(int64_t(1)) }),
-              ir::Expr(temp_vec), ir::Expr(int64_t(0)), MakeSpeArray({ ir::Expr(int64_t(2)), ir::Expr(int64_t(2)) }),
-              ir::Expr(spatial), ir::Expr(C), ir::Expr(int64_t(0)), parameter_value(5, true), parameter_value(6, false),
-              ir::Expr(1.0f), ir::Expr(int32_t(0)), ir::Expr(int64_t(0)) },
-            { ir::Expr(temp_vec), ir::Expr(int64_t(0)) },
-            { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", std::string("int8_t") },
-              { "spe.out_dtype", dtype }, { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_MINMAXCLIP_DEQUANT) } });
+        gap_encoding = { parameter_value(5, true), parameter_value(6, false), ir::Expr(1.0f), ir::Expr(int32_t(0)) };
     }
+    const auto gap_call = MakePoolReduction(/*average=*/true, ReductionAxis::kRows,
+        { x, in_offset }, { temp_vec, ir::Expr(int64_t(0)) }, x_view.strides_elements[2],
+        ir::Expr(spatial), ir::Expr(C), gap_encoding);
 
     // FC1: scale[C] @ W0 -> hidden[c0]. The weight streams from its constant
     // buffer in either layout (nb/kb carry the blocking facts).
@@ -3323,7 +3341,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
                        { ir::Expr(temp_vec), ParameterPointer(invocation, 1), ParameterPointer(invocation, 2), ir::Expr(temp_h), ir::Expr(C), ir::Expr(c0),
                          ir::Expr(int64_t(0)) },
                        { ir::Expr(temp_h) },
-                       { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", 1 },
+                       { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_NONE) },
                          { "spe.nb", static_cast<int>(mv_nb) }, { "spe.kb", static_cast<int>(mv_kb) },
                          { "spe.perm_inner", static_cast<int>(mv_perm_inner) } });
     // Both activations retain the FC compute dtype and in-place vector storage.
@@ -3347,7 +3365,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
                        { ir::Expr(temp_h), ParameterPointer(invocation, 3), ParameterPointer(invocation, 4), excite_vector, ir::Expr(c0), ir::Expr(c1),
                          ir::Expr(int64_t(0)) },
                        { excite_vector },
-                       { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", 1 },
+                       { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_NONE) },
                          { "spe.nb", static_cast<int>(mv_nb) }, { "spe.kb", static_cast<int>(mv_kb) },
                          { "spe.perm_inner", static_cast<int>(mv_perm_inner) } });
     const ir::Expr activation1 = activate(excite_vector, c1, op.activation1());

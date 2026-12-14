@@ -1,8 +1,12 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **177 个 `pd_op.*`**。其中 **130** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **183 个 `pd_op.*`**。其中 **136** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
+
+Default 与 TileCompiler 共用逻辑张量类型。`kBool` 与 `BoolType`、`kUInt8` 与 `UInt8Type` 分别双向转换。
+`Cast.to` 与输出类型冲突时，导入错误包含源节点名。标量在 PIR 中保留空维度，未知秩使用未设置的 `DDim`。
+`Squeeze([1])` 的结果是标量，其 `Shape` 输出为长度零的 INT64 向量。标量执行 `Flatten(axis=0)` 得到 `[1,1]`。
 
 `com.microsoft::DynamicQuantizeMatMul` v1 在导入时将左输入接到
 `pd_op.dynamic_quantize_linear` 和 `pd_op.dequantize_linear`。左侧 DQ 使用动态量化产生的 INT8
@@ -25,6 +29,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.add_n` | `x[]` → `out` | 无 | 对输入列表逐元素求和。 |
 | `pd_op.atan2` | `x, y` → `out` | 无 | 以 `x` 为纵坐标、`y` 为横坐标，求带象限的角。 |
 | `pd_op.bitwise_and` | `x, y` → `out` | 无 | 逐元素按位与。 |
+| `pd_op.bitwise_not` | `x` → `out` | 无 | 逐元素按位取反。 |
 | `pd_op.bitwise_or` | `x, y` → `out` | 无 | 逐元素按位或。 |
 | `pd_op.bitwise_xor` | `x, y` → `out` | 无 | 逐元素按位异或。 |
 | `pd_op.cast` | `x` → `out` | `dtype: DataType` | 逐元素转为目标 `dtype`，保持形状。 |
@@ -53,6 +58,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.less_equal` | `x, y` → `out` | 无 | 逐元素小于等于比较。 |
 | `pd_op.log` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然对数。 |
 | `pd_op.logical_and` | `x, y` → `out` | 无 | 逐元素逻辑与。 |
+| `pd_op.logical_not` | `x` → `out` | 无 | 逐元素逻辑非。 |
 | `pd_op.logical_or` | `x, y` → `out` | 无 | 逐元素逻辑或。 |
 | `pd_op.logical_xor` | `x, y` → `out` | 无 | 逐元素逻辑异或。 |
 | `pd_op.maximum` | `x, y` → `out` | 无 | 按广播规则取两个值的较大值。 |
@@ -111,7 +117,7 @@ MatMul 绑定原节点的结果和来源信息。
 | --- | --- | --- | --- |
 | `pd_op.arange` | 无 → `out` | `start: Scalar`\*, `end: Scalar`\*, `step: Scalar`\*, `dtype: DataType = DataType::INT64` | 用 `start`、`end`、`step` 生成一维半开区间序列。 |
 | `pd_op.assign` | `x` → `out` | 无 | 赋值/恒等语义。ONNX `Identity` 导入为此操作。 |
-| `pd_op.assign_value` | 无 → `out` | `shape: int64_t[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 生成静态张量。单值广播到所有元素，完整列表按逻辑顺序写入。INT64 值以整数保留。 |
+| `pd_op.assign_value` | 无 → `out` | `shape: int64_t[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 生成静态张量。单值广播到所有元素，完整列表按逻辑顺序写入。INT64/UINT64 以无损 64 位整数保留。常量 shape 的 ONNX `ConstantOfShape` 导入为此操作。 |
 | `pd_op.assign_value_` | `output` → `out` | `shape: int[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 带已有 `output` 操作数的赋值形式，YAML 声明写入 `output`。 |
 | `pd_op.data` | 无 → `out` | `name: str`, `shape: IntArray`\*, `dtype: DataType`, `place: Place` | 用名称、形状、类型和位置描述一个数据输入。 |
 | `pd_op.empty` | 无 → `out` | `shape: IntArray`\*, `dtype: DataType = DataType::FLOAT32`, `place: Place = CPUPlace()` | 分配指定形状、类型和位置的未初始化张量。 |
@@ -135,6 +141,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.tile` | `x` → `out` | `repeat_times: int64_t[]` | 每轴重复整个输入区间，`out[d] = x[d] * repeat_times[d]`。重复次数非负，长度等于输入秩。支持重复次数可静态确定的 ONNX Expand。 |
 | `pd_op.pad` | `x` → `out` | `paddings: int[]`, `mode: str`\*, `pad_value: Scalar`\*, `pad_value_bits: int64_t`\* | 按逐轴 `[begin, end]` 成对裁剪和填充。`constant` 模式使用同型标量，省略时填零。浮点常量也可用 `pad_value_bits` 传递其 IEEE 位模式，两种填充值属性互斥。另支持 `edge` 和 `reflect`，反射宽度小于裁剪后的轴长。 |
 | `pd_op.gather` | `x, index` → `out` | `axis: int64_t = 0`, `index_is_scalar: bool = false` | 沿 `axis` 选取 INT32 或 INT64 索引指定的元素。标量索引由 `index_is_scalar` 表达。 |
+| `pd_op.gather_elements` | `x, index` → `out` | `axis: int64_t = 0` | 与输入同秩的逐元素索引采集：在 `axis` 维用 `index` 对应位置的值（支持负索引）替换坐标，输出形状与 `index` 相同。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |
 | `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true`, `data_format: str = "NCHW"` | 二维双线性或最近邻采样。X 和 out 同为 NCHW 或 NHWC，out 的批次、通道和类型取自 X，高宽取自 `grid[N,Hout,Wout,2]`。网格尾轴为 (x,y)。ONNX 导入显式写入其缺省值 `align_corners=false`。 |

@@ -30,22 +30,9 @@ inline bool ResolveCompare(const ::spacemit::framework::SpineNode & node) {
         return false;
     }
 
-    const auto logical_dtype = [](const SpineTensor & tensor) {
-        try {
-            if (const auto * declared = tensor.GetDeclaredType()) {
-                if (!declared->has_tensor_type()) return dtype::kUndefined;
-                const auto type = declared->tensor_type().elem_type();
-                return type == ONNX_NAMESPACE::TensorProto::BOOL ? dtype::kBool : SpineTensor::ConvertToDType(type);
-            }
-            return tensor.Type();
-        } catch (const std::runtime_error &) {
-            return dtype::kUndefined;
-        }
-    };
-
-    const auto lhs_dtype = logical_dtype(node.Input(0));
-    const auto rhs_dtype = logical_dtype(node.Input(1));
-    const auto out_dtype = logical_dtype(node.Output(0));
+    const auto lhs_dtype = DTypeForCapability(node.Input(0));
+    const auto rhs_dtype = DTypeForCapability(node.Input(1));
+    const auto out_dtype = DTypeForCapability(node.Output(0));
     if (lhs_dtype != rhs_dtype) {
         return false;
     }
@@ -56,9 +43,7 @@ inline bool ResolveCompare(const ::spacemit::framework::SpineNode & node) {
     if (!numeric && !(op == "Equal" && lhs_dtype == dtype::kBool)) {
         return false;
     }
-    const bool valid_output =
-        out_dtype == dtype::kBool || (!node.Output(0).GetDeclaredType() && out_dtype == dtype::kUInt8);
-    if (!valid_output) {
+    if (out_dtype != dtype::kBool) {
         return false;
     }
 
@@ -66,8 +51,8 @@ inline bool ResolveCompare(const ::spacemit::framework::SpineNode & node) {
     size_t                                     rank = 0;
     for (size_t i = 0; i < shapes.size(); ++i) {
         const auto & input = node.Input(i);
-        shapes[i]          = OnnxLogicalShape(input);
-        if (shapes[i].empty() && input.GetDeclaredType() && !input.GetShape()) return false;
+        shapes[i]          = input.Dim();
+        if (!input.HasKnownRank()) return false;
         rank = std::max(rank, shapes[i].size());
     }
     if (rank > ::common::DDim::kMaxRank) return false;

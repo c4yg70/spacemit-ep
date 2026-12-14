@@ -264,7 +264,7 @@ void SpineReshapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_
             }
         }
     } else if (node_type == "Identity") {
-        output_dims = input_dims;
+        output_dims = in_memory->IsScalar() ? SpineDims{} : input_dims;
     } else {
         SPINE_THROW_EX("Unsupported reshape operator type: {0}", node_type);
     }

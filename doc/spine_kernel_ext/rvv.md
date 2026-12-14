@@ -77,13 +77,29 @@ guarantee physical cache coloring or fix extension function addresses.
   Large-mean cancellation is an explicit numerical limitation. The direct
   `spacemit_spekernel_ext_layernorm_nc_unit_test` covers this contract.
 
-- `spe_reduce_{sum,avg}_{nc,cn}<T,T,MINMAXCLIP>`: f32/f16 trailing (`_nc`, `[N,C]->[N,1]`) and non-trailing (`_cn`, `[C,N]->[1,N]`) reductions. Both widen fp16 to fp32 (`e16m2 -> f32m4`) and narrow once after optional NaN-preserving clip; `_nc` uses tail-undisturbed accumulation with one `vfredusum` per row, `_cn` uses two-chain row accumulation across contiguous output columns.
-- `spe_reduce_{max,min}_{nc,cn}<T,T,NONE>`: f32/f16/i8 trailing (`_nc`) and non-trailing (`_cn`) reductions with first-element seeding; `_nc` uses tail-undisturbed vector compare + `vfredmax`/`vfredmin`/`vredmax`/`vredmin`, `_cn` uses two-chain row reduction across contiguous columns.
-- `spe_reduce_avg_quantize_nc<int8_t,O,EPI>`: i8 input; i8 REQUANT or f32/f16 DEQUANT output,
-  both with optional real-domain MINMAXCLIP. Prepared
-  scale and input-zero-point compensation, i32 channel accumulators, and
-  scalar fallback for general strides or windows exceeding the i32 bound.
-- `spe_pool2d_avg_quantize_nc`: i8, NB32/NB128, NONE or MINMAXCLIP.
+- `spe_reduce.cc` implements Sum, Avg, Max and Min on all eleven numeric
+  dtypes. Both layouts take `c,n` and reduce N. In FP16 and FP32 NC Sum
+  and Avg, two seed rows start the even and odd FP32 chains. Four more
+  rows enable the assembly loop. It preloads the next pair only when a
+  complete block remains, using the smallest LMUL that holds the current
+  strip. FP16 loads widen explicitly before the independent adds.
+  Remaining rows preserve the original merge order. CN interleaves two
+  independent output rows, handles an odd row separately, keeps partials
+  across a short final strip and restores the first VL before the horizontal
+  sum. NC Avg multiplies by the reciprocal and CN Avg divides by N.
+  Integer Avg uses wider lanes or the exact 128-bit reference when necessary.
+- `spe_reduce_quantize.cc` handles I8 Avg and Sum. NC alternates pairs of
+  load registers. Each signed I16 lane receives at most 256 input bytes and
+  the two chains widen before merging. CN processes two output rows at a
+  time with the same 256-term bound per lane and a widening horizontal sum.
+  The I32 total includes the input zero-point correction once. The existing
+  I64 scalar fallback handles non-contiguous inner dimensions and reductions
+  exceeding `255*n <= INT32_MAX`. The I8 result rounds to nearest even before
+  adding the output zero point. CN uses an explicit RNE conversion after
+  clamping. See
+  [extension reductions](../okf-helper/references/nn.md#extension-reductions).
+- `spe_pool2d_avg_quantize_nc` supports i8 NB32/NB128, NONE or legacy
+  MINMAXCLIP (real-domain ReLU). Real zero maps to the output zero point.
   Valid-tap pointers are shared by channels; scale and compensation are
   prepared by valid count. Missing taps are real zero, including padding.
 - `spe_pool2d_max_nc`: f32/f16/i8 share row-wise interior/edge splitting.
@@ -270,8 +286,10 @@ See `doc/okf-helper/references/nn.md` for the complete contract.
   interior union loads with f16mf2-to-f32m1 widening. Eighteen live m1 groups
   hold eight ordered sums and ten input columns; channel strip-mining supports
   narrower VLEN without spills from an eight-output m2 accumulator set.
-  FP32 tap order/division and the single final half conversion are preserved;
-  checked padding and include/exclude divisors retain their existing paths.
+  FP32 tap order/division and the single final half conversion are preserved.
+  Both FP16 and FP32 legacy ReLU instances use ordered comparison and merge,
+  preserving NaN and negative zero. They accept no arbitrary Clip bounds.
+  Checked padding and include/exclude divisors retain their existing paths.
 
 Signed INT8 Sigmoid, including its table path, uses the F32 Sigmoid range
 reduction and two reciprocal corrections before integer rounding. This
@@ -289,11 +307,6 @@ The existing 2D ABI is unchanged. See [the full contract](../okf-helper/referenc
 RSqrt in `spe_unary_2d` uses FP32 vector square root and reciprocal, including
 widened FP16 inputs and a single final FP16 narrowing. The unrefined seven-bit
 public legacy estimate is not accurate enough for the Default QDQ bridge.
-
-- `spe_reduce_sum_quantize_nc<int8_t,int8_t,MINMAXCLIP_REQUANT>`: complete
-  centered sum with the average family's byte-stride ABI, no divisor. I64
-  scalar accumulation; RVV uses proved-safe I32 lanes and falls back to I64
-  before overflow or for noncontiguous columns. One final RNE/saturation.
 
 `spe_norm_nc.cc` retains `spe_layernorm_nc`, `spe_rms_norm_nc`,
 `spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,

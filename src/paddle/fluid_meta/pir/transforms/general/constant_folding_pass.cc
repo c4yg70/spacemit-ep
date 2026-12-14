@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/constant_folding_pass.h"
 
 #include <string>
@@ -8,7 +9,7 @@
 #include <cstring>
 #include <limits>
 
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include <vector>
 
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
@@ -30,8 +31,8 @@ void FoldToInput(::pir::Operation * op, ::pir::Value input, std::vector<::pir::V
 // Evaluate only the unfused floating point semantic operations. Quantized
 // operands/attributes remain explicit and are outside this evaluator's contract.
 bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
-                   QuantizationContext * constants, std::vector<::pir::Value> * initializers) {
-    if (!constants || !initializers || op->num_results() != 1) return false;
+                   TensorDataContext * constants) {
+    if (!constants || op->num_results() != 1) return false;
     const auto & name = op->name();
     const bool unary = name == "pd_op.relu";
     if (!unary && name != "pd_op.add" && name != "pd_op.subtract" &&
@@ -49,7 +50,9 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         if (attribute.first != "precision" && attribute.first != "sym_shape_str") return false;
     }
     auto result_type = op->result(0).type().dyn_cast<::pir::DenseTensorType>();
-    if (!result_type) return false;
+    // An unranked descriptor cannot prove either the element count or
+    // broadcasting. In particular, it must not produce an empty constant.
+    if (!result_type || result_type.dims().size() < 0) return false;
     auto dtype = result_type.dtype();
     const bool f16 = dtype.isa<::pir::Float16Type>();
     if (!f16 && !dtype.isa<::pir::Float32Type>()) return false;
@@ -71,7 +74,7 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         auto value = op->operand_source(i);
         auto type = value.type().dyn_cast<::pir::DenseTensorType>();
         const auto * bytes = constants->Find(value);
-        if (!type || type.dtype() != dtype || !bytes) return false;
+        if (!type || type.dims().size() < 0 || type.dtype() != dtype || !bytes) return false;
         auto shape = common::vectorize(type.dims());
         size_t size;
         if (shape.size() > dims.size() || !count(shape, &size) || size > std::numeric_limits<size_t>::max() / width || bytes->size() != size * width) return false;
@@ -115,9 +118,9 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         std::vector<phi::dtype::float16> half;
         half.reserve(values.size());
         for (float value : values) half.emplace_back(value);
-        folded = constants->RegisterF16(op->GetParent(), initializers, dims, half);
+        folded = constants->RegisterF16(op->GetParent(), dims, half);
     } else {
-        folded = constants->RegisterF32(op->GetParent(), initializers, dims, values);
+        folded = constants->RegisterF32(op->GetParent(), dims, values);
     }
     FoldToInput(op, folded, outputs);
     return true;
@@ -134,7 +137,9 @@ bool TryFold(::pir::Operation * op, std::vector<::pir::Value> * outputs) {
         // Shape operands are resolved by TensorViewCanonicalizePass.
         if (paddle::dialect::GetReshapeResultRoles(op) || op->num_operands() != 1) return false;
         auto shape   = ReadIntegerArrayAttr(op->attribute("shape"));
-        auto in_dims = ValueDims(op->operand_source(0));
+        const auto type = AsTensorType(op->operand_source(0));
+        if (!type || type.dims().size() < 0) return false;
+        auto in_dims = ::common::vectorize(type.dims());
         if (shape && *shape == in_dims) {
             FoldToInput(op, op->operand_source(0), outputs);
             return true;
@@ -152,10 +157,9 @@ ConstantFoldingPass::ConstantFoldingPass() : ::pir::Pass("constant_folding_pass"
 void ConstantFoldingPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
 
-    auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
-    auto * initializers = Has(kQuantizationInitializersAttr) ? &Get<std::vector<::pir::Value>>(kQuantizationInitializersAttr) : nullptr;
+    auto * constants = ::pir::GraphTensors(*this);
     std::vector<::pir::Operation *> ops;
     for (auto & o : block) {
         ops.push_back(&o);
@@ -164,7 +168,7 @@ void ConstantFoldingPass::Run(::pir::Operation * op) {
         if (o == nullptr || o->GetParent() == nullptr) {
             continue;
         }
-        if (!FoldPointwise(o, outputs, constants, initializers)) TryFold(o, outputs);
+        if (!FoldPointwise(o, outputs, constants)) TryFold(o, outputs);
     }
 }
 

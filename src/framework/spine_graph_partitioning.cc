@@ -10,12 +10,15 @@ std::vector<std::vector<size_t>> GraphPartitioning(
     const SpineGraph &                                                                      graph,
     const std::function<std::pair<bool, int64_t>(const SpineNode *, const SpineGraph &)> && IsNodeSupported,
     bool                                                                                    prefer_whole_graph) {
-    constexpr int64_t                                      max_fusion_depth                   = 512;
-    constexpr int64_t                                      max_check_depth                    = 32;
-    constexpr int64_t                                      min_score_threshold                = 10;
-    constexpr int64_t                                      fuse_node_set_max_iterations       = 8;
-    constexpr int64_t                                      fuse_node_set_max_downstream_nodes = 8;
-    const auto &                                           node_indices = graph.GetSpineNodesInTopologicalOrder();
+    constexpr int64_t min_score_threshold                = 10;
+    constexpr int64_t fuse_node_set_max_iterations       = 8;
+    constexpr int64_t fuse_node_set_max_downstream_nodes = 8;
+    const auto &      node_indices                       = graph.GetSpineNodesInTopologicalOrder();
+    size_t            node_id_bound                      = 0;
+    for (auto idx : node_indices) {
+        node_id_bound = std::max(node_id_bound, idx + 1);
+    }
+    std::vector<int64_t>                                   node_owner(node_id_bound, -1);
     std::vector<absl::InlinedVector<size_t, 32>>           supported_node_vecs;
     std::vector<::spacemit::utils::spine_hash_set<size_t>> supported_node_set_vecs;
     std::vector<size_t>                                    supported_node_vecs_scores;
@@ -88,21 +91,66 @@ std::vector<std::vector<size_t>> GraphPartitioning(
         return depth + 1;
     };
 
-    auto downstream_check = std::function<bool(::spacemit::utils::spine_hash_set<size_t> &, size_t, int64_t)>(nullptr);
-    downstream_check      = [&](::spacemit::utils::spine_hash_set<size_t> & temp_fusion_set, size_t downstream_node_idx,
-                           int64_t downstream_max_depth) {
-        const auto * node(graph.GetSpineNode(downstream_node_idx));
-        bool         check_acyclic = true;
-        for (const auto * output_node : node->GetOutputNodes()) {
-            auto output_node_idx = output_node->Index();
-            if (temp_fusion_set.count(output_node_idx)) {
-                return false;
-            } else if (node_to_depth_map[output_node_idx] <= downstream_max_depth) {
-                check_acyclic =
-                    check_acyclic && downstream_check(temp_fusion_set, output_node_idx, downstream_max_depth);
+    // Verify that contracting `merge_parts` into a single supernode preserves
+    // acyclicity of the entire quotient DAG (no self-cycles or cross-partition cycles).
+    auto is_quotient_merge_acyclic = [&](const ::spacemit::utils::spine_hash_set<size_t> & merge_parts) {
+        std::vector<uint8_t> visited_part(supported_node_set_vecs.size(), 0);
+        std::vector<uint8_t> visited_node(node_id_bound, 0);
+        std::vector<size_t>  part_stack;
+        std::vector<size_t>  node_stack;
+
+        auto visit_target = [&](size_t out_idx, bool reject_merged) {
+            const int64_t out_part = node_owner[out_idx];
+            if (out_part >= 0) {
+                const auto p = static_cast<size_t>(out_part);
+                if (merge_parts.count(p)) {
+                    return !reject_merged;
+                }
+                if (!visited_part[p]) {
+                    visited_part[p] = 1;
+                    part_stack.push_back(p);
+                }
+            } else if (!visited_node[out_idx]) {
+                visited_node[out_idx] = 1;
+                node_stack.push_back(out_idx);
+            }
+            return true;
+        };
+
+        for (auto p : merge_parts) {
+            for (auto node_idx : supported_node_vecs[p]) {
+                const auto * node = graph.GetSpineNode(node_idx);
+                for (const auto * output_node : node->GetOutputNodes()) {
+                    visit_target(output_node->Index(), /*reject_merged=*/false);
+                }
             }
         }
-        return check_acyclic;
+
+        while (!part_stack.empty() || !node_stack.empty()) {
+            while (!part_stack.empty()) {
+                const auto p = part_stack.back();
+                part_stack.pop_back();
+                for (auto node_idx : supported_node_vecs[p]) {
+                    const auto * node = graph.GetSpineNode(node_idx);
+                    for (const auto * output_node : node->GetOutputNodes()) {
+                        if (!visit_target(output_node->Index(), /*reject_merged=*/true)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            while (!node_stack.empty()) {
+                const auto u = node_stack.back();
+                node_stack.pop_back();
+                const auto * node = graph.GetSpineNode(u);
+                for (const auto * output_node : node->GetOutputNodes()) {
+                    if (!visit_target(output_node->Index(), /*reject_merged=*/true)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     };
 
     int64_t last_related_index = -1;
@@ -134,12 +182,14 @@ std::vector<std::vector<size_t>> GraphPartitioning(
                     supported_node_set_vecs[last_related_index].insert(node_idx);
                     supported_node_vecs[last_related_index].push_back(node_idx);
                     supported_node_vecs_scores[last_related_index] += score;
+                    node_owner[node_idx] = last_related_index;
                 } else {
                     supported_node_set_vecs.push_back(::spacemit::utils::spine_hash_set<size_t>());
                     supported_node_set_vecs.back().insert(node_idx);
                     supported_node_vecs.push_back(absl::InlinedVector<size_t, 32>());
                     supported_node_vecs.back().push_back(node_idx);
                     supported_node_vecs_scores.push_back(score);
+                    node_owner[node_idx] = static_cast<int64_t>(supported_node_set_vecs.size() - 1);
                 }
             } else {
                 not_support_node_set.insert(node_idx);
@@ -160,6 +210,82 @@ std::vector<std::vector<size_t>> GraphPartitioning(
             }
         }
     }
+
+    // Compute per-node CPU-barrier reachability so we avoid pulling a
+    // non-CPU-ancestor branch into an upstream partition that must run before
+    // a CPU op whose output later reconverges with that branch.
+    const size_t                       cpu_count = not_support_node_set.size();
+    const size_t                       cpu_words = (cpu_count + 63) / 64;
+    std::vector<std::vector<uint64_t>> part_reaches_cpu;
+    std::vector<std::vector<uint64_t>> part_desc_reached_by_cpu;
+    if (cpu_words > 0) {
+        std::vector<int64_t> cpu_bit(node_id_bound, -1);
+        size_t               next_bit = 0;
+        for (auto node_idx : node_indices) {
+            if (not_support_node_set.count(node_idx)) {
+                cpu_bit[node_idx] = static_cast<int64_t>(next_bit++);
+            }
+        }
+        auto or_words = [&](std::vector<uint64_t> & dst, const std::vector<uint64_t> & src) {
+            for (size_t w = 0; w < cpu_words; ++w) {
+                dst[w] |= src[w];
+            }
+        };
+        std::vector<std::vector<uint64_t>> reaches_cpu(node_id_bound, std::vector<uint64_t>(cpu_words, 0));
+        std::vector<std::vector<uint64_t>> reached_by_cpu(node_id_bound, std::vector<uint64_t>(cpu_words, 0));
+        std::vector<std::vector<uint64_t>> desc_reached_by_cpu(node_id_bound, std::vector<uint64_t>(cpu_words, 0));
+
+        for (auto it = node_indices.rbegin(); it != node_indices.rend(); ++it) {
+            const auto   u    = *it;
+            const auto * node = graph.GetSpineNode(u);
+            for (const auto * out : node->GetOutputNodes()) {
+                const auto v = out->Index();
+                if (cpu_bit[v] >= 0) {
+                    const auto b = static_cast<size_t>(cpu_bit[v]);
+                    reaches_cpu[u][b / 64] |= (uint64_t{ 1 } << (b % 64));
+                }
+                or_words(reaches_cpu[u], reaches_cpu[v]);
+            }
+        }
+        for (auto u : node_indices) {
+            const auto * node = graph.GetSpineNode(u);
+            for (const auto * in : node->GetInputNodes()) {
+                const auto p = in->Index();
+                if (cpu_bit[p] >= 0) {
+                    const auto b = static_cast<size_t>(cpu_bit[p]);
+                    reached_by_cpu[u][b / 64] |= (uint64_t{ 1 } << (b % 64));
+                }
+                or_words(reached_by_cpu[u], reached_by_cpu[p]);
+            }
+        }
+        for (auto it = node_indices.rbegin(); it != node_indices.rend(); ++it) {
+            const auto   u    = *it;
+            const auto * node = graph.GetSpineNode(u);
+            or_words(desc_reached_by_cpu[u], reached_by_cpu[u]);
+            for (const auto * out : node->GetOutputNodes()) {
+                or_words(desc_reached_by_cpu[u], desc_reached_by_cpu[out->Index()]);
+            }
+        }
+
+        part_reaches_cpu.assign(supported_node_vecs.size(), std::vector<uint64_t>(cpu_words, 0));
+        part_desc_reached_by_cpu.assign(supported_node_vecs.size(), std::vector<uint64_t>(cpu_words, 0));
+        for (size_t p = 0; p < supported_node_vecs.size(); ++p) {
+            for (auto u : supported_node_vecs[p]) {
+                or_words(part_reaches_cpu[p], reaches_cpu[u]);
+                or_words(part_desc_reached_by_cpu[p], desc_reached_by_cpu[u]);
+            }
+        }
+    }
+
+    auto has_cpu_reconvergence_conflict = [&](size_t upstream_part, size_t downstream_part) {
+        for (size_t w = 0; w < cpu_words; ++w) {
+            const uint64_t extra_cpu = part_reaches_cpu[upstream_part][w] & ~part_reaches_cpu[downstream_part][w];
+            if ((extra_cpu & part_desc_reached_by_cpu[downstream_part][w]) != 0) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     for (size_t fused_loop = 0; fused_loop < fuse_node_set_max_iterations; fused_loop++) {
         bool early_stop = true;
@@ -206,8 +332,10 @@ std::vector<std::vector<size_t>> GraphPartitioning(
                             continue;
                         }
                         if (check_node_set.count(node_idx)) {
-                            fusion_set_idx.insert(j);
-                            check_dependtent = false;
+                            if (!has_cpu_reconvergence_conflict(j, i)) {
+                                fusion_set_idx.insert(j);
+                                check_dependtent = false;
+                            }
                             break;
                         }
                     }
@@ -217,67 +345,62 @@ std::vector<std::vector<size_t>> GraphPartitioning(
                 }
             }
 
-            bool check_fused = fusion_set_idx.size() == 1 && dependtent_node_set.size() == 0;
-
-            if (!check_fused && fusion_set_idx.size() >= 1 &&
-                (upstream_max_depth - upstream_min_depth) <= max_fusion_depth) {
-                ::spacemit::utils::spine_hash_set<size_t> temp_fusion_set(current_node_set.begin(),
-                                                                          current_node_set.end());
-                for (auto fusion_idx : fusion_set_idx) {
-                    auto & check_node_set = supported_node_set_vecs[fusion_idx];
-                    temp_fusion_set.insert(check_node_set.begin(), check_node_set.end());
-                }
-
-                for (auto node_idx : dependtent_node_set) {
-                    upstream_max_depth = std::max(upstream_max_depth, node_to_depth_map[node_idx]);
-                }
-
-                for (auto node_idx : temp_fusion_set) {
-                    const auto * node(graph.GetSpineNode(node_idx));
-                    for (const auto * input_node : node->GetInputNodes()) {
-                        auto input_node_idx = input_node->Index();
-                        if (temp_fusion_set.count(input_node_idx)) {
-                            //
+            ::spacemit::utils::spine_hash_set<size_t> selected_fusion_idx;
+            bool                                      check_fused = false;
+            if (!fusion_set_idx.empty()) {
+                ::spacemit::utils::spine_hash_set<size_t> all_parts = fusion_set_idx;
+                all_parts.insert(i);
+                if (is_quotient_merge_acyclic(all_parts)) {
+                    selected_fusion_idx = fusion_set_idx;
+                    check_fused         = true;
+                } else if (fusion_set_idx.size() > 1) {
+                    // When one upstream cluster (e.g. a shared mask) cannot merge
+                    // acyclically, still greedily merge the maximal acyclic subset,
+                    // preferring closer (deeper) producers first.
+                    std::vector<std::pair<int64_t, size_t>> ordered_candidates;
+                    ordered_candidates.reserve(fusion_set_idx.size());
+                    for (auto cand : fusion_set_idx) {
+                        int64_t cand_max_depth = std::numeric_limits<int64_t>::min();
+                        for (auto nidx : supported_node_vecs[cand]) {
+                            cand_max_depth = std::max(cand_max_depth, node_to_depth_map[nidx]);
+                        }
+                        ordered_candidates.emplace_back(cand_max_depth, cand);
+                    }
+                    std::sort(ordered_candidates.begin(), ordered_candidates.end(),
+                              [](const auto & lhs, const auto & rhs) {
+                                  return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second > rhs.second;
+                              });
+                    ::spacemit::utils::spine_hash_set<size_t> trial_parts;
+                    trial_parts.insert(i);
+                    for (const auto & [depth_val, cand] : ordered_candidates) {
+                        (void) depth_val;
+                        trial_parts.insert(cand);
+                        if (is_quotient_merge_acyclic(trial_parts)) {
+                            selected_fusion_idx.insert(cand);
                         } else {
-                            upstream_max_depth = std::max(upstream_max_depth, node_to_depth_map[input_node_idx]);
+                            trial_parts.erase(cand);
                         }
                     }
-                }
-
-                check_fused = true;
-                for (auto node_idx : temp_fusion_set) {
-                    const auto * node(graph.GetSpineNode(node_idx));
-                    for (const auto * output_node : node->GetOutputNodes()) {
-                        auto output_node_idx = output_node->Index();
-                        if (temp_fusion_set.count(output_node_idx)) {
-                            //
-                        } else {
-                            auto output_node_depth = node_to_depth_map[output_node_idx];
-                            if ((upstream_max_depth - output_node_depth) >= max_check_depth) {
-                                check_fused = false;
-                                break;
-                            } else if (output_node_depth <= upstream_max_depth) {
-                                check_fused = check_fused &&
-                                              downstream_check(temp_fusion_set, output_node_idx, upstream_max_depth);
-                            }
-                        }
-                    }
-
-                    if (!check_fused) {
-                        break;
-                    }
+                    check_fused = !selected_fusion_idx.empty();
                 }
             }
 
             if (check_fused) {
                 early_stop = false;
-                fusion_set_idx.insert(i);
-                std::vector<size_t> fusion_set_idx_ordered(fusion_set_idx.begin(), fusion_set_idx.end());
+                selected_fusion_idx.insert(i);
+                std::vector<size_t> fusion_set_idx_ordered(selected_fusion_idx.begin(), selected_fusion_idx.end());
                 std::sort(fusion_set_idx_ordered.begin(), fusion_set_idx_ordered.end());
                 auto sel_fusion_idx = fusion_set_idx_ordered[0];
                 for (auto fusion_idx : fusion_set_idx_ordered) {
                     if (fusion_idx == sel_fusion_idx) {
                         continue;
+                    }
+                    for (auto nidx : supported_node_vecs[fusion_idx]) {
+                        node_owner[nidx] = static_cast<int64_t>(sel_fusion_idx);
+                    }
+                    for (size_t w = 0; w < cpu_words; ++w) {
+                        part_reaches_cpu[sel_fusion_idx][w] |= part_reaches_cpu[fusion_idx][w];
+                        part_desc_reached_by_cpu[sel_fusion_idx][w] |= part_desc_reached_by_cpu[fusion_idx][w];
                     }
                     supported_node_set_vecs[sel_fusion_idx].insert(supported_node_set_vecs[fusion_idx].begin(),
                                                                    supported_node_set_vecs[fusion_idx].end());
@@ -299,6 +422,73 @@ std::vector<std::vector<size_t>> GraphPartitioning(
         }
     }
 
+    // Clear ownership for partitions below the admission threshold before
+    // attaching constant-only predecessors, so quotient reachability reflects
+    // the exact partitions handed to ORT.
+    for (size_t i = 0; i < supported_node_vecs.size(); i++) {
+        if (supported_node_vecs_scores[i] < min_score_threshold) {
+            for (auto node_idx : supported_node_vecs[i]) {
+                node_owner[node_idx] = -1;
+            }
+        }
+    }
+
+    auto can_attach_constant_to_partition = [&](size_t const_idx, size_t part_idx) {
+        std::vector<uint8_t> visited_part(supported_node_set_vecs.size(), 0);
+        std::vector<uint8_t> visited_node(node_id_bound, 0);
+        std::vector<size_t>  part_stack;
+        std::vector<size_t>  node_stack;
+
+        auto visit_target = [&](size_t out_idx, bool reject_part) {
+            const int64_t out_part = node_owner[out_idx];
+            if (out_part >= 0) {
+                const auto p = static_cast<size_t>(out_part);
+                if (p == part_idx) {
+                    return !reject_part;
+                }
+                if (!visited_part[p]) {
+                    visited_part[p] = 1;
+                    part_stack.push_back(p);
+                }
+            } else if (!visited_node[out_idx]) {
+                visited_node[out_idx] = 1;
+                node_stack.push_back(out_idx);
+            }
+            return true;
+        };
+
+        const auto * const_node = graph.GetSpineNode(const_idx);
+        for (const auto * output_node : const_node->GetOutputNodes()) {
+            visit_target(output_node->Index(), /*reject_part=*/false);
+        }
+
+        while (!part_stack.empty() || !node_stack.empty()) {
+            while (!part_stack.empty()) {
+                const auto p = part_stack.back();
+                part_stack.pop_back();
+                for (auto node_idx : supported_node_vecs[p]) {
+                    const auto * node = graph.GetSpineNode(node_idx);
+                    for (const auto * output_node : node->GetOutputNodes()) {
+                        if (!visit_target(output_node->Index(), /*reject_part=*/true)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            while (!node_stack.empty()) {
+                const auto u = node_stack.back();
+                node_stack.pop_back();
+                const auto * node = graph.GetSpineNode(u);
+                for (const auto * output_node : node->GetOutputNodes()) {
+                    if (!visit_target(output_node->Index(), /*reject_part=*/true)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
     for (size_t i = 0; i < supported_node_vecs.size(); i++) {
         if (supported_node_vecs_scores[i] >= min_score_threshold) {
             auto & cur_supported_node_set         = supported_node_set_vecs[i];
@@ -308,22 +498,38 @@ std::vector<std::vector<size_t>> GraphPartitioning(
             ::spacemit::utils::spine_hash_set<size_t> del_output_node_set;
             for (auto node_idx : cur_supported_node_set) {
                 const auto * node(graph.GetSpineNode(node_idx));
+                if (node->OpType() != "Shape") {
+                    continue;
+                }
+                bool has_internal_consumer = false;
+                bool has_external_consumer = false;
                 for (const auto * output_node : node->GetOutputNodes()) {
-                    auto output_node_idx = output_node->Index();
-                    if (cur_supported_node_set.count(output_node_idx)) {
-                    } else if (node->OpType() == "Shape") {
-                        del_output_node_set.insert(node_idx);
+                    if (cur_supported_node_set.count(output_node->Index())) {
+                        has_internal_consumer = true;
+                    } else {
+                        has_external_consumer = true;
                     }
+                }
+                if (has_external_consumer && !has_internal_consumer) {
+                    del_output_node_set.insert(node_idx);
+                    node_owner[node_idx] = -1;
                 }
             }
 
             final_supported_node_vecs.push_back(std::vector<size_t>());
+            std::vector<size_t> attached_constants;
             for (auto node_idx : cur_supported_node_vec) {
+                if (del_output_node_set.count(node_idx)) {
+                    continue;
+                }
                 const auto * node(graph.GetSpineNode(node_idx));
                 for (const auto * input_node : node->GetInputNodes()) {
                     auto input_node_idx = input_node->Index();
-                    if (non_control_node_set.count(input_node_idx)) {
+                    if (non_control_node_set.count(input_node_idx) &&
+                        can_attach_constant_to_partition(input_node_idx, i)) {
                         final_supported_node_vecs.back().push_back(input_node_idx);
+                        attached_constants.push_back(input_node_idx);
+                        node_owner[input_node_idx] = static_cast<int64_t>(i);
                         non_control_node_set.erase(input_node_idx);
                     }
                 }
@@ -335,6 +541,8 @@ std::vector<std::vector<size_t>> GraphPartitioning(
                     final_supported_node_vecs.back().push_back(node_idx);
                 }
             }
+            cur_supported_node_vec.insert(cur_supported_node_vec.end(), attached_constants.begin(),
+                                          attached_constants.end());
         }
     }
 

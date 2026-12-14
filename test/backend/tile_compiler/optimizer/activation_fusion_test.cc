@@ -62,6 +62,136 @@ TEST(OptimizerActivationFusion, ExportedPreactivationPreventsEpilogueMutation) {
     EXPECT_NE(optimized.imported.outputs[0], optimized.imported.outputs[1]);
 }
 
+TEST(OptimizerActivationFusion, ConstantMatmulReluRetainsTransposedLhsAndClipStaysExplicit) {
+    using namespace core::dtype;
+    for (const bool relu : { false, true }) {
+        SpineGraphTestBuilder builder("transposed_gemm_activation");
+        builder.AddInput("x", { 3, 2 }, kFloat32);
+        builder.AddInitializer("w", { 3, 4 }, kFloat32);
+        builder.AddTensor("dot", { 2, 4 }, kFloat32);
+        builder.AddOutput("y", { 2, 4 }, kFloat32);
+        builder.AddNode("dot", "Gemm", { "x", "w" }, { "dot" }).AddAttribute("transA", 1);
+        auto & activation = builder.AddNode("activate", relu ? "Relu" : "Clip", { "dot" }, { "y" });
+        if (!relu) {
+            activation.AddAttribute("min", -1.f);
+            activation.AddAttribute("max", 2.f);
+        }
+        const InitializerData data{
+            { "w", Bytes(std::vector<float>(12, .25f)) }
+        };
+        auto graph = builder.Build();
+        for (const bool allow_transpose : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << relu << ":" << allow_transpose);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+            cinn::hlir::framework::TargetSpecializationOptions options;
+            options.algorithms.matmul.prepacked_transpose_a = allow_transpose;
+            cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), options);
+            auto * output = imported.outputs.front().defining_op();
+            ASSERT_NE(output, nullptr);
+            const bool fused = allow_transpose && relu;
+            if (!fused) {
+                ASSERT_EQ(output->name(), relu ? "pd_op.relu" : "pd_op.clip");
+            }
+            auto * dot = fused ? output : output->operand_source(0).defining_op();
+            ASSERT_NE(dot, nullptr);
+            ASSERT_EQ(dot->name(), allow_transpose ? "pd_op.matmul_mmt4d_constant" : "pd_op.matmul");
+            ASSERT_TRUE(dot->HasAttribute("transA"));
+            EXPECT_TRUE(dot->attribute<pir::BoolAttribute>("transA").data());
+            EXPECT_EQ(pir::ValueDims(dot->result(0)), (SpineDims{ 2, 4 }));
+            EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
+            if (!allow_transpose) {
+                continue;
+            }
+            EXPECT_FALSE(dot->operand_source(4));
+            EXPECT_EQ(bool(dot->operand_source(3)), relu);
+            if (relu) {
+                EXPECT_NE(pir::IntAttr(dot, "epilogue") & paddle::dialect::SpineEpilogue::kRelu, 0);
+                const auto minimum = OptimizedGraph::PreparedSource(dot->operand_source(3));
+                const auto fill    = paddle::dialect::ReadAssignValueSplat(minimum);
+                ASSERT_TRUE(fill);
+                EXPECT_EQ(fill->to<double>(), 0.);
+            }
+        }
+    }
+}
+
+TEST(OptimizerActivationFusion, FloatingRuntimeBoundsRequirePrivateUnclampedConv) {
+    using namespace core::dtype;
+    enum class Input { Private, Shared, Clamped };
+    for (const auto input : { Input::Private, Input::Shared, Input::Clamped }) {
+        SCOPED_TRACE(static_cast<int>(input));
+        SpineGraphTestBuilder builder("runtime_clip_domain");
+        const SpineDims       shape{ 1, 3, 5, 6 };
+        builder.AddInput("x", { 1, 3, 5, 4 }, kFloat32);
+        builder.AddInput("lo", { 1 }, kFloat32);
+        builder.AddInput("hi", { 1 }, kFloat32);
+        builder.AddInitializer("w", { 6, 4, 1, 1 }, kFloat32);
+        builder.AddTensor("conv", shape, kFloat32);
+        builder.AddOutput("y", shape, kFloat32);
+        builder.AddNode("conv", "Conv", { "x", "w" }, { "conv" });
+        if (input == Input::Shared) {
+            builder.AddOutput("observer", shape, kFloat16);
+            builder.AddNode("cast", "Cast", { "conv" }, { "observer" }).AddAttribute("to", 10);
+        } else if (input == Input::Clamped) {
+            builder.AddTensor("activated", shape, kFloat32);
+            builder.AddNode("relu", "Relu", { "conv" }, { "activated" });
+        }
+        builder.AddNode("clip", "Clip", { input == Input::Clamped ? "activated" : "conv", "lo", "hi" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), {
+                                                      { "w", Bytes(std::vector<float>(24, .25f)) }
+        });
+        const auto     convs = optimized.Forward("pd_op.conv2d_im2col_mmt4d");
+        ASSERT_EQ(convs.size(), 1u);
+        auto *     conv  = convs.front();
+        const auto clips = optimized.Forward("pd_op.clip");
+        ASSERT_EQ(clips.size(), input == Input::Private ? 0u : 1u);
+        EXPECT_TRUE(optimized.Forward("pd_op.relu").empty());
+        EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+        if (input == Input::Private) {
+            EXPECT_EQ(optimized.imported.outputs[0], conv->result(0));
+            EXPECT_EQ(conv->operand_source(3), optimized.imported.inputs[1]);
+            EXPECT_EQ(conv->operand_source(4), optimized.imported.inputs[2]);
+        } else {
+            EXPECT_EQ(optimized.imported.outputs[0], clips.front()->result(0));
+            EXPECT_EQ(clips.front()->operand_source(0), conv->result(0));
+            EXPECT_EQ(bool(conv->operand_source(3)), input == Input::Clamped);
+            EXPECT_FALSE(conv->operand_source(4));
+            if (input == Input::Shared) {
+                EXPECT_EQ(optimized.imported.outputs[1].defining_op()->operand_source(0), conv->result(0));
+            }
+        }
+    }
+}
+
+TEST(OptimizerActivationFusion, ReluAfterNegativeClipProducesZeroAtBothBounds) {
+    SpineGraphTestBuilder builder("ordered_real_clamps");
+    const SpineDims       shape{ 1, 3, 5, 6 };
+    builder.AddInput("x", { 1, 3, 5, 4 }, core::dtype::kFloat32);
+    builder.AddInitializer("w", { 6, 4, 1, 1 }, core::dtype::kFloat32);
+    builder.AddTensor("conv", shape, core::dtype::kFloat32);
+    builder.AddTensor("clipped", shape, core::dtype::kFloat32);
+    builder.AddOutput("y", shape, core::dtype::kFloat32);
+    builder.AddNode("conv", "Conv", { "x", "w" }, { "conv" });
+    auto & clip = builder.AddNode("clip", "Clip", { "conv" }, { "clipped" });
+    clip.AddAttribute("min", -4.f);
+    clip.AddAttribute("max", -2.f);
+    builder.AddNode("relu", "Relu", { "clipped" }, { "y" });
+    OptimizedGraph optimized(builder.Build(), {
+                                                  { "w", Bytes(std::vector<float>(24, .25f)) }
+    });
+    EXPECT_TRUE(optimized.Forward("pd_op.clip").empty());
+    EXPECT_TRUE(optimized.Forward("pd_op.relu").empty());
+    const auto * conv = optimized.imported.outputs[0].defining_op();
+    ASSERT_NE(conv, nullptr);
+    ASSERT_EQ(conv->name(), "pd_op.conv2d_im2col_mmt4d");
+    for (const auto slot : { 3u, 4u }) {
+        const auto bound = OptimizedGraph::PreparedSource(conv->operand_source(slot));
+        const auto fill  = paddle::dialect::ReadAssignValueSplat(bound);
+        ASSERT_TRUE(fill);
+        EXPECT_EQ(fill->to<double>(), 0.);
+    }
+}
+
 TEST(OptimizerActivationFusion, QuantizedClipCompositionKeepsExecutionOrderAcrossConvRanks) {
     // The compiler host's rounding mode must neither affect encoded bounds
     // nor be changed by constant evaluation. Volatile inputs prevent folding
@@ -143,7 +273,7 @@ TEST(OptimizerActivationFusion, QuantizedClipCompositionKeepsExecutionOrderAcros
 }
 
 TEST(OptimizerActivationFusion, QuantizedClipKeepsObservedOrChangedEncodingBoundary) {
-    for (int mode : { 0, 1, 2, 3, 4 }) {
+    for (int mode : { 0, 1, 2, 3, 4, 5 }) {
         SCOPED_TRACE(mode);
         SpineGraphTestBuilder builder("optimizer_conv_clip_boundary");
         InitializerData       data;
@@ -173,13 +303,18 @@ TEST(OptimizerActivationFusion, QuantizedClipKeepsObservedOrChangedEncodingBound
         builder.AddNode("conv", "Conv", { "dx", "dw" }, { "conv" });
         builder.AddNode("cq", "QuantizeLinear", { "conv", "cs", "cz" }, { "codes" });
         builder.AddNode("decode", "DequantizeLinear", { "codes", "cs", "cz" }, { "decoded" });
-        auto & clip_node = builder.AddNode("clip", "Clip", { "decoded" }, { "clipped" });
-        clip_node.AddAttribute("min", -.5f);
-        // With unit scale, half(1.4999)=1.5 rounds to code 2, whereas
-        // old FP32 clip-bound conversion rounds to code 1.
-        clip_node.AddAttribute("max", mode >= 3 ? 1.4999f : 1.5f);
+        if (mode == 5) {
+            builder.AddInput("runtime_min", { 1 }, core::dtype::kFloat32);
+            builder.AddNode("clip", "Clip", { "decoded", "runtime_min" }, { "clipped" });
+        } else {
+            auto & clip_node = builder.AddNode("clip", "Clip", { "decoded" }, { "clipped" });
+            clip_node.AddAttribute("min", -.5f);
+            // With unit scale, half(1.4999)=1.5 rounds to code 2, whereas
+            // FP32 clip-bound conversion rounds to code 1.
+            clip_node.AddAttribute("max", mode >= 3 ? 1.4999f : 1.5f);
+        }
         auto & q = builder.AddNode("encode", "QuantizeLinear", { "clipped", "ys", "yz" }, { "y" });
-        if (mode >= 3) {
+        if (mode == 3 || mode == 4) {
             q.SetSinceVersion(23);
             q.AddAttribute("precision", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
         }
@@ -191,6 +326,14 @@ TEST(OptimizerActivationFusion, QuantizedClipKeepsObservedOrChangedEncodingBound
         const auto     clips = optimized.Forward("pd_op.clip");
         ASSERT_EQ(convs.size(), 1u);
         ASSERT_EQ(clips.size(), 1u);
+        if (mode == 5) {
+            EXPECT_EQ(optimized.Forward("pd_op.dequantize_linear").size(), 1u);
+            EXPECT_EQ(clips.front()->operand_source(1), optimized.imported.inputs[1]);
+            EXPECT_EQ(optimized.imported.outputs[0].defining_op()->name(), "pd_op.quantize_linear");
+            EXPECT_FALSE(convs.front()->operand_source(3));
+            EXPECT_FALSE(convs.front()->operand_source(4));
+            continue;
+        }
         if (mode == 3) {
             // Shared specialization retains the explicit Q; Default's scoped
             // binder below may instead encode Clip, but never fold it into Conv.
@@ -243,15 +386,13 @@ TEST(OptimizerActivationFusion, CseRetainsCurrentOutputAfterClipRebuild) {
             { "lo", Bytes<float>({ 0.f }) },
             { "hi", Bytes<float>({ 1.f }) }
         };
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto   imported           = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto   imported    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         // Pin each legal schedule explicitly: a protected canonical result can
         // absorb a later duplicate; a later protected result must stay live.
-        auto * first_clip         = imported.outputs.at(1).defining_op()->operand_source(0).defining_op();
-        auto * second_clip        = imported.outputs.at(0).defining_op();
-        auto * first_conv         = first_clip->operand_source(0).defining_op();
-        auto * second_conv        = second_clip->operand_source(0).defining_op();
+        auto * first_clip  = imported.outputs.at(1).defining_op()->operand_source(0).defining_op();
+        auto * second_clip = imported.outputs.at(0).defining_op();
+        auto * first_conv  = first_clip->operand_source(0).defining_op();
+        auto * second_conv = second_clip->operand_source(0).defining_op();
         ASSERT_EQ(first_clip->name(), "pd_op.clip");
         ASSERT_EQ(second_clip->name(), "pd_op.clip");
         auto * earlier_conv = protected_first ? second_conv : first_conv;
@@ -318,9 +459,7 @@ TEST(OptimizerActivationFusion, FloatingClipDoesNotTreatInvalidConstantsAsRuntim
         if (mode == 1) {
             data["minimum"] = Bytes<int32_t>({ 0 });
         }
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget());
         size_t           clips = 0;
         pir::Operation * conv  = nullptr;

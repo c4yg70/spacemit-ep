@@ -139,6 +139,11 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
                                                               int64_t group,
                                                               int64_t group_input_channels);
 
+/// SE uses one MV layout for both FCs. A 1x1 inner block keeps the
+/// original row-major weights when the packed candidate is unavailable.
+InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type feature_dtype,
+                             const std::string & activation0, const std::string & activation1);
+
 /// The channel/space blocking for the NC (depthwise / pooling) kernels: `mb`
 /// tiles the output-W axis and `nb` is the channel block. The generic policy
 /// uses one vector of elements; algorithm-specific packing/ABI rules can

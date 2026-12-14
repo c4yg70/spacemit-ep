@@ -1,157 +1,203 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/operator_manager.h"
+#include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/ir_adapter.h"
 #include "backend/default/operator_def.h"
+#include "core/pointwise_ops.h"
+#include <type_traits>
+#include <unordered_map>
 
 namespace spacemit::operator_impl {
+const SpineTensorInfo & DispatchInputs::SingleOutput() const {
+    SPINE_EXPECT(outputs.size() == 1 && item.HasInput(0), "Default dispatch requires one output and data input zero");
+    return outputs.front();
+}
+
 namespace {
-std::unordered_map<std::string, OperatorManager::Creator> & Registry() {
-    static std::unordered_map<std::string, OperatorManager::Creator> registry{
-        { "pd_op.resize1d",                           CreateResize1DItem                    },
-        { "pd_op.resize2d",                           CreateResize2DItem                    },
-        { "pd_op.resize3d",                           CreateResize3DItem                    },
-        { "pd_op.rms_norm",                           CreateRmsNormItem                     },
-        { "pd_op.simplified_layer_norm",              CreateSimplifiedLayerNormItem         },
-        { "pd_op.skip_simplified_layer_norm",         CreateSkipSimplifiedLayerNormItem     },
-        { "pd_op.instance_norm",                      CreateInstanceNormItem                },
-        { "pd_op.batch_norm",                         CreateBatchNormItem                   },
-        { "pd_op.group_norm",                         CreateGroupNormItem                   },
-        { "pd_op.layer_norm",                         CreateLayerNormItem                   },
-        { "pd_op.gather",                             CreateGatherItem                      },
-        { "pd_op.yolo_decode",                        CreateYoloDecodeItem                  },
-        { "pd_op.attention",                          CreateAttentionItem                   },
-        { "pd_op.swin_attention",                     CreateAttentionItem                   },
-        { "pd_op.mean",                               CreateReduceItem                      },
-        { "pd_op.sum",                                CreateReduceItem                      },
-        { "pd_op.max",                                CreateReduceItem                      },
-        { "pd_op.argmax",                             CreateArgReduceItem                   },
-        { "pd_op.argmin",                             CreateArgReduceItem                   },
-        { "pd_op.dynamic_quantize_linear",            CreateDynamicQuantizeItem             },
-        { "pd_op.grid_sample",                        CreateGridSampleItem                  },
-        { "pd_op.lstm_recurrence",                    CreateLstmRecurrenceItem              },
-        { "pd_op.depth_to_space",                     CreateDepthToSpaceItem                },
-        { "pd_op.rotary_embedding",                   CreateRotaryEmbeddingItem             },
-        { "pd_op.softmax",                            CreateSoftmaxItem                     },
-        { "pd_op.log_softmax",                        CreateSoftmaxItem                     },
-        { "pd_op.se_module",                          CreateSEModuleItem                    },
-        { "pd_op.split",                              CreateSplitItem                       },
-        { "pd_op.concat",                             CreateConcatItem                      },
-        { "pd_op.slice",                              CreateSliceItem                       },
-        { "pd_op.relu",                               CreateUnaryItem                       },
-        { "pd_op.leaky_relu",                         CreateUnaryItem                       },
-        { "pd_op.hard_sigmoid",                       CreateUnaryItem                       },
-        { "pd_op.hard_swish",                         CreateUnaryItem                       },
-        { "pd_op.sigmoid",                            CreateUnaryItem                       },
-        { "pd_op.swish",                              CreateUnaryItem                       },
-        { "pd_op.gelu",                               CreateUnaryItem                       },
-        { "pd_op.elu",                                CreateUnaryItem                       },
-        { "pd_op.celu",                               CreateUnaryItem                       },
-        { "pd_op.selu",                               CreateUnaryItem                       },
-        { "pd_op.clip",                               CreateUnaryItem                       },
-        { "pd_op.sqrt",                               CreateUnaryItem                       },
-        { "pd_op.rsqrt",                              CreateUnaryItem                       },
-        { "pd_op.abs",                                CreateUnaryItem                       },
-        { "pd_op.neg",                                CreateUnaryItem                       },
-        { "pd_op.log",                                CreateUnaryItem                       },
-        { "pd_op.erf",                                CreateUnaryItem                       },
-        { "pd_op.reciprocal",                         CreateUnaryItem                       },
-        { "pd_op.softplus",                           CreateUnaryItem                       },
-        { "pd_op.softsign",                           CreateUnaryItem                       },
-        { "pd_op.sin",                                CreateUnaryItem                       },
-        { "pd_op.cos",                                CreateUnaryItem                       },
-        { "pd_op.tan",                                CreateUnaryItem                       },
-        { "pd_op.sinh",                               CreateUnaryItem                       },
-        { "pd_op.cosh",                               CreateUnaryItem                       },
-        { "pd_op.tanh",                               CreateUnaryItem                       },
-        { "pd_op.floor",                              CreateUnaryItem                       },
-        { "pd_op.ceil",                               CreateUnaryItem                       },
-        { "pd_op.add",                                CreateBinaryItem                      },
-        { "pd_op.subtract",                           CreateBinaryItem                      },
-        { "pd_op.multiply",                           CreateBinaryItem                      },
-        { "pd_op.divide",                             CreateBinaryItem                      },
-        { "pd_op.equal",                              CreateCompareItem                     },
-        { "pd_op.greater_than",                       CreateCompareItem                     },
-        { "pd_op.greater_equal",                      CreateCompareItem                     },
-        { "pd_op.less_than",                          CreateCompareItem                     },
-        { "pd_op.less_equal",                         CreateCompareItem                     },
-        { "pd_op.where",                              CreateWhereItem                       },
-        { "pd_op.pow",                                CreateBinaryItem                      },
-        { "pd_op.prelu",                              CreateBinaryItem                      },
-        { "pd_op.quantize_linear",                    CreateQuantizeLinearItem              },
-        { "pd_op.dequantize_linear",                  CreateDequantizeLinearItem            },
-        { "pd_op.cast",                               CreateCastItem                        },
-        { "pd_op.pad",                                CreatePadItem                         },
-        { "pd_op.tile",                               CreateTileItem                        },
-        { "pd_op.flatten",                            CreateFlattenItem                     },
-        { "pd_op.reshape",                            CreateReshapeItem                     },
-        { "pd_op.shape64",                            CreateShape64Item                     },
-        { "pd_op.squeeze",                            CreateSqueezeItem                     },
-        { "pd_op.unsqueeze",                          CreateUnsqueezeItem                   },
-        { "pd_op.assign",                             CreateAssignItem                      },
-        { "pd_op.permute_single_axis",                CreatePermuteItem                     },
-        { "pd_op.copy",                               CreateCopyItem                        },
-        { "pd_op.assign_value",                       CreateAssignValueItem                 },
-        { "pd_op.col_sum",                            CreateColSumItem                      },
-        { "pd_op.col_scale",                          CreateColScaleItem                    },
-        { "pd_op.colsum_colscale_hp",                 CreateColsumColscaleHpItem            },
-        { "pd_op.conv1d_transpose_mmt4d",             CreateConv1DTransposeMmt4dItem        },
-        { "pd_op.conv1d_transpose_mmt4d_pack_weight", CreateConv1DTransposePackWeightItem   },
-        { "pd_op.conv2d_transpose_mmt4d",             CreateConv2DTransposeMmt4dItem        },
-        { "pd_op.conv2d_transpose_mmt4d_pack_weight", CreateConv2DTransposePackWeightItem   },
-        { "pd_op.conv3d_transpose_mmt4d",             CreateConv3DTransposeMmt4dItem        },
-        { "pd_op.conv3d_transpose_mmt4d_pack_weight", CreateConv3DTransposePackWeightItem   },
-        { "pd_op.conv1d_mmt4d_pack_weight",           CreateConv1DMmt4dPackWeightItem       },
-        { "pd_op.conv3d_mmt4d_pack_weight",           CreateConv3DMmt4dPackWeightItem       },
-        { "pd_op.conv1d_im2col_mmt4d",                CreateConv1DIm2colMmt4dItem           },
-        { "pd_op.conv3d_im2col_mmt4d",                CreateConv3DIm2colMmt4dItem           },
-        { "pd_op.conv2d_mmt4d_pack_weight",           CreateConv2DMmt4dPackWeightItem       },
-        { "pd_op.conv1d_direct_pack_weight",          CreateConv1DDirectPackWeightItem      },
-        { "pd_op.conv2d_direct_pack_weight",          CreateConv2DDirectPackWeightItem      },
-        { "pd_op.conv2d_dw_pack_weight",              CreateConv2DDwPackWeightItem          },
-        { "pd_op.matmul_mmt4d_pack_weight",           CreateMatmulMmt4dPackWeightItem       },
-        { "pd_op.conv2d_im2col_mmt4d",                CreateConv2DIm2colMmt4dItem           },
-        { "pd_op.conv2d_im2col_mmt4d_with_binary",    CreateConv2DIm2colMmt4dWithBinaryItem },
-        { "pd_op.conv2d_expand_im2col_mmt4d",         CreateConv2DExpandIm2colMmt4dItem     },
-        { "pd_op.conv1d_direct",                      CreateConv1DDirectItem                },
-        { "pd_op.conv2d_direct",                      CreateConv2DDirectItem                },
-        { "pd_op.conv2d_dw",                          CreateConv2DDwItem                    },
-        { "pd_op.matmul_mmt4d",                       CreateMatmulMmt4dItem                 },
-        { "pd_op.matmul_mmt4d_constant",              CreateMatmulMmt4dConstantItem         },
-        { "pd_op.pool1d_max",                         CreatePool1DMaxItem                   },
-        { "pd_op.pool1d_avg",                         CreatePool1DAvgItem                   },
-        { "pd_op.pool3d_max",                         CreatePool3DMaxItem                   },
-        { "pd_op.pool3d_avg",                         CreatePool3DAvgItem                   },
-        { "pd_op.pool2d_max",                         CreatePool2DMaxItem                   },
-        { "pd_op.pool2d_avg",                         CreatePool2DAvgItem                   },
-        { "pd_op.poolnd_global_max",                  CreatePoolNdGlobalMaxItem             },
-        { "pd_op.poolnd_global_avg",                  CreatePoolNdGlobalAvgItem             },
-        { "pd_op.requantize_linear",                  CreateRequantizeLinearItem            },
-        { "pd_op.permute_expand_single_axis",         CreatePermuteExpandSingleAxisItem     }
+template <auto Create> std::unique_ptr<ComputeDispatch> SingleOutput(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    if constexpr (std::is_invocable_v<decltype(Create)>) {
+        return Create();
+    } else {
+        return Create(args.item, args.inputs, output, args.options);
+    }
+}
+
+template <auto Create> std::unique_ptr<ComputeDispatch> MultipleOutputs(const DispatchInputs & args) {
+    return Create(args.item, args.inputs, args.outputs, args.options);
+}
+
+// Normalization validates operand slots in its own dispatch.
+template <auto Create> std::unique_ptr<ComputeDispatch> Normalization(const DispatchInputs & args) {
+    SPINE_EXPECT(args.outputs.size() == 1, "Normalization requires one output");
+    return Create(args.item, args.inputs, args.outputs.front(), args.options);
+}
+
+std::unique_ptr<ComputeDispatch> SelectCopyDispatch(const DispatchInputs & args) {
+    return CreatePreparationDispatch(args.item.OpType());
+}
+
+std::unique_ptr<ComputeDispatch> SelectCompareDispatch(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    ValidateDataSlots(args.item, 2);
+    return CreateCompareDispatch(args.item.OpType(), args.inputs[0], args.inputs[1], output, args.options);
+}
+
+std::unique_ptr<ComputeDispatch> SelectWhereDispatch(const DispatchInputs & args) {
+    return CreateWhereDispatch(args.SingleOutput(), args.options);
+}
+
+std::unique_ptr<ComputeDispatch> SelectPermuteDispatch(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    ValidateDataSlots(args.item, 1);
+    return CreatePermuteDispatch(args.item, args.inputs, output, args.options);
+}
+
+std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
+    std::unordered_map<std::string, OperatorSpec> registry{
+        { "pd_op.resize1d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
+        { "pd_op.resize2d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
+        { "pd_op.resize3d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
+        { "pd_op.rms_norm",                           { &Normalization<CreateRmsNormDispatch> }                                      },
+        { "pd_op.simplified_layer_norm",              { &MultipleOutputs<CreateSimplifiedLayerNormDispatch> }                        },
+        { "pd_op.skip_simplified_layer_norm",         { &MultipleOutputs<CreateSkipSimplifiedLayerNormDispatch> }                    },
+        { "pd_op.instance_norm",                      { &Normalization<CreateInstanceNormDispatch> }                                 },
+        { "pd_op.batch_norm",                         { &Normalization<CreateBatchNormDispatch> }                                    },
+        { "pd_op.group_norm",                         { &Normalization<CreateGroupNormDispatch> }                                    },
+        { "pd_op.layer_norm",                         { &Normalization<CreateLayerNormDispatch> }                                    },
+        { "pd_op.gather",                             { &SingleOutput<CreateGatherDispatch> }                                        },
+        { "pd_op.gather_elements",                    { &SingleOutput<CreateGatherElementsDispatch> }                                },
+        { "pd_op.yolo_decode",                        { &SingleOutput<CreateYoloDecodeDispatch> }                                    },
+        { "pd_op.attention",                          { &SingleOutput<CreateAttentionDispatch> }                                     },
+        { "pd_op.swin_attention",                     { &SingleOutput<CreateAttentionDispatch> }                                     },
+        { "pd_op.mean",                               { &SingleOutput<CreateReduceDispatch> }                                        },
+        { "pd_op.sum",                                { &SingleOutput<CreateReduceDispatch> }                                        },
+        { "pd_op.max",                                { &SingleOutput<CreateReduceDispatch> }                                        },
+        { "pd_op.argmax",                             { &SingleOutput<CreateArgReduceDispatch> }                                     },
+        { "pd_op.argmin",                             { &SingleOutput<CreateArgReduceDispatch> }                                     },
+        { "pd_op.dynamic_quantize_linear",            { &MultipleOutputs<CreateDynamicQuantizeDispatch> }                            },
+        { "pd_op.grid_sample",                        { &SingleOutput<CreateGridSampleDispatch> }                                    },
+        { "pd_op.lstm_recurrence",                    { &MultipleOutputs<CreateLstmRecurrenceDispatch> }                             },
+        { "pd_op.depth_to_space",                     { &SingleOutput<CreateDepthToSpaceDispatch> }                                  },
+        { "pd_op.rotary_embedding",                   { &SingleOutput<CreateRotaryEmbeddingDispatch> }                               },
+        { "pd_op.softmax",                            { &SingleOutput<CreateSoftmaxDispatch> }                                       },
+        { "pd_op.log_softmax",                        { &SingleOutput<CreateSoftmaxDispatch> }                                       },
+        { "pd_op.se_module",                          { &SingleOutput<CreateSEModuleDispatch> }                                      },
+        { "pd_op.split",                              { &MultipleOutputs<CreateSplitDispatch> }                                      },
+        { "pd_op.concat",                             { &SingleOutput<CreateConcatDispatch> }                                        },
+        { "pd_op.slice",                              { &SingleOutput<CreateSliceDispatch> }                                         },
+        { "pd_op.equal",                              { &SelectCompareDispatch }                                                     },
+        { "pd_op.greater_than",                       { &SelectCompareDispatch }                                                     },
+        { "pd_op.greater_equal",                      { &SelectCompareDispatch }                                                     },
+        { "pd_op.less_than",                          { &SelectCompareDispatch }                                                     },
+        { "pd_op.less_equal",                         { &SelectCompareDispatch }                                                     },
+        { "pd_op.where",                              { &SelectWhereDispatch }                                                       },
+        { "pd_op.quantize_linear",                    { &SingleOutput<CreateQuantizeDispatch> }                                      },
+        { "pd_op.dequantize_linear",                  { &SingleOutput<CreateDequantizeDispatch> }                                    },
+        { "pd_op.cast",                               { &SingleOutput<CreateCastDispatch> }                                          },
+        { "pd_op.pad",                                { &SingleOutput<CreatePadDispatch> }                                           },
+        { "pd_op.tile",                               { &SingleOutput<CreateTileDispatch> }                                          },
+        { "pd_op.flatten",                            { &SingleOutput<CreateFlattenDispatch> }                                       },
+        { "pd_op.reshape",                            { &SingleOutput<CreateReshapeDispatch> }                                       },
+        { "pd_op.shape64",                            { &SingleOutput<CreateShape64Dispatch> }                                       },
+        { "pd_op.squeeze",                            { &SingleOutput<CreateSqueezeDispatch> }                                       },
+        { "pd_op.unsqueeze",                          { &SingleOutput<CreateUnsqueezeDispatch> }                                     },
+        { "pd_op.assign",                             { &SingleOutput<CreateAssignDispatch> }                                        },
+        { "pd_op.permute_single_axis",                { &SelectPermuteDispatch }                                                     },
+        { "pd_op.copy",                               { &SelectCopyDispatch }                                                        },
+        { "pd_op.assign_value",                       { &SelectAssignValueDispatch }                                                 },
+        { "pd_op.col_sum",                            { &SingleOutput<CreateColSumDispatch> }                                        },
+        { "pd_op.col_scale",                          { &SingleOutput<CreateColScaleDispatch> }                                      },
+        { "pd_op.colsum_colscale_hp",                 { &MultipleOutputs<CreateColsumColscaleHpDispatch> }                           },
+        { "pd_op.conv1d_transpose_mmt4d",             { &SingleOutput<CreateConvTransposeDispatch>, LayoutRule::kChannelsLast }      },
+        { "pd_op.conv1d_transpose_mmt4d_pack_weight", { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv2d_transpose_mmt4d",             { &SingleOutput<CreateConvTransposeDispatch>, LayoutRule::kChannelsLast }      },
+        { "pd_op.conv2d_transpose_mmt4d_pack_weight", { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv3d_transpose_mmt4d",             { &SingleOutput<CreateConvTransposeDispatch>, LayoutRule::kChannelsLast }      },
+        { "pd_op.conv3d_transpose_mmt4d_pack_weight", { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv1d_mmt4d_pack_weight",           { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv3d_mmt4d_pack_weight",           { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv1d_im2col_mmt4d",                { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }          },
+        { "pd_op.conv3d_im2col_mmt4d",                { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }          },
+        { "pd_op.conv2d_mmt4d_pack_weight",           { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv1d_direct_pack_weight",          { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv2d_direct_pack_weight",          { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv2d_dw_pack_weight",              { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.matmul_mmt4d_pack_weight",           { &SingleOutput<CreatePreparationPackDispatch> }                               },
+        { "pd_op.conv2d_im2col_mmt4d",                { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }          },
+        { "pd_op.conv2d_im2col_mmt4d_with_binary",
+         { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }                                                       },
+        { "pd_op.conv2d_expand_im2col_mmt4d",
+         { &SingleOutput<CreateConvExpandMmt4dDispatch>, LayoutRule::kChannelsLast }                                                 },
+        { "pd_op.conv1d_direct",                      { &SingleOutput<CreateConv1dDirectDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.conv2d_direct",                      { &SingleOutput<CreateConv2dDirectDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.conv2d_dw",                          { &SingleOutput<CreateAlgorithmDepthwiseDispatch>, LayoutRule::kChannelsLast } },
+        { "pd_op.matmul_mmt4d",                       { &SingleOutput<CreateMatmulMmt4dDispatch> }                                   },
+        { "pd_op.matmul_mmt4d_constant",              { &SingleOutput<CreateMatmulMmt4dConstantDispatch> }                           },
+        { "pd_op.pool1d_max",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.pool1d_avg",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.pool3d_max",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.pool3d_avg",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.pool2d_max",                         { &SingleOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }      },
+        { "pd_op.pool2d_avg",                         { &SingleOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }      },
+        { "pd_op.poolnd_global_max",                  { &SingleOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }         },
+        { "pd_op.poolnd_global_avg",                  { &SingleOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }         },
+        { "pd_op.requantize_linear",                  { &SingleOutput<CreateRequantizationDispatch> }                                },
+        { "pd_op.permute_expand_single_axis",         { &SingleOutput<CreatePermuteExpandDispatch> }                                 }
     };
+    for (const auto & op : core::kPointwiseOps) {
+        if (!op.default_elementwise) {
+            continue;
+        }
+        DispatchFactory create = nullptr;
+        switch (op.family) {
+            case core::PointwiseFamily::kUnary:
+                create = &SelectUnaryDispatch;
+                break;
+            case core::PointwiseFamily::kBinary:
+                create = &SelectBinaryDispatch;
+                break;
+            case core::PointwiseFamily::kLogical:
+                create = &SingleOutput<CreateLogicalDispatch>;
+                break;
+            case core::PointwiseFamily::kBitwise:
+                create = &SingleOutput<CreateBitwiseDispatch>;
+                break;
+            default:
+                SPINE_THROW_LOGIC_ERROR("invalid Default pointwise family for {}", op.pir_name);
+        }
+        const auto inserted = registry.emplace(op.pir_name, OperatorSpec{ create }).second;
+        SPINE_EXPECT(inserted, "duplicate Default pointwise registration for {}", op.pir_name);
+    }
+    return registry;
+}
+
+std::unordered_map<std::string, OperatorSpec> & Registry() {
+    static auto registry = BuiltinOperators();
     return registry;
 }
 }  // namespace
 
-bool OperatorManager::Register(const std::string & kind, Creator creator) {
-    if (kind.rfind("pd_op.", 0) != 0 || kind.size() == 6 || !creator) {
+bool OperatorManager::Register(const std::string & kind, OperatorSpec spec) {
+    if (kind.rfind("pd_op.", 0) != 0 || kind.size() == 6 || !spec.create) {
         SPINE_THROW_INVALID_ARGUMENT("invalid Default operator registration");
     }
-    return Registry().emplace(kind, creator).second;
+    return Registry().emplace(kind, spec).second;
 }
 
 bool OperatorManager::Has(const std::string & kind) {
     return Registry().count(kind) != 0;
 }
 
-std::unique_ptr<OperatorItem> OperatorManager::CreateOperator(void * handle, IRHandleType type) {
-    IRAdapter  ir(handle, type);
-    const auto kind = ir.OpType();
-    auto       it   = Registry().find(kind);
+std::unique_ptr<OperatorItem> OperatorManager::CreateOperator(const pir::Operation & op) {
+    const IRAdapter ir(op);
+    const auto      kind = ir.OpType();
+    const auto      it   = Registry().find(kind);
     if (it == Registry().end()) {
         SPINE_THROW_INVALID_ARGUMENT("unsupported Default operator: name={} domain={} version={} kind={}", ir.Name(),
                                      ir.Domain(), ir.Version(), kind);
     }
-    return it->second(handle, type);
+    return std::unique_ptr<OperatorItem>(new OperatorItem(op, it->second));
 }
 }  // namespace spacemit::operator_impl

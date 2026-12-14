@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.h"
 
 #include <algorithm>
@@ -24,7 +25,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/block.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -191,7 +192,7 @@ Value UnwrapWeightSource(Value v) {
 }
 
 bool IsConstantValue(Value                            v,
-                     const QuantizationContext *      constants,
+                     const TensorDataContext *      constants,
                      const std::unordered_set<Value> & init_set) {
     if (!v) return false;
     if (constants != nullptr && constants->IsInitializer(v)) return true;
@@ -199,7 +200,7 @@ bool IsConstantValue(Value                            v,
     return IsConstantDefiningOp(v.defining_op());
 }
 
-bool SameSharedParam(Value a, Value b, const QuantizationContext * constants) {
+bool SameSharedParam(Value a, Value b, const TensorDataContext * constants) {
     if (!a && !b) return true;
     if (!a || !b) return false;
     return SameParameter(a, b, constants) || SameDequantizedValue(a, b, constants);
@@ -301,7 +302,7 @@ class BatchMergeContext {
   public:
     BatchMergeContext(Block &                            block,
                       std::vector<Value> *               outputs,
-                      const QuantizationContext *        constants,
+                      const TensorDataContext *        constants,
                       const std::unordered_set<Value> &  init_set,
                       const std::unordered_set<Value> &  unique_storage,
                       const SharedWeightBatchMergeOptions & options)
@@ -1164,7 +1165,7 @@ class BatchMergeContext {
 
     Block &                                block_;
     std::vector<Value> *                   outputs_;
-    const QuantizationContext *            constants_;
+    const TensorDataContext *            constants_;
     const std::unordered_set<Value> &      init_set_;
     const std::unordered_set<Value> &      unique_storage_;
     const SharedWeightBatchMergeOptions &  options_;
@@ -1201,13 +1202,13 @@ class SharedWeightBatchMergePass : public Pass {
             return;
         }
         auto & block   = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
         const auto * constants =
-            Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+            ::pir::GraphTensors(*this);
 
         std::unordered_set<Value> init_set;
-        if (Has(kQuantizationInitializersAttr)) {
-            const auto & inits = Get<std::vector<Value>>(kQuantizationInitializersAttr);
+        if (::pir::GraphInitializers(*this) != nullptr) {
+            const auto & inits = *::pir::GraphInitializers(*this);
             init_set.insert(inits.begin(), inits.end());
         }
         const auto unique_storage = InplaceStorageRoots(block);

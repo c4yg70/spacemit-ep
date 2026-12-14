@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
-#include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
@@ -41,53 +40,49 @@
 namespace cinn {
 namespace tile_compiler {
 
-void RunPassesFrontendStructure(::pir::Program *                  program,
-                                const std::vector<::pir::Value> & graph_outputs,
-                                ::pir::QuantizationContext *      constants,
-                                std::vector<::pir::Value> *       initializers,
-                                const std::vector<::pir::Value> * graph_inputs,
-                                const QdqFusionOptions &         options,
-                                bool                             fp32_attention_to_fp16) {
+FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
+    using ::pir::QdqBinding;
+    FrontendPassOptions options;
+    options.fp32_attention_to_fp16 = dense_accuracy_level == 1;
+    options.qdq.transport_max = true;
+    options.qdq.dynamic_matmul = true;
+    options.qdq.bindings = {QdqBinding::RealConv, QdqBinding::RealMatmul, QdqBinding::RuntimeMatmul,
+                            QdqBinding::Reduction, QdqBinding::Normalization, QdqBinding::ExtendedPointwise};
+    return options;
+}
+
+FrontendPassOptions TileFrontendOptions(int64_t dense_accuracy_level) {
+    return {FrontendPassOptions::Inference::kDeferred, dense_accuracy_level == 1, {}};
+}
+
+static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & graph,
+                         const ::pir::QdqPolicy & options,
+                         bool fp32_attention_to_fp16,
+                         bool fold_shapes) {
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
 
-    // Any pass that may erase an op whose result is a graph output (constant
-    // folding, transpose simplification, identity clean, swish/SE fusion, DCE)
-    // must carry the graph-output list so it can re-point the external handles
-    // before erasing — otherwise a later pass seeded from a dangling handle
-    // erases the whole graph. Attach the list to every such pass.
-    auto with_outputs = [&](std::unique_ptr<::pir::Pass> pass) {
-        pass->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
-                                                     const_cast<std::vector<::pir::Value> *>(&graph_outputs));
-        if (constants) {
-            pass->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, constants);
-        }
-        if (initializers) {
-            pass->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
-        }
-        return pass;
-    };
-
+    const auto * graph_inputs = graph.inputs;
     // Fold Shape/Slice/Concat-derived Reshape targets before composite matching
     // so downstream passes observe concrete head/channel extents.
-    pm.AddPass(with_outputs(pir::CreateShapeReshapeFoldPass()));
+    if (fold_shapes) pm.AddPass(graph.Bind(pir::CreateShapeReshapeFoldPass()));
 
     // Lower source contractions before composite matching and QDQ binding.
-    pm.AddPass(with_outputs(pir::CreateEinsumLegalizePass()));
-    pm.AddPass(with_outputs(pir::CreateMatmulIntegerLegalizePass(options.dynamic_matmul)));
+    pm.AddPass(graph.Bind(pir::CreateEinsumLegalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateMatmulIntegerLegalizePass(options.dynamic_matmul)));
 
     // Expose global reductions before composite matching and QDQ binding.
-    pm.AddPass(with_outputs(pir::CreateAdjacentReductionFusionPass()));
-    pm.AddPass(with_outputs(pir::CreatePoolGlobalCanonicalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateAdjacentReductionFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreatePoolGlobalCanonicalizePass()));
 
     // Composite matchers may cross internal QDQ. Bind only their final
     // boundaries afterward; ordinary QDQ round trips remain observable.
-    pm.AddPass(with_outputs(pir::CreateSwishFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateGeluFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateLayerNormFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateAttentionFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateSEModuleFusionPass()));
-    pm.AddPass(with_outputs(pir::CreateYoloDecodeFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateSwishFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateGeluFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateLayerNormFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateAttentionFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateSEModuleFusionPass(options.fuse)));
+    pm.AddPass(graph.Bind(pir::CreateYoloDecodeFusionPass()));
     // DISABLED, deliberately. The decoder exists from here on, so its branches
     // can give up the layout transpose the EP inserted for a channel-major raw,
     // and the rewrite itself is verified (TileCompilerFrontendYoloDecodeLayoutTest
@@ -97,24 +92,24 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     // (f32, 8 cores) while the whole model goes 13.54ms -> 14.2ms. Keep the pass
     // and its tests; enable both again only with a position-major decoder that
     // does not reorder in the operator. See doc/tile_compiler/operator_call.md.
-    // pm.AddPass(with_outputs(pir::CreateYoloDecodeTransposeEliminationPass()));
-    pm.AddPass(with_outputs(pir::CreateQdqLegalizePass()));
-    pm.AddPass(with_outputs(pir::CreateQdqPropagatePass()));
-    if (options.enabled) {
-        pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
+    // pm.AddPass(graph.Bind(pir::CreateYoloDecodeTransposeEliminationPass()));
+    pm.AddPass(graph.Bind(pir::CreateQdqLegalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateQdqPropagatePass()));
+    if (options.fuse) {
+        pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
     }
-    pm.AddPass(with_outputs(pir::CreateConstantFoldingPass()));
-    pm.AddPass(with_outputs(pir::CreateRemoveRedundantTransposePass()));
-    pm.AddPass(with_outputs(pir::CreateMatmulTransposeFoldPass()));
+    pm.AddPass(graph.Bind(pir::CreateConstantFoldingPass()));
+    pm.AddPass(graph.Bind(pir::CreateRemoveRedundantTransposePass()));
+    pm.AddPass(graph.Bind(pir::CreateMatmulTransposeFoldPass()));
     // Preserve native Gather through attention matching and scale absorption.
-    pm.AddPass(with_outputs(pir::CreateScalarGatherToSlicePass()));
-    pm.AddPass(with_outputs(pir::CreateTensorViewCanonicalizePass()));
-    pm.AddPass(with_outputs(pir::CreateConcatSliceEliminationPass()));
-    pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+    pm.AddPass(graph.Bind(pir::CreateScalarGatherToSlicePass()));
+    pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateConcatSliceEliminationPass()));
+    pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
     // Bias fusion exposes terminal Split views for whole-chain folding.
-    pm.AddPass(with_outputs(pir::CreateMatmulSplitBiasPass()));
-    pm.AddPass(with_outputs(pir::CreateMatmulViewFoldPass()));
-    pm.AddPass(with_outputs(pir::CreateTensorViewCanonicalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateMatmulSplitBiasPass()));
+    pm.AddPass(graph.Bind(pir::CreateMatmulViewFoldPass()));
+    pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
     // Atomic view ops (concat / split) must never straddle a caller port: an
     // edge that is a graph input or a graph output gets its own pd_op.copy so
     // the view op stays a pure alias and the data movement becomes an ordinary
@@ -122,81 +117,64 @@ void RunPassesFrontendStructure(::pir::Program *                  program,
     // operand set and before identity clean, which still folds a single-operand
     // concat onto its (already copied) operand. See external_port_copy_pass.h.
     if (graph_inputs != nullptr) {
-        pm.AddPass(with_outputs(pir::CreateExternalPortCopyPass(*graph_inputs)));
+        pm.AddPass(graph.Bind(pir::CreateExternalPortCopyPass(*graph_inputs)));
     }
-    pm.AddPass(with_outputs(pir::CreateIdentityOpCleanPass()));
+    pm.AddPass(graph.Bind(pir::CreateIdentityOpCleanPass()));
     // Precision policy follows structural/QDQ binding, before the final shape pass.
-    pm.AddPass(with_outputs(pir::CreateAttentionPrecisionPass(fp32_attention_to_fp16)));
-    pm.AddPass(with_outputs(pir::CreateMatmulDequantFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(fp32_attention_to_fp16)));
+    pm.AddPass(graph.Bind(pir::CreateMatmulDequantFusionPass()));
     // Real-output MatMul fusion can expose a new floating Split at a caller port.
     if (graph_inputs != nullptr) {
-        pm.AddPass(with_outputs(pir::CreateExternalPortCopyPass(*graph_inputs)));
+        pm.AddPass(graph.Bind(pir::CreateExternalPortCopyPass(*graph_inputs)));
     }
-    pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+    pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
 
     pm.Run(program);
 }
 
-void RunPassesFrontendCommon(::pir::Program *                  program,
-                             const std::vector<::pir::Value> & graph_outputs,
-                             ::pir::QuantizationContext *      constants,
-                             std::vector<::pir::Value> *       initializers,
-                             const std::vector<::pir::Value> * graph_inputs,
-                             const FrontendPassOptions &      options) {
+void RunPassesFrontendStructure(::pir::Program * program, ::pir::PirGraphContext graph,
+                                const ::pir::QdqPolicy & options, bool fp32_attention_to_fp16) {
+    RunStructure(program, graph, options, fp32_attention_to_fp16, true);
+}
+
+void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {
+    auto * program = imported.program.get();
+    ::pir::PirGraphContext graph{imported.outputs, &imported.tensor_data, &imported.inputs};
     // Fold Shape/Slice/Gather/Concat-derived Reshape targets before the initial
     // symbolic shape pass so copied dynamic axes keep their original symbols
     // instead of minting fresh Broadcast trees across deep residual chains.
+    bool folded_shapes = false;
     {
         ::pir::PassManager pm(program->module_op().ir_context());
-        auto fold = pir::CreateShapeReshapeFoldPass();
-        fold->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
-                                                     const_cast<std::vector<::pir::Value> *>(&graph_outputs));
-        if (constants) fold->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, constants);
-        if (initializers) fold->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
-        pm.AddPass(std::move(fold));
+        auto fold = pir::CreateShapeReshapeFoldPass(&folded_shapes);
+        pm.AddPass(graph.Bind(std::move(fold)));
         pm.Run(program);
     }
-    if (options.infer_shapes) RunPassesInferShape(program);
-    RunPassesFrontendStructure(program, graph_outputs, constants, initializers, graph_inputs, options.qdq_fusion,
-                               options.fp32_attention_to_fp16);
-    if (options.infer_shapes) RunPassesInferShape(program);
+    const bool infer = options.inference == FrontendPassOptions::Inference::kAroundStructure;
+    const auto & qdq = options.qdq;
+    if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
+    // A successful fold changes SSA producers, and inference can refine
+    // dimensions. Without either change a second fold sees the identical IR.
+    RunStructure(program, graph, qdq,
+                 options.fp32_attention_to_fp16, infer || folded_shapes);
+    if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
 
-    const bool consumer_fusion = options.qdq_fusion.enabled &&
-                                 (options.qdq_fusion.default_consumer || options.qdq_fusion.dynamic_matmul);
+    const bool extended_fusion = qdq.fuse && (qdq.dynamic_matmul || !qdq.bindings.empty());
 
-    auto with_outputs = [&](std::unique_ptr<::pir::Pass> pass) {
-        pass->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr,
-                                                     const_cast<std::vector<::pir::Value> *>(&graph_outputs));
-        if (constants) pass->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, constants);
-        if (initializers) pass->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, initializers);
-        return pass;
-    };
-
-    if (options.default_qdq_propagation || consumer_fusion) {
-        // Keep consumer extensions after the second inference: moving them into
-        // the structural binder changes Default's canonicalization order.
+    if (qdq.transport_max || extended_fusion) {
+        // Bind after the second inference. Structural rewrites can expose new
+        // QDQ boundaries and refine the dimensions used by the matchers.
         ::pir::PassManager pm(program->module_op().ir_context());
-        if (options.default_qdq_propagation) {
-            pm.AddPass(with_outputs(pir::CreateQdqPropagatePass(/*default_consumer=*/true)));
+        if (qdq.transport_max) {
+            pm.AddPass(graph.Bind(pir::CreateQdqPropagatePass(qdq.transport_max)));
         }
-        if (consumer_fusion) {
-            // A nonempty rejecting predicate keeps dynamic-only binding scoped;
-            // an empty predicate would select the ordinary binder instead.
-            auto accepts = [constants, default_consumer = options.qdq_fusion.default_consumer](
-                               const ::pir::Operation * compute, const ::pir::Operation * q) {
-                return default_consumer && constants &&
-                       ((!q && (pir::IsQdqConvolution(compute) || (compute && compute->name() == "pd_op.matmul"))) ||
-                        pir::SupportsDefaultReductionQdq(compute, q, *constants) ||
-                        (compute && q && paddle::dialect::IsExtendedNormalization(compute->name())) ||
-                        pir::SupportsRuntimeMatmulQdq(compute, q, *constants) ||
-                        pir::SupportsDefaultPointwiseQdq(compute, q, *constants));
-            };
-            pm.AddPass(with_outputs(pir::CreateQdqFusionPass(std::move(accepts), options.qdq_fusion.dynamic_matmul)));
+        if (extended_fusion) {
+            pm.AddPass(graph.Bind(pir::CreateExtendedQdqFusionPass(qdq.bindings, qdq.dynamic_matmul)));
         }
         // Max transport may expose a different output encoding; the ordinary
         // binder folds that DQ/Q to requantize without widening its compute set.
-        if (options.qdq_fusion.enabled) pm.AddPass(with_outputs(pir::CreateQdqFusionPass()));
-        pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+        if (qdq.fuse) pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
+        pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
         pm.Run(program);
     }
 
@@ -209,26 +187,19 @@ void RunPassesFrontendCommon(::pir::Program *                  program,
     // (which excludes Attention) and does not expose new MatMul+DQ patterns.
     int64_t            merged_regions = 0;
     ::pir::PassManager merge_pm(program->module_op().ir_context());
-    merge_pm.AddPass(with_outputs(pir::CreateSharedWeightBatchMergePass({}, &merged_regions)));
+    merge_pm.AddPass(graph.Bind(pir::CreateSharedWeightBatchMergePass({}, &merged_regions)));
     merge_pm.Run(program);
 
     if (merged_regions > 0) {
         ::pir::PassManager cleanup_pm(program->module_op().ir_context());
-        cleanup_pm.AddPass(with_outputs(pir::CreateConcatSliceEliminationPass()));
-        cleanup_pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
-        if (graph_inputs != nullptr) {
-            cleanup_pm.AddPass(with_outputs(pir::CreateExternalPortCopyPass(*graph_inputs)));
-        }
-        cleanup_pm.AddPass(with_outputs(pir::CreateIdentityOpCleanPass()));
-        cleanup_pm.AddPass(with_outputs(pir::CreateGraphDeadCodeEliminationPass()));
+        cleanup_pm.AddPass(graph.Bind(pir::CreateConcatSliceEliminationPass()));
+        cleanup_pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
+        cleanup_pm.AddPass(graph.Bind(pir::CreateExternalPortCopyPass(imported.inputs)));
+        cleanup_pm.AddPass(graph.Bind(pir::CreateIdentityOpCleanPass()));
+        cleanup_pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
         cleanup_pm.Run(program);
-        if (options.infer_shapes) RunPassesInferShape(program);
+        if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
     }
-}
-
-void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {
-    RunPassesFrontendCommon(imported.program.get(), imported.outputs, &imported.quantization_context,
-                            &imported.initializers, &imported.inputs, options);
 }
 
 }  // namespace tile_compiler

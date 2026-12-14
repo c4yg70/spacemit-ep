@@ -70,26 +70,18 @@ class SpineViewDispatch final : public ComputeDispatch {
             if (initialized_ && allow_zero != allow_zero_) {
                 SPINE_THROW_INVALID_ARGUMENT("Default Reshape redispatch changes allowzero");
             }
-            allow_zero_      = allow_zero;
-            const auto shape = item.GetShapeDerivedInput(1);
-            if (initialized_ && shape.has_value() != shape_derived_) {
-                SPINE_THROW_INVALID_ARGUMENT("Default Reshape redispatch changes its shape source");
-            }
-            shape_derived_ = shape.has_value();
-            if (shape) {
-                SPINE_EXPECT(item.HasInput(1) && !item.HasAttribute("shape") && inputs.size() == 2 &&
-                                 inputs[1].dtype == core::dtype::kInt64 &&
-                                 inputs[1].shape == core::SpineDims{ static_cast<int64_t>(shape->size()) },
-                             "Default shape-derived Reshape requires its Shape64 integer vector");
-                // Shape64 has not executed yet. Its source's current inferred
-                // type provides geometry without reading a stale runtime buffer.
-                expected = *shape;
-                for (size_t i = 0; i < expected.size(); ++i) {
-                    if (!allow_zero_ && expected[i] == 0) {
-                        SPINE_EXPECT(i < inputs[0].shape.size(), "Default Reshape zero axis exceeds input rank");
-                        expected[i] = inputs[0].shape[i];
-                    }
-                }
+            allow_zero_        = allow_zero;
+            const bool dynamic = item.HasInput(1) && !item.IsConstantInput(1);
+            SPINE_EXPECT(!initialized_ || dynamic == shape_derived_, "Default Reshape changed its shape source");
+            shape_derived_ = dynamic;
+            if (dynamic) {
+                SPINE_EXPECT(!item.HasAttribute("shape") && inputs.size() == 2 &&
+                                 (inputs[1].dtype == core::dtype::kInt64 || inputs[1].dtype == core::dtype::kInt32) &&
+                                 inputs[1].shape == core::SpineDims{ static_cast<int64_t>(output.shape.size()) },
+                             "Default shape-derived Reshape requires its integer shape vector");
+                // Bound inference validated this frame's target before layout
+                // planning. Reinterpreting final zero extents would copy axes twice.
+                expected = output.shape;
             } else {
                 ReadArgument(item, inputs, "shape", true);
                 expected = ReshapeShape(inputs[0].shape);

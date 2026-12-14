@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include <cstring>
 #include <memory>
 #include <string>
@@ -66,7 +67,7 @@ struct BatchMergeIrFixture {
         for (int64_t i = 0; i < count; ++i) {
             vals[static_cast<size_t>(i)] = seed_val + static_cast<float>(i % 7) * 0.01f;
         }
-        return imported.quantization_context.RegisterF32(imported.program->block(), &imported.initializers, dims, vals);
+        return imported.tensor_data.RegisterF32(imported.program->block(), dims, vals);
     }
 
     pir::Operation * Append(const std::string &             name,
@@ -91,19 +92,19 @@ struct BatchMergeIrFixture {
     }
 
     void RunBatchMerge(pir::SharedWeightBatchMergeOptions opts = {}) {
-        pir::PassManager pm(ctx);
-        auto             pass = pir::CreateSharedWeightBatchMergePass(opts);
-        pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<pir::Value>>(pir::kQuantizationInitializersAttr, &imported.initializers);
+        pir::PassManager       pm(ctx);
+        auto                   pass = pir::CreateSharedWeightBatchMergePass(opts);
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
     }
 
     void RunConcatSlice() {
-        pir::PassManager pm(ctx);
-        auto             pass = pir::CreateConcatSliceEliminationPass();
-        pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+        pir::PassManager       pm(ctx);
+        auto                   pass = pir::CreateConcatSliceEliminationPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
     }

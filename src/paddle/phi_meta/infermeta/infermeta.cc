@@ -172,7 +172,7 @@ void ConvInferMeta(const MetaTensor & x, const MetaTensor & w,
                    const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
                    const std::vector<int64_t> & dilations, int groups,
                    const std::string & data_format, MetaTensor * out,
-                   const std::string & padding_algorithm) {
+                   const std::string & padding_algorithm, std::vector<int64_t> * resolved_pads) {
     auto in = ToVec(x.dims());
     auto wt = ToVec(w.dims());
     if (in.size() < 3 || in.size() > 5 || wt.size() != in.size() || groups <= 0)
@@ -183,23 +183,35 @@ void ConvInferMeta(const MetaTensor & x, const MetaTensor & w,
         (!dilations.empty() && dilations.size() != spatial) ||
         (!paddings.empty() && paddings.size() != spatial && paddings.size() != 2 * spatial))
         throw std::invalid_argument("ConvInferMeta geometry attribute rank mismatch");
-    std::vector<int64_t> dims(in.size());
-    dims[0] = in[0];
+    const bool same = ::cinn::common::SamePadding(padding_algorithm);
+    std::vector<int64_t> pads(2 * spatial, 0);
+    bool concrete = true;
+    auto dims = in;
     dims[last ? in.size() - 1 : 1] = wt[0];
     for (size_t i = 0; i < spatial; ++i) {
         const size_t axis = last ? i + 1 : i + 2;
         const int64_t stride = strides.empty() ? 1 : strides[i];
         const int64_t dilation = dilations.empty() ? 1 : dilations[i];
-        if (stride <= 0 || dilation <= 0) throw std::invalid_argument("ConvInferMeta nonpositive stride/dilation");
-        if (in[axis] < 0 || wt[i + 2] < 0) { dims[axis] = -1; continue; }
-        int64_t pad = paddings.empty() ? 0 : paddings[i] + paddings[paddings.size() == spatial ? i : i + spatial];
-        if (padding_algorithm == "SAME_UPPER" || padding_algorithm == "SAME_LOWER" || padding_algorithm == "SAME")
-            dims[axis] = (in[axis] + stride - 1) / stride;
-        else {
-            if (padding_algorithm == "VALID") pad = 0;
+        if (stride <= 0 || dilation <= 0 || wt[i + 2] == 0)
+            throw std::invalid_argument("ConvInferMeta requires positive window dimensions");
+        if (in[axis] < 0 || wt[i + 2] < 0) {
+            dims[axis] = -1;
+            concrete = false;
+        } else if (same) {
+            ::cinn::common::ResolveSamePadding(in[axis], wt[i + 2], stride, dilation, padding_algorithm == "SAME_LOWER",
+                                              dims[axis], pads[i], pads[i + spatial]);
+        } else {
+            int64_t pad = 0;
+            if (padding_algorithm != "VALID" && !paddings.empty() &&
+                __builtin_add_overflow(paddings[i], paddings[paddings.size() == spatial ? i : i + spatial], &pad))
+                throw std::overflow_error("Conv padding overflow");
+            const auto limit = std::numeric_limits<int64_t>::max();
+            if (pad < 0 || in[axis] > limit - pad || wt[i + 2] - 1 > (limit - 1) / dilation)
+                throw std::overflow_error("Conv window geometry overflow");
             dims[axis] = OutputSize(in[axis], wt[i + 2], stride, pad, dilation);
         }
     }
+    if (resolved_pads && (padding_algorithm == "VALID" || (same && concrete))) *resolved_pads = std::move(pads);
     SetOut(out, dims, x.dtype());
 }
 

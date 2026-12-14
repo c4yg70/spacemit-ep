@@ -2,41 +2,11 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_physical_row_reduction.h"
+#include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
-#include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
 
 namespace spacemit::operator_impl {
-namespace sk        = mlir::speir::spekernel;
-namespace ext       = mlir::speir::spekernel_ext;
-namespace artifacts = cinn::backends;
-
 namespace {
-using QuantReduce =
-    decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>);
-
-template <typename T, bool average> sk::spe_reduce_max_cn_function_def SelectReduction(uint64_t arch, int dtype) {
-    const auto ns = average ? artifacts::SelectSpeReduceAvgCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                              artifacts::SelectSpeReduceMaxCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
-#ifdef __riscv_v
-    if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-        if constexpr (average) {
-            return ext::rvv::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-        } else {
-            return ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
-        }
-    }
-#endif
-    if (ns.arch != artifacts::SpeKernelArch::kScalar) {
-        SPINE_THROW_INVALID_ARGUMENT("global pool reduction artifact unavailable");
-    }
-    if constexpr (average) {
-        return ext::scalar::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-    } else {
-        return ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
-    }
-}
-
 bool IsAverage(const OperatorItem & item) {
     if (item.OpType() == "pd_op.poolnd_global_avg") {
         return true;
@@ -47,7 +17,7 @@ bool IsAverage(const OperatorItem & item) {
     SPINE_THROW_INVALID_ARGUMENT("invalid global pool operation");
 }
 
-// A global pool reduces the spatial product using the existing NC reduction
+// A global pool reduces the spatial product using the NC reduction
 // ABI for affine physical rows, with a bounded accumulator for row gaps.
 class SpineGlobalPoolDispatch final : public ComputeDispatch {
   public:
@@ -89,31 +59,11 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
                 SPINE_THROW_INVALID_ARGUMENT("invalid global pool quantization encoding");
             }
         }
-        if (dtype_ == core::dtype::kFloat32) {
-            const auto d = static_cast<int>(artifacts::SpeKernelDType::kFloat32);
-            reduction_   = average_ ? SelectReduction<float, true>(options.arch, d) :
-                                      SelectReduction<float, false>(options.arch, d);
-        } else if (dtype_ == core::dtype::kFloat16) {
-            const auto d = static_cast<int>(artifacts::SpeKernelDType::kFloat16);
-            reduction_   = average_ ? SelectReduction<_spe_fp16_, true>(options.arch, d) :
-                                      SelectReduction<_spe_fp16_, false>(options.arch, d);
-        } else if (!average_) {
-            reduction_ =
-                SelectReduction<int8_t, false>(options.arch, static_cast<int>(artifacts::SpeKernelDType::kInt8));
+        const auto op = average_ ? detail::ReduceOp::ReduceMean : detail::ReduceOp::ReduceMax;
+        if (average_ && dtype_ == core::dtype::kInt8) {
+            quantized_ = detail::SelectQuantizedReduce(options.arch, dtype_, op, detail::ReduceLayout::kNC);
         } else {
-            const auto d = static_cast<int>(artifacts::SpeKernelDType::kInt8);
-            const auto ns =
-                artifacts::SelectSpeReduceAvgQuantizeNcNs(options.arch, d, d, EPILOGUE_TYPE_MINMAXCLIP_REQUANT);
-#ifdef __riscv_v
-            if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                quantized_ = ext::rvv::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>;
-            } else
-#endif
-                if (ns.arch == artifacts::SpeKernelArch::kScalar) {
-                quantized_ = ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>;
-            } else {
-                SPINE_THROW_INVALID_ARGUMENT("quantized global pool artifact unavailable");
-            }
+            reduction_ = detail::SelectReduce(options.arch, dtype_, op, detail::ReduceLayout::kNC);
         }
         physical_.Initialize(dtype_, options.arch);
         ReDispatch(item, inputs, output, options);
@@ -208,12 +158,11 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
             }
             // Reduction strides are bytes, unlike the window row-table ABI.
             if (quantized_) {
-                quantized_(reinterpret_cast<int8_t *>(input), 0, { input_layout_.RowStride(), 1 },
-                           reinterpret_cast<int8_t *>(output), 0, { 1, 1 }, spatial_, count, channel, input_scale_,
-                           input_zp_, output_scale_, output_zp_, nullptr);
+                quantized_(input, 0, { input_layout_.RowStride(), 1 }, output, 0, { 1, 1 }, count, spatial_,
+                           input_scale_, input_zp_, output_scale_, output_zp_);
             } else {
-                reduction_(input, 0, { input_layout_.RowStride(), bytes_ }, output, 0, { bytes_, bytes_ }, spatial_,
-                           count, channel, nullptr);
+                reduction_(input, 0, { input_layout_.RowStride(), bytes_ }, output, 0, { bytes_, bytes_ }, count,
+                           spatial_);
             }
         }
     }
@@ -228,8 +177,8 @@ class SpineGlobalPoolDispatch final : public ComputeDispatch {
     const std::string                  op_type_;
     NativeKernelOptions                options_;
     const std::vector<SpineTensorInfo> specs_;
-    sk::spe_reduce_max_nc_function_def reduction_{};
-    QuantReduce                        quantized_{};
+    detail::ReduceFunction             reduction_{};
+    detail::QuantizedReduceFunction    quantized_{};
     float                              input_scale_{}, output_scale_{};
     int32_t                            input_zp_{}, output_zp_{};
     size_t                             input_bytes_{}, output_bytes_{};

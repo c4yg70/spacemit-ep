@@ -73,6 +73,7 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
             if (!tensor || (skip_initializers && graph.IsInitializer(tensor->Name()))) {
                 continue;
             }
+            SPINE_EXPECT(tensor->HasKnownRank(), "EPC export: {} '{}' has unknown rank", role, tensor->Name());
             const auto shape = tensor->Dim();
             SPINE_EXPECT(!shape.empty(), "EPC export: {} '{}' is a rank-0 scalar", role, tensor->Name());
             for (const auto dim : shape) {

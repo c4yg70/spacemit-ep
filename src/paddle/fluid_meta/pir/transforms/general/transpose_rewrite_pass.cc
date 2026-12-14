@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/transpose_rewrite_pass.h"
 
 #include <algorithm>
@@ -247,7 +248,7 @@ TransposeRewritePass::TransposeRewritePass() : Pass("transpose_rewrite_pass", 1)
 
 void TransposeRewritePass::Run(Operation * op) {
     auto & block = op->dyn_cast<ModuleOp>().block();
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    auto * outputs = ::pir::GraphOutputs(*this);
     Builder builder(op->ir_context());
     for (auto it = block.begin(); it != block.end();) {
         auto * candidate = &*it++;

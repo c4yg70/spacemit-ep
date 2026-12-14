@@ -127,7 +127,44 @@ std::shared_ptr<const ONNX_NAMESPACE::TensorProto> NormalizeInitializerData(
     return normalized;
 }
 
-int ConvertToOnnxDataType(DLDataType data_type) {
+// Unsupported declarations can belong to nodes that stay on ORT. Decode
+// without throwing while building the source graph, before partitioning.
+DLDataType DeclaredDType(int data_type) {
+    switch (data_type) {
+        case ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED:
+            return core::dtype::kUndefined;
+        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
+            return core::dtype::kFloat16;
+        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
+            return core::dtype::kFloat32;
+        case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
+            return core::dtype::kFloat64;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT64:
+            return core::dtype::kInt64;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
+            return core::dtype::kUInt64;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT32:
+            return core::dtype::kInt32;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
+            return core::dtype::kUInt32;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT16:
+            return core::dtype::kInt16;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
+            return core::dtype::kUInt16;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT8:
+            return core::dtype::kInt8;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
+            return core::dtype::kUInt8;
+        case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
+            return core::dtype::kBool;
+        default:
+            return core::dtype::kUndefined;
+    }
+}
+
+}  // namespace
+
+int SpineTensor::ConvertToOnnxDataType(DLDataType data_type) {
     switch (core::DTypeKey(data_type)) {
         case core::DTypeKey(core::dtype::kFloat16):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
@@ -151,11 +188,14 @@ int ConvertToOnnxDataType(DLDataType data_type) {
             return ONNX_NAMESPACE::TensorProto_DataType_INT8;
         case core::DTypeKey(core::dtype::kUInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
+        case core::DTypeKey(core::dtype::kBool):
+            return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
         default:
             return ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
     }
 }
 
+namespace {
 void FillTypeFromTensor(const SpineTensor & tensor, ONNX_NAMESPACE::TypeProto * type_proto) {
     auto * tensor_type = type_proto->mutable_tensor_type();
     auto   data_type   = core::dtype::kUndefined;
@@ -164,8 +204,12 @@ void FillTypeFromTensor(const SpineTensor & tensor, ONNX_NAMESPACE::TypeProto * 
     } catch (...) {
         data_type = core::dtype::kUndefined;
     }
-    tensor_type->set_elem_type(ConvertToOnnxDataType(data_type));
+    tensor_type->set_elem_type(SpineTensor::ConvertToOnnxDataType(data_type));
 
+    if (!tensor.HasKnownRank()) {
+        tensor_type->clear_shape();
+        return;
+    }
     auto * shape_proto = tensor_type->mutable_shape();
     shape_proto->clear_dim();
     const auto * declared_shape = tensor.GetShape();
@@ -198,6 +242,7 @@ void FillValueInfoFromTensor(const SpineTensor * tensor, ONNX_NAMESPACE::ValueIn
 SpineTensor SpineNode::empty_tensor_ = SpineTensor("");
 
 void SpineTensor::SetDeclaredType(ONNX_NAMESPACE::TypeProto type) {
+    declared_dtype_ = DeclaredDType(type.tensor_type().elem_type());
     arg_type_proto_ = std::make_unique<ONNX_NAMESPACE::TypeProto>(std::move(type));
 }
 
@@ -208,6 +253,7 @@ const std::string & SpineTensor::Name() const {
 }
 
 void SpineTensor::CopyDeclaredTypeFrom(const SpineTensor & source) {
+    declared_dtype_ = source.declared_dtype_;
     arg_type_proto_ =
         source.arg_type_proto_ ? std::make_unique<ONNX_NAMESPACE::TypeProto>(*source.arg_type_proto_) : nullptr;
 }
@@ -218,101 +264,59 @@ const ONNX_NAMESPACE::TensorShapeProto * SpineTensor::GetShape() const {
     }
 
     const auto & tensor_type = arg_type_proto_->tensor_type();
-    if (tensor_type.elem_type() != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED && tensor_type.has_shape()) {
-        return &tensor_type.shape();
-    }
-    return nullptr;
+    return tensor_type.has_shape() ? &tensor_type.shape() : nullptr;
+}
+
+bool SpineTensor::HasKnownRank() const {
+    return runtime_info_.dtype != core::dtype::kUndefined || explicit_shape_.has_value() || GetShape() != nullptr;
 }
 
 SpineDims SpineTensor::Dim() const {
     if (runtime_info_.dtype != core::dtype::kUndefined) {
         return runtime_info_.shape;
     }
-
-    if (!declared_info_.shape.empty() || !arg_type_proto_) {
-        return declared_info_.shape;
+    if (explicit_shape_) {
+        return *explicit_shape_;
     }
-
-    const auto onnx_type = arg_type_proto_->tensor_type().elem_type();
-    if (onnx_type == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED) {
-        return declared_info_.shape;
-    }
-    const auto * shape_proto = GetShape();
-    if (!shape_proto) {
-        return {};
-    }
-    SpineDims    shape;
-    const auto & dims = shape_proto->dim();
-    for (const auto & dim : dims) {
-        bool has_dim_value = dim.value_case() == dim.kDimValue;
-        if (!has_dim_value) {
-            shape.push_back(::spacemit::core::kSpineDynamicDim);
-        } else {
-            shape.push_back(dim.dim_value());
+    SpineDims shape;
+    if (const auto * declared = GetShape()) {
+        shape.reserve(declared->dim_size());
+        for (const auto & dim : declared->dim()) {
+            shape.push_back(dim.has_dim_value() ? dim.dim_value() : core::kSpineDynamicDim);
         }
-    }
-    // Internal storage represents an imported scalar as one element.
-    if (shape.empty()) {
-        shape.push_back(1);
     }
     return shape;
 }
 
 DLDataType SpineTensor::ConvertToDType(int data_type) {
-    switch (data_type) {
-        case ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED:
-            return core::dtype::kUndefined;
-        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
-            return core::dtype::kFloat16;
-        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
-            return core::dtype::kFloat32;
-        case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
-            return core::dtype::kFloat64;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT64:
-            return core::dtype::kInt64;
-        case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
-            return core::dtype::kUInt64;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT32:
-            return core::dtype::kInt32;
-        case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
-            return core::dtype::kUInt32;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT16:
-            return core::dtype::kInt16;
-        case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
-            return core::dtype::kUInt16;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT8:
-            return core::dtype::kInt8;
-        case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
-            return core::dtype::kUInt8;
-        case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
-            return core::dtype::kUInt8;
-        default:
-            SPINE_THROW_EX("Unsupported data type: {}", data_type);
-    }
+    const auto type = DeclaredDType(data_type);
+    SPINE_EXPECT(type != core::dtype::kUndefined || data_type == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED,
+                 "Unsupported data type: {}", data_type);
+    return type;
 }
 
 DLDataType SpineTensor::Type() const {
     if (runtime_info_.dtype != core::dtype::kUndefined) {
         return runtime_info_.dtype;
-    } else if (declared_info_.dtype != core::dtype::kUndefined) {
-        return declared_info_.dtype;
-    } else if (arg_type_proto_ == nullptr) {
-        SPINE_THROW_EX("Invoke SpineTensor's arg_type_proto_ not initialized yet.{}", this->Name());
     }
-    auto data_type = arg_type_proto_->tensor_type().elem_type();
-    return SpineTensor::ConvertToDType(data_type);
+    // Older builders supplied a byte carrier alongside the ONNX BOOL declaration.
+    if (explicit_dtype_ != core::dtype::kUndefined &&
+        !(explicit_dtype_ == core::dtype::kUInt8 && declared_dtype_ == core::dtype::kBool)) {
+        return explicit_dtype_;
+    }
+    SPINE_EXPECT(arg_type_proto_, "Missing tensor type for {}", Name());
+    SPINE_EXPECT(declared_dtype_ != core::dtype::kUndefined ||
+                     arg_type_proto_->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED,
+                 "Unsupported data type: {}", arg_type_proto_->tensor_type().elem_type());
+    return declared_dtype_;
 }
 
-bool SpineTensor::IsDynamic() {
-    if (Dim().size() == 0) {
+bool SpineTensor::IsDynamic() const {
+    if (!HasKnownRank()) {
         return true;
     }
-    for (auto dim : Dim()) {
-        if (dim == ::spacemit::core::kSpineDynamicDim) {
-            return true;
-        }
-    }
-    return false;
+    const auto dims = Dim();
+    return std::any_of(dims.begin(), dims.end(), [](int64_t dim) { return dim < 0; });
 }
 
 bool SpineTensor::IsConstant() const {
@@ -561,10 +565,11 @@ SpineGraph::SpineGraph(const SpineGraph & other) :
             continue;
         }
 
-        auto cloned_tensor            = std::make_unique<SpineTensor>();
-        cloned_tensor->declared_info_ = tensor->declared_info_;
-        cloned_tensor->runtime_info_  = tensor->runtime_info_;
-        cloned_tensor->tensor_name_   = tensor->tensor_name_;
+        auto cloned_tensor             = std::make_unique<SpineTensor>();
+        cloned_tensor->explicit_shape_ = tensor->explicit_shape_;
+        cloned_tensor->explicit_dtype_ = tensor->explicit_dtype_;
+        cloned_tensor->runtime_info_   = tensor->runtime_info_;
+        cloned_tensor->tensor_name_    = tensor->tensor_name_;
         cloned_tensor->CopyDeclaredTypeFrom(*tensor);
         cloned_tensor->isConstant_    = tensor->isConstant_;
         cloned_tensor->isGraphOutput_ = tensor->isGraphOutput_;

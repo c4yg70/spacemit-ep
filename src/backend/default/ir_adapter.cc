@@ -2,132 +2,65 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/ir_adapter.h"
 #include "framework/spine_graph.h"
-#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
-#include "paddle/pir/include/core/builtin_attribute.h"
-#include "paddle/pir/include/core/builtin_type.h"
-#include "paddle/pir/include/core/operation.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 
 namespace spacemit::operator_impl {
 namespace {
-using framework::SpineNode;
-
-const SpineNode & Node(void * h) {
-    return *static_cast<SpineNode *>(h);
-}
-
-const pir::Operation & Op(void * h) {
-    return *static_cast<pir::Operation *>(h);
-}
-
 [[noreturn]] void WrongType(const std::string & name) {
     SPINE_THROW_INVALID_ARGUMENT("Default attribute type mismatch: {}", name);
 }
 }  // namespace
 
-IRAdapter::IRAdapter(void * h, IRHandleType t) : handle_(h), type_(t) {
-    if (!h || (t != IRHandleType::kSpineNode && t != IRHandleType::kPirOperation)) {
-        SPINE_THROW_INVALID_ARGUMENT("invalid Default IR handle");
-    }
-}
-
-std::optional<core::SpineDims> IRAdapter::ShapeDerivedInput(size_t index) const {
-    if (type_ != IRHandleType::kPirOperation || index >= Op(handle_).num_operands()) {
-        return std::nullopt;
-    }
-    const auto value    = Op(handle_).operand_source(index);
-    auto *     producer = value ? value.defining_op() : nullptr;
-    if (!producer || producer->name() != "pd_op.shape64" || producer->num_operands() != 1) {
-        return std::nullopt;
-    }
-    const auto type = producer->operand_source(0).type().dyn_cast<pir::DenseTensorType>();
-    SPINE_EXPECT(type, "Default Shape64 requires a tensor source");
-    return ::common::vectorize(type.dims());
-}
-
-bool IRAdapter::HasExact(const std::string & k) const {
-    return type_ == IRHandleType::kSpineNode ? Node(handle_).Attributes().count(k) != 0 :
-                                               Op(handle_).attributes().count(k) != 0;
-}
-
-bool IRAdapter::Has(const std::string & k) const {
-    return HasExact(k);
+bool IRAdapter::Has(const std::string & name) const {
+    return op_.HasAttribute(name);
 }
 
 int64_t IRAdapter::Int(const std::string & name, int64_t fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & a = Node(handle_).Attributes().at(k);
-        if (!a.has_i()) {
-            WrongType(name);
-        }
-        return a.i();
-    }
-    auto a = Op(handle_).attributes().at(k);
-    if (auto v = a.dyn_cast<pir::Int64Attribute>()) {
-        return v.data();
-    }
-    if (auto v = a.dyn_cast<pir::Int32Attribute>()) {
-        return v.data();
+    if (const auto value = pir::ReadIntegerAttr(op_.attribute(name))) {
+        return *value;
     }
     WrongType(name);
 }
 
 float IRAdapter::Float(const std::string & name, float fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & a = Node(handle_).Attributes().at(k);
-        if (!a.has_f()) {
-            WrongType(name);
-        }
-        return a.f();
+    const auto attr = op_.attribute(name);
+    if (auto value = attr.dyn_cast<pir::FloatAttribute>()) {
+        return value.data();
     }
-    if (auto a = Op(handle_).attributes().at(k).dyn_cast<pir::FloatAttribute>()) {
-        return a.data();
-    }
-    if (auto a = Op(handle_).attributes().at(k).dyn_cast<pir::DoubleAttribute>()) {
-        return static_cast<float>(a.data());
+    if (auto value = attr.dyn_cast<pir::DoubleAttribute>()) {
+        return static_cast<float>(value.data());
     }
     WrongType(name);
 }
 
 double IRAdapter::Double(const std::string & name, double fallback) const {
-    const auto key = name;
-    if (!HasExact(key)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & attribute = Node(handle_).Attributes().at(key);
-        if (!attribute.has_f()) {
-            WrongType(name);
-        }
-        return attribute.f();
+    const auto attr = op_.attribute(name);
+    if (auto value = attr.dyn_cast<pir::DoubleAttribute>()) {
+        return value.data();
     }
-    if (auto attribute = Op(handle_).attributes().at(key).dyn_cast<pir::DoubleAttribute>()) {
-        return attribute.data();
-    }
-    if (auto attribute = Op(handle_).attributes().at(key).dyn_cast<pir::FloatAttribute>()) {
-        return attribute.data();
+    if (auto value = attr.dyn_cast<pir::FloatAttribute>()) {
+        return value.data();
     }
     WrongType(name);
 }
 
 bool IRAdapter::Bool(const std::string & name, bool fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kPirOperation) {
-        if (auto a = Op(handle_).attributes().at(k).dyn_cast<pir::BoolAttribute>()) {
-            return a.data();
-        }
+    if (auto value = op_.attribute<pir::BoolAttribute>(name)) {
+        return value.data();
     }
-    auto v = Int(name, fallback);
+    const auto v = Int(name, fallback);
     if (v != 0 && v != 1) {
         WrongType(name);
     }
@@ -135,78 +68,41 @@ bool IRAdapter::Bool(const std::string & name, bool fallback) const {
 }
 
 std::string IRAdapter::String(const std::string & name, const std::string & fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & a = Node(handle_).Attributes().at(k);
-        if (!a.has_s()) {
-            WrongType(name);
-        }
-        return a.s();
-    }
-    if (auto a = Op(handle_).attributes().at(k).dyn_cast<pir::StrAttribute>()) {
-        return a.AsString();
+    const auto attr = op_.attribute(name);
+    if (auto value = attr.dyn_cast<pir::StrAttribute>()) {
+        return value.AsString();
     }
     if (name == "approximate") {
-        if (auto a = Op(handle_).attributes().at(k).dyn_cast<pir::BoolAttribute>()) {
-            return a.data() ? "tanh" : "none";
+        if (auto value = attr.dyn_cast<pir::BoolAttribute>()) {
+            return value.data() ? "tanh" : "none";
         }
     }
     WrongType(name);
 }
 
 std::vector<int64_t> IRAdapter::Ints(const std::string & name, const std::vector<int64_t> & fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & a = Node(handle_).Attributes().at(k);
-        if (a.type() != ONNX_NAMESPACE::AttributeProto_AttributeType_INTS) {
-            WrongType(name);
-        }
-        return { a.ints().begin(), a.ints().end() };
+    if (auto values = pir::ReadIntegerArrayAttr(op_.attribute(name))) {
+        return std::move(*values);
     }
-    auto a = Op(handle_).attributes().at(k);
-    if (auto ints = a.dyn_cast<paddle::dialect::IntArrayAttribute>()) {
-        return ints.data().GetData();
-    }
-    auto array = a.dyn_cast<pir::ArrayAttribute>();
-    if (!array) {
-        WrongType(name);
-    }
-    std::vector<int64_t> result;
-    for (auto e : array.AsVector()) {
-        if (auto v = e.dyn_cast<pir::Int64Attribute>()) {
-            result.push_back(v.data());
-        } else if (auto v = e.dyn_cast<pir::Int32Attribute>()) {
-            result.push_back(v.data());
-        } else {
-            WrongType(name);
-        }
-    }
-    return result;
+    WrongType(name);
 }
 
 std::vector<float> IRAdapter::Floats(const std::string & name, const std::vector<float> & fallback) const {
-    const auto k = name;
-    if (!HasExact(k)) {
+    if (!Has(name)) {
         return fallback;
     }
-    if (type_ == IRHandleType::kSpineNode) {
-        const auto & a = Node(handle_).Attributes().at(k);
-        if (a.type() != ONNX_NAMESPACE::AttributeProto_AttributeType_FLOATS) {
-            WrongType(name);
-        }
-        return { a.floats().begin(), a.floats().end() };
-    }
-    auto array = Op(handle_).attributes().at(k).dyn_cast<pir::ArrayAttribute>();
+    auto array = op_.attribute<pir::ArrayAttribute>(name);
     if (!array) {
         WrongType(name);
     }
     std::vector<float> result;
+    result.reserve(array.size());
     for (auto e : array.AsVector()) {
         if (auto v = e.dyn_cast<pir::FloatAttribute>()) {
             result.push_back(v.data());
@@ -218,18 +114,21 @@ std::vector<float> IRAdapter::Floats(const std::string & name, const std::vector
 }
 
 std::string IRAdapter::Name() const {
-    return type_ == IRHandleType::kSpineNode ? Node(handle_).Name() : String("source_name", Op(handle_).name());
+    const auto * source = pir::SourceOf(op_);
+    return source ? source->Name() : op_.name();
 }
 
 std::string IRAdapter::Domain() const {
-    return type_ == IRHandleType::kSpineNode ? Node(handle_).OpDomain() : String("source_domain", "");
+    const auto * source = pir::SourceOf(op_);
+    return source ? source->OpDomain() : "";
 }
 
 int64_t IRAdapter::Version() const {
-    return type_ == IRHandleType::kSpineNode ? Node(handle_).SinceVersion() : Int("source_opset", 0);
+    const auto * source = pir::SourceOf(op_);
+    return source ? source->SinceVersion() : 0;
 }
 
 std::string IRAdapter::OpType() const {
-    return type_ == IRHandleType::kSpineNode ? Node(handle_).OpType() : Op(handle_).name();
+    return op_.name();
 }
 }  // namespace spacemit::operator_impl

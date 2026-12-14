@@ -5,6 +5,7 @@
 
 #include "frontend/onnxruntime/ort_graph_importer.h"
 #include "frontend/onnxruntime/spacemit_ep.h"
+#include "spine_graph_test_builder.h"
 
 namespace onnxruntime::spacemit {
 namespace {
@@ -381,17 +382,138 @@ TEST_F(OrtGraphImportTest, UnknownRankIsNotScalarAndMetadataIsOwned) {
     api.TensorTypeAndShape_HasShape = [](const OrtTensorTypeAndShapeInfo *) noexcept {
         return false;
     };
-    auto unknown = Import();
-    EXPECT_EQ(unknown.graph->GetSpineTensor("x")->GetShape(), nullptr);
+    auto   unknown = Import();
+    auto * x       = unknown.graph->GetSpineTensor("x");
+    ASSERT_NE(x, nullptr);
+    EXPECT_EQ(x->GetShape(), nullptr);
+    EXPECT_FALSE(x->HasKnownRank());
+    EXPECT_TRUE(x->IsDynamic());
+    ONNX_NAMESPACE::GraphProto dumped;
+    unknown.graph->ToProto(dumped);
+    EXPECT_FALSE(dumped.input(0).type().tensor_type().has_shape());
+    x->SetRuntimeMeta({}, ::spacemit::core::dtype::kFloat32);
+    EXPECT_TRUE(x->HasKnownRank());
+    EXPECT_FALSE(x->IsDynamic());
+    x->ClearRuntimeMeta();
+    EXPECT_FALSE(x->HasKnownRank());
     api.TensorTypeAndShape_HasShape = Api().TensorTypeAndShape_HasShape;
     auto scalar                     = Import();
     values.clear();
     ASSERT_NE(scalar.graph->GetSpineTensor("x")->GetShape(), nullptr);
     EXPECT_EQ(scalar.graph->GetSpineTensor("x")->GetShape()->dim_size(), 0);
     EXPECT_EQ(scalar.graph->GetSpineTensor("x")->Name(), "x");
+    EXPECT_TRUE(scalar.graph->GetSpineTensor("x")->HasKnownRank());
+    EXPECT_TRUE(scalar.graph->GetSpineTensor("x")->Dim().empty());
+    EXPECT_FALSE(scalar.graph->GetSpineTensor("x")->IsDynamic());
+    EXPECT_TRUE(scalar.graph->GetSpineTensor("dims")->HasKnownRank());
+    EXPECT_TRUE(scalar.graph->GetSpineTensor("dims")->IsDynamic());
     const auto & dims = *scalar.graph->GetSpineTensor("dims")->GetShape();
     EXPECT_EQ(dims.dim(0).dim_value(), 0);
     EXPECT_EQ(dims.dim(1).dim_param(), "batch");
+}
+
+TEST_F(OrtGraphImportTest, KeepsLogicalBoolScalarAndByteVectorDistinct) {
+    namespace dtype = ::spacemit::core::dtype;
+    using ::spacemit::framework::SpineTensorInfo;
+    graph.inputs                               = { Value("flag", {}, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL),
+                                                   Value("byte", { 1 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8),
+                                                   Value("empty", { 0 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), Value("zero_axis", { 2, 0, 3 }) };
+    auto                              imported = Import();
+    ::spacemit::framework::SpineGraph copy(*imported.graph);
+    ONNX_NAMESPACE::ModelProto        model;
+    copy.ToProto(*model.mutable_graph());
+    auto roundtrip = SpineGraphTestBuilder(model).Build();
+    for (auto * current : { imported.graph.get(), &copy, roundtrip.get() }) {
+        EXPECT_FALSE(current->IsDynamic());
+        const auto * flag = current->GetSpineTensor("flag");
+        const auto * byte = current->GetSpineTensor("byte");
+        ASSERT_NE(flag, nullptr);
+        ASSERT_NE(byte, nullptr);
+        EXPECT_EQ(flag->Type(), dtype::kBool);
+        EXPECT_TRUE(flag->HasKnownRank());
+        EXPECT_TRUE(flag->Dim().empty());
+        EXPECT_FALSE(flag->IsDynamic());
+        EXPECT_EQ(SpineTensorInfo(flag->Type(), flag->Dim()).ElementCount(), 1);
+        EXPECT_EQ(byte->Type(), dtype::kUInt8);
+        EXPECT_EQ(byte->Dim(), (SpineDims{ 1 }));
+        EXPECT_EQ(current->GetSpineTensor("empty")->Dim(), (SpineDims{ 0 }));
+        EXPECT_EQ(current->GetSpineTensor("zero_axis")->Dim(), (SpineDims{ 2, 0, 3 }));
+        for (const auto * name : { "empty", "zero_axis" }) {
+            const auto * tensor = current->GetSpineTensor(name);
+            EXPECT_EQ(SpineTensorInfo(tensor->Type(), tensor->Dim()).ElementCount(), 0);
+        }
+    }
+}
+
+TEST_F(OrtGraphImportTest, ComputeAllocatesRankZeroBoolOutput) {
+    auto * input  = Value("input", {}, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+    auto * result = Value("result", {}, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+    graph.inputs  = { input };
+    graph.outputs = { result };
+    auto * node   = Node(0, graph.inputs, graph.outputs);
+    node->op      = "Not";
+    node->name    = "scalar_not";
+
+    // Use real OrtValues and let the EP provide the output rank to the allocator.
+    struct Context {
+        OrtAllocator * allocator{};
+        OrtValue *     input{};
+        OrtValue *     output{};
+
+        ~Context() {
+            Api().ReleaseValue(input);
+            Api().ReleaseValue(output);
+        }
+    } ctx;
+
+    CheckApi(Api().GetAllocatorWithDefaultOptions(&ctx.allocator));
+    CheckApi(Api().CreateTensorAsOrtValue(ctx.allocator, nullptr, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &ctx.input));
+    void * data = nullptr;
+    CheckApi(Api().GetTensorMutableData(ctx.input, &data));
+    *static_cast<bool *>(data)      = false;
+    api.KernelContext_GetInputCount = [](const OrtKernelContext *, size_t * count) noexcept -> OrtStatus * {
+        *count = 1;
+        return nullptr;
+    };
+    api.KernelContext_GetOutputCount = api.KernelContext_GetInputCount;
+    api.KernelContext_GetInput       = [](const OrtKernelContext * context, size_t,
+                                    const OrtValue **        value) noexcept -> OrtStatus * {
+        *value = reinterpret_cast<const Context *>(context)->input;
+        return nullptr;
+    };
+    api.KernelContext_GetOutput = [](OrtKernelContext * context, size_t, const int64_t * dims, size_t rank,
+                                     OrtValue ** value) noexcept -> OrtStatus * {
+        auto & frame  = *reinterpret_cast<Context *>(context);
+        auto * status = Api().CreateTensorAsOrtValue(frame.allocator, dims, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                                                     &frame.output);
+        *value        = frame.output;
+        return status;
+    };
+    const OrtGraph *              graphs[]{ reinterpret_cast<const OrtGraph *>(&graph) };
+    const OrtNode *               fused_nodes[]{ reinterpret_cast<const OrtNode *>(node) };
+    SpaceMITExecutionProviderInfo info({
+        { "SPACEMIT_EP_IMPL_BACKEND",     "default" },
+        { "SPACEMIT_EP_INTRA_THREAD_NUM", "1"       }
+    });
+    OrtEpApi                      ep_api{};
+    SpacemitEp                    provider(api, ep_api, info);
+    OrtNodeComputeInfo *          compute = nullptr;
+    CheckApi(provider.Compile(&provider, graphs, fused_nodes, 1, &compute, nullptr));
+    ASSERT_NE(compute, nullptr);
+    void * state = nullptr;
+    CheckApi(compute->CreateState(compute, nullptr, &state));
+    CheckApi(compute->Compute(compute, state, reinterpret_cast<OrtKernelContext *>(&ctx)));
+    compute->ReleaseState(compute, state);
+    provider.ReleaseNodeComputeInfos(&provider, &compute, 1);
+    ASSERT_NE(ctx.output, nullptr);
+    OrtTensorTypeAndShapeInfo * metadata = nullptr;
+    CheckApi(Api().GetTensorTypeAndShape(ctx.output, &metadata));
+    size_t rank = 1;
+    CheckApi(Api().GetDimensionsCount(metadata, &rank));
+    Api().ReleaseTensorTypeAndShapeInfo(metadata);
+    EXPECT_EQ(rank, 0U);
+    CheckApi(Api().GetTensorMutableData(ctx.output, &data));
+    EXPECT_TRUE(*static_cast<const bool *>(data));
 }
 
 TEST_F(OrtGraphImportTest, OuterWeightsAreOwnedButDefaultsStayMutable) {

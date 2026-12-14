@@ -22,7 +22,7 @@ namespace pir {
 /// `protected_values` are results referenced from outside the IR (graph
 /// inputs/initializers/outputs held by the caller): an op defining one is
 /// never erased, so the external handles cannot dangle.
-/// Pass attributes kGraphOutputsAttr/kGraphInputsAttr/kQuantizationInitializersAttr
+/// Pass attributes PirGraphContext
 /// are read at Run time when preceding passes can replace those bindings.
 /// Materializations used as inplace residual storage cannot merge in either
 /// direction, even if their pure expressions are identical.

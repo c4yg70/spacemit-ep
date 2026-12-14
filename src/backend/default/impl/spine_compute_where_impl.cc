@@ -42,10 +42,6 @@ WhereKernel SelectWhereKernel(uint64_t arch, int64_t element_bytes) {
     }
 }
 
-DLDataType ByteStorageType(DLDataType dtype) {
-    return dtype == core::dtype::kBool ? core::dtype::kUInt8 : dtype;
-}
-
 class WhereDispatch final : public ComputeDispatch {
   public:
     WhereDispatch(const SpineTensorInfo & output, const NativeKernelOptions & options) :
@@ -65,12 +61,9 @@ class WhereDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() == input_layouts_.size() && item.OutputCount() == 1,
                      "Where requires three inputs and one output");
         ValidateDataSlots(item, input_layouts_.size());
-        // Source validation checks the logical types. An internal Cast can
-        // produce kBool where an ORT boundary uses kUInt8 for the same BOOL.
-        const auto data_type = ByteStorageType(output.dtype);
-        SPINE_EXPECT(ByteStorageType(inputs[0].dtype) == core::dtype::kUInt8 &&
-                         ByteStorageType(inputs[1].dtype) == data_type && ByteStorageType(inputs[2].dtype) == data_type,
-                     "Where requires a byte mask and matching data storage types");
+        SPINE_EXPECT(
+            inputs[0].dtype == core::dtype::kBool && inputs[1].dtype == output.dtype && inputs[2].dtype == output.dtype,
+            "Where requires a BOOL mask and matching data types");
         const auto shape = phi::BroadcastDims(phi::BroadcastDims(inputs[0].shape, inputs[1].shape), inputs[2].shape);
         SPINE_EXPECT(output.shape == shape, "Where output shape must match the broadcast of all inputs");
 

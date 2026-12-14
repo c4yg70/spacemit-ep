@@ -131,8 +131,14 @@ required behavior needs a schema version change. IO array order is ABI order.
 Constant indices must cover `[0, constants.size())` exactly, with no duplicate or
 missing slot. Names are derived as `constant_<index>` and are not serialized.
 
-Boundary dtype uses the eight names `float16`, `float32`, `float64`, `int8`,
-`uint8`, `int16`, `int32`, and `int64`. Each corresponds to a scalar
+TileCompiler exports a logical BOOL port as `uint8`, preserving the existing
+ONNX CLI and bundle convention. The loader continues to recognize both
+`uint8` and `bool` descriptors. External scalar and unknown-rank ports fail
+export. Internal rank-zero constants remain valid in the constant arena.
+
+The runtime recognizes `float16`, `float32`, `float64`, `int8`, `uint8`,
+`int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64` and `bool`.
+Each corresponds to a scalar
 `DLDataType` with `lanes = 1`. Rank is derived from `shape` and must fit a
 positive `int32_t`. Every extent is positive. `strides` contains canonical
 row-major element strides, including singleton axes. `bytes` is the checked

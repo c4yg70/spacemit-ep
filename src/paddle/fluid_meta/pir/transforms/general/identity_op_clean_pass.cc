@@ -3,6 +3,7 @@
 //
 // Ported from upstream paddle/fluid/pir/transforms/general/identity_op_clean_pass.cc.
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/identity_op_clean_pass.h"
 
 #include <cmath>
@@ -84,7 +85,7 @@ bool IsIdentityPool(Operation * op) {
     return true;
 }
 
-bool FoldIdentityPool(Operation * op, std::vector<Value> * outputs, const QuantizationContext * constants) {
+bool FoldIdentityPool(Operation * op, std::vector<Value> * outputs, const TensorDataContext * constants) {
     if (!IsIdentityPool(op)) return false;
     size_t encoded = 0;
     for (uint32_t slot = 2; slot < op->num_operands(); ++slot) encoded += bool(op->operand_source(slot));
@@ -122,7 +123,7 @@ bool FoldIdentityPool(Operation * op, std::vector<Value> * outputs, const Quanti
 }
 
 bool TryRewrite(::pir::Operation * op, std::vector<::pir::Value> * outputs,
-                const QuantizationContext * constants) {
+                const TensorDataContext * constants) {
     const std::string & name = op->name();
 
     if (name == "pd_op.pool2d_avg" || name == "pd_op.pool2d_max") return FoldIdentityPool(op, outputs, constants);
@@ -159,8 +160,8 @@ IdentityOpCleanPass::IdentityOpCleanPass() : ::pir::Pass("identity_op_clean_pass
 void IdentityOpCleanPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
-    const auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
+    const auto * constants = ::pir::GraphTensors(*this);
 
     std::vector<::pir::Operation *> ops;
     for (auto & o : block) {

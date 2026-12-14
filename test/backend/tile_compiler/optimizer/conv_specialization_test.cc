@@ -23,7 +23,7 @@ TEST(OptimizerConvSpecialization, ReusedQuantizerScaleFloorParticipatesInDequant
     builder.AddOutput("y", shape, kFloat32);
     builder.AddNode("conv", "Conv", { "xr", "wr" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
     auto graph                                                          = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
         *graph, {
                     { "w",  Bytes<int8_t>({ 1 })  },
                     { "ws", Bytes<float>({ 2.f }) }
@@ -37,7 +37,7 @@ TEST(OptimizerConvSpecialization, ReusedQuantizerScaleFloorParticipatesInDequant
     }
     ASSERT_TRUE(live_scale);
     cinn::tile_compiler::FrontendPassOptions options;
-    options.qdq_fusion.default_consumer = true;
+    options.qdq.bindings = { pir::QdqBinding::RealConv };
     cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
     auto * scale_output = imported.outputs.front().defining_op();
     ASSERT_NE(scale_output, nullptr);
@@ -86,8 +86,22 @@ TEST(OptimizerConvSpecialization, DynamicConv2dUsesTheFramesScalarZeroPointForPa
         auto * algorithm = algorithms.front();
         EXPECT_EQ(pir::ValueDtype(algorithm->result(0)).isa<pir::Float32Type>(), expose_f32);
         EXPECT_EQ(pir::ValueDtype(algorithm->result(0)).isa<pir::Float16Type>(), !expose_f32);
-        const auto casts = optimized.Forward("pd_op.cast");
-        EXPECT_EQ(casts.size(), expose_f32 ? 1u : 0u);
+        const auto casts       = optimized.Forward("pd_op.cast");
+        // The zero point is widened for the per-frame column correction.
+        // Only a visible real result requires a separate FP16 rounding cast.
+        size_t     corrections = 0, roundings = 0;
+        for (auto * cast : casts) {
+            if (cast->operand_source(0) == quantizers.front()->result(2)) {
+                EXPECT_TRUE(pir::ValueDtype(cast->result(0)).isa<pir::Int32Type>());
+                ++corrections;
+            } else {
+                EXPECT_EQ(cast->operand_source(0), algorithm->result(0));
+                EXPECT_TRUE(pir::ValueDtype(cast->result(0)).isa<pir::Float16Type>());
+                ++roundings;
+            }
+        }
+        EXPECT_EQ(corrections, 1u);
+        EXPECT_EQ(roundings, expose_f32 ? 1u : 0u);
         EXPECT_EQ(algorithm->operand_source(0), quantizers.front()->result(0));
         EXPECT_EQ(algorithm->operand_source(5), quantizers.front()->result(2));
         EXPECT_TRUE(pir::ValueDims(algorithm->operand_source(5)).empty());
@@ -416,9 +430,9 @@ TEST(OptimizerConvSpecialization, ReductionRejectsConflictingExplicitPaddingAlia
     auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
     conv.OpDomain() = framework::kMSInternalNHWCDomain;
     auto graph      = builder.Build();
-    auto imported =
-        cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                    { "w", Bytes(std::vector<float>(5, .25f)) }
+    auto imported   = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
+        *graph, {
+                    { "w", Bytes(std::vector<float>(5, .25f)) }
     });
     cinn::tile_compiler::RunPassesFrontendCommon(imported);
     for (auto & op : *imported.program->block()) {
@@ -429,7 +443,7 @@ TEST(OptimizerConvSpecialization, ReductionRejectsConflictingExplicitPaddingAlia
         op.set_attribute("paddings", pir::ArrayAttribute::get(op.ir_context(), values));
     }
     cinn::hlir::framework::TargetSpecializationOptions specialization_options;
-    specialization_options.default_consumer = true;
+    specialization_options.algorithms.fp32_conv_reduction = true;
     cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), specialization_options);
     size_t algorithms = 0;
     for (auto & op : *imported.program->block()) {

@@ -61,7 +61,7 @@ void spe_poolnd_avg_quantize_nc(const T * const * input_taps,
         for (int64_t tap = 0; tap < valid_taps; ++tap) {
             sum += input_taps[tap][c];
         }
-        output[c] = QuantizePoolNdInt8(divisor ? float(sum) * params.scale : 0, output_zero_point);
+        output[c] = QuantizeInt8Rne(divisor ? float(sum) * params.scale : 0, output_zero_point);
     }
 }
 

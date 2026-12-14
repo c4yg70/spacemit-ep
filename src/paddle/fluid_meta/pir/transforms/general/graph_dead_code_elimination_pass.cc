@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/graph_dead_code_elimination_pass.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/op_trait.h"
 
 #include <unordered_set>
@@ -21,7 +22,7 @@ bool GraphDeadCodeEliminationPass::CanApplyOn(::pir::Operation * op) const {
 }
 
 void GraphDeadCodeEliminationPass::Run(::pir::Operation * op) {
-    if (!Has(kGraphOutputsAttr)) {
+    if (!::pir::GraphOutputs(*this)) {
         return;  // no output info: nothing is safe to erase
     }
 
@@ -29,13 +30,10 @@ void GraphDeadCodeEliminationPass::Run(::pir::Operation * op) {
     ::pir::Block & block     = module_op.block();
 
     // Seed liveness from the graph outputs.
-    const auto &                     outputs = Get<std::vector<::pir::Value>>(kGraphOutputsAttr);
+    const auto &                     outputs = *::pir::GraphOutputs(*this);
     std::unordered_set<::pir::Value> live(outputs.begin(), outputs.end());
-    for (const char * key : { kGraphInputsAttr, kQuantizationInitializersAttr }) {
-        if (Has(key)) {
-            const auto & bindings = Get<std::vector<Value>>(key);
-            live.insert(bindings.begin(), bindings.end());
-        }
+    for (const auto * values : {GraphInputs(*this), GraphInitializers(*this)}) {
+        if (values) live.insert(values->begin(), values->end());
     }
 
     std::vector<::pir::Operation *> ops;

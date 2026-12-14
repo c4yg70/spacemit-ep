@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.h"
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
@@ -9,9 +10,9 @@
 namespace pir {
 namespace {
 
-// Index bytes must not pass through QuantizationContext::Read's floating path.
+// Index bytes must not pass through TensorDataContext::Read's floating path.
 // The explicit logical-scalar marker is checked separately from unit storage.
-bool ScalarIndex(Value value, const QuantizationContext * constants, int64_t * index) {
+bool ScalarIndex(Value value, const TensorDataContext * constants, int64_t * index) {
     if (!constants || !constants->IsInitializer(value)) return false;
     const auto * bytes = constants->Find(value);
     const auto dtype = ValueDtype(value);
@@ -28,7 +29,7 @@ bool ScalarIndex(Value value, const QuantizationContext * constants, int64_t * i
     return false;
 }
 
-bool Rewrite(Operation * op, Block & block, const QuantizationContext * constants,
+bool Rewrite(Operation * op, Block & block, const TensorDataContext * constants,
              std::vector<Value> * outputs) {
     if (!IsNamed(op, "pd_op.gather")) return false;
     const auto scalar = op->attribute("index_is_scalar").dyn_cast<BoolAttribute>();
@@ -76,8 +77,8 @@ class ScalarGatherToSlicePass : public Pass {
     ScalarGatherToSlicePass() : Pass("scalar_gather_to_slice_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-        const auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
+        const auto * constants = ::pir::GraphTensors(*this);
         for (auto it = block.begin(); it != block.end();) Rewrite(&*it++, block, constants, outputs);
     }
 };

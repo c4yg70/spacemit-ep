@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "core/pointwise_ops.h"
 #include "paddle/common/ddim.h"
 #include "paddle/common/enforce.h"
 #include "paddle/pir/include/core/block.h"
@@ -148,16 +149,13 @@ std::vector<AxisRole> RankFourLayoutRoles(const Operation * op) {
 }
 
 bool IsUnary(const std::string & name) {
-    return name == "pd_op.tanh" || name == "pd_op.sigmoid" || name == "pd_op.relu" ||
-           name == "pd_op.exp" || name == "pd_op.clip" || name == "pd_op.swish" ||
-           name == "pd_op.hard_sigmoid" || name == "pd_op.hard_swish" || name == "pd_op.cast" ||
-           name == "pd_op.copy" || name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear" ||
-           name == "pd_op.requantize_linear" || name == "pd_op.gelu" || name == "pd_op.erf" || name == "pd_op.sqrt" || name == "pd_op.log" || name == "pd_op.neg" || name == "pd_op.softplus" || name == "pd_op.sin" || name == "pd_op.cos";
+    const auto * op = ::spacemit::core::FindPointwise(name);
+    return op && op->axis_rule == ::spacemit::core::AxisRule::kPreserve;
 }
 
 bool IsBinary(const std::string & name) {
-    return name == "pd_op.add" || name == "pd_op.subtract" || name == "pd_op.multiply" ||
-           name == "pd_op.divide" || name == "pd_op.pow" || name == "pd_op.prelu";
+    const auto * op = ::spacemit::core::FindPointwise(name);
+    return op && op->axis_rule == ::spacemit::core::AxisRule::kBroadcast;
 }
 
 // Elementwise unary / cast / copy: role follows the (single) data operand.
@@ -831,6 +829,12 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
         if (!scalar) roles.insert(roles.begin() + axis, dims.size(), selected);
         PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
                          ::common::errors::InvalidArgument("Gather output rank disagrees with logical indices"));
+        return roles;
+    }
+    if (name == "pd_op.gather_elements") {
+        const auto roles = RolesOf(op->operand_source(0), map);
+        PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
+                          ::common::errors::InvalidArgument("GatherElements output rank disagrees with data rank"));
         return roles;
     }
 

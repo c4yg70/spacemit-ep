@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/yolo_decode_fusion_pass.h"
 #include "paddle/pir/include/pass/pass_manager.h"
 #include <sstream>
@@ -74,14 +75,18 @@ struct DecodeGraph {
         if (expose_probability) {
             builder.MarkOutput("probability");
         }
-        graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout       = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        options.preserve_logical_scalar = true;
-        imported                        = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
-        const auto & names              = constant_divisor ? imported.initializer_names : imported.input_names;
-        const auto & values             = constant_divisor ? imported.initializers : imported.inputs;
-        divisor                         = values.at(std::find(names.begin(), names.end(), "divisor") - names.begin());
+        graph    = builder.Build();
+        imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        if (constant_divisor) {
+            for (auto value : imported.tensor_data.Initializers()) {
+                if (imported.tensor_data.SourceName(value) == "divisor") {
+                    divisor = value;
+                }
+            }
+        } else {
+            auto & names = imported.input_names;
+            divisor      = imported.inputs.at(std::find(names.begin(), names.end(), "divisor") - names.begin());
+        }
     }
 
     std::vector<pir::Operation *> Find(const std::string & name) const {
@@ -95,10 +100,10 @@ struct DecodeGraph {
     }
 
     void Fuse() {
-        pir::PassManager pm(imported.program->module_op().ir_context());
-        auto             pass = pir::CreateYoloDecodeFusionPass();
-        pass->SetNotOwned<pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+        pir::PassManager       pm(imported.program->module_op().ir_context());
+        auto                   pass = pir::CreateYoloDecodeFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         ASSERT_TRUE(pm.Run(imported.program.get()));
     }

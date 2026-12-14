@@ -24,11 +24,11 @@ description: 为 Default 后端新增 ONNX 算子、扩大已有算子的支持�
 
 | 层级 | 处理方式 |
 | --- | --- |
-| Item | 在 `src/backend/default/spine_*.cc` 沿同族实现读取 PIR 属性和规格，调用 `Create*Dispatch`。在 `operator_def.h` 声明 `Create*Item`，在 `OperatorManager` 按实际 `pd_op.*` 名称注册。 |
+| Item | 在 `OperatorManager` 按实际 `pd_op.*` 名称注册 `OperatorSpec`。单纯转发使用现有工厂适配器。需要按精度或槽位选择时，使用读取 `DispatchInputs` 的具名工厂，并在 `operator_def.h` 声明跨文件接口。 |
 | Dispatch | 将工厂声明放在 `impl/operator_dispatch.h`，实现放在同族 `impl/*.cc`。按当前描述更新调度几何、任务划分和临时存储，通过 `WorkspaceBytes()` 报告所需外部工作区。 |
 | Kernel | 从 [OKF 索引](../../../doc/okf-helper/references/INDEX.md)查实际注册的实现，核对 dtype、stride 单位、对齐、连续性、尾部和别名。缺少 kernel 时收窄准入范围，或按 [扩展 kernel 开发](../kernel-ext-dev/SKILL.md)补齐。 |
 
-例如，ONNX `Sub` 导入为 `pd_op.subtract`，经 `CreateBinaryItem` 和
+例如，ONNX `Sub` 导入为 `pd_op.subtract`，经 `SelectBinaryDispatch` 和
 `CreateBinaryDispatch` 进入二元计算。左标量广播用例可检查操作数顺序是否被误换。
 
 同签名调用可以复用执行计划。`Run` 从当前绑定的 `DLTensor` 取地址，避免缓存上一次的输入输出地址。

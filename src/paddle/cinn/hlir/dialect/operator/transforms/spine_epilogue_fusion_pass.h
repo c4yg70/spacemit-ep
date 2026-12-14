@@ -3,7 +3,7 @@
 //
 // After specialization, fold direct float activations and matching-encoding
 // i8 Conv -> encoded Clip (or DQ -> Clip -> Q) into existing min/max slots.
-// Quantized bounds require QuantizationContext, remain integer codes stored
+// Quantized bounds require TensorDataContext, remain integer codes stored
 // as f32, and compose in execution order with any earlier clamp. Conv+Add
 // has a distinct pre-Add clip domain and is excluded from this pass.
 

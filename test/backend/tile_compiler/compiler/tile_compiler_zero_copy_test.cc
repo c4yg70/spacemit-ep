@@ -212,15 +212,16 @@ PlannedGraph PlanGraph(const SpineGraph &                                       
                        const std::unordered_map<std::string, std::vector<uint8_t>> & payloads,
                        int                                                           num_threads       = 8,
                        bool                                                          enable_group_dump = false) {
-    auto imported = SpineGraphImporter::Import(graph, payloads);
+    auto imported = SpineGraphImporter::ImportForAnalysis(graph, payloads);
     RunPassesFrontendCommon(imported);
     const auto option = HostOption(num_threads);
     framework::RunPassesTargetSpecialization(imported, option);
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                 imported.outputs, roles, enable_group_dump);
+    auto plan =
+        framework::RunSpineBufferization(*imported.program, imported.inputs, imported.tensor_data.Initializers(),
+                                         imported.outputs, roles, enable_group_dump);
     plan.Verify();
     return { std::move(imported), std::move(roles), std::move(plan) };
 }
@@ -770,7 +771,7 @@ TEST(TileCompilerZeroCopyTest, PermuteMoveRedirectsIntoPitchedConcatForFloatAndI
 // channel strides, and confirm execution leaves the adjacent 4 channels untouched.
 TEST(TileCompilerZeroCopyTest, PermuteExpandSingleAxisAllowsChannelConcatPitchAndPreservesNeighbors) {
     auto graph    = BuildExpandHead(3, 3, { 1, 1, 1, 1 });
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunPassesFrontendCommon(imported);
     framework::RunPassesTargetSpecialization(imported, HostOption(4));
     const auto producers = FindOps(*imported.program, "pd_op.permute_expand_single_axis");

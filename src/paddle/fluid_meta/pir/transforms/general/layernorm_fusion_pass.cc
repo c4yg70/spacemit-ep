@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/layernorm_fusion_pass.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
 
@@ -11,7 +12,7 @@
 
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "paddle/pir/include/pass/pass_registry.h"
@@ -25,7 +26,7 @@ constexpr double kTolerance    = 1.0e-6;
 
 // Read an op's scalar float initializer. Rank-0 and one-element tensors both
 // count: the exporters materialize these constants either way.
-std::optional<double> ScalarConstant(::pir::Value value, const QuantizationContext * constants) {
+std::optional<double> ScalarConstant(::pir::Value value, const TensorDataContext * constants) {
     if (constants == nullptr || !value || !constants->IsInitializer(value)) {
         return std::nullopt;
     }
@@ -36,7 +37,7 @@ std::optional<double> ScalarConstant(::pir::Value value, const QuantizationConte
     return data[0];
 }
 
-bool IsScalarConstant(::pir::Value value, double expected, const QuantizationContext * constants) {
+bool IsScalarConstant(::pir::Value value, double expected, const TensorDataContext * constants) {
     const auto data = ScalarConstant(value, constants);
     return data && std::abs(*data - expected) <= kTolerance * std::max(1.0, std::abs(expected));
 }
@@ -162,7 +163,7 @@ bool NormalizesAxis(::pir::Value parameter, const std::vector<int64_t> & operand
 bool TryFuseLayerNorm(::pir::Operation *          candidate,
                       ::pir::Block &              block,
                       std::vector<::pir::Value> * outputs,
-                      const QuantizationContext * constants) {
+                      const TensorDataContext * constants) {
     if (constants == nullptr || !IsNamed(candidate, "pd_op.mean")) {
         return false;
     }
@@ -330,9 +331,8 @@ LayerNormFusionPass::LayerNormFusionPass() : ::pir::Pass("layernorm_fusion_pass"
 void LayerNormFusionPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
-    auto *         constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) :
-                                                               nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
+    auto *         constants = ::pir::GraphTensors(*this);
 
     bool changed;
     do {

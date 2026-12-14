@@ -9,6 +9,7 @@ namespace pir {
 
 // Fold Shape/Slice/Concat-derived dynamic shape operands of pd_op.reshape into
 // static Int64Array shape attributes (using 0 to copy matching input axes).
-std::unique_ptr<::pir::Pass> CreateShapeReshapeFoldPass();
+// Report whether replacements caused a block-wide metadata refresh.
+std::unique_ptr<::pir::Pass> CreateShapeReshapeFoldPass(bool * changed = nullptr);
 
 }  // namespace pir

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 
 #include <algorithm>
@@ -17,7 +18,7 @@
 namespace pir {
 namespace {
 
-bool Boundary(Operation * op, bool quantize, const QuantizationContext & constants) {
+bool Boundary(Operation * op, bool quantize, const TensorDataContext & constants) {
     if (!IsNamed(op, quantize ? "pd_op.quantize_linear" : "pd_op.dequantize_linear") ||
         op->num_operands() != 3 || op->num_results() != 1 || !op->operand_source(0)) return false;
     const auto real = quantize ? op->operand_source(0) : op->result(0);
@@ -57,7 +58,7 @@ DenseTensorType HalfType(Value value) {
                                 type.data_layout(), type.lod(), type.offset());
 }
 
-bool ConvertClosedQuantized(Operation * attention, const QuantizationContext & constants,
+bool ConvertClosedQuantized(Operation * attention, const TensorDataContext & constants,
                             const std::vector<Value> & outputs) {
     if (!IsNamed(attention, "pd_op.attention") || attention->num_operands() != 3 || attention->num_results() != 1 ||
         !ValueDtype(attention->result(0)).isa<Float32Type>() ||
@@ -167,8 +168,8 @@ AttentionPrecisionPass::AttentionPrecisionPass(bool cast_fp32_to_fp16)
     : Pass("attention_precision_pass", 1), cast_fp32_to_fp16_(cast_fp32_to_fp16) {}
 
 void AttentionPrecisionPass::Run(Operation * op) {
-    const auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    const auto * constants = ::pir::GraphTensors(*this);
+    auto * outputs = ::pir::GraphOutputs(*this);
     if (!cast_fp32_to_fp16_ && (!constants || !outputs)) return;
 
     Block & block = op->dyn_cast<ModuleOp>().block();

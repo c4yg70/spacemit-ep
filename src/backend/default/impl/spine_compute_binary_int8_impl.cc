@@ -8,7 +8,6 @@
 
 namespace spacemit::operator_impl {
 namespace {
-namespace sk = mlir::speir::spekernel;
 
 class SpineBinaryInt8Dispatch final : public ComputeDispatch {
   public:
@@ -24,23 +23,8 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         encoding_specs_(inputs),
         prelu_(kind_ == "pd_op.prelu") {
         ValidateBinaryGeometry(item, inputs, output);
-        encoding_ = detail::ReadPointwiseEncoding(item, inputs, output, true);
-        sk::spe_binary_op op;
-        if (kind_ == "pd_op.add") {
-            op = sk::spe_binary_op::ADD;
-        } else if (kind_ == "pd_op.multiply") {
-            op = sk::spe_binary_op::MUL;
-        } else if (kind_ == "pd_op.subtract") {
-            op = sk::spe_binary_op::SUB;
-        } else if (kind_ == "pd_op.divide") {
-            op = sk::spe_binary_op::DIV;
-        } else if (kind_ == "pd_op.pow") {
-            op = sk::spe_binary_op::POW;
-        } else if (prelu_) {
-            op = sk::spe_binary_op::PReLU;
-        } else {
-            SPINE_THROW_INVALID_ARGUMENT("no SPE INT8 binary kernel for {}", kind_);
-        }
+        encoding_     = detail::ReadPointwiseEncoding(item, inputs, output, true);
+        const auto op = detail::BinaryOperation(kind_);
         // Native integer arithmetic cannot elide the source FP16 DQ/op roundings.
         if (compute_dtype_ == core::dtype::kFloat32 && quantize_dtype_ == core::dtype::kUndefined &&
             detail::NativePointwiseEncodingSupported(item, encoding_)) {
@@ -112,20 +96,10 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end, function_ ? INT64_MAX : scratch_.Capacity());
             if (function_) {
-                const bool staged =
-                    staging_.RunBinary(rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]), output,
-                                       context, [&](void * lhs, void * rhs, void * result, int64_t count) {
-                                           function_(lhs, 0, count, rhs, 0, count, result, 0, count, 1, count, 1, count,
-                                                     encoding_.lhs_scale, encoding_.lhs_zero, encoding_.rhs_scale,
-                                                     encoding_.rhs_zero, encoding_.output_scale, encoding_.output_zero);
-                                       });
-                if (!staged) {
-                    function_(detail::BufferData(inputs[0]), rectangle.lhs_offset, rectangle.lhs_pitch,
-                              detail::BufferData(inputs[1]), rectangle.rhs_offset, rectangle.rhs_pitch, output,
-                              rectangle.output_offset, rectangle.output_pitch, rectangle.lhs_rows, rectangle.lhs_cols,
-                              rectangle.rhs_rows, rectangle.rhs_cols, encoding_.lhs_scale, encoding_.lhs_zero,
-                              encoding_.rhs_scale, encoding_.rhs_zero, encoding_.output_scale, encoding_.output_zero);
-                }
+                staging_.ComputeBinary(function_, rectangle, detail::BufferData(inputs[0]),
+                                       detail::BufferData(inputs[1]), output, context, encoding_.lhs_scale,
+                                       encoding_.lhs_zero, encoding_.rhs_scale, encoding_.rhs_zero,
+                                       encoding_.output_scale, encoding_.output_zero);
             } else {
                 auto *        lhs       = scratch_.Buffer(storage, 0);
                 auto *        rhs       = scratch_.Buffer(storage, 1);

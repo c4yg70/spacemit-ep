@@ -19,7 +19,7 @@ bool Scalar(::pir::Value value, ::pir::Type dtype) {
     return std::all_of(dims.begin(), dims.end(), [](int64_t d) { return d == 1; });
 }
 
-bool IsOne(::pir::Value value, const ::pir::QuantizationContext & constants) {
+bool IsOne(::pir::Value value, const ::pir::TensorDataContext & constants) {
     auto data = constants.Read(value);
     if (data.size() == 1) {
         return data[0] == 1;
@@ -50,7 +50,7 @@ bool QuantizedAlgorithm(::pir::Operation * op) {
 }  // namespace
 
 std::optional<DenseOutputEncoding> ReadDenseOutputEncoding(::pir::Operation *                 op,
-                                                           const ::pir::QuantizationContext & constants) {
+                                                           const ::pir::TensorDataContext & constants) {
     (void) constants;
     if (!QuantizedAlgorithm(op)) {
         return {};
@@ -78,7 +78,7 @@ std::optional<DenseOutputEncoding> ReadDenseOutputEncoding(::pir::Operation *   
 }
 
 std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *                 op,
-                                                            const ::pir::QuantizationContext & constants) {
+                                                            const ::pir::TensorDataContext & constants) {
     const auto encoding = ReadDenseOutputEncoding(op, constants);
     if (!encoding || !op->isa<Conv2dIm2colMmt4dOp>()) {
         return {};

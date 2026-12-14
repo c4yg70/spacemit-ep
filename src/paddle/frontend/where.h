@@ -20,23 +20,9 @@ inline bool ResolveWhere(const ::spacemit::framework::SpineNode & node) {
         return false;
     }
 
-    // ORT BOOL and UINT8 both use byte storage. The ONNX declaration
-    // distinguishes them, including in the selected data branches.
-    const auto logical_dtype = [](const SpineTensor & tensor) {
-        try {
-            if (const auto * declared = tensor.GetDeclaredType()) {
-                if (!declared->has_tensor_type()) return dtype::kUndefined;
-                const auto type = declared->tensor_type().elem_type();
-                return type == ONNX_NAMESPACE::TensorProto::BOOL ? dtype::kBool : SpineTensor::ConvertToDType(type);
-            }
-            return tensor.Type();
-        } catch (const std::runtime_error &) {
-            return dtype::kUndefined;
-        }
-    };
-    const auto data_dtype = logical_dtype(node.Input(1));
-    if (logical_dtype(node.Input(0)) != dtype::kBool || logical_dtype(node.Input(2)) != data_dtype ||
-        logical_dtype(node.Output(0)) != data_dtype ||
+    const auto data_dtype = DTypeForCapability(node.Input(1));
+    if (DTypeForCapability(node.Input(0)) != dtype::kBool || DTypeForCapability(node.Input(2)) != data_dtype ||
+        DTypeForCapability(node.Output(0)) != data_dtype ||
         (data_dtype != dtype::kBool && data_dtype != dtype::kInt8 && data_dtype != dtype::kUInt8 &&
          data_dtype != dtype::kInt16 && data_dtype != dtype::kInt32 && data_dtype != dtype::kInt64 &&
          data_dtype != dtype::kFloat16 && data_dtype != dtype::kFloat32)) {
@@ -47,8 +33,8 @@ inline bool ResolveWhere(const ::spacemit::framework::SpineNode & node) {
     size_t rank = 0;
     for (size_t i = 0; i < shapes.size(); ++i) {
         const auto & input = node.Input(i);
-        shapes[i] = OnnxLogicalShape(input);
-        if (shapes[i].empty() && input.GetDeclaredType() && !input.GetShape()) return false;
+        shapes[i] = input.Dim();
+        if (!input.HasKnownRank()) return false;
         rank = std::max(rank, shapes[i].size());
     }
     if (rank > ::common::DDim::kMaxRank) return false;

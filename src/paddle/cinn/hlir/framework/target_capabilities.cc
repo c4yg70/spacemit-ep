@@ -17,6 +17,27 @@
 namespace cinn::hlir::framework {
 namespace {
 constexpr int64_t kHpMaxInputChannels = 256;
+
+int DenseKernelDType(::pir::Type dtype) {
+    using backends::SpeKernelDType;
+    if (dtype.isa<::pir::Float32Type>()) return static_cast<int>(SpeKernelDType::kFloat32);
+    if (dtype.isa<::pir::Float16Type>()) return static_cast<int>(SpeKernelDType::kFloat16);
+    if (dtype.isa<::pir::Int8Type>()) return static_cast<int>(SpeKernelDType::kInt8);
+    return static_cast<int>(SpeKernelDType::kUnknown);
+}
+
+// Check both operands in the layout the matrix instance consumes. A MatMul
+// RHS uses the [N,K] view of spe_pack even when its source is [K,N].
+bool SupportsMatrixTile(const TargetCapabilities & caps, const InnerTile & tile, int dtype, int out,
+                        bool matmul, bool expanded, uint64_t epilogue) {
+    const auto target = caps.KernelTarget();
+    const int bytes = dtype == static_cast<int>(backends::SpeKernelDType::kInt8) ? 1 :
+                      dtype == static_cast<int>(backends::SpeKernelDType::kFloat16) ? 2 : 4;
+    const bool rhs = matmul ? backends::SupportsSpePack(target, bytes, tile.nb, tile.kb, tile.perm_inner, false) :
+                              backends::SupportsSpeConv2dMmt4dPackWeight(dtype, tile.nb, tile.kb, tile.perm_inner, expanded);
+    return rhs && (expanded || backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false)) &&
+           backends::SupportsSpeMmt4d(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
+}
 }  // namespace
 
 double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) const {
@@ -54,6 +75,19 @@ ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & cap
     using backends::SpeKernelDType;
     const auto target = caps.KernelTarget();
 
+    const auto checked = [&](ConvTransposeMmt4dConfig config) {
+        const auto & t = config.tile;
+        const int input = DenseKernelDType(dtype);
+        const int output = dtype.isa<::pir::Int8Type>() ? static_cast<int>(SpeKernelDType::kInt32) : input;
+        const int bytes = dtype.isa<::pir::Int8Type>() ? 1 : dtype.isa<::pir::Float16Type>() ? 2 : 4;
+        PADDLE_ENFORCE_EQ(backends::SupportsSpeConv2dTransposeMmt4dPackWeight(input, t.nb, t.kb, t.perm_inner) &&
+                              backends::SupportsSpePack(target, bytes, t.mb, t.kb, false, false) &&
+                              backends::SupportsSpeMmt4d(target, input, output, t.mb, t.nb, t.kb, t.perm_inner,
+                                                        EPILOGUE_TYPE_NONE),
+                          true, ::common::errors::InvalidArgument("ConvTranspose pack and matrix must both be available"));
+        return config;
+    };
+
     if (dtype.isa<::pir::Int8Type>()) {
         // Each tap produces INT32. Requantization follows overlap accumulation.
         const int in = static_cast<int>(SpeKernelDType::kInt8);
@@ -62,7 +96,7 @@ ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & cap
         const auto matrix = backends::SelectSpeMmt4dQuantizeNs(
             target, in, in, out, ime1_tile.mb, ime1_tile.nb, ime1_tile.kb, EPILOGUE_TYPE_NONE);
         const auto tile = matrix.arch == SpeKernelArch::kIme1 ? ime1_tile : InnerTile{ 16, 32, 16, false };
-        return { tile, "spe_mmt4d_quantize", true };
+        return checked({ tile, "spe_mmt4d_quantize", true });
     }
 
     const bool half = dtype.isa<::pir::Float16Type>();
@@ -75,13 +109,13 @@ ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & cap
         target, floating_dtype, floating_dtype, floating_dtype, rvv_tile.mb, rvv_tile.nb, rvv_tile.kb,
         EPILOGUE_TYPE_NONE);
     if (matrix.arch == SpeKernelArch::kRvv) {
-        return { rvv_tile, "spe_mmt4d_transb", false };
+        return checked({ rvv_tile, "spe_mmt4d_transb", false });
     }
     if (half) {
         // The wide FP16 layout serves both the IME2 kernel and its scalar fallback.
-        return { { 16, 32, 8, false }, "spe_mmt4d", true };
+        return checked({ { 16, 32, 8, false }, "spe_mmt4d", true });
     }
-    return { { 8, 32, 8, true }, "spe_mmt4d_transb", false };
+    return checked({ { 8, 32, 8, true }, "spe_mmt4d_transb", false });
 }
 
 int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns) {
@@ -100,23 +134,21 @@ std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & cap
                                                   bool                       disable_float16_epilogue) {
     const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= kHpMaxInputChannels &&
                     hp_scale_safe;
-    if (caps.HasIme2() && caps.VlenBits() == 1024) {
-        InnerTile tile;
-        tile.mb          = hp ? 32 : 16;
-        tile.nb          = 32;
-        tile.kb          = 16;
-        tile.hp_epilogue = hp;
-        return tile;
+    const int dtype = static_cast<int>(backends::SpeKernelDType::kInt8);
+    const bool wide = caps.HasIme2() && caps.VlenBits() == 1024;
+    if (!wide && !(caps.HasIme1() && caps.VlenBits() == 256)) return {};
+    const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
+        InnerTile tile = wide ? InnerTile{ use_hp ? 32 : 16, 32, 16 } : InnerTile{ 8, 16, 8 };
+        tile.hp_epilogue = use_hp;
+        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
+                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
+        if (SupportsMatrixTile(caps, tile, dtype, dtype, false, false, epilogue)) return tile;
+        return {};
+    };
+    if (hp) {
+        if (auto tile = candidate(true)) return tile;
     }
-    if (caps.HasIme1() && caps.VlenBits() == 256) {
-        InnerTile tile;
-        tile.mb          = 8;
-        tile.nb          = 16;
-        tile.kb          = 8;
-        tile.hp_epilogue = hp;
-        return tile;
-    }
-    return {};
+    return candidate(false);
 }
 
 InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation * op, Mmt4dAlgorithm algorithm,
@@ -223,7 +255,25 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
     } else {
         PADDLE_THROW(::common::errors::InvalidArgument("unsupported mmt4d input dtype"));
     }
-    return tile;
+    const int input_kind = DenseKernelDType(dtype);
+    const int output_kind = output_tensor ? DenseKernelDType(output_tensor.dtype()) : input_kind;
+    const auto available = [&]() {
+        // Floating MatMul also lowers with the universal bias + unbounded
+        // clip instance, regardless of the presence of its optional bias.
+        const auto epilogue = real_output_int8 ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT :
+            dtype.isa<::pir::Int8Type>() ?
+                (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) :
+                (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+        return SupportsMatrixTile(caps, tile, input_kind, output_kind, op->name() == "pd_op.matmul", expanded, epilogue);
+    };
+    if (available()) return tile;
+    if (tile.hp_epilogue) {
+        tile.hp_epilogue = false;
+        if (dtype.isa<::pir::Int8Type>()) tile.mb = 16;
+        if (available()) return tile;
+    }
+    PADDLE_THROW(::common::errors::InvalidArgument(
+        "{} has no compatible MMT4D pack and compute instance for block {}x{}x{}", op->name(), tile.mb, tile.nb, tile.kb));
 }
 
 std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabilities & caps,
@@ -245,27 +295,78 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     const bool half = dtype.isa<::pir::Float16Type>() && output_dtype == dtype;
     const bool k1 = caps.HasIme1() && caps.VlenBits() == 256;
     const bool k3 = caps.HasIme2() && caps.VlenBits() == 1024;
-    bool supported = false;
-    if (rank == 1) {
-        const auto kw = kernel_size[0];
-        supported = k1 && requant && (kw == 3 || kw == 5 || kw == 7 || kw == 11) &&
-            strides[0] == 1 && dilations[0] == 1;
-        supported |= k3 && dequant && (kw == 3 || kw == 7 || kw == 11) &&
-            strides[0] == 1 && (dilations[0] == 1 || dilations[0] == 3 || dilations[0] == 5);
-    } else if (kernel_size[0] == kernel_size[1] && strides[0] == strides[1] &&
-               dilations == std::vector<int64_t>{1, 1}) {
-        const auto kw = kernel_size[0], sw = strides[0];
-        supported = k1 && (requant || dequant) && kw == 3 && (sw == 1 || sw == 2);
-        supported |= k3 && (requant || half) && kw == 3 && (sw == 1 || sw == 2);
-        supported |= k3 && requant && kw == 7 && sw == 2;
-        // Keep 2D K5S1 on ordinary MMT4D until its Direct path is enabled again.
+    for (const auto * dimensions : { &kernel_size, &strides, &dilations }) {
+        for (const auto dim : *dimensions) {
+            if (dim <= 0 || dim > std::numeric_limits<int>::max()) return std::nullopt;
+        }
     }
-    if (!supported) return std::nullopt;
+    // Policy may be narrower than the exports. The artifact module owns
+    // the actual kernel, stride and block inventory.
+    if (rank == 1) {
+        const bool narrow = k1 && requant && dilations[0] == 1;
+        const bool wide = k3 && dequant && (dilations[0] == 1 || dilations[0] == 3 || dilations[0] == 5);
+        if ((!narrow && !wide) || strides[0] != 1) return std::nullopt;
+    } else {
+        if (!(k1 && (requant || dequant)) && !(k3 && (requant || half))) return std::nullopt;
+        // Keep K5S1 on ordinary MMT4D, even on kits exporting IME2 Direct.
+        if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] || kernel_size[0] == 5 ||
+            dilations[0] != 1 || dilations[1] != 1) return std::nullopt;
+    }
     InnerTile tile;
     tile.mb = k1 ? 8 : 16;
     tile.nb = k1 ? 16 : 32;
     tile.kb = k1 || half ? 8 : 16;
+    const int input = DenseKernelDType(dtype);
+    const int out = DenseKernelDType(output_dtype);
+    if (!backends::SupportsSpeConv2dDirectPackWeight(input, tile.nb, tile.kb)) return std::nullopt;
+    const auto epilogue = requant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
+                          dequant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    // Narrow rank-one reuses the [1,KW] 2D kernel. Wide rank-one has its
+    // own DEQUANT ABI and must not be checked against the 2D registry.
+    if (rank == 1 && k3) {
+        if (!backends::SupportsSpeDirectConv1dDequant(tile.mb, tile.nb, tile.kb, kernel_size[0], epilogue))
+            return std::nullopt;
+    } else if (!backends::SupportsSpeDirectConv2d(caps.KernelTarget(), input, out, tile.mb, tile.nb, tile.kb,
+                                                  rank == 1 ? 1 : kernel_size[0], kernel_size.back(),
+                                                  rank == 1 ? 1 : strides[0], strides.back(), epilogue)) {
+        return std::nullopt;
+    }
+    const bool feature_pack = rank == 2 ? backends::SupportsSpeConv2dDirectPack(input, tile.mb, tile.kb) :
+                                          backends::SupportsSpeConv1dDirectPack(tile.mb, tile.kb, dilations[0]);
+    if (!feature_pack) return std::nullopt;
     return DirectConvCapability{tile, half ? 2 : 1};
+}
+
+InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type feature_dtype,
+                             const std::string & activation0, const std::string & activation1) {
+    using namespace backends;
+    const int feature = DenseKernelDType(feature_dtype);
+    const bool quantized = feature == static_cast<int>(SpeKernelDType::kInt8);
+    const int compute = quantized ? static_cast<int>(SpeKernelDType::kFloat16) : feature;
+    const bool half = compute == static_cast<int>(SpeKernelDType::kFloat16);
+    const auto target = caps.KernelTarget();
+    const auto mul = SpeKernelBinaryOpId("pd_op.multiply");
+    const bool gate = quantized ? SupportsSpeQuantize2D(compute, feature) &&
+                                  SupportsSpeBinary2DQuantize(feature, feature, feature, mul) :
+                                  SupportsSpeBinary2D(feature, feature, feature, mul);
+    PADDLE_ENFORCE_EQ(gate && SupportsSpeUnary2D(compute, compute, SpeKernelUnaryOpId("pd_op." + activation0)) &&
+                          SupportsSpeUnary2D(compute, compute, SpeKernelUnaryOpId("pd_op." + activation1)),
+                      true, ::common::errors::InvalidArgument("SE activation or gate kernel is unavailable"));
+    // GAP and the elementwise gate do not depend on weight packing.
+    const int mean = SpeKernelReduceOpId("pd_op.mean");
+    if (quantized) {
+        SelectSpeReduceQuantizeNcNs(target, feature, compute, mean);
+    } else {
+        SelectSpeReduceNcExtNs(target, feature, compute, mean);
+    }
+    const InnerTile tile{ 1, half ? 32 : 16, 8, !half || !caps.HasIme2() || caps.VlenBits() != 1024 };
+    if (SupportsSpeConv2dMmt4dPackWeight(compute, tile.nb, tile.kb, tile.perm_inner) &&
+        SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner)) {
+        return tile;
+    }
+    PADDLE_ENFORCE_EQ(SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, 1, 1, false), true,
+                      ::common::errors::InvalidArgument("SE has no compatible MV layout"));
+    return { 1, 1, 1 };
 }
 
 InnerTileNC DecideInnerTileNC(const TargetCapabilities & caps, pir::Operation * op) {
@@ -303,19 +404,20 @@ InnerTileNC DecideInnerTilePool2d(const TargetCapabilities & caps, pir::Operatio
                                   const std::vector<int64_t> & strides,
                                   const std::vector<int64_t> & dilations) {
     auto tile = DecideInnerTileNC(caps, op);
-    const auto dtype = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>().dtype();
-    if (dtype.isa<::pir::Float16Type>() || dtype.isa<::pir::Float32Type>()) {
-        const bool k3 = kernel == std::vector<int64_t>{3, 3};
-        const bool s1 = strides == std::vector<int64_t>{1, 1};
-        const bool d1 = dilations == std::vector<int64_t>{1, 1};
-        // These scalar/RVV window exports use NB32 independently of VLEN.
-        // In particular, FP16 k5s1 has no NB64 scalar fallback.
-        const bool nb32 = average ? k3 && s1 && (d1 || dilations == std::vector<int64_t>{2, 2}) :
-            (d1 && ((k3 && (s1 || strides == std::vector<int64_t>{2, 2})) ||
-                    (kernel == std::vector<int64_t>{5, 5} && s1))) ||
-            (k3 && s1 && dilations == std::vector<int64_t>{2, 2});
-        if (nb32) tile.nb = 32;
+    const auto dtype = DenseKernelDType(op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>().dtype());
+    PADDLE_ENFORCE_EQ(kernel.size() == 2 && strides.size() == 2 && dilations.size() == 2, true,
+                      ::common::errors::InvalidArgument("Pool2D requires two-dimensional window geometry"));
+    // Prefer one vector. Fixed NB32 and NB64 exports can be independent
+    // of VLEN, including the scalar-only floating 3x3 stride-two kernels.
+    for (const auto nb : { tile.nb, int64_t(32), int64_t(64) }) {
+        if (backends::SupportsSpePool2dNcV2(average, dtype, nb, kernel[0], kernel[1], strides[0], strides[1],
+                                           dilations[0], dilations[1], EPILOGUE_TYPE_NONE)) {
+            tile.nb = nb;
+            return tile;
+        }
     }
+    // Default's generic ND window uses runtime taps. Tile checks the
+    // selected row-table instance before emitting its fixed template.
     return tile;
 }
 
@@ -355,11 +457,13 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, pir::Operation * o
     for (const auto * dims : { &kernel, &strides, &dilations })
         for (auto dim : *dims) if (dim <= 0 || dim > std::numeric_limits<int>::max()) return false;
     const auto type = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+    if (!type || channels <= 0 || caps.VlenBits() <= 0) return false;
     const auto dtype = type.dtype();
-    if (!dtype.isa<::pir::Float32Type>() && !dtype.isa<::pir::Float16Type>() && !dtype.isa<::pir::Int8Type>()) return false;
-    const int kind = backends::SpeKernelDTypeId(dtype.isa<::pir::Float32Type>() ? "float" :
-        dtype.isa<::pir::Float16Type>() ? "_spe_fp16_" : dtype.isa<::pir::Int8Type>() ? "int8_t" : "unknown");
-    if (kind == static_cast<int>(backends::SpeKernelDType::kUnknown)) return false;
+    const int kind = DenseKernelDType(dtype);
+    if (!backends::SupportsSpeConv2dDwPackWeight(kind)) return false;
+    const int bits = dtype.isa<::pir::Float32Type>() ? 32 : dtype.isa<::pir::Float16Type>() ? 16 : 8;
+    if (caps.HasRvv() && backends::DepthwiseLmul2Capacity(caps.VlenBits(), bits) <
+                             backends::kDepthwiseChannelBlocks.front()) return false;
     const auto tile     = DecideInnerTileDepthwise(caps, op, channels);
     const auto epilogue = dtype.isa<::pir::Int8Type>() ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
                                                          EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;

@@ -5,6 +5,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/ir_adapter.h"
+#include "backend/default/operator_manager.h"
 #include "spacemit_ep_core.h"
 #include <new>
 
@@ -46,10 +47,23 @@ SpineTensorInfo Describe(const DLTensor * view) {
     }
     return spec;
 }
+
+// Spatial kernels rely on explicit PIR layout transforms. Internal spatial
+// and batch axes may still have independent pitches.
+void ValidateSpatialLayout(const OperatorItem & item) {
+    const auto format = item.GetStringAttribute("data_format", "NHWC");
+    SPINE_EXPECT(format != "NCW" && format != "NCHW" && format != "NCDHW",
+                 "Default spatial kernels require an explicit channels-last layout");
+    if (format != "NWC" && format != "NHWC" && format != "NDHWC") {
+        SPINE_THROW_INVALID_ARGUMENT("unsupported native spatial data_format: {}", format);
+    }
+}
 }  // namespace
 
 struct OperatorItem::Impl {
-    Impl(void * h, IRHandleType t) : ir(h, t) {}
+    Impl(const pir::Operation & op, OperatorSpec registration) : spec(registration), ir(op) {}
+
+    const OperatorSpec spec;
 
     IRAdapter                        ir;
     std::vector<DLTensor *>          inputs, outputs;
@@ -63,12 +77,12 @@ struct OperatorItem::Impl {
     bool                             bindings_validated{ false };
 };
 
-OperatorItem::OperatorItem(void * h, IRHandleType t) : impl_(std::make_unique<Impl>(h, t)) {}
+OperatorItem::OperatorItem(const pir::Operation & op, OperatorSpec spec) : impl_(std::make_unique<Impl>(op, spec)) {}
 
 OperatorItem::~OperatorItem() = default;
 
-std::optional<core::SpineDims> OperatorItem::GetShapeDerivedInput(size_t index) const {
-    return impl_->ir.ShapeDerivedInput(index);
+const pir::Operation & OperatorItem::Operation() const {
+    return impl_->ir.Operation();
 }
 
 void OperatorItem::SetBindingsValidated() {
@@ -177,19 +191,6 @@ std::vector<float> OperatorItem::GetFloatsAttribute(const std::string & k, const
     return impl_->ir.Floats(k, d);
 }
 
-std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                              const SpineTensorInfo &,
-                                                              const NativeKernelOptions &) {
-    SPINE_THROW_LOGIC_ERROR("Default item has no registered dispatch creator");
-}
-
-std::unique_ptr<ComputeDispatch> OperatorItem::CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
-                                                              const std::vector<SpineTensorInfo> & outputs,
-                                                              const NativeKernelOptions &          options) {
-    SPINE_EXPECT(outputs.size() == 1 && HasInput(0), "Default legacy item requires one output and its first input");
-    return CreateDispatch(inputs, outputs.front(), options);
-}
-
 void OperatorItem::Prerun(const NativeKernelOptions & native_options) {
     SPINE_EXPECT(!impl_->constant_prepared, "Default preparation item executes only once");
     for (size_t i = 0; i < InputCount(); ++i) {
@@ -219,7 +220,9 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
     impl_->ready = false;
     SPINE_EXPECT(OutputCount() > 0, "Default executable item requires an output");
     SPINE_EXPECT(impl_->constants.size() == InputCount(), "Default constant flags must preserve input slots");
-    SPINE_EXPECT(!ChannelsFirstActivation(), "Default spatial kernels require an explicit channels-last layout");
+    if (impl_->spec.layout == LayoutRule::kChannelsLast) {
+        ValidateSpatialLayout(*this);
+    }
     std::vector<SpineTensorInfo> specs;
     specs.reserve(InputCount());
     for (const auto * input : impl_->inputs) {
@@ -245,7 +248,7 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
                 impl_->constant_bases[i] = GetInput(i).data;
             }
         }
-        impl_->dispatch = CreateDispatch(specs, output_specs, options);
+        impl_->dispatch = impl_->spec.create({ *this, specs, output_specs, options });
     } else {
         for (size_t i = 0; i < InputCount(); ++i) {
             if (!IsConstantInput(i)) {

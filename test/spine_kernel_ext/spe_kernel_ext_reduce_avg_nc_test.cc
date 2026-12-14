@@ -3,7 +3,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <type_traits>
@@ -30,43 +29,31 @@ template <typename T> void RunContractCase() {
         }
     }
 
-    std::vector<T>                                       output(1 + kChannels, static_cast<T>(-77.0f));
-    mlir::speir::spekernel::spe_epilogue_params_t<float> params{};
-    params.parameters.MinMaxClip.f_min_value = 6.5f;
-    params.parameters.MinMaxClip.f_max_value = 9.5f;
+    const std::array<float, kChannels> expected{ 6.0f, 7.0f, 8.0f, 9.0f, 10.0f };
 
-    const std::array<float, kChannels> expected{ 6.5f, 7.0f, 8.0f, 9.0f, 9.5f };
-    const auto                         check_output = [&] {
-        EXPECT_FLOAT_EQ(static_cast<float>(output[0]), -77.0f);
+    const auto check = [&](auto kernel) {
+        std::vector<T> output(kChannels + 2, static_cast<T>(-77.0f));
+        kernel(input.data(), sizeof(T), std::array<int64_t, 2>{ kRowPitch * sizeof(T), sizeof(T) }, output.data(),
+               sizeof(T), std::array<int64_t, 2>{ sizeof(T), sizeof(T) }, kChannels, kReduceSize);
+        EXPECT_FLOAT_EQ(static_cast<float>(output.front()), -77.0f);
+        EXPECT_FLOAT_EQ(static_cast<float>(output.back()), -77.0f);
         for (int64_t channel = 0; channel < kChannels; ++channel) {
             const float tolerance = std::is_same_v<T, float> ? 1.0e-6f : 1.0e-3f;
             EXPECT_NEAR(static_cast<float>(output[1 + channel]), expected[channel], tolerance) << "channel=" << channel;
         }
     };
-
-#define RUN_EXT_REDUCE_AVG_CN(arch)                                                                                  \
-    mlir::speir::spekernel_ext::arch::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>(                             \
-        input.data(), sizeof(T), { kRowPitch * static_cast<int64_t>(sizeof(T)), static_cast<int64_t>(sizeof(T)) },   \
-        output.data(), sizeof(T), { static_cast<int64_t>(sizeof(T)), static_cast<int64_t>(sizeof(T)) }, kReduceSize, \
-        kChannels, 0, &params)
-
-    RUN_EXT_REDUCE_AVG_CN(scalar);
-    check_output();
-
+    using mlir::speir::spekernel::spe_reduce_op;
+    check(mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
 #if defined(SPINE_KERNEL_EXT_REDUCE_AVG_NC_TEST_RVV)
-    std::fill(output.begin() + 1, output.end(), static_cast<T>(-77.0f));
-    RUN_EXT_REDUCE_AVG_CN(rvv);
-    check_output();
+    check(mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
 #endif
-
-#undef RUN_EXT_REDUCE_AVG_CN
 }
 
-TEST(SpeReduceAvgNcTest, F32ReducesSpatialRowsAndClipsEachChannel) {
+TEST(SpeReduceAvgNcTest, F32ReducesSpatialRowsForEachChannel) {
     RunContractCase<float>();
 }
 
-TEST(SpeReduceAvgNcTest, F16ReducesSpatialRowsAndClipsChannelTail) {
+TEST(SpeReduceAvgNcTest, F16ReducesSpatialRowsWithChannelTail) {
     RunContractCase<_spe_fp16_>();
 }
 

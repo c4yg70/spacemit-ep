@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -92,6 +93,17 @@ class IR_API InferSymbolicShapeContext {
       const InferSymbolicShapeContext& other);
 
   const std::string GetNextSymName();
+
+  int64_t NextSymIdx() const { return next_sym_idx_; }
+
+  void ClearData() {
+    for (auto& entry : value_id_to_shape_or_data_) {
+      auto& value = entry.second;
+      if (value.isa<symbol::TensorShapeOrDataDimExprs>() && value.data())
+        value = symbol::TensorShapeOrDataDimExprs(value.shape());
+    }
+    ClearOpInferSymbolicShapeCache();
+  }
 
   void AdvanceNextSymIdx(int64_t min_next_idx) {
     if (min_next_idx > next_sym_idx_) {
@@ -197,10 +209,22 @@ class IR_API ShapeConstraintIRAnalysis final
   ShapeConstraintIRAnalysis(ShapeConstraintIRAnalysis&&) = delete;
   void InitInferContext();
 
+  // Build an isolated analysis for the current binding. A failed walk must
+  // not publish partial constraints, data or stale cached operator results.
+  std::unique_ptr<InferSymbolicShapeContext> NewInferenceContext(
+      const Block& block) const;
+  void PublishInference(std::unique_ptr<InferSymbolicShapeContext> context) {
+    context_ = std::move(context);
+  }
+
   void RegisterSymbolConstraintFromShapeAnalysis(
       const ShapeConstraintIRAnalysis& other);
 
   const std::string GetNextSymName();
+
+  // Observation only. Never backtrack through producers or invent a fact
+  // from an existing (possibly stale) result type.
+  const symbol::ShapeOrDataDimExprs* TryGetShapeOrDataForValue(Value val) const;
 
   const symbol::ShapeOrDataDimExprs& GetShapeOrDataForValue(Value val);
 
@@ -255,11 +279,11 @@ class IR_API ShapeConstraintIRAnalysis final
                                     const std::vector<int>& lhs_dim_idxs);
 
   const symbol::ConstraintsManager& constraints_manager() const {
-    return context_.constraints_manager();
+    return context_->constraints_manager();
   }
 
   void ClearOpInferSymbolicShapeCache() {
-    context_.ClearOpInferSymbolicShapeCache();
+    context_->ClearOpInferSymbolicShapeCache();
   }
 
   void SetInputDynamicDimSpec(
@@ -270,7 +294,7 @@ class IR_API ShapeConstraintIRAnalysis final
 
  private:
   InferSymbolicShapeContext* MutInferSymbolicShapeContext() {
-    return &context_;
+    return context_.get();
   }
 
   friend void InferSymExprForAllValues(ModuleOp module_op);
@@ -280,7 +304,11 @@ class IR_API ShapeConstraintIRAnalysis final
   void InferShapeOrDataForValue(Value val);
 
  private:
-  InferSymbolicShapeContext context_;
+  std::unique_ptr<InferSymbolicShapeContext> context_ =
+      std::make_unique<InferSymbolicShapeContext>();
+  // Keep the original dim_param identities across concrete rebindings.
+  std::unordered_map<uint64_t, std::vector<symbol::DimExpr>> input_symbols_;
+  int64_t next_input_symbol_ = 0;
   std::vector<InputDynamicDimSpec> input_dynamic_dim_spec_;
 };
 
@@ -295,6 +323,7 @@ class IR_API ShapeAnalysisManager {
 
  private:
   ShapeAnalysisManager() {}
+  std::mutex tables_mutex_;
   std::unordered_map<uint64_t, std::shared_ptr<ShapeConstraintIRAnalysis>>
       tables_;
 };

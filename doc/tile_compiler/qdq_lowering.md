@@ -307,13 +307,21 @@ zero-point and summing, and rejects compensation outside i32 range.
 
 ## Pool, elementwise, and composite boundaries
 
-Average window pool uses `spe_pool2d_avg_quantize_nc`, with the existing row
-table and include/exclude-pad divisor. Global average uses
-`spe_reduce_avg_quantize_nc<int8_t,Out,EPI>`: i8 output requires MINMAXCLIP_REQUANT,
-and fp16/fp32 output requires MINMAXCLIP_DEQUANT. Integer SE uses the fp16 output,
-ext 2D unary/quantize/binary kernels, and fp16 MV biases cast in module_init.
+Average window pool uses `spe_pool2d_avg_quantize_nc` with the existing row
+table, element strides, and include/exclude-pad divisor. Plain average uses
+`NONE`. The legacy `MINMAXCLIP` instance only implements real-domain ReLU.
+Bounded Clip remains explicit and an empty window stores the output zero point.
+
+NHWC global average and SE reduce `[H*W,C]` with
+`spekernel_ext::spe_reduce_quantize_nc<int8_t, Out, spe_reduce_op::ReduceMean>`. NCHW global average
+uses `_cn` over `[C,H*W]`. The 12 reads carry two byte-strided memrefs,
+the active output count `c`, the reduction length `n=H*W`, and
+`in_scale, in_zero_point, out_scale, out_zero_point`. Global average stores
+INT8. SE stores an FP16 vector with neutral output encoding arguments, followed
+by ext 2D unary/quantize/binary kernels and FP16 MV biases cast in module_init.
+Only Avg divides by the spatial count. Quantized Sum fusion stays in Default.
 Window max uses only `spe_pool2d_max_nc<int8_t,...>`. NHWC global max uses
-`spekernel_ext::spe_reduce_max_nc<T,T,NONE>`, following the same layout contract
+`spekernel_ext::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>`, following the same layout contract
 as extension global average. Both preserve the input encoding. Fusion moves
 DQ after max and removes a matching output Q; differing output encoding stays
 as explicit DQ/Q, selecting ext 2D boundaries for per-tensor encoding and
@@ -531,7 +539,7 @@ out-of-image slots remain the consumer's padding responsibility.
 
 Swish may cross an internal QDQ wrapper under its approximation policy when Q and DQ use the same
 encoding: the same SSA parameters, or equal typed constant payloads from the
-frontend QuantizationContext. Exporters may use independent initializer IDs;
+frontend TensorDataContext. Exporters may use independent initializer IDs;
 identity of those IDs is not required. Unknown distinct runtime parameters and
 unequal parameter payloads retain their QDQ. No global initializer deduplication
 or ordinary QDQ cancellation is performed.
@@ -692,10 +700,16 @@ and feeds the two decoded operands into floating-point MatMul with optional
 column bias. Floating dequantization and MatMul may round differently from
 scaling an integer accumulator.
 
-The common frontend's `qdq_fusion.dynamic_matmul` option, enabled by Default,
-lets its consumer-tail binder accept this pair of DQs as a real-output INT8
-MatMul when the RHS is an immutable, symmetric I8 matrix with F32 scalar or
-column scales and safe INT32 accumulation and combined scale ranges.
+Default enables `qdq.dynamic_matmul`. On its own this allows the extension
+pass to bind the existing pair of DQs as a real-output INT8 MatMul for an
+immutable symmetric I8 matrix with F32 scalar or column scales and safe INT32
+accumulation and combined scale ranges. Introducing a quantizer on a floating
+LHS additionally requires `QdqBinding::RealMatmul` and the activation safety
+checks. An unpacked RHS with integer output requires its own
+`QdqBinding::RuntimeMatmul` and `SupportsRuntimeMatmulQdq` proof.
+Scaled MatMulInteger legalization also uses `qdq.dynamic_matmul` and runs
+independently of `qdq.fuse`. Exact floating fallback remains available under
+its integer partial-sum bound.
 Specialization hoists packed I8 weights into module initialization. Forward
 `ColScale` and `ColSum` compute `lhs_scale * rhs_scale` and
 `-lhs_zp * sum(rhs)` from each invocation's LHS encoding. They feed the
@@ -740,8 +754,10 @@ TileCompiler or change its emitted kernel ABI.
 
 The Default-only binder accepts per-tensor signed INT8/F32 DQ -> Mean/Sum -> Q.
 Its five operands are `x, xs, xz, ys, yz`; axes and keepdim stay semantic
-attributes. Complete sums use wide integer accumulation and final RNE/saturation,
-not per-chunk requantization. Mean divides only the final centered sum.
+attributes. The dispatch selects `spe_reduce_quantize_cn<int8_t, int8_t, op>` (`ReduceMean`/`ReduceSum`) for
+contiguous trailing spans and gathered vectors and `_nc` for pitched rows.
+Both accept the output count followed by the reduction length. Complete sums
+use wide integer accumulation and a single final RNE/saturation step. Mean divides only the final centered sum.
 Max has no encoding slots and preserves codes: the Default propagation pass
 moves a proven per-tensor F32 DQ to its output, preserving real observers.
 Same-encoding output Q cancels only with the existing full-code identity proof;

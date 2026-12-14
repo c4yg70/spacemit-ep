@@ -7,6 +7,7 @@
 #include "utils/utils.h"
 
 #include <onnx/onnx_pb.h>
+#include <optional>
 
 #include "spacemit_ep_core.h"
 
@@ -117,7 +118,9 @@ class SpineTensor {
 
     const std::string &                      Name() const;
     SpineDims                                Dim() const;
-    // Original ONNX shape, if available; Dim() retains unit storage for scalars.
+    // Dim() is empty for both a scalar and an unknown rank.
+    bool                                     HasKnownRank() const;
+    // Original ONNX shape, including symbolic dimension names.
     const ONNX_NAMESPACE::TensorShapeProto * GetShape() const;
     // Preserve declared logical rank when extracting tensors into a region.
     void                                     CopyDeclaredTypeFrom(const SpineTensor & source);
@@ -127,16 +130,17 @@ class SpineTensor {
 
     DLDataType Type() const;
 
-    void SetDim(SpineDims dims) { declared_info_.shape = std::move(dims); }
+    // An explicitly empty shape is rank zero. Leave the shape unset for unknown rank.
+    void SetDim(SpineDims dims) { explicit_shape_ = std::move(dims); }
 
-    void SetType(const DLDataType type) { declared_info_.dtype = type; }
+    void SetType(const DLDataType type) { explicit_dtype_ = type; }
 
     void SetRuntimeMeta(const SpineDims & dims, DLDataType type) { runtime_info_ = SpineTensorInfo(type, dims); }
 
     void ClearRuntimeMeta() { runtime_info_.Clear(); }
 
     // Check whether the tensor is dynamic, e.g. contains unspecified dimension
-    bool IsDynamic();
+    bool IsDynamic() const;
     // Check whether the tensor is constant initializer
     bool IsConstant() const;
 
@@ -161,13 +165,16 @@ class SpineTensor {
     bool IsGraphOutput() { return isGraphOutput_; }
 
     static DLDataType ConvertToDType(int data_type);
+    static int        ConvertToOnnxDataType(DLDataType type);
 
   private:
     friend class SpineGraph;
 
     // Runtime metadata overrides the imported type until ClearRuntimeMeta().
-    SpineTensorInfo declared_info_;
-    SpineTensorInfo runtime_info_;
+    std::optional<SpineDims> explicit_shape_;
+    DLDataType               explicit_dtype_{ core::dtype::kUndefined };
+    DLDataType               declared_dtype_{ core::dtype::kUndefined };
+    SpineTensorInfo          runtime_info_;
 
     std::string                                tensor_name_;
     std::unique_ptr<ONNX_NAMESPACE::TypeProto> arg_type_proto_;

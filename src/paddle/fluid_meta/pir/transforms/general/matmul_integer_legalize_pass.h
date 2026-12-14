@@ -5,5 +5,5 @@
 #include "paddle/pir/include/pass/pass.h"
 
 namespace pir {
-std::unique_ptr<Pass> CreateMatmulIntegerLegalizePass(bool dynamic_matmul = false);
+std::unique_ptr<Pass> CreateMatmulIntegerLegalizePass(bool allow_scaled_dot = false);
 }  // namespace pir

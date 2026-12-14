@@ -113,8 +113,9 @@ sequenceDiagram
 | `SpineGraphIOTensor` | 持有图端口元数据并借用缓冲区，发布地址稳定的 `DLTensor`。借用的 shape 到端口的下一次重置、清除或销毁为止。 |
 | `SpineTensorDesc` | EPC 和插件 SDK 使用的借用描述，包含名称、逻辑字节数、对齐和 `DLTensor mem`。 |
 
-导入器保留可选端口的缺省状态、零长度轴、逻辑标量、未知秩和符号维。已解析的 rank 0 表示一个元素，
-空张量的逻辑字节数为零。输入和输出顺序来自 fused node 的端口 API，ORT 句柄的生命周期止于适配层。
+导入器保留可选端口的缺省状态、零长度轴、逻辑标量、未知秩和符号维。`SpineTensor::HasKnownRank()`
+区分无 shape 的未知秩和有 shape 且无轴的标量。`SetDim({})` 明确设置标量。运行时形状优先于显式形状，
+随后才是 ONNX 声明。标量有一个元素，`[1]` 有一个轴，`[0]` 与 `[2,0,3]` 的逻辑字节数为零。输入和输出顺序来自 fused node 的端口 API，ORT 句柄的生命周期止于适配层。
 [ORT 图导入器](../src/frontend/onnxruntime/ort_graph_importer.cc) ·
 [图与端口定义](../src/framework/spine_graph.h)
 
@@ -123,6 +124,10 @@ SpineGraph 持有 initializer 的 ONNX payload，图副本共享不可变存储�
 缺省时使用图持有的初始值。执行器由有序端口表建立运行时绑定清单，保留原端口索引。
 PIR 导入时将不可变常量的字节复制到执行器的前端常量上下文，后续绑定从该上下文借用数据。
 [公共端口绑定](../src/framework/spine_graph_executor.cc)
+
+图、PIR 和执行器端口区分逻辑 BOOL 与 UINT8。旧调用方可以在已知 BOOL 端口绑定 UINT8 缓冲区，
+执行器在绑定时使用 BOOL 视图，保留调用方的描述符。UINT8 端口要求 UINT8。DefaultLegacy 仅在内部
+记录里用 UINT8 存放布尔值，以 `[1]` 和标量标记表示零维值，返回输出时恢复逻辑类型和秩。
 
 框架的图端口使用 CPU device 0 和零 `byte_offset`。`DLTensor::strides` 为 `nullptr` 表示连续行主序，
 显式 stride 以元素为单位且须符合端口的连续布局。Default 内部可有带间距的视图，使用字节 stride 规划 dispatch。
@@ -135,9 +140,13 @@ PIR 导入时将不可变常量的字节复制到执行器的前端常量上下�
 Default 和 TileCompiler 使用 `SpineGraphImporter` 将同一套 SpineGraph 语义转换为 PIR。
 导入器解析 ONNX 名称、属性、布局和不可变 shape/axes 输入。空间算子按源域与布局属性确定轴角色，
 执行时可转换为 NWC、NHWC 或 NDHWC。源 ONNX 节点的名称、域和版本用于诊断。
-注册、属性和形状推导来自 PIR 方言定义。
+导入器按图顺序从 SpineGraph 读取不可变初始化器，可覆盖的默认值保留为运行期输入。
+`TensorDataContext` 统一持有参数顺序、来源名和原始字节，折叠常量也使用同一套登记接口。
+两端保留各自的源图预处理、推形时机和运行期绑定。注册、属性和形状推导来自 PIR 方言定义。
 [PIR 导入器](../src/paddle/frontend/spine_graph_importer.cc) · [PIR 算子定义](pir_op_def.md)
 
+PassManager 借用一个 `PirGraphContext`，从中读取输入、常量和最新输出引用。重写同时更新全部外部输出槽。
+节点来源通过 PIR 结果的非语义 property 传递，生命周期由源图保证。Default 创建 Item 时读取来源，避免污染匹配和 CSE。
 前端先运行共享规范化和融合，再由目标专化选择具体算法，显式生成布局转换、打包权重和 epilogue 等操作。
 `pd_op.module_init` 封装有依赖顺序的常量准备，运行期使用它导出的结果。
 Default 在共享流程上启用自己的 QDQ 模式和符合布局约束的原地 ConvAdd。
@@ -149,8 +158,9 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 
 ## Default 执行与内存规划
 
-`SpineDefaultGraphExecutor` 直接消费专化 PIR。`OperatorManager` 以完整的 `pd_op.*` 名称选择 Item，
-Item 用 IR adapter 读取属性和操作数信息，再创建 `ComputeDispatch`。
+`SpineDefaultGraphExecutor` 直接消费专化 PIR。`OperatorManager` 以完整的 `pd_op.*` 名称查询 `OperatorSpec`，
+其中记录 dispatch 工厂和布局规则。Item 只借用 `const pir::Operation&`，由属性适配器读取规格。
+工厂在首次派发时选择 `ComputeDispatch`，后续调用仅刷新几何与调度。
 每条前向或常量准备 operation 对应一个 Item。布局证明为 alias 的 Item 保留在运行描述中，
 前向序列只执行需要计算或物化数据的 Item。各 worker 在 Item 边界同步，启用 profile 时记录各 Item 的耗时。
 

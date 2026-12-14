@@ -587,9 +587,11 @@ struct SpmdTempBufferInterfaceRegistrar {
         // prepare plan (see DeclareDwConvSchedule's whole-weight rule), so it
         // registers the conv interface below.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "sigmoid", "tanh", "exp", "clip",
-               "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos", "pow", "prelu", "reduce_mean", "reduce_sum", "quantize_linear", "dequantize_linear",
-               "requantize_linear",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+               "softplus", "sin", "cos", "pow", "prelu", "logical_not", "logical_and", "logical_or", "logical_xor",
+               "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
+               "quantize_linear", "dequantize_linear", "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer
                "pool2d_avg", "pool2d_max", "poolnd_global_avg", "poolnd_global_max",
@@ -600,8 +602,8 @@ struct SpmdTempBufferInterfaceRegistrar {
                "matmul_mmt4d_constant", "matmul_mmt4d", "matmul",
                // data movement / atomic boundaries: full-tensor, no staging
                "permute_single_axis", "reshape", "flatten", "squeeze", "unsqueeze", "split", "concat", "slice",
-               // Gather copies output stripes directly from its boundary source, no staging
-               "gather", "col_scale", "colsum_colscale_hp" }) {
+               // Gather / GatherElements copy output stripes directly from their boundary source, no staging
+               "gather", "gather_elements", "col_scale", "colsum_colscale_hp" }) {
             RegisterSpmdTempBufferInterface(name, std::make_unique<IdentitySpmdTempBufferInterface>());
         }
         RegisterSpmdTempBufferInterface("conv2d", std::make_unique<ConvSpmdTempBufferInterface>());

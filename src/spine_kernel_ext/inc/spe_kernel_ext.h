@@ -14,9 +14,20 @@
 #include <stdexcept>
 
 #include "spe_kernel_data_types.h"
+#include "spe_kernel_func_types.h"
 #include "spe_kernel_op_types.h"
 
 namespace mlir::speir::spekernel_ext {
+
+// The reduction axis is always N. NC reduces the rows of [N,C], CN
+// reduces the columns of [C,N]. Both accept (c, n) in that order and write
+// c results. Offsets and strides are bytes. out_stride[0] steps results.
+// Ordinary kernels use contiguous inner rows and contiguous outputs.
+// Quantized kernels additionally support positive strided input and output.
+// The caller positions the views and supplies positive c and n.
+// Quantized kernels center the complete integer sum before one conversion.
+// Floating outputs of quantized average ignore out_scale and out_zero_point.
+// See declarations in scalar and rvv namespaces below.
 
 // RVV FP16 NC row-max batching requires eight float
 // slots after the C-element workspace. This is a shared allocation contract
@@ -70,9 +81,52 @@ enum class spe_resize2d_nearest_mode : size_t {
     NEAREST_MODE_ROUND_PREFER_FLOOR = 1,
 };
 
+enum class spe_logical_op : int64_t {
+    Not = 0,
+    And = 1,
+    Or  = 2,
+    Xor = 3,
+};
+
+enum class spe_bitwise_op : int64_t {
+    Not = 0,
+    And = 1,
+    Or  = 2,
+    Xor = 3,
+};
+
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
 
 // Rank-independent compact valid-tap pooling. Counts are elements; every
 // active tap addresses `channels` contiguous elements. Padding is omitted.
@@ -248,6 +302,68 @@ void spe_cast_2d(void *  in,
                  int64_t x0,
                  int64_t x1);
 
+template <typename T>
+void spe_clip_2d(void *  in,
+                 int64_t in_offset,
+                 int64_t in_stride,
+                 void *  out,
+                 int64_t out_offset,
+                 int64_t out_stride,
+                 int64_t x0,
+                 int64_t x1,
+                 T       minimum,
+                 T       maximum);
+
+template <spe_logical_op op>
+void spe_logical_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <spe_logical_op op>
+void spe_logical_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
+
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
                      int64_t in_offset,
@@ -325,8 +441,9 @@ void spe_requantize_2d(void *  in,
 //   - dwconv contributes `pad == nullptr ? 0 : pad[c]` (the per-input-channel
 //     window fill value; nullptr is the literal-zero fast path) times the tap
 //     weight;
-//   - avg contributes 0 to the sum; it enters the divisor only when
-//     count_include_pad == 1;
+//   - avg contributes real zero to the sum and enters the divisor only when
+//     count_include_pad == 1. NONE preserves the signed mean. The historical
+//     MINMAXCLIP template denotes only ReLU, with no runtime bound slots;
 //   - max is ignored entirely. Floating max starts at -infinity, ignores NaN
 //     against a numeric accumulator and prefers +0 over -0; integer max starts
 //     at its dtype minimum. An all-padding/all-NaN floating window yields -inf.
@@ -695,107 +812,6 @@ void spe_resize2d_nearest_nc(void *                 in,
                              std::array<int64_t, 2> i_stride,
                              std::array<int64_t, 2> o_stride);
 
-// Trailing-axis (`_nc`, [N, C] -> [N, 1]) and non-trailing-axis (`_cn`,
-// [C, N] -> [1, N]) reductions. `c` is the reduction extent and `n` is the
-// output extent; `in_stride[1] == sizeof(in_type)` and
-// `out_stride[0] == sizeof(out_type)`. Strides and offsets are bytes;
-// `n_start` does not offset already-positioned pointers.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_min_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_min_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;
 // X/Y pitches are independent. Affine is compact C (Instance/Group21) or G
 // (Group18/20), never expanded over S. Complete groups are indivisible.
@@ -1009,6 +1025,35 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext::rvv {
 
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+
 template <typename T, size_t mb, size_t kb>
 void spe_conv2d_direct_pack(void *                 data_im,
                             void *                 data_col,
@@ -1183,6 +1228,68 @@ void spe_cast_2d(void *  in,
                  int64_t out_stride,
                  int64_t x0,
                  int64_t x1);
+
+template <typename T>
+void spe_clip_2d(void *  in,
+                 int64_t in_offset,
+                 int64_t in_stride,
+                 void *  out,
+                 int64_t out_offset,
+                 int64_t out_stride,
+                 int64_t x0,
+                 int64_t x1,
+                 T       minimum,
+                 T       maximum);
+
+template <spe_logical_op op>
+void spe_logical_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <spe_logical_op op>
+void spe_logical_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
 
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
@@ -1527,102 +1634,6 @@ void spe_tile_cpy_nc(void *                    in,
                      std::array<int64_t, rank> tile_start,
                      std::array<int64_t, rank> tile_size);
 
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_min_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_min_cn(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        c,
-                       int64_t                        n,
-                       int64_t                        n_start,
-                       void *                         epilogue);
-
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;
 // X/Y pitches are independent. Affine is compact C (Instance/Group21) or G
 // (Group18/20), never expanded over S. Complete groups are indivisible.
@@ -1934,46 +1945,6 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 float             out_scale,
                                 int32_t           out_zero_point);
 
-// Input is i8 [window elements, channels]. n is the window element count,
-// c is the channel count; c_start does not offset positioned pointers. The output channel stride is out_stride[0], as in the
-// existing reduce_avg_nc ABI. All memref offsets/strides are bytes.
-// Only i8->i8 MINMAXCLIP_REQUANT and i8->f16/f32 MINMAXCLIP_DEQUANT exist.
-// Floating outputs ignore out_scale/zp. Optional spe_epilogue_params_t<float>
-// clips the real-domain average before conversion; nullptr means no clipping.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
-// Same byte-strided row reduction contract, but no average division.
-// Only i8 -> i8 MINMAXCLIP_REQUANT; complete sum before final requantization.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 namespace mlir::speir::spekernel_ext::rvv {
@@ -2031,45 +2002,5 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 int32_t           in_zero_point,
                                 float             out_scale,
                                 int32_t           out_zero_point);
-
-// Input is i8 [window elements, channels]. n is the window element count,
-// c is the channel count; c_start does not offset positioned pointers. The output channel stride is out_stride[0], as in the
-// existing reduce_avg_nc ABI. All memref offsets/strides are bytes.
-// Only i8->i8 MINMAXCLIP_REQUANT and i8->f16/f32 MINMAXCLIP_DEQUANT exist.
-// Floating outputs ignore out_scale/zp. Optional spe_epilogue_params_t<float>
-// clips the real-domain average before conversion; nullptr means no clipping.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
-// Same byte-strided row reduction contract, but no average division.
-// Only i8 -> i8 MINMAXCLIP_REQUANT; complete sum before final requantization.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
 
 }  // namespace mlir::speir::spekernel_ext::rvv

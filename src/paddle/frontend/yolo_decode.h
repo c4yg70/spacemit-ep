@@ -30,13 +30,13 @@ inline bool ResolveYoloDecode(const ::spacemit::framework::SpineNode & node) {
         if (!input || !input->Exists() || !is_float(*input)) return false;
     }
     if (!is_float(node.Output(0)) || node.Input(0).Type() != node.Output(0).Type()) return false;
-    const auto flat = OnnxLogicalShape(node.Input(1));
+    const auto flat = node.Input(1).Dim();
     if (flat.size() != 1 || (flat[0] >= 0 && flat[0] != bins)) return false;
 
     // The ONNX function reshapes its flat DFL projection and uses two as
     // the center divisor. Check those canonical operands against the PIR geometry.
-    const std::array<std::vector<int64_t>, 6> shapes{OnnxLogicalShape(node.Input(0)), {1, bins, 1, 1},
-        OnnxLogicalShape(node.Input(2)), OnnxLogicalShape(node.Input(3)), {1}, OnnxLogicalShape(node.Input(4))};
+    const std::array<std::vector<int64_t>, 6> shapes{node.Input(0).Dim(), {1, bins, 1, 1},
+        node.Input(2).Dim(), node.Input(3).Dim(), {1}, node.Input(4).Dim()};
     try {
         return MatchesLogicalShape(node.Output(0), ::common::YoloDecodeOutputShape(shapes, classes, 4, false, false));
     } catch (const std::invalid_argument &) {

@@ -94,6 +94,9 @@ Tensor MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & v
     SPINE_EXPECT(Count(shape) == values.size(), "test tensor data does not match its shape");
     Tensor tensor{ dtype, shape, {} };
     switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat64):
+            Encode<double>(tensor.bytes, values);
+            break;
         case core::DTypeKey(core::dtype::kFloat32):
             Encode<float>(tensor.bytes, values);
             break;
@@ -103,18 +106,35 @@ Tensor MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & v
         case core::DTypeKey(core::dtype::kInt8):
             Encode<int8_t>(tensor.bytes, values);
             break;
+        case core::DTypeKey(core::dtype::kUInt8):
+            Encode<uint8_t>(tensor.bytes, values);
+            break;
         case core::DTypeKey(core::dtype::kInt16):
             Encode<int16_t>(tensor.bytes, values);
+            break;
+        case core::DTypeKey(core::dtype::kUInt16):
+            Encode<uint16_t>(tensor.bytes, values);
             break;
         case core::DTypeKey(core::dtype::kInt32):
             Encode<int32_t>(tensor.bytes, values);
             break;
-        case core::DTypeKey(core::dtype::kUInt8):
-            Encode<uint8_t>(tensor.bytes, values);
+        case core::DTypeKey(core::dtype::kUInt32):
+            Encode<uint32_t>(tensor.bytes, values);
             break;
         case core::DTypeKey(core::dtype::kInt64):
             Encode<int64_t>(tensor.bytes, values);
             break;
+        case core::DTypeKey(core::dtype::kUInt64):
+            Encode<uint64_t>(tensor.bytes, values);
+            break;
+        case core::DTypeKey(core::dtype::kBool):
+            {
+                tensor.bytes.resize(values.size());
+                for (size_t i = 0; i < values.size(); ++i) {
+                    tensor.bytes[i] = values[i] != 0.0 ? uint8_t{ 1 } : uint8_t{ 0 };
+                }
+                break;
+            }
         default:
             SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test data type");
     }
@@ -123,20 +143,30 @@ Tensor MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & v
 
 std::vector<double> Values(const Tensor & tensor) {
     switch (core::DTypeKey(tensor.dtype)) {
+        case core::DTypeKey(core::dtype::kFloat64):
+            return Decode<double>(tensor.bytes);
         case core::DTypeKey(core::dtype::kFloat32):
             return Decode<float>(tensor.bytes);
         case core::DTypeKey(core::dtype::kFloat16):
             return Decode<_spe_fp16_>(tensor.bytes);
         case core::DTypeKey(core::dtype::kInt8):
             return Decode<int8_t>(tensor.bytes);
-        case core::DTypeKey(core::dtype::kInt16):
-            return Decode<int16_t>(tensor.bytes);
-        case core::DTypeKey(core::dtype::kInt32):
-            return Decode<int32_t>(tensor.bytes);
         case core::DTypeKey(core::dtype::kUInt8):
             return Decode<uint8_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kInt16):
+            return Decode<int16_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return Decode<uint16_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kInt32):
+            return Decode<int32_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return Decode<uint32_t>(tensor.bytes);
         case core::DTypeKey(core::dtype::kInt64):
             return Decode<int64_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return Decode<uint64_t>(tensor.bytes);
+        case core::DTypeKey(core::dtype::kBool):
+            return Decode<uint8_t>(tensor.bytes);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test result type");
     }
@@ -172,6 +202,8 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
         data->set_name(name);
         const auto onnx_dtype = [&] {
             switch (core::DTypeKey(tensor.dtype)) {
+                case core::DTypeKey(core::dtype::kFloat64):
+                    return ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
                 case core::DTypeKey(core::dtype::kFloat32):
                     return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
                 case core::DTypeKey(core::dtype::kFloat16):
@@ -182,10 +214,16 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
                     return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
                 case core::DTypeKey(core::dtype::kInt16):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT16;
+                case core::DTypeKey(core::dtype::kUInt16):
+                    return ONNX_NAMESPACE::TensorProto_DataType_UINT16;
                 case core::DTypeKey(core::dtype::kInt32):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT32;
+                case core::DTypeKey(core::dtype::kUInt32):
+                    return ONNX_NAMESPACE::TensorProto_DataType_UINT32;
                 case core::DTypeKey(core::dtype::kInt64):
                     return ONNX_NAMESPACE::TensorProto_DataType_INT64;
+                case core::DTypeKey(core::dtype::kUInt64):
+                    return ONNX_NAMESPACE::TensorProto_DataType_UINT64;
                 case core::DTypeKey(core::dtype::kBool):
                     return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
                 default:

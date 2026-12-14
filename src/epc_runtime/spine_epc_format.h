@@ -59,8 +59,12 @@ inline constexpr EpcDTypeEntry kEpcDTypes[] = {
     { core::dtype::kInt8,    "int8"    },
     { core::dtype::kUInt8,   "uint8"   },
     { core::dtype::kInt16,   "int16"   },
+    { core::dtype::kUInt16,  "uint16"  },
     { core::dtype::kInt32,   "int32"   },
+    { core::dtype::kUInt32,  "uint32"  },
     { core::dtype::kInt64,   "int64"   },
+    { core::dtype::kUInt64,  "uint64"  },
+    { core::dtype::kBool,    "bool"    },
 };
 
 inline const char * EpcDTypeName(DLDataType dtype) {

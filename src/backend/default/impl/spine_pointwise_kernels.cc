@@ -4,11 +4,15 @@
 #include "backend/default/operator_item.h"
 #include "spe_kernel_artifacts.h"
 
+#include <cstring>
+
 namespace spacemit::operator_impl::detail {
 namespace {
 namespace artifacts = cinn::backends;
 using U             = sk::spe_unary_op;
 using B             = sk::spe_binary_op;
+using L             = ext::spe_logical_op;
+using BW            = ext::spe_bitwise_op;
 using Ns            = artifacts::SpeKernelNs;
 
 int KernelDType(DLDataType dtype) {
@@ -17,6 +21,8 @@ int KernelDType(DLDataType dtype) {
             return static_cast<int>(artifacts::SpeKernelDType::kFloat32);
         case core::DTypeKey(core::dtype::kFloat16):
             return static_cast<int>(artifacts::SpeKernelDType::kFloat16);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return static_cast<int>(artifacts::SpeKernelDType::kFloat64);
         case core::DTypeKey(core::dtype::kInt8):
             return static_cast<int>(artifacts::SpeKernelDType::kInt8);
         case core::DTypeKey(core::dtype::kUInt8):
@@ -25,10 +31,16 @@ int KernelDType(DLDataType dtype) {
             return static_cast<int>(artifacts::SpeKernelDType::kBool);
         case core::DTypeKey(core::dtype::kInt16):
             return static_cast<int>(artifacts::SpeKernelDType::kInt16);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return static_cast<int>(artifacts::SpeKernelDType::kUInt16);
         case core::DTypeKey(core::dtype::kInt32):
             return static_cast<int>(artifacts::SpeKernelDType::kInt32);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return static_cast<int>(artifacts::SpeKernelDType::kUInt32);
         case core::DTypeKey(core::dtype::kInt64):
             return static_cast<int>(artifacts::SpeKernelDType::kInt64);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return static_cast<int>(artifacts::SpeKernelDType::kUInt64);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unsupported Default pointwise dtype");
     }
@@ -63,8 +75,6 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Tanh);
         case U::Sigmoid:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Sigmoid);
-        case U::Clip:
-            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Clip);
         case U::HardSigmoid:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::HardSigmoid);
         case U::Swish:
@@ -122,7 +132,7 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
 
 template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
     UNUSED_PARAMETER(ns);
-    if constexpr (std::is_same_v<T, int32_t>) {
+    if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
         switch (op) {
             case B::ADD:
                 return &ext::scalar::spe_binary_2d<T, T, T, B::ADD>;
@@ -135,7 +145,7 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
             case B::POW:
                 return &ext::scalar::spe_binary_2d<T, T, T, B::POW>;
             default:
-                SPINE_THROW_INVALID_ARGUMENT("unavailable Default INT32 binary 2D instance");
+                SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer binary 2D instance");
         }
     } else {
         switch (op) {
@@ -156,7 +166,96 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
         }
     }
 }
+
+template <typename I> Cast2DFunction SelectCastFrom(Ns ns, DLDataType output) {
+    UNUSED_PARAMETER(ns);
+    switch (core::DTypeKey(output)) {
+        case core::DTypeKey(core::dtype::kBool):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, bool);
+        case core::DTypeKey(core::dtype::kInt8):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, int8_t);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, uint8_t);
+        case core::DTypeKey(core::dtype::kInt16):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, int16_t);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, uint16_t);
+        case core::DTypeKey(core::dtype::kInt32):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, int32_t);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, uint32_t);
+        case core::DTypeKey(core::dtype::kInt64):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, int64_t);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, uint64_t);
+        case core::DTypeKey(core::dtype::kFloat16):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, _spe_fp16_);
+        case core::DTypeKey(core::dtype::kFloat32):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, float);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return SPINE_2D_KERNEL(spe_cast_2d, I, double);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default cast 2D output dtype");
+    }
+}
+
+template <typename T, bool UseRvv>
+void RunClip2D(void *       in,
+               int64_t      in_offset,
+               int64_t      in_stride,
+               void *       out,
+               int64_t      out_offset,
+               int64_t      out_stride,
+               int64_t      x0,
+               int64_t      x1,
+               const void * min_ptr,
+               const void * max_ptr) {
+    T minimum{};
+    T maximum{};
+    std::memcpy(&minimum, min_ptr, sizeof(T));
+    std::memcpy(&maximum, max_ptr, sizeof(T));
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+    if constexpr (UseRvv) {
+        ext::rvv::spe_clip_2d<T>(in, in_offset, in_stride, out, out_offset, out_stride, x0, x1, minimum, maximum);
+        return;
+    }
+#endif
+    ext::scalar::spe_clip_2d<T>(in, in_offset, in_stride, out, out_offset, out_stride, x0, x1, minimum, maximum);
+}
+
+template <typename T> Clip2DFunction ClipKernel(Ns ns) {
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+    if (ns.arch == artifacts::SpeKernelArch::kRvv) {
+        return &RunClip2D<T, true>;
+    }
+#else
+    UNUSED_PARAMETER(ns);
+#endif
+    return &RunClip2D<T, false>;
+}
+
+template <typename T> BitwiseBinary2DFunction BitwiseBinaryKernel(Ns ns, BW op) {
+    UNUSED_PARAMETER(ns);
+    switch (op) {
+        case BW::And:
+            return SPINE_2D_KERNEL(spe_bitwise_binary_2d, T, BW::And);
+        case BW::Or:
+            return SPINE_2D_KERNEL(spe_bitwise_binary_2d, T, BW::Or);
+        case BW::Xor:
+            return SPINE_2D_KERNEL(spe_bitwise_binary_2d, T, BW::Xor);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default bitwise binary 2D op");
+    }
+}
 }  // namespace
+
+sk::spe_binary_op BinaryOperation(std::string_view kind) {
+    const auto op = static_cast<sk::spe_binary_op>(artifacts::SpeKernelBinaryOpId(kind));
+    if (op == sk::spe_binary_op::BINARY_NONE) {
+        SPINE_THROW_INVALID_ARGUMENT("unsupported native binary operation: {}", kind);
+    }
+    return op;
+}
 
 Unary2DFunction SelectUnary2D(uint64_t arch, DLDataType dtype, U op) {
     const auto ns = artifacts::SelectSpeUnary2DNs(arch, KernelDType(dtype), KernelDType(dtype), static_cast<int>(op));
@@ -166,7 +265,32 @@ Unary2DFunction SelectUnary2D(uint64_t arch, DLDataType dtype, U op) {
     if (dtype == core::dtype::kFloat16) {
         return UnaryKernel<_spe_fp16_>(ns, op);
     }
-    SPINE_THROW_INVALID_ARGUMENT("Default unary requires FP32/FP16");
+    if (op == U::Abs) {
+        UNUSED_PARAMETER(ns);
+        switch (core::DTypeKey(dtype)) {
+            case core::DTypeKey(core::dtype::kFloat64):
+                return SPINE_2D_KERNEL(spe_unary_2d, double, double, U::Abs);
+            case core::DTypeKey(core::dtype::kInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, int8_t, int8_t, U::Abs);
+            case core::DTypeKey(core::dtype::kUInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint8_t, uint8_t, U::Abs);
+            case core::DTypeKey(core::dtype::kInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, int16_t, int16_t, U::Abs);
+            case core::DTypeKey(core::dtype::kUInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint16_t, uint16_t, U::Abs);
+            case core::DTypeKey(core::dtype::kInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, int32_t, int32_t, U::Abs);
+            case core::DTypeKey(core::dtype::kUInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint32_t, uint32_t, U::Abs);
+            case core::DTypeKey(core::dtype::kInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, int64_t, int64_t, U::Abs);
+            case core::DTypeKey(core::dtype::kUInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint64_t, uint64_t, U::Abs);
+            default:
+                break;
+        }
+    }
+    SPINE_THROW_INVALID_ARGUMENT("Default unary kernel unavailable for dtype");
 }
 
 UnaryInt8_2DFunction SelectUnaryInt8_2D(uint64_t arch, U op) {
@@ -217,7 +341,10 @@ Binary2DFunction SelectBinary2D(uint64_t arch, DLDataType dtype, B op) {
     if (dtype == core::dtype::kInt32) {
         return BinaryKernel<int32_t>(ns, op);
     }
-    SPINE_THROW_INVALID_ARGUMENT("Default binary requires FP32/FP16/INT32");
+    if (dtype == core::dtype::kInt64) {
+        return BinaryKernel<int64_t>(ns, op);
+    }
+    SPINE_THROW_INVALID_ARGUMENT("Default binary requires FP32/FP16/INT32/INT64");
 }
 
 BinaryInt8_2DFunction SelectBinaryInt8_2D(uint64_t arch, B op) {
@@ -237,75 +364,139 @@ BinaryInt8_2DFunction SelectBinaryInt8_2D(uint64_t arch, B op) {
 }
 
 Cast2DFunction SelectCast2D(uint64_t arch, DLDataType input, DLDataType output) {
-    if (input == core::dtype::kBool) {
-        input = core::dtype::kUInt8;
-    }
     const auto ns = artifacts::SelectSpeCast2DNs(arch, KernelDType(input), KernelDType(output));
+    switch (core::DTypeKey(input)) {
+        case core::DTypeKey(core::dtype::kBool):
+            return SelectCastFrom<bool>(ns, output);
+        case core::DTypeKey(core::dtype::kInt8):
+            return SelectCastFrom<int8_t>(ns, output);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return SelectCastFrom<uint8_t>(ns, output);
+        case core::DTypeKey(core::dtype::kInt16):
+            return SelectCastFrom<int16_t>(ns, output);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return SelectCastFrom<uint16_t>(ns, output);
+        case core::DTypeKey(core::dtype::kInt32):
+            return SelectCastFrom<int32_t>(ns, output);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return SelectCastFrom<uint32_t>(ns, output);
+        case core::DTypeKey(core::dtype::kInt64):
+            return SelectCastFrom<int64_t>(ns, output);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return SelectCastFrom<uint64_t>(ns, output);
+        case core::DTypeKey(core::dtype::kFloat16):
+            return SelectCastFrom<_spe_fp16_>(ns, output);
+        case core::DTypeKey(core::dtype::kFloat32):
+            return SelectCastFrom<float>(ns, output);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return SelectCastFrom<double>(ns, output);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default cast 2D input dtype");
+    }
+}
+
+Clip2DFunction SelectClip2D(uint64_t arch, DLDataType dtype) {
+    const auto ns = artifacts::SelectSpeClip2DNs(arch, KernelDType(dtype));
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kInt8):
+            return ClipKernel<int8_t>(ns);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return ClipKernel<uint8_t>(ns);
+        case core::DTypeKey(core::dtype::kInt16):
+            return ClipKernel<int16_t>(ns);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return ClipKernel<uint16_t>(ns);
+        case core::DTypeKey(core::dtype::kInt32):
+            return ClipKernel<int32_t>(ns);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return ClipKernel<uint32_t>(ns);
+        case core::DTypeKey(core::dtype::kInt64):
+            return ClipKernel<int64_t>(ns);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return ClipKernel<uint64_t>(ns);
+        case core::DTypeKey(core::dtype::kFloat16):
+            return ClipKernel<_spe_fp16_>(ns);
+        case core::DTypeKey(core::dtype::kFloat32):
+            return ClipKernel<float>(ns);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return ClipKernel<double>(ns);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default clip 2D dtype");
+    }
+}
+
+LogicalUnary2DFunction SelectLogicalUnary2D(uint64_t arch, L op) {
+    const auto ns = artifacts::SelectSpeLogicalUnary2DNs(arch, static_cast<int>(op));
     UNUSED_PARAMETER(ns);
-    if (input == core::dtype::kInt8 && output == core::dtype::kInt32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int8_t, int32_t);
+    if (op == L::Not) {
+        return SPINE_2D_KERNEL(spe_logical_unary_2d, L::Not);
     }
-    if (input == core::dtype::kUInt8 && output == core::dtype::kFloat32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, float);
+    SPINE_THROW_INVALID_ARGUMENT("unavailable Default logical unary 2D op");
+}
+
+LogicalBinary2DFunction SelectLogicalBinary2D(uint64_t arch, L op) {
+    const auto ns = artifacts::SelectSpeLogicalBinary2DNs(arch, static_cast<int>(op));
+    UNUSED_PARAMETER(ns);
+    switch (op) {
+        case L::And:
+            return SPINE_2D_KERNEL(spe_logical_binary_2d, L::And);
+        case L::Or:
+            return SPINE_2D_KERNEL(spe_logical_binary_2d, L::Or);
+        case L::Xor:
+            return SPINE_2D_KERNEL(spe_logical_binary_2d, L::Xor);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default logical binary 2D op");
     }
-    if (input == core::dtype::kUInt8 && output == core::dtype::kFloat16) {
-        return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, _spe_fp16_);
+}
+
+BitwiseUnary2DFunction SelectBitwiseUnary2D(uint64_t arch, DLDataType dtype, BW op) {
+    const auto ns = artifacts::SelectSpeBitwiseUnary2DNs(arch, KernelDType(dtype), static_cast<int>(op));
+    UNUSED_PARAMETER(ns);
+    SPINE_EXPECT(op == BW::Not, "unavailable Default bitwise unary 2D op");
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kInt8):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, int8_t, BW::Not);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, uint8_t, BW::Not);
+        case core::DTypeKey(core::dtype::kInt16):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, int16_t, BW::Not);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, uint16_t, BW::Not);
+        case core::DTypeKey(core::dtype::kInt32):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, int32_t, BW::Not);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, uint32_t, BW::Not);
+        case core::DTypeKey(core::dtype::kInt64):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, int64_t, BW::Not);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return SPINE_2D_KERNEL(spe_bitwise_unary_2d, uint64_t, BW::Not);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default bitwise unary 2D dtype");
     }
-    if (input == core::dtype::kUInt8 && output == core::dtype::kInt32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, int32_t);
+}
+
+BitwiseBinary2DFunction SelectBitwiseBinary2D(uint64_t arch, DLDataType dtype, BW op) {
+    const auto ns = artifacts::SelectSpeBitwiseBinary2DNs(arch, KernelDType(dtype), static_cast<int>(op));
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kInt8):
+            return BitwiseBinaryKernel<int8_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return BitwiseBinaryKernel<uint8_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt16):
+            return BitwiseBinaryKernel<int16_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return BitwiseBinaryKernel<uint16_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt32):
+            return BitwiseBinaryKernel<int32_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return BitwiseBinaryKernel<uint32_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt64):
+            return BitwiseBinaryKernel<int64_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return BitwiseBinaryKernel<uint64_t>(ns, op);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default bitwise binary 2D dtype");
     }
-    if (input == core::dtype::kUInt8 && output == core::dtype::kInt64) {
-        return SPINE_2D_KERNEL(spe_cast_2d, uint8_t, int64_t);
-    }
-    if (input == core::dtype::kInt32 && output == core::dtype::kFloat32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, float);
-    }
-    if (input == core::dtype::kInt32 && output == core::dtype::kFloat16) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, _spe_fp16_);
-    }
-    if (input == core::dtype::kInt32 && output == core::dtype::kUInt8) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, uint8_t);
-    }
-    if (input == core::dtype::kInt32 && output == core::dtype::kInt64) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, int64_t);
-    }
-    if (input == core::dtype::kInt32 && output == core::dtype::kBool) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int32_t, bool);
-    }
-    if (input == core::dtype::kInt64 && output == core::dtype::kFloat32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int64_t, float);
-    }
-    if (input == core::dtype::kInt64 && output == core::dtype::kFloat16) {
-        return &ext::scalar::spe_cast_2d<int64_t, _spe_fp16_>;
-    }
-    if (input == core::dtype::kInt64 && output == core::dtype::kUInt8) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int64_t, uint8_t);
-    }
-    if (input == core::dtype::kInt64 && output == core::dtype::kInt32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int64_t, int32_t);
-    }
-    if (input == core::dtype::kInt64 && output == core::dtype::kBool) {
-        return SPINE_2D_KERNEL(spe_cast_2d, int64_t, bool);
-    }
-    if (input == core::dtype::kFloat32 && output == core::dtype::kFloat16) {
-        return SPINE_2D_KERNEL(spe_cast_2d, float, _spe_fp16_);
-    }
-    if (input == core::dtype::kFloat32 && output == core::dtype::kInt32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, float, int32_t);
-    }
-    if (input == core::dtype::kFloat32 && output == core::dtype::kInt64) {
-        return SPINE_2D_KERNEL(spe_cast_2d, float, int64_t);
-    }
-    if (input == core::dtype::kFloat16 && output == core::dtype::kFloat32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, _spe_fp16_, float);
-    }
-    if (input == core::dtype::kFloat16 && output == core::dtype::kInt32) {
-        return SPINE_2D_KERNEL(spe_cast_2d, _spe_fp16_, int32_t);
-    }
-    if (input == core::dtype::kFloat16 && output == core::dtype::kInt64) {
-        return SPINE_2D_KERNEL(spe_cast_2d, _spe_fp16_, int64_t);
-    }
-    SPINE_THROW_INVALID_ARGUMENT("unavailable Default cast 2D instance");
 }
 
 DLDataType QuantizeDivisionDtype(const OperatorItem & item) {

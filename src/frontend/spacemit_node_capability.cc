@@ -4,8 +4,11 @@
 #include "utils/utils.h"
 
 #include "frontend/spacemit_node_capability.h"
+#include "paddle/frontend/bitwise.h"
 #include "paddle/frontend/compare.h"
+#include "paddle/frontend/constant_of_shape.h"
 #include "paddle/frontend/grid_sample.h"
+#include "paddle/frontend/logical.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/tensor_movement.h"
 #include "paddle/frontend/utils.h"
@@ -408,15 +411,19 @@ std::pair<bool, int64_t> SpineTensorNodeCapability::Supported(const ::spacemit::
         auto & op_name = node->Name();
         if (op_type == "Reshape" || op_type == "Squeeze" || op_type == "Unsqueeze" || op_type == "Split" ||
             op_type == "Slice" || op_type == "Tile" || op_type == "Expand") {
-            const bool shape_derived_reshape = op_type == "Reshape" && ResolveShapeDerivedReshape(*node, graph);
-            int        input_idx             = 0;
-            auto       node_inputs           = node->Inputs();
-            for (auto input_def : node_inputs) {
-                auto input_name = input_def ? input_def->Name() : std::string();
-                if (input_idx != 0 && !(shape_derived_reshape && input_idx == 1)) {
-                    supported = supported && (!input_def || graph.IsConstantInitializer(input_name));
+            const bool shape_derived_reshape =
+                op_type == "Reshape" && ResolveShapeDerivedReshape(*node, graph, nullptr, /*allow_runtime_shape=*/true);
+            const bool shape_derived_slice = op_type == "Slice" && ResolveShapeDerivedSlice(*node, graph);
+            if (!shape_derived_slice) {
+                int  input_idx   = 0;
+                auto node_inputs = node->Inputs();
+                for (auto input_def : node_inputs) {
+                    auto input_name = input_def ? input_def->Name() : std::string();
+                    if (input_idx != 0 && !(shape_derived_reshape && input_idx == 1)) {
+                        supported = supported && (!input_def || graph.IsConstantInitializer(input_name));
+                    }
+                    ++input_idx;
                 }
-                ++input_idx;
             }
         }
         if (op_type == "Slice") {
@@ -481,6 +488,31 @@ std::pair<bool, int64_t> SpineCompareNodeCapability::Supported(const ::spacemit:
         return { false, 0 };
     }
     return { true, node->OpType() == "Equal" ? 10 : 1 };
+}
+
+std::pair<bool, int64_t> SpineLogicalNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveLogical(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineBitwiseNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveBitwise(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineConstantOfShapeNodeCapability::Supported(
+    const ::spacemit::framework::SpineNode *  node,
+    const ::spacemit::framework::SpineGraph & graph) const {
+    const bool supported = ResolveConstantOfShape(*node, graph);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineGatherElementsNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                                      const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveGatherElements(*node, nullptr, /*allow_dynamic=*/true);
+    return { supported, supported ? 1 : 0 };
 }
 
 std::pair<bool, int64_t> SpinePadNodeCapability::Supported(const ::spacemit::framework::SpineNode *  node,

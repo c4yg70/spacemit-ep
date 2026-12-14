@@ -27,7 +27,7 @@ void QuantizedPool(const T * const * rows,
                    float             out_scale,
                    int32_t           out_zp) {
     static_assert(std::is_same_v<T, int8_t>);
-    static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP);
+    constexpr bool kRelu = AveragePoolRelu<epilogue_type>();
     (void) nb;
     auto *                                          output = static_cast<int8_t *>(out);
     std::array<QuantizedAverageParams, kh * kw + 1> params;
@@ -57,7 +57,7 @@ void QuantizedPool(const T * const * rows,
                     sum += taps[i][c];
                 }
                 float normalized = static_cast<float>(sum) * params[count].scale;
-                if constexpr (epilogue_type == EPILOGUE_TYPE_MINMAXCLIP) {
+                if constexpr (kRelu) {
                     normalized = std::max(normalized, 0.0f);
                 }
                 output[h * oh_stride + w * ow_stride + c] = QuantizeInt8(normalized, out_zp);

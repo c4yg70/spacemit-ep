@@ -9,6 +9,45 @@
 > historical record of the removed kernels; their numbers no longer describe
 > anything the compiler emits.
 
+## RVV reduction matrix
+
+Run the installed RVV benchmark on an idle device using the same test
+executable for both core libraries. Check the library path with `ldd`.
+
+```sh
+spacemit_spekernel_ext_perf_test --benchmark_filter='rvv/reduction/' \
+  --benchmark_min_time=0.008s --benchmark_out=reduce.json --benchmark_out_format=json
+```
+
+Each run covers 160 combinations. The 12 main paths are FP16, FP32 and
+quantized INT8 Sum and Avg in NC and CN. Quantized Avg with floating output
+adds four paths. Each path measures ten shapes, including one output, one
+term, channel tails, a padded pitch and long rows. The `pad` argument is in
+elements. Use the `kernel_ns` counter for time per call. A timed batch makes
+1,000 calls on one worker with warm shared buffers. No staging or model
+dispatch time is included.
+
+On K3, five alternating runs per library compared the new RVV implementation
+with `93fd9915` on the common ten-shape matrix above (all shapes fit the K1
+shared arena). The table reports 100 times one minus the geometric mean of
+the per-shape median time ratios, with equal weight for all ten shapes.
+
+| Input → output | Avg NC | Avg CN | Sum NC | Sum CN |
+| --- | ---: | ---: | ---: | ---: |
+| FP16 → FP16 | 45.7% | 44.8% | 44.7% | 46.0% |
+| FP32 → FP32 | 54.9% | 25.3% | 54.5% | 26.5% |
+| INT8 → INT8 | 48.8% | 64.8% | 49.0% | 64.8% |
+| INT8 → FP16 | 50.6% | 51.2% | — | — |
+| INT8 → FP32 | 50.5% | 50.3% | — | — |
+
+These are aggregate kernel results at 1.8 GHz on K3 A100 cores (a second K3
+board agreed within 0.2 percentage points on all 16 paths). Short reductions
+can still cost more: FP32 Avg NC with three terms and seven outputs took
+about 4 ns more per call. On K1 (1.8 GHz X60 cores) with the same matrix,
+aggregate latency fell by 14.2%–26.9% for FP16, 9.8%–17.5% for FP32, and
+49.8%–68.1% for quantized INT8, with isolated per-shape regressions (notably
+~20% on FP32 CN `n=784, c=32`).
+
 ## LayerNorm migration from spine-kernel (2026-09-20)
 
 Direct kernel measurements on K3, pinned to CPU 3, userspace governor at

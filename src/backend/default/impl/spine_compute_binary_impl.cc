@@ -8,7 +8,6 @@
 
 namespace spacemit::operator_impl {
 namespace {
-namespace sk = mlir::speir::spekernel;
 
 class SpineBinaryDispatch final : public ComputeDispatch {
   public:
@@ -21,23 +20,8 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         dtype_(output.dtype),
         arch_(options.arch),
         prelu_(kind == "pd_op.prelu") {
-        sk::spe_binary_op op;
-        if (kind_ == "pd_op.add") {
-            op = sk::spe_binary_op::ADD;
-        } else if (kind_ == "pd_op.multiply") {
-            op = sk::spe_binary_op::MUL;
-        } else if (kind_ == "pd_op.subtract") {
-            op = sk::spe_binary_op::SUB;
-        } else if (kind_ == "pd_op.divide") {
-            op = sk::spe_binary_op::DIV;
-        } else if (kind_ == "pd_op.pow") {
-            op = sk::spe_binary_op::POW;
-        } else if (prelu_) {
-            op = sk::spe_binary_op::PReLU;
-        } else {
-            SPINE_THROW_INVALID_ARGUMENT("unsupported native binary operation: {}", kind_);
-        }
-        function_ = detail::SelectBinary2D(arch_, dtype_, op);
+        const auto op = detail::BinaryOperation(kind_);
+        function_     = detail::SelectBinary2D(arch_, dtype_, op);
         Schedule(lhs, rhs, output, options);
     }
 
@@ -82,18 +66,8 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         }
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end);
-            const bool staged =
-                staging_.RunBinary(rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]), output,
-                                   context, [&](void * lhs, void * rhs, void * result, int64_t count) {
-                                       const auto pitch = count * bytes_;
-                                       function_(lhs, 0, pitch, rhs, 0, pitch, result, 0, pitch, 1, count, 1, count);
-                                   });
-            if (!staged) {
-                function_(detail::BufferData(inputs[0]), rectangle.lhs_offset * bytes_, rectangle.lhs_pitch * bytes_,
-                          detail::BufferData(inputs[1]), rectangle.rhs_offset * bytes_, rectangle.rhs_pitch * bytes_,
-                          output, rectangle.output_offset * bytes_, rectangle.output_pitch * bytes_, rectangle.lhs_rows,
-                          rectangle.lhs_cols, rectangle.rhs_rows, rectangle.rhs_cols);
-            }
+            staging_.ComputeBinary(function_, rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]),
+                                   output, context);
             begin += rectangle.rows * rectangle.cols;
         }
     }
@@ -112,14 +86,14 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         if (prelu_ && (rhs.shape.size() > lhs.shape.size() || output.shape != lhs.shape)) {
             SPINE_THROW_INVALID_ARGUMENT("pd_op.prelu slope must broadcast into the data shape");
         }
-        bytes_   = core::DTypeBytes(dtype_);
         workers_ = options.workers;
         TensorBytes(output);
         lhs_layout_    = detail::Layout(lhs);
         rhs_layout_    = detail::Layout(rhs);
         output_layout_ = detail::Layout(output);
         schedule_.ScheduleTensors(lhs, rhs, output);
-        staging_.Prepare(dtype_, options, dtype_ != core::dtype::kInt32 && lhs.shape == rhs.shape);
+        staging_.Prepare(dtype_, options,
+                         dtype_ != core::dtype::kInt32 && dtype_ != core::dtype::kInt64 && lhs.shape == rhs.shape);
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("native binary kernel unavailable for current broadcast");
         }
@@ -132,7 +106,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
     detail::Binary2DFunction        function_{ nullptr };
     detail::BinaryBroadcastSchedule schedule_;
     detail::PointwiseTcmStaging     staging_;
-    int64_t                         workers_{ 1 }, bytes_{ 0 };
+    int64_t                         workers_{ 1 };
     bool                            prelu_{ false };
 };
 

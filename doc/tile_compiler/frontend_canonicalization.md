@@ -30,8 +30,8 @@ defaults distinguish an absent attribute from a malformed one.
 
 ReduceMean/ReduceMax/ReduceSum normalize ONNX attribute axes and immutable
 INT64 input axes into one integer-array `axis` and Boolean `keepdim`. Capability
-reads actual graph initializer payloads; import reads its bound initializer
-sidecar through QuantizationContext and proves initializer membership, exact
+reads actual graph initializer payloads. Import uses the owned graph bytes
+through TensorDataContext and proves initializer membership, exact
 byte count and rank. A constant flag alone is insufficient. Negative axes are
 normalized, duplicates/out-of-range axes rejected, and empty axes mean all axes
 unless noop is requested. This path does not call SpineGraphTransformer.
@@ -141,8 +141,9 @@ inconsistent shape/dtype/layout/LoD/offset metadata prevent rewriting. Shared
 input/index observers remain intact; all result users and exported output handles
 follow the replacement. The rewrite is idempotent and does not expand admission.
 
-A Boolean `index_is_scalar` marks a logical rank-zero index carried in `[1]`
-storage; false or absent preserves the operand's index shape. This operation-local
+The importer sets `index_is_scalar` for a rank-zero index and keeps its PIR
+shape empty. Existing PIR can also mark a `[1]` carrier explicitly. A false
+or absent marker preserves the operand's index shape. This operation-local
 metadata does not alter initializer tensor types used by other consumers.
 Static and symbolic inference use the same scalar-marker/axis checks; the generic
 builder delegates shape inference to static InferMeta and uses a static integer
@@ -193,18 +194,20 @@ owns checked static 1D/2D/3D geometry shared by backend admission, SpineGraph
 import, infermeta and symbolic shape inference. Default admits positive
 channel-last activations, constant IO[spatial] weights, matching FP16/FP32
 input/result types, complete input-channel groups and optional matching `[Cout]`
-bias. Bias may be a runtime operand. TileCompiler separately requires rank four.
-Dynamic geometry, runtime weights, malformed metadata and inconsistent declared
-outputs are rejected before specialization. ORT's `com.ms.internal.nhwc` domain
+bias. Bias may be a runtime operand. Default permits dynamic batch and
+spatial extents. TileCompiler requires static rank-four geometry.
+Runtime weights, malformed metadata and inconsistent declared outputs are
+rejected before specialization. ORT's `com.ms.internal.nhwc` domain
 establishes channel-last layout after its layout transform; a standard-domain
 SpineGraph must explicitly declare NWC/NHWC/NDHWC. Channels-first ONNX tensors
 are never reinterpreted from rank alone.
 
 Constant weights may be direct floating initializers or a supported
 `DequantizeLinear` over integer data, scale and optional zero-point initializers.
-The shared `SupportsQdq` predicate validates signed storage, F32 scale and
-scalar/vector parameter axes; the DQ input and output must have identical IO[spatial]
-shape. Import checks actual graph initializer membership, because partition
+The shared `SupportsQdq` predicate takes a source `QdqFormat` and checks
+storage, scale type, division precision and scalar/vector axes. Weight
+preparation allows an F16 scale only for a signed I8 weight when requested.
+The DQ input and output must have identical IO[spatial] shape. Import checks actual graph initializer membership, because partition
 boundary `IsConstant` flags can also describe runtime inputs. Original DQ axes
 are preserved and negative axes normalized against the actual weight rank, not ordinary Conv's
 OIHW. The constant preparation closure hoists weight DQ and per-tap packing for
@@ -248,10 +251,12 @@ six optional quantization parameters. `output_size` remains an Int64 attribute.
 Absent `kernel_shape` is inferred from positive IO[spatial] weight dimensions,
 including constant-fed DQ weights.
 
-Specialization retains rank-specific MMT4D and pack identities. The explicit
-`default_consumer` option keeps the TileCompiler 2D schedule/TCM gate local to
-that consumer. Preparation retains per-tap packed weights without changing
-kernel ABI; Default has no zero-inserted feature allocation. See
+Specialization retains rank-specific MMT4D and pack identities.
+`OpSpecializationPolicy::ConvTransposePlan::kStatic2dTcm` requires concrete
+geometry for TileCompiler's 2D schedule and per-core scratch check.
+`kRuntimeNd` permits runtime spatial geometry with fixed reduction dimensions.
+Both plans retain per-tap packed weights and the existing kernel ABI.
+Default has no zero-inserted feature allocation. See
 [Default execution](op_strategy.md#default-convtranspose-execution).
 
 Native correctness coverage is `*OperatorConvTranspose*` in the active
@@ -896,40 +901,47 @@ not a generic high-rank input layout default.
 
 ## Shared frontend and Stage2 for Default
 
-`SpineGraphImporter` retains aligned input/initializer/output names and Values,
-owned constant bytes, and source-node provenance by operation ID. The source
+The import result owns live ports and constant data. Each synchronous pass
+pipeline attaches a borrowed `PirGraphContext` once per pass. Replacements
+update the output list, and DCE and CSE read that list at execution time.
+The input list is read-only and generated constants append directly to
+`TensorDataContext`. The non-semantic source property follows the primary
+computation through rewrites and does not participate in attribute matching.
+
+`SpineGraphImporter` retains aligned input/output names and Values, ordered
+initializer bindings and source-node provenance on result Values. The source
 graph must outlive its borrowed node pointers. Conv import distinguishes
-`pd_op.conv1d`, `pd_op.conv2d` and `pd_op.conv3d`; explicit NHWC domains take
-precedence over the channel-last default shared by both consumers. Logical scalar preservation
-remains an import option.
+`pd_op.conv1d`, `pd_op.conv2d` and `pd_op.conv3d`. For Conv and Pool, the
+ORT NHWC domain takes precedence over explicit `data_format`. Both consumers
+default to the rank-appropriate channel-last format when neither is supplied.
+Both preserve logical rank zero, unknown rank and distinct BOOL/UINT8 types.
+An explicit Cast target must agree with the logical output type.
 
-`FrontendOptimizer::Optimize(imported, target)` configures the value-only
-`FrontendPassOptions` and delegates all frontend pass assembly to
-`RunPassesFrontendCommon(imported, options)`. It enables
-`default_qdq_propagation`, `qdq_fusion.default_consumer`, and
-`qdq_fusion.dynamic_matmul`. The common driver retains shape inference →
-structure → shape inference, followed by Default Max propagation →
-consumer-scoped QDQ binding → shared QDQ cleanup → DCE. The Default predicate
-is built against the current invocation's constants inside the common driver;
-options never retain graph handles or callbacks. Shared matchers keep their
-semantic and kernel encoding constraints, and unsupported operations retain
-explicit boundaries.
+`DefaultFrontendOptions(level)` and `TileFrontendOptions(level)` construct
+value-only policies at the execution entry. Both enable the attention precision
+pass for `level == 1`. Default requests inference around structural rewrites,
+Max transport, dynamic MatMul and all six [QDQ bindings](qdq_representation.md).
+TileCompiler defers inference until input binding and uses the shared binder.
+The common driver runs the extension pass after the requested shape inference.
+The pass reads immutable encoding data from the current graph and checks each
+candidate before rewriting it.
 
-`QdqFusionOptions::enabled` defaults to true and controls every explicit
-`QdqFusionPass` registration, including the structural binder and tail cleanup.
-It does not disable composite matching, QDQ legalization/propagation, or the
-separate MatmulDequantFusion pass. `default_consumer` and `dynamic_matmul` are
-independent, false-by-default extensions. Dynamic-only binding does not admit
-Default pointwise, reduction, or runtime-RHS MatMul consumers.
+`FrontendPassOptions::qdq.fuse` controls the structural, extended and cleanup
+binders. Composite matching, legalization, propagation and the separate
+MatmulDequantFusion pass have their own ordering. Max transport runs before
+the extended bindings and shared requantization cleanup. Shared-weight batch
+merge follows all QDQ rounds. A successful merge triggers view cleanup, DCE,
+port repair and the requested inference.
 
-Stage2 uses `RunPassesTargetSpecialization(imported, target, options)` with
-`TargetSpecializationOptions` carrying `dump_ir_prefix`,
-`disable_float16_epilogue`, `enable_inplace_conv_add`, and `default_consumer`.
-Default enables the last two and forwards its HP setting. The driver lives in
-`passes_target_specialization.cc`; the TileCompilerOption overload only adapts
-target, dump prefix, and HP policy, leaving both Default-only choices disabled.
-Source provenance setup and binding reconstruction remain in FrontendOptimizer;
-neither backend wrapper constructs an additional pass pipeline.
+Stage2 passes the resolved target and `TargetSpecializationOptions::algorithms`
+to the specialization pass. The MatMul policy controls vector promotion,
+prepacked transposed A, a fixed positive RHS matrix requirement and the
+quantized initializer prepack check separately. Conv policy controls the
+FP32 single-output reduction, the ConvTranspose plan and real-output INT8
+ConvTranspose. Dynamic activation zero points have their own switch.
+`DefaultSpecializationOptions` also enables in-place ConvAdd.
+`TileSpecializationOptions` forwards the dump prefix. Both preserve the
+caller's `disable_float16_epilogue` setting.
 
 Default and TileCompiler select their frontend target through
 `cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())`. The selector
@@ -973,8 +985,9 @@ symbolic. The existing module-init weight-pack closure produces `[1,1,C,1,1]`
 and keeps its ownership across shape changes. The native dispatch performs
 the complete FP32 channel reduction before bias and clip, using bounded
 per-worker CN/output tiles and an external scratch fallback. FP16 and INT8
-retain their existing matrix contracts. TileCompiler's consumer option stays
-disabled: no NB1 matrix artifact, SPE call or lowering is implied.
+retain their existing matrix contracts. TileCompiler keeps
+`fp32_conv_reduction` disabled. This choice requires no NB1 matrix artifact,
+SPE call or lowering.
 
 ### Symbolic shape policy
 
@@ -991,28 +1004,86 @@ Whole-operator static ABI checks and global concrete-shape admission remain
 TileCompiler lowering responsibilities; shared Stage2 validates known concrete
 contracts locally.
 
-`RunPassesFrontendCommon` lives in `src/paddle/frontend/passes_frontend_common.cc`
-and normally runs `RunPassesInferShape`, `RunPassesFrontendStructure`, then
-`RunPassesInferShape` before its optional consumer tail. `infer_shapes=false`
-skips both inference calls. TileCompiler's production CompileProgram uses the
-common entry with this setting, then binds concrete inputs and calls
-`RunPassesInferShape` in its existing shape phase. The structure-only helper
-remains available; it consumes only `QdqFusionOptions::enabled`, without shape
-inference or consumer-tail execution. Both inference phases use the standalone
-`RunPassesInferShape` implementation in
-`src/paddle/frontend/passes_infer_shape.cc`. It refreshes
-symbolic input seeds and recursively infers `module_init` and yielded results.
-Semantic SAME padding derives from current SSA input geometry. Specialized
-Conv/MatMul/Pool and expanded-permute operations retain enough logical geometry
-to recompute runtime output shapes without changing operation identity or
-packed constants. Fixed reduction/channel dimensions and packed-layout
-attributes remain immutable. ReCompile performs inference only; it does not
-rerun structural specialization over existing OperatorItem handles.
+`RunPassesFrontendCommon` first folds shape-derived Reshape parameters.
+A successful fold refreshes block metadata. Structural processing repeats
+the fold only if this refresh or an intervening shape inference could have
+exposed another opportunity. `Inference::kAroundStructure` runs inference
+before and after structure. `Inference::kDeferred` leaves inference to the
+TileCompiler shape phase after binding concrete inputs. The structure-only
+helper always attempts the initial fold, honors the scaled MatMulInteger,
+shared fusion and attention settings, and omits inference and the tail.
+Preparation defers operations with unranked input tensors until binding supplies
+a rank. Shape-preserving algorithms, including SE, follow the current input
+axes even when a previous invocation left a concrete result type.
+Both consumers call
+`RunPassesInferShape(imported, phase, runtime)` in
+`src/paddle/frontend/passes_infer_shape.cc`. The program-only overload is a
+preparation entry for pass pipelines and hand-built PIR.
+
+| Phase | Legal inputs | Required results |
+| --- | --- | --- |
+| `ShapePhase::kPrepare` | Current types, original input symbols and immutable constants | Known dimensions and symbolic relationships. Passing a runtime scope is an error. |
+| `ShapePhase::kBound` | Concrete input types and optionally a call-local `TensorDataContext::RuntimeDataScope` | Concrete dense geometry and a validated target for every operand-driven Reshape before layout or dispatch. TileCompiler supplies no runtime payload. |
+
+Each walk uses a fresh per-program inference context. Original ONNX
+`dim_param` identities survive rebinding. An earlier result type cannot prove
+a target in a later call. Temporary payloads and derived integer values are
+discarded before publication, including those behind a `module_init` yield.
+`ShapeConstraintIRAnalysis::TryGetShapeOrDataForValue` observes an entry
+without backtracking or seeding a missing one from the result type.
+
+`InferMetaInterface` computes concrete geometry. The symbolic interface
+propagates relations and small integer values over the same SSA edges. The
+walk processes nested blocks before their parent and maps every `cf.yield`
+operand to its corresponding `module_init` result. At each result it checks
+the two current deductions, reports incompatible shapes with the operation
+and result index, and applies proven dimensions before visiting users.
+The SSA value, dtype, layout, LoD and offset remain stable. This includes a
+scalar result and a tensor with a zero-length axis.
+
+Conv, ConvTranspose, Pool, MatMul, Copy, SE and expanded permutation use their
+own inference interfaces. Packed weights keep immutable logical geometry,
+including the unpadded MatMul N. Conv recomputes SAME/VALID padding from the
+current input, kernel, stride and dilation. The caller commits concrete
+`pads` and `paddings` on semantic Conv and `paddings` on algorithm Conv.
+Expanded permutation applies logical padding before covering the last
+expanded tap. Pool and ConvTranspose keep declared padding for redispatch
+and use their shared geometry helpers for each frame. Fixed block sizes and
+packed constants remain unchanged.
+
+### Integer shape expressions
+
+The source-graph resolver runs before PIR import and supplies constant Slice
+bounds. PIR folding visits the dependencies of each Reshape target using the
+symbolic interfaces before running full inference. It replaces only proved
+targets, updates external output handles and leaves unrelated types untouched
+for deferred inference. Both paths use `paddle/common/shape_expression.h`.
+
+* The analysis tracks I32/I64 scalars and vectors of up to 64 elements.
+  The final target separately obeys `DDim::kMaxRank`. A zero-element vector
+  is a known scalar target. Broadcasting it with a unit vector preserves
+  length zero in either operand order.
+* Gather normalizes negative indices and Slice uses `NormalizeSliceRange`.
+  Narrowing must preserve the integer. Overflow, division by zero and an
+  out-of-range index prevent a proof. An unresolved target remains an SSA
+  operand during preparation and fails binding when it is required.
+* Under `allowzero=0`, a target zero copies the corresponding current input
+  extent. Replacing a symbolic target by that marker requires proof of equal
+  axes, including the zero branch of a nested Reshape. Independent unknown
+  dimensions do not establish equality. With `allowzero=1` a literal zero
+  cannot accompany an inferred extent.
+* Dynamic Reshape validates the raw target using the same infermeta rule
+  as an immutable target. Dispatch consumes the resulting type. No runtime
+  payload is saved as an IR attribute. Static view rewrites additionally
+  require immutable parameters, matching declared geometry and preservation
+  of observable graph outputs.
+
 
 Source provenance uses nonsemantic Value properties propagated by shared
 replacement helpers, so strict schema matchers do not see diagnostic source
-attributes. After optimization the importer rebuilds the live operation-ID
-map, including nested preparation operations. Graph output handles are updated
+attributes. `SourceOf` reads the surviving computation directly, including
+nested preparation operations. A fused real MatMul retains the source matrix
+operation and an encoded SE retains its scaling Mul. Graph output handles are updated
 before any defining operation is erased.
 
 ### Preparation and runtime consumers

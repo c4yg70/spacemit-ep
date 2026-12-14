@@ -14,6 +14,14 @@ TileCompiler 在同一执行区域内支持普通 tile kernel 和独立 whole op
 `ValidateOperatorCall` 校验这条字符串存在且形态正确，`ValidateWholeOperator` 仍按 PIR
 属性做编译期校验，两边都不允许手写 PIR 绕过。
 
+## 逐点调用边界
+
+逐点语义由 `src/core/pointwise_ops.h` 记录。轴角色、Tile 的逐元素 lowering、
+Default 的注册和量化融合各自读取对应的候选范围。`Binary2DCall` 按
+`KernelAbi` 中的调用族校验逻辑、位运算和普通二元调用的 13 个读参数，
+以及量化二元调用的 19 个读参数。写入张量和字节偏移必须与目标地址匹配。
+编译器中的地址保留为 IR 表达式，Default 的宿主视图独立转换为相同的字节单位。
+
 ## GridSample
 
 `pd_op.grid_sample` shares its sampling implementation in

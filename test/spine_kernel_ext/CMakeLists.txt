@@ -322,6 +322,20 @@ endif()
 add_test(NAME ${SPINE_KERNEL_EXT_WHERE_TEST}
          COMMAND ${SPINE_KERNEL_EXT_WHERE_TEST})
 
+set(SPINE_KERNEL_EXT_PERMUTE_TEST spacemit_spekernel_ext_permute_unit_test)
+add_executable(${SPINE_KERNEL_EXT_PERMUTE_TEST} spe_permute_test.cc)
+target_include_directories(${SPINE_KERNEL_EXT_PERMUTE_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${SPINE_KERNEL_EXT_PERMUTE_TEST} PRIVATE cxx_std_17)
+target_link_libraries(${SPINE_KERNEL_EXT_PERMUTE_TEST}
+                      PRIVATE spacemit_core GTest::gtest_main)
+if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
+  target_compile_definitions(${SPINE_KERNEL_EXT_PERMUTE_TEST}
+                             PRIVATE SPINE_PERMUTE_TEST_HAS_RVV=1)
+endif()
+add_test(NAME ${SPINE_KERNEL_EXT_PERMUTE_TEST}
+         COMMAND ${SPINE_KERNEL_EXT_PERMUTE_TEST})
+
 # Link the shipped core, not private implementation objects.
 set(SPINE_KERNEL_EXT_POOLND_TEST spacemit_spekernel_ext_poolnd_unit_test)
 add_executable(${SPINE_KERNEL_EXT_POOLND_TEST} spe_kernel_ext_poolnd_test.cc)
@@ -521,29 +535,8 @@ add_test(NAME ${SPINE_KERNEL_EXT_ROW_TABLE_RVV_TEST}
          COMMAND ${SPINE_KERNEL_EXT_ROW_TABLE_RVV_TEST})
 
 set(SPINE_KERNEL_EXT_ARTIFACTS_TEST spacemit_spekernel_ext_artifacts_unit_test)
-add_executable(
-  ${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
-  spine_kernel_artifacts_test.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/spe_kernel_artifacts.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_unary_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_unary_2d_quantize.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_binary_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_binary_2d_quantize.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_cast_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_quantize_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_dequantize_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_requantize_2d.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_sum.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_avg_nc.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_max_nc.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_min.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_col_scale.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_colsum_colscale_hp.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_reduce_avg_quantize_nc.cc
-  ${PROJECT_SOURCE_DIR}/src/spine_kernel_ext/src/scalar/spe_conv2d_dw_nc.cc
-  ${SPINE_KERNEL_EXT_IME2_TEST_SRCS}
-  ${SPINE_KERNEL_EXT_RVV_SRCS})
+add_executable(${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
+               spine_kernel_artifacts_test.cc)
 target_include_directories(${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
                            PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
 target_compile_features(${SPINE_KERNEL_EXT_ARTIFACTS_TEST} PRIVATE cxx_std_17)
@@ -555,9 +548,8 @@ if(SPINE_KERNEL_ENABLE_IME2
   target_compile_definitions(${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME2=1)
 endif()
-target_link_libraries(
-  ${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
-  PRIVATE ${SPINE_KERNEL_TARGET} ${SPINE_RUNTIME_TARGET} GTest::gtest_main)
+target_link_libraries(${SPINE_KERNEL_EXT_ARTIFACTS_TEST}
+                      PRIVATE spacemit_core GTest::gtest_main)
 
 set(SPINE_KERNEL_EXT_RVV_RESIZE2D_TEST
     spacemit_spekernel_ext_rvv_resize2d_unit_test)

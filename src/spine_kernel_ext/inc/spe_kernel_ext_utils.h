@@ -4,12 +4,46 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_op_types.h"
 
 namespace mlir::speir::spekernel_ext {
+
+enum class EpilogueKind { kNone, kRelu, kClamp };
+
+// Row-table average has no runtime bounds. Its historical MINMAXCLIP tag
+// only encodes ReLU. A bounded Clip must remain a separate operation.
+constexpr std::optional<size_t> AveragePoolEpilogue(EpilogueKind kind) {
+    switch (kind) {
+        case EpilogueKind::kNone:
+            return EPILOGUE_TYPE_NONE;
+        case EpilogueKind::kRelu:
+            return EPILOGUE_TYPE_MINMAXCLIP;
+        case EpilogueKind::kClamp:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+constexpr bool SupportsAveragePoolEpilogue(size_t epilogue) {
+    return epilogue == AveragePoolEpilogue(EpilogueKind::kNone).value() ||
+           epilogue == AveragePoolEpilogue(EpilogueKind::kRelu).value();
+}
+
+template <size_t epilogue> constexpr bool AveragePoolRelu() {
+    static_assert(SupportsAveragePoolEpilogue(epilogue));
+    return epilogue == AveragePoolEpilogue(EpilogueKind::kRelu).value();
+}
+
+// Both DW variants carry optional bias and explicit bounds in the parameter
+// block. Only the integer variant also performs final requantization.
+constexpr size_t DepthwiseEpilogue(bool requant) {
+    return requant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+}
 
 struct QuantizedAverageParams {
     float   scale;

@@ -239,7 +239,8 @@ void SpineMlirGraphExecutor::Compile() {
                 SPINE_EXPECT(mlir_options_.epc_sink, "MLIR missing runtime input {}", name);
                 // Cross compilation runs during session creation, before ORT binds inputs.
                 const auto * port = subgraph_->GetSpineTensor(name);
-                SPINE_EXPECT(port, "MLIR missing declared input {}", name);
+                SPINE_EXPECT(port && port->HasKnownRank() && !port->Dim().empty(),
+                             "MLIR EPC input {} requires a known positive rank", name);
                 inputs.emplace(name, MlirShapeInput{
                                          { port->Type(), port->Dim() },
                                          nullptr

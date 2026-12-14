@@ -34,10 +34,16 @@ template <typename F> decltype(auto) VisitLiteralDtype(DataType dtype, F convert
             return convert(uint8_t{});
         case DataType::INT16:
             return convert(int16_t{});
+        case DataType::UINT16:
+            return convert(uint16_t{});
         case DataType::INT32:
             return convert(int32_t{});
+        case DataType::UINT32:
+            return convert(uint32_t{});
         case DataType::INT64:
             return convert(int64_t{});
+        case DataType::UINT64:
+            return convert(uint64_t{});
         case DataType::FLOAT16:
             return convert(::phi::float16{});
         case DataType::FLOAT32:
@@ -116,6 +122,25 @@ Scalar ReadNumericScalar(::pir::Attribute attr) {
 }
 
 template <typename T> T ConvertLiteral(::pir::Attribute attr) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
+        if (auto str = attr.dyn_cast<::pir::StrAttribute>()) {
+            const std::string text = str.AsString();
+            PADDLE_ENFORCE_EQ(
+                text.rfind("u64:", 0) == 0 && text.size() > 4, true,
+                ::common::errors::InvalidArgument("pd_op.assign_value uint64 literal has invalid encoding"));
+            const std::string digits = text.substr(4);
+            std::size_t       pos    = 0;
+            unsigned long long parsed = 0;
+            try {
+                parsed = std::stoull(digits, &pos, 10);
+            } catch (const std::exception &) {
+                PADDLE_THROW(::common::errors::InvalidArgument("pd_op.assign_value uint64 literal is out of range"));
+            }
+            PADDLE_ENFORCE_EQ(pos == digits.size(), true,
+                              ::common::errors::InvalidArgument("pd_op.assign_value uint64 literal has trailing text"));
+            return static_cast<uint64_t>(parsed);
+        }
+    }
     const auto scalar = ReadNumericScalar(attr);
     if constexpr (std::is_integral_v<T>) {
         constexpr auto low = std::numeric_limits<T>::lowest();
@@ -125,13 +150,20 @@ template <typename T> T ConvertLiteral(::pir::Attribute attr) {
             // rounds up to 2^63, which is outside the integer range.
             const double upper = std::ldexp(1.0, std::numeric_limits<T>::digits);
             PADDLE_ENFORCE_EQ(
-                std::isfinite(real) && std::trunc(real) == real && real >= low && real < upper, true,
-                ::common::errors::InvalidArgument("pd_op.assign_value value is outside its integer dtype"));
+                std::isfinite(real) && std::trunc(real) == real && real >= static_cast<double>(low) && real < upper,
+                true, ::common::errors::InvalidArgument("pd_op.assign_value value is outside its integer dtype"));
             return static_cast<T>(real);
         }
         const int64_t integer = scalar.to<int64_t>();
-        PADDLE_ENFORCE_EQ(integer >= low && integer <= std::numeric_limits<T>::max(), true,
-                          ::common::errors::InvalidArgument("pd_op.assign_value value is outside its integer dtype"));
+        if constexpr (std::is_unsigned_v<T>) {
+            PADDLE_ENFORCE_EQ(
+                integer >= 0 && static_cast<uint64_t>(integer) <= static_cast<uint64_t>(std::numeric_limits<T>::max()),
+                true, ::common::errors::InvalidArgument("pd_op.assign_value value is outside its integer dtype"));
+        } else {
+            PADDLE_ENFORCE_EQ(
+                integer >= static_cast<int64_t>(low) && integer <= static_cast<int64_t>(std::numeric_limits<T>::max()),
+                true, ::common::errors::InvalidArgument("pd_op.assign_value value is outside its integer dtype"));
+        }
         return static_cast<T>(integer);
     } else if constexpr (std::is_same_v<T, ::phi::float16>) {
         const float real = scalar.to<float>();
@@ -206,9 +238,10 @@ template <typename T> std::vector<int64_t> ExpandIntegers(const Literal & litera
         case DataType::UINT64:
             {
                 const auto integer = value.to<uint64_t>();
-                PADDLE_ENFORCE_LE(integer, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-                                  ::common::errors::InvalidArgument("pd_op.assign_value scalar exceeds signed INT64"));
-                return ::pir::Int64Attribute::get(ctx, static_cast<int64_t>(integer));
+                if (integer <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    return ::pir::Int64Attribute::get(ctx, static_cast<int64_t>(integer));
+                }
+                return ::pir::StrAttribute::get(ctx, "u64:" + std::to_string(integer));
             }
         default:
             return ScalarAttribute::get(ctx, value);
@@ -240,13 +273,13 @@ AssignValueData ReadAssignValueData(const ::pir::Operation & op) {
     });
 }
 
-std::optional<std::vector<int64_t>> ReadAssignValueIntegers(::pir::Value value) {
+std::optional<std::vector<int64_t>> ReadAssignValueIntegers(::pir::Value value, bool allow_scalar) {
     const auto * op = FindLiteralProducer(value);
     if (!op) {
         return std::nullopt;
     }
     const auto type = value.type().dyn_cast<::pir::DenseTensorType>();
-    if (!type || type.dims().size() != 1 ||
+    if (!type || (type.dims().size() != 1 && !(allow_scalar && type.dims().size() == 0)) ||
         (!type.dtype().isa<::pir::Int64Type>() && !type.dtype().isa<::pir::Int32Type>())) {
         return std::nullopt;
     }

@@ -448,10 +448,10 @@ ir::stmt::BlockRef LowerPool2dAvg(const OpTileInvocation & invocation, const Til
 /// pd_op.pool2d_max (window): spe_pool2d_max_nc DIRECT over the input.
 ir::stmt::BlockRef LowerPool2dMax(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.poolnd_global_avg: spe_reduce_avg_cn over the spatial axes.
+/// pd_op.poolnd_global_avg: spe_reduce_nc (NHWC) or spe_reduce_cn (NCHW) with ReduceMean.
 ir::stmt::BlockRef LowerPoolNdGlobalAvg(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.poolnd_global_max: spe_reduce_max_cn over the spatial axes.
+/// pd_op.poolnd_global_max: spe_reduce_nc (NHWC) or spe_reduce_cn (NCHW) with ReduceMax.
 ir::stmt::BlockRef LowerPoolNdGlobalMax(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.mean / pd_op.sum: worker-owned complete contiguous reductions.
@@ -461,7 +461,7 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
 /// shared NC/CN geometry and float workspace contract.
 ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.se_module: GAP (spe_reduce_avg_nc) + two 1x1 FCs (spe_mv, weights
+/// pd_op.se_module: GAP (spe_reduce_nc<..., ReduceMean>) + two 1x1 FCs (spe_mv, weights
 /// streamed from DDR) + independent activations (spe_unary_2d) + broadcast mul
 /// (spe_binary_2d). The scale vector is computed once per batch; only the final
 /// mul iterates the (tiled) spatial plane.
@@ -591,6 +591,9 @@ ir::stmt::BlockRef LowerConcat(const OpTileInvocation & invocation, const TileLo
 /// pd_op.gather: independent output stripes with explicit source/index strides.
 /// Logical scalar indices remove an axis; non-scalar indices insert their axes.
 ir::stmt::BlockRef LowerGather(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+
+/// pd_op.gather_elements: independent output stripes indexed elementwise along `axis`.
+ir::stmt::BlockRef LowerGatherElements(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.layer_norm: complete-suffix NC normalization with independently
 /// batched prefix rows and explicit physical byte strides.

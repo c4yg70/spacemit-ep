@@ -21,6 +21,7 @@ spine_add_executable(
   operator/operator_test_utils.cc
   operator/pointwise/binary_test.cc
   operator/pointwise/compare_test.cc
+  operator/pointwise/logical_bitwise_test.cc
   operator/pointwise/unary_test.cc
   operator/pointwise/where_test.cc
   operator/pooling/pool_test.cc
@@ -32,7 +33,9 @@ spine_add_executable(
   operator/reduction/reduce_test.cc
   operator/tensor/cast_test.cc
   operator/tensor/concat_test.cc
+  operator/tensor/constant_of_shape_test.cc
   operator/tensor/depth_to_space_test.cc
+  operator/tensor/gather_elements_test.cc
   operator/tensor/gather_test.cc
   operator/tensor/grid_sample_test.cc
   operator/tensor/resize_test.cc
@@ -41,6 +44,7 @@ spine_add_executable(
   runtime/binary_broadcast_schedule_test.cc
   runtime/default_conv_reduction_test.cc
   runtime/default_tensor_layout_test.cc
+  runtime/operator_manager_test.cc
   runtime/runtime_memory_plan_test.cc
   runtime/shared_workspace_test.cc
   runtime/softmax_workspace_test.cc

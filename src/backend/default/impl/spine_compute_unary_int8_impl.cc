@@ -8,6 +8,8 @@
 #include "backend/default/impl/spine_unary_utils.h"
 #include "spe_kernel_ext_utils.h"
 
+#include <cstring>
+
 namespace spacemit::operator_impl {
 namespace {
 namespace sk = mlir::speir::spekernel;
@@ -38,10 +40,21 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
             config_ = detail::UnaryConfig(item, false);
             if (kind_ == "pd_op.clip") {
                 detail::NormalizeClipBounds(config_);
+                clip_ = detail::SelectClip2D(arch_, compute_dtype_);
+                if (compute_dtype_ == core::dtype::kFloat16) {
+                    const auto lo = static_cast<_spe_fp16_>(config_.parameters.Clip.minimum);
+                    const auto hi = static_cast<_spe_fp16_>(config_.parameters.Clip.maximum);
+                    std::memcpy(&clip_min_bits_, &lo, sizeof(lo));
+                    std::memcpy(&clip_max_bits_, &hi, sizeof(hi));
+                } else {
+                    std::memcpy(&clip_min_bits_, &config_.parameters.Clip.minimum, sizeof(float));
+                    std::memcpy(&clip_max_bits_, &config_.parameters.Clip.maximum, sizeof(float));
+                }
+            } else {
+                floating_ = detail::SelectUnary2D(arch_, compute_dtype_, config_.op);
             }
-            floating_ = detail::SelectUnary2D(arch_, compute_dtype_, config_.op);
-            decode_   = detail::SelectDequantize2D(arch_, core::dtype::kInt8, compute_dtype_);
-            encode_   = detail::SelectQuantize2D(arch_, compute_dtype_, core::dtype::kInt8, quantize_dtype_);
+            decode_ = detail::SelectDequantize2D(arch_, core::dtype::kInt8, compute_dtype_);
+            encode_ = detail::SelectQuantize2D(arch_, compute_dtype_, core::dtype::kInt8, quantize_dtype_);
         }
         ReDispatch(item, inputs, output, options);
     }
@@ -148,7 +161,11 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
             const auto pitch     = rectangle.columns * compute_bytes_;
             decode_(input, rectangle.input_offset, rectangle.input_pitch, decoded, 0, pitch, rectangle.rows,
                     rectangle.columns, encoding_.lhs_scale, encoding_.lhs_zero);
-            floating_(decoded, 0, bytes, computed, 0, bytes, 1, length, &config);
+            if (clip_) {
+                clip_(decoded, 0, bytes, computed, 0, bytes, 1, length, &clip_min_bits_, &clip_max_bits_);
+            } else {
+                floating_(decoded, 0, bytes, computed, 0, bytes, 1, length, &config);
+            }
             encode_(computed, 0, pitch, output, rectangle.output_offset, rectangle.output_pitch, rectangle.rows,
                     rectangle.columns, encoding_.output_scale, encoding_.output_zero);
             pos += length;
@@ -170,6 +187,8 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
     int64_t                            count_{ 0 }, workers_{ 1 }, vector_bytes_{ 0 };
     detail::UnaryInt8_2DFunction       function_{ nullptr };
     detail::Unary2DFunction            floating_{ nullptr };
+    detail::Clip2DFunction             clip_{ nullptr };
+    uint64_t                           clip_min_bits_{ 0 }, clip_max_bits_{ 0 };
     detail::Dequantize2DFunction       decode_{ nullptr };
     detail::Quantize2DFunction         encode_{ nullptr };
     detail::PointwiseQdqScratch        scratch_;

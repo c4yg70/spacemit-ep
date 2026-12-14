@@ -65,7 +65,7 @@ TEST(OperatorMatMulInteger, AdmitsOnlyExactlyRepresentablePartialSums) {
         builder.AddOutput("sum", { 1, 1 }, kInt32);
         const auto & dot      = builder.AddNode("dot", "MatMulInteger", { "a", "b" }, { "sum" });
         auto         graph    = builder.Build();
-        auto         imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto         imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ASSERT_EQ(imported.program->block()->size(), 1u);
         auto * integer = imported.outputs.at(0).defining_op();
         ASSERT_EQ(integer->name(), "pd_op.matmul_integer");
@@ -553,7 +553,7 @@ TEST(OperatorGemmVectorWeight, BareVectorIsOnlyAMatMulOperand) {
     auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "b" }, { "y" });
     auto   graph = builder.Build();
     EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
-    EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph), std::invalid_argument);
+    EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
 }
 
 TEST(OperatorGemmVectorWeight, UnsqueezeInitializesOneOutputColumn) {

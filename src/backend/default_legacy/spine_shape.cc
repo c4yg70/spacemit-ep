@@ -27,11 +27,11 @@ void SpineShapeOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_exec
 }
 
 void SpineShapeOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
-    auto in_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
-    auto input_dims  = in_memory->tensor_info.shape;
-    auto output_type = core::dtype::kInt64;
+    auto          in_memory   = subgraph_executor.GetMemory(GetNode()->Input(0));
+    const int64_t rank        = in_memory->IsScalar() ? 0 : static_cast<int64_t>(in_memory->tensor_info.shape.size());
+    auto          output_type = core::dtype::kInt64;
 
-    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, { input_dims.size() }), nullptr);
+    subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, { rank }), nullptr);
     output_tensors_[0].tensor = subgraph_executor.GetMemory(GetNode()->Output(0));
 }
 
@@ -42,8 +42,11 @@ void SpineShapeOperator::DoFoldConstant(SpineDefaultLegacyGraphExecutor & subgra
     }
     subgraph_executor.AllocateOnnxTensorData(*output_tensor);
     output_tensor->SetConstant();
-    auto   input_dims = input_tensors_[0].tensor->tensor_info.shape;
-    auto * shape_data = output_tensor->GetBuffer<int64_t>();
+    if (input_tensors_[0].tensor->IsScalar()) {
+        return;
+    }
+    const auto & input_dims = input_tensors_[0].tensor->tensor_info.shape;
+    auto *       shape_data = output_tensor->GetBuffer<int64_t>();
     for (size_t i = 0; i < input_dims.size(); ++i) {
         shape_data[i] = input_dims[i];
     }

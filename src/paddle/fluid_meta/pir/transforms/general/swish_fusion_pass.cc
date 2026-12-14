@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/swish_fusion_pass.h"
 
 #include <cmath>
@@ -61,7 +62,7 @@ bool HasGraphOutputResult(::pir::Operation * op, const std::vector<::pir::Value>
 bool TryFuseSwish(::pir::Operation *          mul,
                    ::pir::Block &              block,
                    std::vector<::pir::Value> * outputs,
-                   const QuantizationContext * constants) {
+                   const TensorDataContext * constants) {
     if (!IsNamed(mul, "pd_op.multiply")) {
         return false;
     }
@@ -110,9 +111,9 @@ SwishFusionPass::SwishFusionPass() : ::pir::Pass("swish_fusion_pass", 2) {}
 void SwishFusionPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
 
-    auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto * constants = ::pir::GraphTensors(*this);
     bool changed;
     do {
         changed = false;

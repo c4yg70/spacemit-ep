@@ -102,6 +102,18 @@ std::unique_ptr<ComputeDispatch> CreateGatherDispatch(const OperatorItem &,
                                                       const std::vector<SpineTensorInfo> &,
                                                       const SpineTensorInfo &,
                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGatherElementsDispatch(const OperatorItem &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const SpineTensorInfo &,
+                                                              const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateLogicalDispatch(const OperatorItem &,
+                                                       const std::vector<SpineTensorInfo> &,
+                                                       const SpineTensorInfo &,
+                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateBitwiseDispatch(const OperatorItem &,
+                                                       const std::vector<SpineTensorInfo> &,
+                                                       const SpineTensorInfo &,
+                                                       const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem &,
                                                    const std::vector<SpineTensorInfo> &,
                                                    const SpineTensorInfo &,
@@ -134,6 +146,10 @@ std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &,
                                                      const std::vector<SpineTensorInfo> &,
                                                      const SpineTensorInfo &,
                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateClipDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateBinaryDispatch(const std::string &         kind,
                                                       const SpineTensorInfo &     lhs,
                                                       const SpineTensorInfo &     rhs,

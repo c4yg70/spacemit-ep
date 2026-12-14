@@ -253,9 +253,12 @@ class ColSumOp : public pir::Op<ColSumOp, pir::InferSymbolicShapeInterface> {
 // activation zero point for spatial padding and packing tails. Geometry stays
 // in `paddings` (all leading sides, then all trailing sides).
 class Conv1dIm2colMmt4dOp
-    : public pir::Op<Conv1dIm2colMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv1dIm2colMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv1d_im2col_mmt4d"; }
 
@@ -314,9 +317,12 @@ class Conv1dIm2colMmt4dOp
 
 
 class Conv2dIm2colMmt4dOp
-    : public pir::Op<Conv2dIm2colMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv2dIm2colMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv2d_im2col_mmt4d"; }
 
@@ -378,9 +384,12 @@ class Conv2dIm2colMmt4dOp
 // final scale/zp. Output overwrites residual storage; it is a new value version.
 class Conv2dIm2colMmt4dWithBinaryOp
     : public pir::
-          Op<Conv2dIm2colMmt4dWithBinaryOp, pir::SideEffectTrait, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+          Op<Conv2dIm2colMmt4dWithBinaryOp, pir::SideEffectTrait, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv2d_im2col_mmt4d_with_binary"; }
 
@@ -401,9 +410,12 @@ class Conv2dIm2colMmt4dWithBinaryOp
 
 
 class Conv3dIm2colMmt4dOp
-    : public pir::Op<Conv3dIm2colMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv3dIm2colMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv3d_im2col_mmt4d"; }
 
@@ -466,9 +478,12 @@ class Conv3dIm2colMmt4dOp
 // correction and input/output zero points. Float overlap uses f32 state; native
 // i8 uses i32 col/state and one final scale/normalized-bias/requantization.
 class Conv2dTransposeMmt4dOp
-    : public pir::Op<Conv2dTransposeMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv2dTransposeMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
     static const char * name() { return "pd_op.conv2d_transpose_mmt4d"; }
     static constexpr uint32_t attributes_num = 13;
     static const char * attributes_name[attributes_num];
@@ -518,9 +533,12 @@ class Conv2dTransposeMmt4dPackWeightOp
 };
 
 class Conv1dTransposeMmt4dOp
-    : public pir::Op<Conv1dTransposeMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv1dTransposeMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
     static const char * name() { return "pd_op.conv1d_transpose_mmt4d"; }
     static constexpr uint32_t attributes_num = 13;
     static const char * attributes_name[attributes_num];
@@ -570,9 +588,12 @@ class Conv1dTransposeMmt4dPackWeightOp
 };
 
 class Conv3dTransposeMmt4dOp
-    : public pir::Op<Conv3dTransposeMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv3dTransposeMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
     static const char * name() { return "pd_op.conv3d_transpose_mmt4d"; }
     static constexpr uint32_t attributes_num = 13;
     static const char * attributes_name[attributes_num];
@@ -646,9 +667,12 @@ class Conv3dTransposeMmt4dPackWeightOp
 // Operand layout mirrors Conv2dIm2colMmt4dOp:
 // (input, packed_weight, bias, min, max, pad, scale, col_sum, out_zp).
 class Conv2dExpandIm2colMmt4dOp
-    : public pir::Op<Conv2dExpandIm2colMmt4dOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv2dExpandIm2colMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv2d_expand_im2col_mmt4d"; }
 
@@ -711,9 +735,12 @@ class Conv2dExpandIm2colMmt4dOp
 // Direct1D retains rank-three activations even when its native dispatch reuses
 // a 1xKW Direct2D kernel. See target_capabilities for the exact support list.
 class Conv1dDirectOp
-    : public pir::Op<Conv1dDirectOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv1dDirectOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv1d_direct"; }
 
@@ -771,9 +798,12 @@ class Conv1dDirectOp
 };
 
 class Conv2dDirectOp
-    : public pir::Op<Conv2dDirectOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<Conv2dDirectOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv2d_direct"; }
 
@@ -838,9 +868,12 @@ class Conv2dDirectOp
 // the output-W block and `nb` the channel block the lowering tiles over.
 // Operand layout: (input, weight, bias, min, max, pad, scale, col_sum, out_zp) — see
 // Conv2dIm2colMmt4dOp for the pad fill-value slot semantics.
-class Conv2dDwOp : public pir::Op<Conv2dDwOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Conv2dDwOp : public pir::Op<Conv2dDwOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.conv2d_dw"; }
 
@@ -923,9 +956,12 @@ class Conv2dDwPackWeightOp
 // Quantization operands are empty for float. Import leaves pad empty; Stage2
 // prepares it when C is known. Pad may remain empty for symbolic C;
 // row-table kernels use validity masks, and runtime-tap kernels use workspace.
-class Pool2DAvgOp : public pir::Op<Pool2DAvgOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool2DAvgOp : public pir::Op<Pool2DAvgOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool2d_avg"; }
 
@@ -971,9 +1007,12 @@ class Pool2DAvgOp : public pir::Op<Pool2DAvgOp, pir::InferSymbolicShapeInterface
 // Window max pooling, selected directly at import. `dilations` widens the tap
 // footprint ((kh-1)*dh+1); shape inference preserves ceil and padding policy.
 // Operand layout matches Pool2DAvgOp; int8 max padding is the lowest i8 value.
-class Pool2DMaxOp : public pir::Op<Pool2DMaxOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool2DMaxOp : public pir::Op<Pool2DMaxOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool2d_max"; }
 
@@ -1015,9 +1054,12 @@ class Pool2DMaxOp : public pir::Op<Pool2DMaxOp, pir::InferSymbolicShapeInterface
 };
 
 // Rank-specific local Pool operators share the six-slot window schema.
-class Pool1DAvgOp : public pir::Op<Pool1DAvgOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool1DAvgOp : public pir::Op<Pool1DAvgOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool1d_avg"; }
 
@@ -1061,9 +1103,12 @@ class Pool1DAvgOp : public pir::Op<Pool1DAvgOp, pir::InferSymbolicShapeInterface
 };
 
 
-class Pool1DMaxOp : public pir::Op<Pool1DMaxOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool1DMaxOp : public pir::Op<Pool1DMaxOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool1d_max"; }
 
@@ -1105,9 +1150,12 @@ class Pool1DMaxOp : public pir::Op<Pool1DMaxOp, pir::InferSymbolicShapeInterface
 };
 
 
-class Pool3DAvgOp : public pir::Op<Pool3DAvgOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool3DAvgOp : public pir::Op<Pool3DAvgOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool3d_avg"; }
 
@@ -1151,9 +1199,12 @@ class Pool3DAvgOp : public pir::Op<Pool3DAvgOp, pir::InferSymbolicShapeInterface
 };
 
 
-class Pool3DMaxOp : public pir::Op<Pool3DMaxOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class Pool3DMaxOp : public pir::Op<Pool3DMaxOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.pool3d_max"; }
 
@@ -1198,9 +1249,12 @@ class Pool3DMaxOp : public pir::Op<Pool3DMaxOp, pir::InferSymbolicShapeInterface
 // Global average pooling over the complete spatial product for rank 3/4/5.
 // Import selects this type; Stage2 adds the channel tile `nb`. Operand layout
 // is (input, input_scale, input_zp, out_scale, out_zp) throughout the pipeline.
-class PoolNdGlobalAvgOp : public pir::Op<PoolNdGlobalAvgOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class PoolNdGlobalAvgOp : public pir::Op<PoolNdGlobalAvgOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.poolnd_global_avg"; }
 
@@ -1228,9 +1282,12 @@ class PoolNdGlobalAvgOp : public pir::Op<PoolNdGlobalAvgOp, pir::InferSymbolicSh
 
 // Global max pooling over the complete spatial product for rank 3/4/5.
 // The import/Stage2 operand and scheduling contract matches PoolNdGlobalAvgOp.
-class PoolNdGlobalMaxOp : public pir::Op<PoolNdGlobalMaxOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class PoolNdGlobalMaxOp : public pir::Op<PoolNdGlobalMaxOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.poolnd_global_max"; }
 
@@ -1394,9 +1451,12 @@ class Conv2dDirectPackWeightOp
 // an explicit zero vector covering the rounded K extent; it exists so
 // the conv/matmul operand layouts stay uniform for the QDQ zero-point round.
 class MatmulMmt4dConstantOp
-    : public pir::Op<MatmulMmt4dConstantOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+    : public pir::Op<MatmulMmt4dConstantOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.matmul_mmt4d_constant"; }
 
@@ -1459,9 +1519,12 @@ class MatmulMmt4dConstantOp
 //
 // The blocking the algorithm will use is decided once, at specialization, and
 // carried as attributes so lowering replays it instead of deciding again.
-class MatmulMmt4dOp : public pir::Op<MatmulMmt4dOp, pir::InferSymbolicShapeInterface> {
+class MatmulMmt4dOp : public pir::Op<MatmulMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.matmul_mmt4d"; }
 
@@ -1548,9 +1611,12 @@ class MatmulMmt4dPackWeightOp
 // Operands are [x, W0, B0, W1, B1] with W0 = [c0, c, 1, 1], W1 = [c1, c0, 1, 1]
 // (both read as contiguous [out, in] matrices). `c0` / `c1` are the two FC
 // output channel counts; `data_format` is always NHWC on the spine path.
-class SEModuleOp : public pir::Op<SEModuleOp, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+class SEModuleOp : public pir::Op<SEModuleOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.se_module"; }
 
@@ -1590,9 +1656,12 @@ class SEModuleOp : public pir::Op<SEModuleOp, pir::InferSymbolicShapeInterface, 
 // initializer storage in module_init. Runtime output copies materialize
 // prepared values into each invocation's caller-owned buffers, using the
 // ordinary tile window and physical strides.
-class CopyOp : public pir::Op<CopyOp, pir::InferSymbolicShapeInterface> {
+class CopyOp : public pir::Op<CopyOp, InferMetaInterface, pir::InferSymbolicShapeInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.copy"; }
 
@@ -1662,9 +1731,12 @@ class PermuteSingleAxisOp
 // derivation reproduces this attribute before emitting the call. A shape the
 // runtime cannot derive is therefore rejected at compile time.
 class PermuteExpandSingleAxisOp
-    : public pir::Op<PermuteExpandSingleAxisOp, pir::InferSymbolicShapeInterface> {
+    : public pir::Op<PermuteExpandSingleAxisOp, InferMetaInterface, pir::InferSymbolicShapeInterface> {
   public:
     using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
 
     static const char * name() { return "pd_op.permute_expand_single_axis"; }
 

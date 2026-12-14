@@ -168,6 +168,7 @@ TEST(OperatorReduceInt8, FusesEncodingsWithoutRequantizingPartialSums) {
         for (const Dims axes : {
                  Dims{ 0, 2 },
                  Dims{ 1 },
+                 Dims{ 2 }, // Each worker reduces two 67-element rows in one CN call.
                  Dims{ 0, 1, 2 }
         }) {
             for (bool keep : { false, true }) {

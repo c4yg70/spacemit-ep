@@ -1,9 +1,270 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.h"
+#include "paddle/cinn/hlir/framework/spine_bufferization.h"
 #include "paddle/frontend/passes_infer_shape.h"
 
 namespace spacemit::optimizer_test {
+TEST(OptimizerPassOptions, InitializerOrderAndReadDomains) {
+    pir::TensorDataContext data;
+    auto *                 ctx = pir::IrContext::Instance();
+    pir::Program           program(ctx);
+    auto &                 block = *program.block();
+    const auto             type  = [&](pir::Type dtype, const std::vector<int64_t> & dims) {
+        return pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(dims));
+    };
+    const auto scalar = type(pir::Int64Type::get(ctx), {});
+    const auto v      = data.RegisterConstant(block, scalar, Bytes<int64_t>({ 9007199254740993LL }), "index");
+    const auto empty  = data.RegisterConstant(block, type(pir::UInt8Type::get(ctx), { 2, 0, 3 }), {});
+    EXPECT_EQ(data.Initializers(), (std::vector<pir::Value>{ v, empty }));
+    EXPECT_EQ(data.SourceName(v), "index");
+    EXPECT_TRUE(data.SourceName(empty).empty());
+    ASSERT_TRUE(data.ReadAsDouble(empty).has_value());
+    EXPECT_TRUE(data.ReadAsDouble(empty)->empty());
+    std::vector<int64_t> integers;
+    ASSERT_TRUE(data.ReadInt64(v, &integers));
+    EXPECT_EQ(integers, (std::vector<int64_t>{ 9007199254740993LL }));
+    EXPECT_THROW(data.RegisterConstant(block, scalar, { 1 }), std::invalid_argument);
+    EXPECT_EQ(block.args().size(), 2U);
+    EXPECT_EQ(data.Initializers().size(), 2U);
+    auto input = block.AddArg(scalar);
+    EXPECT_FALSE(data.ReadAsDouble(input));
+    {
+        auto outer = data.ScopeRuntimeData();
+        outer.BindInt64(input, { 5 });
+        EXPECT_THROW(
+            {
+                auto inner = data.ScopeRuntimeData();
+                inner.BindInt64(input, { 8 });
+                EXPECT_TRUE(inner.ReadInt64(input, &integers, 1));
+                EXPECT_EQ(integers.front(), 8);
+                throw std::runtime_error("abort inference");
+            },
+            std::runtime_error);
+        ASSERT_TRUE(outer.ReadInt64(input, &integers, 1));
+        EXPECT_EQ(integers.front(), 5);
+        EXPECT_FALSE(data.IsInitializer(input));
+        EXPECT_EQ(data.Find(input), nullptr);
+    }
+    EXPECT_FALSE(data.HasRuntimeData(input));
+}
+
+TEST(OptimizerPassOptions, ImportUsesGraphInitializersOnce) {
+    SpineGraphTestBuilder builder("graph_payloads");
+    builder.AddInput("x", { 2 }, core::dtype::kFloat32);
+    builder.AddInput("bias", { 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("weight", { 2 }, core::dtype::kFloat32);
+    builder.AddTensor("a", { 2 }, core::dtype::kFloat32);
+    builder.AddOutput("out", { 2 }, core::dtype::kFloat32);
+    builder.AddNode("add", "Add", { "x", "weight" }, { "a" });
+    builder.AddNode("sub", "Sub", { "a", "weight" }, { "out" });
+    auto graph = builder.Build();
+    EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph), std::invalid_argument);
+    for (auto name : { "bias", "weight" }) {
+        auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        proto->set_name(name);
+        proto->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        proto->add_dims(2);
+        proto->add_float_data(1.f);
+        proto->add_float_data(2.f);
+        graph->AddInitializerData(proto, proto->name() == "weight");
+    }
+    auto result = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    ASSERT_EQ(result.input_names, (std::vector<std::string>{ "x", "bias" }));
+    EXPECT_FALSE(result.tensor_data.IsInitializer(result.inputs[1]));
+    ASSERT_EQ(result.tensor_data.Initializers().size(), 1U);
+    auto w = result.tensor_data.Initializers().front();
+    EXPECT_EQ(result.tensor_data.SourceName(w), "weight");
+    EXPECT_EQ(result.program->block()->front().operand_source(1), w);
+    EXPECT_EQ(result.program->block()->back().operand_source(1), w);
+    graph->ReleaseCompileTimeInitializerData();
+    EXPECT_EQ(result.tensor_data.Read(w), (std::vector<double>{ 1., 2. }));
+}
+
+TEST(OptimizerPassOptions, PrepareDefersUnknownRankUntilConcreteBinding) {
+    namespace fe = cinn::tile_compiler;
+    SpineGraphTestBuilder     builder("unranked_relu");
+    ONNX_NAMESPACE::TypeProto type;
+    type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    builder.AddInput("x", type);
+    builder.AddOutput("y", type);
+    builder.AddNode("relu", "Relu", { "x" }, { "y" });
+    auto source = builder.Build();
+    auto graph  = fe::SpineGraphImporter::Import(*source);
+    auto output = graph.outputs[0];
+    fe::RunPassesInferShape(graph, fe::ShapePhase::kPrepare);
+    EXPECT_EQ(pir::AsTensorType(output).dims().size(), -1);
+    EXPECT_ANY_THROW(fe::RunPassesInferShape(graph, fe::ShapePhase::kBound));
+    auto * ctx = graph.program->module_op().ir_context();
+    graph.inputs[0].set_type(pir::MakeTensorType(ctx, pir::Float32Type::get(ctx), { 2, 3 }));
+    fe::RunPassesInferShape(graph, fe::ShapePhase::kBound);
+    EXPECT_EQ(graph.outputs[0], output);
+    EXPECT_EQ(pir::ValueDims(output), (SpineDims{ 2, 3 }));
+}
+
+TEST(OptimizerPassOptions, DeferredUnknownRankIsNotAnEmptyVector) {
+    namespace fe = cinn::tile_compiler;
+    SpineGraphTestBuilder     builder("unranked_reshape");
+    ONNX_NAMESPACE::TypeProto type;
+    type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    builder.AddInput("x", type);
+    builder.AddInput("b", { 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("dims", { 1 }, core::dtype::kInt64);
+    builder.AddInitializer("w", { 1 }, core::dtype::kFloat32);
+    builder.AddTensor("flat", { -1 }, core::dtype::kFloat32);
+    builder.AddOutput("out", type);
+    builder.AddOutput("positive", type);
+    builder.AddNode("reshape", "Reshape", { "x", "dims" }, { "flat" }).SetSinceVersion(14);
+    builder.AddNode("add", "Add", { "flat", "b" }, { "out" });
+    builder.AddNode("relu", "Relu", { "w" }, { "positive" });
+    auto source = builder.Build();
+    auto graph  = fe::SpineGraphImporter::ImportForAnalysis(
+        *source, {
+                     { "dims", Bytes<int64_t>({ 0 }) },
+                     { "w",    Bytes<float>({ 3.f }) }
+    });
+    fe::RunPassesFrontendCommon(graph, fe::TileFrontendOptions(0));
+    ASSERT_NE(graph.outputs[1].defining_op(), nullptr);
+    auto * ctx = graph.program->module_op().ir_context();
+    graph.inputs[0].set_type(pir::MakeTensorType(ctx, pir::Float32Type::get(ctx), { 2, 1 }));
+    fe::RunPassesInferShape(graph, fe::ShapePhase::kBound);
+    // The actual input must first reshape to [2]. Folding it as a no-op
+    // would instead let Add broadcast [2,1] with [2] to [2,2].
+    EXPECT_EQ(pir::ValueDims(graph.outputs[0]), (SpineDims{ 2 }));
+    EXPECT_EQ(pir::ValueDims(graph.outputs[1]), (SpineDims{ 1 }));
+}
+
+TEST(OptimizerPassOptions, ImportPreservesScalarViewSemantics) {
+    SpineGraphTestBuilder builder("scalar_views");
+    builder.AddInput("one", { 1 }, core::dtype::kBool);
+    builder.AddOutput("flag", {}, core::dtype::kBool);
+    builder.AddOutput("shape", { 0 }, core::dtype::kInt64);
+    builder.AddOutput("vector", { 1 }, core::dtype::kBool);
+    builder.AddOutput("matrix", { 1, 1 }, core::dtype::kBool);
+    builder.AddNode("drop", "Squeeze", { "one" }, { "flag" }).AddAttribute("axes", SpineDims{ 0 });
+    builder.AddNode("rank", "Shape", { "flag" }, { "shape" });
+    builder.AddNode("restore", "Unsqueeze", { "flag" }, { "vector" }).AddAttribute("axes", SpineDims{ 0 });
+    builder.AddNode("flatten", "Flatten", { "flag" }, { "matrix" }).AddAttribute("axis", 0);
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+    ASSERT_EQ(imported.outputs.size(), 4U);
+    EXPECT_EQ(imported.outputs[0].defining_op()->name(), "pd_op.squeeze");
+    EXPECT_EQ(imported.outputs[2].defining_op()->name(), "pd_op.unsqueeze");
+    EXPECT_EQ(imported.outputs[3].defining_op()->name(), "pd_op.unsqueeze");
+    EXPECT_TRUE(pir::ValueDims(imported.outputs[0]).empty());
+    EXPECT_TRUE(pir::ValueDtype(imported.outputs[0]).isa<pir::BoolType>());
+    cinn::tile_compiler::RunPassesInferShape(imported.program.get());
+    EXPECT_TRUE(pir::ValueDims(imported.outputs[0]).empty());
+    EXPECT_EQ(pir::ValueDims(imported.outputs[1]), (SpineDims{ 0 }));
+    EXPECT_EQ(pir::ValueDims(imported.outputs[2]), (SpineDims{ 1 }));
+    EXPECT_EQ(pir::ValueDims(imported.outputs[3]), (SpineDims{ 1, 1 }));
+
+    graph->GetSpineNode(0)->Attributes().at("axes").set_ints(0, 1);
+    EXPECT_ANY_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph));
+}
+
+TEST(OptimizerPassOptions, ImportSeparatesBoolScalarStorageFromByteVector) {
+    SpineGraphTestBuilder builder("scalar_storage");
+    builder.AddInput("flag", {}, core::dtype::kBool);
+    builder.AddInput("byte", { 1 }, core::dtype::kUInt8);
+    builder.AddTensor("condition", { 1 }, core::dtype::kBool);
+    builder.AddOutput("result", { 1 }, core::dtype::kBool);
+    builder.AddNode("mask", "Cast", { "byte" }, { "condition" })
+        .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_BOOL));
+    builder.AddNode("select", "And", { "condition", "flag" }, { "result" });
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+    ASSERT_EQ(imported.input_names, (std::vector<std::string>{ "flag", "byte" }));
+    const auto flag = imported.inputs.at(0);
+    const auto byte = imported.inputs.at(1);
+    EXPECT_TRUE(pir::ValueDtype(flag).isa<pir::BoolType>());
+    EXPECT_TRUE(pir::ValueDtype(byte).isa<pir::UInt8Type>());
+    EXPECT_EQ(cinn::tile_compiler::PirTypeToDType(pir::ValueDtype(flag)), core::dtype::kBool);
+    EXPECT_EQ(cinn::tile_compiler::PirTypeToDType(pir::ValueDtype(byte)), core::dtype::kUInt8);
+    cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    auto target = DefaultTestTarget();
+    cinn::hlir::framework::RunPassesTargetSpecialization(imported, target);
+    auto roles = cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
+    cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, target, 1, roles);
+    const auto plan = cinn::hlir::framework::RunSpineBufferization(
+        *imported.program, imported.inputs, imported.tensor_data.Initializers(), imported.outputs, roles);
+    const auto & scalar = plan.View(plan.ViewId(flag));
+    EXPECT_TRUE(scalar.shape.empty());
+    EXPECT_TRUE(scalar.strides_elements.empty());
+    EXPECT_EQ(scalar.SpanBytes(), 1);
+    ASSERT_EQ(scalar.tensor->shape.size(), 1U);
+    EXPECT_EQ(scalar.tensor->shape[0].as_int64(), 1);
+    EXPECT_EQ(plan.View(plan.ViewId(byte)).shape, (SpineDims{ 1 }));
+}
+
+TEST(OptimizerPassOptions, ImportGatherDistinguishesScalarAndUnitVectorIndices) {
+    SpineGraphTestBuilder builder("gather_indices");
+    builder.AddInput("x", { 2, 3 }, core::dtype::kBool);
+    builder.AddInput("scalar", {}, core::dtype::kInt64);
+    builder.AddInput("vector", { 1 }, core::dtype::kInt64);
+    builder.AddOutput("a", { 3 }, core::dtype::kBool);
+    builder.AddOutput("b", { 1, 3 }, core::dtype::kBool);
+    builder.AddNode("select", "Gather", { "x", "scalar" }, { "a" });
+    builder.AddNode("keep", "Gather", { "x", "vector" }, { "b" });
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+    cinn::tile_compiler::RunPassesInferShape(imported.program.get());
+    for (size_t i = 0; i < 2; ++i) {
+        const auto result = imported.outputs.at(i);
+        auto *     gather = result.defining_op();
+        ASSERT_EQ(gather->name(), "pd_op.gather");
+        EXPECT_EQ(gather->attribute<pir::BoolAttribute>("index_is_scalar").data(), i == 0);
+        EXPECT_EQ(gather->operand_source(1), imported.inputs.at(i + 1));
+        EXPECT_EQ(pir::ValueDims(result), i == 0 ? SpineDims{ 3 } : (SpineDims{ 1, 3 }));
+    }
+}
+
+TEST(OptimizerPassOptions, ImportRejectsConflictingCastTargetAtSourceNode) {
+    SpineGraphTestBuilder builder("cast_conflict");
+    builder.AddInput("x", { 3 }, core::dtype::kInt32);
+    builder.AddOutput("byte", { 3 }, core::dtype::kUInt8);
+    builder.AddNode("cast_mask", "Cast", { "x" }, { "byte" })
+        .AddAttribute("to", ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+    auto graph = builder.Build();
+    try {
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        FAIL() << "a BOOL target cannot override a UINT8 result";
+    } catch (const std::invalid_argument & error) {
+        EXPECT_NE(std::string(error.what()).find("cast_mask"), std::string::npos);
+    }
+}
+
+TEST(OptimizerPassOptions, ImportPrefersTransformedDomainThenExplicitLayoutThenChannelsLast) {
+    for (const bool conv : { false, true }) {
+        for (const int mode : { 0, 1, 2 }) {
+            SCOPED_TRACE(::testing::Message() << "conv=" << conv << ", mode=" << mode);
+            SpineGraphTestBuilder builder("spatial_layout");
+            const SpineDims       shape = mode == 1 ? SpineDims{ 1, 3, 4, 5 } : SpineDims{ 1, 4, 5, 3 };
+            builder.AddInput("x", shape, core::dtype::kFloat32);
+            builder.AddOutput("y", shape, core::dtype::kFloat32);
+            std::vector<std::string> inputs{ "x" };
+            if (conv) {
+                builder.AddInput("w", { 3, 3, 1, 1 }, core::dtype::kFloat32);
+                inputs.emplace_back("w");
+            }
+            auto & node = builder.AddNode("spatial", conv ? "Conv" : "MaxPool", inputs, { "y" });
+            node.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+            if (mode != 0) {
+                node.AddAttribute("data_format", std::string("NCHW"));
+            }
+            if (mode == 2) {
+                node.OpDomain() = framework::kMSInternalNHWCDomain;
+            }
+            auto   graph    = builder.Build();
+            auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+            auto * op       = imported.outputs.at(0).defining_op();
+            EXPECT_EQ(op->attribute<pir::StrAttribute>("data_format").AsString(), mode == 1 ? "NCHW" : "NHWC");
+        }
+    }
+}
+
 TEST(OptimizerPassOptions, DynamicMatmulCanBeEnabledWithoutDefaultConsumer) {
     SpineGraphTestBuilder builder("frontend_dynamic_matmul_options");
     builder.AddInput("a", { 2, 3 }, core::dtype::kFloat32);
@@ -19,14 +280,16 @@ TEST(OptimizerPassOptions, DynamicMatmulCanBeEnabledWithoutDefaultConsumer) {
     };
     auto graph = builder.Build();
     for (const bool enabled : { false, true }) {
-        for (const bool default_consumer : { false, true }) {
+        for (const bool real_matmul : { false, true }) {
             for (const bool dynamic_matmul : { false, true }) {
-                SCOPED_TRACE(::testing::Message() << enabled << ":" << default_consumer << ":" << dynamic_matmul);
-                auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+                SCOPED_TRACE(::testing::Message() << enabled << ":" << real_matmul << ":" << dynamic_matmul);
+                auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
                 cinn::tile_compiler::FrontendPassOptions options;
-                options.qdq_fusion.enabled          = enabled;
-                options.qdq_fusion.default_consumer = default_consumer;
-                options.qdq_fusion.dynamic_matmul   = dynamic_matmul;
+                options.qdq.fuse = enabled;
+                if (real_matmul) {
+                    options.qdq.bindings.insert(pir::QdqBinding::RealMatmul);
+                }
+                options.qdq.dynamic_matmul = dynamic_matmul;
                 cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
 
                 auto * matmul = imported.outputs.front().defining_op();
@@ -62,16 +325,124 @@ TEST(OptimizerPassOptions, BindingAnExistingDynamicEncodingDoesNotAuthorizeQuant
         { "scale", Bytes<float>({ .25f })        },
         { "zero",  Bytes<int8_t>({ 0 })          }
     };
-    auto                                     graph    = builder.Build();
-    auto                                     imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
-    cinn::tile_compiler::FrontendPassOptions options;
-    options.qdq_fusion.dynamic_matmul = true;
-    cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
-    auto * dot = imported.outputs.front().defining_op();
-    ASSERT_NE(dot, nullptr);
-    ASSERT_EQ(dot->name(), "pd_op.matmul");
-    EXPECT_EQ(dot->operand_source(0), imported.inputs.front());
-    EXPECT_EQ(dot->operand_source(1).defining_op()->name(), "pd_op.dequantize_linear");
+    auto graph = builder.Build();
+    for (const bool dynamic : { false, true }) {
+        for (const auto & bindings :
+             { std::set<pir::QdqBinding>{}, { pir::QdqBinding::RuntimeMatmul }, { pir::QdqBinding::RealMatmul } }) {
+            SCOPED_TRACE(::testing::Message() << dynamic << ":" << ::testing::PrintToString(bindings));
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+            cinn::tile_compiler::FrontendPassOptions options;
+            options.qdq.dynamic_matmul = dynamic;
+            options.qdq.bindings       = bindings;
+            cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+            auto * dot = imported.outputs.front().defining_op();
+            ASSERT_NE(dot, nullptr);
+            ASSERT_EQ(dot->name(), "pd_op.matmul");
+            if (dynamic && bindings.count(pir::QdqBinding::RealMatmul)) {
+                auto * quantizer = dot->operand_source(0).defining_op();
+                ASSERT_NE(quantizer, nullptr);
+                EXPECT_EQ(quantizer->name(), "pd_op.dynamic_quantize_linear");
+                EXPECT_EQ(dot->operand_source(3), quantizer->result(1));
+                EXPECT_EQ(dot->operand_source(4), quantizer->result(2));
+            } else {
+                EXPECT_EQ(dot->operand_source(0), imported.inputs.front());
+                EXPECT_EQ(dot->operand_source(1).defining_op()->name(), "pd_op.dequantize_linear");
+            }
+        }
+    }
+}
+
+TEST(OptimizerPassOptions, ScaledIntegerLegalizationIsIndependentOfOrdinaryFusion) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("integer_matmul_policy");
+    builder.AddInput("x", { 2, 3 }, kFloat32);
+    builder.AddTensor("q", { 2, 3 }, kUInt8);
+    builder.AddTensor("xs", {}, kFloat32);
+    builder.AddTensor("xz", {}, kUInt8);
+    builder.AddInitializer("w", { 3, 2 }, kInt8);
+    builder.AddInitializer("ws", { 2 }, kFloat32);
+    builder.AddTensor("acc", { 2, 2 }, kInt32);
+    builder.AddTensor("real", { 2, 2 }, kFloat32);
+    builder.AddTensor("scale", { 2 }, kFloat32);
+    builder.AddOutput("y", { 2, 2 }, kFloat32);
+    builder.AddNode("encode", "DynamicQuantizeLinear", { "x" }, { "q", "xs", "xz" });
+    builder.AddNode("dot", "MatMulInteger", { "q", "w", "xz" }, { "acc" });
+    builder.AddNode("cast", "Cast", { "acc" }, { "real" }).AddAttribute("to", 1);
+    builder.AddNode("scale", "Mul", { "xs", "ws" }, { "scale" });
+    builder.AddNode("rescale", "Mul", { "real", "scale" }, { "y" });
+    const InitializerData data{
+        { "w",  Bytes<int8_t>({ 2, -1, 3, 4, 5, -6 }) },
+        { "ws", Bytes<float>({ .125f, .25f })         }
+    };
+    auto graph = builder.Build();
+    for (const bool dynamic : { false, true }) {
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        cinn::tile_compiler::FrontendPassOptions options;
+        options.qdq.fuse           = false;
+        options.qdq.dynamic_matmul = dynamic;
+        options.qdq.bindings       = { pir::QdqBinding::RuntimeMatmul };
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+        auto * result = imported.outputs.front().defining_op();
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->name(), dynamic ? "pd_op.matmul" : "pd_op.multiply");
+        if (dynamic) {
+            auto * quantizer = result->operand_source(0).defining_op();
+            ASSERT_NE(quantizer, nullptr);
+            ASSERT_EQ(quantizer->name(), "pd_op.dynamic_quantize_linear");
+            EXPECT_EQ(result->operand_source(3), quantizer->result(1));
+            EXPECT_EQ(result->operand_source(4), quantizer->result(2));
+        }
+        EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
+    }
+}
+
+TEST(OptimizerPassOptions, SingleBindingKeepsOtherOutputsExplicitAcrossRepeatedRuns) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("independent_tail_bindings");
+    builder.AddInput("x", { 2, 3 }, kInt8);
+    builder.AddInitializer("s", {}, kFloat32);
+    builder.AddInitializer("z", {}, kInt8);
+    builder.AddTensor("decoded", { 2, 3 }, kFloat32);
+    builder.AddTensor("mean", { 2, 1 }, kFloat32);
+    builder.AddTensor("sigmoid", { 2, 3 }, kFloat32);
+    builder.AddOutput("a", { 2, 1 }, kInt8);
+    builder.AddOutput("b", { 2, 3 }, kInt8);
+    builder.AddNode("decode", "DequantizeLinear", { "x", "s", "z" }, { "decoded" });
+    builder.AddNode("mean", "ReduceMean", { "decoded" }, { "mean" }).AddAttribute("axes", SpineDims{ 1 });
+    builder.AddNode("sigmoid", "Sigmoid", { "decoded" }, { "sigmoid" });
+    builder.AddNode("qa", "QuantizeLinear", { "mean", "s", "z" }, { "a" });
+    builder.AddNode("qb", "QuantizeLinear", { "sigmoid", "s", "z" }, { "b" });
+    const InitializerData data{
+        { "s", Bytes<float>({ .125f }) },
+        { "z", Bytes<int8_t>({ -3 })   }
+    };
+    auto graph = builder.Build();
+    for (const auto binding : { pir::QdqBinding::Reduction, pir::QdqBinding::ExtendedPointwise }) {
+        SCOPED_TRACE(static_cast<int>(binding));
+        auto imported        = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        auto options         = cinn::tile_compiler::TileFrontendOptions(0);
+        options.qdq.bindings = { binding };
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+        const bool reduction = binding == pir::QdqBinding::Reduction;
+        const auto outputs   = imported.outputs;
+        ASSERT_EQ(outputs.size(), 2u);
+        EXPECT_EQ(outputs[0].defining_op()->name(), reduction ? "pd_op.mean" : "pd_op.quantize_linear");
+        EXPECT_EQ(outputs[1].defining_op()->name(), reduction ? "pd_op.quantize_linear" : "pd_op.sigmoid");
+        auto * fused = outputs[reduction ? 0 : 1].defining_op();
+        ASSERT_EQ(fused->num_operands(), 5u);
+        EXPECT_EQ(fused->operand_source(0), imported.inputs[0]);
+        EXPECT_EQ(fused->operand_source(1), fused->operand_source(3));
+        EXPECT_EQ(fused->operand_source(2), fused->operand_source(4));
+        const auto         initializers = imported.tensor_data.Initializers();
+        std::ostringstream before, after;
+        imported.program->Print(before);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+        imported.program->Print(after);
+        EXPECT_EQ(before.str(), after.str());
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
+        EXPECT_EQ(imported.outputs, outputs);
+        EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
+    }
 }
 
 TEST(OptimizerPassOptions, FusionSwitchControlsSharedAndDefaultBinders) {
@@ -95,18 +466,18 @@ TEST(OptimizerPassOptions, FusionSwitchControlsSharedAndDefaultBinders) {
         };
         auto graph = builder.Build();
         for (const bool enabled : { false, true }) {
-            for (const bool default_consumer : { false, true }) {
-                SCOPED_TRACE(::testing::Message() << shared << ":" << enabled << ":" << default_consumer);
-                auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            for (const bool pointwise : { false, true }) {
+                SCOPED_TRACE(::testing::Message() << shared << ":" << enabled << ":" << pointwise);
+                auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
                 cinn::tile_compiler::FrontendPassOptions options;
-                options.qdq_fusion.enabled          = enabled;
-                options.qdq_fusion.default_consumer = default_consumer;
+                options.qdq.fuse = enabled;
+                if (pointwise) {
+                    options.qdq.bindings.insert(pir::QdqBinding::ExtendedPointwise);
+                }
                 // Dynamic binding alone must not admit Default pointwise consumers.
-                options.qdq_fusion.dynamic_matmul   = true;
-                cinn::tile_compiler::RunPassesFrontendCommon(imported.program.get(), imported.outputs,
-                                                             &imported.quantization_context, &imported.initializers,
-                                                             &imported.inputs, options);
-                const bool fused  = enabled && (shared || default_consumer);
+                options.qdq.dynamic_matmul = true;
+                cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
+                const bool fused  = enabled && (shared || pointwise);
                 auto *     result = imported.outputs.front().defining_op();
                 ASSERT_NE(result, nullptr);
                 ASSERT_EQ(result->name(), fused ? (shared ? "pd_op.add" : "pd_op.sigmoid") : "pd_op.quantize_linear");
@@ -146,10 +517,10 @@ TEST(OptimizerPassOptions, DefaultPropagationDoesNotBypassDisabledCleanupBinder)
     for (const bool propagate : { false, true }) {
         for (const bool fuse : { false, true }) {
             SCOPED_TRACE(::testing::Message() << propagate << ":" << fuse);
-            auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             cinn::tile_compiler::FrontendPassOptions options;
-            options.default_qdq_propagation = propagate;
-            options.qdq_fusion.enabled      = fuse;
+            options.qdq.transport_max = propagate;
+            options.qdq.fuse          = fuse;
             cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
             auto * result = imported.outputs.front().defining_op();
             ASSERT_NE(result, nullptr);
@@ -173,6 +544,7 @@ TEST(OptimizerPassOptions, DefaultPropagationDoesNotBypassDisabledCleanupBinder)
 
 TEST(OptimizerPassOptions, DeferredInferencePreservesTypesUntilShapeBinding) {
     const SpineDims       symbolic{ core::kSpineDynamicDim, 3 };
+    const SpineDims       pir_symbolic{ ::pir::ShapedTypeInterface::kDynamic, 3 };
     const SpineDims       concrete{ 2, 3 };
     SpineGraphTestBuilder builder("frontend_deferred_shape_options");
     builder.AddInput("x", symbolic, core::dtype::kFloat32);
@@ -189,12 +561,14 @@ TEST(OptimizerPassOptions, DeferredInferencePreservesTypesUntilShapeBinding) {
         // Bind the input while the result still has the imported symbolic type.
         input.set_type(
             pir::MakeTensorType(imported.program->module_op().ir_context(), pir::ValueDtype(input), concrete));
-        ASSERT_EQ(pir::ValueDims(output), symbolic);
+        ASSERT_EQ(pir::ValueDims(output), pir_symbolic);
         cinn::tile_compiler::FrontendPassOptions options;
-        options.infer_shapes = infer_shapes;
+        if (!infer_shapes) {
+            options.inference = cinn::tile_compiler::FrontendPassOptions::Inference::kDeferred;
+        }
         cinn::tile_compiler::RunPassesFrontendCommon(imported, options);
         EXPECT_EQ(imported.outputs.front(), output);
-        EXPECT_EQ(pir::ValueDims(output), infer_shapes ? concrete : symbolic);
+        EXPECT_EQ(pir::ValueDims(output), infer_shapes ? concrete : pir_symbolic);
         ASSERT_EQ(output.defining_op()->name(), "pd_op.relu");
         EXPECT_EQ(output.defining_op()->operand_source(0), input);
         EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
@@ -204,5 +578,76 @@ TEST(OptimizerPassOptions, DeferredInferencePreservesTypesUntilShapeBinding) {
             EXPECT_EQ(pir::ValueDims(output), concrete);
         }
     }
+}
+
+TEST(OptimizerPassOptions, TensorDataContextUnifiesInitializersAndScopedRuntimeShapeValues) {
+    SpineGraphTestBuilder builder("unified_tensor_data_context_dynamic_reshape");
+    builder.AddInput("x", { 2, 12 }, core::dtype::kFloat32);
+    builder.AddInput("runtime_shape", { 3 }, core::dtype::kInt64);
+    builder.AddInitializer("const_suffix", { 1 }, core::dtype::kInt64);
+    builder.AddTensor("r0", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddTensor("shape_x", { 3 }, core::dtype::kInt64);
+    builder.AddTensor("dim0", { 1 }, core::dtype::kInt64);
+    builder.AddTensor("cat_shape", { 2 }, core::dtype::kInt64);
+    builder.AddOutput("y", { -1, -1 }, core::dtype::kFloat32);
+
+    builder.AddNode("reshape_runtime", "Reshape", { "x", "runtime_shape" }, { "r0" });
+    builder.AddNode("shape_of_r0", "Shape", { "r0" }, { "shape_x" });
+    builder.AddInitializer("idx0", { 1 }, core::dtype::kInt64);
+    builder.AddNode("gather_d0", "Gather", { "shape_x", "idx0" }, { "dim0" }).AddAttribute("axis", 0);
+    builder.AddNode("concat_shape", "Concat", { "dim0", "const_suffix" }, { "cat_shape" }).AddAttribute("axis", 0);
+    builder.AddNode("reshape_mixed", "Reshape", { "r0", "cat_shape" }, { "y" });
+
+    const InitializerData data{
+        { "const_suffix", Bytes<int64_t>({ -1 }) },
+        { "idx0",         Bytes<int64_t>({ 0 })  }
+    };
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+    ASSERT_EQ(imported.inputs.size(), 2U);
+    ASSERT_EQ(imported.tensor_data.Initializers().size(), 2U);
+
+    const pir::Value runtime_shape = imported.inputs[1];
+    const pir::Value const_suffix  = imported.tensor_data.Initializers()[0];
+    const pir::Value output        = imported.outputs[0];
+
+    std::vector<int64_t> values;
+    EXPECT_TRUE(imported.tensor_data.IsInitializer(const_suffix));
+    EXPECT_TRUE(imported.tensor_data.ReadInt64(const_suffix, &values, 64));
+    EXPECT_EQ(values, (std::vector<int64_t>{ -1 }));
+    EXPECT_FALSE(imported.tensor_data.IsInitializer(runtime_shape));
+    EXPECT_FALSE(imported.tensor_data.HasRuntimeData(runtime_shape));
+    EXPECT_FALSE(imported.tensor_data.ReadInt64(runtime_shape, &values));
+
+    namespace fe     = cinn::tile_compiler;
+    const auto check = [&](const SpineDims & shape, const SpineDims & expected) {
+        auto scope = imported.tensor_data.ScopeRuntimeData();
+        scope.BindInt64(runtime_shape, shape);
+        EXPECT_TRUE(imported.tensor_data.HasRuntimeData(runtime_shape));
+        EXPECT_FALSE(imported.tensor_data.IsInitializer(runtime_shape));
+        EXPECT_EQ(imported.tensor_data.Find(runtime_shape), nullptr);
+        EXPECT_THROW(fe::RunPassesInferShape(imported, fe::ShapePhase::kPrepare, &scope), std::invalid_argument);
+        fe::RunPassesInferShape(imported, fe::ShapePhase::kBound, &scope);
+        EXPECT_EQ(imported.outputs.front(), output);
+        EXPECT_EQ(pir::ValueDims(output), expected);
+        const auto & analysis = pir::ShapeAnalysisManager::Instance().Get(imported.program.get());
+        for (auto value : { runtime_shape, output.defining_op()->operand_source(1) }) {
+            auto * entry = analysis.TryGetShapeOrDataForValue(value);
+            ASSERT_NE(entry, nullptr);
+            EXPECT_FALSE(entry->data());
+        }
+        EXPECT_FALSE(output.defining_op()->HasAttribute("resolved_shape"));
+    };
+    check({ 3, 2, 4 }, { 3, 8 });
+    check({ 4, 3, 2 }, { 4, 6 });
+    check({ 3, 2, 4 }, { 3, 8 });
+    EXPECT_FALSE(imported.tensor_data.HasRuntimeData(runtime_shape));
+    EXPECT_THROW(fe::RunPassesInferShape(imported, fe::ShapePhase::kBound), std::invalid_argument);
+    EXPECT_THROW(check({ 5, 2, 4 }, {}), std::invalid_argument);
+    EXPECT_FALSE(imported.tensor_data.HasRuntimeData(runtime_shape));
+    // A past successful binding cannot become the next preparation's proof.
+    fe::RunPassesInferShape(imported, fe::ShapePhase::kPrepare);
+    EXPECT_EQ(pir::ValueDims(output), (SpineDims{ -1, -1 }));
+    check({ 4, 3, 2 }, { 4, 6 });
 }
 }  // namespace spacemit::optimizer_test

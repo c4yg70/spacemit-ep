@@ -1,8 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/cinn/backends/kernel_abi.h"
 #include "paddle/cinn/common/target.h"
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
+
+#include "paddle/cinn/hlir/spe/tile_op_strategy.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/pir/include/core/builder.h"
+#include "paddle/pir/include/core/program.h"
+#include "spe_kernel_ext.h"
 
 #include <gtest/gtest.h>
 
@@ -75,6 +84,114 @@ TEST(TileCompilerTarget, KeepsTheSuppliedRuntimeInstanceIncludingGenericSimulati
     EXPECT_EQ(static_cast<int64_t>(caps.arch_info.fields.core_arch_id), info.core_arch_id);
     EXPECT_EQ(caps.VlenBytes(), info.vlen);
     EXPECT_EQ(caps.PerCoreTcmBytes(), info.shared_mem_size);
+}
+
+TEST(TileCompilerTarget, MatrixAndDirectRequireMatchingPackingAndEpilogues) {
+    using namespace backends;
+    hlir::framework::TargetCapabilities caps;
+    caps.arch_info.fields.core_ext_info.fields.ime = 2;
+    caps.arch_info.fields.vector_info              = 128;
+    caps.kernel_capabilities                       = kSpeKernelIme2;
+    const int  i8 = SpeKernelDTypeId("int8_t"), f16 = SpeKernelDTypeId("_spe_fp16_");
+    const auto requant = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+    const auto hp      = EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
+    // A valid weight block does not imply that the requested M and epilogue agree.
+    EXPECT_TRUE(SupportsSpeConv2dMmt4dPackWeight(i8, 32, 16, false, true));
+    EXPECT_FALSE(SupportsSpeConv2dMmt4dPackWeight(i8, 32, 16, true, true));
+    EXPECT_TRUE(SupportsSpeMmt4d(caps.KernelTarget(), i8, i8, 32, 32, 16, false, hp));
+    EXPECT_FALSE(SupportsSpeMmt4d(caps.KernelTarget(), i8, i8, 16, 32, 16, false, hp));
+    EXPECT_FALSE(SupportsSpeMmt4d(caps.KernelTarget(), i8, i8, 32, 32, 16, false, requant));
+    EXPECT_EQ(SelectSpeMmt4dQuantizeNs(caps.KernelTarget(), i8, i8, i8, 32, 32, 16, hp).arch, SpeKernelArch::kIme2);
+    EXPECT_TRUE(SupportsSpeConv2dDirectPackWeight(i8, 32, 16));
+    EXPECT_FALSE(SupportsSpeConv2dDirectPackWeight(i8, 16, 16));
+    EXPECT_FALSE(SupportsSpeConv2dDirectPack(f16, 8, 8));
+    EXPECT_TRUE(SupportsSpeDirectConv2d(caps.KernelTarget(), i8, i8, 16, 32, 16, 5, 5, 1, 1, requant));
+
+    // Keep the same hardware profile while removing IME2 from the device kit.
+    // 5x5 Direct has no scalar export. 3x3 and the ordinary matrix still do.
+    caps.kernel_capabilities = 0;
+    EXPECT_FALSE(SupportsSpeDirectConv2d(caps.KernelTarget(), i8, i8, 16, 32, 16, 5, 5, 1, 1, requant));
+    EXPECT_TRUE(SupportsSpeDirectConv2d(caps.KernelTarget(), i8, i8, 16, 32, 16, 3, 3, 1, 1, requant));
+    EXPECT_TRUE(SupportsSpeMmt4d(caps.KernelTarget(), i8, i8, 16, 32, 16, false, requant));
+    EXPECT_TRUE(SupportsSpePack(caps.KernelTarget(), 1, 16, 16, false, false));
+    EXPECT_FALSE(SupportsSpePack(caps.KernelTarget(), 1, 16, 8, true, false));
+    EXPECT_FALSE(SupportsSpeMmt4d(caps.KernelTarget(), f16, f16, 8, 16, 8, true, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP));
+}
+
+TEST(TileCompilerTarget, DirectAndDepthwiseCheckTheirOwnPackingContracts) {
+    using namespace backends;
+    EXPECT_TRUE(SupportsSpeConv1dDirectPack(8, 8, 1));
+    EXPECT_FALSE(SupportsSpeConv1dDirectPack(8, 8, 3));
+    EXPECT_TRUE(SupportsSpeConv1dDirectPack(16, 16, 3));
+    EXPECT_TRUE(SupportsSpeDirectConv1dDequant(16, 32, 16, 7, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT));
+    EXPECT_FALSE(SupportsSpeDirectConv1dDequant(16, 32, 16, 5, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT));
+    EXPECT_TRUE(SupportsSpeConv2dDwPackWeight(SpeKernelDTypeId("int8_t")));
+    EXPECT_FALSE(SupportsSpeConv2dDwPackWeight(SpeKernelDTypeId("uint8_t")));
+    EXPECT_THROW(SelectSpeConv2dDwPackWeightNs(0, SpeKernelDTypeId("uint8_t")), std::invalid_argument);
+}
+
+TEST(TileCompilerTarget, PoolUsesExportedBlocksAndRejectsMissingScalarTemplates) {
+    using namespace backends;
+    paddle::dialect::RegisterOperatorDialect();
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Program program(ctx);
+    ::pir::Builder builder(ctx);
+    builder.SetInsertionPointToBlockEnd(program.block());
+    const std::vector<int64_t> input_shape{ 1, 7, 7, 13 }, output_shape{ 1, 3, 3, 13 };
+    const std::vector<int64_t> kernel{ 3, 3 }, strides{ 2, 2 }, pad{ 0, 0 }, dilation{ 1, 1 };
+    const auto input = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), input_shape));
+    const auto pool  = builder.Build<paddle::dialect::Pool2DAvgOp>(input, ::pir::Value{}, output_shape, 8, 16, kernel,
+                                                                   strides, pad, "NHWC", dilation, 0, 0);
+    hlir::framework::TargetCapabilities caps;
+    caps.arch_info.fields.core_ext_info.fields.rvv = 1;
+    caps.arch_info.fields.vector_info              = 32;
+    caps.kernel_capabilities                       = kSpeKernelRvv;
+    // On VLEN256 the one-vector block is 16. The FP16 stride-two scalar
+    // instance has NB64. MaxPool with the same shape has NB32.
+    EXPECT_EQ(hlir::framework::DecideInnerTilePool2d(caps, pool.operation(), true, kernel, strides, dilation).nb, 64);
+    EXPECT_EQ(hlir::framework::DecideInnerTilePool2d(caps, pool.operation(), false, kernel, strides, dilation).nb, 32);
+    auto         encoded = hlir::spe::MakeSpeCall("spe_pool2d_avg_nc", std::vector<ir::Expr>(12, ir::Expr(0)),
+                                                  {
+    },
+                                                  { { "spe.name_space", "spekernel_ext" },
+                                                    { "spe.dtype", "_spe_fp16_" },
+                                                    { "spe.nb", 64 },
+                                                    { "spe.kh", 3 },
+                                                    { "spe.kw", 3 },
+                                                    { "spe.sh", 2 },
+                                                    { "spe.sw", 2 },
+                                                    { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_NONE) } });
+    auto *       call    = encoded.As<ir::Call>();
+    const auto * abi     = GetKernelAbi("spekernel_ext", call->name);
+    ASSERT_NE(abi, nullptr);
+    EXPECT_EQ(abi->selector(caps.KernelTarget(), call).arch, SpeKernelArch::kScalar);
+    call->attrs["spe.nb"] = 16;
+    EXPECT_ANY_THROW(abi->selector(caps.KernelTarget(), call));
+    call->attrs["spe.nb"] = 32;
+    call->attrs["spe.sh"] = call->attrs["spe.sw"] = 1;
+    EXPECT_EQ(abi->selector(caps.KernelTarget(), call).arch, SpeKernelArch::kRvv);
+    EXPECT_FALSE(
+        SupportsSpePool2dNcV2(false, SpeKernelDTypeId("int8_t"), 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP));
+}
+
+TEST(TileCompilerTarget, SEKeepsOneCompatibleLayoutForBothMatrixVectorCalls) {
+    using namespace backends;
+    auto *                              ctx = ::pir::IrContext::Instance();
+    hlir::framework::TargetCapabilities caps;
+    caps.arch_info.fields.core_ext_info.fields.ime = 2;
+    caps.arch_info.fields.vector_info              = 128;
+    caps.kernel_capabilities                       = 0;
+    const auto tile = hlir::framework::DecideSEWeightTile(caps, ::pir::Int8Type::get(ctx), "relu", "sigmoid");
+    EXPECT_EQ(tile.nb, 32);
+    EXPECT_EQ(tile.kb, 8);
+    EXPECT_FALSE(tile.perm_inner);
+    const int f16 = SpeKernelDTypeId("_spe_fp16_");
+    EXPECT_TRUE(SupportsSpeMv(f16, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner));
+    EXPECT_EQ(SelectSpeMvNs(caps.KernelTarget(), f16, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner).arch,
+              SpeKernelArch::kScalar);
+    EXPECT_FALSE(SupportsSpeMv(f16, EPILOGUE_TYPE_NONE, 16, 8, false));
+    EXPECT_FALSE(SupportsSpeMv(f16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 8, true));
+    EXPECT_ANY_THROW(hlir::framework::DecideSEWeightTile(caps, ::pir::Float32Type::get(ctx), "unknown", "sigmoid"));
 }
 
 TEST(TileCompilerTarget, RejectsMissingBackendInsteadOfAssumingK3) {

@@ -67,13 +67,12 @@ inline void spe_conv2d_dw_nc_common(const T * const * input_rows,
     // path (an image-padding tap contributes nothing).
     const T * pad_t = static_cast<const T *>(pad);
 
-    constexpr bool kHasBias = (epilogue_type & 8) != 0;    // SpineEpilogue::kAddBias
-    constexpr bool kHasClip = (epilogue_type & 128) != 0;  // SpineEpilogue::kRelu
-
-    const auto *  epi = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
-    const float * b_t = (kHasBias && epi != nullptr) ? epi->parameters.AddBias.bias : nullptr;
-    const float min_v = (kHasClip && epi != nullptr) ? epi->parameters.MinMaxClip.f_min_value : numeric_limits_min<T>();
-    const float max_v = (kHasClip && epi != nullptr) ? epi->parameters.MinMaxClip.f_max_value : numeric_limits_max<T>();
+    constexpr bool kRequant = std::is_same_v<T, int8_t>;
+    static_assert(epilogue_type == DepthwiseEpilogue(kRequant));
+    const auto *  epi   = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
+    const float * b_t   = epi ? epi->parameters.AddBias.bias : nullptr;
+    const float   min_v = !kRequant && epi ? epi->parameters.MinMaxClip.f_min_value : numeric_limits_min<T>();
+    const float   max_v = !kRequant && epi ? epi->parameters.MinMaxClip.f_max_value : numeric_limits_max<T>();
 
     // One tap descriptor per valid (khi, kwi): a row pointer (already offset to
     // valid_w_begin), the W element offset of this tap within the row, and the
@@ -120,8 +119,7 @@ inline void spe_conv2d_dw_nc_common(const T * const * input_rows,
             }
 
             for (int64_t cc = 0; cc < cin; ++cc) {
-                if constexpr (std::is_same_v<T, int8_t>) {
-                    static_assert(epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+                if constexpr (kRequant) {
                     assert(epi && epi->parameters.ReQuantAndDeQuant.scale);
                     int64_t accumulator = 0;
                     for (int64_t t = 0; t < tap_count; ++t) {
@@ -138,14 +136,10 @@ inline void spe_conv2d_dw_nc_common(const T * const * input_rows,
                     acc += static_cast<float>(taps[t].row[taps[t].w_off + cc]) *
                            static_cast<float>(w_t[taps[t].weight_off + cc]);
                 }
-                if constexpr (kHasBias) {
-                    if (b_t != nullptr) {
-                        acc += b_t[cc];
-                    }
+                if (b_t != nullptr) {
+                    acc += b_t[cc];
                 }
-                if constexpr (kHasClip) {
-                    acc = std::min(std::max(acc, min_v), max_v);
-                }
+                acc                                           = std::min(std::max(acc, min_v), max_v);
                 out_t[ohi * oh_stride + owi * ow_stride + cc] = static_cast<T>(acc);
             }
         }
@@ -177,8 +171,7 @@ inline void spe_conv2d_dw_nc(const T * const * input_rows,
 }  // namespace mlir::speir::spekernel_ext
 
 // The v1 geometries plus dilated 3x3/d2 and 7x7/s1 row-table instances.
-// The epilogue stays the single ADD_BIAS_MINMAXCLIP (136) shape: bias-only,
-// relu and clip all collapse into it at runtime.
+// Bias and bounds use the parameter block for both floating and requantized DW.
 #define INSTANTIATE_DW(T, EPILOGUE, NB, K, S, D)                                                                   \
     template void mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>(         \
         const T * const *, void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, \

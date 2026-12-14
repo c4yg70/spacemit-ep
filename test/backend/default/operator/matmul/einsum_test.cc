@@ -5,6 +5,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/transforms/general/einsum_legalize_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/pass/pass_manager.h"
@@ -15,9 +16,10 @@ namespace spacemit::test {
 namespace {
 
 void LegalizeEinsums(cinn::tile_compiler::SpineGraphImportResult & imported) {
-    pir::PassManager manager(imported.program->module_op().ir_context());
-    auto             pass = pir::CreateEinsumLegalizePass();
-    pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+    pir::PassManager       manager(imported.program->module_op().ir_context());
+    auto                   pass = pir::CreateEinsumLegalizePass();
+    ::pir::PirGraphContext pass_graph{ imported.outputs };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(imported.program.get()));
 }
@@ -36,7 +38,7 @@ TEST(OperatorEinsumContraction, KeepsChannelMajorPositionsContiguous) {
 
     auto graph = builder.Build();
     ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
-    auto   imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     auto * block    = imported.program->block();
     ASSERT_EQ(block->size(), 1u);
     auto & einsum = *block->begin();
@@ -49,13 +51,18 @@ TEST(OperatorEinsumContraction, KeepsChannelMajorPositionsContiguous) {
     EXPECT_EQ(einsum.result(0), imported.outputs.at(0));
     EXPECT_EQ(pir::ValueDims(imported.outputs.at(0)), scores);
     EXPECT_TRUE(pir::ValueDtype(imported.outputs.at(0)).isa<pir::Float32Type>());
-    einsum.set_attribute("source_name", pir::StrAttribute::get(einsum.ir_context(), "scores"));
+    const auto * source = pir::SourceOf(einsum);
+    ASSERT_NE(source, nullptr);
+    EXPECT_FALSE(einsum.HasAttribute("source_name"));
     LegalizeEinsums(imported);
     // Text times the contiguous image matrix produces scores in output order.
     int matmuls = 0;
     for (auto & op : *block) {
         EXPECT_NE(op.name(), "pd_op.einsum");
         EXPECT_NE(op.name(), "pd_op.transpose");
+        if (op.name() == "pd_op.matmul") {
+            EXPECT_EQ(pir::SourceOf(op), source);
+        }
         matmuls += op.name() == "pd_op.matmul";
     }
     EXPECT_EQ(matmuls, 1);
@@ -142,7 +149,7 @@ TEST(OperatorEinsumContraction, KeepsAllInputsOfAnUnmatchedEquation) {
     node.AddAttribute("equation", std::string("i,...j,k->...kij"));
     auto graph = builder.Build();
     EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(node, *graph));
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     LegalizeEinsums(imported);
     auto * block = imported.program->block();
     ASSERT_EQ(block->size(), 1u);
@@ -171,7 +178,7 @@ TEST(OperatorEinsumContraction, InfersBatchAndFreeAxesBeforeLegalization) {
     node.SetSinceVersion(12);
     node.AddAttribute("equation", std::string("bchw,bkc->bkhw"));
     const auto graph    = builder.Build();
-    auto       imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto       imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     auto &     op       = imported.program->block()->front();
     const auto types    = paddle::dialect::InferMetaForOp(op.name(), op.operands_source(), op.attributes());
     ASSERT_EQ(types.size(), 1u);

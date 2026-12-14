@@ -35,8 +35,7 @@ class SpinePermuteDispatch final : public ComputeDispatch {
         // RVV/scalar function now for arbitrary DDR row pitches and slices.
         ddr_permute_ = sk::get_spe_permute_function(detail::PreparationArch(arch_), bytes_);
         copy_        = sk::get_spe_memcpy2d_function(arch_, bytes_);
-        // SPE has no 8-byte permute artifact; memcpy2d preserves its bit pattern.
-        if (!copy_ || (bytes_ != 8 && (!permute_ || !ddr_permute_))) {
+        if (!copy_ || !permute_ || !ddr_permute_) {
             SPINE_THROW_INVALID_ARGUMENT("Default permute kernel unavailable");
         }
         block_elements_ = kBlockBytes / bytes_;

@@ -14,20 +14,17 @@ using cinn::backends::SelectSpeConv2dDirectPackNs;
 using cinn::backends::SelectSpeIm2col2dNcCommonNs;
 using cinn::backends::SelectSpeIm2col2dNcNs;
 using cinn::backends::SelectSpeMvNs;
-using cinn::backends::SelectSpeReduceAvgCnExtNs;
-using cinn::backends::SelectSpeReduceAvgNcExtNs;
-using cinn::backends::SelectSpeReduceMaxCnExtNs;
-using cinn::backends::SelectSpeReduceMaxNcExtNs;
-using cinn::backends::SelectSpeReduceMinCnExtNs;
-using cinn::backends::SelectSpeReduceMinNcExtNs;
-using cinn::backends::SelectSpeReduceSumCnExtNs;
-using cinn::backends::SelectSpeReduceSumNcExtNs;
+using cinn::backends::SelectSpeReduceCnExtNs;
+using cinn::backends::SelectSpeReduceNcExtNs;
+using cinn::backends::SelectSpeReduceQuantizeCnNs;
+using cinn::backends::SelectSpeReduceQuantizeNcNs;
 using cinn::backends::SelectSpeResize2dLinearNcNs;
 using cinn::backends::SelectSpeResize2dNearestNcNs;
 using cinn::backends::SelectSpeTileCpyNcNs;
 using cinn::backends::SelectSpeUnaryNs;
 using cinn::backends::SpeKernelArch;
 using cinn::backends::SpeKernelDTypeId;
+using cinn::backends::SpeKernelReduceOpId;
 using cinn::backends::SpeKernelScope;
 using cinn::backends::SpeKernelTarget;
 
@@ -64,7 +61,7 @@ TEST(SpineKernelArtifactsTest, QuantizedBinaryUsesRegisteredPublicArtifacts) {
     }
 }
 
-TEST(SpineKernelArtifactsTest, AveragePoolSelectsPlainAndClippedArtifacts) {
+TEST(SpineKernelArtifactsTest, AveragePoolSelectsPlainAndReluArtifacts) {
     for (const auto * dtype_name : { "float", "_spe_fp16_" }) {
         for (const auto epilogue : { EPILOGUE_TYPE_NONE, EPILOGUE_TYPE_MINMAXCLIP }) {
             const int dtype = SpeKernelDTypeId(dtype_name);
@@ -75,6 +72,9 @@ TEST(SpineKernelArtifactsTest, AveragePoolSelectsPlainAndClippedArtifacts) {
                                 SpeKernelArch::kScalar);
         }
     }
+    EXPECT_THROW(cinn::backends::SelectSpePool2dAvgNcV2Ns(RvvArch().value, SpeKernelDTypeId("float"), 32, 3, 3, 1, 1, 1,
+                                                          1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+                 std::invalid_argument);
 }
 
 TEST(SpineKernelArtifactsTest, SignedInt8MaxPoolSelectsOnlyExportedRvvTuples) {
@@ -302,21 +302,52 @@ TEST(SpineKernelArtifactsTest, SelectsPublicUnaryFamilyForSigmoidAndSwish) {
     EXPECT_EQ(third_party(static_cast<int>(mlr_unary_op::HardSwish)), SpeKernelScope::kSpeKernel);
 }
 
-TEST(SpineKernelArtifactsTest, SelectsExtensionReduceAverageNcForNhwcTypes) {
+TEST(SpineKernelArtifactsTest, SelectsAllNumericReductionsInBothDirections) {
+    using mlir::speir::spekernel::spe_reduce_op;
     const auto arch = RvvArch().value;
-    for (const auto dtype : { SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_") }) {
-        for (auto selector : { SelectSpeReduceSumNcExtNs, SelectSpeReduceSumCnExtNs, SelectSpeReduceAvgNcExtNs,
-                               SelectSpeReduceAvgCnExtNs }) {
-            ExpectExtensionArch(selector(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP), SpeKernelArch::kRvv);
-            ExpectExtensionArch(selector(0, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP), SpeKernelArch::kScalar);
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.sum"), static_cast<int>(spe_reduce_op::ReduceSum));
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.mean"), static_cast<int>(spe_reduce_op::ReduceMean));
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.max"), static_cast<int>(spe_reduce_op::ReduceMax));
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.min"), static_cast<int>(spe_reduce_op::ReduceMin));
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.l2"), static_cast<int>(spe_reduce_op::REDUCE_NONE));
+    for (auto selector : { SelectSpeReduceNcExtNs, SelectSpeReduceCnExtNs }) {
+        for (const auto op : { spe_reduce_op::ReduceMean, spe_reduce_op::ReduceSum, spe_reduce_op::ReduceMin,
+                               spe_reduce_op::ReduceMax }) {
+            const int op_id = static_cast<int>(op);
+            for (auto name : { "float", "_spe_fp16_", "double", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t",
+                               "uint32_t", "int64_t", "uint64_t" }) {
+                SCOPED_TRACE(name);
+                const auto dtype = SpeKernelDTypeId(name);
+                ExpectExtensionArch(selector(arch, dtype, dtype, op_id), SpeKernelArch::kRvv);
+                ExpectExtensionArch(selector({ arch, 0 }, dtype, dtype, op_id), SpeKernelArch::kScalar);
+                ExpectExtensionArch(selector(0, dtype, dtype, op_id), SpeKernelArch::kScalar);
+            }
+            EXPECT_THROW(selector(arch, SpeKernelDTypeId("bool"), SpeKernelDTypeId("bool"), op_id),
+                         std::invalid_argument);
+            EXPECT_THROW(selector(0, SpeKernelDTypeId("float"), SpeKernelDTypeId("double"), op_id),
+                         std::invalid_argument);
         }
+        EXPECT_THROW(selector(arch, SpeKernelDTypeId("float"), SpeKernelDTypeId("float"),
+                              static_cast<int>(spe_reduce_op::ReduceL2)),
+                     std::invalid_argument);
+        EXPECT_THROW(selector(0, SpeKernelDTypeId("float"), SpeKernelDTypeId("float"),
+                              static_cast<int>(spe_reduce_op::REDUCE_NONE)),
+                     std::invalid_argument);
     }
-    ExpectExtensionArch(SelectSpeReduceAvgNcExtNs(arch, SpeKernelDTypeId("int8_t"), SpeKernelDTypeId("int8_t"),
-                                                  EPILOGUE_TYPE_MINMAXCLIP),
-                        SpeKernelArch::kScalar);
-    ExpectExtensionArch(SelectSpeReduceSumCnExtNs(arch, SpeKernelDTypeId("int8_t"), SpeKernelDTypeId("int8_t"),
-                                                  EPILOGUE_TYPE_MINMAXCLIP),
-                        SpeKernelArch::kScalar);
+}
+
+TEST(SpineKernelArtifactsTest, SelectsPublicPermuteForEightByteElements) {
+    const auto arch = RvvArch().value;
+    const auto rvv  = cinn::backends::SelectSpePermuteNs(arch, 8);
+    EXPECT_EQ(rvv.scope, SpeKernelScope::kSpeKernel);
+    EXPECT_EQ(rvv.arch, SpeKernelArch::kRvv);
+    const auto scalar = cinn::backends::SelectSpePermuteNs(0, 8);
+    EXPECT_EQ(scalar.scope, SpeKernelScope::kSpeKernel);
+    EXPECT_EQ(scalar.arch, SpeKernelArch::kScalar);
+    for (int bytes : { 1, 2, 4 }) {
+        EXPECT_EQ(cinn::backends::SelectSpePermuteNs(arch, bytes).scope, SpeKernelScope::kSpeKernel);
+        EXPECT_EQ(cinn::backends::SelectSpePermuteNs(0, bytes).scope, SpeKernelScope::kSpeKernel);
+    }
 }
 
 TEST(SpineKernelArtifactsTest, AllInt8Im2colExportsSelectRvv) {
@@ -343,26 +374,28 @@ TEST(SpineKernelArtifactsTest, AllInt8Im2colExportsSelectRvv) {
                         SpeKernelArch::kScalar);
 }
 
-TEST(SpineKernelArtifactsTest, QuantizedAveragesAndMaxReduceSelectRvvWithScalarFallback) {
+TEST(SpineKernelArtifactsTest, QuantizedReductionsSelectRvvWithScalarFallback) {
     using namespace cinn::backends;
-    for (auto name : { "int8_t", "float", "_spe_fp16_" }) {
-        const int dtype = SpeKernelDTypeId(name);
-        for (auto selector : { SelectSpeReduceMaxNcExtNs, SelectSpeReduceMaxCnExtNs, SelectSpeReduceMinNcExtNs,
-                               SelectSpeReduceMinCnExtNs }) {
-            ExpectExtensionArch(selector(RvvArch().value, dtype, dtype, EPILOGUE_TYPE_NONE), SpeKernelArch::kRvv);
-            ExpectExtensionArch(selector(0, dtype, dtype, EPILOGUE_TYPE_NONE), SpeKernelArch::kScalar);
+    using mlir::speir::spekernel::spe_reduce_op;
+    const int i8   = SpeKernelDTypeId("int8_t");
+    const int mean = static_cast<int>(spe_reduce_op::ReduceMean);
+    const int sum  = static_cast<int>(spe_reduce_op::ReduceSum);
+    for (auto selector : { SelectSpeReduceQuantizeCnNs, SelectSpeReduceQuantizeNcNs }) {
+        for (auto name : { "int8_t", "float", "_spe_fp16_" }) {
+            const auto dtype = SpeKernelDTypeId(name);
+            ExpectExtensionArch(selector(RvvArch().value, i8, dtype, mean), SpeKernelArch::kRvv);
+            ExpectExtensionArch(selector({ RvvArch().value, 0 }, i8, dtype, mean), SpeKernelArch::kScalar);
         }
-        ExpectExtensionArch(
-            SelectSpeReduceAvgQuantizeNcNs(RvvArch().value, SpeKernelDTypeId("int8_t"), dtype,
-                                           dtype == SpeKernelDTypeId("int8_t") ? EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                                 EPILOGUE_TYPE_MINMAXCLIP_DEQUANT),
-            SpeKernelArch::kRvv);
-        ExpectExtensionArch(
-            SelectSpeReduceAvgQuantizeNcNs(0, SpeKernelDTypeId("int8_t"), dtype,
-                                           dtype == SpeKernelDTypeId("int8_t") ? EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                                 EPILOGUE_TYPE_MINMAXCLIP_DEQUANT),
-            SpeKernelArch::kScalar);
+        ExpectExtensionArch(selector(RvvArch().value, i8, i8, sum), SpeKernelArch::kRvv);
+        ExpectExtensionArch(selector(0, i8, i8, sum), SpeKernelArch::kScalar);
+        EXPECT_THROW(selector(0, i8, SpeKernelDTypeId("float"), sum), std::invalid_argument);
+        EXPECT_THROW(selector(RvvArch().value, i8, i8, static_cast<int>(spe_reduce_op::ReduceMax)),
+                     std::invalid_argument);
     }
+}
+
+TEST(SpineKernelArtifactsTest, QuantizedWindowAverageSelectsRvvWithScalarFallback) {
+    using namespace cinn::backends;
     for (int nb : { 32, 128 }) {
         for (auto epi : { EPILOGUE_TYPE_NONE, EPILOGUE_TYPE_MINMAXCLIP }) {
             ExpectExtensionArch(SelectSpePool2dAvgQuantizeNcV2Ns(RvvArch().value, SpeKernelDTypeId("int8_t"), nb, 3, 3,
@@ -470,19 +503,19 @@ TEST(SpineKernelArtifactsTest, DepthwiseCommonSupportsArbitraryDilationAndRespec
 
 }  // namespace
 
-TEST(SpineKernelArtifactsTest, QuantizedAverageRejectsMismatchedEpiloguesAndInput) {
+TEST(SpineKernelArtifactsTest, QuantizedReductionChecksTypesBeforeIsaSelection) {
     using namespace cinn::backends;
+    using mlir::speir::spekernel::spe_reduce_op;
     const int i8 = SpeKernelDTypeId("int8_t");
-    for (uint64_t arch : { uint64_t(0), RvvArch().value }) {
-        EXPECT_THROW(SelectSpeReduceAvgQuantizeNcNs(arch, i8, i8, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT),
-                     std::invalid_argument);
-        EXPECT_THROW(
-            SelectSpeReduceAvgQuantizeNcNs(arch, i8, SpeKernelDTypeId("float"), EPILOGUE_TYPE_MINMAXCLIP_REQUANT),
-            std::invalid_argument);
-        EXPECT_THROW(
-            SelectSpeReduceAvgQuantizeNcNs(arch, SpeKernelDTypeId("float"), i8, EPILOGUE_TYPE_MINMAXCLIP_REQUANT),
-            std::invalid_argument);
-        EXPECT_THROW(SelectSpeReduceAvgQuantizeNcNs(arch, i8, i8, EPILOGUE_TYPE_NONE), std::invalid_argument);
+    for (auto selector : { SelectSpeReduceQuantizeCnNs, SelectSpeReduceQuantizeNcNs }) {
+        for (const auto op : { spe_reduce_op::ReduceMean, spe_reduce_op::ReduceSum }) {
+            const int op_id = static_cast<int>(op);
+            for (auto arch : { uint64_t(0), RvvArch().value }) {
+                EXPECT_THROW(selector(arch, SpeKernelDTypeId("float"), i8, op_id), std::invalid_argument);
+                EXPECT_THROW(selector(arch, i8, SpeKernelDTypeId("uint8_t"), op_id), std::invalid_argument);
+                EXPECT_THROW(selector(arch, i8, SpeKernelDTypeId("double"), op_id), std::invalid_argument);
+            }
+        }
     }
 }
 

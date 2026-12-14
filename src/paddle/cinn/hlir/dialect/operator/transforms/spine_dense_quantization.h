@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/builder.h"
 #include <optional>
 #include <string>
@@ -15,7 +15,7 @@ struct DenseOutputEncoding {
 // Reads SSA operands of explicit preparation producers, never prepared storage.
 // Geometry-independent so activation fusion can use every quantized Conv family.
 std::optional<DenseOutputEncoding> ReadDenseOutputEncoding(::pir::Operation *                 op,
-                                                           const ::pir::QuantizationContext & constants);
+                                                           const ::pir::TensorDataContext & constants);
 
 struct QuantizedDenseRecipe {
     ::pir::Value packed_weight, logical_weight, bias;
@@ -26,7 +26,7 @@ struct QuantizedDenseRecipe {
 };
 
 std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *                 op,
-                                                            const ::pir::QuantizationContext & constants);
+                                                            const ::pir::TensorDataContext & constants);
 
 struct PreparedDenseParameters {
     ::pir::Value bias, scale, correction, output_zero;

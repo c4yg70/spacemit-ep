@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/einsum_legalize_pass.h"
 
 #include "paddle/common/einsum_contraction.h"
@@ -62,7 +63,7 @@ class EinsumLegalizePass : public Pass {
     EinsumLegalizePass() : Pass("einsum_legalize_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
         for (auto it = block.begin(); it != block.end();) LegalizeEinsum(&*it++, block, outputs);
     }
 };

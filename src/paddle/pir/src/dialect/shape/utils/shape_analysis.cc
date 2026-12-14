@@ -508,20 +508,46 @@ InferSymbolicShapeContext::GetPredefinedDimExprForInputName(
 }
 
 void ShapeConstraintIRAnalysis::InitInferContext() {
-  context_.Init(input_dynamic_dim_spec_);
+  context_->Init(input_dynamic_dim_spec_);
+}
+
+std::unique_ptr<InferSymbolicShapeContext>
+ShapeConstraintIRAnalysis::NewInferenceContext(const Block& block) const {
+  auto current = std::make_unique<InferSymbolicShapeContext>();
+  current->Init(input_dynamic_dim_spec_);
+  current->AdvanceNextSymIdx(next_input_symbol_);
+  const auto seed = [&](Value value) {
+    const auto type = value.type().dyn_cast<DenseTensorType>();
+    if (!type || type.dims().size() < 0) return;
+    const auto prior = input_symbols_.find(value.impl()->id());
+    std::vector<symbol::DimExpr> shape;
+    for (int i = 0; i < type.dims().size(); ++i) {
+      const auto dim = type.dims()[i];
+      if (dim >= 0) shape.emplace_back(dim);
+      else if (prior != input_symbols_.end() &&
+               prior->second.size() == static_cast<size_t>(type.dims().size()) &&
+               prior->second[i].isa<std::string>())
+        shape.push_back(prior->second[i]);
+      else shape.emplace_back(current->GetNextSymName());
+    }
+    current->SetShapeOrDataForValue(value, symbol::TensorShapeOrDataDimExprs(shape));
+  };
+  for (const auto& entry : block.kwargs()) seed(entry.second);
+  for (auto value : block.args()) seed(value);
+  return current;
 }
 
 void ShapeConstraintIRAnalysis::RegisterSymbolConstraintFromShapeAnalysis(
     const ShapeConstraintIRAnalysis& other) {
-  context_.RegisterSymbolConstraintFromContext(other.context_);
+  context_->RegisterSymbolConstraintFromContext(*other.context_);
 }
 
 const std::string ShapeConstraintIRAnalysis::GetNextSymName() {
-  return context_.GetNextSymName();
+  return context_->GetNextSymName();
 }
 
 void ShapeConstraintIRAnalysis::SetSymbolForValueByStaticShape(Value val) {
-  context_.SetSymbolForValueByStaticShape(val);
+  context_->SetSymbolForValueByStaticShape(val);
 }
 
 void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
@@ -548,7 +574,7 @@ void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
   const auto& VisitNotInferredInputOp =
       [&](Operation* op, const std::function<void(Operation*)>& Visit) {
         for (auto& operand : GetRealOperandSource(op)) {
-          if (operand.impl() && !context_.HasShapeOrDataForValue(operand)) {
+          if (operand.impl() && !context_->HasShapeOrDataForValue(operand)) {
             if (!operand.defining_op()) {
               SetSymbolForValueByStaticShape(operand);
             } else {
@@ -564,7 +590,7 @@ void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
     subgraph_ops.insert(op);
     bool has_prev_op = false;
     for (auto& operand : GetRealOperandSource(op)) {
-      if (operand.impl() && !context_.HasShapeOrDataForValue(operand)) {
+      if (operand.impl() && !context_->HasShapeOrDataForValue(operand)) {
         if (!operand.defining_op()) {
           SetSymbolForValueByStaticShape(operand);
         } else {
@@ -609,7 +635,7 @@ void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
     auto infer_symbolic_shape_interface =
         op->dyn_cast<pir::InferSymbolicShapeInterface>();
     if (infer_symbolic_shape_interface) {
-      infer_symbolic_shape_interface.InferSymbolicShape(&context_);
+      infer_symbolic_shape_interface.InferSymbolicShape(context_.get());
       // Note(ooooo): Temporarily skip check for CombineOp because TensorArray
       // inputs.
       if (op->isa<pir::CombineOp>()) {
@@ -621,7 +647,7 @@ void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
         if (!result_value || !result_value.type()) {
           continue;
         }
-        if (!context_.HasShapeOrDataForValue(result_value)) {
+        if (!context_->HasShapeOrDataForValue(result_value)) {
           PADDLE_THROW(common::errors::Fatal(
               op->name() +
               " HAS ERROR on InferSymbolicShape! The result value with index " +
@@ -635,12 +661,18 @@ void ShapeConstraintIRAnalysis::InferShapeOrDataForValue(Value val) {
         if (!result_value || !result_value.type()) {
           continue;
         }
-        if (!context_.HasShapeOrDataForValue(result_value)) {
+        if (!context_->HasShapeOrDataForValue(result_value)) {
           SetSymbolForValueByStaticShape(result_value);
         }
       }
     }
   });
+}
+
+const symbol::ShapeOrDataDimExprs*
+ShapeConstraintIRAnalysis::TryGetShapeOrDataForValue(Value val) const {
+  if (!val || !val.type() || !context_->HasShapeOrDataForValue(val)) return nullptr;
+  return &context_->GetShapeOrDataForValue(val);
 }
 
 const symbol::ShapeOrDataDimExprs&
@@ -650,7 +682,7 @@ ShapeConstraintIRAnalysis::GetShapeOrDataForValue(Value val) {
         symbol::ShapeOrDataDimExprs(symbol::NullShapeOrDataDimExpr());
     return null_shape_or_data;
   }
-  if (!context_.HasShapeOrDataForValue(val)) {
+  if (!context_->HasShapeOrDataForValue(val)) {
     // backtrack to infer shape from defining op
     if (!val.defining_op()) {
       SetSymbolForValueByStaticShape(val);
@@ -662,24 +694,34 @@ ShapeConstraintIRAnalysis::GetShapeOrDataForValue(Value val) {
     }
   }
 
-  return context_.GetShapeOrDataForValue(val);
+  return context_->GetShapeOrDataForValue(val);
 }
 
 void ShapeConstraintIRAnalysis::SetShapeOrDataForValue(
     Value val, const symbol::ShapeOrDataDimExprs& shape_or_data) {
-  context_.SetShapeOrDataForValue(val, shape_or_data);
+  if (val && val.isa<BlockArgument>() &&
+      shape_or_data.isa<symbol::TensorShapeOrDataDimExprs>()) {
+    const auto& dims = shape_or_data.shape();
+    if (std::any_of(dims.begin(), dims.end(), [](const symbol::DimExpr& d) {
+          return d.isa<std::string>();
+        })) {
+      input_symbols_.try_emplace(val.impl()->id(), dims);
+      next_input_symbol_ = std::max(next_input_symbol_, context_->NextSymIdx());
+    }
+  }
+  context_->SetShapeOrDataForValue(val, shape_or_data);
 }
 
 void ShapeConstraintIRAnalysis::ShareShapeOrData(Value from, Value to) {
-  if (context_.HasShapeOrDataForValue(from)) {
-    context_.SetShapeOrDataForValue(to, context_.GetShapeOrDataForValue(from));
+  if (context_->HasShapeOrDataForValue(from)) {
+    context_->SetShapeOrDataForValue(to, context_->GetShapeOrDataForValue(from));
   }
 }
 
 void ShapeConstraintIRAnalysis::UpdateShapeOrDataByTransLayout(
     Value val, TransLayoutType trans_layout_type) {
-  if (context_.HasShapeOrDataForValue(val)) {
-    const auto& cur_shape = context_.GetShapeOrDataForValue(val).shape();
+  if (context_->HasShapeOrDataForValue(val)) {
+    const auto& cur_shape = context_->GetShapeOrDataForValue(val).shape();
     PADDLE_ENFORCE_EQ(cur_shape.size(),
                       4,
                       common::errors::InvalidArgument(
@@ -692,7 +734,7 @@ void ShapeConstraintIRAnalysis::UpdateShapeOrDataByTransLayout(
       new_shape[1] = cur_shape[2];
       new_shape[2] = cur_shape[3];
       new_shape[3] = cur_shape[1];
-      context_.SetShapeOrDataForValue(
+      context_->SetShapeOrDataForValue(
           val, {symbol::TensorShapeOrDataDimExprs{new_shape}});
       return;
     }
@@ -701,7 +743,7 @@ void ShapeConstraintIRAnalysis::UpdateShapeOrDataByTransLayout(
       new_shape[1] = cur_shape[3];
       new_shape[2] = cur_shape[1];
       new_shape[3] = cur_shape[2];
-      context_.SetShapeOrDataForValue(
+      context_->SetShapeOrDataForValue(
           val, {symbol::TensorShapeOrDataDimExprs{new_shape}});
       return;
     }
@@ -712,26 +754,26 @@ void ShapeConstraintIRAnalysis::UpdateShapeOrDataByTransLayout(
 
 void ShapeConstraintIRAnalysis::AddEqualCstr(const symbol::DimExpr& lhs,
                                              const symbol::DimExpr& rhs) {
-  context_.AddEqualCstr(lhs, rhs);
+  context_->AddEqualCstr(lhs, rhs);
 }
 
 bool ShapeConstraintIRAnalysis::IsEqual(const symbol::DimExpr& lhs,
                                         const symbol::DimExpr& rhs) const {
-  return context_.IsEqual(lhs, rhs);
+  return context_->IsEqual(lhs, rhs);
 }
 
 bool ShapeConstraintIRAnalysis::IsGreatThanOne(
     const symbol::DimExpr& dim_expr) const {
-  return context_.IsGreatThanOne(dim_expr);
+  return context_->IsGreatThanOne(dim_expr);
 }
 
 bool ShapeConstraintIRAnalysis::IsBroadcastable(
     const symbol::DimExpr& lhs, const symbol::DimExpr& rhs) const {
-  return context_.IsBroadcastable(lhs, rhs);
+  return context_->IsBroadcastable(lhs, rhs);
 }
 
 void ShapeConstraintIRAnalysis::PrintShapeOrDatas() const {
-  context_.PrintShapeOrDatas();
+  context_->PrintShapeOrDatas();
 }
 
 // Currently, we only support TensorShapeOrDataDimExprs but not
@@ -885,7 +927,7 @@ pir::PrintHooks ShapeConstraintIRAnalysis::PrintHook() {
     printer.IrPrinter::PrintOperation(op);
     printer.os << " { ";
     for (uint32_t i = 0; i < op.num_results(); ++i) {
-      if (context_.HasShapeOrDataForValue(op.result(i))) {
+      if (context_->HasShapeOrDataForValue(op.result(i))) {
         printer.os << "(" << this->GetShapeOrDataForValue(op.result(i)) << ")";
       } else {
         printer.os << "()";
@@ -918,6 +960,7 @@ ShapeAnalysisManager& ShapeAnalysisManager::Instance() {
 
 ShapeConstraintIRAnalysis& ShapeAnalysisManager::Get(
     const pir::Program* program) {
+  std::lock_guard<std::mutex> lock(tables_mutex_);
   auto it = tables_.find(program->module_op().operation()->id());
 
   if (it == tables_.end()) {

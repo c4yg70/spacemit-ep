@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "common/se_module_test_graph.h"
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/se_module_fusion_pass.h"
 #include "paddle/pir/include/pass/pass_manager.h"
 
@@ -51,11 +52,9 @@ TEST(OptimizerSEModule, PromotesQuantizedInteriorAndPreparesHalfParametersForBot
 TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstants) {
     for (const std::string variant : { "unknown_weight", "mismatched_gate", "observable_multiply", "invalid_scale" }) {
         SCOPED_TRACE(variant);
-        test::QuantizedSEGraph                       source;
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto   imported      = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
-        auto & constants     = imported.quantization_context;
+        test::QuantizedSEGraph source;
+        auto   imported      = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
+        auto & constants     = imported.tensor_data;
         pir::Operation * mul = nullptr;
         for (auto & op : *imported.program->block()) {
             if (op.name() == "pd_op.multiply") {
@@ -80,15 +79,14 @@ TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstan
         }
         std::ostringstream before;
         imported.program->Print(before);
-        const auto       data         = constants.data;
-        const auto       members      = constants.initializers;
-        const auto       initializers = imported.initializers;
-        const auto       outputs      = imported.outputs;
-        pir::PassManager pm(imported.program->module_op().ir_context());
-        auto             pass = pir::CreateSEModuleFusionPass();
-        pass->SetNotOwned(pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned(pir::kQuantizationContextAttr, &constants);
-        pass->SetNotOwned(pir::kQuantizationInitializersAttr, &imported.initializers);
+        const auto             data         = constants.data;
+        const auto             members      = constants.Initializers();
+        const auto             initializers = imported.tensor_data.Initializers();
+        const auto             outputs      = imported.outputs;
+        pir::PassManager       pm(imported.program->module_op().ir_context());
+        auto                   pass = pir::CreateSEModuleFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &constants };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         if (variant == "invalid_scale") {
             EXPECT_THROW(pm.Run(imported.program.get()), std::invalid_argument);
@@ -99,8 +97,8 @@ TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstan
         imported.program->Print(after);
         EXPECT_EQ(before.str(), after.str());
         EXPECT_EQ(constants.data, data);
-        EXPECT_EQ(constants.initializers, members);
-        EXPECT_EQ(imported.initializers, initializers);
+        EXPECT_EQ(constants.Initializers(), members);
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(imported.outputs, outputs);
     }
 }
@@ -115,15 +113,30 @@ TEST(OptimizerSEModule, SharedInternalOutputKeepsItsOriginalQuantizedProducerCha
     EXPECT_FALSE(optimized.Forward("pd_op.mean").empty());
 }
 
+TEST(OptimizerSEModule, DisabledBindingKeepsTheEncodedGateAndOutputBoundary) {
+    test::QuantizedSEGraph source;
+    auto graph       = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
+    auto options     = cinn::tile_compiler::DefaultFrontendOptions(0);
+    options.qdq.fuse = false;
+    const auto sizes = graph.tensor_data.Initializers().size();
+    cinn::tile_compiler::RunPassesFrontendCommon(graph, options);
+    ASSERT_NE(graph.outputs[0].defining_op(), nullptr);
+    EXPECT_EQ(graph.outputs[0].defining_op()->name(), "pd_op.quantize_linear");
+    EXPECT_EQ(graph.tensor_data.Initializers().size(), sizes);
+    for (auto & op : *graph.program->block()) {
+        EXPECT_NE(op.name(), "pd_op.se_module");
+    }
+}
+
 TEST(OptimizerSEModule, RepeatedCommonPipelineDoesNotRefoldPreparedParameters) {
-    test::QuantizedSEGraph                       source;
-    cinn::tile_compiler::SpineGraphImportOptions options;
-    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-    auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
+    test::QuantizedSEGraph source;
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
     cinn::tile_compiler::RunPassesFrontendCommon(imported);
     auto * se = imported.outputs.at(0).defining_op();
     ASSERT_NE(se, nullptr);
     ASSERT_EQ(se->name(), "pd_op.se_module");
+    ASSERT_NE(pir::SourceOf(*se), nullptr);
+    EXPECT_EQ(pir::SourceOf(*se)->Name(), "scaled");
     ASSERT_EQ(se->attribute<pir::StrAttribute>("precision").AsString(), "int8");
     // The common binder has folded both FC weights to half precision;
     // later target preparation owns the final bias representation.
@@ -131,10 +144,10 @@ TEST(OptimizerSEModule, RepeatedCommonPipelineDoesNotRefoldPreparedParameters) {
         ASSERT_TRUE(pir::ValueDtype(se->operand_source(slot)).isa<pir::Float16Type>());
     }
     for (size_t slot : { 1, 2, 3, 4 }) {
-        ASSERT_FALSE(imported.quantization_context.Read(se->operand_source(slot)).empty());
+        ASSERT_FALSE(imported.tensor_data.Read(se->operand_source(slot)).empty());
     }
-    const auto         initializers = imported.initializers;
-    const auto         data         = imported.quantization_context.data;
+    const auto         initializers = imported.tensor_data.Initializers();
+    const auto         data         = imported.tensor_data.data;
     const auto         outputs      = imported.outputs;
     std::ostringstream before;
     imported.program->Print(before);
@@ -142,8 +155,8 @@ TEST(OptimizerSEModule, RepeatedCommonPipelineDoesNotRefoldPreparedParameters) {
     std::ostringstream after;
     imported.program->Print(after);
     EXPECT_EQ(before.str(), after.str());
-    EXPECT_EQ(imported.initializers, initializers);
-    EXPECT_EQ(imported.quantization_context.data, data);
+    EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
+    EXPECT_EQ(imported.tensor_data.data, data);
     EXPECT_EQ(imported.outputs, outputs);
 }
 }  // namespace spacemit::optimizer_test

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_propagate_pass.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/clip_utils.h"
@@ -15,8 +16,8 @@ using qdq::WithDtype;
 bool TryTransportDequantize(::pir::Operation *          view,
                             ::pir::Block &              block,
                             std::vector<::pir::Value> * outputs,
-                            const QuantizationContext & constants, bool default_consumer) {
-    const bool maximum = default_consumer && view->name() == "pd_op.max";
+                            const TensorDataContext & constants, bool transport_max) {
+    const bool maximum = transport_max && view->name() == "pd_op.max";
     const bool max_pool = paddle::dialect::IsLocalMaxPool(view->name()) || view->name() == "pd_op.poolnd_global_max";
     const bool concat = IsNamed(view, "pd_op.concat");
     const bool split = IsNamed(view, "pd_op.split");
@@ -116,7 +117,7 @@ bool TryTransportDequantize(::pir::Operation *          view,
 }
 
 bool TryPropagateQuantizeThroughClip(Operation * q, Block & block,
-                                    const std::vector<Value> * outputs, const QuantizationContext & constants) {
+                                    const std::vector<Value> * outputs, const TensorDataContext & constants) {
     if (!IsNamed(q, "pd_op.quantize_linear") || q->num_operands() != 3 || q->num_results() != 1) return false;
     auto * clip = q->operand_source(0).defining_op();
     if (!IsNamed(clip, "pd_op.clip") || clip->num_results() != 1 || !clip->num_operands() ||
@@ -151,18 +152,18 @@ bool TryPropagateQuantizeThroughClip(Operation * q, Block & block,
 }
 }  // namespace
 
-QdqPropagatePass::QdqPropagatePass(bool default_consumer) : Pass("qdq_propagate_pass", 2), default_consumer_(default_consumer) {}
+QdqPropagatePass::QdqPropagatePass(bool transport_max) : Pass("qdq_propagate_pass", 2), transport_max_(transport_max) {}
 
 void QdqPropagatePass::Run(Operation * op) {
-    if (!Has(kQuantizationContextAttr)) return;
-    const auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    if (!::pir::GraphTensors(*this)) return;
+    const auto & constants = *::pir::GraphTensors(*this);
+    auto * outputs = ::pir::GraphOutputs(*this);
     auto & block = op->dyn_cast<ModuleOp>().block();
     bool changed;
     do {
         changed = false;
         for (auto & candidate : block) {
-            if (TryTransportDequantize(&candidate, block, outputs, constants, default_consumer_) ||
+            if (TryTransportDequantize(&candidate, block, outputs, constants, transport_max_) ||
                 TryPropagateQuantizeThroughClip(&candidate, block, outputs, constants)) {
                 changed = true;
                 break;
@@ -171,8 +172,8 @@ void QdqPropagatePass::Run(Operation * op) {
     } while (changed);
 }
 
-std::unique_ptr<Pass> CreateQdqPropagatePass(bool default_consumer) {
-    return std::make_unique<QdqPropagatePass>(default_consumer);
+std::unique_ptr<Pass> CreateQdqPropagatePass(bool transport_max) {
+    return std::make_unique<QdqPropagatePass>(transport_max);
 }
 }  // namespace pir
 

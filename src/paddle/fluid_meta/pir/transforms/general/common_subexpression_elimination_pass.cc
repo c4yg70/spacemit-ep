@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT.
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/common_subexpression_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 
 #include <cstdint>
 #include <string>
@@ -92,10 +93,10 @@ class CommonSubexpressionEliminationPass : public Pass {
         current_protected_ = protected_;
         // Earlier passes may replace output Values. Read binding tables when
         // CSE executes, not when its pass manager is assembled.
-        for (const char * key : { kGraphOutputsAttr, kGraphInputsAttr, kQuantizationInitializersAttr }) {
-            if (Has(key)) {
-                const auto & values = Get<std::vector<Value>>(key);
-                current_protected_.insert(values.begin(), values.end());
+        if (auto * graph = PirGraphContext::Find(*this)) {
+            current_protected_.insert(graph->outputs.begin(), graph->outputs.end());
+            for (const auto * values : {GraphInputs(*this), GraphInitializers(*this)}) {
+                if (values) current_protected_.insert(values->begin(), values->end());
             }
         }
         unique_storage_ = InplaceStorageRoots(op->dyn_cast<ModuleOp>().block());
