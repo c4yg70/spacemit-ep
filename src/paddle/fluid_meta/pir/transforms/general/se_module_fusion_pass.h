@@ -20,12 +20,15 @@ namespace pir {
 /// into pd_op.se_module.
 class SEModuleFusionPass : public ::pir::Pass {
   public:
-    SEModuleFusionPass();
+    explicit SEModuleFusionPass(bool bind_qdq = true);
 
   protected:
     void Run(::pir::Operation * op) override;
+
+  private:
+    bool bind_qdq_;
 };
 
-std::unique_ptr<::pir::Pass> CreateSEModuleFusionPass();
+std::unique_ptr<::pir::Pass> CreateSEModuleFusionPass(bool bind_qdq = true);
 
 }  // namespace pir

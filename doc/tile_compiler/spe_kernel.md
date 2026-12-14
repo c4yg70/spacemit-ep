@@ -225,6 +225,7 @@ The table lists retained public and extension ABI families. The current compiler
 | Kernel | Scope | scalar | rvv | ime1 | ime2 | 详细说明 |
 |---|---|:---:|:---:|:---:|:---:|---|
 | `spe_unary_2d` | `spekernel_ext` | Yes | Registered instances | No | No | [2D contract](#pointwise-2d) |
+| `spe_clip_2d` | `spekernel_ext` | Yes | All 11 numeric types | No | No | [2D contract](#pointwise-2d) |
 | `spe_binary_2d` | `spekernel_ext` | Yes | Registered instances | No | No | [2D contract](#pointwise-2d) |
 | `spe_cast_2d` | `spekernel_ext` | Yes | Registered instances | No | No | [2D contract](#pointwise-2d) |
 | `spe_unary_2d_quantize` | `spekernel_ext` | Yes | Registered instances | No | No | [2D contract](#pointwise-2d) |
@@ -251,7 +252,7 @@ The table lists retained public and extension ABI families. The current compiler
 | `spe_binary` | `spekernel` | 是 | 是 | 否 | 否 | [spe_binary](#spe_binary) |
 | `spe_cast` | `spekernel` | 是 | 是 | 否 | 否 | [spe_cast](#spe_cast) |
 | `spe_reduce_max_cn` | `spekernel` | 是 | 是 | 否 | 否 | [spe_reduce_max_cn](#spe_reduce_max_cn) |
-| `spe_reduce_avg_nc` | `spekernel_ext` | 是 | 是 | 否 | 否 | [spe_reduce_avg_nc](#spe_reduce_avg_nc-kernel-ext) |
+| `spe_reduce_{nc,cn}` / `spe_reduce_quantize_{nc,cn}` (`spe_reduce_op`) | `spekernel_ext` | 是 | 是 | 否 | 否 | [扩展归约](#spe_reduce_avg_nc-kernel-ext) |
 | `spe_resize2d_linear_nc` | `spekernel_ext` | 是 | 部分 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-kernel-ext) |
 | `spe_resize2d_nearest_nc` | `spekernel_ext` | 是 | 是 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-kernel-ext) |
 | kernel-ext convolution/pooling (v2 row-table) | `spekernel_ext` | 是 | 是 | 否 | 否 | [v2 row-table](#v2-行表窗口内核spe_conv2d_dw_nc-spe_pool2d_avgmax_nckernel-ext) |
@@ -270,6 +271,7 @@ precise unary instances remain independent and are not selected by this route.
 | Function | Template arguments | Reads |
 | --- | --- | --- |
 | `spe_cast_2d` | `I,O` | 8 |
+| `spe_clip_2d` | `T` | 10 |
 | `spe_unary_2d` | `I,O,op` | 9 |
 | `spe_binary_2d` | `L,R,O,op` | 13 |
 | `spe_unary_2d_quantize` | `I,O,op` | 13 |
@@ -375,11 +377,11 @@ is added by pointwise 2D normalization.
      `spe_binary` / reduce 家族 / `spe_memcpy`。普通浮点 unary（含 Sigmoid/Swish）
      remain public compatibility APIs; current pointwise lowering uses the ext 2D family above.
    - **kernel-ext**（`src/spine_kernel_ext/inc`，模板定义由共享库聚合）：`spe_im2col_2d` /
-     `spe_conv2d_dw_nc` / `spe_conv2d_mmt4d_pack_weight` / `spe_reduce_avg_nc`。后者是
-     NHWC `[N,C] -> [1,C]` 规约，与第三方同名实现通过 scope 区分。
+     `spe_conv2d_dw_nc` / `spe_conv2d_mmt4d_pack_weight` / `spe_reduce_nc`。后者以
+     `spe_reduce_op` 模板参数区分规约语义，独立于第三方 `spe_reduce_{sum,avg,max}_{nc,cn}`。
 3. 两类 memref 宏，stride/offset **默认都是字节**——例外是 `spe_memcpy2d_quantize`，
    它的 offset/stride 是**元素**（见 [spe_memcpy2d_quantize](#spe_memcpy2d_quantize)）：
-   - `MEMREF_ARGDEF_STRIDEN_CXX(type,name,N)` → `void* name, int64_t name_offset, std::array<int64_t,N> name_stride`
+   - `MEMREF_ARGDEF_STRIDEN_CXX(type,name,N)` → `void* name, int64_t name_offset, const std::array<int64_t,N>& name_stride`
      （`spe_pack` / `spe_mmt4d` / reduce 家族用）。
    - `MEMREF_ARGDEF_STRIDEN(type,name,1)` → `void* name, int64_t name_offset, int64_t name_stride_0`
      （`spe_unary` / `spe_binary` 用）。
@@ -621,7 +623,7 @@ void spe_permute(MEMREF_ARGDEF_STRIDEN_CXX(uint8_t, in, 2),
                  STATIC_RANGE_ARGS(in_size, 2), void *cache_buffer);
 ```
 
-`spe_kernel_artifacts.cc` 按元素字节数 `1/2/4` 选择实现；IME2 对特定 tile 形状走专用路径，其余情况回退到 RVV 实现。
+`spe_kernel_artifacts.cc` 按元素字节数 `1/2/4/8` 选择 `spekernel` 实现；`1/2/4` 字节的 IME2 对特定 tile 形状走专用路径，其余情况与 `8` 字节均走 RVV / scalar 实现。
 
 Tile byte-transpose staging uses three independent 16,384-byte TCM buffers:
 A (input), B (output), C (the existing cache pointer). Both `spe_memcpy2d` and
@@ -1042,8 +1044,8 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
   非 null 且列落在 `[valid_w_begin, valid_w_end)`。kernel 从行基址偏移
   `(col − valid_w_begin) * iw_stride` 取数——`input_rows[i]` 指向该行 `valid_w_begin` 列的元素。
 - 无效 tap 绝不触碰行表内存：dwconv 的贡献是 `pad == nullptr ? 0 : pad[c]`（`pad` 是
-  conv 算子 pad 槽解析出的 `[cin]` 逐通道窗口填充值，QDQ zero-point 轮之前的编译态恒为
-  `nullptr`——字面零填充）；avg 计 0（`count_include_pad==1` 时仍计入除数
+  conv 算子 pad 槽解析出的逐通道窗口填充值，调用前按当前全局通道起点定位。
+  `nullptr` 表示存储值零，INT8 的实域零按输入零点填充）。avg 计 0（`count_include_pad==1` 时仍计入除数
   `kh*kw`，`==0` 时除数是**本输出位置的有效 tap 数**，零 tap 窗写 0）；max 忽略
   （浮点全 padding / 全 NaN 窗得到 `-infinity`，整数得到 dtype minimum）。
   浮点 max 忽略与数值比较的 NaN，`+0` 优先于 `-0`，与 ND reduction 契约一致。
@@ -1066,12 +1068,13 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
   窗口语义设置 null 行与有效列范围。
 - **kTcmPrepared 作 feature 输入** fail-loud（enforce）。
 - 行表容量静态（`std::array<const T*, N>`）：一个指针指一行 `[W, C]` 输入，N 由调用的
-  **输出行宏步**决定——`N = (oh-1)·sh + (kh-1)·dh + 1`，**可超过 kernel h**（dwconv 的
-  oh/wi 宏步 lowering 发射多行调用；pool 当前仍逐行调用，N=kh）。生成代码经
+  **输出行宏步**决定，`N = (h_tile-1)·sh + (kh-1)·dh + 1` 可超过 kernel h。
+  实际计算仅访问尾部收缩后需要的行。生成代码经
   调用点构造的 `std::array<const T*, N>` 临时量经 `.data()` 交出 decayed
   `const T* const*`（prvalue 生命周期覆盖含 kernel 调用的整个 full-expression，
   无共享槽可被后续调用覆写）；
-  行指针是**短路条件表达式**（`cond ? ptr : nullptr`），不形成越界对象指针。
+  行指针是**短路条件表达式**（`cond ? ptr : nullptr`）。行超出图像或有效列区间为空时
+  返回空指针，避免构造越界地址。
 
 ### 实现（scalar / RVV）
 
@@ -1096,9 +1099,11 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
 
 ### ir::Call
 
-- lowering（`LowerDwConv` / `LowerWindowPool`）装配 v2 参数序列（dw 13 / avg 12 / max 11），
-  attr `{name_space=spekernel_ext, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type}`；
-  epilogue/bias/clip、count_include_pad 语义与 v1 一致（avg → MINMAXCLIP=128，max → NONE=1）。
+- lowering（`LowerDwConv` / `LowerWindowPool`）装配 v2 参数序列（dw 14 / dw_common 20 /
+  avg 12 / 量化 avg 16 / max 11）。固定几何属性为
+  `{name_space=spekernel_ext, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type}`。
+  Avg 和 Max 均使用 `NONE`。DW 的 bias 和裁剪上下界由 epilogue 参数块提供，
+  最后一项是 pad 指针。DW 通用版本把六个几何参数放在这两项之前。
 
 ---
 
@@ -1749,7 +1754,7 @@ cast 与 permute 同区域）。**mmt4d 输出直写 f32**（消除中间 f16 �
 asm 实例化（thirdparty RVV 实现是围绕 f16 asm blob 的显式特化），登记为后续项。
 
 <a id="spe_reduce_max_cn"></a>
-## spe_reduce_max_cn（scalar / rvv）
+## spe_reduce_max_cn（第三方兼容实现，scalar / rvv）
 
 ### 接口定义
 
@@ -1795,55 +1800,69 @@ for ni in [0, n):
   `n` 走通道轴；`in_stride[1] == sizeof(in_type)`、`out_stride[0] == sizeof(out_type)`。
 - `epilogue == nullptr` 时取 `numeric_limits<out_type>` 极值（安全）。
 
-该实现仍在第三方 ABI 表中，但 NHWC GlobalAveragePool 不再发射它；对应 lowering
-使用下面的扩展 `_nc` 实现，以便 RVV 沿连续通道维并行。
+第三方 `spekernel` 的同名归约保留原有方向、三个模板参数和 10 个读参数。
+NHWC GlobalAveragePool 使用下面的扩展 `_nc` 实现。
 
 <a id="spe_reduce_avg_nc-kernel-ext"></a>
-## spe_reduce_avg_nc（kernel-ext，scalar / rvv）
+## 扩展归约（spekernel_ext，scalar / rvv）
 
-### 接口定义
+### 接口和布局
 
-```cpp
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
-                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-                       int64_t c, int64_t n, int64_t n_start, void *epilogue);
-```
-
-扩展实现的逻辑输入为 `[N,C]`、输出为 `[1,C]`。为兼容既有函数 ABI 的参数表，
-`c` 实际传空间规约大小 `N`，`n` 实际传通道数量 `C`：
+普通 `spe_reduce_{nc,cn}` 和量化 `spe_reduce_quantize_{nc,cn}` 均将操作类型收进
+`mlir::speir::spekernel::spe_reduce_op` 模板参数（普通支持 `ReduceSum`/`ReduceMean`/`ReduceMin`/`ReduceMax`，
+量化支持 `ReduceMean`/`ReduceSum`）：
 
 ```cpp
-for channel in [0, n):
-    acc = 0
-    for reduce_index in [0, c):
-        acc += in[reduce_index*in_stride[0] + channel*in_stride[1]]
-    out[channel*out_stride[0]] = clamp(acc / c)
+template <typename in_type, typename out_type, spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c, int64_t n);
+
+template <typename in_type, typename out_type, spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c, int64_t n,
+                            float in_scale, int32_t in_zero_point,
+                            float out_scale, int32_t out_zero_point);
 ```
 
-- 只注册 float/fp16 的 `EPILOGUE_TYPE_MINMAXCLIP`。
-- `in_stride[1] == sizeof(in_type)`、`out_stride[0] == sizeof(out_type)`；
-  `in_stride[0]` 可包含行间 padding。
-- RVV 沿 C 向量化并遍历 N 累加；fp16 扩展到 f32 累加，最终只窄化一次。
+两种方向都先传独立输出数 `c`，再传每个输出的归约长度 `n`。以第 `j` 个输出
+和第 `i` 个归约元素为例，所有偏移和步长都以字节计。
 
-### ir::Call
+| 后缀 | 输入 | 输入相对 `in + in_offset` 的字节偏移 | 典型场景 |
+| --- | --- | --- | --- |
+| `_nc` | `[n,c]` | `i*in_stride[0] + j*in_stride[1]` | NHWC 全局池化、SE、跨行归约 |
+| `_cn` | `[c,n]` | `j*in_stride[0] + i*in_stride[1]` | NCHW 全局池化、连续尾轴归约 |
 
-NHWC GlobalAveragePool 显式装配 10 个 runtime 参数：
+输出写到 `out + out_offset + j*out_stride[0]`。调用端已经把通道切片起点计入
+输入和输出偏移。扩展归约不接收 start、epilogue 指针或 epilogue 模板参数。
+需裁剪时保留独立的 Clip。窗口池化仍按自身的行表和 epilogue 契约执行。
 
-`read = [in, in_offset, {full_c*bytes, bytes}, out, out_offset, {bytes, bytes},
-c=spatial, n=channels, n_start=0, 0 /*epilogue*/]`，`write = [out, out_offset]`，
-attr `{name_space=spekernel_ext, dtype}`。生成调用为：
+普通四族的输入输出同型，均覆盖 FP16、FP32、FP64，以及 8、16、32、64 位的有符号和
+无符号整数。量化 Avg 支持 INT8 输入和 INT8、FP16、FP32 输出，量化 Sum 支持 INT8
+输入输出。量化归约对完整的整数和作零点修正，只有 Avg 除以 `n`。INT8 输出最后
+执行一次重量化，浮点 Avg 输出直接存实域均值，忽略输出编码。内核类型覆盖范围与
+ONNX 准入条件分别维护。
 
-```cpp
-mlir::speir::spekernel_ext::{scalar|rvv}::
-spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>(
-    in, in_offset, {full_c*bytes, bytes},
-    out, out_offset, {bytes, bytes},
-    spatial, channels, 0, nullptr);
+### ir::Call 和 EmitC
+
+```text
+reads  = [in, in_offset, {in_pitch, in_bytes},
+          out, out_offset, {out_bytes, out_bytes}, c, n]
+quantized_reads = reads + [in_scale, in_zero_point, out_scale, out_zero_point]
+writes = [out, out_offset]
 ```
 
-`spekernel` scope 下存在同名 `_nc` 条目，且布局语义不同；ABI 与 codegen 必须使用
-`(scope, func_name)` 精确查找，name-only 接口只能用于旧的注册表检查。
+`LowerMean` 和 `MakePoolReduction` 显式传入 8 或 12 个读参数，并在写依赖中保留同一
+输出张量和字节偏移。NHWC 全局池化的 `in_pitch` 是实际空间行距，`c` 是通道尾块
+裁切后的有效元素数，`n=H*W`。SE 的 GAP 取全部 `C` 个通道，量化时向 FP16 临时向量
+写入结果，输出编码传 `1.f, 0`。量化 Sum 有两种布局的 ABI 注册，当前图融合仅在
+Default 使用。详见[量化归约](../okf-helper/references/nn.md#quantized-average-pooling-and-reduction)。
+
+EmitC 按 `(spe.name_space, spe.func_name)` 选择注册项。扩展归约的模板由
+`spe.dtype`、`spe.out_dtype`（缺省等于前者）和 `spe.semantic`（映射为 `spe_reduce_op`）
+共同决定。扩展声明与第三方 `spe_reduce_{sum,avg,max}_{nc,cn}` 无同名冲突，统一登记在
+`kKernelDecls`。变更前生成的扩展归约调用需重新编译。
 
 ---
 
@@ -2017,7 +2036,6 @@ fp32 ±FLT_MAX；epilogue 结构体固定 `spe_epilogue_params_t<float>`，kerne
 ## 遗留缺口（截至 2026-08-21，e2e N=1 未暴露）
 
 - `spe_im2col_2d` 对 `N>1`：input 基址未按 batch `n` 偏移。
-- `spe_conv2d_dw_nc`（kernel-ext）无 padding/dilation 参数，当前按 pad=0 直接算。
 
 ## Residency 契约与 prepare 候选（group_prepare 段，已落地）
 
@@ -2100,10 +2118,11 @@ block 的窗口，编译器可使用单 block 行步长，但必须分配额外�
 `spe.epilogue_type = EPILOGUE_TYPE_NONE`: ONNX AveragePool has no implicit
 activation and must preserve negative averages. `count_include_pad` remains
 the twelfth runtime read argument; row-table validity controls the divisor.
-The scalar and RVV artifact surfaces provide `NONE` for every existing average
-pool geometry. Legacy `MINMAXCLIP` instances remain available to explicit
-ReLU callers, but cannot represent a plain AveragePool. Runtime argument order,
-element-unit strides, and row-table ownership are unchanged.
+Each registered geometry provides a `NONE` instance. Legacy `MINMAXCLIP`
+means ordered ReLU only, with no runtime bounds. It preserves NaN and negative
+zero and cannot express a finite upper bound. A bounded Clip stays explicit.
+Quantized ReLU uses real zero before the output zero point is added.
+Runtime argument order, element-unit strides, and row-table ownership are unchanged.
 
 
 ## Canonical window-input migration
@@ -2247,28 +2266,19 @@ zero: these kernels do not allocate compiler-owned scratch.
 
 `pd_op.mean` and `pd_op.sum` own their complete reduction domain on each worker. Contiguous
 reduction axes are collapsed only after proving the corresponding physical
-strides. Both ops lower uniformly to `spekernel_ext`: trailing contiguous reductions
-use `spekernel_ext::spe_reduce_{avg,sum}_nc` (`[N,C]->[N,1]`), and non-trailing
-reductions use `spekernel_ext::spe_reduce_{avg,sum}_cn` (`[C,N]->[1,N]`, vectorizing
-contiguous output last axes when available or per-element strided loops otherwise).
-All four extension reduction families (`sum`/`avg`/`max`/`min`) provide full scalar
-and RVV implementations in both `_nc` and `_cn` geometries (f32/f16 for `sum`/`avg`,
-f32/f16/i8 for `max`/`min`). Architecture selection remains artifact-driven: RVV on
-K3, scalar on the host. No shape or model identity participates in dispatch.
+strides. Both ops use the [extension reduction ABI](#spe_reduce_avg_nc-kernel-ext).
+A contiguous trailing span uses `spe_reduce_cn<T, T, op>` (`ReduceMean`/`ReduceSum`) with one output per
+call. Other spans use `spe_reduce_nc<T, T, op>` with a contiguous mapped output
+vector when possible, or one output per call for strided views. The selector
+uses target capabilities to choose the scalar or RVV artifact. A section
+whose reduction axes cannot be collapsed requires bufferization to materialize
+a compatible view.
 
-The existing reduction calls receive
-input pointer, byte offset, byte strides, output pointer, byte offset, byte
-strides, reduction count, independent output count, epilogue origin and
-optional epilogue pointer, in that order. They use the existing MINMAXCLIP
-instantiation with a null epilogue; there is no new kernel ABI. The extension
-follows the existing NHWC global-average-pool numerical contract: no implicit
-clipping, FP32 accumulation on RVV (widening f16 loads, narrowing once), and double
-accumulation in its scalar reference. NaN and signed infinities propagate. Extreme
-finite f32 sums can overflow on RVV even when the double reference remains finite;
-bitwise or full-range equivalence with the old public kernel is not promised.
-Public fallback kernels retain their existing default dtype-bound clipping.
-A section view that cannot satisfy the reduction
-layout must be materialized through the existing bufferization contract.
+For FP16 and FP32 Sum/Mean, the extension preserves NaN and signed infinities
+without implicit clipping. RVV accumulates in FP32 and narrows FP16 once.
+Extreme finite FP32 sums can overflow on RVV even when the scalar double
+accumulator remains finite. Third-party kernels retain their dtype-bound
+clipping behavior.
 
 Runtime `matmul_mmt4d` retains a float AddBias container. Its optional bias is
 a logical `[N]` vector normalized to FP32 before specialization. The access

@@ -77,6 +77,9 @@ Rank-zero PIR values retain `shape=[]` and `strides_elements=[]` in the view,
 so this span is one element. The CINN compatibility tensor uses `[1]` backing;
 `BindTileStorageView` preserves the scalar's empty logical geometry. Reshape
 between scalar and one-element views preserves the same storage element.
+The same rule covers BOOL and UINT8, which each occupy one byte and retain
+distinct PIR types. A zero extent never acquires a scalar backing axis.
+Unknown rank must be resolved before allocating storage.
 
 跨度用于容量检查，不等于实际访问集合。两个 channel 分段可以具有相交的包围
 跨度，同时逐 pixel 访问不相交。共享不是数值类型转换，cast/QDQ 仍由对应 op 执行。

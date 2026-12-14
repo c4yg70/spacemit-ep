@@ -154,10 +154,6 @@ CompareRectFn SelectCompareKernel(CompareOp op, DLDataType dtype) {
     }
 }
 
-DLDataType ByteStorageType(DLDataType dtype) {
-    return dtype == core::dtype::kBool ? core::dtype::kUInt8 : dtype;
-}
-
 class SpineCompareDispatch final : public ComputeDispatch {
   public:
     SpineCompareDispatch(const std::string &         kind,
@@ -168,7 +164,6 @@ class SpineCompareDispatch final : public ComputeDispatch {
         kind_(kind),
         op_(ParseCompareOp(kind)),
         input_dtype_(lhs.dtype),
-        output_dtype_(output.dtype),
         arch_(options.arch),
         kernel_(SelectCompareKernel(op_, input_dtype_)) {
         Schedule(lhs, rhs, output, options);
@@ -205,8 +200,8 @@ class SpineCompareDispatch final : public ComputeDispatch {
         auto *       out = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
         SPINE_EXPECT(lhs && rhs && out, "missing Default compare binding");
         if (!bindings_validated_) {
-            detail::ValidateElementwiseAlias(lhs, lhs_layout_, out, output_layout_, output_dtype_);
-            detail::ValidateElementwiseAlias(rhs, rhs_layout_, out, output_layout_, output_dtype_);
+            detail::ValidateElementwiseAlias(lhs, lhs_layout_, out, output_layout_, core::dtype::kBool);
+            detail::ValidateElementwiseAlias(rhs, rhs_layout_, out, output_layout_, core::dtype::kBool);
         }
         while (begin < end) {
             const auto rect = schedule_.Slice(begin, end);
@@ -221,9 +216,7 @@ class SpineCompareDispatch final : public ComputeDispatch {
                   const SpineTensorInfo &     output,
                   const NativeKernelOptions & options) {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(lhs.dtype == input_dtype_ && rhs.dtype == input_dtype_ &&
-                         ByteStorageType(output.dtype) == core::dtype::kUInt8 &&
-                         ByteStorageType(output_dtype_) == core::dtype::kUInt8,
+        SPINE_EXPECT(lhs.dtype == input_dtype_ && rhs.dtype == input_dtype_ && output.dtype == core::dtype::kBool,
                      "Default compare dispatch dtype mismatch");
         TensorBytes(lhs);
         TensorBytes(rhs);
@@ -237,7 +230,7 @@ class SpineCompareDispatch final : public ComputeDispatch {
 
     std::string                     kind_;
     CompareOp                       op_;
-    DLDataType                      input_dtype_, output_dtype_;
+    DLDataType                      input_dtype_;
     uint64_t                        arch_;
     CompareRectFn                   kernel_{ nullptr };
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;

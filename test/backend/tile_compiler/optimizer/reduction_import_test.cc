@@ -15,13 +15,11 @@ TEST(OptimizerReductionImport, ReadsSidecarAxesAndPreservesLogicalScalarShape) {
         auto & node = builder.AddNode("reduce", kind, { "x", "axes" }, { "y" });
         node.SetSinceVersion(kind == "ReduceSum" ? 13 : 18);
         node.AddAttribute("keepdims", 0);
-        auto                                         graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.preserve_logical_scalar = true;
+        auto                  graph = builder.Build();
         const InitializerData data{
             { "axes", Bytes<int64_t>({ -1, 0 }) }
         };
-        auto   imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         auto * op       = imported.outputs.at(0).defining_op();
         ASSERT_NE(op, nullptr);
         EXPECT_EQ(op->num_operands(), 1u);
@@ -37,7 +35,7 @@ TEST(OptimizerReductionImport, GenericBuildersPreserveTheirConstantAxesOperand) 
     source.AddOutput("y", { 2, 3, 4 }, core::dtype::kFloat32);
     source.AddNode("identity", "Identity", { "x" }, { "y" });
     auto         graph    = source.Build();
-    auto         imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    auto         imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     pir::Builder builder(imported.program->module_op().ir_context());
     builder.SetInsertionPointToBlockEnd(imported.program->block());
     const auto input = imported.inputs.front();
@@ -75,8 +73,8 @@ TEST(OptimizerReductionImport, EmptyAxesNoopKeepsAllInputDimensions) {
         node.AddAttribute("noop_with_empty_axes", 1);
         node.AddAttribute("keepdims", 0);
         auto graph    = builder.Build();
-        auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                                    { "axes", {} }
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                                               { "axes", {} }
         });
         cinn::tile_compiler::RunPassesInferShape(imported.program.get());
         EXPECT_EQ(imported.outputs[0].defining_op()->name(), "pd_op.copy");
@@ -91,7 +89,7 @@ TEST(OptimizerArgReduce, MaterializesOnnxDefaultsAndReadsAxisAsScalar) {
         builder.AddOutput("y", { 1, 3 }, core::dtype::kInt64);
         builder.AddNode("arg", kind, { "x" }, { "y" });
         auto graph    = builder.Build();
-        auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
         cinn::tile_compiler::RunPassesInferShape(imported.program.get());
         auto * op = imported.outputs.at(0).defining_op();
         ASSERT_NE(op, nullptr);
@@ -113,10 +111,8 @@ TEST(OptimizerDynamicQuantize, InfersThreeResultsWithScalarEncoding) {
     builder.AddOutput("scale", {}, core::dtype::kFloat32);
     builder.AddOutput("zp", {}, core::dtype::kUInt8);
     builder.AddNode("q", "DynamicQuantizeLinear", { "x" }, { "y", "scale", "zp" });
-    auto                                         graph = builder.Build();
-    cinn::tile_compiler::SpineGraphImportOptions options;
-    options.preserve_logical_scalar = true;
-    auto imported                   = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}, options);
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     cinn::tile_compiler::RunPassesInferShape(imported.program.get());
     ASSERT_EQ(imported.outputs.size(), 3u);
     auto * op = imported.outputs[0].defining_op();

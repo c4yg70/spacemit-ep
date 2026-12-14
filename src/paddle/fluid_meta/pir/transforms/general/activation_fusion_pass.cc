@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/activation_fusion_pass.h"
 
 #include <algorithm>
@@ -7,7 +8,7 @@
 #include <limits>
 
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/builtin_op.h"
 
 namespace pir {
@@ -25,7 +26,7 @@ bool ReadBound(Operation *                 op,
                size_t                      input,
                const char *                attribute,
                Type                        dtype,
-               const QuantizationContext * constants,
+               const TensorDataContext * constants,
                float *                     value) {
     if (op->num_operands() > input && op->operand_source(input)) {
         const auto bound = op->operand_source(input);
@@ -54,7 +55,7 @@ bool ReadBound(Operation *                 op,
     return !std::isnan(*value);
 }
 
-bool TryFuse(Operation * activation, std::vector<Value> * outputs, const QuantizationContext * constants) {
+bool TryFuse(Operation * activation, std::vector<Value> * outputs, const TensorDataContext * constants) {
     const bool relu = activation->name() == "pd_op.relu";
     if ((!relu && activation->name() != "pd_op.clip") || activation->num_results() != 1 ||
         !activation->num_operands() || !activation->operand_source(0)) {
@@ -121,8 +122,8 @@ ActivationFusionPass::ActivationFusionPass() : Pass("activation_fusion_pass", 1)
 
 void ActivationFusionPass::Run(Operation * op) {
     auto   module    = op->dyn_cast<ModuleOp>();
-    auto * outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-    auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto * outputs   = ::pir::GraphOutputs(*this);
+    auto * constants = ::pir::GraphTensors(*this);
     for (auto it = module.block().begin(); it != module.block().end();) {
         auto * candidate = &*it++;
         TryFuse(candidate, outputs, constants);

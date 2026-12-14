@@ -252,7 +252,7 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
         add(value);
         borrowed_.insert(value);
     }
-    for (auto value : imported.initializers) {
+    for (auto value : imported.tensor_data.Initializers()) {
         add(value);
         borrowed_.insert(value);
     }
@@ -291,7 +291,7 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
         }
         auto       value = split ? op->operand_source(0) : op->result(0);
         const auto rank  = int64_t(Shape(value).size());
-        int64_t    axis  = IRAdapter(op, IRHandleType::kPirOperation).Int("axis", 0);
+        int64_t    axis  = IRAdapter(*op).Int("axis", 0);
         if (axis < 0) {
             axis += rank;
         }

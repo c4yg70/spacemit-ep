@@ -27,6 +27,7 @@
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
@@ -877,7 +878,7 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
     if (cin <= 0 || cin > static_cast<int64_t>(nb)) {
         throw std::invalid_argument("depthwise live channels must be within the packed NB");
     }
-    (void) epilogue_type;  // the ABI exposes only the ADD_BIAS_MINMAXCLIP shape
+    static_assert(epilogue_type == DepthwiseEpilogue(false));
     const auto *  epi   = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
     const float * bias  = (epi != nullptr) ? epi->parameters.AddBias.bias : nullptr;
     const float   min_v = (epi != nullptr) ? epi->parameters.MinMaxClip.f_min_value : numeric_limits_min<T>();
@@ -953,7 +954,7 @@ void spe_conv2d_dw_nc_common(const T * const * input_rows,
     if (oh <= 0 || ow <= 0) {
         return;
     }
-    (void) epilogue_type;
+    static_assert(epilogue_type == DepthwiseEpilogue(false));
     const auto *  epi   = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
     const float * bias  = (epi != nullptr) ? epi->parameters.AddBias.bias : nullptr;
     const float   min_v = (epi != nullptr) ? epi->parameters.MinMaxClip.f_min_value : numeric_limits_min<T>();

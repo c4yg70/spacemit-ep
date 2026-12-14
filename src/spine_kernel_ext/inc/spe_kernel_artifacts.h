@@ -57,6 +57,9 @@ enum class SpeKernelDType : int {
     kFloat64,
     kInt16,
     kBool,
+    kUInt16,
+    kUInt32,
+    kUInt64,
 };
 
 // ND valid-tap reductions: exact dtype inventory, geometry remains external.
@@ -67,12 +70,24 @@ SpeKernelNs SelectSpePoolNdAvgQuantizeNcNs(SpeKernelTarget target, int dtype);
 int         SpeKernelDTypeId(std::string_view dtype);
 int         SpeKernelUnaryOpId(std::string_view semantic);
 int         SpeKernelBinaryOpId(std::string_view semantic);
+int         SpeKernelReduceOpId(std::string_view semantic);
+int         SpeKernelLogicalOpId(std::string_view semantic);
+int         SpeKernelBitwiseOpId(std::string_view semantic);
 std::string SpeNs(SpeKernelNs ns);
 
 // Exact supported ext 2D instances; unsupported dtype/op tuples throw.
+bool        SupportsSpeUnary2D(int in_dtype, int out_dtype, int op);
+bool        SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+bool        SupportsSpeBinary2DQuantize(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+bool        SupportsSpeQuantize2D(int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
+SpeKernelNs SelectSpeClip2DNs(SpeKernelTarget arch, int dtype);
+SpeKernelNs SelectSpeLogicalUnary2DNs(SpeKernelTarget arch, int op);
+SpeKernelNs SelectSpeLogicalBinary2DNs(SpeKernelTarget arch, int op);
+SpeKernelNs SelectSpeBitwiseUnary2DNs(SpeKernelTarget arch, int dtype, int op);
+SpeKernelNs SelectSpeBitwiseBinary2DNs(SpeKernelTarget arch, int dtype, int op);
 SpeKernelNs SelectSpeUnary2DQuantizeNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeBinary2DQuantizeNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeQuantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
@@ -84,6 +99,47 @@ SpeKernelNs SelectSpeRequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
 bool        IsSpeCol2im2dNcSpecialized(int in_dtype, int out_dtype, int kh, int kw, int sh, int sw);
 SpeKernelNs SelectSpeCol2im2dNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int kh, int kw, int sh, int sw);
 SpeKernelNs SelectSpeCol2im2dNcCommonNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
+// Read-only inventory checks for specialization. A selector's scalar
+// namespace fallback alone does not imply that a template was instantiated.
+bool        SupportsSpeConv2dTransposeMmt4dPackWeight(int dtype, int nb, int kb, bool perm_inner);
+bool        SupportsSpeConv2dMmt4dPackWeight(int dtype, int nb, int kb, bool perm_inner, bool expanded = false);
+bool        SupportsSpeConv2dDirectPackWeight(int dtype, int nb, int kb);
+bool        SupportsSpeConv2dDirectPack(int dtype, int mb, int kb);
+bool        SupportsSpeConv1dDirectPack(int mb, int kb, int dilation);
+bool        SupportsSpeConv2dDwPackWeight(int dtype);
+bool        SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool perm_inner, bool perm_outer);
+bool        SupportsSpeMmt4d(SpeKernelTarget target,
+                             int             dtype,
+                             int             out,
+                             int             mb,
+                             int             nb,
+                             int             kb,
+                             bool            perm_inner,
+                             uint64_t        epilogue);
+bool        SupportsSpeDirectConv2d(SpeKernelTarget target,
+                                    int             dtype,
+                                    int             out,
+                                    int             mb,
+                                    int             nb,
+                                    int             kb,
+                                    int             kh,
+                                    int             kw,
+                                    int             sh,
+                                    int             sw,
+                                    uint64_t        epilogue);
+bool        SupportsSpeDirectConv1dDequant(int mb, int nb, int kb, int kw, uint64_t epilogue);
+bool        SupportsSpePool2dNcV2(bool     average,
+                                  int      dtype,
+                                  int64_t  nb,
+                                  int64_t  kh,
+                                  int64_t  kw,
+                                  int64_t  sh,
+                                  int64_t  sw,
+                                  int64_t  dh,
+                                  int64_t  dw,
+                                  uint64_t epilogue);
+bool        SupportsSpeMv(int dtype, uint64_t epilogue, int nb, int kb, bool perm_inner);
+
 SpeKernelNs SelectSpeConv2dTransposeMmt4dPackWeightNs(SpeKernelTarget arch, int dtype, int nb, int kb, bool perm_inner);
 SpeKernelNs SelectSpeConv2dTransposeFinalizeNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeConv2dTransposeFinalizeQuantizeNs(SpeKernelTarget arch);
@@ -266,14 +322,8 @@ SpeKernelNs SelectSpeLayernormNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLayernormQuantizeNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 SpeKernelNs SelectSpeReduceSumNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceSumNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceSumCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceAvgNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceAvgCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceMaxNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceMaxCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceMinNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceMinCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
+SpeKernelNs SelectSpeReduceNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeReduceCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype);
 // Extension Softmax NC/CN share an exact FP16/FP32 inventory.
@@ -295,8 +345,8 @@ SpeKernelNs SelectSpeUnaryQuantizeNs(SpeKernelTarget arch, int in_dtype, int out
 SpeKernelNs SelectSpeColScaleNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeColsumNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeColsumColscaleHpNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
-SpeKernelNs SelectSpeReduceAvgQuantizeNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue);
-SpeKernelNs SelectSpeReduceSumQuantizeNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue);
+SpeKernelNs SelectSpeReduceQuantizeCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeReduceQuantizeNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpePool2dAvgQuantizeNcV2Ns(SpeKernelTarget arch,
                                              int             dtype,
                                              int             nb,

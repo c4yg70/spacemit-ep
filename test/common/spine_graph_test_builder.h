@@ -29,12 +29,14 @@ class SpineGraphTestBuilder {
 
     /// Add a graph input tensor and register it in the graph input list.
     ::spacemit::framework::SpineTensor & AddInput(std::string name, SpineDims dims, DLDataType dtype);
+    ::spacemit::framework::SpineTensor & AddInput(std::string name, ONNX_NAMESPACE::TypeProto type);
 
     /// Add a constant initializer tensor and register it in the initializer list.
     ::spacemit::framework::SpineTensor & AddInitializer(std::string name, SpineDims dims, DLDataType dtype);
 
     /// Add a graph output tensor and mark it as graph output.
     ::spacemit::framework::SpineTensor & AddOutput(std::string name, SpineDims dims, DLDataType dtype);
+    ::spacemit::framework::SpineTensor & AddOutput(std::string name, ONNX_NAMESPACE::TypeProto type);
 
     /// Add an intermediate tensor (not graph input/output/initializer).
     ::spacemit::framework::SpineTensor & AddTensor(std::string name, SpineDims dims, DLDataType dtype);
@@ -54,7 +56,7 @@ class SpineGraphTestBuilder {
     std::unique_ptr<::spacemit::framework::SpineGraph> Build();
 
   private:
-    ::spacemit::framework::SpineTensor & AddOrCreateTensor(std::string name, SpineDims dims, DLDataType dtype);
+    ::spacemit::framework::SpineTensor & AddOrCreateTensor(const std::string & name);
 
     std::unique_ptr<::spacemit::framework::SpineGraph> graph_;
 };

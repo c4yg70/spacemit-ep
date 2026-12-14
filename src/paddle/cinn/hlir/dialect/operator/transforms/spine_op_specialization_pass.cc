@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
@@ -24,7 +25,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/transpose_rewrite_pass.h"
 #include "paddle/phi_meta/core/dim_utils.h"
@@ -115,7 +116,7 @@ std::vector<int64_t> ValueShape(const ::pir::Value & value) {
 
 // Read only a provable constant bias closure. This does not fold or allocate
 // execution state: its original Cast/DQ/copy operations remain explicit PIR.
-std::vector<double> ReadPreparedBias(::pir::Value value, const ::pir::QuantizationContext & context) {
+std::vector<double> ReadPreparedBias(::pir::Value value, const ::pir::TensorDataContext & context) {
     auto values = context.Read(value);
     if (!values.empty() || !value) return values;
     auto * producer = value.defining_op();
@@ -459,11 +460,11 @@ bool HasConcreteGeometry(const ::pir::Operation & op) {
 class OpSpecializationPass : public ::pir::Pass {
   public:
     explicit OpSpecializationPass(const common::Target & target, bool disable_float16_epilogue,
-                                  bool default_consumer)
+                                  OpSpecializationPolicy policy)
         : ::pir::Pass("spine_op_specialization_pass", /*opt_level=*/2),
           caps_(hlir::framework::MakeTargetCapabilities(target)),
           disable_float16_epilogue_(disable_float16_epilogue),
-          default_consumer_(default_consumer) {}
+          policy_(policy) {}
 
     bool CanApplyOn(::pir::Operation * op) const override { return op->isa<::pir::ModuleOp>(); }
 
@@ -537,8 +538,7 @@ class OpSpecializationPass : public ::pir::Pass {
         // op IS a graph output, its old result must be re-pointed to the new
         // result (Value::ReplaceAllUsesWith only rewires IR uses, it leaves the
         // caller's external output handles dangling).
-        auto * outputs = Has(::pir::kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr)
-                                                       : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
 
         std::vector<::pir::Operation *> conv_ops;
         std::vector<::pir::Operation *> conv_transpose_ops;
@@ -552,7 +552,10 @@ class OpSpecializationPass : public ::pir::Pass {
             // deliberately keeps dynamic moves instead of freezing a reshape.
             const auto & name = sub.name();
             if (IsConv(&sub) && !HasFixedReduction(&sub)) continue;
-            if (IsConvTranspose(&sub) && (!HasFixedReduction(&sub) || (!default_consumer_ && !HasConcreteGeometry(sub))))
+            if (IsConvTranspose(&sub) &&
+                (!HasFixedReduction(&sub) ||
+                 (policy_.conv_transpose == OpSpecializationPolicy::ConvTransposePlan::kStatic2dTcm &&
+                  !HasConcreteGeometry(sub))))
                 continue;
             if (!HasConcreteGeometry(sub) &&
                 (sub.isa<SEModuleOp>() || name == "pd_op.softmax" || name == "pd_op.log_softmax")) continue;
@@ -671,9 +674,9 @@ class OpSpecializationPass : public ::pir::Pass {
 
     bool ProveInt8HpScaleSafety(::pir::Operation * op) {
         if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != 9 ||
-            !Has(::pir::kQuantizationContextAttr)) { return false; }
+            !::pir::GraphTensors(*this)) { return false; }
         const auto shape = ValueShape(op->operand_source(1));
-        auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+        auto & context = *::pir::GraphTensors(*this);
         int64_t logical_k = 1, channels = 0;
         if (IsConv(op)) {
             if (shape.size() < 3 || shape.size() > 5 || shape[0] <= 0) { return false; }
@@ -803,9 +806,9 @@ class OpSpecializationPass : public ::pir::Pass {
         }
         PADDLE_ENFORCE_EQ(op->num_operands(), 9U,
                           ::common::errors::InvalidArgument("int8 dense operation requires nine operands"));
-        PADDLE_ENFORCE_EQ(Has(::pir::kQuantizationContextAttr), true,
+        PADDLE_ENFORCE_EQ(::pir::GraphTensors(*this) != nullptr, true,
                           ::common::errors::InvalidArgument("int8 specialization requires initializer data context"));
-        auto &     context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+        auto &     context = *::pir::GraphTensors(*this);
         const auto read    = [&](int slot) {
             const auto values = context.Read(op->operand_source(slot));
             PADDLE_ENFORCE_EQ(
@@ -820,7 +823,7 @@ class OpSpecializationPass : public ::pir::Pass {
         const auto lhs_scale = op->operand_source(3);
         const auto lhs_zero = op->operand_source(4);
         const auto * quantizer = ActivationQuantizer(op->operand_source(0), lhs_zero);
-        const bool dynamic_zero = default_consumer_ && dequant && quantizer && (IsConv(op) || op->name() == "pd_op.matmul");
+        const bool dynamic_zero = policy_.dynamic_zero_point && dequant && quantizer && (IsConv(op) || op->name() == "pd_op.matmul");
         // A split epilogue uses the live zero point here and the live scale downstream.
         const bool dynamic_scale = dynamic_zero && lhs_scale == quantizer->result(1);
         const auto fs = dynamic_scale ? std::vector<double>{} : read(3);
@@ -1094,8 +1097,8 @@ class OpSpecializationPass : public ::pir::Pass {
         const bool integer = type.dtype().isa<::pir::Int8Type>();
         const auto output_dtype = conv->result(0).type().cast<DenseTensorType>().dtype();
         const bool real_output = integer && !output_dtype.isa<::pir::Int8Type>();
-        PADDLE_ENFORCE_EQ(!real_output || default_consumer_, true,
-                          ::common::errors::InvalidArgument("real-output INT8 ConvTranspose requires the Default consumer"));
+        PADDLE_ENFORCE_EQ(!real_output || policy_.real_conv_transpose_output, true,
+                          ::common::errors::InvalidArgument("real-output INT8 ConvTranspose is disabled by the specialization policy"));
         PADDLE_ENFORCE_EQ(output_dtype == ::paddle::dialect::QuantizedDenseResultDtype(
                               conv->operands_source(), conv->attributes()), true,
                           ::common::errors::InvalidArgument("ConvTranspose result disagrees with its output encoding"));
@@ -1118,7 +1121,7 @@ class OpSpecializationPass : public ::pir::Pass {
                                          build_pack(::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp{});
         ::pir::Value scale, correction, input_zp, output_zp;
         if (integer) {
-            PADDLE_ENFORCE_EQ(conv->num_operands() == 9 && Has(::pir::kQuantizationContextAttr) &&
+            PADDLE_ENFORCE_EQ(conv->num_operands() == 9 && ::pir::GraphTensors(*this) != nullptr &&
                 !activation.min && !activation.max, true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose requires nine operands, initializer context and no real clip"));
             const auto weight_encoding = ReadStrOrDefault(conv, "quantize_type_1", "pertensor");
@@ -1128,11 +1131,11 @@ class OpSpecializationPass : public ::pir::Pass {
                 ::common::errors::InvalidArgument("INT8 ConvTranspose encoding granularity is unsupported"));
             PADDLE_ENFORCE_EQ(!bias || bias.type().cast<DenseTensorType>().dtype().isa<::pir::Float32Type>(), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose bias must be real-domain F32 after widening"));
-            auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+            auto & context = *::pir::GraphTensors(*this);
             const auto input_scale = conv->operand_source(3);
             input_zp = conv->operand_source(4);
             const auto * quantizer = ActivationQuantizer(input, input_zp);
-            const bool live_zero = real_output && quantizer;
+            const bool live_zero = policy_.dynamic_zero_point && real_output && quantizer;
             const bool live_scale = live_zero && input_scale == quantizer->result(1);
             const auto xs = live_scale ? std::vector<double>{1.0} : context.Read(input_scale);
             const auto xz = context.Read(input_zp);
@@ -1204,7 +1207,7 @@ class OpSpecializationPass : public ::pir::Pass {
         auto * specialized = spatial == 1 ? build_algorithm(::paddle::dialect::Conv1dTransposeMmt4dOp{}) :
                              spatial == 3 ? build_algorithm(::paddle::dialect::Conv3dTransposeMmt4dOp{}) :
                                             build_algorithm(::paddle::dialect::Conv2dTransposeMmt4dOp{});
-        if (!default_consumer_) {
+        if (policy_.conv_transpose == OpSpecializationPolicy::ConvTransposePlan::kStatic2dTcm) {
             PADDLE_ENFORCE_EQ(spatial, 2U, ::common::errors::InvalidArgument("TileCompiler supports 2D ConvTranspose only"));
             std::vector<cinn::ir::Expr> extent;
             for (auto dim : output_shape) extent.emplace_back(dim);
@@ -1224,10 +1227,10 @@ class OpSpecializationPass : public ::pir::Pass {
         conv->Erase();
     }
 
-    // nb1 is a Default consumer capability, independent of matrix architecture.
+    // The NB=1 FP32 reduction is independent of matrix architecture.
     // Both fixed filter geometry and immutable preparation membership are required.
-    bool UseDefaultConvReduction(::pir::Operation * conv) const {
-        if (!default_consumer_ || !Has(::pir::kQuantizationContextAttr) ||
+    bool UseFp32ConvReduction(::pir::Operation * conv) const {
+        if (!policy_.fp32_conv_reduction || !::pir::GraphTensors(*this) ||
             ReadStrOrDefault(conv, "precision", "float") != "float") {
             return false;
         }
@@ -1275,7 +1278,7 @@ class OpSpecializationPass : public ::pir::Pass {
             }
         }
         std::unordered_set<::pir::Value> constants;
-        const auto &                     context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+        const auto &                     context = *::pir::GraphTensors(*this);
         for (auto argument : conv->GetParent()->args()) {
             if (context.IsInitializer(argument)) {
                 constants.insert(argument);
@@ -1312,7 +1315,7 @@ class OpSpecializationPass : public ::pir::Pass {
         const auto bias = CastBiasToF32(builder, conv->num_operands() > 2 ? conv->operand_source(2) : ::pir::Value());
         const auto act = ResolveActivation(builder, conv);
         const auto input_type = input.type().cast<DenseTensorType>();
-        const bool reduction = UseDefaultConvReduction(conv);
+        const bool reduction = UseFp32ConvReduction(conv);
         const auto direct = spatial == 1 && !reduction ? hlir::framework::QueryDirectConvCapability(
             caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group, weight_shape[1]) :
             std::optional<hlir::framework::DirectConvCapability>{};
@@ -1465,7 +1468,7 @@ class OpSpecializationPass : public ::pir::Pass {
             hlir::spe::DirectConvMinimumFeatureResidencyBytes(
                 direct->tile.mb, direct->tile.kb, kernel_size[0], kernel_size[1], strides[1],
                 group_input_channels, direct->element_bytes) <= caps_.PerCoreTcmBytes();
-        const bool reduction = UseDefaultConvReduction(conv);
+        const bool reduction = UseFp32ConvReduction(conv);
         if (!reduction && !direct_disabled && direct_fits) {
             const auto & direct_tile = direct->tile;
             auto         pack =
@@ -1554,12 +1557,12 @@ class OpSpecializationPass : public ::pir::Pass {
 
     bool CanPrepackMatmulRhs(::pir::Operation * matmul) {
         const auto rhs = matmul->operand_source(1);
-        if (default_consumer_ && !::phi::IsFixedPositiveMatrix(ValueShape(rhs))) return false;
-        if (!Has(::pir::kQuantizationContextAttr)) return !rhs.defining_op();
-        auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+        if (policy_.matmul.require_fixed_positive_rhs && !::phi::IsFixedPositiveMatrix(ValueShape(rhs))) return false;
+        if (!::pir::GraphTensors(*this)) return !rhs.defining_op();
+        auto & context = *::pir::GraphTensors(*this);
         // Quantized prepack reads the logical initializer's bytes to validate
         // its scales and column corrections. A prepared view has no such data.
-        if (default_consumer_ && ReadStrOrDefault(matmul, "precision", "float") == "int8")
+        if (policy_.matmul.require_quantized_initializer && ReadStrOrDefault(matmul, "precision", "float") == "int8")
             return ::pir::HasPackedMatmulWeight(rhs, matmul->operand_source(6), context);
         if (context.IsInitializer(rhs)) return true;
         std::unordered_set<::pir::Value> constants;
@@ -1574,7 +1577,7 @@ class OpSpecializationPass : public ::pir::Pass {
 
     void RewriteMatmul(::pir::Builder & builder, ::pir::Operation * matmul, std::vector<::pir::Value> * outputs) {
         const bool prepack = CanPrepackMatmulRhs(matmul);
-        if (default_consumer_) matmul = PromoteMatmulVectors(builder, matmul, outputs);
+        if (policy_.matmul.promote_vectors) matmul = PromoteMatmulVectors(builder, matmul, outputs);
         if (!prepack) {
             RewriteMatmulRuntime(builder, matmul, outputs);
             return;
@@ -1588,7 +1591,7 @@ class OpSpecializationPass : public ::pir::Pass {
             return;
         }
         const bool transA = ReadTransA(matmul);
-        if (transA && !default_consumer_) return;
+        if (transA && !policy_.matmul.prepacked_transpose_a) return;
         // ONNX Gemm's optional third input (C) is the FC bias; it goes straight
         // into the epilogue bias slot. A bare MatMul has only two operands.
         const ::pir::Value bias =
@@ -1671,9 +1674,9 @@ class OpSpecializationPass : public ::pir::Pass {
         if (precision == "int8") {
             PADDLE_ENFORCE_EQ(pool->num_operands(), first_encoding + 4,
                               ::common::errors::InvalidArgument("int8 pool has an invalid operand schema"));
-            PADDLE_ENFORCE_EQ(Has(::pir::kQuantizationContextAttr), true,
+            PADDLE_ENFORCE_EQ(::pir::GraphTensors(*this) != nullptr, true,
                               ::common::errors::InvalidArgument("int8 pool requires initializer data context"));
-            auto & context = Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr);
+            auto & context = *::pir::GraphTensors(*this);
             input_scale    = pool->operand_source(first_encoding + 0);
             input_zp       = pool->operand_source(first_encoding + 1);
             out_scale      = pool->operand_source(first_encoding + 2);
@@ -1798,12 +1801,15 @@ class OpSpecializationPass : public ::pir::Pass {
                 const auto weight_type = weight.type().dyn_cast<DenseTensorType>();
                 PADDLE_ENFORCE_EQ(weight_type && weight_type.dtype().isa<::pir::Float16Type>(), true,
                                   ::common::errors::InvalidArgument("int8 SE requires folded fp16 MV weights"));
-                if (!Has(::pir::kQuantizationContextAttr) ||
-                    !Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr).IsInitializer(weight)) {
+                if (!::pir::GraphTensors(*this) ||
+                    !(*::pir::GraphTensors(*this)).IsInitializer(weight)) {
                     return;
                 }
             }
         }
+        const auto module = se->dyn_cast<SEModuleOp>();
+        const auto tile = hlir::framework::DecideSEWeightTile(
+            caps_, input_type.dtype(), module.activation0(), module.activation1());
         builder.set_insertion_point(se);
         if (int8) {
             for (int slot : { 2, 4 }) {
@@ -1815,18 +1821,17 @@ class OpSpecializationPass : public ::pir::Pass {
                 }
             }
         }
+        if (tile.nb == 1 && tile.kb == 1) return;
         for (int slot : { 1, 3 }) {
             const ::pir::Value weight = se->operand_source(slot);
-            const bool fp16 = weight.type().cast<DenseTensorType>().dtype().isa<::pir::Float16Type>();
-            const bool perm_inner = !fp16 || !caps_.HasIme2() || caps_.VlenBits() != 1024;
-            auto pack = builder.Build<Conv2dMmt4dPackWeightOp>(weight, fp16 ? 32 : 16, 8, perm_inner);
+            auto pack = builder.Build<Conv2dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner);
             se->operand(slot).set_source(pack.result(0));
         }
     }
 
     hlir::framework::TargetCapabilities caps_;
     bool disable_float16_epilogue_;
-    bool default_consumer_;
+    OpSpecializationPolicy policy_;
 
     // Shared zero pad vector state: per-dtype max input-channel count (sized
     // once in Run) and the lazily materialized full([max_ic], 0) value.
@@ -1842,8 +1847,8 @@ class OpSpecializationPass : public ::pir::Pass {
 }  // namespace
 
 std::unique_ptr<::pir::Pass> CreateOpSpecializationPass(const common::Target & target, bool disable_float16_epilogue,
-                                                           bool default_consumer) {
-    return std::make_unique<OpSpecializationPass>(target, disable_float16_epilogue, default_consumer);
+                                                        OpSpecializationPolicy policy) {
+    return std::make_unique<OpSpecializationPass>(target, disable_float16_epilogue, policy);
 }
 
 }  // namespace cinn::dialect::ir

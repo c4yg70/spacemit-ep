@@ -4,24 +4,15 @@
 #include "backend/default/operator_def.h"
 
 namespace spacemit::operator_impl {
-namespace {
-class UnaryItem final : public OperatorItem {
-  public:
-    using OperatorItem::OperatorItem;
-
-  protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
-                                                    const SpineTensorInfo &              output,
-                                                    const NativeKernelOptions &          options) override {
-        return GetStringAttribute("precision") == "int8" ||
-                       (!inputs.empty() && inputs[0].dtype == core::dtype::kInt8 && HasInput(3)) ?
-                   CreateUnaryInt8Dispatch(*this, inputs, output, options) :
-                   CreateUnaryDispatch(*this, inputs, output, options);
+std::unique_ptr<ComputeDispatch> SelectUnaryDispatch(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    const auto   dtype  = args.inputs.front().dtype;
+    if (args.item.GetStringAttribute("precision") == "int8" || (dtype == core::dtype::kInt8 && args.item.HasInput(3))) {
+        return CreateUnaryInt8Dispatch(args.item, args.inputs, output, args.options);
     }
-};
-}  // namespace
-
-std::unique_ptr<OperatorItem> CreateUnaryItem(void * handle, IRHandleType type) {
-    return std::make_unique<UnaryItem>(handle, type);
+    if (args.item.OpType() == "pd_op.clip") {
+        return CreateClipDispatch(args.item, args.inputs, output, args.options);
+    }
+    return CreateUnaryDispatch(args.item, args.inputs, output, args.options);
 }
 }  // namespace spacemit::operator_impl

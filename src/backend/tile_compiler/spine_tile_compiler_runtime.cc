@@ -61,8 +61,13 @@ void * AllocateRuntimeBuffer(int64_t handle, int64_t id, int64_t size, int64_t t
 core::SpineTensorDesc BuildTensorDesc(const SpineTileCompilerSession::Binding & binding) {
     SPINE_EXPECT(binding.tensor != nullptr, "TileCompiler binding {0} has no tensor", binding.name);
     SPINE_EXPECT(binding.name.find(char{ 0 }) == std::string::npos, "TileCompiler EPC tensor name contains a NUL");
-    auto view        = binding.tensor->View();
-    view.data        = nullptr;
+    auto view = binding.tensor->View();
+    view.data = nullptr;
+    // Keep the existing EPC byte descriptor used by OrtEpcDType. The
+    // executor's logical BOOL view remains unchanged.
+    if (view.dtype == core::dtype::kBool) {
+        view.dtype = core::dtype::kUInt8;
+    }
     const auto bytes = ::spacemit::epc::EpcCompactTensorBytes(view);
     SPINE_EXPECT(bytes && bytes == static_cast<size_t>(binding.tensor->Info().GetMemSize()),
                  "TileCompiler boundary tensor {0} has invalid EPC geometry or dtype {1}", binding.name,

@@ -31,7 +31,7 @@ struct AssignValueData {
 AssignValueData                     ReadAssignValueData(const ::pir::Operation & op);
 // Static shape readers accept rank-one INT32 or INT64 literals. The result
 // contains every integer, including repeated elements of a broadcast.
-std::optional<std::vector<int64_t>> ReadAssignValueIntegers(::pir::Value value);
+std::optional<std::vector<int64_t>> ReadAssignValueIntegers(::pir::Value value, bool allow_scalar = false);
 // Returns the single literal converted to the result's element type.
 std::optional<::phi::Scalar>        ReadAssignValueSplat(::pir::Value value);
 ::pir::Value                        BuildAssignValue(::pir::Builder &,

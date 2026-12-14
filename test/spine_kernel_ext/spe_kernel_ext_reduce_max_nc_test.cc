@@ -45,7 +45,7 @@ template <typename T> void CheckSpatialReduction(int64_t rows) {
     const auto check = [&](auto kernel) {
         std::vector<T> output(channels + 2, static_cast<T>(77));
         kernel(input.data(), sizeof(T), std::array<int64_t, 2>{ pitch * sizeof(T), sizeof(T) }, output.data(),
-               sizeof(T), std::array<int64_t, 2>{ sizeof(T), sizeof(T) }, rows, channels, 0, nullptr);
+               sizeof(T), std::array<int64_t, 2>{ sizeof(T), sizeof(T) }, channels, rows);
         EXPECT_EQ(output.front(), static_cast<T>(77));
         EXPECT_EQ(output.back(), static_cast<T>(77));
         for (int64_t channel = 0; channel < channels; ++channel) {
@@ -56,12 +56,13 @@ template <typename T> void CheckSpatialReduction(int64_t rows) {
             }
         }
     };
-    check(mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>);
+    using mlir::speir::spekernel::spe_reduce_op;
+    check(mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
 #if defined(SPINE_KERNEL_EXT_REDUCE_MAX_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        check(mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>);
+        check(mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);

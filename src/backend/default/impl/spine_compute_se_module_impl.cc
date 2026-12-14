@@ -4,6 +4,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_physical_row_reduction.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
 #include "spe_kernel_artifacts.h"
 
@@ -13,11 +14,8 @@ namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 namespace {
-using Arch           = artifacts::SpeKernelArch;
-using MVFunction     = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
-using ReduceFunction = decltype(&ext::scalar::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>);
-using QuantizedReduceFunction =
-    decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>);
+using Arch       = artifacts::SpeKernelArch;
+using MVFunction = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
 
 sk::spe_unary_config ActivationConfig(const std::string & kind) {
     sk::spe_unary_config config{};
@@ -64,16 +62,6 @@ template <typename T> MVFunction SelectPermutedMV(Arch arch) {
 #endif
     SPINE_EXPECT(arch == Arch::kScalar, "Default SE permuted MV artifact unavailable");
     return ext::scalar::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
-}
-
-template <typename T> ReduceFunction SelectReduce(Arch arch) {
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-    if (arch == Arch::kRvv) {
-        return ext::rvv::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-    }
-#endif
-    SPINE_EXPECT(arch == Arch::kScalar, "Default SE reduce artifact unavailable");
-    return ext::scalar::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
 }
 
 class SpineSEModuleDispatch final : public ComputeDispatch {
@@ -131,26 +119,12 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
         unary0_  = detail::SelectUnary2D(arch_, dtype_, config0_.op);
         unary1_  = detail::SelectUnary2D(arch_, dtype_, config1_.op);
         if (quantized_) {
-            const auto reduce_arch =
-                artifacts::SelectSpeReduceAvgQuantizeNcNs(arch_, static_cast<int>(artifacts::SpeKernelDType::kInt8), id,
-                                                          EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)
-                    .arch;
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-            if (reduce_arch == Arch::kRvv) {
-                quantized_reduce_ =
-                    ext::rvv::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>;
-            } else
-#endif
-            {
-                SPINE_EXPECT(reduce_arch == Arch::kScalar, "Default SE quantized reduce artifact unavailable");
-                quantized_reduce_ =
-                    ext::scalar::spe_reduce_avg_quantize_nc<int8_t, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>;
-            }
+            quantized_reduce_ =
+                detail::SelectQuantizedReduce(arch_, dtype_, detail::ReduceOp::ReduceMean, detail::ReduceLayout::kNC);
             quantize_           = detail::SelectQuantize2D(arch_, core::dtype::kFloat16, core::dtype::kInt8);
             quantized_multiply_ = detail::SelectBinaryInt8_2D(arch_, sk::spe_binary_op::MUL);
         } else {
-            const auto reduce = artifacts::SelectSpeReduceAvgCnExtNs(arch_, id, id, EPILOGUE_TYPE_MINMAXCLIP).arch;
-            reduce_ = dtype_ == core::dtype::kFloat32 ? SelectReduce<float>(reduce) : SelectReduce<_spe_fp16_>(reduce);
+            reduce_   = detail::SelectReduce(arch_, dtype_, detail::ReduceOp::ReduceMean, detail::ReduceLayout::kNC);
             multiply_ = detail::SelectBinary2D(arch_, dtype_, sk::spe_binary_op::MUL);
         }
     }
@@ -224,11 +198,10 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
             if (input_layout_.RowRun(batch * spatial_, (batch + 1) * spatial_) == spatial_) {
                 if (quantized_) {
                     quantized_reduce_(detail::BufferData(inputs[0]), offset, { input_layout_.RowStride(), 1 }, vector,
-                                      0, { bytes_, bytes_ }, spatial_, channels_, 0, scales_[0], zeros_[0], 1, 0,
-                                      nullptr);
+                                      0, { bytes_, bytes_ }, channels_, spatial_, scales_[0], zeros_[0], 1.f, 0);
                 } else {
                     reduce_(detail::BufferData(inputs[0]), offset, { input_layout_.RowStride(), bytes_ }, vector, 0,
-                            { bytes_, bytes_ }, spatial_, channels_, 0, nullptr);
+                            { bytes_, bytes_ }, channels_, spatial_);
                 }
             } else {
                 for (int64_t channel = 0; channel < channels_; channel += nb_) {
@@ -280,16 +253,16 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
     bool                         packed_{ false }, perm_inner_{ false };
     int64_t bytes_{ 0 }, batch_{ 0 }, spatial_{ 0 }, workers_{ 1 }, hidden_offset_{ 0 }, gate_offset_{ 0 },
         worker_bytes_{ 0 };
-    MVFunction                    mv_{ nullptr };
-    ReduceFunction                reduce_{ nullptr };
-    QuantizedReduceFunction       quantized_reduce_{ nullptr };
-    detail::Quantize2DFunction    quantize_{ nullptr };
-    detail::BinaryInt8_2DFunction quantized_multiply_{ nullptr };
-    std::array<float, 3>          scales_{ 1, 1, 1 };
-    std::array<int32_t, 3>        zeros_{};
-    detail::Unary2DFunction       unary0_{ nullptr }, unary1_{ nullptr };
-    detail::Binary2DFunction      multiply_{ nullptr };
-    sk::spe_unary_config          config0_{}, config1_{};
+    MVFunction                      mv_{ nullptr };
+    detail::ReduceFunction          reduce_{ nullptr };
+    detail::QuantizedReduceFunction quantized_reduce_{ nullptr };
+    detail::Quantize2DFunction      quantize_{ nullptr };
+    detail::BinaryInt8_2DFunction   quantized_multiply_{ nullptr };
+    std::array<float, 3>            scales_{ 1, 1, 1 };
+    std::array<int32_t, 3>          zeros_{};
+    detail::Unary2DFunction         unary0_{ nullptr }, unary1_{ nullptr };
+    detail::Binary2DFunction        multiply_{ nullptr };
+    sk::spe_unary_config            config0_{}, config1_{};
 };
 }  // namespace
 

@@ -3,9 +3,13 @@
 
 #include "paddle/cinn/hlir/framework/spine_tile_geometry.h"
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "paddle/cinn/common/ir_util.h"
 #include "paddle/cinn/ir/ir_mutator.h"
@@ -21,51 +25,121 @@
 namespace cinn::hlir::framework {
 namespace {
 
+struct NodePairHash {
+    size_t operator()(const std::pair<const ir::IrNode *, const ir::IrNode *> & p) const noexcept {
+        const auto h1 = reinterpret_cast<uintptr_t>(p.first);
+        const auto h2 = reinterpret_cast<uintptr_t>(p.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+bool IsPureTileExprImpl(const ir::Expr & e, std::unordered_map<const ir::IrNode *, bool> & pure_memo) {
+    if (!e.defined()) return true;
+    const auto * ptr = e.get();
+    if (const auto it = pure_memo.find(ptr); it != pure_memo.end()) return it->second;
+    bool pure = false;
+    if (e.type().lanes() == 1 && (e.type().is_int() || e.type().is_bool())) {
+        if (e.As<ir::IntImm>() || e.As<ir::UIntImm>()) {
+            pure = true;
+        } else if (const auto * var = e.As<ir::_Var_>()) {
+            pure = IsPureTileExprImpl(var->lower_bound, pure_memo) && IsPureTileExprImpl(var->upper_bound, pure_memo);
+        } else {
+            switch (e->node_type()) {
+#define PURE_TILE_NODE(Op) case ir::IrNodeTy::Op:
+                PURE_TILE_NODE(Add) PURE_TILE_NODE(Sub) PURE_TILE_NODE(Mul)
+                PURE_TILE_NODE(Div) PURE_TILE_NODE(Mod) PURE_TILE_NODE(Min) PURE_TILE_NODE(Max)
+                PURE_TILE_NODE(EQ) PURE_TILE_NODE(NE) PURE_TILE_NODE(LT) PURE_TILE_NODE(LE)
+                PURE_TILE_NODE(GT) PURE_TILE_NODE(GE) PURE_TILE_NODE(And) PURE_TILE_NODE(Or)
+                PURE_TILE_NODE(Not) PURE_TILE_NODE(Cast) PURE_TILE_NODE(Select)
+#undef PURE_TILE_NODE
+                    pure = true;
+                    for (const auto * child : e->expr_fields()) {
+                        if (!IsPureTileExprImpl(*child, pure_memo)) {
+                            pure = false;
+                            break;
+                        }
+                    }
+                    break;
+                default:
+                    pure = false;
+                    break;
+            }
+        }
+    }
+    pure_memo.emplace(ptr, pure);
+    return pure;
+}
+
+bool SamePureTileExprImpl(const ir::Expr &                                                         a,
+                          const ir::Expr &                                                         b,
+                          std::unordered_map<const ir::IrNode *, bool> &                           pure_memo,
+                          std::unordered_map<std::pair<const ir::IrNode *, const ir::IrNode *>, bool, NodePairHash> & eq_memo) {
+    if (!a.defined() || !b.defined()) return !a.defined() && !b.defined();
+    if (a.get() == b.get()) return IsPureTileExprImpl(a, pure_memo);
+    const auto key = std::make_pair(a.get(), b.get());
+    if (const auto it = eq_memo.find(key); it != eq_memo.end()) return it->second;
+    bool same = false;
+    if (a->node_type() == b->node_type() && a.type() == b.type() && a.type().lanes() == 1 &&
+        (a.type().is_int() || a.type().is_bool())) {
+        if (const auto * left = a.As<ir::IntImm>()) {
+            same = left->value == b.As<ir::IntImm>()->value;
+        } else if (const auto * left = a.As<ir::UIntImm>()) {
+            same = left->value == b.As<ir::UIntImm>()->value;
+        } else if (const auto * left = a.As<ir::_Var_>()) {
+            const auto * right = b.As<ir::_Var_>();
+            same = left->name == right->name && left->tag == right->tag &&
+                   SamePureTileExprImpl(left->lower_bound, right->lower_bound, pure_memo, eq_memo) &&
+                   SamePureTileExprImpl(left->upper_bound, right->upper_bound, pure_memo, eq_memo);
+        } else {
+            switch (a->node_type()) {
+#define PURE_TILE_NODE(Op) case ir::IrNodeTy::Op:
+                PURE_TILE_NODE(Add) PURE_TILE_NODE(Sub) PURE_TILE_NODE(Mul)
+                PURE_TILE_NODE(Div) PURE_TILE_NODE(Mod) PURE_TILE_NODE(Min) PURE_TILE_NODE(Max)
+                PURE_TILE_NODE(EQ) PURE_TILE_NODE(NE) PURE_TILE_NODE(LT) PURE_TILE_NODE(LE)
+                PURE_TILE_NODE(GT) PURE_TILE_NODE(GE) PURE_TILE_NODE(And) PURE_TILE_NODE(Or)
+                PURE_TILE_NODE(Not) PURE_TILE_NODE(Cast) PURE_TILE_NODE(Select)
+#undef PURE_TILE_NODE
+                {
+                    const auto left = a->expr_fields();
+                    const auto right = b->expr_fields();
+                    same = left.size() == right.size();
+                    for (size_t i = 0; same && i < left.size(); ++i) {
+                        if (!SamePureTileExprImpl(*left[i], *right[i], pure_memo, eq_memo)) same = false;
+                    }
+                    break;
+                }
+                default:
+                    same = false;
+                    break;
+            }
+        }
+    }
+    eq_memo.emplace(key, same);
+    return same;
+}
+
 // Exact equality for pure scalar coordinate expressions. Proof metadata is
 // part of variable identity: an ordinal with different bounds or a different
 // tag must remain visible to the binder. Loads, calls and floating arithmetic
 // are deliberately outside the idempotence rules used here.
 bool SamePureTileExpr(const ir::Expr & a, const ir::Expr & b) {
-    if (!a.defined() || !b.defined()) return !a.defined() && !b.defined();
-    if (a->node_type() != b->node_type() || a.type() != b.type() || a.type().lanes() != 1 ||
-        (!a.type().is_int() && !a.type().is_bool())) return false;
-    if (const auto * left = a.As<ir::IntImm>()) return left->value == b.As<ir::IntImm>()->value;
-    if (const auto * left = a.As<ir::UIntImm>()) return left->value == b.As<ir::UIntImm>()->value;
-    if (const auto * left = a.As<ir::_Var_>()) {
-        const auto * right = b.As<ir::_Var_>();
-        return left->name == right->name && left->tag == right->tag &&
-               SamePureTileExpr(left->lower_bound, right->lower_bound) &&
-               SamePureTileExpr(left->upper_bound, right->upper_bound);
-    }
-    switch (a->node_type()) {
-#define PURE_TILE_NODE(Op) case ir::IrNodeTy::Op:
-        PURE_TILE_NODE(Add) PURE_TILE_NODE(Sub) PURE_TILE_NODE(Mul)
-        PURE_TILE_NODE(Div) PURE_TILE_NODE(Mod) PURE_TILE_NODE(Min) PURE_TILE_NODE(Max)
-        PURE_TILE_NODE(EQ) PURE_TILE_NODE(NE) PURE_TILE_NODE(LT) PURE_TILE_NODE(LE)
-        PURE_TILE_NODE(GT) PURE_TILE_NODE(GE) PURE_TILE_NODE(And) PURE_TILE_NODE(Or)
-        PURE_TILE_NODE(Not) PURE_TILE_NODE(Cast) PURE_TILE_NODE(Select)
-#undef PURE_TILE_NODE
-            break;
-        default: return false;
-    }
-    const auto left = a->expr_fields();
-    const auto right = b->expr_fields();
-    if (left.size() != right.size()) return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (!SamePureTileExpr(*left[i], *right[i])) return false;
-    }
-    return true;
+    std::unordered_map<const ir::IrNode *, bool> pure_memo;
+    std::unordered_map<std::pair<const ir::IrNode *, const ir::IrNode *>, bool, NodePairHash> eq_memo;
+    return SamePureTileExprImpl(a, b, pure_memo, eq_memo);
 }
 
 template <typename Op>
-bool AppendUniqueTileTerms(const ir::Expr & expression, std::vector<ir::Expr> * terms) {
+bool AppendUniqueTileTerms(const ir::Expr &                                                         expression,
+                           std::vector<ir::Expr> *                                                  terms,
+                           std::unordered_map<const ir::IrNode *, bool> &                           pure_memo,
+                           std::unordered_map<std::pair<const ir::IrNode *, const ir::IrNode *>, bool, NodePairHash> & eq_memo) {
     if (const auto * node = expression.As<Op>()) {
-        const bool left = AppendUniqueTileTerms<Op>(node->a(), terms);
-        const bool right = AppendUniqueTileTerms<Op>(node->b(), terms);
+        const bool left = AppendUniqueTileTerms<Op>(node->a(), terms, pure_memo, eq_memo);
+        const bool right = AppendUniqueTileTerms<Op>(node->b(), terms, pure_memo, eq_memo);
         return left || right;
     }
     for (const auto & term : *terms) {
-        if (SamePureTileExpr(term, expression)) return true;
+        if (SamePureTileExprImpl(term, expression, pure_memo, eq_memo)) return true;
     }
     terms->push_back(expression);
     return false;
@@ -75,9 +149,11 @@ template <typename Op>
 void FoldIdempotentTileTerms(ir::Expr * expression) {
     // An intervening call/load can invalidate equality of otherwise identical
     // variable reads. Require the complete associative tree to be pure.
-    if (!SamePureTileExpr(*expression, *expression)) return;
+    std::unordered_map<const ir::IrNode *, bool> pure_memo;
+    if (!IsPureTileExprImpl(*expression, pure_memo)) return;
+    std::unordered_map<std::pair<const ir::IrNode *, const ir::IrNode *>, bool, NodePairHash> eq_memo;
     std::vector<ir::Expr> terms;
-    if (!AppendUniqueTileTerms<Op>(*expression, &terms)) return;
+    if (!AppendUniqueTileTerms<Op>(*expression, &terms, pure_memo, eq_memo)) return;
     auto result = terms.front();
     for (size_t i = 1; i < terms.size(); ++i) result = Op::Make(result, terms[i]);
     *expression = std::move(result);
@@ -165,7 +241,19 @@ std::optional<ir::Expr> FoldLiteralBinary(const ir::Expr & lhs, const ir::Expr &
 class TileConstantFolder : public ir::IRMutator<> {
   public:
     using ir::IRMutator<>::Visit;
-    void operator()(ir::Expr * expression) { Visit(expression, expression); }
+    void operator()(ir::Expr * expression) { FoldNode(expression); }
+
+    void FoldNode(ir::Expr * expression) {
+        if (!expression || !expression->defined()) return;
+        const auto * key = expression->get();
+        if (const auto it = visited_.find(key); it != visited_.end()) {
+            *expression = it->second;
+            return;
+        }
+        keep_alive_.push_back(*expression);
+        Visit(expression, expression);
+        visited_.emplace(key, *expression);
+    }
 
 #define FOLD_TILE_BINARY(Op) \
     void Visit(const ir::Op *, ir::Expr * expression) override { FoldBinary<ir::Op>(expression); }
@@ -186,20 +274,20 @@ class TileConstantFolder : public ir::IRMutator<> {
 
     void Visit(const ir::Cast *, ir::Expr * expression) override {
         auto * node = expression->As<ir::Cast>();
-        Visit(&node->v(), &node->v());
+        FoldNode(&node->v());
         optim::SimplifyCast(expression);
     }
 
     void Visit(const ir::Select *, ir::Expr * expression) override {
         auto * node = expression->As<ir::Select>();
-        Visit(&node->condition, &node->condition);
+        FoldNode(&node->condition);
         if (const auto * condition = node->condition.As<ir::UIntImm>()) {
             *expression = condition->value ? node->true_value : node->false_value;
-            Visit(expression, expression);
+            FoldNode(expression);
             return;
         }
-        Visit(&node->true_value, &node->true_value);
-        Visit(&node->false_value, &node->false_value);
+        FoldNode(&node->true_value);
+        FoldNode(&node->false_value);
         // A region-wide empty flag often selects the same full-axis extent
         // from two requests. Keep those axes independent of that flag.
         if (node->true_value.type() == node->false_value.type()) {
@@ -217,18 +305,21 @@ class TileConstantFolder : public ir::IRMutator<> {
     void Visit(const ir::Or *, ir::Expr * expression) override { FoldBoolean<ir::Or>(expression); }
     void Visit(const ir::Not *, ir::Expr * expression) override {
         auto * node = expression->As<ir::Not>();
-        Visit(&node->v(), &node->v());
+        FoldNode(&node->v());
         if (const auto * value = node->v().As<ir::UIntImm>()) {
             *expression = ir::Expr(value->value == 0);
         }
     }
 
   private:
+    std::unordered_map<const ir::IrNode *, ir::Expr> visited_;
+    std::vector<ir::Expr>                            keep_alive_;
+
     template <typename Op>
     void FoldBoolean(ir::Expr * expression) {
         auto * node = expression->As<Op>();
-        Visit(&node->a(), &node->a());
-        Visit(&node->b(), &node->b());
+        FoldNode(&node->a());
+        FoldNode(&node->b());
         constexpr bool absorbing = std::is_same_v<Op, ir::Or>;
         const auto * a = node->a().template As<ir::UIntImm>();
         const auto * b = node->b().template As<ir::UIntImm>();
@@ -244,8 +335,8 @@ class TileConstantFolder : public ir::IRMutator<> {
     template <typename Op>
     void FoldBinary(ir::Expr * expression) {
         auto * node = expression->As<Op>();
-        Visit(&node->a(), &node->a());
-        Visit(&node->b(), &node->b());
+        FoldNode(&node->a());
+        FoldNode(&node->b());
         const auto * a = node->a().template As<ir::IntImm>();
         const auto * b = node->b().template As<ir::IntImm>();
         if constexpr (std::is_same_v<Op, ir::Div> || std::is_same_v<Op, ir::Mod>) {

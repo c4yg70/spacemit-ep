@@ -73,10 +73,16 @@ DLDataType OrtEpcDType(ONNXTensorElementDataType type) {
             return core::dtype::kInt8;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
             return core::dtype::kInt16;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
+            return core::dtype::kUInt16;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
             return core::dtype::kInt32;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
+            return core::dtype::kUInt32;
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
             return core::dtype::kInt64;
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
+            return core::dtype::kUInt64;
         default:
             SPINE_THROW_EX("unsupported session input element type {}", static_cast<int>(type));
     }

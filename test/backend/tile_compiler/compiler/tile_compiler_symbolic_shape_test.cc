@@ -6,6 +6,7 @@
 // InferSymbolicShapeInterface -> RunInferSymbolicShape), and verify the output
 // DimExprs read back from the shared ShapeAnalysisManager.
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -18,14 +19,21 @@
 #include "framework/spine_graph.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/group_merge/simplify_dim_expr_pass.h"
 #include "paddle/cinn/ir/ir.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
+#include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/dialect/control_flow/ir/cf_dialect.h"
+#include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 #include "paddle/pir/include/dialect/shape/transforms/shape_optimization_pass.h"
 #include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/dialect/shape/utils/shape_or_data_expr.h"
@@ -63,7 +71,7 @@ TEST(TileCompilerSymbolicShapeTest, ReconstructedNamesPreserveSymbolIdentity) {
 TEST(TileCompilerSymbolicShapeTest, ConvDynamicHeight) {
     auto graph = BuildSymbolicConvHeight();
     ASSERT_NE(graph, nullptr);
-    auto result = SpineGraphImporter::Import(*graph);
+    auto result = SpineGraphImporter::ImportForAnalysis(*graph);
     ASSERT_NE(result.program, nullptr);
 
     auto * conv_op = FindOp(*result.program, "pd_op.conv2d");
@@ -93,7 +101,7 @@ TEST(TileCompilerSymbolicShapeTest, UnequalSplitPreservesDetectionHeadReshape) {
     for (bool sections_operand : { false, true }) {
         SCOPED_TRACE(sections_operand);
         auto   graph  = BuildYoloV8DetectionSplit(sections_operand);
-        auto   result = SpineGraphImporter::Import(*graph);
+        auto   result = SpineGraphImporter::ImportForAnalysis(*graph);
         auto * split  = FindOp(*result.program, "pd_op.split");
         ASSERT_NE(split, nullptr);
         ::pir::PassManager pm(result.program->module_op().ir_context());
@@ -126,7 +134,7 @@ TEST(TileCompilerSymbolicShapeTest, UnequalSplitPreservesDetectionHeadReshape) {
 TEST(TileCompilerSymbolicShapeTest, BinaryBroadcastSymbolic) {
     auto graph = BuildSymbolicBroadcastBatch();
     ASSERT_NE(graph, nullptr);
-    auto result = SpineGraphImporter::Import(*graph);
+    auto result = SpineGraphImporter::ImportForAnalysis(*graph);
     ASSERT_NE(result.program, nullptr);
 
     auto * add_op = FindOp(*result.program, "pd_op.add");
@@ -152,7 +160,7 @@ TEST(TileCompilerSymbolicShapeTest, WhereBroadcastsConditionSymbolsAndEmptyExten
     builder.AddOutput("out", { kSpineDynamicDim, 2, 0 }, dtype::kFloat32);
     builder.AddNode("where", "Where", { "condition", "x", "y" }, { "out" }).SetSinceVersion(16);
     auto   graph  = builder.Build();
-    auto   result = SpineGraphImporter::Import(*graph);
+    auto   result = SpineGraphImporter::ImportForAnalysis(*graph);
     auto * where  = FindOp(*result.program, "pd_op.where");
     ASSERT_NE(where, nullptr);
 
@@ -225,7 +233,7 @@ TEST(TileCompilerSymbolicShapeTest, OnnxInputDimParamsShareCanonicalSymbolsWitho
     set_dim_params("y", { std::string("batch"), int64_t(1), std::string("?") });
     set_dim_params("z", { std::string("?"), std::string("time") });
 
-    auto result = SpineGraphImporter::Import(*graph, init_data);
+    auto result = SpineGraphImporter::ImportForAnalysis(*graph, init_data);
     ASSERT_NE(result.program, nullptr);
 
     ::pir::PassManager pm(result.program->module_op().ir_context());
@@ -333,7 +341,7 @@ TEST(TileCompilerSymbolicShapeTest, ShapeDerivedReshapePropagatesSymbolicData) {
     add_int64_const(*graph, "perm", { 0, 2, 1, 3 });
     add_int64_const(*graph, "hidden", { 896 });
 
-    auto result = SpineGraphImporter::Import(*graph, init_data);
+    auto result = SpineGraphImporter::ImportForAnalysis(*graph, init_data);
     ASSERT_NE(result.program, nullptr);
 
     ::pir::PassManager pm(result.program->module_op().ir_context());
@@ -430,19 +438,18 @@ TEST(TileCompilerSymbolicShapeTest, DynamicMaskedSelfAttentionFusesAndRejectsCro
         set_f32_dim_params(*graph, "mask",
                            { std::string("batch"), int64_t(1), std::string("mask_q"), std::string("mask_k") });
 
-        ::cinn::tile_compiler::SpineGraphImportOptions opts;
-        opts.preserve_logical_scalar = true;
-        *out                         = SpineGraphImporter::Import(*graph, init_data, opts);
+        *out = SpineGraphImporter::ImportForAnalysis(*graph, init_data);
         ASSERT_NE(out->program, nullptr);
 
         ::pir::PassManager pm(out->program->module_op().ir_context());
         pm.AddPass(::pir::CreateShapeOptimizationPass());
-        auto fuse = ::pir::CreateAttentionFusionPass();
-        fuse->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &out->outputs);
-        fuse->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &out->quantization_context);
+        auto                   fuse = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext fuse_graph{ out->outputs, &out->tensor_data };
+        fuse_graph.Attach(*fuse);
         pm.AddPass(std::move(fuse));
-        auto clean_tr = ::pir::CreateRemoveRedundantTransposePass();
-        clean_tr->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &out->outputs);
+        auto                   clean_tr = ::pir::CreateRemoveRedundantTransposePass();
+        ::pir::PirGraphContext clean_tr_graph{ out->outputs };
+        clean_tr_graph.Attach(*clean_tr);
         pm.AddPass(std::move(clean_tr));
         ASSERT_TRUE(pm.Run(out->program.get()));
     };
@@ -483,11 +490,10 @@ TEST(TileCompilerSymbolicShapeTest, DynamicMaskedSelfAttentionFusesAndRejectsCro
         ::cinn::tile_compiler::SpineGraphImportResult default_res;
         ASSERT_NO_FATAL_FAILURE(run_case(/*cross_attention=*/false, &default_res));
         {
-            ::pir::PassManager pm(default_res.program->module_op().ir_context());
-            auto               prec = ::pir::CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/false);
-            prec->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &default_res.outputs);
-            prec->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                          &default_res.quantization_context);
+            ::pir::PassManager     pm(default_res.program->module_op().ir_context());
+            auto                   prec = ::pir::CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/false);
+            ::pir::PirGraphContext prec_graph{ default_res.outputs, &default_res.tensor_data };
+            prec_graph.Attach(*prec);
             pm.AddPass(std::move(prec));
             ASSERT_TRUE(pm.Run(default_res.program.get()));
         }
@@ -500,11 +506,10 @@ TEST(TileCompilerSymbolicShapeTest, DynamicMaskedSelfAttentionFusesAndRejectsCro
         ::cinn::tile_compiler::SpineGraphImportResult fp16_res;
         ASSERT_NO_FATAL_FAILURE(run_case(/*cross_attention=*/false, &fp16_res));
         {
-            ::pir::PassManager pm(fp16_res.program->module_op().ir_context());
-            auto               prec = ::pir::CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true);
-            prec->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &fp16_res.outputs);
-            prec->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                          &fp16_res.quantization_context);
+            ::pir::PassManager     pm(fp16_res.program->module_op().ir_context());
+            auto                   prec = ::pir::CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true);
+            ::pir::PirGraphContext prec_graph{ fp16_res.outputs, &fp16_res.tensor_data };
+            prec_graph.Attach(*prec);
             pm.AddPass(std::move(prec));
             pm.AddPass(::pir::CreateShapeOptimizationPass());
             ASSERT_TRUE(pm.Run(fp16_res.program.get()));
@@ -544,6 +549,538 @@ TEST(TileCompilerSymbolicShapeTest, DynamicMaskedSelfAttentionFusesAndRejectsCro
         }
         EXPECT_EQ(::pir::ValueDims(attn->result(0)), (std::vector<int64_t>{ 1, 14, 16, 64 }));
         EXPECT_EQ(::pir::ValueDims(fp16_res.outputs[0]), (std::vector<int64_t>{ 1, 14, 16, 64 }));
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, DynamicMaskedRoPESelfAttentionFusesAndAbsorbsKeyScale) {
+    using namespace ::spacemit::core;
+    const auto set_f16_dim_params = [](::spacemit::framework::SpineGraph & graph, const char * name,
+                                       const std::vector<std::variant<int64_t, std::string>> & dims) {
+        auto * tensor = graph.GetSpineTensor(name);
+        ASSERT_NE(tensor, nullptr);
+        ONNX_NAMESPACE::TypeProto type;
+        auto *                    tt = type.mutable_tensor_type();
+        tt->set_elem_type(ONNX_NAMESPACE::TensorProto::FLOAT16);
+        auto * shape = tt->mutable_shape();
+        for (const auto & d : dims) {
+            auto * dim = shape->add_dim();
+            if (std::holds_alternative<int64_t>(d)) {
+                dim->set_dim_value(std::get<int64_t>(d));
+            } else {
+                dim->set_dim_param(std::get<std::string>(d));
+            }
+        }
+        tensor->SetDeclaredType(std::move(type));
+    };
+
+    const auto run_case = [&](bool cross_attention, ::cinn::tile_compiler::SpineGraphImportResult * out) {
+        std::unordered_map<std::string, std::vector<uint8_t>> init_data;
+        SpineGraphTestBuilder builder(cross_attention ? "dyn_rope_cross_attn" : "dyn_rope_self_attn");
+        builder.AddInput("q_in", { kSpineDynamicDim, kSpineDynamicDim, 12, 64 }, dtype::kFloat16);
+        builder.AddInput("k_in", { kSpineDynamicDim, kSpineDynamicDim, 12, 64 }, dtype::kFloat16);
+        builder.AddInput("v_in", { kSpineDynamicDim, kSpineDynamicDim, 12, 64 }, dtype::kFloat16);
+        builder.AddInput("cos_q", { 1, 1, kSpineDynamicDim, 64 }, dtype::kFloat16);
+        builder.AddInput("cos_k", { 1, kSpineDynamicDim, 1, 64 }, dtype::kFloat16);
+        builder.AddInput("mask", { kSpineDynamicDim, 1, kSpineDynamicDim, kSpineDynamicDim }, dtype::kFloat16);
+        builder.AddInitializer("q_scale", { 1, 1, 1, 1 }, dtype::kFloat16);
+        builder.AddInitializer("k_scale", { 1, 1, 1, 1 }, dtype::kFloat16);
+
+        builder.AddTensor("q_t", { kSpineDynamicDim, 12, kSpineDynamicDim, 64 }, dtype::kFloat16);
+        builder.AddTensor("q_rope", { kSpineDynamicDim, 12, kSpineDynamicDim, 64 }, dtype::kFloat16);
+        builder.AddTensor("q_scaled", { kSpineDynamicDim, 12, kSpineDynamicDim, 64 }, dtype::kFloat16);
+        builder.AddTensor("k_rope", { kSpineDynamicDim, kSpineDynamicDim, 12, 64 }, dtype::kFloat16);
+        builder.AddTensor("k_scaled", { kSpineDynamicDim, kSpineDynamicDim, 12, 64 }, dtype::kFloat16);
+        builder.AddTensor("kt", { kSpineDynamicDim, 12, 64, kSpineDynamicDim }, dtype::kFloat16);
+        builder.AddTensor("v", { kSpineDynamicDim, 12, kSpineDynamicDim, 64 }, dtype::kFloat16);
+        builder.AddTensor("qk", { kSpineDynamicDim, 12, kSpineDynamicDim, kSpineDynamicDim }, dtype::kFloat16);
+        builder.AddTensor("masked", { kSpineDynamicDim, 12, kSpineDynamicDim, kSpineDynamicDim }, dtype::kFloat16);
+        builder.AddTensor("prob", { kSpineDynamicDim, 12, kSpineDynamicDim, kSpineDynamicDim }, dtype::kFloat16);
+        builder.AddOutput("out", { kSpineDynamicDim, 12, kSpineDynamicDim, 64 }, dtype::kFloat16);
+
+        builder.AddNode("tq", "Transpose", { "q_in" }, { "q_t" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+        builder.AddNode("q_mul_cos", "Mul", { "q_t", "cos_q" }, { "q_rope" }).SetSinceVersion(14);
+        builder.AddNode("q_mul_s", "Mul", { "q_rope", "q_scale" }, { "q_scaled" }).SetSinceVersion(14);
+        builder.AddNode("k_mul_cos", "Mul", { "k_in", "cos_k" }, { "k_rope" }).SetSinceVersion(14);
+        builder.AddNode("k_mul_s", "Mul", { "k_rope", "k_scale" }, { "k_scaled" }).SetSinceVersion(14);
+        builder.AddNode("tk", "Transpose", { "k_scaled" }, { "kt" }).AddAttribute("perm", SpineDims{ 0, 2, 3, 1 });
+        builder.AddNode("tv", "Transpose", { "v_in" }, { "v" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+        builder.AddNode("qk_mm", "MatMul", { "q_scaled", "kt" }, { "qk" }).SetSinceVersion(13);
+        builder.AddNode("add", "Add", { "qk", "mask" }, { "masked" }).SetSinceVersion(14);
+        auto & sm = builder.AddNode("sm", "Softmax", { "masked" }, { "prob" });
+        sm.AddAttribute("axis", 3);
+        sm.SetSinceVersion(13);
+        builder.AddNode("pv_mm", "MatMul", { "prob", "v" }, { "out" }).SetSinceVersion(13);
+
+        auto graph = builder.Build();
+        for (const char * sname : { "q_scale", "k_scale" }) {
+            auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            proto->set_name(sname);
+            proto->set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT16);
+            for (int i = 0; i < 4; ++i) {
+                proto->add_dims(1);
+            }
+            const _Float16 val  = static_cast<_Float16>(0.25f);
+            uint16_t       bits = 0;
+            std::memcpy(&bits, &val, sizeof(bits));
+            std::string raw(sizeof(bits), '\0');
+            std::memcpy(raw.data(), &bits, sizeof(bits));
+            std::vector<uint8_t> bytes(sizeof(bits));
+            std::memcpy(bytes.data(), &bits, sizeof(bits));
+            init_data.emplace(sname, std::move(bytes));
+            proto->set_raw_data(std::move(raw));
+            graph->AddInitializerData(std::move(proto), true);
+            set_f16_dim_params(*graph, sname, { int64_t(1), int64_t(1), int64_t(1), int64_t(1) });
+        }
+
+        set_f16_dim_params(*graph, "q_in", { std::string("batch"), std::string("seq_q"), int64_t(12), int64_t(64) });
+        const std::string kv_seq = cross_attention ? "seq_kv" : "seq_q";
+        set_f16_dim_params(*graph, "k_in", { std::string("batch"), kv_seq, int64_t(12), int64_t(64) });
+        set_f16_dim_params(*graph, "v_in", { std::string("batch"), kv_seq, int64_t(12), int64_t(64) });
+        set_f16_dim_params(*graph, "cos_q", { int64_t(1), int64_t(1), std::string("rope_seq"), int64_t(64) });
+        set_f16_dim_params(*graph, "cos_k", { int64_t(1), std::string("rope_seq"), int64_t(1), int64_t(64) });
+        set_f16_dim_params(*graph, "mask",
+                           { std::string("mask_b"), int64_t(1), std::string("mask_s"), std::string("mask_s") });
+
+        *out = SpineGraphImporter::ImportForAnalysis(*graph, init_data);
+        ASSERT_NE(out->program, nullptr);
+
+        ::pir::PassManager pm(out->program->module_op().ir_context());
+        pm.AddPass(::pir::CreateShapeOptimizationPass());
+        auto                   fuse = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext fuse_graph{ out->outputs, &out->tensor_data };
+        fuse_graph.Attach(*fuse);
+        pm.AddPass(std::move(fuse));
+        auto                   clean_tr = ::pir::CreateRemoveRedundantTransposePass();
+        ::pir::PirGraphContext clean_tr_graph{ out->outputs };
+        clean_tr_graph.Attach(*clean_tr);
+        pm.AddPass(std::move(clean_tr));
+        ASSERT_TRUE(pm.Run(out->program.get()));
+    };
+
+    // 1. Self-attention with independent RoPE broadcast symbols fuses to FP16
+    //    pd_op.attention, absorbs both q_scale and pre-transpose k_scale, and
+    //    collapses K's transpose to [0,2,1,3].
+    {
+        ::cinn::tile_compiler::SpineGraphImportResult result;
+        ASSERT_NO_FATAL_FAILURE(run_case(/*cross_attention=*/false, &result));
+        auto * attn = FindOp(*result.program, "pd_op.attention");
+        ASSERT_NE(attn, nullptr);
+        EXPECT_EQ(attn->num_operands(), 4u);
+        EXPECT_EQ(attn->attribute<::pir::Int64Attribute>("q_num_heads").data(), 12);
+        EXPECT_FLOAT_EQ(attn->attribute<::pir::FloatAttribute>("q_scale").data(), 0.25f);
+        EXPECT_FLOAT_EQ(attn->attribute<::pir::FloatAttribute>("k_scale").data(), 0.25f);
+        EXPECT_EQ(FindOp(*result.program, "pd_op.matmul"), nullptr);
+        EXPECT_EQ(FindOp(*result.program, "pd_op.softmax"), nullptr);
+        int transpose_count = 0;
+        for (auto & op : *result.program->block()) {
+            if (op.name() == "pd_op.transpose") {
+                ++transpose_count;
+                EXPECT_EQ(::pir::IntArrayAttr(&op, "perm"), (std::vector<int64_t>{ 0, 2, 1, 3 }));
+            }
+        }
+        EXPECT_EQ(transpose_count, 3);
+    }
+
+    // 2. Cross-attention must remain unfused even with RoPE broadcast symbols.
+    {
+        ::cinn::tile_compiler::SpineGraphImportResult result;
+        ASSERT_NO_FATAL_FAILURE(run_case(/*cross_attention=*/true, &result));
+        EXPECT_EQ(FindOp(*result.program, "pd_op.attention"), nullptr);
+        EXPECT_NE(FindOp(*result.program, "pd_op.softmax"), nullptr);
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, DeepShapeDerivedReshapeFoldsViaCommonAncestorAndNormalizesDynamicDims) {
+    using namespace ::spacemit::core;
+    using ::cinn::tile_compiler::SpineGraphImporter;
+
+    SpineGraphTestBuilder builder("deep_shape_reshape");
+    builder.AddInput("x", { kSpineDynamicDim, kSpineDynamicDim, 128 }, dtype::kFloat16);
+    std::string prev = "x";
+    // Build a chain deeper than the old source-axis traversal before
+    // taking Shape(prev) and Reshaping Relu(Relu(prev)).
+    for (int i = 0; i < 32; ++i) {
+        const std::string cur = "h_" + std::to_string(i);
+        builder.AddTensor(cur, { kSpineDynamicDim, kSpineDynamicDim, 128 }, dtype::kFloat16);
+        builder.AddNode("n_" + std::to_string(i), "Relu", { prev }, { cur }).SetSinceVersion(14);
+        prev = cur;
+    }
+    builder.AddTensor("a0", { kSpineDynamicDim, kSpineDynamicDim, 128 }, dtype::kFloat16);
+    builder.AddTensor("a1", { kSpineDynamicDim, kSpineDynamicDim, 128 }, dtype::kFloat16);
+    builder.AddTensor("sh", { 3 }, dtype::kInt64);
+    builder.AddTensor("b_s", {}, dtype::kInt64);
+    builder.AddTensor("b_1d", { 1 }, dtype::kInt64);
+    builder.AddTensor("tgt", { 4 }, dtype::kInt64);
+    builder.AddOutput("y", { kSpineDynamicDim, kSpineDynamicDim, 4, 32 }, dtype::kFloat16);
+
+    builder.AddInitializer("idx0", {}, dtype::kInt64);
+    builder.AddInitializer("ax0", { 1 }, dtype::kInt64);
+    builder.AddInitializer("m1", { 1 }, dtype::kInt64);
+    builder.AddInitializer("c4", { 1 }, dtype::kInt64);
+    builder.AddInitializer("c32", { 1 }, dtype::kInt64);
+
+    builder.AddNode("r0", "Relu", { prev }, { "a0" }).SetSinceVersion(14);
+    builder.AddNode("r1", "Relu", { "a0" }, { "a1" }).SetSinceVersion(14);
+    builder.AddNode("shape", "Shape", { prev }, { "sh" }).SetSinceVersion(19);
+    builder.AddNode("gather", "Gather", { "sh", "idx0" }, { "b_s" }).SetSinceVersion(13);
+    builder.AddNode("unsq", "Unsqueeze", { "b_s", "ax0" }, { "b_1d" }).SetSinceVersion(13);
+    builder.AddNode("concat", "Concat", { "b_1d", "m1", "c4", "c32" }, { "tgt" }).AddAttribute("axis", 0);
+    builder.AddNode("reshape", "Reshape", { "a1", "tgt" }, { "y" }).SetSinceVersion(19);
+
+    auto                                                  graph = builder.Build();
+    std::unordered_map<std::string, std::vector<uint8_t>> init_data;
+    const auto add_i64 = [&](const char * name, const std::vector<int64_t> & dims, int64_t v) {
+        auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        proto->set_name(name);
+        proto->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+        for (auto d : dims) {
+            proto->add_dims(d);
+        }
+        std::string raw(sizeof(v), '\0');
+        std::memcpy(raw.data(), &v, sizeof(v));
+        std::vector<uint8_t> bytes(sizeof(v));
+        std::memcpy(bytes.data(), &v, sizeof(v));
+        init_data.emplace(name, std::move(bytes));
+        proto->set_raw_data(std::move(raw));
+        graph->AddInitializerData(std::move(proto), true);
+    };
+    add_i64("idx0", {}, 0);
+    add_i64("ax0", { 1 }, 0);
+    add_i64("m1", { 1 }, -1);
+    add_i64("c4", { 1 }, 4);
+    add_i64("c32", { 1 }, 32);
+
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, init_data);
+    ASSERT_NE(imported.program, nullptr);
+    // Dynamic dims imported from kSpineDynamicDim must normalize to PIR kDynamic (-1).
+    ASSERT_FALSE(imported.inputs.empty());
+    EXPECT_EQ(::pir::ValueDims(imported.inputs[0]), (std::vector<int64_t>{ -1, -1, 128 }));
+
+    ::pir::PassManager     pm(imported.program->module_op().ir_context());
+    auto                   fold = ::pir::CreateShapeReshapeFoldPass();
+    ::pir::PirGraphContext fold_graph{ imported.outputs, &imported.tensor_data };
+    fold_graph.Attach(*fold);
+    pm.AddPass(std::move(fold));
+    ASSERT_TRUE(pm.Run(imported.program.get()));
+
+    auto * reshape = FindOp(*imported.program, "pd_op.reshape");
+    ASSERT_NE(reshape, nullptr);
+    EXPECT_EQ(reshape->num_operands(), 1u);
+    EXPECT_EQ(::pir::IntArrayAttr(reshape, "shape"), (std::vector<int64_t>{ 0, -1, 4, 32 }));
+    EXPECT_EQ(::pir::ValueDims(reshape->result(0)), (std::vector<int64_t>{ -1, -1, 4, 32 }));
+}
+
+namespace fe = ::cinn::tile_compiler;
+
+void FoldTargets(fe::SpineGraphImportResult & graph) {
+    ::pir::PassManager     manager(graph.program->module_op().ir_context());
+    auto                   pass = ::pir::CreateShapeReshapeFoldPass();
+    ::pir::PirGraphContext pass_graph{ graph.outputs, &graph.tensor_data };
+    pass_graph.Attach(*pass);
+    manager.AddPass(std::move(pass));
+    ASSERT_TRUE(manager.Run(graph.program.get()));
+}
+
+// Direct PIR keeps these proofs independent of the public ONNX candidate set.
+struct ShapeProgram {
+    using Dims                     = std::vector<int64_t>;
+    ::pir::IrContext *         ctx = ::pir::IrContext::Instance();
+    fe::SpineGraphImportResult graph;
+    ::pir::Builder             builder{ ctx };
+
+    ShapeProgram() {
+        ::paddle::dialect::RegisterOperatorDialect();
+        graph.program = std::make_unique<::pir::Program>(ctx);
+        builder.SetInsertionPointToBlockEnd(graph.program->block());
+    }
+
+    ::pir::Value Input(const Dims & dims) {
+        auto x = graph.program->block()->AddArg(::pir::MakeTensorType(ctx, builder.float32_type(), dims));
+        graph.inputs.push_back(x);
+        return x;
+    }
+
+    ::pir::Value Literal(int64_t value, int64_t length = 1) {
+        return ::paddle::dialect::BuildAssignValue(builder, phi::Scalar(value), { length }, ::pir::Int64Type::get(ctx));
+    }
+
+    ::pir::ArrayAttribute Array(const Dims & dims) {
+        std::vector<::pir::Attribute> attrs;
+        for (auto d : dims) {
+            attrs.push_back(builder.int64_attr(d));
+        }
+        return ::pir::ArrayAttribute::get(ctx, attrs);
+    }
+
+    ::pir::Value Emit(const char *                      name,
+                      const std::vector<::pir::Value> & inputs,
+                      const Dims &                      dims,
+                      ::pir::AttributeMap               attrs = {},
+                      ::pir::Type                       dtype = {}) {
+        if (!dtype) {
+            dtype = ::pir::Int64Type::get(ctx);
+        }
+        return builder
+            .Build(inputs, attrs, { ::pir::MakeTensorType(ctx, dtype, dims) }, ctx->GetRegisteredOpInfo(name))
+            ->result(0);
+    }
+
+    ::pir::Operation * Fold(::pir::Value input, ::pir::Value target, bool allow_zero = false) {
+        // A stale, fully concrete declaration is not a proof of a target value.
+        graph.outputs = {
+            Emit("pd_op.reshape", { input, target },
+             { 1 },
+             { { "allowzero", builder.bool_attr(allow_zero) } },
+                 builder.float32_type())
+        };
+        FoldTargets(graph);
+        return graph.outputs.front().defining_op();
+    }
+
+    void Bind() { fe::RunPassesInferShape(graph, fe::ShapePhase::kBound); }
+};
+
+TEST(TileCompilerSymbolicShapeTest, EmptyBroadcastPreservesScalarReshapeInBothOrders) {
+    for (bool reverse : { false, true }) {
+        ShapeProgram p;
+        auto         x     = p.Input({});
+        auto         shape = p.Emit("pd_op.shape64", { x }, { 0 });
+        auto         unit  = p.Literal(1);
+        if (reverse) {
+            std::swap(shape, unit);
+        }
+        auto   sum     = p.Emit("pd_op.add", { shape, unit }, { 0 });
+        auto * reshape = p.Fold(x, sum);
+        ASSERT_EQ(reshape->num_operands(), 1u);
+        ASSERT_TRUE(reshape->HasAttribute("shape"));
+        EXPECT_TRUE(::pir::IntArrayAttr(reshape, "shape").empty());
+        p.Bind();
+        EXPECT_TRUE(::pir::ValueDims(p.graph.outputs[0]).empty());
+        EXPECT_EQ(::pir::ValueDims(sum), (ShapeProgram::Dims{ 0 }));
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, NegativeGatherIndexRequiresAnExistingAxis) {
+    for (int64_t index : { -1, -3 }) {
+        ShapeProgram p;
+        auto         shape  = p.Emit("pd_op.shape64", { p.Input({ 2, 3 }) }, { 2 });
+        auto         target = p.Emit("pd_op.gather",
+                                     {
+                                 shape, p.Literal(index)
+        },
+                                     { 1 }, { { "axis", p.builder.int64_attr(-1) } });
+        auto *       op     = p.Fold(p.Input({ 3 }), target);
+        if (index == -1) {
+            ASSERT_EQ(op->num_operands(), 1u);
+            EXPECT_EQ(::pir::IntArrayAttr(op, "shape"), (ShapeProgram::Dims{ 3 }));
+            p.Bind();
+            EXPECT_EQ(::pir::ValueDims(op->result(0)), (ShapeProgram::Dims{ 3 }));
+        } else {
+            EXPECT_EQ(op->num_operands(), 2u);
+            EXPECT_THROW(p.Bind(), std::invalid_argument);
+        }
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, LiteralZeroAndInferredExtentAreIncompatible) {
+    for (bool literal : { false, true }) {
+        ShapeProgram p;
+        auto         target = p.Emit("pd_op.concat",
+                                     {
+                                 p.Literal(0), p.Literal(-1)
+        },
+                                     { 2 }, { { "axis", p.builder.int64_attr(0) } });
+        auto *       op     = p.Fold(p.Input({ 2, 3 }), target, literal);
+        if (literal) {
+            EXPECT_EQ(op->num_operands(), 2u);
+            EXPECT_THROW(p.Bind(), std::invalid_argument);
+        } else {
+            EXPECT_EQ(::pir::IntArrayAttr(op, "shape"), (ShapeProgram::Dims{ 0, -1 }));
+            p.Bind();
+            EXPECT_EQ(::pir::ValueDims(op->result(0)), (ShapeProgram::Dims{ 2, 3 }));
+        }
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, AnalysisBudgetDoesNotTruncateIntermediateOrRelaxFinalRank) {
+    for (int64_t n : { 16, 17, 64, 65 }) {
+        SCOPED_TRACE(n);
+        ShapeProgram p;
+        auto         last = p.Emit("pd_op.slice",
+                                   {
+                               p.Literal(1, n)
+        },
+                                   { 1 },
+                                   { { "axes", p.Array({ 0 }) },
+                                     { "starts", p.Array({ n - 1 }) },
+                                     { "ends", p.Array({ n }) },
+                                     { "strides", p.Array({ 1 }) } });
+        auto *       op   = p.Fold(p.Input({ 1 }), last);
+        if (n <= 64) {
+            EXPECT_EQ(op->num_operands(), 1u);
+            EXPECT_EQ(::pir::IntArrayAttr(op, "shape"), (ShapeProgram::Dims{ 1 }));
+            p.Bind();
+        } else {
+            EXPECT_EQ(op->num_operands(), 2u);
+            EXPECT_THROW(p.Bind(), std::invalid_argument);
+        }
+    }
+    ShapeProgram p;
+    auto *       excessive = p.Fold(p.Input({ 1 }), p.Literal(1, ::common::DDim::kMaxRank + 1));
+    EXPECT_EQ(excessive->num_operands(), 2u);
+    EXPECT_THROW(p.Bind(), std::invalid_argument);
+}
+
+TEST(TileCompilerSymbolicShapeTest, InvalidArithmeticCannotAuthorizeABoundReshape) {
+    struct Case {
+        const char * op;
+        int64_t      lhs, rhs;
+    };
+
+    for (const auto & test : {
+             Case{ "pd_op.add",      INT64_MAX, 1  },
+             Case{ "pd_op.subtract", INT64_MIN, 1  },
+             Case{ "pd_op.multiply", INT64_MAX, 2  },
+             Case{ "pd_op.divide",   INT64_MIN, -1 },
+             Case{ "pd_op.divide",   1,         0  }
+    }) {
+        SCOPED_TRACE(test.op);
+        ShapeProgram p;
+        auto         target  = p.Emit(test.op, { p.Literal(test.lhs), p.Literal(test.rhs) }, { 1 });
+        auto *       reshape = p.Fold(p.Input({ 1 }), target);
+        EXPECT_EQ(reshape->num_operands(), 2u);
+        fe::RunPassesInferShape(p.graph, fe::ShapePhase::kPrepare);
+        EXPECT_EQ(::pir::ValueDims(reshape->result(0)), (ShapeProgram::Dims{ -1 }));
+        EXPECT_THROW(p.Bind(), std::invalid_argument);
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, NarrowingCastMustPreserveEveryTrackedInteger) {
+    for (int64_t value : { int64_t{ 1 }, INT64_C(4294967297) }) {
+        ShapeProgram p;
+        const auto   dtype     = ::paddle::dialect::DataTypeAttribute::get(p.ctx, phi::DataType::INT32);
+        auto         converted = p.Emit("pd_op.cast",
+                                        {
+                                    p.Literal(value)
+        },
+                                        { 1 }, { { "dtype", dtype } }, p.builder.int32_type());
+        auto *       reshape   = p.Fold(p.Input({ 1 }), converted);
+        if (value == 1) {
+            EXPECT_EQ(::pir::IntArrayAttr(reshape, "shape"), (ShapeProgram::Dims{ 1 }));
+            p.Bind();
+        } else {
+            EXPECT_EQ(reshape->num_operands(), 2u);
+            EXPECT_THROW(p.Bind(), std::invalid_argument);
+        }
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, NestedReshapeMustProveTheZeroBranch) {
+    using namespace ::spacemit::core;
+    for (bool shared : { false, true }) {
+        SpineGraphTestBuilder builder("nested_dynamic_zero");
+        builder.AddInput("x", { -1, 0 }, dtype::kFloat32);
+        builder.AddInput("other", { -1, 0 }, dtype::kFloat32);
+        builder.AddTensor("target", { 2 }, dtype::kInt64);
+        builder.AddTensor("inner", { -1, 0 }, dtype::kFloat32);
+        builder.AddTensor("outer_shape", { 2 }, dtype::kInt64);
+        builder.AddOutput("y", { -1, 0 }, dtype::kFloat32);
+        builder.AddNode("shape", "Shape", { "other" }, { "target" });
+        builder.AddNode("inner", "Reshape", { "x", "target" }, { "inner" });
+        builder.AddNode("outer_shape", "Shape", { "inner" }, { "outer_shape" });
+        builder.AddNode("outer", "Reshape", { "other", "outer_shape" }, { "y" });
+        auto source = builder.Build();
+        for (const auto * name : { "x", "other" }) {
+            ONNX_NAMESPACE::TypeProto type;
+            type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto::FLOAT);
+            auto * dims = type.mutable_tensor_type()->mutable_shape();
+            dims->add_dim()->set_dim_param(shared ? "N" : name);
+            dims->add_dim()->set_dim_value(0);
+            source->GetSpineTensor(name)->SetDeclaredType(std::move(type));
+        }
+        auto graph = SpineGraphImporter::Import(*source);
+        FoldTargets(graph);
+        auto * outer = graph.outputs.front().defining_op();
+        EXPECT_EQ(outer->num_operands(), shared ? 1u : 2u);
+        if (shared) {
+            EXPECT_EQ(::pir::IntArrayAttr(outer, "shape"), (SpineDims{ 0, 0 }));
+        }
+        for (int64_t n : { 3, 0, 3 }) {
+            const int64_t x = shared ? n : 3;
+            for (size_t i = 0; i < 2; ++i) {
+                auto v = graph.inputs[i];
+                v.set_type(::pir::MakeTensorType(outer->ir_context(), ::pir::ValueDtype(v), { i == 0 ? x : n, 0 }));
+            }
+            fe::RunPassesInferShape(graph, fe::ShapePhase::kBound);
+            EXPECT_EQ(::pir::ValueDims(outer->result(0)), (SpineDims{ x, 0 }));
+        }
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, NestedYieldCommitsEveryTypeAndIntegerValue) {
+    ShapeProgram p;
+    p.ctx->GetOrRegisterDialect<::pir::ControlFlowDialect>();
+    const auto i64   = ::pir::Int64Type::get(p.ctx);
+    const auto stale = ::pir::MakeTensorType(p.ctx, i64, { 7 });
+    auto       init  = p.builder.Build<::paddle::dialect::ModuleInitOp>(std::vector<::pir::Type>{ stale, stale });
+    p.builder.SetInsertionPointToBlockEnd(init.body());
+    auto constant = ::paddle::dialect::BuildAssignValue(p.builder, phi::Scalar(int64_t{ 1 }), { 2, 3 }, i64);
+    auto shape    = p.Emit("pd_op.shape64", { constant }, { 7 });
+    auto scalar   = ::paddle::dialect::BuildAssignValue(p.builder, phi::Scalar(int64_t{ 7 }), {}, i64);
+    p.builder.Build<::pir::YieldOp>(std::vector<::pir::Value>{ shape, scalar });
+    p.builder.SetInsertionPointToBlockEnd(p.graph.program->block());
+    auto result = p.Emit("pd_op.reshape", { p.Input({ 6 }), init.result(0) }, { 6 }, {}, p.builder.float32_type());
+    const auto & analysis = ::pir::ShapeAnalysisManager::Instance().Get(p.graph.program.get());
+    EXPECT_EQ(analysis.TryGetShapeOrDataForValue(result), nullptr);
+    EXPECT_EQ(analysis.TryGetShapeOrDataForValue({}), nullptr);
+    p.Bind();
+    EXPECT_EQ(::pir::ValueDims(result), (ShapeProgram::Dims{ 2, 3 }));
+    EXPECT_EQ(::pir::ValueDims(init.result(0)), (ShapeProgram::Dims{ 2 }));
+    EXPECT_TRUE(::pir::ValueDims(init.result(1)).empty());
+    const auto * literal = analysis.TryGetShapeOrDataForValue(init.result(1));
+    ASSERT_TRUE(literal && literal->data());
+    EXPECT_EQ(literal->data()->at(0).Get<int64_t>(), 7);
+}
+
+TEST(TileCompilerSymbolicShapeTest, ConvRebindsSamePaddingFromOriginalPolicy) {
+    for (bool lower : { false, true }) {
+        ShapeProgram        p;
+        auto                x      = p.Input({ 1, -1, 2 });
+        auto                weight = p.Input({ 3, 2, 3 });
+        auto                packed = p.Input({ 1, 1, 8, 8 });
+        ::pir::AttributeMap attrs{
+            { "strides",           p.Array({ 2 })                                          },
+            { "dilations",         p.Array({ 1 })                                          },
+            { "data_format",       p.builder.str_attr("NWC")                               },
+            { "paddings",          p.Array({ 0, 0 })                                       },
+            { "padding_algorithm", p.builder.str_attr(lower ? "SAME_LOWER" : "SAME_UPPER") }
+        };
+        auto semantic = p.Emit("pd_op.conv1d", { x, weight }, { 1, 19, 3 }, attrs, p.builder.float32_type());
+        attrs["logical_weight_shape"] = p.Array({ 3, 2, 3 });
+        attrs["kernel_size"]          = p.Array({ 3 });
+        attrs["output_channels"]      = p.builder.int64_attr(3);
+        attrs["group"]                = p.builder.int64_attr(1);
+        auto algorithm =
+            p.Emit("pd_op.conv1d_im2col_mmt4d", { x, packed }, { 1, 19, 3 }, attrs, p.builder.float32_type());
+        ASSERT_TRUE(algorithm.defining_op()->dyn_cast<::paddle::dialect::InferMetaInterface>());
+        fe::RunPassesInferShape(p.graph, fe::ShapePhase::kPrepare);
+        EXPECT_EQ(::pir::ValueDims(semantic), (ShapeProgram::Dims{ 1, -1, 3 }));
+        for (int64_t n : { 4, 5, 4 }) {
+            x.set_type(::pir::MakeTensorType(p.ctx, p.builder.float32_type(), { 1, n, 2 }));
+            p.Bind();
+            const ShapeProgram::Dims pads = n == 5 ? ShapeProgram::Dims{ 1, 1 } :
+                                            lower  ? ShapeProgram::Dims{ 1, 0 } :
+                                                     ShapeProgram::Dims{ 0, 1 };
+            EXPECT_EQ(::pir::IntArrayAttr(semantic.defining_op(), "pads"), pads);
+            for (auto value : { semantic, algorithm }) {
+                EXPECT_EQ(::pir::IntArrayAttr(value.defining_op(), "paddings"), pads);
+                EXPECT_EQ(::pir::ValueDims(value), (ShapeProgram::Dims{ 1, (n + 1) / 2, 3 }));
+            }
+        }
+        // A true disagreement between two live inferences is different from
+        // a stale declaration. Do not silently choose a channel count.
+        algorithm.defining_op()->set_attribute("output_channels", p.builder.int64_attr(4));
+        EXPECT_THROW(p.Bind(), std::invalid_argument);
     }
 }
 

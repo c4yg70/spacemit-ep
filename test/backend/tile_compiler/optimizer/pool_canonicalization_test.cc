@@ -35,11 +35,9 @@ TEST(OptimizerPoolImport, ClassifiesSourceSemanticsBeforeOptimizingDynamicShapes
             pool.AddAttribute("strides", std::vector<int>(rank, 2));
             pool.AddAttribute("pads", std::vector<int>(2 * rank, 1));
         }
-        const auto                                   graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto   imported           = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}, options);
-        auto * op                 = imported.outputs.at(0).defining_op();
+        const auto graph    = builder.Build();
+        auto       imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
+        auto *     op       = imported.outputs.at(0).defining_op();
         ASSERT_NE(op, nullptr);
         // Rank and ONNX kind are known even when all spatial extents are not.
         // Scheduling and immutable pad preparation still belong to Stage2.
@@ -87,10 +85,8 @@ TEST(OptimizerPoolImport, NormalizesSymmetricLocalPadsBeforeShapeInference) {
         auto & node = source.AddNode("pool", "AveragePool", { "x" }, { "y" });
         node.AddAttribute("kernel_shape", std::vector<int>(rank, 3));
         node.AddAttribute("pads", std::vector<int>(rank * 2, 1));
-        auto                                         graph = source.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto         imported     = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}, options);
+        auto         graph    = source.Build();
+        auto         imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
         pir::Builder builder(imported.program->module_op().ir_context());
         builder.SetInsertionPointToBlockEnd(imported.program->block());
         const auto      input = imported.inputs.front();

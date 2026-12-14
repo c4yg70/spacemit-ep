@@ -1,13 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
-// Stage-5 pass 1/3: specialize generic pd_op.conv2d / pd_op.matmul into the
-// mmt4d algorithm-family ops (conv2d_im2col_mmt4d / matmul_mmt4d_constant)
-// plus their weight-pack producers. Matrix blocking comes from
-// TargetCapabilities; an explicit Default consumer option also admits FP32
-// single-output pointwise reduction and native ND ConvTranspose workspace.
-// TileCompiler retains its 2D transpose schedule and TCM admission. Materialized attributes remain the single
-// source of truth for each consumer's selected blocking contract.
+// Specialize semantic Conv and MatMul operations and prepare packed weights.
+// Hardware blocking comes from TargetCapabilities. The policy below determines
+// which algorithms and preparation contracts may be used.
 
 #pragma once
 
@@ -18,8 +14,24 @@
 
 namespace cinn::dialect::ir {
 
+struct OpSpecializationPolicy {
+    // The 2D tile schedule needs concrete geometry to size per-core scratch.
+    enum class ConvTransposePlan { kStatic2dTcm, kRuntimeNd };
+    ConvTransposePlan conv_transpose{ConvTransposePlan::kStatic2dTcm};
+    bool real_conv_transpose_output{false};
+    bool dynamic_zero_point{false};
+    bool fp32_conv_reduction{false};
+
+    struct Matmul {
+        bool promote_vectors{false};
+        bool prepacked_transpose_a{false};
+        bool require_fixed_positive_rhs{false};
+        bool require_quantized_initializer{false};
+    } matmul;
+};
+
 std::unique_ptr<::pir::Pass> CreateOpSpecializationPass(const common::Target & target,
-                                                        bool                   disable_float16_epilogue      = false,
-                                                        bool                   default_consumer = false);
+                                                        bool disable_float16_epilogue = false,
+                                                        OpSpecializationPolicy policy = {});
 
 }  // namespace cinn::dialect::ir

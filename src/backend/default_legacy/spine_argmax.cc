@@ -65,15 +65,9 @@ void SpineArgMaxMinOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgrap
                 output_dims.push_back(input_shape[i]);
             }
         }
-        if (output_dims.empty()) {
-            output_dims.push_back(1);
-        }
     }
 
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(core::dtype::kInt64, output_dims), nullptr);
-    if (keepdims_ == 0 && rank == 1) {
-        subgraph_executor.GetMemory(GetNode()->Output(0))->SetScalar(true);
-    }
 }
 
 void SpineArgMaxMinOperator::KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) {

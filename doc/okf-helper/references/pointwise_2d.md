@@ -11,6 +11,13 @@
 
 ## API
 
+Default constructs read-only and writable byte views at the invocation boundary
+in `src/backend/default/impl/spine_pointwise_view.h`. The binary broadcast schedule
+reports element offsets and pitches. Convert each once with its own width.
+Physical row schedules already carry bytes. A staged chunk starts at offset zero
+in scratch, while the original tensor keeps its byte offset. Input and output
+widths can differ for Cast.
+
 `U` and `B` below stand for `spekernel::spe_unary_op` and
 `spekernel::spe_binary_op`. They are compile-time operation enums. No new
 `vector_scalar` template argument or operation config is added to binary.
@@ -72,9 +79,38 @@ void spe_requantize_2d(void* in, int64_t in_offset, int64_t in_stride,
                        int64_t rows, int64_t cols,
                        float in_scale, int32_t in_zp,
                        float out_scale, int32_t out_zp);
+
+template <typename T>
+void spe_clip_2d(void* in, int64_t in_offset, int64_t in_stride,
+                 void* out, int64_t out_offset, int64_t out_stride,
+                 int64_t rows, int64_t cols, T min_val, T max_val);
+
+template <spe_logical_op op>
+void spe_logical_unary_2d(void* in, int64_t in_offset, int64_t in_stride,
+                          void* out, int64_t out_offset, int64_t out_stride,
+                          int64_t rows, int64_t cols);
+
+template <spe_logical_op op>
+void spe_logical_binary_2d(void* lhs, int64_t lhs_offset, int64_t lhs_stride,
+                           void* rhs, int64_t rhs_offset, int64_t rhs_stride,
+                           void* out, int64_t out_offset, int64_t out_stride,
+                           int64_t lhs_rows, int64_t lhs_cols,
+                           int64_t rhs_rows, int64_t rhs_cols);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_unary_2d(void* in, int64_t in_offset, int64_t in_stride,
+                          void* out, int64_t out_offset, int64_t out_stride,
+                          int64_t rows, int64_t cols);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_binary_2d(void* lhs, int64_t lhs_offset, int64_t lhs_stride,
+                           void* rhs, int64_t rhs_offset, int64_t rhs_stride,
+                           void* out, int64_t out_offset, int64_t out_stride,
+                           int64_t lhs_rows, int64_t lhs_cols,
+                           int64_t rhs_rows, int64_t rhs_cols);
 ```
 
-The argument counts are respectively 9, 13, 13, 19, 8, 10, 10 and 12.
+The argument counts are respectively 9, 13, 13, 19, 8, 10, 10, 12, 10, 8, 13, 8 and 13.
 Requantize is a distinct conversion, not a renamed memcpy function pointer:
 legacy `spe_memcpy2d_quantize<T>` places its shape after the encodings and uses
 an element-based offset/pitch. Its 12-argument ABI is incompatible with this one.
@@ -129,29 +165,37 @@ selects a public 1D function with an incompatible ABI.
 
 | Family | Scalar instances | RVV instances |
 |---|---|---|
-| unary | Exact operation/type pairs listed below | f32/f16 same-type 22 operations; f16 to f32 Exp |
+| unary | Exact operation/type pairs listed below, plus same-type `Abs` across all 11 numeric types (`f16/f32/f64`, `i8/u8/i16/u16/i32/u32/i64/u64`) | f32/f16 same-type 21 operations; f16 to f32 Exp; same-type `Abs` across all 11 numeric types |
+| clip | All 11 numeric types (`spe_clip_2d<T>`) with typed `(min_val, max_val)` arguments (ordered `min(max(x, min_val), max_val)`) | Same 11 numeric types |
+| logical | `spe_logical_unary_2d<Not>` and `spe_logical_binary_2d<And|Or|Xor>` (canonicalizes nonzero input bytes to `0`/`1`, full 2D broadcast) | Same (`Not`, `And`, `Or`, `Xor`) |
+| bitwise | `spe_bitwise_unary_2d<T, Not>` and `spe_bitwise_binary_2d<T, And|Or|Xor>` across all 8 integer types (`i8..u64`), full 2D broadcast | Same across all 8 integer types |
 | binary | f32 to f32/f16, f16 to f16/f32, i32 to i32, i64 to i64: ADD/SUB/MUL/DIV/MUL_ADD/POW; same f32/f16 PReLU | Same f32/f16: seven operations; f32 to f16 MUL |
 | unary quantize | i8/u8 same-type Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, GeluTanh, GeluErf, Abs, Erf; i8 to f32 Exp | Same set except Abs/Erf |
 | binary quantize | i8 ADD/MUL/PReLU; u8 ADD/MUL, same-type | Same sets, all legal broadcast directions |
-| cast | i8 to i32, u8 to f32/f16/i32/i64, i32 to f32/f16/u8/i64/bool, i64 to f32/f16/u8/i32/bool, f32 to f16/i32/i64, f16 to f32/i32/i64 | Same except i64 to f16 falls back to ext scalar |
+| cast | Full 12×12 scalar dtype matrix (`bool`, `i8/u8/i16/u16/i32/u32/i64/u64`, `f16/f32/f64`); all `X -> bool` test nonzero before narrowing (float `±0.0` false, nonzero/NaN true) | Full 12×12 scalar dtype matrix (RVV vectorized where supported, scalar loop fallback for remaining pairs) |
 | quantize | f32 to i8/u8/i16/i32; f16 to i8/u8, always f32 scale | Same |
 | dequantize | i8/u8/i16/i32 to f32; i8/u8 to f16 with f32 scale | Same except u8 to f16 falls back to ext scalar |
 | requantize | i8 to i8; u8 to u8 | Same |
 
 Selectors are `SelectSpeUnary2DNs`, `SelectSpeBinary2DNs`, `SelectSpeCast2DNs`,
+`SelectSpeClip2DNs`, `SelectSpeLogicalUnary2DNs`, `SelectSpeLogicalBinary2DNs`,
+`SelectSpeBitwiseUnary2DNs`, `SelectSpeBitwiseBinary2DNs`,
 `SelectSpeUnary2DQuantizeNs`, `SelectSpeBinary2DQuantizeNs`, `SelectSpeQuantize2DNs`,
 `SelectSpeDequantize2DNs` and `SelectSpeRequantize2DNs`. They receive the architecture
-value, all independent data dtypes, then the unary/binary operation if present.
+value, all independent data dtypes, then the operation enum if present.
+See [extension reductions](nn.md#extension-reductions) for the separate two-type
+reduction signatures and NC/CN geometry.
 
 Scalar unary operation sets:
 
-- `float -> float`: Relu, LeakyRelu, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, Celu, Selu, GeluTanh, GeluErf, Exp, Sqrt, Reciprocal, RSqrt, Abs, Neg, Log, Erf, Softplus, Softsign, Sin, Cos, Tan, Sinh, Cosh, Tanh, Floor, Ceil.
+- `float -> float`: Relu, LeakyRelu, Sigmoid, HardSigmoid, Swish, HardSwish, Elu, Celu, Selu, GeluTanh, GeluErf, Exp, Sqrt, Reciprocal, RSqrt, Abs, Neg, Log, Erf, Softplus, Softsign, Sin, Cos, Tan, Sinh, Cosh, Tanh, Floor, Ceil.
 - `_spe_fp16_ -> float`: Exp.
-- `_spe_fp16_ -> _spe_fp16_`: Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid, Swish, HardSwish, Elu, Celu, Selu, GeluTanh, GeluErf, Exp, Sqrt, Reciprocal, RSqrt, Abs, Neg, Log, Erf, Softplus, Softsign, Sin, Cos, Tan, Sinh, Cosh, Floor, Ceil.
+- `_spe_fp16_ -> _spe_fp16_`: Relu, LeakyRelu, Tanh, Sigmoid, HardSigmoid, Swish, HardSwish, Elu, Celu, Selu, GeluTanh, GeluErf, Exp, Sqrt, Reciprocal, RSqrt, Abs, Neg, Log, Erf, Softplus, Softsign, Sin, Cos, Tan, Sinh, Cosh, Floor, Ceil.
 
-The RVV same-type unary set is Relu, LeakyRelu, Tanh, Sigmoid, Clip, HardSigmoid,
+The RVV same-type unary set is Relu, LeakyRelu, Tanh, Sigmoid, HardSigmoid,
 Swish, HardSwish, Elu, Selu, GeluTanh, GeluErf, Exp, Sqrt, Reciprocal, RSqrt, Abs,
-Neg, Log, Sin, Cos and Erf. RVV namespaces do not guarantee every inner operation
+Neg, Log, Sin, Cos and Erf. Non-quantized Clip across all 11 numeric types (including
+FP16 and FP32) uses `spe_clip_2d<T>` directly rather than `spe_unary_2d`. RVV namespaces do not guarantee every inner operation
 is vectorized: f16 POW and most cast pairs retain scalar loops. Mixed f32/f32 to
 f16 MUL has an ext scalar double-intermediate vv fallback, while vs/sv use the
 existing vector path. Quantized PReLU data-scalar/slope-vector uses ext scalar
@@ -163,11 +207,13 @@ every u8 value exactly. With the default round-to-nearest-even mode, the i32
 conversion rounds to the nearest representable value and produces signed
 infinity when the rounded magnitude overflows binary16.
 
-`spe_cast_2d<int32_t, bool>` and `spe_cast_2d<int64_t, bool>` write one byte per
-element. Zero writes `0` and every nonzero input writes `1`. The RVV path compares
-the full-width integer before materializing the byte result and handles each row's
-tail with the current vector length. The independent byte pitches and Cast overlap
-rules also apply to these instances.
+`spe_cast_2d<int32_t, bool>`, `spe_cast_2d<int64_t, bool>`, `spe_cast_2d<float, bool>`
+and `spe_cast_2d<_spe_fp16_, bool>` write one byte per element. Zero (including
+floating `-0.0`) writes `0`, and every nonzero value (including NaN) writes `1`.
+The RVV paths compare the full-width integer or floating value against zero (`vmfne`
+for float/f16 so NaN also evaluates to `1`) before materializing the byte result and
+handle each row's tail with the current vector length. The independent byte pitches
+and Cast overlap rules also apply to these instances.
 
 ## Reference semantics and numerical compatibility
 

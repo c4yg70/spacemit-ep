@@ -833,6 +833,66 @@ ir::stmt::BlockRef LowerGather(const OpTileInvocation & invocation, const TileLo
     return ir::stmt::BlockRef({ir::stmt::IfThenElse(active, body)});
 }
 
+ir::stmt::BlockRef LowerGatherElements(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
+    (void) ctx;
+    ::paddle::dialect::ValidateGatherElementsOperation(*invocation.op);
+    VerifyOpTileInvocation(invocation);
+    const auto &  input   = *RequireTensorOperand(invocation, 0).tensor;
+    const auto &  indices = *RequireTensorOperand(invocation, 1).tensor;
+    const auto &  output  = RequireOutput(invocation, 0);
+    const auto &  out     = output.storage;
+    const int64_t rank    = static_cast<int64_t>(out.logical_domain.axes.size());
+    PADDLE_ENFORCE_EQ(rank > 0 && static_cast<int64_t>(input.logical_domain.axes.size()) == rank &&
+                          static_cast<int64_t>(indices.logical_domain.axes.size()) == rank,
+                      true, ::common::errors::InvalidArgument("GatherElements requires matching positive ranks"));
+    const int64_t axis         = ::paddle::dialect::GatherAxis(invocation.op->attributes(), rank);
+    const auto &  data_access  = RequireOperandAccess(RequireTensorOperand(invocation, 0), 0);
+    const auto &  index_access = RequireOperandAccess(RequireTensorOperand(invocation, 1), 1);
+    VerifyOperandAccess(invocation, 0, 0);
+    VerifyOperandAccess(invocation, 1, 1);
+    PADDLE_ENFORCE_EQ(data_access.input_axes[axis].kind, framework::AxisAccessKind::kFull,
+                      ::common::errors::InvalidArgument("GatherElements requires its complete selected source axis"));
+    const auto region = framework::IntersectRegions(output.iteration_region, out.logical_domain);
+
+    std::vector<ir::Var>  ordinals;
+    std::vector<ir::Expr> point;
+    for (int64_t d = 0; d < rank; ++d) {
+        if (d + 1 == rank) {
+            point.push_back(region.axes[d].begin);
+        } else {
+            ordinals.emplace_back("gather_elem_o" + std::to_string(d));
+            point.push_back(MakeOutputAxisBlock(region.axes[d], ir::Expr(ordinals.back()), 1).logical_begin);
+        }
+    }
+    const std::vector<ir::Expr> zero(static_cast<size_t>(rank), E(0));
+    const auto                  data_point   = framework::MapInputPoint(data_access, point, zero, zero);
+    const auto                  index_point  = framework::MapInputPoint(index_access, point, zero, zero);
+    const auto                  data_offset  = input.ElemOffset(data_point);
+    const auto                  index_offset = indices.ElemOffset(index_point);
+    const auto                  out_offset   = out.ElemOffset(point);
+    const ir::Expr              data_step    = axis == rank - 1 ? E(0) : input.strides_elements[rank - 1];
+    const ir::Expr              index_step   = indices.strides_elements[rank - 1];
+    const ir::Expr              output_step  = out.strides_elements[rank - 1];
+    const auto                  call         = MakeSpeCall(
+        "spe_gather",
+        { ir::Add::Make(ir::Expr(input.tensor), data_offset),
+          ir::Add::Make(ir::Expr(indices.tensor), index_offset),
+          ir::Add::Make(ir::Expr(out.tensor), out_offset), input.logical_domain.axes[axis].size,
+          input.strides_elements[axis], data_step, index_step, output_step, region.axes.back().size },
+        { ir::Expr(out.tensor), out_offset },
+        { { "spe.name_space", "spekernel_ext" },
+          { "spe.dtype", SpeDtypeName(input.tensor->type()) },
+          { "spe.element_bytes", input.tensor->type().bytes() },
+          { "spe.index_dtype", SpeDtypeName(indices.tensor->type()) } });
+    auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });
+    for (int64_t d = rank - 1; d-- > 0;) {
+        body = ir::stmt::BlockRef(
+            { ir::stmt::For(ordinals[d], E(0), region.axes[d].size, ir::ForType::Serial, ir::DeviceAPI::Host, body) });
+    }
+    const auto active = Fold(ir::Not::Make(framework::RegionIsEmpty(region)));
+    return ir::stmt::BlockRef({ ir::stmt::IfThenElse(active, body) });
+}
+
 ir::stmt::BlockRef LowerConv2dTransposePackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     (void)ctx;
     const auto pack = invocation.op->dyn_cast<::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp>();

@@ -11,7 +11,7 @@ dispatch 和布局。Default 通过 `SPACEMIT_EP_IMPL_BACKEND=default` 选择。
 | --- | --- | --- |
 | 1. 定义 | 用代表性 ONNX 节点或最小子图确定语义和支持范围。找一个相近实现，沿能力表、导入、PIR、Item 追到实际内核。 | 写清支持的 domain、版本、dtype、shape、布局和常量条件。为新增行为选出一个可区分对错的参考用例。 |
 | 2. 实现 | 优先复用已有 PIR、Item 和 kernel。需要新的 Pass 时，落实保留输出、拒绝条件和专化后的消费者。 | 首次编译可以准备所需的常量和 dispatch。每次运行用当前 I/O，支持的形状变化可以 redispatch。 |
-| 3. 注册 | 接通 ONNX 准入、导入、IR、Item 工厂和内核。沿成功路径检查必需的准备 op、可选分支和物化路径。 | 支持条件在每个阶段都成立。按实际支持更新算子支持表、PIR 定义和受影响的设计文档。 |
+| 3. 注册 | 接通 ONNX 准入、导入、IR、dispatch 工厂和内核。沿成功路径检查必需的准备 op、可选分支和物化路径。 | 支持条件在每个阶段都成立。按实际支持更新算子支持表、PIR 定义和受影响的设计文档。 |
 | 4. 验证 | 跑相关 GTest 和最小 ONNX 用例。按影响范围验证共享前端、TileCompiler 或目标板 kernel。 | 记录构建版本、命令、用例、后端、线程和结果。需要时确认实际分区和 dispatch。 |
 
 仓库的算子工作流将单文件小改、常规算子开发和涉及多算子、新布局或内核 ABI 的变更分级。
@@ -97,8 +97,9 @@ python3 src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
 
 生成器使用 PyYAML。示例 `Sub` 对应 `pd_op.subtract`，两个数据输入排在前面，
 带编码的 schema 保留各自的 scale/zero point 槽位。浮点路径只有两个有效数据输入。
-`source_name`、`source_domain`、`source_opset` 用于定位来源。Item 根据实际的
-`pd_op.*` 和 schema 选实现。
+`OperatorItem::OpType()` 始终返回完整的 `pd_op.*` 名称。诊断和 profile 通过
+`pir::SourceOf(op)` 获取源节点的名称、domain 和版本。没有来源时分别使用 PIR 名称、空域和 0。
+来源通过 PIR 结果的 property 传播，不参与语义匹配和工厂选择。
 [PIR 算子定义](pir_op_def.md) ·
 [通用 schema](../src/paddle/fluid_meta/pir/dialect/operator/ir/ops.yaml) ·
 [生成器](../src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py) ·
@@ -125,9 +126,15 @@ python3 src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
 
 ### Item、dispatch 与 kernel 的职责
 
-Default 从编译完成的 PIR 创建 `OperatorItem`。Item 按固定槽位读取 IR 属性和张量规格，
-校验所需输入并调用 `Create*Dispatch`。dispatch 持有已选择的 kernel、标量配置和调度几何。
-kernel 按自身 ABI 计算给定的区间或 tile。推荐沿同族代码落地这三层职责。
+结构改写完成后，执行器调用 `OperatorManager::CreateOperator(const pir::Operation &)`，
+按 PIR 名称查找 `OperatorSpec`。每个 `OperatorItem` 持有一份注册规格，借用所在 Program 中的 op。
+Program 和源图需要覆盖 Item 的整个生命周期。创建 Item 后可以更新绑定和张量元数据，
+不能再做会替换所借用 op 的结构改写。
+
+Item 读取 PIR 属性、描述各个输入输出槽位、检查布局与常量存储。首次初始化时调用
+`spec.create`，工厂按当前类型和编码选择 dispatch。`DispatchInputs` 借用的规格数组和
+选项只在这次调用期间有效。后续 `KernelReDispatch` 复用已选 dispatch，更新调度几何。
+kernel 按自身 ABI 计算给定的区间或 tile。
 [OperatorItem](../src/backend/default/operator_item.h) ·
 [ComputeDispatch](../src/backend/default/impl/operator_dispatch.h)
 
@@ -139,13 +146,13 @@ kernel 按自身 ABI 计算给定的区间或 tile。推荐沿同族代码落地
 | `KernelReDispatch` | 用具体 shape、每个张量的布局、worker 数及 scratch 容量，更新运行内存、工作区和任务划分。校验初始化时确定的内核合同依然成立。 |
 | `Predict` / `Run` | 执行器绑定本次数据并发起 SpeRT 运行。dispatch 按传入的 worker ID 执行计划内的区间，读取当前描述符中的数据地址。 |
 
-`OperatorItem` 支持 `kPirOperation` 和 `kSpineNode` 两种 IR handle。端到端 Default 算子测试
-构造 ONNX 语义的 SpineGraph。直接测试 Item 时传入符合相同 `pd_op.*` schema 的节点。
-可选输入用 `HasInput` 判断，保持原有槽位和常量标记。单结果使用单输出重载，多结果实现
-接收输出规格数组的 `CreateDispatch` 和 `ReDispatch`。例如 `DynamicQuantizeLinear`
-同时产出量化值、scale 和 zero point，所有结果都要绑定并验证。
+端到端测试从 ONNX 语义的 SpineGraph 导入。直接测试调度时，先声明 `PirItems`，
+再用 `Wire` 从测试持有的 `DLTensor` 和 PIR 属性创建 Item。夹具拥有 Program，
+同一个描述符连接生产者和消费者，测试可单独控制 pitch、地址、工作区和 worker。
+可选空槽传入 `nullptr`，常量索引保留原始槽号，使用 `HasInput` 判断槽位是否存在。
 [执行器实现](../src/backend/default/spine_default_graph_executor.cc) ·
-[多输出 Item 示例](../src/backend/default/spine_dynamic_quantize_linear.cc)
+[PIR 测试夹具](../test/backend/default/operator/pir_item_fixture.h) ·
+[工厂选择用例](../test/backend/default/runtime/operator_manager_test.cc)
 
 ### 张量描述符、布局和别名
 
@@ -225,9 +232,10 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
 2. 在 dispatch 初始化时选择可用实现，redispatch 更新广播、tile、线程及工作区等数据。
    优先复用现有 scalar/RVV/IME 组合和合法 fallback。若缺少完整实现，在准入层收窄支持，
    或按扩展内核流程补齐实际需要的组合。
-3. Item 和工厂按算子族组织在 `src/backend/default/spine_*.cc`，例如 Binary、ConvND、
-   PoolND 和量化。计算实现放在 `impl/`。沿用 `Create*Dispatch` 和同族已有的 dispatch 类型命名。
-   `Name()` 用已有的小写下划线风格描述执行路线，如 `binary` 或 `binary_int8`，便于验证。
+3. 一般工厂直接在 `operator_manager.cc` 中复用适配函数。需要按编码或类型选择不同实现、
+   校验字面量等额外逻辑时，在同族 `spine_*.cc` 中定义具名工厂。调度和计算实现放在
+   `impl/`。沿用 `Create*Dispatch` 和同族已有的 dispatch 类型命名。`Name()` 用已有的
+   小写下划线风格描述执行路线，如 `binary` 或 `binary_int8`，便于验证。
 4. 在能力检查、创建或 redispatch 阶段校验固定属性、槽位、dtype 及范围。
    运行时校验本次绑定或实际 launch 的错误。复用 `SPINE_EXPECT` 和
    `SPINE_THROW_INVALID_ARGUMENT` 等约定，保留错误类别，用格式化参数传递节点名和实际值。
@@ -237,10 +245,10 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
 [扩展内核开发流程](../.agents/skills/kernel-ext-dev/SKILL.md) ·
 [异常接口](../src/core/spine_exception.h)
 
-浮点 `Sub` 的实现可以沿 `pd_op.subtract` → `CreateBinaryItem` → `CreateBinaryDispatch`
+浮点 `Sub` 的实现可以沿 `pd_op.subtract` → `SelectBinaryDispatch` → `CreateBinaryDispatch`
 → `SpineBinaryDispatch` 阅读。dispatch 选择 `SUB` 的 2D kernel。广播调度保留两个输入的逻辑轴
 与相对位置，并在同一合法矩形内合并计算。带量化编码的图经过前端规则后走相应的 INT8 路径。
-[Binary Item](../src/backend/default/spine_binary.cc) ·
+[Binary 工厂](../src/backend/default/spine_binary.cc) ·
 [Binary dispatch](../src/backend/default/impl/spine_compute_binary_impl.cc) ·
 [广播调度](../src/backend/default/impl/spine_binary_broadcast_schedule.h)
 
@@ -251,11 +259,25 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
 | ONNX 共享准入 | `SpineOpManager` 的 key 与源 domain/op type 匹配。 |
 | Default 准入与导入 | `CheckAndLegalizeDefaultGraph` 允许的源合同都可导入，其结果在 PIR 中可推导并消费。 |
 | PIR 方言 | 通用 op 通过生成列表登记，手写 op 在 `RegisterOperatorDialect` 登记。 |
-| Default Item | 在对应 `spine_*.cc` 定义 `Create*Item`，在 `operator_def.h` 声明，在 `OperatorManager` 以真实 `pd_op.*` 名称关联工厂。包括可能生成的准备和物化 op。 |
+| Default 注册 | 在 `OperatorManager` 的注册表中以完整 `pd_op.*` 名称登记 `OperatorSpec`，覆盖准备和物化 op。跨文件使用的具名选择工厂在 `operator_def.h` 声明。 |
 | Dispatch | 在 `impl/operator_dispatch.h` 集中声明 `Create*Dispatch`，实现在同族 `impl/*.cc`。 |
 | 编译与链接 | `spine_operator_impl` 收集 Default 的 `*.cc` 和 `impl/*.cc`。能力校验由独立 target 编译。扩展 kernel 的注册与架构构建条件也要匹配。测试源文件在测试 CMake 显式添加。 |
 
-[Item 工厂](../src/backend/default/operator_def.h) ·
+按工厂契约选择注册方式。
+
+- `SingleOutput<CreateGatherDispatch>` 等适配函数要求一个结果且第 0 个输入存在，
+  再调用接收单个输出规格或不需要参数的工厂。归一化的单输出工厂用 `Normalization`，
+  让对应 dispatch 校验输入槽位。
+- `MultipleOutputs<CreateSplitDispatch>` 将完整的输出规格数组交给工厂。
+  `DynamicQuantizeLinear` 的量化值、scale 和 zero point 也走这条路径。
+- `pd_op.assign_value` 用专用工厂从 PIR 解码字面量，校验零输入、元素数量和宽度。
+  `pd_op.clip` 优先识别编码槽位，再区分整数及 FP64 Clip 和普通浮点路径。
+- 要求通道在末轴的空间算子显式指定 `LayoutRule::kChannelsLast`，例如
+  `{ &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }`。其余使用默认布局规则。
+  `Register` 拒绝缺少 `pd_op.` 前缀、空后缀和空工厂，重复注册返回 `false` 并保留原有规格。
+
+[注册规格](../src/backend/default/operator_manager.h) ·
+[具名工厂](../src/backend/default/operator_def.h) ·
 [Default 注册表](../src/backend/default/operator_manager.cc) ·
 [Default 构建](../src/backend/default/CMakeLists.txt) ·
 [测试构建](../test/backend/default/CMakeLists.txt)

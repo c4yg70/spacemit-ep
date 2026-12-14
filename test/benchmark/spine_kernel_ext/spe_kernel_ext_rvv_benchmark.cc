@@ -702,8 +702,95 @@ template <typename T, int64_t kElements, bool kSwish> void SpeUnaryUpstream(benc
         });
 }
 
-template <typename T, bool baseline, bool quantized> void SpeReduceNc(benchmark::State & state) {
-    constexpr int64_t n = 196, c = 129;
+// The same matrix is used for both layouts and both reductions. All shapes
+// fit the K1 arena even at four bytes per element. The third argument
+// distinguishes a tight row from a pitched view without changing useful work.
+template <typename I, typename O, typename Fn> void BenchmarkReduction(benchmark::State & state, bool nc, Fn kernel) {
+    const int64_t n         = state.range(0);
+    const int64_t c         = state.range(1);
+    const int64_t pitch     = (nc ? c : n) + state.range(2);
+    const int64_t elements  = (nc ? n : c) * pitch;
+    const int64_t in_bytes  = sizeof(I);
+    const int64_t out_bytes = sizeof(O);
+    RunBenchmark(
+        state, n * c * in_bytes + c * out_bytes, 0.,
+        [=](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            auto * input  = arena.Allocate<I>(elements);
+            auto * output = arena.Allocate<O>(c);
+            if (!arena.valid()) {
+                return;
+            }
+            for (int64_t i = 0; i < elements; ++i) {
+                input[i] = static_cast<I>(i % 127 - 63);
+            }
+            const std::array<int64_t, 2> src{ pitch * in_bytes, in_bytes };
+            const std::array<int64_t, 2> dst{ out_bytes, out_bytes };
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
+                    if constexpr (std::is_same_v<I, int8_t>) {
+                        kernel(input, 0, src, output, 0, dst, c, n, .125f, -7, .25f, 3);
+                    } else {
+                        kernel(input, 0, src, output, 0, dst, c, n);
+                    }
+                }
+            });
+        },
+        kComparisonInnerCount);
+}
+
+template <typename I, typename O, typename Fn> void RegisterReduction(const char * name, bool nc, Fn kernel) {
+    benchmark::RegisterBenchmark(
+        name, [nc, kernel](benchmark::State & state) { BenchmarkReduction<I, O>(state, nc, kernel); })
+        ->ArgNames({ "n", "c", "pad" })
+        ->Args({ 1, 129, 0 })
+        ->Args({ 3, 7, 0 })
+        ->Args({ 5, 257, 0 })
+        ->Args({ 49, 24, 0 })
+        ->Args({ 196, 129, 0 })
+        ->Args({ 257, 31, 3 })
+        ->Args({ 784, 32, 0 })
+        ->Args({ 1025, 29, 0 })
+        ->Args({ 3136, 8, 0 })
+        ->Args({ 4096, 1, 0 })
+        ->UseManualTime();
+}
+
+template <typename I, typename O> void RegisterReductionPair(const std::string & types) {
+    using namespace mlir::speir::spekernel_ext::rvv;
+    using mlir::speir::spekernel::spe_reduce_op;
+    const std::string prefix = "rvv/reduction/" + types;
+    if constexpr (std::is_same_v<I, int8_t>) {
+        RegisterReduction<I, O>((prefix + "/avg/nc").c_str(), true,
+                                spe_reduce_quantize_nc<I, O, spe_reduce_op::ReduceMean>);
+        RegisterReduction<I, O>((prefix + "/avg/cn").c_str(), false,
+                                spe_reduce_quantize_cn<I, O, spe_reduce_op::ReduceMean>);
+        if constexpr (std::is_same_v<O, int8_t>) {
+            RegisterReduction<I, O>((prefix + "/sum/nc").c_str(), true,
+                                    spe_reduce_quantize_nc<I, O, spe_reduce_op::ReduceSum>);
+            RegisterReduction<I, O>((prefix + "/sum/cn").c_str(), false,
+                                    spe_reduce_quantize_cn<I, O, spe_reduce_op::ReduceSum>);
+        }
+    } else {
+        RegisterReduction<I, O>((prefix + "/avg/nc").c_str(), true, spe_reduce_nc<I, O, spe_reduce_op::ReduceMean>);
+        RegisterReduction<I, O>((prefix + "/avg/cn").c_str(), false, spe_reduce_cn<I, O, spe_reduce_op::ReduceMean>);
+        RegisterReduction<I, O>((prefix + "/sum/nc").c_str(), true, spe_reduce_nc<I, O, spe_reduce_op::ReduceSum>);
+        RegisterReduction<I, O>((prefix + "/sum/cn").c_str(), false, spe_reduce_cn<I, O, spe_reduce_op::ReduceSum>);
+    }
+}
+
+const bool kRegisteredReductions = [] {
+    RegisterReductionPair<_spe_fp16_, _spe_fp16_>("f16");
+    RegisterReductionPair<float, float>("f32");
+    RegisterReductionPair<int8_t, int8_t>("i8");
+    RegisterReductionPair<int8_t, _spe_fp16_>("i8_f16");
+    RegisterReductionPair<int8_t, float>("i8_f32");
+    return true;
+}();
+
+enum class NcReduction { Max, Mean, QuantizedMean };
+
+template <typename T, bool baseline, NcReduction op, int64_t n = 196, int64_t c = 129>
+void SpeReduceNc(benchmark::State & state) {
     RunBenchmark(
         state, (n + 1) * c * sizeof(T), 0.0,
         [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
@@ -717,23 +804,27 @@ template <typename T, bool baseline, bool quantized> void SpeReduceNc(benchmark:
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    if constexpr (quantized) {
-                        auto kernel = baseline ? mlir::speir::spekernel_ext::scalar::spe_reduce_avg_quantize_nc<
-                                                     int8_t, T,
-                                                     (std::is_same_v<T, int8_t> ? EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                                  EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)> :
-                                                 mlir::speir::spekernel_ext::rvv::spe_reduce_avg_quantize_nc<
-                                                     int8_t, T,
-                                                     (std::is_same_v<T, int8_t> ? EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                                  EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)>;
-                        kernel(input, 0, { c, 1 }, output, 0, { sizeof(T), sizeof(T) }, n, c, 0, 0.125f, -17, 0.25f, 3,
-                               nullptr);
+                    using mlir::speir::spekernel::spe_reduce_op;
+                    if constexpr (op == NcReduction::QuantizedMean) {
+                        auto kernel =
+                            baseline ?
+                                mlir::speir::spekernel_ext::scalar::spe_reduce_quantize_nc<int8_t, T,
+                                                                                           spe_reduce_op::ReduceMean> :
+                                mlir::speir::spekernel_ext::rvv::spe_reduce_quantize_nc<int8_t, T,
+                                                                                        spe_reduce_op::ReduceMean>;
+                        kernel(input, 0, { c, 1 }, output, 0, { sizeof(T), sizeof(T) }, c, n, 0.125f, -17, 0.25f, 3);
+                    } else if constexpr (op == NcReduction::Mean) {
+                        auto kernel =
+                            baseline ?
+                                mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean> :
+                                mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>;
+                        kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, c, n);
                     } else {
                         auto kernel =
-                            baseline ? mlir::speir::spekernel_ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE> :
-                                       mlir::speir::spekernel_ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
-                        kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, n, c, 0,
-                               nullptr);
+                            baseline ?
+                                mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax> :
+                                mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>;
+                        kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, c, n);
                     }
                 }
             });
@@ -969,12 +1060,16 @@ BENCHMARK_TEMPLATE(SpeQuantizedDepthwise, 3, 3, 1, 1, 2, 2, false, false)
     ->Name("rvv/spe_dw_quantize/i8/k3s1d2/edge_false")
     ->UseManualTime();
 
-BENCHMARK_TEMPLATE(SpeReduceNc, float, true, false)->Name("scalar/spe_reduce_max_nc/f32/n196_c129")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, true, false)
+BENCHMARK_TEMPLATE(SpeReduceNc, float, true, NcReduction::Max)
+    ->Name("scalar/spe_reduce_max_nc/f32/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, true, NcReduction::Max)
     ->Name("scalar/spe_reduce_max_nc/f16/n196_c129")
     ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, true, false)->Name("scalar/spe_reduce_max_nc/i8/n196_c129")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, true, true)
+BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, true, NcReduction::Max)
+    ->Name("scalar/spe_reduce_max_nc/i8/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, true, NcReduction::QuantizedMean)
     ->Name("scalar/spe_reduce_avg_quantize_nc/i8/n196_c129")
     ->UseManualTime();
 BENCHMARK_TEMPLATE(SpePoolAvgQuantize, true, true, EPILOGUE_TYPE_NONE)
@@ -1028,10 +1123,22 @@ BENCHMARK_TEMPLATE(SpeIm2colCommon, int8_t, 3, 3, 1, 1, 1, 1, true, 2)
 BENCHMARK_TEMPLATE(SpeIm2colCommon, int8_t, 3, 3, 1, 1, 1, 1, true, 32)
     ->Name("scalar/spe_im2col_common_3x3s1_split4/i8")
     ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, float, false, false)->Name("rvv/spe_reduce_max_nc/f32/n196_c129")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, false, false)->Name("rvv/spe_reduce_max_nc/f16/n196_c129")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, false, false)->Name("rvv/spe_reduce_max_nc/i8/n196_c129")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, false, true)
+BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, false, NcReduction::Mean, 784, 144)
+    ->Name("rvv/spe_reduce_avg_nc/f16/n784_c144")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, false, NcReduction::Mean)
+    ->Name("rvv/spe_reduce_avg_nc/f16/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, float, false, NcReduction::Max)
+    ->Name("rvv/spe_reduce_max_nc/f32/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, _spe_fp16_, false, NcReduction::Max)
+    ->Name("rvv/spe_reduce_max_nc/f16/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, false, NcReduction::Max)
+    ->Name("rvv/spe_reduce_max_nc/i8/n196_c129")
+    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeReduceNc, int8_t, false, NcReduction::QuantizedMean)
     ->Name("rvv/spe_reduce_avg_quantize_nc/i8/n196_c129")
     ->UseManualTime();
 BENCHMARK_TEMPLATE(SpePoolAvgQuantize, false, true, EPILOGUE_TYPE_NONE)

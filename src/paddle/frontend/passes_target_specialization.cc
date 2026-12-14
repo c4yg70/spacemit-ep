@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/frontend/passes_target_specialization.h"
 #include <fstream>
 #include <unordered_set>
@@ -98,6 +99,29 @@ void VerifyStage2Block(::pir::Block *                    block,
 
 }  // namespace
 
+TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_epilogue) {
+    TargetSpecializationOptions options;
+    options.disable_float16_epilogue = disable_float16_epilogue;
+    options.enable_inplace_conv_add = true;
+    auto & policy = options.algorithms;
+    policy.conv_transpose = dialect::ir::OpSpecializationPolicy::ConvTransposePlan::kRuntimeNd;
+    policy.real_conv_transpose_output = true;
+    policy.dynamic_zero_point = true;
+    policy.fp32_conv_reduction = true;
+    policy.matmul.promote_vectors = true;
+    policy.matmul.prepacked_transpose_a = true;
+    policy.matmul.require_fixed_positive_rhs = true;
+    policy.matmul.require_quantized_initializer = true;
+    return options;
+}
+
+TargetSpecializationOptions TileSpecializationOptions(bool disable_float16_epilogue, const std::string & dump_ir_prefix) {
+    TargetSpecializationOptions options;
+    options.disable_float16_epilogue = disable_float16_epilogue;
+    options.dump_ir_prefix = dump_ir_prefix;
+    return options;
+}
+
 void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const common::Target & target,
                                    const TargetSpecializationOptions & options) {
     ::pir::Program *            program = imported.program.get();
@@ -121,50 +145,18 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
     ::pir::IrContext::Instance()->GetOrRegisterDialect<::pir::ControlFlowDialect>();
     {
         ::pir::PassManager pm(::pir::IrContext::Instance());
-        auto rows = dialect::ir::CreateMatmulRowsPass(target);
-        rows->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        rows->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                     &imported.quantization_context);
-        pm.AddPass(std::move(rows));
-        auto specialize = dialect::ir::CreateOpSpecializationPass(target, options.disable_float16_epilogue, options.default_consumer);
-        specialize->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        specialize->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                            &imported.quantization_context);
-        pm.AddPass(std::move(specialize));
-        auto epilogue = dialect::ir::CreateEpilogueFusionPass();
-        epilogue->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        epilogue->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                         &imported.quantization_context);
-        pm.AddPass(std::move(epilogue));
-        if (options.enable_inplace_conv_add) {
-            auto residual = dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr,
-                                                             &imported.initializers);
-            residual->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                              &imported.quantization_context);
-            pm.AddPass(std::move(residual));
-        }
-        auto dead = ::pir::CreateGraphDeadCodeEliminationPass();
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
-        pm.AddPass(std::move(dead));
-        // Graph inputs/initializers/outputs are referenced from OUTSIDE the IR
-        // (binding tables later in this function), so the CSE must never erase
-        // an op defining one of them.
-        auto cse = ::pir::CreateCommonSubexpressionEliminationPass();
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
-        pm.AddPass(std::move(cse));
-        auto weight_copy = dialect::ir::CreateWeightCopyPass(imported.initializers);
-        weight_copy->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        pm.AddPass(std::move(weight_copy));
-        auto hoist = dialect::ir::CreatePrepackHoistPass(imported.initializers);
-        hoist->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        pm.AddPass(std::move(hoist));
+        ::pir::PirGraphContext graph{outputs, &imported.tensor_data, &imported.inputs};
+        pm.AddPass(graph.Bind(dialect::ir::CreateMatmulRowsPass(target)));
+        pm.AddPass(graph.Bind(dialect::ir::CreateOpSpecializationPass(
+            target, options.disable_float16_epilogue, options.algorithms)));
+        pm.AddPass(graph.Bind(dialect::ir::CreateEpilogueFusionPass()));
+        if (options.enable_inplace_conv_add)
+            pm.AddPass(graph.Bind(dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue)));
+        pm.AddPass(graph.Bind(::pir::CreateGraphDeadCodeEliminationPass()));
+        pm.AddPass(graph.Bind(::pir::CreateCommonSubexpressionEliminationPass()));
+        const auto & initializers = imported.tensor_data.Initializers();
+        pm.AddPass(graph.Bind(dialect::ir::CreateWeightCopyPass(initializers)));
+        pm.AddPass(graph.Bind(dialect::ir::CreatePrepackHoistPass(initializers)));
         PADDLE_ENFORCE_EQ(pm.Run(program), true,
                           ::common::errors::Fatal("spine stage-2 pass pipeline failed"));
     }

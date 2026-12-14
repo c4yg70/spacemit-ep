@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/yolo_decode_transpose_elimination_pass.h"
 
 #include <algorithm>
@@ -251,7 +252,7 @@ YoloDecodeTransposeEliminationPass::YoloDecodeTransposeEliminationPass() :
 
 void YoloDecodeTransposeEliminationPass::Run(::pir::Operation * op) {
     auto &        block   = op->dyn_cast<::pir::ModuleOp>().block();
-    auto *        outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    auto *        outputs = ::pir::GraphOutputs(*this);
     std::vector<::pir::Operation *> candidates;
     for (auto & candidate : block) {
         candidates.push_back(&candidate);

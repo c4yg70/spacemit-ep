@@ -32,7 +32,7 @@ void SpineCastOperator::Compile(SpineDefaultLegacyGraphExecutor & subgraph_execu
 
 void SpineCastOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_executor) {
     auto input_memory = subgraph_executor.GetMemory(GetNode()->Input(0));
-    auto dst_dims     = input_memory->tensor_info.shape;
+    auto dst_dims     = input_memory->IsScalar() ? SpineDims{} : input_memory->tensor_info.shape;
 
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(dst_type_, dst_dims), nullptr);
 }

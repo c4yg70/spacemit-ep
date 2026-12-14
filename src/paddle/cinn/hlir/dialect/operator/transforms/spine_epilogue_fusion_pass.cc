@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_epilogue_fusion_pass.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
@@ -8,14 +9,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <optional>
 
-#include "paddle/common/ddim.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/ir_context.h"
 #include "paddle/pir/include/core/operation.h"
@@ -28,242 +28,136 @@ namespace cinn::dialect::ir {
 namespace {
 
 using ::paddle::dialect::ClipOp;
-using ::paddle::dialect::Conv2dDirectOp;
-using ::paddle::dialect::Conv2dDwOp;
-using ::paddle::dialect::Conv2dIm2colMmt4dOp;
-using ::paddle::dialect::MatmulMmt4dConstantOp;
 using ::paddle::dialect::ReluOp;
 using ::paddle::dialect::SpineEpilogue;
+using ::pir::static_tensor::Private;
+using ::common::pointwise_quantization::ClipBounds;
 
-// Static int64 dims of a single-result op (for rebuilding it with a new epilogue).
-std::vector<int64_t> ResultShape(::pir::Operation * op) {
-    const auto t = op->result(0).type().dyn_cast<::paddle::dialect::DenseTensorType>();
-    return ::common::vectorize<int64_t>(t.dims());
-}
+// Both producer families share the min/max ABI. A residual Add has separate
+// pre/post-Add domains, and the constant MatMul only admits a trailing ReLU.
+struct EpilogueSlots {
+    static constexpr uint32_t kMinimum = 3;
+    static constexpr uint32_t kMaximum = 4;
+    bool relu;
+    bool clip;
+
+    static std::optional<EpilogueSlots> Lookup(::pir::Operation * op) {
+        using namespace ::paddle::dialect;
+        if (!op || op->num_results() != 1 || op->num_operands() <= kMaximum) return std::nullopt;
+        if (op->isa<Conv2dDirectOp>() || op->isa<Conv2dIm2colMmt4dOp>()) return EpilogueSlots{true, true};
+        if (op->isa<MatmulMmt4dConstantOp>()) return EpilogueSlots{true, false};
+        if (op->isa<Conv1dIm2colMmt4dOp>() || op->isa<Conv3dIm2colMmt4dOp>() ||
+            op->isa<Conv2dExpandIm2colMmt4dOp>() || op->isa<Conv1dDirectOp>() || op->isa<Conv2dDwOp>())
+            return EpilogueSlots{false, true};
+        return std::nullopt;
+    }
+};
 
 // The epilogue consumes a one-element FP32 buffer prepared by module_init.
 ::pir::Value MaterializeScalar(::pir::Builder & builder, float value) {
     return ::paddle::dialect::BuildAssignValue(builder, value, { 1 }, ::pir::Float32Type::get(builder.ir_context()));
 }
 
-// Fuse a trailing relu into a spine compute epilogue. relu == clip(min=0, max=+inf),
-// so the fold materializes a 0 scalar into the op's `min` slot and ORs the
-// MinMaxClip bit. The producer is REBUILT (operands are fixed at construction,
-// so filling a previously-null slot needs a fresh op); its uses move to the new
-// result and the relu is erased.
-class FoldReluIntoSpineEpiloguePattern : public ::pir::OpRewritePattern<ReluOp> {
-  public:
-    FoldReluIntoSpineEpiloguePattern(::pir::IrContext * context, std::vector<::pir::Value> * outputs) :
-        ::pir::OpRewritePattern<ReluOp>(context),
-        outputs_(outputs) {}
+bool IsInt8(::pir::Operation * op) {
+    const auto precision = op->attribute("precision").dyn_cast<::pir::StrAttribute>();
+    return precision && precision.AsString() == "int8";
+}
 
-  private:
-    std::vector<::pir::Value> * outputs_;
-
-  public:
-    bool MatchAndRewrite(ReluOp relu, ::pir::PatternRewriter & rewriter) const override {
-        const ::pir::Value input = relu->operand_source(0);
-        ::pir::Operation * producer = input.defining_op();
-        if (producer == nullptr || producer->result(0).use_count() != 1) {
-            return false;
-        }
-
-        // A graph output is an independent observer of the unactivated value.
-        if (outputs_ && std::find(outputs_->begin(), outputs_->end(), input) != outputs_->end()) {
-            return false;
-        }
-
-        // These patterns consume real-domain float bounds. An int8 producer
-        // has already rounded and added its output zero-point; folding a
-        // trailing activation through that boundary changes the operation.
-        const auto precision = producer->attribute("precision").dyn_cast<::pir::StrAttribute>();
-        if (precision && precision.AsString() == "int8") {
-            return false;
-        }
-
-        rewriter.set_insertion_point(producer);
-        if (producer->isa<Conv2dDirectOp>()) {
-            auto old = producer->dyn_cast<Conv2dDirectOp>();
-            if (old.result(0).use_count() != 1 || old.operand_source(3)) return false;
-            ::pir::Value zero = MaterializeScalar(rewriter, 0.0);
-            auto         n    = rewriter.Build<Conv2dDirectOp>(
-                old.operand_source(0), old.operand_source(1), old.operand_source(2), zero, old.operand_source(4),
-                old.operand_source(5), ResultShape(producer), old.mb(), old.nb(), old.kb(),
-                old.epilogue() | SpineEpilogue::kRelu, old.data_format(), old.strides(), old.paddings(),
-                old.dilations(), old.kernel_size(), old.group(), old.scale(), old.col_sum(), old.out_zp(),
-                old.precision());
-            n.operation()->set_attribute(
-                "output_channels",
-                ::pir::Int64Attribute::get(::pir::IrContext::Instance(), old.output_channels()));
-            for (const char * attr : { "logical_weight_shape", "padding_algorithm" }) {
-                if (producer->HasAttribute(attr)) n->set_attribute(attr, producer->attribute(attr));
-            }
-            rewriter.ReplaceOp(producer, { n.result(0) });
-            if (outputs_) {
-                for (auto & output : *outputs_) {
-                    if (output == relu->result(0)) {
-                        output = n.result(0);
-                    }
-                }
-            }
-            rewriter.ReplaceAllUsesWith(relu->result(0), n.result(0));
-            rewriter.EraseOp(relu);
-            return true;
-        }
-        if (producer->isa<Conv2dIm2colMmt4dOp>()) {
-            auto old = producer->dyn_cast<Conv2dIm2colMmt4dOp>();
-            if (old.operand_source(3)) return false;  // relu already folded
-            ::pir::Value zero = MaterializeScalar(rewriter, 0.0);
-            auto         n    = rewriter.Build<Conv2dIm2colMmt4dOp>(
-                old.operand_source(0), old.operand_source(1), old.operand_source(2), zero, old.operand_source(4),
-                old.operand_source(5), ResultShape(producer), old.mb(), old.nb(), old.kb(),
-                old.epilogue() | SpineEpilogue::kRelu, old.data_format(), old.strides(), old.paddings(),
-                old.dilations(), old.kernel_size(), old.group(), old.perm_inner(), old.scale(), old.col_sum(),
-                old.out_zp(), old.precision());
-            n.operation()->set_attribute(
-                "output_channels",
-                ::pir::Int64Attribute::get(::pir::IrContext::Instance(), old.output_channels()));
-            for (const char * attr : { "logical_weight_shape", "padding_algorithm" }) {
-                if (producer->HasAttribute(attr)) n->set_attribute(attr, producer->attribute(attr));
-            }
-            rewriter.ReplaceOp(producer, { n.result(0) });
-            if (outputs_) {
-                for (auto & output : *outputs_) {
-                    if (output == relu->result(0)) {
-                        output = n.result(0);
-                    }
-                }
-            }
-            rewriter.ReplaceAllUsesWith(relu->result(0), n.result(0));
-            rewriter.EraseOp(relu);
-            return true;
-        }
-        if (producer->isa<MatmulMmt4dConstantOp>()) {
-            auto old = producer->dyn_cast<MatmulMmt4dConstantOp>();
-            if (old.operand_source(3)) return false;  // relu already folded
-            ::pir::Value zero = MaterializeScalar(rewriter, 0.0);
-            auto         n    = rewriter.Build<MatmulMmt4dConstantOp>(
-                old.operand_source(0), old.operand_source(1), old.operand_source(2), zero, old.operand_source(4),
-                old.operand_source(5), ResultShape(producer), old.mb(), old.nb(), old.kb(),
-                old.epilogue() | SpineEpilogue::kRelu, old.transB(), old.perm_inner(), old.scale(), old.col_sum(),
-                old.out_zp(), old.precision());
-            for (const char * attr : { "logical_weight_shape", "padding_algorithm" }) {
-                if (producer->HasAttribute(attr)) n->set_attribute(attr, producer->attribute(attr));
-            }
-            rewriter.ReplaceOp(producer, { n.result(0) });
-            if (outputs_) {
-                for (auto & output : *outputs_) {
-                    if (output == relu->result(0)) {
-                        output = n.result(0);
-                    }
-                }
-            }
-            rewriter.ReplaceAllUsesWith(relu->result(0), n.result(0));
-            rewriter.EraseOp(relu);
-            return true;
-        }
-        return false;
-    }
+struct EpilogueMatch {
+    ::pir::Operation * producer;
+    ::pir::Operation * activation;
+    ::pir::Operation * dq{nullptr};
+    ::pir::Operation * q{nullptr};
+    ClipBounds bounds{};
+    ::pir::Value minimum{};
+    ::pir::Value maximum{};
+    bool runtime{false};
 };
 
-// Ordinary Clip consumes real bounds; encoded Clip consumes real attributes
-// plus encoding operands. Only equal input/output encodings may become dense
-// integer-code min/max fields. Fused Conv+Add has separate pre/post-Add domains
-// and deliberately does not match this producer set.
-class FoldClipIntoSpineEpiloguePattern : public ::pir::OpRewritePattern<ClipOp> {
+class FoldEpilogue {
   public:
-    FoldClipIntoSpineEpiloguePattern(::pir::IrContext * context, std::vector<::pir::Value> * outputs,
-                                    const ::pir::QuantizationContext * constants) :
-        ::pir::OpRewritePattern<ClipOp>(context), outputs_(outputs), constants_(constants) {}
+    FoldEpilogue(std::vector<::pir::Value> * outputs, const ::pir::TensorDataContext * constants)
+        : outputs_(outputs), constants_(constants) {}
 
-    bool MatchAndRewrite(ClipOp clip, ::pir::PatternRewriter & rewriter) const override {
-        // Dense clipping cannot absorb a separate explicit division rounding.
+    bool Match(ReluOp relu, ::pir::PatternRewriter & rewriter) const {
+        EpilogueMatch match{relu->operand_source(0).defining_op(), relu.operation()};
+        match.bounds.minimum = 0.f;
+        return Rebuild(match, rewriter);
+    }
+
+    bool Match(ClipOp clip, ::pir::PatternRewriter & rewriter) const {
         if (clip->HasAttribute("quantize_dtype")) return false;
         const auto input = clip->operand_source(0);
-        auto * producer = input.defining_op();
-        ::pir::Operation * dq = nullptr;
-        ::pir::Operation * q = nullptr;
-        if (::pir::IsNamed(producer, "pd_op.dequantize_linear")) {
-            dq = producer;
-            if (dq->num_operands() != 3 || !Exclusive(input) || !Exclusive(clip->result(0))) return false;
-            producer = dq->operand_source(0).defining_op();
-            q = clip->result(0).use_begin()->owner();
-            if (!::pir::IsNamed(q, "pd_op.quantize_linear") || q->HasAttribute("quantize_dtype") || q->num_operands() != 3 ||
-                q->operand_source(0) != clip->result(0)) return false;
+        EpilogueMatch match{input.defining_op(), clip.operation()};
+        if (::pir::IsNamed(match.producer, "pd_op.dequantize_linear")) {
+            match.dq = match.producer;
+            if (match.dq->num_operands() != 3 || !Private(input, outputs_) ||
+                !Private(clip->result(0), outputs_)) return false;
+            match.producer = match.dq->operand_source(0).defining_op();
+            match.q = clip->result(0).first_use().owner();
+            if (!::pir::IsNamed(match.q, "pd_op.quantize_linear") || match.q->HasAttribute("quantize_dtype") ||
+                match.q->num_operands() != 3 || match.q->operand_source(0) != clip->result(0)) return false;
         }
-        if (!SupportedProducer(producer) || !Exclusive(producer->result(0))) return false;
-        const auto precision = producer->attribute("precision").dyn_cast<::pir::StrAttribute>();
-        const bool quantized = precision && precision.AsString() == "int8";
-        const auto clip_precision = clip->attribute("precision").dyn_cast<::pir::StrAttribute>();
-        const bool encoded_clip = clip_precision && clip_precision.AsString() == "int8";
-        ::common::pointwise_quantization::ClipBounds bounds;
-        const auto bounds_status = ::pir::ReadClipBounds(clip.operation(), constants_, &bounds);
-        if (bounds_status == ::pir::ClipBoundsStatus::kInvalid) return false;
-        const bool constant_bounds = bounds_status == ::pir::ClipBoundsStatus::kConstant;
-        auto clip_min = !encoded_clip && clip->num_operands() > 1 ? clip->operand_source(1) : ::pir::Value();
-        auto clip_max = !encoded_clip && clip->num_operands() > 2 ? clip->operand_source(2) : ::pir::Value();
-        bool materialize = constant_bounds;
-        if (quantized) {
-            if (!constants_ || !constant_bounds || !::pir::ValueDtype(producer->result(0)).isa<::pir::Int8Type>())
+        const auto status = ::pir::ReadClipBounds(clip.operation(), constants_, &match.bounds);
+        if (status == ::pir::ClipBoundsStatus::kInvalid) return false;
+        match.runtime = status == ::pir::ClipBoundsStatus::kRuntime;
+        if (match.runtime) {
+            if (clip->num_operands() > 1) match.minimum = clip->operand_source(1);
+            if (clip->num_operands() > 2) match.maximum = clip->operand_source(2);
+            // Forwarding runtime operands must not discard an attribute-only bound.
+            if ((!match.minimum && clip->HasAttribute("min")) || (!match.maximum && clip->HasAttribute("max")))
                 return false;
-            const auto encoding = ReadDenseOutputEncoding(producer, *constants_);
-            if (!encoding) return false;
-            float scale;
-            int zero;
-            if (!ReadEncoding(*encoding, &scale, &zero)) return false;
-            if (encoded_clip) {
-                if (dq || clip->num_operands() != 5 || clip->result(0).type() != producer->result(0).type()) return false;
-                for (const char * key : { "quantize_type_0", "quantize_type_out" }) {
-                    const auto type = clip->attribute(key).dyn_cast<::pir::StrAttribute>();
-                    if (type && type.AsString() != "pertensor") return false;
-                }
-                if (!MatchesEncoding({ clip->operand_source(1), clip->operand_source(2) }, scale, zero) ||
-                    !MatchesEncoding({ clip->operand_source(3), clip->operand_source(4) }, scale, zero)) return false;
-            } else {
-                // Raw integer Clip has no proven standalone code-domain ABI.
-                if (!dq || q->result(0).type() != producer->result(0).type() ||
-                    !::pir::ValueDtype(input).isa<::pir::Float32Type>() ||
-                    ::paddle::dialect::QuantizationType(dq) != "pertensor" ||
-                    ::paddle::dialect::QuantizationType(q) != "pertensor" ||
-                    !MatchesEncoding({ dq->operand_source(1), dq->operand_source(2) }, scale, zero) ||
-                    !MatchesEncoding({ q->operand_source(1), q->operand_source(2) }, scale, zero)) return false;
-            }
-            if (!::common::pointwise_quantization::NativeClipEncodingSupported(scale, zero, scale, zero, bounds)) return false;
-            bounds.minimum = ::common::pointwise_quantization::QuantizeClipBound(bounds.minimum, scale, zero);
-            bounds.maximum = ::common::pointwise_quantization::QuantizeClipBound(bounds.maximum, scale, zero);
-        } else {
-            if (dq || encoded_clip || input.type() != producer->result(0).type() ||
-                (!::pir::ValueDtype(input).isa<::pir::Float32Type>() &&
-                 !::pir::ValueDtype(input).isa<::pir::Float16Type>())) return false;
-            // Preserve the existing floating runtime-bound path when there is
-            // no earlier clamp. Composition requires compile-time scalars.
-            if (!constant_bounds && ((!clip_min && clip->HasAttribute("min")) ||
-                                     (!clip_max && clip->HasAttribute("max")))) return false;
         }
-        if (producer->operand_source(3) || producer->operand_source(4)) {
-            if (!constant_bounds) return false;
-            ::common::pointwise_quantization::ClipBounds previous;
-            if (quantized) previous = { -128.f, 127.f };
-            if ((producer->operand_source(3) && !::pir::ReadClipScalar(producer->operand_source(3), constants_, &previous.minimum)) ||
-                (producer->operand_source(4) && !::pir::ReadClipScalar(producer->operand_source(4), constants_, &previous.maximum)) ||
+        return Rebuild(match, rewriter);
+    }
+
+  private:
+    bool Rebuild(EpilogueMatch & match, ::pir::PatternRewriter & rewriter) const {
+        auto * producer = match.producer;
+        auto * activation = match.activation;
+        const bool relu = activation->isa<ReluOp>();
+        const auto slots = EpilogueSlots::Lookup(producer);
+        if (!slots || !(relu ? slots->relu : slots->clip) || !Private(producer->result(0), outputs_)) return false;
+        auto * terminal = match.q ? match.q : activation;
+        if (terminal->result(0).type() != producer->result(0).type()) return false;
+        const bool quantized = IsInt8(producer);
+        if (quantized) {
+            // ReLU cannot cross output rounding. Clip needs equal, proven
+            // input and output encodings and constant code-domain bounds.
+            if (relu || match.runtime || !EncodeClip(match)) return false;
+        } else {
+            const auto dtype = ::pir::ValueDtype(producer->result(0));
+            if (match.dq || IsInt8(activation) ||
+                (!dtype.isa<::pir::Float32Type>() && !dtype.isa<::pir::Float16Type>())) return false;
+        }
+        const auto old_min = producer->operand_source(EpilogueSlots::kMinimum);
+        const auto old_max = producer->operand_source(EpilogueSlots::kMaximum);
+        auto & bounds = match.bounds;
+        if (old_min || old_max) {
+            if (match.runtime) return false;
+            ClipBounds previous;
+            if (quantized) previous = {-128.f, 127.f};
+            if ((old_min && !::pir::ReadClipScalar(old_min, constants_, &previous.minimum)) ||
+                (old_max && !::pir::ReadClipScalar(old_max, constants_, &previous.maximum)) ||
                 !::common::pointwise_quantization::NormalizeClipBounds(&previous)) return false;
-            // Function composition is ordered. Intersection would turn two
-            // disjoint intervals into the wrong constant (or an invalid clamp).
-            bounds = { std::clamp(previous.minimum, bounds.minimum, bounds.maximum),
-                       std::clamp(previous.maximum, bounds.minimum, bounds.maximum) };
-            materialize = true;
+            // Apply the second clamp to both endpoints. Disjoint intervals
+            // collapse to the nearer endpoint of the second clamp.
+            bounds = {std::clamp(previous.minimum, bounds.minimum, bounds.maximum),
+                      std::clamp(previous.maximum, bounds.minimum, bounds.maximum)};
         }
 
-        // Bounds can be defined after Conv. Rebuild at Clip, preserving every
-        // algorithm attribute and preparation edge; only min/max fields change.
-        rewriter.set_insertion_point(clip.operation());
-        if (materialize) {
-            clip_min = MaterializeScalar(rewriter, bounds.minimum);
-            clip_max = MaterializeScalar(rewriter, bounds.maximum);
+        // A runtime bound can be defined after the producer. Rebuild at the
+        // activation and preserve the complete algorithm and preparation ABI.
+        rewriter.set_insertion_point(activation);
+        if (!match.runtime) {
+            match.minimum = MaterializeScalar(rewriter, bounds.minimum);
+            if (!relu || old_max) match.maximum = MaterializeScalar(rewriter, bounds.maximum);
         }
         ::pir::OperationArgument argument(producer->info());
-        for (uint32_t slot = 0; slot < producer->num_operands(); ++slot)
-            argument.AddInput(slot == 3 ? clip_min : slot == 4 ? clip_max : producer->operand_source(slot));
+        for (uint32_t slot = 0; slot < producer->num_operands(); ++slot) {
+            argument.AddInput(slot == EpilogueSlots::kMinimum ? match.minimum :
+                              slot == EpilogueSlots::kMaximum ? match.maximum : producer->operand_source(slot));
+        }
         auto attrs = producer->attributes();
         attrs["epilogue"] = ::pir::Int64Attribute::get(producer->ir_context(),
             ::pir::IntAttr(producer, "epilogue") | SpineEpilogue::kRelu);
@@ -271,30 +165,44 @@ class FoldClipIntoSpineEpiloguePattern : public ::pir::OpRewritePattern<ClipOp> 
         argument.AddOutput(producer->result(0).type());
         const auto result = rewriter.Build(std::move(argument))->result(0);
         ::pir::CopySourceProvenance(producer->result(0), result);
-        auto * terminal = q ? q : clip.operation();
-        if (outputs_) {
-            for (auto & output : *outputs_) if (output == terminal->result(0)) output = result;
-        }
-        rewriter.ReplaceOp(terminal, { result });
-        if (dq) {
-            rewriter.EraseOp(clip);
-            rewriter.EraseOp(dq);
+        if (outputs_) std::replace(outputs_->begin(), outputs_->end(), ::pir::Value(terminal->result(0)), result);
+        rewriter.ReplaceOp(terminal, {result});
+        if (match.dq) {
+            rewriter.EraseOp(activation);
+            rewriter.EraseOp(match.dq);
         }
         rewriter.EraseOp(producer);
         return true;
     }
 
-  private:
-    static bool SupportedProducer(::pir::Operation * op) {
-        using namespace ::paddle::dialect;
-        return op && (op->isa<Conv1dIm2colMmt4dOp>() || op->isa<Conv2dIm2colMmt4dOp>() ||
-                      op->isa<Conv3dIm2colMmt4dOp>() || op->isa<Conv2dExpandIm2colMmt4dOp>() ||
-                      op->isa<Conv1dDirectOp>() || op->isa<Conv2dDirectOp>() || op->isa<Conv2dDwOp>());
-    }
-
-    bool Exclusive(::pir::Value value) const {
-        return value.use_count() == 1 &&
-               (!outputs_ || std::find(outputs_->begin(), outputs_->end(), value) == outputs_->end());
+    bool EncodeClip(EpilogueMatch & match) const {
+        auto * clip = match.activation;
+        if (!constants_ || !::pir::ValueDtype(match.producer->result(0)).isa<::pir::Int8Type>()) return false;
+        const auto encoding = ReadDenseOutputEncoding(match.producer, *constants_);
+        float scale;
+        int zero;
+        if (!encoding || !ReadEncoding(*encoding, &scale, &zero)) return false;
+        if (IsInt8(clip)) {
+            if (match.dq || clip->num_operands() != 5) return false;
+            for (const char * key : {"quantize_type_0", "quantize_type_out"}) {
+                const auto type = clip->attribute(key).dyn_cast<::pir::StrAttribute>();
+                if (type && type.AsString() != "pertensor") return false;
+            }
+            if (!MatchesEncoding({clip->operand_source(1), clip->operand_source(2)}, scale, zero) ||
+                !MatchesEncoding({clip->operand_source(3), clip->operand_source(4)}, scale, zero)) return false;
+        } else {
+            // Raw integer Clip has no standalone code-domain contract.
+            if (!match.dq || !::pir::ValueDtype(clip->operand_source(0)).isa<::pir::Float32Type>()) return false;
+            for (auto * boundary : {match.dq, match.q}) {
+                if (::paddle::dialect::QuantizationType(boundary) != "pertensor" ||
+                    !MatchesEncoding({boundary->operand_source(1), boundary->operand_source(2)}, scale, zero)) return false;
+            }
+        }
+        auto & bounds = match.bounds;
+        if (!::common::pointwise_quantization::NativeClipEncodingSupported(scale, zero, scale, zero, bounds)) return false;
+        bounds.minimum = ::common::pointwise_quantization::QuantizeClipBound(bounds.minimum, scale, zero);
+        bounds.maximum = ::common::pointwise_quantization::QuantizeClipBound(bounds.maximum, scale, zero);
+        return true;
     }
 
     bool ReadEncoding(DenseOutputEncoding encoding, float * scale, int * zero) const {
@@ -320,7 +228,21 @@ class FoldClipIntoSpineEpiloguePattern : public ::pir::OpRewritePattern<ClipOp> 
     }
 
     std::vector<::pir::Value> * outputs_;
-    const ::pir::QuantizationContext * constants_;
+    const ::pir::TensorDataContext * constants_;
+};
+
+template <typename Activation>
+class FoldActivationPattern : public ::pir::OpRewritePattern<Activation> {
+  public:
+    FoldActivationPattern(::pir::IrContext * context, FoldEpilogue fold)
+        : ::pir::OpRewritePattern<Activation>(context), fold_(fold) {}
+
+    bool MatchAndRewrite(Activation activation, ::pir::PatternRewriter & rewriter) const override {
+        return fold_.Match(activation, rewriter);
+    }
+
+  private:
+    FoldEpilogue fold_;
 };
 
 class EpilogueFusionPass : public ::pir::PatternRewritePass {
@@ -330,11 +252,11 @@ class EpilogueFusionPass : public ::pir::PatternRewritePass {
     ::pir::RewritePatternSet InitializePatterns(::pir::IrContext * context) override {
         ::pir::RewritePatternSet ps(context);
         auto *                   outputs =
-            Has(::pir::kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr) : nullptr;
-        ps.Add<FoldReluIntoSpineEpiloguePattern>(context, outputs);
-        auto * constants = Has(::pir::kQuantizationContextAttr) ?
-            &Get<::pir::QuantizationContext>(::pir::kQuantizationContextAttr) : nullptr;
-        ps.Add<FoldClipIntoSpineEpiloguePattern>(context, outputs, constants);
+            ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
+        const FoldEpilogue fold(outputs, constants);
+        ps.Add<FoldActivationPattern<ReluOp>>(context, fold);
+        ps.Add<FoldActivationPattern<ClipOp>>(context, fold);
         return ps;
     }
 };

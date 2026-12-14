@@ -6,6 +6,7 @@
 //   1. transpose(x, identity_perm) -> x
 //   2. transpose(transpose(x, p1), p2) -> transpose(x, p1 ∘ p2)
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
 
 #include <string>
@@ -127,7 +128,7 @@ RemoveRedundantTransposePass::RemoveRedundantTransposePass() : ::pir::Pass("remo
 void RemoveRedundantTransposePass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
 
     std::vector<::pir::Operation *> ops;
     for (auto & o : block) {

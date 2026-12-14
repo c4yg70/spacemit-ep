@@ -15,27 +15,13 @@ void ValidateBinaryGeometry(const OperatorItem &                 item,
     }
 }
 
-namespace {
-class BinaryItem final : public OperatorItem {
-  public:
-    using OperatorItem::OperatorItem;
-
-  protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> & inputs,
-                                                    const SpineTensorInfo &              output,
-                                                    const NativeKernelOptions &          options) override {
-        ValidateBinaryGeometry(*this, inputs, output);
-        if (GetStringAttribute("precision") == "int8" || HasInput(2)) {
-            return CreateInt8BinaryDispatch(*this, inputs, output, options);
-        }
-        ValidateDataSlots(*this, 2);
-        return CreateBinaryDispatch(OpType(), inputs[0], inputs[1], output, options);
+std::unique_ptr<ComputeDispatch> SelectBinaryDispatch(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    ValidateBinaryGeometry(args.item, args.inputs, output);
+    if (args.item.GetStringAttribute("precision") == "int8" || args.item.HasInput(2)) {
+        return CreateInt8BinaryDispatch(args.item, args.inputs, output, args.options);
     }
-};
-}  // namespace
-
-std::unique_ptr<OperatorItem> CreateBinaryItem(void * handle, IRHandleType type) {
-    return std::make_unique<BinaryItem>(handle, type);
+    ValidateDataSlots(args.item, 2);
+    return CreateBinaryDispatch(args.item.OpType(), args.inputs[0], args.inputs[1], output, args.options);
 }
-
 }  // namespace spacemit::operator_impl

@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
@@ -40,7 +41,7 @@ inline void spe_pool2d_avg_nc(const T * const * input_rows,
     (void) nb;
     T * out_t = static_cast<T *>(out);
 
-    constexpr bool    kHasClip  = (epilogue_type & 128) != 0;  // SpineEpilogue::kRelu
+    constexpr bool    kRelu     = AveragePoolRelu<epilogue_type>();
     constexpr int64_t kFullTaps = static_cast<int64_t>(kh) * static_cast<int64_t>(kw);
 
     struct Tap {
@@ -80,7 +81,7 @@ inline void spe_pool2d_avg_nc(const T * const * input_rows,
                     acc += static_cast<float>(taps[t].row[taps[t].w_off + cc]);
                 }
                 acc = tap_count > 0 ? acc / divisor : 0.0f;
-                if constexpr (kHasClip) {
+                if constexpr (kRelu) {
                     acc = acc < 0.0f ? 0.0f : acc;
                 }
                 out_t[ohi * oh_stride + owi * ow_stride + cc] = static_cast<T>(acc);

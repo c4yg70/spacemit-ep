@@ -3,107 +3,130 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
 #include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
+namespace detail {
+namespace ext = mlir::speir::spekernel_ext;
+
 namespace {
-namespace sk        = mlir::speir::spekernel;
-namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
-using Kernel        = sk::spe_reduce_sum_cn_function_def;
-using QuantizedKernel =
-    decltype(&ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>);
+using DType         = artifacts::SpeKernelDType;
 
-// Extension CN reduces non-trailing rows [C,N]->[1,N]; extension NC reduces
-// trailing contiguous rows [N,C]->[N,1]. Select each exact artifact once.
-template <typename T> Kernel SelectRows(uint64_t arch, const std::string & kind) {
-    if constexpr (std::is_same_v<T, int8_t>) {
-        SPINE_EXPECT(kind == "pd_op.max", "unencoded INT8 reduction must be Max");
-        const auto ns = artifacts::SelectSpeReduceMaxCnExtNs(arch, int(artifacts::SpeKernelDType::kInt8),
-                                                             int(artifacts::SpeKernelDType::kInt8), EPILOGUE_TYPE_NONE);
+template <typename Kernel> Kernel BindReduce(artifacts::SpeKernelNs ns, Kernel scalar, Kernel rvv = nullptr) {
+    if (ns.arch == artifacts::SpeKernelArch::kRvv && rvv) {
+        return rvv;
+    }
+    SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Default reduction artifact unavailable");
+    return scalar;
+}
+
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            return ext::rvv::spe_reduce_max_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>;
-        }
+#define SPINE_REDUCE_KERNEL(name, ...) &ext::scalar::name<__VA_ARGS__>, &ext::rvv::name<__VA_ARGS__>
 #else
-        UNUSED_PARAMETER(ns);
+#define SPINE_REDUCE_KERNEL(name, ...) &ext::scalar::name<__VA_ARGS__>
 #endif
-        return ext::scalar::spe_reduce_max_cn<int8_t, int8_t, EPILOGUE_TYPE_NONE>;
-    } else {
-        const auto dtype =
-            int(std::is_same_v<T, float> ? artifacts::SpeKernelDType::kFloat32 : artifacts::SpeKernelDType::kFloat16);
-        const auto ns = kind == "pd_op.sum" ?
-                            artifacts::SelectSpeReduceSumCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                            (kind == "pd_op.mean" ?
-                                 artifacts::SelectSpeReduceAvgCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                                 artifacts::SelectSpeReduceMaxCnExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE));
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            if (kind == "pd_op.sum") {
-                return &ext::rvv::spe_reduce_sum_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-            }
-            if (kind == "pd_op.mean") {
-                return &ext::rvv::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-            }
-            return &ext::rvv::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
+
+template <typename T> ReduceFunction SelectTypedReduce(uint64_t arch, DType type, ReduceOp op, ReduceLayout layout) {
+    const int  dtype = static_cast<int>(type);
+    const int  op_id = static_cast<int>(op);
+    const bool rows  = layout == ReduceLayout::kNC;
+    const auto ns    = rows ? artifacts::SelectSpeReduceNcExtNs(arch, dtype, dtype, op_id) :
+                              artifacts::SelectSpeReduceCnExtNs(arch, dtype, dtype, op_id);
+    if (op == ReduceOp::ReduceSum) {
+        return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceSum)) :
+                      BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceSum));
+    }
+    // Keep the Default operator's admitted types independent of the broader kernel inventory.
+    constexpr bool floating = std::is_same_v<T, float> || std::is_same_v<T, _spe_fp16_>;
+    if constexpr (floating) {
+        if (op == ReduceOp::ReduceMean) {
+            return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceMean)) :
+                          BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceMean));
         }
-#else
-        UNUSED_PARAMETER(ns);
-#endif
-        if (kind == "pd_op.sum") {
-            return &ext::scalar::spe_reduce_sum_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
+    }
+    if constexpr (floating || std::is_same_v<T, int8_t>) {
+        if (op == ReduceOp::ReduceMax) {
+            return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceMax)) :
+                          BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceMax));
         }
-        if (kind == "pd_op.mean") {
-            return &ext::scalar::spe_reduce_avg_cn<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-        }
-        return &ext::scalar::spe_reduce_max_cn<T, T, EPILOGUE_TYPE_NONE>;
+    }
+    SPINE_THROW_INVALID_ARGUMENT("unsupported Default reduction op or dtype");
+}
+
+template <typename T> QuantizedReduceFunction SelectQuantizedAvg(uint64_t arch, DType output, ReduceLayout layout) {
+    const auto in    = static_cast<int>(DType::kInt8);
+    const auto out   = static_cast<int>(output);
+    const int  op_id = static_cast<int>(ReduceOp::ReduceMean);
+    return layout == ReduceLayout::kNC ?
+               BindReduce(artifacts::SelectSpeReduceQuantizeNcNs(arch, in, out, op_id),
+                          SPINE_REDUCE_KERNEL(spe_reduce_quantize_nc, int8_t, T, ReduceOp::ReduceMean)) :
+               BindReduce(artifacts::SelectSpeReduceQuantizeCnNs(arch, in, out, op_id),
+                          SPINE_REDUCE_KERNEL(spe_reduce_quantize_cn, int8_t, T, ReduceOp::ReduceMean));
+}
+}  // namespace
+
+ReduceFunction SelectReduce(uint64_t arch, DLDataType dtype, ReduceOp op, ReduceLayout layout) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+            return SelectTypedReduce<float>(arch, DType::kFloat32, op, layout);
+        case core::DTypeKey(core::dtype::kFloat16):
+            return SelectTypedReduce<_spe_fp16_>(arch, DType::kFloat16, op, layout);
+        case core::DTypeKey(core::dtype::kFloat64):
+            return SelectTypedReduce<double>(arch, DType::kFloat64, op, layout);
+        case core::DTypeKey(core::dtype::kInt8):
+            return SelectTypedReduce<int8_t>(arch, DType::kInt8, op, layout);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return SelectTypedReduce<uint8_t>(arch, DType::kUInt8, op, layout);
+        case core::DTypeKey(core::dtype::kInt16):
+            return SelectTypedReduce<int16_t>(arch, DType::kInt16, op, layout);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return SelectTypedReduce<uint16_t>(arch, DType::kUInt16, op, layout);
+        case core::DTypeKey(core::dtype::kInt32):
+            return SelectTypedReduce<int32_t>(arch, DType::kInt32, op, layout);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return SelectTypedReduce<uint32_t>(arch, DType::kUInt32, op, layout);
+        case core::DTypeKey(core::dtype::kInt64):
+            return SelectTypedReduce<int64_t>(arch, DType::kInt64, op, layout);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return SelectTypedReduce<uint64_t>(arch, DType::kUInt64, op, layout);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unsupported reduction dtype");
     }
 }
 
-template <typename T> Kernel SelectTrailing(uint64_t arch, const std::string & kind) {
-    if constexpr (std::is_same_v<T, int8_t>) {
-        SPINE_EXPECT(kind == "pd_op.max", "unencoded INT8 reduction must be Max");
-        const auto ns = artifacts::SelectSpeReduceMaxNcExtNs(arch, int(artifacts::SpeKernelDType::kInt8),
-                                                             int(artifacts::SpeKernelDType::kInt8), EPILOGUE_TYPE_NONE);
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            return ext::rvv::spe_reduce_max_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>;
+QuantizedReduceFunction SelectQuantizedReduce(uint64_t arch, DLDataType output, ReduceOp op, ReduceLayout layout) {
+    if (op == ReduceOp::ReduceMean) {
+        switch (core::DTypeKey(output)) {
+            case core::DTypeKey(core::dtype::kInt8):
+                return SelectQuantizedAvg<int8_t>(arch, DType::kInt8, layout);
+            case core::DTypeKey(core::dtype::kFloat16):
+                return SelectQuantizedAvg<_spe_fp16_>(arch, DType::kFloat16, layout);
+            case core::DTypeKey(core::dtype::kFloat32):
+                return SelectQuantizedAvg<float>(arch, DType::kFloat32, layout);
+            default:
+                SPINE_THROW_INVALID_ARGUMENT("unsupported quantized average output");
         }
-#else
-        UNUSED_PARAMETER(ns);
-#endif
-        return ext::scalar::spe_reduce_max_nc<int8_t, int8_t, EPILOGUE_TYPE_NONE>;
-    } else {
-        const auto dtype =
-            int(std::is_same_v<T, float> ? artifacts::SpeKernelDType::kFloat32 : artifacts::SpeKernelDType::kFloat16);
-        const auto ns = kind == "pd_op.sum" ?
-                            artifacts::SelectSpeReduceSumNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                            (kind == "pd_op.mean" ?
-                                 artifacts::SelectSpeReduceAvgNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP) :
-                                 artifacts::SelectSpeReduceMaxNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE));
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            if (kind == "pd_op.sum") {
-                return &ext::rvv::spe_reduce_sum_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-            }
-            if (kind == "pd_op.mean") {
-                return &ext::rvv::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-            }
-            return &ext::rvv::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>;
-        }
-#else
-        UNUSED_PARAMETER(ns);
-#endif
-        if (kind == "pd_op.sum") {
-            return &ext::scalar::spe_reduce_sum_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-        }
-        if (kind == "pd_op.mean") {
-            return &ext::scalar::spe_reduce_avg_nc<T, T, EPILOGUE_TYPE_MINMAXCLIP>;
-        }
-        return &ext::scalar::spe_reduce_max_nc<T, T, EPILOGUE_TYPE_NONE>;
     }
+    SPINE_EXPECT(op == ReduceOp::ReduceSum && output == core::dtype::kInt8, "expected quantized INT8 sum");
+    const int  d     = static_cast<int>(DType::kInt8);
+    const int  op_id = static_cast<int>(ReduceOp::ReduceSum);
+    const bool rows  = layout == ReduceLayout::kNC;
+    return rows ? BindReduce(artifacts::SelectSpeReduceQuantizeNcNs(arch, d, d, op_id),
+                             SPINE_REDUCE_KERNEL(spe_reduce_quantize_nc, int8_t, int8_t, ReduceOp::ReduceSum)) :
+                  BindReduce(artifacts::SelectSpeReduceQuantizeCnNs(arch, d, d, op_id),
+                             SPINE_REDUCE_KERNEL(spe_reduce_quantize_cn, int8_t, int8_t, ReduceOp::ReduceSum));
 }
+
+#undef SPINE_REDUCE_KERNEL
+}  // namespace detail
+
+namespace {
+namespace sk = mlir::speir::spekernel;
+using detail::ReduceLayout;
+using detail::ReduceOp;
 
 class ReductionDispatch final : public ComputeDispatch {
   public:
@@ -111,74 +134,53 @@ class ReductionDispatch final : public ComputeDispatch {
                       const std::vector<SpineTensorInfo> & inputs,
                       const SpineTensorInfo &              output,
                       const NativeKernelOptions &          options) :
-        kind_(item.OpType()),
         dtype_(output.dtype),
         arch_(options.arch),
         axes_(item.GetIntsAttribute("axis")),
         keep_(item.GetBoolAttribute("keepdim", false)) {
-        SPINE_EXPECT(kind_ == "pd_op.mean" || kind_ == "pd_op.max" || kind_ == "pd_op.sum", "unknown reduction kind");
-        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 || dtype_ == core::dtype::kInt8,
-                     "unsupported reduction dtype");
-        if (dtype_ == core::dtype::kInt8) {
-            if (kind_ == "pd_op.max") {
-                direct_    = SelectRows<int8_t>(arch_, kind_);
-                direct_nc_ = gathered_ = SelectTrailing<int8_t>(arch_, kind_);
-            } else {
-                ValidateDataSlots(item, 5);
-                for (size_t slot = 1; slot < 5; ++slot) {
-                    SPINE_EXPECT(item.IsConstantInput(slot) && item.GetInput(slot).data &&
-                                     inputs[slot].dtype == (slot % 2 ? core::dtype::kFloat32 : core::dtype::kInt8) &&
-                                     (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }),
-                                 "INT8 reduction requires immutable scalar encodings");
-                }
-                input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
-                output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
-                input_zero_   = *static_cast<const int8_t *>(item.GetInput(2).data);
-                output_zero_  = *static_cast<const int8_t *>(item.GetInput(4).data);
-                SPINE_EXPECT(std::isfinite(input_scale_) && input_scale_ > 0 && std::isfinite(output_scale_) &&
-                                 output_scale_ > 0,
-                             "INT8 reduction requires positive finite scales");
-                const auto d = int(artifacts::SpeKernelDType::kInt8);
-                const auto ns =
-                    kind_ == "pd_op.mean" ?
-                        artifacts::SelectSpeReduceAvgQuantizeNcNs(arch_, d, d, EPILOGUE_TYPE_MINMAXCLIP_REQUANT) :
-                        artifacts::SelectSpeReduceSumQuantizeNcNs(arch_, d, d, EPILOGUE_TYPE_MINMAXCLIP_REQUANT);
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-                if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                    quantized_ =
-                        kind_ == "pd_op.mean" ?
-                            ext::rvv::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT> :
-                            ext::rvv::spe_reduce_sum_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>;
-                } else
-#else
-                UNUSED_PARAMETER(ns);
-#endif
-                {
-                    quantized_ =
-                        kind_ == "pd_op.mean" ?
-                            ext::scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT> :
-                            ext::scalar::spe_reduce_sum_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>;
-                }
+        const auto & kind = item.OpType();
+        SPINE_EXPECT(kind == "pd_op.mean" || kind == "pd_op.max" || kind == "pd_op.sum", "unknown reduction kind");
+        const auto op           = kind == "pd_op.mean" ? ReduceOp::ReduceMean :
+                                  kind == "pd_op.max"  ? ReduceOp::ReduceMax :
+                                                         ReduceOp::ReduceSum;
+        const bool is_quantized = dtype_ == core::dtype::kInt8 && op != ReduceOp::ReduceMax &&
+                                  (item.GetStringAttribute("precision") == "int8" || inputs.size() == 5);
+        if (is_quantized) {
+            ValidateDataSlots(item, 5);
+            for (size_t slot = 1; slot < 5; ++slot) {
+                SPINE_EXPECT(item.IsConstantInput(slot) && item.GetInput(slot).data &&
+                                 inputs[slot].dtype == (slot % 2 ? core::dtype::kFloat32 : core::dtype::kInt8) &&
+                                 (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }),
+                             "INT8 reduction requires immutable scalar encodings");
             }
+            input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
+            output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
+            input_zero_   = *static_cast<const int8_t *>(item.GetInput(2).data);
+            output_zero_  = *static_cast<const int8_t *>(item.GetInput(4).data);
+            SPINE_EXPECT(
+                std::isfinite(input_scale_) && input_scale_ > 0 && std::isfinite(output_scale_) && output_scale_ > 0,
+                "INT8 reduction requires positive finite scales");
+            quantized_nc_ = detail::SelectQuantizedReduce(arch_, dtype_, op, ReduceLayout::kNC);
+            quantized_cn_ = detail::SelectQuantizedReduce(arch_, dtype_, op, ReduceLayout::kCN);
         } else {
-            direct_    = dtype_ == core::dtype::kFloat32 ? SelectRows<float>(arch_, kind_) :
-                                                           SelectRows<_spe_fp16_>(arch_, kind_);
-            direct_nc_ = dtype_ == core::dtype::kFloat32 ? SelectTrailing<float>(arch_, kind_) :
-                                                           SelectTrailing<_spe_fp16_>(arch_, kind_);
-            gathered_  = SelectTrailing<float>(arch_, kind_);
+            nc_       = detail::SelectReduce(arch_, dtype_, op, ReduceLayout::kNC);
+            cn_       = detail::SelectReduce(arch_, dtype_, op, ReduceLayout::kCN);
+            gathered_ = dtype_ == core::dtype::kFloat16 ?
+                            detail::SelectReduce(arch_, core::dtype::kFloat32, op, ReduceLayout::kCN) :
+                            cn_;
         }
-        copy_ = sk::get_spe_memcpy_function(arch_);
+        int8_path_ = is_quantized || (dtype_ == core::dtype::kInt8 && op == ReduceOp::ReduceMax);
+        copy_      = sk::get_spe_memcpy_function(arch_);
         if (dtype_ == core::dtype::kFloat16) {
             decode_ = detail::SelectCast2D(arch_, dtype_, core::dtype::kFloat32);
             encode_ = detail::SelectCast2D(arch_, core::dtype::kFloat32, dtype_);
         }
-        neutral_.parameters.MinMaxClip.f_min_value = -std::numeric_limits<float>::infinity();
-        neutral_.parameters.MinMaxClip.f_max_value = std::numeric_limits<float>::infinity();
-        SPINE_EXPECT(((direct_ && direct_nc_ && gathered_) || quantized_) && copy_, "reduction kernels unavailable");
+        SPINE_EXPECT(((nc_ && cn_ && gathered_) || (quantized_nc_ && quantized_cn_)) && copy_,
+                     "reduction kernels unavailable");
         ReDispatch(item, inputs, output, options);
     }
 
-    std::string_view Name() const override { return dtype_ == core::dtype::kInt8 ? "reduce_int8" : "reduce"; }
+    std::string_view Name() const override { return int8_path_ ? "reduce_int8" : "reduce"; }
 
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
@@ -187,7 +189,7 @@ class ReductionDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        ValidateDataSlots(item, quantized_ ? 5 : 1);
+        ValidateDataSlots(item, quantized_nc_ ? 5 : 1);
         SPINE_EXPECT(output.dtype == dtype_ && inputs[0].dtype == dtype_ && options.arch == arch_ &&
                          item.GetIntsAttribute("axis") == axes_ && item.GetBoolAttribute("keepdim", false) == keep_,
                      "reduction redispatch changed its immutable contract");
@@ -230,8 +232,7 @@ class ReductionDispatch final : public ComputeDispatch {
                 expected.push_back(input_.shape[axis]);
             }
         }
-        SPINE_EXPECT(dtype_ != core::dtype::kInt8 || reduction_count_ <= INT64_MAX / 255,
-                     "INT8 reduction sum overflows int64");
+        SPINE_EXPECT(!quantized_nc_ || reduction_count_ <= INT64_MAX / 255, "INT8 reduction sum overflows int64");
         SPINE_EXPECT(output.shape == expected, "reduction output shape mismatch");
         workers_   = options.workers;
         affine_    = !reduced_.empty();
@@ -250,11 +251,11 @@ class ReductionDispatch final : public ComputeDispatch {
                 inner_ = detail::Multiply(inner_, input_.shape[axis]);
             }
         }
-        trailing_ = affine_ && !quantized_ && inner_ == 1 && row_pitch_ == input_.element_bytes;
+        // A contiguous suffix forms [c,n] for both plain and quantized reductions.
+        trailing_                        = affine_ && inner_ == 1 && row_pitch_ == input_.element_bytes;
+        const int64_t scratch_elem_bytes = decode_ ? static_cast<int64_t>(sizeof(float)) : input_.element_bytes;
         worker_bytes_ =
-            affine_ || !output_.count ?
-                0 :
-                detail::Align(detail::Multiply(reduction_count_, dtype_ == core::dtype::kInt8 ? 1 : sizeof(float)));
+            affine_ || !output_.count ? 0 : detail::Align(detail::Multiply(reduction_count_, scratch_elem_bytes));
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -277,36 +278,29 @@ class ReductionDispatch final : public ComputeDispatch {
         if (begin == end) {
             return;
         }
-        if (trailing_) {
-            const int64_t row_bytes = detail::Multiply(reduction_count_, input_.element_bytes);
-            for (auto position = begin; position < end;) {
-                const auto logical  = InputIndex(position);
-                const auto base     = input_.Offset(logical);
-                const auto out_run  = output_.Run(position, end);
-                const auto in_elems = input_.Run(logical, logical + detail::Multiply(out_run, reduction_count_));
-                const auto rows     = std::max<int64_t>(1, std::min(out_run, in_elems / reduction_count_));
-                direct_nc_(input, base, { row_bytes, input_.element_bytes }, output, output_.Offset(position),
-                           { output_.element_bytes, output_.element_bytes }, reduction_count_, rows, 0,
-                           const_cast<sk::spe_epilogue_params_t<float> *>(&neutral_));
-                position += rows;
-            }
-            return;
-        }
         if (affine_) {
+            const auto pitch     = trailing_ ? detail::Multiply(reduction_count_, input_.element_bytes) : row_pitch_;
+            const auto plain     = trailing_ ? cn_ : nc_;
+            const auto quantized = trailing_ ? quantized_cn_ : quantized_nc_;
             for (auto position = begin; position < end;) {
-                const auto logical   = InputIndex(position);
-                const auto base      = input_.Offset(logical);
-                const auto remaining = std::min(end - position, inner_ - position % inner_);
-                const auto channels  = std::min({ remaining, output_.Run(position, position + remaining),
-                                                  input_.Run(logical, logical + remaining) });
-                if (quantized_) {
-                    quantized_(input, base, { row_pitch_, 1 }, output, output_.Offset(position), { 1, 1 },
-                               reduction_count_, channels, 0, input_scale_, input_zero_, output_scale_, output_zero_,
-                               nullptr);
+                const auto logical = InputIndex(position);
+                const auto base    = input_.Offset(logical);
+                int64_t    channels;
+                if (trailing_) {
+                    const auto out_run  = output_.Run(position, end);
+                    const auto in_elems = input_.Run(logical, logical + detail::Multiply(out_run, reduction_count_));
+                    channels            = std::max<int64_t>(1, std::min(out_run, in_elems / reduction_count_));
                 } else {
-                    direct_(input, base, { row_pitch_, input_.element_bytes }, output, output_.Offset(position),
-                            { output_.element_bytes, output_.element_bytes }, reduction_count_, channels, 0,
-                            const_cast<sk::spe_epilogue_params_t<float> *>(&neutral_));
+                    const auto remaining = std::min(end - position, inner_ - position % inner_);
+                    channels             = std::min({ remaining, output_.Run(position, position + remaining),
+                                                      input_.Run(logical, logical + remaining) });
+                }
+                if (quantized) {
+                    quantized(input, base, { pitch, 1 }, output, output_.Offset(position), { 1, 1 }, channels,
+                              reduction_count_, input_scale_, input_zero_, output_scale_, output_zero_);
+                } else {
+                    plain(input, base, { pitch, input_.element_bytes }, output, output_.Offset(position),
+                          { output_.element_bytes, output_.element_bytes }, channels, reduction_count_);
                 }
                 position += channels;
             }
@@ -323,35 +317,30 @@ class ReductionDispatch final : public ComputeDispatch {
                     offset += (coordinate % input_.shape[axis]) * input_.strides[axis];
                     coordinate /= input_.shape[axis];
                 }
-                if (dtype_ == core::dtype::kInt8) {
-                    copy_(scratch + index, static_cast<const uint8_t *>(input) + offset, 1);
-                } else if (decode_) {
+                if (decode_) {
                     decode_(input, offset, input_.element_bytes, scratch, index * sizeof(float), sizeof(float), 1, 1);
                 } else {
-                    copy_(scratch + index * sizeof(float), static_cast<const uint8_t *>(input) + offset, sizeof(float));
+                    copy_(scratch + index * input_.element_bytes, static_cast<const uint8_t *>(input) + offset,
+                          input_.element_bytes);
                 }
             }
-            if (dtype_ == core::dtype::kInt8) {
-                if (quantized_) {
-                    quantized_(scratch, 0, { 1, 1 }, output, output_.Offset(position), { 1, 1 }, reduction_count_, 1, 0,
-                               input_scale_, input_zero_, output_scale_, output_zero_, nullptr);
-                } else {
-                    gathered_(scratch, 0, { reduction_count_, 1 }, output, output_.Offset(position), { 1, 1 },
-                              reduction_count_, 1, 0, nullptr);
-                }
+            if (quantized_cn_) {
+                quantized_cn_(scratch, 0, { reduction_count_, 1 }, output, output_.Offset(position), { 1, 1 }, 1,
+                              reduction_count_, input_scale_, input_zero_, output_scale_, output_zero_);
                 continue;
             }
-            float value;
-            gathered_(scratch, 0,
-                      { detail::Multiply(reduction_count_, static_cast<int64_t>(sizeof(float))),
-                        static_cast<int64_t>(sizeof(float)) },
-                      &value, 0, { sizeof(float), sizeof(float) }, reduction_count_, 1, 0,
-                      const_cast<sk::spe_epilogue_params_t<float> *>(&neutral_));
             if (encode_) {
+                float value;
+                gathered_(scratch, 0,
+                          { detail::Multiply(reduction_count_, static_cast<int64_t>(sizeof(float))),
+                            static_cast<int64_t>(sizeof(float)) },
+                          &value, 0, { sizeof(float), sizeof(float) }, 1, reduction_count_);
                 encode_(&value, 0, sizeof(float), output, output_.Offset(position), output_.element_bytes, 1, 1);
-            } else {
-                copy_(static_cast<uint8_t *>(output) + output_.Offset(position), &value, sizeof(value));
+                continue;
             }
+            gathered_(scratch, 0, { detail::Multiply(reduction_count_, input_.element_bytes), input_.element_bytes },
+                      output, output_.Offset(position), { output_.element_bytes, output_.element_bytes }, 1,
+                      reduction_count_);
         }
     }
 
@@ -366,21 +355,19 @@ class ReductionDispatch final : public ComputeDispatch {
         return offset;
     }
 
-    std::string                 kind_;
-    DLDataType                  dtype_;
-    uint64_t                    arch_;
-    core::SpineDims             axes_, logical_strides_;
-    bool                        keep_, affine_{ false }, trailing_{ false };
-    std::vector<size_t>         reduced_, retained_;
-    TensorLayout                input_, output_;
-    int64_t                     reduction_count_{ 1 }, row_pitch_{ 0 }, inner_{ 1 }, workers_{ 1 }, worker_bytes_{ 0 };
-    Kernel                      direct_{ nullptr }, direct_nc_{ nullptr }, gathered_{ nullptr };
-    QuantizedKernel             quantized_{ nullptr };
-    float                       input_scale_{ 1 }, output_scale_{ 1 };
-    int32_t                     input_zero_{ 0 }, output_zero_{ 0 };
-    sk::spe_memcpy_function_def copy_;
-    detail::Cast2DFunction      decode_{ nullptr }, encode_{ nullptr };
-    sk::spe_epilogue_params_t<float> neutral_{};
+    DLDataType             dtype_;
+    uint64_t               arch_;
+    core::SpineDims        axes_, logical_strides_;
+    bool                   keep_, affine_{ false }, trailing_{ false }, int8_path_{ false };
+    std::vector<size_t>    reduced_, retained_;
+    TensorLayout           input_, output_;
+    int64_t                reduction_count_{ 1 }, row_pitch_{ 0 }, inner_{ 1 }, workers_{ 1 }, worker_bytes_{ 0 };
+    detail::ReduceFunction nc_{ nullptr }, cn_{ nullptr }, gathered_{ nullptr };
+    detail::QuantizedReduceFunction quantized_nc_{ nullptr }, quantized_cn_{ nullptr };
+    float                           input_scale_{ 1 }, output_scale_{ 1 };
+    int32_t                         input_zero_{ 0 }, output_zero_{ 0 };
+    sk::spe_memcpy_function_def     copy_;
+    detail::Cast2DFunction          decode_{ nullptr }, encode_{ nullptr };
 };
 }  // namespace
 

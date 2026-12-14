@@ -60,8 +60,8 @@ inline bool ResolveGridSample(const ::spacemit::framework::SpineNode & node, Gri
     const auto expected = ::common::ResolveGridSampleShape(node.Input(0).Dim(), node.Input(1).Dim(),
                                                            result.channels_last, x_bytes, grid_bytes, require_static);
     if (expected.empty()) return false;
-    const auto output = OnnxLogicalShape(node.Output(0));
-    if (require_static || !output.empty() || node.Output(0).GetShape()) {
+    const auto output = node.Output(0).Dim();
+    if (require_static || node.Output(0).HasKnownRank()) {
         if (!::common::GridSampleShapeFits(output, x_bytes, require_static) ||
             !MatchesLogicalShape(node.Output(0), expected)) return false;
     }

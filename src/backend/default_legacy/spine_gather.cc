@@ -41,11 +41,10 @@ void SpineGatherOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     const auto & indices_shape = indices_memory->tensor_info.shape;
     SpineDims    dst_dims(input_shape.size() + indices_shape.size() - 1);
 
-    int64_t format_axis       = axis_ < 0 ? axis_ + input_shape.size() : axis_;
-    bool    set_output_scalar = false;
+    int64_t format_axis = axis_ < 0 ? axis_ + input_shape.size() : axis_;
 
     if (indices_memory->IsScalar()) {
-        dst_dims.resize(std::max(input_shape.size() - 1, size_t(1)));
+        dst_dims.resize(input_shape.size() - 1);
         if (input_shape.size() > 1) {
             for (int64_t i = 0; i < format_axis; i++) {
                 dst_dims[i] = input_shape[i];
@@ -53,9 +52,6 @@ void SpineGatherOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
             for (int64_t i = format_axis + 1; i < input_shape.size(); i++) {
                 dst_dims[i - 1] = input_shape[i];
             }
-        } else {
-            dst_dims[0]       = 1;
-            set_output_scalar = true;
         }
     } else {
         int64_t i = 0;
@@ -71,10 +67,6 @@ void SpineGatherOperator::ReCompile(SpineDefaultLegacyGraphExecutor & subgraph_e
     }
 
     subgraph_executor.SetMemory(GetNode()->Output(0), OnnxTensorInfo(output_type, dst_dims), nullptr);
-    if (set_output_scalar) {
-        auto output_memory = subgraph_executor.GetMemory(GetNode()->Output(0));
-        output_memory->SetScalar(true);
-    }
 }
 
 void SpineGatherOperator::KernelDispatch(SpineDefaultLegacyGraphExecutor & subgraph_executor) {

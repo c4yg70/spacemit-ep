@@ -11,11 +11,11 @@ namespace pir {
 // fusion binds compute precision. Unsupported schemas remain explicit.
 class QdqPropagatePass : public Pass {
  public:
-    explicit QdqPropagatePass(bool default_consumer = false);
+    explicit QdqPropagatePass(bool transport_max = false);
  protected:
     void Run(Operation * op) override;
  private:
-    bool default_consumer_;
+    bool transport_max_;
 };
-std::unique_ptr<Pass> CreateQdqPropagatePass(bool default_consumer = false);
+std::unique_ptr<Pass> CreateQdqPropagatePass(bool transport_max = false);
 }  // namespace pir

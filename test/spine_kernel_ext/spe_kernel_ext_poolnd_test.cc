@@ -181,11 +181,11 @@ TEST(PoolNdKernel, PrivateFinalRoundIsIndependentOfFloatingEnvironment) {
         volatile float values[]{ -3.5f, -2.5f, -1.5f, -.5f, .5f, 1.5f, 2.5f, 3.5f };
         const int      expected[]{ -1, 1, 1, 3, 3, 5, 5, 7 };
         for (int i = 0; i < 8; ++i) {
-            EXPECT_EQ(ext::QuantizePoolNdInt8(values[i], 3), expected[i]);
+            EXPECT_EQ(ext::QuantizeInt8Rne(values[i], 3), expected[i]);
         }
-        EXPECT_EQ(ext::QuantizePoolNdInt8(std::numeric_limits<float>::quiet_NaN(), 3), 3);
-        EXPECT_EQ(ext::QuantizePoolNdInt8(std::numeric_limits<float>::infinity(), 3), 127);
-        EXPECT_EQ(ext::QuantizePoolNdInt8(-std::numeric_limits<float>::infinity(), 3), -128);
+        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::quiet_NaN(), 3), 3);
+        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::infinity(), 3), 127);
+        EXPECT_EQ(ext::QuantizeInt8Rne(-std::numeric_limits<float>::infinity(), 3), -128);
     }
     restore();
 }

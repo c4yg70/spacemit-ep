@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/external_port_copy_pass.h"
 
 #include <unordered_set>
@@ -74,7 +75,7 @@ ExternalPortCopyPass::ExternalPortCopyPass(std::vector<::pir::Value> inputs) :
     inputs_(std::move(inputs)) {}
 
 void ExternalPortCopyPass::Run(::pir::Operation * op) {
-    auto *                    outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    auto *                    outputs = ::pir::GraphOutputs(*this);
     std::unordered_set<Value> ports(inputs_.begin(), inputs_.end());
     if (outputs != nullptr) {
         ports.insert(outputs->begin(), outputs->end());

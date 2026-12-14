@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_integer_legalize_pass.h"
 
 #include "paddle/common/matmul_integer.h"
@@ -18,7 +19,7 @@ bool IsMetadata(const std::string & key) {
            key == "source_opset" || key.rfind("spine.", 0) == 0;
 }
 
-bool MatrixOperands(Operation * dot, const QuantizationContext & constants, int * product_bound) {
+bool MatrixOperands(Operation * dot, const TensorDataContext & constants, int * product_bound) {
     if (dot->num_operands() != 4 || dot->num_results() != 1 || !dot->operand_source(0) ||
         !dot->operand_source(1) || !ValueDtype(dot->result(0)).isa<Int32Type>()) return false;
     for (const auto & attr : dot->attributes()) if (!IsMetadata(attr.first)) return false;
@@ -52,21 +53,18 @@ bool MatrixOperands(Operation * dot, const QuantizationContext & constants, int 
     return true;
 }
 
-Value ScalarZero(Type dtype, Block & block, QuantizationContext & constants, std::vector<Value> & initializers) {
-    auto zero = block.AddArg(DenseTensorType::get(dtype.ir_context(), dtype, ::common::make_ddim({})));
-    constants.data.emplace(zero, std::vector<uint8_t>{0});
-    constants.initializers.insert(zero);
-    initializers.push_back(zero);
+Value ScalarZero(Type dtype, Block & block, TensorDataContext & constants) {
+    auto zero = constants.RegisterConstant(block, DenseTensorType::get(
+        dtype.ir_context(), dtype, ::common::make_ddim({})), {0});
     return zero;
 }
 
-void LowerExactDot(Operation * dot, Block & block, QuantizationContext & constants,
-                   std::vector<Value> & initializers, std::vector<Value> & outputs) {
+void LowerExactDot(Operation * dot, Block & block, TensorDataContext & constants, std::vector<Value> & outputs) {
     auto * ctx = dot->ir_context();
     const auto f32 = Float32Type::get(ctx);
     const auto centered = [&](unsigned slot) {
         auto data = dot->operand_source(slot), zero = dot->operand_source(slot + 2);
-        if (!zero) zero = ScalarZero(ValueDtype(data), block, constants, initializers);
+        if (!zero) zero = ScalarZero(ValueDtype(data), block, constants);
         auto dims = ValueDims(zero);
         if (dims == Dims{1}) {
             Builder builder(ctx, &block, Block::Iterator(*dot));
@@ -74,7 +72,7 @@ void LowerExactDot(Operation * dot, Block & block, QuantizationContext & constan
             dims.clear();
         }
         const auto count = dims.empty() ? 1 : dims.front();
-        auto scale = constants.RegisterF32(&block, &initializers, dims, std::vector<float>(count, 1.f));
+        auto scale = constants.RegisterF32(&block, dims, std::vector<float>(count, 1.f));
         AttributeMap attrs{{"quantize_type", StrAttribute::get(ctx, dims.empty() ? "pertensor" : "perchannel")},
                            {"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)}};
         if (!dims.empty()) attrs["axis"] = Int64Attribute::get(ctx, 1);
@@ -106,7 +104,7 @@ Value OtherMulOperand(Operation * op, Value input) {
     return {};
 }
 
-bool FuseScaledDot(Operation * dot, Block & block, QuantizationContext & constants, std::vector<Value> & initializers,
+bool FuseScaledDot(Operation * dot, Block & block, TensorDataContext & constants,
                    std::vector<Value> & outputs, std::unordered_map<Operation *, Operation *> & signed_quantizers) {
     const auto codes = dot->operand_source(0), weight = dot->operand_source(1);
     auto * quantizer = codes.defining_op();
@@ -157,10 +155,10 @@ bool FuseScaledDot(Operation * dot, Block & block, QuantizationContext & constan
     }
     // An arbitrary ONNX Mul can carry a signed multiplier or one whose FP32
     // product underflows/overflows. Keep that Mul on the original cast dot.
-    const auto unit = fuse_scale ? Value{} : constants.RegisterF32(&block, &initializers, {}, {1.f});
+    const auto unit = fuse_scale ? Value{} : constants.RegisterF32(&block, {}, {1.f});
     const bool per_channel = fuse_scale && !shape.empty() && shape[0] > 1;
     if (!weight_zero || (!per_channel && ValueDims(weight_zero).size() == 1 && ValueDims(weight_zero)[0] > 1))
-        weight_zero = ScalarZero(ValueDtype(weight), block, constants, initializers);
+        weight_zero = ScalarZero(ValueDtype(weight), block, constants);
     auto * output = fuse_scale ? DenseRealOutput(scaled, &outputs) : cast;
     auto result = output->result(0);
     AttributeMap attrs{{"transA", BoolAttribute::get(ctx, false)}, {"transB", BoolAttribute::get(ctx, false)},
@@ -186,23 +184,22 @@ bool FuseScaledDot(Operation * dot, Block & block, QuantizationContext & constan
 
 class MatmulIntegerLegalizePass : public Pass {
  public:
-    explicit MatmulIntegerLegalizePass(bool dynamic_matmul) :
-        Pass("matmul_integer_legalize_pass", 1), dynamic_matmul_(dynamic_matmul) {}
+    explicit MatmulIntegerLegalizePass(bool allow_scaled_dot) :
+        Pass("matmul_integer_legalize_pass", 1), allow_scaled_dot_(allow_scaled_dot) {}
     void Run(Operation * module) override {
-        if (!Has(kQuantizationContextAttr) || !Has(kQuantizationInitializersAttr) || !Has(kGraphOutputsAttr)) return;
+        if (!::pir::GraphTensors(*this) || !::pir::GraphOutputs(*this)) return;
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-        auto & initializers = Get<std::vector<Value>>(kQuantizationInitializersAttr);
-        auto & outputs = Get<std::vector<Value>>(kGraphOutputsAttr);
+        auto & constants = *::pir::GraphTensors(*this);
+        auto & outputs = *::pir::GraphOutputs(*this);
         std::vector<Operation *> matrices;
         for (auto & op : block) if (IsNamed(&op, "pd_op.matmul_integer")) matrices.push_back(&op);
         std::unordered_map<Operation *, Operation *> signed_quantizers;
         for (auto * dot : matrices) {
             int product_bound;
             if (!MatrixOperands(dot, constants, &product_bound)) continue;
-            if (dynamic_matmul_ && FuseScaledDot(dot, block, constants, initializers, outputs, signed_quantizers)) continue;
+            if (allow_scaled_dot_ && FuseScaledDot(dot, block, constants, outputs, signed_quantizers)) continue;
             if (::common::matmul_integer::ExactInFloat(ValueDims(dot->operand_source(1))[0], product_bound))
-                LowerExactDot(dot, block, constants, initializers, outputs);
+                LowerExactDot(dot, block, constants, outputs);
         }
         // Source scales are identical in either encoding. Delay remapping until
         // every MatMulInteger has matched its own original DQL's three SSA results.
@@ -212,11 +209,11 @@ class MatmulIntegerLegalizePass : public Pass {
     }
 
  private:
-    bool dynamic_matmul_;
+    bool allow_scaled_dot_;
 };
 }  // namespace
 
-std::unique_ptr<Pass> CreateMatmulIntegerLegalizePass(bool dynamic_matmul) {
-    return std::make_unique<MatmulIntegerLegalizePass>(dynamic_matmul);
+std::unique_ptr<Pass> CreateMatmulIntegerLegalizePass(bool allow_scaled_dot) {
+    return std::make_unique<MatmulIntegerLegalizePass>(allow_scaled_dot);
 }
 }  // namespace pir

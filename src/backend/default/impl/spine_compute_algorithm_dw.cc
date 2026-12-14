@@ -4,6 +4,7 @@
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace spacemit::operator_impl {
 namespace {
@@ -11,7 +12,7 @@ namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
 template <typename T> constexpr int DwEpilogue() {
-    return std::is_same_v<T, int8_t> ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    return ext::DepthwiseEpilogue(std::is_same_v<T, int8_t>);
 }
 
 template <typename T>

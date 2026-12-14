@@ -47,10 +47,9 @@ Output graph bindings are redirected with uses. An independently observed float
 result prevents this rewrite. Output Q/DQ parameter mismatches are not absorbed.
 
 The shared integer MatMul binder requires the RHS integer value to be an
-initializer in `QuantizationContext`. It rejects runtime RHS candidates before
+initializer in `TensorDataContext`. It rejects runtime RHS candidates before
 weight validation, retaining DQ -> floating MatMul -> Q for TileCompiler.
-Default enables `FrontendPassOptions::qdq_fusion.default_consumer`, which runs
-a consumer-scoped runtime MatMul binder in the common frontend's tail, after
+Default enables `QdqBinding::RuntimeMatmul` in the common frontend's tail, after
 the second shape inference and before target specialization. It accepts signed
 INT8 payloads on both operands, F32 real-domain Q/DQ, and immutable scalar or
 `[1]` per-tensor F32 scales / INT8 zero points, including a nonzero RHS zero
@@ -181,12 +180,14 @@ It changes only real precision; see the [Attention policy](operator_call.md#atte
 
 ## Initializer data and bias folding
 
-`SpineGraphImporter::Import` accepts an optional initializer-name-to-byte map.
-`SpineGraphImportResult::quantization_context` owns the imported bytes and indexes
-them by Value. It distinguishes initializers from runtime block arguments.
-Quantization parameters remain explicit operands, not hidden context references.
-The frontend overload taking the import result supplies this context and mutable
-initializer/output bindings to the passes.
+Both execution paths use `SpineGraphImporter::Import` to copy immutable
+payloads directly from the graph. Overridable defaults remain runtime inputs.
+`ImportForAnalysis` accepts partial test data for structural analysis only.
+`SpineGraphImportResult::tensor_data` owns names, payloads and SSA binding
+order. `RegisterConstant` checks the type and size before creating a block
+argument. Generated constants have an empty source name. A present zero-byte
+payload differs from absent data. Quantization parameters stay explicit SSA
+operands. Runtime shape values live only in a scoped binding during inference.
 
 Constant bias dequantization evaluates `(wide(B) - wide(B_zp)) * B_scale` into
 real-domain f32 bytes. A new block argument and initializer binding refer to these
@@ -293,18 +294,30 @@ without looking through activation operations. Propagation therefore exposes
 Conv's output encoding before binding and preserves integer-output depthwise
 specialization. Neither propagation nor binding requires a fully static shape.
 
-`RunPassesFrontendCommon` takes value-only `FrontendPassOptions`. Its
-`qdq_fusion.enabled` flag controls the structural binder and both tail binders,
-not composite matching or separately scheduled quantization passes. The
-optional tail follows the second inference: `default_qdq_propagation` enables
-Max transport, `qdq_fusion.default_consumer` enables Default's extended
-predicate, and `qdq_fusion.dynamic_matmul` independently enables dynamic
-real-output MatMul. Active propagation/fusion is followed by shared binding
-when enabled, then DCE; disabling fusion still permits requested propagation
-and leaves its new DQ/Q boundaries explicit. Defaults retain the shared
-consumer and both inference calls. TileCompiler production sets
-`infer_shapes=false` and infers later after input binding; Default enables
-both consumer fusion extensions and Max propagation.
+`RunPassesFrontendCommon` takes a value-only `FrontendPassOptions`.
+The `qdq.fuse` switch enables all explicit fusion passes. With fusion disabled,
+independent legalization and propagation still run, and new DQ/Q boundaries
+remain explicit. Encoded SE also honors this switch because it binds an
+output quantizer during the structural pass. Floating SE remains eligible.
+An empty extension set leaves ordinary binding enabled.
+The optional tail follows structural optimization and any second inference.
+
+| Policy | Additional behavior |
+| --- | --- |
+| `qdq.transport_max` | Move a proven per-tensor DQ through Max. Different output encodings require shared requantization cleanup. |
+| `qdq.dynamic_matmul` | Legalize scaled MatMulInteger and, when fusion is enabled, bind an existing dynamic activation to an eligible packed MatMul. |
+| `QdqBinding::RealConv` | Extend real-output Conv and ConvTranspose binding, preserving real bias and the dynamic activation path. |
+| `QdqBinding::RealMatmul` | Admit real-output MatMul, including eligible unpacked weights. Creating a dynamic activation quantizer additionally requires `qdq.dynamic_matmul`. |
+| `QdqBinding::RuntimeMatmul` | Bind an unpacked RHS with a proven integer output encoding. |
+| `QdqBinding::Reduction` | Bind per-tensor Mean and Sum. |
+| `QdqBinding::Normalization` | Bind extended normalization when all auxiliary outputs are private and unused. |
+| `QdqBinding::ExtendedPointwise` | Admit the extended pointwise bridge after encoding and precision checks. |
+
+`CreateQdqFusionPass()` owns the ordinary binder and requantization cleanup.
+`CreateExtendedQdqFusionPass` only attempts the selected extensions. The two
+passes share the same visibility and numeric checks for their common patterns.
+The tail runs requested Max transport, then extended binding and shared cleanup
+when fusion is enabled, then DCE.
 
 The shared QDQ pass binds `DQ(feature), DQ(weight) -> Conv` only when there is no direct
 output-Q consumer. Precision stays `int8`; the real result is FP32 by default
@@ -386,10 +399,11 @@ K1 INT8 uses m8n16k8; K3 floating Direct2D uses m16n32k8 and integer Direct uses
 m16n32k16. Missing output/epilogue artifacts retain MMT4D. Specialization
 retains the disable override and minimum TCM residency check using the actual
 element byte width. Unsupported Direct candidates use im2col/mmt4d; depthwise
-retains its separate geometry rule. The selected block governs weight packing and executable kernel dispatch. MatMul specialization requires
-constant RHS, transA=false, unit Gemm alpha/beta, and either no bias or a logical
-N-vector bias. Other Gemm C shapes retain the generic operation; they must not be
-reinterpreted as a per-column epilogue.
+retains its separate geometry rule. The selected block governs weight packing and executable kernel dispatch. Prepacked MatMul requires a constant RHS,
+unit Gemm alpha/beta and either no bias or a logical N-vector bias. TileCompiler
+requires transA=false for this path. Default also allows a transposed LHS,
+preserving `transA` through activation fusion. Other Gemm C shapes retain the
+generic operation.
 
 ### Dense HP epilogue contract
 

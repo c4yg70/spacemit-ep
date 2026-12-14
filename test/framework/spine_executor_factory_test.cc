@@ -17,6 +17,54 @@ namespace {
 using ::spacemit::backend::CheckAndLegalizeGraph;
 using Kind = ::spacemit::backend::SpineImplBackendKind;
 
+TEST(SpineExecutorFactoryTest, BoolPortsAcceptByteCarriersWithoutLosingScalarRank) {
+    namespace core = ::spacemit::core;
+    for (const auto kind : { Kind::kDefaultImpl, Kind::kDefaultLegacyImpl }) {
+        SCOPED_TRACE(::spacemit::backend::SpineBackendName(kind));
+        SpineGraphTestBuilder builder("logical_port");
+        builder.AddInput("flag", {}, core::dtype::kBool);
+        builder.AddOutput("result", {}, core::dtype::kBool);
+        builder.AddNode("copy", "Identity", { "flag" }, { "result" });
+        ::spacemit::backend::SpineExecutorConfiguration config;
+        config.kind      = kind;
+        auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), config);
+        uint8_t in = 1, out = 0;
+        auto    input = core::MakeTensor(&in, core::dtype::kUInt8, 0, nullptr);
+        executor->BindInputs({ &input });
+        EXPECT_EQ(executor->Input("flag").Info().dtype, core::dtype::kBool);
+        EXPECT_EQ(input.dtype, core::dtype::kUInt8);
+        executor->Compile();
+        const auto & result = executor->GetOutputInfo(0);
+        EXPECT_EQ(result.dtype, core::dtype::kBool);
+        EXPECT_EQ(result.ndim, 0);
+        int64_t one    = 1;
+        auto    vector = core::MakeTensor(&out, core::dtype::kUInt8, 1, &one);
+        EXPECT_THROW(executor->BindOutputs({ &vector }), std::runtime_error);
+        auto output = core::MakeTensor(&out, core::dtype::kUInt8, 0, nullptr);
+        executor->BindOutputs({ &output });
+        EXPECT_EQ(executor->GetOutputInfo(0).dtype, core::dtype::kBool);
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(out, 1);
+    }
+}
+
+TEST(SpineExecutorFactoryTest, BytePortsRejectBoolCarriers) {
+    namespace core = ::spacemit::core;
+    SpineGraphTestBuilder builder("byte_port");
+    builder.AddInput("byte", {}, core::dtype::kUInt8);
+    builder.AddOutput("result", {}, core::dtype::kUInt8);
+    builder.AddNode("copy", "Identity", { "byte" }, { "result" });
+    auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    uint8_t in = 42, out = 0;
+    auto    input = core::MakeTensor(&in, core::dtype::kBool, 0, nullptr);
+    EXPECT_THROW(executor->BindInputs({ &input }), std::runtime_error);
+    input.dtype = core::dtype::kUInt8;
+    executor->BindInputs({ &input });
+    executor->Compile();
+    auto output = core::MakeTensor(&out, core::dtype::kBool, 0, nullptr);
+    EXPECT_THROW(executor->BindOutputs({ &output }), std::runtime_error);
+}
+
 TEST(SpineExecutorFactoryTest, TileCompilerMaterializesConstantAxesBeforeChecking) {
     for (const auto & [op_type, version] : std::vector<std::pair<const char *, int>>{
              { "ReduceMean", 18 },

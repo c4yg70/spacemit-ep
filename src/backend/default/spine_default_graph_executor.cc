@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_graph_executor.h"
 
+#include <atomic>
+#include <exception>
+#include <mutex>
+
 #include "backend/default/tensor_layout.h"
 #include "core/memory.h"
 #include "spacemit_ep_core.h"
@@ -13,13 +17,14 @@
 #include "backend/default/tensor_layout_plan.h"
 #include "paddle/cinn/common/target.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
+#include "paddle/common/shape_expression.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/frontend/frontend_optimize.h"
+#include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/yolo_decode.h"
 #include "paddle/pir/include/core/builder.h"
-#include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 
@@ -126,6 +131,23 @@ struct SequentialMemory {
     }
 };
 
+void ReadRuntimeIntInput(const SpineGraphIOTensor & tensor, std::vector<int64_t> * values) {
+    SPINE_EXPECT(tensor.IsPresent(), "Default runtime shape input is missing");
+    const auto & info = tensor.Info();
+    SPINE_EXPECT((info.dtype == core::dtype::kInt64 || info.dtype == core::dtype::kInt32) && info.shape.size() <= 1,
+                 "Default runtime shape input must be a scalar or 1D INT32/INT64 tensor");
+    const int64_t count = info.ElementCount();
+    SPINE_EXPECT(count >= 0 && static_cast<size_t>(count) <= ::common::shape_expr::kMaxElements,
+                 "Default runtime shape input exceeds supported length");
+    const void * raw = tensor.GetBufferRaw();
+    SPINE_EXPECT(count == 0 || raw != nullptr, "Default runtime shape input has no storage");
+    values->resize(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+        (*values)[static_cast<size_t>(i)] = info.dtype == core::dtype::kInt64 ? static_cast<const int64_t *>(raw)[i] :
+                                                                                static_cast<const int32_t *>(raw)[i];
+    }
+}
+
 }  // namespace
 
 struct SpineDefaultGraphExecutor::Impl {
@@ -139,6 +161,7 @@ struct SpineDefaultGraphExecutor::Impl {
     std::vector<std::unique_ptr<OperatorItem>>                    items, preparation_items;
     bool                                                          preparation_complete{ false };
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      inputs;
+    std::vector<size_t>                                           shape_value_inputs;
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      outputs;
     std::vector<pir::Value>                                       output_sources;
 
@@ -173,7 +196,7 @@ struct SpineDefaultGraphExecutor::Impl {
                 record = std::make_unique<BufferRecord>();
             }
             record->Update(value, std::move(layout), offset);
-            const auto * data = imported.quantization_context.Find(value);
+            const auto * data = imported.tensor_data.Find(value);
             record->constant  = record->constant || data != nullptr;
             if (data) {
                 SPINE_EXPECT(data->size() == record->Bytes(), "Default constant payload size mismatch");
@@ -207,8 +230,8 @@ struct SpineDefaultGraphExecutor::Impl {
         }
     }
 
-    std::unique_ptr<OperatorItem> CreateItem(pir::Operation & operation) {
-        auto                    item = OperatorManager::CreateOperator(&operation, IRHandleType::kPirOperation);
+    std::unique_ptr<OperatorItem> CreateItem(const pir::Operation & operation) {
+        auto                    item = OperatorManager::CreateOperator(operation);
         std::vector<DLTensor *> input_views, output_views;
         std::vector<bool>       constants;
         for (uint32_t i = 0; i < operation.num_operands(); ++i) {
@@ -236,7 +259,7 @@ struct SpineDefaultGraphExecutor::Impl {
             const auto root   = pir::InplaceStorageRoot(output);
             output_sources[i] = pir::ExactViewRoot(output);
             auto * producer   = root.defining_op();
-            if (!seen.insert(root).second || graph_inputs.count(root) || imported.quantization_context.Find(root) ||
+            if (!seen.insert(root).second || graph_inputs.count(root) || imported.tensor_data.Find(root) ||
                 (producer && producer->isa<paddle::dialect::ModuleInitOp>())) {
                 output = builder.Build<paddle::dialect::CopyOp>(output).result(0);
             }
@@ -245,7 +268,7 @@ struct SpineDefaultGraphExecutor::Impl {
 
     void BindConstants() {
         for (auto & [value, record] : buffers) {
-            const auto * data = imported.quantization_context.Find(value);
+            const auto * data = imported.tensor_data.Find(value);
             if (!data) {
                 continue;
             }
@@ -259,8 +282,8 @@ struct SpineDefaultGraphExecutor::Impl {
     void CreateItems() {
         SPINE_EXPECT(items.empty() && preparation_items.empty(), "Default item lists are immutable");
         std::unordered_set<pir::Value> constants;
-        for (auto value : imported.initializers) {
-            if (imported.quantization_context.Find(value)) {
+        for (auto value : imported.tensor_data.Initializers()) {
+            if (imported.tensor_data.Find(value)) {
                 constants.insert(value);
             }
         }
@@ -411,16 +434,25 @@ void SpineDefaultGraphExecutor::Compile() {
         if (!impl_) {
             CompileProgram();
         }
-        const auto key = InputSignature();
+        auto                   key = InputSignature();
+        // Capture only the value-dependent shape ports. ReCompile must use
+        // the same bytes that determined this invocation's signature.
+        std::vector<SpineDims> snapshot(impl_->shape_value_inputs.size());
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            auto & values = snapshot[i];
+            ReadRuntimeIntInput(*impl_->inputs[impl_->shape_value_inputs[i]].second, &values);
+            key.push_back(static_cast<int64_t>(values.size()));
+            key.insert(key.end(), values.begin(), values.end());
+        }
         if (impl_->ready && key == input_signature_) {
             return;
         }
-        ReCompile();
+        ReCompile(snapshot);
         if (!impl_->dispatched) {
             KernelDispatch();
         }
         KernelReDispatch();
-        input_signature_ = key;
+        input_signature_ = std::move(key);
         MaybeDumpSubgraph();
     } catch (const std::exception & error) {
         ResetCompiledState();
@@ -465,58 +497,72 @@ void SpineDefaultGraphExecutor::CompileProgram() {
                          node->OpDomain() == "com.ms.internal.nhwc",
                      "Default unsupported source domain {} at {}", node->OpDomain(), node->Name());
     }
-    auto                                                  next = std::make_unique<Impl>();
-    std::unordered_map<std::string, std::vector<uint8_t>> constants;
-    for (const auto & [name, source] : subgraph_->Initializers()) {
-        if (!source.is_constant) {
-            continue;
-        }
-        const auto & bytes = source.RawData();
-        constants.emplace(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
-    }
-    frontend::SpineGraphImportOptions options;
-    options.activation_layout            = frontend::ActivationLayout::kChannelsLast;
-    options.preserve_logical_scalar      = true;
-    options.preserve_logical_cast_output = true;
-    next->imported                       = frontend::SpineGraphImporter::Import(*region, constants, options);
+    auto next      = std::make_unique<Impl>();
+    next->imported = frontend::SpineGraphImporter::Import(*region);
     frontend::FrontendOptimizer::Optimize(
         next->imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),
         compile_options_.disable_float16_epilogue, compile_options_.dense_accuracy_level);
     next->MaterializeOutputAliases();
     next->layout_plan.Analyze(next->imported);
-    // Add provenance only after structural passes: existing TileCompiler
-    // matchers have strict attribute schemas. IDs survive address reuse safely.
-    auto * ir_context = next->imported.program->module_op().ir_context();
-    for (auto & op : *next->imported.program->block()) {
-        const auto source = next->imported.operation_sources.find(op.id());
-        if (source == next->imported.operation_sources.end()) {
-            continue;
-        }
-        const auto * node = source->second;
-        op.set_attribute("source_name", pir::StrAttribute::get(ir_context, node->Name()));
-        op.set_attribute("source_domain", pir::StrAttribute::get(ir_context, node->OpDomain()));
-        op.set_attribute("source_opset", pir::Int64Attribute::get(ir_context, node->SinceVersion()));
-    }
+    std::unordered_map<pir::Value, size_t> input_index;
     for (size_t i = 0; i < next->imported.inputs.size(); ++i) {
         const auto & name  = next->imported.input_names.at(i);
         auto &       input = Input(name);
         SPINE_EXPECT(input.IsPresent(), "Default missing runtime input {}", name);
+        input_index.emplace(next->imported.inputs[i], next->inputs.size());
         next->inputs.emplace_back(next->imported.inputs[i], &input);
     }
+    std::unordered_set<size_t> shape_input_indices;
+    for (auto & op : *next->imported.program->block()) {
+        if (op.name() != "pd_op.reshape" || op.HasAttribute("shape") || op.num_operands() != 2 ||
+            !op.operand_source(1)) {
+            continue;
+        }
+        std::vector<pir::Value>        stack{ op.operand_source(1) };
+        std::unordered_set<pir::Value> visited;
+        while (!stack.empty()) {
+            const auto value = stack.back();
+            stack.pop_back();
+            if (!value || !visited.insert(value).second) {
+                continue;
+            }
+            if (const auto it = input_index.find(value); it != input_index.end()) {
+                shape_input_indices.insert(it->second);
+                continue;
+            }
+            auto * prod = value.defining_op();
+            if (!prod || prod->name() == "pd_op.shape64") {
+                continue;
+            }
+            for (auto operand : prod->operands_source()) {
+                if (operand) {
+                    stack.push_back(operand);
+                }
+            }
+        }
+    }
+    next->shape_value_inputs.assign(shape_input_indices.begin(), shape_input_indices.end());
+    std::sort(next->shape_value_inputs.begin(), next->shape_value_inputs.end());
     impl_ = std::move(next);
 }
 
-void SpineDefaultGraphExecutor::ReCompile() {
+void SpineDefaultGraphExecutor::ReCompile(const std::vector<core::SpineDims> & snapshot) {
     SPINE_EXPECT(impl_, "Default is not compiled");
     impl_->ready   = false;
     auto * context = impl_->imported.program->module_op().ir_context();
     for (const auto & binding : impl_->inputs) {
-        const auto & info  = binding.second->Info();
-        auto         value = binding.first;
-        value.set_type(pir::DenseTensorType::get(context, frontend::DTypeToPirType(info.dtype, context),
-                                                 common::make_ddim(info.shape)));
+        const auto & info      = binding.second->Info();
+        auto         value     = binding.first;
+        const auto   elem_type = frontend::DTypeToPirType(info.dtype, context);
+        value.set_type(pir::DenseTensorType::get(context, elem_type, common::make_ddim(info.shape)));
     }
-    frontend::FrontendOptimizer::InferShape(impl_->imported.program.get());
+    {
+        auto runtime = impl_->imported.tensor_data.ScopeRuntimeData();
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            runtime.BindInt64(impl_->inputs[impl_->shape_value_inputs[i]].first, snapshot[i]);
+        }
+        frontend::RunPassesInferShape(impl_->imported, frontend::ShapePhase::kBound, &runtime);
+    }
     impl_->UpdateRecords();
     impl_->outputs.clear();
     for (auto & entry : impl_->buffers) {
@@ -639,19 +685,38 @@ absl::Status SpineDefaultGraphExecutor::Predict() {
     spert::Stream stream(GetBackendHandle(), static_cast<uint32_t>(GetThreadNum()));
     const auto    start =
         options_.profile ? options_.profile->StartPoint(options_.profile_thread_offset) : core::GetTimeNow();
-    auto future = stream.launch(spert::Grid(static_cast<uint32_t>(GetThreadNum())), [this](spert::Context * context) {
+    std::atomic<bool>  failed{ false };
+    std::mutex         error_mutex;
+    std::exception_ptr first_error;
+    auto future = stream.launch(spert::Grid(static_cast<uint32_t>(GetThreadNum())), [&](spert::Context * context) {
         const auto worker = static_cast<int64_t>(context->program_id(0));
         for (auto * item : impl_->executable_items) {
-            const auto lane  = options_.profile_thread_offset + worker;
-            const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
-            item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
-            if (options_.profile) {
-                options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
+            if (!failed.load(std::memory_order_acquire)) {
+                try {
+                    const auto lane  = options_.profile_thread_offset + worker;
+                    const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
+                    item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
+                    if (options_.profile) {
+                        options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!first_error) {
+                        first_error = std::current_exception();
+                    }
+                }
             }
             context->sync();
+            if (failed.load(std::memory_order_acquire)) {
+                break;
+            }
         }
     });
     SPINE_EXPECT(future.valid() && future.sync() == spert::Status::Ok, "Default launch failed");
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
     if (options_.profile) {
         options_.profile->EndPoint(core::SpineEventCategory::SESSION_EVENT, GetGraphName(), start, {},
                                    options_.profile_thread_offset);

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.h"
 
 #include <cmath>
@@ -109,7 +110,7 @@ bool NaturalRoles(Operation * reshape) {
     return *roles == expected;
 }
 
-bool FoldViews(Operation * mm, Block & block, const QuantizationContext * constants, std::vector<Value> * outputs) {
+bool FoldViews(Operation * mm, Block & block, const TensorDataContext * constants, std::vector<Value> * outputs) {
     if ((!Matrix(mm) && !IntegerMatrixRows(mm)) || !constants || !constants->IsInitializer(mm->operand_source(1)) ||
         Exported(mm->result(0), outputs)) return false;
     auto * inner = mm->operand_source(0).defining_op();
@@ -154,7 +155,7 @@ bool UnitScales(Operation * op) {
 
 // Reframe a column bias Add without changing its integer arithmetic or maps.
 bool IntegerColumnAdd(Operation * add, Value part, int64_t width, size_t restored_rank,
-                      const QuantizationContext * constants, uint32_t * data_slot) {
+                      const TensorDataContext * constants, uint32_t * data_slot) {
     if (!IsNamed(add, "pd_op.add") || add->num_operands() != 8 || add->num_results() != 1 ||
         !ValueDtype(part).isa<Int8Type>() || add->result(0).type() != part.type()) return false;
     const bool lhs = add->operand_source(0) == part, rhs = add->operand_source(1) == part;
@@ -202,7 +203,7 @@ bool IntegerColumnAdd(Operation * add, Value part, int64_t width, size_t restore
     return true;
 }
 
-bool FoldSplitViews(Operation * split, Block & block, const QuantizationContext * constants,
+bool FoldSplitViews(Operation * split, Block & block, const TensorDataContext * constants,
                     std::vector<Value> * outputs) {
     Dims sections;
     if (!constants || !ColumnSections(split, constants, &sections)) return false;
@@ -283,7 +284,7 @@ bool FoldSplitViews(Operation * split, Block & block, const QuantizationContext 
     return true;
 }
 
-bool FuseBias(Operation * split, const QuantizationContext * constants, std::vector<Value> * outputs) {
+bool FuseBias(Operation * split, const TensorDataContext * constants, std::vector<Value> * outputs) {
     Dims sections;
     if (!constants || !ColumnSections(split, constants, &sections)) return false;
     const auto input = split->operand_source(0);
@@ -336,7 +337,7 @@ class MatmulTransposeFoldPass : public Pass {
     MatmulTransposeFoldPass() : Pass("matmul_transpose_fold_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
         std::vector<Operation *> matrices;
         for (auto & op : block) if (IsNamed(&op, "pd_op.matmul")) matrices.push_back(&op);
         for (auto * mm : matrices) while (FoldRhsTranspose(mm, outputs)) {}
@@ -347,8 +348,8 @@ class MatmulViewFoldPass : public Pass {
     MatmulViewFoldPass() : Pass("matmul_view_fold_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-        auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
         std::vector<Operation *> splits;
         for (auto & op : block) if (IsNamed(&op, "pd_op.split")) splits.push_back(&op);
         for (auto * split : splits) FoldSplitViews(split, block, constants, outputs);
@@ -365,8 +366,8 @@ class MatmulSplitBiasPass : public Pass {
     MatmulSplitBiasPass() : Pass("matmul_split_bias_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-        auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
         std::vector<Operation *> splits;
         for (auto & op : block) if (IsNamed(&op, "pd_op.split")) splits.push_back(&op);
         for (auto * split : splits) FuseBias(split, constants, outputs);

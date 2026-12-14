@@ -11,7 +11,7 @@ TEST(FrontendLayerNorm, ImportPreservesSuffixGeometryWithoutSyntheticViews) {
     builder.AddOutput("y", { 2, 32, 67 }, core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto graph    = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ASSERT_EQ(imported.program->block()->size(), 1u);
     auto & op = imported.program->block()->front();
     ASSERT_EQ(op.name(), "pd_op.layer_norm");
@@ -30,7 +30,7 @@ TEST(FrontendLayerNorm, SymbolicSuffixKeepsItsOriginalRank) {
     builder.AddOutput("y", { -1, -1, -1, 67 }, core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 2);
     auto graph    = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     cinn::tile_compiler::RunPassesFrontendCommon(imported);
     ASSERT_EQ(imported.program->block()->size(), 1u);
     EXPECT_EQ(pir::ValueDims(imported.outputs[0]), (SpineDims{ -1, -1, -1, 67 }));
@@ -149,7 +149,7 @@ TEST(FrontendLayerNormFusion, PreservesSuffixAndMovedSingleAxisWithPivotOrdering
         builder.AddNode("beta", "Relu", { "beta_input" }, { "beta" });
         builder.AddNode("shift", "Add", { "scaled", "beta" }, { "y" });
         auto graph    = builder.Build();
-        auto imported = cinn::tile_compiler::SpineGraphImporter::Import(
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
             *graph, {
                         { "two",     Bytes<float>({ 2 })     },
                         { "epsilon", Bytes<float>({ 1e-5f }) }

@@ -3,6 +3,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_pointwise_view.h"
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl {
@@ -77,8 +78,9 @@ class SpineCastDispatch final : public ComputeDispatch {
                      "Default Cast input/output ranges must not overlap");
         for (auto pos = begin; pos < end;) {
             const auto length = std::min(input_layout_.Run(pos, end), output_layout_.Run(pos, end));
-            function_(detail::BufferData(inputs[0]), input_layout_.Offset(pos), length * input_bytes_,
-                      detail::BufferData(outputs[0]), output_layout_.Offset(pos), length * output_bytes_, 1, length);
+            detail::CallUnary2D(
+                function_, { detail::BufferData(inputs[0]), input_layout_.Offset(pos), length * input_bytes_ },
+                { detail::BufferData(outputs[0]), output_layout_.Offset(pos), length * output_bytes_ }, 1, length);
             pos += length;
         }
     }

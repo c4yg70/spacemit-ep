@@ -25,7 +25,9 @@ inline std::vector<int64_t> BroadcastDims(const std::vector<int64_t> & a,
         const int64_t db = (i < b.size()) ? b[b.size() - 1 - i] : 1;
         if (da == db || db == 1) out[n - 1 - i] = da;
         else if (da == 1) out[n - 1 - i] = db;
-        else if (da < 0 || db < 0) out[n - 1 - i] = -1;
+        else if (da < 0 && db < 0) out[n - 1 - i] = -1;
+        else if (da < 0) out[n - 1 - i] = db;
+        else if (db < 0) out[n - 1 - i] = da;
         else throw std::invalid_argument("incompatible broadcast dimensions");
     }
     return out;

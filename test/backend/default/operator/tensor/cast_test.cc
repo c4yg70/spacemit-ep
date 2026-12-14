@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
 
 #include <gtest/gtest.h>
@@ -126,6 +127,30 @@ TEST(OperatorCastRegression, BooleanDestinationTestsNonzeroBeforeNarrowing) {
     EXPECT_EQ(actual.at("y").dtype, core::dtype::kBool);
     EXPECT_EQ(actual.at("y").bytes, (std::vector<uint8_t>{ 0, 1, 1, 1, 1 }));
     ExpectTensorNear(actual.at("z"), core::dtype::kInt32, shape, { 0, 1, 1, 1, 1 }, 0);
+}
+
+TEST(OperatorCastRegression, FloatToBooleanTreatsSignedZeroFalseAndNonzeroOrNanTrue) {
+    const Dims shape{ 6 };
+    for (const auto input_dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        GraphBuilder builder("float_cast_to_bool");
+        builder.AddInput("x", shape, input_dtype);
+        builder.AddOutput("y", shape, core::dtype::kBool);
+        builder.AddNode("cast", "Cast", { "x" }, { "y" })
+            .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto_DataType_BOOL));
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+        const auto input  = MakeTensor(input_dtype, shape,
+                                       { 0.0, -0.0, 0.25, -1.5, std::numeric_limits<double>::infinity(),
+                                         std::numeric_limits<double>::quiet_NaN() });
+        const auto actual = RunGraph(std::move(graph),
+                                     {
+                                         { "x", input }
+        },
+                                     {}, 2, "cast");
+        EXPECT_EQ(actual.at("y").shape, shape);
+        EXPECT_EQ(actual.at("y").dtype, core::dtype::kBool);
+        EXPECT_EQ(actual.at("y").bytes, (std::vector<uint8_t>{ 0, 0, 1, 1, 1, 1 }));
+    }
 }
 
 // Original nonidentity pairs covered by this operator regression matrix.

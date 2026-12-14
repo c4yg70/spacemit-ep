@@ -10,6 +10,8 @@
 
 #include "paddle/common/conv_transpose_storage.h"
 #include "paddle/common/pool_geometry.h"
+#include "paddle/phi_meta/core/dim_utils.h"
+#include "paddle/phi_meta/infermeta/infermeta.h"
 #include "paddle/common/enforce.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
@@ -283,13 +285,12 @@ std::vector<T> MoveAxis(const std::vector<T> & shape, int64_t from, int64_t to) 
     return out;
 }
 
-std::vector<int64_t> ReadInt64Array(const ::pir::Operation & op, const std::string & name) {
-    const auto attribute = op.attribute(name);
-    PADDLE_ENFORCE_EQ(static_cast<bool>(attribute), true,
-                      ::common::errors::InvalidArgument("pd_op {} is missing attribute {}", op.name(), name));
-    const auto array = attribute.dyn_cast<::pir::ArrayAttribute>();
+std::vector<int64_t> ReadInt64Array(const ::pir::AttributeMap & attrs, const std::string & name) {
+    const auto it = attrs.find(name);
+    if (it == attrs.end()) return {};
+    const auto array = it->second.dyn_cast<::pir::ArrayAttribute>();
     PADDLE_ENFORCE_EQ(static_cast<bool>(array), true,
-                      ::common::errors::InvalidArgument("pd_op {} attribute {} is not an array", op.name(), name));
+                      ::common::errors::InvalidArgument("pd_op attribute {} is not an array", name));
     std::vector<int64_t> result;
     result.reserve(array.size());
     for (std::size_t i = 0; i < array.size(); ++i) {
@@ -299,11 +300,17 @@ std::vector<int64_t> ReadInt64Array(const ::pir::Operation & op, const std::stri
         } else if (const auto value = element.dyn_cast<::pir::Int32Attribute>()) {
             result.push_back(value.data());
         } else {
-            PADDLE_THROW(::common::errors::InvalidArgument("pd_op {} attribute {} has a non-integer element",
-                                                           op.name(), name));
+            PADDLE_THROW(::common::errors::InvalidArgument("pd_op attribute {} has a non-integer element",
+                                                           name));
         }
     }
     return result;
+}
+
+std::vector<int64_t> ReadInt64Array(const ::pir::Operation & op, const std::string & name) {
+    PADDLE_ENFORCE_EQ(op.HasAttribute(name), true,
+                      ::common::errors::InvalidArgument("pd_op {} is missing attribute {}", op.name(), name));
+    return ReadInt64Array(op.attributes(), name);
 }
 
 int64_t ReadInt64Attr(const ::pir::Operation & op, const std::string & name) {
@@ -358,6 +365,143 @@ symbol::DimExpr SymCeilDiv(const symbol::DimExpr & a, int64_t b) {
     return (a + SymC(b - 1)) / SymC(b);
 }
 
+using Inputs = const std::vector<pir::Value> &;
+using Types = std::vector<pir::Type>;
+
+Types AlgorithmResult(pir::Value input, const std::vector<int64_t> & dims) {
+    const auto type = input.type().cast<DenseTensorType>();
+    return {DenseTensorType::get(type.ir_context(), type.dtype(), ::common::make_ddim(dims),
+                                 type.data_layout(), type.lod(), type.offset())};
+}
+
+phi::MetaTensor ShapeMeta(const std::vector<int64_t> & dims) {
+    return phi::MetaTensor(phi::TensorMeta(::common::make_ddim(dims), phi::DataType::FLOAT32));
+}
+
+int64_t Int(const pir::AttributeMap & attrs, const char * key, int64_t fallback = 0) {
+    const auto it = attrs.find(key);
+    if (it == attrs.end()) return fallback;
+    if (auto v = it->second.dyn_cast<pir::Int32Attribute>()) return v.data();
+    if (auto v = it->second.dyn_cast<pir::Int64Attribute>()) return v.data();
+    SPINE_THROW_INVALID_ARGUMENT("Algorithm attribute {} requires an integer", key);
+}
+
+std::string String(const pir::AttributeMap & attrs, const char * key, const char * fallback) {
+    const auto it = attrs.find(key);
+    if (it == attrs.end()) return fallback;
+    if (auto v = it->second.dyn_cast<pir::StrAttribute>()) return v.AsString();
+    SPINE_THROW_INVALID_ARGUMENT("Algorithm attribute {} requires a string", key);
+}
+
+Types ConvMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attrs) {
+    const auto shape = ::common::vectorize(inputs.at(0).type().cast<DenseTensorType>().dims());
+    SPINE_EXPECT(shape.size() >= 3 && shape.size() <= 5, "Algorithm Conv activation rank is invalid");
+    const auto format = String(attrs, "data_format", "NHWC");
+    const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
+    const auto channels = shape[last ? shape.size() - 1 : 1];
+    auto weight = ReadInt64Array(attrs, "logical_weight_shape");
+    const auto group = Int(attrs, "group", name == Conv2dDwOp::name() ?
+                              (weight.empty() ? channels : weight[0]) : 1);
+    SPINE_EXPECT(group > 0 && group <= std::numeric_limits<int>::max(), "Algorithm Conv group is invalid");
+    // Expanded windows consume padded input and the expanded kernel. The
+    // original weight metadata still describes the unexpanded source.
+    if (weight.empty() || name == Conv2dExpandIm2colMmt4dOp::name()) {
+        const auto kernels = ReadInt64Array(attrs, "kernel_size");
+        weight = { Int(attrs, "output_channels"), channels < 0 ? -1 : channels / group };
+        weight.insert(weight.end(), kernels.begin(), kernels.end());
+    }
+    SPINE_EXPECT(weight.size() == shape.size() && (channels < 0 || weight[1] < 0 ||
+                 (channels % group == 0 && channels / group == weight[1])),
+                 "Algorithm Conv current channels differ from immutable weight");
+    phi::MetaTensor output;
+    std::vector<int64_t> resolved;
+    phi::ConvInferMeta(ShapeMeta(shape), ShapeMeta(weight), ReadInt64Array(attrs, "strides"),
+                       ReadInt64Array(attrs, "paddings"), ReadInt64Array(attrs, "dilations"),
+                       static_cast<int>(group), format, &output, String(attrs, "padding_algorithm", "NOTSET"), &resolved);
+    if (!resolved.empty()) attrs["paddings"] = MakeInt64Array(resolved);
+    if (name == Conv2dIm2colMmt4dWithBinaryOp::name()) {
+        SPINE_EXPECT(inputs.size() == 14 && inputs[9] &&
+                     inputs[9].type().cast<DenseTensorType>().dims() == output.dims(),
+                     "inplace Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
+    }
+    return AlgorithmResult(inputs[0], ::common::vectorize(output.dims()));
+}
+
+Types ConvTransposeMeta(const std::string &, Inputs inputs, pir::AttributeMap & attrs) {
+    const auto shape = ::common::vectorize(inputs.at(0).type().cast<DenseTensorType>().dims());
+    const auto weight = ReadInt64Array(attrs, "logical_weight_shape");
+    SPINE_EXPECT(weight.size() == shape.size(), "Algorithm ConvTranspose logical_weight_shape rank mismatch");
+    phi::MetaTensor output;
+    phi::ConvTransposeInferMeta(ShapeMeta(shape), ShapeMeta(weight), ReadInt64Array(attrs, "strides"),
+                                ReadInt64Array(attrs, "paddings"), ReadInt64Array(attrs, "output_padding"),
+                                Int(attrs, "group", 1), ReadInt64Array(attrs, "dilations"),
+                                ReadInt64Array(attrs, "output_size"), String(attrs, "data_format", "NHWC"),
+                                String(attrs, "padding_algorithm", "NOTSET"), &output);
+    return AlgorithmResult(inputs[0], ::common::vectorize(output.dims()));
+}
+
+Types PoolMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attrs) {
+    // Pool and ConvTranspose dispatch retain declared pads. Their shared
+    // geometry helpers derive the current physical pads from the policy.
+    return InferMetaForOp(name, inputs, attrs);
+}
+
+Types MatmulMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attrs) {
+    const auto lhs = ::common::vectorize(inputs.at(0).type().cast<DenseTensorType>().dims());
+    const auto rhs = name == MatmulMmt4dOp::name() ?
+        ::common::vectorize(inputs.at(1).type().cast<DenseTensorType>().dims()) :
+        ReadInt64Array(attrs, "logical_weight_shape");
+    // Older hand-built packed IR stores the logical N only on the result.
+    // Its symbolic interface preserves N and derives M from the current lhs.
+    if (rhs.empty() && name == MatmulMmt4dConstantOp::name()) return {};
+    SPINE_EXPECT(lhs.size() >= 2 && rhs.size() >= 2, "Algorithm MatMul requires matrix operands");
+    const bool trans_a = attrs.count("transA") && attrs.at("transA").dyn_cast<pir::BoolAttribute>().data();
+    const bool trans_b = attrs.count("transB") && attrs.at("transB").dyn_cast<pir::BoolAttribute>().data();
+    return AlgorithmResult(inputs[0], phi::MatMulOutputDims(lhs, rhs, trans_a, trans_b));
+}
+
+Types IdentityMeta(const std::string &, Inputs inputs, pir::AttributeMap &) {
+    return {inputs.at(0).type()};
+}
+
+Types PermuteExpandMeta(const std::string &, Inputs inputs, pir::AttributeMap & attrs) {
+    const auto input = ::common::vectorize(inputs.at(0).type().cast<DenseTensorType>().dims());
+    SPINE_EXPECT(input.size() == 4, "Expanded permutation requires a rank-four input");
+    auto shape = MoveAxis(input, Int(attrs, "from"), Int(attrs, "to"));
+    auto pads = ReadInt64Array(attrs, "paddings");
+    const auto logical = ReadInt64Array(attrs, "logical_paddings");
+    const bool bound = shape[1] >= 0 && shape[2] >= 0;
+    if (!logical.empty() && bound) {
+        const auto kernels = ReadInt64Array(attrs, "logical_kernel_size");
+        const auto strides = ReadInt64Array(attrs, "strides");
+        const auto expanded = Int(attrs, "expanded_kernel_width");
+        SPINE_EXPECT(logical.size() == 4 && kernels.size() == 2 && strides.size() == 2 && expanded >= kernels[1],
+                     "Expanded permutation logical window contract is invalid");
+        const auto geometry = ::cinn::common::ResolvePoolNdGeometry(
+            {shape[1], shape[2]}, kernels, strides, logical, {}, false, String(attrs, "padding_algorithm", "NOTSET"));
+        pads = geometry.paddings;
+        const auto width = geometry.output[1];
+        SPINE_EXPECT(width > 0, "Expanded permutation has an empty convolution window");
+        // Preserve any unused stride tail while covering the last expanded tap.
+        int64_t covered;
+        if (__builtin_mul_overflow(width - 1, strides[1], &covered) ||
+            __builtin_add_overflow(covered, expanded, &covered)) SPINE_THROW_OVERFLOW("Expanded window overflow");
+        pads[3] = std::max(pads[3], covered - shape[2] - pads[1]);
+        attrs["paddings"] = MakeInt64Array(pads);
+    }
+    const auto align = Int(attrs, "channel_align");
+    SPINE_EXPECT(pads.size() == 4 && align > 0, "Expanded permutation requires padding and positive alignment");
+    for (size_t i = 1; i <= 2; ++i) {
+        if (shape[i] < 0) continue;
+        if (!logical.empty() && !bound) { shape[i] = -1; continue; }
+        if (__builtin_add_overflow(shape[i], pads[i - 1], &shape[i]) ||
+            __builtin_add_overflow(shape[i], pads[i + 1], &shape[i])) SPINE_THROW_OVERFLOW("Expanded padding overflow");
+    }
+    if (shape[3] >= 0 && __builtin_mul_overflow(shape[3] / align + (shape[3] % align != 0), align, &shape[3]))
+        SPINE_THROW_OVERFLOW("Expanded channel alignment overflow");
+    return AlgorithmResult(inputs[0], shape);
+}
+
 bool InferConvAlgorithmShape(::pir::Operation * op, ::pir::InferSymbolicShapeContext * context) {
     auto shape = GetSymShape(context, op->operand_source(0));
     const auto kernel = ReadInt64Array(*op, "kernel_size");
@@ -383,28 +527,40 @@ bool InferConvAlgorithmShape(::pir::Operation * op, ::pir::InferSymbolicShapeCon
     return true;
 }
 
-// Specialized compute results keep their full logical type through grouping.
-// Preserve static extents and propagate symbolic input dimensions where the
-// corresponding result dimension is dynamic.
-std::vector<symbol::DimExpr> StaticTypeOrInputShape(::pir::InferSymbolicShapeContext * ctx,
-                                                    ::pir::Value                        result,
-                                                    const std::vector<symbol::DimExpr> & input) {
-    const auto type = result.type().dyn_cast<DenseTensorType>();
-    if (!type) {
-        return input;
-    }
-    const auto dims = ::common::vectorize<int64_t>(type.dims());
-    if (dims.size() != input.size()) {
-        return input;
-    }
-    std::vector<symbol::DimExpr> out(dims.size());
-    for (std::size_t i = 0; i < dims.size(); ++i) {
-        out[i] = dims[i] >= 0 ? SymC(dims[i]) : input[i];
-    }
-    return out;
-}
-
 }  // namespace
+
+// Each algorithm advertises its own PIR interface. Family implementations
+// share geometry without teaching the shape pass a second operation catalog.
+#define DEFINE_ALGORITHM_META(Op, Family)                                                     \
+    std::vector<pir::Type> Op::InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs) { \
+        return Family(name(), inputs, *attrs);                                                 \
+    }
+
+DEFINE_ALGORITHM_META(Conv1dIm2colMmt4dOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dIm2colMmt4dOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dIm2colMmt4dWithBinaryOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv3dIm2colMmt4dOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dExpandIm2colMmt4dOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv1dDirectOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dDirectOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dDwOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dTransposeMmt4dOp, ConvTransposeMeta)
+DEFINE_ALGORITHM_META(Conv1dTransposeMmt4dOp, ConvTransposeMeta)
+DEFINE_ALGORITHM_META(Conv3dTransposeMmt4dOp, ConvTransposeMeta)
+DEFINE_ALGORITHM_META(Pool2DAvgOp, PoolMeta)
+DEFINE_ALGORITHM_META(Pool2DMaxOp, PoolMeta)
+DEFINE_ALGORITHM_META(Pool1DAvgOp, PoolMeta)
+DEFINE_ALGORITHM_META(Pool1DMaxOp, PoolMeta)
+DEFINE_ALGORITHM_META(Pool3DAvgOp, PoolMeta)
+DEFINE_ALGORITHM_META(Pool3DMaxOp, PoolMeta)
+DEFINE_ALGORITHM_META(PoolNdGlobalAvgOp, PoolMeta)
+DEFINE_ALGORITHM_META(PoolNdGlobalMaxOp, PoolMeta)
+DEFINE_ALGORITHM_META(MatmulMmt4dConstantOp, MatmulMeta)
+DEFINE_ALGORITHM_META(MatmulMmt4dOp, MatmulMeta)
+DEFINE_ALGORITHM_META(CopyOp, IdentityMeta)
+DEFINE_ALGORITHM_META(SEModuleOp, IdentityMeta)
+DEFINE_ALGORITHM_META(PermuteExpandSingleAxisOp, PermuteExpandMeta)
+#undef DEFINE_ALGORITHM_META
 
 // ---- ParallelDispatchOp ----------------------------------------------------
 
@@ -2574,18 +2730,22 @@ bool    MatmulMmt4dConstantOp::transB() const { return ReadBoolAttr(*operation()
 bool    MatmulMmt4dConstantOp::perm_inner() const { return ReadBoolAttr(*operation(), "perm_inner"); }
 
 bool MatmulMmt4dConstantOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
-    // lhs [..., M, K]. The result type already carries the full (unpadded) output
-    // shape [..., M, N]; the packed rhs only stores nc=ceil(N/nb), so deriving
-    // N from nc*nb would over-count when N is not a multiple of nb. Mirror the
-    // static result type, letting only a dynamic leading dim (symbolic batch)
-    // follow the lhs.
     auto x = GetSymShape(infer_context, operand_source(0));
-    if (x.size() < 2) {
-        return false;
-    }
+    if (x.size() < 2) return false;
     const auto trans_a = operation()->attribute<pir::BoolAttribute>("transA");
     if (trans_a && trans_a.data()) std::iter_swap(x.end() - 2, x.end() - 1);
-    SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
+    const auto weight = ReadInt64Array(operation()->attributes(), "logical_weight_shape");
+    if (weight.empty()) {
+        // Packed nc * nb includes a possible tail. Only the originally
+        // declared logical N is fixed when the older IR omits its RHS shape.
+        const auto type = result(0).type().cast<DenseTensorType>();
+        if (type.dims().size() < 2) return false;
+        x.back() = SymC(type.dims()[type.dims().size() - 1]);
+    } else {
+        if (weight.size() != 2) return false;
+        x.back() = SymC(weight[transB() ? 0 : 1]);
+    }
+    SetSymShape(infer_context, result(0), x);
     return true;
 }
 
@@ -2879,7 +3039,7 @@ bool SEModuleOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_conte
         return false;
     }
     // The SE module preserves logical shape, including a symbolic batch.
-    SetSymShape(infer_context, result(0), StaticTypeOrInputShape(infer_context, result(0), x));
+    SetSymShape(infer_context, result(0), x);
     return true;
 }
 
@@ -2899,7 +3059,9 @@ void CopyOp::Build(pir::Builder &           builder,   // NOLINT
 
 bool CopyOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
     // Copy is identity: the output mirrors the input's symbolic shape exactly.
-    SetSymShape(infer_context, result(0), GetSymShape(infer_context, operand_source(0)));
+    const auto input = operand_source(0);
+    if (!infer_context->HasShapeOrDataForValue(input)) infer_context->SetSymbolForValueByStaticShape(input);
+    infer_context->SetShapeOrDataForValue(result(0), infer_context->GetShapeOrDataForValue(input));
     return true;
 }
 

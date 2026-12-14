@@ -5,12 +5,15 @@
 #include "paddle/cinn/hlir/spe/pointwise_call.h"
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include "core/pointwise_ops.h"
 #include "paddle/common/enforce.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
@@ -53,39 +56,130 @@ ir::Expr ParameterOffset(const OpTileInvocation & invocation, uint32_t slot, con
     return storage.ElemOffset(point);
 }
 
-ir::Expr ReadClipBound(const OpTileInvocation & invocation, uint32_t slot, double fallback) {
-    // Clip permits omitted trailing bounds as well as explicit empty slots.
-    // The invocation verifier has already matched the op's original arity.
+template <typename T> ir::Expr DefaultTypedBoundExpr(bool is_min) {
+    if constexpr (std::is_floating_point_v<T>) {
+        return ir::Expr(is_min ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::infinity());
+    } else {
+        return ir::Expr(is_min ? std::numeric_limits<T>::lowest() : std::numeric_limits<T>::max());
+    }
+}
+
+template <typename T> ir::Expr DoubleToTypedBoundExpr(double value, bool is_min) {
+    if constexpr (std::is_floating_point_v<T>) {
+        return ir::Expr(static_cast<T>(value));
+    } else {
+        if (std::isnan(value)) {
+            return DefaultTypedBoundExpr<T>(is_min);
+        }
+        const double lo = static_cast<double>(std::numeric_limits<T>::lowest());
+        const double hi = static_cast<double>(std::numeric_limits<T>::max());
+        if (value <= lo) {
+            return ir::Expr(std::numeric_limits<T>::lowest());
+        }
+        if (value >= hi) {
+            return ir::Expr(std::numeric_limits<T>::max());
+        }
+        return ir::Expr(static_cast<T>(value));
+    }
+}
+
+ir::Expr DefaultTypedClipBound(common::Type type, bool is_min) {
+    if (type.is_float16()) {
+        return ir::Expr(
+            common::float16(is_min ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity()));
+    }
+    if (type.is_float(32)) return DefaultTypedBoundExpr<float>(is_min);
+    if (type.is_float(64)) return DefaultTypedBoundExpr<double>(is_min);
+    if (type.is_int(8)) return DefaultTypedBoundExpr<int8_t>(is_min);
+    if (type.is_uint(8)) return DefaultTypedBoundExpr<uint8_t>(is_min);
+    if (type.is_int(16)) return DefaultTypedBoundExpr<int16_t>(is_min);
+    if (type.is_uint(16)) return DefaultTypedBoundExpr<uint16_t>(is_min);
+    if (type.is_int(32)) return DefaultTypedBoundExpr<int32_t>(is_min);
+    if (type.is_uint(32)) return DefaultTypedBoundExpr<uint32_t>(is_min);
+    if (type.is_int(64)) return DefaultTypedBoundExpr<int64_t>(is_min);
+    if (type.is_uint(64)) return DefaultTypedBoundExpr<uint64_t>(is_min);
+    PADDLE_THROW(::common::errors::InvalidArgument("unsupported typed Clip dtype"));
+}
+
+ir::Expr DoubleToTypedClipBound(common::Type type, double value, bool is_min) {
+    if (type.is_float16()) return ir::Expr(common::float16(static_cast<float>(value)));
+    if (type.is_float(32)) return DoubleToTypedBoundExpr<float>(value, is_min);
+    if (type.is_float(64)) return DoubleToTypedBoundExpr<double>(value, is_min);
+    if (type.is_int(8)) return DoubleToTypedBoundExpr<int8_t>(value, is_min);
+    if (type.is_uint(8)) return DoubleToTypedBoundExpr<uint8_t>(value, is_min);
+    if (type.is_int(16)) return DoubleToTypedBoundExpr<int16_t>(value, is_min);
+    if (type.is_uint(16)) return DoubleToTypedBoundExpr<uint16_t>(value, is_min);
+    if (type.is_int(32)) return DoubleToTypedBoundExpr<int32_t>(value, is_min);
+    if (type.is_uint(32)) return DoubleToTypedBoundExpr<uint32_t>(value, is_min);
+    if (type.is_int(64)) return DoubleToTypedBoundExpr<int64_t>(value, is_min);
+    if (type.is_uint(64)) return DoubleToTypedBoundExpr<uint64_t>(value, is_min);
+    PADDLE_THROW(::common::errors::InvalidArgument("unsupported typed Clip dtype"));
+}
+
+ir::Expr ScalarToTypedClipBound(common::Type type, const ::phi::Scalar & scalar) {
+    if (type.is_float16()) return ir::Expr(common::float16(scalar.to<float>()));
+    if (type.is_float(32)) return ir::Expr(scalar.to<float>());
+    if (type.is_float(64)) return ir::Expr(scalar.to<double>());
+    if (type.is_int(8)) return ir::Expr(scalar.to<int8_t>());
+    if (type.is_uint(8)) return ir::Expr(scalar.to<uint8_t>());
+    if (type.is_int(16)) return ir::Expr(scalar.to<int16_t>());
+    if (type.is_uint(16)) return ir::Expr(scalar.to<uint16_t>());
+    if (type.is_int(32)) return ir::Expr(scalar.to<int32_t>());
+    if (type.is_uint(32)) return ir::Expr(scalar.to<uint32_t>());
+    if (type.is_int(64)) return ir::Expr(scalar.to<int64_t>());
+    if (type.is_uint(64)) return ir::Expr(scalar.to<uint64_t>());
+    PADDLE_THROW(::common::errors::InvalidArgument("unsupported typed Clip dtype"));
+}
+
+ir::Expr ReadTypedClipBound(const OpTileInvocation & invocation, uint32_t slot, common::Type type, bool is_min) {
+    const auto read_attr_fallback = [&]() -> ir::Expr {
+        const char * attr_name = is_min ? "min" : "max";
+        if (const auto attr = invocation.op->attribute(attr_name)) {
+            if (const auto v = attr.dyn_cast<::pir::FloatAttribute>()) {
+                return DoubleToTypedClipBound(type, static_cast<double>(v.data()), is_min);
+            }
+            if (const auto v = attr.dyn_cast<::pir::DoubleAttribute>()) {
+                return DoubleToTypedClipBound(type, v.data(), is_min);
+            }
+        }
+        return DefaultTypedClipBound(type, is_min);
+    };
     if (slot >= invocation.operands.size()) {
-        return ir::Expr(static_cast<float>(fallback));
+        return read_attr_fallback();
     }
     const auto & operand = invocation.operands[slot];
     if (operand.kind == OperandSlotKind::kAbsent) {
-        return ir::Expr(static_cast<float>(fallback));
+        return read_attr_fallback();
     }
     if (operand.kind == OperandSlotKind::kAttribute) {
         const auto * source = invocation.op->operand_source(slot).defining_op();
         PADDLE_ENFORCE_NOT_NULL(source, ::common::errors::InvalidArgument("clip attribute bound has no defining op"));
-        // Typed FullOp builders materialize the scalar as operand 1; raw
-        // literal generators retain the same scalar directly as an attribute.
         if (!source->HasAttribute("value") && source->name() == "pd_op.full" && source->num_operands() > 1) {
             source = source->operand_source(1).defining_op();
             PADDLE_ENFORCE_NOT_NULL(source, ::common::errors::InvalidArgument("clip Full scalar source is missing"));
         }
         const auto value = source->attribute("value");
         if (const auto scalar = value.dyn_cast<::paddle::dialect::ScalarAttribute>()) {
-            return ir::Expr(scalar.data().to<float>());
+            return ScalarToTypedClipBound(type, scalar.data());
+        }
+        if (const auto scalar = value.dyn_cast<::pir::Int64Attribute>()) {
+            return ScalarToTypedClipBound(type, ::phi::Scalar(scalar.data()));
+        }
+        if (const auto scalar = value.dyn_cast<::pir::Int32Attribute>()) {
+            return ScalarToTypedClipBound(type, ::phi::Scalar(scalar.data()));
         }
         if (const auto scalar = value.dyn_cast<::pir::FloatAttribute>()) {
-            return ir::Expr(scalar.data());
+            return DoubleToTypedClipBound(type, static_cast<double>(scalar.data()), is_min);
         }
         if (const auto scalar = value.dyn_cast<::pir::DoubleAttribute>()) {
-            return ir::Expr(static_cast<float>(scalar.data()));
+            return DoubleToTypedClipBound(type, scalar.data(), is_min);
         }
-        PADDLE_THROW(::common::errors::InvalidArgument("clip bound must be a scalar attribute"));
+        PADDLE_THROW(::common::errors::InvalidArgument("typed clip bound must be a scalar attribute"));
     }
     PADDLE_ENFORCE_EQ(ParameterCount(*operand.tensor), 1,
                       ::common::errors::InvalidArgument("clip bounds must be scalar"));
+    PADDLE_ENFORCE_EQ(operand.tensor->tensor->type() == type, true,
+                      ::common::errors::InvalidArgument("typed clip bound dtype mismatch"));
     return ir::Load::Make(ir::Expr(operand.tensor->tensor), { ParameterOffset(invocation, slot, E(0)) });
 }
 
@@ -103,8 +197,13 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         PADDLE_ENFORCE_EQ(is_default("beta", 1.0) && is_default("threshold", 20.0), true,
                           ::common::errors::InvalidArgument("SPE Softplus supports only ONNX defaults"));
     }
-    const bool binary = op->name() == "pd_op.add" || op->name() == "pd_op.subtract" || op->name() == "pd_op.multiply" ||
-                        op->name() == "pd_op.divide" || op->name() == "pd_op.pow" || op->name() == "pd_op.prelu";
+    using ::spacemit::core::PointwiseFamily;
+    const auto * descriptor = ::spacemit::core::FindPointwise(op->name());
+    PADDLE_ENFORCE_EQ(descriptor && descriptor->tile_elementwise, true,
+                      ::common::errors::InvalidArgument("unsupported Tile pointwise operation {}", op->name()));
+    const bool binary  = descriptor->data_arity == 2;
+    const bool logical = descriptor->family == PointwiseFamily::kLogical;
+    const bool bitwise = descriptor->family == PointwiseFamily::kBitwise;
     const bool        quantize   = op->name() == "pd_op.quantize_linear";
     PADDLE_ENFORCE_EQ(op->HasAttribute("quantize_dtype"), false,
         ::common::errors::InvalidArgument("TileCompiler does not lower explicit QuantizeLinear division precision"));
@@ -116,6 +215,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     const auto &      out        = output.storage.tensor;
     const auto &      input      = RequireTensorOperand(invocation, 0);
     const auto &      in         = input.tensor->tensor;
+    const bool        typed_clip = op->name() == "pd_op.clip" && !quantized;
     const int64_t     out_bytes  = out->type().bytes();
     std::string kernel =
         boundary  ? (quantize ? (in->type().is_float16() ? "spe_quantize_with_scale_type" : "spe_quantize") :
@@ -125,7 +225,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
 
     int64_t parameter_axis = -1;
     if (boundary || quantized) {
-        const uint32_t first        = boundary ? 1 : binary ? 2 : 1;
+        const uint32_t first        = descriptor->data_arity;
         const uint32_t count        = boundary ? 2 : binary ? 6 : 4;
         const auto     integer_type = dequantize ? in->type() : out->type();
         PADDLE_ENFORCE_EQ(integer_type.is_int(8) || (dequantize && integer_type.is_int(32)), true,
@@ -180,7 +280,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     }
 
     std::vector<PointwiseAccessView> views;
-    for (uint32_t slot = 0; slot < (binary ? 2U : 1U); ++slot) {
+    for (uint32_t slot = 0; slot < descriptor->data_arity; ++slot) {
         const auto & operand = RequireTensorOperand(invocation, slot);
         views.push_back({ &*operand.tensor, &RequireOperandAccess(operand, slot) });
     }
@@ -190,9 +290,12 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     if (use_2d) {
         rectangle = MakePointwise2DLoopNest(output, views, "tile_axis_");
         loop = rectangle.loop;
-        kernel = boundary ? (quantize ? "spe_quantize_2d" : "spe_dequantize_2d") :
-                 quantized ? (binary ? "spe_binary_2d_quantize" : "spe_unary_2d_quantize") :
-                             (binary ? "spe_binary_2d" : "spe_unary_2d");
+        kernel = logical        ? (binary ? "spe_logical_binary_2d" : "spe_logical_unary_2d") :
+                 bitwise        ? (binary ? "spe_bitwise_binary_2d" : "spe_bitwise_unary_2d") :
+                 typed_clip     ? "spe_clip_2d" :
+                 boundary       ? (quantize ? "spe_quantize_2d" : "spe_dequantize_2d") :
+                 quantized      ? (binary ? "spe_binary_2d_quantize" : "spe_unary_2d_quantize") :
+                                  (binary ? "spe_binary_2d" : "spe_unary_2d");
     }
     const auto column_begin = use_2d ? rectangle.column_begin : loop.vector_begin;
     const auto out_span = NormalizePointwiseOutput(output, loop.output_block, column_begin);
@@ -230,19 +333,17 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         // rule stays "quantized sites take the table" rather than a list of
         // kinds that must be kept in step with the library.
         const int64_t unary_precision_mode = quantized ? kSpeUnaryTableMode : 0;
-        if (op->name() == "pd_op.clip") {
-            if (quantized) {
-                ::common::pointwise_quantization::ClipBounds bounds;
-                PADDLE_ENFORCE_EQ(::pir::ReadConstantClipBounds(op, nullptr, &bounds), true,
-                                  ::common::errors::InvalidArgument("encoded Clip requires canonical real bounds"));
-                reads.push_back(MakeSpeUnaryConfig("clip", { ir::Expr(bounds.minimum), ir::Expr(bounds.maximum) },
-                                                   unary_precision_mode));
-            } else {
-                reads.push_back(
-                    MakeSpeUnaryConfig("clip", { ReadClipBound(invocation, 1, -std::numeric_limits<float>::infinity()),
-                                                 ReadClipBound(invocation, 2, std::numeric_limits<float>::infinity()) },
-                                       unary_precision_mode));
-            }
+        if (logical || bitwise) {
+            // Logical and bitwise 2D unary kernels take the 8-arg view ABI with no config.
+        } else if (typed_clip) {
+            reads.push_back(ReadTypedClipBound(invocation, 1, in->type(), /*is_min=*/true));
+            reads.push_back(ReadTypedClipBound(invocation, 2, in->type(), /*is_min=*/false));
+        } else if (op->name() == "pd_op.clip") {
+            ::common::pointwise_quantization::ClipBounds bounds;
+            PADDLE_ENFORCE_EQ(::pir::ReadConstantClipBounds(op, nullptr, &bounds), true,
+                              ::common::errors::InvalidArgument("encoded Clip requires canonical real bounds"));
+            reads.push_back(MakeSpeUnaryConfig("clip", { ir::Expr(bounds.minimum), ir::Expr(bounds.maximum) },
+                                               unary_precision_mode));
         } else if (op->name() == "pd_op.swish") {
             reads.push_back(MakeSpeUnaryConfig("swish", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.gelu") {
@@ -427,9 +528,14 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
     const auto & output = RequireOutput(invocation, 0);
     const auto & out = output.storage;
     VerifyOperandAccess(invocation, 0, 0);
-    PADDLE_ENFORCE_EQ(input.tensor->type() == out.tensor->type() &&
-                      (out.tensor->type().is_float(32) || out.tensor->type().is_float16()), true,
-                      ::common::errors::InvalidArgument("reduction requires matching f16/f32 storage"));
+    const auto type = out.tensor->type();
+    const bool sum_numeric =
+        type.is_float(32) || type.is_float16() || type.is_float(64) || type.is_int(8) || type.is_uint(8) ||
+        type.is_int(16) || type.is_uint(16) || type.is_int(32) || type.is_uint(32) || type.is_int(64) ||
+        type.is_uint(64);
+    PADDLE_ENFORCE_EQ(input.tensor->type() == type &&
+                          (is_sum ? sum_numeric : (type.is_float(32) || type.is_float16())),
+                      true, ::common::errors::InvalidArgument("unsupported reduction dtype"));
     std::vector<size_t> reduced;
     for (size_t axis = 0; axis < access.input_axes.size(); ++axis) {
         if (access.input_axes[axis].kind == framework::AxisAccessKind::kFull) reduced.push_back(axis);
@@ -458,12 +564,12 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
     PADDLE_ENFORCE_LE(count, std::numeric_limits<int64_t>::max() / bytes,
                       ::common::errors::InvalidArgument("reduction bytes overflow"));
     const auto reduce_stride = input.strides_elements[reduced.back()];
-    const bool nc = reduced.back() + 1 == input.logical_domain.axes.size() &&
-                    reduce_stride.is_constant() && reduce_stride.as_int64() == 1;
+    const bool trailing = reduced.back() + 1 == input.logical_domain.axes.size() &&
+                          reduce_stride.is_constant() && reduce_stride.as_int64() == 1;
     const size_t rank = output.iteration_region.axes.size();
     PADDLE_ENFORCE_GT(rank, 0U, ::common::errors::InvalidArgument("reduction requires positive output rank"));
     const auto & last = access.input_axes.back();
-    const bool vector = !nc && last.kind == framework::AxisAccessKind::kMapped &&
+    const bool vector = !trailing && last.kind == framework::AxisAccessKind::kMapped &&
         last.output_axis == static_cast<int64_t>(rank - 1) && input.strides_elements.back().is_constant() &&
         input.strides_elements.back().as_int64() == 1 && out.strides_elements.back().is_constant() &&
         out.strides_elements.back().as_int64() == 1;
@@ -484,25 +590,23 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
         std::vector<ir::Expr>(access.input_axes.size(), E(0)), begin(input.logical_domain));
     const auto input_offset = input.ByteOffset(input_point);
     const auto output_offset = out.ByteOffset(point);
-    const auto n = vector ? output.iteration_region.axes.back().size : E(1);
-    // Extension `_nc` reduces the trailing contiguous dimension ([N,C]->[N,1]);
-    // extension `_cn` reduces strided rows across either a contiguous output
-    // vector or one scalar element ([C,N]->[1,N]). Both provide scalar and RVV
-    // implementations with fp32 accumulation for fp16.
-    const std::string kernel =
-        is_sum ? (nc ? "spe_reduce_sum_nc" : "spe_reduce_sum_cn")
-               : (nc ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn");
-    const std::string ns = "spekernel_ext";
+    // Each call produces c independent values, reducing n elements per value.
+    // CN reads a trailing span. NC walks pitched rows over a channel vector
+    // (or one output at a time when the mapped axis is not contiguous).
+    const auto channels = vector ? output.iteration_region.axes.back().size : E(1);
+    const auto pitch = trailing ? E(count * bytes) : Fold(ir::Mul::Make(reduce_stride, E(bytes)));
+    const char * kernel   = trailing ? "spe_reduce_cn" : "spe_reduce_nc";
+    const char * semantic = is_sum ? "pd_op.sum" : "pd_op.mean";
     const auto call = MakeSpeCall(kernel,
-        { ir::Expr(input.tensor), input_offset,
-          MakeSpeArray({ nc ? E(count * bytes) : Fold(ir::Mul::Make(reduce_stride, E(bytes))), E(bytes) }),
+        { ir::Expr(input.tensor), input_offset, MakeSpeArray({ pitch, E(bytes) }),
           ir::Expr(out.tensor), output_offset, MakeSpeArray({ E(bytes), E(bytes) }),
-          E(count), n, E(0), E(0) },
+          channels, E(count) },
         { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", ns },
+        { { "spe.name_space", "spekernel_ext" },
+          { "spe.semantic", semantic },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });
-    if (vector) body = ir::stmt::BlockRef({ ir::stmt::IfThenElse(ir::GT::Make(n, E(0)), body) });
+    if (vector) body = ir::stmt::BlockRef({ ir::stmt::IfThenElse(ir::GT::Make(channels, E(0)), body) });
     for (size_t axis = ordinals.size(); axis-- > 0;) {
         body = ir::stmt::BlockRef({ ir::stmt::For(ordinals[axis], E(0), output.iteration_region.axes[axis].size,
             ir::ForType::Serial, ir::DeviceAPI::Host, body) });

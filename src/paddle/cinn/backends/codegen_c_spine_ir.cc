@@ -110,7 +110,8 @@ const ir::_LoweredFunc_ * FindInitFunc(const ir::Module & module) {
 // input row tables use the INPUT dtype as the pointer element type).
 bool SpeDtypeNameIsValid(const std::string & dtype) {
     return dtype == "float" || dtype == "double" || dtype == "_spe_fp16_" || dtype == "bfloat16_t" ||
-           dtype == "int8_t" || dtype == "uint8_t" || dtype == "int32_t" || dtype == "int64_t";
+           dtype == "bool" || dtype == "int8_t" || dtype == "uint8_t" || dtype == "int16_t" || dtype == "uint16_t" ||
+           dtype == "int32_t" || dtype == "uint32_t" || dtype == "int64_t" || dtype == "uint64_t";
 }
 
 using TileCompilerArgumentBinding = hlir::framework::TileCompilerArgumentBinding;
@@ -2201,7 +2202,7 @@ void CodeGenCSpine::EmitSpeKernel(const SpeKernelCall & c) {
                                                         c.kernel, selected_ns, name_space));
     str_ += SpeNs(selected);
     str_ += c.kernel;
-    const std::string templ = MakeTemplate(op);
+    const std::string templ = abi->template_maker ? abi->template_maker(op) : "";
     if (!templ.empty()) {
         str_ += "<" + templ + ">";
     }
@@ -2224,6 +2225,23 @@ void CodeGenCSpine::Visit(const ir::Alloc * op) {
     // per-tile malloc/free.
     str_ += type + "* " + name + " = (" + type + "*)((unsigned char*)ctx->shared_buffer().data + " +
             std::to_string(buffer->elem_offset.as_int64()) + ")";
+}
+
+void CodeGenCSpine::Visit(const ir::IntImm * op) {
+    if (op->type().is_int(64) && op->value == std::numeric_limits<int64_t>::min()) {
+        str_ += "(-9223372036854775807ll - 1ll)";
+        return;
+    }
+    IrPrinter::Visit(op);
+}
+
+void CodeGenCSpine::Visit(const ir::UIntImm * op) {
+    if (op->type().is_uint(32)) {
+        str_ += std::to_string(op->value);
+        str_ += "u";
+        return;
+    }
+    IrPrinter::Visit(op);
 }
 
 void CodeGenCSpine::Visit(const ir::FloatImm * op) {

@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 #include "core/spine_exception.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
+#include "paddle/frontend/bitwise.h"
+#include "paddle/frontend/compare.h"
+#include "paddle/frontend/constant_of_shape.h"
+#include "paddle/frontend/grid_sample.h"
+#include "paddle/frontend/logical.h"
 #include "paddle/frontend/lstm.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/frontend/tensor_movement.h"
-#include "paddle/frontend/compare.h"
-#include "paddle/frontend/grid_sample.h"
 #include "paddle/frontend/utils.h"
 #include "paddle/frontend/where.h"
 #include "paddle/frontend/yolo_decode.h"
@@ -23,15 +28,14 @@
 
 #include "framework/spine_graph.h"
 #include "paddle/common/ddim.h"
+#include "paddle/common/shape_expression.h"
 #include "paddle/common/slice_geometry.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
-#include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/utils/utils.h"
-#include "paddle/phi_meta/infermeta/infermeta.h"
 #include "paddle/pir/include/core/block.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -178,6 +182,15 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Less",                               "pd_op.less_than"               },
         { "LessOrEqual",                        "pd_op.less_equal"              },
         { "Where",                              "pd_op.where"                   },
+        // Logical & Bitwise
+        { "Not",                                "pd_op.logical_not"             },
+        { "And",                                "pd_op.logical_and"             },
+        { "Or",                                 "pd_op.logical_or"              },
+        { "Xor",                                "pd_op.logical_xor"             },
+        { "BitwiseNot",                         "pd_op.bitwise_not"             },
+        { "BitwiseAnd",                         "pd_op.bitwise_and"             },
+        { "BitwiseOr",                          "pd_op.bitwise_or"              },
+        { "BitwiseXor",                         "pd_op.bitwise_xor"             },
         // Normalization
         { "LayerNormalization",                 "pd_op.layer_norm"              },
         { "RMSNormalization",                   "pd_op.rms_norm"                },
@@ -214,6 +227,8 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Squeeze",                            "pd_op.squeeze"                 },
         { "Identity",                           "pd_op.assign"                  },
         { "Gather",                             "pd_op.gather"                  },
+        { "GatherElements",                     "pd_op.gather_elements"         },
+        { "ConstantOfShape",                    "pd_op.assign_value"            },
         { "GatherND",                           "pd_op.gather_nd"               },
         { "ScatterND",                          "pd_op.scatter_nd"              },
         { "Slice",                              "pd_op.slice"                   },
@@ -237,13 +252,16 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
     return kMap;
 }
 
-::pir::DenseTensorType ConvertTensorType(const ::spacemit::framework::SpineTensor & tensor, ::pir::IrContext * ctx,
-                                       bool preserve_logical_scalar) {
-    ::pir::Type  elem_type      = DTypeToPirType(tensor.Type(), ctx);
-    const auto * declared_shape = tensor.GetShape();
-    const auto dims = ::common::make_ddim(preserve_logical_scalar && declared_shape && declared_shape->dim_size() == 0
-                                            ? std::vector<int64_t>{} : tensor.Dim());
-    return ::pir::DenseTensorType::get(ctx, elem_type, dims);
+::pir::DenseTensorType ConvertTensorType(const SpineTensor & tensor, ::pir::IrContext * ctx) {
+    const auto elem_type = DTypeToPirType(tensor.Type(), ctx);
+    if (!tensor.HasKnownRank()) {
+        return ::pir::DenseTensorType::get(ctx, elem_type, ::common::DDim());
+    }
+    auto raw_dims = tensor.Dim();
+    for (auto & d : raw_dims) {
+        if (d < 0) d = ::pir::ShapedTypeInterface::kDynamic;
+    }
+    return ::pir::DenseTensorType::get(ctx, elem_type, ::common::make_ddim(raw_dims));
 }
 
 ::pir::AttributeMap ConvertAttributes(const ::spacemit::framework::SpineNode & node, ::pir::IrContext * ctx) {
@@ -312,7 +330,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     attrs["pad_value"] = ::pir::Int64Attribute::get(ctx, integer);
 }
 
-::pir::AttributeMap ConvertNodeAttributes(const ::spacemit::framework::SpineNode & node, const ::spacemit::framework::SpineGraph & graph, ::pir::IrContext * ctx, SpineGraphImportOptions options) {
+::pir::AttributeMap ConvertNodeAttributes(const ::spacemit::framework::SpineNode & node, const ::spacemit::framework::SpineGraph & graph, ::pir::IrContext * ctx) {
     ::pir::AttributeMap attrs   = ConvertAttributes(node, ctx);
     const std::string & op_type = node.OpType();
     if (onnxruntime::spacemit::IsExtendedNormalization(op_type)) {
@@ -431,18 +449,16 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         attrs.erase("alpha");
         attrs.erase("beta");
     }
-    // Preserve the BOOL conversion even when SpineGraph represents both
-    // ONNX BOOL and UINT8 with byte storage.
     if (op_type == "Cast") {
         if (node.OutputCount() != 1U || node.OutputPtr(0) == nullptr) {
-            throw std::invalid_argument("SpineGraphImporter: Cast must have exactly one typed output");
+            SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: Cast '{}' must have one typed output", node.Name());
         }
-        auto output = node.Output(0).Type();
-        const auto to = attrs.find("to");
-        if (options.preserve_logical_cast_output && to != attrs.end() &&
-            to->second.isa<::pir::Int64Attribute>() &&
-            to->second.dyn_cast<::pir::Int64Attribute>().data() == ONNX_NAMESPACE::TensorProto_DataType_BOOL) {
-            output = ::spacemit::core::dtype::kBool;
+        const auto output = node.Output(0).Type();
+        if (const auto to = node.Attributes().find("to"); to != node.Attributes().end() &&
+            (to->second.type() != ONNX_NAMESPACE::AttributeProto::INT ||
+             to->second.i() != SpineTensor::ConvertToOnnxDataType(output))) {
+            SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: Cast '{}' target disagrees with output '{}'",
+                                         node.Name(), node.Output(0).Name());
         }
         const ::pir::Type output_dtype = DTypeToPirType(output, ctx);
         attrs["dtype"] =
@@ -510,12 +526,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         if (rank < 3 || rank > 5 || node.Input(1).Dim().size() != rank)
             throw std::invalid_argument("SpineGraphImporter: Conv requires matching rank 3, 4, or 5 tensors");
         const size_t spatial = rank - 2;
-        const bool last = node.OpDomain() == ::spacemit::framework::kMSInternalNHWCDomain ||
-                          options.activation_layout == ActivationLayout::kChannelsLast;
-        const char * first_formats[] = {"NCW", "NCHW", "NCDHW"};
-        const char * last_formats[] = {"NWC", "NHWC", "NDHWC"};
         const char * weight_formats[] = {"OIW", "OIHW", "OIDHW"};
-        attrs["data_format"] = ::pir::StrAttribute::get(ctx, last ? last_formats[spatial - 1] : first_formats[spatial - 1]);
         attrs["weight_format"] = ::pir::StrAttribute::get(ctx, weight_formats[spatial - 1]);
         const auto array = [&](const char * name, size_t count, int64_t fallback) {
             if (attrs.count(name)) return;
@@ -596,20 +607,14 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         attrs.erase("group");
         attrs.erase("auto_pad");
     }
-    // The EP's layout transform has already converted activations to NHWC by the
-    // time the graph is imported, so record that on every op whose lowering keys
-    // its channel axis off data_format. ONNX itself carries no data_format
-    // attribute, and the conv specialization defaults to NCHW: leaving it out
-    // makes conv read its channel count from the H axis (a 224x224x3 input
-    // yields ic=224 instead of 3), inflating the im2col reduction extent ~75x
-    // until the staged tile no longer fits in the TCM.
-    if (op_type.find("Pool") != std::string::npos) {
-        const bool channels_last = node.OpDomain() == ::spacemit::framework::kMSInternalNHWCDomain ||
-                                   options.activation_layout == ActivationLayout::kChannelsLast;
-        const size_t spatial = node.Input(0).Dim().size() - 2;
-        const char * first_formats[] = {"NCW", "NCHW", "NCDHW"};
+    // ORT's transformed domain takes priority. Standard-domain nodes may
+    // specify a layout explicitly. Both execution paths default to channels-last.
+    if (op_type == "Conv" || op_type.find("Pool") != std::string::npos) {
+        const size_t rank = node.Input(0).Dim().size();
         const char * last_formats[] = {"NWC", "NHWC", "NDHWC"};
-        attrs["data_format"] = ::pir::StrAttribute::get(ctx, channels_last ? last_formats[spatial - 1] : first_formats[spatial - 1]);
+        if (node.OpDomain() == ::spacemit::framework::kMSInternalNHWCDomain || !attrs.count("data_format")) {
+            attrs["data_format"] = ::pir::StrAttribute::get(ctx, last_formats[rank - 3]);
+        }
     }
     // Matrix flags keep the same transA/transB names across SpineGraph and PIR.
     // Only their representation changes from integer attributes to booleans.
@@ -652,44 +657,44 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     return attrs;
 }
 
-// Preserve native Gather and its original index operand. Logical scalar
-// rank is explicit because the EP can store a scalar initializer as [1].
+void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value indices,
+                          int64_t extent, const std::string & op) {
+    if (!data.IsInitializer(indices)) return;
+    std::vector<int64_t> values;
+    if (!data.ReadInt64(indices, &values))
+        throw std::invalid_argument(op + " requires the complete constant index payload");
+    if (extent > 0 && std::any_of(values.begin(), values.end(),
+                                   [extent](int64_t index) { return index < -extent || index >= extent; }))
+        throw std::invalid_argument(op + " constant index is out of bounds");
+}
+
 ::pir::Operation * ImportGather(const ::spacemit::framework::SpineNode & node, ::pir::Block * block,
                                 ::pir::IrContext * ctx, ::pir::Value data,
                                 ::pir::Value indices, SpineGraphImportResult * imported,
-                                int64_t axis, SpineGraphImportOptions options) {
-    const auto index_shape = onnxruntime::spacemit::OnnxLogicalShape(node.Input(1));
-    if (imported->quantization_context.IsInitializer(indices)) {
-        const auto * bytes = imported->quantization_context.Find(indices);
-        const size_t width =
-            node.Input(1).Type() == ::spacemit::core::dtype::kInt64 ? sizeof(int64_t) : sizeof(int32_t);
-        int64_t count = 1;
-        for (const auto extent : index_shape) {
-            if (extent < 0 || (extent > 0 && extent > std::numeric_limits<int64_t>::max() / count)) {
-                throw std::invalid_argument("Gather index element count overflows");
-            }
-            count *= extent;
-        }
-        if (!bytes || static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / width ||
-            bytes->size() != static_cast<size_t>(count) * width) {
-            throw std::invalid_argument("Gather requires the complete constant index payload");
-        }
-        const auto shape = node.Input(0).Dim();
-        if (shape[axis] > 0) {
-            for (size_t i = 0; i < bytes->size(); i += width) {
-                int64_t index;
-                if (width == sizeof(int64_t)) std::memcpy(&index, bytes->data() + i, width);
-                else { int32_t value; std::memcpy(&value, bytes->data() + i, width); index = value; }
-                if (index < -shape[axis] || index >= shape[axis]) {
-                    throw std::invalid_argument("Gather constant index is out of bounds");
-                }
-            }
-        }
-    }
+                                int64_t axis) {
+    const auto index_shape = node.Input(1).Dim();
+    CheckConstantIndices(imported->tensor_data, indices, node.Input(0).Dim().at(axis), "Gather");
     ::pir::AttributeMap attrs{{"axis", ::pir::Int64Attribute::get(ctx, axis)},
                               {"index_is_scalar", ::pir::BoolAttribute::get(ctx, index_shape.empty())}};
-    auto * result = ::pir::Operation::Create({data, indices}, attrs, {ConvertTensorType(node.Output(0), ctx, options.preserve_logical_scalar)},
+    const auto output_type = ConvertTensorType(node.Output(0), ctx);
+    auto * result = ::pir::Operation::Create({data, indices}, attrs, {output_type},
                                              ctx->GetRegisteredOpInfo("pd_op.gather"));
+    block->push_back(result);
+    return result;
+}
+
+::pir::Operation * ImportGatherElements(const ::spacemit::framework::SpineNode & node,
+                                        ::pir::Block *                           block,
+                                        ::pir::IrContext *                       ctx,
+                                        ::pir::Value                             data,
+                                        ::pir::Value                             indices,
+                                        SpineGraphImportResult *                 imported,
+                                        int64_t                                  axis) {
+    CheckConstantIndices(imported->tensor_data, indices, node.Input(0).Dim().at(axis), "GatherElements");
+    ::pir::AttributeMap attrs{ { "axis", ::pir::Int64Attribute::get(ctx, axis) } };
+    const auto output_type = ConvertTensorType(node.Output(0), ctx);
+    auto * result = ::pir::Operation::Create({ data, indices }, attrs, { output_type },
+                                             ctx->GetRegisteredOpInfo("pd_op.gather_elements"));
     block->push_back(result);
     return result;
 }
@@ -699,8 +704,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
                                ::pir::Block *                                        block,
                                ::pir::IrContext *                                    ctx,
                                const std::unordered_map<std::string, ::pir::Value> & value_map,
-                               SpineGraphImportResult *                             imported,
-                               SpineGraphImportOptions options) {
+                               SpineGraphImportResult *                             imported) {
     const std::string source_op = onnxruntime::spacemit::IsYoloDecodeSource(node)
                                       ? node.OpDomain() + "." + node.OpType() : node.OpType();
     const auto * mapped = SpineGraphImporter::LookupPdOp(source_op);
@@ -729,11 +733,36 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         throw std::invalid_argument("SpineGraphImporter: pd_op '" + pd_op_name + "' is not registered");
     }
 
+    if (node.OpType() == "ConstantOfShape") {
+        onnxruntime::spacemit::ConstantOfShapeConfig config;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveConstantOfShape(node, graph, &config),
+                     "SpineGraphImporter: ConstantOfShape requires constant INT64 shape and valid value at {}",
+                     node.Name());
+        const ::pir::Type elem_type = DTypeToPirType(config.dtype, ctx);
+        const auto        phi_dtype = paddle::dialect::TransToPhiDataType(elem_type);
+        std::vector<::pir::Attribute> shape_attrs;
+        shape_attrs.reserve(config.shape.size());
+        for (const int64_t dim : config.shape) {
+            shape_attrs.push_back(::pir::Int64Attribute::get(ctx, dim));
+        }
+        ::pir::AttributeMap literal_attrs{
+            { "shape", ::pir::ArrayAttribute::get(ctx, std::move(shape_attrs)) },
+            { "dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi_dtype) },
+            { "values",
+              ::pir::ArrayAttribute::get(ctx, { paddle::dialect::MakeAssignValueScalarAttribute(ctx, config.value) }) },
+            { "place", paddle::dialect::PlaceAttribute::get(ctx, ::phi::CPUPlace()) },
+        };
+        const auto result_type = ::pir::DenseTensorType::get(ctx, elem_type, ::common::make_ddim(config.shape));
+        auto *     op          = ::pir::Operation::Create({}, std::move(literal_attrs), { result_type }, op_info);
+        block->push_back(op);
+        return op;
+    }
+
     // Compute attributes first: a Reshape / Squeeze / Unsqueeze whose shape /
     // axes initializer was folded into an attribute (FoldShapeOpConstantAttrs)
     // must not ALSO emit that initializer as a tensor operand — pd_op.reshape
     // carries shape as an IntArray attribute OR a tensor operand, never both.
-    ::pir::AttributeMap attrs = ConvertNodeAttributes(node, graph, ctx, options);
+    ::pir::AttributeMap attrs = ConvertNodeAttributes(node, graph, ctx);
     const bool          shape_is_attr =
         (pd_op_name == "pd_op.reshape" && attrs.find("shape") != attrs.end()) ||
         ((pd_op_name == "pd_op.squeeze" || pd_op_name == "pd_op.unsqueeze") && attrs.find("axis") != attrs.end());
@@ -761,28 +790,12 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     const auto integer_parameter = [&](::pir::Value value) {
         const auto type = value.type().dyn_cast<::pir::DenseTensorType>();
-        const auto * bytes = imported->quantization_context.Find(value);
-        if (!imported->quantization_context.IsInitializer(value) || !type || !bytes ||
-            type.dims().size() != 1 || type.dims()[0] < 0 ||
-            (!type.dtype().isa<::pir::Int64Type>() && !type.dtype().isa<::pir::Int32Type>())) {
+        std::vector<int64_t> decoded;
+        if (!type || type.dims().size() != 1 || !imported->tensor_data.ReadInt64(value, &decoded)) {
             SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape/axis parameter must be a constant integer vector");
         }
-        const size_t width = type.dtype().isa<::pir::Int64Type>() ? sizeof(int64_t) : sizeof(int32_t);
-        if (bytes->size() % width || bytes->size() / width != static_cast<size_t>(type.dims()[0])) {
-            SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape/axis parameter byte count mismatch");
-        }
         std::vector<::pir::Attribute> values;
-        for (size_t i = 0; i < bytes->size(); i += width) {
-            int64_t value;
-            if (width == sizeof(int64_t)) {
-                std::memcpy(&value, bytes->data() + i, sizeof(value));
-            } else {
-                int32_t small;
-                std::memcpy(&small, bytes->data() + i, sizeof(small));
-                value = small;
-            }
-            values.push_back(::pir::Int64Attribute::get(ctx, value));
-        }
+        for (auto v : decoded) values.push_back(::pir::Int64Attribute::get(ctx, v));
         return ::pir::ArrayAttribute::get(ctx, values);
     };
     if (node.OpType() == "Softmax" || node.OpType() == "LogSoftmax") {
@@ -824,7 +837,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         int64_t start = 0, end = 0;
         SPINE_EXPECT(onnxruntime::spacemit::ResolveShape(node, &start, &end),
                      "SpineGraphImporter: unsupported Shape schema");
-        const auto rank = static_cast<int64_t>(onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)).size());
+        const auto rank = static_cast<int64_t>(node.Input(0).Dim().size());
         attrs.erase("start");
         attrs.erase("end");
         const auto full_type = ::pir::DenseTensorType::get(ctx, ::pir::Int64Type::get(ctx), ::common::make_ddim({ rank }));
@@ -844,14 +857,14 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         };
         auto * slice_op =
             ::pir::Operation::Create({ shape_op->result(0) }, slice_attrs,
-                                     { ConvertTensorType(node.Output(0), ctx, options.preserve_logical_scalar) },
+                                     { ConvertTensorType(node.Output(0), ctx) },
                                      ctx->GetRegisteredOpInfo("pd_op.slice"));
         block->push_back(slice_op);
         return slice_op;
     }
 
     if (pd_op_name == "pd_op.reshape" && operands.size() == 2 && operands[1] &&
-        imported->quantization_context.IsInitializer(operands[1]) && imported->quantization_context.Find(operands[1])) {
+        imported->tensor_data.IsInitializer(operands[1]) && imported->tensor_data.Find(operands[1])) {
         attrs["shape"] = integer_parameter(operands[1]);
         operands.resize(1);
     }
@@ -861,14 +874,18 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         if (!onnxruntime::spacemit::ResolveGather(node, &axis, /*allow_dynamic=*/true)) {
             throw std::invalid_argument("Gather requires valid geometry and integer indices");
         }
-        return ImportGather(node, block, ctx, operands[0], operands[1], imported, axis, options);
+        return ImportGather(node, block, ctx, operands[0], operands[1], imported, axis);
     }
 
-    // Scalar logical rank is distinct from the EP's unit-element backing.
-    // Keep ordinary shape views and their axis-role propagation unchanged.
-    const bool shape_view = node.OpType() == "Squeeze" || node.OpType() == "Unsqueeze";
-    bool scalar_view = false;
-    if (shape_view) {
+    if (pd_op_name == "pd_op.gather_elements") {
+        int64_t axis;
+        if (!onnxruntime::spacemit::ResolveGatherElements(node, &axis, /*allow_dynamic=*/true)) {
+            throw std::invalid_argument("GatherElements requires valid geometry and integer indices");
+        }
+        return ImportGatherElements(node, block, ctx, operands[0], operands[1], imported, axis);
+    }
+
+    if (node.OpType() == "Squeeze" || node.OpType() == "Unsqueeze") {
         if (operands.empty() || !operands[0] || operands.size() > 2 || node.OutputCount() != 1 ||
             node.Input(0).Type() != node.Output(0).Type()) {
             SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape view requires one data tensor and optional constant axes");
@@ -882,34 +899,17 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
                 SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: Unsqueeze requires axes");
             attrs["axis"] = ::pir::ArrayAttribute::get(ctx, std::vector<::pir::Attribute>{});
         }
-        scalar_view = !options.preserve_logical_scalar &&
-                      (onnxruntime::spacemit::OnnxLogicalShape(node.Input(0)).empty() ||
-                       onnxruntime::spacemit::OnnxLogicalShape(node.Output(0)).empty());
-        if (scalar_view) {
-            const auto axis = attrs.at("axis").dyn_cast<::pir::ArrayAttribute>();
-            if (!axis) SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape-view axes must be an integer array");
-            std::vector<int64_t> axes;
-            for (auto value : axis.AsVector()) {
-                const auto integer = value.dyn_cast<::pir::Int64Attribute>();
-                if (!integer) SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape-view axis must be an integer");
-                axes.push_back(integer.data());
+        if (!attrs.at("axis").isa<::pir::ArrayAttribute>()) {
+            SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape-view axes must be an integer array");
+        }
+        // Use the same axis checks as inference. Omitted Squeeze axes can
+        // leave the rank unresolved until symbolic extents are bound.
+        if (node.Input(0).HasKnownRank()) {
+            const auto inferred = paddle::dialect::InferMetaForOp(pd_op_name, operands, attrs);
+            if (!inferred.empty() && !onnxruntime::spacemit::MatchesLogicalShape(
+                    node.Output(0), ::common::vectorize(inferred[0].cast<::pir::DenseTensorType>().dims()))) {
+                SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: shape view '{}' disagrees with its axes", node.Name());
             }
-            phi::MetaTensor input_meta(phi::TensorMeta(
-                ::common::make_ddim(onnxruntime::spacemit::OnnxLogicalShape(node.Input(0))), phi::DataType::FLOAT32));
-            phi::MetaTensor output_meta;
-            if (node.OpType() == "Squeeze") phi::SqueezeInferMeta(input_meta, axes, &output_meta);
-            else phi::UnsqueezeInferMeta(input_meta, axes, &output_meta);
-            if (::common::vectorize(output_meta.dims()) != onnxruntime::spacemit::OnnxLogicalShape(node.Output(0)))
-                SPINE_THROW_INVALID_ARGUMENT("SpineGraphImporter: scalar view output disagrees with its axes");
-            pd_op_name = "pd_op.reshape";
-            op_info = ctx->GetRegisteredOpInfo(pd_op_name);
-            auto output = node.Output(0).Dim();
-            if (output.empty()) output.push_back(1);
-            std::vector<::pir::Attribute> dims;
-            for (auto dim : output) dims.push_back(::pir::Int64Attribute::get(ctx, dim));
-            attrs.clear();
-            attrs["shape"] = ::pir::ArrayAttribute::get(ctx, dims);
-            operands.resize(1);
         }
     }
 
@@ -921,7 +921,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             SPINE_EXPECT(!attrs.count("split") && !attrs.count("num_outputs"), "Split has conflicting section specifications");
             // Symbolic-only imports may not load initializer payloads. Keep that
             // operand and the declared output shapes until executable import.
-            if (imported->quantization_context.Find(operands[1])) {
+            if (imported->tensor_data.Find(operands[1])) {
                 attrs["split"] = integer_parameter(operands[1]);
                 operands.resize(1);
             }
@@ -950,21 +950,27 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     if (pd_op_name == "pd_op.slice") {
         SPINE_EXPECT(!operands.empty() && operands[0], "Slice requires data");
-        const auto read = [&](size_t index, const char * name) {
-            ::pir::ArrayAttribute array;
-            if (index < operands.size() && operands[index]) array = integer_parameter(operands[index]);
-            else if (attrs.count(name)) array = attrs.at(name).dyn_cast<::pir::ArrayAttribute>();
-            std::vector<int64_t> values;
-            if (array) {
-                for (auto value : array.AsVector()) {
-                    const auto integer = value.dyn_cast<::pir::Int64Attribute>();
-                    SPINE_EXPECT(integer, "Slice parameters must be integer vectors");
-                    values.push_back(integer.data());
+        std::vector<int64_t> starts, ends, axes, steps;
+        if (!onnxruntime::spacemit::ResolveShapeDerivedSlice(node, graph, &starts, &ends, &axes, &steps)) {
+            const auto read = [&](size_t index, const char * name) {
+                ::pir::ArrayAttribute array;
+                if (index < operands.size() && operands[index]) array = integer_parameter(operands[index]);
+                else if (attrs.count(name)) array = attrs.at(name).dyn_cast<::pir::ArrayAttribute>();
+                std::vector<int64_t> values;
+                if (array) {
+                    for (auto value : array.AsVector()) {
+                        const auto integer = value.dyn_cast<::pir::Int64Attribute>();
+                        SPINE_EXPECT(integer, "Slice parameters must be integer vectors");
+                        values.push_back(integer.data());
+                    }
                 }
-            }
-            return values;
-        };
-        auto starts = read(1, "starts"), ends = read(2, "ends"), axes = read(3, "axes"), steps = read(4, "steps");
+                return values;
+            };
+            starts = read(1, "starts");
+            ends   = read(2, "ends");
+            axes   = read(3, "axes");
+            steps  = read(4, "steps");
+        }
         if (axes.empty()) for (size_t i = 0; i < starts.size(); ++i) axes.push_back(i);
         if (steps.empty()) steps.assign(starts.size(), 1);
         SPINE_EXPECT(starts.size() == ends.size() && axes.size() == starts.size() && steps.size() == starts.size(),
@@ -1017,6 +1023,18 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
                      node.Name());
     }
 
+    if (pd_op_name == "pd_op.logical_not" || pd_op_name == "pd_op.logical_and" || pd_op_name == "pd_op.logical_or" ||
+        pd_op_name == "pd_op.logical_xor") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveLogical(node), "Unsupported logical schema or geometry at {}",
+                     node.Name());
+    }
+
+    if (pd_op_name == "pd_op.bitwise_not" || pd_op_name == "pd_op.bitwise_and" || pd_op_name == "pd_op.bitwise_or" ||
+        pd_op_name == "pd_op.bitwise_xor") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveBitwise(node), "Unsupported bitwise schema or geometry at {}",
+                     node.Name());
+    }
+
     if (pd_op_name == "pd_op.grid_sample") {
         onnxruntime::spacemit::GridSampleConfig config;
         SPINE_EXPECT(onnxruntime::spacemit::ResolveGridSample(node, &config), "Unsupported GridSample schema or geometry");
@@ -1042,9 +1060,9 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
     if (node.OpType() == "Resize") {
         SPINE_EXPECT(operands.size() == 3 && operands[0] && operands[2] &&
                          node.Input(2).Type() == ::spacemit::core::dtype::kFloat32 &&
-                         imported->quantization_context.IsInitializer(operands[2]),
+                         imported->tensor_data.IsInitializer(operands[2]),
                      "Resize requires a constant channels-last scales input");
-        const auto scales = imported->quantization_context.Read(operands[2]);
+        const auto scales = imported->tensor_data.Read(operands[2]);
         const auto in = node.Input(0).Dim(), out = node.Output(0).Dim();
         const auto rank = in.size();
         SPINE_EXPECT(rank >= 3 && rank <= 5 && scales.size() == rank && out.size() == rank &&
@@ -1108,10 +1126,10 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         for (size_t i = 1; i < operands.size(); ++i) operands[i] = cast_to(operands[i], dtype);
         const auto bins = attrs.at("reg_max").dyn_cast<::pir::Int64Attribute>().data();
         operands[1] = emit("pd_op.reshape", {operands[1]}, {{"shape", int_array({1, bins, 1, 1})}})->result(0);
-        auto & constants = imported->quantization_context;
+        auto & constants = imported->tensor_data;
         const auto divisor = dtype.isa<::pir::Float16Type>()
-            ? constants.RegisterF16(block, &imported->initializers, {1}, {phi::dtype::float16(2.f)})
-            : constants.RegisterF32(block, &imported->initializers, {1}, {2.f});
+            ? constants.RegisterF16(block, {1}, {phi::dtype::float16(2.f)})
+            : constants.RegisterF32(block, {1}, {2.f});
         operands.insert(operands.begin() + 4, divisor);
         return emit("pd_op.yolo_decode", operands,
                     {{"classnum", attrs.at("num_class")}, {"gridnum", ::pir::Int64Attribute::get(ctx, 4)},
@@ -1228,7 +1246,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             dequantize.Inputs().push_back(node.Inputs()[3]);
         }
         dequantize.Outputs().push_back(&weight);
-        auto *     rhs_dq = ConvertNode(dequantize, graph, block, ctx, value_map, imported, options);
+        auto *     rhs_dq = ConvertNode(dequantize, graph, block, ctx, value_map, imported);
         const auto bias = operands.size() == 5 ? operands[4] : ::pir::Value{};
         operands = { lhs_dq->result(0), rhs_dq->result(0), bias };
     }
@@ -1258,14 +1276,8 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         if (out_tensor == nullptr || out_tensor->Name().empty()) {
             result_types.push_back(::pir::UndefinedType::get(ctx));
         } else {
-            result_types.push_back(ConvertTensorType(*out_tensor, ctx, options.preserve_logical_scalar));
+            result_types.push_back(ConvertTensorType(*out_tensor, ctx));
         }
-    }
-
-    if (pd_op_name == "pd_op.cast" &&
-        attrs.at("dtype").dyn_cast<paddle::dialect::DataTypeAttribute>().data() == ::phi::DataType::BOOL) {
-        const auto declared = result_types.at(0).dyn_cast<::pir::DenseTensorType>();
-        result_types[0] = ::pir::DenseTensorType::get(ctx, ::pir::BoolType::get(ctx), declared.dims());
     }
 
     if (paddle::dialect::IsExtendedNormalization(pd_op_name)) {
@@ -1274,11 +1286,6 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
         result_types = paddle::dialect::InferExtendedNormalization(pd_op_name, input_types, attrs);
     } else if (pd_op_name == "pd_op.batch_norm") {
         result_types = { operands[0].type() };
-    }
-
-    if (scalar_view && node.Output(0).Dim().empty()) {
-        result_types[0] =
-            ::pir::DenseTensorType::get(ctx, DTypeToPirType(node.Output(0).Type(), ctx), ::common::make_ddim({ 1 }));
     }
 
     if (pd_op_name == "pd_op.quantize_linear" || pd_op_name == "pd_op.dequantize_linear") {
@@ -1311,15 +1318,13 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             // Keep PIR's explicit three-operand contract. Append an owned
             // initializer, just like region-local folded bias constants; never
             // promote a parent runtime buffer based on its current contents.
-            const auto zero = block->AddArg(::pir::DenseTensorType::get(ctx, integer, scale.dims()));
             const size_t count = dims.empty() ? 1 : static_cast<size_t>(dims[0]);
             const size_t width = integer.isa<::pir::Int32Type>() ? sizeof(int32_t) : integer.isa<::pir::Int16Type>() ? sizeof(int16_t) : sizeof(int8_t);
             if (count > std::numeric_limits<size_t>::max() / width) {
                 throw std::invalid_argument("SpineGraphImporter: implicit DQ zero point size overflows");
             }
-            imported->quantization_context.data.emplace(zero, std::vector<uint8_t>(count * width, 0));
-            imported->quantization_context.initializers.insert(zero);
-            imported->initializers.push_back(zero);
+            auto zero = imported->tensor_data.RegisterConstant(
+                *block, ::pir::DenseTensorType::get(ctx, integer, scale.dims()), std::vector<uint8_t>(count * width, 0));
             operands.resize(3);
             operands[2] = zero;
         }
@@ -1429,12 +1434,7 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
             append("pd_op.unsqueeze", {{"axis", ::pir::ArrayAttribute::get(ctx, values)}});
         };
         if (rank == 0) {
-            if (options.preserve_logical_scalar) {
-                unsqueeze({0, 1});
-            } else {
-                append("pd_op.reshape", {{"shape", ::pir::ArrayAttribute::get(ctx,
-                    {::pir::Int64Attribute::get(ctx, 1), ::pir::Int64Attribute::get(ctx, 1)})}});
-            }
+            unsqueeze({0, 1});
         } else if (axis == 0 || axis == rank) {
             flatten(0, rank - 1);
             unsqueeze({axis == 0 ? 0 : 1});
@@ -1447,11 +1447,6 @@ void ImportPadValue(const ONNX_NAMESPACE::TensorProto & value, DLDataType type,
 
     ::pir::Operation * op = ::pir::Operation::Create(operands, attrs, result_types, op_info);
     block->push_back(op);
-    if (scalar_view) {
-        const auto rank = result_types[0].dyn_cast<::pir::DenseTensorType>().dims().size();
-        paddle::dialect::SetReshapeResultRoles(op, std::vector<paddle::dialect::AxisRole>(
-                                                     rank, paddle::dialect::AxisRole::kSingleton));
-    }
     return op;
 }
 
@@ -1504,7 +1499,7 @@ void SeedInputSymbolicShape(const ::spacemit::framework::SpineTensor & tensor,
                             std::unordered_map<std::string, std::string> & param_to_sym,
                             std::unordered_map<std::string, std::string> & sym_to_param) {
     const auto type = arg.type().dyn_cast<::pir::DenseTensorType>();
-    if (!type) {
+    if (!type || !tensor.HasKnownRank()) {
         return;
     }
     const auto * declared_shape = tensor.GetShape();
@@ -1536,47 +1531,11 @@ void SeedInputSymbolicShape(const ::spacemit::framework::SpineTensor & tensor,
     shape_analysis.SetShapeOrDataForValue(arg, symbol::TensorShapeOrDataDimExprs(std::move(sym_dims)));
 }
 
-void SeedSmallIntInitializerData(const ::spacemit::framework::SpineTensor &                             tensor,
-                                 const ::spacemit::framework::SpineGraph &                              graph,
-                                 const std::unordered_map<std::string, std::vector<uint8_t>> &          initializer_data,
-                                 ::pir::Value                                                           arg,
-                                 ::pir::ShapeConstraintIRAnalysis &                                     shape_analysis) {
-    constexpr size_t kMaxShapeConstantElems = 16;
-    const auto       type                   = arg.type().dyn_cast<::pir::DenseTensorType>();
-    if (!type || type.dims().size() > 1 ||
-        (!type.dtype().isa<::pir::Int64Type>() && !type.dtype().isa<::pir::Int32Type>())) {
-        return;
-    }
+void SeedSmallIntInitializerData(const ::pir::TensorDataContext & constants, ::pir::Value arg,
+                                 ::pir::ShapeConstraintIRAnalysis & shape_analysis) {
+    const auto type = arg.type().dyn_cast<::pir::DenseTensorType>();
     std::vector<int64_t> values;
-    if (!onnxruntime::spacemit::detail::ReadIntegerVectorInitializer(tensor, graph, &values)) {
-        const auto it = initializer_data.find(tensor.Name());
-        if (it == initializer_data.end()) {
-            return;
-        }
-        const size_t width = type.dtype().isa<::pir::Int64Type>() ? sizeof(int64_t) : sizeof(int32_t);
-        if (it->second.size() % width != 0) {
-            return;
-        }
-        const size_t count = it->second.size() / width;
-        if (count > kMaxShapeConstantElems) {
-            return;
-        }
-        values.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            if (width == sizeof(int64_t)) {
-                int64_t v = 0;
-                std::memcpy(&v, it->second.data() + i * width, width);
-                values[i] = v;
-            } else {
-                int32_t v = 0;
-                std::memcpy(&v, it->second.data() + i * width, width);
-                values[i] = v;
-            }
-        }
-    }
-    if (values.size() > kMaxShapeConstantElems) {
-        return;
-    }
+    if (!type || type.dims().size() > 1 || !constants.ReadInt64(arg, &values, ::common::shape_expr::kMaxElements)) return;
     std::vector<symbol::DimExpr> shape;
     for (int i = 0; i < type.dims().size(); ++i) {
         if (type.dims()[i] < 0) return;
@@ -1597,10 +1556,9 @@ const std::string * SpineGraphImporter::LookupPdOp(const std::string & onnx_op_t
     return it == map.end() ? nullptr : &it->second;
 }
 
-SpineGraphImportResult SpineGraphImporter::Import(
-    const ::spacemit::framework::SpineGraph &                                            graph,
-    const std::unordered_map<std::string, std::vector<uint8_t>> & initializer_data,
-    SpineGraphImportOptions options) {
+namespace {
+SpineGraphImportResult ImportGraph(const ::spacemit::framework::SpineGraph & graph,
+                                   const SpineGraphImporter::InitializerData * sidecar) {
     paddle::dialect::RegisterOperatorDialect();
 
     auto *         ctx     = ::pir::IrContext::Instance();
@@ -1608,23 +1566,19 @@ SpineGraphImportResult SpineGraphImporter::Import(
     ::pir::Block * block   = program->block();
 
     std::unordered_map<std::string, ::pir::Value> value_map;
-    std::unordered_set<std::string>               initializer_names;
-    for (auto * tensor : graph.GetGraphInitializers()) {
-        if (tensor != nullptr && !tensor->Name().empty() && graph.IsConstantInitializer(tensor->Name())) {
-            initializer_names.insert(tensor->Name());
-        }
-    }
-
-    // ONNX includes initializers in graph inputs. Give every external tensor
-    // exactly one block argument and one role in SpineGraphImportResult.
+    SpineGraphImportResult result;
+    // Runtime defaults are inputs. Only the graph's immutable list becomes
+    // initializer arguments, in its original (not map iteration) order.
     auto & shape_analysis = ::pir::ShapeAnalysisManager::Instance().Get(program.get());
     std::unordered_map<std::string, std::string> onnx_param_to_sym;
     std::unordered_map<std::string, std::string> sym_to_onnx_param;
     for (auto * tensor : graph.GetGraphInputs()) {
-        if (tensor == nullptr || tensor->Name().empty() || initializer_names.count(tensor->Name()) != 0) {
+        if (tensor == nullptr || tensor->Name().empty() || graph.IsConstantInitializer(tensor->Name())) {
             continue;
         }
-        auto arg = block->AddArg(ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar));
+        auto arg = block->AddArg(ConvertTensorType(*tensor, ctx));
+        result.inputs.push_back(arg);
+        result.input_names.push_back(tensor->Name());
         value_map[tensor->Name()] = arg;
         SeedInputSymbolicShape(*tensor, arg, shape_analysis, onnx_param_to_sym, sym_to_onnx_param);
     }
@@ -1633,44 +1587,38 @@ SpineGraphImportResult SpineGraphImporter::Import(
         if (tensor == nullptr || tensor->Name().empty()) {
             continue;
         }
-        auto type = ConvertTensorType(*tensor, ctx, options.preserve_logical_scalar);
+        auto type = ConvertTensorType(*tensor, ctx);
         if (direction_free.count(tensor->Name()) != 0) {
             type = DropLeadingUnitAxis(type, ctx);
         }
-        auto arg = block->AddArg(type);
-        value_map[tensor->Name()] = arg;
-        SeedSmallIntInitializerData(*tensor, graph, initializer_data, arg, shape_analysis);
+        const auto & name = tensor->Name();
+        ::pir::Value arg;
+        const auto * source = graph.GetInitializer(name);
+        if (sidecar && sidecar->count(name)) {
+            arg = result.tensor_data.RegisterConstant(*block, type, sidecar->at(name), name);
+        } else if (source && source->is_constant && source->data) {
+            const auto & raw = source->RawData();
+            arg = result.tensor_data.RegisterConstant(*block, type, {raw.begin(), raw.end()}, name);
+        } else if (sidecar) {
+            arg = block->AddArg(type);
+            result.tensor_data.DeclareInitializer(arg, name);
+        } else {
+            throw std::invalid_argument("SpineGraphImporter: missing constant payload for " + name);
+        }
+        value_map[name] = arg;
+        SeedSmallIntInitializerData(result.tensor_data, arg, shape_analysis);
     }
-
-    // Resolve original bindings before importing nodes that can append constants.
-    SpineGraphImportResult result;
     result.program = std::move(program);
     result.symbolic_dim_names = std::move(sym_to_onnx_param);
-    for (auto * tensor : graph.GetGraphInputs()) {
-        if (tensor != nullptr && !tensor->Name().empty() && initializer_names.count(tensor->Name()) == 0) {
-            result.inputs.push_back(value_map.at(tensor->Name()));
-            result.input_names.push_back(tensor->Name());
-        }
-    }
-    for (auto * tensor : graph.GetGraphInitializers()) {
-        if (tensor != nullptr && !tensor->Name().empty()) {
-            result.initializers.push_back(value_map.at(tensor->Name()));
-            result.initializer_names.push_back(tensor->Name());
-            result.quantization_context.initializers.insert(value_map.at(tensor->Name()));
-            auto data = initializer_data.find(tensor->Name());
-            if (data != initializer_data.end()) {
-                result.quantization_context.data.emplace(value_map.at(tensor->Name()), data->second);
-            }
-        }
-    }
+
     // Graph normalization can append producers after an existing consumer.
     for (auto index : graph.GetSpineNodesInTopologicalOrder()) {
         auto * node = graph.GetSpineNode(index);
         if (node == nullptr) {
             continue;
         }
-        ::pir::Operation * op = ConvertNode(*node, graph, block, ctx, value_map, &result, options);
-        result.operation_sources.emplace(op->id(), node);
+        ::pir::Operation * op = ConvertNode(*node, graph, block, ctx, value_map, &result);
+        ::pir::SetSource(*op, *node);
         for (size_t i = 0; i < node->OutputCount(); ++i) {
             const auto * out = node->OutputPtr(i);
             if (out && !out->Name().empty()) {
@@ -1685,8 +1633,17 @@ SpineGraphImportResult SpineGraphImporter::Import(
             result.output_names.push_back(tensor->Name());
         }
     }
-    result.initializer_names.resize(result.initializers.size());
     return result;
+}
+}  // namespace
+
+SpineGraphImportResult SpineGraphImporter::Import(const ::spacemit::framework::SpineGraph & graph) {
+    return ImportGraph(graph, nullptr);
+}
+
+SpineGraphImportResult SpineGraphImporter::ImportForAnalysis(const ::spacemit::framework::SpineGraph & graph,
+                                                           const InitializerData & data) {
+    return ImportGraph(graph, &data);
 }
 
 }  // namespace tile_compiler

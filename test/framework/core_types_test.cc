@@ -49,6 +49,11 @@ TEST(CoreTypesTest, ExtendedVocabularyHasExplicitStorageWidths) {
 
 TEST(CoreTypesTest, ShapeProductsPreserveScalarEmptyAndLargeTensors) {
     EXPECT_EQ(ShapeSize(SpineDims{}), 1);
+    EXPECT_EQ(::spacemit::epc::EpcCompactTensorBytes(MakeTensor(nullptr, dtype::kBool, 0, nullptr)), 0U);
+    int64_t one = 1;
+    for (const auto type : { dtype::kBool, dtype::kUInt8 }) {
+        EXPECT_EQ(::spacemit::epc::EpcCompactTensorBytes(MakeTensor(nullptr, type, 1, &one)), 1U);
+    }
     EXPECT_EQ(ShapeSize(SpineDims{ 2, 0, 3 }), 0);
     const SpineDims shape{ 65536, 65536, 2 };
     EXPECT_EQ(ShapeSize(shape), int64_t{ 1 } << 33);

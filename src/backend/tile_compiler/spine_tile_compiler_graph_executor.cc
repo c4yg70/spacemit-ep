@@ -7,71 +7,12 @@
 #include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/builtin_type.h"
-#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 
 namespace spacemit::backend {
 using core::SpineDims;
 using framework::SpineGraph;
 
 namespace {
-::pir::Type ToPirType(DLDataType dtype, ::pir::IrContext * context) {
-    switch (core::DTypeKey(dtype)) {
-        case core::DTypeKey(core::dtype::kFloat16):
-            return ::pir::Float16Type::get(context);
-        case core::DTypeKey(core::dtype::kFloat32):
-            return ::pir::Float32Type::get(context);
-        case core::DTypeKey(core::dtype::kFloat64):
-            return ::pir::Float64Type::get(context);
-        case core::DTypeKey(core::dtype::kInt8):
-            return ::pir::Int8Type::get(context);
-        case core::DTypeKey(core::dtype::kUInt8):
-            return ::pir::UInt8Type::get(context);
-        case core::DTypeKey(core::dtype::kInt16):
-            return ::pir::Int16Type::get(context);
-        case core::DTypeKey(core::dtype::kInt32):
-            return ::pir::Int32Type::get(context);
-        case core::DTypeKey(core::dtype::kInt64):
-            return ::pir::Int64Type::get(context);
-        default:
-            SPINE_THROW_EX("Unsupported TileCompiler tensor dtype {0}", core::DTypeName(dtype));
-    }
-}
-
-DLDataType ToSpineType(::pir::Type dtype) {
-    if (dtype.isa<::pir::Float16Type>()) {
-        return core::dtype::kFloat16;
-    }
-    if (dtype.isa<::pir::Float32Type>()) {
-        return core::dtype::kFloat32;
-    }
-    if (dtype.isa<::pir::Float64Type>()) {
-        return core::dtype::kFloat64;
-    }
-    if (dtype.isa<::pir::Int8Type>()) {
-        return core::dtype::kInt8;
-    }
-    if (dtype.isa<::pir::UInt8Type>()) {
-        return core::dtype::kUInt8;
-    }
-    if (dtype.isa<::pir::Int16Type>()) {
-        return core::dtype::kInt16;
-    }
-    if (dtype.isa<::pir::Int32Type>()) {
-        return core::dtype::kInt32;
-    }
-    if (dtype.isa<::pir::Int64Type>()) {
-        return core::dtype::kInt64;
-    }
-    SPINE_THROW_EX("Unsupported TileCompiler PIR output dtype");
-}
-
-// Ops whose constant operands are compile-time parameters rather than data.
-// Their initializers are small (a scalar or a per-channel vector), so
-// retaining them costs nothing next to the weights the non-QDQ path skips.
-const std::unordered_set<std::string> kScalarParameterOps = {
-    "Add", "Sub", "Mul", "Div", "Pow", "Sqrt", "Erf", "ReduceMean", "ReduceSum",
-};
-
 ::spacemit::core::SpineDims ShapeKey(const std::vector<SpineTileCompilerSession::Binding> & inputs) {
     std::vector<int64_t> key;
     for (const auto & input : inputs) {
@@ -102,35 +43,26 @@ void SpineTileCompilerGraphExecutor::CompileProgram() {
     optimizer::SpineGraphTransformer::EliminateEmptyConcatInputs(*subgraph_);
     session_            = std::make_unique<SpineTileCompilerSession>();
     session_->region_id = options_.model_hash;
-    std::unordered_map<std::string, std::vector<uint8_t>> constants;
-    for (const auto & [name, source] : subgraph_->Initializers()) {
-        if (source.is_constant) {
-            const auto & bytes = source.RawData();
-            constants.emplace(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
-        }
-    }
-    session_->imported = cinn::tile_compiler::SpineGraphImporter::Import(*subgraph_, constants);
-    cinn::tile_compiler::FrontendPassOptions frontend_options;
-    frontend_options.infer_shapes           = false;
-    frontend_options.fp32_attention_to_fp16 = (compile_options_.dense_accuracy_level == 1);
-    cinn::tile_compiler::RunPassesFrontendCommon(session_->imported, frontend_options);
+    session_->imported  = cinn::tile_compiler::SpineGraphImporter::Import(*subgraph_);
+    cinn::tile_compiler::RunPassesFrontendCommon(
+        session_->imported, cinn::tile_compiler::TileFrontendOptions(compile_options_.dense_accuracy_level));
     for (size_t i = 0; i < session_->imported.inputs.size(); ++i) {
         const auto & name = session_->imported.input_names.at(i);
         session_->runtime_inputs.push_back({ name, &Input(name) });
     }
-    for (size_t i = 0; i < session_->imported.initializers.size(); ++i) {
-        const auto value = session_->imported.initializers[i];
+    for (size_t i = 0; i < session_->imported.tensor_data.Initializers().size(); ++i) {
+        const auto value = session_->imported.tensor_data.Initializers()[i];
         const auto type  = value.type().dyn_cast<::pir::DenseTensorType>();
         SPINE_EXPECT(type, "TileCompiler initializer has no dense type");
-        const auto * payload = session_->imported.quantization_context.Find(value);
+        const auto * payload = session_->imported.tensor_data.Find(value);
         SPINE_EXPECT(payload, "TileCompiler initializer has no immutable payload");
         auto tensor = std::make_shared<framework::SpineGraphIOTensor>(
-            framework::SpineTensorInfo(ToSpineType(type.dtype()), ::common::vectorize<int64_t>(type.dims())),
+            framework::SpineTensorInfo(cinn::tile_compiler::PirTypeToDType(type.dtype()),
+                                       ::common::vectorize<int64_t>(type.dims())),
             const_cast<uint8_t *>(payload->data()));
         SPINE_EXPECT(tensor->Info().GetMemSize() == static_cast<int64_t>(payload->size()),
                      "TileCompiler constant payload mismatch");
-        const auto name = i < session_->imported.initializer_names.size() ? session_->imported.initializer_names[i] :
-                                                                            "folded_" + std::to_string(i);
+        const auto & name = session_->imported.tensor_data.SourceName(value);
         session_->initializers.push_back({ name, tensor.get() });
         session_->folded_initializers.push_back(std::move(tensor));
     }
@@ -146,6 +78,8 @@ void SpineTileCompilerGraphExecutor::Compile() {
             for (const auto & binding : GetRuntimeInputs()) {
                 const auto & name   = ordered_inputs_[binding.index];
                 auto *       tensor = subgraph_->GetSpineTensor(name);
+                SPINE_EXPECT(tensor->HasKnownRank() && !tensor->Dim().empty(),
+                             "EPC input {} requires a known positive rank", name);
                 binding.tensor->Reset(framework::SpineTensorInfo(tensor->Type(), tensor->Dim()));
             }
         }
@@ -200,72 +134,26 @@ void SpineTileCompilerGraphExecutor::InferShape() {
     SPINE_EXPECT(session_->runtime_inputs.size() == session_->imported.inputs.size(),
                  "TileCompiler input value count mismatch");
     for (size_t i = 0; i < session_->runtime_inputs.size(); ++i) {
-        auto &       input = session_->runtime_inputs[i];
-        const auto & info  = input.tensor->Info();
+        auto &       input     = session_->runtime_inputs[i];
+        const auto & info      = input.tensor->Info();
+        const auto   elem_type = cinn::tile_compiler::DTypeToPirType(info.dtype, context);
         session_->imported.inputs[i].set_type(
-            ::pir::DenseTensorType::get(context, ToPirType(info.dtype, context), ::common::make_ddim(info.shape)));
+            ::pir::DenseTensorType::get(context, elem_type, ::common::make_ddim(info.shape)));
     }
-    cinn::tile_compiler::RunPassesInferShape(session_->imported.program.get());
-
-    // The imported types mirror the EP graph tensors, whose shapes are not
-    // derived from op semantics and can be stale (e.g. a Gemm output keeps the
-    // pre-transpose N). The whole tile-compiler pipeline treats the result TYPE
-    // as the source of truth (memory planning, buffer sizing, tile extents),
-    // while the pass above only records symbolic shapes in the analysis side
-    // table. Push the inferred static shapes back into the types so both agree;
-    // a stale type otherwise sizes a buffer differently from what the kernels
-    // write and corrupts the heap. Only fully static inferred shapes override.
-    auto &     shape_analysis = ::pir::ShapeAnalysisManager::Instance().Get(session_->imported.program.get());
-    const auto refresh_type   = [&shape_analysis, context](::pir::Value value) {
-        const auto imported_type = value.type().dyn_cast<::pir::DenseTensorType>();
-        if (!imported_type) {
-            return;
-        }
-        // GetShapeOrDataForValue throws instead of reporting absence, and the
-        // public API exposes no existence query, so guard with a catch: a
-        // re-entrant ReCompile sees values created after the last inference run
-        // (and any spine op lacking an InferSymbolicShape has no entry at all).
-        const symbol::ShapeOrDataDimExprs * shape_or_data = nullptr;
-        try {
-            shape_or_data = &shape_analysis.GetShapeOrDataForValue(value);
-        } catch (const std::exception &) {
-            return;
-        }
-        if (!shape_or_data->isa<symbol::TensorShapeOrDataDimExprs>()) {
-            return;
-        }
-        std::vector<int64_t> inferred;
-        for (const auto & dim_expr : shape_or_data->shape()) {
-            if (!dim_expr.isa<std::int64_t>()) {
-                return;  // dynamic dim: keep the imported type
-            }
-            inferred.push_back(dim_expr.Get<std::int64_t>());
-        }
-        if (inferred.empty() || ::common::vectorize<int64_t>(imported_type.dims()) == inferred) {
-            return;
-        }
-        value.set_type(::pir::DenseTensorType::get(context, imported_type.dtype(), ::common::make_ddim(inferred)));
-    };
-    // Every value is refreshed, not just the graph outputs: the EP graph
-    // carries stale shapes on intermediate tensors too, and a buffer sized from
-    // a stale type is written past its end by the kernels.
-    for (auto & op : *session_->imported.program->block()) {
-        for (uint32_t result_index = 0; result_index < op.num_results(); ++result_index) {
-            refresh_type(op.result(result_index));
-        }
-    }
+    cinn::tile_compiler::RunPassesInferShape(session_->imported, cinn::tile_compiler::ShapePhase::kBound);
 
     SPINE_EXPECT(session_->runtime_outputs.size() == session_->imported.outputs.size(),
                  "TileCompiler output binding mismatch");
     for (size_t i = 0; i < session_->runtime_outputs.size(); ++i) {
         const auto type = session_->imported.outputs[i].type().dyn_cast<::pir::DenseTensorType>();
         SPINE_EXPECT(type, "TileCompiler requires dense output types");
+        SPINE_EXPECT(type.dims().size() >= 0, "TileCompiler output rank is unresolved");
         core::SpineDims shape = ::common::vectorize<int64_t>(type.dims());
         for (auto dim : shape) {
             SPINE_EXPECT(dim >= 0, "TileCompiler output still has dynamic dimensions");
         }
         auto * tensor = session_->runtime_outputs[i].tensor;
-        tensor->Reset(framework::SpineTensorInfo(ToSpineType(type.dtype()), shape));
+        tensor->Reset(framework::SpineTensorInfo(cinn::tile_compiler::PirTypeToDType(type.dtype()), shape));
     }
     session_->inferred_shape_key = std::move(shape_key);
     session_->shape_inferred     = true;

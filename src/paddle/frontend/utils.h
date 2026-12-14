@@ -18,6 +18,26 @@
 
 namespace onnxruntime::spacemit {
 
+// Unsupported ONNX types must fail admission without aborting partitioning.
+inline DLDataType DTypeForCapability(const ::spacemit::framework::SpineTensor & tensor) {
+    try {
+        return tensor.Type();
+    } catch (const std::runtime_error &) {
+        return ::spacemit::core::dtype::kUndefined;
+    }
+}
+
+inline bool MatchesLogicalShape(const ::spacemit::framework::SpineTensor & tensor,
+                                 const std::vector<int64_t> & expected) {
+    if (!tensor.HasKnownRank()) return true;
+    const auto actual = tensor.Dim();
+    if (actual.size() != expected.size()) return false;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i] >= 0 && expected[i] >= 0 && actual[i] != expected[i]) return false;
+    }
+    return true;
+}
+
 inline bool IsExtendedNormalization(const std::string & op) {
     return op == "RMSNormalization" || op == "SimplifiedLayerNormalization" ||
            op == "SkipSimplifiedLayerNormalization" || op == "InstanceNormalization" || op == "GroupNormalization";
@@ -82,15 +102,7 @@ inline bool SupportsBatchNormalization(const ::spacemit::framework::SpineNode & 
     if (node.SinceVersion() > 0 && node.SinceVersion() < 14 && (scale_dtype != x_dtype || mean_dtype != x_dtype)) {
         return false;
     }
-    const auto   output_dims  = node.Output(0).Dim();
-    const auto * output_shape = node.Output(0).GetShape();
-    if (output_shape && output_shape->dim_size() != rank) return false;
-    if (output_shape || !output_dims.empty()) {
-        if (output_dims.size() != dims.size()) return false;
-        for (size_t i = 0; i < dims.size(); ++i) {
-            if (dims[i] >= 0 && output_dims[i] >= 0 && dims[i] != output_dims[i]) return false;
-        }
-    }
+    if (!MatchesLogicalShape(node.Output(0), dims)) return false;
     for (const auto & [key, attr] : node.Attributes()) {
         if (key == "epsilon") {
             if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f()) || attr.f() < 0.f) {
@@ -145,14 +157,7 @@ inline bool SupportsExtendedNormalization(const ::spacemit::framework::SpineNode
     // Context-dependent ONNX functions (for example GroupNormalization-21)
     // may have a typed output with unknown rank. Infer that shape from X;
     // an explicitly declared scalar/rank/extent must still be compatible.
-    const auto output_dims = node.Output(0).Dim();
-    const auto * output_shape = node.Output(0).GetShape();
-    if (output_shape && output_shape->dim_size() != rank) return false;
-    if (output_shape || !output_dims.empty()) {
-        if (output_dims.size() != dims.size()) return false;
-        for (size_t i = 0; i < dims.size(); ++i)
-            if (dims[i] >= 0 && output_dims[i] >= 0 && dims[i] != output_dims[i]) return false;
-    }
+    if (!MatchesLogicalShape(node.Output(0), dims)) return false;
     const auto & attrs = node.Attributes();
     const auto integer = [&](const char * name, int64_t fallback) {
         auto it = attrs.find(name);
@@ -268,14 +273,24 @@ inline bool SupportsQdqAttributes(const ::spacemit::framework::SpineNode & op) {
            division == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
 }
 
-inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, bool default_consumer = false) {
+// Source-format admission is independent of the PIR fusion policy.
+struct QdqFormat {
+    enum class Storage { kSigned8OrConstantI32, kByteOrWideToF32 };
+    Storage storage;
+    bool fp16_scale;
+    bool explicit_division;
+};
+
+inline constexpr QdqFormat kTileQdqFormat{QdqFormat::Storage::kSigned8OrConstantI32, false, false};
+inline constexpr QdqFormat kDefaultQdqFormat{QdqFormat::Storage::kByteOrWideToF32, true, true};
+
+inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, QdqFormat format) {
     if ((op.InputCount() != 2U && op.InputCount() != 3U) || op.OutputCount() != 1U || !op.InputPtr(0) ||
         !op.InputPtr(1) || !op.OutputPtr(0)) {
         return false;
     }
     const bool quantize = op.OpType() == "QuantizeLinear";
-    // TileCompiler has no explicit division-precision lowering yet.
-    if (!default_consumer && quantize && QuantizeDivisionDtype(op) != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED)
+    if (!format.explicit_division && quantize && QuantizeDivisionDtype(op) != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED)
         return false;
     const bool has_zp   = op.InputCount() == 3U && op.InputPtr(2) && !op.Input(2).Name().empty();
     // ONNX DQ defaults the optional zero point to zero in the input dtype.
@@ -285,15 +300,15 @@ inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, bool defaul
     }
     const auto real_type    = quantize ? op.Input(0).Type() : op.Output(0).Type();
     const auto integer_type = quantize ? op.Output(0).Type() : op.Input(0).Type();
-    const bool constant_i32 = !quantize && integer_type == ::spacemit::core::dtype::kInt32 && op.Input(0).IsConstant();
-    const bool default_integer =
-        integer_type == ::spacemit::core::dtype::kInt8 || integer_type == ::spacemit::core::dtype::kUInt8 ||
-        (!quantize && real_type == ::spacemit::core::dtype::kFloat32 &&
-         (integer_type == ::spacemit::core::dtype::kInt16 || integer_type == ::spacemit::core::dtype::kInt32));
-    const bool scale_supported = op.Input(1).Type() == ::spacemit::core::dtype::kFloat32 ||
-                                 (default_consumer && op.Input(1).Type() == ::spacemit::core::dtype::kFloat16);
-    if (!((real_type == ::spacemit::core::dtype::kFloat32 || real_type == ::spacemit::core::dtype::kFloat16) &&
-          (default_consumer ? default_integer : integer_type == ::spacemit::core::dtype::kInt8 || constant_i32) &&
+    using namespace ::spacemit::core::dtype;
+    const bool signed_only = format.storage == QdqFormat::Storage::kSigned8OrConstantI32;
+    const bool integer_supported = integer_type == kInt8 ||
+        (signed_only ? (!quantize && integer_type == kInt32 && op.Input(0).IsConstant()) :
+                       (integer_type == kUInt8 ||
+                        (!quantize && real_type == kFloat32 && (integer_type == kInt16 || integer_type == kInt32))));
+    const bool scale_supported = op.Input(1).Type() == kFloat32 ||
+                                 (format.fp16_scale && op.Input(1).Type() == kFloat16);
+    if (!((real_type == kFloat32 || real_type == kFloat16) && integer_supported &&
           scale_supported && op.Input(1).IsConstant() &&
           (!has_zp || (op.Input(2).Type() == integer_type && op.Input(2).IsConstant()))) ||
         !SupportsQdqAttributes(op)) {
@@ -352,37 +367,12 @@ inline bool IsConstantOrDequantizedInitializer(const ::spacemit::framework::Spin
     if (producer->OpType() != "DequantizeLinear" ||
         (!producer->OpDomain().empty() && producer->OpDomain() != ::spacemit::framework::kOnnxDomainAlias) ||
         producer->OutputCount() != 1 || producer->OutputPtr(0) != &weight || producer->InputCount() < 2) return false;
-    const bool signed_half_scale = allow_half_weight_scale && producer->Input(0).Type() == ::spacemit::core::dtype::kInt8 &&
-                                   producer->Input(1).Type() == ::spacemit::core::dtype::kFloat16;
-    if (!SupportsQdq(*producer, signed_half_scale) ||
-        producer->Input(0).Dim() != weight.Dim()) return false;
+    auto format = kTileQdqFormat;
+    format.fp16_scale = allow_half_weight_scale && producer->Input(0).Type() == ::spacemit::core::dtype::kInt8;
+    if (!SupportsQdq(*producer, format) || producer->Input(0).Dim() != weight.Dim()) return false;
     for (size_t i = 0; i < producer->InputCount(); ++i) {
         const auto * input = producer->InputPtr(i);
         if (input && !input->Name().empty() && !initializer(*input)) return false;
-    }
-    return true;
-}
-
-// Recover only the scalar rank hidden by SpineTensor's unit-storage convention.
-// A changed non-unit Dim() takes precedence over the original ONNX metadata.
-inline ::spacemit::core::SpineDims OnnxLogicalShape(const ::spacemit::framework::SpineTensor & tensor) {
-    auto dims = tensor.Dim();
-    const auto * declared = tensor.GetShape();
-    if (dims == ::spacemit::core::SpineDims{1} && declared && declared->dim_size() == 0) dims.clear();
-    return dims;
-}
-
-inline bool HasKnownLogicalRank(const ::spacemit::framework::SpineTensor & tensor) {
-    return !OnnxLogicalShape(tensor).empty() || tensor.GetShape() != nullptr;
-}
-
-inline bool MatchesLogicalShape(const ::spacemit::framework::SpineTensor & tensor,
-                                 const std::vector<int64_t> & expected) {
-    if (!HasKnownLogicalRank(tensor)) return true;
-    const auto actual = OnnxLogicalShape(tensor);
-    if (actual.size() != expected.size()) return false;
-    for (size_t i = 0; i < actual.size(); ++i) {
-        if (actual[i] >= 0 && expected[i] >= 0 && actual[i] != expected[i]) return false;
     }
     return true;
 }
@@ -460,14 +450,12 @@ inline bool ResolveConvTranspose(const ::spacemit::framework::SpineNode & op, ::
     return true;
 }
 
-// Flatten needs a known logical rank, not concrete extents. An absent shape
-// cannot prove a scalar rank even when axis is zero; declared scalars keep the
-// existing unit-storage convention handled by OnnxLogicalShape above.
+// Flatten needs a known logical rank even for axis zero.
 inline bool ResolveFlatten(const ::spacemit::framework::SpineNode & node,
                            int64_t * normalized_axis = nullptr, int64_t * input_rank = nullptr) {
     if (node.InputCount() != 1 || node.OutputCount() != 1 || !node.InputPtr(0) || !node.OutputPtr(0)) return false;
-    const auto shape = OnnxLogicalShape(node.Input(0));
-    if (shape.empty() && !node.Input(0).GetShape()) return false;
+    const auto shape = node.Input(0).Dim();
+    if (!node.Input(0).HasKnownRank()) return false;
     const auto rank = static_cast<int64_t>(shape.size());
     int64_t axis = 1;
     if (const auto it = node.Attributes().find("axis"); it != node.Attributes().end()) {
@@ -486,8 +474,7 @@ inline bool ResolveShapeView(const ::spacemit::framework::SpineNode & op) {
         !op.OutputPtr(0) || op.Input(0).Type() != op.Output(0).Type()) {
         return false;
     }
-    // Keep this list aligned with ConvertSpineToPirType. Shape views preserve
-    // storage bytes and reuse bufferization/LowerFlatten without a kernel ABI.
+    // Shape views preserve storage bytes and reuse bufferization/LowerFlatten.
     const auto dtype = op.Input(0).Type();
     switch (::spacemit::core::DTypeKey(dtype)) {
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kFloat16):
@@ -495,6 +482,7 @@ inline bool ResolveShapeView(const ::spacemit::framework::SpineNode & op) {
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kFloat64):
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt8):
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kUInt8):
+        case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kBool):
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt16):
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt32):
         case ::spacemit::core::DTypeKey(::spacemit::core::dtype::kInt64):
@@ -502,10 +490,9 @@ inline bool ResolveShapeView(const ::spacemit::framework::SpineNode & op) {
         default:
             return false;
     }
-    // SpineTensor::Dim gives an ONNX scalar unit-element storage. Validate
-    // axes against its logical rank, before the importer selects that backing.
-    const auto input = OnnxLogicalShape(op.Input(0));
-    const auto output = OnnxLogicalShape(op.Output(0));
+    if (!op.Input(0).HasKnownRank() || !op.Output(0).HasKnownRank()) return false;
+    const auto input = op.Input(0).Dim();
+    const auto output = op.Output(0).Dim();
     for (const auto * shape : { &input, &output }) {
         if (shape->size() > 4) {
             return false;
@@ -527,7 +514,7 @@ inline bool ResolveShapeView(const ::spacemit::framework::SpineNode & op) {
     if (op.InputCount() == 2U && op.InputPtr(1) && !op.Input(1).Name().empty()) {
         const auto & axes = op.Input(1);
         if (!has_axes || !axes.IsConstant() || axes.Type() != ::spacemit::core::dtype::kInt64 ||
-            OnnxLogicalShape(axes) != ::spacemit::core::SpineDims{ axes_attr->second.ints_size() }) {
+            axes.Dim() != ::spacemit::core::SpineDims{ axes_attr->second.ints_size() }) {
             return false;
         }
     }
@@ -583,11 +570,12 @@ inline bool ResolveGather(const ::spacemit::framework::SpineNode & node, int64_t
     const bool static_dtype =
         dtype == ::spacemit::core::dtype::kFloat16 || dtype == ::spacemit::core::dtype::kFloat32 ||
         dtype == ::spacemit::core::dtype::kInt8 || dtype == ::spacemit::core::dtype::kUInt8 ||
-        dtype == ::spacemit::core::dtype::kInt32 || dtype == ::spacemit::core::dtype::kInt64;
+        dtype == ::spacemit::core::dtype::kInt32 || dtype == ::spacemit::core::dtype::kInt64 ||
+        dtype == ::spacemit::core::dtype::kBool;
     const bool dynamic_only_dtype =
         dtype == ::spacemit::core::dtype::kFloat64 || dtype == ::spacemit::core::dtype::kInt16 ||
         dtype == ::spacemit::core::dtype::kUInt16 || dtype == ::spacemit::core::dtype::kUInt32 ||
-        dtype == ::spacemit::core::dtype::kUInt64 || dtype == ::spacemit::core::dtype::kBool;
+        dtype == ::spacemit::core::dtype::kUInt64;
     if ((!static_dtype && !(allow_dynamic && dynamic_only_dtype)) || node.Output(0).Type() != dtype) {
         return false;
     }
@@ -595,19 +583,14 @@ inline bool ResolveGather(const ::spacemit::framework::SpineNode & node, int64_t
         node.Input(1).Type() != ::spacemit::core::dtype::kInt64) {
         return false;
     }
-    if (allow_dynamic) {
-        const auto known_rank = [](const ::spacemit::framework::SpineTensor & t) {
-            return !OnnxLogicalShape(t).empty() || !t.GetDeclaredType() || t.GetShape() != nullptr;
-        };
-        if (!known_rank(node.Input(0)) || !known_rank(node.Input(1))) return false;
-    }
-    const auto input = OnnxLogicalShape(node.Input(0));
-    const auto indices = OnnxLogicalShape(node.Input(1));
-    const auto output = OnnxLogicalShape(node.Output(0));
+    if (!node.Input(0).HasKnownRank() || !node.Input(1).HasKnownRank()) return false;
+    const auto input = node.Input(0).Dim();
+    const auto indices = node.Input(1).Dim();
+    const auto output = node.Output(0).Dim();
     if (input.empty()) return false;
     if (!allow_dynamic && output.empty()) return false;
     for (const auto * tensor : {&node.Input(0), &node.Input(1), &node.Output(0)}) {
-        const auto shape = OnnxLogicalShape(*tensor);
+        const auto shape = tensor->Dim();
         int64_t    bytes = ::spacemit::core::DTypeBytes(tensor->Type());
         for (auto extent : shape) {
             if (allow_dynamic) {
@@ -633,6 +616,87 @@ inline bool ResolveGather(const ::spacemit::framework::SpineNode & node, int64_t
     expected.insert(expected.begin() + axis, indices.begin(), indices.end());
     if (allow_dynamic ? !MatchesLogicalShape(node.Output(0), expected) : expected != output) return false;
     if (normalized_axis) *normalized_axis = axis;
+    return true;
+}
+
+// Width-dispatched GatherElements across all 1/2/4/8-byte scalar dtypes.
+inline bool ResolveGatherElements(const ::spacemit::framework::SpineNode & node,
+                                  int64_t *                                normalized_axis = nullptr,
+                                  bool                                     allow_dynamic   = false) {
+    using namespace ::spacemit::framework;
+    namespace dtype     = ::spacemit::core::dtype;
+    const auto & domain = node.OpDomain();
+    if (node.OpType() != "GatherElements" || (domain != kOnnxDomain && domain != kOnnxDomainAlias) ||
+        (node.SinceVersion() != 0 && node.SinceVersion() < 11) || node.InputCount() != 2 || node.OutputCount() != 1 ||
+        !node.InputPtr(0) || !node.InputPtr(1) || !node.OutputPtr(0) || !node.Input(0).Exists() ||
+        !node.Input(1).Exists() || !node.Output(0).Exists()) {
+        return false;
+    }
+    int64_t axis = 0;
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (name != "axis" || attr.type() != ONNX_NAMESPACE::AttributeProto::INT) {
+            return false;
+        }
+        axis = attr.i();
+    }
+    const auto data_dtype = DTypeForCapability(node.Input(0));
+    const auto out_dtype  = DTypeForCapability(node.Output(0));
+    const bool valid_data_dtype =
+        data_dtype == dtype::kFloat16 || data_dtype == dtype::kFloat32 || data_dtype == dtype::kFloat64 ||
+        data_dtype == dtype::kInt8 || data_dtype == dtype::kUInt8 || data_dtype == dtype::kInt16 ||
+        data_dtype == dtype::kUInt16 || data_dtype == dtype::kInt32 || data_dtype == dtype::kUInt32 ||
+        data_dtype == dtype::kInt64 || data_dtype == dtype::kUInt64 || data_dtype == dtype::kBool;
+    if (!valid_data_dtype || out_dtype != data_dtype) {
+        return false;
+    }
+    const auto index_dtype = DTypeForCapability(node.Input(1));
+    if (index_dtype != dtype::kInt32 && index_dtype != dtype::kInt64) {
+        return false;
+    }
+    if (!node.Input(0).HasKnownRank() || !node.Input(1).HasKnownRank()) return false;
+    const auto input   = node.Input(0).Dim();
+    const auto indices = node.Input(1).Dim();
+    const auto output  = node.Output(0).Dim();
+    constexpr size_t kMaxGatherElementsRank = 9;
+    if (input.empty() || input.size() != indices.size() || input.size() > kMaxGatherElementsRank) {
+        return false;
+    }
+    const auto rank = static_cast<int64_t>(input.size());
+    if (axis < -rank || axis >= rank) {
+        return false;
+    }
+    if (axis < 0) {
+        axis += rank;
+    }
+    for (const auto * tensor : { &node.Input(0), &node.Input(1), &node.Output(0) }) {
+        const auto shape = tensor->Dim();
+        int64_t    bytes = ::spacemit::core::DTypeBytes(tensor->Type());
+        if (bytes <= 0) return false;
+        for (auto extent : shape) {
+            if (allow_dynamic) {
+                if (extent < 0) continue;
+                if (extent > 0 && extent > std::numeric_limits<int64_t>::max() / bytes) return false;
+                if (extent > 0) bytes *= extent;
+            } else {
+                if (extent <= 0 || extent > std::numeric_limits<int64_t>::max() / bytes) return false;
+                bytes *= extent;
+            }
+        }
+    }
+    if (allow_dynamic ? !MatchesLogicalShape(node.Output(0), indices) : indices != output) {
+        return false;
+    }
+    const bool empty_index = std::any_of(indices.begin(), indices.end(), [](int64_t d) { return d == 0; });
+    if (!empty_index) {
+        for (int64_t d = 0; d < rank; ++d) {
+            if (d != axis && input[d] >= 0 && indices[d] >= 0 && indices[d] > input[d]) {
+                return false;
+            }
+        }
+    }
+    if (normalized_axis) {
+        *normalized_axis = axis;
+    }
     return true;
 }
 
@@ -697,7 +761,7 @@ inline bool ReadInt64VectorInitializer(const ::spacemit::framework::SpineTensor 
         (type && (!type->has_tensor_type() ||
                   type->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64)) ||
         tensor.Type() != ::spacemit::core::dtype::kInt64 || data->dims_size() != 1 ||
-        data->dims(0) < 0 || OnnxLogicalShape(tensor) != std::vector<int64_t>{ data->dims(0) }) {
+        data->dims(0) < 0 || tensor.Dim() != std::vector<int64_t>{ data->dims(0) }) {
         return false;
     }
     const auto size = static_cast<uint64_t>(data->dims(0));
@@ -726,14 +790,25 @@ inline bool ResolveReduction(const ::spacemit::framework::SpineNode & node,
                               const std::vector<int64_t> * axes_payload = nullptr) {
     if (node.OpType() != "ReduceMean" && node.OpType() != "ReduceMax" && node.OpType() != "ReduceSum") return false;
     if (node.InputCount() < 1 || node.InputCount() > 2 || node.OutputCount() != 1 ||
-        !node.InputPtr(0) || !node.OutputPtr(0) || !HasKnownLogicalRank(node.Input(0))) return false;
+        !node.InputPtr(0) || !node.OutputPtr(0) || !node.Input(0).HasKnownRank()) return false;
     const auto dtype = node.Input(0).Type();
-    if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32 &&
-         !(node.OpType() == "ReduceMax" && dtype == ::spacemit::core::dtype::kInt8)) ||
-        node.Output(0).Type() != dtype) {
+    const auto is_reduce_sum_dtype = [](DLDataType t) {
+        return t == ::spacemit::core::dtype::kFloat16 || t == ::spacemit::core::dtype::kFloat32 ||
+               t == ::spacemit::core::dtype::kFloat64 || t == ::spacemit::core::dtype::kInt8 ||
+               t == ::spacemit::core::dtype::kUInt8 || t == ::spacemit::core::dtype::kInt16 ||
+               t == ::spacemit::core::dtype::kUInt16 || t == ::spacemit::core::dtype::kInt32 ||
+               t == ::spacemit::core::dtype::kUInt32 || t == ::spacemit::core::dtype::kInt64 ||
+               t == ::spacemit::core::dtype::kUInt64;
+    };
+    const bool dtype_ok =
+        node.OpType() == "ReduceSum"
+            ? is_reduce_sum_dtype(dtype)
+            : (dtype == ::spacemit::core::dtype::kFloat16 || dtype == ::spacemit::core::dtype::kFloat32 ||
+               (node.OpType() == "ReduceMax" && dtype == ::spacemit::core::dtype::kInt8));
+    if (!dtype_ok || node.Output(0).Type() != dtype) {
         return false;
     }
-    const auto input = OnnxLogicalShape(node.Input(0));
+    const auto input = node.Input(0).Dim();
     ReductionConfig result;
     bool noop_empty;
     if (!ReadOnnxFlag(node, "keepdims", true, &result.keepdims) ||
@@ -747,13 +822,13 @@ inline bool ResolveReduction(const ::spacemit::framework::SpineNode & node,
         const auto & tensor = node.Input(1);
         const int input_axes_version = node.OpType() == "ReduceSum" ? 13 : 18;
         if ((node.SinceVersion() > 0 && node.SinceVersion() < input_axes_version) ||
-            tensor.Type() != ::spacemit::core::dtype::kInt64 || OnnxLogicalShape(tensor).size() != 1) {
+            tensor.Type() != ::spacemit::core::dtype::kInt64 || tensor.Dim().size() != 1) {
             return false;
         }
         std::vector<int64_t> values;
         if (axes_payload) values = *axes_payload;
         else if (!graph || !ReadInt64VectorInitializer(tensor, *graph, &values)) return false;
-        if (OnnxLogicalShape(tensor)[0] != static_cast<int64_t>(values.size()) ||
+        if (tensor.Dim()[0] != static_cast<int64_t>(values.size()) ||
             (attr != node.Attributes().end() && result.axes != values)) return false;
         result.axes = std::move(values);
     }
@@ -788,7 +863,7 @@ struct ArgReductionConfig {
 inline bool ResolveArgReduction(const ::spacemit::framework::SpineNode & node,
                                  ArgReductionConfig * config = nullptr) {
     if (node.InputCount() != 1 || node.OutputCount() != 1 || !node.InputPtr(0) || !node.OutputPtr(0) ||
-        !HasKnownLogicalRank(node.Input(0))) {
+        !node.Input(0).HasKnownRank()) {
         return false;
     }
     const auto dtype = node.Input(0).Type();
@@ -797,7 +872,7 @@ inline bool ResolveArgReduction(const ::spacemit::framework::SpineNode & node,
         node.Output(0).Type() != ::spacemit::core::dtype::kInt64) {
         return false;
     }
-    auto expected = OnnxLogicalShape(node.Input(0));
+    auto expected = node.Input(0).Dim();
     const auto rank = static_cast<int64_t>(expected.size());
     ArgReductionConfig result;
     if (!ReadOnnxInteger(node, "axis", 0, &result.axis) ||
@@ -815,13 +890,13 @@ inline bool ResolveArgReduction(const ::spacemit::framework::SpineNode & node,
 
 inline bool ResolveSoftmaxAxis(const ::spacemit::framework::SpineNode & node, int64_t * axis = nullptr) {
     if (node.InputCount() != 1 || node.OutputCount() != 1 || !node.InputPtr(0) || !node.OutputPtr(0) ||
-        !HasKnownLogicalRank(node.Input(0)) ||
+        !node.Input(0).HasKnownRank() ||
         (node.Input(0).Type() != ::spacemit::core::dtype::kFloat32 &&
          node.Input(0).Type() != ::spacemit::core::dtype::kFloat16) ||
         node.Input(0).Type() != node.Output(0).Type()) {
         return false;
     }
-    const auto shape = OnnxLogicalShape(node.Input(0));
+    const auto shape = node.Input(0).Dim();
     const auto rank = int64_t(shape.size());
     int64_t resolved;
     const bool legacy_schema = node.SinceVersion() > 0 && node.SinceVersion() < 13;
@@ -836,7 +911,7 @@ inline bool ResolveDynamicQuantizeLinear(const ::spacemit::framework::SpineNode 
         !node.OutputPtr(1) || !node.OutputPtr(2) ||
         (node.Input(0).Type() != ::spacemit::core::dtype::kFloat32 &&
          node.Input(0).Type() != ::spacemit::core::dtype::kFloat16) ||
-        !HasKnownLogicalRank(node.Input(0))) {
+        !node.Input(0).HasKnownRank()) {
         return false;
     }
     int64_t dtype;
@@ -844,7 +919,7 @@ inline bool ResolveDynamicQuantizeLinear(const ::spacemit::framework::SpineNode 
     if (dtype != ONNX_NAMESPACE::TensorProto_DataType_UINT8 && dtype != ONNX_NAMESPACE::TensorProto_DataType_INT8) return false;
     const auto output_type = dtype == ONNX_NAMESPACE::TensorProto_DataType_INT8 ? ::spacemit::core::dtype::kInt8 :
                                                                                   ::spacemit::core::dtype::kUInt8;
-    const auto shape = OnnxLogicalShape(node.Input(0));
+    const auto shape = node.Input(0).Dim();
     return std::find(shape.begin(), shape.end(), 0) == shape.end() && node.Output(0).Type() == output_type &&
            node.Output(1).Type() == ::spacemit::core::dtype::kFloat32 && node.Output(2).Type() == output_type &&
            MatchesLogicalShape(node.Output(0), shape) && MatchesLogicalShape(node.Output(1), {}) &&
@@ -865,20 +940,20 @@ inline bool ResolveDynamicQuantizeMatMul(const ::spacemit::framework::SpineNode 
         node.Output(0).Type() != dtype::kFloat32) {
         return false;
     }
-    const auto lhs = OnnxLogicalShape(a);
-    const auto rhs = OnnxLogicalShape(b);
+    const auto lhs = a.Dim();
+    const auto rhs = b.Dim();
     if (lhs.size() < 2 || rhs.size() < 2 || std::find(lhs.begin(), lhs.end(), 0) != lhs.end()) {
         return false;
     }
     const auto k     = rhs[rhs.size() - 2];
     const auto n     = rhs.back();
-    const auto shape = OnnxLogicalShape(scale);
-    return (lhs.back() < 0 || k < 0 || lhs.back() == k) && HasKnownLogicalRank(scale) &&
+    const auto shape = scale.Dim();
+    return (lhs.back() < 0 || k < 0 || lhs.back() == k) && scale.HasKnownRank() &&
            (shape.empty() || (shape.size() == 1 && shape[0] > 0 && (shape[0] == 1 || n < 0 || shape[0] == n))) &&
            (!zero.Exists() ||
-            (zero.Type() == b.Type() && HasKnownLogicalRank(zero) && OnnxLogicalShape(zero) == shape)) &&
+            (zero.Type() == b.Type() && zero.HasKnownRank() && zero.Dim() == shape)) &&
            (!bias.Exists() ||
-            (bias.Type() == dtype::kFloat32 && OnnxLogicalShape(bias).size() == 1 && MatchesLogicalShape(bias, { n })));
+            (bias.Type() == dtype::kFloat32 && bias.Dim().size() == 1 && MatchesLogicalShape(bias, { n })));
 }
 
 inline bool SupportsDefaultDynamicQuantizeMatMul(const ::spacemit::framework::SpineNode & node) {
@@ -908,9 +983,20 @@ inline bool ResolveReduceMean(const ::spacemit::framework::SpineNode & node, Red
     if (node.InputCount() < 1 || node.InputCount() > 2 || node.OutputCount() != 1 ||
         !node.InputPtr(0) || !node.OutputPtr(0)) return false;
     const auto dtype = node.Input(0).Type();
-    if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32 &&
-         !(node.OpType() == "ReduceMax" && dtype == ::spacemit::core::dtype::kInt8)) ||
-        node.Output(0).Type() != dtype) {
+    const auto is_reduce_sum_dtype = [](DLDataType t) {
+        return t == ::spacemit::core::dtype::kFloat16 || t == ::spacemit::core::dtype::kFloat32 ||
+               t == ::spacemit::core::dtype::kFloat64 || t == ::spacemit::core::dtype::kInt8 ||
+               t == ::spacemit::core::dtype::kUInt8 || t == ::spacemit::core::dtype::kInt16 ||
+               t == ::spacemit::core::dtype::kUInt16 || t == ::spacemit::core::dtype::kInt32 ||
+               t == ::spacemit::core::dtype::kUInt32 || t == ::spacemit::core::dtype::kInt64 ||
+               t == ::spacemit::core::dtype::kUInt64;
+    };
+    const bool dtype_ok =
+        node.OpType() == "ReduceSum"
+            ? is_reduce_sum_dtype(dtype)
+            : (dtype == ::spacemit::core::dtype::kFloat16 || dtype == ::spacemit::core::dtype::kFloat32 ||
+               (node.OpType() == "ReduceMax" && dtype == ::spacemit::core::dtype::kInt8));
+    if (!dtype_ok || node.Output(0).Type() != dtype) {
         return false;
     }
     const auto input = node.Input(0).Dim(), output = node.Output(0).Dim();
@@ -941,10 +1027,10 @@ inline bool ResolveReduceMean(const ::spacemit::framework::SpineNode & node, Red
         if ((node.SinceVersion() > 0 && node.SinceVersion() < input_axes_version) ||
             !node.Input(1).IsConstant() || axes == attrs.end() ||
             node.Input(1).Type() != ::spacemit::core::dtype::kInt64 ||
-            OnnxLogicalShape(node.Input(1)).size() != 1) {
+            node.Input(1).Dim().size() != 1) {
             return false;
         }
-        if (OnnxLogicalShape(node.Input(1))[0] != axes->second.ints_size()) return false;
+        if (node.Input(1).Dim()[0] != axes->second.ints_size()) return false;
     }
     if (axes != attrs.end()) {
         if (axes->second.type() != ONNX_NAMESPACE::AttributeProto::INTS) return false;

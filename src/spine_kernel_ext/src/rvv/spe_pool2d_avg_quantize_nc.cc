@@ -30,7 +30,7 @@ void QuantizedPool(const T * const * rows,
                    float             out_scale,
                    int32_t           out_zp) {
     static_assert(std::is_same_v<T, int8_t>);
-    static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP);
+    constexpr bool kRelu = AveragePoolRelu<epilogue_type>();
     (void) nb;
     // All exported windows fit a signed i16 raw sum. Widen once before the
     // zero-point correction instead of widening every tap all the way to i32.
@@ -66,7 +66,7 @@ void QuantizedPool(const T * const * rows,
                 }
                 auto sum        = __riscv_vsub_vx_i32m4(__riscv_vsext_vf2_i32m4(raw_sum, vl), params[count].colsum, vl);
                 auto normalized = __riscv_vfmul_vf_f32m4(__riscv_vfcvt_f_x_v_f32m4(sum, vl), params[count].scale, vl);
-                if constexpr (epilogue_type == EPILOGUE_TYPE_MINMAXCLIP) {
+                if constexpr (kRelu) {
                     normalized = __riscv_vfmax_vf_f32m4(normalized, 0.0f, vl);
                 }
                 __riscv_vse8_v_i8m1(output + h * oh_stride + w * ow_stride + c, QuantizeAverage(normalized, out_zp, vl),

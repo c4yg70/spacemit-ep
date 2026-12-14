@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include <gtest/gtest.h>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
@@ -30,7 +31,8 @@ TEST(OptimizerTransposeCanonicalization, ComposesBuilderAndImportedPermutationWi
     std::vector<pir::Value> outputs{ second.result(0) };
     pir::PassManager        manager(ctx);
     auto                    pass = pir::CreateRemoveRedundantTransposePass();
-    pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &outputs);
+    ::pir::PirGraphContext  pass_graph{ outputs };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(&program));
     EXPECT_EQ(outputs.front(), input);

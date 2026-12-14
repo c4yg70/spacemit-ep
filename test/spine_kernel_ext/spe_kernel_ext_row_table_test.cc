@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 #if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
 #include "spert.hpp"
 #endif
@@ -829,6 +830,33 @@ template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
 
 TEST_P(RowTableKernelTest, Max5x5S1) {
     ROW_TABLE_TYPED_BODY(Max5x5S1For);
+}
+
+TEST(RowTableKernelAbiTest, AvgEpilogueUsesOrderedReluWithoutImplicitUpperBound) {
+    namespace ext = mlir::speir::spekernel_ext;
+    EXPECT_FALSE(ext::AveragePoolEpilogue(ext::EpilogueKind::kClamp).has_value());
+    // The only nonzero tap is the centre. Division by nine rounds the
+    // negative subnormal to -0, observable only if ReLU uses an ordered <.
+    float  image[3][12]{};
+    auto * center = image[1] + 4;
+    center[0]     = -18.f;
+    center[1]     = 27.f;
+    center[2]     = std::numeric_limits<float>::quiet_NaN();
+    center[3]     = -std::numeric_limits<float>::denorm_min();
+    for (const bool edge : { false, true }) {
+        const float * rows[] = { edge ? nullptr : image[0], edge ? center : image[1], edge ? nullptr : image[2] };
+        const auto check = [&](auto kernel, float negative) {
+            float output[4]{};
+            kernel(rows, output, 3, edge ? 1 : 0, edge ? 2 : 3, 4, 4, 1, 1, 4, 4, 1);
+            EXPECT_EQ(output[0], negative);
+            EXPECT_EQ(output[1], 3.f);
+            EXPECT_TRUE(std::isnan(output[2]));
+            EXPECT_EQ(output[3], 0.f);
+            EXPECT_TRUE(std::signbit(output[3]));
+        };
+        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>, -2.f);
+        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>, 0.f);
+    }
 }
 
 TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {

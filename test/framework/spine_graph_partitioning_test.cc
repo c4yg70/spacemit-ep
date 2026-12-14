@@ -291,5 +291,198 @@ TEST(GraphPartitioningTest, LowScoreGraphRetainsAdmissionThreshold) {
     builder.AddNode("small", "Relu", { "x" }, { "y" });
     EXPECT_TRUE(Partition(*builder.Build(), 1).empty());
 }
+
+TEST(GraphPartitioningTest, DeepGraphAndSharedMaskMergeAcyclicallyWithoutFalseDrops) {
+    constexpr auto f32 = ::spacemit::core::dtype::kFloat32;
+
+    // 1. Deep chain (>32 hops) with an earlier side branch must not suffer a
+    //    depth-cutoff false rejection during merging.
+    {
+        SpineGraphTestBuilder builder("deep_side_branch");
+        builder.AddInput("x", { 2, 3 }, f32);
+        builder.AddInput("side", { 2, 3 }, f32);
+        builder.AddTensor("a0", { 2, 3 }, f32);
+        builder.AddNode("entry", "Relu", { "x" }, { "a0" });
+        builder.AddOutput("side_out", { 2, 3 }, f32);
+        builder.AddNode("side_branch", "Relu", { "a0" }, { "side_out" });
+        std::string prev = "a0";
+        for (int i = 0; i < 40; ++i) {
+            const auto next = "h" + std::to_string(i);
+            builder.AddTensor(next, { 2, 3 }, f32);
+            builder.AddNode("step" + std::to_string(i), "Relu", { prev }, { next });
+            prev = next;
+        }
+        builder.AddOutput("y", { 2, 3 }, f32);
+        builder.AddNode("join", "Add", { prev, "side" }, { "y" });
+        auto       graph   = builder.Build();
+        const auto regions = ::spacemit::framework::GraphPartitioning(
+            *graph,
+            [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+                const bool heavy = node->Name() == "entry";
+                return std::make_pair(node->Name() != "side_branch", int64_t(heavy ? 10 : 1));
+            },
+            /*prefer_whole_graph=*/false);
+        ASSERT_EQ(regions.size(), 1U);
+        EXPECT_EQ(regions.front().size(), graph->GetSpineNodes().size() - 1);
+    }
+
+    // 2. A low-fanout shared mask blocked by an unsupported barrier must not
+    //    prevent the downstream Add+Softmax from merging with its main producer.
+    {
+        SpineGraphTestBuilder builder("shared_mask_subset_merge");
+        builder.AddInput("x", { 2, 3 }, f32);
+        builder.AddInput("m_in", { 2, 3 }, f32);
+        builder.AddTensor("mask", { 2, 3 }, f32);
+        builder.AddTensor("b_out", { 2, 3 }, f32);
+        builder.AddTensor("h0", { 2, 3 }, f32);
+        builder.AddTensor("h1", { 2, 3 }, f32);
+        builder.AddTensor("h2", { 2, 3 }, f32);
+        builder.AddOutput("y", { 2, 3 }, f32);
+        builder.AddNode("mask_op", "Relu", { "m_in" }, { "mask" });
+        builder.AddNode("barrier", "Relu", { "mask" }, { "b_out" });
+        builder.AddNode("layer0", "Add", { "x", "b_out" }, { "h0" });
+        builder.AddNode("qk", "MatMul", { "h0", "h0" }, { "h1" });
+        builder.AddNode("add_mask", "Add", { "h1", "mask" }, { "h2" });
+        builder.AddNode("sm", "Softmax", { "h2" }, { "y" });
+        auto       graph   = builder.Build();
+        const auto regions = ::spacemit::framework::GraphPartitioning(
+            *graph,
+            [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+                const bool supported = node->Name() != "barrier";
+                const int  score     = (node->Name() == "qk" || node->Name() == "mask_op") ? 10 : 1;
+                return std::make_pair(supported, int64_t(score));
+            },
+            /*prefer_whole_graph=*/false);
+        // mask_op stays separate because of mask_op -> barrier -> layer0 -> qk -> add_mask,
+        // while layer0, qk, add_mask, and sm all merge cleanly into one acyclic partition.
+        ASSERT_EQ(regions.size(), 2U);
+        std::set<std::string> claimed;
+        for (const auto & region : regions) {
+            for (auto idx : region) {
+                claimed.insert(graph->GetSpineNode(idx)->Name());
+            }
+        }
+        EXPECT_TRUE(claimed.count("add_mask"));
+        EXPECT_TRUE(claimed.count("sm"));
+        EXPECT_FALSE(claimed.count("barrier"));
+    }
+
+    // 3. A constant-only predecessor shared across two partitions P_early -> P_late
+    //    must never attach to P_late and create a quotient cycle P_late -> P_early.
+    {
+        SpineGraphTestBuilder builder("shared_constant_acyclic");
+        builder.AddInput("x", { 2, 3 }, f32);
+        builder.AddInput("z", { 2, 3 }, f32);
+        builder.AddInitializer("c_in", { 2, 3 }, f32);
+        builder.AddTensor("c_out", { 2, 3 }, f32);
+        builder.AddTensor("a0", { 2, 3 }, f32);
+        builder.AddTensor("b0", { 2, 3 }, f32);
+        builder.AddTensor("b1", { 2, 3 }, f32);
+        builder.AddOutput("y", { 2, 3 }, f32);
+        builder.AddNode("const_node", "Relu", { "c_in" }, { "c_out" });
+        builder.AddNode("early_root", "Relu", { "z" }, { "a0" });
+        builder.AddNode("mid_barrier", "Relu", { "x" }, { "b0" });
+        builder.AddNode("mid_use", "Add", { "b0", "c_out" }, { "b1" });
+        builder.AddNode("late_join", "Add", { "a0", "b1" }, { "y" });
+        // Also consume c_out directly in early_root's merged late_join partition.
+        builder.AddOutput("y2", { 2, 3 }, f32);
+        builder.AddNode("late_use", "Add", { "y", "c_out" }, { "y2" });
+        auto       graph   = builder.Build();
+        const auto regions = ::spacemit::framework::GraphPartitioning(
+            *graph,
+            [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+                const bool supported = node->Name() != "mid_barrier";
+                const int  score     = (node->Name() == "mid_use" || node->Name() == "early_root") ? 10 : 1;
+                return std::make_pair(supported, int64_t(score));
+            },
+            /*prefer_whole_graph=*/false);
+        // Verify strict quotient-graph acyclicity across returned partitions.
+        std::map<size_t, int> owner;
+        for (size_t p = 0; p < regions.size(); ++p) {
+            for (auto idx : regions[p]) {
+                owner[idx] = static_cast<int>(p);
+            }
+        }
+        std::map<int, std::set<int>> qadj;
+        for (const auto * node : graph->GetSpineNodes()) {
+            const int u = owner.count(node->Index()) ? owner[node->Index()] : -static_cast<int>(node->Index()) - 1;
+            for (const auto * out : node->GetOutputNodes()) {
+                const int v = owner.count(out->Index()) ? owner[out->Index()] : -static_cast<int>(out->Index()) - 1;
+                if (u != v) {
+                    qadj[u].insert(v);
+                }
+            }
+        }
+        std::map<int, int>       color;
+        std::function<bool(int)> has_cycle = [&](int u) {
+            color[u] = 1;
+            for (int v : qadj[u]) {
+                if (color[v] == 1) {
+                    return true;
+                }
+                if (color[v] == 0 && has_cycle(v)) {
+                    return true;
+                }
+            }
+            color[u] = 2;
+            return false;
+        };
+        for (const auto & [u, _] : qadj) {
+            if (color[u] == 0) {
+                EXPECT_FALSE(has_cycle(u));
+            }
+        }
+    }
+
+    // 4. An upstream partition feeding an unsupported CPU barrier must not
+    //    swallow a non-CPU-ancestor branch that reconverges with the CPU
+    //    barrier's output (keeping downstream attention blocks intact).
+    {
+        SpineGraphTestBuilder builder("cpu_reconvergence_preserves_chain");
+        builder.AddInput("x", { 2, 3 }, f32);
+        builder.AddInput("m", { 2, 3 }, f32);
+        builder.AddTensor("m_prep", { 2, 3 }, f32);
+        builder.AddTensor("cpu_out", { 2, 3 }, f32);
+        builder.AddTensor("local_m", { 2, 3 }, f32);
+        builder.AddTensor("e0", { 2, 3 }, f32);
+        builder.AddTensor("l0_add", { 2, 3 }, f32);
+        builder.AddTensor("l1_qk", { 2, 3 }, f32);
+        builder.AddTensor("l1_add", { 2, 3 }, f32);
+        builder.AddOutput("y", { 2, 3 }, f32);
+
+        builder.AddNode("mask_prep", "Relu", { "m" }, { "m_prep" });
+        builder.AddNode("cpu_not", "Relu", { "m_prep" }, { "cpu_out" });
+        builder.AddNode("local_mask", "Relu", { "cpu_out" }, { "local_m" });
+        builder.AddNode("emb", "Relu", { "x" }, { "e0" });
+        builder.AddNode("l0_add_node", "Add", { "e0", "m_prep" }, { "l0_add" });
+        builder.AddNode("l1_qk_node", "Relu", { "l0_add" }, { "l1_qk" });
+        builder.AddNode("l1_add_node", "Add", { "l1_qk", "local_m" }, { "l1_add" });
+        builder.AddNode("l1_sm_node", "Relu", { "l1_add" }, { "y" });
+
+        auto       graph   = builder.Build();
+        const auto regions = ::spacemit::framework::GraphPartitioning(
+            *graph,
+            [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+                const bool supported = node->Name() != "cpu_not";
+                const int  score     = (node->Name() == "mask_prep" || node->Name() == "emb") ? 10 : 1;
+                return std::make_pair(supported, int64_t(score));
+            },
+            /*prefer_whole_graph=*/false);
+        // mask_prep runs alone before cpu_not; emb, l0_add, l1_qk, l1_add, l1_sm
+        // must all land in the SAME downstream partition.
+        ASSERT_EQ(regions.size(), 2U);
+        std::map<std::string, size_t> part_of;
+        for (size_t p = 0; p < regions.size(); ++p) {
+            for (auto idx : regions[p]) {
+                part_of[graph->GetSpineNode(idx)->Name()] = p;
+            }
+        }
+        EXPECT_NE(part_of.at("mask_prep"), part_of.at("emb"));
+        EXPECT_EQ(part_of.at("emb"), part_of.at("l0_add_node"));
+        EXPECT_EQ(part_of.at("emb"), part_of.at("l1_qk_node"));
+        EXPECT_EQ(part_of.at("emb"), part_of.at("l1_add_node"));
+        EXPECT_EQ(part_of.at("emb"), part_of.at("l1_sm_node"));
+    }
+}
 }  // namespace
 }  // namespace onnxruntime::spacemit

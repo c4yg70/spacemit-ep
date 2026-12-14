@@ -361,16 +361,17 @@ TEST(SpeKernelExtQuantizationTest, MaxPoolInt8StrongNegativeAndEmptyWindowsUseIn
 }
 
 TEST(SpeKernelExtQuantizationTest, ReduceAverageSupportsByteOffsetsAndRealOutput) {
+    using mlir::speir::spekernel::spe_reduce_op;
     int8_t input[] = { 99, 1, 3, 99, 5, 7, 99, 9, 11 };
     float  real[5] = { 99, 99, 99, 99, 99 };
-    scalar::spe_reduce_avg_quantize_nc<int8_t, float, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>(
-        input, 1, { 3, 1 }, real, 4, { 8, 4 }, 3, 2, 0, 0.25f, 1, 1.0f, 0);
+    scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>(input, 1, { 3, 1 }, real, 4, { 8, 4 }, 2,
+                                                                             3, 0.25f, 1, 2.0f, 3);
     EXPECT_FLOAT_EQ(real[1], 1);
     EXPECT_FLOAT_EQ(real[3], 1.5f);
     EXPECT_FLOAT_EQ(real[2], 99);
     int8_t output[2]{};
-    scalar::spe_reduce_avg_quantize_nc<int8_t, int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>(
-        input, 1, { 3, 1 }, output, 0, { 1, 1 }, 3, 2, 0, 0.25f, 1, 2.0f, 3);
+    scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>(input, 1, { 3, 1 }, output, 0, { 1, 1 },
+                                                                              2, 3, 0.25f, 1, 2.0f, 3);
     EXPECT_EQ(output[0], 3);
     EXPECT_EQ(output[1], 4);
 }

@@ -35,6 +35,16 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
 
     const auto float_dtype = { type_float32, type_float16 };
 
+    const std::vector<ORT_DataType> all_numeric_dtype = {
+        type_float32, type_float16, type_double, type_int8,  type_uint8,  type_int16,
+        type_uint16,  type_int32,   type_uint32, type_int64, type_uint64,
+    };
+
+    const std::vector<ORT_DataType> all_scalar_dtype = {
+        type_float32, type_float16, type_double, type_int8,  type_uint8,  type_int16,
+        type_uint16,  type_int32,   type_uint32, type_int64, type_uint64, type_bool,
+    };
+
     ops_map_.emplace(std::make_pair(
         "DynamicQuantizeMatMul",
         std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability({ type_float32 }, { type_float32 }))));
@@ -96,8 +106,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("ReduceMean", std::unique_ptr<SpineNodeCapability>(new SpineReduceNodeCapability(float_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("ReduceSum", std::unique_ptr<SpineNodeCapability>(new SpineReduceNodeCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "ReduceSum", std::unique_ptr<SpineNodeCapability>(new SpineReduceNodeCapability(all_numeric_dtype))));
 
     ops_map_.emplace(
         std::make_pair("ReduceMax", std::unique_ptr<SpineNodeCapability>(new SpineReduceNodeCapability(
@@ -110,17 +120,19 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
                                                   { type_float32, type_float16, type_int8 }, { type_int64 }))));
 
     // Binary
+    const auto binary_arith_dtype = { type_float32, type_float16, type_int64 };
+
     ops_map_.emplace(
         std::make_pair("Sum", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Add", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Add", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(binary_arith_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Sub", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Sub", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(binary_arith_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Mul", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Mul", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(binary_arith_dtype))));
 
     ops_map_.emplace(
         std::make_pair("Einsum", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
@@ -128,8 +140,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("PRelu", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Div", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Div", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(binary_arith_dtype))));
 
     ops_map_.emplace(
         std::make_pair("Pow", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
@@ -166,8 +178,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(std::make_pair("Shape", std::unique_ptr<SpineNodeCapability>(
                                                  new SpineNodeDefaultCapability(full_with_int64, { type_int64 }))));
 
-    ops_map_.emplace(std::make_pair(
-        "Cast", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(full_dtype, full_dtype))));
+    ops_map_.emplace(std::make_pair("Cast", std::unique_ptr<SpineNodeCapability>(
+                                                new SpineNodeDefaultCapability(all_scalar_dtype, all_scalar_dtype))));
 
     ops_map_.emplace(
         std::make_pair("Concat", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
@@ -175,8 +187,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Split", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_dtype))));
 
-    ops_map_.emplace(std::make_pair("Transpose", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(
-                                                     { type_float32, type_int8, type_float16 }))));
+    ops_map_.emplace(std::make_pair(
+        "Transpose", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(all_scalar_dtype))));
 
     ops_map_.emplace(std::make_pair(
         "Unsqueeze", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(full_with_int64))));
@@ -197,6 +209,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     gather_dtype.insert(gather_dtype.end(), { type_double, type_int16, type_uint16, type_uint32, type_uint64 });
     ops_map_.emplace(
         std::make_pair("Gather", std::unique_ptr<SpineNodeCapability>(new SpineTensorNodeCapability(gather_dtype))));
+    ops_map_.emplace("GatherElements", std::make_unique<SpineGatherElementsNodeCapability>());
+    ops_map_.emplace("ConstantOfShape", std::make_unique<SpineConstantOfShapeNodeCapability>());
 
     ops_map_.emplace(std::make_pair(
         "ScatterND", std::unique_ptr<SpineNodeCapability>(new SpineScatterNDNodeCapability(full_dtype))));
@@ -242,8 +256,8 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace(
         std::make_pair("Relu", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
-    ops_map_.emplace(
-        std::make_pair("Clip", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+    ops_map_.emplace(std::make_pair(
+        "Clip", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(all_numeric_dtype))));
 
     ops_map_.emplace(
         std::make_pair("Sigmoid", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
@@ -276,7 +290,7 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
         std::make_pair("Sqrt", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 
     ops_map_.emplace(
-        std::make_pair("Abs", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
+        std::make_pair("Abs", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(all_numeric_dtype))));
 
     ops_map_.emplace(
         std::make_pair("Neg", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
@@ -331,6 +345,14 @@ SpineOpManager::SpineOpManager(const std::vector<std::string> disable_op_types,
     ops_map_.emplace("Less", std::make_unique<SpineCompareNodeCapability>());
 
     ops_map_.emplace("LessOrEqual", std::make_unique<SpineCompareNodeCapability>());
+    ops_map_.emplace("Not", std::make_unique<SpineLogicalNodeCapability>());
+    ops_map_.emplace("And", std::make_unique<SpineLogicalNodeCapability>());
+    ops_map_.emplace("Or", std::make_unique<SpineLogicalNodeCapability>());
+    ops_map_.emplace("Xor", std::make_unique<SpineLogicalNodeCapability>());
+    ops_map_.emplace("BitwiseNot", std::make_unique<SpineBitwiseNodeCapability>());
+    ops_map_.emplace("BitwiseAnd", std::make_unique<SpineBitwiseNodeCapability>());
+    ops_map_.emplace("BitwiseOr", std::make_unique<SpineBitwiseNodeCapability>());
+    ops_map_.emplace("BitwiseXor", std::make_unique<SpineBitwiseNodeCapability>());
     ops_map_.emplace(
         std::make_pair("Attention", std::unique_ptr<SpineNodeCapability>(new SpineNodeDefaultCapability(float_dtype))));
 

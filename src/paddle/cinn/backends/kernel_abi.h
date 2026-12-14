@@ -23,6 +23,7 @@ int SpeElementBytes(const std::string & dtype);
 int SpeRequiredIntAttr(const ir::Call * op, const char * key);
 std::string SpeUnaryOpEnum(const std::string & semantic);
 std::string SpeBinaryOpEnum(const std::string & semantic);
+std::string SpeReduceOpEnum(const std::string & semantic);
 
 using NsSelector = SpeKernelNs (*)(SpeKernelTarget arch, const ir::Call * op);
 using TemplateMaker = std::string (*)(const ir::Call * op);

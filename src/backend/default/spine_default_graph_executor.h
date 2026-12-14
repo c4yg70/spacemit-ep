@@ -28,7 +28,7 @@ class SpineDefaultGraphExecutor final : public framework::SpineGraphExecutor {
   private:
     NativeKernelOptions KernelOptions() const;
     void                CompileProgram();
-    void                ReCompile();
+    void                ReCompile(const std::vector<core::SpineDims> & snapshot);
     void                KernelDispatch();
     void                KernelReDispatch();
     void                ResetCompiledState();

@@ -99,8 +99,8 @@ bool Check(const SpineNode & node, const framework::SpineGraph & graph) {
         return false;
     }
     auto *     mutable_node = const_cast<SpineNode *>(&node);
-    const auto input        = onnxruntime::spacemit::OnnxLogicalShape(node.Input(0));
-    const auto output       = onnxruntime::spacemit::OnnxLogicalShape(node.Output(0));
+    const auto input        = node.Input(0).Dim();
+    const auto output       = node.Output(0).Dim();
     if (op == "Cast") {
         return node.OutputCount() == 1 && SignedCastType(node.Input(0).Type()) && SignedCastType(node.Output(0).Type());
     }
@@ -212,9 +212,8 @@ bool Check(const SpineNode & node, const framework::SpineGraph & graph) {
             return false;
         }
         int64_t index;
-        if (!onnxruntime::spacemit::OnnxLogicalShape(node.Input(1)).empty() ||
-            !ReadMlirScalarInitializer(graph, node.InputPtr(1), index) || output.empty() ||
-            output.size() + 1 != input.size()) {
+        if (!node.Input(1).Dim().empty() || !ReadMlirScalarInitializer(graph, node.InputPtr(1), index) ||
+            output.empty() || output.size() + 1 != input.size()) {
             return false;
         }
         const auto rank = static_cast<int64_t>(input.size());

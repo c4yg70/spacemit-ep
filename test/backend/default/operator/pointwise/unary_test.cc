@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/operator_manager.h"
 #include "operator_test_utils.h"
 #include <array>
 
@@ -13,6 +14,18 @@ constexpr float  kLeakyAlpha = .125f, kHardAlpha = .25f, kHardBeta = .375f;
 constexpr float  kSwishAlpha = .75f, kEluAlpha = .75f, kCeluAlpha = .75f;
 constexpr float  kSeluAlpha = 1.5f, kSeluGamma = 1.125f;
 constexpr double kClipMin = -.75, kClipMax = 1.25;
+
+TEST(OperatorUnaryRegistry, RegistryExcludesTileOnlyAndLoweredVariantNames) {
+    for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "hard_swish", "sigmoid",  "swish",    "gelu",
+                               "elu",  "celu",       "selu",         "clip",       "sqrt",     "rsqrt",    "abs",
+                               "neg",  "log",        "erf",          "reciprocal", "softplus", "softsign", "sin",
+                               "cos",  "tan",        "sinh",         "cosh",       "tanh",     "floor",    "ceil" }) {
+        EXPECT_TRUE(operator_impl::OperatorManager::Has(std::string("pd_op.") + name)) << name;
+    }
+    for (const auto * name : { "pd_op.exp", "pd_op.gelu_tanh", "pd_op.unknown" }) {
+        EXPECT_FALSE(operator_impl::OperatorManager::Has(name)) << name;
+    }
+}
 
 struct UnaryCase {
     std::string op;
@@ -340,6 +353,83 @@ TEST(OperatorQuantizedClip, PropagatedOutputEncodingPreservesRoundingAndFloatObs
                                      initializers);
         ExpectTensorNear(output.at("y"), core::dtype::kInt8, shape, expected, 0.0);
         ExpectTensorNear(output.at("clipped"), core::dtype::kFloat32, shape, clipped, 0.0);
+    }
+}
+
+TEST(OperatorClipInt, IntegerAndFloat64ClipUseSeparateClipIntDispatch) {
+    // INT64 Clip with omitted min (tests INT64_MIN default) and constant max
+    {
+        GraphBuilder builder("clip_int_i64");
+        TensorMap    initializers;
+        const Dims   shape{ 2, 4 };
+        builder.AddInput("x", shape, core::dtype::kInt64);
+        builder.AddOutput("y", shape, core::dtype::kInt64);
+        AddInitializer(builder, initializers, "hi", core::dtype::kInt64, {}, { 25.0 });
+        builder.AddNode("clip", "Clip", { "x", "", "hi" }, { "y" }).SetSinceVersion(13);
+        const auto output =
+            RunGraph(builder.Build(),
+                     {
+                         { "x", MakeTensor(core::dtype::kInt64, shape,
+                          { -10000000000.0, -50.0, -1.0, 0.0, 1.0, 10.0, 50.0, 10000000000.0 }) }
+        },
+                     initializers);
+        ExpectTensorNear(output.at("y"), core::dtype::kInt64, shape,
+                         { -10000000000.0, -50.0, -1.0, 0.0, 1.0, 10.0, 25.0, 25.0 }, 0.0);
+    }
+    // Runtime INT32 bounds (both min and max supplied at runtime)
+    {
+        GraphBuilder builder("clip_int_i32_runtime");
+        const Dims   shape{ 2, 3 };
+        builder.AddInput("x", shape, core::dtype::kInt32);
+        builder.AddInput("lo", {}, core::dtype::kInt32);
+        builder.AddInput("hi", {}, core::dtype::kInt32);
+        builder.AddOutput("y", shape, core::dtype::kInt32);
+        builder.AddNode("clip", "Clip", { "x", "lo", "hi" }, { "y" }).SetSinceVersion(13);
+        const auto output =
+            RunGraph(builder.Build(),
+                     {
+                         { "x",  MakeTensor(core::dtype::kInt32, shape, { -10.0, -3.0, 0.0, 4.0, 9.0, 20.0 }) },
+                         { "lo", MakeTensor(core::dtype::kInt32, {},    { -2.0 })                             },
+                         { "hi", MakeTensor(core::dtype::kInt32, {},    { 7.0 })                              }
+        },
+                     {});
+        ExpectTensorNear(output.at("y"), core::dtype::kInt32, shape, { -2.0, -2.0, 0.0, 4.0, 7.0, 7.0 }, 0.0);
+    }
+    // Raw unquantized INT8 Clip (must route to clip, not QDQ int8 unary)
+    {
+        GraphBuilder builder("clip_int_i8_raw");
+        TensorMap    initializers;
+        const Dims   shape{ 6 };
+        builder.AddInput("x", shape, core::dtype::kInt8);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
+        AddInitializer(builder, initializers, "lo", core::dtype::kInt8, {}, { -10.0 });
+        AddInitializer(builder, initializers, "hi", core::dtype::kInt8, {}, { 10.0 });
+        builder.AddNode("clip", "Clip", { "x", "lo", "hi" }, { "y" }).SetSinceVersion(13);
+        const auto output =
+            RunGraph(builder.Build(),
+                     {
+                         { "x", MakeTensor(core::dtype::kInt8, shape, { -128.0, -10.0, -1.0, 5.0, 10.0, 127.0 }) }
+        },
+                     initializers);
+        ExpectTensorNear(output.at("y"), core::dtype::kInt8, shape, { -10.0, -10.0, -1.0, 5.0, 10.0, 10.0 }, 0.0);
+    }
+    // FLOAT64 Clip with exact double bounds
+    {
+        GraphBuilder builder("clip_int_f64");
+        TensorMap    initializers;
+        const Dims   shape{ 4 };
+        builder.AddInput("x", shape, core::dtype::kFloat64);
+        builder.AddOutput("y", shape, core::dtype::kFloat64);
+        AddInitializer(builder, initializers, "lo", core::dtype::kFloat64, {}, { -1.25 });
+        AddInitializer(builder, initializers, "hi", core::dtype::kFloat64, {}, { 2.5 });
+        builder.AddNode("clip", "Clip", { "x", "lo", "hi" }, { "y" }).SetSinceVersion(13);
+        const auto output =
+            RunGraph(builder.Build(),
+                     {
+                         { "x", MakeTensor(core::dtype::kFloat64, shape, { -10.0, -0.5, 2.5, 99.0 }) }
+        },
+                     initializers);
+        ExpectTensorNear(output.at("y"), core::dtype::kFloat64, shape, { -1.25, -0.5, 2.5, 2.5 }, 0.0);
     }
 }
 

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
+#include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "operator_test_utils.h"
 
 #include <gtest/gtest.h>
@@ -277,6 +279,64 @@ std::vector<BinaryCase> BinaryCases() {
         }
     }
     return cases;
+}
+
+TEST(OperatorBinaryInt64, SupportsAddSubMulDivBroadcastAndRejectsTileCompiler) {
+    using namespace core::dtype;
+    for (const std::string op : { "Add", "Sub", "Mul", "Div" }) {
+        for (const auto geometry : { Geometry::SameShape, Geometry::RightScalar, Geometry::Multidirectional }) {
+            SCOPED_TRACE(op + "_" + GeometryName(geometry));
+            const Dims output_shape = { 2, 3, 4 };
+            Dims       lhs_shape = output_shape, rhs_shape = output_shape;
+            if (geometry == Geometry::RightScalar) {
+                rhs_shape = {};
+            } else if (geometry == Geometry::Multidirectional) {
+                lhs_shape = { 2, 1, 4 };
+                rhs_shape = { 1, 3, 1 };
+            }
+            GraphBuilder builder("binary_i64_" + op);
+            TensorMap    inputs, initializers;
+            builder.AddInput("a", lhs_shape, kInt64);
+            builder.AddOutput("y", output_shape, kInt64);
+            const auto make_i64 = [&](const Dims & shape, bool rhs) {
+                const auto           count = core::ShapeSize(shape);
+                std::vector<int64_t> vals(static_cast<size_t>(count));
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    const int64_t raw = static_cast<int64_t>((i * 5 + (rhs ? 3 : 1)) % 13) - 6;
+                    vals[i]           = (rhs && op == "Div" && raw == 0) ? 2 : raw;
+                }
+                Tensor t{ kInt64, shape, std::vector<uint8_t>(vals.size() * sizeof(int64_t)) };
+                std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+                return std::make_pair(std::move(t), std::move(vals));
+            };
+            auto [lhs_t, lhs_v] = make_i64(lhs_shape, false);
+            auto [rhs_t, rhs_v] = make_i64(rhs_shape, true);
+            inputs.emplace("a", std::move(lhs_t));
+            if (geometry == Geometry::RightScalar) {
+                builder.AddInitializer("b", rhs_shape, kInt64);
+                initializers.emplace("b", std::move(rhs_t));
+            } else {
+                builder.AddInput("b", rhs_shape, kInt64);
+                inputs.emplace("b", std::move(rhs_t));
+            }
+            auto & node  = builder.AddNode("bin", op, { "a", "b" }, { "y" });
+            auto   graph = builder.Build();
+            EXPECT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+            EXPECT_FALSE(backend::SpineTileCompilerCapability::Support(node));
+
+            const auto out = RunGraph(std::move(graph), inputs, initializers, 3);
+            ASSERT_EQ(out.at("y").dtype, kInt64);
+            ASSERT_EQ(out.at("y").shape, output_shape);
+            const auto * actual = reinterpret_cast<const int64_t *>(out.at("y").bytes.data());
+            const size_t total  = static_cast<size_t>(core::ShapeSize(output_shape));
+            for (size_t i = 0; i < total; ++i) {
+                const int64_t a        = lhs_v[BroadcastIndex(i, output_shape, lhs_shape)];
+                const int64_t b        = rhs_v[BroadcastIndex(i, output_shape, rhs_shape)];
+                const int64_t expected = op == "Add" ? a + b : op == "Sub" ? a - b : op == "Mul" ? a * b : a / b;
+                EXPECT_EQ(actual[i], expected) << "index " << i;
+            }
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllOperations,

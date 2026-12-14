@@ -4,11 +4,18 @@ QDQ support uses signed i8 boundaries and f32 quantization parameters:
 
 - Per-tensor Q/DQ, binary/unary quantization and floating unary use the 2D
   extensions; per-axis Q/DQ retains the public spekernel APIs.
-- `spe_pool2d_quantize_nc.cc`: average pooling with real-zero padding and
-  include/exclude-pad divisors, NB32/NB128. MaxPool reuses the existing i8 API.
-- `spe_reduce_avg_quantize_nc.cc`: i8 spatial reduction to i8 with MINMAXCLIP_REQUANT,
-  or f32/fp16 with MINMAXCLIP_DEQUANT; optional real-domain clip.
-- `spe_reduce_{sum,avg,max,min}` (`spe_reduce_sum.cc`, `spe_reduce_avg_nc.cc`, `spe_reduce_max_nc.cc`, `spe_reduce_min.cc`): unified trailing (`_nc`, `[N,C]->[N,1]`) and non-trailing (`_cn`, `[C,N]->[1,N]`) reduction references. `sum`/`avg` cover f32 and fp16 with `double` accumulation and optional `MINMAXCLIP`; `max`/`min` cover f32, fp16, and signed i8 with `NONE` epilogue and first-element seeding.
+- Window AveragePool preserves the signed mean with `NONE`. The legacy
+  `MINMAXCLIP` template applies only `mean < 0 ? 0 : mean`, preserving NaN
+  and negative zero. A bounded Clip remains explicit. The i8 NB32/NB128
+  variant uses real-zero padding and include/exclude-pad divisors, then
+  rounds and adds the output zero point.
+- `spe_reduce.cc` implements Sum, Avg, Min and Max with matching input and
+  output types across all eleven numeric dtypes. Both layouts accept `c,n`
+  and reduce N. Integer sums wrap at the output width. Integer averages
+  use a signed 128-bit accumulator and truncate toward zero.
+- `spe_reduce_quantize.cc` accumulates signed I8 in I64 before one conversion.
+  Avg alone divides by n and also supports real F16/F32 output. See the
+  [shared byte-stride contract](../okf-helper/references/nn.md#extension-reductions).
 - `spe_col_scale.cc`: f32 input × weight / output scale, with scalar weight
   scale broadcast to the full logical output-channel vector.
 - `spe_colsum.cc`: canonical five-dimensional packed weight correction with
@@ -174,11 +181,6 @@ fallback on RVV targets. See the pointwise_2d OKF reference for exact selection.
 `spe_resize3d.cc` adds nearest and trilinear sampling with element pitches,
 global coordinates and explicit input views. FP32, FP16 and INT8 have explicit NB32 instances for both coordinate modes and both nearest modes.
 The existing 2D ABI is unchanged. See [the full contract](../okf-helper/references/resize.md).
-
-- `spe_reduce_sum_quantize_nc<int8_t,int8_t,MINMAXCLIP_REQUANT>`: complete
-  centered sum with the average family's byte-stride ABI, no divisor. I64
-  scalar accumulation; RVV uses proved-safe I32 lanes and falls back to I64
-  before overflow or for noncontiguous columns. One final RNE/saturation.
 
 `spe_norm_nc.cc` retains the `spe_layernorm_nc`, `spe_rms_norm_nc`,
 `spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,

@@ -37,7 +37,7 @@ TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNor
         node.SetSinceVersion(23);
         node.AddAttribute("precision", precision);
         auto graph = builder.Build();
-        EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, data), std::exception);
+        EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data), std::exception);
     }
 }
 
@@ -68,7 +68,7 @@ TEST(OptimizerQdqImport, ResolvesDivisionPrecisionWithoutOverwritingPirComputati
                     q.AddAttribute("precision", precision);
                 }
                 auto   graph    = builder.Build();
-                auto   imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+                auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
                 auto * op       = imported.outputs[0].defining_op();
                 ASSERT_EQ(op->name(), "pd_op.quantize_linear");
                 EXPECT_FALSE(op->HasAttribute("precision"));
@@ -99,9 +99,9 @@ TEST(OptimizerQdqImport, DequantizeDefaultOutputTypeMustMatchScaleButExplicitOve
         dq.AddAttribute("output_dtype", output_dtype);
         auto graph = builder.Build();
         if (!output_dtype) {
-            EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, data), std::exception);
+            EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data), std::exception);
         } else {
-            const auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            const auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             EXPECT_TRUE(pir::ValueDtype(imported.outputs[0]).isa<pir::Float16Type>());
         }
     }
@@ -161,10 +161,8 @@ TEST(OptimizerQdqFusion, DefaultPointwiseConsumesProvenanceWithoutLosingObserved
         node.AddAttribute("source_opset", 13);
         builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
         builder.MarkOutput("decoded");
-        auto                                         graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto graph    = builder.Build();
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
         const std::string expected  = std::string(kind) == "Sigmoid" ? "pd_op.sigmoid" : "pd_op.gelu";
         pir::Operation *  pointwise = nullptr;
@@ -211,10 +209,8 @@ TEST(OptimizerQdqFusion, DefaultPointwiseKeepsUnsupportedBoundariesAndSharedCons
                         { "x", mode == 0 ? "runtime_scale" : "input_scale", "input_zero" }, { "decoded" });
         builder.AddNode("pointwise", "Sigmoid", { "decoded" }, { "real" });
         builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
-        auto                                         graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto graph    = builder.Build();
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         if (mode == 2) {
             for (auto & op : *imported.program->block()) {
                 if (op.name() == "pd_op.sigmoid") {
@@ -310,10 +306,8 @@ TEST(OptimizerQdqFusion, BackendPointwiseCapabilitiesAreIndependent) {
             }
             builder.AddNode("pointwise", test.onnx, operands, { "real" });
             builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
-            auto                                         graph = builder.Build();
-            cinn::tile_compiler::SpineGraphImportOptions options;
-            options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-            auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+            auto graph    = builder.Build();
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             if (use_default) {
                 cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
             } else {
@@ -775,7 +769,7 @@ TEST(OptimizerQdqFusion, RealOutputConvTransposeChecksOverlapAndPreservesAnObser
             builder.AddNode("quantize", "QuantizeLinear", { "real", "y_scale", "y_zero" }, { "codes" });
         }
         auto graph  = builder.Build();
-        auto shared = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+        auto shared = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         cinn::tile_compiler::RunPassesFrontendCommon(shared);
         EXPECT_TRUE(pir::ValueDtype(shared.outputs.front().defining_op()->operand_source(0)).isa<pir::Float32Type>());
 
@@ -877,7 +871,7 @@ TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBound
             for (auto extent : weight) {
                 count *= extent;
             }
-            auto imported = cinn::tile_compiler::SpineGraphImporter::Import(
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
                 *graph, {
                             { "w", Bytes(std::vector<float>(count, .125f)) }
             });

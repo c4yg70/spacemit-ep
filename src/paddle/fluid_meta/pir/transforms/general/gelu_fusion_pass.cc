@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/gelu_fusion_pass.h"
 
 #include <cmath>
@@ -9,7 +10,7 @@
 
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "paddle/pir/include/pass/pass_registry.h"
@@ -26,7 +27,7 @@ constexpr double kTolerance  = 1.0e-6;
 
 // A scalar initializer holding `expected`. The ONNX export materializes the
 // gelu constants (0.5, 1.0, sqrt(2)) as rank-0 or one-element initializers.
-bool IsScalarConstant(::pir::Value value, double expected, const QuantizationContext * constants) {
+bool IsScalarConstant(::pir::Value value, double expected, const TensorDataContext * constants) {
     if (constants == nullptr || !value || !constants->IsInitializer(value)) {
         return false;
     }
@@ -60,7 +61,7 @@ bool IntermediateIsPrivate(::pir::Value value, const std::vector<::pir::Value> *
 // `mul(x, c)` or `mul(c, x)` returning x when c is the scalar constant `expected`.
 ::pir::Value MatchScaledOperand(::pir::Operation * mul,
                                 double             expected,
-                                const QuantizationContext * constants) {
+                                const TensorDataContext * constants) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (IsScalarConstant(mul->operand_source(1 - attempt), expected, constants)) {
             return mul->operand_source(attempt);
@@ -79,7 +80,7 @@ bool IntermediateIsPrivate(::pir::Value value, const std::vector<::pir::Value> *
 bool TryFuseGelu(::pir::Operation *          candidate,
                  ::pir::Block &              block,
                  std::vector<::pir::Value> * outputs,
-                 const QuantizationContext * constants) {
+                 const TensorDataContext * constants) {
     if (constants == nullptr || !IsNamed(candidate, "pd_op.multiply")) {
         return false;
     }
@@ -142,9 +143,8 @@ GeluFusionPass::GeluFusionPass() : ::pir::Pass("gelu_fusion_pass", 2) {}
 void GeluFusionPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
-    auto *         constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) :
-                                                               nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
+    auto *         constants = ::pir::GraphTensors(*this);
 
     bool changed;
     do {

@@ -7,6 +7,7 @@
 #include "paddle/common/pool_geometry.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
@@ -15,13 +16,16 @@ namespace artifacts = cinn::backends;
 
 namespace {
 
+// Pool2D has no fused activation operands. A following Clip/ReLU is a
+// distinct operation and cannot alter the signed average here.
+constexpr auto kPlainAverage = ext::AveragePoolEpilogue(ext::EpilogueKind::kNone).value();
+
 template <typename T, bool average>
 using WindowKernel = std::conditional_t<
     average,
-    std::conditional_t<
-        std::is_same_v<T, int8_t>,
-        decltype(&ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>),
-        decltype(&ext::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>)>,
+    std::conditional_t<std::is_same_v<T, int8_t>,
+                       decltype(&ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1, kPlainAverage>),
+                       decltype(&ext::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, kPlainAverage>)>,
     decltype(&ext::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>)>;
 
 template <typename T, bool average, int NB, int K, int S, int Dil>
@@ -32,9 +36,9 @@ WindowKernel<T, average> SelectKernel(artifacts::SpeKernelArch arch) {
     if constexpr (!(average && !std::is_same_v<T, int8_t> && K == 3 && S == 2)) {
         if (arch == artifacts::SpeKernelArch::kRvv) {
             if constexpr (average && std::is_same_v<T, int8_t>) {
-                return ext::rvv::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+                return ext::rvv::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
             } else if constexpr (average) {
-                return ext::rvv::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+                return ext::rvv::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
             } else {
                 return ext::rvv::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
             }
@@ -45,9 +49,9 @@ WindowKernel<T, average> SelectKernel(artifacts::SpeKernelArch arch) {
         SPINE_THROW_INVALID_ARGUMENT("pool row-table artifact unavailable");
     }
     if constexpr (average && std::is_same_v<T, int8_t>) {
-        return ext::scalar::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+        return ext::scalar::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
     } else if constexpr (average) {
-        return ext::scalar::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+        return ext::scalar::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
     } else {
         return ext::scalar::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
     }
@@ -84,9 +88,8 @@ WindowKernel<T, average> SelectWindow(uint64_t arch, int64_t nb, int64_t k, int6
     if constexpr (std::is_same_v<T, int8_t>) {
         const auto dtype = static_cast<int>(artifacts::SpeKernelDType::kInt8);
         const auto ns =
-            average ?
-                artifacts::SelectSpePool2dAvgQuantizeNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, EPILOGUE_TYPE_NONE) :
-                artifacts::SelectSpePool2dMaxNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, EPILOGUE_TYPE_NONE);
+            average ? artifacts::SelectSpePool2dAvgQuantizeNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, kPlainAverage) :
+                      artifacts::SelectSpePool2dMaxNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, EPILOGUE_TYPE_NONE);
         if (nb == 32) {
             return SelectInt8<average, 32>(ns.arch, k, s, d);
         }
@@ -97,7 +100,7 @@ WindowKernel<T, average> SelectWindow(uint64_t arch, int64_t nb, int64_t k, int6
         const auto dtype = static_cast<int>(std::is_same_v<T, float> ? artifacts::SpeKernelDType::kFloat32 :
                                                                        artifacts::SpeKernelDType::kFloat16);
         const auto ns    = average ?
-                               artifacts::SelectSpePool2dAvgNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, EPILOGUE_TYPE_NONE) :
+                               artifacts::SelectSpePool2dAvgNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, kPlainAverage) :
                                artifacts::SelectSpePool2dMaxNcV2Ns(arch, dtype, nb, k, k, s, s, d, d, EPILOGUE_TYPE_NONE);
         if constexpr (!average) {
             if (nb == 32 && k == 3 && s == 1 && d == 1) {

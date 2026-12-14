@@ -4,6 +4,7 @@
 
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_physical_row_schedule.h"
+#include "backend/default/impl/spine_pointwise_view.h"
 #include "backend/default/impl/tensor_copy_utils.h"
 #include "spert.hpp"
 
@@ -20,6 +21,47 @@ class PointwiseTcmStaging {
         capacity_ = options.shared_mem_bytes;
         bytes_    = core::DTypeBytes(dtype);
         copy_     = row_limit_bytes_ && capacity_ ? SelectTensorCopy(dtype, options.arch) : nullptr;
+    }
+
+    // Staging only compacts rectangles whose broadcasts and widths are
+    // unchanged. The same typed ABI adapter serves both execution paths.
+    template <class Kernel, class... Args>
+    void ComputeUnary(Kernel                                 kernel,
+                      const PhysicalRowSchedule::Rectangle & rect,
+                      const void *                           input,
+                      void *                                 output,
+                      spert::Context *                       context,
+                      Args... args) const {
+        const auto staged = RunUnary(rect, output, context, [&](int64_t offset, void * scratch, int64_t count) {
+            const auto pitch = count * bytes_;
+            CallUnary2D(kernel, { input, offset, pitch }, { scratch, 0, pitch }, 1, count, args...);
+        });
+        if (!staged) {
+            CallUnary2D(kernel, { input, rect.input_offset, rect.input_pitch },
+                        { output, rect.output_offset, rect.output_pitch }, rect.rows, rect.columns, args...);
+        }
+    }
+
+    template <class Kernel, class... Args>
+    void ComputeBinary(Kernel                                     kernel,
+                       const BinaryBroadcastSchedule::Rectangle & rect,
+                       void *                                     lhs,
+                       void *                                     rhs,
+                       void *                                     output,
+                       spert::Context *                           context,
+                       Args... args) const {
+        const auto staged =
+            RunBinary(rect, lhs, rhs, output, context, [&](void * a, void * b, void * scratch, int64_t count) {
+                const auto pitch = count * bytes_;
+                CallBinary2D(kernel, { a, 0, pitch }, { b, 0, pitch }, { scratch, 0, pitch }, 1, count, 1, count,
+                             args...);
+            });
+        if (!staged) {
+            CallBinary2D(kernel, InputView::FromElements(lhs, rect.lhs_offset, rect.lhs_pitch, bytes_),
+                         InputView::FromElements(rhs, rect.rhs_offset, rect.rhs_pitch, bytes_),
+                         OutputView::FromElements(output, rect.output_offset, rect.output_pitch, bytes_), rect.lhs_rows,
+                         rect.lhs_cols, rect.rhs_rows, rect.rhs_cols, args...);
+        }
     }
 
     template <typename Compute>

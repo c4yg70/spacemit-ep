@@ -17,6 +17,18 @@ template <class Map, class Key> bool Contains(const Map & map, const Key & key) 
     return map.find(key) != map.end();
 }
 
+// Legacy kernels use one physical axis and byte storage. Keep these details
+// local to their memory records, including for immutable inputs.
+OnnxTensorInfo LegacyStorage(OnnxTensorInfo info) {
+    if (info.shape.empty()) {
+        info.shape = { 1 };
+    }
+    if (info.dtype == core::dtype::kBool) {
+        info.dtype = core::dtype::kUInt8;
+    }
+    return info;
+}
+
 void RuntimeStageLog(const char * msg) {
     if (std::getenv("SPACEMIT_EP_STAGE_LOG")) {
         std::fprintf(stderr, "[ep-stage] %s\n", msg);
@@ -36,14 +48,10 @@ SpineDefaultLegacyGraphExecutor::SpineDefaultLegacyGraphExecutor(
         if (!source.is_constant) {
             continue;
         }
-        auto       info   = source.GetTensorInfo();
-        const bool scalar = info.shape.empty();
-        if (scalar) {
-            info.shape = { 1 };
-        }
-        auto [it, inserted] = initializer_views_.try_emplace(name, info, const_cast<char *>(source.RawData().data()),
-                                                             subgraph_->GetSpineTensor(name));
-        it->second.SetScalar(scalar);
+        const auto info     = source.GetTensorInfo();
+        auto [it, inserted] = initializer_views_.try_emplace(
+            name, LegacyStorage(info), const_cast<char *>(source.RawData().data()), subgraph_->GetSpineTensor(name));
+        it->second.SetScalar(info.shape.empty());
         it->second.SetConstant();
     }
 }
@@ -103,17 +111,14 @@ void SpineDefaultLegacyGraphExecutor::Compile() {
             if (!bound.IsPresent()) {
                 continue;
             }
-            auto       info   = bound.Info();
-            const bool scalar = info.shape.empty();
-            if (scalar) {
-                info.shape = { 1 };
-            }
+            auto           info = LegacyStorage(bound.Info());
             OnnxTensorData data(info, bound.GetBufferRaw(), subgraph_->GetSpineTensor(name));
-            data.SetScalar(scalar);
+            data.SetScalar(bound.Info().shape.empty());
             inputs.emplace(name, data);
             if (initialized_ && Contains(inputs_, name)) {
                 SPINE_EXPECT(inputs_.at(name).tensor_info.dtype == info.dtype, "input dtype changed");
                 inputs_.at(name).tensor_info = info;
+                inputs_.at(name).SetScalar(data.IsScalar());
                 inputs_.at(name).SetBufferRaw(data.GetBufferRaw(), data.GetBufferRawSize());
             }
         }
@@ -127,6 +132,9 @@ void SpineDefaultLegacyGraphExecutor::Compile() {
             auto info = found->second->tensor_info;
             if (found->second->IsScalar()) {
                 info.shape.clear();
+            }
+            if (info.dtype == core::dtype::kUInt8 && subgraph_->GetSpineTensor(name)->Type() == core::dtype::kBool) {
+                info.dtype = core::dtype::kBool;
             }
             Output(name).Reset(info);
         }
@@ -630,31 +638,30 @@ OnnxTensorData * SpineDefaultLegacyGraphExecutor::GetMemory(SpineTensor & tensor
 void SpineDefaultLegacyGraphExecutor::SetMemory(SpineTensor &          tensor,
                                                 const OnnxTensorInfo & tensor_info,
                                                 void *                 buffer) {
-    auto & memory_name = tensor.Name();
-    if (!tensor_info.shape.empty()) {
-        tensor.SetRuntimeMeta(tensor_info.shape, tensor_info.dtype);
-    }
+    const auto & memory_name = tensor.Name();
+    // Some legacy operators propagate their input's physical descriptor.
+    // Recover a declared scalar only for its one-element backing.
+    tensor.ClearRuntimeMeta();
+    const bool scalar = tensor_info.shape.empty() ||
+                        (tensor_info.shape == SpineDims{ 1 } && tensor.HasKnownRank() && tensor.Dim().empty());
+    const auto dtype = tensor_info.dtype == core::dtype::kUInt8 && tensor.Type() == core::dtype::kBool ?
+                           core::dtype::kBool :
+                           tensor_info.dtype;
+    tensor.SetRuntimeMeta(scalar ? SpineDims{} : tensor_info.shape, dtype);
 
-    if (Contains(intermediates_, memory_name)) {
+    const auto storage  = LegacyStorage(tensor_info);
+    auto [it, inserted] = intermediates_.try_emplace(memory_name, storage, buffer, &tensor);
+    auto & memory       = it->second;
+    if (!inserted) {
         if (IsDynamic()) {
-            auto & intermediate_tensor      = intermediates_.at(memory_name);
-            intermediate_tensor.tensor_info = tensor_info;
+            memory.tensor_info = storage;
         } else {
-            auto & existing = intermediates_.at(memory_name);
-            if (existing.tensor_info.dtype == tensor_info.dtype && existing.tensor_info.shape == tensor_info.shape &&
-                existing.tensor_info.ElementCount() == tensor_info.ElementCount()) {
-                // An operator may register unchanged metadata again.
-                return;
-            }
-            SPINE_THROW_EX(
-                "can not set memory for tensor {0} in graph {1} because it already exists with different "
-                "shape/dtype, static graph does not support setting duplicate memory",
-                memory_name, subgraph_->Name());
+            SPINE_EXPECT(memory.tensor_info.dtype == storage.dtype && memory.tensor_info.shape == storage.shape &&
+                             memory.IsScalar() == scalar,
+                         "static DefaultLegacy tensor {} already exists with different shape/dtype", memory_name);
         }
-    } else {
-        intermediates_.insert(
-            std::pair<std::string, OnnxTensorData>(memory_name, OnnxTensorData(tensor_info, buffer, &tensor)));
     }
+    memory.SetScalar(scalar);
 }
 
 SpineComputeContext * SpineDefaultLegacyGraphExecutor::InitializeComputeContexts() {
@@ -702,9 +709,10 @@ void SpineDefaultLegacyGraphExecutor::CompileInputs(
     for (const auto & binding : GetRuntimeInputs()) {
         const auto & tensor_name = ordered_inputs_[binding.index];
         if (Contains(inputs, tensor_name)) {
-            parse_shape_key(inputs.at(tensor_name).tensor_info.shape);
+            parse_shape_key(binding.tensor->Info().shape);
         } else if (Contains(inputs_, tensor_name)) {
-            parse_shape_key(inputs_.at(tensor_name).tensor_info.shape);
+            const auto & prior = inputs_.at(tensor_name);
+            parse_shape_key(prior.IsScalar() ? SpineDims{} : prior.tensor_info.shape);
         } else {
             SPINE_THROW_EX("no such input exists {0} for graph {1}", tensor_name, subgraph_->Name());
         }
@@ -755,14 +763,8 @@ void SpineDefaultLegacyGraphExecutor::CompileInputs(
         }
 
         auto   tensor_data = inputs.at(tensor_name);
-        auto & dims        = tensor_data.tensor_info.shape;
         auto * tensor      = subgraph_->GetSpineTensor(tensor_name);
         tensor_data.SetGraphTensor(tensor);
-
-        if (dims.empty()) {
-            dims.push_back(1);
-            tensor_data.SetScalar(true);
-        }
 
         if (HasInitializerName(tensor_name)) {
             tensor_data.SetConstant();

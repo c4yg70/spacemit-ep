@@ -8,6 +8,7 @@ class SpineTileCompilerCapability {
   public:
     static void                                    CheckAndLegalizeGraph(framework::SpineGraph & graph);
     static bool                                    Support(const framework::SpineNode &);
+    static bool                                    Support(const framework::SpineNode &, const framework::SpineGraph *);
     static const std::unordered_set<std::string> & SupportedOpTypes();
 };
 }  // namespace spacemit::backend

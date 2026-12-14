@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
+#include "backend/spine_executor_factory.h"
 #include "operator_test_utils.h"
+#include "paddle/frontend/tensor_movement.h"
+#include "spert_arch_info.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
@@ -168,6 +172,347 @@ std::vector<SliceCase> SliceCases() {
         });
     }
     return cases;
+}
+
+TEST(OperatorSliceShapeDerived, RefusesLossyNarrowingBeforeResolvingBounds) {
+    using namespace core::dtype;
+    for (int64_t start : { int64_t{ 1 }, INT64_C(4294967297) }) {
+        GraphBuilder builder("slice_narrow_bound");
+        builder.AddInput("x", { 6 }, kFloat32);
+        builder.AddInitializer("wide", { 1 }, kInt64);
+        builder.AddTensor("start", { 1 }, kInt32);
+        builder.AddInitializer("end", { 1 }, kInt32);
+        builder.AddOutput("y", { -1 }, kFloat32);
+        builder.AddNode("narrow", "Cast", { "wide" }, { "start" })
+            .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto_DataType_INT32));
+        builder.AddNode("slice", "Slice", { "x", "start", "end" }, { "y" }).SetSinceVersion(13);
+        auto       graph = builder.Build();
+        const auto add   = [&](const char * name, auto value, int dtype) {
+            auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            data->set_name(name);
+            data->set_data_type(dtype);
+            data->add_dims(1);
+            data->set_raw_data(&value, sizeof(value));
+            graph->AddInitializerData(std::move(data), true);
+        };
+        add("wide", start, ONNX_NAMESPACE::TensorProto::INT64);
+        add("end", int32_t{ 4 }, ONNX_NAMESPACE::TensorProto::INT32);
+        auto * slice = graph->GetSpineTensor("y")->GetProducer().GetNode();
+        ASSERT_NE(slice, nullptr);
+        Dims       starts;
+        const bool known = ::onnxruntime::spacemit::ResolveShapeDerivedSlice(*slice, *graph, &starts);
+        if (start == 1) {
+            ASSERT_TRUE(known);
+            EXPECT_EQ(starts, (Dims{ 1 }));
+            auto out = RunGraph(std::move(graph),
+                                {
+                                    { "x", MakeTensor(kFloat32, { 6 }, { 0, 1, 2, 3, 4, 5 }) }
+            },
+                                {});
+            ExpectTensorNear(out.at("y"), kFloat32, { 3 }, { 1, 2, 3 }, 0);
+        } else {
+            // Inferring directly from the I64 source would silently make
+            // this Slice empty. Keep conversion semantics with the provider.
+            EXPECT_FALSE(known);
+            EXPECT_TRUE(starts.empty());
+        }
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, ScalarShapeAndUnitBroadcastHaveAnEmptyTarget) {
+    using namespace core::dtype;
+    for (bool reverse : { false, true }) {
+        GraphBuilder builder("source_empty_shape");
+        builder.AddInput("x", {}, kFloat32);
+        builder.AddTensor("shape", { 0 }, kInt64);
+        builder.AddInitializer("one", { 1 }, kInt64);
+        builder.AddTensor("target", { 0 }, kInt64);
+        builder.AddOutput("y", {}, kFloat32);
+        builder.AddNode("shape", "Shape", { "x" }, { "shape" }).SetSinceVersion(19);
+        std::vector<std::string> operands{ "one", "shape" };
+        if (reverse) {
+            std::reverse(operands.begin(), operands.end());
+        }
+        builder.AddNode("add", "Add", operands, { "target" });
+        builder.AddNode("reshape", "Reshape", { "x", "target" }, { "y" });
+        auto graph = builder.Build();
+        auto one   = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        one->set_name("one");
+        one->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+        one->add_dims(1);
+        one->add_int64_data(1);
+        graph->AddInitializerData(std::move(one), true);
+        const auto * reshape = graph->GetSpineTensor("y")->GetProducer().GetNode();
+        ASSERT_NE(reshape, nullptr);
+        Dims target{ 1 };
+        EXPECT_TRUE(::onnxruntime::spacemit::ResolveShapeDerivedReshape(*reshape, *graph, &target));
+        EXPECT_TRUE(target.empty());
+    }
+}
+
+TEST(OperatorSliceShapeDerived, FoldsRoPEAndMlpShapeExpressionsAcrossDynamicInputs) {
+    using namespace core::dtype;
+    const auto add_i64 = [](GraphBuilder & builder, TensorMap & inits, const char * name, const Dims & shape,
+                            const std::vector<int64_t> & values) {
+        builder.AddInitializer(name, shape, kInt64);
+        Tensor t{ kInt64, shape, std::vector<uint8_t>(values.size() * sizeof(int64_t)) };
+        std::memcpy(t.bytes.data(), values.data(), t.bytes.size());
+        inits.emplace(name, std::move(t));
+    };
+
+    // 1. RoPE half-head Slice: Unsqueeze(Div(Gather(Shape(x), 3), 2), [0])
+    {
+        GraphBuilder builder("rope_shape_derived_slice");
+        TensorMap    inits;
+        builder.AddInput("x", { -1, 4, -1, 8 }, kFloat16);
+        builder.AddTensor("sh", { 4 }, kInt64);
+        builder.AddTensor("d", {}, kInt64);
+        builder.AddTensor("half", {}, kInt64);
+        builder.AddTensor("half1d", { 1 }, kInt64);
+        builder.AddOutput("lo", { -1, 4, -1, 4 }, kFloat16);
+        builder.AddOutput("hi", { -1, 4, -1, 4 }, kFloat16);
+
+        add_i64(builder, inits, "idx3", {}, { 3 });
+        add_i64(builder, inits, "two", {}, { 2 });
+        add_i64(builder, inits, "zero", { 1 }, { 0 });
+        add_i64(builder, inits, "inf", { 1 }, { INT64_MAX });
+        add_i64(builder, inits, "axis3", { 1 }, { 3 });
+        add_i64(builder, inits, "step1", { 1 }, { 1 });
+
+        builder.AddNode("shape", "Shape", { "x" }, { "sh" }).SetSinceVersion(19);
+        builder.AddNode("gather", "Gather", { "sh", "idx3" }, { "d" }).SetSinceVersion(13);
+        builder.AddNode("div", "Div", { "d", "two" }, { "half" }).SetSinceVersion(14);
+        builder.AddNode("unsq", "Unsqueeze", { "half", "zero" }, { "half1d" }).SetSinceVersion(13);
+        builder.AddNode("slice_lo", "Slice", { "x", "zero", "half1d", "axis3", "step1" }, { "lo" }).SetSinceVersion(13);
+        builder.AddNode("slice_hi", "Slice", { "x", "half1d", "inf", "axis3", "step1" }, { "hi" }).SetSinceVersion(13);
+
+        auto graph = builder.Build();
+        for (const auto & [name, tensor] : inits) {
+            auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            proto->set_name(name);
+            proto->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+            for (auto d : tensor.shape) {
+                proto->add_dims(d);
+            }
+            proto->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+            graph->AddInitializerData(std::move(proto), true);
+        }
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+        std::vector<TensorMap> frames;
+        std::vector<Dims>      shapes{
+                 { 1, 4, 5, 8 },
+                 { 2, 4, 3, 8 },
+                 { 1, 4, 5, 8 }
+        };
+        for (size_t f = 0; f < shapes.size(); ++f) {
+            frames.push_back({
+                { "x", MakeBytePatternTensor(kFloat16, shapes[f], static_cast<uint8_t>(f * 7)) }
+            });
+        }
+        const auto results = RunGraphSequence(std::move(graph), frames, {}, 3);
+        ASSERT_EQ(results.size(), shapes.size());
+        for (size_t f = 0; f < shapes.size(); ++f) {
+            const auto & x    = frames[f].at("x");
+            const Dims   half = { shapes[f][0], shapes[f][1], shapes[f][2], 4 };
+            EXPECT_EQ(results[f].at("lo").shape, half);
+            EXPECT_EQ(results[f].at("hi").shape, half);
+            const int64_t rows = shapes[f][0] * shapes[f][1] * shapes[f][2];
+            for (int64_t r = 0; r < rows; ++r) {
+                EXPECT_EQ(std::memcmp(results[f].at("lo").bytes.data() + r * 8, x.bytes.data() + r * 16, 8), 0);
+                EXPECT_EQ(std::memcmp(results[f].at("hi").bytes.data() + r * 8, x.bytes.data() + r * 16 + 8, 8), 0);
+            }
+        }
+    }
+
+    // 2. GeGLU MLP Slice: Div(Add(Gather(Shape(x), [-1]), [1]), [2]) and Mul(..., [2])
+    {
+        GraphBuilder builder("mlp_shape_derived_slice");
+        TensorMap    inits;
+        builder.AddInput("x", { -1, -1, 12 }, kFloat16);
+        builder.AddTensor("sh", { 3 }, kInt64);
+        builder.AddTensor("last", { 1 }, kInt64);
+        builder.AddTensor("plus1", { 1 }, kInt64);
+        builder.AddTensor("mid", { 1 }, kInt64);
+        builder.AddTensor("end", { 1 }, kInt64);
+        builder.AddOutput("a", { -1, -1, 6 }, kFloat16);
+        builder.AddOutput("b", { -1, -1, 6 }, kFloat16);
+
+        add_i64(builder, inits, "idx_m1", { 1 }, { -1 });
+        add_i64(builder, inits, "one", { 1 }, { 1 });
+        add_i64(builder, inits, "two", { 1 }, { 2 });
+        add_i64(builder, inits, "zero", { 1 }, { 0 });
+
+        builder.AddNode("shape", "Shape", { "x" }, { "sh" }).SetSinceVersion(19);
+        builder.AddNode("gather", "Gather", { "sh", "idx_m1" }, { "last" }).SetSinceVersion(13);
+        builder.AddNode("add", "Add", { "last", "one" }, { "plus1" }).SetSinceVersion(14);
+        builder.AddNode("div", "Div", { "plus1", "two" }, { "mid" }).SetSinceVersion(14);
+        builder.AddNode("mul", "Mul", { "mid", "two" }, { "end" }).SetSinceVersion(14);
+        builder.AddNode("sl_a", "Slice", { "x", "zero", "mid", "idx_m1", "one" }, { "a" }).SetSinceVersion(13);
+        builder.AddNode("sl_b", "Slice", { "x", "mid", "end", "idx_m1", "one" }, { "b" }).SetSinceVersion(13);
+
+        auto graph = builder.Build();
+        for (const auto & [name, tensor] : inits) {
+            auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            proto->set_name(name);
+            proto->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+            for (auto d : tensor.shape) {
+                proto->add_dims(d);
+            }
+            proto->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+            graph->AddInitializerData(std::move(proto), true);
+        }
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+        const auto x   = MakeBytePatternTensor(kFloat16, { 2, 5, 12 }, 3);
+        const auto out = RunGraph(std::move(graph),
+                                  {
+                                      { "x", x }
+        },
+                                  {}, 3);
+        EXPECT_EQ(out.at("a").shape, (Dims{ 2, 5, 6 }));
+        EXPECT_EQ(out.at("b").shape, (Dims{ 2, 5, 6 }));
+        for (int64_t r = 0; r < 10; ++r) {
+            EXPECT_EQ(std::memcmp(out.at("a").bytes.data() + r * 12, x.bytes.data() + r * 24, 12), 0);
+            EXPECT_EQ(std::memcmp(out.at("b").bytes.data() + r * 12, x.bytes.data() + r * 24 + 12, 12), 0);
+        }
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, RejectsInvalidTargetAndRebuildsOnTheSameExecutor) {
+    GraphBuilder builder("runtime_shape_recovery");
+    builder.AddInput("x", { 2, 12 }, core::dtype::kFloat32);
+    builder.AddInput("dims", { 3 }, core::dtype::kInt64);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddNode("reshape", "Reshape", { "x", "dims" }, { "y" }).SetSinceVersion(14);
+    backend::SpineExecutorConfiguration config;
+    config.kind                = backend::SpineImplBackendKind::kDefaultImpl;
+    config.runtime.num_threads = 2;
+    const auto arch            = SpineCoreArchID(spert::backend_info(config.runtime.backend_handle).core_arch_id);
+    SpineCoreInfo::GetSpineCoreArchInfo(config.runtime.core_arch_info, arch);
+    auto                          executor = backend::CreateSpineGraphExecutor(builder.Build(), config);
+    std::array<float, 24>         data{};
+    std::array<int64_t, 3>        target{ 3, 2, 4 };
+    framework::SpineGraphIOTensor x(
+        {
+            core::dtype::kFloat32, { 2, 12 }
+    },
+        data.data());
+    framework::SpineGraphIOTensor dims({ core::dtype::kInt64, { 3 } }, target.data());
+    executor->BindInputs({ &x.View(), &dims.View() });
+    executor->Compile();
+    EXPECT_EQ(executor->GetOutputInfo("y").shape, (Dims{ 3, 2, 4 }));
+    // Keep both descriptors and addresses identical. Only their contents change.
+    target[0] = 5;
+    EXPECT_ANY_THROW(executor->Compile());
+    EXPECT_ANY_THROW(executor->GetOutputInfo("y"));
+    target = { 4, 3, 2 };
+    executor->Compile();
+    EXPECT_EQ(executor->GetOutputInfo("y").shape, (Dims{ 4, 3, 2 }));
+}
+
+TEST(OperatorReshapeShapeDerived, ExecutesRuntimeShapeExpressionsAndDynamicShapeInputs) {
+    using namespace core::dtype;
+    const auto add_i64 = [](GraphBuilder & builder, TensorMap & inits, const char * name, const Dims & shape,
+                            const std::vector<int64_t> & values) {
+        builder.AddInitializer(name, shape, kInt64);
+        Tensor t{ kInt64, shape, std::vector<uint8_t>(values.size() * sizeof(int64_t)) };
+        std::memcpy(t.bytes.data(), values.data(), t.bytes.size());
+        inits.emplace(name, std::move(t));
+    };
+
+    // 1. Runtime Reshape after broadcast Add with an independent mask input
+    //    (cannot fold statically because data.dim[0] mixes x and mask).
+    {
+        GraphBuilder builder("runtime_shape_derived_reshape");
+        TensorMap    inits;
+        builder.AddInput("x", { -1, -1, 12 }, kFloat16);
+        builder.AddInput("mask", { -1, -1, 12 }, kFloat16);
+        builder.AddTensor("sh", { 3 }, kInt64);
+        builder.AddTensor("b0", {}, kInt64);
+        builder.AddTensor("b1", { 1 }, kInt64);
+        builder.AddTensor("tgt", { 3 }, kInt64);
+        builder.AddTensor("added", { -1, -1, 12 }, kFloat16);
+        builder.AddOutput("y", { -1, -1, 6 }, kFloat16);
+
+        add_i64(builder, inits, "zero_s", {}, { 0 });
+        add_i64(builder, inits, "zero_1d", { 1 }, { 0 });
+        add_i64(builder, inits, "m1", { 1 }, { -1 });
+        add_i64(builder, inits, "six", { 1 }, { 6 });
+
+        builder.AddNode("shape", "Shape", { "x" }, { "sh" }).SetSinceVersion(19);
+        builder.AddNode("gather", "Gather", { "sh", "zero_s" }, { "b0" }).SetSinceVersion(13);
+        builder.AddNode("unsq", "Unsqueeze", { "b0", "zero_1d" }, { "b1" }).SetSinceVersion(13);
+        builder.AddNode("concat", "Concat", { "b1", "m1", "six" }, { "tgt" }).AddAttribute("axis", 0);
+        builder.AddNode("add", "Add", { "x", "mask" }, { "added" }).SetSinceVersion(14);
+        builder.AddNode("reshape", "Reshape", { "added", "tgt" }, { "y" }).SetSinceVersion(19);
+
+        auto graph = builder.Build();
+        for (const auto & [name, tensor] : inits) {
+            auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            proto->set_name(name);
+            proto->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+            for (auto d : tensor.shape) {
+                proto->add_dims(d);
+            }
+            proto->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+            graph->AddInitializerData(std::move(proto), true);
+        }
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+        std::vector<TensorMap> frames;
+        std::vector<Dims>      in_shapes{
+                 { 1, 3, 12 },
+                 { 2, 5, 12 },
+                 { 1, 3, 12 }
+        };
+        for (const auto & s : in_shapes) {
+            const auto n = static_cast<size_t>(core::ShapeSize(s));
+            frames.push_back({
+                { "x",    MakeTensor(kFloat16, s, std::vector<double>(n, 1.5)) },
+                { "mask", MakeTensor(kFloat16, s, std::vector<double>(n, 0.5)) }
+            });
+        }
+        const auto results = RunGraphSequence(std::move(graph), frames, {}, 3);
+        ASSERT_EQ(results.size(), in_shapes.size());
+        for (size_t i = 0; i < in_shapes.size(); ++i) {
+            const Dims expected_shape{ in_shapes[i][0], in_shapes[i][1] * 2, 6 };
+            ExpectTensorNear(results[i].at("y"), kFloat16, expected_shape,
+                             std::vector<double>(static_cast<size_t>(core::ShapeSize(expected_shape)), 2.0), 1e-3);
+        }
+    }
+
+    // 2. Runtime 1D INT64 subgraph input whose VALUES change while its shape [3]
+    //    stays identical must recompile and reshape accurately.
+    {
+        GraphBuilder builder("runtime_input_reshape");
+        builder.AddInput("x", { -1, -1 }, kFloat32);
+        builder.AddInput("shape_in", { 3 }, kInt64);
+        builder.AddOutput("y", { -1, -1, -1 }, kFloat32);
+        builder.AddNode("reshape", "Reshape", { "x", "shape_in" }, { "y" }).SetSinceVersion(19);
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+        const auto make_shape = [](const std::vector<int64_t> & vals) {
+            Tensor t{ kInt64, { 3 }, std::vector<uint8_t>(3 * sizeof(int64_t)) };
+            std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+            return t;
+        };
+        const auto             data = MakeBytePatternTensor(kFloat32, { 4, 6 }, 11);
+        std::vector<TensorMap> frames{
+            { { "x", data }, { "shape_in", make_shape({ 1, -1, 6 }) } },
+            { { "x", data }, { "shape_in", make_shape({ 2, 3, 4 }) }  },
+            { { "x", data }, { "shape_in", make_shape({ 1, -1, 6 }) } },
+        };
+        const auto results = RunGraphSequence(std::move(graph), frames, {}, 3);
+        ASSERT_EQ(results.size(), 3u);
+        EXPECT_EQ(results[0].at("y").shape, (Dims{ 1, 4, 6 }));
+        EXPECT_EQ(results[0].at("y").bytes, data.bytes);
+        EXPECT_EQ(results[1].at("y").shape, (Dims{ 2, 3, 4 }));
+        EXPECT_EQ(results[1].at("y").bytes, data.bytes);
+        EXPECT_EQ(results[2].at("y").shape, (Dims{ 1, 4, 6 }));
+        EXPECT_EQ(results[2].at("y").bytes, data.bytes);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(StorageWidths,

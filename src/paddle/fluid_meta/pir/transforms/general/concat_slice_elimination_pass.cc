@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
 
 #include <limits>
@@ -304,7 +305,7 @@ class ConcatSliceEliminationPass : public Pass {
     ConcatSliceEliminationPass() : Pass("concat_slice_elimination_pass",2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
         bool   changed = true;
         while (changed) {
             changed = false;

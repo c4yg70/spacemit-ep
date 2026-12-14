@@ -1,242 +1,225 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-//
-// Shape inference pass: recomputes the static output shape of each op by
-// dispatching through InferMetaInterface -> InferMetaForOp (phi_meta/infermeta).
-// Dynamic dimensions (negative) are propagated; results are written back via
-// Value::set_type.
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
-#include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 
-#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
-#include "paddle/pir/include/core/builtin_op.h"
+#include <algorithm>
+#include <sstream>
+#include <vector>
+
 #include "core/spine_exception.h"
-#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/common/shape_expression.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
-#include "paddle/phi_meta/infermeta/infermeta.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
+#include "paddle/pir/include/pass/pass_registry.h"
 
 namespace pir {
 
+void SeedShapeData(const Block & block, InferSymbolicShapeContext & context, const TensorDataContext * constants,
+                   const TensorDataContext::RuntimeDataScope * runtime) {
+    if (!constants && !runtime) return;
+    for (Value arg : block.args()) {
+        if (!context.HasShapeOrDataForValue(arg)) continue;
+        const auto & entry = context.GetShapeOrDataForValue(arg);
+        if (!entry.isa<symbol::TensorShapeOrDataDimExprs>() || entry.shape().size() > 1) continue;
+        const auto dtype = ValueDtype(arg);
+        if (!dtype.isa<Int32Type>() && !dtype.isa<Int64Type>()) continue;
+        std::vector<int64_t> values;
+        constexpr auto limit = ::common::shape_expr::kMaxElements;
+        const bool read = runtime ? runtime->ReadInt64(arg, &values, limit) :
+                                    constants->IsInitializer(arg) && constants->ReadInt64(arg, &values, limit);
+        if (!read) continue;
+        const std::vector<symbol::DimExpr> data(values.begin(), values.end());
+        context.SetShapeOrDataForValue(arg, symbol::TensorShapeOrDataDimExprs(entry.shape(), data));
+    }
+}
+
 namespace {
+using Dims = std::vector<int64_t>;
 
-phi::MetaTensor ShapeMeta(const std::vector<int64_t> & shape) {
-    return phi::MetaTensor(phi::TensorMeta(::common::make_ddim(shape), phi::DataType::FLOAT32));
+bool Concrete(const Dims & dims) {
+    return std::all_of(dims.begin(), dims.end(), [](int64_t d) { return d >= 0; });
 }
 
-void SetResultShape(Operation & op, const std::vector<int64_t> & shape) {
-    const auto type = op.result(0).type().dyn_cast<DenseTensorType>();
-    op.result(0).set_type(DenseTensorType::get(op.ir_context(), type.dtype(), ::common::make_ddim(shape),
-                                              type.data_layout(), type.lod(), type.offset()));
+// Only this invocation's target can authorize an operand-driven Reshape. A
+// previous result type or a partially resolved vector cannot serve as evidence.
+bool ReadTarget(Operation & op, const InferSymbolicShapeContext & context, AttributeMap & attrs) {
+    if (op.num_operands() != 2 || !op.operand_source(1) || op.num_results() != 1) return false;
+    const auto value = op.operand_source(1);
+    const auto type = AsTensorType(value);
+    if (!type || type.dims().size() != 1 || type.dims()[0] < 0 || type.dims()[0] > ::common::DDim::kMaxRank ||
+        (!type.dtype().isa<Int32Type>() && !type.dtype().isa<Int64Type>()) ||
+        !context.HasShapeOrDataForValue(value)) return false;
+    const auto & entry = context.GetShapeOrDataForValue(value);
+    if (!entry.isa<symbol::TensorShapeOrDataDimExprs>() || !entry.data() ||
+        entry.data()->size() != static_cast<size_t>(type.dims()[0])) return false;
+    std::vector<Attribute> target;
+    for (const auto & dim : *entry.data()) {
+        if (!dim.isa<int64_t>()) return false;
+        target.push_back(Int64Attribute::get(op.ir_context(), dim.Get<int64_t>()));
+    }
+    // AttributeMap is local. InferMeta validates zero/-1, divisibility and
+    // overflow the same way for constants and dynamically supplied targets.
+    attrs["shape"] = ArrayAttribute::get(op.ir_context(), target);
+    return true;
 }
 
-bool InferAlgorithmShape(Operation & op) {
-    const auto & name = op.name();
-    if (op.num_results() != 1 || op.num_operands() == 0 || !op.operand_source(0)) return false;
-    if (name == "pd_op.copy" || name == "pd_op.se_module") {
-        SetResultShape(op, ValueDims(op.operand_source(0)));
-        return true;
-    }
-    const bool conv = name == "pd_op.conv1d_im2col_mmt4d" || name == "pd_op.conv2d_im2col_mmt4d" ||
-                      name == "pd_op.conv3d_im2col_mmt4d" || name == "pd_op.conv2d_im2col_mmt4d_with_binary" || name == "pd_op.conv1d_direct" || name == "pd_op.conv2d_direct" ||
-                      name == "pd_op.conv2d_dw" || name == "pd_op.conv2d_expand_im2col_mmt4d";
-    const bool pool = paddle::dialect::IsLocalAveragePool(name) || paddle::dialect::IsLocalMaxPool(name) ||
-                      name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max";
-    const bool global_pool = name == "pd_op.poolnd_global_avg" || name == "pd_op.poolnd_global_max";
-    if (conv || pool) {
-        const auto input_shape = ValueDims(op.operand_source(0));
-        SPINE_EXPECT(input_shape.size() >= 3 && input_shape.size() <= 5,
-                     "Algorithm Conv/Pool activation rank is invalid");
-        const size_t spatial = input_shape.size() - 2;
-        const auto format_attr = op.attribute<StrAttribute>("data_format");
-        const std::string format = format_attr ? format_attr.AsString() : "NHWC";
-        const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
-        const size_t channel_axis = last ? input_shape.size() - 1 : 1;
-        auto input = ShapeMeta(input_shape);
-        phi::MetaTensor output;
-        auto kernels = IntArrayAttr(&op, "kernel_size");
-        auto strides = IntArrayAttr(&op, "strides");
-        auto pads = IntArrayAttr(&op, "paddings");
-        auto dilations = IntArrayAttr(&op, "dilations");
-        if (conv) {
-            auto weight_shape = IntArrayAttr(&op, "logical_weight_shape");
-            if (weight_shape.empty() || name == "pd_op.conv2d_expand_im2col_mmt4d") {
-                SPINE_EXPECT(kernels.size() == spatial, "Algorithm Conv kernel rank is invalid");
-                const int64_t groups = IntAttr(&op, "group", name == "pd_op.conv2d_dw" ? input_shape[channel_axis] : 1);
-                SPINE_EXPECT(groups > 0, "Algorithm Conv requires positive groups");
-                weight_shape = { IntAttr(&op, "output_channels"), input_shape[channel_axis] < 0 ? -1 : input_shape[channel_axis] / groups };
-                weight_shape.insert(weight_shape.end(), kernels.begin(), kernels.end());
-            }
-            const int64_t groups = IntAttr(&op, "group", name == "pd_op.conv2d_dw" ? weight_shape[0] : 1);
-            SPINE_EXPECT(weight_shape.size() == input_shape.size() && groups > 0,
-                         "Algorithm Conv logical weight/group contract is invalid");
-            SPINE_EXPECT(input_shape[channel_axis] < 0 || weight_shape[1] < 0 ||
-                         input_shape[channel_axis] == weight_shape[1] * groups,
-                         "Algorithm Conv current channels differ from immutable weight");
-            const auto padding_attr = op.attribute<StrAttribute>("padding_algorithm");
-            const std::string padding = padding_attr ? padding_attr.AsString() : "NOTSET";
-            phi::ConvInferMeta(input, ShapeMeta(weight_shape), strides, pads, dilations, groups, format, &output, padding);
-            // Preserve the SAME policy and refresh its concrete pad operands for
-            // native dispatch. The policy remains available for the next shape.
-            if (padding == "VALID" || padding == "SAME" || padding == "SAME_UPPER" || padding == "SAME_LOWER") {
-                std::vector<int64_t> resolved(2 * spatial, 0);
-                bool concrete = true;
-                for (size_t i = 0; i < spatial && padding != "VALID"; ++i) {
-                    const auto extent = input_shape[last ? i + 1 : i + 2];
-                    if (extent < 0) { concrete = false; break; }
-                    const auto stride = strides.empty() ? 1 : strides[i];
-                    const auto dilation = dilations.empty() ? 1 : dilations[i];
-                    const auto size = output.dims()[last ? i + 1 : i + 2];
-                    const auto total = std::max<int64_t>(0, (size - 1) * stride + (weight_shape[i + 2] - 1) * dilation + 1 - extent);
-                    resolved[i] = (total + (padding == "SAME_LOWER" ? 1 : 0)) / 2;
-                    resolved[i + spatial] = total - resolved[i];
-                }
-                if (concrete) {
-                    std::vector<Attribute> values;
-                    for (auto pad : resolved) values.push_back(Int64Attribute::get(op.ir_context(), pad));
-                    op.set_attribute("paddings", ArrayAttribute::get(op.ir_context(), values));
-                }
-            }
-        } else {
-            const auto padding_attr = op.attribute<StrAttribute>("padding_algorithm");
-            const std::string padding = padding_attr ? padding_attr.AsString() : "EXPLICIT";
-            phi::PoolNdInferMeta(input, kernels, strides, pads, global_pool, format, &output,
-                                 dilations, IntAttr(&op, "ceil_mode", 0) != 0, padding);
-        }
-        SetResultShape(op, ::common::vectorize(output.dims()));
-        if (name == "pd_op.conv2d_im2col_mmt4d_with_binary") {
-            SPINE_EXPECT(op.num_operands() == 14 && ValueDims(op.operand_source(9)) == ValueDims(op.result(0)),
-                         "inplace Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
-        }
-        return true;
-    }
-    if (name == "pd_op.conv1d_transpose_mmt4d" || name == "pd_op.conv2d_transpose_mmt4d" ||
-        name == "pd_op.conv3d_transpose_mmt4d") {
-        const auto input_shape = ValueDims(op.operand_source(0));
-        SPINE_EXPECT(input_shape.size() >= 3 && input_shape.size() <= 5,
-                     "Algorithm ConvTranspose activation rank is invalid");
-        const auto weight_shape = IntArrayAttr(&op, "logical_weight_shape");
-        SPINE_EXPECT(weight_shape.size() == input_shape.size(),
-                     "Algorithm ConvTranspose logical_weight_shape rank mismatch");
-        const auto format_attr = op.attribute<StrAttribute>("data_format");
-        const std::string format = format_attr ? format_attr.AsString() : "NHWC";
-        const auto padding_attr = op.attribute<StrAttribute>("padding_algorithm");
-        const std::string padding = padding_attr ? padding_attr.AsString() : "NOTSET";
-        phi::MetaTensor output;
-        phi::ConvTransposeInferMeta(ShapeMeta(input_shape), ShapeMeta(weight_shape), IntArrayAttr(&op, "strides"),
-                                    IntArrayAttr(&op, "paddings"), IntArrayAttr(&op, "output_padding"),
-                                    IntAttr(&op, "group", 1), IntArrayAttr(&op, "dilations"),
-                                    IntArrayAttr(&op, "output_size"), format, padding, &output);
-        SetResultShape(op, ::common::vectorize(output.dims()));
-        return true;
-    }
-    if (name == "pd_op.matmul_mmt4d_constant" || name == "pd_op.matmul_mmt4d") {
-        const auto lhs = ValueDims(op.operand_source(0));
-        auto rhs = name == "pd_op.matmul_mmt4d" ? ValueDims(op.operand_source(1)) : IntArrayAttr(&op, "logical_weight_shape");
-        const auto trans_a = op.attribute<BoolAttribute>("transA");
-        const auto trans_b = op.attribute<BoolAttribute>("transB");
-        if (rhs.empty()) {
-            // Hand-built packed IR predating explicit logical metadata retains
-            // its fixed N; input rows remain live. Shared specialization always
-            // emits logical_weight_shape, which additionally validates K.
-            SPINE_EXPECT(lhs.size() >= 2, "Algorithm MatMul requires rank at least two");
-            auto shape = lhs;
-            shape.back() = ValueDims(op.result(0)).back();
-            SetResultShape(op, shape);
-        } else {
-            SPINE_EXPECT(lhs.size() >= 2 && rhs.size() >= 2, "Algorithm MatMul requires matrix operands");
-            const auto kx = lhs[lhs.size() - (trans_a && trans_a.data() ? 2 : 1)];
-            const auto ky = rhs[rhs.size() - (trans_b && trans_b.data() ? 1 : 2)];
-            SPINE_EXPECT(kx < 0 || ky < 0 || kx == ky, "Algorithm MatMul has inconsistent known contraction extents");
-            phi::MetaTensor output;
-            phi::MatMulInferMeta(ShapeMeta(lhs), ShapeMeta(rhs), trans_a && trans_a.data(), trans_b && trans_b.data(), &output);
-            SetResultShape(op, ::common::vectorize(output.dims()));
-        }
-        return true;
-    }
-    if (name == "pd_op.permute_expand_single_axis") {
-        auto shape = ValueDims(op.operand_source(0));
-        const auto from = IntAttr(&op, "from"), to = IntAttr(&op, "to");
-        SPINE_EXPECT(shape.size() == 4 && from >= 0 && from < 4 && to >= 0 && to < 4,
-                     "Expanded permutation requires valid rank-four axes");
-        const auto moved = shape[from];
-        shape.erase(shape.begin() + from);
-        shape.insert(shape.begin() + to, moved);
-        auto pads = IntArrayAttr(&op, "paddings");
-        const auto logical_pads = IntArrayAttr(&op, "logical_paddings");
-        if (!logical_pads.empty() && shape[1] >= 0 && shape[2] >= 0) {
-            const auto kernels = IntArrayAttr(&op, "logical_kernel_size");
-            const auto strides = IntArrayAttr(&op, "strides");
-            const auto expanded = IntAttr(&op, "expanded_kernel_width");
-            SPINE_EXPECT(logical_pads.size() == 4 && kernels.size() == 2 && strides.size() == 2 &&
-                         strides[0] > 0 && strides[1] > 0 && expanded >= kernels[1],
-                         "Expanded permutation logical window contract is invalid");
-            pads = logical_pads;
-            const auto algorithm_attr = op.attribute<StrAttribute>("padding_algorithm");
-            const std::string algorithm = algorithm_attr ? algorithm_attr.AsString() : "NOTSET";
-            for (size_t i = 0; i < 2; ++i) {
-                if (algorithm == "VALID") { pads[i] = pads[i + 2] = 0; }
-                if (algorithm == "SAME" || algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER") {
-                    const auto size = (shape[i + 1] + strides[i] - 1) / strides[i];
-                    const auto total = std::max<int64_t>(0, (size - 1) * strides[i] + kernels[i] - shape[i + 1]);
-                    pads[i] = (total + (algorithm == "SAME_LOWER" ? 1 : 0)) / 2;
-                    pads[i + 2] = total - pads[i];
-                }
-            }
-            const auto width = (shape[2] + pads[1] + pads[3] - kernels[1]) / strides[1] + 1;
-            SPINE_EXPECT(width > 0, "Expanded permutation has an empty convolution window");
-            // Preserve unused stride-tail columns instead of cropping the
-            // original input when the expanded width equals the logical one.
-            pads[3] = std::max(pads[3], (width - 1) * strides[1] + expanded - shape[2] - pads[1]);
-            std::vector<Attribute> values;
-            for (auto pad : pads) values.push_back(Int64Attribute::get(op.ir_context(), pad));
-            op.set_attribute("paddings", ArrayAttribute::get(op.ir_context(), values));
-        }
-        const auto align = IntAttr(&op, "channel_align");
-        SPINE_EXPECT(pads.size() == 4 && align > 0, "Expanded permutation requires padding and positive alignment");
-        if (shape[1] >= 0) shape[1] += pads[0] + pads[2];
-        if (shape[2] >= 0) shape[2] += pads[1] + pads[3];
-        if (shape[3] >= 0) shape[3] = (shape[3] + align - 1) / align * align;
-        SetResultShape(op, shape);
-        return true;
-    }
-    return false;
+std::string PrintShape(const Dims & dims) {
+    std::ostringstream out;
+    out << "[";
+    for (size_t i = 0; i < dims.size(); ++i) out << (i ? "," : "") << dims[i];
+    return out.str() + "]";
 }
 
-void InferBlock(Block & block) {
+void CommitShape(Operation & op, uint32_t i, DenseTensorType meta, InferSymbolicShapeContext & context, bool bound) {
+    auto result = op.result(i);
+    const auto type = AsTensorType(result);
+    if (!type) return;
+    const auto * fact = context.HasShapeOrDataForValue(result) ? &context.GetShapeOrDataForValue(result) : nullptr;
+    const bool symbolic = fact && fact->isa<symbol::TensorShapeOrDataDimExprs>();
+    if (!meta && !symbolic) {
+        SPINE_EXPECT(!bound, "{} #{} result {} lacks shape inference", op.name(), op.id(), i);
+        return;
+    }
+    Dims dims;
+    if (meta) dims = ::common::vectorize(meta.dims());
+    if (symbolic) {
+        Dims inferred;
+        for (const auto & d : fact->shape()) inferred.push_back(d.isa<int64_t>() ? d.Get<int64_t>() : -1);
+        if (!meta) dims = inferred;
+        bool conflict = dims.size() != inferred.size();
+        for (size_t axis = 0; axis < dims.size() && !conflict; ++axis) {
+            conflict = dims[axis] >= 0 && inferred[axis] >= 0 && dims[axis] != inferred[axis];
+        }
+        if (conflict)
+            SPINE_THROW_INVALID_ARGUMENT("{} #{} result {} InferMeta {} conflicts with symbolic shape {}",
+                                         op.name(), op.id(), i, PrintShape(dims), PrintShape(inferred));
+        for (size_t axis = 0; axis < dims.size(); ++axis)
+            if (dims[axis] < 0) dims[axis] = inferred[axis];
+    }
+    SPINE_EXPECT(!bound || Concrete(dims), "{} #{} result {} has unresolved shape {}",
+                 op.name(), op.id(), i, PrintShape(dims));
+    result.set_type(DenseTensorType::get(op.ir_context(), type.dtype(), ::common::make_ddim(dims),
+                                         type.data_layout(), type.lod(), type.offset()));
+    if (!symbolic) {
+        context.SetSymbolForValueByStaticShape(result);
+    } else if (meta) {
+        auto refined = fact->shape();
+        bool changed = false;
+        for (size_t axis = 0; axis < dims.size(); ++axis) {
+            if (dims[axis] >= 0 && !refined[axis].isa<int64_t>()) {
+                refined[axis] = symbol::DimExpr(dims[axis]);
+                changed = true;
+            }
+        }
+        if (changed) {
+            symbol::TensorShapeOrDataDimExprs updated(refined);
+            if (fact->data()) updated.SetData(*fact->data());
+            context.SetShapeOrDataForValue(result, updated);
+        }
+    }
+}
+
+void InferBlock(Block & block, InferSymbolicShapeContext & context, bool bound) {
     for (auto & op : block) {
-        for (uint32_t r = 0; r < op.num_regions(); ++r)
-            for (auto & nested : op.region(r)) InferBlock(nested);
+        for (auto & region : op)
+            for (auto & nested : region) InferBlock(nested, context, bound);
         if (auto init = op.dyn_cast<paddle::dialect::ModuleInitOp>()) {
+            SPINE_EXPECT(!init.body()->empty(), "module_init must end with cf.yield");
             auto & yield = init.body()->back();
-            SPINE_EXPECT(yield.num_operands() == op.num_results(), "module_init yield/result count mismatch");
-            for (uint32_t i = 0; i < op.num_results(); ++i) op.result(i).set_type(yield.operand_source(i).type());
+            SPINE_EXPECT(yield.isa<YieldOp>() && yield.num_operands() == op.num_results(),
+                         "module_init yield/result count mismatch");
+            for (uint32_t i = 0; i < op.num_results(); ++i) {
+                const auto value = yield.operand_source(i);
+                op.result(i).set_type(value.type());
+                context.SetShapeOrDataForValue(op.result(i), context.GetShapeOrDataForValue(value));
+            }
             continue;
         }
-        if (InferAlgorithmShape(op)) continue;
-        auto interface = op.dyn_cast<paddle::dialect::InferMetaInterface>();
-        if (!interface) continue;
-        AttributeMap attrs = op.attributes();
-        const auto types = interface.InferMeta(op.operands_source(), &attrs);
-        for (uint32_t i = 0; i < op.num_results() && i < types.size(); ++i)
-            if (types[i]) op.result(i).set_type(types[i]);
+        if (!op.num_results()) continue;
+        // DDim(-1) has no axes to vectorize. Defer the dependent chain until
+        // binding supplies its rank instead of manufacturing a scalar or [0].
+        if (!bound) {
+            const auto operands = op.operands_source();
+            if (std::any_of(operands.begin(), operands.end(), [](Value value) {
+                    if (!value) return false;
+                    auto type = AsTensorType(value);
+                    return type && type.dims().size() < 0;
+                })) continue;
+        }
+        auto attrs = op.attributes();
+        const bool dynamic = op.name() == "pd_op.reshape" && !op.HasAttribute("shape");
+        const bool ready = !dynamic || ReadTarget(op, context, attrs);
+        if (bound && !ready)
+            SPINE_THROW_INVALID_ARGUMENT("pd_op.reshape #{} requires a resolved I32/I64 vector of rank <= {} "
+                                         "(missing binding, invalid index/cast/arithmetic or {}-element analysis limit)",
+                                         op.id(), ::common::DDim::kMaxRank, ::common::shape_expr::kMaxElements);
+        auto meta = op.dyn_cast<paddle::dialect::InferMetaInterface>();
+        std::vector<Type> types;
+        if (meta && ready) {
+            types = meta.InferMeta(op.operands_source(), &attrs);
+            SPINE_EXPECT(types.empty() || types.size() == op.num_results(), "{} #{} result count mismatch", op.name(), op.id());
+            for (const char * key : { "paddings", "pads" }) {
+                if (attrs.count(key) && attrs.at(key) != op.attribute(key)) op.set_attribute(key, attrs.at(key));
+            }
+        }
+        if (auto symbolic = op.dyn_cast<InferSymbolicShapeInterface>()) {
+            SPINE_EXPECT(symbolic.InferSymbolicShape(&context), "{} #{} symbolic shape inference failed", op.name(), op.id());
+        }
+        for (uint32_t i = 0; i < op.num_results(); ++i) {
+            const auto inferred = types.empty() || !types[i] ? DenseTensorType{} : types[i].dyn_cast<DenseTensorType>();
+            CommitShape(op, i, inferred, context, bound);
+        }
     }
 }
+
+class ShapeInferencePass : public Pass {
+  public:
+    ShapeInferencePass(const TensorDataContext * constants = nullptr, bool bound = false,
+                       const TensorDataContext::RuntimeDataScope * runtime = nullptr) :
+        Pass("shape_inference_pass", 1), constants_(constants), bound_(bound), runtime_(runtime) {}
+
+    bool CanApplyOn(Operation * op) const override { return op->isa<ModuleOp>(); }
+
+    void Run(Operation * op) override {
+        auto module = op->dyn_cast<ModuleOp>();
+        auto & analysis = ShapeAnalysisManager::Instance().Get(module.program());
+        auto context = analysis.NewInferenceContext(module.block());
+        const auto * constants = constants_ ? constants_ :
+            (::pir::GraphTensors(*this));
+        if (bound_) {
+            for (auto arg : module.block().args()) {
+                const auto type = AsTensorType(arg);
+                SPINE_EXPECT(!type || (type.dims().size() >= 0 && Concrete(ValueDims(arg))),
+                             "Shape binding requires known input ranks and dimensions");
+            }
+        }
+        SeedShapeData(module.block(), *context, constants, runtime_);
+        InferBlock(module.block(), *context, bound_);
+        if (runtime_) {
+            // Never publish the payload or any derived values, including
+            // Shape/Gather/Concat intermediates and module_init results.
+            context->ClearData();
+            SeedShapeData(module.block(), *context, constants);
+        }
+        analysis.PublishInference(std::move(context));
+    }
+
+  private:
+    const TensorDataContext * constants_;
+    bool bound_;
+    const TensorDataContext::RuntimeDataScope * runtime_;
+};
 
 }  // namespace
 
-ShapeInferencePass::ShapeInferencePass() : ::pir::Pass("shape_inference_pass", 1) {}
-
-bool ShapeInferencePass::CanApplyOn(::pir::Operation * op) const { return op->isa<ModuleOp>(); }
-
-void ShapeInferencePass::Run(::pir::Operation * op) {
-    InferBlock(op->dyn_cast<ModuleOp>().block());
+std::unique_ptr<Pass> CreateShapeInferencePass(const TensorDataContext * data, bool bound,
+                                               const TensorDataContext::RuntimeDataScope * runtime) {
+    return std::make_unique<ShapeInferencePass>(data, bound, runtime);
 }
-
-std::unique_ptr<::pir::Pass> CreateShapeInferencePass() {
-    return std::make_unique<ShapeInferencePass>();
-}
-
 }  // namespace pir
 
 REGISTER_IR_PASS(shape_inference_pass, pir::ShapeInferencePass);

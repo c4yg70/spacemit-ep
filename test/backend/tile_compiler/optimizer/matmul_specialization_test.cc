@@ -16,12 +16,12 @@ TEST(OptimizerDynamicQuantizeMatMul, ImportConnectsDynamicActivationAndColumnWei
     node.OpDomain() = "com.microsoft";
     node.SetSinceVersion(1);
     auto graph    = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ASSERT_EQ(imported.program->block()->size(), 4u);
     auto * matmul = imported.outputs.at(0).defining_op();
     ASSERT_EQ(matmul->name(), "pd_op.matmul");
     EXPECT_FALSE(matmul->operand_source(2));
-    EXPECT_EQ(imported.operation_sources.at(matmul->id()), &node);
+    EXPECT_EQ(pir::SourceOf(*matmul), &node);
 
     auto * activation_dq = matmul->operand_source(0).defining_op();
     ASSERT_NE(activation_dq, nullptr);
@@ -49,8 +49,8 @@ TEST(OptimizerDynamicQuantizeMatMul, ImportConnectsDynamicActivationAndColumnWei
     EXPECT_EQ(pir::ValueDims(weight_dq->result(0)), (SpineDims{ 3, 4 }));
     EXPECT_TRUE(pir::ValueDtype(weight_dq->result(0)).isa<pir::Float32Type>());
     EXPECT_EQ(weight_dq->attribute<pir::Int64Attribute>("axis").data(), 1);
-    for (size_t i = 0; i < imported.initializers.size(); ++i) {
-        EXPECT_EQ(weight_dq->operand_source(i), imported.initializers[i]);
+    for (size_t i = 0; i < imported.tensor_data.Initializers().size(); ++i) {
+        EXPECT_EQ(weight_dq->operand_source(i), imported.tensor_data.Initializers()[i]);
     }
 
     const InitializerData data{
@@ -137,7 +137,7 @@ TEST(OptimizerDynamicQuantizeMatMul, SpecializesFp16PirMatmulWithF32Encodings) {
         { "scale", Bytes<float>({ .125f })               }
     };
     auto       graph    = builder.Build();
-    auto       imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+    auto       imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
     auto *     matmul   = imported.outputs.front().defining_op();
     auto *     ctx      = matmul->ir_context();
     const auto fp16     = pir::Float16Type::get(ctx);
@@ -207,20 +207,32 @@ TEST(OptimizerRuntimeMatmul, QuantizedRuntimeRhsIsADefaultConsumerCapability) {
     builder.AddNode("b_dq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" });
     builder.AddNode("mm", "MatMul", { "ar", "br" }, { "yr" });
     builder.AddNode("y_q", "QuantizeLinear", { "yr", "ys", "yz" }, { "y" });
-    auto graph  = builder.Build();
-    auto shared = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
-    cinn::tile_compiler::RunPassesFrontendCommon(shared);
-    size_t dqs = 0, qs = 0;
-    for (auto & op : *shared.program->block()) {
-        dqs += op.name() == "pd_op.dequantize_linear";
-        qs += op.name() == "pd_op.quantize_linear";
-        if (op.name() == "pd_op.matmul") {
-            EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Float32Type>());
+    auto graph = builder.Build();
+    for (const bool runtime_rhs : { false, true }) {
+        for (const bool dynamic_activation : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << runtime_rhs << ":" << dynamic_activation);
+            auto shared = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+            cinn::tile_compiler::FrontendPassOptions options;
+            options.qdq.dynamic_matmul = dynamic_activation;
+            if (runtime_rhs) {
+                options.qdq.bindings.insert(pir::QdqBinding::RuntimeMatmul);
+            }
+            cinn::tile_compiler::RunPassesFrontendCommon(shared, options);
+            size_t dqs = 0, qs = 0;
+            for (auto & op : *shared.program->block()) {
+                dqs += op.name() == "pd_op.dequantize_linear";
+                qs += op.name() == "pd_op.quantize_linear";
+                if (op.name() == "pd_op.matmul") {
+                    EXPECT_EQ(pir::ValueDtype(op.result(0)).isa<pir::Float32Type>(), !runtime_rhs);
+                }
+            }
+            EXPECT_EQ(dqs, runtime_rhs ? 0u : 2u);
+            EXPECT_EQ(qs, runtime_rhs ? 0u : 1u);
+            EXPECT_EQ(shared.outputs[0].defining_op()->name(), runtime_rhs ? "pd_op.matmul" : "pd_op.quantize_linear");
+            EXPECT_TRUE(HasValidSsaOrder(*shared.program->block()));
         }
     }
-    EXPECT_EQ(dqs, 2u);
-    EXPECT_EQ(qs, 1u);
-    auto native = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+    auto native = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
     cinn::tile_compiler::FrontendOptimizer::Optimize(native, DefaultTestTarget());
     size_t matrices = 0;
     for (auto & op : *native.program->block()) {
@@ -235,7 +247,7 @@ TEST(OptimizerRuntimeMatmul, QuantizedRuntimeRhsIsADefaultConsumerCapability) {
         EXPECT_EQ(op.operand_source(1), native.inputs[1]);
         EXPECT_EQ(op.attribute<pir::Int64Attribute>("epilogue").data(), 140);
         EXPECT_TRUE(OptimizedGraph::OwnedByInit(op.operand_source(6)));
-        EXPECT_EQ(native.quantization_context.Read(OptimizedGraph::PreparedSource(op.operand_source(6))),
+        EXPECT_EQ(native.tensor_data.Read(OptimizedGraph::PreparedSource(op.operand_source(6))),
                   (std::vector<double>{ -5 }));
     }
     EXPECT_EQ(matrices, 1u);
@@ -257,7 +269,8 @@ TEST(OptimizerRuntimeMatmul, SpecializationPreservesSymbolicAndZeroBroadcastExte
         EXPECT_EQ(mm->operand_source(0), optimized.imported.inputs.at(0));
         EXPECT_EQ(mm->operand_source(1), optimized.imported.inputs.at(1));
         EXPECT_EQ(optimized.imported.outputs.at(0), mm->result(0));
-        EXPECT_EQ(pir::ValueDims(mm->result(0)), (SpineDims{ extent, 32, 32 }));
+        const int64_t expected_extent = symbolic ? ::pir::ShapedTypeInterface::kDynamic : 0;
+        EXPECT_EQ(pir::ValueDims(mm->result(0)), (SpineDims{ expected_extent, 32, 32 }));
     }
 }
 }  // namespace spacemit::optimizer_test

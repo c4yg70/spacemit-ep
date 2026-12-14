@@ -34,7 +34,7 @@ class SpineTileCompilerSession {
     std::vector<Binding>                                            runtime_inputs;
     std::vector<Binding>                                            initializers;
     // Tensor descriptors for frontend-folded constants. Their bytes are owned
-    // by imported.quantization_context for the entire compiled session.
+    // by imported.tensor_data for the entire compiled session.
     std::vector<std::shared_ptr<SpineGraphIOTensor>>                folded_initializers;
     std::vector<Binding>                                            runtime_outputs;
     std::unique_ptr<cinn::hlir::framework::TileCompilerLowerResult> lowered;

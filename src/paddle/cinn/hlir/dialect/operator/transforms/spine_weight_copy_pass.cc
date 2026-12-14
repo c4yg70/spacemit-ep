@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_weight_copy_pass.h"
 
 #include <unordered_map>
@@ -88,8 +89,8 @@ class WeightCopyPass : public ::pir::Pass {
         }
         // Graph outputs have no SSA consumer. They still need owned storage
         // before hoisting, because Forward cannot retain an initializer pointer.
-        if (Has(::pir::kGraphOutputsAttr)) {
-            auto & outputs = Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr);
+        if (::pir::GraphOutputs(*this) != nullptr) {
+            auto & outputs = *::pir::GraphOutputs(*this);
             std::unordered_map<::pir::Value, ::pir::Value> owned_outputs;
             builder.SetInsertionPointToBlockEnd(block);
             for (auto & output : outputs) {

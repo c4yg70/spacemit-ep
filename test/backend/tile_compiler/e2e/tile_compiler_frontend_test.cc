@@ -3,6 +3,7 @@
 // Typical model blocks exercise import and frontend optimization together.
 // Model construction lives exclusively in spine_model_test_builder.
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -110,13 +111,8 @@ TEST(TileCompilerFrontendGatherTest, NativeScalarAndUnitVectorKeepDistinctRanks)
         SCOPED_TRACE(scalar);
         SpineGraphTestBuilder builder("native_gather_rank");
         builder.AddInput("x", { 2, 3, 4, 5, 7 }, ::spacemit::core::dtype::kFloat16);
-        auto & indices = builder.AddInitializer("indices", { 1 }, ::spacemit::core::dtype::kInt64);
-        if (scalar) {
-            ONNX_NAMESPACE::TypeProto scalar_type;
-            scalar_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-            scalar_type.mutable_tensor_type()->mutable_shape();
-            indices.SetDeclaredType(std::move(scalar_type));
-        }
+        const SpineDims index_shape = scalar ? SpineDims{} : SpineDims{ 1 };
+        builder.AddInitializer("indices", index_shape, ::spacemit::core::dtype::kInt64);
         const SpineDims expected = scalar ? SpineDims{ 2, 3, 5, 7 } : SpineDims{ 2, 3, 1, 5, 7 };
         builder.AddOutput("y", expected, ::spacemit::core::dtype::kFloat16);
         auto & node = builder.AddNode("gather", "Gather", { "x", "indices" }, { "y" });
@@ -126,19 +122,19 @@ TEST(TileCompilerFrontendGatherTest, NativeScalarAndUnitVectorKeepDistinctRanks)
         const int64_t        index = -1;
         std::vector<uint8_t> bytes(sizeof(index));
         std::memcpy(bytes.data(), &index, sizeof(index));
-        auto       imported = SpineGraphImporter::Import(*graph, {
-                                                               { "indices", bytes }
+        auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                          { "indices", bytes }
         });
         const auto native   = FindOps(*imported.program, "pd_op.gather");
         ASSERT_EQ(native.size(), 1u);
         ASSERT_EQ(native[0]->num_operands(), 2u);
         EXPECT_EQ(native[0]->operand_source(0), imported.inputs[0]);
-        EXPECT_EQ(native[0]->operand_source(1), imported.initializers[0]);
-        EXPECT_EQ(::pir::ValueDims(native[0]->operand_source(1)), (SpineDims{ 1 }));
+        EXPECT_EQ(native[0]->operand_source(1), imported.tensor_data.Initializers()[0]);
+        EXPECT_EQ(::pir::ValueDims(native[0]->operand_source(1)), index_shape);
         EXPECT_EQ(native[0]->attribute<::pir::Int64Attribute>("axis").data(), 2);
         EXPECT_EQ(native[0]->attribute<::pir::BoolAttribute>("index_is_scalar").data(), scalar);
-        ASSERT_NE(imported.quantization_context.Find(native[0]->operand_source(1)), nullptr);
-        EXPECT_EQ(*imported.quantization_context.Find(native[0]->operand_source(1)), bytes);
+        ASSERT_NE(imported.tensor_data.Find(native[0]->operand_source(1)), nullptr);
+        EXPECT_EQ(*imported.tensor_data.Find(native[0]->operand_source(1)), bytes);
         for (int iteration = 0; iteration < 2; ++iteration) {
             ASSERT_NO_THROW(RunPassesFrontendCommon(imported));
             EXPECT_EQ(::pir::ValueDims(imported.outputs[0]), expected);
@@ -168,12 +164,12 @@ TEST(TileCompilerFrontendGatherTest, NativeScalarAndUnitVectorKeepDistinctRanks)
 }
 
 struct ScalarGatherViewFixture {
-    ::pir::IrContext *         ctx = ::pir::IrContext::Instance();
-    ::pir::Program             program{ ctx };
-    ::pir::QuantizationContext constants;
-    std::vector<::pir::Value>  outputs;
-    ::pir::Value               data, index;
-    ::pir::Operation *         gather;
+    ::pir::IrContext *        ctx = ::pir::IrContext::Instance();
+    ::pir::Program            program{ ctx };
+    ::pir::TensorDataContext  constants;
+    std::vector<::pir::Value> outputs;
+    ::pir::Value              data, index;
+    ::pir::Operation *        gather;
 
     ScalarGatherViewFixture(bool i32, bool rank_zero, int64_t axis, int64_t value) {
         ::paddle::dialect::RegisterOperatorDialect();
@@ -189,16 +185,16 @@ struct ScalarGatherViewFixture {
         } else {
             std::memcpy(bytes.data(), &value, bytes.size());
         }
-        constants.initializers.insert(index);
+        constants.DeclareInitializer(index);
         ::pir::Builder builder(ctx, program.block());
         gather  = builder.Build<::paddle::dialect::GatherOp>(data, index, axis, true).operation();
         outputs = { gather->result(0) };
     }
 
     void Run() {
-        auto pass = ::pir::CreateScalarGatherToSlicePass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &constants);
+        auto                   pass = ::pir::CreateScalarGatherToSlicePass();
+        ::pir::PirGraphContext pass_graph{ outputs, &constants };
+        pass_graph.Attach(*pass);
         ::pir::PassManager manager(ctx);
         manager.AddPass(std::move(pass));
         manager.Run(&program);
@@ -285,7 +281,7 @@ TEST(TileCompilerFrontendGatherTest, ScalarViewRefusesUnprovedConstantsAndMetada
             op->set_attribute("index_is_scalar", ::pir::Int64Attribute::get(f.ctx, 1));
         }
         if (kind == "runtime") {
-            f.constants.initializers.erase(f.index);
+            f.constants.RemoveInitializer(f.index);
         }
         if (kind == "missing") {
             f.constants.data.erase(f.index);
@@ -342,8 +338,8 @@ TEST(TileCompilerFrontendGatherTest, NativeMultidimensionalIndicesSurviveOptimiz
     const std::vector<int32_t> indices{ -1, 0, -1, 1, 2, 0 };
     std::vector<uint8_t>       bytes(indices.size() * sizeof(int32_t));
     std::memcpy(bytes.data(), indices.data(), bytes.size());
-    auto imported = SpineGraphImporter::Import(*graph, {
-                                                           { "indices", bytes }
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                      { "indices", bytes }
     });
     auto native   = FindOps(*imported.program, "pd_op.gather");
     ASSERT_EQ(native.size(), 1u);
@@ -357,17 +353,17 @@ TEST(TileCompilerFrontendGatherTest, NativeMultidimensionalIndicesSurviveOptimiz
         EXPECT_EQ(native[0]->operand_source(1), index);
         EXPECT_EQ(native[0]->attribute<::pir::Int64Attribute>("axis").data(), 1);
         EXPECT_FALSE(native[0]->attribute<::pir::BoolAttribute>("index_is_scalar").data());
-        ASSERT_NE(imported.quantization_context.Find(index), nullptr);
-        EXPECT_EQ(*imported.quantization_context.Find(index), bytes);
+        ASSERT_NE(imported.tensor_data.Find(index), nullptr);
+        EXPECT_EQ(*imported.tensor_data.Find(index), bytes);
         EXPECT_EQ(::pir::ValueDims(imported.outputs[0]), (SpineDims{ 2, 2, 3, 3 }));
         for (const char * name : { "pd_op.slice", "pd_op.squeeze", "pd_op.concat", "pd_op.reshape" }) {
             EXPECT_TRUE(FindOps(*imported.program, name).empty());
         }
     }
     bytes.resize(2 * sizeof(int32_t));
-    EXPECT_THROW(SpineGraphImporter::Import(*graph,
-                                            {
-                                                { "indices", bytes }
+    EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph,
+                                                       {
+                                                           { "indices", bytes }
     }),
                  std::invalid_argument);
 }
@@ -468,8 +464,8 @@ TEST(TileCompilerFrontendGatherTest, Stage2PreservesNativeGatherLogicalRank) {
         const int64_t        index = -1;
         std::vector<uint8_t> bytes(sizeof(index));
         std::memcpy(bytes.data(), &index, sizeof(index));
-        auto imported = SpineGraphImporter::Import(*graph, {
-                                                               { "indices", bytes }
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                          { "indices", bytes }
         });
         ASSERT_EQ(FindOps(*imported.program, "pd_op.gather").size(), 1u);
         EXPECT_NO_THROW(::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {}));
@@ -491,8 +487,8 @@ TEST(TileCompilerFrontendGatherTest, Stage2RejectsForgedResultGeometryBeforeMuta
         const int64_t        index = 1;
         std::vector<uint8_t> bytes(sizeof(index));
         std::memcpy(bytes.data(), &index, sizeof(index));
-        auto   imported = SpineGraphImporter::Import(*graph, {
-                                                               { "indices", bytes }
+        auto   imported = SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                          { "indices", bytes }
         });
         auto * gather   = FindOps(*imported.program, "pd_op.gather").front();
         auto * ctx      = ::pir::IrContext::Instance();
@@ -539,7 +535,7 @@ TEST(TileCompilerLogicalShapeTest, UnusedArgumentsNeedNoComputeShapeButLiveArgum
 TEST(TileCompilerLogicalShapeTest, GroupingAndCloneKeepLogicalTypes) {
     namespace framework = ::cinn::hlir::framework;
     auto graph          = BuildConvSwishResidual(ModelPrecision::kF16, 80, 32, false);
-    auto imported       = SpineGraphImporter::Import(*graph);
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph);
     RunPassesFrontendCommon(imported);
     framework::TileCompilerOption option;
     option.num_threads = 4;
@@ -581,8 +577,8 @@ TEST(TileCompilerLogicalShapeTest, GroupingAndCloneKeepLogicalTypes) {
         EXPECT_EQ(framework::ReadLogicalShape(copy), framework::ReadLogicalShape(value));
         EXPECT_FALSE(copy.defining_op()->HasAttribute("spine.logical_result_shapes"));
     }
-    const auto buffers = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                          imported.outputs, roles);
+    const auto                          buffers = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                                                   imported.tensor_data.Initializers(), imported.outputs, roles);
     const framework::SpineValueNames    names(buffers, *imported.program);
     framework::SpineGroupLoweringDriver driver(option.target, 4);
     driver.SetAxisRoleMap(roles);
@@ -604,7 +600,7 @@ TEST(TileCompilerLogicalShapeTest, RetiredSemanticAttributesFailBeforeRewrites) 
             builder.AddOutput("y", { 2, 3 }, ::spacemit::core::dtype::kFloat32);
             builder.AddNode("relu", "Relu", { "x" }, { "y" });
             auto   graph    = builder.Build();
-            auto   imported = SpineGraphImporter::Import(*graph);
+            auto   imported = SpineGraphImporter::ImportForAnalysis(*graph);
             auto * op       = imported.outputs[0].defining_op();
             op->set_attribute(key, ::pir::ArrayAttribute::get(op->ir_context(), {}));
             std::ostringstream before, after;
@@ -714,8 +710,8 @@ struct PoolCanonicalizationFixture {
     }
 
     void Run() {
-        RunPassesFrontendStructure(imported.program.get(), imported.outputs, &imported.quantization_context,
-                                   &imported.initializers, &imported.inputs);
+        RunPassesFrontendStructure(imported.program.get(),
+                                   { imported.outputs, &imported.tensor_data, &imported.inputs });
         pool = imported.outputs.at(0).defining_op();
     }
 
@@ -770,7 +766,7 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, ImportedPoolKeepsReservedEnco
         node.AddAttribute("kernel_shape", std::vector<int64_t>{ 13, 13 });
         node.AddAttribute("strides", std::vector<int64_t>{ 13, 13 });
         auto graph    = builder.Build();
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         auto pools    = FindOps(*imported.program, kind == "AveragePool" ? "pd_op.pool2d_avg" : "pd_op.pool2d_max");
         ASSERT_EQ(pools.size(), 1U);
         auto * pool = pools[0];
@@ -1026,11 +1022,11 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, CanonicalizesBeforeQdqBinding
     auto *                      block     = f.imported.program->block();
     const auto                  real_type = f.x.type();
     f.x.set_type(::pir::MakeTensorType(ctx, ::pir::Int8Type::get(ctx), { 2, 3, 4, 5 }));
-    const auto scale = f.imported.quantization_context.RegisterF32(block, &f.imported.initializers, { 1 }, { 0.125f });
+    const auto scale = f.imported.tensor_data.RegisterF32(block, { 1 }, { 0.125f });
     const auto zp    = block->AddArg(::pir::MakeTensorType(ctx, ::pir::Int8Type::get(ctx), { 1 }));
-    f.imported.initializers.push_back(zp);
-    f.imported.quantization_context.initializers.insert(zp);
-    f.imported.quantization_context.data[zp] = { 3 };
+
+    f.imported.tensor_data.DeclareInitializer(zp);
+    f.imported.tensor_data.data[zp] = { 3 };
     const ::pir::AttributeMap attrs{
         { "quantize_type", ::pir::StrAttribute::get(ctx, "pertensor") }
     };
@@ -1043,7 +1039,7 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, CanonicalizesBeforeQdqBinding
                                         ctx->GetRegisteredOpInfo("pd_op.quantize_linear"));
     block->push_back(q);
     f.imported.outputs = { q->result(0) };
-    const auto data    = f.imported.quantization_context.data;
+    const auto data    = f.imported.tensor_data.data;
     for (int iteration = 0; iteration < 2; ++iteration) {
         RunPassesFrontendCommon(f.imported);
         auto pools = FindOps(*f.imported.program, "pd_op.poolnd_global_avg");
@@ -1058,7 +1054,7 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, CanonicalizesBeforeQdqBinding
         EXPECT_EQ(f.pool->operand_source(3), scale);
         EXPECT_EQ(f.pool->operand_source(4), zp);
         EXPECT_EQ(f.imported.outputs[0], f.pool->result(0));
-        EXPECT_EQ(f.imported.quantization_context.data, data);
+        EXPECT_EQ(f.imported.tensor_data.data, data);
     }
 }
 
@@ -1128,7 +1124,8 @@ TEST(TileCompilerFrontendPoolCanonicalizationTest, PreparationPreservesTypeAndIs
             const auto run  = [&] {
                 ::pir::PassManager pm(f.pool->ir_context());
                 auto pass = ::cinn::dialect::ir::CreateOpSpecializationPass(::cinn::common::MakeSpacemiTTarget());
-                pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &f.imported.outputs);
+                ::pir::PirGraphContext pass_graph{ f.imported.outputs };
+                pass_graph.Attach(*pass);
                 pm.AddPass(std::move(pass));
                 pm.Run(f.imported.program.get());
                 f.pool = f.imported.outputs[0].defining_op();
@@ -1254,8 +1251,9 @@ struct ConcatSliceFixture {
     }
 
     void Run() {
-        auto pass = ::pir::CreateConcatSliceEliminationPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+        auto                   pass = ::pir::CreateConcatSliceEliminationPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs };
+        pass_graph.Attach(*pass);
         ::pir::PassManager manager(ctx);
         manager.AddPass(std::move(pass));
         manager.Run(imported.program.get());
@@ -1291,7 +1289,7 @@ TEST(TileCompilerFrontendConcatSliceTest, RecoversWholeOperandAcrossNestedAxes) 
 TEST(TileCompilerFrontendConcatSliceTest, FrontendPipelineRemovesDeadConcatChain) {
     ConcatSliceFixture f;
     // Neither padding input is constant: this is a coordinate identity.
-    ASSERT_TRUE(f.imported.initializers.empty());
+    ASSERT_TRUE(f.imported.tensor_data.Initializers().empty());
     RunPassesFrontendCommon(f.imported);
     EXPECT_EQ(f.imported.outputs[0], f.source);
     EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.slice").empty());
@@ -1518,9 +1516,9 @@ struct MaskedAttentionFixture {
                                    float              factor,
                                    bool               divide  = false,
                                    bool               swapped = false) {
-        const auto scalar = imported.quantization_context.RegisterF16(imported.program->block(), &imported.initializers,
-                                                                      { 1 }, { phi::dtype::float16(factor) });
-        const auto input  = consumer->operand_source(slot);
+        const auto scalar =
+            imported.tensor_data.RegisterF16(imported.program->block(), { 1 }, { phi::dtype::float16(factor) });
+        const auto input = consumer->operand_source(slot);
         auto *     scale =
             ::pir::CreateOpBefore(consumer, *imported.program->block(), divide ? "pd_op.divide" : "pd_op.multiply",
                                   swapped ?
@@ -1535,9 +1533,9 @@ struct MaskedAttentionFixture {
     }
 
     void Fuse() {
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager manager(ctx);
         manager.AddPass(std::move(pass));
         manager.Run(imported.program.get());
@@ -1604,17 +1602,17 @@ TEST(TileCompilerFrontendAttentionTest, MaskedInputScalesRetainUnprovedOrObserve
             const auto             scaled = scale->result(0);
             ::pir::Value           observer;
             if (kind == "runtime") {
-                f.imported.quantization_context.initializers.erase(scalar);
+                f.imported.tensor_data.RemoveInitializer(scalar);
             }
             if (kind == "per_channel") {
                 scalar.set_type(f.Type({ 7 }));
-                f.imported.quantization_context.data[scalar].resize(14);
+                f.imported.tensor_data.data[scalar].resize(14);
             }
             if (kind == "missing_payload") {
-                f.imported.quantization_context.data.erase(scalar);
+                f.imported.tensor_data.data.erase(scalar);
             }
             if (kind == "bad_payload") {
-                f.imported.quantization_context.data[scalar].resize(1);
+                f.imported.tensor_data.data[scalar].resize(1);
             }
             if (kind == "unknown_attr") {
                 scale->set_attribute("alpha", ::pir::FloatAttribute::get(f.ctx, 2.0f));
@@ -1989,7 +1987,7 @@ TEST(TileCompilerFrontendAttentionTest, HighRankMaskViewNeedsVerifiedScoreCoordi
         auto   mask_view = attention->operand_source(4);
         f.imported.inputs.erase(std::remove(f.imported.inputs.begin(), f.imported.inputs.end(), f.shift),
                                 f.imported.inputs.end());
-        f.imported.initializers.push_back(f.shift);
+        f.imported.tensor_data.DeclareInitializer(f.shift);
         f.imported.outputs.push_back(mask_view);  // Observable mask is still a full, shared parameter.
         if (kind == "unanchored") {
             f.imported.outputs = { mask_view };
@@ -2019,8 +2017,9 @@ TEST(TileCompilerFrontendAttentionTest, ValueWidthControlsConcreteAndSymbolicOut
     for (bool packed : { false, true }) {
         for (int64_t value_depth : { 3, 11 }) {
             SCOPED_TRACE(::testing::Message() << "packed=" << packed << " Dv=" << value_depth);
-            auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
-            auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+            auto graph = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
+            auto imported =
+                SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
             RunPassesFrontendCommon(imported);
             auto *     attention = FindOps(*imported.program, "pd_op.attention").at(0);
             auto *     ctx       = attention->ir_context();
@@ -2050,8 +2049,9 @@ TEST(TileCompilerFrontendAttentionTest, ValueWidthControlsConcreteAndSymbolicOut
 
 TEST(TileCompilerFrontendAttentionTest, IndependentValueWidthStillRequiresEqualQueryKeyAndSelfAttentionAxes) {
     for (bool packed : { false, true }) {
-        auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
-        auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+        auto graph = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
+        auto imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
         RunPassesFrontendCommon(imported);
         auto *     attention = FindOps(*imported.program, "pd_op.attention").at(0);
         auto *     ctx       = attention->ir_context();
@@ -2086,7 +2086,7 @@ TEST(TileCompilerFrontendAttentionTest, IndependentValueWidthFusesPackedAndHeade
         for (bool folded : { false, true }) {
             SCOPED_TRACE(::testing::Message() << "packed=" << packed << " folded=" << folded);
             auto graph    = BuildAttentionValueWidthBlock(ModelPrecision::kF16, 5, 11, packed);
-            auto imported = SpineGraphImporter::Import(
+            auto imported = SpineGraphImporter::ImportForAnalysis(
                 *graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kF16, 5, 11));
             auto * ctx = imported.program->module_op().ir_context();
             auto * pv  = FindOps(*imported.program, "pd_op.matmul").back();
@@ -2104,12 +2104,11 @@ TEST(TileCompilerFrontendAttentionTest, IndependentValueWidthFusesPackedAndHeade
                 // exported directly; the headed core owns neither observer.
                 auto *     block    = imported.program->block();
                 auto *     consumer = pv->result(0).use_begin()->owner();
-                const auto scale =
-                    imported.quantization_context.RegisterF32(block, &imported.initializers, { 1 }, { 0.125f });
-                const auto zp = block->AddArg(::pir::MakeTensorType(ctx, ::pir::Int8Type::get(ctx), { 1 }));
-                imported.initializers.push_back(zp);
-                imported.quantization_context.initializers.insert(zp);
-                imported.quantization_context.data[zp] = { 2 };
+                const auto scale    = imported.tensor_data.RegisterF32(block, { 1 }, { 0.125f });
+                const auto zp       = block->AddArg(::pir::MakeTensorType(ctx, ::pir::Int8Type::get(ctx), { 1 }));
+
+                imported.tensor_data.DeclareInitializer(zp);
+                imported.tensor_data.data[zp] = { 2 };
                 const ::pir::AttributeMap attrs{
                     { "quantize_type", ::pir::StrAttribute::get(ctx, "pertensor") }
                 };
@@ -2123,10 +2122,9 @@ TEST(TileCompilerFrontendAttentionTest, IndependentValueWidthFusesPackedAndHeade
                                     ->result(0);
                 consumer->operand(0).set_source(dq);
             }
-            auto pass = ::pir::CreateAttentionFusionPass();
-            pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-            pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                          &imported.quantization_context);
+            auto                   pass = ::pir::CreateAttentionFusionPass();
+            ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+            pass_graph.Attach(*pass);
             ::pir::PassManager pm(ctx);
             pm.AddPass(std::move(pass));
             pm.Run(imported.program.get());
@@ -2153,9 +2151,9 @@ TEST(TileCompilerFrontendAttentionTest, IndependentValueWidthFusesPackedAndHeade
 TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureUsesPackedHeadsWithoutTransposes) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         for (bool folded : { false, true }) {
-            auto graph = BuildAttentionValueWidthBlock(precision, 5, 11, false);
-            auto imported =
-                SpineGraphImporter::Import(*graph, BuildAttentionValueWidthInitializerData(precision, 5, 11));
+            auto graph    = BuildAttentionValueWidthBlock(precision, 5, 11, false);
+            auto imported = SpineGraphImporter::ImportForAnalysis(
+                *graph, BuildAttentionValueWidthInitializerData(precision, 5, 11));
             auto * ctx = imported.program->module_op().ir_context();
             if (folded) {
                 auto * pv        = FindOps(*imported.program, "pd_op.matmul").back();
@@ -2191,10 +2189,9 @@ TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureUsesPackedHeadsWithou
                 imported.program->block()->push_back(copy_terminal);
                 imported.outputs.push_back(copy_terminal->result(0));
             }
-            auto pass = ::pir::CreateAttentionFusionPass();
-            pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-            pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                          &imported.quantization_context);
+            auto                   pass = ::pir::CreateAttentionFusionPass();
+            ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+            pass_graph.Attach(*pass);
             ::pir::PassManager pm(ctx);
             pm.AddPass(std::move(pass));
             pm.Run(imported.program.get());
@@ -2214,9 +2211,9 @@ TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureUsesPackedHeadsWithou
 }
 
 TEST(TileCompilerFrontendAttentionTest, QuantizedChannelMajorClosurePreservesEveryExternalBoundary) {
-    auto graph = BuildAttentionValueWidthBlock(ModelPrecision::kQdqInt8, 5, 11, false, 2, 3);
-    auto imported =
-        SpineGraphImporter::Import(*graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kQdqInt8, 5, 11));
+    auto graph    = BuildAttentionValueWidthBlock(ModelPrecision::kQdqInt8, 5, 11, false, 2, 3);
+    auto imported = SpineGraphImporter::ImportForAnalysis(
+        *graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kQdqInt8, 5, 11));
     auto *     ctx          = imported.program->module_op().ir_context();
     auto *     pv           = FindOps(*imported.program, "pd_op.matmul").back();
     auto *     value_dq     = pv->operand_source(0).defining_op();
@@ -2237,16 +2234,16 @@ TEST(TileCompilerFrontendAttentionTest, QuantizedChannelMajorClosurePreservesEve
     std::vector<Boundary> expected;
     for (const char * name : { "pd_op.quantize_linear", "pd_op.dequantize_linear" }) {
         for (auto * op : FindOps(*imported.program, name)) {
-            if (imported.quantization_context.Read(op->operand_source(1))[0] != double(0.01f)) {
+            if (imported.tensor_data.Read(op->operand_source(1))[0] != double(0.01f)) {
                 expected.emplace_back(name, op->operand_source(1), op->operand_source(2),
                                       ::pir::ValueDtype(op->result(0)));
             }
         }
     }
     for (int iteration = 0; iteration < 2; ++iteration) {
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2298,7 +2295,7 @@ TEST(TileCompilerFrontendAttentionTest, QuantizedChannelMajorClosureRejectsUnpro
     for (int invalid = 0; invalid < 8; ++invalid) {
         SCOPED_TRACE(invalid);
         auto graph    = BuildAttentionValueWidthBlock(ModelPrecision::kQdqInt8, 5, 11, false, 2, 3);
-        auto imported = SpineGraphImporter::Import(
+        auto imported = SpineGraphImporter::ImportForAnalysis(
             *graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kQdqInt8, 5, 11));
         auto *       ctx   = imported.program->module_op().ir_context();
         auto *       pv    = FindOps(*imported.program, "pd_op.matmul").back();
@@ -2334,11 +2331,11 @@ TEST(TileCompilerFrontendAttentionTest, QuantizedChannelMajorClosureRejectsUnpro
         if (observed) {
             imported.outputs.push_back(observed);
         }
-        const auto q_attrs = q->attributes(), dq_attrs = dq->attributes();
-        const auto q_params = std::vector<::pir::Value>{ q->operand_source(1), q->operand_source(2) };
-        auto       pass     = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        const auto             q_attrs = q->attributes(), dq_attrs = dq->attributes();
+        const auto             q_params = std::vector<::pir::Value>{ q->operand_source(1), q->operand_source(2) };
+        auto                   pass     = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2359,9 +2356,9 @@ TEST(TileCompilerFrontendAttentionTest, QuantizedChannelMajorClosureRejectsUnpro
 TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureRetainsUnprovedAndObservableLayouts) {
     for (int invalid = 0; invalid < 11; ++invalid) {
         SCOPED_TRACE(invalid);
-        auto graph = BuildAttentionValueWidthBlock(ModelPrecision::kF16, 5, 11, false);
-        auto imported =
-            SpineGraphImporter::Import(*graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kF16, 5, 11));
+        auto graph    = BuildAttentionValueWidthBlock(ModelPrecision::kF16, 5, 11, false);
+        auto imported = SpineGraphImporter::ImportForAnalysis(
+            *graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kF16, 5, 11));
         auto *       ctx   = imported.program->module_op().ir_context();
         auto *       split = FindOps(*imported.program, "pd_op.split").at(0);
         auto *       pv    = FindOps(*imported.program, "pd_op.matmul").back();
@@ -2405,9 +2402,9 @@ TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureRetainsUnprovedAndObs
         if (observed) {
             imported.outputs.push_back(observed);
         }
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2426,7 +2423,7 @@ TEST(TileCompilerFrontendAttentionTest, ChannelMajorClosureRetainsUnprovedAndObs
 
 TEST(TileCompilerFrontendAttentionTest, KeyValueHeadCountDefaultsAndExplicitContract) {
     auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
-    auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
     RunPassesFrontendCommon(imported);
     auto * attention = FindOps(*imported.program, "pd_op.attention").at(0);
     auto * ctx       = attention->ir_context();
@@ -2448,9 +2445,9 @@ TEST(TileCompilerFrontendAttentionTest, HeadMergeRolesRequirePreservedBatchChann
     using Role = ::paddle::dialect::AxisRole;
     for (int variant = 0; variant < 4; ++variant) {
         SCOPED_TRACE(variant);
-        auto graph = BuildAttentionValueWidthBlock(ModelPrecision::kF16, 5, 11, false);
-        auto imported =
-            SpineGraphImporter::Import(*graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kF16, 5, 11));
+        auto graph    = BuildAttentionValueWidthBlock(ModelPrecision::kF16, 5, 11, false);
+        auto imported = SpineGraphImporter::ImportForAnalysis(
+            *graph, BuildAttentionValueWidthInitializerData(ModelPrecision::kF16, 5, 11));
         auto * ctx = imported.program->module_op().ir_context();
         auto * pv  = FindOps(*imported.program, "pd_op.matmul").back();
         imported.outputs.push_back(pv->result(0));  // Exercise headed fallback, not closed packed restoration.
@@ -2469,9 +2466,9 @@ TEST(TileCompilerFrontendAttentionTest, HeadMergeRolesRequirePreservedBatchChann
             ::paddle::dialect::SetReshapeResultRoles(view,
                                                      { Role::kBatch, Role::kSpatial, Role::kSpatial, Role::kChannel });
         }
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2492,13 +2489,13 @@ TEST(TileCompilerFrontendAttentionTest, HeadMergeRolesRequirePreservedBatchChann
 TEST(TileCompilerFrontendAttentionTest, TransposedOutputPreservesSharedSplitValueAndQdqBoundaries) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16, ModelPrecision::kQdqInt8 }) {
         SCOPED_TRACE(int(precision));
-        auto graph    = BuildTransposedAttentionBlock(precision);
-        auto imported = SpineGraphImporter::Import(*graph, BuildTransposedAttentionInitializerData(precision));
+        auto graph = BuildTransposedAttentionBlock(precision);
+        auto imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildTransposedAttentionInitializerData(precision));
         for (int iteration = 0; iteration < 2; ++iteration) {
-            auto pass = ::pir::CreateAttentionFusionPass();
-            pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-            pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                          &imported.quantization_context);
+            auto                   pass = ::pir::CreateAttentionFusionPass();
+            ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+            pass_graph.Attach(*pass);
             ::pir::PassManager pm(imported.program->module_op().ir_context());
             pm.AddPass(std::move(pass));
             pm.Run(imported.program.get());
@@ -2528,9 +2525,10 @@ TEST(TileCompilerFrontendAttentionTest, TransposedOutputRejectsUnprovedOrObserva
         SCOPED_TRACE(invalid);
         const auto precision = (invalid == 4 || invalid == 7) ? ModelPrecision::kQdqInt8 : ModelPrecision::kF32;
         auto       graph     = BuildTransposedAttentionBlock(precision);
-        auto       imported  = SpineGraphImporter::Import(*graph, BuildTransposedAttentionInitializerData(precision));
-        auto *     ctx       = imported.program->module_op().ir_context();
-        auto *     softmax   = FindOps(*imported.program, "pd_op.softmax").at(0);
+        auto       imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildTransposedAttentionInitializerData(precision));
+        auto * ctx     = imported.program->module_op().ir_context();
+        auto * softmax = FindOps(*imported.program, "pd_op.softmax").at(0);
         if (invalid == 0) {
             auto * pt = FindOps(*imported.program, "pd_op.transpose").at(3);
             pt->set_attribute("perm",
@@ -2546,8 +2544,7 @@ TEST(TileCompilerFrontendAttentionTest, TransposedOutputRejectsUnprovedOrObserva
         } else if (invalid == 4) {
             // A score pair with distinct encodings cannot be discarded.
             auto * dq          = softmax->operand_source(0).defining_op();
-            auto   replacement = imported.quantization_context.RegisterF32(imported.program->block(),
-                                                                           &imported.initializers, { 1 }, { 0.125f });
+            auto   replacement = imported.tensor_data.RegisterF32(imported.program->block(), { 1 }, { 0.125f });
             dq->operand(1).set_source(replacement);
         } else if (invalid == 5) {
             FindOps(*imported.program, "pd_op.matmul")
@@ -2565,10 +2562,10 @@ TEST(TileCompilerFrontendAttentionTest, TransposedOutputRejectsUnprovedOrObserva
             multiply->result(0).ReplaceAllUsesWith(replacement);
             multiply->Erase();
         }
-        const auto old_outputs = imported.outputs;
-        auto       pass        = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        const auto             old_outputs = imported.outputs;
+        auto                   pass        = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2580,9 +2577,10 @@ TEST(TileCompilerFrontendAttentionTest, TransposedOutputRejectsUnprovedOrObserva
 }
 
 TEST(TileCompilerFrontendAttentionTest, FoldedProbabilityTransposeUpdatesGraphOutput) {
-    auto   graph    = BuildTransposedAttentionBlock(ModelPrecision::kF32);
-    auto   imported = SpineGraphImporter::Import(*graph, BuildTransposedAttentionInitializerData(ModelPrecision::kF32));
-    auto * ctx      = imported.program->module_op().ir_context();
+    auto graph = BuildTransposedAttentionBlock(ModelPrecision::kF32);
+    auto imported =
+        SpineGraphImporter::ImportForAnalysis(*graph, BuildTransposedAttentionInitializerData(ModelPrecision::kF32));
+    auto * ctx = imported.program->module_op().ir_context();
     FindOps(*imported.program, "pd_op.softmax").at(0)->set_attribute("axis", ::pir::Int32Attribute::get(ctx, 3));
     auto   transposes = FindOps(*imported.program, "pd_op.transpose");
     auto * pv         = FindOps(*imported.program, "pd_op.matmul").back();
@@ -2590,9 +2588,9 @@ TEST(TileCompilerFrontendAttentionTest, FoldedProbabilityTransposeUpdatesGraphOu
     pv->set_attribute("transB", ::pir::BoolAttribute::get(ctx, true));
     transposes[3]->Erase();
     imported.outputs.push_back(transposes[4]->result(0));
-    auto pass = ::pir::CreateAttentionFusionPass();
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-    pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+    auto                   pass = ::pir::CreateAttentionFusionPass();
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     ::pir::PassManager pm(ctx);
     pm.AddPass(std::move(pass));
     pm.Run(imported.program.get());
@@ -2604,15 +2602,16 @@ TEST(TileCompilerFrontendAttentionTest, FoldedProbabilityTransposeUpdatesGraphOu
 TEST(TileCompilerFrontendAttentionTest, LegacyQdqPackedAndCoreRetainTheirPriorityAndLayout) {
     for (bool packed : { false, true }) {
         SCOPED_TRACE(packed);
-        auto       graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
-        auto       imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
-        auto *     ctx      = imported.program->module_op().ir_context();
-        auto *     block    = imported.program->block();
-        const auto scale = imported.quantization_context.RegisterF32(block, &imported.initializers, { 1 }, { 0.0625f });
+        auto graph = BuildAttentionBlock(ModelPrecision::kF32, 2, packed);
+        auto imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+        auto *     ctx   = imported.program->module_op().ir_context();
+        auto *     block = imported.program->block();
+        const auto scale = imported.tensor_data.RegisterF32(block, { 1 }, { 0.0625f });
         auto       zp    = block->AddArg(::pir::MakeTensorType(ctx, ::pir::Int8Type::get(ctx), { 1 }));
-        imported.quantization_context.initializers.insert(zp);
-        imported.quantization_context.data[zp] = { 2 };
-        imported.initializers.push_back(zp);
+        imported.tensor_data.DeclareInitializer(zp);
+        imported.tensor_data.data[zp] = { 2 };
+
         auto * softmax = FindOps(*imported.program, "pd_op.softmax").at(0);
         auto * pv      = FindOps(*imported.program, "pd_op.matmul").back();
         for (auto * consumer : { softmax, pv }) {
@@ -2629,9 +2628,9 @@ TEST(TileCompilerFrontendAttentionTest, LegacyQdqPackedAndCoreRetainTheirPriorit
                           ->result(0);
             consumer->operand(0).set_source(dq);
         }
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager pm(ctx);
         pm.AddPass(std::move(pass));
         pm.Run(imported.program.get());
@@ -2649,7 +2648,7 @@ TEST(TileCompilerFrontendAttentionTest, HeadLayoutsFuseWithoutMaterializedTransp
         for (int layout = 0; layout < 3; ++layout) {
             SCOPED_TRACE(::testing::Message() << int(precision) << " layout=" << layout);
             auto graph    = BuildAttentionBlock(precision, layout == 2 ? 1 : 2, layout != 0, layout == 2, true);
-            auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(precision));
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(precision));
             RunPassesFrontendCommon(imported);
             const auto attention = FindOps(*imported.program, "pd_op.attention");
             ASSERT_EQ(attention.size(), 1U);
@@ -2683,7 +2682,7 @@ TEST(TileCompilerFrontendAttentionTest, HeadLayoutsFuseWithoutMaterializedTransp
 TEST(TileCompilerFrontendAttentionTest, FlattenedExporterViewsKeepCanonicalBatchesAndScales) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         auto       graph    = BuildAttentionBlock(precision, 2, true, false, true, true);
-        auto       imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(precision));
+        auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(precision));
         // A shared, observable scalar view is a read-only compile-time source;
         // it need not be private like the arithmetic that attention absorbs.
         const auto squeezes = FindOps(*imported.program, "pd_op.squeeze");
@@ -2725,17 +2724,18 @@ TEST(TileCompilerFrontendAttentionTest, FlattenedExporterViewsKeepCanonicalBatch
 TEST(TileCompilerFrontendAttentionTest, ScalarViewsRequireConstantPayloadAndValidatedGeometry) {
     for (int invalid = 0; invalid < 6; ++invalid) {
         SCOPED_TRACE(invalid);
-        auto   graph    = BuildAttentionBlock(ModelPrecision::kF16, 2, true, false, true, true);
-        auto   imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
-        auto * squeeze  = FindOps(*imported.program, "pd_op.squeeze").at(0);
-        auto * divide   = FindOps(*imported.program, "pd_op.divide").at(0);
-        auto * view     = divide->operand_source(1).defining_op();
-        auto   scalar   = squeeze->operand_source(0);
-        auto * ctx      = imported.program->module_op().ir_context();
+        auto graph = BuildAttentionBlock(ModelPrecision::kF16, 2, true, false, true, true);
+        auto imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
+        auto * squeeze = FindOps(*imported.program, "pd_op.squeeze").at(0);
+        auto * divide  = FindOps(*imported.program, "pd_op.divide").at(0);
+        auto * view    = divide->operand_source(1).defining_op();
+        auto   scalar  = squeeze->operand_source(0);
+        auto * ctx     = imported.program->module_op().ir_context();
         if (invalid == 0) {
-            imported.quantization_context.initializers.erase(scalar);
+            imported.tensor_data.RemoveInitializer(scalar);
         } else if (invalid == 1) {
-            imported.quantization_context.data[scalar].push_back(0);
+            imported.tensor_data.data[scalar].push_back(0);
         } else if (invalid == 2) {
             squeeze->set_attribute("axis", ::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, 0),
                                                                              ::pir::Int64Attribute::get(ctx, 0),
@@ -2751,11 +2751,11 @@ TEST(TileCompilerFrontendAttentionTest, ScalarViewsRequireConstantPayloadAndVali
             divide->operand(1).set_source(dynamic_view->result(0));
         } else {
             scalar.set_type(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), { 2, 1, 1, 1 }));
-            imported.quantization_context.data[scalar].resize(4);
+            imported.tensor_data.data[scalar].resize(4);
         }
-        auto pass = ::pir::CreateAttentionFusionPass();
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
+        auto                   pass = ::pir::CreateAttentionFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         ::pir::PassManager manager(ctx);
         manager.AddPass(std::move(pass));
         manager.Run(imported.program.get());
@@ -2766,10 +2766,11 @@ TEST(TileCompilerFrontendAttentionTest, ScalarViewsRequireConstantPayloadAndVali
 
 TEST(TileCompilerFrontendAttentionTest, SplitHeadScalingKeepsRoundingAndObservableValues) {
     for (bool observable : { false, true }) {
-        auto   graph    = BuildAttentionBlock(ModelPrecision::kF16, 2, true, false, true, true);
-        auto   imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
-        auto * softmax  = FindOps(*imported.program, "pd_op.softmax").at(0);
-        auto * qk       = softmax->operand_source(0).defining_op()->operand_source(0).defining_op();
+        auto graph = BuildAttentionBlock(ModelPrecision::kF16, 2, true, false, true, true);
+        auto imported =
+            SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
+        auto * softmax = FindOps(*imported.program, "pd_op.softmax").at(0);
+        auto * qk      = softmax->operand_source(0).defining_op()->operand_source(0).defining_op();
         ASSERT_EQ(qk->name(), "pd_op.matmul");
         auto * transpose   = qk->operand_source(1).defining_op();
         auto * first_scale = transpose->operand_source(0).defining_op();
@@ -2800,7 +2801,7 @@ TEST(TileCompilerFrontendAttentionTest, SplitHeadScalingKeepsRoundingAndObservab
 
 TEST(TileCompilerFrontendAttentionTest, ObservableProbabilityRemainsOutsideFusion) {
     auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
-    auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
     auto softmax  = FindOps(*imported.program, "pd_op.softmax");
     ASSERT_EQ(softmax.size(), 1U);
     imported.outputs.push_back(softmax[0]->result(0));
@@ -2818,7 +2819,7 @@ TEST(TileCompilerFrontendAttentionTest, UnsafeDivisorPreservesOriginalDivision) 
         auto           payloads = BuildAttentionInitializerData(ModelPrecision::kF16);
         const uint16_t divisor  = Ort::Float16_t(value).val;
         std::memcpy(payloads.at("divisor").data(), &divisor, sizeof(divisor));
-        auto imported = SpineGraphImporter::Import(*graph, payloads);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, payloads);
         RunPassesFrontendCommon(imported);
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.attention").empty());
         EXPECT_EQ(FindOps(*imported.program, "pd_op.divide").size(), 1U)
@@ -2828,7 +2829,7 @@ TEST(TileCompilerFrontendAttentionTest, UnsafeDivisorPreservesOriginalDivision) 
 
 TEST(TileCompilerFrontendAttentionTest, ScoreScalingRetainsItsRoundingStage) {
     auto graph     = BuildAttentionBlock(ModelPrecision::kF16, 2, true);
-    auto imported  = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
+    auto imported  = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF16));
     auto divides   = FindOps(*imported.program, "pd_op.divide");
     auto softmaxes = FindOps(*imported.program, "pd_op.softmax");
     ASSERT_EQ(divides.size(), 1U);
@@ -2855,9 +2856,9 @@ TEST(TileCompilerFrontendAttentionTest, ScoreScalingRetainsItsRoundingStage) {
 }
 
 TEST(TileCompilerFrontendAttentionTest, MatmulAlphaCannotDisappearInsideAttention) {
-    auto       graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
-    auto       imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
-    const auto softmax  = FindOps(*imported.program, "pd_op.softmax");
+    auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+    const auto softmax = FindOps(*imported.program, "pd_op.softmax");
     ASSERT_EQ(softmax.size(), 1U);
     auto * qk = softmax[0]->operand_source(0).defining_op();
     ASSERT_EQ(qk->name(), "pd_op.matmul");
@@ -2869,7 +2870,7 @@ TEST(TileCompilerFrontendAttentionTest, MatmulAlphaCannotDisappearInsideAttentio
 
 TEST(TileCompilerFrontendAttentionTest, WholeOperatorRejectsUnnormalizedOrInconsistentSchema) {
     auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
-    auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
     RunPassesFrontendCommon(imported);
     const auto attention = FindOps(*imported.program, "pd_op.attention");
     ASSERT_EQ(attention.size(), 1U);
@@ -2917,7 +2918,7 @@ TEST(TileCompilerFrontendAttentionTest, WholeOperatorRejectsUnnormalizedOrIncons
 
 TEST(TileCompilerFrontendAttentionTest, FloatAttributesRoundTripAndExcludeCompilerMetadata) {
     auto graph    = BuildAttentionBlock(ModelPrecision::kF32, 2, true);
-    auto imported = SpineGraphImporter::Import(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildAttentionInitializerData(ModelPrecision::kF32));
     RunPassesFrontendCommon(imported);
     const auto attention = FindOps(*imported.program, "pd_op.attention");
     ASSERT_EQ(attention.size(), 1U);
@@ -3011,9 +3012,9 @@ class TileCompilerFrontendTest : public ::testing::TestWithParam<ModelPrecision>
         auto graph = build(GetParam());
         ASSERT_NE(graph, nullptr);
         const bool quantized = GetParam() == ModelPrecision::kQdqInt8;
-        auto       imported =
-            SpineGraphImporter::Import(*graph, quantized ? BuildQdqModelInitializerData(*graph) :
-                                                           std::unordered_map<std::string, std::vector<uint8_t>>{});
+        auto       imported  = SpineGraphImporter::ImportForAnalysis(
+            *graph,
+            quantized ? BuildQdqModelInitializerData(*graph) : std::unordered_map<std::string, std::vector<uint8_t>>{});
         ASSERT_NE(imported.program, nullptr);
         ExpectBoundaries(imported, *graph);
         DumpProgram(*imported.program, graph->Name(), "imported");
@@ -3057,11 +3058,11 @@ class TileCompilerFrontendTest : public ::testing::TestWithParam<ModelPrecision>
                 for (size_t slot = 3; slot < 9; ++slot) {
                     ASSERT_TRUE(conv->operand_source(slot));
                 }
-                EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(4)), std::vector<double>{ 3 });
-                for (double zp : imported.quantization_context.Read(conv->operand_source(6))) {
+                EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(4)), std::vector<double>{ 3 });
+                for (double zp : imported.tensor_data.Read(conv->operand_source(6))) {
                     EXPECT_EQ(zp, 0);
                 }
-                EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(8)), std::vector<double>{ 3 });
+                EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(8)), std::vector<double>{ 3 });
             } else {
                 for (size_t slot = 3; slot < 9; ++slot) {
                     EXPECT_FALSE(conv->operand_source(slot));
@@ -3096,9 +3097,9 @@ class TileCompilerFrontendTest : public ::testing::TestWithParam<ModelPrecision>
 
         // A second run must not add orphan folded constants or move the
         // externally visible outputs to dead values.
-        const auto initializer_count = imported.initializers.size();
+        const auto initializer_count = imported.tensor_data.Initializers().size();
         RunPassesFrontendCommon(imported);
-        EXPECT_EQ(imported.initializers.size(), initializer_count);
+        EXPECT_EQ(imported.tensor_data.Initializers().size(), initializer_count);
         ExpectBoundaries(imported, *graph);
     }
 };
@@ -3131,9 +3132,9 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
             auto         graph     = BuildConvPoolStem(precision, shape.input, shape.conv[3]);
             const auto   name      = graph->Name() + "_geometry_" + std::to_string(geometry);
             SCOPED_TRACE(name);
-            auto imported =
-                SpineGraphImporter::Import(*graph, quantized ? BuildConvPoolStemInitializerData(*graph) :
-                                                               std::unordered_map<std::string, std::vector<uint8_t>>{});
+            auto imported = SpineGraphImporter::ImportForAnalysis(
+                *graph, quantized ? BuildConvPoolStemInitializerData(*graph) :
+                                    std::unordered_map<std::string, std::vector<uint8_t>>{});
             ASSERT_NE(imported.program, nullptr);
             for (bool optimized : { false, true }) {
                 SCOPED_TRACE(optimized ? "optimized" : "imported");
@@ -3194,7 +3195,7 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                     EXPECT_TRUE(::pir::ValueDtype((*input_cast)->result(0)).isa<::pir::Float16Type>());
                     EXPECT_EQ(transpose->operand_source(0), (*input_cast)->result(0));
                     // Stage2 selects the kernel bias representation later.
-                    EXPECT_TRUE(imported.quantization_context.IsInitializer(conv->operand_source(2)));
+                    EXPECT_TRUE(imported.tensor_data.IsInitializer(conv->operand_source(2)));
                     EXPECT_TRUE(::pir::ValueDtype(conv->operand_source(2)).isa<::pir::Float16Type>());
                     EXPECT_EQ(conv->operand_source(0), transpose->result(0));
                     EXPECT_EQ(relus.front()->operand_source(0), conv->result(0));
@@ -3207,7 +3208,7 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                 EXPECT_TRUE(FindOps(*imported.program, "pd_op.clip").empty());
                 EXPECT_TRUE(FindOps(*imported.program, "pd_op.cast").empty());
                 EXPECT_TRUE(::pir::ValueDtype(conv->operand_source(2)).isa<::pir::Float32Type>());
-                EXPECT_TRUE(imported.quantization_context.IsInitializer(conv->operand_source(2)));
+                EXPECT_TRUE(imported.tensor_data.IsInitializer(conv->operand_source(2)));
                 auto * first_q = transpose->operand_source(0).defining_op();
                 ASSERT_NE(first_q, nullptr);
                 if (!optimized) {
@@ -3220,18 +3221,17 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                 ASSERT_EQ(first_q->name(), "pd_op.quantize_linear");
                 EXPECT_EQ(first_q->operand_source(0), imported.inputs[0]);
                 ExpectInt8(first_q->result(0));
-                EXPECT_EQ(imported.quantization_context.Read(first_q->operand_source(1)),
-                          (std::vector<double>{ 0.125 }));
-                EXPECT_EQ(imported.quantization_context.Read(first_q->operand_source(2)), (std::vector<double>{ 3 }));
+                EXPECT_EQ(imported.tensor_data.Read(first_q->operand_source(1)), (std::vector<double>{ 0.125 }));
+                EXPECT_EQ(imported.tensor_data.Read(first_q->operand_source(2)), (std::vector<double>{ 3 }));
                 if (optimized) {
                     // Per-tensor layout conversion preserves integer storage
                     // and encoding; no intervening dequant/requant is required.
                     ExpectInt8(transpose->result(0));
                     EXPECT_EQ(conv->operand_source(0), transpose->result(0));
-                    EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(3)),
-                              imported.quantization_context.Read(first_q->operand_source(1)));
-                    EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(4)),
-                              imported.quantization_context.Read(first_q->operand_source(2)));
+                    EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(3)),
+                              imported.tensor_data.Read(first_q->operand_source(1)));
+                    EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(4)),
+                              imported.tensor_data.Read(first_q->operand_source(2)));
                 } else {
                     auto * second_dq = conv->operand_source(0).defining_op();
                     ASSERT_NE(second_dq, nullptr);
@@ -3241,10 +3241,9 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                     ASSERT_EQ(second_q->name(), "pd_op.quantize_linear");
                     EXPECT_EQ(second_q->operand_source(0), transpose->result(0));
                     for (auto * encoding : { second_q, second_dq }) {
-                        EXPECT_EQ(imported.quantization_context.Read(encoding->operand_source(1)),
+                        EXPECT_EQ(imported.tensor_data.Read(encoding->operand_source(1)),
                                   (std::vector<double>{ 0.125 }));
-                        EXPECT_EQ(imported.quantization_context.Read(encoding->operand_source(2)),
-                                  (std::vector<double>{ 3 }));
+                        EXPECT_EQ(imported.tensor_data.Read(encoding->operand_source(2)), (std::vector<double>{ 3 }));
                     }
                 }
                 ::pir::Value weight_scale, weight_zp, output_scale, output_zp;
@@ -3262,14 +3261,12 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                     weight_zp    = conv->operand_source(6);
                     output_scale = pool->operand_source(4);
                     output_zp    = pool->operand_source(5);
-                    EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(7)),
-                              imported.quantization_context.Read(pool->operand_source(2)));
-                    EXPECT_EQ(imported.quantization_context.Read(pool->operand_source(2)),
-                              imported.quantization_context.Read(output_scale));
-                    EXPECT_EQ(imported.quantization_context.Read(conv->operand_source(8)),
-                              (std::vector<double>{ -128 }));
-                    EXPECT_EQ(imported.quantization_context.Read(pool->operand_source(3)),
-                              (std::vector<double>{ -128 }));
+                    EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(7)),
+                              imported.tensor_data.Read(pool->operand_source(2)));
+                    EXPECT_EQ(imported.tensor_data.Read(pool->operand_source(2)),
+                              imported.tensor_data.Read(output_scale));
+                    EXPECT_EQ(imported.tensor_data.Read(conv->operand_source(8)), (std::vector<double>{ -128 }));
+                    EXPECT_EQ(imported.tensor_data.Read(pool->operand_source(3)), (std::vector<double>{ -128 }));
                 } else {
                     auto * pool_dq = pool->operand_source(0).defining_op();
                     ASSERT_NE(pool_dq, nullptr);
@@ -3296,12 +3293,12 @@ TEST(TileCompilerFrontendStructureTest, StemPreservesCompleteInputAdapterAndEnco
                 EXPECT_EQ(::pir::ValueDims(weight_zp), (SpineDims{ shape.conv[3] }));
                 EXPECT_TRUE(::pir::ValueDtype(weight_scale).isa<::pir::Float32Type>());
                 ExpectInt8(weight_zp);
-                const auto scales = imported.quantization_context.Read(weight_scale);
+                const auto scales = imported.tensor_data.Read(weight_scale);
                 ASSERT_EQ(scales.size(), static_cast<size_t>(shape.conv[3]));
                 EXPECT_NE(scales.front(), scales[1]) << "Per-channel encoding must remain nonuniform";
-                EXPECT_EQ(imported.quantization_context.Read(weight_zp), std::vector<double>(scales.size(), 0));
-                EXPECT_EQ(imported.quantization_context.Read(output_scale), (std::vector<double>{ 0.125 }));
-                EXPECT_EQ(imported.quantization_context.Read(output_zp), (std::vector<double>{ -128 }));
+                EXPECT_EQ(imported.tensor_data.Read(weight_zp), std::vector<double>(scales.size(), 0));
+                EXPECT_EQ(imported.tensor_data.Read(output_scale), (std::vector<double>{ 0.125 }));
+                EXPECT_EQ(imported.tensor_data.Read(output_zp), (std::vector<double>{ -128 }));
             }
         }
     }
@@ -3312,7 +3309,7 @@ TEST(TileCompilerFrontendStructureTest, UntiledResidualSharesFixedConvolutionInp
         auto       graph = BuildMobileNetBlock(precision);
         const auto name  = graph->Name() + (precision == ModelPrecision::kF16 ? "_f16" : "_f32");
         SCOPED_TRACE(name);
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -3354,7 +3351,7 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqAcceptsIndependentEqualIniti
         auto graph =
             BuildEfficientNetBlockQdqVariant(duplicate_feature_dq ? EfficientNetBlockCase::kDuplicatedFeatureDq :
                                                                     EfficientNetBlockCase::kIndependentQdqParameters);
-        auto   imported          = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto   imported          = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         size_t independent_pairs = 0;
         for (auto * dq : FindOps(*imported.program, "pd_op.dequantize_linear")) {
             auto * q = dq->operand_source(0).defining_op();
@@ -3364,8 +3361,8 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqAcceptsIndependentEqualIniti
             for (size_t slot : { 1u, 2u }) {
                 ASSERT_NE(q->operand_source(slot), dq->operand_source(slot));
                 ASSERT_EQ(q->operand_source(slot).type(), dq->operand_source(slot).type());
-                const auto * q_data  = imported.quantization_context.Find(q->operand_source(slot));
-                const auto * dq_data = imported.quantization_context.Find(dq->operand_source(slot));
+                const auto * q_data  = imported.tensor_data.Find(q->operand_source(slot));
+                const auto * dq_data = imported.tensor_data.Find(dq->operand_source(slot));
                 ASSERT_NE(q_data, nullptr);
                 ASSERT_NE(dq_data, nullptr);
                 ASSERT_EQ(*q_data, *dq_data);
@@ -3385,8 +3382,7 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqAcceptsIndependentEqualIniti
                     continue;
                 }
                 ASSERT_NE(other->result(0), op->result(0));
-                EXPECT_TRUE(
-                    ::pir::SameDequantizedValue(op->result(0), other->result(0), &imported.quantization_context));
+                EXPECT_TRUE(::pir::SameDequantizedValue(op->result(0), other->result(0), &imported.tensor_data));
                 ++duplicated_branches;
             }
         }
@@ -3400,9 +3396,9 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqAcceptsIndependentEqualIniti
         EXPECT_EQ(FindOps(*imported.program, "pd_op.se_module").size(), 1u);
         EXPECT_EQ(FindOps(*imported.program, "pd_op.conv2d").size(), 3u);
         ExpectBoundaries(imported, *graph);
-        const auto initializer_count = imported.initializers.size();
+        const auto initializer_count = imported.tensor_data.Initializers().size();
         RunPassesFrontendCommon(imported);
-        EXPECT_EQ(imported.initializers.size(), initializer_count);
+        EXPECT_EQ(imported.tensor_data.Initializers().size(), initializer_count);
         ExpectBoundaries(imported, *graph);
     }
 }
@@ -3412,14 +3408,14 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqRequiresProvenEncodingAndAxi
          { "equal", "scale", "zp", "unknown", "dtype", "shape", "axis", "normalized_axis" }) {
         SCOPED_TRACE(variant);
         auto graph      = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kIndependentQdqParameters);
-        auto imported   = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported   = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         auto multiplies = FindOps(*imported.program, "pd_op.multiply");
         ASSERT_FALSE(multiplies.empty());
         auto * dq = multiplies.front()->operand_source(1).defining_op();
         ASSERT_EQ(dq->name(), "pd_op.dequantize_linear");
         auto * q = dq->operand_source(0).defining_op();
         ASSERT_EQ(q->name(), "pd_op.quantize_linear");
-        auto & constants = imported.quantization_context;
+        auto & constants = imported.tensor_data;
         if (variant == "scale" || variant == "zp") {
             const auto value = dq->operand_source(variant == "scale" ? 1 : 2);
             ASSERT_FALSE(constants.data.at(value).empty());
@@ -3468,10 +3464,10 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqRequiresProvenEncodingAndAxi
         if (variant == "dtype" || variant == "shape") {
             continue;
         }
-        ::pir::PassManager pm(imported.program->module_op().ir_context());
-        auto               pass = ::pir::CreateSwishFusionPass();
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &constants);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+        ::pir::PassManager     pm(imported.program->module_op().ir_context());
+        auto                   pass = ::pir::CreateSwishFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &constants };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         ASSERT_TRUE(pm.Run(imported.program.get()));
         EXPECT_EQ(FindOps(*imported.program, "pd_op.swish").size(), matches ? 3u : 2u);
@@ -3483,7 +3479,7 @@ TEST(TileCompilerFrontendStructureTest, CompositeInputsRequireTheSameIntegerProd
          { "equal", "independent_equal", "different_input", "scale", "unknown", "dtype", "axis" }) {
         SCOPED_TRACE(variant);
         auto   graph      = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kDuplicatedFeatureDq);
-        auto   imported   = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto   imported   = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         auto * context    = imported.program->module_op().ir_context();
         auto   sigmoids   = FindOps(*imported.program, "pd_op.sigmoid");
         auto   multiplies = FindOps(*imported.program, "pd_op.multiply");
@@ -3497,7 +3493,7 @@ TEST(TileCompilerFrontendStructureTest, CompositeInputsRequireTheSameIntegerProd
         ASSERT_EQ(dq->name(), "pd_op.dequantize_linear");
         ASSERT_EQ(duplicate_dq->name(), "pd_op.dequantize_linear");
         ASSERT_EQ(dq->operand_source(0), duplicate_dq->operand_source(0));
-        auto & constants = imported.quantization_context;
+        auto & constants = imported.tensor_data;
         if (variant == "different_input") {
             // Same shape and encodings are not proof that two runtime tensors
             // contain the same codes. Keep this new input unknown to the context.
@@ -3535,10 +3531,10 @@ TEST(TileCompilerFrontendStructureTest, CompositeInputsRequireTheSameIntegerProd
         if (variant == "dtype") {
             continue;  // Deliberately malformed consumer dtype tests only the proof guard.
         }
-        ::pir::PassManager pm(context);
-        auto               pass = ::pir::CreateSwishFusionPass();
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &constants);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+        ::pir::PassManager     pm(context);
+        auto                   pass = ::pir::CreateSwishFusionPass();
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &constants };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         ASSERT_TRUE(pm.Run(imported.program.get()));
         EXPECT_EQ(FindOps(*imported.program, "pd_op.swish").size(), matches ? 3u : 2u);
@@ -3547,17 +3543,17 @@ TEST(TileCompilerFrontendStructureTest, CompositeInputsRequireTheSameIntegerProd
 
 TEST(TileCompilerFrontendStructureTest, CompositeQdqPreservesObservedInternalSigmoid) {
     auto graph    = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kDuplicatedFeatureDq);
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     auto sigmoids = FindOps(*imported.program, "pd_op.sigmoid");
     ASSERT_FALSE(sigmoids.empty());
     const auto observed         = sigmoids.front()->result(0);
     const auto observed_feature = sigmoids.front()->operand_source(0);
     imported.outputs.push_back(observed_feature);
     imported.outputs.push_back(observed);
-    ::pir::PassManager pm(imported.program->module_op().ir_context());
-    auto               pass = ::pir::CreateSwishFusionPass();
-    pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+    ::pir::PassManager     pm(imported.program->module_op().ir_context());
+    auto                   pass = ::pir::CreateSwishFusionPass();
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     pm.AddPass(std::move(pass));
     ASSERT_TRUE(pm.Run(imported.program.get()));
     EXPECT_EQ(FindOps(*imported.program, "pd_op.swish").size(), 3u);
@@ -3570,10 +3566,9 @@ TEST(TileCompilerFrontendStructureTest, CompositeQdqPreservesObservedInternalSig
 }
 
 void RunCompositePass(SpineGraphImportResult & imported, std::unique_ptr<::pir::Pass> pass) {
-    ::pir::PassManager pm(imported.program->module_op().ir_context());
-    pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
+    ::pir::PassManager     pm(imported.program->module_op().ir_context());
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     pm.AddPass(std::move(pass));
     ASSERT_TRUE(pm.Run(imported.program.get()));
 }
@@ -3604,12 +3599,12 @@ struct LayerNormFusionFixture {
             return op->result(0);
         };
         const SpineDims input_shape{ 2, 3, 4 };
-        const SpineDims pivot_shape = transpose ? std::vector<int64_t>{ 3, 2, 4 } : input_shape;
-        x                           = block->AddArg(type(input_shape));
-        const auto gamma_input      = block->AddArg(type({ 4 }));
-        const auto beta_input       = block->AddArg(type({ 4 }));
-        const auto exponent = imported.quantization_context.RegisterF32(block, &imported.initializers, { 1 }, { 2 });
-        const auto epsilon  = imported.quantization_context.RegisterF32(block, &imported.initializers, {}, { 1e-5f });
+        const SpineDims pivot_shape           = transpose ? std::vector<int64_t>{ 3, 2, 4 } : input_shape;
+        x                                     = block->AddArg(type(input_shape));
+        const auto                gamma_input = block->AddArg(type({ 4 }));
+        const auto                beta_input  = block->AddArg(type({ 4 }));
+        const auto                exponent    = imported.tensor_data.RegisterF32(block, { 1 }, { 2 });
+        const auto                epsilon     = imported.tensor_data.RegisterF32(block, {}, { 1e-5f });
         const ::pir::AttributeMap reduction{
             { "axes",     ::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, -1) }) },
             { "keepdims", ::pir::Int64Attribute::get(ctx, 1)                                       }
@@ -3736,7 +3731,7 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
          { "direct", "integer", "shared_dq", "integer_output", "real_output", "invalid_later_q" }) {
         SCOPED_TRACE(variant);
         auto        graph       = BuildConcatSplitBlock(ModelPrecision::kQdqInt8);
-        auto        imported    = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto        imported    = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         auto *      concat      = FindOps(*imported.program, "pd_op.concat").front();
         auto *      dq          = concat->operand_source(1).defining_op();
         auto *      q           = dq->operand_source(0).defining_op();
@@ -3744,7 +3739,7 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
         const auto  old_integer = q->result(0);
         const float scale       = 0.25f;
         for (auto * boundary : { q, dq }) {
-            auto & bytes = imported.quantization_context.data.at(boundary->operand_source(1));
+            auto & bytes = imported.tensor_data.data.at(boundary->operand_source(1));
             std::memcpy(bytes.data(), &scale, sizeof(scale));
         }
         if (variant == "shared_dq") {
@@ -3757,7 +3752,7 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
         if (variant == "integer") {
             RunCompositePass(imported, ::pir::CreateQdqFusionPass());
         }
-        const auto constants      = imported.quantization_context.data;
+        const auto constants      = imported.tensor_data.data;
         concat                    = FindOps(*imported.program, "pd_op.concat").front();
         const auto original_input = concat->operand_source(1);
         auto *     output_q       = concat->result(0).use_begin()->owner();
@@ -3766,11 +3761,9 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
         if (variant == "invalid_later_q") {
             auto * later_dq = concat->operand_source(2).defining_op();
             auto * later_q  = later_dq->operand_source(0).defining_op();
-            auto & context  = imported.quantization_context;
-            later_dq->operand(1).set_source(
-                context.RegisterF32(imported.program->block(), &imported.initializers, { 1 }, { 0.25f }));
-            later_q->operand(1).set_source(
-                context.RegisterF32(imported.program->block(), &imported.initializers, { 1 }, { -0.25f }));
+            auto & context  = imported.tensor_data;
+            later_dq->operand(1).set_source(context.RegisterF32(imported.program->block(), { 1 }, { 0.25f }));
+            later_q->operand(1).set_source(context.RegisterF32(imported.program->block(), { 1 }, { -0.25f }));
             std::ostringstream before, after;
             imported.program->Print(before);
             EXPECT_THROW(RunCompositePass(imported, ::pir::CreateQdqLegalizePass()), std::invalid_argument);
@@ -3797,7 +3790,7 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
             EXPECT_EQ(producer->operand_source(0), original_input)
                 << "observed intermediate encodings must keep their conversion";
         }
-        EXPECT_EQ(imported.quantization_context.data, constants) << "shared initializer payloads are immutable";
+        EXPECT_EQ(imported.tensor_data.data, constants) << "shared initializer payloads are immutable";
         std::ostringstream once, twice;
         imported.program->Print(once);
         RunCompositePass(imported, ::pir::CreateQdqLegalizePass());
@@ -3808,12 +3801,12 @@ TEST(TileCompilerFrontendStructureTest, ConcatRetargetsOnlyExclusiveComputeEncod
 
 TEST(TileCompilerFrontendStructureTest, QdqTransportLegalizesOnlyMismatchedEdgesBeforeFusion) {
     auto       graph     = BuildConcatSplitBlock(ModelPrecision::kQdqInt8);
-    auto       imported  = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto       imported  = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     auto *     block     = imported.program->block();
     auto *     ctx       = imported.program->module_op().ir_context();
     auto *     concat    = FindOps(*imported.program, "pd_op.concat").front();
     auto *     split     = FindOps(*imported.program, "pd_op.split").front();
-    auto &     data      = imported.quantization_context.data;
+    auto &     data      = imported.tensor_data.data;
     const auto set_scale = [&](::pir::Value value, float scale) {
         auto & bytes = data.at(value);
         ASSERT_EQ(bytes.size(), sizeof(scale));
@@ -3825,8 +3818,8 @@ TEST(TileCompilerFrontendStructureTest, QdqTransportLegalizesOnlyMismatchedEdges
     const std::vector<int64_t> section_sizes{ 32, 32, 32 };
     data[sections].resize(section_sizes.size() * sizeof(int64_t));
     std::memcpy(data[sections].data(), section_sizes.data(), data[sections].size());
-    imported.initializers.push_back(sections);
-    imported.quantization_context.initializers.insert(sections);
+
+    imported.tensor_data.DeclareInitializer(sections);
     auto * split_with_sections = ::pir::Operation::Create(
         { split->operand_source(0), sections }, split->attributes(),
         { split->result(0).type(), split->result(1).type(), split->result(2).type() }, split->info());
@@ -3934,12 +3927,12 @@ TEST(TileCompilerFrontendStructureTest, QdqTransportRefusesUnprovedOrObservableE
     for (const std::string variant : { "float_output", "float_fanout", "conflicting_output", "unknown", "negative",
                                        "overflow", "underflow", "rank2_scalar" }) {
         SCOPED_TRACE(variant);
-        auto        graph           = BuildConcatSplitBlock(ModelPrecision::kQdqInt8);
-        auto        imported        = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
-        auto *      concat          = FindOps(*imported.program, "pd_op.concat").front();
-        auto *      split           = FindOps(*imported.program, "pd_op.split").front();
-        auto *      q               = concat->result(0).use_begin()->owner();
-        auto &      data            = imported.quantization_context.data;
+        auto        graph    = BuildConcatSplitBlock(ModelPrecision::kQdqInt8);
+        auto        imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
+        auto *      concat   = FindOps(*imported.program, "pd_op.concat").front();
+        auto *      split    = FindOps(*imported.program, "pd_op.split").front();
+        auto *      q        = concat->result(0).use_begin()->owner();
+        auto &      data     = imported.tensor_data.data;
         const float different_scale = 0.25f;
         auto &      input_scale     = data.at(concat->operand_source(0).defining_op()->operand_source(1));
         std::memcpy(input_scale.data(), &different_scale, sizeof(different_scale));
@@ -3985,7 +3978,7 @@ TEST(TileCompilerFrontendStructureTest, QdqTransportRefusesUnprovedOrObservableE
         std::ostringstream before;
         imported.program->Print(before);
         const auto outputs          = imported.outputs;
-        const auto initializers     = imported.initializers;
+        const auto initializers     = imported.tensor_data.Initializers();
         const auto constants        = data;
         bool       rejected_invalid = false;
         try {
@@ -3998,7 +3991,7 @@ TEST(TileCompilerFrontendStructureTest, QdqTransportRefusesUnprovedOrObservableE
         imported.program->Print(after);
         EXPECT_EQ(after.str(), before.str()) << "a refused legalization must leave the complete graph unchanged";
         EXPECT_EQ(imported.outputs, outputs);
-        EXPECT_EQ(imported.initializers, initializers);
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(data, constants);
     }
 }
@@ -4008,7 +4001,7 @@ TEST(TileCompilerFrontendSETest, IndependentActivationsMatchImportedSpatialMean)
         for (const std::string activation1 : { "relu", "swish", "sigmoid" }) {
             SCOPED_TRACE(activation0 + "/" + activation1);
             auto graph    = BuildSeActivationBlock(ModelPrecision::kF32, activation0, activation1);
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             RunPassesFrontendCommon(imported);
             const auto ses = FindOps(*imported.program, "pd_op.se_module");
             ASSERT_EQ(ses.size(), 1u);
@@ -4024,7 +4017,7 @@ TEST(TileCompilerFrontendSETest, WeightLayoutDependsOnTargetNotCompiledArtifacts
         for (uint32_t inventory : { uint32_t{ 0 }, std::numeric_limits<uint32_t>::max() }) {
             SCOPED_TRACE(::testing::Message() << "precision=" << int(precision) << " inventory=" << inventory);
             auto graph    = BuildSeActivationBlock(precision, "relu", "sigmoid");
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             RunPassesFrontendCommon(imported);
             auto target                = ::cinn::common::MakeSpacemiTTarget(spert::default_backend());
             target.kernel_capabilities = inventory;
@@ -4045,7 +4038,7 @@ TEST(TileCompilerFrontendSETest, WeightLayoutDependsOnTargetNotCompiledArtifacts
 
 TEST(TileCompilerFrontendSETest, LegacyDefaultsRejectMalformedActivationAttributes) {
     auto graph    = BuildSeActivationBlock(ModelPrecision::kF32, "swish", "sigmoid", false);
-    auto imported = SpineGraphImporter::Import(*graph);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
     RunPassesFrontendCommon(imported);
     const auto ops = FindOps(*imported.program, "pd_op.se_module");
     ASSERT_EQ(ops.size(), 1u);
@@ -4075,7 +4068,7 @@ TEST(TileCompilerFrontendSETest, SpatialMeanRejectsNonSpatialOrMalformedReductio
            "axis_element_type", "axis_conflict", "keepdim_conflict", "keepdims_type" }) {
         SCOPED_TRACE(variant);
         auto       graph    = BuildSeActivationBlock(ModelPrecision::kF32, "relu", "sigmoid");
-        auto       imported = SpineGraphImporter::Import(*graph);
+        auto       imported = SpineGraphImporter::ImportForAnalysis(*graph);
         auto *     mean     = FindOps(*imported.program, "pd_op.mean").at(0);
         auto *     ctx      = mean->ir_context();
         const auto array    = [&](int64_t a, int64_t b) {
@@ -4125,13 +4118,13 @@ TEST(TileCompilerFrontendSETest, EncodingsAndParameterizedActivationsRemainObser
                                        "swish_precision", "unknown_activation", "stride", "pads", "group_type" }) {
         SCOPED_TRACE(variant);
         auto graph    = BuildSeActivationBlock(ModelPrecision::kF32, "swish", "sigmoid");
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         RunCompositePass(imported, ::pir::CreateSwishFusionPass());
         auto       convs      = FindOps(*imported.program, "pd_op.conv2d");
         auto *     activation = FindOps(*imported.program, "pd_op.swish").at(0);
         auto *     ctx        = activation->ir_context();
         auto *     block      = imported.program->block();
-        const auto scale = imported.quantization_context.RegisterF32(block, &imported.initializers, { 1 }, { 0.1f });
+        const auto scale      = imported.tensor_data.RegisterF32(block, { 1 }, { 0.1f });
         if (variant == "conv0_slot") {
             convs[0]->operand(3).set_source(scale);
         } else if (variant == "conv1_slot") {
@@ -4180,7 +4173,7 @@ TEST(TileCompilerFrontendSETest, ConvAndPoolEpiloguesRemainInTheOriginalChain) {
     for (const std::string variant : { "fc0_clip", "fc1_relu", "pool_relu", "params_only", "malformed" }) {
         SCOPED_TRACE(variant);
         auto   graph    = BuildSeActivationBlock(ModelPrecision::kF32, "relu", "sigmoid", false);
-        auto   imported = SpineGraphImporter::Import(*graph);
+        auto   imported = SpineGraphImporter::ImportForAnalysis(*graph);
         auto   convs    = FindOps(*imported.program, "pd_op.conv2d");
         auto * op       = variant == "pool_relu" ? FindOps(*imported.program, "pd_op.poolnd_global_avg").at(0) :
                                                    convs[variant == "fc1_relu" ? 1 : 0];
@@ -4206,7 +4199,7 @@ TEST(TileCompilerFrontendSETest, ConvAndPoolEpiloguesRemainInTheOriginalChain) {
 
 TEST(TileCompilerFrontendSETest, LiveIntermediateAndCommutedMultiplyKeepTheirOutputs) {
     auto       graph    = BuildSeActivationBlock(ModelPrecision::kF32, "relu", "sigmoid");
-    auto       imported = SpineGraphImporter::Import(*graph);
+    auto       imported = SpineGraphImporter::ImportForAnalysis(*graph);
     auto *     relu     = FindOps(*imported.program, "pd_op.relu").at(0);
     const auto observed = relu->result(0);
     imported.outputs.push_back(observed);
@@ -4226,7 +4219,7 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSePromotesValidCandidatesAndPre
                                        "mul_output", "fanout", "invalid_output" }) {
         SCOPED_TRACE(variant);
         auto graph    = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kDuplicatedFeatureDq);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunCompositePass(imported, ::pir::CreateSwishFusionPass());
         auto multiplies = FindOps(*imported.program, "pd_op.multiply");
         ASSERT_EQ(multiplies.size(), 1u);
@@ -4234,7 +4227,7 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSePromotesValidCandidatesAndPre
         ASSERT_EQ(mul->result(0).use_count(), 1u);
         auto * q = mul->result(0).use_begin()->owner();
         ASSERT_EQ(q->name(), "pd_op.quantize_linear");
-        auto & constants = imported.quantization_context;
+        auto & constants = imported.tensor_data;
         if (variant == "unknown_gate") {
             auto * dq = mul->operand_source(0).defining_op();
             ASSERT_EQ(dq->name(), "pd_op.dequantize_linear");
@@ -4278,9 +4271,9 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSePromotesValidCandidatesAndPre
         std::ostringstream before;
         imported.program->Print(before);
         const auto outputs          = imported.outputs;
-        const auto initializers     = imported.initializers;
+        const auto initializers     = imported.tensor_data.Initializers();
         const auto data             = constants.data;
-        const auto membership       = constants.initializers;
+        const auto membership       = constants.Initializers();
         bool       rejected_invalid = false;
         try {
             RunCompositePass(imported, ::pir::CreateSEModuleFusionPass());
@@ -4299,9 +4292,9 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSePromotesValidCandidatesAndPre
         imported.program->Print(after);
         EXPECT_EQ(after.str(), before.str()) << "a rejected transient SE must preserve the complete original chain";
         EXPECT_EQ(imported.outputs, outputs);
-        EXPECT_EQ(imported.initializers, initializers);
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(constants.data, data);
-        EXPECT_EQ(constants.initializers, membership);
+        EXPECT_EQ(constants.Initializers(), membership);
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.se_module").empty());
         const auto surviving_qs = FindOps(*imported.program, "pd_op.quantize_linear");
         ASSERT_NE(std::find(surviving_qs.begin(), surviving_qs.end(), q), surviving_qs.end());
@@ -4316,14 +4309,14 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSeRejectsPartialEncodingsAndAcc
         SCOPED_TRACE(variant);
         const bool direct   = variant == "binder";
         auto       graph    = BuildEfficientNetBlock(direct ? ModelPrecision::kQdqInt8 : ModelPrecision::kF32);
-        auto       imported = SpineGraphImporter::Import(
+        auto       imported = SpineGraphImporter::ImportForAnalysis(
             *graph, direct ? BuildQdqModelInitializerData(*graph) : decltype(BuildQdqModelInitializerData(*graph)){});
         RunCompositePass(imported, ::pir::CreateSwishFusionPass());
         auto convs = FindOps(*imported.program, "pd_op.conv2d");
         ASSERT_EQ(convs.size(), 5u);
         auto *             block     = imported.program->block();
         auto *             ctx       = imported.program->module_op().ir_context();
-        auto &             constants = imported.quantization_context;
+        auto &             constants = imported.tensor_data;
         ::pir::Operation * q         = nullptr;
         if (direct) {
             auto * mul = FindOps(*imported.program, "pd_op.multiply").front();
@@ -4349,12 +4342,12 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSeRejectsPartialEncodingsAndAcc
             const auto   value    = consumer->operand_source(slot);
             const auto   type     = value.type().dyn_cast<::pir::DenseTensorType>();
             const auto   int_type = ::pir::DenseTensorType::get(ctx, ::pir::Int8Type::get(ctx), type.dims());
-            const auto   scale    = constants.RegisterF32(block, &imported.initializers, { 1 }, { 0.125f });
+            const auto   scale    = constants.RegisterF32(block, { 1 }, { 0.125f });
             const auto   zp       = block->AddArg(::pir::DenseTensorType::get(ctx, ::pir::Int8Type::get(ctx),
                                                                               ::common::make_ddim(std::vector<int64_t>{ 1 })));
             constants.data[zp]    = { 3 };
-            constants.initializers.insert(zp);
-            imported.initializers.push_back(zp);
+            constants.DeclareInitializer(zp);
+
             ::pir::AttributeMap attrs;
             attrs["quantize_type"] = ::pir::StrAttribute::get(ctx, "pertensor");
             ::pir::Value encoded;
@@ -4364,8 +4357,8 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSeRejectsPartialEncodingsAndAcc
                               ->result(0);
             } else {
                 encoded = block->AddArg(int_type);
-                constants.initializers.insert(encoded);
-                imported.initializers.push_back(encoded);
+                constants.DeclareInitializer(encoded);
+
                 constants.data[encoded].resize(
                     static_cast<size_t>(type.dims()[0] * type.dims()[1] * type.dims()[2] * type.dims()[3]), 0);
             }
@@ -4376,12 +4369,12 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSeRejectsPartialEncodingsAndAcc
         std::ostringstream before;
         imported.program->Print(before);
         const auto outputs      = imported.outputs;
-        const auto initializers = imported.initializers;
+        const auto initializers = imported.tensor_data.Initializers();
         const auto bytes        = constants.data;
-        const auto membership   = constants.initializers;
+        const auto membership   = constants.Initializers();
         if (direct) {
             bool committed = false;
-            EXPECT_TRUE(::pir::TryFuseQdq(q, *block, &imported.outputs, constants, &imported.initializers, &committed));
+            EXPECT_TRUE(::pir::TryFuseQdq(q, *block, &imported.outputs, constants, &committed));
             EXPECT_TRUE(committed);
             continue;
         } else {
@@ -4391,15 +4384,15 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSeRejectsPartialEncodingsAndAcc
         imported.program->Print(after);
         EXPECT_EQ(after.str(), before.str());
         EXPECT_EQ(imported.outputs, outputs);
-        EXPECT_EQ(imported.initializers, initializers);
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(constants.data, bytes);
-        EXPECT_EQ(constants.initializers, membership);
+        EXPECT_EQ(constants.Initializers(), membership);
     }
 }
 
 TEST(TileCompilerFrontendStructureTest, QuantizedSePreservesObservedQAndInternalOutputs) {
     auto graph    = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kDuplicatedFeatureDq);
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunCompositePass(imported, ::pir::CreateSwishFusionPass());
     auto multiplies = FindOps(*imported.program, "pd_op.multiply");
     ASSERT_EQ(multiplies.size(), 1u);
@@ -4407,7 +4400,7 @@ TEST(TileCompilerFrontendStructureTest, QuantizedSePreservesObservedQAndInternal
     auto * q   = mul->result(0).use_begin()->owner();
     ASSERT_EQ(q->name(), "pd_op.quantize_linear");
     std::vector<::pir::Operation *> wrappers;
-    const auto sigmoid = ::pir::SkipQdq(mul->operand_source(0), &wrappers, &imported.quantization_context);
+    const auto                      sigmoid = ::pir::SkipQdq(mul->operand_source(0), &wrappers, &imported.tensor_data);
     ASSERT_EQ(sigmoid.defining_op()->name(), "pd_op.sigmoid");
     const auto feature = mul->operand_source(1);
     imported.outputs.push_back(sigmoid);
@@ -4431,7 +4424,7 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         SCOPED_TRACE(runtime ? "runtime_dense_bias" : "constant_dq_bias");
         auto graph    = BuildQdqInputTransposeHead(runtime ? QdqInputTransposeCase::kRuntimeBias :
                                                              QdqInputTransposeCase::kQuantizedBias);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         auto convs    = FindOps(*imported.program, "pd_op.conv2d");
         ASSERT_EQ(convs.size(), 1u);
         const auto          original = convs.front()->operand_source(2);
@@ -4439,9 +4432,9 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         if (!runtime) {
             auto * dq = original.defining_op();
             ASSERT_EQ(dq->name(), "pd_op.dequantize_linear");
-            auto values = imported.quantization_context.Read(dq->operand_source(0));
-            auto scales = imported.quantization_context.Read(dq->operand_source(1));
-            auto zps    = imported.quantization_context.Read(dq->operand_source(2));
+            auto values = imported.tensor_data.Read(dq->operand_source(0));
+            auto scales = imported.tensor_data.Read(dq->operand_source(1));
+            auto zps    = imported.tensor_data.Read(dq->operand_source(2));
             for (size_t i = 0; i < values.size(); ++i) {
                 expected.push_back(static_cast<float>((values[i] - zps[i]) * scales[i]));
             }
@@ -4453,18 +4446,18 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         const auto bias = convs.front()->operand_source(2);
         if (runtime) {
             EXPECT_EQ(bias, original);
-            EXPECT_FALSE(imported.quantization_context.IsInitializer(bias));
-            EXPECT_EQ(imported.quantization_context.Find(bias), nullptr);
+            EXPECT_FALSE(imported.tensor_data.IsInitializer(bias));
+            EXPECT_EQ(imported.tensor_data.Find(bias), nullptr);
         } else {
             EXPECT_NE(bias, original);
-            EXPECT_TRUE(imported.quantization_context.IsInitializer(bias));
-            EXPECT_EQ(imported.quantization_context.Read(bias), expected);
+            EXPECT_TRUE(imported.tensor_data.IsInitializer(bias));
+            EXPECT_EQ(imported.tensor_data.Read(bias), expected);
         }
     }
     for (size_t arity : { 2u, 4u }) {
         SCOPED_TRACE("explicit_bias_dq_arity=" + std::to_string(arity));
         auto graph    = BuildQdqInputTransposeHead(QdqInputTransposeCase::kQuantizedBias);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         auto convs    = FindOps(*imported.program, "pd_op.conv2d");
         ASSERT_EQ(convs.size(), 1u);
         auto * conv        = convs.front();
@@ -4484,19 +4477,19 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         conv->operand(2).set_source(malformed->result(0));
         auto * q = conv->result(0).use_begin()->owner();
         ASSERT_EQ(q->name(), "pd_op.quantize_linear");
-        const auto initializers   = imported.initializers;
-        const auto data           = imported.quantization_context.data;
+        const auto initializers   = imported.tensor_data.Initializers();
+        const auto data           = imported.tensor_data.data;
         bool       commit_started = true;
-        ASSERT_FALSE(::pir::TryFuseQdq(q, *imported.program->block(), &imported.outputs, imported.quantization_context,
-                                       &imported.initializers, &commit_started));
+        ASSERT_FALSE(
+            ::pir::TryFuseQdq(q, *imported.program->block(), &imported.outputs, imported.tensor_data, &commit_started));
         EXPECT_FALSE(commit_started);
         EXPECT_EQ(q->operand_source(0), conv->result(0));
         EXPECT_EQ(conv->operand_source(2), malformed->result(0));
-        EXPECT_EQ(imported.initializers, initializers);
-        EXPECT_EQ(imported.quantization_context.data, data);
+        EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
+        EXPECT_EQ(imported.tensor_data.data, data);
     }
     auto graph    = BuildEfficientNetBlockQdqVariant(EfficientNetBlockCase::kRuntimeBias);
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     ASSERT_EQ(imported.inputs.size(), 6u);
     const auto original_inputs = imported.inputs;
     RunPassesFrontendCommon(imported);
@@ -4509,8 +4502,8 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         EXPECT_EQ(conv->attribute("precision").dyn_cast<::pir::StrAttribute>().AsString(), "int8");
     }
     for (size_t i = 1; i < original_inputs.size(); ++i) {
-        EXPECT_FALSE(imported.quantization_context.IsInitializer(original_inputs[i]));
-        EXPECT_EQ(imported.quantization_context.Find(original_inputs[i]), nullptr);
+        EXPECT_FALSE(imported.tensor_data.IsInitializer(original_inputs[i]));
+        EXPECT_EQ(imported.tensor_data.Find(original_inputs[i]), nullptr);
     }
     ::cinn::hlir::framework::TileCompilerOption option;
     option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -4523,7 +4516,7 @@ TEST(TileCompilerFrontendStructureTest, RuntimeBiasesRemainForwardInputsAndConst
         arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
     config.arch                             = arch.value;
     config.input_tensor_count               = imported.inputs.size();
-    config.initializer_tensor_count         = imported.initializers.size();
+    config.initializer_tensor_count         = imported.tensor_data.Initializers().size();
     config.output_tensor_count              = imported.outputs.size();
     const auto                      request = ::cinn::backends::BuildSpineEmitCRequest(lowered, config);
     ::cinn::backends::CodeGenCSpine codegen(option.target);
@@ -4564,7 +4557,7 @@ TEST(TileCompilerFrontendStructureTest, TransposeAndElementwisePreserveBoundaryS
              { ViewCase::kSingleAxisTranspose, ViewCase::kAdjacentAxisTranspose, ViewCase::kCopyOnlyPermute }) {
             SCOPED_TRACE(static_cast<int>(scenario));
             auto       graph    = BuildViewBlock(precision, scenario);
-            auto       imported = SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(*graph));
+            auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildViewBlockInitializerData(*graph));
             const auto name     = graph->Name() + suffix;
             ExpectBoundaries(imported, *graph);
             DumpProgram(*imported.program, name, "imported");
@@ -4573,7 +4566,7 @@ TEST(TileCompilerFrontendStructureTest, TransposeAndElementwisePreserveBoundaryS
             ExpectBoundaries(imported, *graph);
         }
         auto       graph    = BuildElementwiseBlock(precision);
-        auto       imported = SpineGraphImporter::Import(*graph);
+        auto       imported = SpineGraphImporter::ImportForAnalysis(*graph);
         const auto name     = graph->Name() + suffix;
         SCOPED_TRACE(name);
         ExpectBoundaries(imported, *graph);
@@ -4768,7 +4761,7 @@ TEST(TileCompilerFrontendPreparationTest, ConstantDequantizedWeightsStayWithThei
             SCOPED_TRACE(static_cast<int>(storage));
             SCOPED_TRACE(static_cast<int>(real));
             auto graph    = BuildDequantizedWeightConv(storage, real);
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             if (real == ::spacemit::core::dtype::kFloat16) {
                 // Direct PIR clients may request fp16 DQ with f32 encoding.
                 // Exercise normalization independently of the ONNX fixture's
@@ -4837,7 +4830,7 @@ TEST(TileCompilerFrontendPreparationTest, ExplicitActivationRetainsFloatQdqAndPr
         const auto name = "qdq_activation_" + std::to_string(static_cast<int>(variant));
         SCOPED_TRACE(name);
         auto graph    = BuildQdqInputTransposeHead(variant);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         DumpProgram(*imported.program, name, "optimized");
         const bool real_activation =
@@ -4859,9 +4852,10 @@ TEST(TileCompilerFrontendPreparationTest, ExplicitActivationRetainsFloatQdqAndPr
             EXPECT_EQ(conv->result(0).use_begin()->owner()->name(), "pd_op.quantize_linear");
         }
         ExpectBoundaries(imported, *graph);
-        const auto initializer_count = imported.initializers.size();
+        const auto initializer_count = imported.tensor_data.Initializers().size();
         RunPassesFrontendCommon(imported);
-        EXPECT_EQ(imported.initializers.size(), initializer_count) << "rejected fusion must not accumulate constants";
+        EXPECT_EQ(imported.tensor_data.Initializers().size(), initializer_count)
+            << "rejected fusion must not accumulate constants";
 
         // A malformed attribute only exercises conservative fusion rejection.
         // Clip is executable: its exact bounds must reach the float epilogue,
@@ -4917,7 +4911,7 @@ TEST(TileCompilerFrontendPreparationTest, DepthwiseChannelBlocksUseOnePackAndCom
             const auto data     = precision == ModelPrecision::kQdqInt8 ?
                                       BuildQdqModelInitializerData(*graph) :
                                       std::unordered_map<std::string, std::vector<uint8_t>>{};
-            auto       imported = SpineGraphImporter::Import(*graph, data);
+            auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, data);
             RunPassesFrontendCommon(imported);
             ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
             DumpProgram(
@@ -4941,7 +4935,7 @@ TEST(TileCompilerFrontendPreparationTest, DepthwiseChannelBlocksUseOnePackAndCom
 TEST(TileCompilerFrontendPreparationTest, QuantizedAlgorithmsUseOnePreparedColScale) {
     for (auto build : { BuildResNetHead, BuildResNetBlock, BuildMobileNetBlock }) {
         auto graph    = build(ModelPrecision::kQdqInt8);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
         DumpProgram(*imported.program, graph->Name(), "col_scale_stage2");
@@ -5003,25 +4997,25 @@ TEST(TileCompilerFrontendPreparationTest, ImplicitBiasZeroPointStaysInsideTheReg
         ASSERT_EQ(region->OpType(), "CINN");
         const auto * body = static_cast<const ::spacemit::framework::SpineGraph *>(region->GetGraphHandle());
         ASSERT_NE(body, nullptr);
-        auto imported = SpineGraphImporter::Import(*body, payloads);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*body, payloads);
         ASSERT_EQ(imported.inputs.size(), 1U);
-        ASSERT_EQ(imported.initializers.size(), body->GetGraphInitializers().size() + 1);
+        ASSERT_EQ(imported.tensor_data.Initializers().size(), body->GetGraphInitializers().size() + 1);
         const auto   conv = FindOps(*imported.program, "pd_op.conv2d").front();
         const auto * dq   = conv->operand_source(2).defining_op();
         ASSERT_NE(dq, nullptr);
         ASSERT_EQ(dq->num_operands(), 3U);
-        EXPECT_TRUE(imported.quantization_context.IsInitializer(dq->operand_source(2)));
-        const auto scales = imported.quantization_context.Read(dq->operand_source(1));
-        EXPECT_EQ(imported.quantization_context.Read(dq->operand_source(2)), std::vector<double>(scales.size(), 0));
-        const auto          raw = imported.quantization_context.Read(dq->operand_source(0));
+        EXPECT_TRUE(imported.tensor_data.IsInitializer(dq->operand_source(2)));
+        const auto scales = imported.tensor_data.Read(dq->operand_source(1));
+        EXPECT_EQ(imported.tensor_data.Read(dq->operand_source(2)), std::vector<double>(scales.size(), 0));
+        const auto          raw = imported.tensor_data.Read(dq->operand_source(0));
         std::vector<double> expected;
         for (size_t i = 0; i < raw.size(); ++i) {
             expected.push_back(static_cast<float>(raw[i] * scales[scales.size() == 1 ? 0 : i]));
         }
         RunPassesFrontendCommon(imported);
         const auto folded = FindOps(*imported.program, "pd_op.conv2d").front()->operand_source(2);
-        EXPECT_TRUE(imported.quantization_context.IsInitializer(folded));
-        EXPECT_EQ(imported.quantization_context.Read(folded), expected);
+        EXPECT_TRUE(imported.tensor_data.IsInitializer(folded));
+        EXPECT_EQ(imported.tensor_data.Read(folded), expected);
         ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
         DumpProgram(*imported.program, "implicit_bias_zp_" + std::to_string(static_cast<int>(variant)), "stage2");
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.divide").empty());
@@ -5070,12 +5064,12 @@ TEST(TileCompilerHpAdmissionTest, QuantizedScalesGateOrdinaryAndExpandedKernelsT
             SCOPED_TRACE(::testing::Message() << "expanded=" << expanded << " scale=" << scale);
             auto graph    = expanded ? BuildExpandHead(3, 3, { 1, 1, 1, 1 }) :
                                        BuildGroupedConv(ModelPrecision::kQdqInt8, { 8, 4, 4, 5, 1, 2, 7, 7, 1 });
-            auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
             RunPassesFrontendCommon(imported);
             auto convs = FindOps(*imported.program, "pd_op.conv2d");
             ASSERT_EQ(convs.size(), 1U);
             auto * conv    = convs.front();
-            auto & context = imported.quantization_context;
+            auto & context = imported.tensor_data;
             for (int slot : { 3, 5, 7 }) {
                 const auto value = conv->operand_source(slot);
                 const auto count = context.Read(value).size();
@@ -5127,7 +5121,7 @@ TEST(TileCompilerHpAdmissionTest, InvalidNumericalProofIsRejected) {
 
 TEST(TileCompilerHpAdmissionTest, MissingScaleProofCannotSelectHalfPrecision) {
     auto graph    = BuildExpandHead(3, 3, { 1, 1, 1, 1 });
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunPassesFrontendCommon(imported);
     const auto convs = FindOps(*imported.program, "pd_op.conv2d");
     ASSERT_EQ(convs.size(), 1U);
@@ -5138,7 +5132,7 @@ TEST(TileCompilerHpAdmissionTest, MissingScaleProofCannotSelectHalfPrecision) {
     EXPECT_EQ(tile.mb, 16);
     // Current specialization does not support runtime quantization parameters;
     // declining HP must not silently make an unknown encoding executable.
-    imported.quantization_context.data.erase(convs.front()->operand_source(5));
+    imported.tensor_data.data.erase(convs.front()->operand_source(5));
     EXPECT_ANY_THROW(::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {}));
 }
 
@@ -5150,7 +5144,7 @@ TEST(TileCompilerExpandSpecializationTest, SquareKernelsSelectTheExpandedPair) {
     for (const int64_t kernel : { int64_t{ 3 }, int64_t{ 6 }, int64_t{ 7 } }) {
         SCOPED_TRACE(kernel);
         auto graph    = BuildExpandHead(kernel, /*channels=*/3, { 1, 1, 1, 1 });
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
 
         // The algorithm choice is a Stage2 specialization, not a frontend
@@ -5212,7 +5206,7 @@ TEST(TileCompilerExpandSpecializationTest, UnsupportedGeometryKeepsTheGeneralPat
     for (const auto & test_case : cases) {
         SCOPED_TRACE(test_case.name);
         auto graph    = BuildExpandHead(test_case.kernel, test_case.channels, test_case.pads);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.permute_expand_single_axis").empty());
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d_expand_im2col_mmt4d").empty());
@@ -5226,7 +5220,7 @@ TEST(TileCompilerFrontendPreparationTest, ColScaleHoistsOnlyWhenEveryInputIsCons
             // Derive scale operands from a shared model fixture, then isolate
             // the internal preparation op to exercise each input's ownership.
             auto graph    = BuildResNetHead(ModelPrecision::kQdqInt8);
-            auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
             RunPassesFrontendCommon(imported);
             const auto convs = FindOps(*imported.program, "pd_op.conv2d");
             ASSERT_FALSE(convs.empty());
@@ -5252,15 +5246,16 @@ TEST(TileCompilerFrontendPreparationTest, ColScaleHoistsOnlyWhenEveryInputIsCons
                 (*it)->Erase();
             }
             imported.inputs.clear();
-            imported.initializers.clear();
+            imported.tensor_data = {};
             for (const auto scale : scales) {
                 if (runtime_slot >= 0 && scale == scales[runtime_slot]) {
                     if (imported.inputs.empty()) {
                         imported.inputs.push_back(scale);
                     }
-                } else if (std::find(imported.initializers.begin(), imported.initializers.end(), scale) ==
-                           imported.initializers.end()) {
-                    imported.initializers.push_back(scale);
+                } else if (std::find(imported.tensor_data.Initializers().begin(),
+                                     imported.tensor_data.Initializers().end(),
+                                     scale) == imported.tensor_data.Initializers().end()) {
+                    imported.tensor_data.DeclareInitializer(scale);
                 }
             }
             ::cinn::hlir::framework::TileCompilerOption option;
@@ -5303,7 +5298,7 @@ TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCod
         // MaxPoolWindowBlockingMatchesExportedKernels
         for (const auto dtype : { ::spacemit::core::dtype::kFloat16, ::spacemit::core::dtype::kFloat32 }) {
             auto graph    = BuildYoloV8SppfPool(dtype);
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
             const auto pools = FindOps(*imported.program, "pd_op.pool2d_max");
             ASSERT_EQ(pools.size(), 1U);
@@ -5314,7 +5309,7 @@ TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCod
     {
         // BiasFreeDetectionProjectionReachesSpecialization
         auto graph    = BuildYoloV8DetectionSplit(true);
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d").empty());
         const auto convs = FindOps(*imported.program, "pd_op.conv2d_im2col_mmt4d");
@@ -5353,7 +5348,7 @@ TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCod
     {
         // DetectionHeadMiddleAxisSoftmaxLowers
         auto                                        graph    = BuildYoloV8DetectionSplit(true);
-        auto                                        imported = SpineGraphImporter::Import(*graph);
+        auto                                        imported = SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
         auto       lowered   = ::cinn::hlir::framework::TileCompilerLowerWithMetadata(imported, option);
@@ -5376,7 +5371,7 @@ TEST(TileCompilerFrontendDetectionTest, DetectionHeadReachesSpecializationAndCod
     {
         // DetectionStrideConstantsFollowDataAxisRoles
         auto                                        graph    = BuildYoloV8Decode();
-        auto                                        imported = SpineGraphImporter::Import(*graph);
+        auto                                        imported = SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
         EXPECT_NO_THROW(::cinn::hlir::framework::TileCompilerLowerWithMetadata(imported, option));
@@ -5416,9 +5411,8 @@ std::string StringAttribute(::pir::Operation * op, const char * key) {
 void OptimizeWithLayoutPass(SpineGraphImportResult & imported) {
     ::pir::PassManager pm(imported.program->module_op().ir_context());
     const auto         bind = [&](std::unique_ptr<::pir::Pass> pass) {
-        pass->SetNotOwned<std::vector<::pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
-        pass->SetNotOwned<::pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<::pir::Value>>(pir::kQuantizationInitializersAttr, &imported.initializers);
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         return pass;
     };
     pm.AddPass(bind(pir::CreateYoloDecodeFusionPass()));
@@ -5426,8 +5420,7 @@ void OptimizeWithLayoutPass(SpineGraphImportResult & imported) {
     pm.Run(imported.program.get());
     // Then the rest of the pipeline, unchanged: its QDQ passes fold the
     // requantization round trips the rewrite deliberately left in place.
-    RunPassesFrontendStructure(imported.program.get(), imported.outputs, &imported.quantization_context,
-                               &imported.initializers);
+    RunPassesFrontendStructure(imported.program.get(), { imported.outputs, &imported.tensor_data, &imported.inputs });
 }
 
 // The branch reshapes the fixture's DFL body does not own. The fixture's
@@ -5470,7 +5463,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, RestoreTransposeBecomesPositionMa
                 payloads[name] = { 0 };
             }
         }
-        auto imported = SpineGraphImporter::Import(*graph, payloads);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, payloads);
         // The production frontend runs the structure passes on the imported
         // graph directly; the symbolic-shape round of `Optimize` would tag every
         // op and is not part of this path.
@@ -5530,7 +5523,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, RestoreTransposeBecomesPositionMa
 // The rewrite does not need a concat: a single branch is the raw itself.
 TEST(TileCompilerFrontendYoloDecodeLayoutTest, SingleBranchWithoutConcatIsRewritten) {
     auto graph    = BuildYoloDecodeTransposeBlock(ModelPrecision::kF32, 1);
-    auto imported = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
     OptimizeWithLayoutPass(imported);
 
     EXPECT_TRUE(FindOps(*imported.program, "pd_op.transpose").empty());
@@ -5568,15 +5561,15 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, DISABLED_DequantizationsWritePosi
         std::memcpy(bytes.data(), &scale, sizeof(float));
         payloads["zp" + suffix] = { 0 };
     }
-    auto imported = SpineGraphImporter::Import(*graph, payloads);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, payloads);
     OptimizeWithLayoutPass(imported);
     framework::TileCompilerOption option;
     framework::RunPassesTargetSpecialization(imported, option);
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                 imported.outputs, roles);
+    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                 imported.tensor_data.Initializers(), imported.outputs, roles);
 
     const ::pir::Operation *decoder = nullptr, *concat = nullptr;
     for (const auto & group : plan.groups()) {
@@ -5628,7 +5621,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, UnprovedChainsKeepTheRestoreLayou
     {
         // A permutation that is not the channel-last to channel-first restore.
         auto   graph     = BuildYoloDecodeTransposeBlock(ModelPrecision::kF32, 1);
-        auto   imported  = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+        auto   imported  = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
         auto * transpose = FindOps(*imported.program, "pd_op.transpose").front();
         transpose->set_attribute("perm", PermAttribute(imported.program->module_op().ir_context(), { 0, 2, 3, 1 }));
         OptimizeWithLayoutPass(imported);
@@ -5638,7 +5631,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, UnprovedChainsKeepTheRestoreLayou
     {
         // A second reader keeps the transposed tensor alive.
         auto   graph     = BuildYoloDecodeTransposeBlock(ModelPrecision::kF32, 1);
-        auto   imported  = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+        auto   imported  = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
         auto * context   = imported.program->module_op().ir_context();
         auto * transpose = FindOps(*imported.program, "pd_op.transpose").front();
         auto   relu      = context->GetRegisteredOpInfo("pd_op.relu");
@@ -5657,7 +5650,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, UnprovedChainsKeepTheRestoreLayou
         // The flattened branch is a graph output, so its shape and layout are
         // part of the program's interface.
         auto graph    = BuildYoloDecodeTransposeBlock(ModelPrecision::kF32, 1);
-        auto imported = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
         imported.outputs.push_back(BranchReshapes(*imported.program).front()->result(0));
         OptimizeWithLayoutPass(imported);
         EXPECT_EQ(FindOps(*imported.program, "pd_op.transpose").size(), 1U);
@@ -5667,7 +5660,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, UnprovedChainsKeepTheRestoreLayou
         // A per-axis encoding's quantized axis would move with the layout, so
         // the branch is not rewritten at all.
         auto graph    = BuildYoloDecodeTransposeBlock(ModelPrecision::kQdqInt8, 3, /*per_axis_scale=*/true);
-        auto imported = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
         OptimizeWithLayoutPass(imported);
         EXPECT_EQ(FindOps(*imported.program, "pd_op.transpose").size(), 3U);
         EXPECT_EQ(layout_of(imported), "NCW");
@@ -5676,7 +5669,7 @@ TEST(TileCompilerFrontendYoloDecodeLayoutTest, UnprovedChainsKeepTheRestoreLayou
         // Running the pass over its own output changes nothing: the rewritten
         // decoder already declares the layout the pass would produce.
         auto graph    = BuildYoloDecodeTransposeBlock(ModelPrecision::kF32, 3);
-        auto imported = SpineGraphImporter::Import(*graph, BuildYoloDecodeShapeData());
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildYoloDecodeShapeData());
         OptimizeWithLayoutPass(imported);
         const auto first = FindOps(*imported.program, "pd_op.reshape").size();
         OptimizeWithLayoutPass(imported);
@@ -5719,7 +5712,7 @@ TEST(TileCompilerFrontendConvTransposeTest, ConstantDequantizedWeightsPrepareOnc
             const auto nodes = FindSpineOps(*graph, "ConvTranspose");
             ASSERT_EQ(nodes.size(), 1U);
             ASSERT_TRUE(backend.Support(*nodes.front()));
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
             const auto inits = FindOps(*imported.program, "pd_op.module_init");
             ASSERT_EQ(inits.size(), 1U);
@@ -5759,7 +5752,7 @@ TEST(TileCompilerFrontendConvTransposeTest, NativeSymmetricWeightsKeepIntegerPac
             graph->GetSpineTensor("w_zp")->SetDim({ 1 });
             graph->GetSpineTensor("w_dq")->GetProducer().GetNode()->Attributes().erase("axis");
         }
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         const auto generic = FindOps(*imported.program, "pd_op.conv2d_transpose");
         ASSERT_EQ(generic.size(), 1U);
@@ -5816,7 +5809,7 @@ TEST(TileCompilerFrontendConvTransposeTest, SmallI32WeightCodesKeepFloatingQdqPr
         bytes.resize(values.size() * sizeof(int32_t));
         std::memcpy(bytes.data(), values.data(), bytes.size());
     }
-    auto imported = SpineGraphImporter::Import(*graph, constants);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, constants);
     ASSERT_NO_THROW(RunPassesFrontendCommon(imported));
     const auto generic = FindOps(*imported.program, "pd_op.conv2d_transpose");
     ASSERT_EQ(generic.size(), 1U);
@@ -5852,7 +5845,7 @@ TEST(TileCompilerFrontendConvTransposeTest, NativeAccumulationBoundUsesOverlapPh
         auto constants                         = BuildQdqModelInitializerData(*graph);
         constants["w_q"].assign(20000 * 4, uint8_t(127));
         constants["x_zp"] = { uint8_t(128) };
-        auto imported     = SpineGraphImporter::Import(*graph, constants);
+        auto imported     = SpineGraphImporter::ImportForAnalysis(*graph, constants);
         RunPassesFrontendCommon(imported);
         const auto conv = FindOps(*imported.program, "pd_op.conv2d_transpose");
         ASSERT_EQ(conv.size(), 1U);
@@ -5876,17 +5869,17 @@ TEST(TileCompilerFrontendConvTransposeTest, RuntimeDequantizationOperandsCannotB
         const auto nodes      = FindSpineOps(*graph, "ConvTranspose");
         ASSERT_EQ(nodes.size(), 1U);
         EXPECT_FALSE(backend.Support(*nodes.front()));
-        EXPECT_THROW(SpineGraphImporter::Import(*graph), std::invalid_argument);
+        EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
         // Partition boundaries may carry IsConstant even for runtime inputs.
         // Import must use actual initializer membership, never that flag.
         boundary->SetConstant();
-        EXPECT_THROW(SpineGraphImporter::Import(*graph), std::invalid_argument);
+        EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
     }
     ConvTransposeSpec spec;
     spec.runtime_weight = true;
     auto direct         = BuildConvTranspose(ModelPrecision::kF32, spec);
     direct->GetSpineTensor("w")->SetConstant();
-    EXPECT_THROW(SpineGraphImporter::Import(*direct), std::invalid_argument);
+    EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*direct), std::invalid_argument);
 }
 
 TEST(TileCompilerFrontendConvTransposeTest, WeightDequantizationMustPreserveShapeAndEncodingAxis) {
@@ -5902,7 +5895,7 @@ TEST(TileCompilerFrontendConvTransposeTest, WeightDequantizationMustPreserveShap
             dq->Attributes()["axis"].set_i(0);  // OIHW's axis is invalid for these IOHW parameters.
         }
         EXPECT_FALSE(backend.Support(*FindSpineOps(*graph, "ConvTranspose").front()));
-        EXPECT_THROW(SpineGraphImporter::Import(*graph), std::invalid_argument);
+        EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
     }
 }
 
@@ -5914,7 +5907,7 @@ TEST(TileCompilerFrontendConvTransposeTest, InferencePreservesGroupedAsymmetricD
     spec.pads           = { 0, 1, 0, 2 };
     spec.output_padding = { 0, 1 };
     auto graph          = BuildConvTranspose(ModelPrecision::kF16, spec);
-    auto imported       = SpineGraphImporter::Import(*graph);
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph);
     auto ops            = FindOps(*imported.program, "pd_op.conv2d_transpose");
     ASSERT_EQ(ops.size(), 1U);
     EXPECT_EQ(ops[0]->num_operands(), 9U);
@@ -5936,7 +5929,7 @@ TEST(TileCompilerFrontendConvTransposeTest, OutputDomainOverridesPadsAndPreserve
         spec.auto_pad     = mode;
         auto graph        = BuildConvTranspose(ModelPrecision::kF32, spec);
         ASSERT_TRUE(backend.Support(*graph->GetSpineNodes().front()));
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         ASSERT_NO_THROW(RunPassesFrontendCommon(imported));
         auto ops = FindOps(*imported.program, "pd_op.conv2d_transpose");
         ASSERT_EQ(ops.size(), 1U);
@@ -5989,7 +5982,7 @@ TEST(TileCompilerFrontendConvTransposeTest, ExtendedOutputShapeDoesNotIntroduceN
     spec.output_shape = { 11, 18 };
     spec.pads         = { 1, 2, 1, 2 };
     auto graph        = BuildConvTranspose(ModelPrecision::kF32, spec);
-    auto imported     = SpineGraphImporter::Import(*graph);
+    auto imported     = SpineGraphImporter::ImportForAnalysis(*graph);
     auto ops          = FindOps(*imported.program, "pd_op.conv2d_transpose");
     ASSERT_EQ(ops.size(), 1U);
     for (auto value : ops[0]->attribute<::pir::ArrayAttribute>("paddings").AsVector()) {
@@ -6006,14 +5999,14 @@ TEST(TileCompilerFrontendConvTransposeTest, OrtLayoutTransformDomainEstablishesN
     EXPECT_FALSE(backend.Support(*node));
     node->OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
     ASSERT_TRUE(backend.Support(*node));
-    EXPECT_NO_THROW(SpineGraphImporter::Import(*graph));
+    EXPECT_NO_THROW(SpineGraphImporter::ImportForAnalysis(*graph));
 }
 
 TEST(TileCompilerFrontendConvTransposeTest, GenericBuilderKeepsBiasAndStaticOutputSize) {
     ConvTransposeSpec spec;
     spec.output_shape       = { 5, 9 };
     auto           graph    = BuildConvTranspose(ModelPrecision::kF32, spec);
-    auto           imported = SpineGraphImporter::Import(*graph);
+    auto           imported = SpineGraphImporter::ImportForAnalysis(*graph);
     auto *         source   = FindOps(*imported.program, "pd_op.conv2d_transpose").front();
     ::pir::Builder builder(imported.program->module_op().ir_context(), imported.program->block());
     auto           rebuilt = builder.Build<::paddle::dialect::Conv2dTransposeOp>(
@@ -6030,7 +6023,7 @@ TEST(TileCompilerFrontendDepthToSpaceTest, DomainAndDefaultModeRemainExplicit) {
     for (const bool nhwc : { false, true }) {
         auto graph = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "", nhwc);
         ASSERT_TRUE(backend.Support(*graph->GetSpineNodes().front()));
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         auto ops      = FindOps(*imported.program, "pd_op.depth_to_space");
         ASSERT_EQ(ops.size(), 1U);
         EXPECT_EQ(ops.front()->attribute<::pir::StrAttribute>("data_format").AsString(), nhwc ? "NHWC" : "NCHW");
@@ -6080,7 +6073,7 @@ TEST(TileCompilerFrontendDepthToSpaceTest, RejectsInvalidAttributesBeforeLowerin
             node->Input(0).SetDim({ 2, std::numeric_limits<int64_t>::max(), 5, 12 });
         }
         EXPECT_FALSE(backend.Support(*node)) << scenario;
-        EXPECT_THROW(SpineGraphImporter::Import(*graph), std::invalid_argument) << scenario;
+        EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument) << scenario;
     }
 }
 
@@ -6090,7 +6083,7 @@ TEST(TileCompilerFrontendResizeTest, LayoutRolesOverrideAmbiguousReshapeDefaults
     std::unordered_map<std::string, std::vector<uint8_t>> data;
     data["scales"].resize(scales.size() * sizeof(float));
     std::memcpy(data["scales"].data(), scales.data(), data["scales"].size());
-    auto       imported = SpineGraphImporter::Import(*graph, data);
+    auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, data);
     // The graph-input NHWC default cannot identify the NCHW layout adapter.
     // Resize's explicit layout, like Conv/Pool, must establish result roles.
     const auto roles    = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
@@ -6111,7 +6104,7 @@ TEST(TileCompilerFrontendResizeTest, StaticScalesAreValidatedBeforeRemovingTheOp
         data["scales"].resize(scales.size() * sizeof(float));
         std::memcpy(data["scales"].data(), scales.data(), data["scales"].size());
     };
-    EXPECT_THROW(SpineGraphImporter::Import(*graph), std::invalid_argument);
+    EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
     for (const auto & scales : std::vector<std::vector<float>>{
              { 1, 2.5f, 3, 1 },
              { 1, 3, 3, 1 },
@@ -6119,10 +6112,10 @@ TEST(TileCompilerFrontendResizeTest, StaticScalesAreValidatedBeforeRemovingTheOp
              { 1, 2 }
     }) {
         set_scales(scales);
-        EXPECT_THROW(SpineGraphImporter::Import(*graph, data), std::invalid_argument);
+        EXPECT_THROW(SpineGraphImporter::ImportForAnalysis(*graph, data), std::invalid_argument);
     }
     set_scales({ 1, 2, 3, 1 });
-    auto       imported = SpineGraphImporter::Import(*graph, data);
+    auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, data);
     const auto ops      = FindOps(*imported.program, "pd_op.resize2d");
     ASSERT_EQ(ops.size(), 1U);
     EXPECT_EQ(ops.front()->num_operands(), 1U);
@@ -6165,7 +6158,7 @@ TEST(TileCompilerFrontendResizeTest, QdqPayloadTransportsThroughNearestResizeOnl
         const std::vector<float> scales{ 1.f, float(spec.h_scale), float(spec.w_scale), 1.f };
         data["scales"].resize(scales.size() * sizeof(float));
         std::memcpy(data["scales"].data(), scales.data(), data["scales"].size());
-        auto       imported   = SpineGraphImporter::Import(*graph, data);
+        auto       imported   = SpineGraphImporter::ImportForAnalysis(*graph, data);
         const auto boundaries = FindOps(*imported.program, "pd_op.quantize_linear").size();
         RunCompositePass(imported, ::pir::CreateQdqPropagatePass());
         const auto resizes = FindOps(*imported.program, "pd_op.resize2d");
@@ -6201,7 +6194,7 @@ TEST(TileCompilerFrontendResizeTest, QdqPayloadTransportsThroughNearestResizeOnl
 
 TEST(TileCompilerFrontendPreparationTest, RuntimeDequantizationDoesNotBecomeAnInitConstant) {
     auto graph    = BuildDequantizedWeightConv(::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kFloat32, true);
-    auto imported = SpineGraphImporter::Import(*graph);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
     DumpProgram(*imported.program, "runtime_i8_dq", "stage2");
     const auto dequantizes = FindOps(*imported.program, "pd_op.dequantize_linear");
@@ -6220,7 +6213,7 @@ TEST(TileCompilerFrontendPreparationTest, I32DequantizationRequiresConstantDataA
         const auto dqs = FindSpineOps(*graph, "DequantizeLinear");
         ASSERT_EQ(dqs.size(), 1u);
         EXPECT_FALSE(backend.Support(*dqs.front()));
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         if (runtime) {
             // Shared optimization preserves valid runtime DQ; only TileCompiler
             // consumption restricts the public i32 kernel to initialization.
@@ -6246,13 +6239,13 @@ TEST(TileCompilerFrontendPreparationTest, PreparedOutputsHaveDistinctRuntimeCopi
                               ::spacemit::core::DTypeName(dtype);
             SCOPED_TRACE(name);
             auto graph    = BuildPreparedOutputCase(variant, dtype, { 2, 3, 5, 17 });
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             RunPassesFrontendCommon(imported);
             if (variant == PreparedOutputCase::kDuplicateAlias) {
                 ASSERT_EQ(imported.outputs.size(), 2u);
                 ASSERT_EQ(imported.outputs[0], imported.outputs[1]) << "identity views must expose a real output alias";
             } else if (variant == PreparedOutputCase::kDirectInitializer) {
-                ASSERT_EQ(imported.outputs.front(), imported.initializers.front());
+                ASSERT_EQ(imported.outputs.front(), imported.tensor_data.Initializers().front());
             }
             for (int round = 0; round < 2; ++round) {
                 // The second pass sees an existing init plus new constant-fed
@@ -6283,19 +6276,20 @@ TEST(TileCompilerFrontendPreparationTest, PreparedOutputsHaveDistinctRuntimeCopi
     // external initializer does not transfer ownership to persistent storage.
     auto graph =
         BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer, ::spacemit::core::dtype::kFloat16, { 17 });
-    auto imported = SpineGraphImporter::Import(*graph);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
     RunPassesFrontendCommon(imported);
     ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, {});
     const auto inits = FindOps(*imported.program, "pd_op.module_init");
     ASSERT_EQ(inits.size(), 1u);
     auto * init = inits.front();
     init->dyn_cast<::paddle::dialect::ModuleInitOp>().body()->back().operand(0).set_source(
-        imported.initializers.front());
+        imported.tensor_data.Initializers().front());
     const auto         outputs_before = imported.outputs;
     std::ostringstream before;
     imported.program->Print(before);
-    auto hoist = ::cinn::dialect::ir::CreatePrepackHoistPass(imported.initializers);
-    hoist->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+    auto                   hoist = ::cinn::dialect::ir::CreatePrepackHoistPass(imported.tensor_data.Initializers());
+    ::pir::PirGraphContext hoist_graph{ imported.outputs };
+    hoist_graph.Attach(*hoist);
     ::pir::PassManager pm(imported.program->module_op().ir_context());
     pm.AddPass(std::move(hoist));
     try {
@@ -6315,7 +6309,7 @@ TEST(TileCompilerFrontendPreparationTest, PreparedOutputsHaveDistinctRuntimeCopi
 TEST(TileCompilerFrontendPreparationTest, MetadataNeverEntersExecutionPlans) {
     namespace framework = ::cinn::hlir::framework;
     auto graph          = BuildFrontendCanonicalLinear(ModelPrecision::kF16);
-    auto imported       = SpineGraphImporter::Import(*graph);
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph);
     RunPassesFrontendCommon(imported);
     framework::TileCompilerOption option;
     framework::RunPassesTargetSpecialization(imported, option);
@@ -6345,8 +6339,8 @@ TEST(TileCompilerFrontendPreparationTest, MetadataNeverEntersExecutionPlans) {
     builder.set_insertion_point(init_body, init_body->begin());
     const auto fill =
         ::paddle::dialect::BuildAssignValue(builder, phi::Scalar(3.0f), { 1 }, ::pir::Float32Type::get(ctx));
-    const auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                       imported.outputs, roles);
+    const auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                       imported.tensor_data.Initializers(), imported.outputs, roles);
     for (auto value : metadata) {
         EXPECT_FALSE(plan.Contains(value));
     }
@@ -6369,7 +6363,7 @@ TEST(TileCompilerFrontendPreparationTest, MetadataNeverEntersExecutionPlans) {
 TEST(TileCompilerFrontendPreparationTest, ConcatPreparationIsOneAtomicProducer) {
     namespace ir  = ::cinn::ir;
     auto graph    = BuildFrontendCanonicalLinear(ModelPrecision::kF16);
-    auto imported = SpineGraphImporter::Import(*graph);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
     RunPassesFrontendCommon(imported);
     for (auto & op : *imported.program->block()) {
         if (op.name() == "pd_op.concat") {
@@ -6407,7 +6401,7 @@ TEST(TileCompilerFrontendPreparationTest, ConcatPreparationIsOneAtomicProducer) 
     EXPECT_EQ(concat_count, 1U);
     ::cinn::backends::SpineEmitCHostConfig config;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.initializers.size();
+    config.initializer_tensor_count = imported.tensor_data.Initializers().size();
     config.output_tensor_count      = imported.outputs.size();
     const auto request              = ::cinn::backends::BuildSpineEmitCRequest(lowered, config);
     const auto render               = [&] {
@@ -6501,7 +6495,7 @@ TEST(TileCompilerFrontendPreparationTest, InitCallsMayPassButCannotLoadTheirOutp
         auto graph    = per_axis ? BuildPreparedDequantize(::spacemit::core::dtype::kFloat16, -1) :
                                    BuildPreparedOutputCase(PreparedOutputCase::kDirectInitializer,
                                                            ::spacemit::core::dtype::kFloat32, { 17 });
-        auto imported = SpineGraphImporter::Import(*graph);
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -6514,7 +6508,7 @@ TEST(TileCompilerFrontendPreparationTest, InitCallsMayPassButCannotLoadTheirOutp
             arch, static_cast<SpineCoreArchID>(spert::backend_info(option.target.backend_handle()).core_arch_id));
         config.arch                     = arch.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.initializers.size();
+        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
         config.output_tensor_count      = imported.outputs.size();
 
         std::vector<ir::Expr>                          calls;
@@ -6674,12 +6668,12 @@ TEST(TileCompilerFrontendPreparationTest, ConstantArenaPreservesLivePacksAndReus
     namespace framework = ::cinn::hlir::framework;
     for (bool dequantized : { false, true }) {
         SCOPED_TRACE(dequantized);
-        auto graph = dequantized ?
-                         BuildDequantizedWeightConv(::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kFloat16) :
-                         BuildResNetHead(ModelPrecision::kQdqInt8);
-        auto imported =
-            SpineGraphImporter::Import(*graph, dequantized ? std::unordered_map<std::string, std::vector<uint8_t>>{} :
-                                                             BuildQdqModelInitializerData(*graph));
+        auto graph    = dequantized ?
+                            BuildDequantizedWeightConv(::spacemit::core::dtype::kInt8, ::spacemit::core::dtype::kFloat16) :
+                            BuildResNetHead(ModelPrecision::kQdqInt8);
+        auto imported = SpineGraphImporter::ImportForAnalysis(
+            *graph, dequantized ? std::unordered_map<std::string, std::vector<uint8_t>>{} :
+                                  BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -6711,7 +6705,7 @@ TEST(TileCompilerFrontendPreparationTest, ConstantArenaPreservesLivePacksAndReus
         }
         ::cinn::backends::SpineEmitCHostConfig config;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.initializers.size();
+        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
         config.output_tensor_count      = imported.outputs.size();
         const auto request              = ::cinn::backends::BuildSpineEmitCRequest(lowered, config);
         ASSERT_EQ(request.constant_allocation_blocks.size(), 1u);
@@ -6750,7 +6744,7 @@ TEST(TileCompilerFrontendCodegenTest, ForwardArgumentsResolveSlotsAtUseSites) {
     for (bool instrument : { false, true }) {
         SCOPED_TRACE(instrument ? "instrumented" : "ordinary");
         auto graph    = BuildResNetHead(ModelPrecision::kQdqInt8);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -6767,7 +6761,7 @@ TEST(TileCompilerFrontendCodegenTest, ForwardArgumentsResolveSlotsAtUseSites) {
             arch, static_cast<SpineCoreArchID>(spert::backend_info(option.target.backend_handle()).core_arch_id));
         config.arch                             = arch.value;
         config.input_tensor_count               = imported.inputs.size();
-        config.initializer_tensor_count         = imported.initializers.size();
+        config.initializer_tensor_count         = imported.tensor_data.Initializers().size();
         config.output_tensor_count              = imported.outputs.size();
         config.enable_group_dump                = instrument;
         config.enable_group_profiling           = instrument;
@@ -6892,7 +6886,7 @@ TEST(TileCompilerFrontendViewTest, SlicePlansAliasesAndFixedOutputCopies) {
     for (const auto & [scenario, alias] : kCases) {
         SCOPED_TRACE(static_cast<int>(scenario));
         auto graph    = BuildViewBlock(ModelPrecision::kF32, scenario);
-        auto imported = SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildViewBlockInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         framework::TileCompilerOption         option;
         auto                                  lowered = framework::TileCompilerLowerWithMetadata(imported, option);
@@ -6929,7 +6923,7 @@ TEST(TileCompilerFrontendViewTest, ConcatForwardsOnlyPrivateSliceMaterialization
         SCOPED_TRACE(shared);
         auto graph =
             BuildViewBlock(ModelPrecision::kF16, shared ? ViewCase::kSliceConcatShared : ViewCase::kSliceConcat);
-        auto imported = SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildViewBlockInitializerData(*graph));
         // Keep Concat at a DDR boundary so this case tests copy forwarding,
         // independently of the group-local TCM Concat optimization.
         imported.outputs.push_back(FindOps(*imported.program, "pd_op.concat").at(0)->result(0));
@@ -6939,8 +6933,8 @@ TEST(TileCompilerFrontendViewTest, ConcatForwardsOnlyPrivateSliceMaterialization
         auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
         ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target,
                                              option.num_threads, roles);
-        const auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                           imported.outputs, roles);
+        const auto plan = framework::RunSpineBufferization(
+            *imported.program, imported.inputs, imported.tensor_data.Initializers(), imported.outputs, roles);
         const ::pir::Operation * slice        = nullptr;
         const ::pir::Operation * concat       = nullptr;
         size_t                   concat_epoch = 0;
@@ -6987,7 +6981,7 @@ TEST(TileCompilerFrontendCodegenTest, CompleteSpatialResidualCanShareOneGroup) {
     }) {
         for (bool escaping : { false, true }) {
             auto graph    = BuildConvSwishResidual(ModelPrecision::kF16, shape.first, shape.second, escaping);
-            auto imported = SpineGraphImporter::Import(*graph);
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
             RunPassesFrontendCommon(imported);
             ::cinn::hlir::framework::TileCompilerOption option;
             option.num_threads = 4;
@@ -7028,7 +7022,7 @@ TEST(PointwiseExecutionPlanTest, RepeatedDispatchStagesTailChunksWithLiveProduce
     namespace framework = ::cinn::hlir::framework;
     namespace ir        = ::cinn::ir;
     auto graph          = BuildQdqResidualSections(32769, 24, true);
-    auto imported       = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunPassesFrontendCommon(imported);
     framework::TileCompilerOption option;
     option.num_threads     = 1;
@@ -7037,8 +7031,8 @@ TEST(PointwiseExecutionPlanTest, RepeatedDispatchStagesTailChunksWithLiveProduce
     framework::RunPassesTargetSpecialization(imported, option);
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, 1, roles);
-    auto buffers = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                    imported.outputs, roles);
+    auto                                buffers = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                                                   imported.tensor_data.Initializers(), imported.outputs, roles);
     framework::SpineValueNames          names(buffers, *imported.program);
     framework::SpineGroupLoweringDriver driver(option.target, 1);
     driver.SetAxisRoleMap(roles);
@@ -7083,7 +7077,7 @@ TEST(PointwiseExecutionPlanTest, HoldoutSectionsStageButWideRowsAndBroadcastKeep
         SCOPED_TRACE(scenario);
         auto graph =
             scenario == 2 ? BuildQdqBinaryBlock("Add", true) : BuildQdqResidualSections(257, scenario == 0 ? 24 : 256);
-        auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.num_threads = 8;
@@ -7105,7 +7099,7 @@ TEST(PointwiseExecutionPlanTest, HoldoutSectionsStageButWideRowsAndBroadcastKeep
 
 TEST(PointwiseExecutionPlanTest, ResidualSectionUsesContiguousAddWithoutChangingExternalViews) {
     auto graph    = BuildYoloV8Block(ModelPrecision::kQdqInt8);
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunPassesFrontendCommon(imported);
     ::cinn::hlir::framework::TileCompilerOption option;
     option.num_threads = 8;
@@ -7148,15 +7142,16 @@ TEST(TileCompilerFrontendViewTest, OrdinaryConcatPreservesSoftmaxSuffixStorage) 
     namespace framework = ::cinn::hlir::framework;
     const auto scenario = SectionViewCase::kSoftmaxPrefixReader;
     auto       graph    = BuildViewBlock(ModelPrecision::kF16, scenario);
-    auto imported = SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(ModelPrecision::kF16, scenario));
+    auto       imported =
+        SpineGraphImporter::ImportForAnalysis(*graph, BuildViewBlockInitializerData(ModelPrecision::kF16, scenario));
     RunPassesFrontendCommon(imported);
     framework::TileCompilerOption option;
     framework::RunPassesTargetSpecialization(imported, option);
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                 imported.outputs, roles);
+    auto                     plan   = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                                       imported.tensor_data.Initializers(), imported.outputs, roles);
     const ::pir::Operation * concat = nullptr;
     for (const auto & group : plan.groups()) {
         for (const auto * op : group.compute_ops) {
@@ -7178,7 +7173,7 @@ TEST(TileCompilerFrontendViewTest, OrdinaryConcatPreservesSoftmaxSuffixStorage) 
 
 TEST(TileCompilerFrontendViewTest, SectionInputPolicyPreservesOnlyRequiredSuffixes) {
     auto graph    = BuildSoftmaxSingleOp(ModelPrecision::kF32, { 2, 3, 4 }, -1);
-    auto imported = SpineGraphImporter::Import(*graph);
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph);
     auto ops      = FindOps(*imported.program, "pd_op.softmax");
     ASSERT_EQ(ops.size(), 1U);
     auto *     op      = ops.front();
@@ -7216,17 +7211,17 @@ TEST(TileCompilerFrontendViewTest, CompleteSectionFamiliesPreserveSharedReadersA
                               scenario == SectionViewCase::kRows || scenario == SectionViewCase::kTanhReader ||
                               scenario == SectionViewCase::kSoftmaxReader ||
                               scenario == SectionViewCase::kSoftmaxSingletonReader;
-        auto graph = BuildViewBlock(ModelPrecision::kF16, scenario);
-        auto imported =
-            SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(ModelPrecision::kF16, scenario));
+        auto graph    = BuildViewBlock(ModelPrecision::kF16, scenario);
+        auto imported = SpineGraphImporter::ImportForAnalysis(
+            *graph, BuildViewBlockInitializerData(ModelPrecision::kF16, scenario));
         RunPassesFrontendCommon(imported);
         framework::TileCompilerOption option;
         framework::RunPassesTargetSpecialization(imported, option);
         auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
         ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target,
                                              option.num_threads, roles);
-        auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                     imported.outputs, roles);
+        auto                     plan   = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                                           imported.tensor_data.Initializers(), imported.outputs, roles);
         const ::pir::Operation * concat = nullptr;
         for (const auto & group : plan.groups()) {
             for (const auto * op : group.compute_ops) {
@@ -7320,8 +7315,8 @@ TEST(TileCompilerFrontendViewTest, CompleteSectionFamiliesPreserveSharedReadersA
             EXPECT_TRUE(found);
         }
         std::ostringstream repeat;
-        framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers, imported.outputs,
-                                         roles)
+        framework::RunSpineBufferization(*imported.program, imported.inputs, imported.tensor_data.Initializers(),
+                                         imported.outputs, roles)
             .Dump(repeat);
         EXPECT_EQ(dump.str(), repeat.str());
     }
@@ -7330,7 +7325,7 @@ TEST(TileCompilerFrontendViewTest, CompleteSectionFamiliesPreserveSharedReadersA
 TEST(TileCompilerFrontendViewTest, CompetingSectionTargetsRetainOneStableRoot) {
     namespace framework = ::cinn::hlir::framework;
     auto graph          = BuildViewBlock(ModelPrecision::kF16, SectionViewCase::kCompeting);
-    auto imported       = SpineGraphImporter::Import(
+    auto imported       = SpineGraphImporter::ImportForAnalysis(
         *graph, BuildViewBlockInitializerData(ModelPrecision::kF16, SectionViewCase::kCompeting));
     RunPassesFrontendCommon(imported);
     framework::TileCompilerOption option;
@@ -7338,8 +7333,8 @@ TEST(TileCompilerFrontendViewTest, CompetingSectionTargetsRetainOneStableRoot) {
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    auto   plan   = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                     imported.outputs, roles);
+    auto   plan   = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                     imported.tensor_data.Initializers(), imported.outputs, roles);
     size_t direct = 0, copied = 0;
     for (const auto & group : plan.groups()) {
         for (const auto * op : group.compute_ops) {
@@ -7355,7 +7350,8 @@ TEST(TileCompilerFrontendViewTest, CompetingSectionTargetsRetainOneStableRoot) {
     }
     std::ostringstream first, second;
     plan.Dump(first);
-    framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers, imported.outputs, roles)
+    framework::RunSpineBufferization(*imported.program, imported.inputs, imported.tensor_data.Initializers(),
+                                     imported.outputs, roles)
         .Dump(second);
     EXPECT_EQ(direct, 1U) << first.str();
     EXPECT_EQ(copied, 1U) << first.str();
@@ -7370,7 +7366,7 @@ TEST(TileCompilerFrontendViewTest, ExternalAnchorsDetermineProducerAndConsumerVi
                           ViewCase::kSplitConcat, ViewCase::kBatchGap }) {
         SCOPED_TRACE(static_cast<int>(variant));
         auto graph    = BuildViewBlock(ModelPrecision::kF32, variant);
-        auto imported = SpineGraphImporter::Import(*graph, {});
+        auto imported = SpineGraphImporter::ImportForAnalysis(*graph, {});
         RunPassesFrontendCommon(imported);
         framework::TileCompilerOption option;
         framework::RunPassesTargetSpecialization(imported, option);
@@ -7381,9 +7377,9 @@ TEST(TileCompilerFrontendViewTest, ExternalAnchorsDetermineProducerAndConsumerVi
         auto         roles       = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
         ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target,
                                              option.num_threads, roles);
-        auto         plan  = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                              imported.outputs, roles);
-        const auto & input = plan.View(plan.ViewId(imported.inputs.front()));
+        auto         plan   = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                               imported.tensor_data.Initializers(), imported.outputs, roles);
+        const auto & input  = plan.View(plan.ViewId(imported.inputs.front()));
         const auto & output = plan.View(plan.ViewId(imported.outputs.front()));
         EXPECT_EQ(plan.Buffer(input.buffer_id).owner, Owner::kInput);
         EXPECT_EQ(plan.Buffer(output.buffer_id).owner, Owner::kOutput);
@@ -7433,8 +7429,8 @@ TEST(TileCompilerFrontendViewTest, ExternalAnchorsDetermineProducerAndConsumerVi
         EXPECT_EQ(port_copies, variant == ViewCase::kMixedOutputConcat ? 1u : 0u);
         std::ostringstream first, second;
         plan.Dump(first);
-        framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers, imported.outputs,
-                                         roles)
+        framework::RunSpineBufferization(*imported.program, imported.inputs, imported.tensor_data.Initializers(),
+                                         imported.outputs, roles)
             .Dump(second);
         EXPECT_EQ(first.str(), second.str()) << "view identities and allocation must be deterministic";
         if (variant == ViewCase::kOutputConcat) {
@@ -7447,8 +7443,8 @@ TEST(TileCompilerFrontendViewTest, ExternalAnchorsDetermineProducerAndConsumerVi
             input_value.set_type(::pir::DenseTensorType::get(imported.program->module_op().ir_context(), type.dtype(),
                                                              ::common::make_ddim(dims)));
             try {
-                framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                 imported.outputs, roles);
+                framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                 imported.tensor_data.Initializers(), imported.outputs, roles);
                 ADD_FAILURE() << "a derived view cannot increase caller-owned capacity";
             } catch (const std::exception & error) {
                 EXPECT_NE(std::string(error.what()).find("exceeds caller buffer capacity"), std::string::npos);
@@ -7466,7 +7462,7 @@ TEST(TileCompilerFrontendViewTest, ExternalAnchorsDetermineProducerAndConsumerVi
 TEST(TileCompilerFrontendViewTest, CallerPortEdgesMaterializeOutsideTheAtomicViews) {
     namespace framework = ::cinn::hlir::framework;
     auto graph          = BuildExternalPortConcatBlock(ModelPrecision::kF32);
-    auto imported       = SpineGraphImporter::Import(*graph, {});
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph, {});
     RunPassesFrontendCommon(imported);
 
     // Two caller-port edges exist in this fixture: the concat's graph-input
@@ -7503,8 +7499,8 @@ TEST(TileCompilerFrontendViewTest, CallerPortEdgesMaterializeOutsideTheAtomicVie
     const auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    const auto plan        = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
-                                                              imported.outputs, roles);
+    const auto plan        = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                              imported.tensor_data.Initializers(), imported.outputs, roles);
     size_t     view_copies = 0, other_copies = 0;
     for (const auto & group : plan.groups()) {
         for (auto * op : group.compute_ops) {
@@ -7522,7 +7518,7 @@ TEST(TileCompilerFrontendViewTest, CallerPortEdgesMaterializeOutsideTheAtomicVie
 TEST(TileCompilerFrontendViewTest, UnusedAtomicResultKeepsEmptyInactiveWorkerOutput) {
     namespace framework = ::cinn::hlir::framework;
     auto graph          = BuildViewBlock(ModelPrecision::kF32, ViewCase::kSplitReshape);
-    auto imported       = SpineGraphImporter::Import(*graph, {});
+    auto imported       = SpineGraphImporter::ImportForAnalysis(*graph, {});
     RunPassesFrontendCommon(imported);
     const auto splits = FindOps(*imported.program, "pd_op.split");
     ASSERT_EQ(splits.size(), 1u);
@@ -7569,30 +7565,28 @@ TEST(TileCompilerFrontendViewTest, ExplicitShapeOperandKeepsAnIndependentBinding
             SCOPED_TRACE(name);
             const auto scenario = shape_operand ? ViewCase::kReshapeMetadata : ViewCase::kReshapeMetadataAttribute;
             auto       graph    = BuildViewBlock(precision, scenario);
-            auto       imported = SpineGraphImporter::Import(*graph, BuildViewBlockInitializerData(*graph));
+            auto       imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildViewBlockInitializerData(*graph));
             auto       reshapes = FindOps(*imported.program, "pd_op.reshape");
             ASSERT_EQ(reshapes.size(), 1u);
             if (shape_operand) {
                 // Import folds immutable shape bytes to an attribute. Restore
                 // the other legal PIR form here to exercise its independent
                 // metadata binding at the bufferization boundary.
-                const auto metadata =
-                    std::find(imported.initializer_names.begin(), imported.initializer_names.end(), "target_shape");
-                ASSERT_NE(metadata, imported.initializer_names.end());
-                const auto index = static_cast<size_t>(metadata - imported.initializer_names.begin());
+                const auto & inits    = imported.tensor_data.Initializers();
+                const auto   metadata = std::find_if(inits.begin(), inits.end(), [&](auto value) {
+                    return imported.tensor_data.SourceName(value) == "target_shape";
+                });
+                ASSERT_NE(metadata, inits.end());
+                const auto index = static_cast<size_t>(metadata - inits.begin());
                 auto *     old   = reshapes.front();
                 auto       attrs = old->attributes();
                 attrs.erase("shape");
-                auto * raw = ::pir::CreateOpBefore(old, *imported.program->block(), "pd_op.reshape",
-                                                   { old->operand_source(0), imported.initializers.at(index) }, attrs,
-                                                   old->result(0).type());
+                auto * raw =
+                    ::pir::CreateOpBefore(old, *imported.program->block(), "pd_op.reshape",
+                                          { old->operand_source(0), imported.tensor_data.Initializers().at(index) },
+                                          attrs, old->result(0).type());
                 ::pir::ReplaceValueAndOutputs(old->result(0), raw->result(0), &imported.outputs);
-                const auto source = imported.operation_sources.find(old->id());
-                if (source != imported.operation_sources.end()) {
-                    const auto * node = source->second;
-                    imported.operation_sources.erase(source);
-                    imported.operation_sources.emplace(raw->id(), node);
-                }
+
                 old->Erase();
                 reshapes.front() = raw;
             }
@@ -7609,8 +7603,8 @@ TEST(TileCompilerFrontendViewTest, ExplicitShapeOperandKeepsAnIndependentBinding
             DumpProgram(*imported.program, name, "stage3");
             framework::SpineGroupLoweringDriver driver(option.target, option.num_threads);
             driver.SetAxisRoleMap(axis_roles);
-            const auto buffers = framework::RunSpineBufferization(*imported.program, imported.inputs,
-                                                                  imported.initializers, imported.outputs, axis_roles);
+            const auto buffers = framework::RunSpineBufferization(
+                *imported.program, imported.inputs, imported.tensor_data.Initializers(), imported.outputs, axis_roles);
             const framework::SpineValueNames      names(buffers, *imported.program);
             const auto                            lowered    = driver.Run(imported.program.get(), buffers, names);
             size_t                                view_count = 0;
@@ -7670,8 +7664,9 @@ TEST(TileCompilerFrontendViewTest, ExplicitShapeOperandKeepsAnIndependentBinding
             const auto original_type   = raw_dispatch.result(0).type().dyn_cast<::pir::DenseTensorType>();
             const auto expect_rejected = [&](const std::string & diagnostic) {
                 try {
-                    const auto rejected_buffers = framework::RunSpineBufferization(
-                        *imported.program, imported.inputs, imported.initializers, imported.outputs, axis_roles);
+                    const auto rejected_buffers = framework::RunSpineBufferization(*imported.program, imported.inputs,
+                                                                                   imported.tensor_data.Initializers(),
+                                                                                   imported.outputs, axis_roles);
                     const framework::SpineValueNames rejected_names(rejected_buffers, *imported.program);
                     driver.Run(imported.program.get(), rejected_buffers, rejected_names);
                     ADD_FAILURE() << "invalid view storage must fail before alias lowering";
@@ -7720,7 +7715,7 @@ TEST(TileCompilerFrontendPreparationTest, IndependentOutputsRemainSeparate) {
             name += "_t" + std::to_string(threads);
             SCOPED_TRACE(name);
             auto graph    = BuildIndependentPreparedBiasOutputs(lengths);
-            auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
             RunPassesFrontendCommon(imported);
             framework::TileCompilerOption option;
             option.target =
@@ -7773,7 +7768,7 @@ TEST(TileCompilerFrontendPreparationTest, ConnectedOutputsShareOnlyCompatibleTil
             name += "_t" + std::to_string(threads);
             SCOPED_TRACE(name);
             auto graph    = BuildConnectedPreparedBiasOutputs(broadcast);
-            auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+            auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
             RunPassesFrontendCommon(imported);
             framework::TileCompilerOption option;
             option.target =
@@ -7856,8 +7851,9 @@ TEST(TileCompilerFrontendPreparationTest, PoolChannelTailPreservesFullImageAndIn
                 const auto name = "pool_channel_" + std::to_string(static_cast<int>(precision)) +
                                   (global ? "_global" : "_window") + (average ? "_avg" : "_max");
                 SCOPED_TRACE(name);
-                auto graph    = BuildPoolChannelTail(precision, global, average);
-                auto imported = SpineGraphImporter::Import(*graph, BuildPoolChannelTailInitializerData(*graph));
+                auto graph = BuildPoolChannelTail(precision, global, average);
+                auto imported =
+                    SpineGraphImporter::ImportForAnalysis(*graph, BuildPoolChannelTailInitializerData(*graph));
                 RunPassesFrontendCommon(imported);
                 // This fixture's window spans the full image, so import-time
                 // local types become global types before QDQ binding.
