@@ -195,15 +195,26 @@ class OrtGraphImportTest : public testing::Test {
     }
 
     void Initializer(ImportValue & value, bool constant) {
+        const float scalar = 2.0f;
+        TypedInitializer(value, { 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &scalar, sizeof(scalar), constant);
+    }
+
+    void TypedInitializer(ImportValue &                value,
+                          const std::vector<int64_t> & dims,
+                          ONNXTensorElementDataType    dtype,
+                          const void *                 bytes,
+                          size_t                       byte_count,
+                          bool                         constant) {
         OrtAllocator * allocator = nullptr;
         CheckApi(Api().GetAllocatorWithDefaultOptions(&allocator));
-        const int64_t one = 1;
-        CheckApi(
-            Api().CreateTensorAsOrtValue(allocator, &one, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &value.initializer));
-        void * data = nullptr;
-        CheckApi(Api().GetTensorMutableData(value.initializer, &data));
-        *static_cast<float *>(data) = 2.0f;
-        value.constant              = constant;
+        CheckApi(Api().CreateTensorAsOrtValue(allocator, dims.empty() ? nullptr : dims.data(), dims.size(), dtype,
+                                              &value.initializer));
+        if (byte_count > 0) {
+            void * data = nullptr;
+            CheckApi(Api().GetTensorMutableData(value.initializer, &data));
+            std::memcpy(data, bytes, byte_count);
+        }
+        value.constant = constant;
     }
 
     ImportNode * Node(size_t id, std::vector<ImportValue *> inputs, std::vector<ImportValue *> outputs) {
@@ -253,6 +264,74 @@ TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
     }
 }
 
+TEST_F(OrtGraphImportTest, DefaultUnsupportedNodesFallBackInGetCapability) {
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+
+    // IsNaN is not supported by Default and must fall back in GetCapability regardless of selected backend.
+    {
+        graph         = {};
+        auto * in     = Value("in", { 2, 3 });
+        auto * w      = Value("w", { 3, 3 });
+        auto * mm_out = Value("mm", { 2, 3 });
+        auto * is_nan = Value("is_nan", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+        graph.inputs  = { in, w };
+        graph.outputs = { is_nan };
+        auto * matmul = Node(0, { in, w }, { mm_out });
+        matmul->op    = "MatMul";
+        matmul->name  = "mm";
+        auto * nan_op = Node(1, { mm_out }, { is_nan });
+        nan_op->op    = "IsNaN";
+        nan_op->name  = "nan";
+        for (const auto * backend : { "default", "tile_compiler" }) {
+            SCOPED_TRACE(backend);
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul) }));
+        }
+    }
+
+    // 4-input sizes-based Resize is not supported by Default and must fall back in GetCapability.
+    {
+        graph                  = {};
+        auto *        x        = Value("x", { 1, 2, 4, 4 });
+        auto *        w        = Value("w", { 1, 2, 4, 4 });
+        auto *        mm_out   = Value("mm_out", { 1, 2, 4, 4 });
+        auto *        sizes    = Value("sizes", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+        const int64_t sz_val[] = { 1, 2, 8, 8 };
+        TypedInitializer(*sizes, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, sz_val, sizeof(sz_val), true);
+        auto * out         = Value("out", { 1, 2, 8, 8 });
+        graph.inputs       = { x, w };
+        graph.initializers = { sizes };
+        graph.outputs      = { out };
+        auto * matmul      = Node(0, { x, w }, { mm_out });
+        matmul->op         = "MatMul";
+        matmul->name       = "mm_before_resize";
+        auto * resize      = Node(1, { mm_out, nullptr, nullptr, sizes }, { out });
+        resize->op         = "Resize";
+        resize->name       = "sizes_resize";
+        resize->version    = 11;
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", "default" }
+        });
+        SpacemitEp                    provider(api, ep_api, info);
+        std::vector<const OrtNode *>  claimed;
+        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+        EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul) }));
+    }
+}
+
 TEST_F(OrtGraphImportTest, WhereUnionAdmissionDoesNotDependOnSelectedBackend) {
     OrtEpApi ep_api{};
     ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
@@ -295,6 +374,139 @@ TEST_F(OrtGraphImportTest, WhereUnionAdmissionDoesNotDependOnSelectedBackend) {
                                             reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
             EXPECT_EQ(claimed, chain);
         }
+    }
+}
+
+TEST_F(OrtGraphImportTest, PartitionSelfContainmentExcludesBoundaryBrokenNodes) {
+    // DQ(const) -> w feeds IsNaN (unsupported on default) -> Where -> {Conv(w), MatMul}.
+    // Because IsNaN sits between DQ and Where/Conv, DQ cannot merge into Conv's
+    // partition without creating a cycle. In the split partition, Conv loses its
+    // DQ weight producer and must be excluded in GetCapability instead of crashing Compile.
+    auto *       x         = Value("x", { 1, 1, 2, 2 });
+    auto *       rhs       = Value("rhs", { 1, 1, 2, 2 });
+    auto *       w_q       = Value("w_q", { 1, 1, 1, 1 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+    auto *       w_scale   = Value("w_scale", {}, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    auto *       w_zp      = Value("w_zp", {}, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+    const int8_t q_val     = 2;
+    const float  scale_val = 0.5f;
+    const int8_t zp_val    = 0;
+    TypedInitializer(*w_q, { 1, 1, 1, 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, &q_val, sizeof(q_val), true);
+    TypedInitializer(*w_scale, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &scale_val, sizeof(scale_val), true);
+    TypedInitializer(*w_zp, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, &zp_val, sizeof(zp_val), true);
+
+    auto * w       = Value("w", { 1, 1, 1, 1 });
+    auto * mask    = Value("mask", { 1, 1, 1, 1 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL);
+    auto * where_y = Value("where_y", { 1, 1, 2, 2 });
+    auto * conv_y  = Value("conv_y", { 1, 1, 2, 2 });
+    auto * mm_y    = Value("mm_y", { 1, 1, 2, 2 });
+
+    graph.inputs       = { x, rhs };
+    graph.initializers = { w_q, w_scale, w_zp };
+    graph.outputs      = { conv_y, mm_y };
+
+    auto * dq      = Node(0, { w_q, w_scale, w_zp }, { w });
+    dq->op         = "DequantizeLinear";
+    dq->name       = "dq_w";
+    auto * is_nan  = Node(1, { w }, { mask });
+    is_nan->op     = "IsNaN";
+    is_nan->name   = "cpu_isnan";
+    auto * where   = Node(2, { mask, x, x }, { where_y });
+    where->op      = "Where";
+    where->name    = "where_node";
+    where->version = 16;
+    auto * conv    = Node(3, { where_y, w }, { conv_y });
+    conv->op       = "Conv";
+    conv->name     = "split_conv";
+    auto * matmul  = Node(4, { where_y, rhs }, { mm_y });
+    matmul->op     = "MatMul";
+    matmul->name   = "keep_matmul";
+
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    SpaceMITExecutionProviderInfo info({
+        { "SPACEMIT_EP_IMPL_BACKEND", "default" }
+    });
+    SpacemitEp                    provider(api, ep_api, info);
+    std::vector<const OrtNode *>  claimed;
+    CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                    reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+    // split_conv must be excluded while {where_node, keep_matmul} stays claimed.
+    EXPECT_EQ(std::find(claimed.begin(), claimed.end(), reinterpret_cast<const OrtNode *>(conv)), claimed.end());
+    EXPECT_NE(std::find(claimed.begin(), claimed.end(), reinterpret_cast<const OrtNode *>(where)), claimed.end());
+    EXPECT_NE(std::find(claimed.begin(), claimed.end(), reinterpret_cast<const OrtNode *>(matmul)), claimed.end());
+}
+
+TEST_F(OrtGraphImportTest, UnsupportedOnnxDtypeFallsBackCleanlyInGetCapability) {
+    auto * x      = Value("x", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+    auto * y      = Value("y", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+    auto * out    = Value("out", { 2, 3 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+    graph.inputs  = { x, y };
+    graph.outputs = { out };
+    auto * add    = Node(0, { x, y }, { out });
+    add->op       = "Add";
+    add->name     = "bf16_add";
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    for (const auto * backend : { "default", "tile_compiler" }) {
+        SCOPED_TRACE(backend);
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+        });
+        SpacemitEp                    provider(api, ep_api, info);
+        std::vector<const OrtNode *>  claimed;
+        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+        EXPECT_TRUE(claimed.empty());
+    }
+}
+
+TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends) {
+    auto *        x      = Value("x", { 2, 4 });
+    auto *        w      = Value("w", { 4, 4 });
+    auto *        mm_out = Value("mm_out", { 2, 4 });
+    auto *        axes   = Value("axes", { 1 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+    const int64_t ax     = 1;
+    TypedInitializer(*axes, { 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &ax, sizeof(ax), true);
+    auto * y           = Value("y", { 2, 1 });
+    graph.inputs       = { x, w };
+    graph.initializers = { axes };
+    graph.outputs      = { y };
+    auto * mm          = Node(0, { x, w }, { mm_out });
+    mm->op             = "MatMul";
+    mm->name           = "mm";
+    auto * reduce      = Node(1, { mm_out, axes }, { y });
+    reduce->op         = "ReduceSum";
+    reduce->name       = "reduce_sum";
+    reduce->version    = 13;
+
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    for (const auto * backend : { "default", "tile_compiler" }) {
+        SCOPED_TRACE(backend);
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+        });
+        SpacemitEp                    provider(api, ep_api, info);
+        std::vector<const OrtNode *>  claimed;
+        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+        EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(mm),
+                                                          reinterpret_cast<const OrtNode *>(reduce) }));
     }
 }
 

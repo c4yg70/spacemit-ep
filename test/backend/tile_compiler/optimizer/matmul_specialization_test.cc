@@ -273,4 +273,54 @@ TEST(OptimizerRuntimeMatmul, SpecializationPreservesSymbolicAndZeroBroadcastExte
         EXPECT_EQ(pir::ValueDims(mm->result(0)), (SpineDims{ expected_extent, 32, 32 }));
     }
 }
+
+TEST(OptimizerDynamicQuantizeMatMul, SharedUInt8DynamicQuantizeRebasesDequantizeLinearConsumer) {
+    constexpr int64_t     M = 2, K = 768, N = 4;
+    SpineGraphTestBuilder builder("shared_u8_dql_dq_mmi");
+    builder.AddInput("x", { M, K }, core::dtype::kFloat32);
+    builder.AddTensor("q", { M, K }, core::dtype::kUInt8);
+    builder.AddTensor("a_scale", {}, core::dtype::kFloat32);
+    builder.AddTensor("a_zp", {}, core::dtype::kUInt8);
+    builder.AddTensor("dq", { M, K }, core::dtype::kFloat32);
+    builder.AddOutput("residual", { M, K }, core::dtype::kFloat32);
+    builder.AddInitializer("w_i8", { K, N }, core::dtype::kInt8);
+    builder.AddInitializer("w_scale", { N }, core::dtype::kFloat32);
+    builder.AddTensor("mm_i32", { M, N }, core::dtype::kInt32);
+    builder.AddTensor("mm_f32", { M, N }, core::dtype::kFloat32);
+    builder.AddTensor("comb_scale", { N }, core::dtype::kFloat32);
+    builder.AddOutput("proj", { M, N }, core::dtype::kFloat32);
+
+    builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "q", "a_scale", "a_zp" }).SetSinceVersion(11);
+    builder.AddNode("dq_node", "DequantizeLinear", { "q", "a_scale", "a_zp" }, { "dq" }).SetSinceVersion(13);
+    builder.AddNode("sub_res", "Sub", { "x", "dq" }, { "residual" }).SetSinceVersion(13);
+    builder.AddNode("mmi", "MatMulInteger", { "q", "w_i8", "a_zp" }, { "mm_i32" }).SetSinceVersion(10);
+    auto & cast = builder.AddNode("cast_mm", "Cast", { "mm_i32" }, { "mm_f32" });
+    cast.SetSinceVersion(13);
+    cast.AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+    builder.AddNode("mul_s", "Mul", { "a_scale", "w_scale" }, { "comb_scale" }).SetSinceVersion(13);
+    builder.AddNode("mul_out", "Mul", { "mm_f32", "comb_scale" }, { "proj" }).SetSinceVersion(13);
+
+    const InitializerData data{
+        { "w_i8", Bytes<int8_t>(std::vector<int8_t>(K * N, 1)) },
+        { "w_scale", Bytes<float>({ 0.25f, 0.5f, 0.25f, 0.5f }) },
+    };
+    auto graph    = builder.Build();
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+    cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
+
+    size_t dql_count = 0, dq_count = 0;
+    for (auto & op : *imported.program->block()) {
+        if (op.name() == "pd_op.dynamic_quantize_linear") {
+            ++dql_count;
+            EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Int8Type>());
+        } else if (op.name() == "pd_op.dequantize_linear") {
+            ++dq_count;
+            EXPECT_TRUE(pir::ValueDtype(op.operand_source(0)).isa<pir::Int8Type>());
+            EXPECT_TRUE(pir::ValueDtype(op.operand_source(2)).isa<pir::Int8Type>());
+        }
+    }
+    EXPECT_EQ(dql_count, 1u);
+    EXPECT_EQ(dq_count, 1u);
+    EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
+}
 }  // namespace spacemit::optimizer_test

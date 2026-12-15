@@ -24,7 +24,6 @@
 #include "paddle/frontend/frontend_optimize.h"
 #include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
-#include "paddle/frontend/yolo_decode.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
@@ -617,30 +616,8 @@ void SpineDefaultGraphExecutor::ResetCompiledState() {
 }
 
 void SpineDefaultGraphExecutor::CompileProgram() {
-    auto * region = subgraph_.get();
-    // Validate source contracts before folding/CSE can erase the operation
-    // carrying them. An old axis-broadcast schema is not trailing broadcast.
-    for (const auto * node : region->GetSpineNodes()) {
-        const auto & kind = node->OpType();
-        const bool   binary =
-            kind == "Add" || kind == "Mul" || kind == "Sub" || kind == "Div" || kind == "Pow" || kind == "PRelu";
-        const auto & attrs = node->Attributes();
-        SPINE_EXPECT(!binary || !((kind != "PRelu" && node->SinceVersion() > 0 && node->SinceVersion() < 7) ||
-                                  attrs.count("axis") || attrs.count("broadcast")),
-                     "Default does not support legacy axis broadcast at {} ({}, version {})", node->Name(), kind,
-                     node->SinceVersion());
-        SPINE_EXPECT(!attrs.count("activation") && !attrs.count("fused_activation"),
-                     "Default source graph must leave activation fusion to the PIR frontend at {} ({})", node->Name(),
-                     kind);
-        SPINE_EXPECT(kind == "Gelu" || onnxruntime::spacemit::IsYoloDecodeSource(*node) ||
-                         ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul" ||
-                           kind == "DynamicQuantizeLSTM") &&
-                          node->OpDomain() == framework::kMSDomain) ||
-                         node->OpDomain().empty() || node->OpDomain() == "ai.onnx" ||
-                         node->OpDomain() == "com.ms.internal.nhwc",
-                     "Default unsupported source domain {} at {}", node->OpDomain(), node->Name());
-    }
-    auto next      = std::make_unique<Impl>();
+    auto * region  = subgraph_.get();
+    auto   next    = std::make_unique<Impl>();
     next->imported = frontend::SpineGraphImporter::Import(*region);
     frontend::FrontendOptimizer::Optimize(
         next->imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),

@@ -23,7 +23,7 @@ inline bool ValidateQuantization(::pir::Operation *          op,
     auto integer = op->name() == "pd_op.quantize_linear" ? op->result(0) : op->operand_source(0);
     if (!ValueDtype(integer).isa<::pir::Int8Type>() || !ValueDtype(op->operand_source(1)).isa<::pir::Float32Type>() ||
         !ValueDtype(op->operand_source(2)).isa<::pir::Int8Type>()) {
-        throw std::invalid_argument("QDQ activation/weight requires i8 storage, f32 scale and i8 zero point");
+        return false;
     }
     const auto scale = constants.Read(op->operand_source(1));
     const auto zp    = constants.Read(op->operand_source(2));

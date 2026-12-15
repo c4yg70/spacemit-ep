@@ -203,9 +203,26 @@ class MatmulIntegerLegalizePass : public Pass {
         }
         // Source scales are identical in either encoding. Delay remapping until
         // every MatMulInteger has matched its own original DQL's three SSA results.
-        for (const auto & [source, rebased] : signed_quantizers)
-            if (source->result(1).type() == rebased->result(1).type())
-                ReplaceValueAndOutputs(source->result(1), rebased->result(1), &outputs);
+        for (const auto & [source, rebased] : signed_quantizers) {
+            if (source->result(1).type() != rebased->result(1).type()) continue;
+            // A U8 DQ consuming the same DQL triplet computes (q - zp) * scale,
+            // which is bit-identical to ((q - 128) - (zp - 128)) * scale on the
+            // signed DQL, allowing DCE to drop the duplicate U8 quantizer.
+            std::vector<Operation *> dq_users;
+            for (auto use = source->result(0).use_begin(); use != source->result(0).use_end(); ++use) {
+                auto * dq = use->owner();
+                if (use->index() == 0 && IsNamed(dq, "pd_op.dequantize_linear") && dq->num_operands() == 3 &&
+                    dq->operand_source(1) == source->result(1) && dq->operand_source(2) == source->result(2)) {
+                    dq_users.push_back(dq);
+                }
+            }
+            for (auto * dq : dq_users) {
+                dq->operand(0).set_source(rebased->result(0));
+                dq->operand(1).set_source(rebased->result(1));
+                dq->operand(2).set_source(rebased->result(2));
+            }
+            ReplaceValueAndOutputs(source->result(1), rebased->result(1), &outputs);
+        }
     }
 
  private:

@@ -17,7 +17,8 @@ class SpineOpManager {
 
     std::pair<bool, int64_t> IsNodeSupported(const ::spacemit::framework::SpineNode *  node,
                                              const ::spacemit::framework::SpineGraph & graph) const;
-    bool                     IsOpTypeAvalible(const ::spacemit::framework::SpineNode * node) const;
+    bool                     IsNodeDisabled(const ::spacemit::framework::SpineNode * node) const;
+    int64_t                  GetNodeScore(const ::spacemit::framework::SpineNode * node) const;
 
     /// Register a plugin capability dynamically (used by PluginRegistry).
     /// Only FullOperator (AddOperator/Add) registrations are tracked here.
@@ -27,10 +28,10 @@ class SpineOpManager {
     void UnregisterPluginCapability(const std::string & op_type);
 
   private:
-    std::map<std::string, std::unique_ptr<SpineNodeCapability>> ops_map_;
     /// Plugin operator capabilities (only FullOperator from AddOperator/Add).
     std::map<std::string, std::unique_ptr<SpineNodeCapability>> plugin_ops_map_;
-    std::unordered_map<std::string, size_t>                     disable_op_names_;
+    std::unordered_set<std::string>                             disable_op_names_;
+    std::unordered_set<std::string>                             disable_op_types_;
 };
 }  // namespace spacemit
 }  // namespace onnxruntime
