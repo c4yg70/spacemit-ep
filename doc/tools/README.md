@@ -133,7 +133,7 @@ epc_test_runner --onnx_model "$MODEL" --dataset "$CASES" --context 4 -x 1
 epc_test_runner --epc_model "$BUNDLE" --onnx_model "$MODEL" \
   --dataset "$CASES" --context 4 --atol 0.01 --rtol 0.01 \
   --output_dir "$OUTPUTS" --spacemit \
-  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_IMPL_BACKEND|default_legacy'
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_IMPL_BACKEND|default'
 
 epc_test_runner --epc_model "$BUNDLE" --dataset "$CASES" -I --output_dir "$OUTPUTS"
 ```

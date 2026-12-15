@@ -92,36 +92,9 @@ enum class AutoPadType {
     SAME_LOWER,
 };
 
-/// Tensor element types used by the plugin bridge. Values match ONNX TensorProto::DataType
-/// so they can be compared with the `data_type` field directly.
-enum class DataType : int32_t {
-    UNDEFINED  = 0,
-    FLOAT32    = 1,
-    UINT8      = 2,
-    INT8       = 3,
-    UINT16     = 4,
-    INT16      = 5,
-    INT32      = 6,
-    INT64      = 7,
-    STRING     = 8,
-    BOOL       = 9,
-    FLOAT16    = 10,
-    DOUBLE     = 11,
-    UINT32     = 12,
-    UINT64     = 13,
-    COMPLEX64  = 14,
-    COMPLEX128 = 15,
-    BFLOAT16   = 16,
-};
-
 }  // namespace onnx
 
 using onnx::AutoPadType;
-using onnx::DataType;
-
-inline std::ostream & operator<<(std::ostream & os, DataType type) {
-    return os << static_cast<int32_t>(type);
-}
 
 namespace onnxruntime {
 

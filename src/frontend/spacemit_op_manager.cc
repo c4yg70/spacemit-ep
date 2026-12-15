@@ -68,19 +68,8 @@ int64_t SpineOpManager::GetNodeScore(const ::spacemit::framework::SpineNode * no
 
 std::pair<bool, int64_t> SpineOpManager::IsNodeSupported(const ::spacemit::framework::SpineNode *  node,
                                                          const ::spacemit::framework::SpineGraph & graph) const {
-    const auto   node_spec_name = GetNodeType(node);
-    const auto & node_name      = node->Name();
     if (IsNodeDisabled(node)) {
         return std::make_pair(false, int64_t{ 0 });
-    }
-
-    // Check plugin ops (FullOperator only — DispatchOnly plugins are handled in AddKernels).
-    if (const auto plugin_it = plugin_ops_map_.find(node_spec_name); plugin_it != plugin_ops_map_.end()) {
-        auto [p_ok, p_score] = plugin_it->second->Supported(node, graph);
-        if (!p_ok) {
-            std::cerr << "operator " << node_spec_name << " " << node_name << " (FullOperator) not supported";
-        }
-        return std::make_pair(p_ok, static_cast<int64_t>(p_score));
     }
 
     // Frontend ORT subgraph admission uses Default backend capability as the single source of truth,
@@ -100,19 +89,6 @@ std::pair<bool, int64_t> SpineOpManager::IsNodeSupported(const ::spacemit::frame
         return std::make_pair(false, int64_t{ 0 });
     }
     return std::make_pair(true, GetNodeScore(node));
-}
-
-bool SpineOpManager::RegisterPluginCapability(const std::string &                  op_type,
-                                              std::unique_ptr<SpineNodeCapability> capability) {
-    auto [it, inserted] = plugin_ops_map_.emplace(op_type, std::move(capability));
-    if (!inserted) {
-        std::cerr << "Plugin capability for op_type [" << op_type << "] already registered, skipping.";
-    }
-    return inserted;
-}
-
-void SpineOpManager::UnregisterPluginCapability(const std::string & op_type) {
-    plugin_ops_map_.erase(op_type);
 }
 
 }  // namespace spacemit

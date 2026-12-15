@@ -171,8 +171,7 @@ template <typename T> inline std::remove_reference_t<T> * SpineTemp(T && value) 
 //   * the quantized integer kernels (sigmoid / swish / gelu) build a
 //     256-entry table by evaluating their own per-element polynomial once per
 //     int8 code and then gathering, so mode 1 is bit-identical to mode 0 for
-//     an i8 -> i8 site -- see the backend contract in
-//     src/backend/default_legacy/impl/spine_compute_unary_impl.cc;
+//     an i8 -> i8 site.
 //   * the f16/f32 kernels select between two DIFFERENT approximations
 //     (e.g. high- vs low-precision exp), so mode 1 there is a numerical
 //     choice, not a speed-up, and must stay 0 unless a caller asks for it.

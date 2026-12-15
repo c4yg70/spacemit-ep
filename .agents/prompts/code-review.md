@@ -11,7 +11,7 @@ argument-hint: "<改动范围或 diff>"
 委派 `qa-inspector` 做证据化评审，任务包含改动范围（文件列表或 `git diff`）与以下核对清单：
 1. capability ↔ dispatch ↔ kernel 注册三者一致
 2. 布局（NHWC）、dtype、stride 单位（字节/元素）、对齐/alias/pad/epilogue 内存安全
-3. 是否遵循 SpineOperator 三步法 / 优化 pass 固定顺序 / 现有命名与命名空间约定
+3. 是否遵循当前后端的算子注册与派发约定、优化 pass 顺序和命名空间约定
 4. 按规则 3 核对文档。TileCompiler 更新 `doc/tile_compiler/`，kernel 更新 `doc/okf-helper/`，ONNX 支持更新 `doc/supported_operators.md`，PIR schema 更新 `doc/pir_op_def.md`
 5. 测试意图（规则 9）：用例是否编码了「为什么」，而非只测行为
 

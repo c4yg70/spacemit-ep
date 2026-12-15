@@ -5,7 +5,6 @@ build_*/
 .build_release/*
 .venv/
 release
-demo/plugin/build/
 .agents/workspace/
 .agents/history/
 .agents/ci-test/

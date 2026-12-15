@@ -20,33 +20,28 @@ using Kind = ::spacemit::backend::SpineImplBackendKind;
 
 TEST(SpineExecutorFactoryTest, BoolPortsAcceptByteCarriersWithoutLosingScalarRank) {
     namespace core = ::spacemit::core;
-    for (const auto kind : { Kind::kDefaultImpl, Kind::kDefaultLegacyImpl }) {
-        SCOPED_TRACE(::spacemit::backend::SpineBackendName(kind));
-        SpineGraphTestBuilder builder("logical_port");
-        builder.AddInput("flag", {}, core::dtype::kBool);
-        builder.AddOutput("result", {}, core::dtype::kBool);
-        builder.AddNode("copy", "Identity", { "flag" }, { "result" });
-        ::spacemit::backend::SpineExecutorConfiguration config;
-        config.kind      = kind;
-        auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), config);
-        uint8_t in = 1, out = 0;
-        auto    input = core::MakeTensor(&in, core::dtype::kUInt8, 0, nullptr);
-        executor->BindInputs({ &input });
-        EXPECT_EQ(executor->Input("flag").Info().dtype, core::dtype::kBool);
-        EXPECT_EQ(input.dtype, core::dtype::kUInt8);
-        executor->Compile();
-        const auto & result = executor->GetOutputInfo(0);
-        EXPECT_EQ(result.dtype, core::dtype::kBool);
-        EXPECT_EQ(result.ndim, 0);
-        int64_t one    = 1;
-        auto    vector = core::MakeTensor(&out, core::dtype::kUInt8, 1, &one);
-        EXPECT_THROW(executor->BindOutputs({ &vector }), std::runtime_error);
-        auto output = core::MakeTensor(&out, core::dtype::kUInt8, 0, nullptr);
-        executor->BindOutputs({ &output });
-        EXPECT_EQ(executor->GetOutputInfo(0).dtype, core::dtype::kBool);
-        ASSERT_TRUE(executor->Predict().ok());
-        EXPECT_EQ(out, 1);
-    }
+    SpineGraphTestBuilder builder("logical_port");
+    builder.AddInput("flag", {}, core::dtype::kBool);
+    builder.AddOutput("result", {}, core::dtype::kBool);
+    builder.AddNode("copy", "Identity", { "flag" }, { "result" });
+    auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    uint8_t in = 1, out = 0;
+    auto    input = core::MakeTensor(&in, core::dtype::kUInt8, 0, nullptr);
+    executor->BindInputs({ &input });
+    EXPECT_EQ(executor->Input("flag").Info().dtype, core::dtype::kBool);
+    EXPECT_EQ(input.dtype, core::dtype::kUInt8);
+    executor->Compile();
+    const auto & result = executor->GetOutputInfo(0);
+    EXPECT_EQ(result.dtype, core::dtype::kBool);
+    EXPECT_EQ(result.ndim, 0);
+    int64_t one    = 1;
+    auto    vector = core::MakeTensor(&out, core::dtype::kUInt8, 1, &one);
+    EXPECT_THROW(executor->BindOutputs({ &vector }), std::runtime_error);
+    auto output = core::MakeTensor(&out, core::dtype::kUInt8, 0, nullptr);
+    executor->BindOutputs({ &output });
+    EXPECT_EQ(executor->GetOutputInfo(0).dtype, core::dtype::kBool);
+    ASSERT_TRUE(executor->Predict().ok());
+    EXPECT_EQ(out, 1);
 }
 
 TEST(SpineExecutorFactoryTest, BytePortsRejectBoolCarriers) {
@@ -99,7 +94,7 @@ TEST(SpineExecutorFactoryTest, TileCompilerMaterializesConstantAxesBeforeCheckin
 }
 
 TEST(SpineExecutorFactoryTest, ReportsUnsupportedNodeAfterSupportedPrefix) {
-    for (const auto kind : { Kind::kDefaultImpl, Kind::kDefaultLegacyImpl, Kind::kTileCompiler }) {
+    for (const auto kind : { Kind::kDefaultImpl, Kind::kTileCompiler }) {
         SCOPED_TRACE(::spacemit::backend::SpineBackendName(kind));
         SpineGraphTestBuilder builder("rejected_graph");
         builder.AddInput("x", { 1, 4, 2, 2 }, ::spacemit::core::dtype::kFloat32);
@@ -168,12 +163,37 @@ class ScopedEnvironment {
     std::optional<std::string> previous_;
 };
 
+TEST(SpineExecutorFactoryTest, RejectsRemovedBackendInsteadOfRunningDefault) {
+    const std::unordered_map<std::string, std::string> options{
+        { "SPACEMIT_EP_IMPL_BACKEND", "default_legacy" }
+    };
+    EXPECT_THROW(SpaceMITExecutionProviderInfo{ options }, std::runtime_error);
+    constexpr auto removed_kind = static_cast<Kind>(100);
+    EXPECT_FALSE(::spacemit::backend::IsSpineBackendBuilt(removed_kind));
+}
+
+TEST(SpineExecutorFactoryTest, RejectsOperatorPluginsBeforeOpeningLibraries) {
+    constexpr auto    key = "SPACEMIT_EP_PLUGIN_LIB";
+    ScopedEnvironment process(key, "custom.so");
+    EXPECT_THROW(SpaceMITExecutionProviderInfo{}, std::runtime_error);
+    const std::unordered_map<std::string, std::string> disabled{
+        { key, "" }
+    };
+    EXPECT_NO_THROW(SpaceMITExecutionProviderInfo{ disabled });
+
+    ScopedEnvironment                                  clear(key, nullptr);
+    const std::unordered_map<std::string, std::string> options{
+        { key, "custom.so" }
+    };
+    EXPECT_THROW(SpaceMITExecutionProviderInfo{ options }, std::runtime_error);
+}
+
 TEST(DefaultShapeBucketOptions, ExplicitSessionCapacityOverridesProcessDefault) {
     constexpr auto    key = "SPACEMIT_SHAPE_BUCKET_SIZE";
     ScopedEnvironment clear(key, nullptr);
     EXPECT_EQ(SpaceMITExecutionProviderInfo{}.shape_bucket_size, 5);
     ScopedEnvironment process(key, "2");
-    for (const auto * backend : { "default", "default_legacy", "tile_compiler" }) {
+    for (const auto * backend : { "default", "tile_compiler" }) {
         SCOPED_TRACE(backend);
         std::unordered_map<std::string, std::string> options{
             { "SPACEMIT_EP_IMPL_BACKEND", backend }

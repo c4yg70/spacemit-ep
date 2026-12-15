@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "backend/default/spine_default_executor_options.h"
-#include "backend/default_legacy/spine_default_legacy_executor_options.h"
 #include "backend/mlir/spine_mlir_executor_options.h"
 #include "backend/tile_compiler/spine_tile_compiler_executor_options.h"
 #include "framework/spine_graph_executor.h"
@@ -14,7 +13,6 @@ enum class SpineImplBackendKind : uint8_t {
     kDefaultImpl       = 0,
     kTileCompiler      = 1,
     kSpineMLIRCompiler = 2,
-    kDefaultLegacyImpl = 100,
 };
 
 const char *         SpineBackendName(SpineImplBackendKind kind);
@@ -22,12 +20,11 @@ SpineImplBackendKind ParseSpineBackend(const std::string & value);
 bool                 IsSpineBackendBuilt(SpineImplBackendKind kind);
 
 struct SpineExecutorConfiguration {
-    SpineImplBackendKind                         kind{ SpineImplBackendKind::kDefaultImpl };
-    framework::SpineExecutorOptions              runtime;
-    operator_impl::SpineDefaultExecutorOptions   default_impl;
-    operators::SpineDefaultLegacyExecutorOptions default_legacy;
-    SpineTileCompilerExecutorOptions             tile_compiler;
-    SpineMlirExecutorOptions                     mlir;
+    SpineImplBackendKind                       kind{ SpineImplBackendKind::kDefaultImpl };
+    framework::SpineExecutorOptions            runtime;
+    operator_impl::SpineDefaultExecutorOptions default_impl;
+    SpineTileCompilerExecutorOptions           tile_compiler;
+    SpineMlirExecutorOptions                   mlir;
 };
 
 // Legalize and validate the complete graph for the selected backend. Throws on

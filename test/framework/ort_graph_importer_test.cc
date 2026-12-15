@@ -251,7 +251,7 @@ TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
         claimed.insert(claimed.end(), selected, selected + count);
         return nullptr;
     };
-    for (const auto * backend : { "default", "tile_compiler", "default_legacy" }) {
+    for (const auto * backend : { "default", "tile_compiler" }) {
         SCOPED_TRACE(backend);
         SpaceMITExecutionProviderInfo info({
             { "SPACEMIT_EP_IMPL_BACKEND", backend }
@@ -363,7 +363,7 @@ TEST_F(OrtGraphImportTest, WhereUnionAdmissionDoesNotDependOnSelectedBackend) {
             x = next;
         }
         graph.outputs = { x };
-        for (const auto * backend : { "default", "tile_compiler", "default_legacy" }) {
+        for (const auto * backend : { "default", "tile_compiler" }) {
             SCOPED_TRACE(backend);
             SpaceMITExecutionProviderInfo info({
                 { "SPACEMIT_EP_IMPL_BACKEND", backend }

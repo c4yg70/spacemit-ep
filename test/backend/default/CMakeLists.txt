@@ -61,7 +61,6 @@ target_link_libraries(
   PRIVATE spacemit_ep_test_common
           -Wl,--start-group
           spine_optimizer
-          spine_operator
           -Wl,--whole-archive
           spine_operator_impl
           -Wl,--no-whole-archive

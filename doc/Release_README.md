@@ -15,7 +15,7 @@
   <a href="#default-eager">Default Eager</a> ·
   <a href="#epc-aot">EPC AOT</a> ·
   <a href="#构建与集成">构建与集成</a> ·
-  <a href="#自定义算子插件">自定义算子插件</a>
+  <a href="#旧配置迁移">旧配置迁移</a>
 </p>
 
 ---
@@ -48,8 +48,7 @@
 ├── tools/        # tools/epc_aot/epc_cli、tools/onnx_test_runner/、tools/epc_imagenet_test/
 ├── python/       # onnxruntime_ep_spacemit 与 spacemit_epc wheel
 ├── samples/      # C++ / Python 示例、CMakeLists.txt 和双语指南
-├── plugin/       # 自定义算子插件模板、demo 与测试模型
-└── scripts/      # 示例与插件构建、运行脚本及目标平台 toolchain 文件
+└── scripts/      # 示例构建脚本及目标平台 toolchain 文件
 ```
 
 发布包内置 `libspacemit_core.so` 及其匹配的 SpeRT 运行时；运行工具或加载共享库时需将包内 `lib/` 加入动态库搜索路径。`onnxruntime_perf_test` 仅在打包所用的 ORT SDK 提供该工具时包含。
@@ -344,19 +343,10 @@ bash scripts/build_samples_local.sh
 
 ---
 
-## 自定义算子插件
+## 旧配置迁移
 
-EP 库与自定义算子插件是相互独立的两层共享库，适用于在 Default Eager 路径扩展自定义算子或覆盖内置算子实现。
+`SPACEMIT_EP_IMPL_BACKEND=default_legacy` 已移除。使用内置算子的应用可改为 `default` 或省略该选项。
+请同时清除 Provider Options 和环境变量中的 `SPACEMIT_EP_PLUGIN_LIB`。非空插件路径会导致创建 EP 失败。
 
-在包根目录构建示例插件：
-
-```bash
-export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash scripts/build_plugin.sh
-```
-
-默认产物为 `build_plugin/libcustom_plugin.so`。在目标板执行 `bash scripts/run_plugin_demo.sh` 验证；宿主机通过 QEMU 验证时另需设置 `RISCV_QEMU_ROOT_PATH`。
-
-- 通过 `SPACEMIT_EP_PLUGIN_LIB` 让 EP 加载插件共享库。
-- 模型包含新的自定义域算子时，需在创建 Session 前调用 `RegisterCustomOpsLibrary` 注册 ORT schema（`onnxruntime_perf_test` 对应 `-R 共享库路径` 与 `--plugin_ep_options "SPACEMIT_EP_PLUGIN_LIB|共享库路径"`）；仅覆盖内置算子实现时无需额外注册 schema。
-- 详细接口与示例配置见 [插件快速上手](plugin/README.md)、[插件开发指南](plugin/PLUGIN.md) 以及包内 `plugin/CMakeLists.txt`。
+发布包已移除算子插件 SDK、示例和执行接口。旧插件无法直接加载，内置算子也不再支持通过插件替换派发。
+自定义算子可改用 ONNX Runtime 的自定义算子 API 实现和注册，参考包内 `samples/onnxruntime_custom_op_demo.cc`。

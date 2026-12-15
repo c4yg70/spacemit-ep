@@ -126,7 +126,7 @@ cat > "${PKG_DIR}/manifest.json" <<MANIFEST
 MANIFEST
 
 # ── 1. Overlay SpacemiT-EP install tree (bin/ is curated explicitly below) ──
-for entry in cc_env.sh ccpkg include lib plugin python samples tools; do
+for entry in cc_env.sh ccpkg include lib python samples tools; do
     if [[ -e "${EP_INSTALL_DIR}/${entry}" ]]; then
         cp -a "${EP_INSTALL_DIR}/${entry}" "${PKG_DIR}/"
     fi
@@ -161,12 +161,8 @@ if [[ -f "${EP_INSTALL_DIR}/lib/libspacemit_epc_runtime.so" && -d "${EP_INSTALL_
     fi
 fi
 
-# ── 5. Release helper scripts and plugin Python demos ──
-if [[ -d "${PKG_DIR}/plugin" ]]; then
-    cp "${EP_ROOT}/doc/plugin/README.md" "${EP_ROOT}/samples/plugin/"demo_*.py "${PKG_DIR}/plugin/"
-fi
-cp "${EP_ROOT}/scripts/"build_samples*.sh "${EP_ROOT}/scripts/build_plugin.sh" \
-    "${EP_ROOT}/scripts/run_plugin_demo.sh" "${PKG_DIR}/scripts/"
+# ── 5. Release helper scripts ──
+cp "${EP_ROOT}/scripts/"build_samples*.sh "${PKG_DIR}/scripts/"
 if [[ -n "${TOOLCHAIN_NAME}" ]]; then
     cp "${EP_ROOT}/cmake/${TOOLCHAIN_NAME}" "${PKG_DIR}/scripts/"
 fi

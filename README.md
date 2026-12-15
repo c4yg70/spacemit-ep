@@ -112,7 +112,7 @@ with spacemit_epc.InferenceSession("bundle-k3") as session:
 | 安装发布包、接入应用、运行测试工具 | [发布包使用说明](doc/Release_README.md) |
 | 配置后端、线程和调试参数 | [配置参数参考](doc/configuration_reference.md) |
 | 运行 C++、Python 和 YOLO 示例 | [示例指南](doc/samples/README_CN.md) |
-| 扩展自定义算子或覆盖内置算子实现 | [插件 SDK 快速上手](doc/plugin/README.md) |
+| 注册 ORT 自定义算子 | [自定义算子示例](doc/samples/README_CN.md#onnxruntime_custom_op_demo) |
 | 从源码构建、了解架构 | [文档索引](doc/README.md) · [开发指南](doc/development.md) |
 
 ## 参与贡献

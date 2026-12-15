@@ -101,10 +101,9 @@ TEST(GraphPartitioningTest, UnionPoolAdmissionKeepsBackendPaddingExclusions) {
     EXPECT_TRUE(manager.IsNodeSupported(&node, *graph).first);
     EXPECT_NO_THROW(::spacemit::backend::CheckAndLegalizeGraph(Kind::kDefaultImpl, *graph));
     EXPECT_THROW(::spacemit::backend::CheckAndLegalizeGraph(Kind::kTileCompiler, *graph), std::exception);
-    EXPECT_THROW(::spacemit::backend::CheckAndLegalizeGraph(Kind::kDefaultLegacyImpl, *graph), std::exception);
 }
 
-TEST(GraphPartitioningTest, FullOperatorPluginKeepsCompileAdmissionWhenItsNameMatchesABuiltin) {
+TEST(GraphPartitioningTest, PluginRegistrationCannotClaimAnUnsupportedDomain) {
     class FullOperator final : public ::spacemit::plugin::SpineCustomOperator {
       public:
         void Compile(::spacemit::plugin::SpinePluginContext &) override {}
@@ -113,29 +112,21 @@ TEST(GraphPartitioningTest, FullOperatorPluginKeepsCompileAdmissionWhenItsNameMa
     };
 
     auto &            registry    = ::spacemit::framework::PluginRegistry::Instance();
-    const std::string plugin_name = "compile_union_plugin";
+    const std::string plugin_name = "isolated_plugin";
+    auto              registrar   = registry.CreateRegistrar(plugin_name, "1");
+    registrar->AddOperator<FullOperator>("Relu", "custom");
+    EXPECT_EQ(registrar->Count(), 1U);
 
-    struct Cleanup {
-        ::spacemit::framework::PluginRegistry & registry;
-        const std::string &                     name;
-
-        ~Cleanup() { registry.UnregisterPlugin(name); }
-    } cleanup{ registry, plugin_name };
-
-    auto registrar = registry.CreateRegistrar(plugin_name, "1");
-    for (const auto * domain : { "review.plugin", "" }) {
-        SCOPED_TRACE(domain);
-        SpineGraphTestBuilder builder("plugin_union");
-        builder.AddInput("x", { 1, 4, 2, 2 }, ::spacemit::core::dtype::kFloat32);
-        builder.AddOutput("y", { 1, 1, 4, 4 }, ::spacemit::core::dtype::kFloat32);
-        auto & node      = builder.AddNode("plugin_depth_to_space", "DepthToSpace", { "x" }, { "y" });
-        node.OpDomain()  = domain;
-        auto       graph = builder.Build();
-        const auto kind  = ::spacemit::backend::SpineImplBackendKind::kDefaultLegacyImpl;
-        EXPECT_THROW(::spacemit::backend::CheckAndLegalizeGraph(kind, *graph), std::exception);
-        registrar->AddOperator<FullOperator>("DepthToSpace", domain);
-        EXPECT_NO_THROW(::spacemit::backend::CheckAndLegalizeGraph(kind, *graph));
-    }
+    // A registry entry alone cannot supply an executor for a custom domain.
+    SpineGraphTestBuilder builder("plugin_admission");
+    builder.AddInput("x", { 2 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 2 }, ::spacemit::core::dtype::kFloat32);
+    auto & node                = builder.AddNode("custom_relu", "Relu", { "x" }, { "y" });
+    node.OpDomain()            = "custom";
+    auto                 graph = builder.Build();
+    const SpineOpManager manager({}, {});
+    EXPECT_FALSE(manager.IsNodeSupported(&node, *graph).first);
+    registry.UnregisterPlugin(plugin_name);
 }
 
 TEST(GraphPartitioningTest, LstmCandidateFollowsDefaultSourceContractAndDisabledType) {

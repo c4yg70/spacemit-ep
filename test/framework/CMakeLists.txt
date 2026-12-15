@@ -4,9 +4,13 @@
 set(TARGET_FRAMEWORK_TEST_NAME spacemit_ep_test_framework)
 
 spine_add_executable(
-  ${TARGET_FRAMEWORK_TEST_NAME} core_types_test.cc
-  spine_executor_factory_test.cc spine_graph_test_builder_test.cc
-  spine_graph_partitioning_test.cc ort_graph_importer_test.cc)
+  ${TARGET_FRAMEWORK_TEST_NAME}
+  core_types_test.cc
+  spine_executor_factory_test.cc
+  spine_graph_test_builder_test.cc
+  spine_graph_partitioning_test.cc
+  spine_graph_transformer_test.cc
+  ort_graph_importer_test.cc)
 
 target_include_directories(
   ${TARGET_FRAMEWORK_TEST_NAME}
@@ -18,7 +22,6 @@ target_link_libraries(
   PRIVATE spacemit_ep_test_common
           -Wl,--start-group
           spine_optimizer
-          spine_operator
           -Wl,--whole-archive
           spine_operator_impl
           -Wl,--no-whole-archive
