@@ -195,7 +195,7 @@ inline bool SupportsExtendedNormalization(const ::spacemit::framework::SpineNode
             if ((rank != 2 && rank != 3) || !node.InputPtr(1) || node.Input(1).Type() != node.Input(0).Type() ||
                 node.Input(0).Type() != node.Output(0).Type() || !broadcast(dims, node.Input(1).Dim()) ||
                 node.Input(2).Dim().size() != 1) return false;
-            if (node.InputCount() > 3 && node.InputPtr(3) &&
+            if (node.InputCount() > 3 && node.Input(3).Exists() &&
                 (node.Input(3).Type() != node.Input(0).Type() || node.Input(3).Dim() != node.Input(2).Dim())) return false;
         }
     }
@@ -279,20 +279,21 @@ struct QdqFormat {
     Storage storage;
     bool fp16_scale;
     bool explicit_division;
+    bool runtime_dequantize;
 };
 
-inline constexpr QdqFormat kTileQdqFormat{QdqFormat::Storage::kSigned8OrConstantI32, false, false};
-inline constexpr QdqFormat kDefaultQdqFormat{QdqFormat::Storage::kByteOrWideToF32, true, true};
+inline constexpr QdqFormat kTileQdqFormat{QdqFormat::Storage::kSigned8OrConstantI32, false, false, false};
+inline constexpr QdqFormat kDefaultQdqFormat{QdqFormat::Storage::kByteOrWideToF32, true, true, true};
 
 inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, QdqFormat format) {
-    if ((op.InputCount() != 2U && op.InputCount() != 3U) || op.OutputCount() != 1U || !op.InputPtr(0) ||
-        !op.InputPtr(1) || !op.OutputPtr(0)) {
+    if ((op.InputCount() != 2U && op.InputCount() != 3U) || op.OutputCount() != 1U || !op.Input(0).Exists() ||
+        !op.Input(1).Exists() || !op.Output(0).Exists()) {
         return false;
     }
     const bool quantize = op.OpType() == "QuantizeLinear";
     if (!format.explicit_division && quantize && QuantizeDivisionDtype(op) != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED)
         return false;
-    const bool has_zp   = op.InputCount() == 3U && op.InputPtr(2) && !op.Input(2).Name().empty();
+    const bool has_zp = op.InputCount() == 3U && op.Input(2).Exists();
     // ONNX DQ defaults the optional zero point to zero in the input dtype.
     // Q requires an explicit zero-point operand in the current PIR contract.
     if (quantize && !has_zp) {
@@ -308,9 +309,11 @@ inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, QdqFormat f
                         (!quantize && real_type == kFloat32 && (integer_type == kInt16 || integer_type == kInt32))));
     const bool scale_supported = op.Input(1).Type() == kFloat32 ||
                                  (format.fp16_scale && op.Input(1).Type() == kFloat16);
+    const bool constant_encoding = op.Input(1).IsConstant() && (!has_zp || op.Input(2).IsConstant());
     if (!((real_type == kFloat32 || real_type == kFloat16) && integer_supported &&
-          scale_supported && op.Input(1).IsConstant() &&
-          (!has_zp || (op.Input(2).Type() == integer_type && op.Input(2).IsConstant()))) ||
+          scale_supported && (constant_encoding || (!quantize && format.runtime_dequantize)) &&
+          (!has_zp || op.Input(2).Type() == integer_type)) ||
+        !op.Input(1).HasKnownRank() || (has_zp && !op.Input(2).HasKnownRank()) ||
         !SupportsQdqAttributes(op)) {
         return false;
     }
@@ -340,6 +343,9 @@ inline bool SupportsQdq(const ::spacemit::framework::SpineNode & op, QdqFormat f
     }
     if (!per_channel) {
         return scalar_parameters;
+    }
+    if (!constant_encoding) {
+        return false;
     }
     const auto & shape = op.Input(0).Dim();
     if (axis_attr == attributes.end() || scale_shape.size() != 1) {

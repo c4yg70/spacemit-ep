@@ -6,10 +6,118 @@
 
 namespace spacemit::framework {
 
-std::vector<std::vector<size_t>> GraphPartitioning(
-    const SpineGraph &                                                                      graph,
-    const std::function<std::pair<bool, int64_t>(const SpineNode *, const SpineGraph &)> && IsNodeSupported,
-    bool                                                                                    prefer_whole_graph) {
+namespace {
+
+// Build the exact induced subgraph for one candidate partition, sharing immutable
+// initializer payloads without copying tensor bytes. Used to verify that
+// neighbor-dependent predicates still hold once partition boundaries sever
+// external producer/consumer edges.
+std::unique_ptr<SpineGraph> ExtractPartitionSubgraph(const SpineGraph &          source,
+                                                     const std::vector<size_t> & partition,
+                                                     std::vector<size_t> &       orig_indices) {
+    ::spacemit::utils::spine_hash_set<size_t> member_set(partition.begin(), partition.end());
+    orig_indices.clear();
+    orig_indices.reserve(member_set.size());
+    for (size_t idx : source.GetSpineNodesInTopologicalOrder()) {
+        if (member_set.count(idx)) {
+            orig_indices.push_back(idx);
+        }
+    }
+
+    auto sub      = std::make_unique<SpineGraph>();
+    sub->Source() = source.Source();
+    sub->SetName(source.Name());
+
+    ::spacemit::utils::spine_hash_map<const SpineTensor *, SpineTensor *> tensor_map;
+    ::spacemit::utils::spine_hash_set<const SpineTensor *>                added_inputs;
+    ::spacemit::utils::spine_hash_set<const SpineTensor *>                added_outputs;
+
+    auto clone_tensor = [&](const SpineTensor * src) -> SpineTensor * {
+        if (!src || !src->Exists()) {
+            return nullptr;
+        }
+        if (auto it = tensor_map.find(src); it != tensor_map.end()) {
+            return it->second;
+        }
+        auto owned = std::make_unique<SpineTensor>(src->Name());
+        if (src->GetDeclaredType()) {
+            owned->CopyDeclaredTypeFrom(*src);
+        } else {
+            if (src->HasKnownRank()) {
+                owned->SetDim(src->Dim());
+            }
+            try {
+                owned->SetType(src->Type());
+            } catch (const std::runtime_error &) {
+            }
+        }
+        auto * dst = owned.get();
+        sub->AddTensor(std::move(owned));
+        tensor_map.emplace(src, dst);
+        if (source.HasInitializer(src->Name()) || source.IsConstantInitializer(src->Name())) {
+            sub->CopyInitializerFrom(source, src->Name());
+        }
+        return dst;
+    };
+
+    for (size_t sub_idx = 0; sub_idx < orig_indices.size(); ++sub_idx) {
+        const auto * src_node = source.GetSpineNode(orig_indices[sub_idx]);
+        auto         dst_node = std::make_unique<SpineNode>();
+        dst_node->Name()      = src_node->Name();
+        dst_node->OpType()    = src_node->OpType();
+        dst_node->OpDomain()  = src_node->OpDomain();
+        dst_node->SetSinceVersion(src_node->SinceVersion());
+        dst_node->Attributes() = src_node->Attributes();
+
+        dst_node->Inputs().reserve(src_node->Inputs().size());
+        for (size_t i = 0; i < src_node->Inputs().size(); ++i) {
+            const auto * src_tensor = src_node->Inputs()[i];
+            auto *       dst_tensor = clone_tensor(src_tensor);
+            dst_node->Inputs().push_back(dst_tensor);
+            if (!dst_tensor) {
+                continue;
+            }
+            dst_tensor->AddConsumer(SpineNodeArg(dst_node.get(), i, false));
+            const auto * prod = src_tensor->GetProducer().GetNode();
+            if (!source.IsConstantInitializer(src_tensor->Name()) && (!prod || !member_set.count(prod->Index()))) {
+                if (added_inputs.insert(src_tensor).second) {
+                    sub->AddGraphInputs(dst_tensor);
+                }
+            }
+        }
+
+        dst_node->Outputs().reserve(src_node->Outputs().size());
+        for (size_t i = 0; i < src_node->Outputs().size(); ++i) {
+            const auto * src_tensor = src_node->Outputs()[i];
+            auto *       dst_tensor = clone_tensor(src_tensor);
+            dst_node->Outputs().push_back(dst_tensor);
+            if (!dst_tensor) {
+                continue;
+            }
+            dst_tensor->SetProducer(SpineNodeArg(dst_node.get(), i, true));
+            bool exported = const_cast<SpineTensor *>(src_tensor)->IsGraphOutput();
+            if (!exported) {
+                for (const auto & consumer : const_cast<SpineTensor *>(src_tensor)->GetConsumers()) {
+                    if (consumer.GetNode() && !member_set.count(consumer.GetNode()->Index())) {
+                        exported = true;
+                        break;
+                    }
+                }
+            }
+            if (exported && added_outputs.insert(src_tensor).second) {
+                sub->AddGraphOutputs(dst_tensor);
+            }
+        }
+
+        sub->AddNode(std::move(dst_node));
+    }
+    return sub;
+}
+
+std::vector<std::vector<size_t>> RunGraphPartitioningPass(
+    const SpineGraph &                                                                     graph,
+    const std::function<std::pair<bool, int64_t>(const SpineNode *, const SpineGraph &)> & IsNodeSupported,
+    bool                                                                                   prefer_whole_graph) {
     constexpr int64_t min_score_threshold                = 10;
     constexpr int64_t fuse_node_set_max_iterations       = 8;
     constexpr int64_t fuse_node_set_max_downstream_nodes = 8;
@@ -547,6 +655,46 @@ std::vector<std::vector<size_t>> GraphPartitioning(
     }
 
     return final_supported_node_vecs;
+}
+
+}  // namespace
+
+std::vector<std::vector<size_t>> GraphPartitioning(
+    const SpineGraph &                                                                      graph,
+    const std::function<std::pair<bool, int64_t>(const SpineNode *, const SpineGraph &)> && IsNodeSupported,
+    bool                                                                                    prefer_whole_graph) {
+    const size_t                              total_nodes = graph.GetSpineNodes().size();
+    ::spacemit::utils::spine_hash_set<size_t> excluded_nodes;
+    while (true) {
+        auto partitions = RunGraphPartitioningPass(
+            graph,
+            [&](const SpineNode * node, const SpineGraph & current) {
+                if (excluded_nodes.count(node->Index())) {
+                    return std::make_pair(false, int64_t{ 0 });
+                }
+                return IsNodeSupported(node, current);
+            },
+            prefer_whole_graph);
+        bool found_invalid = false;
+        for (const auto & partition : partitions) {
+            if (partition.size() == total_nodes) {
+                continue;
+            }
+            std::vector<size_t> orig_indices;
+            auto                sub = ExtractPartitionSubgraph(graph, partition, orig_indices);
+            for (size_t sub_idx = 0; sub_idx < orig_indices.size(); ++sub_idx) {
+                const auto * sub_node = sub->GetSpineNode(sub_idx);
+                if (!IsNodeSupported(sub_node, *sub).first) {
+                    if (excluded_nodes.insert(orig_indices[sub_idx]).second) {
+                        found_invalid = true;
+                    }
+                }
+            }
+        }
+        if (!found_invalid) {
+            return partitions;
+        }
+    }
 }
 
 }  // namespace spacemit::framework

@@ -21,6 +21,19 @@
 namespace spacemit::operator_impl {
 namespace {
 
+using NodeSupportFn = bool (*)(const framework::SpineNode &, const framework::SpineGraph &);
+
+enum class DomainPolicy {
+    kCustom,        // Handler validates domain and I/O ports itself.
+    kStandard,      // "", "ai.onnx", or "com.ms.internal.nhwc".
+    kStandardOrMs,  // Standard domains plus "com.microsoft".
+};
+
+struct OpCapabilitySpec {
+    NodeSupportFn check;
+    DomainPolicy  domain = DomainPolicy::kStandard;
+};
+
 bool IsScalarDType(DLDataType dtype) {
     switch (core::DTypeKey(dtype)) {
         case core::DTypeKey(core::dtype::kBool):
@@ -45,8 +58,38 @@ bool IsNumericDType(DLDataType dtype) {
     return IsScalarDType(dtype) && dtype != core::dtype::kBool;
 }
 
-bool SupportsCast(DLDataType input, DLDataType output) {
-    return IsScalarDType(input) && IsScalarDType(output);
+bool IsFloatDType(DLDataType dtype) {
+    return dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16;
+}
+
+bool IsWidthBackedScalarDType(DLDataType dtype) {
+    const auto width = core::DTypeBytes(dtype);
+    return IsScalarDType(dtype) && (width == 1 || width == 2 || width == 4 || width == 8);
+}
+
+bool MatchesDomainPolicy(const std::string & domain, DomainPolicy policy) {
+    if (policy == DomainPolicy::kCustom) {
+        return true;
+    }
+    if (domain.empty() || domain == framework::kOnnxDomainAlias || domain == framework::kMSInternalNHWCDomain) {
+        return true;
+    }
+    return policy == DomainPolicy::kStandardOrMs && domain == framework::kMSDomain;
+}
+
+bool HasLegacyBinaryBroadcast(const framework::SpineNode & node) {
+    const auto & attrs = node.Attributes();
+    return attrs.count("axis") || attrs.count("broadcast") ||
+           (node.OpType() != "PRelu" && node.SinceVersion() > 0 && node.SinceVersion() < 7);
+}
+
+bool HasConstantControlInputs(const framework::SpineNode & node, const framework::SpineGraph & graph, size_t start) {
+    for (size_t i = start; i < node.InputCount(); ++i) {
+        if (node.Input(i).Exists() && !graph.IsConstantInitializer(node.Input(i).Name())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ConstantInput(const framework::SpineNode & node, size_t index, const framework::SpineGraph & graph) {
@@ -81,7 +124,11 @@ bool ConstantInput(const framework::SpineNode & node, size_t index, const framew
     return weight != nullptr;
 }
 
-bool SupportsEinsum(const framework::SpineNode & node) {
+// -----------------------------------------------------------------------------
+// Custom-domain / self-validating frontend resolver adapters
+// -----------------------------------------------------------------------------
+
+bool SupportsEinsum(const framework::SpineNode & node, const framework::SpineGraph &) {
     namespace dtype = core::dtype;
     if (node.OpType() != "Einsum" || (!node.OpDomain().empty() && node.OpDomain() != "ai.onnx") ||
         (node.SinceVersion() > 0 && node.SinceVersion() < 12) || node.InputCount() != 2 || node.OutputCount() != 1 ||
@@ -105,6 +152,46 @@ bool SupportsEinsum(const framework::SpineNode & node) {
     auto plan = ::common::PlanEinsumContraction(attr->second.s(), { node.Input(0).Dim(), node.Input(1).Dim() }, width);
     return plan && node.Output(0).HasKnownRank() &&
            onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), plan->output_shape);
+}
+
+bool SupportsYoloDecode(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::IsYoloDecodeSource(node) && onnxruntime::spacemit::ResolveYoloDecode(node);
+}
+
+bool SupportsWhere(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveWhere(node);
+}
+
+bool SupportsCompare(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveCompare(node);
+}
+
+bool SupportsLogical(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveLogical(node);
+}
+
+bool SupportsBitwise(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveBitwise(node);
+}
+
+bool SupportsConstantOfShape(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveConstantOfShape(node, graph);
+}
+
+bool SupportsGatherElements(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveGatherElements(node, nullptr, /*allow_dynamic=*/true);
+}
+
+bool SupportsGridSample(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveGridSample(node);
+}
+
+bool SupportsLstm(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::IsLstmSource(node) && onnxruntime::spacemit::ResolveDefaultLstm(node, graph);
+}
+
+bool SupportsDynamicQuantizeMatMul(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);
 }
 
 // Admit a node independently of its consumers when the PIR legalization has an exact fallback.
@@ -229,435 +316,539 @@ bool SupportsMatMulInteger(const framework::SpineNode & node, const framework::S
     const auto scale_shape = w_scale->Dim();
     return scale_shape.empty() || (scale_shape.size() == 1 && (scale_shape[0] == 1 || scale_shape[0] == rhs[1]));
 }
-}  // namespace
 
-bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::SpineGraph & graph) {
-    if (node.OpType() == "Einsum") {
-        return SupportsEinsum(node);
-    }
-    if (onnxruntime::spacemit::IsYoloDecodeSource(node)) {
-        return onnxruntime::spacemit::ResolveYoloDecode(node);
-    }
-    if (node.OpType() == "Where") {
-        return onnxruntime::spacemit::ResolveWhere(node);
-    }
-    if (onnxruntime::spacemit::IsCompareOp(node.OpType())) {
-        return onnxruntime::spacemit::ResolveCompare(node);
-    }
-    if (onnxruntime::spacemit::IsLogicalOp(node.OpType())) {
-        return onnxruntime::spacemit::ResolveLogical(node);
-    }
-    if (onnxruntime::spacemit::IsBitwiseOp(node.OpType())) {
-        return onnxruntime::spacemit::ResolveBitwise(node);
-    }
-    if (node.OpType() == "ConstantOfShape") {
-        return onnxruntime::spacemit::ResolveConstantOfShape(node, graph);
-    }
-    if (node.OpType() == "GatherElements") {
-        return onnxruntime::spacemit::ResolveGatherElements(node, nullptr, /*allow_dynamic=*/true);
-    }
-    if (node.OpType() == "GridSample") {
-        return onnxruntime::spacemit::ResolveGridSample(node);
-    }
-    if (onnxruntime::spacemit::IsLstmSource(node)) {
-        return onnxruntime::spacemit::ResolveDefaultLstm(node, graph);
-    }
-    if (node.OpType() == "DynamicQuantizeMatMul") {
-        return onnxruntime::spacemit::SupportsDefaultDynamicQuantizeMatMul(node);
-    }
-    if (node.OpType() == "MatMulInteger") {
-        return SupportsMatMulInteger(node, graph);
-    }
-    if (node.OpType() != "Gelu" &&
-        !(node.OpType() == "SkipSimplifiedLayerNormalization" && node.OpDomain() == "com.microsoft") &&
-        !node.OpDomain().empty() && node.OpDomain() != "ai.onnx" && node.OpDomain() != "com.ms.internal.nhwc") {
+// -----------------------------------------------------------------------------
+// Standard-domain operator family predicates
+// -----------------------------------------------------------------------------
+
+bool SupportsUnaryFloat(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return node.InputCount() == 1 && node.OutputCount() == 1 && IsFloatDType(node.Input(0).Type()) &&
+           node.Output(0).Type() == node.Input(0).Type();
+}
+
+bool SupportsBinaryArithmetic(const framework::SpineNode & node, const framework::SpineGraph &) {
+    if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
+        node.OutputCount() != 1) {
         return false;
     }
-    static const std::unordered_set<std::string> ops{ "ReduceMean",
-                                                      "ReduceMax",
-                                                      "ReduceSum",
-                                                      "ArgMax",
-                                                      "ArgMin",
-                                                      "DynamicQuantizeLinear",
-                                                      "DepthToSpace",
-                                                      "RotaryEmbedding",
-                                                      "Resize",
-                                                      "Conv",
-                                                      "ConvTranspose",
-                                                      "MatMul",
-                                                      "Gemm",
-                                                      "Relu",
-                                                      "LeakyRelu",
-                                                      "HardSigmoid",
-                                                      "HardSwish",
-                                                      "Sigmoid",
-                                                      "Swish",
-                                                      "Gelu",
-                                                      "Elu",
-                                                      "Celu",
-                                                      "Selu",
-                                                      "Clip",
-                                                      "Sqrt",
-                                                      "Abs",
-                                                      "Neg",
-                                                      "Log",
-                                                      "Erf",
-                                                      "Reciprocal",
-                                                      "Softplus",
-                                                      "Softsign",
-                                                      "Sin",
-                                                      "Cos",
-                                                      "Tan",
-                                                      "Sinh",
-                                                      "Cosh",
-                                                      "Tanh",
-                                                      "Floor",
-                                                      "Ceil",
-                                                      "Add",
-                                                      "Sub",
-                                                      "Mul",
-                                                      "Div",
-                                                      "Pow",
-                                                      "PRelu",
-                                                      "QuantizeLinear",
-                                                      "DequantizeLinear",
-                                                      "Cast",
-                                                      "Shape",
-                                                      "Flatten",
-                                                      "Reshape",
-                                                      "Squeeze",
-                                                      "Unsqueeze",
-                                                      "Identity",
-                                                      "Transpose",
-                                                      "Split",
-                                                      "Concat",
-                                                      "Slice",
-                                                      "Pad",
-                                                      "Tile",
-                                                      "Expand",
-                                                      "Softmax",
-                                                      "LogSoftmax",
-                                                      "LayerNormalization",
-                                                      "RMSNormalization",
-                                                      "SimplifiedLayerNormalization",
-                                                      "SkipSimplifiedLayerNormalization",
-                                                      "InstanceNormalization",
-                                                      "BatchNormalization",
-                                                      "GroupNormalization",
-                                                      "Gather",
-                                                      "MaxPool",
-                                                      "AveragePool",
-                                                      "GlobalAveragePool",
-                                                      "GlobalMaxPool" };
-    if (!ops.count(node.OpType())) {
+    const auto dtype = node.Output(0).Type();
+    return node.Input(0).Type() == dtype && node.Input(1).Type() == dtype &&
+           (dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16 || dtype == core::dtype::kInt32 ||
+            dtype == core::dtype::kInt64);
+}
+
+bool SupportsBinaryFloat(const framework::SpineNode & node, const framework::SpineGraph &) {
+    if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
+        node.OutputCount() != 1) {
         return false;
     }
-    if (node.InputCount() == 0 || !node.InputPtr(0) || node.OutputCount() == 0 || !node.OutputPtr(0)) {
+    const auto dtype = node.Input(0).Type();
+    return IsFloatDType(dtype) && node.Input(1).Type() == dtype && node.Output(0).Type() == dtype;
+}
+
+bool SupportsAbs(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto dtype = node.Input(0).Type();
+    return node.InputCount() == 1 && node.OutputCount() == 1 && IsNumericDType(dtype) && node.Output(0).Type() == dtype;
+}
+
+bool SupportsClip(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto dtype = node.Input(0).Type();
+    if (node.InputCount() > 3 || node.OutputCount() != 1 || !IsNumericDType(dtype) || node.Output(0).Type() != dtype) {
         return false;
     }
-    const auto & op    = node.OpType();
-    const auto & attrs = node.Attributes();
-    if (attrs.count("activation") || attrs.count("fused_activation")) {
-        return false;
-    }
-    const bool binary = op == "Add" || op == "Mul" || op == "Sub" || op == "Div" || op == "Pow" || op == "PRelu";
-    if (binary && (attrs.count("axis") || attrs.count("broadcast") ||
-                   (op != "PRelu" && node.SinceVersion() > 0 && node.SinceVersion() < 7))) {
-        return false;
-    }
-    if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
-        if (node.InputCount() != 2 || !node.InputPtr(1) || node.OutputCount() != 1) {
+    for (size_t i = 1; i < node.InputCount(); ++i) {
+        if (!node.Input(i).Exists()) {
+            continue;
+        }
+        if (node.Input(i).Type() != dtype || !node.Input(i).HasKnownRank()) {
             return false;
         }
-        const auto dtype = node.Output(0).Type();
-        if (node.Input(0).Type() != dtype || node.Input(1).Type() != dtype) {
-            return false;
-        }
-        if (dtype != core::dtype::kFloat32 && dtype != core::dtype::kFloat16 && dtype != core::dtype::kInt32 &&
-            dtype != core::dtype::kInt64) {
-            return false;
-        }
-    }
-    if (op == "Shape") {
-        return onnxruntime::spacemit::ResolveShape(node);
-    }
-    if (op == "ReduceMean" || op == "ReduceMax" || op == "ReduceSum") {
-        return onnxruntime::spacemit::ResolveReduction(node, nullptr, &graph);
-    }
-    if (op == "ArgMax" || op == "ArgMin") {
-        return onnxruntime::spacemit::ResolveArgReduction(node);
-    }
-    if (op == "Softmax" || op == "LogSoftmax") {
-        return onnxruntime::spacemit::ResolveSoftmaxAxis(node);
-    }
-    if (op == "QuantizeLinear" || op == "DequantizeLinear") {
-        return onnxruntime::spacemit::SupportsQdq(node, onnxruntime::spacemit::kDefaultQdqFormat);
-    }
-    if (op == "DynamicQuantizeLinear") {
-        return onnxruntime::spacemit::ResolveDynamicQuantizeLinear(node);
-    }
-    if (op == "DepthToSpace") {
-        return onnxruntime::spacemit::ResolveDepthToSpace(node);
-    }
-    if (op == "RotaryEmbedding") {
-        return onnxruntime::spacemit::ResolveRotaryEmbedding(node);
-    }
-    if (op == "ConvTranspose") {
-        return ::onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true,
-                                                             /*allow_dynamic=*/true);
-    }
-    if (op == "Resize") {
-        const auto & in   = node.Input(0).Dim();
-        const auto & out  = node.Output(0).Dim();
-        const auto   rank = in.size();
-        if (rank < 3 || rank > 5 || out.size() != rank || node.InputCount() != 3 || !node.InputPtr(2) ||
-            !graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != core::dtype::kFloat32 ||
-            node.Input(2).Dim() != core::SpineDims{ int64_t(rank) } || node.OutputCount() != 1 ||
-            node.Input(0).Type() != node.Output(0).Type() ||
-            (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16 &&
-             node.Input(0).Type() != core::dtype::kInt8) ||
-            in.front() != out.front() || in.back() != out.back()) {
-            return false;
-        }
-        for (size_t axis = 0; axis < rank; ++axis) {
-            if (in[axis] <= 0 || out[axis] < in[axis] || out[axis] % in[axis]) {
-                return false;
-            }
-        }
-        const auto text = [&](const char * key, const char * fallback) -> std::string {
-            const auto it = attrs.find(key);
-            return it == attrs.end()                                           ? fallback :
-                   it->second.type() == ONNX_NAMESPACE::AttributeProto::STRING ? it->second.s() :
-                                                                                 "";
-        };
-        const auto mode = text("mode", "nearest"), coord = text("coordinate_transformation_mode", "half_pixel");
-        const auto nearest = text("nearest_mode", "round_prefer_floor");
-        if ((mode != "nearest" && mode != "linear") || (coord != "asymmetric" && coord != "half_pixel") ||
-            (mode == "nearest" && nearest != "floor" && nearest != "round_prefer_floor") ||
-            text("data_format", rank == 3 ? "NWC" :
-                                rank == 4 ? "NHWC" :
-                                            "NDHWC") != (rank == 3 ? "NWC" :
-                                                         rank == 4 ? "NHWC" :
-                                                                     "NDHWC") ||
-            attrs.count("axes") || text("keep_aspect_ratio_policy", "stretch") != "stretch") {
-            return false;
-        }
-        for (const char * key : { "antialias", "exclude_outside" }) {
-            const auto it = attrs.find(key);
-            if (it != attrs.end() && (it->second.type() != ONNX_NAMESPACE::AttributeProto::INT || it->second.i())) {
-                return false;
-            }
-        }
-        // The capability view reorders shapes before layout propagation; scales
-        // still have their ONNX axis order. The importer validates their bytes
-        // after layout propagation has transformed the constant as well.
-        return true;
-    }
-    if (op == "Flatten") {
-        return onnxruntime::spacemit::ResolveFlatten(node);
-    }
-    if (op == "Gather") {
-        return onnxruntime::spacemit::ResolveGather(node, nullptr, /*allow_dynamic=*/true);
-    }
-    if (onnxruntime::spacemit::IsExtendedNormalization(op)) {
-        return onnxruntime::spacemit::SupportsExtendedNormalization(node);
-    }
-    if (op == "BatchNormalization") {
-        return onnxruntime::spacemit::SupportsBatchNormalization(node);
-    }
-    if (op == "LayerNormalization") {
-        if (node.InputCount() < 2 || node.InputCount() > 3 || !node.InputPtr(1) || node.OutputCount() != 1 ||
-            (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16) ||
-            node.Output(0).Type() != node.Input(0).Type()) {
-            return false;
-        }
-        const auto & shape     = node.Input(0).Dim();
-        const auto & out_shape = node.Output(0).Dim();
-        if (shape.size() != out_shape.size()) {
-            return false;
-        }
-        for (size_t d = 0; d < shape.size(); ++d) {
-            if (shape[d] == 0 || out_shape[d] == 0 || (shape[d] > 0 && out_shape[d] > 0 && shape[d] != out_shape[d])) {
-                return false;
-            }
-        }
-        int64_t axis = -1;
-        for (const auto & [key, attr] : attrs) {
-            if (key == "axis" || key == "stash_type") {
-                if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT) {
-                    return false;
-                }
-                if (key == "axis") {
-                    axis = attr.i();
-                } else if (attr.i() != 0 && attr.i() != 1) {
-                    return false;
-                }
-            } else if (key == "epsilon") {
-                if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f()) || attr.f() < 0) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        const auto rank = static_cast<int64_t>(shape.size());
-        if (axis < -rank || axis >= rank) {
-            return false;
-        }
-        if (axis < 0) {
-            axis += rank;
-        }
-        int64_t known_channels = 1;
-        for (int64_t d = axis; d < rank; ++d) {
-            if (shape[d] > 0) {
-                if (known_channels > INT64_MAX / shape[d]) {
-                    return false;
-                }
-                known_channels *= shape[d];
-            }
-        }
-        core::SpineDims first_suffix;
-        for (size_t slot = 1; slot < node.InputCount(); ++slot) {
-            if (node.InputPtr(slot)) {
-                if (node.Input(slot).Type() != node.Input(0).Type()) {
-                    return false;
-                }
-                const auto & affine_dim = node.Input(slot).Dim();
-                if (!paddle::dialect::LayerNormAffineMatches(shape, axis, affine_dim, /*require_static=*/false)) {
-                    return false;
-                }
-                int64_t count = 1;
-                for (auto extent : affine_dim) {
-                    if (extent <= 0 || count > INT64_MAX / extent) {
-                        return false;
-                    }
-                    count *= extent;
-                }
-                const auto            suffix_rank = static_cast<size_t>(rank - axis);
-                const core::SpineDims affine_suffix(affine_dim.end() - suffix_rank, affine_dim.end());
-                if (first_suffix.empty()) {
-                    first_suffix = affine_suffix;
-                } else if (affine_suffix != first_suffix) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-    if (op == "Abs" || op == "Clip") {
-        const auto in_dtype  = node.Input(0).Type();
-        const auto out_dtype = node.Output(0).Type();
-        if (!IsNumericDType(in_dtype) || out_dtype != in_dtype || node.OutputCount() != 1) {
-            return false;
-        }
-        if (op == "Abs") {
-            return node.InputCount() == 1;
-        }
-        if (node.InputCount() > 3) {
-            return false;
-        }
-        for (size_t i = 1; i < node.InputCount(); ++i) {
-            if (!node.InputPtr(i) || !node.Input(i).Exists()) {
-                continue;
-            }
-            if (node.Input(i).Type() != in_dtype || !node.Input(i).HasKnownRank()) {
-                return false;
-            }
-            const auto shape = node.Input(i).Dim();
-            if (!shape.empty() && shape != core::SpineDims{ 1 }) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Transpose") {
-        const auto width = core::DTypeBytes(node.Input(0).Type());
-        return node.InputCount() == 1 && node.OutputCount() == 1 && node.Input(0).Type() == node.Output(0).Type() &&
-               (width == 1 || width == 2 || width == 4 || width == 8);
-    }
-    if (op == "Cast") {
-        if (node.OutputCount() != 1) {
-            return false;
-        }
-        return SupportsCast(node.Input(0).Type(), node.Output(0).Type());
-    }
-    if (op == "Pad") {
-        return onnxruntime::spacemit::ResolvePad(node, graph);
-    }
-    if (op == "Tile" || op == "Expand") {
-        return onnxruntime::spacemit::ResolveTile(node, graph);
-    }
-    if (op == "MatMul") {
-        if (node.InputCount() != 2 || !node.InputPtr(1) || node.OutputCount() != 1) {
-            return false;
-        }
-        const auto dtype = node.Input(0).Type();
-        if ((dtype != core::dtype::kFloat16 && dtype != core::dtype::kFloat32) || node.Input(1).Type() != dtype ||
-            node.Output(0).Type() != dtype) {
-            return false;
-        }
-        try {
-            const auto output = phi::MatMulOutputDims(node.Input(0).Dim(), node.Input(1).Dim(), false, false);
-            return onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), output);
-        } catch (const std::invalid_argument &) {
-            return false;
-        }
-    }
-    if (op == "Conv" || op == "Gemm") {
-        if (!ConstantInput(node, 1, graph)) {
-            return false;
-        }
-        const auto weight = node.Input(1).Dim();
-        const auto input  = node.Input(0).Dim();
-        if (op == "Conv") {
-            return input.size() >= 3 && input.size() <= 5 && weight.size() == input.size();
-        }
-        if (weight.size() != 2 || input.size() < 2) {
-            return false;
-        }
-        const auto trans_a = attrs.find("transA");
-        if (trans_a != attrs.end() && trans_a->second.i() != 0) {
-            return false;
-        }
-        const auto trans_b = attrs.find("transB");
-        const auto columns = weight[trans_b != attrs.end() && trans_b->second.i() ? 0 : 1];
-        return !node.Input(2).Exists() || node.Input(2).Dim() == core::SpineDims{ columns };
-    }
-    if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Split" || op == "Slice") {
-        const bool runtime_shape_input =
-            op == "Reshape" && node.InputCount() == 2 && node.InputPtr(1) && !node.Input(1).GetProducer().Exists() &&
-            (node.Input(1).Type() == core::dtype::kInt64 || node.Input(1).Type() == core::dtype::kInt32) &&
-            node.Input(1).Dim().size() == 1 && node.Input(1).Dim()[0] >= 0 &&
-            node.Input(1).Dim()[0] <= ::common::DDim::kMaxRank;
-        const bool shape_derived_reshape =
-            op == "Reshape" &&
-            (onnxruntime::spacemit::ResolveShapeDerivedReshape(node, graph, nullptr, /*allow_runtime_shape=*/true) ||
-             runtime_shape_input);
-        const bool shape_derived_slice = op == "Slice" && onnxruntime::spacemit::ResolveShapeDerivedSlice(node, graph);
-        if (!shape_derived_slice) {
-            for (size_t i = 1; i < node.InputCount(); ++i) {
-                if (shape_derived_reshape && i == 1) {
-                    continue;
-                }
-                if (node.InputPtr(i) && !graph.IsConstantInitializer(node.Input(i).Name())) {
-                    return false;
-                }
-            }
-        }
-    }
-    if (op == "Split" || op == "Slice" || op == "Concat") {
-        const auto width = core::DTypeBytes(node.Input(0).Type());
-        if (width != 1 && width != 2 && width != 4 && width != 8) {
-            return false;
-        }
-    }
-    if (op == "MaxPool" || op == "AveragePool" || op == "GlobalAveragePool" || op == "GlobalMaxPool") {
-        const auto rank = node.Input(0).Dim().size();
-        if (rank < 3 || rank > 5 || node.OutputCount() != 1) {
+        const auto shape = node.Input(i).Dim();
+        if (!shape.empty() && shape != core::SpineDims{ 1 }) {
             return false;
         }
     }
     return true;
+}
+
+bool SupportsCastNode(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return node.OutputCount() == 1 && IsScalarDType(node.Input(0).Type()) && IsScalarDType(node.Output(0).Type());
+}
+
+bool SupportsIdentity(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return node.InputCount() == 1 && node.OutputCount() == 1 && IsScalarDType(node.Input(0).Type()) &&
+           node.Output(0).Type() == node.Input(0).Type();
+}
+
+bool SupportsTranspose(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto width = core::DTypeBytes(node.Input(0).Type());
+    return node.InputCount() == 1 && node.OutputCount() == 1 && node.Input(0).Type() == node.Output(0).Type() &&
+           (width == 1 || width == 2 || width == 4 || width == 8);
+}
+
+bool SupportsShape(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveShape(node);
+}
+
+bool SupportsReduction(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveReduction(node, nullptr, &graph);
+}
+
+bool SupportsArgReduction(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveArgReduction(node);
+}
+
+bool SupportsSoftmax(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveSoftmaxAxis(node);
+}
+
+bool SupportsQdqNode(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::SupportsQdq(node, onnxruntime::spacemit::kDefaultQdqFormat);
+}
+
+bool SupportsDynamicQuantizeLinear(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveDynamicQuantizeLinear(node);
+}
+
+bool SupportsDepthToSpace(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveDepthToSpace(node);
+}
+
+bool SupportsRotaryEmbedding(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveRotaryEmbedding(node);
+}
+
+bool SupportsConvTranspose(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveConvTranspose(node, nullptr, &graph, /*allow_half_weight_scale=*/true,
+                                                       /*allow_dynamic=*/true);
+}
+
+bool SupportsFlatten(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveFlatten(node);
+}
+
+bool SupportsGather(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveGather(node, nullptr, /*allow_dynamic=*/true);
+}
+
+bool SupportsExtendedNorm(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::SupportsExtendedNormalization(node);
+}
+
+bool SupportsBatchNorm(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::SupportsBatchNormalization(node);
+}
+
+bool SupportsPad(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolvePad(node, graph);
+}
+
+bool SupportsTileOrExpand(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveTile(node, graph);
+}
+
+bool SupportsPool(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto rank = node.Input(0).Dim().size();
+    return node.InputCount() == 1 && node.OutputCount() == 1 && rank >= 3 && rank <= 5 &&
+           IsFloatDType(node.Input(0).Type()) && node.Output(0).Type() == node.Input(0).Type();
+}
+
+bool SupportsMatMul(const framework::SpineNode & node, const framework::SpineGraph &) {
+    if (node.InputCount() != 2 || !node.Input(1).Exists() || node.OutputCount() != 1) {
+        return false;
+    }
+    const auto dtype = node.Input(0).Type();
+    if (!IsFloatDType(dtype) || node.Input(1).Type() != dtype || node.Output(0).Type() != dtype) {
+        return false;
+    }
+    try {
+        const auto output = phi::MatMulOutputDims(node.Input(0).Dim(), node.Input(1).Dim(), false, false);
+        return onnxruntime::spacemit::MatchesLogicalShape(node.Output(0), output);
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+bool SupportsConv(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.InputCount() < 2 || !node.Input(1).Exists() || node.OutputCount() != 1 || !ConstantInput(node, 1, graph)) {
+        return false;
+    }
+    const auto dtype = node.Input(0).Type();
+    if (!IsFloatDType(dtype) || node.Input(1).Type() != dtype || node.Output(0).Type() != dtype) {
+        return false;
+    }
+    if (node.InputCount() >= 3 && node.Input(2).Exists() && node.Input(2).Type() != dtype) {
+        return false;
+    }
+    const auto input_rank = node.Input(0).Dim().size();
+    return input_rank >= 3 && input_rank <= 5 && node.Input(1).Dim().size() == input_rank;
+}
+
+bool SupportsGemm(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.InputCount() < 2 || !node.Input(1).Exists() || node.OutputCount() != 1 || !ConstantInput(node, 1, graph)) {
+        return false;
+    }
+    const auto dtype = node.Input(0).Type();
+    if (!IsFloatDType(dtype) || node.Input(1).Type() != dtype || node.Output(0).Type() != dtype) {
+        return false;
+    }
+    if (node.InputCount() >= 3 && node.Input(2).Exists() && node.Input(2).Type() != dtype) {
+        return false;
+    }
+    const auto weight = node.Input(1).Dim();
+    const auto input  = node.Input(0).Dim();
+    if (weight.size() != 2 || input.size() < 2) {
+        return false;
+    }
+    const auto & attrs   = node.Attributes();
+    const auto   trans_a = attrs.find("transA");
+    if (trans_a != attrs.end() && trans_a->second.i() != 0) {
+        return false;
+    }
+    for (const char * scale_attr : { "alpha", "beta" }) {
+        const auto it = attrs.find(scale_attr);
+        if (it != attrs.end() &&
+            (it->second.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || it->second.f() != 1.0f)) {
+            return false;
+        }
+    }
+    const auto trans_b = attrs.find("transB");
+    const auto columns = weight[trans_b != attrs.end() && trans_b->second.i() ? 0 : 1];
+    return !node.Input(2).Exists() || node.Input(2).Dim() == core::SpineDims{ columns };
+}
+
+bool SupportsResize(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    const auto & attrs = node.Attributes();
+    const auto & in    = node.Input(0).Dim();
+    const auto & out   = node.Output(0).Dim();
+    const auto   rank  = in.size();
+    if (rank < 3 || rank > 5 || out.size() != rank || node.InputCount() != 3 || !node.Input(2).Exists() ||
+        !graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != core::dtype::kFloat32 ||
+        node.Input(2).Dim() != core::SpineDims{ int64_t(rank) } || node.OutputCount() != 1 ||
+        node.Input(0).Type() != node.Output(0).Type() ||
+        (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16 &&
+         node.Input(0).Type() != core::dtype::kInt8) ||
+        in.front() != out.front() || in.back() != out.back()) {
+        return false;
+    }
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (in[axis] <= 0 || out[axis] < in[axis] || out[axis] % in[axis]) {
+            return false;
+        }
+    }
+    const auto text = [&](const char * key, const char * fallback) -> std::string {
+        const auto it = attrs.find(key);
+        return it == attrs.end()                                           ? fallback :
+               it->second.type() == ONNX_NAMESPACE::AttributeProto::STRING ? it->second.s() :
+                                                                             "";
+    };
+    const auto mode    = text("mode", "nearest");
+    const auto coord   = text("coordinate_transformation_mode", "half_pixel");
+    const auto nearest = text("nearest_mode", "round_prefer_floor");
+    const auto fmt     = rank == 3 ? "NWC" : rank == 4 ? "NHWC" : "NDHWC";
+    if ((mode != "nearest" && mode != "linear") || (coord != "asymmetric" && coord != "half_pixel") ||
+        (mode == "nearest" && nearest != "floor" && nearest != "round_prefer_floor") ||
+        text("data_format", fmt) != fmt || attrs.count("axes") ||
+        text("keep_aspect_ratio_policy", "stretch") != "stretch") {
+        return false;
+    }
+    for (const char * key : { "antialias", "exclude_outside" }) {
+        const auto it = attrs.find(key);
+        if (it != attrs.end() && (it->second.type() != ONNX_NAMESPACE::AttributeProto::INT || it->second.i())) {
+            return false;
+        }
+    }
+    // The capability view reorders shapes before layout propagation; scales
+    // still have their ONNX axis order. The importer validates their bytes
+    // after layout propagation has transformed the constant as well.
+    return true;
+}
+
+bool SupportsLayerNormalization(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto & attrs = node.Attributes();
+    if (node.InputCount() < 2 || node.InputCount() > 3 || !node.Input(1).Exists() || node.OutputCount() != 1 ||
+        !IsFloatDType(node.Input(0).Type()) || node.Output(0).Type() != node.Input(0).Type()) {
+        return false;
+    }
+    const auto & shape     = node.Input(0).Dim();
+    const auto & out_shape = node.Output(0).Dim();
+    if (shape.size() != out_shape.size()) {
+        return false;
+    }
+    for (size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] == 0 || out_shape[d] == 0 || (shape[d] > 0 && out_shape[d] > 0 && shape[d] != out_shape[d])) {
+            return false;
+        }
+    }
+    int64_t axis = -1;
+    for (const auto & [key, attr] : attrs) {
+        if (key == "axis" || key == "stash_type") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT) {
+                return false;
+            }
+            if (key == "axis") {
+                axis = attr.i();
+            } else if (attr.i() != 0 && attr.i() != 1) {
+                return false;
+            }
+        } else if (key == "epsilon") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f()) || attr.f() < 0) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    const auto rank = static_cast<int64_t>(shape.size());
+    if (axis < -rank || axis >= rank) {
+        return false;
+    }
+    if (axis < 0) {
+        axis += rank;
+    }
+    int64_t known_channels = 1;
+    for (int64_t d = axis; d < rank; ++d) {
+        if (shape[d] > 0) {
+            if (known_channels > INT64_MAX / shape[d]) {
+                return false;
+            }
+            known_channels *= shape[d];
+        }
+    }
+    core::SpineDims first_suffix;
+    for (size_t slot = 1; slot < node.InputCount(); ++slot) {
+        if (!node.Input(slot).Exists()) {
+            continue;
+        }
+        if (node.Input(slot).Type() != node.Input(0).Type()) {
+            return false;
+        }
+        const auto & affine_dim = node.Input(slot).Dim();
+        if (!paddle::dialect::LayerNormAffineMatches(shape, axis, affine_dim, /*require_static=*/false)) {
+            return false;
+        }
+        int64_t count = 1;
+        for (auto extent : affine_dim) {
+            if (extent <= 0 || count > INT64_MAX / extent) {
+                return false;
+            }
+            count *= extent;
+        }
+        const auto            suffix_rank = static_cast<size_t>(rank - axis);
+        const core::SpineDims affine_suffix(affine_dim.end() - suffix_rank, affine_dim.end());
+        if (first_suffix.empty()) {
+            first_suffix = affine_suffix;
+        } else if (affine_suffix != first_suffix) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SupportsReshape(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if (node.OutputCount() != 1 || !IsScalarDType(node.Input(0).Type()) ||
+        node.Output(0).Type() != node.Input(0).Type()) {
+        return false;
+    }
+    const bool runtime_shape_input =
+        node.InputCount() == 2 && node.Input(1).Exists() && !node.Input(1).GetProducer().Exists() &&
+        (node.Input(1).Type() == core::dtype::kInt64 || node.Input(1).Type() == core::dtype::kInt32) &&
+        node.Input(1).Dim().size() == 1 && node.Input(1).Dim()[0] >= 0 &&
+        node.Input(1).Dim()[0] <= ::common::DDim::kMaxRank;
+    if (runtime_shape_input ||
+        onnxruntime::spacemit::ResolveShapeDerivedReshape(node, graph, nullptr, /*allow_runtime_shape=*/true)) {
+        return HasConstantControlInputs(node, graph, 2);
+    }
+    return HasConstantControlInputs(node, graph, 1);
+}
+
+bool SupportsSqueezeOrUnsqueeze(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return node.OutputCount() == 1 && IsScalarDType(node.Input(0).Type()) &&
+           node.Output(0).Type() == node.Input(0).Type() && HasConstantControlInputs(node, graph, 1);
+}
+
+bool SupportsSplit(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    const auto dtype = node.Input(0).Type();
+    if (!IsWidthBackedScalarDType(dtype) || !HasConstantControlInputs(node, graph, 1)) {
+        return false;
+    }
+    for (size_t i = 0; i < node.OutputCount(); ++i) {
+        if (node.Output(i).Exists() && node.Output(i).Type() != dtype) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SupportsConcat(const framework::SpineNode & node, const framework::SpineGraph &) {
+    const auto dtype = node.Input(0).Type();
+    if (node.OutputCount() != 1 || !IsWidthBackedScalarDType(dtype) || node.Output(0).Type() != dtype) {
+        return false;
+    }
+    for (size_t i = 1; i < node.InputCount(); ++i) {
+        if (!node.Input(i).Exists() || node.Input(i).Type() != dtype) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SupportsSlice(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    if ((node.SinceVersion() > 0 && node.SinceVersion() < 10) || node.InputCount() < 3 || node.InputCount() > 5 ||
+        node.OutputCount() != 1) {
+        return false;
+    }
+    const auto dtype = node.Input(0).Type();
+    if (!IsWidthBackedScalarDType(dtype) || node.Output(0).Type() != dtype) {
+        return false;
+    }
+    return onnxruntime::spacemit::ResolveShapeDerivedSlice(node, graph) || HasConstantControlInputs(node, graph, 1);
+}
+
+const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapabilityRegistry() {
+    static const std::unordered_map<std::string_view, OpCapabilitySpec> kRegistry = {
+        // Custom-domain / self-validating frontend resolvers
+        { "Einsum",                           { &SupportsEinsum, DomainPolicy::kCustom }                },
+        { "YoloDecode",                       { &SupportsYoloDecode, DomainPolicy::kCustom }            },
+        { "Where",                            { &SupportsWhere, DomainPolicy::kCustom }                 },
+        { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },
+        { "Greater",                          { &SupportsCompare, DomainPolicy::kCustom }               },
+        { "GreaterOrEqual",                   { &SupportsCompare, DomainPolicy::kCustom }               },
+        { "Less",                             { &SupportsCompare, DomainPolicy::kCustom }               },
+        { "LessOrEqual",                      { &SupportsCompare, DomainPolicy::kCustom }               },
+        { "Not",                              { &SupportsLogical, DomainPolicy::kCustom }               },
+        { "And",                              { &SupportsLogical, DomainPolicy::kCustom }               },
+        { "Or",                               { &SupportsLogical, DomainPolicy::kCustom }               },
+        { "Xor",                              { &SupportsLogical, DomainPolicy::kCustom }               },
+        { "BitwiseNot",                       { &SupportsBitwise, DomainPolicy::kCustom }               },
+        { "BitwiseAnd",                       { &SupportsBitwise, DomainPolicy::kCustom }               },
+        { "BitwiseOr",                        { &SupportsBitwise, DomainPolicy::kCustom }               },
+        { "BitwiseXor",                       { &SupportsBitwise, DomainPolicy::kCustom }               },
+        { "ConstantOfShape",                  { &SupportsConstantOfShape, DomainPolicy::kCustom }       },
+        { "GatherElements",                   { &SupportsGatherElements, DomainPolicy::kCustom }        },
+        { "GridSample",                       { &SupportsGridSample, DomainPolicy::kCustom }            },
+        { "LSTM",                             { &SupportsLstm, DomainPolicy::kCustom }                  },
+        { "DynamicQuantizeLSTM",              { &SupportsLstm, DomainPolicy::kCustom }                  },
+        { "DynamicQuantizeMatMul",            { &SupportsDynamicQuantizeMatMul, DomainPolicy::kCustom } },
+        { "MatMulInteger",                    { &SupportsMatMulInteger, DomainPolicy::kCustom }         },
+
+        // Binary arithmetic & float pointwise
+        { "Add",                              { &SupportsBinaryArithmetic }                             },
+        { "Sub",                              { &SupportsBinaryArithmetic }                             },
+        { "Mul",                              { &SupportsBinaryArithmetic }                             },
+        { "Div",                              { &SupportsBinaryArithmetic }                             },
+        { "Pow",                              { &SupportsBinaryFloat }                                  },
+        { "PRelu",                            { &SupportsBinaryFloat }                                  },
+
+        // Unary floating-point elementwise
+        { "Relu",                             { &SupportsUnaryFloat }                                   },
+        { "LeakyRelu",                        { &SupportsUnaryFloat }                                   },
+        { "HardSigmoid",                      { &SupportsUnaryFloat }                                   },
+        { "HardSwish",                        { &SupportsUnaryFloat }                                   },
+        { "Sigmoid",                          { &SupportsUnaryFloat }                                   },
+        { "Swish",                            { &SupportsUnaryFloat }                                   },
+        { "Gelu",                             { &SupportsUnaryFloat, DomainPolicy::kStandardOrMs }      },
+        { "Elu",                              { &SupportsUnaryFloat }                                   },
+        { "Celu",                             { &SupportsUnaryFloat }                                   },
+        { "Selu",                             { &SupportsUnaryFloat }                                   },
+        { "Sqrt",                             { &SupportsUnaryFloat }                                   },
+        { "Neg",                              { &SupportsUnaryFloat }                                   },
+        { "Log",                              { &SupportsUnaryFloat }                                   },
+        { "Erf",                              { &SupportsUnaryFloat }                                   },
+        { "Reciprocal",                       { &SupportsUnaryFloat }                                   },
+        { "Softplus",                         { &SupportsUnaryFloat }                                   },
+        { "Softsign",                         { &SupportsUnaryFloat }                                   },
+        { "Sin",                              { &SupportsUnaryFloat }                                   },
+        { "Cos",                              { &SupportsUnaryFloat }                                   },
+        { "Tan",                              { &SupportsUnaryFloat }                                   },
+        { "Sinh",                             { &SupportsUnaryFloat }                                   },
+        { "Cosh",                             { &SupportsUnaryFloat }                                   },
+        { "Tanh",                             { &SupportsUnaryFloat }                                   },
+        { "Floor",                            { &SupportsUnaryFloat }                                   },
+        { "Ceil",                             { &SupportsUnaryFloat }                                   },
+
+        // Numeric pointwise & type conversion
+        { "Abs",                              { &SupportsAbs }                                          },
+        { "Clip",                             { &SupportsClip }                                         },
+        { "Cast",                             { &SupportsCastNode }                                     },
+
+        // Reductions & Softmax
+        { "ReduceMean",                       { &SupportsReduction }                                    },
+        { "ReduceMax",                        { &SupportsReduction }                                    },
+        { "ReduceSum",                        { &SupportsReduction }                                    },
+        { "ArgMax",                           { &SupportsArgReduction }                                 },
+        { "ArgMin",                           { &SupportsArgReduction }                                 },
+        { "Softmax",                          { &SupportsSoftmax }                                      },
+        { "LogSoftmax",                       { &SupportsSoftmax }                                      },
+
+        // Quantization
+        { "QuantizeLinear",                   { &SupportsQdqNode }                                      },
+        { "DequantizeLinear",                 { &SupportsQdqNode }                                      },
+        { "DynamicQuantizeLinear",            { &SupportsDynamicQuantizeLinear }                        },
+
+        // Convolution, Matrix & Pooling
+        { "Conv",                             { &SupportsConv }                                         },
+        { "ConvTranspose",                    { &SupportsConvTranspose }                                },
+        { "MatMul",                           { &SupportsMatMul }                                       },
+        { "Gemm",                             { &SupportsGemm }                                         },
+        { "MaxPool",                          { &SupportsPool }                                         },
+        { "AveragePool",                      { &SupportsPool }                                         },
+        { "GlobalAveragePool",                { &SupportsPool }                                         },
+        { "GlobalMaxPool",                    { &SupportsPool }                                         },
+
+        // Normalization
+        { "LayerNormalization",               { &SupportsLayerNormalization }                           },
+        { "RMSNormalization",                 { &SupportsExtendedNorm }                                 },
+        { "SimplifiedLayerNormalization",     { &SupportsExtendedNorm }                                 },
+        { "SkipSimplifiedLayerNormalization", { &SupportsExtendedNorm, DomainPolicy::kStandardOrMs }    },
+        { "InstanceNormalization",            { &SupportsExtendedNorm }                                 },
+        { "GroupNormalization",               { &SupportsExtendedNorm }                                 },
+        { "BatchNormalization",               { &SupportsBatchNorm }                                    },
+
+        // Spatial & Attention
+        { "DepthToSpace",                     { &SupportsDepthToSpace }                                 },
+        { "RotaryEmbedding",                  { &SupportsRotaryEmbedding }                              },
+        { "Resize",                           { &SupportsResize }                                       },
+
+        // Data movement & Shape
+        { "Shape",                            { &SupportsShape }                                        },
+        { "Flatten",                          { &SupportsFlatten }                                      },
+        { "Reshape",                          { &SupportsReshape }                                      },
+        { "Squeeze",                          { &SupportsSqueezeOrUnsqueeze }                           },
+        { "Unsqueeze",                        { &SupportsSqueezeOrUnsqueeze }                           },
+        { "Identity",                         { &SupportsIdentity }                                     },
+        { "Transpose",                        { &SupportsTranspose }                                    },
+        { "Split",                            { &SupportsSplit }                                        },
+        { "Concat",                           { &SupportsConcat }                                       },
+        { "Slice",                            { &SupportsSlice }                                        },
+        { "Pad",                              { &SupportsPad }                                          },
+        { "Tile",                             { &SupportsTileOrExpand }                                 },
+        { "Expand",                           { &SupportsTileOrExpand }                                 },
+        { "Gather",                           { &SupportsGather }                                       },
+    };
+    return kRegistry;
+}
+
+}  // namespace
+
+bool IsDefaultNodeSupported(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    const auto & registry = DefaultCapabilityRegistry();
+    const auto   it       = registry.find(node.OpType());
+    if (it == registry.end()) {
+        return false;
+    }
+    const auto & spec = it->second;
+    if (node.Attributes().count("activation") || node.Attributes().count("fused_activation")) {
+        return false;
+    }
+    if (!MatchesDomainPolicy(node.OpDomain(), spec.domain)) {
+        return false;
+    }
+    if (spec.domain != DomainPolicy::kCustom &&
+        (node.InputCount() == 0 || !node.Input(0).Exists() || node.OutputCount() == 0 || !node.Output(0).Exists())) {
+        return false;
+    }
+    return spec.check(node, graph);
 }
 
 void CheckAndLegalizeDefaultGraph(framework::SpineGraph & graph) {

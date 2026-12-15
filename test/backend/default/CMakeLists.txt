@@ -38,6 +38,7 @@ spine_add_executable(
   operator/tensor/gather_elements_test.cc
   operator/tensor/gather_test.cc
   operator/tensor/grid_sample_test.cc
+  operator/tensor/pad_test.cc
   operator/tensor/resize_test.cc
   operator/tensor/slice_test.cc
   operator/tensor/split_test.cc

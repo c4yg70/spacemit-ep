@@ -56,15 +56,14 @@ Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签�
 [执行回调](../src/frontend/onnxruntime/spacemit_ep.cc) ·
 [输入签名](../src/framework/spine_graph_executor.cc)
 
-### 对齐共享准入、后端校验和导入
+### 对齐前端准入、后端校验和导入
 
-1. `GetCapability` 先用 `OrtGraphImporter` 导入候选图，再按全局白名单 `SpineOpManager` 的
-   域、类型、属性和 dtype 约束参与分区。标准 ONNX、`com.microsoft` 和 ORT 内部 NHWC 域
-   以 op type 查表，其他域用 `domain.op_type`。用现有的 capability helper 表达全局候选条件，
-   候选并集独立于所选后端。
+1. `GetCapability` 先用 `OrtGraphImporter` 导入候选图，由 `SpineOpManager` 直接复用
+   Default 能力判定（`IsDefaultNodeSupported`，独立于当前所选后端）过滤节点，并叠加配置禁用列表与节点评分。
+   多分区场景下，EP 还会对每个分区的诱导子图迭代验证自洽性，将因分区切分破坏邻居依赖的节点退回 CPU EP 并重新分区。
 2. ORT `Compile` 重新导入 fused graph，由 `CheckAndLegalizeGraph` 调用所选后端的 capability
-   逐节点校验实际分区。
-   此处可检查图中的 initializer 等上下文。已经分给 EP 的节点在这里失败，会报告编译错误。
+   逐节点校验实际分区。Default 复用同一份能力判定；其他后端（如 `tile_compiler`）在此阶段校验各自的收窄约束，
+   未通过时报告携带后端、节点名和算子类型的编译错误。
    支持表中 Default 和 TileCompiler 各自的条件以各后端实际闭合的路径为准。
 3. `SpineGraphImporter` 将源节点归一化为 PIR。ONNX 名称、opset 差异、缺省属性、
    负轴、可选输入和控制常量在这一层转换。空间算子按 domain、语义 rank 和布局属性确定轴，
@@ -326,7 +325,7 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
 
 | 接口 | 检查项 |
 | --- | --- |
-| ONNX 共享准入 | `SpineOpManager` 的 key 与源 domain/op type 匹配。 |
+| 前端与 Default 准入 | `SpineOpManager` 直接复用 `IsDefaultNodeSupported` 作为 ORT 接管和 Default 校验的唯一真相源，无需单独维护第二套前端白名单。 |
 | Default 准入与导入 | `CheckAndLegalizeDefaultGraph` 允许的源合同都可导入，其结果在 PIR 中可推导并消费。 |
 | PIR 方言 | 通用 op 通过生成列表登记，手写 op 在 `RegisterOperatorDialect` 登记。 |
 | Default 注册 | 在 `OperatorManager` 的注册表中以完整 `pd_op.*` 名称登记 `OperatorSpec`，覆盖准备和物化 op。跨文件使用的具名选择工厂在 `operator_def.h` 声明。 |
@@ -442,7 +441,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 
 | 观察 | 优先检查 |
 | --- | --- |
-| ORT 未分给 EP | 候选图导入诊断、共享能力表、节点过滤、分区分数，以及 ORT 是否已改写域或布局。 |
+| ORT 未分给 EP | 候选图导入诊断、`IsDefaultNodeSupported` 判定、分区子图自洽性检查、节点过滤、分区分数，以及 ORT 是否已改写域或布局。 |
 | ORT Compile 报后端不支持 | 实际 fused graph、Default 校验及其控制输入的可用性。 |
 | 首次运行时编译报 Item 或 kernel 缺失 | 看专化后 PIR 的准确名称、准备 op、`OperatorManager` 注册及当前构建的 artifact。 |
 | 只在第二帧或换 shape 后失败 | 检查是否缓存了旧数据地址、shape、pitch、输出容量或 workspace。对比容量 1 的 redispatch 路径和历史命中时的恢复路径。 |

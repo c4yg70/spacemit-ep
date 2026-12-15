@@ -4,10 +4,12 @@
 该名称的独立 ONNX 节点不具备相同入口。`—` 表示当前该后端无此源节点的可执行路径。
 PIR 内部算子和常量预处理契约见 [PIR 算子定义](pir_op_def.md)。
 
-ORT 先依据共享能力表划分子图，并检查分区综合评分。EP 编译已分配的子图时，再执行所选后端的校验与降低。
-表中的支持条件适用于已分配给 EP 的节点。通过共享能力判断后，仍可能因后端约束或目标资源报编译错误。
-维度、类型、常量和属性条件需一起满足。[共享能力表](../src/frontend/spacemit_op_manager.cc) ·
-[ORT 分区与编译入口](../src/frontend/onnxruntime/spacemit_ep.cc) ·
+ORT 在 `GetCapability` 阶段不区分具体后端，统一直接按 **Default** 能力判定（`IsDefaultNodeSupported`）过滤候选节点，
+并在多分区场景下对每个分区的诱导子图做自洽性复核，将不支持或因分区边界丧失邻居依赖的节点退回 CPU EP，同时检查分区综合评分。
+EP 编译已分配的子图时，再通过 `CheckAndLegalizeGraph` 执行所选后端的校验与降低；使用 `tile_compiler` 等更窄的编译后端时，
+仍可能因后端收窄约束或目标资源报编译错误。
+维度、类型、常量和属性条件需一起满足。[ORT 分区与编译入口](../src/frontend/onnxruntime/spacemit_ep.cc) ·
+[前端能力入口](../src/frontend/spacemit_op_manager.cc) ·
 [Default 校验](../src/backend/default/spine_default_capability.cc) ·
 [TileCompiler 校验](../src/backend/tile_compiler/spine_tile_compiler_capability.cc)
 
@@ -55,7 +57,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Cos` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Cosh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `DepthToSpace` | 静态正四维，输入输出同型 FP16/FP32、INT8/UINT8 或 INT32。DCR/CRD，通道能被 `blocksize²` 整除，输出形状匹配。标准域按 NCHW，ORT 内部 NHWC 变体按 NHWC。 | FP16/FP32、INT8/UINT8、INT32 同型。静态正尺寸四维 NCHW，`blocksize>0` 且通道数可被其平方整除。支持 DCR（默认）/CRD。 |
-| `DequantizeLinear` | INT8/UINT8→FP16/FP32 或 INT32→FP32。支持不可变 FP16/FP32 scale 和可选的同整数类型 zero point，逐张量或显式轴的逐通道编码，遵循 opset 23+ 的 `output_dtype`。 | INT8 或不可变 INT32 数据，常量 FP32 scale，zero point 为同整数 dtype 常量或隐式零。支持标量和显式 `axis` 匹配静态轴长的向量，禁止 blocked。FP32 输出，合法 FP16 结果经 FP32 DQ 后 Cast（ONNX DQ23 起须显式匹配 `output_dtype`）。 |
+| `DequantizeLinear` | INT8/UINT8→FP16/FP32 或 INT16/INT32→FP32。支持不可变 FP16/FP32 scale 与可选同整数类型 zero point（逐张量或显式轴逐通道），并支持运行时标量（`{}` 或 `[1]`）scale/zero point（含 `DynamicQuantizeLinear → DequantizeLinear` 组合），遵循 opset 23+ 的 `output_dtype`。 | INT8 或不可变 INT32 数据，常量 FP32 scale，zero point 为同整数 dtype 常量或隐式零。支持标量和显式 `axis` 匹配静态轴长的向量，禁止 blocked。FP32 输出，合法 FP16 结果经 FP32 DQ 后 Cast（ONNX DQ23 起须显式匹配 `output_dtype`）。 |
 | `Div` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。量化图中的计算保留浮点路径。 |
 | `DynamicQuantizeLinear` | 非空、有限的 FP32 输入，UINT8 数据与标量 zero point，FP32 标量 scale。项目扩展支持 FP16 输入及 `dtype=INT8`，scale 和倒数须可表示。 | — |
 | `Einsum` | — | — |
@@ -96,7 +98,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Neg` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Not` | 输入与输出均为 BOOL 同形，支持动态维度、标量与空张量；非零字节按逻辑真取反输出 `0`/`1`。 | 输入与输出均为 BOOL 同形，静态正尺寸，rank 1–4。 |
 | `Or` | opset 7+ 无旧广播属性，两输入和输出均为 BOOL，支持尾轴多向广播、动态维度、标量与空张量；非零字节按逻辑真归一输出 `0`/`1`。 | opset 7+，两输入和输出均为 BOOL，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
-| `Pad` | opset 11 起，FP32/FP16、INT8/UINT8、INT32/INT64 或 BOOL 同型。不可变 INT64 `pads`、可选 INT64 `axes` 和同型填充值。支持 `constant`、`edge`、`reflect`，负 padding 先裁剪。 | — |
+| `Pad` | opset 11 起，FP32/FP16、INT8/UINT8、INT32/INT64 或 BOOL 同型。不可变 INT64 `pads`、可选不可变 `INT32`/`INT64` `axes` 和可选同型填充值（`constant` 模式下省略或为空端口默认填 0，`edge`/`reflect` 模式忽略填充值端口）。支持 `constant`、`edge`、`reflect`，负 padding 先裁剪。 | — |
 | `Pow` | FP16/FP32 同型，按尾轴进行多向广播。可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，两输入普通广播，静态正尺寸，结果 rank 1–4。整数 exponent 不支持。 |
 | `PRelu` | FP16/FP32 同型，slope 只向数据形状广播，输出形状保持。可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，X 为静态正尺寸、rank 1–4。slope 必须单向广播到 X，结果形状保持不变。周边 Q/DQ 保持浮点计算。 |
 | `QuantizeLinear` | FP16/FP32→INT8/UINT8。不可变 FP16/FP32 scale 和显式同输出类型的 zero point，逐张量或显式轴的逐通道编码，支持 opset 23+ 的 FP16/FP32 除法 `precision`。 | 算子版本 10/13/19/21 的 FP32→INT8。常量 FP32 scale 和显式常量 INT8 zero point，标量或版本 13 起显式 `axis` 匹配静态轴长的向量。禁止 blocked 和显式除法精度（含算子版本 23 起按 scale 推导的精度与 19/21 的 FP16 除法）。 |

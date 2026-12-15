@@ -137,10 +137,10 @@ class QuantizationEncoding {
             item.GetIntAttribute("block_size", 0) != 0) {
             SPINE_THROW_INVALID_ARGUMENT("Default Q/DQ requires F32/F16 non-blocked encoding");
         }
-        if (!constant_encoding_ && (item.OpType() != "pd_op.dequantize_linear" ||
-                                    inputs[1].dtype != core::dtype::kFloat32 || !inputs[1].shape.empty())) {
+        const bool scalar_scale = inputs[1].shape.empty() || inputs[1].shape == core::SpineDims{ 1 };
+        if (!constant_encoding_ && (item.OpType() != "pd_op.dequantize_linear" || !scalar_scale)) {
             SPINE_THROW_INVALID_ARGUMENT(
-                "Default runtime Q/DQ encoding requires DequantizeLinear with a scalar F32 scale");
+                "Default runtime Q/DQ encoding requires DequantizeLinear with a scalar F32/F16 scale");
         }
         for (size_t i = 3; i < inputs.size(); ++i) {
             if (item.HasInput(i)) {

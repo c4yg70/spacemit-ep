@@ -734,6 +734,7 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         std::vector<DimExpr> out = target;
         std::vector<bool> copied(target.size());
         std::optional<size_t> infer;
+        bool has_unresolved_axis = false;
         for (size_t i = 0; i < target.size(); ++i) {
             if (const auto d = Integer(target[i])) {
                 if (*d < -1 || (*d == -1 && infer)) return false;
@@ -745,19 +746,32 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                 }
             } else {
                 const bool same = i < input.size() && ctx->IsEqual(target[i], input[i]);
-                if (!expr::PreservesDimension(literal_zero, same)) out[i] = DimExpr(ctx->GetNextSymName());
+                if (!expr::PreservesDimension(literal_zero, same)) {
+                    out[i] = DimExpr(ctx->GetNextSymName());
+                    has_unresolved_axis = true;
+                }
                 copied[i] = same && !literal_zero;
             }
         }
         if (infer) {
-            // Remove copied axes before division, even for a copied zero.
-            DimExpr numerator = C(1), denominator = C(1);
-            for (size_t i = 0; i < input.size(); ++i)
-                if (i >= copied.size() || !copied[i]) numerator = numerator * input[i];
-            for (size_t i = 0; i < out.size(); ++i)
-                if (i != *infer && !copied[i]) denominator = denominator * out[i];
-            if (denominator == C(0)) return false;
-            out[*infer] = numerator / denominator;
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (i != *infer && !copied[i] && out[i] == C(0)) return false;
+            }
+            if (has_unresolved_axis) {
+                // An unconstrained fresh symbol in the denominator can never cancel
+                // against input dims; avoid embedding irreducible Div(Mul(...), S_new)
+                // trees that double in size across deep residual Broadcast chains.
+                out[*infer] = DimExpr(ctx->GetNextSymName());
+            } else {
+                // Remove copied axes before division, even for a copied zero.
+                DimExpr numerator = C(1), denominator = C(1);
+                for (size_t i = 0; i < input.size(); ++i)
+                    if (i >= copied.size() || !copied[i]) numerator = numerator * input[i];
+                for (size_t i = 0; i < out.size(); ++i)
+                    if (i != *infer && !copied[i]) denominator = denominator * out[i];
+                if (denominator == C(0)) return false;
+                out[*infer] = numerator / denominator;
+            }
         }
         SetViewShape(ctx, op, out);
         return true;

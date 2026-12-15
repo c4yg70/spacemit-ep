@@ -484,5 +484,53 @@ TEST(GraphPartitioningTest, DeepGraphAndSharedMaskMergeAcyclicallyWithoutFalseDr
         EXPECT_EQ(part_of.at("emb"), part_of.at("l1_sm_node"));
     }
 }
+
+TEST(GraphPartitioningTest, SplitPartitionExcludesNodesWhoseNeighborDependencyWasSevered) {
+    constexpr auto        f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder("severed_neighbor_dependency");
+    builder.AddInput("x", { 2, 3 }, f32);
+    builder.AddInput("rhs", { 3, 3 }, f32);
+    builder.AddInitializer("w_src", { 2, 3 }, f32);
+    builder.AddTensor("w", { 2, 3 }, f32);
+    builder.AddTensor("cpu_out", { 2, 3 }, f32);
+    builder.AddTensor("mid", { 2, 3 }, f32);
+    builder.AddOutput("y_broken", { 2, 3 }, f32);
+    builder.AddOutput("y_keep", { 2, 3 }, f32);
+
+    // prod -> barrier (CPU) -> mid -> {needs_prod(w), keep_heavy} with direct edge prod -> needs_prod.
+    // Because barrier sits between prod and mid, prod cannot merge with needs_prod;
+    // in the downstream induced subgraph, w has no producer so needs_prod must be excluded.
+    builder.AddNode("prod", "Relu", { "w_src" }, { "w" });
+    builder.AddNode("barrier", "Relu", { "w" }, { "cpu_out" });
+    builder.AddNode("mid_op", "Add", { "x", "cpu_out" }, { "mid" });
+    builder.AddNode("needs_prod", "Add", { "mid", "w" }, { "y_broken" });
+    builder.AddNode("keep_heavy", "MatMul", { "mid", "rhs" }, { "y_keep" });
+
+    auto       graph   = builder.Build();
+    const auto regions = ::spacemit::framework::GraphPartitioning(
+        *graph,
+        [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+            if (node->Name() == "barrier") {
+                return std::make_pair(false, int64_t{ 0 });
+            }
+            if (node->Name() == "needs_prod") {
+                const auto * prod = node->Input(1).GetProducer().GetNode();
+                return prod && prod->Name() == "prod" ? std::make_pair(true, int64_t{ 10 }) :
+                                                        std::make_pair(false, int64_t{ 0 });
+            }
+            return std::make_pair(true, int64_t(node->Name() == "keep_heavy" ? 10 : 1));
+        },
+        /*prefer_whole_graph=*/false);
+
+    ASSERT_EQ(regions.size(), 1U);
+    std::set<std::string> claimed;
+    for (auto idx : regions.front()) {
+        claimed.insert(graph->GetSpineNode(idx)->Name());
+    }
+    EXPECT_TRUE(claimed.count("mid_op"));
+    EXPECT_TRUE(claimed.count("keep_heavy"));
+    EXPECT_FALSE(claimed.count("needs_prod"));
+    EXPECT_FALSE(claimed.count("barrier"));
+}
 }  // namespace
 }  // namespace onnxruntime::spacemit

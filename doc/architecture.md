@@ -52,7 +52,7 @@ spinning。Python 的 `onnxruntime_ep_spacemit` 提供库路径与 EP 名称，S
 
 ```mermaid
 flowchart TD
-    O["ORT 图"] --> C["GetCapability<br/>共享能力表与分区"]
+    O["ORT 图"] --> C["GetCapability<br/>按 Default 能力判定、分区与子图自洽检查"]
     C --> F["ORT 生成 fused subgraph"]
     F --> V["Compile<br/>导入完整 SpineGraph 并校验所选后端"]
     V --> P["每个分区的执行器池"]
@@ -63,13 +63,15 @@ flowchart TD
 
 ### 分区和编译
 
-1. `GetCapability` 用公开 ORT 图 API 导入候选图。共享 `SpineOpManager` 按域、ONNX op、dtype
-   和节点属性判断准入，`GraphPartitioning` 依据 producer/consumer 边分组并计算分区分数。
-   配置可按算子类型和节点名过滤候选。带隐式捕获的图留在 ORT 执行。
-   ORT 节点句柄在本次回调内用于报告分组。
+1. `GetCapability` 用公开 ORT 图 API 导入候选图。前端接管不区分具体执行后端，统一由 `SpineOpManager`
+   直接复用 Default 能力判定（`IsDefaultNodeSupported`，并保留配置中的按算子类型/节点名禁用过滤）
+   评估候选节点，`GraphPartitioning` 依据 producer/consumer 边分组并计算分区分数。
+   若原图被切分为多个分区，`GraphPartitioning` 内部会对每个分区的诱导子图迭代复核自洽性，将因分区边界丢失邻居依赖
+   （如常量权重 DQ 链路或 `MatMulInteger` 融合链被切开）的节点退回 ORT CPU EP 并重新分区，
+   同时保持商图无环。带隐式捕获的图留在 ORT 执行。ORT 节点句柄在本次回调内用于报告分组。
 2. `SpacemitEp::DoCompile` 从实际 fused graph 重新导入，记录原图指纹，
-   调用 `CheckAndLegalizeGraph` 执行当前后端的检查与合法化，再建立输入输出绑定。
-   共享能力判断和后端编译校验分属这两个阶段。已入区的节点如果被所选后端拒绝，
+   调用 `CheckAndLegalizeGraph` 执行当前所选后端的校验与合法化，再建立输入输出绑定。
+   已入区的节点如果被所选后端（例如 `tile_compiler`）拒绝，
    EP 将后端、节点名和算子类型写入编译错误。
 3. 普通 Session 的每个 fused node 配置一个 `OrtExecutorPool`。池中的副本各自持有图和可变运行状态。
    `SPACEMIT_EP_IMPL_BACKEND` 固定这些副本的实现，`SPACEMIT_EP_INTER_THREAD_NUM` 指定副本数，

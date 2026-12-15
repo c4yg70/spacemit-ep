@@ -304,7 +304,7 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
     if (auto * status = frontend::OrtGraphImporter::Import(ort_api_, graph, imported)) {
         return status;
     }
-    const auto & spine_graph = *imported.graph;
+    auto & spine_graph = *imported.graph;
     model_inputs_.clear();
     for (const auto * input : spine_graph.GetGraphInputs()) {
         if (input && !spine_graph.IsInitializer(input->Name())) {
@@ -324,10 +324,10 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
             info_.is_qdq_model = true;
         }
     }
-    const auto partitions = ::spacemit::framework::GraphPartitioning(
+    auto partitions = ::spacemit::framework::GraphPartitioning(
         spine_graph,
         [&](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph & current) {
-            if (imported.unsupported_nodes.count(node->Index())) {
+            if (&current == &spine_graph && imported.unsupported_nodes.count(node->Index())) {
                 return std::make_pair(false, int64_t{ 0 });
             }
             return op_manager_.IsNodeSupported(node, current);

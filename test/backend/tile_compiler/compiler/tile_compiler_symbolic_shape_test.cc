@@ -1084,6 +1084,52 @@ TEST(TileCompilerSymbolicShapeTest, ConvRebindsSamePaddingFromOriginalPolicy) {
     }
 }
 
+TEST(TileCompilerSymbolicShapeTest, DeepResidualUnprovenReshapeAvoidsExponentialDimExpr) {
+    // Mirror 24-layer Transformer residual blocks where an external mask input
+    // carries distinct symbolic dims (`unk__*`), causing Reshape([Shape(x)[0], -1, H])
+    // to leave axis 0 unproven (`!PreservesDimension`). Without minting a fresh symbol
+    // for the inferred `-1` axis, `Div(Mul(Broadcast(...)), S_new)` doubles in tree
+    // size at every residual Add (`O(2^L)`).
+    ShapeProgram p;
+    auto         x      = p.Input({ -1, -1, 768 });
+    auto         mask   = p.Input({ -1, -1, 768 });
+    auto         idx0   = p.Literal(0);
+    auto         minus1 = p.Literal(-1);
+    auto         hidden = p.Literal(768);
+    auto         cur    = x;
+    for (int layer = 0; layer < 24; ++layer) {
+        auto sh     = p.Emit("pd_op.shape64", { cur }, { 3 });
+        auto b0     = p.Emit("pd_op.gather",
+                             {
+                             sh, idx0
+        },
+                             { 1 }, { { "axis", p.builder.int64_attr(0) } });
+        auto target = p.Emit("pd_op.concat",
+                             {
+                                 b0, minus1, hidden
+        },
+                             { 3 }, { { "axis", p.builder.int64_attr(0) } });
+        auto masked = p.Emit("pd_op.add", { cur, mask }, { -1, -1, 768 }, {}, p.builder.float32_type());
+        auto reshaped =
+            p.Emit("pd_op.reshape",
+                   {
+                       masked, target
+        },
+                   { -1, -1, 768 }, { { "allowzero", p.builder.bool_attr(false) } }, p.builder.float32_type());
+        cur = p.Emit("pd_op.add", { cur, reshaped }, { -1, -1, 768 }, {}, p.builder.float32_type());
+    }
+    p.graph.outputs = { cur };
+
+    FoldTargets(p.graph);
+    fe::RunPassesInferShape(p.graph, fe::ShapePhase::kPrepare);
+    EXPECT_EQ(::pir::ValueDims(cur), (ShapeProgram::Dims{ -1, -1, 768 }));
+
+    x.set_type(::pir::MakeTensorType(p.ctx, p.builder.float32_type(), { 2, 16, 768 }));
+    mask.set_type(::pir::MakeTensorType(p.ctx, p.builder.float32_type(), { 2, 16, 768 }));
+    p.Bind();
+    EXPECT_EQ(::pir::ValueDims(cur), (ShapeProgram::Dims{ 2, 16, 768 }));
+}
+
 }  // namespace
 }  // namespace spacemit
 }  // namespace onnxruntime
