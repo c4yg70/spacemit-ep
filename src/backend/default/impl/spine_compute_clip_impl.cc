@@ -94,31 +94,26 @@ uint64_t InitTypedClipBound(const OperatorItem & item, DLDataType dtype, const c
 
 class SpineClipDispatch final : public ComputeDispatch {
   public:
-    SpineClipDispatch(const OperatorItem &                 item,
-                      const std::vector<SpineTensorInfo> & inputs,
-                      const SpineTensorInfo &              output,
-                      const NativeKernelOptions &          options) :
-        arch_(options.arch) {
-        ValidateMetadata(item, inputs, output);
-        min_input_    = item.HasInput(1);
-        max_input_    = item.HasInput(2);
-        constant_min_ = min_input_ && item.IsConstantInput(1);
-        constant_max_ = max_input_ && item.IsConstantInput(2);
-        dtype_        = inputs[0].dtype;
-        bytes_        = core::DTypeBytes(dtype_);
-        min_bits_     = InitTypedClipBound(item, dtype_, "min", true);
-        max_bits_     = InitTypedClipBound(item, dtype_, "max", false);
+    SpineClipDispatch(const OperatorItem & item, const SpineTensorInfo & output, const NativeKernelOptions & options) :
+        dtype_(output.dtype),
+        bytes_(core::DTypeBytes(dtype_)),
+        min_input_(item.HasInput(1)),
+        max_input_(item.HasInput(2)),
+        constant_min_(item.IsConstantInput(1)),
+        constant_max_(item.IsConstantInput(2)),
+        function_(detail::SelectClip2D(options.arch, dtype_)),
+        staging_(dtype_, options) {
+        min_bits_ = InitTypedClipBound(item, dtype_, "min", true);
+        max_bits_ = InitTypedClipBound(item, dtype_, "max", false);
         if (constant_min_) {
             min_bits_ = ReadTypedBound(item.GetInput(1).data);
         }
         if (constant_max_) {
             max_bits_ = ReadTypedBound(item.GetInput(2).data);
         }
-        function_ = detail::SelectClip2D(arch_, dtype_);
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("Default clip kernel unavailable");
         }
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "clip"; }
@@ -128,16 +123,18 @@ class SpineClipDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        ValidateMetadata(item, inputs, output);
-        if (options.arch != arch_ || inputs[0].dtype != dtype_ || item.HasInput(1) != min_input_ ||
-            item.HasInput(2) != max_input_ || (min_input_ && item.IsConstantInput(1) != constant_min_) ||
-            (max_input_ && item.IsConstantInput(2) != constant_max_)) {
-            SPINE_THROW_INVALID_ARGUMENT("Default clip redispatch cannot change its kernel or constant contract");
+        if (inputs.empty() || inputs[0].shape != output.shape) {
+            SPINE_THROW_INVALID_ARGUMENT("Default Clip requires matching input/output shapes");
+        }
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (item.HasInput(i) && !(inputs[i].shape.empty() || inputs[i].shape == core::SpineDims{ 1 })) {
+                SPINE_THROW_INVALID_ARGUMENT("Default Clip bounds must be scalars");
+            }
         }
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        staging_.Prepare(dtype_, options);
+        staging_.Schedule(options);
         count_   = TensorBytes(output) / bytes_;
         workers_ = options.workers;
     }
@@ -179,21 +176,6 @@ class SpineClipDispatch final : public ComputeDispatch {
     }
 
   private:
-    void ValidateMetadata(const OperatorItem &                 item,
-                          const std::vector<SpineTensorInfo> & inputs,
-                          const SpineTensorInfo &              output) const {
-        if (item.OpType() != "pd_op.clip" || inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype ||
-            inputs[0].shape != output.shape) {
-            SPINE_THROW_INVALID_ARGUMENT("Default clip metadata mismatch");
-        }
-        for (size_t i = 1; i < inputs.size(); ++i) {
-            if (item.HasInput(i) && (i > 2 || inputs[i].dtype != inputs[0].dtype ||
-                                     !(inputs[i].shape.empty() || inputs[i].shape == core::SpineDims{ 1 }))) {
-                SPINE_THROW_INVALID_ARGUMENT("Default Clip bounds must be optional matching scalar tensors");
-            }
-        }
-    }
-
     uint64_t ReadTypedBound(const void * data) const {
         if (!data) {
             SPINE_THROW_INVALID_ARGUMENT("missing Clip bound binding");
@@ -203,16 +185,17 @@ class SpineClipDispatch final : public ComputeDispatch {
         return bits;
     }
 
+    const DLDataType             dtype_;
+    const int64_t                bytes_;
+    const bool                   min_input_, max_input_;
+    const bool                   constant_min_, constant_max_;
+    const detail::Clip2DFunction function_;
+    uint64_t                     min_bits_, max_bits_;
+
     TensorLayout                input_layout_, output_layout_;
     detail::PhysicalRowSchedule rows_;
     detail::PointwiseTcmStaging staging_;
-    const uint64_t              arch_;
-    detail::Clip2DFunction      function_{ nullptr };
-    uint64_t                    min_bits_{ 0 }, max_bits_{ 0 };
-    DLDataType                  dtype_{ core::dtype::kInt32 };
-    int64_t                     bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
-    bool                        min_input_{ false }, max_input_{ false };
-    bool                        constant_min_{ false }, constant_max_{ false };
+    int64_t                     count_{ 0 }, workers_{ 1 };
 };
 
 }  // namespace
@@ -221,6 +204,14 @@ std::unique_ptr<ComputeDispatch> CreateClipDispatch(const OperatorItem &        
                                                     const std::vector<SpineTensorInfo> & inputs,
                                                     const SpineTensorInfo &              output,
                                                     const NativeKernelOptions &          options) {
-    return std::make_unique<SpineClipDispatch>(item, inputs, output, options);
+    if (item.OpType() != "pd_op.clip" || inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype) {
+        SPINE_THROW_INVALID_ARGUMENT("Default clip metadata mismatch");
+    }
+    for (size_t i = 1; i < inputs.size(); ++i) {
+        if (item.HasInput(i) && (i > 2 || inputs[i].dtype != output.dtype || detail::Product(inputs[i].shape) != 1)) {
+            SPINE_THROW_INVALID_ARGUMENT("Default Clip bounds must be optional matching scalar tensors");
+        }
+    }
+    return std::make_unique<SpineClipDispatch>(item, output, options);
 }
 }  // namespace spacemit::operator_impl

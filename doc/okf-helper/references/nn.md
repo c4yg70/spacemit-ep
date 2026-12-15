@@ -963,6 +963,8 @@ void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
 
 **量化归约**包含 `spe_reduce_quantize_{nc,cn}<I, O, op>`，其中 `op` 为 `ReduceMean` 或 `ReduceSum`。输入为 I8，输出 I8。`ReduceMean` 另支持 F16、F32 输出。先完整累加，减 `n * in_zero_point`，`ReduceMean` 再计入除数 n。输出 I8 时将输入 scale、除数和输出 scale 合并后乘以中心化的和，按最近偶数舍入，再加输出零点并饱和。实数输出忽略输出编码。编码 scale 为有限正数，零点在 I8 范围内。必须满足 `255*n <= INT64_MAX`。通用正步长或较长归约由标量 I64 处理，RVV 要求连续内轴、连续输出和 `255*n <= INT32_MAX`。
 
+当 `c == 1` 且 `in_stride[0] == sizeof(in_type)` 时，NC 的单列在内存中等价于 CN 的单行。普通归约在核内复用 CN 计算。量化归约沿用原有向量化条件和标量回退，符合条件时 RVV 复用 CN。浮点求和与平均的累加顺序及舍入可能随之变化。
+
 RVV 的 F16/F32 Sum 和 Mean 在 NC 沿输出方向分片，双链累加并预载完整行组。CN 交错处理两行，在尾条保留有效部分和。I8 量化归约对每个 I16 通道最多累加 256 项，扩宽到 I32 后合并。分块不改变入参、量化顺序或调用者的内存要求，末行后无需额外可读空间。测量方法见[归约基准](../../spine_kernel_ext/benchmark.md#rvv-reduction-matrix)。
 
 如下非方阵可以区分两个方向。
@@ -1573,50 +1575,73 @@ both kernels for `float` and `_spe_fp16_`. Default and TileCompiler use
 FP16 or FP32 and selects RVV when both the target and the compiled package
 support it.
 
-Both functions use the same signature.
+Both extension layouts follow the [Reduce convention](#extension-reductions).
+N is the reduction axis. C counts independent distributions. Output keeps
+the input shape. For a non-final axis, NC processes `[n,c]` by columns.
+For a final axis, CN processes `[c,n]` by rows. A singleton inner axis and
+changes to row pitches leave the choice unchanged.
 
 ```cpp
 template <typename T>
-void spe_softmax_nc(void* input, int64_t input_offset, int64_t input_stride,
-                    void* output, int64_t output_offset, int64_t output_stride,
-                    int64_t n, int64_t c, void* workspace);
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                    int64_t c, int64_t n, void* workspace);
+template <typename T>
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                    int64_t c, int64_t n, void* workspace);
 ```
 
-Offsets and row strides use bytes. NC has `n` independent rows with `c`
-contiguous elements per row. CN has `c` reduction rows with `n` independent
-contiguous columns. Input and output row pitches are independent. Exact
-in-place calls use identical input and output geometry. Other calls require
-disjoint input and output storage. A call with a nonpositive extent touches
-no buffer.
+Each memref consists of a base pointer, byte offset and
+`const std::array<int64_t, 2>&` of byte strides. The input and output
+row pitches are independent. Both inner strides equal `sizeof(T)`.
+Use identical geometry for exact in-place calls and disjoint storage
+otherwise. A nonpositive extent touches no buffer.
 
-`SoftmaxWorkspaceElements(nc, n, c)` returns the shared Softmax and
-LogSoftmax workspace size in floats. NC reserves `c+8` and CN reserves
-`n*(c+1)`. RVV FP16 NC uses the final eight slots for its row-max batch.
+`SoftmaxWorkspaceElements(nc, c, n)` returns the shared Softmax and
+LogSoftmax workspace size in floats. NC reserves `c*(n+1)` and CN reserves
+`n+8`. RVV FP16 CN uses the final eight slots for its row-max batch.
 Nonempty workspace must be float-aligned and disjoint from the tensors.
 Callers check that the element-to-byte conversion fits their allocation
-type. The extension RVV entries use scalar for unaligned tensor geometry
-or a null workspace. The scalar null-workspace path recomputes shifted
-exponentials during the final write.
+type. RVV Softmax uses scalar for unaligned tensor geometry or a null
+workspace. Scalar recomputes shifted exponentials during the final write
+when the workspace is null.
 
-- The extension kernels subtract the distribution maximum before exponentiation.
-  Scalar uses widened arithmetic. RVV keeps the existing vector exponential
-  approximation and FP16 NC row batching. The approximation clamps shifted
+For Softmax and LogSoftmax, an NC tile with `c == 1` can use the CN
+single-row calculation only when both row pitches equal `sizeof(T)`.
+The call still uses NC workspace. One reserved float precedes the `n`
+staged values, and the FP16 row batch is never needed. A gap in either
+operand keeps the column traversal.
+
+For example, a two-row, three-column FP32 tile can be normalized in either
+direction. The output has an extra element of padding per row.
+
+```cpp
+namespace ref = mlir::speir::spekernel_ext::scalar;
+float x[]{1, 2, 3, 10, 20, 30}, y[8], scratch[11];
+ref::spe_softmax_nc<float>(x, 0, {12,4}, y, 0, {16,4}, 3, 2, scratch);
+ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
+```
+
+- Both layouts subtract the distribution maximum before exponentiation.
+  Scalar uses widened arithmetic. RVV retains the vector exponential
+  approximation and FP16 CN row batching. The approximation clamps shifted
   values, so nonfinite input behavior can differ between RVV and scalar.
-- TileCompiler shares the Softmax/LogSoftmax schedule: when reduction is on
-  the last axis, NC batches rows along the preceding axis; otherwise CN
-  batches only the final axis into TCM-bounded column blocks. Every other
-  independent axis remains an explicit loop with its original byte pitch.
-  Blocks and outer iterations reuse workspace, and tail blocks pass their
-  actual column count. New TileCompiler regions emit these extended Softmax
-  entries. Existing EPC bundles may continue to call the original
-  `spekernel` symbols.
-- Default partitions the flattened independent `(outer, inner-column)` domain
-  across workers. Each CN call owns complete distributions and keeps the full
-  physical row pitch. Its column span follows the `(c+1)*sizeof(float)` scratch
-  cost and available worker-local shared capacity, rather than one vector
-  length. It borrows aligned shared memory when it fits and retains an
-  explicitly planned executor workspace fallback, including one column when
-  shared memory is absent or too small. NC retains its `c+8` contract.
+- TileCompiler uses the same schedule for Softmax and LogSoftmax. CN batches
+  rows along the preceding axis. NC batches only the final axis into
+  TCM-bounded column blocks. Other independent axes remain explicit loops.
+  Blocks and outer iterations reuse workspace. Tails pass the actual `c`.
+- Default partitions independent distributions across workers. Each NC
+  call keeps the full byte pitch of its reduction rows. The column span
+  follows the `(n+1)*sizeof(float)` cost per column and worker-local shared
+  capacity. It borrows aligned shared memory when it fits and retains an
+  external workspace fallback for at least one column. CN reuses `n+8`
+  floats across its rows.
+
+Rebuild extensions and re-export EPC bundles that used the previous
+`spekernel_ext` Softmax or LogSoftmax ABI. The independent public
+`spekernel` Softmax still takes scalar row pitches and its original layout
+names. Keep those calls in their own scope.
 
 ### spe_conv2d_direct_pack_weight
 
@@ -1766,9 +1791,7 @@ window reachable in the supplied padded input.
 
 ## spe_log_softmax_nc / spe_log_softmax_cn
 
-- Status: `stable` for the explicit FP32 and FP16 scalar/RVV instance sets;
-  the workspace changes have only been statically reviewed, without build,
-  unit-test or hardware execution in this change.
+- The FP32 and FP16 scalar/RVV instance sets are `stable`.
 - Scope: `spekernel_ext`; semantic family: normalization.
 - Arch: `mlir::speir::spekernel_ext::scalar` and `...::rvv`. The selectors
   `SelectSpeLogSoftmaxNcNs` and `SelectSpeLogSoftmaxCnNs` accept only `float`
@@ -1786,20 +1809,22 @@ and single-axis semantics from opset 13 onward.
 
 ```cpp
 template <typename T>
-void spe_log_softmax_nc(void* input, int64_t input_offset, int64_t input_stride,
-                       void* output, int64_t output_offset, int64_t output_stride,
-                       int64_t n, int64_t c, void* workspace);
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c, int64_t n, void* workspace);
 template <typename T>
-void spe_log_softmax_cn(void* input, int64_t input_offset, int64_t input_stride,
-                       void* output, int64_t output_offset, int64_t output_stride,
-                       int64_t n, int64_t c, void* workspace);
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c, int64_t n, void* workspace);
 ```
 
-Offsets and row pitches are bytes. NC represents `n` independent rows, each
-with `c` contiguous reduction elements. CN represents `c` reduction rows, each
-with `n` contiguous independent columns. Input and output row pitches are
-independent. A CN column block shifts both base offsets, passes its actual
-column count as `n`, and retains the original full row pitches.
+The [extension Softmax ABI](#spe_softmax_nc--spe_softmax_cn) applies here,
+including the requirement to rebuild old callers. Both layouts use
+byte offsets, independent byte row pitches and contiguous inner axes.
+CN computes `c` independent rows of `n` contiguous elements. NC computes
+`c` contiguous independent columns across `n` reduction rows. NC column
+blocks adjust each base offset, pass their actual column count as `c`,
+and retain the original full row pitches.
 
 Unaligned bases and row gaps are valid. The scalar implementation uses
 byte-addressed loads/stores; RVV checks both effective base addresses and both
@@ -1812,14 +1837,12 @@ execution with identical input/output geometry is supported; shifted or
 partially overlapping input/output is unsupported. Nonpositive `n` or `c`
 performs no memory access, including workspace. A non-null workspace must be
 float-aligned, disjoint from input/output, and contain at least
-`SoftmaxWorkspaceElements(nc,n,c)` floats. NC uses the first `c` floats for
-centered logits; the final eight slots are reserved and unused by LogSoftmax.
-CN reserves the first `n` floats and uses the following `c*n` for centered
-logits in `[c,n]` order. These unused slots preserve the shared Softmax
-allocation contract. FP16 and FP32 use the same FP32 scratch layout. A null pointer
-retains the original streaming path for existing EPC callers. No internal
-dynamic allocation, pad, config or epilogue is required; the function ABI
-and runtime compatibility version are unchanged.
+`SoftmaxWorkspaceElements(nc,c,n)` floats. CN uses the first `n` floats for
+centered logits and leaves the final eight slots unused. NC reserves the
+first `c` floats and uses the following `n*c` floats for centered logits in
+`[n,c]` order. FP16 and FP32 use the same FP32 scratch layout. A null pointer
+selects the streaming path. No internal dynamic allocation, pad, config or
+epilogue is required.
 
 For each independent distribution, the scalar reference computes:
 
@@ -1834,8 +1857,8 @@ conversion to T. With workspace, it retains double maximum, exponential sum
 and logarithm calculations but rounds the centered logits to FP32 for the
 output pass; this may differ from the streaming path in final rounding.
 RVV widens FP16 to FP32 before arithmetic and narrows only the final result.
-NC vectorizes the contiguous reduction axis: FP32 maximum and per-vector
-exponential sums feed a double scalar sum and logarithm. CN vectorizes the
+CN vectorizes the contiguous reduction axis. FP32 maximum and per-vector
+exponential sums feed a double scalar sum and logarithm. NC vectorizes the
 independent contiguous columns and traverses the reduction rows with FP32
 compensated summation. Its logarithm decomposes the FP32 sum into exponent and
 mantissa, then uses the odd atanh series through degree eleven.
@@ -1862,11 +1885,12 @@ finite values yields negative infinity at that element. RVV explicitly restores
 NaNs after math operations that would otherwise discard them. This does not
 add a nonfinite-input guarantee to the compiler's existing normalization contract.
 
-Example: allocate `SoftmaxWorkspaceElements(true,3,5)` floats (13), then
-`spe_log_softmax_nc<float>(x, 0, 5*sizeof(float), y, 0,
-5*sizeof(float), 3, 5, workspace)` computes three independent five-element
-log-softmax distributions. Passing `nullptr` remains supported. CN with the same logical matrix instead passes
-`n=5, c=3` and reduces each of its five columns.
+For a compact FP32 matrix with three rows and five columns, allocate
+`SoftmaxWorkspaceElements(false,3,5)` floats (13) and call
+`spe_log_softmax_cn<float>(x, 0, {20,4}, y, 0, {20,4}, 3, 5, workspace)`
+to normalize each row. To normalize each column, use
+`spe_log_softmax_nc<float>(x, 0, {20,4}, y, 0, {20,4}, 5, 3, workspace)`
+with `SoftmaxWorkspaceElements(true,5,3)` floats (20). Both accept `nullptr`.
 
 The workspace path reads input for maximum and exponential sum, staging
 centered FP32 logits during the latter. The output pass reads scratch rather
@@ -1876,7 +1900,7 @@ RVV uses runtime vector lengths and handles tails without padding; no
 throughput or speedup is claimed without a benchmark. The direct
 `spacemit_spekernel_ext_log_softmax_unit_test` covers the memory and numerical
 contracts, exact workspace capacity with canaries, null compatibility and
-artifact selection. These cases have not been executed for this change.
+artifact selection.
 TileCompiler normalization E2E coverage
 includes orthogonal axes and large finite FP16 gaps.
 
@@ -1953,6 +1977,15 @@ including the K32 fast path; `bias_stride_0` applies only to a present bias.
 This preserves the existing optional-bias ABI for multi-block QKV projections
 and other bias-free quantized matrix multiplies. A nonzero bias stride must not
 turn the null sentinel into a low address that the inner kernel dereferences.
+
+The IME2 single-panel fast path requires a present bias, zero output zero
+point and the full INT8 clip range. Both full and partial K panels support
+optional INT32 row corrections. When `rows_sum` is present, the kernel adds
+the row and column corrections to the accumulator before the dot product.
+It advances the row correction address by `rows_sum_stride_0` bytes per
+16-row block and restarts from the same M origin for each N panel. The last
+M block reads only the active rows. A null pointer selects the column-only
+variant, which performs no row correction loads.
 
 ### Direct convolution physical tail and existing K1 packing
 

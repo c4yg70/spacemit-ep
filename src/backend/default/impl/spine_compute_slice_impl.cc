@@ -13,13 +13,12 @@ class SpineSliceDispatch final : public ComputeDispatch {
                        const std::vector<SpineTensorInfo> & inputs,
                        const SpineTensorInfo &              output,
                        const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        bytes_(core::DTypeBytes(dtype_)),
+        bytes_(core::DTypeBytes(output.dtype)),
         axes_(item.GetIntsAttribute("axes")),
         starts_(item.GetIntsAttribute("starts")),
         ends_(item.GetIntsAttribute("ends")),
         steps_(item.GetIntsAttribute("strides")),
-        kernel_(detail::SelectTensorCopy(dtype_, options.arch)) {
+        kernel_(detail::SelectTensorCopy(output.dtype, options.arch)) {
         SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0), "Slice parameters must be imported as attributes");
         if (steps_.empty()) {
             steps_.assign(axes_.size(), 1);
@@ -42,17 +41,14 @@ class SpineSliceDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         const auto & input = inputs[0];
-        SPINE_EXPECT(input.dtype == dtype_ && output.dtype == dtype_ && input.shape.size() == output.shape.size(),
-                     "Slice dtype/rank mismatch");
         TensorBytes(input);
         TensorBytes(output);
         auto expected = input.shape;
         starts_full_.assign(expected.size(), 0);
         steps_full_.assign(expected.size(), 1);
         for (size_t i = 0; i < axes_.size(); ++i) {
-            const auto axis = axes_[i];
-            SPINE_EXPECT(axis < static_cast<int64_t>(expected.size()), "Slice input rank changed");
-            const auto range   = common::NormalizeSliceRange(input.shape[axis], starts_[i], ends_[i], steps_[i]);
+            const auto axis    = axes_[i];
+            const auto range   = common::NormalizeSliceRange(input.shape.at(axis), starts_[i], ends_[i], steps_[i]);
             expected[axis]     = range.size;
             starts_full_[axis] = range.start;
             steps_full_[axis]  = steps_[i];
@@ -140,11 +136,11 @@ class SpineSliceDispatch final : public ComputeDispatch {
 
   private:
     TensorLayout    input_layout_, output_layout_;
-    DLDataType      dtype_;
-    int64_t         bytes_, count_{ 0 }, workers_{ 1 }, columns_{ 1 };
+    const int64_t   bytes_;
+    int64_t         count_{ 0 }, workers_{ 1 }, columns_{ 1 };
     size_t          prefix_{ 0 };
     core::SpineDims axes_, starts_, ends_, steps_, starts_full_, steps_full_, shape_, strides_;
-    mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
+    const mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
 };
 }  // namespace
 

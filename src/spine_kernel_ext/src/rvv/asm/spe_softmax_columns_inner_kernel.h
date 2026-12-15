@@ -8,13 +8,13 @@
 
 namespace mlir::speir::spekernel_ext::rvv::softmax_detail {
 
-SPINE_FORCE_INLINE void _spe_softmax_cn_f32(const void * input,
-                                            int64_t      input_stride,
-                                            void *       output,
-                                            int64_t      output_stride,
-                                            int64_t      n,
-                                            int64_t      c,
-                                            void *       temp) {
+SPINE_FORCE_INLINE void _spe_softmax_columns_f32(const void * input,
+                                                 int64_t      input_stride,
+                                                 void *       output,
+                                                 int64_t      output_stride,
+                                                 int64_t      c,
+                                                 int64_t      n,
+                                                 void *       temp) {
     constexpr float   NegativeInfinity = -__builtin_inff();
     constexpr float   Zero             = 0.0f;
     constexpr float   One              = 1.0f;
@@ -30,32 +30,32 @@ SPINE_FORCE_INLINE void _spe_softmax_cn_f32(const void * input,
     constexpr int32_t MinimumExponent  = static_cast<int32_t>(0xC1000000);
     constexpr int32_t MaximumExponent  = static_cast<int32_t>(0x3F800000);
     constexpr int64_t FloatSize        = sizeof(float);
-    const int64_t     TempStride       = n * FloatSize;
+    const int64_t     TempStride       = c * FloatSize;
 
     asm volatile(
-        "beqz                   %[N], SOFTMAX_CN_DONE%=             \n\t"
+        "beqz                   %[C], SOFTMAX_NC_DONE%=             \n\t"
 
-        "SOFTMAX_CN_N_LOOP%=:                                       \n\t"
-        "vsetvli                t0, %[N], e32, m4, tu, mu           \n\t"
+        "SOFTMAX_NC_C_LOOP%=:                                       \n\t"
+        "vsetvli                t0, %[C], e32, m4, tu, mu           \n\t"
         "vfmv.v.f               v24, %[NEG_INF]                     \n\t"
         "mv                     a1, %[IN]                           \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // max[n] = max_c input[c, n].
-        "SOFTMAX_CN_MAX_LOOP%=:                                     \n\t"
+        // max[c] = max_n input[n, c].
+        "SOFTMAX_NC_MAX_LOOP%=:                                     \n\t"
         "vle32.v                v0, (a1)                            \n\t"
         "add                    a1, a1, %[IN_STRIDE]                \n\t"
         "vfmax.vv               v24, v0, v24                        \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_MAX_LOOP%=           \n\t"
+        "bnez                   t2, SOFTMAX_NC_MAX_LOOP%=           \n\t"
 
         "vfmv.v.f               v28, %[ZERO]                        \n\t"
         "mv                     a1, %[IN]                           \n\t"
         "mv                     a2, %[TMP]                          \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // temp[c, n] = exp(input[c, n] - max[n]), sum[n] += temp[c, n].
-        "SOFTMAX_CN_EXP_LOOP%=:                                     \n\t"
+        // temp[n, c] = exp(input[n, c] - max[c]), sum[c] += temp[n, c].
+        "SOFTMAX_NC_EXP_LOOP%=:                                     \n\t"
         "vle32.v                v0, (a1)                            \n\t"
         "vfsub.vv               v0, v0, v24                         \n\t"
         "vfmv.v.f               v8, %[ROUNDING_BIAS]                \n\t"
@@ -84,32 +84,32 @@ SPINE_FORCE_INLINE void _spe_softmax_cn_f32(const void * input,
         "add                    a1, a1, %[IN_STRIDE]                \n\t"
         "add                    a2, a2, %[TMP_STRIDE]               \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_EXP_LOOP%=           \n\t"
+        "bnez                   t2, SOFTMAX_NC_EXP_LOOP%=           \n\t"
 
         "vfrdiv.vf              v28, v28, %[ONE]                    \n\t"
         "mv                     a2, %[TMP]                          \n\t"
         "mv                     a3, %[OUT]                          \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // output[c, n] = temp[c, n] / sum[n].
-        "SOFTMAX_CN_NORM_LOOP%=:                                    \n\t"
+        // output[n, c] = temp[n, c] / sum[c].
+        "SOFTMAX_NC_NORM_LOOP%=:                                    \n\t"
         "vle32.v                v0, (a2)                            \n\t"
         "vfmul.vv               v0, v0, v28                         \n\t"
         "vse32.v                v0, (a3)                            \n\t"
         "add                    a2, a2, %[TMP_STRIDE]               \n\t"
         "add                    a3, a3, %[OUT_STRIDE]               \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_NORM_LOOP%=          \n\t"
+        "bnez                   t2, SOFTMAX_NC_NORM_LOOP%=          \n\t"
 
         "sh2add                 %[IN], t0, %[IN]                    \n\t"
         "sh2add                 %[TMP], t0, %[TMP]                  \n\t"
         "sh2add                 %[OUT], t0, %[OUT]                  \n\t"
-        "sub                    %[N], %[N], t0                      \n\t"
-        "bnez                   %[N], SOFTMAX_CN_N_LOOP%=           \n\t"
+        "sub                    %[C], %[C], t0                      \n\t"
+        "bnez                   %[C], SOFTMAX_NC_C_LOOP%=           \n\t"
 
-        "SOFTMAX_CN_DONE%=:                                         \n\t"
-        : [IN] "+&r"(input), [OUT] "+&r"(output), [TMP] "+&r"(temp), [N] "+&r"(n)
-        : [C] "r"(c), [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [TMP_STRIDE] "r"(TempStride),
+        "SOFTMAX_NC_DONE%=:                                         \n\t"
+        : [IN] "+&r"(input), [OUT] "+&r"(output), [TMP] "+&r"(temp), [C] "+&r"(c)
+        : [N] "r"(n), [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [TMP_STRIDE] "r"(TempStride),
           [NEG_INF] "f"(NegativeInfinity), [ZERO] "f"(Zero), [ONE] "f"(One), [LOWER_RANGE] "f"(LowerRange),
           [UPPER_RANGE] "f"(UpperRange), [ROUNDING_BIAS] "f"(RoundingBias), [LOG2_RECIPROCAL] "f"(Log2Reciprocal),
           [LOG2_HIGH] "f"(Log2High), [LOG2_LOW] "f"(Log2Low), [POLY_3] "f"(Poly3), [POLY_4] "f"(Poly4),
@@ -117,13 +117,13 @@ SPINE_FORCE_INLINE void _spe_softmax_cn_f32(const void * input,
         : "cc", "memory", "t0", "t2", "a1", "a2", "a3");
 }
 
-SPINE_FORCE_INLINE void _spe_softmax_cn_f16(const void * input,
-                                            int64_t      input_stride,
-                                            void *       output,
-                                            int64_t      output_stride,
-                                            int64_t      n,
-                                            int64_t      c,
-                                            void *       temp) {
+SPINE_FORCE_INLINE void _spe_softmax_columns_f16(const void * input,
+                                                 int64_t      input_stride,
+                                                 void *       output,
+                                                 int64_t      output_stride,
+                                                 int64_t      c,
+                                                 int64_t      n,
+                                                 void *       temp) {
     constexpr auto    LowestF16       = static_cast<_spe_fp16_>(-65504.0f);
     constexpr float   Zero            = 0.0f;
     constexpr float   One             = 1.0f;
@@ -139,38 +139,38 @@ SPINE_FORCE_INLINE void _spe_softmax_cn_f16(const void * input,
     constexpr int32_t MinimumExponent = static_cast<int32_t>(0xC1000000);
     constexpr int32_t MaximumExponent = static_cast<int32_t>(0x3F800000);
     constexpr int64_t FloatSize       = sizeof(float);
-    const int64_t     TempStride      = n * FloatSize;
+    const int64_t     TempStride      = c * FloatSize;
 
     asm volatile(
-        "beqz                   %[N], SOFTMAX_CN_DONE%=             \n\t"
+        "beqz                   %[C], SOFTMAX_NC_DONE%=             \n\t"
 
-        "SOFTMAX_CN_N_LOOP%=:                                       \n\t"
-        "vsetvli                t0, %[N], e16, m2, tu, mu           \n\t"
+        "SOFTMAX_NC_C_LOOP%=:                                       \n\t"
+        "vsetvli                t0, %[C], e16, m2, tu, mu           \n\t"
         "vfmv.v.f               v24, %[LOWEST_F16]                  \n\t"
         "mv                     a1, %[IN]                           \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // max[n] = max_c input[c, n].
-        "SOFTMAX_CN_MAX_LOOP%=:                                     \n\t"
+        // max[c] = max_n input[n, c].
+        "SOFTMAX_NC_MAX_LOOP%=:                                     \n\t"
         "vle16.v                v0, (a1)                            \n\t"
         "add                    a1, a1, %[IN_STRIDE]                \n\t"
         "vfmax.vv               v24, v0, v24                        \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_MAX_LOOP%=           \n\t"
+        "bnez                   t2, SOFTMAX_NC_MAX_LOOP%=           \n\t"
 
-        "vsetvli                t0, %[N], e32, m4, tu, mu           \n\t"
+        "vsetvli                t0, %[C], e32, m4, tu, mu           \n\t"
         "vfmv.v.f               v28, %[ZERO]                        \n\t"
         "mv                     a1, %[IN]                           \n\t"
         "mv                     a2, %[TMP]                          \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // temp[c, n] = exp(input[c, n] - max[n]), sum[n] += temp[c, n].
-        "SOFTMAX_CN_EXP_LOOP%=:                                     \n\t"
-        "vsetvli                t0, %[N], e16, m2, tu, mu           \n\t"
+        // temp[n, c] = exp(input[n, c] - max[c]), sum[c] += temp[n, c].
+        "SOFTMAX_NC_EXP_LOOP%=:                                     \n\t"
+        "vsetvli                t0, %[C], e16, m2, tu, mu           \n\t"
         "vle16.v                v0, (a1)                            \n\t"
         "vfsub.vv               v0, v0, v24                         \n\t"
         "vfwcvt.f.f.v           v8, v0                              \n\t"
-        "vsetvli                t0, %[N], e32, m4, tu, mu           \n\t"
+        "vsetvli                t0, %[C], e32, m4, tu, mu           \n\t"
         "vfmv.v.f               v12, %[ROUNDING_BIAS]               \n\t"
         "vfmv.v.f               v20, %[POLY_3]                      \n\t"
         "vfmax.vf               v8, v8, %[LOWER_RANGE]              \n\t"
@@ -197,35 +197,35 @@ SPINE_FORCE_INLINE void _spe_softmax_cn_f16(const void * input,
         "add                    a1, a1, %[IN_STRIDE]                \n\t"
         "add                    a2, a2, %[TMP_STRIDE]               \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_EXP_LOOP%=           \n\t"
+        "bnez                   t2, SOFTMAX_NC_EXP_LOOP%=           \n\t"
 
         "vfrdiv.vf              v28, v28, %[ONE]                    \n\t"
         "mv                     a2, %[TMP]                          \n\t"
         "mv                     a3, %[OUT]                          \n\t"
-        "mv                     t2, %[C]                            \n\t"
+        "mv                     t2, %[N]                            \n\t"
 
-        // output[c, n] = temp[c, n] / sum[n].
-        "SOFTMAX_CN_NORM_LOOP%=:                                    \n\t"
-        "vsetvli                t0, %[N], e32, m4, tu, mu           \n\t"
+        // output[n, c] = temp[n, c] / sum[c].
+        "SOFTMAX_NC_NORM_LOOP%=:                                    \n\t"
+        "vsetvli                t0, %[C], e32, m4, tu, mu           \n\t"
         "vle32.v                v0, (a2)                            \n\t"
         "vfmul.vv               v0, v0, v28                         \n\t"
         "add                    a2, a2, %[TMP_STRIDE]               \n\t"
-        "vsetvli                t0, %[N], e16, m2, tu, mu           \n\t"
+        "vsetvli                t0, %[C], e16, m2, tu, mu           \n\t"
         "vfncvt.f.f.w           v0, v0                              \n\t"
         "vse16.v                v0, (a3)                            \n\t"
         "add                    a3, a3, %[OUT_STRIDE]               \n\t"
         "addi                   t2, t2, -1                          \n\t"
-        "bnez                   t2, SOFTMAX_CN_NORM_LOOP%=          \n\t"
+        "bnez                   t2, SOFTMAX_NC_NORM_LOOP%=          \n\t"
 
         "sh1add                 %[IN], t0, %[IN]                    \n\t"
         "sh2add                 %[TMP], t0, %[TMP]                  \n\t"
         "sh1add                 %[OUT], t0, %[OUT]                  \n\t"
-        "sub                    %[N], %[N], t0                      \n\t"
-        "bnez                   %[N], SOFTMAX_CN_N_LOOP%=           \n\t"
+        "sub                    %[C], %[C], t0                      \n\t"
+        "bnez                   %[C], SOFTMAX_NC_C_LOOP%=           \n\t"
 
-        "SOFTMAX_CN_DONE%=:                                         \n\t"
-        : [IN] "+&r"(input), [OUT] "+&r"(output), [TMP] "+&r"(temp), [N] "+&r"(n)
-        : [C] "r"(c), [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [TMP_STRIDE] "r"(TempStride),
+        "SOFTMAX_NC_DONE%=:                                         \n\t"
+        : [IN] "+&r"(input), [OUT] "+&r"(output), [TMP] "+&r"(temp), [C] "+&r"(c)
+        : [N] "r"(n), [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [TMP_STRIDE] "r"(TempStride),
           [LOWEST_F16] "f"(LowestF16), [ZERO] "f"(Zero), [ONE] "f"(One), [LOWER_RANGE] "f"(LowerRange),
           [UPPER_RANGE] "f"(UpperRange), [ROUNDING_BIAS] "f"(RoundingBias), [LOG2_RECIPROCAL] "f"(Log2Reciprocal),
           [LOG2_HIGH] "f"(Log2High), [LOG2_LOW] "f"(Log2Low), [POLY_3] "f"(Poly3), [POLY_4] "f"(Poly4),

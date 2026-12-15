@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "contrib_ops/attention.h"
 #include "contrib_ops/grid_sample.h"
+#include "contrib_ops/permute_expand_single_axis.h"
 #include "contrib_ops/rotary_embedding.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "contrib_ops/yolo_decode.h"
@@ -168,11 +169,11 @@ TEST(SharedGridSample, UsesEachDescriptorsStridesAndPreservesOutputHoles) {
               0);
 
     float                x[]{ 3, 2, 1, 0, 0, 13, 12, 11 };
-    float                grid[]{ 0, -1, 42, 0, 0 };
+    float                coords[]{ 0, -1, 42, 0, 0 };
     std::array<float, 8> values;
     values.fill(-99);
     inputs[0].data = x + 2;  // Logical column zero of a reversed row.
-    inputs[1].data = grid;
+    inputs[1].data = coords;
     output.data    = values.data();
     spert::Stream stream(spert::default_backend(), workers);
     ASSERT_TRUE(stream.valid());
@@ -180,6 +181,17 @@ TEST(SharedGridSample, UsesEachDescriptorsStridesAndPreservesOutputHoles) {
         whole::GridSampleForward(worker, owner.slot, inputs, 2, &output, 1);
     }));
     const std::array<float, 8> expected{ 2, -99, 12, -99, -99, 1, -99, 11 };
+    EXPECT_EQ(values, expected);
+
+    // Reuse the same sampling state after an incompatible grid is rejected.
+    grid::Context state{};
+    const auto    selection = grid::Select({ "bilinear", "zeros", "NHWC", true }, inputs[0].dtype, inputs[1].dtype);
+    ASSERT_EQ(grid::BindPlan(selection, inputs[0], inputs[1], output, state), nullptr);
+    auto invalid  = inputs[1];
+    invalid.dtype = ::spacemit::core::dtype::kFloat16;
+    ASSERT_NE(grid::BindPlan(selection, inputs[0], invalid, output, state), nullptr);
+    values.fill(-99);
+    grid::Forward(state, inputs[0].data, inputs[1].data, values.data(), 0, 1);
     EXPECT_EQ(values, expected);
 }
 
@@ -295,7 +307,7 @@ template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_r
                             return;
                         }
                         attention::Forward(site.context, inputs.data(), 5, &result, 1, id, workers, {},
-                                           workspace::Worker(site, id), true);
+                                           workspace::Worker(site, id));
                     }));
                     if (!other.empty()) {
                         EXPECT_EQ(std::memcmp(workspace::Worker(site, id + 1).data, other.data(), other.size()), 0)
@@ -673,6 +685,80 @@ TEST(SharedContribWorkspace, MultiOpSitesShareMaxSizedPoolWithFixedWorkerStride)
     }
 }
 
+TEST(SharedContribWorkspace, PermuteExpandKeepsIndependentGeometryAfterRebind) {
+    namespace expand      = whole::permute_expand_detail;
+    constexpr auto  dtype = ::spacemit::core::dtype::kInt8;
+    int64_t         src_shape[]{ 1, 2, 1, 2 }, dst_shape[]{ 1, 1, 2, 4 }, pitches[]{ 10, 10, 6, 1 };
+    DLTensor        inputs[]{ ::spacemit::core::MakeTensor(nullptr, dtype, 4, src_shape),
+                              ::spacemit::core::MakeTensor(nullptr, dtype, 0, nullptr) };
+    auto            result = ::spacemit::core::MakeTensor(nullptr, dtype, 4, dst_shape);
+    expand::Context plan{};
+    ASSERT_EQ(expand::BindPlan(expand::Select(), inputs, 2, &result, 1, plan), nullptr);
+    // Keep the dense state alive after the temporary selection expires and a
+    // different row mapping is bound. Each launch must use its current fill.
+    const auto dense = plan;
+    result.strides   = pitches;
+    ASSERT_EQ(expand::BindPlan(expand::Select(), inputs, 2, &result, 1, plan), nullptr);
+    int8_t                 data[]{ 1, 2, 3, 4 }, fill = -5;
+    std::array<int8_t, 10> output{};
+    inputs[0].data = data;
+    inputs[1].data = &fill;
+    result.data    = output.data();
+    spert::Stream stream(spert::default_backend(), 1);
+    ASSERT_TRUE(stream.valid());
+    const auto run = [&](const expand::Context & state) {
+        return LaunchWorkers(stream, 1, [&](spert::Context *) { expand::Forward(state, inputs, 2, &result, 1, 0, 1); });
+    };
+    ASSERT_TRUE(run(plan));
+    EXPECT_EQ(output, (std::array<int8_t, 10>{ 1, 3, -5, -5, 0, 0, 2, 4, -5, -5 }));
+    result.strides = nullptr;
+    fill           = 7;
+    output.fill(0);
+    ASSERT_TRUE(run(dense));
+    EXPECT_EQ(output, (std::array<int8_t, 10>{ 1, 3, 7, 7, 2, 4, 7, 7, 0, 0 }));
+}
+
+TEST(SharedContribWorkspace, YoloDecodePlanSurvivesFailedBindAndMatchesSite) {
+    namespace yolo   = whole::yolo_decode_detail;
+    const auto dtype = Dtype<float>();
+    int64_t    raw_shape[]{ 1, 2, 3 }, weight_shape[]{ 1, 1, 1, 1 }, offset_shape[]{ 1, 1, 1 };
+    int64_t    scalar[]{ 1 }, scales[]{ 1, 2 }, output_shape[]{ 1, 3, 2 };
+    using ::spacemit::core::MakeTensor;
+    DLTensor      inputs[]{ MakeTensor(nullptr, dtype, 3, raw_shape),    MakeTensor(nullptr, dtype, 4, weight_shape),
+                            MakeTensor(nullptr, dtype, 3, offset_shape), MakeTensor(nullptr, dtype, 3, offset_shape),
+                            MakeTensor(nullptr, dtype, 1, scalar),       MakeTensor(nullptr, dtype, 2, scales) };
+    auto          output = MakeTensor(nullptr, dtype, 3, output_shape);
+    yolo::Context state{};
+    ASSERT_EQ(yolo::BindPlan(yolo::Select(dtype, true), inputs, 6, &output, 1, state), nullptr);
+    // A rejected NCW layout must leave the valid NWC plan ready for execution.
+    ASSERT_NE(yolo::BindPlan(yolo::Select(dtype, false), inputs, 6, &output, 1, state), nullptr);
+    Owner owner(2);
+    ASSERT_EQ(whole::YoloDecodePrepare(&owner.runtime, 0, inputs, 6, &output, 1, "data_format=NWC"), 0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_EQ(owner.managed_allocations, 0);
+
+    float raw[]{ 5, 6, 0, 7, 8, 0 }, weight = 1, left = 1, right = 9, divisor = 2, scale[]{ 1, 2 };
+    inputs[0].data = raw;
+    inputs[1].data = &weight;
+    inputs[2].data = &left;
+    inputs[3].data = &right;
+    inputs[4].data = &divisor;
+    inputs[5].data = scale;
+    std::array<float, 6> direct{}, through_site{};
+    output.data   = direct.data();
+    auto via_site = output;
+    via_site.data = through_site.data();
+    spert::Stream stream(spert::default_backend(), 2);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, 2, [&](spert::Context * worker) {
+        yolo::Forward(state, inputs, 6, &output, 1, worker->program_id(0), 2, worker->shared_buffer());
+        whole::YoloDecodeForward(worker, owner.slot, inputs, 6, &via_site, 1);
+    }));
+    // With one bin per side each projection is one. The unscaled endpoints are 0 and 10.
+    EXPECT_EQ(direct, (std::array<float, 6>{ 5, 10, 10, 20, .5f, .5f }));
+    EXPECT_EQ(through_site, direct);
+}
+
 TEST(SharedContribWorkspace, ZeroWorkspaceSitesSkipSharedAllocation) {
     Owner    owner(3, 1);
     int64_t  x_shape[]{ 1, 1, 3, 2 }, g_shape[]{ 1, 1, 2, 2 }, y_shape[]{ 1, 1, 2, 2 };
@@ -735,8 +821,12 @@ TEST(SharedContribWorkspace, UnifiedPreparePlansReturnConsistentContextAndWorksp
     EXPECT_NE(attn_plan.context.kernels, nullptr);
 
     workspace::Prepared<attention::Context> attn_no_ws{};
-    ASSERT_EQ(attention::PreparePlan(attn_inputs, 3, &view, 1, "q_num_heads=2", false, 0, 128, false, &attn_no_ws),
+    // The temporary selection expires before either plan is inspected.
+    ASSERT_EQ(attention::BindPlan(attention::Select({ 2 }, view.dtype, 0, 128, false), attn_inputs, 3, &view, 1, false,
+                                  &attn_no_ws),
               nullptr);
+    EXPECT_EQ(attn_no_ws.context.kernels, attn_plan.context.kernels);
+    EXPECT_EQ(attn_no_ws.context.attributes.heads, attn_plan.context.attributes.heads);
     EXPECT_EQ(attn_no_ws.worker_bytes, 0u);
 
     int64_t  cache_shape[]{ 1, 19, 8 }, cache_strides[]{ 19 * 8, 8, 1 };
@@ -747,7 +837,10 @@ TEST(SharedContribWorkspace, UnifiedPreparePlansReturnConsistentContextAndWorksp
     EXPECT_NE(rot_plan.context.kernels, nullptr);
     EXPECT_GT(rot_plan.worker_bytes, 0u);
     workspace::Prepared<rotary::Context> rot_no_ws{};
-    ASSERT_EQ(rotary::PreparePlan(rot_inputs, 3, &view, 1, { 2, 1, 0 }, 0, 0, 0, &rot_no_ws), nullptr);
+    ASSERT_EQ(rotary::BindPlan(rotary::Select({ 2, 1, 0 }, view.dtype, 0), rot_inputs, 3, &view, 1, 0, 0, &rot_no_ws),
+              nullptr);
+    EXPECT_EQ(rot_no_ws.context.kernels, rot_plan.context.kernels);
+    EXPECT_EQ(rot_no_ws.context.geometry.sequence, rot_plan.context.geometry.sequence);
     EXPECT_EQ(rot_no_ws.worker_bytes, 0u);
 }
 

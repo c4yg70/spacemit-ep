@@ -45,10 +45,11 @@ TEST(DefaultConvReduction, PlannedWorkspaceSurvivesMissingSharedMemoryAndEmptyRe
     for (size_t capacity : { size_t(0), size_t(8), size_t(128), size_t(129), size_t(160) }) {
         SCOPED_TRACE(capacity);
         NativeKernelOptions options;
-        options.workers               = 3;
-        options.shared_mem_bytes      = capacity;
-        auto                 dispatch = CreateConvMmt4dDispatch(*item, specs, result, options);
-        constexpr size_t     guard    = 64;
+        options.workers          = 3;
+        options.shared_mem_bytes = capacity;
+        auto dispatch            = CreateConvMmt4dDispatch(*item, specs, result, options);
+        dispatch->ReDispatch(*item, specs, result, options);
+        constexpr size_t     guard = 64;
         std::vector<uint8_t> scratch(guard + dispatch->WorkspaceBytes() + guard, 0xa5);
         for (float current_bias : { 1.f, -2.f }) {
             bias = current_bias;

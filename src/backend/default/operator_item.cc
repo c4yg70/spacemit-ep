@@ -8,6 +8,7 @@
 #include "backend/default/operator_manager.h"
 #include "spacemit_ep_core.h"
 #include <new>
+#include <optional>
 
 namespace spacemit::operator_impl {
 namespace {
@@ -65,11 +66,70 @@ struct OperatorItem::Impl {
 
     const OperatorSpec spec;
 
-    IRAdapter                        ir;
-    std::vector<DLTensor *>          inputs, outputs;
-    std::vector<bool>                constants;
-    std::vector<const void *>        constant_bases;
-    std::vector<SpineTensorInfo>     input_specs;
+    IRAdapter               ir;
+    std::vector<DLTensor *> inputs, outputs;
+    std::vector<bool>       constants;
+
+    // A single item can own several dispatch objects over its lifetime. Their
+    // effective target and ordered operand/result types must all agree.
+    struct Contract {
+        struct Input {
+            DLDataType      dtype;
+            bool            present, constant;
+            const void *    base{};
+            core::SpineDims constant_shape;
+        };
+
+        explicit Contract(const DispatchInputs & args) :
+            arch(args.options.arch),
+            vector_bits(args.options.vector_bits) {
+            inputs.reserve(args.inputs.size());
+            for (size_t i = 0; i < args.inputs.size(); ++i) {
+                const auto & spec = args.inputs[i];
+                auto &       slot =
+                    inputs.emplace_back(Input{ spec.dtype, args.item.HasInput(i), args.item.IsConstantInput(i) });
+                if (slot.constant) {
+                    // Describe removes strides for every compact mapping.
+                    SPINE_EXPECT(spec.element_strides.empty(), "Default immutable operands must be compact");
+                    slot.base           = args.item.GetInput(i).data;
+                    slot.constant_shape = spec.shape;
+                }
+            }
+            outputs.reserve(args.outputs.size());
+            for (const auto & spec : args.outputs) {
+                outputs.push_back(spec.dtype);
+            }
+        }
+
+        void Validate(const DispatchInputs & args) const {
+            SPINE_EXPECT(args.options.arch == arch && args.options.vector_bits == vector_bits,
+                         "Default dispatch target cannot change");
+            SPINE_EXPECT(inputs.size() == args.inputs.size() && outputs.size() == args.outputs.size(),
+                         "Default dispatch operand/result count cannot change");
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                const auto & slot = inputs[i];
+                const auto & spec = args.inputs[i];
+                SPINE_EXPECT(slot.present == args.item.HasInput(i) && slot.constant == args.item.IsConstantInput(i) &&
+                                 spec.dtype == slot.dtype,
+                             "Default input {} changed presence, constness or dtype", i);
+                if (slot.constant) {
+                    SPINE_EXPECT(args.item.GetInput(i).data == slot.base && spec.shape == slot.constant_shape &&
+                                     spec.element_strides.empty(),
+                                 "Default externally owned constants cannot change storage or metadata");
+                }
+            }
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                SPINE_EXPECT(args.outputs[i].dtype == outputs[i], "Default output {} changed dtype", i);
+            }
+        }
+
+        uint64_t                arch;
+        int64_t                 vector_bits;
+        std::vector<Input>      inputs;
+        std::vector<DLDataType> outputs;
+    };
+
+    std::optional<Contract>          contract;
     std::unique_ptr<ComputeDispatch> dispatch;
     int64_t                          workers{ 1 };
     bool                             ready{ false };
@@ -196,26 +256,38 @@ void OperatorItem::Prerun(const NativeKernelOptions & native_options) {
     for (size_t i = 0; i < InputCount(); ++i) {
         SPINE_EXPECT(!HasInput(i) || IsConstantInput(i), "Default preparation depends on runtime data");
     }
-    ConfigureDispatch(native_options, true, true);
+    ConfigureDispatch(native_options, DispatchMode::Prerun);
     auto workspace = Allocate(WorkspaceBytes());
     Predict(0, 1, nullptr, workspace.get());
     impl_->constant_prepared = true;
 }
 
 void OperatorItem::KernelDispatch(const NativeKernelOptions & native_options) {
-    ConfigureDispatch(native_options, true);
+    ConfigureDispatch(native_options, DispatchMode::Initial);
 }
 
 void OperatorItem::KernelReDispatch(const NativeKernelOptions & native_options) {
     if (!impl_->dispatch) {
         SPINE_THROW_LOGIC_ERROR("Default redispatch requires an existing dispatch");
     }
-    ConfigureDispatch(native_options, false);
+    ConfigureDispatch(native_options, DispatchMode::Rebind);
 }
 
-void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
-                                     bool                        initialize,
-                                     bool                        constant_preparation) {
+void OperatorItem::SelectForNewPlan(const NativeKernelOptions & options) {
+    SPINE_EXPECT(impl_->contract, "Default new plan requires an established dispatch contract");
+    ConfigureDispatch(options, DispatchMode::SelectOnly);
+}
+
+void OperatorItem::SwapDispatch(std::unique_ptr<ComputeDispatch> & other) {
+    // All plans for this item have the same workers, operand slots and constant storage.
+    SPINE_EXPECT(!impl_->constant_prepared, "Default preparation item is immutable");
+    SPINE_EXPECT(!impl_->dispatch || impl_->ready, "Default cannot cache an unbound dispatch");
+    impl_->dispatch.swap(other);
+    impl_->ready = impl_->dispatch != nullptr;
+}
+
+void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options, DispatchMode mode) {
+    const bool initialize = mode != DispatchMode::Rebind;
     SPINE_EXPECT(!impl_->constant_prepared, "Default preparation item is immutable");
     impl_->ready = false;
     SPINE_EXPECT(OutputCount() > 0, "Default executable item requires an output");
@@ -234,38 +306,39 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
         output_specs.push_back(Describe(&GetOutput(i)));
     }
     NativeKernelOptions options = native_options;
-    if (constant_preparation) {
+    if (mode == DispatchMode::Prerun) {
         options.arch             = detail::PreparationArch(options.arch);
         options.workers          = 1;
         options.shared_mem_bytes = 0;
     }
+    const DispatchInputs          args{ *this, specs, output_specs, options };
+    std::optional<Impl::Contract> first;
+    if (impl_->contract) {
+        impl_->contract->Validate(args);
+    } else {
+        first.emplace(args);
+    }
+    std::unique_ptr<ComputeDispatch> pending;
     if (initialize) {
         SPINE_EXPECT(!impl_->dispatch, "Default kernel selection is initialized only once");
-        impl_->constant_bases.resize(InputCount(), nullptr);
-        for (size_t i = 0; i < InputCount(); ++i) {
-            if (IsConstantInput(i)) {
-                SPINE_EXPECT(detail::Layout(specs[i]).Compact(), "Default immutable operands must be compact");
-                impl_->constant_bases[i] = GetInput(i).data;
-            }
-        }
-        impl_->dispatch = impl_->spec.create({ *this, specs, output_specs, options });
-    } else {
-        for (size_t i = 0; i < InputCount(); ++i) {
-            if (!IsConstantInput(i)) {
-                continue;
-            }
-            const auto & previous = impl_->input_specs.at(i);
-            SPINE_EXPECT(GetInput(i).data == impl_->constant_bases.at(i) && specs[i].dtype == previous.dtype &&
-                             specs[i].shape == previous.shape && specs[i].element_strides == previous.element_strides,
-                         "Default externally owned constants cannot change storage or metadata");
-        }
+        pending = impl_->spec.create(args);
     }
-    SPINE_EXPECT(impl_->dispatch, "Default item has no dispatch");
-    impl_->dispatch->SetBindingsValidated(impl_->bindings_validated);
-    impl_->dispatch->ReDispatch(*this, specs, output_specs, options);
-    impl_->input_specs = std::move(specs);
-    impl_->workers     = options.workers;
-    impl_->ready       = true;
+    auto * dispatch = initialize ? pending.get() : impl_->dispatch.get();
+    SPINE_EXPECT(dispatch, "Default item has no dispatch");
+    if (mode == DispatchMode::SelectOnly) {
+        impl_->dispatch = std::move(pending);
+        return;
+    }
+    dispatch->SetBindingsValidated(impl_->bindings_validated);
+    dispatch->ReDispatch(*this, specs, output_specs, options);
+    if (first) {
+        impl_->contract = std::move(first);
+    }
+    if (initialize) {
+        impl_->dispatch = std::move(pending);
+    }
+    impl_->workers = options.workers;
+    impl_->ready   = true;
 }
 
 size_t OperatorItem::WorkspaceBytes() const {

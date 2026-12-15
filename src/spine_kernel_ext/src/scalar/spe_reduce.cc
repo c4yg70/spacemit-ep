@@ -63,6 +63,9 @@ void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
     assert(in_stride[1] == sizeof(in_type) && out_stride[0] == sizeof(out_type));
     const reduce_detail::Input<in_type> input{ static_cast<const uint8_t *>(in) + in_offset, in_stride[0] };
     auto *                              output = reinterpret_cast<out_type *>(static_cast<uint8_t *>(out) + out_offset);
+    if (c == 1 && in_stride[0] == sizeof(in_type)) {
+        return Reduce<op, reduce_detail::Layout::CN>(input, output, c, n);
+    }
     Reduce<op, reduce_detail::Layout::NC>(input, output, c, n);
 }
 

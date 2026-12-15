@@ -205,6 +205,14 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         dense_accuracy_level = std::stoi(it->second);
     }
 
+    const auto bucket_key = ::spacemit::core::SPACEMIT_SHAPE_BUCKET_SIZE;
+    const auto bucket_it  = po.find(bucket_key);
+    if (const auto * value = bucket_it == po.end() ? std::getenv(bucket_key) : bucket_it->second.c_str()) {
+        std::istringstream input(value);
+        SPINE_EXPECT((input >> shape_bucket_size) && input.eof() && shape_bucket_size > 0,
+                     "{} requires a positive integer, got '{}'", bucket_key, value);
+    }
+
     // TileCompiler compile-time fan-out. Unlike the runtime knobs above this one
     // is a pure compile-time tradeoff: it changes how long the tile compiler
     // takes, never what it produces.
@@ -355,6 +363,7 @@ ProviderOptions SpaceMITExecutionProviderInfo::ToProviderOptions(const SpaceMITE
         { ::spacemit::core::SPACEMIT_EP_DISABLE_PASSES_FILTER,          spacemit::VecStrToStr(info.disable_passes)               },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_OP_NAME_FILTER,         spacemit::VecStrToStr(info.disable_op_names)             },
         { ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL,           std::to_string(info.dense_accuracy_level)                },
+        { ::spacemit::core::SPACEMIT_SHAPE_BUCKET_SIZE,                 std::to_string(info.shape_bucket_size)                   },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS,
          std::to_string(info.tile_compiler_compile_threads)                                                                      },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,       info.tile_compiler_cxx                                   },

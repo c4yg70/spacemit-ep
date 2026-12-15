@@ -1756,26 +1756,27 @@ claim.
 
 ## Shared Softmax and LogSoftmax scheduling
 
-Both operators use `SoftmaxSpmdParallelInterface` and `LowerSoftmax`: the
+Both operators use `SoftmaxSpmdParallelInterface` and `LowerSoftmax`. The
 reduction axis is complete, while independent axes are distributed over workers.
-NC batches adjacent rows; CN batches contiguous last-axis columns. Other axes
-remain explicit loops, preserving independent input/output physical pitches and
-nonzero worker origins without flattening partial rectangles across gaps.
+The normalized axis alone determines the extension entry, even when the final
+dimension has length one. CN batches rows of `[c,n]` for a final-axis
+reduction. NC batches contiguous last-axis columns of `[n,c]` for all other
+axes. In both layouts `n` is the reduction length and `c` counts the live
+independent distributions. Other axes remain explicit loops.
 
-Specialization selects `column_tile` for both operators through
-`DecideSoftmaxColumnTile`, bounded by per-core TCM capacity. Budget and lowering
-use `min(column_tile, logical_last_extent)` as the CN capacity; each call further
-clips its live width. `SoftmaxWorkspaceElements` supplies the single allocation
-contract: NC `c+8` floats (including the RVV FP16 row-max slots), CN
-`n*(c+1)` floats. Each worker reuses its workspace across serial calls.
-Both operators lower into `spekernel_ext`. The kernel name selects ordinary
-or logarithmic normalization, and the scheduling and allocation rules are shared.
+For NC, specialization selects `column_tile` through `DecideSoftmaxColumnTile`,
+bounded by per-core TCM capacity. Budget and lowering use
+`min(column_tile, logical_last_extent)` as the column capacity. Each call
+clips its live width. `SoftmaxWorkspaceElements` supplies the shared allocation
+contract of `column_capacity * (n+1)` floats for NC and `n+8` floats for CN,
+including the RVV FP16 row-max slots. Each worker reuses its workspace across
+serial calls.
 
 LogSoftmax stages centered FP32 logits and computes their exponential sum before
-writing `x-max-log(sum)`. It never derives logs from rounded FP16 probabilities.
-New generated calls provide workspace; the kernel retains its null-workspace
-streaming path for old EPC bundles. Input section-storage eligibility remains
-axis-inclusive suffix continuity, and the nine-argument call ABI is unchanged.
+writing `x-max-log(sum)`. Both operators lower into `spekernel_ext` with
+two independent byte-stride arrays and trailing `(c,n,workspace)` arguments.
+Input section-storage eligibility remains axis-inclusive suffix continuity.
+Re-export bundles that reference the previous extension signatures.
 
 ## Layout-aware int8 Add execution
 
@@ -1879,14 +1880,13 @@ through probability underflow. Both operators use the same workspace and
 TCM-bounded column strategy described above.
 
 `LowerSoftmax` proves complete reduction ownership for both operators before emitting calls and
-iterates only the worker's live output rectangle. NC batches the adjacent row
-axis with separate input/output byte pitches; rank-one inputs use one row.
-CN batches contiguous last-axis columns, with separate reduction pitches and
-`n=min(column_tile, remaining_live_columns)`. Other independent axes remain
+iterates only the worker's live output rectangle. CN batches the adjacent row
+axis with separate input/output byte pitches. Rank-one inputs use one row.
+NC batches contiguous last-axis columns, with separate reduction pitches and
+`c=min(column_tile, remaining_live_columns)`. Other independent axes remain
 explicit loops, preserving gaps between physical slices. Nonzero origins use
-the bound storage maps; inactive workers guard both pointers and calls. The
-nine-argument kernel ABI and conservative section-storage eligibility are
-unchanged. For `[1,512,512]` with eight workers, row or column partitioning can
+the bound storage maps. Inactive workers guard both pointers and calls.
+For `[1,512,512]` with eight workers, row or column partitioning can
 give `[1,64,512]` or `[1,512,64]` respectively, without model-specific rules.
 
 ## ConvTranspose

@@ -8,13 +8,13 @@
 
 namespace mlir::speir::spekernel_ext::rvv::softmax_detail {
 
-SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
-                                            int64_t      input_stride,
-                                            void *       output,
-                                            int64_t      output_stride,
-                                            int64_t      n,
-                                            int64_t      c,
-                                            void *       softmax_buffer) {
+SPINE_FORCE_INLINE void _spe_softmax_rows_f32(const void * input,
+                                              int64_t      input_stride,
+                                              void *       output,
+                                              int64_t      output_stride,
+                                              int64_t      c,
+                                              int64_t      n,
+                                              void *       softmax_buffer) {
     constexpr float   NegativeInfinity = -__builtin_inff();
     constexpr float   Zero             = 0.0f;
     constexpr float   One              = 1.0f;
@@ -31,11 +31,11 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
     constexpr int32_t MaximumExponent  = static_cast<int32_t>(0x3F800000);
 
     asm volatile(
-        "beqz                   %[N], SOFTMAX_DONE%=               \n\t"
+        "beqz                   %[C], SOFTMAX_DONE%=               \n\t"
 
         "SOFTMAX_ROW_LOOP%=:                                       \n\t"
-        // Reduce max over the current C row.
-        "mv                     t1, %[C]                           \n\t"
+        // Reduce max over the current row of N elements.
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t3, %[IN]                          \n\t"
         "vsetvli                t0, zero, e32, m8, tu, mu          \n\t"
         "vfmv.v.f               v16, %[NEG_INF]                    \n\t"
@@ -54,7 +54,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
         "vfmv.f.s               ft1, v16                           \n\t"
 
         // Subtract max, approximate exp, store exp, and accumulate sum.
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t3, %[IN]                          \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "vsetvli                t0, zero, e32, m4, tu, mu          \n\t"
@@ -99,7 +99,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
         "fdiv.s                 ft2, %[ONE], ft2                   \n\t"
 
         // Normalize into the output row.
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "mv                     t6, %[OUT]                         \n\t"
 
@@ -114,12 +114,12 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
         "bnez                   t1, SOFTMAX_NORM_LOOP%=            \n\t"
         "add                    %[IN], %[IN], %[IN_STRIDE]         \n\t"
         "add                    %[OUT], %[OUT], %[OUT_STRIDE]      \n\t"
-        "addi                   %[N], %[N], -1                     \n\t"
-        "bnez                   %[N], SOFTMAX_ROW_LOOP%=           \n\t"
+        "addi                   %[C], %[C], -1                     \n\t"
+        "bnez                   %[C], SOFTMAX_ROW_LOOP%=           \n\t"
 
         "SOFTMAX_DONE%=:                                           \n\t"
-        : [IN] "+&r"(input), [OUT] "+&r"(output), [N] "+&r"(n)
-        : [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [C] "r"(c), [BUFFER] "r"(softmax_buffer),
+        : [IN] "+&r"(input), [OUT] "+&r"(output), [C] "+&r"(c)
+        : [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [N] "r"(n), [BUFFER] "r"(softmax_buffer),
           [NEG_INF] "f"(NegativeInfinity), [ZERO] "f"(Zero), [ONE] "f"(One), [LOWER_RANGE] "f"(LowerRange),
           [UPPER_RANGE] "f"(UpperRange), [ROUNDING_BIAS] "f"(RoundingBias), [LOG2_RECIPROCAL] "f"(Log2Reciprocal),
           [LOG2_HIGH] "f"(Log2High), [LOG2_LOW] "f"(Log2Low), [POLY_3] "f"(Poly3), [POLY_4] "f"(Poly4),
@@ -127,13 +127,13 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f32(const void * input,
         : "cc", "memory", "t0", "t1", "t3", "t5", "t6", "ft1", "ft2");
 }
 
-SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
-                                            int64_t      input_stride,
-                                            void *       output,
-                                            int64_t      output_stride,
-                                            int64_t      n,
-                                            int64_t      c,
-                                            void *       softmax_buffer) {
+SPINE_FORCE_INLINE void _spe_softmax_rows_f16(const void * input,
+                                              int64_t      input_stride,
+                                              void *       output,
+                                              int64_t      output_stride,
+                                              int64_t      c,
+                                              int64_t      n,
+                                              void *       softmax_buffer) {
     constexpr auto    LowestF16       = static_cast<_spe_fp16_>(-65504.0f);
     constexpr float   Zero            = 0.0f;
     constexpr float   One             = 1.0f;
@@ -148,11 +148,11 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
     constexpr int32_t MaximumExponent = static_cast<int32_t>(0x3F800000);
 
     asm volatile(
-        "beqz                   %[N], SOFTMAX_DONE%=               \n\t"
+        "beqz                   %[C], SOFTMAX_DONE%=               \n\t"
 
         "SOFTMAX_ROW_LOOP%=:                                       \n\t"
-        // Reduce max over the current C row in FP16.
-        "mv                     t1, %[C]                           \n\t"
+        // Reduce max over the current row of N elements in FP16.
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t3, %[IN]                          \n\t"
         "vsetvli                t0, zero, e16, m8, tu, mu          \n\t"
         "vfmv.v.f               v16, %[LOWEST_F16]                 \n\t"
@@ -171,7 +171,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
         "vfmv.f.s               ft1, v16                           \n\t"
 
         // FP16 subtract, widen, approximate exp, store, and accumulate FP32 sum.
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t3, %[IN]                          \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "vsetvli                t0, zero, e32, m4, tu, mu          \n\t"
@@ -212,7 +212,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
         "fdiv.s                 ft2, %[ONE], ft2                   \n\t"
 
         // Normalize in FP32, narrow, and store FP16 output.
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "mv                     t6, %[OUT]                         \n\t"
 
@@ -230,12 +230,12 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
 
         "add                    %[IN], %[IN], %[IN_STRIDE]         \n\t"
         "add                    %[OUT], %[OUT], %[OUT_STRIDE]      \n\t"
-        "addi                   %[N], %[N], -1                     \n\t"
-        "bnez                   %[N], SOFTMAX_ROW_LOOP%=           \n\t"
+        "addi                   %[C], %[C], -1                     \n\t"
+        "bnez                   %[C], SOFTMAX_ROW_LOOP%=           \n\t"
 
         "SOFTMAX_DONE%=:                                           \n\t"
-        : [IN] "+&r"(input), [OUT] "+&r"(output), [N] "+&r"(n)
-        : [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [C] "r"(c), [BUFFER] "r"(softmax_buffer),
+        : [IN] "+&r"(input), [OUT] "+&r"(output), [C] "+&r"(c)
+        : [IN_STRIDE] "r"(input_stride), [OUT_STRIDE] "r"(output_stride), [N] "r"(n), [BUFFER] "r"(softmax_buffer),
           [LOWEST_F16] "f"(LowestF16), [ZERO] "f"(Zero), [ONE] "f"(One), [LOWER_RANGE] "f"(LowerRange),
           [ROUNDING_BIAS] "f"(RoundingBias), [LOG2_RECIPROCAL] "f"(Log2Reciprocal), [LOG2_HIGH] "f"(Log2High),
           [LOG2_LOW] "f"(Log2Low), [POLY_3] "f"(Poly3), [POLY_4] "f"(Poly4), [POLY_56] "f"(Poly56),
@@ -243,10 +243,10 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16(const void * input,
         : "cc", "memory", "t0", "t1", "t3", "t5", "t6", "ft1", "ft2");
 }
 
-SPINE_FORCE_INLINE void _spe_softmax_nc_f16_reduce_max_8rows_m1(const void * input,
-                                                                int64_t      input_stride,
-                                                                int64_t      c,
-                                                                float *      row_max) {
+SPINE_FORCE_INLINE void _spe_softmax_rows_f16_reduce_max_8rows_m1(const void * input,
+                                                                  int64_t      input_stride,
+                                                                  int64_t      n,
+                                                                  float *      row_max) {
     constexpr auto LowestF16 = static_cast<_spe_fp16_>(-65504.0f);
 
     asm volatile(
@@ -258,7 +258,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16_reduce_max_8rows_m1(const void * inp
         "add                    a5, a4, %[IN_STRIDE]              \n\t"
         "add                    a6, a5, %[IN_STRIDE]              \n\t"
         "add                    a7, a6, %[IN_STRIDE]              \n\t"
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "vsetvli                t0, zero, e16, m1, tu, mu          \n\t"
         "vfmv.v.f               v0, %[LOWEST_F16]                 \n\t"
         "vfmv.v.f               v1, %[LOWEST_F16]                 \n\t"
@@ -324,15 +324,15 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16_reduce_max_8rows_m1(const void * inp
         "fsw                    ft0, 28(%[ROW_MAX])                 \n\t"
         :
         :
-        [IN] "r"(input), [IN_STRIDE] "r"(input_stride), [C] "r"(c), [ROW_MAX] "r"(row_max), [LOWEST_F16] "f"(LowestF16)
+        [IN] "r"(input), [IN_STRIDE] "r"(input_stride), [N] "r"(n), [ROW_MAX] "r"(row_max), [LOWEST_F16] "f"(LowestF16)
         : "cc", "memory", "t0", "t1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "ft0");
 }
 
-SPINE_FORCE_INLINE void _spe_softmax_nc_f16_with_max(const void * input,
-                                                     void *       output,
-                                                     int64_t      c,
-                                                     void *       softmax_buffer,
-                                                     float        row_max) {
+SPINE_FORCE_INLINE void _spe_softmax_rows_f16_with_max(const void * input,
+                                                       void *       output,
+                                                       int64_t      n,
+                                                       void *       softmax_buffer,
+                                                       float        row_max) {
     constexpr float   Zero            = 0.0f;
     constexpr float   One             = 1.0f;
     constexpr float   LowerRange      = -87.3365447506f;
@@ -346,7 +346,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16_with_max(const void * input,
     constexpr int32_t MaximumExponent = static_cast<int32_t>(0x3F800000);
 
     asm volatile(
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t3, %[IN]                          \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "vsetvli                t0, zero, e32, m4, tu, mu          \n\t"
@@ -385,7 +385,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16_with_max(const void * input,
         "vfredusum.vs           v28, v24, v28                      \n\t"
         "vfmv.f.s               ft2, v28                           \n\t"
         "fdiv.s                 ft2, %[ONE], ft2                   \n\t"
-        "mv                     t1, %[C]                           \n\t"
+        "mv                     t1, %[N]                           \n\t"
         "mv                     t5, %[BUFFER]                      \n\t"
         "mv                     t6, %[OUT]                         \n\t"
 
@@ -401,7 +401,7 @@ SPINE_FORCE_INLINE void _spe_softmax_nc_f16_with_max(const void * input,
         "sh1add                 t6, t0, t6                         \n\t"
         "bnez                   t1, SOFTMAX_NORM_WITH_MAX_LOOP%=   \n\t"
         :
-        : [IN] "r"(input), [OUT] "r"(output), [C] "r"(c), [BUFFER] "r"(softmax_buffer), [ROW_MAX] "f"(row_max),
+        : [IN] "r"(input), [OUT] "r"(output), [N] "r"(n), [BUFFER] "r"(softmax_buffer), [ROW_MAX] "f"(row_max),
           [ZERO] "f"(Zero), [ONE] "f"(One), [LOWER_RANGE] "f"(LowerRange), [ROUNDING_BIAS] "f"(RoundingBias),
           [LOG2_RECIPROCAL] "f"(Log2Reciprocal), [LOG2_HIGH] "f"(Log2High), [LOG2_LOW] "f"(Log2Low),
           [POLY_3] "f"(Poly3), [POLY_4] "f"(Poly4), [POLY_56] "f"(Poly56), [MAXIMUM_EXPONENT] "r"(MaximumExponent)

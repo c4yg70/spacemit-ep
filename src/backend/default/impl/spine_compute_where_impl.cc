@@ -45,9 +45,8 @@ WhereKernel SelectWhereKernel(uint64_t arch, int64_t element_bytes) {
 class WhereDispatch final : public ComputeDispatch {
   public:
     WhereDispatch(const SpineTensorInfo & output, const NativeKernelOptions & options) :
-        arch_(options.arch),
         element_bytes_(core::DTypeBytes(output.dtype)),
-        kernel_(SelectWhereKernel(arch_, element_bytes_)) {}
+        kernel_(SelectWhereKernel(options.arch, element_bytes_)) {}
 
     std::string_view Name() const override { return "where"; }
 
@@ -56,14 +55,9 @@ class WhereDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_ && core::DTypeBytes(output.dtype) == element_bytes_,
-                     "Where redispatch cannot change kernel architecture or element width");
         SPINE_EXPECT(inputs.size() == input_layouts_.size() && item.OutputCount() == 1,
                      "Where requires three inputs and one output");
         ValidateDataSlots(item, input_layouts_.size());
-        SPINE_EXPECT(
-            inputs[0].dtype == core::dtype::kBool && inputs[1].dtype == output.dtype && inputs[2].dtype == output.dtype,
-            "Where requires a BOOL mask and matching data types");
         const auto shape = phi::BroadcastDims(phi::BroadcastDims(inputs[0].shape, inputs[1].shape), inputs[2].shape);
         SPINE_EXPECT(output.shape == shape, "Where output shape must match the broadcast of all inputs");
 
@@ -172,7 +166,6 @@ class WhereDispatch final : public ComputeDispatch {
         }
     }
 
-    const uint64_t              arch_;
     const int64_t               element_bytes_;
     const WhereKernel           kernel_;
     std::array<TensorLayout, 3> input_layouts_;

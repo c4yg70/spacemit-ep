@@ -138,6 +138,116 @@ TEST(DefaultOperatorManager, PReluDoesNotExpandDataEvenWhenOrdinaryBroadcastSucc
     EXPECT_THROW(prelu->KernelDispatch({}), std::invalid_argument);
 }
 
+TEST(DefaultOperatorManager, WhereRequiresBooleanMaskBeforeFreezingTypes) {
+    PirItems      ops;
+    const int64_t n    = 2;
+    auto          mask = core::MakeTensor(nullptr, core::dtype::kUInt8, 1, &n);
+    auto          x    = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &n);
+    auto          y    = x;
+    auto          item = ops.Wire("pd_op.where", { &mask, &x, &x }, { &y });
+    // Equal byte width does not make the mask's logical type valid.
+    EXPECT_THROW(item->KernelDispatch({}), std::runtime_error);
+    EXPECT_TRUE(item->DispatchName().empty());
+    mask.dtype = core::dtype::kBool;
+    EXPECT_NO_THROW(item->KernelDispatch({}));
+}
+
+TEST(DefaultOperatorManager, SplitChecksEveryResultBeforeReusingTheCopyKernel) {
+    PirItems      ops;
+    const int64_t one = 1, two = 2;
+    auto          x      = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &two);
+    auto          first  = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &one);
+    auto          second = first;
+    auto          item   = ops.Wire("pd_op.split", { &x }, { &first, &second });
+    item->KernelDispatch({});
+    second.dtype = core::dtype::kInt32;
+    EXPECT_THROW(item->KernelReDispatch({}), std::runtime_error);
+    second.dtype = first.dtype;
+    EXPECT_NO_THROW(item->KernelReDispatch({}));
+}
+
+TEST(DefaultOperatorManager, RebindingKeepsTheTargetButAllowsDifferentSchedulingResources) {
+    PirItems                           ops;
+    const int64_t                      one = 1, two = 2;
+    auto                               x    = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &one);
+    auto                               y    = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &two);
+    auto                               item = ops.Wire("pd_op.concat", { &x, &x }, { &y });
+    operator_impl::NativeKernelOptions options;
+    item->KernelDispatch(options);
+
+    // Even a byte-copy kernel can depend on the target used during selection.
+    auto changed = options;
+    changed.arch = 1;
+    EXPECT_THROW(item->KernelReDispatch(changed), std::runtime_error);
+    changed = options;
+    changed.vector_bits *= 2;
+    EXPECT_THROW(item->KernelReDispatch(changed), std::runtime_error);
+    options.workers          = 3;
+    options.shared_mem_bytes = 8192;
+    EXPECT_NO_THROW(item->KernelReDispatch(options));
+}
+
+TEST(DefaultOperatorManager, RebindingPreservesEverySlotIncludingOptionalInputs) {
+    PirItems      ops;
+    const int64_t n     = 2;
+    auto          x     = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &n);
+    auto          y     = x;
+    auto          limit = core::MakeTensor(nullptr, core::dtype::kFloat32, 0, nullptr);
+    auto          item  = ops.Wire("pd_op.clip", { &x, nullptr, nullptr }, { &y });
+    item->KernelDispatch({});
+    item->GetInputs()[2] = &limit;
+    EXPECT_THROW(item->KernelReDispatch({}), std::runtime_error);
+    item->GetInputs()[2] = nullptr;
+    y.dtype              = core::dtype::kInt32;
+    EXPECT_THROW(item->KernelReDispatch({}), std::runtime_error);
+    y.dtype = x.dtype;
+    EXPECT_NO_THROW(item->KernelReDispatch({}));
+}
+
+TEST(DefaultOperatorManager, FailedBindDoesNotPublishSelectionOrStaleGeometry) {
+    PirItems ops;
+    int64_t  three = 3, four = 4;
+    auto     x    = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &three);
+    auto     y    = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &four);
+    auto     item = ops.Wire("pd_op.softmax", { &x }, { &y });
+
+    // The factory can select a kernel, but the first geometry is invalid.
+    EXPECT_THROW(item->KernelDispatch({}), std::exception);
+    EXPECT_TRUE(item->DispatchName().empty());
+    EXPECT_THROW(item->KernelReDispatch({}), std::logic_error);
+    y.shape = x.shape;
+    ASSERT_NO_THROW(item->KernelDispatch({}));
+    EXPECT_GT(item->WorkspaceBytes(), 0u);
+
+    y.shape = &four;
+    EXPECT_THROW(item->KernelReDispatch({}), std::exception);
+    EXPECT_EQ(item->WorkspaceBytes(), 0u);
+    EXPECT_THROW(item->Predict(0, 1, nullptr, nullptr), std::logic_error);
+    y.shape = x.shape;
+    ASSERT_NO_THROW(item->KernelReDispatch({}));
+    EXPECT_GT(item->WorkspaceBytes(), 0u);
+}
+
+TEST(DefaultOperatorManager, OnlyASuccessfulFirstBindFixesConstantStorage) {
+    PirItems ops;
+    int64_t  n = 3, wrong = 4;
+    float    original = .25f, replacement = .5f;
+    auto     x     = core::MakeTensor(nullptr, core::dtype::kFloat32, 1, &n);
+    auto     y     = core::MakeTensor(nullptr, core::dtype::kUInt8, 1, &wrong);
+    auto     scale = core::MakeTensor(&original, core::dtype::kFloat32, 0, nullptr);
+    auto     item  = ops.Wire("pd_op.quantize_linear", { &x, &scale }, { &y }, { 1 });
+    EXPECT_THROW(item->KernelDispatch({}), std::invalid_argument);
+
+    // A rejected shape must not pin the scale supplied by that attempt.
+    y.shape    = x.shape;
+    scale.data = &replacement;
+    ASSERT_NO_THROW(item->KernelDispatch({}));
+    scale.data = &original;
+    EXPECT_THROW(item->KernelReDispatch({}), std::runtime_error);
+    scale.data = &replacement;
+    EXPECT_NO_THROW(item->KernelReDispatch({}));
+}
+
 TEST(DefaultOperatorManager, AssignValueChecksSplatCountBeforePreparingExactIntegers) {
     PirItems          ops;
     constexpr int64_t literal = (int64_t{ 1 } << 53) + 1;

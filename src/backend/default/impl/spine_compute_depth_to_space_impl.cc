@@ -8,25 +8,18 @@ namespace spacemit::operator_impl {
 namespace {
 class DepthToSpaceDispatch final : public ComputeDispatch {
   public:
-    DepthToSpaceDispatch(const OperatorItem &                 item,
-                         const std::vector<SpineTensorInfo> & inputs,
-                         const SpineTensorInfo &              output,
-                         const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        arch_(options.arch),
+    DepthToSpaceDispatch(const OperatorItem &        item,
+                         const SpineTensorInfo &     output,
+                         const NativeKernelOptions & options) :
         block_(item.GetIntAttribute("blocksize")),
         mode_(item.GetStringAttribute("mode", "DCR")),
         format_(item.GetStringAttribute("data_format")),
-        copy_(detail::SelectTensorCopy(dtype_, arch_)) {
-        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 ||
-                         dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8 || dtype_ == core::dtype::kInt32,
-                     "DepthToSpace dtype unsupported");
+        c_(format_ == "NHWC" ? 3 : 1),
+        h_(format_ == "NHWC" ? 1 : 2),
+        w_(h_ + 1),
+        copy_(detail::SelectTensorCopy(output.dtype, options.arch)) {
         SPINE_EXPECT(block_ > 0 && (mode_ == "DCR" || mode_ == "CRD") && (format_ == "NHWC" || format_ == "NCHW"),
                      "DepthToSpace requires positive block and explicit NCHW/NHWC DCR/CRD layout");
-        c_ = format_ == "NHWC" ? 3 : 1;
-        h_ = format_ == "NHWC" ? 1 : 2;
-        w_ = h_ + 1;
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "depth_to_space"; }
@@ -37,12 +30,10 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
-        SPINE_EXPECT(inputs[0].dtype == dtype_ && output.dtype == dtype_ && options.arch == arch_ &&
-                         inputs[0].shape.size() == 4 && output.shape.size() == 4 &&
-                         item.GetIntAttribute("blocksize") == block_ &&
-                         item.GetStringAttribute("mode", "DCR") == mode_ &&
-                         item.GetStringAttribute("data_format") == format_,
-                     "DepthToSpace redispatch changed its contract");
+        SPINE_EXPECT(
+            inputs[0].shape.size() == 4 && output.shape.size() == 4 && item.GetIntAttribute("blocksize") == block_ &&
+                item.GetStringAttribute("mode", "DCR") == mode_ && item.GetStringAttribute("data_format") == format_,
+            "DepthToSpace redispatch changed its contract");
         input_              = detail::Layout(inputs[0]);
         output_             = detail::Layout(output);
         const auto   square = detail::Multiply(block_, block_);
@@ -94,21 +85,24 @@ class DepthToSpaceDispatch final : public ComputeDispatch {
     }
 
   private:
-    DLDataType                                        dtype_;
-    uint64_t                                          arch_;
-    int64_t                                           block_;
-    std::string                                       mode_, format_;
-    size_t                                            c_{ 0 }, h_{ 0 }, w_{ 0 };
-    TensorLayout                                      input_, output_;
-    int64_t                                           jobs_{ 0 }, workers_{ 1 }, output_width_pitch_{ 0 };
-    mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
+    const int64_t                                           block_;
+    const std::string                                       mode_, format_;
+    const size_t                                            c_, h_, w_;
+    const mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
+
+    TensorLayout input_, output_;
+    int64_t      jobs_{ 0 }, workers_{ 1 }, output_width_pitch_{ 0 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &                 item,
-                                                            const std::vector<SpineTensorInfo> & inputs,
-                                                            const SpineTensorInfo &              output,
-                                                            const NativeKernelOptions &          options) {
-    return std::make_unique<DepthToSpaceDispatch>(item, inputs, output, options);
+std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem & item,
+                                                            const std::vector<SpineTensorInfo> &,
+                                                            const SpineTensorInfo &     output,
+                                                            const NativeKernelOptions & options) {
+    const auto dtype = output.dtype;
+    SPINE_EXPECT(dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16 || dtype == core::dtype::kInt8 ||
+                     dtype == core::dtype::kUInt8 || dtype == core::dtype::kInt32,
+                 "DepthToSpace dtype unsupported");
+    return std::make_unique<DepthToSpaceDispatch>(item, output, options);
 }
 }  // namespace spacemit::operator_impl

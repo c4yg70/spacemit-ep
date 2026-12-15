@@ -27,8 +27,10 @@ Default 的注册和量化融合各自读取对应的候选范围。`Binary2DCal
 `pd_op.grid_sample` shares its sampling implementation in
 `src/contrib_ops/grid_sample.cc` between Default and EPC. EPC passes two
 inputs and one output through `GridSamplePrepare` and `GridSampleForward`.
-Default keeps the prepared sampling metadata in its dispatch and calls the same
-worker routine with the currently bound buffers. X and Y follow `data_format`
+Default selects the sampling routine once from the image and grid types.
+Each bind copies the selected function and interpolation flags into a new
+context with the current byte pitches. Both backends call the same worker
+routine with the currently bound buffers. X and Y follow `data_format`
 (NCHW or NHWC), while the
 grid has shape `[N,Hout,Wout,2]` with x before y. X and grid can each be FP16
 or FP32. Y preserves X's dtype and channel count.
@@ -295,11 +297,10 @@ generic reshape analysis continues to reject unproved mixed-role folding.
 Reshape shape operands must resolve to compile-time integer constants.
 
 Default consumes the same `pd_op.attention` schema and contrib core through
-`spine_compute_attention_impl.cc`. Its private metadata-and-workspace
-`attention_detail::PreparePlan` helper in `contrib_ops/attention.h` accepts the
-executor-selected architecture and VLEN, resolving an immutable kernel tuple
-keyed by architecture/VLEN/dtype and returning both `attention_detail::Context`
-and aligned per-worker workspace bytes in one call. FP16 registry lookup uses SPE's
+`spine_compute_attention_impl.cc`. `attention_detail::Select` resolves the immutable
+kernel tuple by architecture, VLEN and dtype. `BindPlan` uses this selection
+to produce `attention_detail::Context` and aligned per-worker workspace
+bytes for each concrete layout. FP16 registry lookup uses SPE's
 `_spe_fp16_` type identity: software FP16 on hosts and native half on devices.
 The target/VLEN tuple remains preferred, but it must have a complete registered
 GEMM, Q/K/V pack, copy, Softmax and scale tuple. If any entry is absent, selection
@@ -308,7 +309,7 @@ otherwise the original unsupported tuple remains eligible only for Reference.
 VLEN alone never proves that a dtype/block tuple exists. Scratch overflow is
 checked after selection and is a preparation error, not an unsupported-kernel
 fallback. The public Attention/Swin Prepare wrappers take DLTensor arrays,
-resolve their process-default target and reuse that helper.
+use their process-default target and call both steps through `PreparePlan`.
 Default redispatch updates only concrete shape/byte-stride metadata and scheduling;
 Run uses current DLTensor data pointers, stack-local descriptors, optional actual worker
 TCM and externally planned per-worker scratch, without tensor copies, additional
@@ -417,8 +418,8 @@ loads/stores. Cache packing and suffix copies also use the registered
 
 Default reuses the same private staged-arithmetic implementation through
 `contrib_ops/rotary_embedding.h` and its unified
-`rotary_embedding_detail::PreparePlan` / `Forward` helpers, with no change to
-the public Prepare/Forward or kernel ABI. Kernel tuples are cached by `(dtype, arch)`
+`rotary_embedding_detail::Select`, `BindPlan` and `Forward` helpers.
+The public Prepare/Forward and kernel ABI remain unchanged. Kernel tuples are cached by `(dtype, arch)`
 including the common-core preparation architecture. FP16 selection uses SPE's
 software-host/native-device `_spe_fp16_` registry identity. Redispatch snapshots checked
 positive physical pitches and prices aligned external per-worker scratch using
@@ -493,22 +494,14 @@ arithmetic policy.
 
 ### Default execution adapter
 
-Default also consumes the shared frontend's six-input `pd_op.yolo_decode`.
-`spine_yolo_decode.cc` registers an ordinary OperatorItem; its dedicated dispatch
-reuses the existing functions declared in `contrib_ops/yolo_decode.h`. The
-adapter derives physical byte strides from the element strides in `SpineTensorInfo`
-through Default's layout adapter, preserving
-the raw's declared NCW/NWC order and the fixed NCW output. Whole-graph ports
-remain compact; only internal values may carry positive outer pitches. Resolved positive
-extents and class/grid consistency are checked before metadata preparation.
-
-ReDispatch invokes `YoloDecodePrepare` with null data bases and reuses its site
-context; it does not own, copy or prepare tensor payloads. The dispatch releases
-the site at destruction. Run borrows current bases from the item's stable
-memref-pointer vectors into a stack-local contiguous descriptor array required
-by the contrib ABI. It invokes Forward once per real Spert worker, without
-adding an outer partition, allocation, tensor copy or workspace. The existing
-whole operator owns the N*F partition and temporary shared-buffer windows.
+Default consumes the six-input `pd_op.yolo_decode` through the registered
+`CreateYoloDecodeDispatch` factory. It selects the sigmoid function and the
+NCW/NWC interpretation once. `ReDispatch` checks the concrete class and grid
+dimensions and calls `yolo_decode_detail::BindPlan` with metadata-only views.
+The resulting context contains the geometry, byte strides and a reference to
+the static kernel entry. `Run` constructs stack-local descriptors from live
+bindings and calls the read-only worker routine. The routine partitions N*F
+and uses the current worker's shared buffer when available.
 
 This adds a consumer for fusion results. It does not enable the optional layout
 rewrite, change TileCompiler lowering, add quantized decode, or open the legacy
@@ -622,25 +615,35 @@ Prepare 读取元数据和属性字符串，Forward 每个 worker 调用一次�
 
 Attention/SwinAttention、Rotary 及后续使用该基建的 contrib op 中，正 `runtime.num_threads` 是已准备的 worker 容量，
 Forward 的 grid 不能超过它。零保留旧的未指定容量语义：不拥有外部 worker pool，继续
-使用 TCM、reference 或 scalar 路径。Default 通过各算子统一的 `<op>_detail::PreparePlan` / `Forward`
-（如 `attention_detail::PreparePlan`、`rotary_embedding_detail::PreparePlan`、`grid_sample_detail::PreparePlan`）
-在单次调用中得到 metadata 与 `worker_bytes`，并借用 `SpineDefaultGraphExecutor` 按全图最大需求分配的
-item workspace；Forward 不分配或释放。
+使用 TCM、reference 或 scalar 路径。
+
+### Default 与 TileCompiler 共用的状态
+
+Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 PermuteExpand
+在 core 内通过 `Select`、`BindPlan` 和 `Forward` 分离固定选择、几何绑定与执行。
+
+- `Select` 根据类型、属性和目标能力生成 Selection。Default 在创建 dispatch 时保留它。
+  TileCompiler 在目标设备的站点 Prepare 中临时创建它。含函数地址的选择结果只在当前进程使用。
+- `BindPlan` 先验证当前元数据，成功后才发布 Context。Context 复制执行需要的值，
+  仅借用进程级稳定的 kernel 表或函数地址。Selection 和描述符数组都可以在绑定后销毁。
+  Attention 和 RotaryEmbedding 通过 `Prepared<Context>` 一并返回每个 worker 的工作区需求。
+- `Forward` 只读 Context，另行接收本次 I/O 和执行资源。调用方可以按值保留多份 Context，
+  使用时要匹配对应布局和分工。各 worker 结束前不能覆盖其读取的计划。
+- Default 直接持有计划，临时区来自执行器。TileCompiler 沿用原有整算子 ABI，
+  每个站点存储一份 Context，公共工作区地址由 SiteHeader 单独管理。
+  EPC 在每个运行上下文的 ForwardPrepare 阶段生成本地状态。
 
 ### Prepare 的描述符只有元数据
 
-`XXXPrepare` 拿到的每个 `DLTensor` 的 `data` 都是 `nullptr`，shape/strides/rank/dtype
-仍然精确。这不是风格选择，而是唯一可表达的形态：
+生成的 `ForwardPrepare(void* context)` 先分配中间块并发布中间缓冲区指针表，
+再依次调用各站点的 `XXXPrepare`，最后按各站点的最大需求绑定共享工作区。
+任一站点准备失败都会阻止本次执行。
 
-- Prepare 早于 `AddOutputs` 与 `MemoryReCompile`（`spine_onnx_graph_executor.cc`），
-  输出与中间张量此时还没有存储；
-- 生成的 Prepare 入口签名是 `(void* context)`，`inputs`/`outputs` 根本不在作用域里，
-  描述符的 data 表达式（`constant_buffer[i]`、`inputs[j]`…）无从构造。
-
-于是"算子不得缓存地址"由结构强制：Prepare 看不到任何地址。算子侧仍然要校验它收到的
-描述符（data 必须为空），Forward 侧则保留完整校验（存储可达、输出互不重叠），并对
-缓存的几何做一次廉价的 live-vs-cache 比对——两条描述符链由**同一批 memref 节点**发射，
-不一致只可能来自 codegen 分叉，那是必须 loud fail 的情况。
+调用点的 `DLTensor` 在 Prepare 阶段只传递 shape、strides、rank 和 dtype，`data` 统一置空。
+即使中间存储已经分配，站点也只能依据元数据生成计划。调用方的 I/O 数组要到 Forward 才传入。
+Prepare 与 Forward 的描述符来自同一组 memref，运行时按站点契约校验布局、存储和别名，
+并从当前描述符取得数据地址。详见[生成代码实现](../../src/paddle/cinn/backends/codegen_c_spine_ir.cc)和
+[工作区绑定](../../src/contrib_ops/whole_operator_workspace.cc)。
 
 ### 序号与计数
 
@@ -726,9 +729,10 @@ x86 构建通过内部 `cmake/spine_ccpkg_runtime` 子工程同时准备 x86_64 
 `YoloDecodeWholeOperatorMatchesDecomposedReference` 用共享小图构造器执行普通
 Mul → 解码 → 普通 Add，与独立逐阶段标量参考对比；覆盖 f16/f32 和 1/3 worker、
 不同 offset、非标准投影与除数，并检查融合、分组、两个入口的生成声明、站点槽位的
-判空与捕获。`pd_op.permute_expand_single_axis` 另由 framework 的
-`DefaultSharedTransport.PermuteExpandUsesSharedWholeOperatorAndOwnsEveryOutputRow`
-执行真实 Prepare/Forward，覆盖 1..4 通道、非零填充值、非对齐 INT8 输出及多 worker 行划分。
+判空与捕获。`SharedContribWorkspace.PermuteExpandKeepsIndependentGeometryAfterRebind`
+检查两份几何可独立执行和填充区间正确。
+`SharedContribWorkspace.YoloDecodePlanSurvivesFailedBindAndMatchesSite` 比较直接执行与站点执行，
+并验证绑定失败不修改已有计划。
 RVV 的 C4 路径在寄存器内组装像素，以字节向量存储写回；它不要求调用方地址按 4 字节对齐，
 避免 K1 的非对齐 e32 存储异常。DefaultExpandExecution 另验证完整共享前端到 native
 调用的衔接。这些验证不能替代 TileCompiler 的真实 JIT 集成。当前 DefaultImpl 对此图的

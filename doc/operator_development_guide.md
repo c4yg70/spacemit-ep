@@ -51,7 +51,8 @@ Default 的 `Sub` 源节点校验拒绝携带旧 `axis`、`broadcast` 属性或�
 
 对于依赖运行时数据值的输出形状，要先核对现有执行入口能否支持。Default 在 `Compile` 后向
 ORT 提供输出 shape，随后才绑定输出数据。输入签名使用可选槽的在场状态、dtype、rank 和 shape。
-相同签名的新数据会复用既有编译状态。因此，由数据值决定形状的控制输入需要显式的编译或运行契约。
+Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签名，未命中时用同一份快照推导形状。
+新增依赖数据值的形状控制输入时，需同步更新签名和绑定逻辑。
 [执行回调](../src/frontend/onnxruntime/spacemit_ep.cc) ·
 [输入签名](../src/framework/spine_graph_executor.cc)
 
@@ -126,33 +127,48 @@ python3 src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
 
 ### Item、dispatch 与 kernel 的职责
 
-结构改写完成后，执行器调用 `OperatorManager::CreateOperator(const pir::Operation &)`，
-按 PIR 名称查找 `OperatorSpec`。每个 `OperatorItem` 持有一份注册规格，借用所在 Program 中的 op。
-Program 和源图需要覆盖 Item 的整个生命周期。创建 Item 后可以更新绑定和张量元数据，
-不能再做会替换所借用 op 的结构改写。
+结构改写结束后，`OperatorManager::CreateOperator` 按完整的 `pd_op.*` 名称查找 `OperatorSpec`。
+每个 Item 持有一份注册规格，借用 Program 中的 op 和执行器拥有的输入输出描述符。
+Program 和源图的生命周期必须覆盖 Item。创建 Item 后可更新描述符内容和允许变动的 PIR 属性，
+保持 operation 身份、端口顺序和描述符地址稳定。
 
-Item 读取 PIR 属性、描述各个输入输出槽位、检查布局与常量存储。首次初始化时调用
-`spec.create`，工厂按当前类型和编码选择 dispatch。`DispatchInputs` 借用的规格数组和
-选项只在这次调用期间有效。后续 `KernelReDispatch` 复用已选 dispatch，更新调度几何。
-kernel 按自身 ABI 计算给定的区间或 tile。
-[OperatorItem](../src/backend/default/operator_item.h) ·
-[ComputeDispatch](../src/backend/default/impl/operator_dispatch.h)
+| 需要做的判断 | 责任位置 | 实现示例 |
+| --- | --- | --- |
+| 这种输入组合首次是否合法 | 注册适配器、具名工厂或 `Create*Dispatch` | `SameTypeOutput` 比较第 0 个输入与结果。Where 单独要求 BOOL 条件和同型的两个数据输入及结果。 |
+| 同一 Item 能否继续沿用已选实现 | `OperatorItem::ConfigureDispatch` 和 `Contract` | 检查有效 arch、VLEN、输入输出数量、完整 dtype、各输入在场状态和常量标记。常量还要保持紧凑布局、shape 和基址。 |
+| 选哪个 kernel，哪些属性固定 | dispatch 工厂和构造函数 | 保存核函数或候选集合、轴语义、分块格式和允许固化的常量。只在此次调用中借用 `DispatchInputs` 的数组与选项。 |
+| 当前形状怎样执行 | `ComputeDispatch::ReDispatch` | 验证几何关系，更新各自的字节布局、分段、padding、尾块、worker 分工及临时区大小。 |
+| 这一帧从哪里读写 | `ComputeDispatch::Run` 和 kernel | 从当前描述符取地址，读取动态参数，按实际资源绑定 scratch，调用核处理分配给当前 worker 的范围。 |
 
-| 阶段 | 实现约束 |
-| --- | --- |
-| `CompileProgram` | 导入、规范化和专化 PIR，处理输出物化并建立静态布局关系。 |
-| `ReCompile` | 输入签名变化时重新推导具体 shape 和布局，建立或刷新 SSA 缓冲描述及输出端口元数据。 |
-| `KernelDispatch` | 首次按 op、dtype、arch/VLEN 等条件装配 Item 和 kernel，按依赖顺序运行常量准备。 |
-| `KernelReDispatch` | 用具体 shape、每个张量的布局、worker 数及 scratch 容量，更新运行内存、工作区和任务划分。校验初始化时确定的内核合同依然成立。 |
-| `Predict` / `Run` | 执行器绑定本次数据并发起 SpeRT 运行。dispatch 按传入的 worker ID 执行计划内的区间，读取当前描述符中的数据地址。 |
+**首次合法性与后续一致性分开检查。** Item 只在第一次绑定成功后保存约束。
+dtype 比较包含 `code`、`bits`、`lanes`，INT32 换成等宽 FP32 也会被拒绝。
+具体实现可以用 arch、VLEN 和 dtype 选择算法或计算布局。它们的不变性由 Item 统一校验。
+rank 是否可变取决于算子语义。worker 数和共享内存预算属于调度参数，变化后需要重新绑定。
+保留可选空槽的 `nullptr` 和原始常量槽号，用 `HasInput(i)` 判断是否有值。
 
-端到端测试从 ONNX 语义的 SpineGraph 导入。直接测试调度时，先声明 `PirItems`，
-再用 `Wire` 从测试持有的 `DLTensor` 和 PIR 属性创建 Item。夹具拥有 Program，
-同一个描述符连接生产者和消费者，测试可单独控制 pitch、地址、工作区和 worker。
-可选空槽传入 `nullptr`，常量索引保留原始槽号，使用 `HasInput` 判断槽位是否存在。
-[执行器实现](../src/backend/default/spine_default_graph_executor.cc) ·
-[PIR 测试夹具](../test/backend/default/operator/pir_item_fixture.h) ·
-[工厂选择用例](../test/backend/default/runtime/operator_manager_test.cc)
+[注册规格](../src/backend/default/operator_manager.h) ·
+[绑定约束](../src/backend/default/operator_item.cc) ·
+[ComputeDispatch 接口](../src/backend/default/impl/operator_dispatch.h)
+
+### 调用顺序与失败处理
+
+| 场景 | 实际调用顺序 | 实现时要保证的行为 |
+| --- | --- | --- |
+| 首次绑定 | `KernelDispatch → spec.create → ReDispatch` | 构造函数只选核。第一次几何计算与以后重绑共用同一实现。 |
+| 增加缓存槽 | `SelectForNewPlan → spec.create`，目标推形后 `KernelReDispatch → ReDispatch` | 工厂看到首次绑定的规格。选完核的对象尚未就绪，不可执行或换出。只为目标几何调度一次。 |
+| 容量为 1 时换形状，或淘汰旧槽 | `KernelReDispatch → ReDispatch` | 对象可能来自任意旧签名。重新计算所有依赖几何的字段，尤其注意从空域返回非空域。 |
+| 历史命中或沿用活动计划 | 复用已绑定的对象，随后 `Predict → Run` | 不会调用 `ReDispatch`。每帧变化的地址和值必须留给 `Run`。 |
+
+首次绑定失败时，Item 不发布本次选择和约束。重绑失败时，旧几何也不再可执行，
+再次成功绑定前 `Predict` 会拒绝调用。图执行器在 `Compile` 出错后还会清空整个编译状态。
+若测试直接调用底层 `Create*Dispatch`，调用者负责满足固定契约，并在查询 `WorkspaceBytes()`
+或调用 `Run` 前显式执行一次 `ReDispatch`。经 Item 的测试只需调用一次 `KernelDispatch`。
+
+新增随 `kBound` 推形写回的 PIR 属性时，核对
+[`IndexShapeState`、`SaveShape` 和 `RestoreShape`](../src/backend/default/spine_default_graph_executor.cc)。
+新增按输入内容决定形状的控制量时，还要把值纳入签名，并将同一快照交给推形。
+若改变内存 owner 的顺序或生命周期，同步核对 `RuntimeMemoryPlan::Build` 和 `Apply`。
+完整的命中、淘汰和地址重建过程见[动态形状缓存](architecture.md#动态形状缓存)。
 
 ### 张量描述符、布局和别名
 
@@ -198,6 +214,60 @@ Conv/MatMul 的 pack operand 应匹配专化 op 约定的 shape、dtype 和块�
 [常量准备实现](../src/backend/default/spine_default_graph_executor.cc) ·
 [共享前端准备契约](tile_compiler/frontend_canonicalization.md#preparation-and-runtime-consumers)
 
+### 固定选核与几何更新
+
+给 dispatch 增加字段前，先判断它的有效期。
+
+- 只随算子属性、目标和固定端口类型变化的字段在创建时保存。只有身份和存储都稳定的常量才能提前读取。
+- 随具体 shape 或资源预算变化的寻址、分工和临时区需求由重绑刷新。
+- 同一签名下仍可能改变的运行数据，例如 Clip 边界、动态编码和索引，由 `Run` 读取。影响输出形状的控制值还要纳入签名。
+
+| 算子 | 创建时固定 | 随几何或调用变化 |
+| --- | --- | --- |
+| [Softmax / LogSoftmax](../src/backend/default/impl/spine_compute_softmax_impl.cc) | 按归约轴选扩展核。非末轴用 NC，末轴用 CN。 | 重算 N、可合并的 C、输入输出独立 pitch 和工作区。pitch 不改变所选方向。 |
+| [Reduce](../src/backend/default/impl/spine_compute_reduce_impl.cc) | 按操作与类型准备 NC、CN 及所需收集路径的候选。 | 判断归约域能否直接表示为二维视图。非连续多轴可能需要先收集到临时区。 |
+| [Runtime MatMul](../src/backend/default/impl/spine_compute_matmul_mmt4d.cc) | 按目标、dtype、`mb/nb/kb`、块内布局和 epilogue 选择打包核与矩阵核。 | 根据 M、N、K 和批广播更新分块、补齐与工作区。传入真实 K，K 为零时生成零值或 bias 结果。 |
+| [DirectConv](../src/backend/default/impl/spine_compute_conv2d_direct.cc) | 固定通道、卷积参数、打包格式、padding 策略和核。 | 按输入空间尺寸计算实际 padding 和输出范围。相同输出宽度也可能对应不同的起始偏移。 |
+| [Slice](../src/backend/default/impl/spine_compute_slice_impl.cc)、[Split](../src/backend/default/impl/spine_compute_split_impl.cc)、[Concat](../src/backend/default/impl/spine_compute_concat_impl.cc) | 按固定秩规范化轴并选择拷贝核。 | 检查切片或分段范围，刷新偏移与各输入输出的物理行距。由布局计划决定是否跳过物化。 |
+| [View](../src/backend/default/impl/spine_compute_view_impl.cc) | 保存参数来源和静态参数。 | 根据推形结果确定目标几何与实际映射，判断是否需要复制。 |
+
+**归约方向与单列优化。** 扩展 Softmax 接口中，N 是完整归约长度，C 是本次调用处理的独立分布数。
+NC 处理 `[N,C]`，CN 处理 `[C,N]`。输入输出分别传入字节偏移和二维字节步长，末尾为 `(c, n, workspace)`。
+例如 `[2,6,1]` 的 `axis=1` 仍选 NC。只有 `c == 1` 且输入和输出沿 N 都连续时，
+内核才可复用 CN 行实现。FP32 输入沿 N 步长为 8 字节、输出为 4 字节时仍走列计算。
+Reduce 的单列只有一个结果，判断连续性只需看输入的 N 方向。工作区按原入口的契约申请。
+[扩展 Softmax](okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) ·
+[扩展 LogSoftmax](okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn) ·
+[扩展核与公共核的区别](tile_compiler/spe_kernel.md)
+
+**矩阵打包与补偿。** `transB` 决定从原始权重的哪个轴读取 K，`perm_inner` 决定块内顺序。
+从 `[K,N]` 或带步长的 `[N,K]` 视图打包时，结果必须满足同一 RHS 契约。
+调用 v2 kernel 时传入当前基址、有符号字节步长和 epilogue 偏移。
+IME2 `m16n32k16` 的 INT8 REQUANT 在单个 K 块、有 bias、输出零点为零并采用完整 INT8 截断范围时可走单面板特化。
+B 的零点非零时，特化也必须应用 `rows_sum` 行补偿。验证时让两行的和不同，连续跨过 `kb` 两侧并覆盖 K 为零。
+[MMT4D v2](okf-helper/references/nn.md#mmt4d-v2) · [Pack v2](okf-helper/references/transform.md#pack-v2) ·
+[跨 K 块的非对称量化测试](../test/backend/default/runtime/default_tensor_layout_test.cc)
+
+### 与 TileCompiler 共享整算子
+
+Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 PermuteExpand 使用
+[`src/contrib_ops/`](../src/contrib_ops/) 中的同一套计算实现。以 [Attention 适配器](../src/backend/default/impl/spine_compute_attention_impl.cc)为例。
+
+1. `Select` 根据固定属性、类型和目标生成 `Selection`。Default 在 dispatch 内保留它。
+2. `BindPlan` 根据本次元数据生成可独立保存的 `Context`。复制执行需要的属性和几何，
+   只借用进程内长期有效的函数或核表。绑定返回后，临时的 Selection、描述符及数组均可销毁。
+   Attention 和 RotaryEmbedding 还用 `Prepared<Context>` 返回每个 worker 的工作区需求。
+3. `Forward` 只读 Context，另行接收本次数据和执行资源。多个已绑定的 Context 可以交替使用，
+   同一个计划的所有 worker 返回之前不得覆盖它。
+
+Default 的每个 dispatch 都有自己的 Context。TileCompiler 保持 `XXXPrepare` / `XXXForward` 外层接口，
+由每个调用点保存 Context。站点通过运行时分配和释放，`Site<Context>` 必须满足标准布局且可平凡复制。
+工作区地址归调用方管理，不写入可缓存的几何。
+涉及共享状态时同时验证两种入口，详见[调用点上下文](tile_compiler/operator_call.md#调用点上下文)和
+[共享工作区用例](../test/contrib_ops/shared_workspace_test.cc)。
+
+### 工作区与线程同步
+
 对于每次运行的临时缓冲，推荐在 redispatch 计算容量和对齐，通过 `WorkspaceBytes()`
 报告外部工作区需求。按 worker 划分写区域，按 `context` 提供的实际容量和对齐使用 TCM，
 并在需要时使用已规划的外部切片。调度选择与实际绑定采用同一份容量计算，包含足够的尾部读写范围。
@@ -236,8 +306,8 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
    校验字面量等额外逻辑时，在同族 `spine_*.cc` 中定义具名工厂。调度和计算实现放在
    `impl/`。沿用 `Create*Dispatch` 和同族已有的 dispatch 类型命名。`Name()` 用已有的
    小写下划线风格描述执行路线，如 `binary` 或 `binary_int8`，便于验证。
-4. 在能力检查、创建或 redispatch 阶段校验固定属性、槽位、dtype 及范围。
-   运行时校验本次绑定或实际 launch 的错误。复用 `SPINE_EXPECT` 和
+4. 把固定属性、槽位和首次 dtype 组合的合法性放在准入或创建阶段。重绑检查当前几何，
+   执行时检查本次绑定和实际 launch 资源。复用 `SPINE_EXPECT` 和
    `SPINE_THROW_INVALID_ARGUMENT` 等约定，保留错误类别，用格式化参数传递节点名和实际值。
 
 [OKF 索引](okf-helper/references/INDEX.md) ·
@@ -265,15 +335,15 @@ dispatch 的数值行为随算法 op 的契约确定。检查累加 dtype、bias
 
 按工厂契约选择注册方式。
 
-- `SingleOutput<CreateGatherDispatch>` 等适配函数要求一个结果且第 0 个输入存在，
-  再调用接收单个输出规格或不需要参数的工厂。归一化的单输出工厂用 `Normalization`，
-  让对应 dispatch 校验输入槽位。
+- `SingleOutput<CreateCastDispatch>` 要求一个结果且第 0 个输入存在。
+  第 0 个输入与结果同型时使用 `SameTypeOutput<CreateGatherDispatch>` 等适配器。
+  索引或量化编码可以有独立的类型。归一化的单输出工厂用 `Normalization` 校验其专有端口。
 - `MultipleOutputs<CreateSplitDispatch>` 将完整的输出规格数组交给工厂。
   `DynamicQuantizeLinear` 的量化值、scale 和 zero point 也走这条路径。
 - `pd_op.assign_value` 用专用工厂从 PIR 解码字面量，校验零输入、元素数量和宽度。
   `pd_op.clip` 优先识别编码槽位，再区分整数及 FP64 Clip 和普通浮点路径。
 - 要求通道在末轴的空间算子显式指定 `LayoutRule::kChannelsLast`，例如
-  `{ &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }`。其余使用默认布局规则。
+  `{ &SameTypeOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }`。其余使用默认布局规则。
   `Register` 拒绝缺少 `pd_op.` 前缀、空后缀和空工厂，重复注册返回 `false` 并保留原有规格。
 
 [注册规格](../src/backend/default/operator_manager.h) ·
@@ -303,6 +373,11 @@ PIR 算子定义。共享前端、内核 ABI 或编译策略变化同时更新�
 [测试目录与目标](testing/README.md) ·
 [Default 测试工具](../test/backend/default/operator/operator_test_utils.h) ·
 [共享 Pass 用例](../test/backend/tile_compiler/optimizer/)
+
+直接测试调度时，先声明 [`PirItems`](../test/backend/default/operator/pir_item_fixture.h)，再用 `Wire` 创建 Item。
+夹具拥有 Program，测试持有各 `DLTensor`，用同一描述符连接生产者和消费者。
+仅替换地址和运行数据时直接调用 `Predict`，改变几何或 worker 数时先调用 `KernelReDispatch`。
+完整图的缓存切换和计数检查见[动态形状验证](development.md#验证-default-动态形状)。
 
 Default 数值测试优先用 `GraphBuilder`、`MakeTensor` 和 `RunGraph`。
 该 helper 从工厂创建后端，按运行入口绑定 I/O，并检查调用方输出边界。
@@ -370,7 +445,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 | ORT 未分给 EP | 候选图导入诊断、共享能力表、节点过滤、分区分数，以及 ORT 是否已改写域或布局。 |
 | ORT Compile 报后端不支持 | 实际 fused graph、Default 校验及其控制输入的可用性。 |
 | 首次运行时编译报 Item 或 kernel 缺失 | 看专化后 PIR 的准确名称、准备 op、`OperatorManager` 注册及当前构建的 artifact。 |
-| 只在第二帧或换 shape 后失败 | 检查是否缓存了旧数据地址、shape、pitch、输出容量或 workspace。验证 ReCompile 与 redispatch 的更新路径。 |
+| 只在第二帧或换 shape 后失败 | 检查是否缓存了旧数据地址、shape、pitch、输出容量或 workspace。对比容量 1 的 redispatch 路径和历史命中时的恢复路径。 |
 | 多 worker 或带 pitch 才失败 | 检查逻辑坐标到字节地址的映射、输出划分、尾部读写、scratch 对齐和所有 worker 的同步顺序。 |
 
 按项目规则提交验证通过的改动。交付时列出支持范围、主要注册点、运行过的命令和仍待验证的组合。

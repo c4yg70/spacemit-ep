@@ -35,9 +35,6 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
                           const SpineTensorInfo &              output,
                           const NativeKernelOptions &          options) :
         kind_(item.OpType()),
-        specs_(inputs),
-        options_(options),
-        dtype_(output.dtype),
         mb_(item.GetIntAttribute("mb")),
         nb_(item.GetIntAttribute("nb")),
         kb_(item.GetIntAttribute("kb")),
@@ -51,7 +48,8 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         output_padding_(item.GetIntsAttribute("output_padding")),
         output_size_(item.GetIntsAttribute("output_size")),
         algorithm_(item.GetStringAttribute("padding_algorithm", "NOTSET")),
-        format_(item.GetStringAttribute("data_format")) {
+        format_(item.GetStringAttribute("data_format")),
+        rank_(kernel_.size()) {
         SPINE_EXPECT(inputs.size() == 9 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1),
                      "ConvTranspose requires the prepared nine-slot algorithm contract");
         const bool half      = std::is_same_v<T, _spe_fp16_>;
@@ -64,12 +62,12 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         for (size_t i = 0; i < inputs.size(); ++i) {
             present_[i] = item.HasInput(i);
             if (i > 0 && present_[i]) {
+                parameter_shapes_[i]       = inputs[i].shape;
                 const bool frame_parameter = kInteger && !kRequantize && i >= 5 && i <= 7;
                 SPINE_EXPECT(i == 2 || frame_parameter || item.IsConstantInput(i),
                              "ConvTranspose metadata must be prepared");
             }
         }
-        SPINE_EXPECT(!present_[2] || inputs[2].dtype == core::dtype::kFloat32, "ConvTranspose bias must be FP32");
         if constexpr (kInteger) {
             SPINE_EXPECT(
                 present_[5] && present_[6] && present_[7] && present_[8] == kRequantize && !present_[3] && !present_[4],
@@ -78,9 +76,41 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
             SPINE_EXPECT(!present_[5] && !present_[6] && !present_[7] && !present_[8],
                          "floating ConvTranspose cannot consume integer metadata");
         }
-        matrix_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, kInteger ? core::dtype::kInt32 : dtype_, mb_,
-                                            nb_, kb_, perm_inner_, EPILOGUE_TYPE_NONE);
-        pack_   = sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, mb_, kb_));
+        SPINE_EXPECT(rank_ >= 1 && rank_ <= 3 && strides_.size() == rank_ && dilations_.size() == rank_ &&
+                         logical_weight_.size() == rank_ + 2 && groups_ > 0,
+                     "ConvTranspose invalid spatial attributes");
+        kh_ = rank_ >= 2 ? kernel_[rank_ - 2] : 1;
+        kw_ = kernel_.back();
+        kd_ = rank_ == 3 ? kernel_[0] : 1;
+        sh_ = rank_ >= 2 ? strides_[rank_ - 2] : 1;
+        sw_ = strides_.back();
+        dh_ = rank_ >= 2 ? dilations_[rank_ - 2] : 1;
+        dw_ = dilations_.back();
+        SPINE_EXPECT(logical_weight_[0] > 0 && logical_weight_[0] % groups_ == 0 && logical_weight_[1] > 0,
+                     "ConvTranspose logical channel/group mismatch");
+        icg_  = logical_weight_[0] / groups_;
+        ocg_  = logical_weight_[1];
+        nc_   = CeilDivide(ocg_, nb_);
+        kc_   = CeilDivide(icg_, kb_);
+        taps_ = detail::Product(kernel_);
+        SPINE_EXPECT(inputs[1].shape == (core::SpineDims{ groups_, taps_, nc_, kc_, perm_inner_ ? kb_ : nb_,
+                                                          perm_inner_ ? nb_ : kb_ }),
+                     "ConvTranspose packed weight layout mismatch");
+        SPINE_EXPECT(!present_[2] || inputs[2].shape == core::SpineDims{ Multiply(ocg_, groups_) },
+                     "ConvTranspose bias must cover global channels");
+        if constexpr (kInteger) {
+            SPINE_EXPECT(inputs[5].shape == core::SpineDims{ ocg_ } &&
+                             inputs[6].shape == (core::SpineDims{ Multiply(Multiply(groups_, taps_), nc_), nb_ }),
+                         "ConvTranspose quantization metadata layout mismatch");
+        }
+        a_block_ = Multiply(Multiply(mb_, kb_), int64_t(sizeof(T)));
+        a_bytes_ = Multiply(kc_, a_block_);
+        b_block_ = Multiply(Multiply(nb_, kb_), int64_t(sizeof(T)));
+        b_row_   = Multiply(kc_, b_block_);
+        matrix_ =
+            detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, kInteger ? core::dtype::kInt32 : output.dtype, mb_,
+                                      nb_, kb_, perm_inner_, EPILOGUE_TYPE_NONE);
+        pack_     = sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, mb_, kb_));
         fill_pad_ = sk::get_spe_fill_n_function(options.arch, sizeof(T));
         fill_acc_ = sk::get_spe_fill_n_function(options.arch, sizeof(Acc));
         SPINE_EXPECT(matrix_ && pack_ && fill_pad_ && fill_acc_, "ConvTranspose public matrix/pack/fill unavailable");
@@ -113,112 +143,63 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
             }
 #endif
         }
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override {
         return kInteger ? "conv_transpose_nd_mmt4d_int8" : "conv_transpose_nd_mmt4d";
     }
 
-    size_t WorkspaceBytes() const override { return Multiply(worker_bytes_, options_.workers); }
+    size_t WorkspaceBytes() const override { return Multiply(worker_bytes_, workers_); }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(
-            kind_ == item.OpType() && options.arch == options_.arch && options.vector_bits == options_.vector_bits &&
-                item.GetIntsAttribute("kernel_size") == kernel_ && item.GetIntsAttribute("strides") == strides_ &&
-                item.GetIntsAttribute("dilations") == dilations_ && item.GetIntsAttribute("paddings") == pads_ &&
-                item.GetIntAttribute("group") == groups_ && item.GetIntAttribute("mb") == mb_ &&
-                item.GetIntAttribute("nb") == nb_ && item.GetIntAttribute("kb") == kb_ &&
-                item.GetBoolAttribute("perm_inner") == perm_inner_ &&
-                item.GetBoolAttribute("pack_pad_row") == !perm_inner_ &&
-                item.GetStringAttribute("matrix_kernel") == MatrixKernel() &&
-                item.GetIntsAttribute("logical_weight_shape") == logical_weight_ &&
-                item.GetIntsAttribute("output_padding") == output_padding_ &&
-                item.GetIntsAttribute("output_size") == output_size_ &&
-                item.GetStringAttribute("padding_algorithm", "NOTSET") == algorithm_ &&
-                item.GetStringAttribute("data_format") == format_ && inputs.size() == specs_.size(),
-            "ConvTranspose redispatch changes immutable selection");
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            SPINE_EXPECT(present_[i] == item.HasInput(i) && inputs[i].dtype == specs_[i].dtype &&
-                             (i == 0 || inputs[i].shape == specs_[i].shape),
-                         "ConvTranspose prepared operand changed");
-            if (i > 0 && present_[i]) {
+        SPINE_EXPECT(kind_ == item.OpType() && item.GetIntsAttribute("kernel_size") == kernel_ &&
+                         item.GetIntsAttribute("strides") == strides_ &&
+                         item.GetIntsAttribute("dilations") == dilations_ &&
+                         item.GetIntsAttribute("paddings") == pads_ && item.GetIntAttribute("group") == groups_ &&
+                         item.GetIntAttribute("mb") == mb_ && item.GetIntAttribute("nb") == nb_ &&
+                         item.GetIntAttribute("kb") == kb_ && item.GetBoolAttribute("perm_inner") == perm_inner_ &&
+                         item.GetBoolAttribute("pack_pad_row") == !perm_inner_ &&
+                         item.GetStringAttribute("matrix_kernel") == MatrixKernel() &&
+                         item.GetIntsAttribute("logical_weight_shape") == logical_weight_ &&
+                         item.GetIntsAttribute("output_padding") == output_padding_ &&
+                         item.GetIntsAttribute("output_size") == output_size_ &&
+                         item.GetStringAttribute("padding_algorithm", "NOTSET") == algorithm_ &&
+                         item.GetStringAttribute("data_format") == format_ && inputs.size() == present_.size(),
+                     "ConvTranspose redispatch changes immutable selection");
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (present_[i]) {
+                SPINE_EXPECT(inputs[i].shape == parameter_shapes_[i], "ConvTranspose prepared operand changed");
                 SPINE_EXPECT(detail::Layout(inputs[i]).Compact(), "ConvTranspose parameters must be contiguous");
             }
         }
-        rank_ = kernel_.size();
-        SPINE_EXPECT(rank_ >= 1 && rank_ <= 3 && logical_weight_.size() == rank_ + 2 &&
-                         inputs[0].shape.size() == rank_ + 2 && output.shape.size() == rank_ + 2 &&
-                         inputs[0].dtype == specs_[0].dtype && inputs[1].dtype == inputs[0].dtype &&
-                         output.dtype == dtype_,
-                     "ConvTranspose activation rank/dtype mismatch");
+        SPINE_EXPECT(inputs[0].shape.size() == rank_ + 2 && output.shape.size() == rank_ + 2,
+                     "ConvTranspose activation rank mismatch");
         ::common::ConvTransposeGeometry geometry;
         SPINE_EXPECT(
             ::common::ResolveConvTransposeGeometry(inputs[0].shape, logical_weight_, strides_, dilations_, pads_,
                                                    output_padding_, output_size_, groups_, algorithm_, &geometry) &&
                 geometry.output_shape == output.shape,
             "ConvTranspose output geometry mismatch");
-        resolved_pads_ = geometry.pads;
+        resolved_pads_ = std::move(geometry.pads);
         SPINE_EXPECT(kernel_ == geometry.kernel, "ConvTranspose logical and specialized kernels disagree");
-        input_  = detail::Layout(inputs[0]);
-        output_ = detail::Layout(output);
-        ic_     = inputs[0].shape.back();
-        oc_     = output.shape.back();
-        icg_    = ic_ / groups_;
-        ocg_    = oc_ / groups_;
-        nc_     = CeilDivide(ocg_, nb_);
-        kc_     = CeilDivide(icg_, kb_);
-        taps_   = detail::Product(kernel_);
-        SPINE_EXPECT(inputs[1].shape == (core::SpineDims{ groups_, taps_, nc_, kc_, perm_inner_ ? kb_ : nb_,
-                                                          perm_inner_ ? nb_ : kb_ }),
-                     "ConvTranspose packed weight layout mismatch");
-        SPINE_EXPECT(!present_[2] || inputs[2].shape == core::SpineDims{ oc_ },
-                     "ConvTranspose bias must cover global channels");
-        for (size_t slot : { size_t(3), size_t(4) }) {
-            SPINE_EXPECT(!present_[slot] ||
-                             (inputs[slot].dtype == core::dtype::kFloat32 && detail::Product(inputs[slot].shape) == 1),
-                         "ConvTranspose clip bounds must be FP32 scalars");
-        }
-        if constexpr (kInteger) {
-            SPINE_EXPECT(inputs[5].dtype == core::dtype::kFloat32 && inputs[5].shape == core::SpineDims{ ocg_ } &&
-                             inputs[6].dtype == core::dtype::kInt32 &&
-                             inputs[6].shape == (core::SpineDims{ Multiply(Multiply(groups_, taps_), nc_), nb_ }),
-                         "ConvTranspose quantization metadata layout mismatch");
-            for (size_t slot : { size_t(7), size_t(8) }) {
-                if (!present_[slot]) {
-                    continue;
-                }
-                SPINE_EXPECT(inputs[slot].dtype == core::dtype::kInt8 && detail::Product(inputs[slot].shape) == 1,
-                             "ConvTranspose zero point must be an INT8 scalar");
-            }
-        }
+        input_       = detail::Layout(inputs[0]);
+        output_      = detail::Layout(output);
         hi_          = rank_ >= 2 ? inputs[0].shape[rank_ - 1] : 1;
         wi_          = inputs[0].shape[rank_];
         ho_          = rank_ >= 2 ? output.shape[rank_ - 1] : 1;
         wo_          = output.shape[rank_];
         di_          = rank_ == 3 ? inputs[0].shape[1] : 1;
         dout_        = rank_ == 3 ? output.shape[1] : 1;
-        kh_          = rank_ >= 2 ? kernel_[rank_ - 2] : 1;
-        kw_          = kernel_.back();
-        kd_          = rank_ == 3 ? kernel_[0] : 1;
-        sh_          = rank_ >= 2 ? strides_[rank_ - 2] : 1;
-        sw_          = strides_.back();
-        dh_          = rank_ >= 2 ? dilations_[rank_ - 2] : 1;
-        dw_          = dilations_.back();
         ph_          = rank_ >= 2 ? resolved_pads_[rank_ - 2] : 0;
         pw_          = resolved_pads_[rank_ - 1];
         // With kernel == stride and zero resolved pads, an exactly scaled
         // output extent rules out dilation gaps and uncovered output cells.
         disjoint_2d_ = kInteger && rank_ == 2 && kh_ == sh_ && kw_ == sw_ && ho_ == hi_ * sh_ && wo_ == wi_ * sw_ &&
                        std::all_of(resolved_pads_.begin(), resolved_pads_.end(), [](int64_t pad) { return pad == 0; });
-        a_block_    = Multiply(Multiply(mb_, kb_), int64_t(sizeof(T)));
-        a_bytes_    = Multiply(kc_, a_block_);
-        b_block_    = Multiply(Multiply(nb_, kb_), int64_t(sizeof(T)));
-        b_row_      = Multiply(kc_, b_block_);
         col_offset_ = Align(a_bytes_);
         acc_offset_ = Align(Add(col_offset_, Multiply(Multiply(mb_, nb_), int64_t(sizeof(Col)))));
         pad_offset_ =
@@ -226,9 +207,8 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         worker_bytes_                   = Align(Add(pad_offset_, Multiply(Multiply(kc_, kb_), int64_t(sizeof(T)))));
         width_tiles_                    = CeilDivide(disjoint_2d_ ? wi_ : wo_, mb_);
         const auto jobs_per_batch_group = disjoint_2d_ ? hi_ : Multiply(Multiply(dout_, ho_), nc_);
-        jobs_     = Multiply(Multiply(Multiply(output.shape.front(), groups_), width_tiles_), jobs_per_batch_group);
-        options_  = options;
-        specs_[0] = inputs[0];
+        jobs_    = Multiply(Multiply(Multiply(output.shape.front(), groups_), width_tiles_), jobs_per_batch_group);
+        workers_ = options.workers;
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -237,8 +217,8 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
              int64_t                         worker_id,
              int64_t                         worker_num,
              spert::Context *) const override {
-        detail::ValidateWorker(worker_id, worker_num, options_.workers);
-        SPINE_EXPECT(worker_num == options_.workers && workspace, "ConvTranspose workspace/worker mismatch");
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        SPINE_EXPECT(worker_num == workers_ && workspace, "ConvTranspose workspace/worker mismatch");
         const auto * x      = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
         const auto * weight = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *       y      = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
@@ -436,29 +416,30 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         }
     }
 
-    std::string                  kind_;
-    std::vector<SpineTensorInfo> specs_;
-    NativeKernelOptions          options_;
-    DLDataType                   dtype_;
-    std::array<bool, 9>          present_{};
-    TensorLayout                 input_, output_;
-    int64_t                      mb_, nb_, kb_, groups_;
-    bool                         perm_inner_;
-    core::SpineDims              kernel_, strides_, dilations_, pads_, logical_weight_, output_padding_, output_size_,
-        resolved_pads_;
-    std::string algorithm_, format_;
-    size_t      rank_{};
-    bool        disjoint_2d_{};
-    int64_t     ic_{}, oc_{}, icg_{}, ocg_{}, nc_{}, kc_{}, taps_{};
-    int64_t hi_{}, wi_{}, ho_{}, wo_{}, di_{}, dout_{}, kh_{}, kw_{}, kd_{}, sh_{}, sw_{}, dh_{}, dw_{}, ph_{}, pw_{};
-    int64_t a_block_{}, a_bytes_{}, b_block_{}, b_row_{}, col_offset_{}, acc_offset_{}, pad_offset_{}, worker_bytes_{},
-        width_tiles_{}, jobs_{};
-    sk::spe_pack_function_def   pack_{};
-    sk::spe_fill_n_function_def fill_pad_{}, fill_acc_{};
-    sk::spe_mmt4d_function_def  matrix_{};
-    Col2im                      col2im_{};
-    Finalize                    finalize_{};
-    Quantize                    quantize_{};
+    const std::string              kind_;
+    std::array<core::SpineDims, 9> parameter_shapes_;
+    std::array<bool, 9>            present_{};
+    const int64_t                  mb_, nb_, kb_, groups_;
+    const bool                     perm_inner_;
+    const core::SpineDims          kernel_, strides_, dilations_, pads_, logical_weight_, output_padding_, output_size_;
+    const std::string              algorithm_, format_;
+    const size_t                   rank_;
+    int64_t                        kh_, kw_, kd_, sh_, sw_, dh_, dw_;
+    int64_t                        icg_, ocg_, nc_, kc_, taps_;
+    int64_t                        a_block_, a_bytes_, b_block_, b_row_;
+    sk::spe_pack_function_def      pack_{};
+    sk::spe_fill_n_function_def    fill_pad_{}, fill_acc_{};
+    sk::spe_mmt4d_function_def     matrix_{};
+    Col2im                         col2im_{};
+    Finalize                       finalize_{};
+    Quantize                       quantize_{};
+
+    TensorLayout    input_, output_;
+    core::SpineDims resolved_pads_;
+    bool            disjoint_2d_{};
+    int64_t         workers_{ 0 };
+    int64_t         hi_{}, wi_{}, ho_{}, wo_{}, di_{}, dout_{}, ph_{}, pw_{};
+    int64_t         col_offset_{}, acc_offset_{}, pad_offset_{}, worker_bytes_{}, width_tiles_{}, jobs_{};
 };
 }  // namespace
 
@@ -466,9 +447,23 @@ std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem 
                                                              const std::vector<SpineTensorInfo> & inputs,
                                                              const SpineTensorInfo &              output,
                                                              const NativeKernelOptions &          options) {
-    SPINE_EXPECT(!inputs.empty(), "ConvTranspose requires an activation input");
+    SPINE_EXPECT(inputs.size() == 9 && inputs[1].dtype == inputs[0].dtype,
+                 "ConvTranspose requires matching input and weight types");
+    SPINE_EXPECT(!item.HasInput(2) || inputs[2].dtype == core::dtype::kFloat32, "ConvTranspose bias must be FP32");
+    for (size_t slot : { size_t(3), size_t(4) }) {
+        SPINE_EXPECT(!item.HasInput(slot) ||
+                         (inputs[slot].dtype == core::dtype::kFloat32 && detail::Product(inputs[slot].shape) == 1),
+                     "ConvTranspose clip bounds must be FP32 scalars");
+    }
     const auto dtype = inputs[0].dtype;
     if (dtype == core::dtype::kInt8) {
+        SPINE_EXPECT(inputs[5].dtype == core::dtype::kFloat32 && inputs[6].dtype == core::dtype::kInt32,
+                     "ConvTranspose requires FP32 scale and INT32 correction");
+        for (size_t slot : { size_t(7), size_t(8) }) {
+            SPINE_EXPECT(!item.HasInput(slot) ||
+                             (inputs[slot].dtype == core::dtype::kInt8 && detail::Product(inputs[slot].shape) == 1),
+                         "ConvTranspose zero point must be an INT8 scalar");
+        }
         if (output.dtype == core::dtype::kFloat32) {
             return std::make_unique<ConvTransposeDispatch<int8_t, float>>(item, inputs, output, options);
         }

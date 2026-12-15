@@ -4,6 +4,9 @@ SpacemiT-EP 通过 ONNX Runtime 的公开插件接口接收模型分区。Defaul
 TileCompiler 将 PIR 编译成目标代码。EPC 默认用 TileCompiler 生成 bundle，也可选择 MLIR，
 由独立运行时在部署进程中加载和执行。
 
+- 跟踪一次推理，先看 [ORT 回调](#推理回调)，再看 [Default 的计划切换](#动态形状缓存)或 [TileCompiler 的生成模块](#tilecompiler-与编译型执行器)。
+- 实现算子时查阅 [Item 与 dispatch 的分工](operator_development_guide.md#固定选核与几何更新)。构建、部署和复现步骤见[开发指南](development.md#测试)。
+
 ## 产物与模块边界
 
 | 产物 | 职责 | 源码入口 |
@@ -27,6 +30,7 @@ API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 O
 | `src/paddle/frontend/` | `cinn::tile_compiler` | SpineGraph 到 PIR、共享规范化和目标专化。 |
 | `src/backend/default/` | `spacemit::operator_impl` | Default 执行器、`OperatorItem`、dispatch、布局和内存计划。 |
 | `src/backend/tile_compiler/` | `spacemit::backend` | TileCompiler 执行器、编译工具链、生成代码装载与运行回调。 |
+| `src/contrib_ops/` | `mlir::speir::speoperator` | 编入 core，向 Default 和 TileCompiler 提供共享整算子实现。 |
 | `src/epc_runtime/` | `spacemit::epc` | bundle 校验、模型状态与运行 context。 |
 | `src/core/`、`src/spine_kernel_ext/` | `spacemit::core` 等 | 公共运行时、硬件能力与扩展内核。 |
 
@@ -98,8 +102,9 @@ sequenceDiagram
 ```
 
 `SpineGraphExecutor` 统一持有完整子图、有序端口、稳定的 I/O 描述符和通用线程、硬件及 profile 配置。
-各后端实现 `Compile` 和 `Predict`，自行管理 shape 签名、IR、内存和执行产物。相同逻辑签名可复用已有执行状态，
-本次地址通过端口绑定更新。副本在正常和异常路径均归还给池。
+这里的 `Compile` 是 **每次推理** 都会调用的后端入口，与 ORT 创建分区时的 `SpacemitEp::DoCompile` 分开。
+它必须在 ORT 申请输出之前确定本次输出的 dtype 和 shape。相同输入签名也可能换一组缓冲区，
+因此每次仍需绑定 I/O。一个执行器副本同一时刻只服务一次请求，正常和异常路径均归还给池。
 [执行器基类](../src/framework/spine_graph_executor.h) ·
 [副本池](../src/frontend/onnxruntime/ort_executor_pool.h)
 
@@ -158,44 +163,86 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 
 ## Default 执行与内存规划
 
-`SpineDefaultGraphExecutor` 直接消费专化 PIR。`OperatorManager` 以完整的 `pd_op.*` 名称查询 `OperatorSpec`，
-其中记录 dispatch 工厂和布局规则。Item 只借用 `const pir::Operation&`，由属性适配器读取规格。
-工厂在首次派发时选择 `ComputeDispatch`，后续调用仅刷新几何与调度。
-每条前向或常量准备 operation 对应一个 Item。布局证明为 alias 的 Item 保留在运行描述中，
-前向序列只执行需要计算或物化数据的 Item。各 worker 在 Item 边界同步，启用 profile 时记录各 Item 的耗时。
+`SpineDefaultGraphExecutor` 直接执行专化后的 PIR。一个分区可有多个执行器副本。
+每个副本独立持有以下状态，切换输入签名时只替换与具体形状有关的部分。
 
-| 阶段 | 职责 |
-| --- | --- |
-| `CompileProgram` | 导入、优化、物化需要独立存储的输出，建立静态布局与所有者关系。 |
-| `ReCompile` | 推断本次具体形状，刷新端口输出元数据，求解既有布局关系中的跨度、偏移和 pitch。 |
-| `KernelDispatch` | 创建 Item，按依赖预处理不可变常量并选择运行 kernel。预处理使用一个 worker、scalar/RVV 及外部工作区。 |
-| `KernelReDispatch` | 更新运行布局和调度，按生命周期规划中间缓冲区，并为该 executor 的运行 Item 保留一块共享工作区。支持的 shape 更新复用准备好的常量及 dispatch。 |
-| `Predict` | 校验调用方边界与容量，绑定本次地址和依赖视图，通过 SpeRT 执行前向 Item 序列并等待完成。 |
+| 生命周期 | 持有者和内容 | 何时更新 |
+| --- | --- | --- |
+| 首次编译至整体失效 | 执行器持有 PIR、布局和别名关系、SSA 值的 `BufferRecord`、Item、常量和准备结果。每个 Item 保存其固定的端口和目标约束。 | 首次建立。编译或恢复失败后整体丢弃。 |
+| 一个输入签名 | `ShapePlan` 记录具体类型、布局、偏移、动态 padding、可执行 Item 的整组 dispatch、内存位置和工作区需求。 | 未命中时生成或覆盖。命中时恢复。 |
+| 一个副本的物理存储 | `RuntimeMemoryPlan` 管理中间块，执行器另持有共享工作区。 | 所有签名复用。切换时按需增减块数、扩充容量。 |
+| 一次调用 | 从 ORT 借用的 I/O 地址、依赖这些地址的别名、当前 worker 的上下文和临时区。 | 每次 `Predict` 重新绑定，使用到同步执行结束。 |
 
-MatMul、卷积和权重预打包在创建 dispatch 时，把 PIR 的 `mb/nb/kb` 和 dtype 映射为 v2 kernel 的布局类型。
-`perm_inner` 决定已打包 RHS 的块内顺序，`transB` 决定从原始权重的哪个轴读取 K。运行时 MatMul 可以从
-`[K,N]` 打包，也可以用带步长的 `[N,K]` 视图生成同一份 RHS。执行时使用所选工厂返回的 memref callable，
-传入当前地址、有符号字节步长和 epilogue 偏移。[MMT4D v2](okf-helper/references/nn.md#mmt4d-v2) · [Pack v2](okf-helper/references/transform.md#pack-v2)
+### 首次编译与执行
 
-[Default 执行器](../src/backend/default/spine_default_graph_executor.cc) ·
-[Item 注册](../src/backend/default/operator_manager.cc) ·
-[ComputeDispatch](../src/backend/default/impl/operator_dispatch.h)
+1. `CompileProgram` 导入、规范化和专化 PIR，为需要独立存储的图输出插入物化操作。
+   `TensorLayoutPlan::Analyze` 确定哪些值共享存储、哪些操作只产生视图，以及每组存储的生命周期。
+2. `ReCompile` 把本次输入类型写入 PIR，执行 `kBound` 推形。`UpdateRecords` 解析具体布局和偏移，
+   `RefreshOutputs` 发布输出元数据。此时 ORT 还没有提供输出地址。
+3. `BindForwardPlan` 首次绑定常量、创建 Item 并依次执行常量准备。随后规划中间存储，
+   为每个可执行 Item 创建 dispatch、绑定一次几何，按各 Item 最大需求分配工作区。
+   纯视图 Item 保留在图中，跳过计算。
+4. ORT 绑定输出后，`Predict` 校验端口容量和重叠关系，更新外部别名，启动 SpeRT。
+   同一个 Item 的 worker 共同执行该项，完成同步后才进入下一项，因此相邻 Item 可以复用工作区。
+
+[执行器实现](../src/backend/default/spine_default_graph_executor.cc) ·
+[Item 注册](../src/backend/default/operator_manager.cc) · [Item 绑定](../src/backend/default/operator_item.cc)
+
+### 动态形状缓存
+
+缓存按**完整输入签名精确匹配**。每个运行时端口依次写入在场状态，在场时再写入逻辑 dtype、rank 和各维长度。
+动态 `Reshape` 的目标若依赖运行时整数输入，还要追加这些输入的长度和值。执行器从目标表达式反查输入，
+遇到 `pd_op.shape64` 即停止，因为其结果已经由形状决定。签名和未命中时的推形读取同一份整数快照。
+例如数据均为 24 个元素，目标向量均为 `INT64[3]`，值从 `[2,3,4]` 变为 `[4,3,2]` 仍会切换计划。
+普通激活值和数据地址不参与匹配。
+
+[`SPACEMIT_SHAPE_BUCKET_SIZE`](configuration_reference.md#常用-provider-options) 是**每个分区的每个副本**保留的最大签名数，
+默认 5，包含当前签名。EP 创建时对所有后端都解析并校验该正整数，显式 Provider Option 优先于环境变量。
+只有 Default 使用它。各副本独立维护 LRU，某个副本处理过的签名在另一副本上仍可能首次出现。
+
+| 当前请求 | 对 dispatch 的操作 | 形状和内存处理 |
+| --- | --- | --- |
+| 与活动签名相同 | 直接沿用 | `Compile` 返回，仍绑定本次 I/O。 |
+| 命中历史签名 | 换回整组已就绪的 dispatch | 恢复元数据，刷新输出，`Apply` 已存位置，重建别名。跳过推形、布局求解、位置搜索和逐项重绑。 |
+| 已有活动计划，新签名且仍有空位 | 以首次绑定的规格调用工厂，创建独立对象。仅对目标形状调用一次 `KernelReDispatch`。 | 执行 `ReCompile`，为新槽 `Build` 并 `Apply`。 |
+| 新签名且容量已满，容量大于 1 | 复用最久未使用槽的对象，重绑目标几何 | 重新推形并覆盖该槽的签名、几何和位置。被淘汰的签名再次出现时算未命中。 |
+| 容量为 1 且签名变化 | 直接重绑当前对象 | 重新推形，临时计算并应用位置，不保留历史快照。 |
+
+例如容量为 2 时，`A → B → A → C → C → A → B` 的第三次请求提升 A 的优先级，
+第四次请求淘汰 B，第五次沿用 C，第六次恢复 A，最后一次重新绑定 B。
+`ShapeCacheHits()` 只统计从历史槽恢复的次数，这七次请求的累计值为 `0, 0, 1, 1, 1, 2, 2`。
+[对应的 LRU 用例](../test/backend/default/runtime/default_tensor_layout_test.cc)
+
+容量大于 1 时，活动计划的张量元数据和 dispatch 分别由稳定的 `BufferRecord` 与 `OperatorItem` 承载。
+切出时 `SaveShape` 移走布局和元素步长，保存 PIR 类型及 `paddings`、`pads`，
+`SwapDispatch` 将对象所有权移入槽中。切回时执行相反操作。各槽有独立的 dispatch 对象，
+共用常量、物理中间块和工作区。
+
+无论容量如何，若 `Compile` 的任一步失败，`ResetCompiledState`
+清空全部计划、命中计数和输出元数据，下一次从源图重新建立，避免执行部分更新的状态。
+
+[输入签名](../src/framework/spine_graph_executor.cc) ·
+[配置解析](../src/frontend/onnxruntime/spacemit_provider_factory_creator.cc) ·
+[缓存切换验证](development.md#验证-default-动态形状)
 
 ### 常量与运行视图
 
-每个 PIR SSA 值共享一份稳定的 `DLTensor` 描述符。执行器拥有 shape/stride 数组、
-预处理结果和运行期分配。dispatch 初始化选择 kernel、读取标量参数并计算几何与工作区。
-`Run` 读取当前描述符中的地址，借用已准备的权重、编码和常量。相邻 Item 之间的 worker barrier
-允许每个 executor 按所有运行 Item 的最大 `WorkspaceBytes()` 保留一块对齐缓冲区。执行中的
-Item 仍负责划分 worker 的切片，也可以使用 SpeRT launch context 提供的 TCM。常量准备的
-工作区在单个准备 Item 执行完成后释放。
+`OperatorManager` 按完整的 `pd_op.*` 名称选择 `OperatorSpec`。Item 借用 Program 中的 op
+和稳定的 `DLTensor` 描述符。首次成功绑定后，Item 统一保存并检查有效 arch、VLEN、输入输出数量、
+各端口完整 dtype、输入在场状态及常量身份。注册适配器和工厂负责确定首次类型组合是否合法。
+算子根据固定属性选核，在 `ReDispatch` 计算布局、调度与资源需求，`Run` 使用本次地址。
 
-形状变化触发几何 redispatch。若编译或 redispatch 失败，executor 清除计划和输出元数据。
-下次请求用原始图重建计划。正常 shape 更新继续复用已准备的常量。
+`pd_op.module_init` 内的准备 Item 按依赖顺序各执行一次 `Prerun`。准备阶段只保留目标的 scalar/RVV 能力，
+使用单 worker 和临时外部工作区。下一项可以读取上一项刚生成的权重或编码。
+准备结果存放在持久内存中，前向 Item 借用它，切换形状不会再次打包这些常量。
 
-内部带间距的 channels-last 视图要求末轴连续，外层维度可有独立、正值且满足内层跨度的 pitch。
+[共享整算子](tile_compiler/operator_call.md#default-与-tilecompiler-共用的状态)将选择结果、具体几何和本次调用分开。
+Default 的 dispatch 持有 `Selection` 和按值绑定的 `Context`。TileCompiler 在每个调用点的
+Prepare 中创建本地状态，通过既有 Forward 接口传入运行数据。两者共用计算实现，分别管理工作区。
+
+内部 channels-last 视图要求末轴连续，外层维度可有独立、正值且满足内层跨度的 pitch。
 外部端口保持 compact。零长度视图跳过寻址，长度为一的维度按规范化 pitch 处理。
-[布局描述](../src/backend/default/tensor_layout.h) · [开发指南](operator_development_guide.md)
+[布局描述](../src/backend/default/tensor_layout.h) · [派发与核接口](operator_development_guide.md#固定选核与几何更新)
 
 ### 内存所有者与物化
 
@@ -209,10 +256,19 @@ Item 仍负责划分 worker 的切片，也可以使用 SpeRT launch context 提
   同时保护仍存活的旧值与外部输出，符号维的占位值不足以证明可复用。
 - 别名准入按操作提交。遇到冲突的目标、不可移动的输入或常量、无法证明的重叠时，保留物化路径。
   不相交的通道 slice 可具有相交的外接地址跨度，规划器按逻辑写入区域证明其互斥。
+- `RuntimeMemoryPlan::Build` 按布局组顺序记录 owner 的实际跨度和半开生命周期，
+  计算逻辑块大小和相对偏移。`Apply` 在绑定前核对数量、跨度及生命周期，按需扩容或释放物理块，
+  用当前基址写回各 owner，零长度项写空指针，随后重新解析内部别名。
 - 运行期缓冲区按 owner 分配和复用。每次调用更新边界端口和预先记录的外部依赖视图，
   并在 launch 前校验 I/O 与执行器分配容量的关系。
 
+`TemporaryBytes()` 和 `TemporaryBlockBytes()` 给出活动计划的逻辑块需求，物理块可能保留更大容量。
+`WorkspaceBytes()` 在执行器上给出已保留的工作区容量，在 Item 上给出该项当前的需求。
+这些值都不能单独代表进程 RSS。增加缓存容量主要增加每个签名的元数据和 dispatch 状态，
+实际常驻内存还受请求顺序、块扩容和并发副本数影响。
+
 [内存布局计划](../src/backend/default/tensor_layout_plan.cc) ·
+[位置构建与应用](../src/backend/default/runtime_memory_plan.cc) ·
 [前端 alias 与存储契约](tile_compiler/bufferization.md)
 
 ## TileCompiler 与编译型执行器

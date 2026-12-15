@@ -3134,7 +3134,7 @@ TEST(TileCompilerE2EDepthToSpaceTest, PermutationIsBitExactWithMultipleWorkers) 
 TEST(TileCompilerE2ETest, SoftmaxColumnBlocksPreserveOuterSlicesAndTail) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         // Non-divisible columns require a short final workspace block. A
-        // leading-axis case also exercises the same bounded CN lowering.
+        // leading-axis case also exercises the same bounded NC lowering.
         for (const auto & shape : {
                  ::spacemit::core::SpineDims{ 2, 3, 16, 8403 },
                  ::spacemit::core::SpineDims{ 16, 73 }

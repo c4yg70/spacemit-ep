@@ -1078,6 +1078,11 @@ for deferred inference. Both paths use `paddle/common/shape_expression.h`.
   require immutable parameters, matching declared geometry and preservation
   of observable graph outputs.
 
+Default includes the values of runtime integer inputs that determine Reshape
+targets in the [executor cache](../architecture.md#动态形状缓存) signature. A miss
+binds the same snapshot during `kBound` inference. A historical hit restores
+concrete SSA types, padding attributes, layouts and forward dispatches.
+Both paths retain the existing OperatorItems and structural specialization.
 
 Source provenance uses nonsemantic Value properties propagated by shared
 replacement helpers, so strict schema matchers do not see diagnostic source
@@ -1105,9 +1110,12 @@ must retain its rounding before any widening cast. Dynamic data remains in the
 runtime graph. Constness follows the shared purity and dependency rules, never
 merely zero operand count.
 
-Default creates concrete per-op OperatorItem wrappers and their dispatches in
-KernelDispatch. It plans persistent prerun outputs and executes preparation
-once using scalar/RVV; these outputs are separate from runtime storage. Each
+Default creates OperatorItems on the first call to `BindForwardPlan`. It plans
+persistent prerun outputs and executes preparation once in dependency order
+using scalar/RVV. Each Item selects kernels at dispatch creation and binds
+its geometry once before use. Subsequent forward bindings update geometry
+on the selected dispatch without repeating constant preparation. Persistent
+outputs remain separate from runtime storage. Each
 prerun operation is an ordinary OperatorItem/ComputeDispatch writing externally
 planned output memory. Runtime dispatches have no Prepare/key phase or private
 packed payload allocation. Runtime OperatorItems consume the prepared Values,
@@ -1126,7 +1134,8 @@ current data pointers through the item's original descriptor lists. Forwarded or
 CopyOp results where shared Stage2 has not already produced distinct outputs;
 Predict has no implicit final copy.
 
-KernelReDispatch groups compact views and explicit inplace versions, then reuses
+Runtime memory planning runs on both redispatch and historical plan restoration.
+It groups compact views and explicit inplace versions, then reuses
 expired storage ranges in aligned 8 MiB arenas. An ordinary output cannot reuse
 an input still read by that same operation. Oversized tensors use dedicated
 whole allocations. Each SSA value retains its own shape/stride descriptor;

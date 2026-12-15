@@ -5,7 +5,6 @@
 #include "backend/default/ir_adapter.h"
 #include "backend/default/operator_def.h"
 #include "core/pointwise_ops.h"
-#include <type_traits>
 #include <unordered_map>
 
 namespace spacemit::operator_impl {
@@ -17,11 +16,16 @@ const SpineTensorInfo & DispatchInputs::SingleOutput() const {
 namespace {
 template <auto Create> std::unique_ptr<ComputeDispatch> SingleOutput(const DispatchInputs & args) {
     const auto & output = args.SingleOutput();
-    if constexpr (std::is_invocable_v<decltype(Create)>) {
-        return Create();
-    } else {
-        return Create(args.item, args.inputs, output, args.options);
-    }
+    return Create(args.item, args.inputs, output, args.options);
+}
+
+// These registrations preserve the first operand's dtype. Other inputs
+// (indices, shape vectors or quantization parameters) may have their own types.
+template <auto Create> std::unique_ptr<ComputeDispatch> SameTypeOutput(const DispatchInputs & args) {
+    const auto & output = args.SingleOutput();
+    SPINE_EXPECT(args.inputs.front().dtype == output.dtype, "Default {} requires matching data and result types",
+                 args.item.OpType());
+    return Create(args.item, args.inputs, output, args.options);
 }
 
 template <auto Create> std::unique_ptr<ComputeDispatch> MultipleOutputs(const DispatchInputs & args) {
@@ -35,7 +39,14 @@ template <auto Create> std::unique_ptr<ComputeDispatch> Normalization(const Disp
 }
 
 std::unique_ptr<ComputeDispatch> SelectCopyDispatch(const DispatchInputs & args) {
-    return CreatePreparationDispatch(args.item.OpType());
+    const auto & output = args.SingleOutput();
+    SPINE_EXPECT(args.inputs.front().dtype == output.dtype, "Default copy requires matching data and result types");
+    return CreatePreparationDispatch(args.item.OpType(), output.dtype);
+}
+
+std::unique_ptr<ComputeDispatch> SelectShape64Dispatch(const DispatchInputs & args) {
+    SPINE_EXPECT(args.SingleOutput().dtype == core::dtype::kInt64, "Default Shape64 requires an INT64 result");
+    return CreateShape64Dispatch();
 }
 
 std::unique_ptr<ComputeDispatch> SelectCompareDispatch(const DispatchInputs & args) {
@@ -45,20 +56,24 @@ std::unique_ptr<ComputeDispatch> SelectCompareDispatch(const DispatchInputs & ar
 }
 
 std::unique_ptr<ComputeDispatch> SelectWhereDispatch(const DispatchInputs & args) {
-    return CreateWhereDispatch(args.SingleOutput(), args.options);
+    const auto & output = args.SingleOutput();
+    ValidateDataSlots(args.item, 3);
+    SPINE_EXPECT(args.inputs.size() == 3 && args.inputs[0].dtype == core::dtype::kBool &&
+                     args.inputs[1].dtype == output.dtype && args.inputs[2].dtype == output.dtype,
+                 "Where requires a BOOL mask and matching data types");
+    return CreateWhereDispatch(output, args.options);
 }
 
 std::unique_ptr<ComputeDispatch> SelectPermuteDispatch(const DispatchInputs & args) {
-    const auto & output = args.SingleOutput();
     ValidateDataSlots(args.item, 1);
-    return CreatePermuteDispatch(args.item, args.inputs, output, args.options);
+    return SameTypeOutput<CreatePermuteDispatch>(args);
 }
 
 std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
     std::unordered_map<std::string, OperatorSpec> registry{
-        { "pd_op.resize1d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
-        { "pd_op.resize2d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
-        { "pd_op.resize3d",                           { &SingleOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }             },
+        { "pd_op.resize1d",                           { &SameTypeOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }           },
+        { "pd_op.resize2d",                           { &SameTypeOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }           },
+        { "pd_op.resize3d",                           { &SameTypeOutput<CreateResizeDispatch>, LayoutRule::kChannelsLast }           },
         { "pd_op.rms_norm",                           { &Normalization<CreateRmsNormDispatch> }                                      },
         { "pd_op.simplified_layer_norm",              { &MultipleOutputs<CreateSimplifiedLayerNormDispatch> }                        },
         { "pd_op.skip_simplified_layer_norm",         { &MultipleOutputs<CreateSkipSimplifiedLayerNormDispatch> }                    },
@@ -66,27 +81,27 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.batch_norm",                         { &Normalization<CreateBatchNormDispatch> }                                    },
         { "pd_op.group_norm",                         { &Normalization<CreateGroupNormDispatch> }                                    },
         { "pd_op.layer_norm",                         { &Normalization<CreateLayerNormDispatch> }                                    },
-        { "pd_op.gather",                             { &SingleOutput<CreateGatherDispatch> }                                        },
-        { "pd_op.gather_elements",                    { &SingleOutput<CreateGatherElementsDispatch> }                                },
+        { "pd_op.gather",                             { &SameTypeOutput<CreateGatherDispatch> }                                      },
+        { "pd_op.gather_elements",                    { &SameTypeOutput<CreateGatherElementsDispatch> }                              },
         { "pd_op.yolo_decode",                        { &SingleOutput<CreateYoloDecodeDispatch> }                                    },
         { "pd_op.attention",                          { &SingleOutput<CreateAttentionDispatch> }                                     },
         { "pd_op.swin_attention",                     { &SingleOutput<CreateAttentionDispatch> }                                     },
-        { "pd_op.mean",                               { &SingleOutput<CreateReduceDispatch> }                                        },
-        { "pd_op.sum",                                { &SingleOutput<CreateReduceDispatch> }                                        },
-        { "pd_op.max",                                { &SingleOutput<CreateReduceDispatch> }                                        },
+        { "pd_op.mean",                               { &SameTypeOutput<CreateReduceDispatch> }                                      },
+        { "pd_op.sum",                                { &SameTypeOutput<CreateReduceDispatch> }                                      },
+        { "pd_op.max",                                { &SameTypeOutput<CreateReduceDispatch> }                                      },
         { "pd_op.argmax",                             { &SingleOutput<CreateArgReduceDispatch> }                                     },
         { "pd_op.argmin",                             { &SingleOutput<CreateArgReduceDispatch> }                                     },
         { "pd_op.dynamic_quantize_linear",            { &MultipleOutputs<CreateDynamicQuantizeDispatch> }                            },
         { "pd_op.grid_sample",                        { &SingleOutput<CreateGridSampleDispatch> }                                    },
         { "pd_op.lstm_recurrence",                    { &MultipleOutputs<CreateLstmRecurrenceDispatch> }                             },
-        { "pd_op.depth_to_space",                     { &SingleOutput<CreateDepthToSpaceDispatch> }                                  },
+        { "pd_op.depth_to_space",                     { &SameTypeOutput<CreateDepthToSpaceDispatch> }                                },
         { "pd_op.rotary_embedding",                   { &SingleOutput<CreateRotaryEmbeddingDispatch> }                               },
-        { "pd_op.softmax",                            { &SingleOutput<CreateSoftmaxDispatch> }                                       },
-        { "pd_op.log_softmax",                        { &SingleOutput<CreateSoftmaxDispatch> }                                       },
+        { "pd_op.softmax",                            { &SameTypeOutput<CreateSoftmaxDispatch> }                                     },
+        { "pd_op.log_softmax",                        { &SameTypeOutput<CreateSoftmaxDispatch> }                                     },
         { "pd_op.se_module",                          { &SingleOutput<CreateSEModuleDispatch> }                                      },
         { "pd_op.split",                              { &MultipleOutputs<CreateSplitDispatch> }                                      },
         { "pd_op.concat",                             { &SingleOutput<CreateConcatDispatch> }                                        },
-        { "pd_op.slice",                              { &SingleOutput<CreateSliceDispatch> }                                         },
+        { "pd_op.slice",                              { &SameTypeOutput<CreateSliceDispatch> }                                       },
         { "pd_op.equal",                              { &SelectCompareDispatch }                                                     },
         { "pd_op.greater_than",                       { &SelectCompareDispatch }                                                     },
         { "pd_op.greater_equal",                      { &SelectCompareDispatch }                                                     },
@@ -96,14 +111,14 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.quantize_linear",                    { &SingleOutput<CreateQuantizeDispatch> }                                      },
         { "pd_op.dequantize_linear",                  { &SingleOutput<CreateDequantizeDispatch> }                                    },
         { "pd_op.cast",                               { &SingleOutput<CreateCastDispatch> }                                          },
-        { "pd_op.pad",                                { &SingleOutput<CreatePadDispatch> }                                           },
-        { "pd_op.tile",                               { &SingleOutput<CreateTileDispatch> }                                          },
-        { "pd_op.flatten",                            { &SingleOutput<CreateFlattenDispatch> }                                       },
-        { "pd_op.reshape",                            { &SingleOutput<CreateReshapeDispatch> }                                       },
-        { "pd_op.shape64",                            { &SingleOutput<CreateShape64Dispatch> }                                       },
-        { "pd_op.squeeze",                            { &SingleOutput<CreateSqueezeDispatch> }                                       },
-        { "pd_op.unsqueeze",                          { &SingleOutput<CreateUnsqueezeDispatch> }                                     },
-        { "pd_op.assign",                             { &SingleOutput<CreateAssignDispatch> }                                        },
+        { "pd_op.pad",                                { &SameTypeOutput<CreatePadDispatch> }                                         },
+        { "pd_op.tile",                               { &SameTypeOutput<CreateTileDispatch> }                                        },
+        { "pd_op.flatten",                            { &SameTypeOutput<CreateViewDispatch> }                                        },
+        { "pd_op.reshape",                            { &SameTypeOutput<CreateViewDispatch> }                                        },
+        { "pd_op.shape64",                            { &SelectShape64Dispatch }                                                     },
+        { "pd_op.squeeze",                            { &SameTypeOutput<CreateViewDispatch> }                                        },
+        { "pd_op.unsqueeze",                          { &SameTypeOutput<CreateViewDispatch> }                                        },
+        { "pd_op.assign",                             { &SameTypeOutput<CreateViewDispatch> }                                        },
         { "pd_op.permute_single_axis",                { &SelectPermuteDispatch }                                                     },
         { "pd_op.copy",                               { &SelectCopyDispatch }                                                        },
         { "pd_op.assign_value",                       { &SelectAssignValueDispatch }                                                 },
@@ -135,14 +150,14 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.conv2d_dw",                          { &SingleOutput<CreateAlgorithmDepthwiseDispatch>, LayoutRule::kChannelsLast } },
         { "pd_op.matmul_mmt4d",                       { &SingleOutput<CreateMatmulMmt4dDispatch> }                                   },
         { "pd_op.matmul_mmt4d_constant",              { &SingleOutput<CreateMatmulMmt4dConstantDispatch> }                           },
-        { "pd_op.pool1d_max",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
-        { "pd_op.pool1d_avg",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
-        { "pd_op.pool3d_max",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
-        { "pd_op.pool3d_avg",                         { &SingleOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }       },
-        { "pd_op.pool2d_max",                         { &SingleOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }      },
-        { "pd_op.pool2d_avg",                         { &SingleOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }      },
-        { "pd_op.poolnd_global_max",                  { &SingleOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }         },
-        { "pd_op.poolnd_global_avg",                  { &SingleOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }         },
+        { "pd_op.pool1d_max",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
+        { "pd_op.pool1d_avg",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
+        { "pd_op.pool3d_max",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
+        { "pd_op.pool3d_avg",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
+        { "pd_op.pool2d_max",                         { &SameTypeOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }    },
+        { "pd_op.pool2d_avg",                         { &SameTypeOutput<CreateAlgorithmPoolDispatch>, LayoutRule::kChannelsLast }    },
+        { "pd_op.poolnd_global_max",                  { &SameTypeOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.poolnd_global_avg",                  { &SameTypeOutput<CreateGlobalPoolDispatch>, LayoutRule::kChannelsLast }       },
         { "pd_op.requantize_linear",                  { &SingleOutput<CreateRequantizationDispatch> }                                },
         { "pd_op.permute_expand_single_axis",         { &SingleOutput<CreatePermuteExpandDispatch> }                                 }
     };

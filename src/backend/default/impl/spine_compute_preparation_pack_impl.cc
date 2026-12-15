@@ -26,8 +26,6 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         kw_expand_(item.GetIntAttribute("kw_expand", 0)),
         perm_(item.GetBoolAttribute("perm_inner", false)),
         trans_(item.GetBoolAttribute("transB", false)) {
-        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 || dtype_ == core::dtype::kInt8,
-                     "Default weight packing dtype is unsupported");
         SPINE_EXPECT(nb_ > 0 && kb_ > 0, "Default pack tile dimensions must be positive");
         SelectKernel(detail::PreparationArch(arch));
     }
@@ -41,8 +39,8 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0), "Default weight packing requires one input");
         const auto & weight = inputs.front();
-        SPINE_EXPECT(dtype_ == weight.dtype && dtype_ == output.dtype && nb_ == item.GetIntAttribute("nb") &&
-                         kb_ == item.GetIntAttribute("kb", 1) && perm_ == item.GetBoolAttribute("perm_inner", false) &&
+        SPINE_EXPECT(nb_ == item.GetIntAttribute("nb") && kb_ == item.GetIntAttribute("kb", 1) &&
+                         perm_ == item.GetBoolAttribute("perm_inner", false) &&
                          trans_ == item.GetBoolAttribute("transB", false) &&
                          ic_expand_ == item.GetIntAttribute("ic_expand", 0) &&
                          kw_expand_ == item.GetIntAttribute("kw_expand", 0),
@@ -283,9 +281,13 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
 std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const OperatorItem &                 item,
                                                                const std::vector<SpineTensorInfo> & inputs,
-                                                               const SpineTensorInfo &,
-                                                               const NativeKernelOptions & options) {
+                                                               const SpineTensorInfo &              output,
+                                                               const NativeKernelOptions &          options) {
     SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0), "Default weight packing requires one input");
+    SPINE_EXPECT(output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16 ||
+                     output.dtype == core::dtype::kInt8,
+                 "Default weight packing dtype is unsupported");
+    SPINE_EXPECT(inputs.front().dtype == output.dtype, "Default weight pack input and output types must match");
     return std::make_unique<SpinePreparationPackDispatch>(item, inputs.front().dtype, options.arch);
 }
 }  // namespace spacemit::operator_impl

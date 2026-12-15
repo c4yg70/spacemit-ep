@@ -42,6 +42,7 @@ class SpaceMITExecutionProviderInfo {
     bool    use_global_thread_pool{ false };
     bool    enable_blocklayout{ false };
     int64_t dense_accuracy_level{ 0 };
+    int64_t shape_bucket_size{ ::spacemit::operator_impl::SpineDefaultExecutorOptions::kDefaultShapeBucketSize };
     // TileCompiler host-side compile fan-out; 0 = auto (see env.h).
     int64_t tile_compiler_compile_threads{ 0 };
 

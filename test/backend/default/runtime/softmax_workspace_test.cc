@@ -23,7 +23,7 @@ template <typename T> void CheckSoftmaxWorkspace(DLDataType dtype, float toleran
         { dtype, shape }
     };
     const SpineTensorInfo result{ dtype, shape };
-    // Missing TCM and budgets below a complete CN column must retain planned
+    // Missing TCM and budgets below a complete NC column must retain planned
     // private scratch. Three workers also split inside an outer row.
     for (size_t capacity : { size_t(0), size_t(8), size_t(65), size_t(160) }) {
         SCOPED_TRACE(capacity);
@@ -31,10 +31,11 @@ template <typename T> void CheckSoftmaxWorkspace(DLDataType dtype, float toleran
             value = T(-999.f);
         }
         NativeKernelOptions options;
-        options.workers               = 3;
-        options.shared_mem_bytes      = capacity;
-        auto                 dispatch = CreateSoftmaxDispatch(*item, specs, result, options);
-        constexpr size_t     guard    = 64;
+        options.workers          = 3;
+        options.shared_mem_bytes = capacity;
+        auto dispatch            = CreateSoftmaxDispatch(*item, specs, result, options);
+        dispatch->ReDispatch(*item, specs, result, options);
+        constexpr size_t     guard = 64;
         std::vector<uint8_t> scratch(guard + dispatch->WorkspaceBytes() + guard, 0xa5);
         for (int64_t worker = 0; worker < options.workers; ++worker) {
             dispatch->Run(item->GetInputs(), item->GetOutputs(), scratch.data() + guard, worker, options.workers,
@@ -61,11 +62,33 @@ template <typename T> void CheckSoftmaxWorkspace(DLDataType dtype, float toleran
 }
 }  // namespace
 
-TEST(SoftmaxWorkspace, CnFp32UsesPlannedFallbackWithoutSharedMemory) {
+TEST(SoftmaxWorkspace, NonLastAxisKeepsColumnWorkspaceAcrossPitchChanges) {
+    // One NC column fits exactly in an aligned slice. A CN row would need extra
+    // row-max slots even though the logical suffix contains just one element.
+    constexpr int64_t       n = core::kSpineMemoryAlignment / sizeof(float) - 1;
+    const core::SpineDims   shape{ 2, n, 1 };
+    const core::SpineDims   pitched{ 2 * n, 2, 1 };
+    std::vector<float>      input(4 * n), output(2 * n);
+    auto                    x = core::MakeTensor(input.data(), core::dtype::kFloat32, shape.size(), shape.data());
+    auto                    y = core::MakeTensor(output.data(), core::dtype::kFloat32, shape.size(), shape.data());
+    test::PirItems          ops;
+    const pir::AttributeMap attrs{
+        { "axis", ops.builder.int64_attr(-2) }
+    };
+    auto                item = ops.Wire("pd_op.softmax", { &x }, { &y }, {}, attrs);
+    NativeKernelOptions options;
+    item->KernelDispatch(options);
+    EXPECT_EQ(item->WorkspaceBytes(), core::kSpineMemoryAlignment);
+    x = core::MakeTensor(input.data(), core::dtype::kFloat32, shape.size(), shape.data(), pitched.data());
+    item->KernelReDispatch(options);
+    EXPECT_EQ(item->WorkspaceBytes(), core::kSpineMemoryAlignment);
+}
+
+TEST(SoftmaxWorkspace, NcFp32UsesPlannedFallbackWithoutSharedMemory) {
     CheckSoftmaxWorkspace<float>(core::dtype::kFloat32, 1e-6f);
 }
 
-TEST(SoftmaxWorkspace, CnFp16UsesPlannedFallbackWithoutSharedMemory) {
+TEST(SoftmaxWorkspace, NcFp16UsesPlannedFallbackWithoutSharedMemory) {
     CheckSoftmaxWorkspace<_spe_fp16_>(core::dtype::kFloat16, 5e-4f);
 }
 }  // namespace spacemit::operator_impl

@@ -3113,60 +3113,61 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
     coverage.required_guard = PointwiseRectangleGuard(output, input, access, proof_region);
     VerifyPointwiseAccess(invocation, 0, 0, proof_region, coverage);
 
-    const bool contiguous = axis == rank - 1;
-    const int64_t row_axis = contiguous ? rank - 2 : rank - 1;
-    const int64_t unit_axis = contiguous ? axis : row_axis;
+    // Both layouts reduce N. Batch C independent columns for NC or rows for CN.
+    const bool nc = axis != rank - 1;
+    const int64_t batch_axis = nc ? rank - 1 : rank - 2;
     for (const auto * view : { &input, &out }) {
-        PADDLE_ENFORCE_EQ(view->logical_domain.axes[unit_axis].size.as_int64() == 1 ||
-                              view->strides_elements[unit_axis].as_int64() == 1, true,
+        PADDLE_ENFORCE_EQ(view->logical_domain.axes.back().size.as_int64() == 1 ||
+                              view->strides_elements.back().as_int64() == 1, true,
                           ::common::errors::InvalidArgument("softmax requires contiguous inner values"));
     }
-    const auto channels = input.logical_domain.axes[axis].size;
+    const auto n = input.logical_domain.axes[axis].size;
     auto point = RegionBegin(rows_region);
     std::vector<std::pair<int64_t, ir::Var>> loops;
     for (int64_t i = 0; i < rank; ++i) {
-        if (i == axis || i == row_axis) continue;
+        if (i == axis || i == batch_axis) continue;
         ir::Var ordinal(TempName("softmax_outer_" + std::to_string(i), op), common::Int(64));
         point[i] = MakeOutputAxisBlock(rows_region.axes[i], ir::Expr(ordinal), 1).logical_begin;
         loops.emplace_back(i, ordinal);
     }
-    ir::Expr count = row_axis < 0 ? e(1) : rows_region.axes[row_axis].size;
+    ir::Expr c = batch_axis < 0 ? e(1) : rows_region.axes[batch_axis].size;
     int64_t column_tile = 1;
     ir::Var column(TempName("softmax_column", op), common::Int(64));
-    if (!contiguous) {
+    if (nc) {
         column_tile = op->attribute("column_tile").dyn_cast<::pir::Int64Attribute>().data();
         PADDLE_ENFORCE_GT(column_tile, 0,
                           ::common::errors::InvalidArgument("softmax column tile must be positive"));
-        column_tile = std::min(column_tile, out.logical_domain.axes[row_axis].size.as_int64());
+        column_tile = std::min(column_tile, out.logical_domain.axes[batch_axis].size.as_int64());
         const auto start = fold(ir::Mul::Make(ir::Expr(column), e(column_tile)));
-        point[row_axis] = fold(ir::Add::Make(point[row_axis], start));
-        count = fold(ir::Min::Make(e(column_tile), ir::Sub::Make(count, start)));
+        point[batch_axis] = fold(ir::Add::Make(point[batch_axis], start));
+        c = fold(ir::Min::Make(e(column_tile), ir::Sub::Make(c, start)));
     }
     const std::vector<ir::Expr> zero(rank, e(0));
     const auto input_point = framework::MapInputPoint(access, point, zero, zero);
     const auto input_offset = input.ByteOffset(input_point), output_offset = out.ByteOffset(point);
-    const auto stride = [&](const TileStorageView & view) {
-        const auto elements = contiguous ? (row_axis < 0 ? channels : view.strides_elements[row_axis])
-                                         : view.strides_elements[axis];
-        return fold(ir::Mul::Make(elements, e(view.tensor->type().bytes())));
+    const auto strides = [&](const TileStorageView & view) {
+        const auto bytes = e(view.tensor->type().bytes());
+        const auto row_elements = nc ? view.strides_elements[axis]
+                                     : (batch_axis < 0 ? n : view.strides_elements[batch_axis]);
+        return MakeSpeArray({ fold(ir::Mul::Make(row_elements, bytes)), bytes });
     };
     const int64_t workspace_elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(
-        contiguous, column_tile, channels.as_int64());
+        nc, column_tile, n.as_int64());
     PADDLE_ENFORCE_LE(workspace_elements, std::numeric_limits<int64_t>::max() / sizeof(float),
                       ::common::errors::InvalidArgument("softmax workspace byte size overflows"));
     const ir::Expr workspace = ir::Expr(MakeTempTensor(TempName("softmax_buf", op),
         { e(workspace_elements) }, common::F32()));
     const bool logarithmic = op->name() == "pd_op.log_softmax";
-    const auto call = MakeSpeCall(logarithmic ? (contiguous ? "spe_log_softmax_nc" : "spe_log_softmax_cn")
-                                             : (contiguous ? "spe_softmax_nc" : "spe_softmax_cn"),
-        { ir::Expr(input.tensor), input_offset, stride(input), ir::Expr(out.tensor), output_offset,
-          stride(out), count, channels, workspace }, { ir::Expr(out.tensor), output_offset },
+    const auto call = MakeSpeCall(logarithmic ? (nc ? "spe_log_softmax_nc" : "spe_log_softmax_cn")
+                                             : (nc ? "spe_softmax_nc" : "spe_softmax_cn"),
+        { ir::Expr(input.tensor), input_offset, strides(input), ir::Expr(out.tensor), output_offset,
+          strides(out), c, n, workspace }, { ir::Expr(out.tensor), output_offset },
         { { "spe.name_space", "spekernel_ext" },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     ir::stmt::BlockRef body({ ir::stmt::Evaluate(call) });
-    if (!contiguous) {
+    if (nc) {
         body = ir::stmt::BlockRef({ ir::stmt::For(column, e(0),
-            CeilDivExpr(rows_region.axes[row_axis].size, column_tile), ir::ForType::Serial, ir::DeviceAPI::Host, body) });
+            CeilDivExpr(rows_region.axes[batch_axis].size, column_tile), ir::ForType::Serial, ir::DeviceAPI::Host, body) });
     }
     for (auto it = loops.rbegin(); it != loops.rend(); ++it) {
         body = ir::stmt::BlockRef({ ir::stmt::For(it->second, e(0), rows_region.axes[it->first].size,

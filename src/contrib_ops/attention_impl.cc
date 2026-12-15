@@ -148,24 +148,6 @@ template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vec
     return preferred;
 }
 
-// The function objects are process-lifetime registry results, never members of the allocator-owned POD site context.
-const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
-    // Map nodes are never erased: prepared POD sites borrow stable immutable
-    // kernel tuples, including when distinct executor targets coexist.
-    using Key = std::tuple<uint64_t, int64_t, uint32_t>;
-    static std::mutex                 mutex;
-    static std::map<Key, Kernels>     registry;
-    const std::lock_guard<std::mutex> lock(mutex);
-    const Key                         key{ arch, vector_bits, ::spacemit::core::DTypeKey(dtype) };
-    const auto                        found = registry.find(key);
-    if (found != registry.end()) {
-        return found->second;
-    }
-    auto kernels = dtype == ::spacemit::core::dtype::kFloat16 ? ResolveAttentionKernels<_spe_fp16_>(arch, vector_bits) :
-                                                                ResolveAttentionKernels<float>(arch, vector_bits);
-    return registry.emplace(key, std::move(kernels)).first->second;
-}
-
 static_assert(std::is_trivially_copyable_v<Context>);
 
 const char * Validate(const DLTensor *   inputs,
@@ -521,35 +503,29 @@ void Packed(const Context &                 c,
     }
 }
 
-const char * ConfigureAttention(const DLTensor * inputs,
-                                int64_t          input_size,
-                                const DLTensor * outputs,
-                                int64_t          output_size,
-                                const char *     attributes,
-                                bool             swin,
-                                uint64_t         arch,
-                                int64_t          vector_bits,
-                                Context *        result) {
-    if (!result || vector_bits <= 0) {
-        return "invalid target or context";
+const char * ConfigureAttention(const DLTensor *   inputs,
+                                int64_t            input_size,
+                                const DLTensor *   outputs,
+                                int64_t            output_size,
+                                const Attributes & parsed,
+                                bool               swin,
+                                const Kernels &    kernels,
+                                Context *          result) {
+    Context c{};
+    if (parsed.heads <= 0) {
+        return "invalid head count";
     }
-    Context      c{};
-    Attributes   parsed{};
-    const char * error = Parse(attributes, &parsed);
-    if (!error) {
-        error = Validate(inputs, input_size, outputs, output_size, parsed, swin, c.strides_bytes, c.mask_strides_bytes);
-    }
-    if (error) {
+    if (const char * error =
+            Validate(inputs, input_size, outputs, output_size, parsed, swin, c.strides_bytes, c.mask_strides_bytes)) {
         return error;
     }
-    const auto & kernels = ResolveKernels(inputs[0].dtype, arch, vector_bits);
-    c.attributes         = parsed;
-    c.rank               = inputs[0].ndim;
-    c.dtype              = inputs[0].dtype;
-    c.batch              = inputs[0].shape[0];
-    c.sequence           = inputs[0].shape[c.rank == 3 ? 1 : 2];
-    c.qk_dimension       = c.rank == 3 ? inputs[0].shape[2] / parsed.heads : inputs[0].shape[3];
-    c.value_dimension    = c.rank == 3 ? inputs[2].shape[2] / parsed.heads : inputs[2].shape[3];
+    c.attributes      = parsed;
+    c.rank            = inputs[0].ndim;
+    c.dtype           = inputs[0].dtype;
+    c.batch           = inputs[0].shape[0];
+    c.sequence        = inputs[0].shape[c.rank == 3 ? 1 : 2];
+    c.qk_dimension    = c.rank == 3 ? inputs[0].shape[2] / parsed.heads : inputs[0].shape[3];
+    c.value_dimension = c.rank == 3 ? inputs[2].shape[2] / parsed.heads : inputs[2].shape[3];
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
         std::copy_n(value.shape, c.rank, c.shapes[i]);
@@ -588,6 +564,28 @@ size_t AttentionWorkspaceBytes(const Context & c) {
 }
 }  // namespace
 
+// The function objects are process-lifetime registry results, never members of the allocator-owned POD site context.
+static const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
+    // Map nodes are never erased: prepared POD sites borrow stable immutable
+    // kernel tuples, including when distinct executor targets coexist.
+    using Key = std::tuple<uint64_t, int64_t, uint32_t>;
+    static std::mutex                 mutex;
+    static std::map<Key, Kernels>     registry;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const Key                         key{ arch, vector_bits, ::spacemit::core::DTypeKey(dtype) };
+    const auto                        found = registry.find(key);
+    if (found != registry.end()) {
+        return found->second;
+    }
+    auto kernels = dtype == ::spacemit::core::dtype::kFloat16 ? ResolveAttentionKernels<_spe_fp16_>(arch, vector_bits) :
+                                                                ResolveAttentionKernels<float>(arch, vector_bits);
+    return registry.emplace(key, std::move(kernels)).first->second;
+}
+
+Selection Select(const Attributes & attributes, DLDataType dtype, uint64_t arch, int64_t vector_bits, bool swin) {
+    return { attributes, dtype, &ResolveKernels(dtype, arch, vector_bits), swin };
+}
+
 const char * PreparePlan(const DLTensor *                      inputs,
                          int64_t                               input_size,
                          const DLTensor *                      outputs,
@@ -598,12 +596,30 @@ const char * PreparePlan(const DLTensor *                      inputs,
                          int64_t                               vector_bits,
                          bool                                  plan_workspace,
                          workspace_detail::Prepared<Context> * result) {
-    if (!result) {
-        return "invalid prepared result";
+    if (!inputs || input_size <= 0 || vector_bits <= 0) {
+        return "invalid attention input or target";
+    }
+    Attributes parsed{};
+    if (const char * error = Parse(attributes, &parsed)) {
+        return error;
+    }
+    return BindPlan(Select(parsed, inputs[0].dtype, arch, vector_bits, swin), inputs, input_size, outputs, output_size,
+                    plan_workspace, result);
+}
+
+const char * BindPlan(const Selection &                     selection,
+                      const DLTensor *                      inputs,
+                      int64_t                               input_size,
+                      const DLTensor *                      outputs,
+                      int64_t                               output_size,
+                      bool                                  plan_workspace,
+                      workspace_detail::Prepared<Context> * result) {
+    if (!result || !inputs || input_size <= 0 || !selection.kernels || inputs[0].dtype != selection.dtype) {
+        return "invalid selection or prepared result";
     }
     Context context{};
-    if (const char * error = ConfigureAttention(inputs, input_size, outputs, output_size, attributes, swin, arch,
-                                                vector_bits, &context)) {
+    if (const char * error = ConfigureAttention(inputs, input_size, outputs, output_size, selection.attributes,
+                                                selection.swin, *selection.kernels, &context)) {
         return error;
     }
     const size_t bytes = plan_workspace ? AttentionWorkspaceBytes(context) : 0;
@@ -644,9 +660,8 @@ void Forward(const Context &         c,
              int64_t                 id,
              int64_t                 workers,
              spert::SharedBufferView shared,
-             spert::SharedBufferView external,
-             bool                    swin) {
-    if (!c.kernels || (swin ? c.mask_count != 2 : (c.mask_count != 0 && c.mask_count != 1))) {
+             spert::SharedBufferView external) {
+    if (!c.kernels || c.mask_count < 0 || c.mask_count > 2) {
         Fail("invalid prepared context");
     }
     if (!inputs || !outputs || input_size != 3 + c.mask_count || output_size != 1) {
@@ -733,7 +748,10 @@ void Forward(spert::Context * worker,
     if (const char * error = workspace_detail::ValidateSiteForward(worker, operator_ctx, &site, &id, &workers)) {
         Fail(error);
     }
+    if (swin != (site->context.mask_count == 2)) {
+        Fail("prepared context has the wrong attention variant");
+    }
     Forward(site->context, inputs, input_size, outputs, output_size, id, workers, worker->shared_buffer(),
-            workspace_detail::Worker(*site, id), swin);
+            workspace_detail::Worker(*site, id));
 }
 }  // namespace mlir::speir::speoperator::attention_detail

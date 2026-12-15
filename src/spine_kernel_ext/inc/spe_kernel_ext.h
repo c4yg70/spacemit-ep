@@ -29,21 +29,22 @@ namespace mlir::speir::spekernel_ext {
 // Floating outputs of quantized average ignore out_scale and out_zero_point.
 // See declarations in scalar and rvv namespaces below.
 
-// RVV FP16 NC row-max batching requires eight float
-// slots after the C-element workspace. This is a shared allocation contract
-// for Softmax and LogSoftmax, independent of dtype and selected architecture.
-inline constexpr int64_t kSoftmaxNcRowBatch = 8;
+// Softmax and LogSoftmax reduce N for each of C independent distributions.
+// NC reduces rows of [N,C] and reserves C floats before its staged [N,C] tile.
+// CN reduces columns of [C,N] and reuses one N-element row. RVV FP16 Softmax
+// keeps one batch of row maxima after this row.
+inline constexpr int64_t kSoftmaxCnRowBatch = 8;
 
-inline int64_t SoftmaxWorkspaceElements(bool nc, int64_t n, int64_t c) {
-    if (n <= 0 || c <= 0) {
+inline int64_t SoftmaxWorkspaceElements(bool nc, int64_t c, int64_t n) {
+    if (c <= 0 || n <= 0) {
         return 0;
     }
     constexpr int64_t limit = std::numeric_limits<int64_t>::max();
-    const int64_t     extra = nc ? kSoftmaxNcRowBatch : 1;
-    if (c > limit - extra || (!nc && n > limit / (c + extra))) {
+    const int64_t     extra = nc ? 1 : kSoftmaxCnRowBatch;
+    if (n > limit - extra || (nc && c > limit / (n + extra))) {
         throw std::overflow_error("Softmax workspace element count overflows int64_t");
     }
-    return nc ? c + extra : n * (c + extra);
+    return nc ? c * (n + extra) : n + extra;
 }
 
 // Quantized LayerNorm workspace contains three C-element FP16 segments:
@@ -176,56 +177,33 @@ void spe_where_1d(const uint8_t * condition,
                   bool            x_broadcast,
                   bool            y_broadcast);
 
-// Stable log-softmax. Offsets and row pitches are bytes. Non-null workspace
-// holds SoftmaxWorkspaceElements(nc, n, c) float-aligned float elements and
-// must be disjoint from input/output. Null retains the streaming ABI for old
-// callers. Empty geometry touches no buffer, including workspace.
-// Centered logits occupy the first C floats (NC) or follow N reserved floats
-// (CN). The final eight NC slots / initial N CN slots remain unused here;
-// they preserve the shared Softmax allocation contract.
-// NC: n independent rows of c contiguous elements. CN: c reduction rows,
-// each containing n independent contiguous columns.
+// Offsets and both strides are bytes. Input and output have independent
+// row pitches and contiguous inner axes. NC reduces rows, CN reduces columns.
+// Non-null workspace holds SoftmaxWorkspaceElements(nc, c, n) float-aligned
+// floats, disjoint from input/output. Empty geometry touches no buffer.
 template <typename T>
-void spe_log_softmax_nc(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace);
 template <typename T>
-void spe_log_softmax_cn(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace);
-
-// Stable Softmax follows the same NC/CN geometries and workspace rules.
 template <typename T>
-void spe_softmax_nc(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 template <typename T>
-void spe_softmax_cn(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.
@@ -1107,52 +1085,33 @@ void spe_where_1d(const uint8_t * condition,
                   bool            x_broadcast,
                   bool            y_broadcast);
 
-// Stable log-softmax. Offsets and row pitches are bytes. If provided,
-// workspace follows SoftmaxWorkspaceElements(nc, n, c) and is float-aligned.
-// NC: n independent rows of c contiguous elements. CN: c reduction rows,
-// each containing n independent contiguous columns.
+// Offsets and both strides are bytes. Input and output have independent
+// row pitches and contiguous inner axes. NC reduces rows, CN reduces columns.
+// Non-null workspace holds SoftmaxWorkspaceElements(nc, c, n) float-aligned
+// floats, disjoint from input/output. Empty geometry touches no buffer.
 template <typename T>
-void spe_log_softmax_nc(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace);
 template <typename T>
-void spe_log_softmax_cn(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace);
-
-// Stable Softmax uses the same workspace and geometries described above.
-// Null workspace and unaligned tensors use the scalar path.
 template <typename T>
-void spe_softmax_nc(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 template <typename T>
-void spe_softmax_cn(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.

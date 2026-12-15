@@ -6,6 +6,7 @@
 #include <exception>
 #include <mutex>
 
+#include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/tensor_layout.h"
 #include "core/memory.h"
 #include "spacemit_ep_core.h"
@@ -178,6 +179,125 @@ struct SpineDefaultGraphExecutor::Impl {
     int64_t                     prepared_workers{ 0 };
     bool                        dispatched{ false };
     bool                        ready{ false };
+
+    // The active plan lends its metadata and dispatches to the stable SSA records
+    // and items. Inactive plans never retain an arena, workspace or caller address.
+    struct TensorState {
+        pir::Type    type;
+        TensorLayout layout;
+        SpineDims    strides;
+        DLDataType   dtype{};
+        int64_t      offset{ 0 };
+    };
+
+    struct ShapePlan {
+        std::vector<int64_t>                          signature;
+        std::vector<TensorState>                      tensors;
+        std::vector<pir::Attribute>                   paddings;
+        std::vector<std::unique_ptr<ComputeDispatch>> dispatches;
+        RuntimeMemoryPlan::Placement                  placement;
+        size_t                                        workspace_bytes{ 0 };
+        size_t                                        last_used{ 0 };
+    };
+
+    std::vector<std::pair<pir::Value, BufferRecord *>>    runtime_values;
+    std::vector<std::pair<pir::Operation *, std::string>> padding_attrs;
+    std::vector<ShapePlan>                                plans{ 1 };
+    size_t                                                active{ 0 }, generation{ 0 }, cache_hits{ 0 };
+
+    void IndexShapeState() {
+        for (auto value : layout_plan.Values()) {
+            auto & record = Record(value);
+            if (!record.prepared) {
+                runtime_values.emplace_back(value, &record);
+            }
+        }
+        // Bound inference writes concrete pads on semantic and specialized convolutions.
+        for (auto & op : *imported.program->block()) {
+            if (op.HasAttribute("padding_algorithm") || op.HasAttribute("logical_paddings")) {
+                padding_attrs.emplace_back(&op, "paddings");
+                padding_attrs.emplace_back(&op, "pads");
+            }
+        }
+    }
+
+    void SaveShape(ShapePlan & plan) {
+        plan.tensors.clear();
+        plan.tensors.reserve(runtime_values.size());
+        for (auto & [value, record] : runtime_values) {
+            plan.tensors.push_back({ value.type(), std::move(record->layout), std::move(record->strides_elements),
+                                     record->view.dtype, record->offset });
+            record->view = {};
+        }
+        plan.paddings.clear();
+        for (const auto & [op, key] : padding_attrs) {
+            plan.paddings.push_back(op->attribute(key));
+        }
+    }
+
+    void RestoreShape(ShapePlan & plan) {
+        for (size_t i = 0; i < runtime_values.size(); ++i) {
+            auto & [value, record] = runtime_values[i];
+            auto & saved           = plan.tensors[i];
+            value.set_type(saved.type);
+            record->layout           = std::move(saved.layout);
+            record->strides_elements = std::move(saved.strides);
+            record->offset           = saved.offset;
+            record->view             = core::MakeTensor(nullptr, saved.dtype, record->layout.shape.size(),
+                                                        record->layout.shape.data(), record->strides_elements.data());
+        }
+        for (size_t i = 0; i < padding_attrs.size(); ++i) {
+            const auto & [op, key] = padding_attrs[i];
+            if (plan.paddings[i]) {
+                op->set_attribute(key, plan.paddings[i]);
+            } else {
+                op->erase_attribute(key);
+            }
+        }
+    }
+
+    bool SwitchPlan(const std::vector<int64_t> & key, size_t capacity, const NativeKernelOptions & options) {
+        ready = false;
+        if (plans.size() == 1) {
+            IndexShapeState();
+        }
+        auto & previous = plans[active];
+        SaveShape(previous);
+        previous.dispatches.resize(executable_items.size());
+        for (size_t i = 0; i < executable_items.size(); ++i) {
+            executable_items[i]->SwapDispatch(previous.dispatches[i]);
+        }
+
+        auto target =
+            std::find_if(plans.begin(), plans.end(), [&](const auto & plan) { return plan.signature == key; });
+        const bool hit = target != plans.end();
+        if (!hit && plans.size() < capacity) {
+            // Until the first eviction, slot zero still contains the original binding.
+            // Select under the original kernel contract without scheduling
+            // that shape. BindForwardPlan will bind the requested shape once.
+            RestoreShape(plans.front());
+            for (auto * item : executable_items) {
+                item->SelectForNewPlan(options);
+            }
+            SaveShape(plans.front());
+            active = plans.size();
+            plans.emplace_back();
+            return false;
+        }
+        if (hit) {
+            RestoreShape(*target);
+            ++cache_hits;
+        } else {
+            target = std::min_element(plans.begin(), plans.end(),
+                                      [](const auto & a, const auto & b) { return a.last_used < b.last_used; });
+            target->tensors.clear();
+        }
+        active = static_cast<size_t>(target - plans.begin());
+        for (size_t i = 0; i < executable_items.size(); ++i) {
+            executable_items[i]->SwapDispatch(target->dispatches[i]);
+        }
+        return hit;
+    }
 
     BufferRecord & Record(pir::Value value) {
         auto it = buffers.find(value);
@@ -368,7 +488,9 @@ struct SpineDefaultGraphExecutor::Impl {
         preparation_complete = true;
     }
 
-    void PlanRuntimeMemory() {
+    enum class PlacementMode { Transient, Build, Restore };
+
+    void PlanRuntimeMemory(PlacementMode mode) {
         external_aliases.clear();
         readonly_boundaries.clear();
         std::vector<Binding>                       internal_aliases;
@@ -396,7 +518,17 @@ struct SpineDefaultGraphExecutor::Impl {
                 planned.push_back({ &anchor->view, static_cast<size_t>(anchor->layout.span), group.begin, group.end });
             }
         }
-        runtime_memory.Plan(planned);
+        // Groups have stable ordering. A placement retains only block sizes
+        // and relative offsets. Always rebind the current owners and aliases.
+        if (mode == PlacementMode::Transient) {
+            runtime_memory.Plan(planned);
+        } else {
+            auto & placement = plans[active].placement;
+            if (mode == PlacementMode::Build) {
+                placement = RuntimeMemoryPlan::Build(planned);
+            }
+            runtime_memory.Apply(planned, placement);
+        }
         BindAliases(internal_aliases);
         for (const auto & binding : internal_aliases) {
             binding.member->layout.ValidateBase(binding.member->view.data);
@@ -416,7 +548,9 @@ SpineDefaultGraphExecutor::SpineDefaultGraphExecutor(std::unique_ptr<framework::
                                                      const framework::SpineExecutorOptions & options,
                                                      const SpineDefaultExecutorOptions &     compile_options) :
     framework::SpineGraphExecutor(std::move(graph), options),
-    compile_options_(compile_options) {}
+    compile_options_(compile_options) {
+    SPINE_EXPECT(compile_options_.shape_bucket_size > 0, "Default shape bucket size must be positive");
+}
 
 SpineDefaultGraphExecutor::~SpineDefaultGraphExecutor() = default;
 
@@ -444,15 +578,25 @@ void SpineDefaultGraphExecutor::Compile() {
             key.push_back(static_cast<int64_t>(values.size()));
             key.insert(key.end(), values.begin(), values.end());
         }
-        if (impl_->ready && key == input_signature_) {
+        if (impl_->ready && key == impl_->plans[impl_->active].signature) {
             return;
         }
-        ReCompile(snapshot);
-        if (!impl_->dispatched) {
-            KernelDispatch();
+        if (impl_->ready && compile_options_.shape_bucket_size > 1 &&
+            impl_->SwitchPlan(key, compile_options_.shape_bucket_size, KernelOptions())) {
+            RefreshOutputs();
+            // Arena blocks may have moved or been released. The shared
+            // workspace never shrinks across successful bindings.
+            impl_->PlanRuntimeMemory(Impl::PlacementMode::Restore);
+            SPINE_EXPECT(impl_->workspace_capacity >= impl_->plans[impl_->active].workspace_bytes,
+                         "Default cached workspace exceeds the retained capacity");
+            impl_->ready = true;
+        } else {
+            ReCompile(snapshot);
+            BindForwardPlan();
         }
-        KernelReDispatch();
-        input_signature_ = std::move(key);
+        auto & plan    = impl_->plans[impl_->active];
+        plan.signature = std::move(key);
+        plan.last_used = ++impl_->generation;
         MaybeDumpSubgraph();
     } catch (const std::exception & error) {
         ResetCompiledState();
@@ -467,7 +611,6 @@ void SpineDefaultGraphExecutor::ResetCompiledState() {
     // Shape inference and redispatch mutate the plan in place. Discard it on
     // failure so the next request starts with the original source graph.
     impl_.reset();
-    input_signature_.clear();
     for (const auto & name : GetOrderedOutputs()) {
         Output(name).Clear();
     }
@@ -564,6 +707,10 @@ void SpineDefaultGraphExecutor::ReCompile(const std::vector<core::SpineDims> & s
         frontend::RunPassesInferShape(impl_->imported, frontend::ShapePhase::kBound, &runtime);
     }
     impl_->UpdateRecords();
+    RefreshOutputs();
+}
+
+void SpineDefaultGraphExecutor::RefreshOutputs() {
     impl_->outputs.clear();
     for (auto & entry : impl_->buffers) {
         entry.second->external_output = nullptr;
@@ -582,26 +729,24 @@ void SpineDefaultGraphExecutor::ReCompile(const std::vector<core::SpineDims> & s
     }
 }
 
-void SpineDefaultGraphExecutor::KernelDispatch() {
-    impl_->ready = false;
-    impl_->BindConstants();
-    impl_->CreateItems();
+void SpineDefaultGraphExecutor::BindForwardPlan() {
+    impl_->ready       = false;
     const auto options = KernelOptions();
-    impl_->PrepareConstants(options);
-    for (auto * item : impl_->executable_items) {
-        item->KernelDispatch(options);
+    const bool first   = !impl_->dispatched;
+    if (first) {
+        impl_->BindConstants();
+        impl_->CreateItems();
+        impl_->PrepareConstants(options);
     }
-    impl_->dispatched = true;
-}
-
-void SpineDefaultGraphExecutor::KernelReDispatch() {
-    SPINE_EXPECT(impl_ && impl_->dispatched, "Default has no dispatch list");
-    impl_->ready = false;
-    impl_->PlanRuntimeMemory();
-    const auto options         = KernelOptions();
-    size_t     workspace_bytes = 0;
+    impl_->PlanRuntimeMemory(compile_options_.shape_bucket_size > 1 ? Impl::PlacementMode::Build :
+                                                                      Impl::PlacementMode::Transient);
+    size_t workspace_bytes = 0;
     for (auto * item : impl_->executable_items) {
-        item->KernelReDispatch(options);
+        if (first) {
+            item->KernelDispatch(options);
+        } else {
+            item->KernelReDispatch(options);
+        }
         workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
     }
     // Workers synchronize between items, so their scratch lifetimes do not overlap.
@@ -611,8 +756,10 @@ void SpineDefaultGraphExecutor::KernelReDispatch() {
         impl_->workspace.reset(workspace);
         impl_->workspace_capacity = workspace_bytes;
     }
-    impl_->prepared_workers = GetThreadNum();
-    impl_->ready            = true;
+    impl_->plans[impl_->active].workspace_bytes = workspace_bytes;
+    impl_->prepared_workers                     = options.workers;
+    impl_->dispatched                           = true;
+    impl_->ready                                = true;
 }
 
 void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
@@ -760,6 +907,10 @@ std::vector<size_t> SpineDefaultGraphExecutor::TemporaryBlockBytes() const {
 
 size_t SpineDefaultGraphExecutor::WorkspaceBytes() const {
     return impl_ ? impl_->workspace_capacity : 0;
+}
+
+size_t SpineDefaultGraphExecutor::ShapeCacheHits() const {
+    return impl_ ? impl_->cache_hits : 0;
 }
 
 }  // namespace spacemit::operator_impl

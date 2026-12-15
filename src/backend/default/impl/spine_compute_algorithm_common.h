@@ -34,6 +34,9 @@ inline ConvKernelConfig AlgorithmConvConfig(const OperatorItem & item) {
             SPINE_THROW_INVALID_ARGUMENT("invalid native algorithm spatial geometry");
         }
     }
+    if (item.GetStringAttribute("padding_algorithm", "EXPLICIT") == "VALID") {
+        c.paddings.assign(c.kernel.size() * 2, 0);
+    }
     return c;
 }
 
@@ -43,6 +46,9 @@ inline bool AlgorithmRuntimePadding(const OperatorItem & item) {
 }
 
 inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const SpineTensorInfo & input) {
+    if (input.shape.empty()) {
+        SPINE_THROW_INVALID_ARGUMENT("algorithm input requires at least one axis");
+    }
     auto       config  = AlgorithmConvConfig(item);
     const auto padding = item.GetStringAttribute("padding_algorithm", "EXPLICIT");
     if (item.HasAttribute("logical_weight_shape")) {
@@ -67,9 +73,6 @@ inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const
     }
     if (item.HasAttribute("input_channels") && item.GetIntAttribute("input_channels") != input.shape.back()) {
         SPINE_THROW_INVALID_ARGUMENT("algorithm activation changes immutable input channels");
-    }
-    if (padding == "VALID") {
-        config.paddings.assign(config.kernel.size() * 2, 0);
     }
     if (!AlgorithmRuntimePadding(item)) {
         return config;
@@ -98,14 +101,74 @@ inline bool SameAlgorithmConfig(const ConvKernelConfig & a, const ConvKernelConf
            (runtime_padding || a.paddings == b.paddings);
 }
 
+// Common selection contract for packed MMT4D and direct convolutions.
+inline void ValidatePackedDenseTypes(const OperatorItem &                 item,
+                                     const std::vector<SpineTensorInfo> & inputs,
+                                     const SpineTensorInfo &              output) {
+    if (inputs.size() < 6 || !item.HasInput(0) || !item.HasInput(1) || inputs[1].dtype != inputs[0].dtype ||
+        inputs[5].dtype != inputs[0].dtype ||
+        (inputs[0].dtype != core::dtype::kInt8 && output.dtype != inputs[0].dtype)) {
+        SPINE_THROW_INVALID_ARGUMENT("packed dense activation, weight, padding or output type mismatch");
+    }
+}
+
 inline bool ValidDenseConvPad(const SpineTensorInfo & input,
                               const SpineTensorInfo & pad,
                               int64_t                 epilogue,
                               int64_t                 aligned_elements) {
     const bool scalar_dequant =
         input.dtype == core::dtype::kInt8 && pad.shape.empty() && (epilogue & (1u << sk::spe_epilogue_type::DEQUANT));
-    return pad.dtype == input.dtype && pad.ElementCount() >= (scalar_dequant ? 1 : aligned_elements);
+    return pad.ElementCount() >= (scalar_dequant ? 1 : aligned_elements);
 }
+
+// A prepacked RHS fixes N, K and all packed byte strides. Only the row
+// count, activation/output layouts and schedule depend on the current frame.
+struct PackedMatrixLayout {
+    enum class Source { Convolution, Matmul, TransposedMatmul };
+
+    PackedMatrixLayout(const ConvKernelConfig &             config,
+                       const std::vector<SpineTensorInfo> & inputs,
+                       const SpineTensorInfo &              output,
+                       Source                               source) {
+        const bool convolution = source == Source::Convolution;
+        const bool trans_a     = source == Source::TransposedMatmul;
+        if (inputs.size() < 6) {
+            SPINE_THROW_INVALID_ARGUMENT("packed dense operand count mismatch");
+        }
+        rank = inputs[0].shape.size();
+        if (rank < 2 || output.shape.size() != rank || (convolution && rank != config.kernel.size() + 2)) {
+            SPINE_THROW_INVALID_ARGUMENT("packed dense activation rank mismatch");
+        }
+        bytes = core::DTypeBytes(inputs[0].dtype);
+        ic    = inputs[0].shape[rank - (trans_a ? 2 : 1)];
+        oc    = output.shape.back();
+        if (ic <= 0 || oc <= 0 || ic % config.groups || oc % config.groups || (!convolution && config.groups != 1)) {
+            SPINE_THROW_INVALID_ARGUMENT("packed dense channel/group mismatch");
+        }
+        icg           = ic / config.groups;
+        n             = oc / config.groups;
+        k             = convolution ? Multiply(icg, Product(config.kernel)) : ic;
+        const auto nc = CeilDivide(n, config.nb);
+        kc            = CeilDivide(k, config.kb);
+        core::SpineDims expected{ nc, kc, config.perm_inner ? config.kb : config.nb,
+                                  config.perm_inner ? config.nb : config.kb };
+        if (convolution) {
+            expected.insert(expected.begin(), config.groups);
+        }
+        if (inputs[1].shape != expected) {
+            SPINE_THROW_INVALID_ARGUMENT("native dense packed tensor layout mismatch");
+        }
+        a_block = Multiply(Multiply(config.mb, config.kb), bytes);
+        b_block = Multiply(Multiply(config.nb, config.kb), bytes);
+        a_row   = Multiply(kc, a_block);
+        b_row   = Multiply(kc, b_block);
+        b_group = convolution ? Multiply(nc, b_row) : 0;
+    }
+
+    size_t  rank;
+    int64_t bytes, ic, oc, icg, n, k, kc;
+    int64_t a_block, b_block, a_row, b_row, b_group;
+};
 
 // Binds epilogue values prepared by module_init or by earlier forward ops.
 class AlgorithmEpilogue {
@@ -124,16 +187,20 @@ class AlgorithmEpilogue {
         SPINE_EXPECT(inplace_add == ((flags & (1u << sk::spe_epilogue_type::InplaceADD)) != 0),
                      "native Conv residual operation and epilogue disagree");
         if (inplace_add) {
-            SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add" &&
-                             inputs[9].dtype == core::dtype::kInt8,
+            SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add",
                          "native inplace Conv Add has an invalid operand contract");
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
         padded_channels         = Multiply(groups, per_group);
         group_channels          = per_group;
         logical_group_channels  = channels / groups;
-        specs                   = inputs;
+        // The activation and residual follow the bound shape. Keep only the
+        // fixed parameter shapes and the scalar types used by the epilogue.
+        parameters_.resize(inputs.size());
         for (size_t i = 1; i < inputs.size(); ++i) {
+            if (!(inplace_add && i == 9)) {
+                parameters_[i] = { inputs[i].dtype, inputs[i].shape };
+            }
             if (item.HasInput(i)) {
                 const bool runtime_quant_param =
                     runtime_dequant_parameters && (i == 5 || i == scale_.slot || i == cols_sum_.slot);
@@ -172,6 +239,22 @@ class AlgorithmEpilogue {
         cols_sum_ = field(7, sizeof(int32_t), ordinary_quant);
     }
 
+    // The residual is the only operand after X whose shape follows the output.
+    void CheckPreparedOperands(const std::vector<SpineTensorInfo> & inputs, const SpineTensorInfo & output) const {
+        if (inputs.size() != parameters_.size()) {
+            SPINE_THROW_INVALID_ARGUMENT("packed dense operand count mismatch");
+        }
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (inplace_add && i == 9) {
+                SPINE_EXPECT(inputs[i].shape == output.shape, "inplace Conv Add requires equal residual/output shapes");
+                SPINE_EXPECT(Layout(inputs[i]).strides == Layout(output).strides,
+                             "inplace Conv Add requires the output physical layout");
+            } else if (inputs[i].shape != parameters_[i].shape) {
+                SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
+            }
+        }
+    }
+
     static void CheckRuntimeDequantLayouts(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) {
         for (const size_t slot : { 5, 6, 7 }) {
             if (slot < inputs.size() && item.HasInput(slot) && !item.IsConstantInput(slot)) {
@@ -184,7 +267,7 @@ class AlgorithmEpilogue {
         if (i >= inputs.size() || !detail::BufferData(inputs[i])) {
             return fallback;
         }
-        switch (core::DTypeKey(specs.at(i).dtype)) {
+        switch (core::DTypeKey(parameters_.at(i).dtype)) {
             case core::DTypeKey(core::dtype::kFloat32):
                 return *static_cast<const float *>(detail::BufferData(inputs[i]));
             case core::DTypeKey(core::dtype::kFloat16):
@@ -212,8 +295,9 @@ class AlgorithmEpilogue {
             if (field.offset < 0) {
                 return;
             }
-            const auto slot   = field.slot;
-            const auto stride = Product(specs[slot].shape) == padded_channels ? group_channels : logical_group_channels;
+            const auto slot = field.slot;
+            const auto stride =
+                Product(parameters_[slot].shape) == padded_channels ? group_channels : logical_group_channels;
             const auto * source = static_cast<const uint8_t *>(detail::BufferData(inputs[slot]));
             SPINE_EXPECT(source, "missing prepared algorithm parameter {}", slot);
             spe_memcpy(dst + field.offset, source + group * stride * field.bytes, logical_group_channels * field.bytes);
@@ -258,12 +342,20 @@ class AlgorithmEpilogue {
         return ep;
     }
 
-    int64_t                      flags{ 0 }, padded_channels{ 0 }, group_channels{ 0 };
-    int64_t                      logical_group_channels{ 0 };
-    bool                         inplace_add{ false };
-    std::vector<SpineTensorInfo> specs;
+    int64_t flags{ 0 }, padded_channels{ 0 }, group_channels{ 0 };
+    int64_t logical_group_channels{ 0 };
+    bool    inplace_add{ false };
+
+    bool HasScalarPad() const { return parameters_[5].shape.empty(); }
 
   private:
+    struct Parameter {
+        DLDataType      dtype;
+        core::SpineDims shape;
+    };
+
+    std::vector<Parameter> parameters_;
+
     struct MetadataField {
         size_t  slot;
         int64_t offset{ -1 }, bytes{ 0 };

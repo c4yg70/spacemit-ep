@@ -227,9 +227,12 @@ void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
     const int64_t divisor = op == spekernel::spe_reduce_op::ReduceMean ? n : 1;
     const auto    params =
         reduce_detail::PrepareQuantizedReduction<out_type>(n, divisor, in_scale, in_zero_point, out_scale);
-    ReduceQuantizedNc(static_cast<const int8_t *>(in) + in_offset,
-                      reinterpret_cast<out_type *>(static_cast<uint8_t *>(out) + out_offset), in_stride[0], c, n,
-                      params, out_zero_point);
+    const auto * input  = static_cast<const int8_t *>(in) + in_offset;
+    auto *       output = reinterpret_cast<out_type *>(static_cast<uint8_t *>(out) + out_offset);
+    if (c == 1 && in_stride[0] == sizeof(in_type)) {
+        return ReduceQuantizedCn(input, output, in_stride[0], c, n, params, out_zero_point);
+    }
+    ReduceQuantizedNc(input, output, in_stride[0], c, n, params, out_zero_point);
 }
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>

@@ -5723,6 +5723,84 @@ TEST(TileCompilerOpTest, LogSoftmaxAdmissionMatchesSingleAxisLowering) {
     }
 }
 
+TEST(TileCompilerOpTest, SoftmaxDeclarationsDistinguishPublicAndExtensionScopes) {
+    namespace abi = ::cinn::backends;
+    for (const std::string name : { "spe_softmax_nc", "spe_softmax_cn" }) {
+        SCOPED_TRACE(name);
+        const auto decl      = abi::SpeKernelEmitCDecls({
+            { { abi::SpeKernelScope::kSpeKernel, abi::SpeKernelArch::kScalar },    name },
+            { { abi::SpeKernelScope::kSpeKernelExt, abi::SpeKernelArch::kScalar }, name }
+        });
+        const auto signature = [&](const std::string & scope) {
+            const auto begin = decl.find("namespace mlir::speir::" + scope + "::scalar {");
+            return begin == std::string::npos ? std::string{} : decl.substr(begin, decl.find('}', begin) - begin);
+        };
+        EXPECT_NE(
+            signature("spekernel").find("void " + name + "(void * input, int64_t input_offset, int64_t input_stride,"),
+            std::string::npos);
+        EXPECT_NE(signature("spekernel_ext").find("void " + name + "(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),"),
+                  std::string::npos);
+    }
+}
+
+TEST(TileCompilerOpTest, SoftmaxPreservesIndependentPitchesAndReductionExtent) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+    const ::spacemit::core::SpineDims shape{ 3, 7 };
+    const auto                        bind = [&](const char * name, int64_t pitch) {
+        return spe::BindTileStorageView(
+            spe::MakeTempTensor(name, { ir::Expr(shape[0]), ir::Expr(pitch) }, ::cinn::common::F32()),
+            spe::Residency::kDdr, framework::LogicalDomain(shape), std::vector<ir::Expr>(2, ir::Expr(int64_t(0))),
+            framework::LogicalDomain(shape));
+    };
+    for (int axis : { 0, 1 }) {
+        SCOPED_TRACE(axis);
+        auto   graph    = BuildSoftmaxSingleOp(ModelPrecision::kF32, shape, axis);
+        auto   imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        auto & op       = imported.program->block()->front();
+        ASSERT_EQ(op.name(), "pd_op.softmax");
+        // Limit the NC call to two columns, with a one-column tail.
+        framework::TargetCapabilities caps;
+        caps.per_core_tcm_bytes = 2 * (shape[0] + 1) * sizeof(float);
+        if (axis == 0) {
+            const auto tile = framework::DecideSoftmaxColumnTile(caps, shape[0], shape[1]);
+            ASSERT_EQ(tile, 2);
+            op.set_attribute("column_tile", ::pir::Int64Attribute::get(op.ir_context(), tile));
+        }
+        const auto      input = bind("softmax_input", 9);
+        spe::TileOutput output;
+        output.storage          = bind("softmax_output", 11);
+        output.iteration_region = output.defined_region = output.storage.logical_domain;
+        const framework::LogicalShapeTable shapes{
+            { op.operand_source(0), shape },
+            { op.result(0),         shape }
+        };
+        const auto access     = framework::GetSpmdParallelInterface("softmax")->DescribeTileAccess(op, shapes);
+        auto       invocation = spe::MakeOpTileInvocation(&op, { size_t(0) }, { input }, { output }, access);
+        spe::VerifyInvocationCoverage(&invocation, {}, {});
+        const auto body  = spe::LowerSoftmax(invocation, {});
+        const auto calls = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * e) {
+            const auto * call = e->As<ir::Call>();
+            return call && (call->name == "spe_softmax_nc" || call->name == "spe_softmax_cn");
+        });
+        ASSERT_EQ(calls.size(), 1U);
+        const auto * call = calls.begin()->As<ir::Call>();
+        ASSERT_EQ(call->read_args.size(), 9U);
+        for (size_t slot : { 2u, 5u }) {
+            const auto * strides = call->read_args[slot].As<ir::Call>();
+            ASSERT_NE(strides, nullptr);
+            ASSERT_EQ(strides->read_args.size(), 2U);
+            EXPECT_EQ(strides->read_args[0].as_int64(), (slot == 2 ? 9 : 11) * sizeof(float));
+            EXPECT_EQ(strides->read_args[1].as_int64(), sizeof(float));
+        }
+        EXPECT_EQ(call->read_args[7].as_int64(), shape[axis]);
+        const int64_t floats = axis == 0 ? 2 * (shape[0] + 1) : shape[1] + 8;
+        EXPECT_EQ(call->read_args[8].as_tensor()->shape[0].as_int64(), floats);
+        const auto budget = framework::GetSpmdTempBufferInterface("softmax")->GetBudget(shape, op);
+        EXPECT_EQ(budget.temp_buffer_size, floats * sizeof(float));
+    }
+}
+
 TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
     namespace codegen = ::cinn::backends;
     const auto option = K3Option(3);
@@ -5753,7 +5831,7 @@ TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
             arch.fields.vector_info              = 128;
             arch.fields.core_ext_info.fields.rvv = 1;
             config.arch                          = arch.value;
-            const std::string kernel             = axis == 2 ? "spe_softmax_nc" : "spe_softmax_cn";
+            const std::string kernel             = axis == 2 ? "spe_softmax_cn" : "spe_softmax_nc";
             for (bool rvv : { false, true }) {
                 SCOPED_TRACE(rvv);
                 config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
@@ -5841,8 +5919,8 @@ TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     config.output_tensor_count      = imported.outputs.size();
     ::cinn::backends::CodeGenCSpine codegen(option.target);
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
-    EXPECT_NE(unit.forward_source.find("spe_log_softmax_nc"), std::string::npos);
-    EXPECT_EQ(unit.forward_source.find("spe_softmax_nc"), std::string::npos);
+    EXPECT_NE(unit.forward_source.find("spe_log_softmax_cn"), std::string::npos);
+    EXPECT_EQ(unit.forward_source.find("spe_softmax_cn"), std::string::npos);
     EXPECT_EQ(unit.forward_source.find("BindContribOperatorWorkspace"), std::string::npos);
 }
 

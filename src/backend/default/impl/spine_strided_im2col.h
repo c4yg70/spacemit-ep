@@ -90,6 +90,7 @@ class StridedIm2col {
              const TensorLayout &     input,
              const core::SpineDims &  output,
              const ConvKernelConfig & config,
+             const core::SpineDims &  paddings,
              int64_t                  group_channels,
              int64_t                  first,
              int64_t                  rows,
@@ -115,13 +116,13 @@ class StridedIm2col {
                 const std::array<int64_t, 2> start{ one ? 0 : position / width, column }, extent{ height, count };
                 auto *                       destination_row = result + done * k * bytes;
                 if (fixed_) {
-                    fixed_(source, destination_row, size, stride, start, extent, config.paddings[0], config.paddings[1],
+                    fixed_(source, destination_row, size, stride, start, extent, paddings[0], paddings[1],
                            group_channels, input.shape.back(), pad);
                 } else {
                     common_(source, destination_row, size, stride, start, extent, one ? 1 : config.kernel[0],
                             config.kernel.back(), one ? 1 : config.strides[0], config.strides.back(),
-                            one ? 1 : config.dilations[0], config.dilations.back(), one ? 0 : config.paddings[0],
-                            config.paddings[rank - 1], group_channels, input.shape.back(), pad);
+                            one ? 1 : config.dilations[0], config.dilations.back(), one ? 0 : paddings[0],
+                            paddings[rank - 1], group_channels, input.shape.back(), pad);
                 }
                 done += height * count;
             }
@@ -141,7 +142,7 @@ class StridedIm2col {
                 int64_t offset     = 0;
                 bool    inside     = true;
                 for (size_t axis = rank; axis-- > 0;) {
-                    const auto point = coordinate[axis] * config.strides[axis] - config.paddings[axis] +
+                    const auto point = coordinate[axis] * config.strides[axis] - paddings[axis] +
                                        (tap_cursor % config.kernel[axis]) * config.dilations[axis];
                     tap_cursor /= config.kernel[axis];
                     inside = inside && point >= 0 && point < input.shape[axis + 1];

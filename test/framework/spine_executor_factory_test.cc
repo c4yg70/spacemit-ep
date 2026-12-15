@@ -4,12 +4,13 @@
 
 #include "backend/spine_executor_factory.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
+#include "frontend/onnxruntime/spacemit_provider_factory_creator.h"
 #include "spine_graph_test_builder.h"
+#include <cstdlib>
+#include <optional>
 
 #ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
 #include "backend/mlir/spine_mlir_env.h"
-#include <cstdlib>
-#include <optional>
 #endif
 
 namespace onnxruntime::spacemit {
@@ -141,10 +142,9 @@ TEST(SpineExecutorFactoryTest, SourceLayoutChecksPreserveGraphMetadata) {
     }
 }
 
-#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
-class ScopedMlirEnvironment {
+class ScopedEnvironment {
   public:
-    ScopedMlirEnvironment(const char * name, const char * value) : name_(name) {
+    ScopedEnvironment(const char * name, const char * value) : name_(name) {
         if (const char * old = std::getenv(name)) {
             previous_ = old;
         }
@@ -155,7 +155,7 @@ class ScopedMlirEnvironment {
         }
     }
 
-    ~ScopedMlirEnvironment() {
+    ~ScopedEnvironment() {
         if (previous_) {
             setenv(name_, previous_->c_str(), 1);
         } else {
@@ -168,13 +168,41 @@ class ScopedMlirEnvironment {
     std::optional<std::string> previous_;
 };
 
+TEST(DefaultShapeBucketOptions, ExplicitSessionCapacityOverridesProcessDefault) {
+    constexpr auto    key = "SPACEMIT_SHAPE_BUCKET_SIZE";
+    ScopedEnvironment clear(key, nullptr);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo{}.shape_bucket_size, 5);
+    ScopedEnvironment process(key, "2");
+    for (const auto * backend : { "default", "default_legacy", "tile_compiler" }) {
+        SCOPED_TRACE(backend);
+        std::unordered_map<std::string, std::string> options{
+            { "SPACEMIT_EP_IMPL_BACKEND", backend }
+        };
+        EXPECT_EQ(SpaceMITExecutionProviderInfo(options).shape_bucket_size, 2);
+        options[key] = "10";
+        const SpaceMITExecutionProviderInfo session(options);
+        EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(session).at(key), "10");
+    }
+}
+
+TEST(DefaultShapeBucketOptions, RejectsUnboundedOrMalformedCapacity) {
+    for (const auto * value : { "0", "-1", "2x" }) {
+        SCOPED_TRACE(value);
+        EXPECT_THROW(SpaceMITExecutionProviderInfo({
+                         { "SPACEMIT_SHAPE_BUCKET_SIZE", value }
+        }),
+                     std::exception);
+    }
+}
+
+#ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
 TEST(SpineExecutorFactoryTest, MlirCompilerReceivesSelectedDeviceTarget) {
     using namespace ::spacemit::backend;
     // Stop at the subprocess boundary. The exception reports the actual argv;
     // no host execution of the generated RISC-V module is needed.
-    ScopedMlirEnvironment compiler(SPACEMIT_EP_MLIR_GRAPH_OPT, "false");
-    ScopedMlirEnvironment cache(SPACEMIT_EP_MLIR_CACHE_DIR, testing::TempDir().c_str());
-    ScopedMlirEnvironment pipeline(SPACEMIT_EP_MLIR_PIPELINE, nullptr);
+    ScopedEnvironment compiler(SPACEMIT_EP_MLIR_GRAPH_OPT, "false");
+    ScopedEnvironment cache(SPACEMIT_EP_MLIR_CACHE_DIR, testing::TempDir().c_str());
+    ScopedEnvironment pipeline(SPACEMIT_EP_MLIR_PIPELINE, nullptr);
     for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
         SCOPED_TRACE(target.name);
         SpineGraphTestBuilder builder("mlir_target");

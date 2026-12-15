@@ -12,19 +12,7 @@ namespace workspace = mlir::speir::speoperator::workspace_detail;
 
 class RotaryEmbeddingDispatch final : public ComputeDispatch {
   public:
-    RotaryEmbeddingDispatch(const OperatorItem &                 item,
-                            const std::vector<SpineTensorInfo> & inputs,
-                            const SpineTensorInfo &              output,
-                            const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        arch_(options.arch),
-        attributes_{ item.GetIntAttribute("num_heads", 0), item.GetIntAttribute("interleaved", 0),
-                     item.GetIntAttribute("rotary_embedding_dim", 0) } {
-        SPINE_EXPECT((dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16) && attributes_.heads >= 0 &&
-                         attributes_.rotary >= 0 && (attributes_.interleaved == 0 || attributes_.interleaved == 1),
-                     "invalid RotaryEmbedding contract");
-        ReDispatch(item, inputs, output, options);
-    }
+    explicit RotaryEmbeddingDispatch(rotary::Selection selection) : selection_(selection) {}
 
     std::string_view Name() const override { return "rotary_embedding"; }
 
@@ -36,14 +24,9 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 3);
-        SPINE_EXPECT(options.arch == arch_ && item.GetIntAttribute("num_heads", 0) == attributes_.heads &&
-                         item.GetIntAttribute("interleaved", 0) == attributes_.interleaved &&
-                         item.GetIntAttribute("rotary_embedding_dim", 0) == attributes_.rotary,
-                     "RotaryEmbedding redispatch changed its immutable contract");
         std::array<DLTensor, 4> descriptors{};
         for (size_t i = 0; i < layouts_.size(); ++i) {
-            const auto & spec = i < inputs.size() ? inputs[i] : output;
-            SPINE_EXPECT(spec.dtype == dtype_, "RotaryEmbedding dtypes must match");
+            const auto & spec   = i < inputs.size() ? inputs[i] : output;
             layouts_[i]         = detail::Layout(spec);
             descriptors[i]      = i < inputs.size() ? item.GetInput(i) : item.GetOutput(0);
             descriptors[i].data = nullptr;
@@ -52,8 +35,8 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
         SPINE_EXPECT(options.workers > 0 && options.workers <= std::numeric_limits<uint32_t>::max(),
                      "Default RotaryEmbedding worker count overflow");
         const auto * error =
-            rotary::PreparePlan(descriptors.data(), 3, &descriptors[3], 1, attributes_, arch_,
-                                static_cast<uint32_t>(options.workers), options.shared_mem_bytes, &prepared);
+            rotary::BindPlan(selection_, descriptors.data(), 3, &descriptors[3], 1,
+                             static_cast<uint32_t>(options.workers), options.shared_mem_bytes, &prepared);
         SPINE_EXPECT(!error, "Default RotaryEmbedding preparation failed: {}", error ? error : "");
         SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
                      "Default RotaryEmbedding workspace size overflow");
@@ -91,9 +74,7 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
     }
 
   private:
-    DLDataType                  dtype_;
-    uint64_t                    arch_;
-    rotary::Attributes          attributes_;
+    const rotary::Selection     selection_;
     rotary::Context             geometry_{};
     std::array<TensorLayout, 4> layouts_;
     int64_t                     workers_{ 1 }, worker_bytes_{ 0 }, rows_{ 0 };
@@ -104,6 +85,17 @@ std::unique_ptr<ComputeDispatch> CreateRotaryEmbeddingDispatch(const OperatorIte
                                                                const std::vector<SpineTensorInfo> & inputs,
                                                                const SpineTensorInfo &              output,
                                                                const NativeKernelOptions &          options) {
-    return std::make_unique<RotaryEmbeddingDispatch>(item, inputs, output, options);
+    ValidateDataSlots(item, 3);
+    const rotary::Attributes attributes{ item.GetIntAttribute("num_heads", 0), item.GetIntAttribute("interleaved", 0),
+                                         item.GetIntAttribute("rotary_embedding_dim", 0) };
+    SPINE_EXPECT(inputs.size() == 3 &&
+                     (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
+                     attributes.heads >= 0 && attributes.rotary >= 0 &&
+                     (attributes.interleaved == 0 || attributes.interleaved == 1),
+                 "invalid RotaryEmbedding contract");
+    for (const auto & input : inputs) {
+        SPINE_EXPECT(input.dtype == output.dtype, "RotaryEmbedding dtypes must match");
+    }
+    return std::make_unique<RotaryEmbeddingDispatch>(rotary::Select(attributes, output.dtype, options.arch));
 }
 }  // namespace spacemit::operator_impl

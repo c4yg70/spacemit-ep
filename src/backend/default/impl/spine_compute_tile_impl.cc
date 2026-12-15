@@ -19,9 +19,8 @@ class SpineTileDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && inputs[0].dtype == output.dtype &&
-                         item.HasAttribute("repeat_times"),
-                     "Tile requires one tensor with constant repeat counts and matching dtype");
+        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && item.HasAttribute("repeat_times"),
+                     "Tile requires one tensor with constant repeat counts");
         core::SpineDims expected;
         SPINE_EXPECT(common::TileOutputShape(inputs[0].shape, repeats_, expected) && expected == output.shape,
                      "Tile result shape disagrees with its repeat counts");

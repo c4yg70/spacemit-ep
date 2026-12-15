@@ -169,7 +169,7 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, ::pir::Operation *
                               const std::vector<int64_t> & kernel, const std::vector<int64_t> & strides,
                               const std::vector<int64_t> & dilations);
 
-/// Freeze a capacity-bounded CN column block using the shared Softmax /
+/// Freeze a capacity-bounded NC column block using the shared Softmax /
 /// LogSoftmax float workspace contract for both budget analysis and lower.
 int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns);
 

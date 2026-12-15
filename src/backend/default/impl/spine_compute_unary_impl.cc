@@ -15,21 +15,15 @@ namespace sk = mlir::speir::spekernel;
 namespace {
 class SpineUnaryDispatch final : public ComputeDispatch {
   public:
-    SpineUnaryDispatch(const OperatorItem &                 item,
-                       const std::vector<SpineTensorInfo> & inputs,
-                       const SpineTensorInfo &              output,
-                       const NativeKernelOptions &          options) :
-        kind_(item.OpType()),
-        arch_(options.arch) {
-        ValidateMetadata(item, inputs, output);
-        config_   = detail::UnaryConfig(item, false);
-        dtype_    = inputs[0].dtype;
-        function_ = detail::SelectUnary2D(arch_, dtype_, config_.op);
+    SpineUnaryDispatch(const OperatorItem & item, DLDataType dtype, const NativeKernelOptions & options) :
+        dtype_(dtype),
+        bytes_(core::DTypeBytes(dtype)),
+        config_(detail::UnaryConfig(item, false)),
+        function_(detail::SelectUnary2D(options.arch, dtype_, config_.op)),
+        staging_(dtype_, options) {
         if (!function_) {
-            SPINE_THROW_INVALID_ARGUMENT("Default unary kernel unavailable: {}", kind_);
+            SPINE_THROW_INVALID_ARGUMENT("Default unary kernel unavailable: {}", item.OpType());
         }
-        bytes_ = core::DTypeBytes(dtype_);
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "unary"; }
@@ -39,14 +33,14 @@ class SpineUnaryDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        ValidateMetadata(item, inputs, output);
-        if (item.OpType() != kind_ || options.arch != arch_ || inputs[0].dtype != dtype_) {
-            SPINE_THROW_INVALID_ARGUMENT("Default unary redispatch cannot change its kernel or constant contract");
+        ValidateDataSlots(item, 1);
+        if (inputs.empty() || inputs[0].shape != output.shape) {
+            SPINE_THROW_INVALID_ARGUMENT("Default unary requires matching input/output shapes");
         }
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        staging_.Prepare(dtype_, options);
+        staging_.Schedule(options);
         count_   = TensorBytes(output) / bytes_;
         workers_ = options.workers;
     }
@@ -81,24 +75,15 @@ class SpineUnaryDispatch final : public ComputeDispatch {
     }
 
   private:
-    void ValidateMetadata(const OperatorItem &                 item,
-                          const std::vector<SpineTensorInfo> & inputs,
-                          const SpineTensorInfo &              output) const {
-        if (inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype || inputs[0].shape != output.shape) {
-            SPINE_THROW_INVALID_ARGUMENT("Default unary output metadata mismatch");
-        }
-        ValidateDataSlots(item, 1);
-    }
+    const DLDataType              dtype_;
+    const int64_t                 bytes_;
+    const sk::spe_unary_config    config_;
+    const detail::Unary2DFunction function_;
 
     TensorLayout                input_layout_, output_layout_;
     detail::PhysicalRowSchedule rows_;
     detail::PointwiseTcmStaging staging_;
-    const std::string           kind_;
-    const uint64_t              arch_;
-    sk::spe_unary_config        config_{};
-    detail::Unary2DFunction     function_{ nullptr };
-    DLDataType                  dtype_{ core::dtype::kFloat32 };
-    int64_t                     bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
+    int64_t                     count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
@@ -106,6 +91,9 @@ std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &       
                                                      const std::vector<SpineTensorInfo> & inputs,
                                                      const SpineTensorInfo &              output,
                                                      const NativeKernelOptions &          options) {
-    return std::make_unique<SpineUnaryDispatch>(item, inputs, output, options);
+    if (inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype) {
+        SPINE_THROW_INVALID_ARGUMENT("Default unary requires an input with matching dtype");
+    }
+    return std::make_unique<SpineUnaryDispatch>(item, output.dtype, options);
 }
 }  // namespace spacemit::operator_impl

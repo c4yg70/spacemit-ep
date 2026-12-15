@@ -32,27 +32,22 @@ class SpineConcatDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        const auto & shape = output.shape;
-        SPINE_EXPECT(output.dtype == dtype_ && axis_ < static_cast<int64_t>(shape.size()),
-                     "Concat output metadata changed");
+        auto       shape  = output.shape;
+        const auto extent = shape.at(axis_);
         TensorBytes(output);
         outer_             = detail::Product(core::SpineDims(shape.begin(), shape.begin() + axis_));
         const auto inner   = detail::Product(core::SpineDims(shape.begin() + axis_ + 1, shape.end()));
         int64_t    section = 0;
         for (size_t i = 0; i < widths_.size(); ++i) {
             const auto & input = inputs[i];
-            SPINE_EXPECT(input.dtype == dtype_ && input.shape.size() == shape.size(),
-                         "Concat input type/rank mismatch");
             TensorBytes(input);
-            for (size_t d = 0; d < shape.size(); ++d) {
-                SPINE_EXPECT(d == static_cast<size_t>(axis_) || input.shape[d] == shape[d],
-                             "Concat nonaxis dimensions differ");
-            }
+            shape[axis_] = input.shape.at(axis_);
+            SPINE_EXPECT(input.shape == shape, "Concat nonaxis dimensions differ");
             offsets_[i] = detail::Multiply(detail::Multiply(section, inner), bytes_);
             widths_[i]  = detail::Multiply(input.shape[axis_], inner);
             section     = detail::Add(section, input.shape[axis_]);
         }
-        SPINE_EXPECT(section == shape[axis_], "Concat output axis does not match its inputs");
+        SPINE_EXPECT(section == extent, "Concat output axis does not match its inputs");
         workers_       = options.workers;
         output_layout_ = detail::Layout(output);
         input_layouts_.clear();
@@ -91,14 +86,15 @@ class SpineConcatDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                                      output_layout_;
-    std::vector<TensorLayout>                         input_layouts_, destination_layouts_;
-    std::vector<detail::PhysicalRowSchedule>          rows_;
-    core::SpineDims                                   physical_offsets_;
-    DLDataType                                        dtype_;
-    int64_t                                           bytes_, axis_, outer_{ 0 }, workers_{ 1 };
-    mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
-    core::SpineDims                                   widths_, offsets_;
+    TensorLayout                                            output_layout_;
+    std::vector<TensorLayout>                               input_layouts_, destination_layouts_;
+    std::vector<detail::PhysicalRowSchedule>                rows_;
+    core::SpineDims                                         physical_offsets_;
+    const DLDataType                                        dtype_;
+    const int64_t                                           bytes_, axis_;
+    int64_t                                                 outer_{ 0 }, workers_{ 1 };
+    const mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
+    core::SpineDims                                         widths_, offsets_;
 };
 }  // namespace
 
@@ -106,6 +102,9 @@ std::unique_ptr<ComputeDispatch> CreateConcatDispatch(const OperatorItem &      
                                                       const std::vector<SpineTensorInfo> & inputs,
                                                       const SpineTensorInfo &              output,
                                                       const NativeKernelOptions &          options) {
+    for (const auto & input : inputs) {
+        SPINE_EXPECT(input.dtype == output.dtype, "Concat dtype mismatch");
+    }
     return std::make_unique<SpineConcatDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

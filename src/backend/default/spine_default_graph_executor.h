@@ -24,18 +24,19 @@ class SpineDefaultGraphExecutor final : public framework::SpineGraphExecutor {
     size_t               TemporaryBytes() const;
     std::vector<size_t>  TemporaryBlockBytes() const;
     size_t               WorkspaceBytes() const;
+    // Count historical plan restorations, excluding consecutive uses of the active plan.
+    size_t               ShapeCacheHits() const;
 
   private:
     NativeKernelOptions KernelOptions() const;
     void                CompileProgram();
     void                ReCompile(const std::vector<core::SpineDims> & snapshot);
-    void                KernelDispatch();
-    void                KernelReDispatch();
+    void                RefreshOutputs();
+    void                BindForwardPlan();
     void                ResetCompiledState();
     void                BindRuntimeBuffers(uint32_t workers);
     struct Impl;
     std::unique_ptr<Impl>       impl_;
     SpineDefaultExecutorOptions compile_options_;
-    std::vector<int64_t>        input_signature_;
 };
 }  // namespace spacemit::operator_impl

@@ -16,6 +16,7 @@ template <bool is_quantized> struct SpineSoftmaxDispatch : SpineComputeDispatch 
 
     int64_t precision_mode_{ 1 };
     bool    use_fused_quantized_kernel_{ false };
+    bool    rowwise_{ false };
     int64_t input_byte_size{ 0 };
     int64_t output_byte_size{ 0 };
     int64_t temp_byte_size{ 0 };
