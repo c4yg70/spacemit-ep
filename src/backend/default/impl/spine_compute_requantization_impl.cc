@@ -16,17 +16,14 @@ namespace artifacts = cinn::backends;
 
 class SpineRequantizationDispatch final : public ComputeDispatch {
   public:
-    SpineRequantizationDispatch(const OperatorItem &                 item,
-                                const std::vector<SpineTensorInfo> & inputs,
-                                const SpineTensorInfo &              output,
-                                const NativeKernelOptions &          options) :
-        arch_(options.arch),
-        dtype_(output.dtype),
-        encoding_specs_(inputs) {
-        Validate(item, inputs, output, options);
+    SpineRequantizationDispatch(const OperatorItem &        item,
+                                const SpineTensorInfo &     output,
+                                const NativeKernelOptions & options) :
+        function_(SelectKernel(output.dtype, options.arch)),
+        copy_(detail::SelectTensorCopy(output.dtype, options.arch)) {
         input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
         output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
-        if (dtype_ == core::dtype::kInt8) {
+        if (output.dtype == core::dtype::kInt8) {
             input_zero_  = *static_cast<const int8_t *>(item.GetInput(2).data);
             output_zero_ = *static_cast<const int8_t *>(item.GetInput(4).data);
         } else {
@@ -37,27 +34,6 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
         SPINE_EXPECT(std::isfinite(input_scale_) && input_scale_ > 0 && std::isfinite(output_scale_) &&
                          output_scale_ > 0 && std::isfinite(ratio) && ratio > 0 && std::isfinite(input_zero_ * ratio),
                      "Default requantization encoding is outside finite SPE arithmetic");
-        const auto type =
-            dtype_ == core::dtype::kInt8 ? artifacts::SpeKernelDType::kInt8 : artifacts::SpeKernelDType::kUInt8;
-        const auto ns = artifacts::SelectSpeRequantize2DNs(arch_, static_cast<int>(type), static_cast<int>(type));
-        if (dtype_ == core::dtype::kInt8) {
-            function_ = ext::scalar::spe_requantize_2d<int8_t, int8_t>;
-        } else {
-            function_ = ext::scalar::spe_requantize_2d<uint8_t, uint8_t>;
-        }
-#ifdef __riscv_v
-        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            if (dtype_ == core::dtype::kInt8) {
-                function_ = ext::rvv::spe_requantize_2d<int8_t, int8_t>;
-            } else {
-                function_ = ext::rvv::spe_requantize_2d<uint8_t, uint8_t>;
-            }
-        }
-#else
-        SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Default requantization RVV artifact unavailable");
-#endif
-        ReDispatch(item, inputs, output, options);
-        copy_ = detail::SelectTensorCopy(dtype_, arch_);
     }
 
     std::string_view Name() const override { return "requantization"; }
@@ -68,7 +44,11 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
-        Validate(item, inputs, output, options);
+        detail::ValidateOptions(options);
+        SPINE_EXPECT(inputs.size() == 5 && item.HasInput(0) && inputs[0].shape == output.shape,
+                     "Default requantization requires matching shapes");
+        TensorBytes(inputs[0]);
+        TensorBytes(output);
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
@@ -129,40 +109,35 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
     }
 
   private:
-    void Validate(const OperatorItem &                 item,
-                  const std::vector<SpineTensorInfo> & inputs,
-                  const SpineTensorInfo &              output,
-                  const NativeKernelOptions &          options) const {
-        detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 5 && item.HasInput(0) && inputs[0].dtype == output.dtype &&
-                         inputs[0].shape == output.shape && output.dtype == dtype_ &&
-                         (dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8) && options.arch == arch_,
-                     "Default requantization requires matching I8/U8 tensors and fixed kernel architecture");
-        TensorBytes(inputs[0]);
-        TensorBytes(output);
-        for (size_t i = 1; i < 5; ++i) {
-            SPINE_EXPECT(item.HasInput(i) && item.IsConstantInput(i) && item.GetInput(i).data &&
-                             inputs[i].dtype == (i % 2 ? core::dtype::kFloat32 : dtype_) &&
-                             detail::Product(inputs[i].shape) == 1 && inputs[i].shape == encoding_specs_.at(i).shape &&
-                             inputs[i].dtype == encoding_specs_.at(i).dtype,
-                         "Default requantization requires immutable scalar encodings");
-        }
-    }
-
     using Function =
         void (*)(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, float, int32_t, float, int32_t);
-    TensorLayout                                      input_layout_, output_layout_;
-    detail::PhysicalRowSchedule                       rows_;
-    detail::PointwiseQdqScratch                       scratch_;
-    mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
-    bool                                              staging_{ false };
-    Function                                          function_{ nullptr };
-    uint64_t                                          arch_;
-    DLDataType                                        dtype_;
-    std::vector<SpineTensorInfo>                      encoding_specs_;
-    float                                             input_scale_{ 1 }, output_scale_{ 1 };
-    int32_t                                           input_zero_{ 0 }, output_zero_{ 0 };
-    int64_t                                           count_{ 0 }, workers_{ 1 };
+
+    static Function SelectKernel(DLDataType dtype, uint64_t arch) {
+        const bool signed_type = dtype == core::dtype::kInt8;
+        const auto type        = signed_type ? artifacts::SpeKernelDType::kInt8 : artifacts::SpeKernelDType::kUInt8;
+        const auto ns = artifacts::SelectSpeRequantize2DNs(arch, static_cast<int>(type), static_cast<int>(type));
+#ifdef __riscv_v
+        if (ns.arch == artifacts::SpeKernelArch::kRvv) {
+            return signed_type ? ext::rvv::spe_requantize_2d<int8_t, int8_t> :
+                                 ext::rvv::spe_requantize_2d<uint8_t, uint8_t>;
+        }
+#else
+        SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Default requantization RVV artifact unavailable");
+#endif
+        return signed_type ? ext::scalar::spe_requantize_2d<int8_t, int8_t> :
+                             ext::scalar::spe_requantize_2d<uint8_t, uint8_t>;
+    }
+
+    const Function                                          function_;
+    const mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
+    float                                                   input_scale_, output_scale_;
+    int32_t                                                 input_zero_, output_zero_;
+
+    TensorLayout                input_layout_, output_layout_;
+    detail::PhysicalRowSchedule rows_;
+    detail::PointwiseQdqScratch scratch_;
+    bool                        staging_{ false };
+    int64_t                     count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
@@ -170,6 +145,15 @@ std::unique_ptr<ComputeDispatch> CreateRequantizationDispatch(const OperatorItem
                                                               const std::vector<SpineTensorInfo> & inputs,
                                                               const SpineTensorInfo &              output,
                                                               const NativeKernelOptions &          options) {
-    return std::make_unique<SpineRequantizationDispatch>(item, inputs, output, options);
+    SPINE_EXPECT(inputs.size() == 5 && item.HasInput(0) && inputs[0].dtype == output.dtype &&
+                     (output.dtype == core::dtype::kInt8 || output.dtype == core::dtype::kUInt8),
+                 "Default requantization requires five inputs and I8/U8 output");
+    for (size_t i = 1; i < inputs.size(); ++i) {
+        SPINE_EXPECT(item.IsConstantInput(i) && item.GetInput(i).data &&
+                         inputs[i].dtype == (i % 2 ? core::dtype::kFloat32 : output.dtype) &&
+                         detail::Product(inputs[i].shape) == 1,
+                     "Default requantization requires immutable scalar encodings");
+    }
+    return std::make_unique<SpineRequantizationDispatch>(item, output, options);
 }
 }  // namespace spacemit::operator_impl

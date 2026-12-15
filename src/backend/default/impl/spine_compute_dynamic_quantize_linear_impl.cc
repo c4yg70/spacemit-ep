@@ -17,14 +17,13 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                             const NativeKernelOptions &          options) :
         input_dtype_(inputs.at(0).dtype),
         dtype_(outputs.at(0).dtype),
-        arch_(options.arch),
-        min_scale_(item.GetFloatAttribute("min_scale", 0.f)) {
-        SPINE_EXPECT(dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8,
-                     "DynamicQuantizeLinear requires U8 or I8 output");
-        minmax_   = sk::get_spe_reduce_function(arch_, detail::FloatingType(input_dtype_),
-                                                detail::FloatingType(input_dtype_), sk::spe_reduce_op::ReduceMinMax);
-        quantize_ = detail::SelectQuantize2D(arch_, input_dtype_, dtype_, core::dtype::kFloat32);
-        copy_     = sk::get_spe_memcpy_function(arch_);
+        min_scale_(item.GetFloatAttribute("min_scale", 0.f)),
+        minmax_(sk::get_spe_reduce_function(options.arch,
+                                            detail::FloatingType(input_dtype_),
+                                            detail::FloatingType(input_dtype_),
+                                            sk::spe_reduce_op::ReduceMinMax)),
+        quantize_(detail::SelectQuantize2D(options.arch, input_dtype_, dtype_, core::dtype::kFloat32)),
+        copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(minmax_ && quantize_ && copy_, "DynamicQuantizeLinear kernels unavailable");
     }
 
@@ -37,11 +36,9 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 && inputs[0].dtype == input_dtype_ &&
-                         outputs[0].dtype == dtype_ && outputs[1].dtype == core::dtype::kFloat32 &&
-                         outputs[2].dtype == dtype_ && outputs[0].shape == inputs[0].shape &&
-                         outputs[1].shape.empty() && outputs[2].shape.empty() && options.arch == arch_,
-                     "DynamicQuantizeLinear output contract mismatch");
+        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 &&
+                         outputs[0].shape == inputs[0].shape && outputs[1].shape.empty() && outputs[2].shape.empty(),
+                     "DynamicQuantizeLinear output geometry mismatch");
         input_ = detail::Layout(inputs[0]);
         SPINE_EXPECT(input_.count > 0, "DynamicQuantizeLinear requires nonempty input");
         for (size_t i = 0; i < output_.size(); ++i) {
@@ -167,16 +164,16 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
         bool  valid;
     };
 
-    DLDataType                  input_dtype_, dtype_;
-    uint64_t                    arch_;
-    float                       min_scale_;
+    const DLDataType                  input_dtype_, dtype_;
+    const float                       min_scale_;
+    const sk::spe_reduce_function_def minmax_;
+    const detail::Quantize2DFunction  quantize_;
+    const sk::spe_memcpy_function_def copy_;
+    const int64_t                     slot_bytes_{ detail::Align(sizeof(Summary)) };
+
     TensorLayout                input_;
     std::array<TensorLayout, 3> output_;
     int64_t                     workers_{ 1 };
-    const int64_t               slot_bytes_{ detail::Align(sizeof(Summary)) };
-    sk::spe_reduce_function_def minmax_;
-    sk::spe_memcpy_function_def copy_;
-    detail::Quantize2DFunction  quantize_{ nullptr };
 };
 }  // namespace
 
@@ -184,6 +181,10 @@ std::unique_ptr<ComputeDispatch> CreateDynamicQuantizeDispatch(const OperatorIte
                                                                const std::vector<SpineTensorInfo> & inputs,
                                                                const std::vector<SpineTensorInfo> & outputs,
                                                                const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 &&
+                     (outputs[0].dtype == core::dtype::kInt8 || outputs[0].dtype == core::dtype::kUInt8) &&
+                     outputs[1].dtype == core::dtype::kFloat32 && outputs[2].dtype == outputs[0].dtype,
+                 "DynamicQuantizeLinear requires U8/I8 data, F32 scale and matching zero point");
     return std::make_unique<DynamicQuantizeDispatch>(item, inputs, outputs, options);
 }
 }  // namespace spacemit::operator_impl

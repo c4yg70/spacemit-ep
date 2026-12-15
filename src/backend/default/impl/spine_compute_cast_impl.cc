@@ -11,22 +11,13 @@ namespace spacemit::operator_impl {
 namespace {
 class SpineCastDispatch final : public ComputeDispatch {
   public:
-    SpineCastDispatch(const OperatorItem &                 item,
-                      const std::vector<SpineTensorInfo> & inputs,
-                      const SpineTensorInfo &              output,
-                      const NativeKernelOptions &          options) :
-        arch_(options.arch) {
-        ValidateDataSlots(item, 1);
-        if (inputs.size() != 1) {
-            SPINE_THROW_INVALID_ARGUMENT("Default Cast requires one input");
-        }
-        input_dtype_  = inputs[0].dtype;
-        output_dtype_ = output.dtype;
-        function_     = detail::SelectCast2D(arch_, input_dtype_, output_dtype_);
+    SpineCastDispatch(DLDataType input, DLDataType output, uint64_t arch) :
+        function_(detail::SelectCast2D(arch, input, output)),
+        input_bytes_(core::DTypeBytes(input)),
+        output_bytes_(core::DTypeBytes(output)) {
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("Default Cast SPE conversion kernel unavailable");
         }
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "cast"; }
@@ -40,13 +31,8 @@ class SpineCastDispatch final : public ComputeDispatch {
         if (inputs.size() != 1 || inputs[0].shape != output.shape) {
             SPINE_THROW_INVALID_ARGUMENT("Default Cast requires matching input/output shapes");
         }
-        if (inputs[0].dtype != input_dtype_ || output.dtype != output_dtype_ || options.arch != arch_) {
-            SPINE_THROW_INVALID_ARGUMENT("Default Cast redispatch changes kernel identity");
-        }
         TensorBytes(inputs[0]);
         TensorBytes(output);
-        input_bytes_   = core::DTypeBytes(input_dtype_);
-        output_bytes_  = core::DTypeBytes(output_dtype_);
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         count_         = detail::Product(output.shape);
@@ -86,11 +72,11 @@ class SpineCastDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout           input_layout_, output_layout_;
-    detail::Cast2DFunction function_{ nullptr };
-    DLDataType             input_dtype_{ core::dtype::kFloat32 }, output_dtype_{ core::dtype::kFloat16 };
-    uint64_t               arch_{ 0 };
-    int64_t                input_bytes_{ 0 }, output_bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
+    const detail::Cast2DFunction function_;
+    const int64_t                input_bytes_, output_bytes_;
+
+    TensorLayout input_layout_, output_layout_;
+    int64_t      count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
@@ -98,6 +84,10 @@ std::unique_ptr<ComputeDispatch> CreateCastDispatch(const OperatorItem &        
                                                     const std::vector<SpineTensorInfo> & inputs,
                                                     const SpineTensorInfo &              output,
                                                     const NativeKernelOptions &          options) {
-    return std::make_unique<SpineCastDispatch>(item, inputs, output, options);
+    ValidateDataSlots(item, 1);
+    if (inputs.size() != 1) {
+        SPINE_THROW_INVALID_ARGUMENT("Default Cast requires one input");
+    }
+    return std::make_unique<SpineCastDispatch>(inputs[0].dtype, output.dtype, options.arch);
 }
 }  // namespace spacemit::operator_impl

@@ -17,15 +17,13 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
                                           const std::vector<SpineTensorInfo> & inputs,
                                           const SpineTensorInfo &              output,
                                           const NativeKernelOptions &          options) {
-        detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 9, "Conv2D Direct requires nine operand slots");
         detail::DirectSelection selected;
         auto &                  c = selected.config;
-        c                         = detail::AlgorithmConfigForShape(item, inputs.at(0));
+        c                         = detail::AlgorithmConvConfig(item);
         if (inputs.size() < 6 || inputs[0].shape.size() != 4 || output.shape.size() != 4 || c.kernel.size() != 2 ||
-            inputs[0].dtype != inputs[1].dtype || inputs[0].shape.back() <= 0 || output.shape.back() <= 0 ||
-            inputs[0].shape.back() % c.groups || output.shape.back() % c.groups ||
-            c.dilations != core::SpineDims{ 1, 1 } || c.perm_inner || c.paddings[1] > c.mb) {
+            inputs[0].shape.back() <= 0 || output.shape.back() <= 0 || inputs[0].shape.back() % c.groups ||
+            output.shape.back() % c.groups || c.dilations != core::SpineDims{ 1, 1 } || c.perm_inner) {
             SPINE_THROW_INVALID_ARGUMENT("unsupported native Stage2 DirectConv geometry/layout");
         }
         const auto            n = output.shape.back() / c.groups, k = inputs[0].shape.back() / c.groups;
@@ -54,8 +52,7 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
             quantized ? ((output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) ||
                          (narrow && output.dtype == core::dtype::kFloat32 &&
                           flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) :
-                        inputs[0].dtype == core::dtype::kFloat16 && output.dtype == core::dtype::kFloat16 &&
-                            flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+                        inputs[0].dtype == core::dtype::kFloat16 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         const bool geometry_supported =
             narrow ? quantized && k3 && (s1 || s2) :
                      wide && ((k3 && (s1 || s2)) ||
@@ -67,15 +64,12 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         SPINE_EXPECT(output_supported && geometry_supported && block == expected_block,
                      "Stage2 Conv2D Direct tuple is outside the legacy kernel contract");
         selected.compact_rows = (narrow && quantized && k3 && s2) || (wide && !quantized && k3 && (s1 || s2));
-        if (inputs[0].dtype == core::dtype::kInt8) {
+        if (quantized) {
             SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv2D Direct requires prepared scale and correction");
             selected.kernel = sk::get_spe_direct_conv2d_quantize_channel_function(
                 options.arch, type, type, detail::PointwiseType(output.dtype), block, 1, kernel, strides, { 1, 1 },
                 flags);
         } else {
-            if (inputs[0].dtype != output.dtype) {
-                SPINE_THROW_INVALID_ARGUMENT("floating direct output dtype mismatch");
-            }
             selected.kernel = sk::get_spe_direct_conv2d_function(options.arch, type, type, type, block, 1, kernel,
                                                                  strides, { 1, 1 }, flags);
         }
@@ -89,40 +83,30 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
                               const std::vector<SpineTensorInfo> & inputs,
                               const SpineTensorInfo &              output,
                               const NativeKernelOptions &          options) :
-        SpineConvDirectCommonDispatch(item, inputs, output, options, Select(item, inputs, output, options)),
-        padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")) {
-        ReDispatch(item, inputs, output, options);
-    }
+        SpineConvDirectCommonDispatch(item, inputs, output, Select(item, inputs, output, options)),
+        padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")) {}
 
-    std::string_view Name() const override {
-        return specs_[0].dtype == core::dtype::kInt8 ? "conv2d_direct_int8" : "conv2d_direct";
-    }
+    std::string_view Name() const override { return quantized_ ? "conv2d_direct_int8" : "conv2d_direct"; }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
+        // IME2 slide advances by (mb - left padding) rows after its first panel.
         const auto next_config = detail::AlgorithmConfigForShape(item, inputs.at(0));
         if (padding_algorithm_ != item.GetStringAttribute("padding_algorithm", "EXPLICIT") ||
             !detail::SameAlgorithmConfig(selection_.config, next_config, detail::AlgorithmRuntimePadding(item)) ||
             next_config.paddings[1] > next_config.mb || item.GetIntAttribute("epilogue") != epilogue_.flags ||
-            inputs.size() != specs_.size() || inputs[0].dtype != specs_[0].dtype || output.dtype != output_.dtype ||
-            options.arch != options_.arch || options.vector_bits != options_.vector_bits ||
-            inputs[0].shape.size() != 4 || output.shape.size() != 4 || inputs[0].shape.back() != ic_ ||
-            output.shape.back() != oc_ || inputs[0].shape[0] != output.shape[0]) {
+            inputs.size() != 9 || inputs[0].shape.size() != 4 || output.shape.size() != 4 ||
+            inputs[0].shape.back() != ic_ || output.shape.back() != oc_ || inputs[0].shape[0] != output.shape[0]) {
             SPINE_THROW_INVALID_ARGUMENT("Stage2 DirectConv redispatch changes immutable selection");
         }
-        for (size_t i = 1; i < inputs.size(); ++i) {
-            if (inputs[i].shape != specs_[i].shape || inputs[i].dtype != specs_[i].dtype) {
-                SPINE_THROW_INVALID_ARGUMENT("Stage2 DirectConv changes prepared operand");
-            }
-        }
+        epilogue_.CheckPreparedOperands(inputs, output);
         TensorBytes(inputs[0]);
         TensorBytes(output);
         epilogue_.CheckRuntimeDequantLayouts(item, inputs);
-        selection_.config = next_config;
-        const auto & c    = selection_.config;
+        const auto & c = next_config;
         for (size_t d = 0; d < 2; ++d) {
             const auto padded   = detail::Add(detail::Add(inputs[0].shape[d + 1], c.paddings[d]), c.paddings[d + 2]);
             const auto expected = padded < c.kernel[d] ? 0 : (padded - c.kernel[d]) / c.strides[d] + 1;
@@ -132,16 +116,13 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         }
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
-        specs_[0]      = inputs[0];
-        output_        = output;
-        options_       = options;
         ih_            = inputs[0].shape[1];
         iw_            = inputs[0].shape[2];
         oh_            = output.shape[1];
         ow_            = output.shape[2];
         ph_            = c.paddings[0];
         pw_            = c.paddings[1];
-        MakeSchedule();
+        MakeSchedule(options);
     }
 
   protected:
@@ -162,6 +143,7 @@ std::unique_ptr<ComputeDispatch> CreateConv2dDirectDispatch(const OperatorItem &
                                                             const std::vector<SpineTensorInfo> & inputs,
                                                             const SpineTensorInfo &              output,
                                                             const NativeKernelOptions &          options) {
+    detail::ValidatePackedDenseTypes(item, inputs, output);
     return std::make_unique<SpineConv2dDirectDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

@@ -11,7 +11,8 @@ QDQ support uses signed i8 boundaries and f32 quantization parameters:
   rounds and adds the output zero point.
 - `spe_reduce.cc` implements Sum, Avg, Min and Max with matching input and
   output types across all eleven numeric dtypes. Both layouts accept `c,n`
-  and reduce N. Integer sums wrap at the output width. Integer averages
+  and reduce N. A single contiguous NC column uses the CN row traversal.
+  Integer sums wrap at the output width. Integer averages
   use a signed 128-bit accumulator and truncate toward zero.
 - `spe_reduce_quantize.cc` accumulates signed I8 in I64 before one conversion.
   Avg alone divides by n and also supports real F16/F32 output. See the
@@ -50,11 +51,16 @@ zero and `1` for nonzero. Input and output keep independent byte pitches.
 ## Stable Softmax and LogSoftmax
 
 `spe_log_softmax.cc` provides the FP32 and FP16 scalar instances of Softmax
-and LogSoftmax in NC and CN layouts. Each uses byte offsets, independent row
-pitches and an optional workspace sized by `SoftmaxWorkspaceElements(nc,n,c)`.
-NC reserves `c+8` floats and CN reserves `n*(c+1)` floats. The final eight NC
-slots and first `n` CN slots remain unused by scalar. Workspace is float-aligned
-and disjoint from input and output.
+and LogSoftmax. Both use byte offsets and two byte strides per operand.
+The inner dimension is contiguous and the row pitches are independent.
+Both take `(c,n)`, with `c` independent distributions of length `n`. NC
+reduces each column of `[n,c]` and CN reduces each row of `[c,n]`.
+An optional workspace holds `SoftmaxWorkspaceElements(nc,c,n)` floats.
+NC reserves `c*(n+1)` floats and CN reserves `n+8` floats. The first `c` NC
+slots and final eight CN slots remain unused by scalar. Workspace is
+float-aligned and disjoint from input and output. When `c == 1` and both
+row pitches equal `sizeof(T)`, NC computes one CN row while keeping its
+first workspace slot reserved.
 
 Softmax stages shifted exponentials and LogSoftmax stages centered logits.
 Maximum, sum and logarithm use double arithmetic. Scratch stores values in

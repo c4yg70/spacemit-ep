@@ -8,8 +8,7 @@ namespace spacemit::operator_impl::detail {
 inline std::array<int64_t, 5> PackedCorrectionShape(const SpineTensorInfo & weight, const std::string & format) {
     const auto & dims = weight.shape;
     const size_t rank = format == "nc_kc_kh_kw_nb_kb" ? 6 : format == "nc_kc_kw_nb_kb" ? 5 : 4;
-    SPINE_EXPECT(weight.dtype == core::dtype::kInt8 && dims.size() >= rank &&
-                     (format == "nc_kc_nb_kb" || dims.size() <= rank + 1),
+    SPINE_EXPECT(dims.size() >= rank && (format == "nc_kc_nb_kb" || dims.size() <= rank + 1),
                  "Default invalid packed correction weight");
     for (auto extent : dims) {
         SPINE_EXPECT(extent > 0, "Default correction weight requires positive extents");
@@ -35,8 +34,7 @@ inline std::array<int64_t, 5> PackedCorrectionShape(const SpineTensorInfo & weig
     return { nc, dims[1 + extra], Multiply(dims[2 + extra], dims[3 + extra]), dims[4 + extra], dims[5 + extra] };
 }
 
-inline void RequirePreparationType(const SpineTensorInfo & tensor, DLDataType dtype, int64_t count) {
-    SPINE_EXPECT(tensor.dtype == dtype && Product(tensor.shape) == count,
-                 "Default preparation parameter shape/dtype mismatch");
+inline void RequirePreparationScalar(const SpineTensorInfo & tensor) {
+    SPINE_EXPECT(Product(tensor.shape) == 1, "Default preparation parameter must be scalar");
 }
 }  // namespace spacemit::operator_impl::detail

@@ -60,11 +60,79 @@ TEST(RuntimeMemoryPlan, HonorsArenaBoundaryAndDedicatedOversizedStorage) {
     EXPECT_TRUE(plan.BlockBytes().empty());
 }
 
+TEST(RuntimeMemoryPlan, ReplaysOffsetsOnCurrentStorageAndDescriptors) {
+    constexpr size_t large = 8 * 1024 * 1024 + 64;
+    DLTensor         first{}, second{}, tail{}, empty{};
+    empty.data = &empty;
+    // Allocation order differs from lifetime order. Build must not bind
+    // descriptors, including the empty owner.
+    const std::vector<RuntimeMemoryPlan::Allocation> original{
+        { &second, 4,     1, 3 },
+        { &first,  12,    0, 3 },
+        { &tail,   large, 2, 3 },
+        { &empty,  0,     0, 3 }
+    };
+    const auto placement = RuntimeMemoryPlan::Build(original);
+    EXPECT_EQ(empty.data, &empty);
+    EXPECT_EQ(first.data, nullptr);
+
+    RuntimeMemoryPlan plan;
+    plan.Apply(original, placement);
+    EXPECT_EQ(empty.data, nullptr);
+    // A different shape grows block zero and releases the dedicated tail.
+    plan.Plan({
+        { &empty, 192, 0, 1 }
+    });
+    ASSERT_EQ(plan.BlockBytes(), (std::vector<size_t>{ 192 }));
+    auto * retained = static_cast<uint8_t *>(empty.data);
+    ASSERT_NE(retained, nullptr);
+
+    DLTensor a{}, b{}, c{};
+    auto     rebound = original;
+    rebound[0].view  = &b;
+    rebound[1].view  = &a;
+    rebound[2].view  = &c;
+    plan.Apply(rebound, placement);
+    EXPECT_EQ(a.data, retained);
+    EXPECT_EQ(b.data, retained + 64);
+    EXPECT_NE(c.data, nullptr);
+    EXPECT_TRUE(plan.Overlaps(c.data, large));
+    EXPECT_EQ(empty.data, nullptr);
+    EXPECT_EQ(plan.BlockBytes(), (std::vector<size_t>{ 128, large }));
+    EXPECT_EQ(plan.Bytes(), 128 + large);
+}
+
+TEST(RuntimeMemoryPlan, RejectsChangedSpansOrLifetimeBeforeRebinding) {
+    DLTensor                                   a{}, b{};
+    std::vector<RuntimeMemoryPlan::Allocation> allocations{
+        { &a, 8, 0, 1 },
+        { &b, 8, 1, 2 }
+    };
+    const auto        placement = RuntimeMemoryPlan::Build(allocations);
+    RuntimeMemoryPlan plan;
+    // Reusing this placement after extending A would alias live values.
+    a.data             = &a;
+    allocations[0].end = 2;
+    EXPECT_ANY_THROW(plan.Apply(allocations, placement));
+    allocations[0].end   = 1;
+    allocations[1].bytes = 128;
+    EXPECT_ANY_THROW(plan.Apply(allocations, placement));
+    EXPECT_EQ(a.data, &a);
+    EXPECT_EQ(plan.Bytes(), 0u);
+}
+
 TEST(RuntimeMemoryPlan, RejectsOverflowAndEmptyLifetimesBeforeAllocation) {
     DLTensor          value{};
     RuntimeMemoryPlan plan;
     EXPECT_ANY_THROW(plan.Plan({
         { &value, SIZE_MAX, 0, 1 }
+    }));
+    // Two individually valid aligned blocks overflow the total. No arena
+    // may be allocated before the complete placement has been checked.
+    constexpr size_t half = static_cast<size_t>(INT64_MAX) / 2;
+    EXPECT_ANY_THROW(RuntimeMemoryPlan::Build({
+        { &value, half, 0, 1 },
+        { &value, half, 0, 1 }
     }));
     EXPECT_ANY_THROW(plan.Plan({
         { &value, 64, 1, 1 }

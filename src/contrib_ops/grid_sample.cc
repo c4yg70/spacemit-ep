@@ -138,16 +138,16 @@ void Sample(const Context & plan,
         const int64_t row = pixel / grid.shape[2];
         const int64_t n = row / grid.shape[1], h = row % grid.shape[1], w = pixel % grid.shape[2];
         const auto *  coord = grid_data + grid.Pixel(n, h, w);
-        const float   x     = Denormalize(Load<Grid>(coord), image.shape[2], plan.align_corners);
-        const float   y     = Denormalize(Load<Grid>(coord + grid.pitches[3]), image.shape[1], plan.align_corners);
-        Tap           taps[4];
-        const int     count = FindTaps(image, plan.nearest, x, y, taps);
-        const auto *  batch = image_data + n * image.pitches[0];
-        auto *        dst   = output_data + result.Pixel(n, h, w);
+        const float   x     = Denormalize(Load<Grid>(coord), image.shape[2], plan.selection.align_corners);
+        const float  y = Denormalize(Load<Grid>(coord + grid.pitches[3]), image.shape[1], plan.selection.align_corners);
+        Tap          taps[4];
+        const int    count = FindTaps(image, plan.selection.nearest, x, y, taps);
+        const auto * batch = image_data + n * image.pitches[0];
+        auto *       dst   = output_data + result.Pixel(n, h, w);
         for (int64_t c = 0; c < image.shape[3]; ++c) {
             const auto * source = batch + c * image.pitches[3];
             auto *       target = dst + c * result.pitches[3];
-            if (plan.nearest && count) {
+            if (plan.selection.nearest && count) {
                 std::memcpy(target, source + taps[0].offset, sizeof(T));
             } else {
                 float value = 0.f;
@@ -168,33 +168,55 @@ void Sample(const Context & plan,
 }  // namespace
 
 namespace grid_sample_detail {
+Selection Select(const Attributes & attributes, DLDataType image, DLDataType grid) {
+    if ((attributes.mode != "bilinear" && attributes.mode != "nearest") || attributes.padding_mode != "zeros" ||
+        (attributes.data_format != "NCHW" && attributes.data_format != "NHWC") ||
+        (image != dtype::kFloat32 && image != dtype::kFloat16) ||
+        (grid != dtype::kFloat32 && grid != dtype::kFloat16)) {
+        return {};
+    }
+    const auto sample = image == dtype::kFloat32 ?
+                            (grid == dtype::kFloat32 ? Sample<float, float> : Sample<float, _spe_fp16_>) :
+                            (grid == dtype::kFloat32 ? Sample<_spe_fp16_, float> : Sample<_spe_fp16_, _spe_fp16_>);
+    return {
+        sample, image, grid, attributes.mode == "nearest", attributes.align_corners, attributes.data_format == "NCHW"
+    };
+}
+
+const char * BindPlan(const Selection & selection,
+                      const DLTensor &  x,
+                      const DLTensor &  coordinates,
+                      const DLTensor &  output,
+                      Context &         plan) {
+    if (!selection.sample || x.dtype != selection.image || coordinates.dtype != selection.grid ||
+        output.dtype != selection.image) {
+        return "invalid GridSample selection or operand types";
+    }
+    Context next{};
+    next.selection = selection;
+    if (!ReadLayouts({ &x, &coordinates, &output }, selection.channels_first, false, next.layouts)) {
+        return "invalid rank-four FP16/FP32 descriptors";
+    }
+    const auto & [image, grid, result] = next.layouts;
+    const std::array<int64_t, 4> expected{ image.shape[0], grid.shape[1], grid.shape[2], image.shape[3] };
+    if (grid.shape[0] != image.shape[0] || grid.shape[3] != 2 || result.shape != expected) {
+        return "inconsistent input, grid or output metadata";
+    }
+    plan = next;
+    return nullptr;
+}
+
 const char * PreparePlan(const DLTensor &   x,
                          const DLTensor &   coordinates,
                          const DLTensor &   output,
                          const Attributes & attributes,
                          Context &          plan) {
-    if ((attributes.mode != "bilinear" && attributes.mode != "nearest") || attributes.padding_mode != "zeros" ||
-        (attributes.data_format != "NCHW" && attributes.data_format != "NHWC")) {
-        return "unsupported interpolation, padding or layout";
-    }
-    plan.nearest        = attributes.mode == "nearest";
-    plan.align_corners  = attributes.align_corners;
-    plan.channels_first = attributes.data_format == "NCHW";
-    if (!ReadLayouts({ &x, &coordinates, &output }, plan.channels_first, false, plan.layouts)) {
-        return "invalid rank-four FP16/FP32 descriptors";
-    }
-    const auto & [image, grid, result] = plan.layouts;
-    const std::array<int64_t, 4> expected{ image.shape[0], grid.shape[1], grid.shape[2], image.shape[3] };
-    if (grid.shape[0] != image.shape[0] || grid.shape[3] != 2 || result.shape != expected ||
-        result.dtype != image.dtype) {
-        return "inconsistent input, grid or output metadata";
-    }
-    return nullptr;
+    return BindPlan(Select(attributes, x.dtype, coordinates.dtype), x, coordinates, output, plan);
 }
 
 bool MatchesBindings(const Context & plan, const DLTensor & x, const DLTensor & grid, const DLTensor & output) {
     std::array<Layout, 3> live;
-    return ReadLayouts({ &x, &grid, &output }, plan.channels_first, true, live) && live == plan.layouts;
+    return ReadLayouts({ &x, &grid, &output }, plan.selection.channels_first, true, live) && live == plan.layouts;
 }
 
 void Forward(const Context & plan,
@@ -209,19 +231,7 @@ void Forward(const Context & plan,
     const auto & grid        = plan.layouts[1];
     const auto [begin, end] =
         workspace_detail::PartitionWork(grid.shape[0] * grid.shape[1] * grid.shape[2], id, workers);
-    const auto run = [&](auto data_type) {
-        using T = decltype(data_type);
-        if (grid.dtype == dtype::kFloat32) {
-            Sample<T, float>(plan, image_data, grid_data, output_data, begin, end);
-        } else {
-            Sample<T, _spe_fp16_>(plan, image_data, grid_data, output_data, begin, end);
-        }
-    };
-    if (plan.layouts[0].dtype == dtype::kFloat32) {
-        run(float{});
-    } else {
-        run(_spe_fp16_{});
-    }
+    plan.selection.sample(plan, image_data, grid_data, output_data, begin, end);
 }
 }  // namespace grid_sample_detail
 

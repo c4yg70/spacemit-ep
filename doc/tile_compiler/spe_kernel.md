@@ -59,7 +59,7 @@ ABI 或 `ir::Call` 参数次序。`AcceptsSectionStorage` 默认允许，仅要�
 LayerNorm additionally validates input and output suffix collapse and unit-step
 affine before aliases or redirects; incompatible suffixes use existing dense
 materialization. This does not change any emitted argument count or order.
-Softmax and LogSoftmax share NC row batching with independent physical row
+Softmax and LogSoftmax share CN row batching with independent physical row
 pitches. Other independent axes remain explicit loops, so outer gaps do not
 become a logical reduction extent. Both use the same workspace contract below.
 各 lowering 仍须遵守实际存储契约。例如 pointwise 必须按
@@ -69,22 +69,30 @@ feature pack 使用逻辑 input_channels 限制读取。逻辑 tail 不能按目
 
 ## 统一显式调用契约
 
-Softmax and LogSoftmax share the existing NC/CN ABI:
-`input, input_offset_bytes, input_pitch_bytes, output, output_offset_bytes,
-output_pitch_bytes, n, c, workspace`. Their common lowering proves that the
-worker owns the complete reduction axis (`c`) and derives every independent
-iteration from the live output region. NC uses separate row pitches; CN uses
-separate reduction pitches and clips column blocks to the live worker width.
-Other axes remain explicit loops so partial rectangles do not flatten across
-physical gaps. All offsets come from bound storage maps; empty workers guard
-calls. `SoftmaxWorkspaceElements` defines the shared FP32 workspace capacity:
-NC `c+8`, including the RVV FP16 batch-max slots, and CN `n*(c+1)`.
-LogSoftmax uses this scratch to retain centered FP32 logits and stable logsumexp;
-its null-workspace path remains available for existing EPC bundles. New
-Softmax and LogSoftmax calls both declare `spekernel_ext`. The registry
-selects scalar or RVV for the target's FP32/FP16 storage, and EmitC uses
-the shared nine-argument declaration. The original `spekernel` Softmax
-symbols remain available for existing EPC bundles.
+Softmax and LogSoftmax use the same two-dimensional byte-strided memrefs as
+extension reductions. Their nine ordered arguments are
+`input, input_offset_bytes, input_strides_bytes, output, output_offset_bytes,
+output_strides_bytes, c, n, workspace`. Each stride array is a separate
+`MakeSpeArray({row_pitch_bytes, sizeof(T)})`. Both views retain their shape.
+Each call normalizes `c` independent distributions of `n` elements.
+
+| Normalized axis | Extension layout | Row pitch | FP32 workspace capacity |
+| --- | --- | --- | --- |
+| Non-final | NC `[n,c]` | Physical stride of the reduction axis | `c_capacity * (n+1)` |
+| Final | CN `[c,n]` | Physical stride of the preceding axis, or `n*sizeof(T)` for rank one | `n+8` including the RVV FP16 batch-max slots |
+
+The lowering proves that the worker owns the complete reduction axis and
+computes offsets from the two bound storage maps. NC clips each column block
+to the live width while keeping the original row pitches. Other axes remain
+explicit loops across physical gaps. Empty workers guard calls.
+`SoftmaxWorkspaceElements(nc,c_capacity,n)` sizes the reusable scratch.
+LogSoftmax uses it to retain centered FP32 logits and stable logsumexp.
+
+The registry selects scalar or RVV for FP32/FP16 storage. EmitC resolves
+declarations by scope as well as name. The public `spekernel` Softmax
+entries keep their original scalar pitch arguments. Regenerate JIT code and
+re-export EPC bundles containing the previous `spekernel_ext` Softmax or
+LogSoftmax calls before deploying the updated core.
 
 SPE lowering 通过 `MakeSpeCall(func_name, reads, writes, attrs)` 生成唯一的
 `ir::Call` 表示：`reads` 是完整且按 ABI 排列的运行时参数，`writes` 是依赖、

@@ -27,9 +27,12 @@ Kernel templates in the public header have primary declarations only: no concret
 instance lists, `extern template`, `template <>` declarations, or macros
 enumerating supported template arguments. Artifact registration describes the
 implementations available for dispatch.
-`SoftmaxWorkspaceElements(nc,n,c)` is the shared Softmax/LogSoftmax allocation
-contract: NC reserves `c+8` floats and CN reserves `n*(c+1)` floats; empty
-geometry returns zero and an unrepresentable element count throws.
+The extension Softmax and LogSoftmax use the same two-dimensional byte
+strides and `(c,n)` order as Reduce. NC reduces the rows of `[n,c]` and CN
+reduces the columns of `[c,n]`. `SoftmaxWorkspaceElements(nc,c,n)` returns
+`c*(n+1)` floats for NC or `n+8` for CN. Empty geometry returns zero and
+an unrepresentable count throws. Rebuild callers and EPC bundles using
+the old extension ABI. Public `spekernel` symbols keep their original ABI.
 
 ## 运行库打包
 
@@ -88,8 +91,8 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 | `spe_resize{1,2,3}d_linear_nc` / `spe_resize{1,2,3}d_nearest_nc` | `spekernel_ext` | explicit registered instances | scalar / RVV; INT8 linear scalar; Default 1D/2D/3D, TileCompiler 2D only | [Resize](resize.md) |
 | `spe_gather<element_bytes,Index>` | `spekernel_ext` | `stable` eight instances per architecture; hardware verification separate | scalar / RVV contiguous stripes with per-element fallback, signed element strides, INT32/INT64 indices, negative-index checks | [Gather](gather.md) |
 | `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable` explicit instances | scalar / RVV, opaque 1/2/4/8-byte elements and independent broadcasts | [Where](where.md) |
-| `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | stable explicit FP32/FP16 instances; workspace changes not execution-verified | scalar/RVV, independent byte row pitches, shared Softmax workspace contract with null compatibility; unaligned RVV calls fall back to scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
-| `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16, scalar/RVV, independent byte pitches and shared workspace. Default and TileCompiler use `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
+| `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | `stable` explicit FP32/FP16 instances | scalar/RVV, 2D byte strides, shared Softmax workspace, scalar fallback for unaligned tensor geometry | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
+| `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16, scalar/RVV, 2D byte strides and shared workspace. Default and TileCompiler use `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
 | `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` and fused `_2d_quantize` | `spekernel_ext` | `stable` explicit instance sets; hardware verification is separate | scalar/RVV, independent byte row pitches and binary two-axis broadcast | [pointwise_2d](pointwise_2d.md) |
 | `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_unary) |
 | `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_binary) |

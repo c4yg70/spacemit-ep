@@ -134,19 +134,6 @@ Kernels SelectKernels(DLDataType dtype, uint64_t arch) {
                     sk::get_spe_memcpy_function(arch) };
 }
 
-// Registry function objects live for the process; allocator-owned site state
-// contains only a pointer, so releasing it never requires a C++ destructor.
-const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch) {
-    static std::mutex                                       mutex;
-    static std::map<std::pair<uint32_t, uint64_t>, Kernels> cache;
-    const auto                  key = std::make_pair(::spacemit::core::DTypeKey(dtype), arch);
-    std::lock_guard<std::mutex> lock(mutex);
-    if (auto found = cache.find(key); found != cache.end()) {
-        return found->second;
-    }
-    return cache.emplace(key, SelectKernels(dtype, arch)).first->second;
-}
-
 struct WorkspacePlan {
     int64_t rows{};
     size_t  plane_bytes{}, bytes{};
@@ -372,6 +359,23 @@ const char * Configure(const DLTensor *   inputs,
 }  // namespace
 
 namespace rotary_embedding_detail {
+// Registry function objects live for the process; allocator-owned site state
+// contains only a pointer, so releasing it never requires a C++ destructor.
+static const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch) {
+    static std::mutex                                       mutex;
+    static std::map<std::pair<uint32_t, uint64_t>, Kernels> cache;
+    const auto                  key = std::make_pair(::spacemit::core::DTypeKey(dtype), arch);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (auto found = cache.find(key); found != cache.end()) {
+        return found->second;
+    }
+    return cache.emplace(key, SelectKernels(dtype, arch)).first->second;
+}
+
+Selection Select(const Attributes & attributes, DLDataType dtype, uint64_t arch) {
+    return { attributes, dtype, &ResolveKernels(dtype, arch) };
+}
+
 const char * PreparePlan(const DLTensor *                      inputs,
                          int64_t                               input_size,
                          const DLTensor *                      outputs,
@@ -381,14 +385,29 @@ const char * PreparePlan(const DLTensor *                      inputs,
                          uint32_t                              workers,
                          size_t                                preferred_budget,
                          workspace_detail::Prepared<Context> * result) {
-    if (!result) {
-        return "invalid prepared result";
+    if (!inputs || input_size <= 0) {
+        return "invalid rotary input";
+    }
+    return BindPlan(Select(attributes, inputs[0].dtype, arch), inputs, input_size, outputs, output_size, workers,
+                    preferred_budget, result);
+}
+
+const char * BindPlan(const Selection &                     selection,
+                      const DLTensor *                      inputs,
+                      int64_t                               input_size,
+                      const DLTensor *                      outputs,
+                      int64_t                               output_size,
+                      uint32_t                              workers,
+                      size_t                                preferred_budget,
+                      workspace_detail::Prepared<Context> * result) {
+    if (!result || !inputs || input_size <= 0 || !selection.kernels || inputs[0].dtype != selection.dtype) {
+        return "invalid selection or prepared result";
     }
     Context context{};
-    if (const char * error = Configure(inputs, input_size, outputs, output_size, attributes, &context)) {
+    if (const char * error = Configure(inputs, input_size, outputs, output_size, selection.attributes, &context)) {
         return error;
     }
-    context.kernels     = &ResolveKernels(context.dtype, arch);
+    context.kernels     = selection.kernels;
     const int64_t total = context.geometry.batch * context.geometry.heads * context.geometry.sequence;
     const int64_t row_limit =
         workers ? std::min(context.geometry.sequence, total / workers + (total % workers != 0)) : 0;

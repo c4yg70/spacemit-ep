@@ -45,23 +45,21 @@ class SpineGatherDispatch final : public ComputeDispatch {
                         const std::vector<SpineTensorInfo> & inputs,
                         const SpineTensorInfo &              output,
                         const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
         index_dtype_(inputs.at(1).dtype),
-        arch_(options.arch),
         axis_(item.GetIntAttribute("axis", 0)),
         scalar_(item.GetBoolAttribute("index_is_scalar")),
-        bytes_(core::DTypeBytes(dtype_)),
-        index_bytes_(core::DTypeBytes(index_dtype_)) {
+        bytes_(core::DTypeBytes(output.dtype)),
+        index_bytes_(core::DTypeBytes(index_dtype_)),
+        kernel_(index_dtype_ == core::dtype::kInt32 ?
+                    SelectWidth<int32_t>(options.arch, bytes_, artifacts::SpeKernelDType::kInt32) :
+                index_dtype_ == core::dtype::kInt64 ?
+                    SelectWidth<int64_t>(options.arch, bytes_, artifacts::SpeKernelDType::kInt64) :
+                    nullptr) {
         SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1),
                      "Gather requires data and index inputs");
-        if (index_dtype_ == core::dtype::kInt32) {
-            kernel_ = SelectWidth<int32_t>(arch_, bytes_, artifacts::SpeKernelDType::kInt32);
-        } else if (index_dtype_ == core::dtype::kInt64) {
-            kernel_ = SelectWidth<int64_t>(arch_, bytes_, artifacts::SpeKernelDType::kInt64);
-        } else {
+        if (!kernel_) {
             SPINE_THROW_INVALID_ARGUMENT("Gather indices must be INT32 or INT64");
         }
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "gather"; }
@@ -71,9 +69,6 @@ class SpineGatherDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_ && inputs[0].dtype == dtype_ && output.dtype == dtype_ &&
-                         inputs[1].dtype == index_dtype_,
-                     "Gather redispatch must preserve its kernel tuple");
         for (const auto & input : inputs) {
             TensorBytes(input);
         }
@@ -158,15 +153,15 @@ class SpineGatherDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout     input_layout_, index_layout_, output_layout_;
-    int64_t          axis_pitch_{ 0 };
-    const DLDataType dtype_, index_dtype_;
-    const uint64_t   arch_;
-    const int64_t    axis_;
-    const bool       scalar_;
-    const int64_t    bytes_, index_bytes_;
-    GatherKernel     kernel_{ nullptr };
-    int64_t          axis_extent_{ 0 }, outer_{ 0 }, suffix_{ 0 }, indices_{ 0 }, count_{ 0 }, workers_{ 1 };
+    const DLDataType   index_dtype_;
+    const int64_t      axis_;
+    const bool         scalar_;
+    const int64_t      bytes_, index_bytes_;
+    const GatherKernel kernel_;
+
+    TensorLayout input_layout_, index_layout_, output_layout_;
+    int64_t      axis_pitch_{ 0 };
+    int64_t      axis_extent_{ 0 }, outer_{ 0 }, suffix_{ 0 }, indices_{ 0 }, count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 

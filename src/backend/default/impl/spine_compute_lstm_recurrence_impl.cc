@@ -79,32 +79,29 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
   public:
     SpineLstmRecurrenceDispatch(const OperatorItem &                 item,
                                 const std::vector<SpineTensorInfo> & inputs,
-                                const std::vector<SpineTensorInfo> & outputs,
                                 const NativeKernelOptions &          options) :
-        arch_(options.arch),
-        io_dtype_(inputs.at(kXw).dtype),
-        r_dtype_(inputs.at(kR).dtype),
-        io_half_(io_dtype_ == dtype::kFloat16),
-        r_half_(r_dtype_ == dtype::kFloat16),
+        io_half_(inputs[kXw].dtype == dtype::kFloat16),
+        r_half_(inputs[kR].dtype == dtype::kFloat16),
         r_bytes_(r_half_ ? kHalfBytes : kFloatBytes),
-        mv_(SelectMv(arch_, r_dtype_)),
-        copy_(sk::get_spe_memcpy_function(arch_)),
-        fill_(sk::get_spe_fill_n_function(arch_, kFloatBytes)),
-        sigmoid_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
-        tanh_(detail::SelectUnary2D(arch_, dtype::kFloat32, sk::spe_unary_op::Tanh)),
-        add_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::ADD)),
-        multiply_(detail::SelectBinary2D(arch_, dtype::kFloat32, sk::spe_binary_op::MUL)) {
-        SPINE_EXPECT((io_dtype_ == dtype::kFloat32 || io_dtype_ == dtype::kFloat16) &&
-                         (r_dtype_ == dtype::kFloat32 || r_dtype_ == dtype::kFloat16),
-                     "Default LSTM recurrence I/O or R dtype is unsupported");
+        hidden_width_(inputs.at(kR).shape.size() == 2 ? inputs[kR].shape[1] : 0),
+        gate_width_(detail::Multiply(hidden_width_, 4)),
+        has_bias_(inputs.size() > kBias && item.HasInput(kBias)),
+        mv_(SelectMv(options.arch, inputs[kR].dtype)),
+        copy_(sk::get_spe_memcpy_function(options.arch)),
+        fill_(sk::get_spe_fill_n_function(options.arch, kFloatBytes)),
+        sigmoid_(detail::SelectUnary2D(options.arch, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
+        tanh_(detail::SelectUnary2D(options.arch, dtype::kFloat32, sk::spe_unary_op::Tanh)),
+        add_(detail::SelectBinary2D(options.arch, dtype::kFloat32, sk::spe_binary_op::ADD)),
+        multiply_(detail::SelectBinary2D(options.arch, dtype::kFloat32, sk::spe_binary_op::MUL)) {
+        SPINE_EXPECT(hidden_width_ > 0 && inputs[kR].shape[0] == gate_width_,
+                     "Default LSTM recurrence requires a [4H,H] recurrent weight");
         SPINE_EXPECT(copy_ && fill_ && sigmoid_ && tanh_ && add_ && multiply_,
                      "Default LSTM recurrence helper kernel unavailable");
         if (io_half_ || r_half_) {
-            f16_to_f32_ = detail::SelectCast2D(arch_, dtype::kFloat16, dtype::kFloat32);
-            f32_to_f16_ = detail::SelectCast2D(arch_, dtype::kFloat32, dtype::kFloat16);
+            f16_to_f32_ = detail::SelectCast2D(options.arch, dtype::kFloat16, dtype::kFloat32);
+            f32_to_f16_ = detail::SelectCast2D(options.arch, dtype::kFloat32, dtype::kFloat16);
             SPINE_EXPECT(f16_to_f32_ && f32_to_f16_, "Default LSTM recurrence FP16 cast kernel unavailable");
         }
-        ReDispatch(item, inputs, outputs, options);
     }
 
     std::string_view Name() const override { return "lstm_recurrence"; }
@@ -116,17 +113,11 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_, "Default LSTM recurrence dispatch identity changed");
-        SPINE_EXPECT(inputs.size() >= 2 && inputs.size() <= kInputSlots && outputs.size() == 3 && item.HasInput(kXw) &&
-                         item.HasInput(kR) && inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
-                     "Default LSTM recurrence requires rank-3 xw, rank-2 r and three output slots");
-        SPINE_EXPECT(inputs[kXw].dtype == io_dtype_ && inputs[kR].dtype == r_dtype_,
-                     "Default LSTM recurrence xw/r dtype mismatch");
-        sequences_    = inputs[kXw].shape[0];
-        batch_        = inputs[kXw].shape[1];
-        hidden_width_ = inputs[kR].shape[1];
-        gate_width_   = detail::Multiply(hidden_width_, 4);
-        SPINE_EXPECT(sequences_ >= 0 && batch_ >= 0 && hidden_width_ > 0 && inputs[kXw].shape[2] == gate_width_ &&
+        SPINE_EXPECT(inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
+                     "Default LSTM recurrence requires rank-3 XW and rank-2 R");
+        sequences_ = inputs[kXw].shape[0];
+        batch_     = inputs[kXw].shape[1];
+        SPINE_EXPECT(sequences_ >= 0 && batch_ >= 0 && inputs[kXw].shape[2] == gate_width_ &&
                          inputs[kR].shape == (core::SpineDims{ gate_width_, hidden_width_ }),
                      "Default LSTM recurrence xw/r shape mismatch");
         workers_       = options.workers;
@@ -138,21 +129,17 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         }
         SPINE_EXPECT(input_layouts_[kR].Compact(), "Default LSTM recurrence requires a compact canonical R matrix");
 
-        has_bias_ = inputs.size() > kBias && item.HasInput(kBias);
-        SPINE_EXPECT(!has_bias_ || (inputs[kBias].dtype == dtype::kFloat32 &&
-                                    inputs[kBias].shape == (core::SpineDims{ 1, detail::Multiply(gate_width_, 2) }) &&
+        SPINE_EXPECT(!has_bias_ || (inputs[kBias].shape == (core::SpineDims{ 1, detail::Multiply(gate_width_, 2) }) &&
                                     input_layouts_[kBias].Compact()),
                      "Default LSTM recurrence bias must be compact FP32 [1,8H]");
         const core::SpineDims state_shape{ 1, batch_, hidden_width_ };
         for (size_t slot : { kInitialH, kInitialC }) {
-            SPINE_EXPECT(slot >= inputs.size() || !item.HasInput(slot) ||
-                             (inputs[slot].dtype == io_dtype_ && inputs[slot].shape == state_shape),
-                         "Default LSTM recurrence initial state shape or dtype mismatch");
+            SPINE_EXPECT(slot >= inputs.size() || !item.HasInput(slot) || inputs[slot].shape == state_shape,
+                         "Default LSTM recurrence initial state shape mismatch");
         }
         for (size_t slot = 0; slot < outputs.size(); ++slot) {
             const auto shape = slot == 0 ? core::SpineDims{ sequences_, 1, batch_, hidden_width_ } : state_shape;
-            SPINE_EXPECT(outputs[slot].dtype == io_dtype_ && outputs[slot].shape == shape,
-                         "Default LSTM recurrence output shape or dtype mismatch");
+            SPINE_EXPECT(outputs[slot].shape == shape, "Default LSTM recurrence output shape mismatch");
             output_layouts_[slot] = detail::Layout(outputs[slot]);
         }
 
@@ -436,10 +423,10 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         multiply_(h + j0, 0, pitch, gates + hidden_width_ + j0, 0, pitch, h + j0, 0, pitch, 1, count, 1, count);
     }
 
-    const uint64_t                        arch_;
-    const DLDataType                      io_dtype_, r_dtype_;
     const bool                            io_half_, r_half_;
     const int64_t                         r_bytes_;
+    const int64_t                         hidden_width_, gate_width_;
+    const bool                            has_bias_;
     const Mv                              mv_;
     const sk::spe_memcpy_function_def     copy_;
     const sk::spe_fill_n_function_def     fill_;
@@ -448,10 +435,9 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
     detail::Cast2DFunction                f16_to_f32_{ nullptr }, f32_to_f16_{ nullptr };
     std::array<TensorLayout, kInputSlots> input_layouts_;
     std::array<TensorLayout, 3>           output_layouts_;
-    int64_t sequences_{ 0 }, batch_{ 0 }, hidden_width_{ 0 }, gate_width_{ 0 }, workers_{ 0 };
+    int64_t                               sequences_{ 0 }, batch_{ 0 }, workers_{ 0 };
     int64_t hidden_offset_{ 0 }, hidden_next_offset_{ 0 }, cell_offset_{ 0 }, worker_offset_{ 0 }, worker_bytes_{ 0 };
     int64_t h_half_offset_{ 0 }, mv_half_offset_{ 0 };
-    bool    has_bias_{ false };
     size_t  tcm_budget_{ 0 };
     size_t  workspace_bytes_{ 0 };
 };
@@ -462,6 +448,23 @@ std::unique_ptr<ComputeDispatch> CreateLstmRecurrenceDispatch(const OperatorItem
                                                               const std::vector<SpineTensorInfo> & inputs,
                                                               const std::vector<SpineTensorInfo> & outputs,
                                                               const NativeKernelOptions &          options) {
-    return std::make_unique<SpineLstmRecurrenceDispatch>(item, inputs, outputs, options);
+    SPINE_EXPECT(inputs.size() >= 2 && inputs.size() <= kInputSlots && outputs.size() == 3 && item.HasInput(kXw) &&
+                     item.HasInput(kR),
+                 "Default LSTM recurrence requires XW, R and three output slots");
+    const auto io        = inputs[kXw].dtype;
+    const auto recurrent = inputs[kR].dtype;
+    SPINE_EXPECT((io == dtype::kFloat32 || io == dtype::kFloat16) &&
+                     (recurrent == dtype::kFloat32 || recurrent == dtype::kFloat16),
+                 "Default LSTM recurrence I/O or R dtype is unsupported");
+    SPINE_EXPECT(!item.HasInput(kBias) || inputs.at(kBias).dtype == dtype::kFloat32,
+                 "Default LSTM recurrence requires an FP32 bias");
+    for (size_t slot : { kInitialH, kInitialC }) {
+        SPINE_EXPECT(!item.HasInput(slot) || inputs.at(slot).dtype == io,
+                     "Default LSTM recurrence initial state dtype mismatch");
+    }
+    for (const auto & output : outputs) {
+        SPINE_EXPECT(output.dtype == io, "Default LSTM recurrence output dtype mismatch");
+    }
+    return std::make_unique<SpineLstmRecurrenceDispatch>(item, inputs, options);
 }
 }  // namespace spacemit::operator_impl

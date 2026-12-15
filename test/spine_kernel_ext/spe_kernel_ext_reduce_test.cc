@@ -77,7 +77,8 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
     const T           sentinel = static_cast<T>(73);
     for (bool nc : { true, false }) {
         const int64_t  rows  = nc ? n : c;
-        const int64_t  pitch = (nc ? c : n) + 3;
+        // Exercise the single-column CN path for every registered dtype and operation.
+        const int64_t  pitch = nc && c == 1 ? 1 : (nc ? c : n) + 3;
         std::vector<T> input(1 + rows * pitch, static_cast<T>(127));
         for (int64_t ci = 0; ci < c; ++ci) {
             for (int64_t ni = 0; ni < n; ++ni) {
@@ -153,6 +154,27 @@ template <typename T> void CheckFiniteValues() {
     // Exercise short final strips even at VLEN=1024 with 8-bit elements and LMUL=4.
     CheckFiniteShape<T>(129, 1027);
     CheckFiniteShape<T>(1025, 9);
+}
+
+TEST(SpeReduceAllTest, ContiguousSingleColumnUsesTheSameMeanAsOneRow) {
+    // 5 / 3 distinguishes the CN division from an NC reciprocal multiply.
+    // With a gap between inputs only the strided column is valid.
+    const auto check = [](auto nc, auto cn) {
+        constexpr int64_t bytes = sizeof(float);
+        float             row[]{ 1, 2, 2 }, pitched[]{ 1, 99, 2, 99, 2 };
+        float             reference = 0, result = 0;
+        cn(row, 0, { 3 * bytes, bytes }, &reference, 0, { bytes, bytes }, 1, 3);
+        nc(row, 0, { bytes, bytes }, &result, 0, { bytes, bytes }, 1, 3);
+        EXPECT_EQ(result, reference);
+        nc(pitched, 0, { 2 * bytes, bytes }, &result, 0, { bytes, bytes }, 1, 3);
+        EXPECT_FLOAT_EQ(result, 5.0f / 3.0f);
+    };
+    check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
+          ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
+#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+    check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
+          ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
+#endif
 }
 
 TEST(SpeReduceAllTest, NcAndCnCoverFloatingDtypesAndVectorTails) {

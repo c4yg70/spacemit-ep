@@ -35,6 +35,24 @@ struct Context {
     const Kernels * kernels;
 };
 
+// BindPlan copies attributes and the process-lifetime kernel reference into
+// the prepared context. The Selection itself may be temporary.
+struct Selection {
+    Attributes      attributes;
+    DLDataType      dtype;
+    const Kernels * kernels;
+    bool            swin;
+};
+
+Selection    Select(const Attributes & attributes, DLDataType dtype, uint64_t arch, int64_t vector_bits, bool swin);
+const char * BindPlan(const Selection &                     selection,
+                      const DLTensor *                      inputs,
+                      int64_t                               input_size,
+                      const DLTensor *                      outputs,
+                      int64_t                               output_size,
+                      bool                                  plan_workspace,
+                      workspace_detail::Prepared<Context> * result);
+
 // Unified metadata, kernel selection, and per-worker workspace preparation
 // shared by Default and contrib/EPC entry points.
 const char * PreparePlan(const DLTensor *,
@@ -65,8 +83,7 @@ void Forward(const Context &,
              int64_t                 worker,
              int64_t                 workers,
              spert::SharedBufferView shared,
-             spert::SharedBufferView external,
-             bool                    swin);
+             spert::SharedBufferView external);
 
 void Forward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t, bool swin);
 }  // namespace attention_detail

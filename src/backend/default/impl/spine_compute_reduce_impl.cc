@@ -134,16 +134,34 @@ class ReductionDispatch final : public ComputeDispatch {
                       const std::vector<SpineTensorInfo> & inputs,
                       const SpineTensorInfo &              output,
                       const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        arch_(options.arch),
         axes_(item.GetIntsAttribute("axis")),
-        keep_(item.GetBoolAttribute("keepdim", false)) {
+        keep_(item.GetBoolAttribute("keepdim", false)),
+        selection_(SelectKernels(item, inputs, output.dtype, options.arch)) {}
+
+    std::string_view Name() const override { return selection_.int8_path ? "reduce_int8" : "reduce"; }
+
+  private:
+    struct Selection {
+        bool                            int8_path{};
+        detail::ReduceFunction          nc{}, cn{}, gathered{};
+        detail::QuantizedReduceFunction quantized_nc{}, quantized_cn{};
+        float                           input_scale{ 1 }, output_scale{ 1 };
+        int32_t                         input_zero{}, output_zero{};
+        sk::spe_memcpy_function_def     copy{};
+        detail::Cast2DFunction          decode{}, encode{};
+    };
+
+    static Selection SelectKernels(const OperatorItem &                 item,
+                                   const std::vector<SpineTensorInfo> & inputs,
+                                   DLDataType                           dtype,
+                                   uint64_t                             arch) {
+        Selection    selected;
         const auto & kind = item.OpType();
         SPINE_EXPECT(kind == "pd_op.mean" || kind == "pd_op.max" || kind == "pd_op.sum", "unknown reduction kind");
         const auto op           = kind == "pd_op.mean" ? ReduceOp::ReduceMean :
                                   kind == "pd_op.max"  ? ReduceOp::ReduceMax :
                                                          ReduceOp::ReduceSum;
-        const bool is_quantized = dtype_ == core::dtype::kInt8 && op != ReduceOp::ReduceMax &&
+        const bool is_quantized = dtype == core::dtype::kInt8 && op != ReduceOp::ReduceMax &&
                                   (item.GetStringAttribute("precision") == "int8" || inputs.size() == 5);
         if (is_quantized) {
             ValidateDataSlots(item, 5);
@@ -153,35 +171,36 @@ class ReductionDispatch final : public ComputeDispatch {
                                  (inputs[slot].shape.empty() || inputs[slot].shape == core::SpineDims{ 1 }),
                              "INT8 reduction requires immutable scalar encodings");
             }
-            input_scale_  = *static_cast<const float *>(item.GetInput(1).data);
-            output_scale_ = *static_cast<const float *>(item.GetInput(3).data);
-            input_zero_   = *static_cast<const int8_t *>(item.GetInput(2).data);
-            output_zero_  = *static_cast<const int8_t *>(item.GetInput(4).data);
-            SPINE_EXPECT(
-                std::isfinite(input_scale_) && input_scale_ > 0 && std::isfinite(output_scale_) && output_scale_ > 0,
-                "INT8 reduction requires positive finite scales");
-            quantized_nc_ = detail::SelectQuantizedReduce(arch_, dtype_, op, ReduceLayout::kNC);
-            quantized_cn_ = detail::SelectQuantizedReduce(arch_, dtype_, op, ReduceLayout::kCN);
+            selected.input_scale  = *static_cast<const float *>(item.GetInput(1).data);
+            selected.output_scale = *static_cast<const float *>(item.GetInput(3).data);
+            selected.input_zero   = *static_cast<const int8_t *>(item.GetInput(2).data);
+            selected.output_zero  = *static_cast<const int8_t *>(item.GetInput(4).data);
+            SPINE_EXPECT(std::isfinite(selected.input_scale) && selected.input_scale > 0 &&
+                             std::isfinite(selected.output_scale) && selected.output_scale > 0,
+                         "INT8 reduction requires positive finite scales");
+            selected.quantized_nc = detail::SelectQuantizedReduce(arch, dtype, op, ReduceLayout::kNC);
+            selected.quantized_cn = detail::SelectQuantizedReduce(arch, dtype, op, ReduceLayout::kCN);
         } else {
-            nc_       = detail::SelectReduce(arch_, dtype_, op, ReduceLayout::kNC);
-            cn_       = detail::SelectReduce(arch_, dtype_, op, ReduceLayout::kCN);
-            gathered_ = dtype_ == core::dtype::kFloat16 ?
-                            detail::SelectReduce(arch_, core::dtype::kFloat32, op, ReduceLayout::kCN) :
-                            cn_;
+            selected.nc       = detail::SelectReduce(arch, dtype, op, ReduceLayout::kNC);
+            selected.cn       = detail::SelectReduce(arch, dtype, op, ReduceLayout::kCN);
+            selected.gathered = dtype == core::dtype::kFloat16 ?
+                                    detail::SelectReduce(arch, core::dtype::kFloat32, op, ReduceLayout::kCN) :
+                                    selected.cn;
         }
-        int8_path_ = is_quantized || (dtype_ == core::dtype::kInt8 && op == ReduceOp::ReduceMax);
-        copy_      = sk::get_spe_memcpy_function(arch_);
-        if (dtype_ == core::dtype::kFloat16) {
-            decode_ = detail::SelectCast2D(arch_, dtype_, core::dtype::kFloat32);
-            encode_ = detail::SelectCast2D(arch_, core::dtype::kFloat32, dtype_);
+        selected.int8_path = is_quantized || (dtype == core::dtype::kInt8 && op == ReduceOp::ReduceMax);
+        selected.copy      = sk::get_spe_memcpy_function(arch);
+        if (dtype == core::dtype::kFloat16) {
+            selected.decode = detail::SelectCast2D(arch, dtype, core::dtype::kFloat32);
+            selected.encode = detail::SelectCast2D(arch, core::dtype::kFloat32, dtype);
         }
-        SPINE_EXPECT(((nc_ && cn_ && gathered_) || (quantized_nc_ && quantized_cn_)) && copy_,
-                     "reduction kernels unavailable");
-        ReDispatch(item, inputs, output, options);
+        SPINE_EXPECT(
+            ((selected.nc && selected.cn && selected.gathered) || (selected.quantized_nc && selected.quantized_cn)) &&
+                selected.copy,
+            "reduction kernels unavailable");
+        return selected;
     }
 
-    std::string_view Name() const override { return int8_path_ ? "reduce_int8" : "reduce"; }
-
+  public:
     size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -189,9 +208,8 @@ class ReductionDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        ValidateDataSlots(item, quantized_nc_ ? 5 : 1);
-        SPINE_EXPECT(output.dtype == dtype_ && inputs[0].dtype == dtype_ && options.arch == arch_ &&
-                         item.GetIntsAttribute("axis") == axes_ && item.GetBoolAttribute("keepdim", false) == keep_,
+        ValidateDataSlots(item, selection_.quantized_nc ? 5 : 1);
+        SPINE_EXPECT(item.GetIntsAttribute("axis") == axes_ && item.GetBoolAttribute("keepdim", false) == keep_,
                      "reduction redispatch changed its immutable contract");
         input_  = detail::Layout(inputs[0]);
         output_ = detail::Layout(output);
@@ -232,7 +250,8 @@ class ReductionDispatch final : public ComputeDispatch {
                 expected.push_back(input_.shape[axis]);
             }
         }
-        SPINE_EXPECT(!quantized_nc_ || reduction_count_ <= INT64_MAX / 255, "INT8 reduction sum overflows int64");
+        SPINE_EXPECT(!selection_.quantized_nc || reduction_count_ <= INT64_MAX / 255,
+                     "INT8 reduction sum overflows int64");
         SPINE_EXPECT(output.shape == expected, "reduction output shape mismatch");
         workers_   = options.workers;
         affine_    = !reduced_.empty();
@@ -252,8 +271,12 @@ class ReductionDispatch final : public ComputeDispatch {
             }
         }
         // A contiguous suffix forms [c,n] for both plain and quantized reductions.
-        trailing_                        = affine_ && inner_ == 1 && row_pitch_ == input_.element_bytes;
-        const int64_t scratch_elem_bytes = decode_ ? static_cast<int64_t>(sizeof(float)) : input_.element_bytes;
+        trailing_ = affine_ && inner_ == 1 && row_pitch_ == input_.element_bytes;
+        if (trailing_) {
+            row_pitch_ = detail::Multiply(reduction_count_, input_.element_bytes);
+        }
+        const int64_t scratch_elem_bytes =
+            selection_.decode ? static_cast<int64_t>(sizeof(float)) : input_.element_bytes;
         worker_bytes_ =
             affine_ || !output_.count ? 0 : detail::Align(detail::Multiply(reduction_count_, scratch_elem_bytes));
     }
@@ -279,9 +302,8 @@ class ReductionDispatch final : public ComputeDispatch {
             return;
         }
         if (affine_) {
-            const auto pitch     = trailing_ ? detail::Multiply(reduction_count_, input_.element_bytes) : row_pitch_;
-            const auto plain     = trailing_ ? cn_ : nc_;
-            const auto quantized = trailing_ ? quantized_cn_ : quantized_nc_;
+            const auto plain     = trailing_ ? selection_.cn : selection_.nc;
+            const auto quantized = trailing_ ? selection_.quantized_cn : selection_.quantized_nc;
             for (auto position = begin; position < end;) {
                 const auto logical = InputIndex(position);
                 const auto base    = input_.Offset(logical);
@@ -296,10 +318,11 @@ class ReductionDispatch final : public ComputeDispatch {
                                                       input_.Run(logical, logical + remaining) });
                 }
                 if (quantized) {
-                    quantized(input, base, { pitch, 1 }, output, output_.Offset(position), { 1, 1 }, channels,
-                              reduction_count_, input_scale_, input_zero_, output_scale_, output_zero_);
+                    quantized(input, base, { row_pitch_, 1 }, output, output_.Offset(position), { 1, 1 }, channels,
+                              reduction_count_, selection_.input_scale, selection_.input_zero, selection_.output_scale,
+                              selection_.output_zero);
                 } else {
-                    plain(input, base, { pitch, input_.element_bytes }, output, output_.Offset(position),
+                    plain(input, base, { row_pitch_, input_.element_bytes }, output, output_.Offset(position),
                           { output_.element_bytes, output_.element_bytes }, channels, reduction_count_);
                 }
                 position += channels;
@@ -317,30 +340,33 @@ class ReductionDispatch final : public ComputeDispatch {
                     offset += (coordinate % input_.shape[axis]) * input_.strides[axis];
                     coordinate /= input_.shape[axis];
                 }
-                if (decode_) {
-                    decode_(input, offset, input_.element_bytes, scratch, index * sizeof(float), sizeof(float), 1, 1);
+                if (selection_.decode) {
+                    selection_.decode(input, offset, input_.element_bytes, scratch, index * sizeof(float),
+                                      sizeof(float), 1, 1);
                 } else {
-                    copy_(scratch + index * input_.element_bytes, static_cast<const uint8_t *>(input) + offset,
-                          input_.element_bytes);
+                    selection_.copy(scratch + index * input_.element_bytes,
+                                    static_cast<const uint8_t *>(input) + offset, input_.element_bytes);
                 }
             }
-            if (quantized_cn_) {
-                quantized_cn_(scratch, 0, { reduction_count_, 1 }, output, output_.Offset(position), { 1, 1 }, 1,
-                              reduction_count_, input_scale_, input_zero_, output_scale_, output_zero_);
+            if (selection_.quantized_cn) {
+                selection_.quantized_cn(scratch, 0, { reduction_count_, 1 }, output, output_.Offset(position), { 1, 1 },
+                                        1, reduction_count_, selection_.input_scale, selection_.input_zero,
+                                        selection_.output_scale, selection_.output_zero);
                 continue;
             }
-            if (encode_) {
+            if (selection_.encode) {
                 float value;
-                gathered_(scratch, 0,
-                          { detail::Multiply(reduction_count_, static_cast<int64_t>(sizeof(float))),
-                            static_cast<int64_t>(sizeof(float)) },
-                          &value, 0, { sizeof(float), sizeof(float) }, 1, reduction_count_);
-                encode_(&value, 0, sizeof(float), output, output_.Offset(position), output_.element_bytes, 1, 1);
+                selection_.gathered(scratch, 0,
+                                    { detail::Multiply(reduction_count_, static_cast<int64_t>(sizeof(float))),
+                                      static_cast<int64_t>(sizeof(float)) },
+                                    &value, 0, { sizeof(float), sizeof(float) }, 1, reduction_count_);
+                selection_.encode(&value, 0, sizeof(float), output, output_.Offset(position), output_.element_bytes, 1,
+                                  1);
                 continue;
             }
-            gathered_(scratch, 0, { detail::Multiply(reduction_count_, input_.element_bytes), input_.element_bytes },
-                      output, output_.Offset(position), { output_.element_bytes, output_.element_bytes }, 1,
-                      reduction_count_);
+            selection_.gathered(
+                scratch, 0, { detail::Multiply(reduction_count_, input_.element_bytes), input_.element_bytes }, output,
+                output_.Offset(position), { output_.element_bytes, output_.element_bytes }, 1, reduction_count_);
         }
     }
 
@@ -355,19 +381,15 @@ class ReductionDispatch final : public ComputeDispatch {
         return offset;
     }
 
-    DLDataType             dtype_;
-    uint64_t               arch_;
-    core::SpineDims        axes_, logical_strides_;
-    bool                   keep_, affine_{ false }, trailing_{ false }, int8_path_{ false };
-    std::vector<size_t>    reduced_, retained_;
-    TensorLayout           input_, output_;
-    int64_t                reduction_count_{ 1 }, row_pitch_{ 0 }, inner_{ 1 }, workers_{ 1 }, worker_bytes_{ 0 };
-    detail::ReduceFunction nc_{ nullptr }, cn_{ nullptr }, gathered_{ nullptr };
-    detail::QuantizedReduceFunction quantized_nc_{ nullptr }, quantized_cn_{ nullptr };
-    float                           input_scale_{ 1 }, output_scale_{ 1 };
-    int32_t                         input_zero_{ 0 }, output_zero_{ 0 };
-    sk::spe_memcpy_function_def     copy_;
-    detail::Cast2DFunction          decode_{ nullptr }, encode_{ nullptr };
+    const core::SpineDims axes_;
+    const bool            keep_;
+    const Selection       selection_;
+
+    core::SpineDims     logical_strides_;
+    bool                affine_{ false }, trailing_{ false };
+    std::vector<size_t> reduced_, retained_;
+    TensorLayout        input_, output_;
+    int64_t             reduction_count_{ 1 }, row_pitch_{ 0 }, inner_{ 1 }, workers_{ 1 }, worker_bytes_{ 0 };
 };
 }  // namespace
 

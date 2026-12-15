@@ -130,26 +130,24 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
   public:
     SpineBatchNormDispatch(const OperatorItem &                 item,
                            const std::vector<SpineTensorInfo> & inputs,
-                           const SpineTensorInfo &              output,
                            const NativeKernelOptions &          options) :
-        arch_(options.arch),
-        dtype_(inputs.empty() ? core::dtype::kUndefined : inputs[0].dtype),
-        scale_dtype_(inputs.size() > 1 ? inputs[1].dtype : core::dtype::kUndefined),
-        stats_dtype_(inputs.size() > 3 ? inputs[3].dtype : core::dtype::kUndefined),
+        dtype_(inputs[0].dtype),
+        scale_dtype_(inputs[1].dtype),
+        stats_dtype_(inputs[3].dtype),
         channel_axis_attr_(item.GetIntAttribute("channel_axis", -1)),
-        epsilon_(item.GetFloatAttribute("epsilon", 1e-5f)) {
-        SPINE_EXPECT(item.OpType() == "pd_op.batch_norm", "BatchNorm dispatch received unexpected op {}",
-                     item.OpType());
-        SPINE_EXPECT(inputs.size() == 5 && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) &&
-                         item.HasInput(3) && item.HasInput(4),
-                     "BatchNorm requires five inputs");
-        SPINE_EXPECT(IsFloating(dtype_) && output.dtype == dtype_ && IsFloating(scale_dtype_) &&
-                         inputs[2].dtype == scale_dtype_ && IsFloating(stats_dtype_) && inputs[4].dtype == stats_dtype_,
-                     "BatchNorm floating dtype unsupported");
-        SPINE_EXPECT(std::isfinite(epsilon_) && epsilon_ >= 0.0f, "BatchNorm epsilon must be finite and nonnegative");
-        kernel_ = SelectBatchNormKernel(arch_, dtype_);
+        epsilon_(item.GetFloatAttribute("epsilon", 1e-5f)),
+        kernel_(SelectBatchNormKernel(options.arch, dtype_)),
+        coefficients_(ReadCoefficients(item, inputs)) {}
 
-        const bool all_constant = item.IsConstantInput(1) && item.IsConstantInput(2) && item.IsConstantInput(3) &&
+  private:
+    struct Coefficients {
+        std::vector<float> alpha, beta;
+    };
+
+    Coefficients ReadCoefficients(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) const {
+        SPINE_EXPECT(std::isfinite(epsilon_) && epsilon_ >= 0.0f, "BatchNorm epsilon must be finite and nonnegative");
+        Coefficients coefficients;
+        const bool   all_constant = item.IsConstantInput(1) && item.IsConstantInput(2) && item.IsConstantInput(3) &&
                                   item.IsConstantInput(4) && item.GetInput(1).data && item.GetInput(2).data &&
                                   item.GetInput(3).data && item.GetInput(4).data;
         if (all_constant) {
@@ -163,18 +161,17 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
                     const auto layout = detail::Layout(inputs[i + 1]);
                     strides[i]        = layout.strides[0];
                 }
-                const_alpha_.resize(static_cast<size_t>(channels));
-                const_beta_.resize(static_cast<size_t>(channels));
+                coefficients.alpha.resize(static_cast<size_t>(channels));
+                coefficients.beta.resize(static_cast<size_t>(channels));
                 ComputeCoefficients(item.GetInput(1).data, item.GetInput(2).data, item.GetInput(3).data,
                                     item.GetInput(4).data, strides, scale_dtype_, stats_dtype_, channels, epsilon_,
-                                    const_alpha_.data(), const_beta_.data());
-                const_channels_ = channels;
-                const_coeffs_   = true;
+                                    coefficients.alpha.data(), coefficients.beta.data());
             }
         }
-        ReDispatch(item, inputs, output, options);
+        return coefficients;
     }
 
+  public:
     std::string_view Name() const override { return "batch_norm"; }
 
     size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
@@ -184,10 +181,7 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(item.OpType() == "pd_op.batch_norm" && options.arch == arch_ && inputs.size() == 5 &&
-                         inputs[0].dtype == dtype_ && output.dtype == dtype_ && inputs[1].dtype == scale_dtype_ &&
-                         inputs[2].dtype == scale_dtype_ && inputs[3].dtype == stats_dtype_ &&
-                         inputs[4].dtype == stats_dtype_ && inputs[0].shape == output.shape &&
+        SPINE_EXPECT(item.OpType() == "pd_op.batch_norm" && inputs.size() == 5 && inputs[0].shape == output.shape &&
                          item.GetIntAttribute("channel_axis", -1) == channel_axis_attr_ &&
                          item.GetFloatAttribute("epsilon", 1e-5f) == epsilon_,
                      "BatchNorm redispatch changed its kernel contract");
@@ -200,7 +194,7 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
         SPINE_EXPECT(valid_axis, "BatchNorm channel axis {} invalid for rank {}", axis, rank);
 
         channels_ = shape[axis];
-        SPINE_EXPECT(!const_coeffs_ || channels_ == const_channels_,
+        SPINE_EXPECT(coefficients_.alpha.empty() || channels_ == static_cast<int64_t>(coefficients_.alpha.size()),
                      "BatchNorm constant parameter channel count changed");
         for (size_t slot = 1; slot < 5; ++slot) {
             SPINE_EXPECT(item.HasInput(slot) && inputs[slot].shape == core::SpineDims{ channels_ },
@@ -239,7 +233,7 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
         }
         workers_ = options.workers;
         scratch_.Reset(options);
-        if (!const_coeffs_ && in_layout_.count > 0) {
+        if (coefficients_.alpha.empty() && in_layout_.count > 0) {
             const int64_t coeff_bytes = detail::Multiply(channels_, int64_t(sizeof(float)));
             alpha_offset_             = scratch_.Reserve(coeff_bytes);
             beta_offset_              = scratch_.Reserve(coeff_bytes);
@@ -273,9 +267,9 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
 
         const float * alpha = nullptr;
         const float * beta  = nullptr;
-        if (const_coeffs_) {
-            alpha = const_alpha_.data();
-            beta  = const_beta_.data();
+        if (!coefficients_.alpha.empty()) {
+            alpha = coefficients_.alpha.data();
+            beta  = coefficients_.beta.data();
         } else {
             auto * scratch  = scratch_.Storage(workspace, worker_id, context);
             auto * alpha_ws = reinterpret_cast<float *>(scratch + alpha_offset_);
@@ -395,14 +389,12 @@ class SpineBatchNormDispatch final : public ComputeDispatch {
         }
     }
 
-    const uint64_t               arch_;
-    const DLDataType             dtype_, scale_dtype_, stats_dtype_;
-    const int64_t                channel_axis_attr_;
-    const float                  epsilon_;
-    BatchNormKernel              kernel_{ nullptr };
-    bool                         const_coeffs_{ false };
-    int64_t                      const_channels_{ 0 };
-    std::vector<float>           const_alpha_, const_beta_;
+    const DLDataType      dtype_, scale_dtype_, stats_dtype_;
+    const int64_t         channel_axis_attr_;
+    const float           epsilon_;
+    const BatchNormKernel kernel_;
+    const Coefficients    coefficients_;
+
     TensorLayout                 in_layout_, out_layout_;
     std::array<TensorLayout, 4>  param_layouts_;
     SpatialView                  in_view_, out_view_;
@@ -417,6 +409,13 @@ std::unique_ptr<ComputeDispatch> CreateBatchNormDispatch(const OperatorItem &   
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    return std::make_unique<SpineBatchNormDispatch>(item, inputs, output, options);
+    SPINE_EXPECT(item.OpType() == "pd_op.batch_norm", "BatchNorm dispatch received unexpected op {}", item.OpType());
+    SPINE_EXPECT(inputs.size() == 5 && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) && item.HasInput(3) &&
+                     item.HasInput(4),
+                 "BatchNorm requires five inputs");
+    SPINE_EXPECT(output.dtype == inputs[0].dtype && IsFloating(inputs[1].dtype) && inputs[2].dtype == inputs[1].dtype &&
+                     IsFloating(inputs[3].dtype) && inputs[4].dtype == inputs[3].dtype,
+                 "BatchNorm floating dtype unsupported");
+    return std::make_unique<SpineBatchNormDispatch>(item, inputs, options);
 }
 }  // namespace spacemit::operator_impl

@@ -93,26 +93,25 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
         }
     }
 
-    template <typename T, Coord coordinate> Function SelectMode(bool linear, bool floor) {
+    template <typename T, Coord coordinate> static Function SelectMode(uint64_t arch, bool linear, bool floor) {
         if (linear) {
-            return Select<T, coordinate, Nearest::NEAREST_MODE_FLOOR, true>(arch_);
+            return Select<T, coordinate, Nearest::NEAREST_MODE_FLOOR, true>(arch);
         }
-        return floor ? Select<T, coordinate, Nearest::NEAREST_MODE_FLOOR, false>(arch_) :
-                       Select<T, coordinate, Nearest::NEAREST_MODE_ROUND_PREFER_FLOOR, false>(arch_);
+        return floor ? Select<T, coordinate, Nearest::NEAREST_MODE_FLOOR, false>(arch) :
+                       Select<T, coordinate, Nearest::NEAREST_MODE_ROUND_PREFER_FLOOR, false>(arch);
     }
 
-    template <typename T> Function SelectType(bool linear, bool half, bool floor) {
-        return half ? SelectMode<T, Coord::COORDINATE_MODE_HALF_PIXEL>(linear, floor) :
-                      SelectMode<T, Coord::COORDINATE_MODE_ASYMMETRIC>(linear, floor);
+    template <typename T> static Function SelectType(uint64_t arch, bool linear, bool half, bool floor) {
+        return half ? SelectMode<T, Coord::COORDINATE_MODE_HALF_PIXEL>(arch, linear, floor) :
+                      SelectMode<T, Coord::COORDINATE_MODE_ASYMMETRIC>(arch, linear, floor);
     }
 
-  public:
-    SpineResizeDispatch(const OperatorItem &                 item,
-                        const std::vector<SpineTensorInfo> & inputs,
-                        const SpineTensorInfo &              output,
-                        const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        arch_(options.arch) {
+    struct Selection {
+        Function                      resize;
+        sk::spe_memcpy2d_function_def copy;
+    };
+
+    static Selection SelectKernels(const OperatorItem & item, DLDataType dtype, uint64_t arch) {
         ValidateDataSlots(item, 1);
         const auto   mode       = item.GetStringAttribute("mode", "nearest");
         const auto   coordinate = item.GetStringAttribute("coordinate_transformation_mode", "half_pixel");
@@ -126,27 +125,33 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
                 item.GetStringAttribute("keep_aspect_ratio_policy", "stretch") == "stretch",
             "unsupported Default Resize interpolation semantics");
         const bool linear = mode == "linear", half = coordinate == "half_pixel", floor = nearest == "floor";
-        source_fanout_ = Rank == 2 && !linear && !half && floor;
-        switch (core::DTypeKey(dtype_)) {
+        Selection  selection{};
+        switch (core::DTypeKey(dtype)) {
             case core::DTypeKey(core::dtype::kFloat32):
-                function_ = SelectType<float>(linear, half, floor);
+                selection.resize = SelectType<float>(arch, linear, half, floor);
                 break;
             case core::DTypeKey(core::dtype::kFloat16):
-                function_ = SelectType<_spe_fp16_>(linear, half, floor);
+                selection.resize = SelectType<_spe_fp16_>(arch, linear, half, floor);
                 break;
             case core::DTypeKey(core::dtype::kInt8):
-                function_ = SelectType<int8_t>(linear, half, floor);
+                selection.resize = SelectType<int8_t>(arch, linear, half, floor);
                 break;
             default:
                 SPINE_THROW_INVALID_ARGUMENT("unsupported Default Resize dtype");
         }
-        bytes_ = core::DTypeBytes(dtype_);
-        if (source_fanout_) {
-            copy_ = sk::get_spe_memcpy2d_function(arch_, 1);
-            SPINE_EXPECT(copy_, "Resize input staging copy is unavailable");
+        if (Rank == 2 && !linear && !half && floor) {
+            selection.copy = sk::get_spe_memcpy2d_function(arch, 1);
+            SPINE_EXPECT(selection.copy, "Resize input staging copy is unavailable");
         }
-        ReDispatch(item, inputs, output, options);
+        return selection;
     }
+
+  public:
+    SpineResizeDispatch(const OperatorItem &        item,
+                        const SpineTensorInfo &     output,
+                        const NativeKernelOptions & options) :
+        bytes_(core::DTypeBytes(output.dtype)),
+        selection_(SelectKernels(item, output.dtype, options.arch)) {}
 
     std::string_view Name() const override { return Rank == 1 ? "resize1d" : Rank == 2 ? "resize2d" : "resize3d"; }
 
@@ -155,9 +160,8 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && inputs[0].shape.size() == Rank + 2 && output.shape.size() == Rank + 2 &&
-                         inputs[0].dtype == dtype_ && output.dtype == dtype_ && options.arch == arch_,
-                     "Resize redispatch must preserve rank, dtype and target");
+        SPINE_EXPECT(inputs.size() == 1 && inputs[0].shape.size() == Rank + 2 && output.shape.size() == Rank + 2,
+                     "Resize redispatch must preserve rank");
         const auto & in  = inputs[0].shape;
         const auto & out = output.shape;
         SPINE_EXPECT(in.front() == out.front() && in.back() == out.back() && in.front() > 0 && in.back() > 0 &&
@@ -192,7 +196,7 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
         fanout_scale_ = 0;
         if constexpr (Rank == 2) {
             const auto scale = output_[0] / input_[0];
-            if (source_fanout_ && scale >= 2 && scale <= 16 && output_[1] / input_[1] == scale) {
+            if (selection_.copy && scale >= 2 && scale <= 16 && output_[1] / input_[1] == scale) {
                 SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "Resize TCM capacity overflows");
                 fanout_scale_          = scale;
                 tcm_bytes_             = options.shared_mem_bytes;
@@ -271,8 +275,8 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
                                 if (input_layout_.strides[2] == pixel_bytes) {
                                     spe_memcpy(target, source, width * pixel_bytes);
                                 } else {
-                                    copy_(source, 0, input_layout_.strides[2], target, 0, pixel_bytes, width,
-                                          pixel_bytes);
+                                    selection_.copy(source, 0, input_layout_.strides[2], target, 0, pixel_bytes, width,
+                                                    pixel_bytes);
                                 }
                             }
                             input = staged;
@@ -286,10 +290,10 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
                         const Shape row_start{ (y + h) * fanout_scale_, start[1] };
                         const Shape size{ fanout_scale_, width * fanout_scale_ };
                         for (int64_t c = 0; c < count; c += kChannels) {
-                            function_(input + (h * pitch[0] + c) * bytes_,
-                                      output + (h * fanout_scale_ * output_stride_[0] + c) * bytes_,
-                                      std::min(kChannels, count - c), input_, output_, view, origin, row_start, size,
-                                      pitch, output_stride_);
+                            selection_.resize(input + (h * pitch[0] + c) * bytes_,
+                                              output + (h * fanout_scale_ * output_stride_[0] + c) * bytes_,
+                                              std::min(kChannels, count - c), input_, output_, view, origin, row_start,
+                                              size, pitch, output_stride_);
                         }
                     }
                     task += height;
@@ -315,37 +319,35 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
                            ((row / rows_) * input_batch_ + channel) * bytes_;
             auto * output = static_cast<uint8_t *>(detail::BufferData(outputs[0])) +
                             output_layout_.Offset((row * output_.back() + x) * channels_ + channel);
-            function_(input, output, std::min(kChannels, channels_ - channel), input_, output_, input_, origin, start,
-                      size, input_stride_, output_stride_);
+            selection_.resize(input, output, std::min(kChannels, channels_ - channel), input_, output_, input_, origin,
+                              start, size, input_stride_, output_stride_);
             task += count;
         }
     }
 
   private:
-    TensorLayout                  input_layout_, output_layout_;
-    const DLDataType              dtype_;
-    const uint64_t                arch_;
-    Function                      function_{ nullptr };
-    sk::spe_memcpy2d_function_def copy_;
-    Shape                         input_{}, output_{}, input_stride_{}, output_stride_{};
-    bool                          source_fanout_{ false };
-    int64_t fanout_scale_{ 0 }, width_tiles_{ 1 }, channel_parts_{ 1 }, max_height_{ 1 }, tcm_bytes_{ 0 };
-    int64_t channels_{ 0 }, blocks_{ 0 }, rows_{ 0 }, tasks_{ 0 }, input_batch_{ 0 }, bytes_{ 0 }, workers_{ 1 };
+    const int64_t   bytes_;
+    const Selection selection_;
+
+    TensorLayout input_layout_, output_layout_;
+    Shape        input_{}, output_{}, input_stride_{}, output_stride_{};
+    int64_t      fanout_scale_{ 0 }, width_tiles_{ 1 }, channel_parts_{ 1 }, max_height_{ 1 }, tcm_bytes_{ 0 };
+    int64_t      channels_{ 0 }, blocks_{ 0 }, rows_{ 0 }, tasks_{ 0 }, input_batch_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &                 item,
-                                                      const std::vector<SpineTensorInfo> & inputs,
-                                                      const SpineTensorInfo &              output,
-                                                      const NativeKernelOptions &          options) {
+std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem & item,
+                                                      const std::vector<SpineTensorInfo> &,
+                                                      const SpineTensorInfo &     output,
+                                                      const NativeKernelOptions & options) {
     if (item.OpType() == "pd_op.resize1d") {
-        return std::make_unique<SpineResizeDispatch<1>>(item, inputs, output, options);
+        return std::make_unique<SpineResizeDispatch<1>>(item, output, options);
     }
     if (item.OpType() == "pd_op.resize2d") {
-        return std::make_unique<SpineResizeDispatch<2>>(item, inputs, output, options);
+        return std::make_unique<SpineResizeDispatch<2>>(item, output, options);
     }
     if (item.OpType() == "pd_op.resize3d") {
-        return std::make_unique<SpineResizeDispatch<3>>(item, inputs, output, options);
+        return std::make_unique<SpineResizeDispatch<3>>(item, output, options);
     }
     SPINE_THROW_INVALID_ARGUMENT("expected a concrete Resize1D/Resize2D/Resize3D operation");
 }

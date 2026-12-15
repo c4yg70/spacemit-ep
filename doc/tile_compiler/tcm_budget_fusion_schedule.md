@@ -249,11 +249,11 @@ driver 直接写入 `local_scratch_bytes`，不再另算布局。该输出由调
   DDR 常量流式读取（`nn.cc` LowerSEModule）；(b) 剩余 [C]+[c0] 向量由
   `SEModuleTempBufferInterface` 以 (C+c0)*elem 计价（tile 无关，与 lowering 分配同源）。
   identity 注册清单的含义随之收紧：**列在 identity 里的 op 必须真的零 scratch**，
-  否则要么给它 declarer，要么给它真实 interface（softmax 的 [c]/[n*(c+1)] f32 temp 曾是
-  同类缺口，已由 `SoftmaxTempBufferInterface` 按同一模式计价：trailing 轴 [c]、leading 轴
-  [n*(c+1)]，恒 f32（kernel 以 float 计算）。中间轴折叠为 [outer,c,inner]，
-  逐 outer、inner 列调用 CN（n=1，stride=inner*element_bytes），
-  复用 [c+1] f32 scratch，避免整个空间平面的 exp 临时量超出 TCM）。
+  否则需要 declarer 或真实 interface。Softmax 和 LogSoftmax 的
+  `SoftmaxTempBufferInterface` 按完整归约长度 `n` 计价。末轴 CN
+  使用 `n+8` 个 FP32 元素。非末轴 NC 将独立末轴列数限制到
+  `c_capacity=min(column_tile, logical_last_extent)`，使用 `c_capacity*(n+1)`
+  个 FP32 元素。其余独立轴由外层循环遍历，列尾块只传实际列数并复用同一块工作区。
 - **bias_pad / mm_bias_pad 计入 declarer footprint**：mmt4d epilogue 每个 block 固定读 nb 个
   bias（kernel ABI，与 tail clamp 无关），OC/N 不整除 nb 时物化侧有一份
   [ceil(n/nb)*nb] 的 f32 staging 拷贝；declarer 的 footprint 现在包含它，否则恰好卡在

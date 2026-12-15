@@ -566,6 +566,141 @@ TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) 
     z.ExpectGuards();
 }
 
+TEST(DefaultShapeCache, RevisitPromotesTheWholeInputSignatureAndRebindsArenaStorage) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_lru");
+    builder.AddInput("a", { 1 }, dtype);
+    builder.AddInput("b", { -1 }, dtype);
+    builder.AddTensor("sum", { -1 }, dtype);
+    builder.AddOutput("y", { -1 }, dtype);
+    builder.AddNode("add", "Add", { "a", "b" }, { "sum" }).SetSinceVersion(13);
+    builder.AddNode("neg", "Neg", { "sum" }, { "y" });
+    operator_impl::SpineDefaultExecutorOptions options;
+    options.shape_bucket_size = 2;
+    operator_impl::SpineDefaultGraphExecutor executor(builder.Build(), {}, options);
+
+    // Only b changes shape. A, B, A, C must evict B even though A was inserted first.
+    // B also forces the temporary arena to grow before A is restored with fresh data.
+    Buffer a(dtype, { 1 });
+    size_t frame = 0;
+    for (auto [length, hits] : std::vector<std::pair<int64_t, size_t>>{
+             { 3,   0 },
+             { 513, 0 },
+             { 3,   1 },
+             { 7,   1 },
+             { 7,   1 },
+             { 3,   2 },
+             { 513, 2 }
+    }) {
+        SCOPED_TRACE(frame);
+        Buffer b(dtype, { length }), y(dtype, { length });
+        a.Set(0, ++frame);
+        for (int64_t i = 0; i < length; ++i) {
+            b.Set(i, i * 2);
+        }
+        executor.BindInputs({ &a.view, &b.view });
+        executor.Compile();
+        EXPECT_EQ(executor.ShapeCacheHits(), hits);
+        ASSERT_EQ(executor.GetOutputInfo("y").shape, Dims{ length });
+        executor.BindOutputs({ &y.view });
+        ASSERT_TRUE(executor.Predict().ok());
+        for (int64_t i = 0; i < length; ++i) {
+            EXPECT_EQ(y.Get(i), -a.Get(0) - b.Get(i));
+        }
+        y.ExpectGuards();
+    }
+}
+
+TEST(DefaultShapeCache, RestoresSamePaddingAndPreparedWeightsAcrossEqualOutputWidths) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_conv_pads");
+    builder.AddInput("x", { 1, 1, -1, 1 }, dtype);
+    builder.AddInitializer("w", { 1, 1, 1, 3 }, dtype);
+    builder.AddOutput("y", { 1, 1, -1, 1 }, dtype);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
+    conv.AddAttribute("strides", Dims{ 1, 2 });
+    Buffer weights(dtype, { 1, 1, 1, 3 }), initial(dtype, { 1, 1, 5, 1 });
+    for (int i = 0; i < 3; ++i) {
+        weights.Set(i, 1);
+    }
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &initial }
+    };
+    auto         executor = CompileGraph(builder.Build(), inputs,
+                                         {
+                                     { "w", &weights }
+    });
+    const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    ASSERT_GT(owner.PreparationOperatorCount(), 0u);
+    const auto * prepared = owner.PreparationOperatorAt(0).GetOutput(0).data;
+    const auto   original = owner.DumpProgram();
+    // Both widths produce three values, but the odd input needs a leading zero.
+    for (int64_t width : { 6, 5 }) {
+        Buffer x(dtype, { 1, 1, width, 1 }), y(dtype, { 1, 1, 3, 1 });
+        for (int64_t i = 0; i < width; ++i) {
+            x.Set(i, i + 1);
+        }
+        executor->BindInputs({ &x.view });
+        executor->Compile();
+        executor->BindOutputs({ &y.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(owner.PreparationOperatorAt(0).GetOutput(0).data, prepared);
+        EXPECT_EQ(y.Get(0), width == 5 ? 3 : 6);
+        EXPECT_EQ(y.Get(1), width == 5 ? 9 : 12);
+        EXPECT_EQ(y.Get(2), width == 5 ? 9 : 11);
+    }
+    EXPECT_EQ(owner.ShapeCacheHits(), 1u);
+    EXPECT_EQ(owner.DumpProgram(), original);
+}
+
+TEST(DefaultShapeCache, IndependentContribContextsSurviveRevisitAndEviction) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_contrib_context");
+    builder.AddInput("raw", { 1, 9, -1 }, dtype);
+    builder.AddInitializer("projection", { 2 }, dtype);
+    builder.AddInput("offset", { 1, 2, 1 }, dtype);
+    builder.AddInput("scale", { 1, 1 }, dtype);
+    builder.AddOutput("y", { 1, 5, -1 }, dtype);
+    auto & decode =
+        builder.AddNode("decode", "YoloDecode", { "raw", "projection", "offset", "offset", "scale" }, { "y" });
+    decode.OpDomain() = "spacemit_functions";
+    decode.SetSinceVersion(1);
+    decode.AddAttribute("num_class", 1);
+    decode.AddAttribute("reg_max", 2);
+    Buffer projection(dtype, { 2 }), offset(dtype, { 1, 2, 1 }), scale(dtype, { 1, 1 }), first(dtype, { 1, 9, 2 });
+    projection.Set(0, 1);
+    projection.Set(1, 3);
+    offset.Set(0, 0);
+    offset.Set(1, 0);
+    const std::map<std::string, Buffer *> inputs{
+        { "raw",    &first  },
+        { "offset", &offset },
+        { "scale",  &scale  }
+    };
+    auto executor = CompileGraph(builder.Build(), inputs,
+                                 {
+                                     { "projection", &projection }
+    });
+    // The contrib site owns the feature count. Sharing it with another plan would
+    // leave the tail unwritten or overwrite the next frame's smaller output.
+    for (int64_t n : { 7, 2, 3, 4, 5, 6, 2 }) {
+        Buffer raw(dtype, { 1, 9, n }), output(dtype, { 1, 5, n });
+        for (int64_t i = 0; i < raw.Count(); ++i) {
+            raw.Set(i, 0);
+        }
+        scale.Set(0, n);
+        executor->BindInputs({ &raw.view, &offset.view, &scale.view });
+        executor->Compile();
+        executor->BindOutputs({ &output.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(output.Get(4 * n - 1), 4 * n);
+        EXPECT_EQ(output.Get(5 * n - 1), .5);
+        output.ExpectGuards();
+    }
+}
+
 TEST(DefaultTensorLayoutPlan, InvalidBroadcastDoesNotPoisonExecutor) {
     const auto dtype = core::dtype::kFloat32;
     Builder    builder("recover_dynamic_broadcast");
@@ -667,7 +802,7 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
                                          {});
     const auto & item     = FindItem(*executor, "pd_op.concat");
     const auto * stable   = &item.GetInput(0);
-    for (int64_t rows : { 2, 2, 3 }) {
+    for (int64_t rows : { 2, 2, 3, 2 }) {
         Buffer x(core::dtype::kFloat32, { rows, 2 }), z(core::dtype::kFloat32, { rows, 3 }),
             y(core::dtype::kFloat32, { rows, 5 });
         for (int64_t i = 0; i < x.Count(); ++i) {
@@ -1111,17 +1246,22 @@ TEST(DefaultInternalLayout, PitchedRequantizeRetainsFlatArithmeticAcrossScratchB
         auto item      = ops.Wire("pd_op.requantize_linear", { &pitched.view, &xs.view, &xz.view, &ys.view, &yz.view },
                                   { &actual.view }, { 1, 2, 3, 4 });
         auto options   = Options();
-        auto oracle    = operator_impl::CreateRequantizationDispatch(*reference, Specs(reference->GetInputs()),
-                                                                     Spec(&expected.view), options);
+        const auto reference_inputs = Specs(reference->GetInputs());
+        const auto reference_output = Spec(&expected.view);
+        auto       oracle =
+            operator_impl::CreateRequantizationDispatch(*reference, reference_inputs, reference_output, options);
+        oracle->ReDispatch(*reference, reference_inputs, reference_output, options);
         RunDispatch(*oracle, reference->GetInputs(), expected, options);
         // This ratio/zero-point pair distinguishes signed RVV's FP16 four-row
         // mode from its original FP32 single-row mode. Compare against that
         // same architecture's compact flat call, not a different scalar formula.
+        const auto inputs   = Specs(item->GetInputs());
+        const auto output   = Spec(&actual.view);
+        auto       dispatch = operator_impl::CreateRequantizationDispatch(*item, inputs, output, options);
         for (size_t budget : { size_t(0), size_t(128), size_t(4096) }) {
             SCOPED_TRACE(budget);
             options.shared_mem_bytes = budget;
-            auto dispatch            = operator_impl::CreateRequantizationDispatch(*item, Specs(item->GetInputs()),
-                                                                                   Spec(&actual.view), options);
+            dispatch->ReDispatch(*item, inputs, output, options);
             RunDispatch(*dispatch, item->GetInputs(), actual, options);
             for (int64_t i = 0; i < actual.Count(); ++i) {
                 ASSERT_EQ(actual.Get(i), expected.Get(i)) << i;
@@ -1185,21 +1325,21 @@ TEST(DefaultInternalLayout, PitchedWhereUsesIndependentBroadcastAndOutputPitches
     output.ExpectGuards();
 }
 
-TEST(DefaultInternalLayout, WhereRedispatchPreservesKernelElementWidth) {
-    constexpr auto dtype      = core::dtype::kInt32;
-    constexpr auto wide_dtype = core::dtype::kInt64;
+TEST(DefaultInternalLayout, WhereRedispatchRejectsSameWidthTypeChanges) {
+    constexpr auto dtype         = core::dtype::kInt32;
+    constexpr auto changed_dtype = core::dtype::kFloat32;
     const Dims     shape{ 2 };
     Buffer         condition(core::dtype::kBool, shape), x(dtype, shape), y(dtype, shape), output(dtype, shape);
-    Buffer         wide_x(wide_dtype, shape), wide_y(wide_dtype, shape), wide_output(wide_dtype, shape);
+    Buffer changed_x(changed_dtype, shape), changed_y(changed_dtype, shape), changed_output(changed_dtype, shape);
 
     PirItems   ops;
     auto       item    = ops.Wire("pd_op.where", { &condition.view, &x.view, &y.view }, { &output.view });
     const auto options = Options();
     item->KernelDispatch(options);
 
-    item->GetInputs()[1]  = &wide_x.view;
-    item->GetInputs()[2]  = &wide_y.view;
-    item->GetOutputs()[0] = &wide_output.view;
+    item->GetInputs()[1]  = &changed_x.view;
+    item->GetInputs()[2]  = &changed_y.view;
+    item->GetOutputs()[0] = &changed_output.view;
     EXPECT_THROW(item->KernelReDispatch(options), std::runtime_error);
 }
 
@@ -1243,8 +1383,13 @@ TEST(DefaultInternalLayout, NarrowUnaryStagesDenseInputThroughWorkerScratch) {
                                        ops.Wire("pd_op.swish", { &input.view }, { &actual.view });
             const auto make_dispatch =
                 quantized ? operator_impl::CreateUnaryInt8Dispatch : operator_impl::CreateUnaryDispatch;
+            // Selecting without a scratch budget must still allow staging at bind time.
+            options.shared_mem_bytes = 0;
+            const auto specs         = Specs(item->GetInputs());
+            const auto output        = Spec(&actual.view);
+            auto       dispatch      = make_dispatch(*item, specs, output, options);
             options.shared_mem_bytes = 3 * columns * bytes;
-            auto dispatch            = make_dispatch(*item, Specs(item->GetInputs()), Spec(&actual.view), options);
+            dispatch->ReDispatch(*item, specs, output, options);
             ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
             const auto              before = input.Snapshot();
             std::vector<DLTensor *> reference{ &expected.view }, outputs{ &actual.view };
@@ -1314,13 +1459,15 @@ TEST(DefaultInternalLayout, NarrowBinaryStagesOnlyPitchedOperandsAndResult) {
                                                                   &zero.view, &scale.view, &zero.view },
                                                                 { &actual.view }, { 2, 3, 4, 5, 6, 7 }) :
                                                        ops.Wire("pd_op.add", { &lhs.view, &rhs.view }, { &actual.view });
+                options.shared_mem_bytes = 0;
+                const auto specs         = Specs(item->GetInputs());
+                const auto output        = Spec(&actual.view);
+                auto       dispatch =
+                    quantized ? operator_impl::CreateInt8BinaryDispatch(*item, specs, output, options) :
+                                      operator_impl::CreateBinaryDispatch("pd_op.add", specs[0], specs[1], output, options);
                 // Split the work into tiles and leave a singleton tail.
                 options.shared_mem_bytes = 12 * columns * bytes;
-                const auto specs         = Specs(item->GetInputs());
-                auto       dispatch      = quantized ?
-                                               operator_impl::CreateInt8BinaryDispatch(*item, specs, Spec(&actual.view), options) :
-                                               operator_impl::CreateBinaryDispatch("pd_op.add", specs[0], specs[1],
-                                                                                   Spec(&actual.view), options);
+                dispatch->ReDispatch(*item, specs, output, options);
                 ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
                 const auto              lhs_before = lhs.Snapshot();
                 const auto              rhs_before = rhs.Snapshot();
@@ -1438,26 +1585,24 @@ std::unique_ptr<Dispatch> DenseDispatch(const Item &                            
                                         const SpecType &                           output,
                                         const operator_impl::NativeKernelOptions & options) {
     using namespace operator_impl;
-    const auto kind = item.OpType();
+    const auto kind   = item.OpType();
+    auto       create = CreateConvMmt4dDispatch;
     if (kind == "pd_op.matmul_mmt4d") {
-        return CreateMatmulMmt4dDispatch(item, inputs, output, options);
+        create = CreateMatmulMmt4dDispatch;
+    } else if (kind == "pd_op.matmul_mmt4d_constant") {
+        create = CreateMatmulMmt4dConstantDispatch;
+    } else if (kind == "pd_op.conv1d_direct") {
+        create = CreateConv1dDirectDispatch;
+    } else if (kind == "pd_op.conv2d_direct") {
+        create = CreateConv2dDirectDispatch;
+    } else if (kind == "pd_op.conv2d_dw") {
+        create = CreateAlgorithmDepthwiseDispatch;
+    } else if (kind == "pd_op.conv2d_expand_im2col_mmt4d") {
+        create = CreateConvExpandMmt4dDispatch;
     }
-    if (kind == "pd_op.matmul_mmt4d_constant") {
-        return CreateMatmulMmt4dConstantDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv1d_direct") {
-        return CreateConv1dDirectDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_direct") {
-        return CreateConv2dDirectDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_dw") {
-        return CreateAlgorithmDepthwiseDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_expand_im2col_mmt4d") {
-        return CreateConvExpandMmt4dDispatch(item, inputs, output, options);
-    }
-    return CreateConvMmt4dDispatch(item, inputs, output, options);
+    auto dispatch = create(item, inputs, output, options);
+    dispatch->ReDispatch(item, inputs, output, options);
+    return dispatch;
 }
 
 const Item & DenseItem(const framework::SpineGraphExecutor & executor) {
@@ -1724,6 +1869,53 @@ TEST(DefaultInternalLayout, PitchedRuntimeMatmulTransposesKeepInt8RowAndColumnCo
     CheckTransposedRuntimeMatmul(core::dtype::kInt8);
 }
 
+TEST(DefaultInternalLayout, RuntimeMatmulKeepsAsymmetricRequantizationAcrossKBlocks) {
+    // Start with two panels so a kernel chosen only for the initial K would lose the
+    // per-row correction on IME2 when the same dispatch reaches a single panel.
+    constexpr int64_t kb = 16;
+    const auto        i8 = core::dtype::kInt8;
+    Buffer            a(i8, { 2, kb + 1 }), b(i8, { kb + 1, 1 }), y(i8, { 2, 1 });
+    Buffer bias(core::dtype::kFloat32, { 1 }), scale(core::dtype::kFloat32, { 1 }), zero(i8, { 1 }), rhs_zp(i8, { 1 });
+    bias.Set(0, 1);
+    scale.Set(0, 1);
+    zero.Set(0, 0);
+    rhs_zp.Set(0, 1);
+
+    PirItems                ops;
+    const pir::AttributeMap attrs{
+        { "mb",         ops.builder.int64_attr(16)                                        },
+        { "nb",         ops.builder.int64_attr(32)                                        },
+        { "kb",         ops.builder.int64_attr(kb)                                        },
+        { "transA",     ops.builder.bool_attr(false)                                      },
+        { "transB",     ops.builder.bool_attr(false)                                      },
+        { "perm_inner", ops.builder.bool_attr(false)                                      },
+        { "precision",  ops.builder.str_attr("int8")                                      },
+        { "epilogue",   ops.builder.int64_attr(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) }
+    };
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(ops.Wire(
+        "pd_op.matmul_mmt4d",
+        { &a.view, &b.view, &bias.view, &scale.view, &zero.view, &scale.view, &rhs_zp.view, &scale.view, &zero.view },
+        { &y.view }, { 3, 4, 5, 6, 7, 8 }, attrs));
+    bool initialize = true;
+    for (int64_t k : std::array<int64_t, 5>{ kb + 1, kb, kb - 1, 0, 2 * kb }) {
+        SCOPED_TRACE(k);
+        a.Reset({ 2, k }, 0);
+        b.Reset({ k, 1 }, 0);
+        for (int64_t j = 0; j < k; ++j) {
+            a.Set(j, 1);
+            a.Set(k + j, 2);
+            b.Set(j, 2);
+        }
+        RunItems(items, Options(1), initialize);
+        initialize = false;
+        // With B - zero_point = 1 the two row sums differ, including at the K tail.
+        EXPECT_EQ(y.Get(0), 1 + k);
+        EXPECT_EQ(y.Get(1), 1 + 2 * k);
+        y.ExpectGuards();
+    }
+}
+
 struct SpecializedConvCase {
     DLDataType dtype, output_type;
     int        rank;
@@ -1909,6 +2101,58 @@ TEST(DefaultInternalLayout, PitchedDirect2dFp16PreservesInputAndOutputSpatialPit
     if (!CheckSpecializedConv({ core::dtype::kFloat16, core::dtype::kFloat16, 2, 6, 9, 1, 3, 2, 1 },
                               "pd_op.conv2d_direct")) {
         GTEST_SKIP() << "The current target does not select an FP16 Direct2D tuple";
+    }
+}
+
+TEST(DefaultInternalLayout, Direct2dUpdatesSamePaddingAtEqualOutputSize) {
+    const auto dtype = core::dtype::kFloat16;
+    Builder    builder("direct_same_padding");
+    builder.AddInput("x", { 1, -1, -1, 6 }, dtype);
+    builder.AddInitializer("w", { 9, 6, 3, 3 }, dtype);
+    builder.AddOutput("y", { 1, -1, -1, 9 }, dtype);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
+    conv.AddAttribute("strides", Dims{ 2, 2 });
+    Buffer weight(dtype, { 9, 6, 3, 3 }), input(dtype, { 1, 5, 5, 6 });
+    for (int64_t i = 0; i < weight.Count(); ++i) {
+        weight.Set(i, i == 0 ? 1 : 0);
+    }
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &input }
+    };
+    const std::map<std::string, Buffer *> constants{
+        { "w", &weight }
+    };
+    auto executor = CompileGraph(builder.Build(), inputs, constants);
+    if (DenseItem(*executor).OpType() != "pd_op.conv2d_direct") {
+        GTEST_SKIP() << "The current target does not select FP16 Direct2D";
+    }
+    // The top-left tap sees padding on an odd side and data on an even side.
+    // All four cases have the same output shape and use the same packed weights.
+    for (const auto & hw : {
+             Dims{ 5, 5 },
+             Dims{ 5, 6 },
+             Dims{ 6, 5 },
+             Dims{ 6, 6 }
+    }) {
+        SCOPED_TRACE(::testing::PrintToString(hw));
+        input.Reset({ 1, hw[0], hw[1], 6 }, 0);
+        for (int64_t i = 0; i < input.Count(); ++i) {
+            input.Set(i, 1);
+        }
+        Buffer output(dtype, { 1, 3, 3, 9 });
+        executor->BindInputs({ &input.view });
+        executor->Compile();
+        executor->BindOutputs({ &output.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                const bool padded = (row == 0 && hw[0] == 5) || (col == 0 && hw[1] == 5);
+                EXPECT_EQ(output.Get((row * 3 + col) * 9), padded ? 0 : 1);
+            }
+        }
+        output.ExpectGuards();
     }
 }
 
@@ -2228,6 +2472,7 @@ TEST(DefaultInternalLayout, LstmRecurrenceUsesOnlyAvailableWorkerScratch) {
     auto     item   = ops.Wire("pd_op.lstm_recurrence", { &xw.view, &r.view }, { &y.view, &yh.view, &yc.view }, { 1 });
     auto     inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
     auto     dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    dispatch->ReDispatch(*item, inputs, outputs, options);
     std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
         core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
     ASSERT_TRUE(workspace);
@@ -2285,15 +2530,15 @@ TEST(DefaultInternalLayout, LstmRecurrenceReacquiresScratchAfterCooperativeBarri
     auto     options = Options(3);
     auto     inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
     auto     dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
-        core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
-    ASSERT_TRUE(workspace);
     std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
     spert::Stream           stream(spert::default_backend(), 1);
     const auto              capacity = options.shared_mem_bytes;
     for (size_t budget : { size_t(0), capacity }) {
         options.shared_mem_bytes = budget;
         dispatch->ReDispatch(*item, inputs, outputs, options);
+        std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
+            core::SpineMemoryAlloc(dispatch->WorkspaceBytes()), &core::SpineMemoryFree);
+        ASSERT_TRUE(workspace);
         auto future = stream.launch(spert::Grid(3), [&](spert::Context * context) {
             dispatch->Run(item->GetInputs(), budget ? item->GetOutputs() : reference, workspace.get(),
                           context->program_id(0), 3, context);

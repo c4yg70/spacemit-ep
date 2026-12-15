@@ -32,10 +32,26 @@ struct Layout {
     }
 };
 
+struct Context;
+
+struct Selection {
+    using SampleFn = void (*)(const Context &, const uint8_t *, const uint8_t *, uint8_t *, int64_t, int64_t);
+    SampleFn   sample;
+    DLDataType image, grid;
+    bool       nearest, align_corners, channels_first;
+};
+
 struct Context {
     std::array<Layout, 3> layouts;
-    bool                  nearest, align_corners, channels_first;
+    Selection             selection;
 };
+
+Selection    Select(const Attributes &, DLDataType image, DLDataType grid);
+const char * BindPlan(const Selection &,
+                      const DLTensor & image,
+                      const DLTensor & grid,
+                      const DLTensor & output,
+                      Context &);
 
 // PreparePlan copies metadata only. Each worker computes a disjoint set of pixels
 // and its four taps fit on the stack, so Forward needs no external workspace.

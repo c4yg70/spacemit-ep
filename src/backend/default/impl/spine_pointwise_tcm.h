@@ -2,25 +2,23 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_physical_row_schedule.h"
 #include "backend/default/impl/spine_pointwise_view.h"
-#include "backend/default/impl/tensor_copy_utils.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl::detail {
 class PointwiseTcmStaging {
   public:
-    void Prepare(DLDataType dtype, const NativeKernelOptions & options, bool enabled = true) {
-        const SpineArchInfoDef arch{ options.arch };
-        const bool k1 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA60 && options.vector_bits == 256;
-        const bool k3 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
-        // Use the measured pointwise limit of one vector register.
-        row_limit_bytes_ =
-            enabled && (k1 || k3) && HasNativeCore(arch.fields.core_arch_id) ? options.vector_bits / 8 : 0;
-        capacity_ = options.shared_mem_bytes;
-        bytes_    = core::DTypeBytes(dtype);
-        copy_     = row_limit_bytes_ && capacity_ ? SelectTensorCopy(dtype, options.arch) : nullptr;
+    PointwiseTcmStaging(DLDataType dtype, const NativeKernelOptions & options, bool eligible = true) :
+        bytes_(core::DTypeBytes(dtype)),
+        row_limit_bytes_(eligible ? RowLimit(options) : 0),
+        // Bind the optional copy independently of the first frame's TCM budget.
+        copy_(row_limit_bytes_ ? mlir::speir::spekernel::get_spe_memcpy2d_function(options.arch, bytes_) : nullptr) {}
+
+    void Schedule(const NativeKernelOptions & options, bool enabled = true) {
+        capacity_ = enabled && copy_ ? options.shared_mem_bytes : 0;
     }
 
     // Staging only compacts rectangles whose broadcasts and widths are
@@ -70,7 +68,7 @@ class PointwiseTcmStaging {
                   spert::Context *                       context,
                   Compute                                compute) const {
         const auto row_bytes = rectangle.columns * bytes_;
-        if (!copy_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
+        if (!capacity_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
             rectangle.input_pitch != row_bytes || rectangle.output_pitch <= row_bytes) {
             return false;
         }
@@ -101,7 +99,7 @@ class PointwiseTcmStaging {
                    spert::Context *                           context,
                    Compute                                    compute) const {
         const auto row_bytes = rectangle.cols * bytes_;
-        if (!copy_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
+        if (!capacity_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
             rectangle.lhs_rows != rectangle.rows || rectangle.rhs_rows != rectangle.rows ||
             rectangle.lhs_cols != rectangle.cols || rectangle.rhs_cols != rectangle.cols) {
             return false;
@@ -151,6 +149,14 @@ class PointwiseTcmStaging {
     }
 
   private:
+    static int64_t RowLimit(const NativeKernelOptions & options) {
+        const SpineArchInfoDef arch{ options.arch };
+        const bool k1 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA60 && options.vector_bits == 256;
+        const bool k3 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
+        // Use the measured pointwise limit of one vector register.
+        return (k1 || k3) && HasNativeCore(arch.fields.core_arch_id) ? options.vector_bits / 8 : 0;
+    }
+
     static bool HasNativeCore(SpineCoreArchID target) {
         // The generic runtime can advertise either device's core and VLEN.
         static const auto cores = [] {
@@ -164,8 +170,8 @@ class PointwiseTcmStaging {
         });
     }
 
-    mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
-    int64_t                                           row_limit_bytes_{ 0 }, bytes_{ 0 };
-    size_t                                            capacity_{ 0 };
+    const int64_t                                           bytes_, row_limit_bytes_;
+    const mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
+    size_t                                                  capacity_{ 0 };
 };
 }  // namespace spacemit::operator_impl::detail

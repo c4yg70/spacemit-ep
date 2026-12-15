@@ -11,6 +11,6 @@ std::unique_ptr<ComputeDispatch> SelectAssignValueDispatch(const DispatchInputs 
                      args.outputs.front().ElementCount() == literal.count &&
                      static_cast<size_t>(core::DTypeBytes(args.outputs.front().dtype)) == literal.element_bytes,
                  "Default assign_value result metadata differs from its literal");
-    return CreateAssignValueDispatch(std::move(literal.bytes));
+    return CreatePreparationDispatch(args.item.OpType(), args.outputs.front().dtype, std::move(literal.bytes));
 }
 }  // namespace spacemit::operator_impl

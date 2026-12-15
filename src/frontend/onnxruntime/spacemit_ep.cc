@@ -106,6 +106,7 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
     config.default_legacy.disable_passes           = info.disable_passes;
     config.default_impl.disable_float16_epilogue   = info.disable_float16_epilogue;
     config.default_impl.dense_accuracy_level       = info.dense_accuracy_level;
+    config.default_impl.shape_bucket_size          = info.shape_bucket_size;
     auto & tile                                    = config.tile_compiler;
     tile.disable_float16_epilogue                  = info.disable_float16_epilogue;
     tile.dense_accuracy_level                      = info.dense_accuracy_level;

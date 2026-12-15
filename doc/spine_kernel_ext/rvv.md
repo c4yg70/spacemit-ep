@@ -39,34 +39,33 @@ guarantee physical cache coloring or fix extension function addresses.
   condition selects one RVV byte copy or vector fill. The loop uses the
   current VL for the final partial block. [Where ABI](../okf-helper/references/where.md)
 
-- `spe_softmax_nc<T>` and `spe_softmax_cn<T>` use the migrated RVV
-  Softmax kernels for FP32 and FP16. Both subtract the reduction maximum
-  before exponentiation, accept independent byte row pitches and write
-  only active lanes. FP16 NC reduces maxima in batches of eight rows and
-  handles the remaining rows independently. `SoftmaxWorkspaceElements`
-  reserves `c+8` floats for NC and `n*(c+1)` for CN. Null workspace or
-  unaligned tensor bases or pitches select the scalar path.
+- `spe_softmax_nc<T>` and `spe_softmax_cn<T>` accept FP32 and FP16.
+  The extension ABI uses two byte strides per operand, contiguous inner
+  axes, and `(c,n)` for `c` independent distributions of length `n`.
+  NC reduces the rows of `[n,c]`. CN reduces the columns of `[c,n]`.
+  Both subtract the reduction maximum before exponentiation. FP16 CN
+  reduces maxima in batches of eight rows and handles the remaining rows
+  independently. A null workspace or unaligned tensor geometry selects
+  the scalar path.
 
-- `spe_log_softmax_nc<T>` / `spe_log_softmax_cn<T>`: f32/f16 stable
-  log-softmax, byte offsets and independent signed row pitches. NC vectorizes
-  C with FP32 reductions, double accumulation of vector sums and scalar log.
-  CN vectorizes independent N columns and uses FP32 compensated sums plus
-  an exponent/mantissa logarithm. Both use a degree-seven exponential
-  polynomial; FP16 widens before arithmetic and narrows only at the final
-  store. NaN/Inf classifications follow scalar. Nonpositive geometry returns
-  without touching pointers; unaligned effective bases or row pitches fall
-  back to scalar. Exact in-place is supported. Non-null workspace stages
-  centered FP32 logits during sum-exp and supplies the output pass without
-  rereading input. The shared `SoftmaxWorkspaceElements(nc,n,c)` allocation
-  contract reserves `c+8` floats for NC and `n*(c+1)` for CN, float-aligned
-  and disjoint from input/output. NC reserves eight unused slots after the
-  logits; CN starts with `n` unused slots then `[c,n]` centered logits.
-  These reserved slots preserve the shared Softmax allocation contract.
-  Null workspace retains the streaming path for existing EPC callers; no
-  dynamic allocation is used. Reduction order and FP32 math preclude bitwise agreement with
-  the double reference; no unmeasured performance improvement is claimed.
-  The direct `spacemit_spekernel_ext_log_softmax_unit_test` covers this API;
-  the workspace changes and tests have not been built or executed.
+- `spe_log_softmax_nc<T>` and `spe_log_softmax_cn<T>` follow the same
+  layout and byte stride rules. NC vectorizes independent C columns and
+  uses FP32 compensated sums plus an exponent/mantissa logarithm. CN
+  vectorizes N with FP32 reductions, double accumulation of vector sums
+  and scalar log. Both use a degree-seven exponential polynomial. FP16
+  widens before arithmetic and narrows only at the final store. NaN/Inf
+  classifications follow scalar. Unaligned effective bases or row pitches
+  select scalar. A non-null workspace stages centered FP32 logits. A null
+  workspace uses the streaming path.
+
+Both operations support exact in-place execution. Nonpositive geometry
+touches no buffer. `SoftmaxWorkspaceElements(nc,c,n)` counts float-aligned
+floats disjoint from input and output. NC reserves `c` initial slots
+followed by an `[n,c]` tile. CN uses one row of `n` elements and eight
+extra slots for the FP16 Softmax row maxima. When `c == 1` and both row
+pitches equal `sizeof(T)`, NC uses a single CN row and keeps its original
+`n+1` floats, including the reserved first slot. The direct
+`spacemit_spekernel_ext_log_softmax_unit_test` checks these boundaries.
 
 - `spe_layernorm_nc<T>`: f32/f16 strided NC views, all offsets/strides in
   bytes. Paired rows share gamma/beta; independent input/output contiguity
@@ -86,12 +85,15 @@ guarantee physical cache coloring or fix extension function addresses.
   Remaining rows preserve the original merge order. CN interleaves two
   independent output rows, handles an odd row separately, keeps partials
   across a short final strip and restores the first VL before the horizontal
-  sum. NC Avg multiplies by the reciprocal and CN Avg divides by N.
+  sum. A single contiguous NC column (`c == 1`, input row pitch equal
+  to the element size) uses the CN path for every operation. The general
+  NC Avg multiplies by the reciprocal and CN Avg divides by N.
   Integer Avg uses wider lanes or the exact 128-bit reference when necessary.
 - `spe_reduce_quantize.cc` handles I8 Avg and Sum. NC alternates pairs of
   load registers. Each signed I16 lane receives at most 256 input bytes and
   the two chains widen before merging. CN processes two output rows at a
   time with the same 256-term bound per lane and a widening horizontal sum.
+  Vectorizable NC calls with one contiguous column use the CN single-row tail.
   The I32 total includes the input zero-point correction once. The existing
   I64 scalar fallback handles non-contiguous inner dimensions and reductions
   exceeding `255*n <= INT32_MAX`. The I8 result rounds to nearest even before

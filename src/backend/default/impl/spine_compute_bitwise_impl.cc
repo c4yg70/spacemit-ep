@@ -15,18 +15,14 @@ namespace ext = mlir::speir::spekernel_ext;
 
 class SpineBitwiseUnaryDispatch final : public ComputeDispatch {
   public:
-    SpineBitwiseUnaryDispatch(const OperatorItem &                 item,
-                              const std::vector<SpineTensorInfo> & inputs,
-                              const SpineTensorInfo &              output,
-                              const NativeKernelOptions &          options,
-                              ext::spe_bitwise_op                  op) :
-        kind_(item.OpType()),
-        dtype_(output.dtype),
-        arch_(options.arch),
-        op_(op),
-        function_(detail::SelectBitwiseUnary2D(arch_, dtype_, op_)) {
-        SPINE_EXPECT(function_, "Default bitwise unary kernel unavailable: {}", kind_);
-        ReDispatch(item, inputs, output, options);
+    SpineBitwiseUnaryDispatch(const OperatorItem &        item,
+                              DLDataType                  dtype,
+                              const NativeKernelOptions & options,
+                              ext::spe_bitwise_op         op) :
+        dtype_(dtype),
+        function_(detail::SelectBitwiseUnary2D(options.arch, dtype_, op)),
+        staging_(dtype_, options) {
+        SPINE_EXPECT(function_, "Default bitwise unary kernel unavailable: {}", item.OpType());
     }
 
     std::string_view Name() const override { return "bitwise_unary"; }
@@ -37,15 +33,13 @@ class SpineBitwiseUnaryDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
-        SPINE_EXPECT(item.OpType() == kind_ && options.arch == arch_ && inputs.size() == 1 &&
-                         inputs[0].dtype == dtype_ && output.dtype == dtype_ && inputs[0].shape == output.shape,
-                     "Default bitwise unary metadata mismatch");
+        SPINE_EXPECT(inputs.size() == 1 && inputs[0].shape == output.shape, "Default bitwise geometry mismatch");
         TensorBytes(inputs[0]);
         TensorBytes(output);
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        staging_.Prepare(dtype_, options);
+        staging_.Schedule(options);
         count_   = detail::Product(output.shape);
         workers_ = options.workers;
     }
@@ -77,31 +71,25 @@ class SpineBitwiseUnaryDispatch final : public ComputeDispatch {
     }
 
   private:
-    const std::string              kind_;
-    const DLDataType               dtype_;
-    const uint64_t                 arch_;
-    const ext::spe_bitwise_op      op_;
-    detail::BitwiseUnary2DFunction function_{ nullptr };
-    TensorLayout                   input_layout_, output_layout_;
-    detail::PhysicalRowSchedule    rows_;
-    detail::PointwiseTcmStaging    staging_;
-    int64_t                        count_{ 0 }, workers_{ 1 };
+    const DLDataType                     dtype_;
+    const detail::BitwiseUnary2DFunction function_;
+
+    TensorLayout                input_layout_, output_layout_;
+    detail::PhysicalRowSchedule rows_;
+    detail::PointwiseTcmStaging staging_;
+    int64_t                     count_{ 0 }, workers_{ 1 };
 };
 
 class SpineBitwiseBinaryDispatch final : public ComputeDispatch {
   public:
-    SpineBitwiseBinaryDispatch(const OperatorItem &                 item,
-                               const std::vector<SpineTensorInfo> & inputs,
-                               const SpineTensorInfo &              output,
-                               const NativeKernelOptions &          options,
-                               ext::spe_bitwise_op                  op) :
-        kind_(item.OpType()),
-        dtype_(output.dtype),
-        arch_(options.arch),
-        op_(op),
-        function_(detail::SelectBitwiseBinary2D(arch_, dtype_, op_)) {
-        SPINE_EXPECT(function_, "Default bitwise binary kernel unavailable: {}", kind_);
-        ReDispatch(item, inputs, output, options);
+    SpineBitwiseBinaryDispatch(const OperatorItem &        item,
+                               DLDataType                  dtype,
+                               const NativeKernelOptions & options,
+                               ext::spe_bitwise_op         op) :
+        dtype_(dtype),
+        function_(detail::SelectBitwiseBinary2D(options.arch, dtype_, op)),
+        staging_(dtype_, options) {
+        SPINE_EXPECT(function_, "Default bitwise binary kernel unavailable: {}", item.OpType());
     }
 
     std::string_view Name() const override { return "bitwise_binary"; }
@@ -112,9 +100,7 @@ class SpineBitwiseBinaryDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 2);
-        SPINE_EXPECT(item.OpType() == kind_ && options.arch == arch_ && inputs.size() == 2 &&
-                         inputs[0].dtype == dtype_ && inputs[1].dtype == dtype_ && output.dtype == dtype_,
-                     "Default bitwise binary metadata mismatch");
+        SPINE_EXPECT(inputs.size() == 2, "Default bitwise geometry mismatch");
         TensorBytes(inputs[0]);
         TensorBytes(inputs[1]);
         TensorBytes(output);
@@ -122,7 +108,7 @@ class SpineBitwiseBinaryDispatch final : public ComputeDispatch {
         rhs_layout_    = detail::Layout(inputs[1]);
         output_layout_ = detail::Layout(output);
         schedule_.ScheduleTensors(inputs[0], inputs[1], output);
-        staging_.Prepare(dtype_, options);
+        staging_.Schedule(options);
         workers_ = options.workers;
     }
 
@@ -155,11 +141,9 @@ class SpineBitwiseBinaryDispatch final : public ComputeDispatch {
     }
 
   private:
-    const std::string               kind_;
-    const DLDataType                dtype_;
-    const uint64_t                  arch_;
-    const ext::spe_bitwise_op       op_;
-    detail::BitwiseBinary2DFunction function_{ nullptr };
+    const DLDataType                      dtype_;
+    const detail::BitwiseBinary2DFunction function_;
+
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
     detail::BinaryBroadcastSchedule schedule_;
     detail::PointwiseTcmStaging     staging_;
@@ -174,10 +158,14 @@ std::unique_ptr<ComputeDispatch> CreateBitwiseDispatch(const OperatorItem &     
     const auto * descriptor = core::FindPointwise(item.OpType());
     SPINE_EXPECT(descriptor && descriptor->family == core::PointwiseFamily::kBitwise,
                  "unsupported Default bitwise operation: {}", item.OpType());
+    ValidateDataSlots(item, descriptor->data_arity);
+    SPINE_EXPECT(inputs.size() == descriptor->data_arity && inputs[0].dtype == output.dtype &&
+                     (inputs.size() == 1 || inputs[1].dtype == output.dtype),
+                 "Default bitwise operand type mismatch");
     const auto op = static_cast<ext::spe_bitwise_op>(cinn::backends::SpeKernelBitwiseOpId(item.OpType()));
     if (descriptor->data_arity == 1) {
-        return std::make_unique<SpineBitwiseUnaryDispatch>(item, inputs, output, options, op);
+        return std::make_unique<SpineBitwiseUnaryDispatch>(item, output.dtype, options, op);
     }
-    return std::make_unique<SpineBitwiseBinaryDispatch>(item, inputs, output, options, op);
+    return std::make_unique<SpineBitwiseBinaryDispatch>(item, output.dtype, options, op);
 }
 }  // namespace spacemit::operator_impl

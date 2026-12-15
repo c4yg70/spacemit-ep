@@ -3,6 +3,7 @@
 
 #include "paddle/cinn/backends/spe_kernel_emitc_prologue.h"
 
+#include <optional>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -11,13 +12,15 @@ namespace cinn {
 namespace backends {
 namespace {
 
-// func_name -> template declaration body (trailing semicolon included). The
+// (func_name, optional scope) -> template declaration body (trailing semicolon included). The
 // signature must match the retained explicit instantiation bit-for-bit or the
 // JIT object fails to link; keep in sync with spe_kernel_func_types.h /
 // spe_kernel_ext.h / the kEntries registry.
 struct KernelDecl {
     std::string_view func_name;
     std::string_view decl;
+    // Public and extension kernels can have the same name with different ABIs.
+    std::optional<SpeKernelScope> scope{};
 };
 
 constexpr KernelDecl kKernelDecls[] = {
@@ -204,24 +207,36 @@ constexpr KernelDecl kKernelDecls[] = {
       "                       int64_t n_start, void * epilogue);" },
     { "spe_log_softmax_nc",
       "template <typename T>\n"
-      "void spe_log_softmax_nc(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
-      "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
     { "spe_log_softmax_cn",
       "template <typename T>\n"
-      "void spe_log_softmax_cn(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
-      "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
+    { "spe_softmax_nc",
+      "template <typename T>\n"
+      "void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
+    { "spe_softmax_cn",
+      "template <typename T>\n"
+      "void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
     { "spe_softmax_nc",
       "template <typename T>\n"
       "void spe_softmax_nc(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
       "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "                    void * softmax_buffer);",
+      SpeKernelScope::kSpeKernel },
     { "spe_softmax_cn",
       "template <typename T>\n"
       "void spe_softmax_cn(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
       "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "                    void * softmax_buffer);",
+      SpeKernelScope::kSpeKernel },
     { "spe_mmt4d",
       "template <typename lhs_type, typename rhs_type, typename out_type, typename kernel_block,\n"
       "          bool blockwise_output, size_t epilogue_type>\n"
@@ -418,9 +433,9 @@ constexpr KernelDecl kKernelDecls[] = {
       "    float in_scale, int32_t in_zero_point, float out_scale, int32_t out_zero_point);" },
 };
 
-std::string FindKernelDecl(const std::string & func_name, SpeKernelScope) {
+std::string FindKernelDecl(const std::string & func_name, SpeKernelScope scope) {
     for (const auto & entry : kKernelDecls) {
-        if (entry.func_name == func_name) {
+        if (entry.func_name == func_name && (!entry.scope || *entry.scope == scope)) {
             return std::string(entry.decl);
         }
     }

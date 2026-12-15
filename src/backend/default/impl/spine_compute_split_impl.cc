@@ -12,10 +12,9 @@ class SpineSplitDispatch final : public ComputeDispatch {
                        const std::vector<SpineTensorInfo> & inputs,
                        const std::vector<SpineTensorInfo> & outputs,
                        const NativeKernelOptions &          options) :
-        dtype_(inputs.at(0).dtype),
-        bytes_(core::DTypeBytes(dtype_)),
+        bytes_(core::DTypeBytes(inputs.at(0).dtype)),
         axis_(detail::TensorAxis(item.GetIntAttribute("axis", 0), inputs[0].shape.size())),
-        kernel_(detail::SelectTensorCopy(dtype_, options.arch)),
+        kernel_(detail::SelectTensorCopy(inputs[0].dtype, options.arch)),
         widths_(outputs.size()),
         offsets_(outputs.size()) {
         SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && !outputs.empty(),
@@ -29,28 +28,23 @@ class SpineSplitDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        const auto & shape = inputs[0].shape;
-        SPINE_EXPECT(inputs[0].dtype == dtype_ && axis_ < static_cast<int64_t>(shape.size()),
-                     "Split input metadata changed");
+        auto       shape  = inputs[0].shape;
+        const auto extent = shape.at(axis_);
         TensorBytes(inputs[0]);
         outer_           = detail::Product(core::SpineDims(shape.begin(), shape.begin() + axis_));
         const auto inner = detail::Product(core::SpineDims(shape.begin() + axis_ + 1, shape.end()));
-        input_pitch_     = detail::Multiply(detail::Multiply(shape[axis_], inner), bytes_);
+        input_pitch_     = detail::Multiply(detail::Multiply(extent, inner), bytes_);
         int64_t section  = 0;
         for (size_t i = 0; i < widths_.size(); ++i) {
             const auto & output = outputs[i];
-            SPINE_EXPECT(output.dtype == dtype_ && output.shape.size() == shape.size(),
-                         "Split result type/rank mismatch");
             TensorBytes(output);
-            for (size_t d = 0; d < shape.size(); ++d) {
-                SPINE_EXPECT(d == static_cast<size_t>(axis_) || output.shape[d] == shape[d],
-                             "Split changes a nonsplit dimension");
-            }
+            shape[axis_] = output.shape.at(axis_);
+            SPINE_EXPECT(output.shape == shape, "Split changes a nonsplit dimension");
             offsets_[i] = detail::Multiply(detail::Multiply(section, inner), bytes_);
             widths_[i]  = detail::Multiply(output.shape[axis_], inner);
             section     = detail::Add(section, output.shape[axis_]);
         }
-        SPINE_EXPECT(section == shape[axis_], "Split sections do not cover the input axis");
+        SPINE_EXPECT(section == extent, "Split sections do not cover the input axis");
         workers_      = options.workers;
         input_layout_ = detail::Layout(inputs[0]);
         output_layouts_.clear();
@@ -91,12 +85,12 @@ class SpineSplitDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                                      input_layout_;
-    std::vector<TensorLayout>                         output_layouts_;
-    DLDataType                                        dtype_;
-    int64_t                                           bytes_, axis_, outer_{ 0 }, input_pitch_{ 0 }, workers_{ 1 };
-    mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
-    core::SpineDims                                   widths_, offsets_;
+    TensorLayout                                            input_layout_;
+    std::vector<TensorLayout>                               output_layouts_;
+    const int64_t                                           bytes_, axis_;
+    int64_t                                                 outer_{ 0 }, input_pitch_{ 0 }, workers_{ 1 };
+    const mlir::speir::spekernel::spe_memcpy2d_function_def kernel_;
+    core::SpineDims                                         widths_, offsets_;
 };
 }  // namespace
 
@@ -104,6 +98,9 @@ std::unique_ptr<ComputeDispatch> CreateSplitDispatch(const OperatorItem &       
                                                      const std::vector<SpineTensorInfo> & inputs,
                                                      const std::vector<SpineTensorInfo> & outputs,
                                                      const NativeKernelOptions &          options) {
+    for (const auto & output : outputs) {
+        SPINE_EXPECT(output.dtype == inputs.at(0).dtype, "Split dtype mismatch");
+    }
     return std::make_unique<SpineSplitDispatch>(item, inputs, outputs, options);
 }
 }  // namespace spacemit::operator_impl

@@ -48,6 +48,24 @@ TEST(SpeReduceQuantized, NonSquareViewReducesNAndRoundsBeforeAddingOddZeroPoint)
     });
 }
 
+TEST(SpeReduceQuantized, SingleColumnRealMeanIgnoresOutputEncoding) {
+    // Average the centered values [0,1,5] before applying the input scale.
+    // The real output must not be rounded or shifted by the output encoding.
+    int8_t     input[]{ -99, 1, 2, 6 };
+    const auto check = [&](auto kernel, auto value) {
+        using T = decltype(value);
+        T output{};
+        kernel(input, 1, { 1, 1 }, &output, 0, { sizeof(T), sizeof(T) }, 1, 3, .25f, 1, 4.f, 5);
+        EXPECT_EQ(static_cast<float>(output), .5f);
+    };
+    check(ext::scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
+    check(ext::scalar::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
+#ifdef REDUCE_QUANT_TEST_RVV
+    check(ext::rvv::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
+    check(ext::rvv::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
+#endif
+}
+
 TEST(SpeReduceQuantized, WideAccumulationPrecedesConversionForStridedViewsAndVectorTails) {
     // Both dimensions cross 128 lanes. Constant channels overflow I16 in
     // both directions, while the mixed channels expose premature saturation.
@@ -108,9 +126,15 @@ TEST(SpeReduceQuantized, LastTapAtGuardPageWithExtremeZeroPoints) {
 
     ForEachKernelPair([&](bool nc, Kernel sum, Kernel mean) {
         for (const int64_t n : { 1, 2, 3, 4, 5, 7, 8, 9, 127, 128, 129, 255, 256, 257, 511, 512, 513 }) {
-            for (const int64_t c : { 1, 5 }) {
-                const int64_t pitch = (nc ? c : n) + 1;
-                const int64_t span  = pitch * (nc ? n : c) - 1;
+            // The compact single column can use the CN tail. With a gap
+            // the same final tap must still be read at its NC address.
+            for (auto [c, gap] : {
+                     std::array<int64_t, 2>{ 1, 0 },
+                      { 1, 1 },
+                      { 5, 1 }
+            }) {
+                const int64_t pitch = (nc ? c : n) + gap;
+                const int64_t span  = pitch * (nc ? n : c) - gap;
                 ASSERT_LE(span, page);
                 auto * input = end - span;
                 for (const int zp : { -128, 127 }) {

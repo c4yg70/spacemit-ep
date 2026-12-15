@@ -16,9 +16,9 @@ class Shape64Dispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         ValidateDataSlots(item, 1);
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && output.dtype == core::dtype::kInt64 &&
-                         output.shape == core::SpineDims{ static_cast<int64_t>(inputs[0].shape.size()) },
-                     "Default Shape64 requires an I64 vector with one element per input dimension");
+        SPINE_EXPECT(
+            inputs.size() == 1 && output.shape == core::SpineDims{ static_cast<int64_t>(inputs[0].shape.size()) },
+            "Default Shape64 requires a vector with one element per input dimension");
         TensorBytes(inputs[0]);
         shape_         = inputs[0].shape;
         output_layout_ = detail::Layout(output);

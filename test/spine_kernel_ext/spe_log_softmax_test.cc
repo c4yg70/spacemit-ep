@@ -12,8 +12,8 @@
 #include <vector>
 
 namespace {
-using Kernel  = void (*)(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, void *);
 namespace ext = mlir::speir::spekernel_ext;
+using Kernel  = decltype(&ext::scalar::spe_softmax_nc<float>);
 
 struct Implementation {
     const char * name;
@@ -54,8 +54,8 @@ template <class T> void Write(std::vector<unsigned char> & bytes, size_t offset,
 // storage and sentinel bytes expose tail stores and byte/element confusion.
 template <class T, bool logarithmic = true>
 void Check(bool    nc,
-           int64_t n,
            int64_t c,
+           int64_t n,
            bool    in_place,
            bool    unaligned,
            bool    exceptional      = false,
@@ -73,11 +73,11 @@ void Check(bool    nc,
     const int64_t output_offset    = guard + (output_pitch < 0 ? (rows - 1) * output_row_bytes : 0);
     std::vector<unsigned char> source(guard + rows * input_row_bytes + 32, 0xA5);
     const auto                 address = [&](int64_t distribution, int64_t reduction, int64_t pitch, int64_t offset) {
-        return offset + (nc ? distribution : reduction) * pitch +
-               (nc ? reduction : distribution) * static_cast<int64_t>(sizeof(T));
+        return offset + (nc ? reduction : distribution) * pitch +
+               (nc ? distribution : reduction) * static_cast<int64_t>(sizeof(T));
     };
-    for (int64_t i = 0; i < n; ++i) {
-        for (int64_t k = 0; k < c; ++k) {
+    for (int64_t i = 0; i < c; ++i) {
+        for (int64_t k = 0; k < n; ++k) {
             // Values far below the maximum must have finite log probabilities even
             // though a materialized FP16 Softmax probability would underflow.
             double x = (static_cast<int>((i * 17 + k * 31) % 103) - 51) * 1.75;
@@ -110,27 +110,27 @@ void Check(bool    nc,
             std::vector<unsigned char> output(guard + rows * output_row_bytes + 32, 0xA5);
             auto &                     result             = in_place ? input : output;
             auto                       expected_bytes     = result;
-            const int64_t              workspace_elements = ext::SoftmaxWorkspaceElements(nc, n, c);
+            const int64_t              workspace_elements = ext::SoftmaxWorkspaceElements(nc, c, n);
             constexpr float            workspace_guard    = -12345.5f;
             std::vector<float>         workspace(workspace_elements + 2, workspace_guard);
-            (nc ? implementation.nc : implementation.cn)(input.data(), input_offset, input_pitch, result.data(),
-                                                         output_offset, output_pitch, n, c,
-                                                         use_workspace ? workspace.data() + 1 : nullptr);
+            (nc ? implementation.nc : implementation.cn)(input.data(), input_offset, { input_pitch, sizeof(T) },
+                                                         result.data(), output_offset, { output_pitch, sizeof(T) }, c,
+                                                         n, use_workspace ? workspace.data() + 1 : nullptr);
             EXPECT_EQ(workspace.front(), workspace_guard);
             EXPECT_EQ(workspace.back(), workspace_guard);
             if (use_workspace) {
-                EXPECT_NE(workspace[1 + (nc ? 0 : n)], workspace_guard);
+                EXPECT_NE(workspace[1 + (nc ? c : 0)], workspace_guard);
             }
-            for (int64_t i = 0; i < n; ++i) {
+            for (int64_t i = 0; i < c; ++i) {
                 double maximum = -std::numeric_limits<double>::infinity();
-                for (int64_t k = 0; k < c; ++k) {
+                for (int64_t k = 0; k < n; ++k) {
                     maximum = std::max(maximum, double(Read<T>(source, address(i, k, input_pitch, input_offset))));
                 }
                 double sum = 0;
-                for (int64_t k = 0; k < c; ++k) {
+                for (int64_t k = 0; k < n; ++k) {
                     sum += std::exp(double(Read<T>(source, address(i, k, input_pitch, input_offset))) - maximum);
                 }
-                for (int64_t k = 0; k < c; ++k) {
+                for (int64_t k = 0; k < n; ++k) {
                     const double shifted = double(Read<T>(source, address(i, k, input_pitch, input_offset))) - maximum;
                     const T expected = static_cast<T>(logarithmic ? shifted - std::log(sum) : std::exp(shifted) / sum);
                     const size_t at  = address(i, k, output_pitch, output_offset);
@@ -157,6 +157,54 @@ void Check(bool    nc,
     }
 }
 
+template <class T, bool logarithmic> void CheckSingleColumn() {
+    constexpr int64_t n = 259, bytes = sizeof(T);
+    constexpr float   guard = -12345.5f;
+    for (const auto & impl : Implementations<T, logarithmic>()) {
+        // A contiguous column must take the same reduction order as a CN row.
+        // The NC caller still supplies only one reserved float plus n values.
+        std::vector<T> row(n), reference(n);
+        for (int64_t i = 0; i < n; ++i) {
+            row[i] = static_cast<T>(((i * 37) % 97 - 48) / 16.0);
+        }
+        std::vector<float> scratch(ext::SoftmaxWorkspaceElements(false, 1, n));
+        impl.cn(row.data(), 0, { n * bytes, bytes }, reference.data(), 0, { n * bytes, bytes }, 1, n, scratch.data());
+        for (auto input_step : { 1, 2 }) {
+            for (auto output_step : { 1, 2 }) {
+                SCOPED_TRACE(::testing::Message() << impl.name << "/" << input_step << "/" << output_step);
+                std::vector<T> input(n * input_step, T{ -9 }), output(n * output_step, T{ -9 });
+                for (int64_t i = 0; i < n; ++i) {
+                    input[i * input_step] = row[i];
+                }
+                std::vector<float> workspace(n + 3, guard);
+                impl.nc(input.data(), 0, { input_step * bytes, bytes }, output.data(), 0,
+                        { output_step * bytes, bytes }, 1, n, workspace.data() + 1);
+                EXPECT_EQ(workspace.front(), guard);
+                EXPECT_EQ(workspace[1], guard);
+                EXPECT_EQ(workspace.back(), guard);
+                if (input_step == 1 && output_step == 1) {
+                    EXPECT_EQ(output, reference);
+                } else {
+                    for (int64_t i = 0; i < n; ++i) {
+                        EXPECT_NEAR(double(output[i * output_step]), double(reference[i]),
+                                    sizeof(T) == 2 ? 1e-2 : 1e-4);
+                        if (output_step > 1) {
+                            EXPECT_EQ(double(output[i * output_step + 1]), -9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SoftmaxExtensionTest, SingleColumnReusesRowOnlyWhenBothPitchesAreContiguous) {
+    CheckSingleColumn<float, false>();
+    CheckSingleColumn<_spe_fp16_, false>();
+    CheckSingleColumn<float, true>();
+    CheckSingleColumn<_spe_fp16_, true>();
+}
+
 TEST(LogSoftmaxTest, PitchedReductionAndColumnTailsStayStable) {
     for (bool nc : { false, true }) {
         for (int64_t input_direction : { -1, 1 }) {
@@ -170,10 +218,10 @@ TEST(LogSoftmaxTest, PitchedReductionAndColumnTailsStayStable) {
 
 TEST(SoftmaxExtensionTest, PitchedLayoutsAndVectorTailsMatchStableReference) {
     for (bool nc : { false, true }) {
-        const int64_t n = nc ? 9 : 521;
-        const int64_t c = nc ? 521 : 13;
-        Check<float, false>(nc, n, c, false, false);
-        Check<_spe_fp16_, false>(nc, n, c, false, false);
+        const int64_t c = nc ? 521 : 9;
+        const int64_t n = nc ? 13 : 521;
+        Check<float, false>(nc, c, n, false, false);
+        Check<_spe_fp16_, false>(nc, c, n, false, false);
     }
 }
 
@@ -213,11 +261,11 @@ TEST(LogSoftmaxTest, EmptyGeometryNeverDereferencesBuffers) {
         for (const auto implementation : implementations) {
             for (auto kernel : { implementation.nc, implementation.cn }) {
                 for (int64_t empty : { 0, -1 }) {
-                    kernel(nullptr, 0, 0, nullptr, 0, 0, empty, 13, nullptr);
-                    kernel(nullptr, 0, 0, nullptr, 0, 0, 13, empty, nullptr);
+                    kernel(nullptr, 0, {}, nullptr, 0, {}, empty, 13, nullptr);
+                    kernel(nullptr, 0, {}, nullptr, 0, {}, 13, empty, nullptr);
                     float untouched = 123.0f;
-                    kernel(nullptr, 0, 0, nullptr, 0, 0, empty, 13, &untouched);
-                    kernel(nullptr, 0, 0, nullptr, 0, 0, 13, empty, &untouched);
+                    kernel(nullptr, 0, {}, nullptr, 0, {}, empty, 13, &untouched);
+                    kernel(nullptr, 0, {}, nullptr, 0, {}, 13, empty, &untouched);
                     EXPECT_EQ(untouched, 123.0f);
                 }
             }
@@ -247,21 +295,25 @@ TEST(LogSoftmaxTest, DispatchUsesTargetCapabilityAndRejectsIntegerStorage) {
 
 TEST(SoftmaxWorkspaceTest, SharedAllocationContractRejectsOverflow) {
     const int64_t limit = std::numeric_limits<int64_t>::max();
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, 9, 131), 139);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 7, 13), 98);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, 0, limit), 0);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, limit, -1), 0);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, 1, limit - 8), limit);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(true, 1, limit - 7), std::overflow_error);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(false, 1, limit), std::overflow_error);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, limit / 2, 1), limit - 1);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(false, limit / 2 + 1, 1), std::overflow_error);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 9, 131), 139);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, 7, 13), 98);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 0, limit), 0);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, limit, -1), 0);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 1, limit - 8), limit);
+    EXPECT_THROW(ext::SoftmaxWorkspaceElements(false, 1, limit - 7), std::overflow_error);
+    EXPECT_THROW(ext::SoftmaxWorkspaceElements(true, 1, limit), std::overflow_error);
+    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, limit / 2, 1), limit - 1);
+    EXPECT_THROW(ext::SoftmaxWorkspaceElements(true, limit / 2 + 1, 1), std::overflow_error);
 }
+
+// The public spekernel keeps its original NC (rows) and CN (columns) ABI.
+// Its row and reduction counts map to c and n in the extension workspace rule.
+using PublicKernel = decltype(&mlir::speir::spekernel::scalar::spe_softmax_nc<float>);
 
 // Compact inputs and independently pitched outputs ensure the CN fast path
 // respects output geometry. Exact scratch capacity guards the RVV NC row-max
 // batch and its remainder without relying on allocator padding.
-template <class T> void CheckSoftmaxWorkspace(Kernel kernel, bool nc, int64_t n, int64_t c) {
+template <class T> void CheckSoftmaxWorkspace(PublicKernel kernel, bool nc, int64_t n, int64_t c) {
     const int64_t  rows = nc ? n : c, columns = nc ? c : n;
     const int64_t  output_pitch = columns + 5;
     const T        output_guard = static_cast<T>(-6.0f);
@@ -274,7 +326,7 @@ template <class T> void CheckSoftmaxWorkspace(Kernel kernel, bool nc, int64_t n,
     }
     const auto         source          = input;
     constexpr float    workspace_guard = -12345.5f;
-    std::vector<float> workspace(ext::SoftmaxWorkspaceElements(nc, n, c) + 2, workspace_guard);
+    std::vector<float> workspace(ext::SoftmaxWorkspaceElements(!nc, n, c) + 2, workspace_guard);
     kernel(input.data(), 0, columns * sizeof(T), output.data(), 0, output_pitch * sizeof(T), n, c,
            workspace.data() + 1);
     EXPECT_EQ(workspace.front(), workspace_guard);
@@ -305,7 +357,7 @@ TEST(SoftmaxWorkspaceTest, ScalarCnCompactInputRespectsOutputPitch) {
 }
 
 TEST(SoftmaxWorkspaceTest, Fp16NcRowBatchAndTailFitSharedCapacity) {
-    std::vector<Kernel> kernels{ mlir::speir::spekernel::scalar::spe_softmax_nc<_spe_fp16_> };
+    std::vector<PublicKernel> kernels{ mlir::speir::spekernel::scalar::spe_softmax_nc<_spe_fp16_> };
 #ifdef LOG_SOFTMAX_TEST_RVV
     kernels.push_back(mlir::speir::spekernel::rvv::spe_softmax_nc<_spe_fp16_>);
 #endif

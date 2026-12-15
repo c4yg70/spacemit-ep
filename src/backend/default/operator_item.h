@@ -33,6 +33,7 @@ class OperatorItem final {
     void                            SetBindingsValidated();
     // Execute an immutable preparation item once with scalar/RVV kernels and no TCM.
     void                            Prerun(const NativeKernelOptions &);
+    // Select and bind once. Rebinding refreshes geometry on the selected object.
     void                            KernelDispatch(const NativeKernelOptions &);
     void                            KernelReDispatch(const NativeKernelOptions &);
     // The caller owns the aligned scratch and keeps it live until all workers finish.
@@ -62,7 +63,14 @@ class OperatorItem final {
   private:
     friend class OperatorManager;
     OperatorItem(const pir::Operation &, OperatorSpec);
-    void ConfigureDispatch(const NativeKernelOptions &, bool initialize, bool constant_preparation = false);
+    friend class SpineDefaultGraphExecutor;
+    // The executor only exchanges dispatches belonging to this item.
+    void SwapDispatch(std::unique_ptr<ComputeDispatch> &);
+    // New shape slots select under the original contract. Only the target
+    // shape is scheduled, by KernelReDispatch after bound shape inference.
+    void SelectForNewPlan(const NativeKernelOptions &);
+    enum class DispatchMode { Initial, Rebind, SelectOnly, Prerun };
+    void ConfigureDispatch(const NativeKernelOptions &, DispatchMode);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

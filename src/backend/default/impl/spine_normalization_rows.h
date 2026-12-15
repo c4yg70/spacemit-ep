@@ -261,8 +261,7 @@ class NormalizationScratch {
     size_t  tcm_bytes_{ 0 };
 };
 
-// Encodings are copied once; redispatch validates metadata without dereferencing
-// initializer storage. This helper never invokes a normalization kernel.
+// The item guards all constant slots on rebind. Copy their values once.
 struct NormalizationQdq {
     std::array<float, 3>   scales{ 1, 1, 1 };
     std::array<int32_t, 3> zeros{ 0, 0, 0 };
@@ -276,47 +275,32 @@ struct NormalizationQdq {
                     size_t                               data_count,
                     DLDataType                           affine_dtype,
                     uint64_t                             arch) {
-        base_slots_ = base_slots;
-        data_count_ = data_count;
-        specs_      = inputs;
-        division_   = QuantizeDivisionDtype(item);
-        Validate(item, inputs);
-        for (size_t i = 0; i <= data_count_; ++i) {
-            const auto slot = base_slots_ + 2 * i;
+        SPINE_EXPECT(
+            inputs.size() == base_slots + 2 * (data_count + 1) && item.GetStringAttribute("precision") == "int8",
+            "Normalization QDQ requires fixed encoded slots");
+        const auto division = QuantizeDivisionDtype(item);
+        for (size_t i = 0; i <= data_count; ++i) {
+            const auto slot = base_slots + 2 * i;
+            SPINE_EXPECT(item.IsConstantInput(slot) && item.IsConstantInput(slot + 1) &&
+                             inputs[slot].dtype == core::dtype::kFloat32 &&
+                             inputs[slot + 1].dtype == core::dtype::kInt8 && Product(inputs[slot].shape) == 1 &&
+                             Product(inputs[slot + 1].shape) == 1,
+                         "Normalization encodings must be immutable per-tensor F32/I8 values");
             SPINE_EXPECT(item.GetInput(slot).data && item.GetInput(slot + 1).data,
                          "Normalization encoding storage missing");
             scales[i] = *static_cast<const float *>(item.GetInput(slot).data);
             zeros[i]  = *static_cast<const int8_t *>(item.GetInput(slot + 1).data);
             SPINE_EXPECT(std::isfinite(scales[i]) && scales[i] > 0, "Normalization scale must be finite and positive");
         }
-        if (division_ == core::dtype::kFloat16) {
-            const auto scale = float(_spe_fp16_(scales[data_count_]));
+        if (division == core::dtype::kFloat16) {
+            const auto scale = float(_spe_fp16_(scales[data_count]));
             SPINE_EXPECT(std::isfinite(scale) && scale > 0, "Normalization half quantization scale is invalid");
         }
         decode = SelectDequantize2D(arch, core::dtype::kInt8, core::dtype::kFloat16);
-        encode = SelectQuantize2D(arch, core::dtype::kFloat16, core::dtype::kInt8, division_);
+        encode = SelectQuantize2D(arch, core::dtype::kFloat16, core::dtype::kInt8, division);
         if (affine_dtype == core::dtype::kFloat32) {
             cast_affine = SelectCast2D(arch, affine_dtype, core::dtype::kFloat16);
         }
     }
-
-    void Validate(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) const {
-        SPINE_EXPECT(inputs.size() == base_slots_ + 2 * (data_count_ + 1) &&
-                         item.GetStringAttribute("precision") == "int8" && QuantizeDivisionDtype(item) == division_,
-                     "Normalization QDQ requires fixed encoded slots and quantization precision");
-        for (size_t i = base_slots_; i < inputs.size(); i += 2) {
-            SPINE_EXPECT(item.HasInput(i) && item.HasInput(i + 1) && item.IsConstantInput(i) &&
-                             item.IsConstantInput(i + 1) && inputs[i].dtype == core::dtype::kFloat32 &&
-                             inputs[i + 1].dtype == core::dtype::kInt8 && Product(inputs[i].shape) == 1 &&
-                             Product(inputs[i + 1].shape) == 1 && inputs[i].shape == specs_[i].shape &&
-                             inputs[i + 1].shape == specs_[i + 1].shape,
-                         "Normalization encodings must be immutable per-tensor F32/I8 values");
-        }
-    }
-
-  private:
-    size_t                       base_slots_{ 0 }, data_count_{ 0 };
-    DLDataType                   division_{ core::dtype::kUndefined };
-    std::vector<SpineTensorInfo> specs_;
 };
 }  // namespace spacemit::operator_impl::detail

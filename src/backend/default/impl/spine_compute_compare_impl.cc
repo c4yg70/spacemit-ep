@@ -156,18 +156,8 @@ CompareRectFn SelectCompareKernel(CompareOp op, DLDataType dtype) {
 
 class SpineCompareDispatch final : public ComputeDispatch {
   public:
-    SpineCompareDispatch(const std::string &         kind,
-                         const SpineTensorInfo &     lhs,
-                         const SpineTensorInfo &     rhs,
-                         const SpineTensorInfo &     output,
-                         const NativeKernelOptions & options) :
-        kind_(kind),
-        op_(ParseCompareOp(kind)),
-        input_dtype_(lhs.dtype),
-        arch_(options.arch),
-        kernel_(SelectCompareKernel(op_, input_dtype_)) {
-        Schedule(lhs, rhs, output, options);
-    }
+    SpineCompareDispatch(const std::string & kind, DLDataType input_dtype) :
+        kernel_(SelectCompareKernel(ParseCompareOp(kind), input_dtype)) {}
 
     std::string_view Name() const override { return "compare"; }
 
@@ -176,8 +166,7 @@ class SpineCompareDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         ValidateDataSlots(item, 2);
-        SPINE_EXPECT(inputs.size() == 2 && item.OpType() == kind_ && options.arch == arch_,
-                     "compare redispatch cannot change operation or kernel architecture");
+        SPINE_EXPECT(inputs.size() == 2, "Default compare requires two operands");
         Schedule(inputs[0], inputs[1], output, options);
     }
 
@@ -216,8 +205,6 @@ class SpineCompareDispatch final : public ComputeDispatch {
                   const SpineTensorInfo &     output,
                   const NativeKernelOptions & options) {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(lhs.dtype == input_dtype_ && rhs.dtype == input_dtype_ && output.dtype == core::dtype::kBool,
-                     "Default compare dispatch dtype mismatch");
         TensorBytes(lhs);
         TensorBytes(rhs);
         TensorBytes(output);
@@ -228,11 +215,8 @@ class SpineCompareDispatch final : public ComputeDispatch {
         workers_ = options.workers;
     }
 
-    std::string                     kind_;
-    CompareOp                       op_;
-    DLDataType                      input_dtype_;
-    uint64_t                        arch_;
-    CompareRectFn                   kernel_{ nullptr };
+    const CompareRectFn kernel_;
+
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
     detail::BinaryBroadcastSchedule schedule_;
     int64_t                         workers_{ 1 };
@@ -240,12 +224,13 @@ class SpineCompareDispatch final : public ComputeDispatch {
 
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateCompareDispatch(const std::string &         kind,
-                                                       const SpineTensorInfo &     lhs,
-                                                       const SpineTensorInfo &     rhs,
-                                                       const SpineTensorInfo &     output,
-                                                       const NativeKernelOptions & options) {
-    return std::make_unique<SpineCompareDispatch>(kind, lhs, rhs, output, options);
+std::unique_ptr<ComputeDispatch> CreateCompareDispatch(const std::string &     kind,
+                                                       const SpineTensorInfo & lhs,
+                                                       const SpineTensorInfo & rhs,
+                                                       const SpineTensorInfo & output,
+                                                       const NativeKernelOptions &) {
+    SPINE_EXPECT(lhs.dtype == rhs.dtype && output.dtype == core::dtype::kBool,
+                 "Default compare dispatch dtype mismatch");
+    return std::make_unique<SpineCompareDispatch>(kind, lhs.dtype);
 }
-
 }  // namespace spacemit::operator_impl

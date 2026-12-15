@@ -24,16 +24,10 @@ struct DirectSelection {
 inline bool ResolveDirectPacking(const SpineTensorInfo &     input,
                                  const NativeKernelOptions & options,
                                  DirectSelection &           s) {
-    const auto & c = s.config;
-    // IME2 slide only handles the first packed M block before advancing the
-    // input by (mb - slide) rows. Larger slide would read before the input.
-    // Enforce the same private packing contract for scalar and device routes.
-    if (c.paddings[1] > c.mb) {
-        return false;
-    }
-    const auto layout = PackTileLayout(input.dtype, c.mb, c.kb);
-    s.pack            = sk::get_spe_pack_function_v2(options.arch, layout);
-    s.slide           = sk::get_spe_pack_slide_function_v2(options.arch, layout);
+    const auto & c      = s.config;
+    const auto   layout = PackTileLayout(input.dtype, c.mb, c.kb);
+    s.pack              = sk::get_spe_pack_function_v2(options.arch, layout);
+    s.slide             = sk::get_spe_pack_slide_function_v2(options.arch, layout);
     return s.pack && s.slide;
 }
 
@@ -46,11 +40,8 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
     SpineConvDirectCommonDispatch(const OperatorItem &                 item,
                                   const std::vector<SpineTensorInfo> & inputs,
                                   const SpineTensorInfo &              output,
-                                  const NativeKernelOptions &          options,
                                   DirectSelection                      selection) :
-        specs_(inputs),
-        output_(output),
-        options_(options),
+        quantized_(inputs[0].dtype == core::dtype::kInt8),
         selection_(std::move(selection)),
         has_bias_(item.HasInput(2)) {
         const auto & c     = selection_.config;
@@ -59,30 +50,23 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         oc_                = output.shape.back();
         icg_               = inputs[0].shape.back() / c.groups;
         n_                 = oc_ / c.groups;
-        ih_                = inputs[0].shape[1];
-        iw_                = inputs[0].shape[2];
-        oh_                = output.shape[1];
-        ow_                = output.shape[2];
         kh_                = c.kernel[0];
         kw_                = c.kernel.back();
         sh_                = c.strides[0];
         sw_                = c.strides.back();
-        ph_                = c.paddings[0];
-        pw_                = c.paddings[1];
         dw_                = c.dilations.back();
         nc_                = CeilDivide(n_, c.nb);
         kc_                = CeilDivide(icg_, c.kb);
         b_block_           = Multiply(Multiply(c.nb, c.kb), bytes_);
         b_row_             = Multiply(Multiply(kc_, Multiply(kh_, kw_)), b_block_);
         b_group_           = Multiply(nc_, b_row_);
-        const bool dequant = inputs[0].dtype == core::dtype::kInt8 && output.dtype == core::dtype::kFloat32 &&
+        const bool dequant = quantized_ && output.dtype == core::dtype::kFloat32 &&
                              (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
         epilogue_.Initialize(item, inputs, output.shape.back(), c.groups, c.nb, dequant);
         meta_bytes_ = epilogue_.MetadataBytes();
         if (inputs.size() <= 5 || !ValidDenseConvPad(inputs[0], inputs[5], epilogue_.flags, Multiply(kc_, c.kb))) {
             SPINE_THROW_INVALID_ARGUMENT("DirectConv pad requires an aligned channel row or a 2D INT8 DEQUANT scalar");
         }
-        MakeSchedule();
     }
 
     size_t WorkspaceBytes() const override { return size_t(schedule_.workspace_bytes); }
@@ -94,8 +78,8 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
              int64_t                         worker_num,
              spert::Context *                context) const override {
         void * output = detail::BufferData(outputs[0]);
-        detail::ValidateWorker(worker_id, worker_num, options_.workers);
-        if (worker_num != options_.workers) {
+        detail::ValidateWorker(worker_id, worker_num, schedule_.workers);
+        if (worker_num != schedule_.workers) {
             SPINE_THROW_INVALID_ARGUMENT("DirectConv worker count changed");
         }
         const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
@@ -104,8 +88,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             return;
         }
         if (!detail::BufferData(inputs[1]) || !detail::BufferData(inputs[5]) || !workspace || !output ||
-            (TensorBytes(specs_[0]) && !detail::BufferData(inputs[0])) ||
-            (has_bias_ && !detail::BufferData(inputs[2]))) {
+            (input_layout_.count && !detail::BufferData(inputs[0])) || (has_bias_ && !detail::BufferData(inputs[2]))) {
             SPINE_THROW_INVALID_ARGUMENT("missing DirectConv runtime storage");
         }
         const auto &  c       = selection_.config;
@@ -118,11 +101,11 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                                                                      scratch + schedule_.bias_offset;
         const auto *  weight_base = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *        pad         = detail::BufferData(inputs[5]);
-        const int64_t out_bytes   = core::DTypeBytes(output_.dtype);
+        const int64_t out_bytes   = output_layout_.element_bytes;
         for (int64_t g = range.group_begin; g < c.groups; g += range.group_step) {
             sk::spe_epilogue_params_t<float> epilogue{};
             ConfigureEpilogue(inputs, g, meta, epilogue);
-            for (int64_t batch = 0; batch < output_.shape[0]; ++batch) {
+            for (int64_t batch = 0; batch < output_layout_.shape[0]; ++batch) {
                 int64_t previous_m = -1, previous_n = -1;
                 auto    run_tile = [&](int64_t m, int64_t n) {
                     const int64_t mt = std::min(schedule_.m_tile, range.m_end - m),
@@ -190,17 +173,18 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                                    sk::spe_epilogue_params_t<float> &) const = 0;
 
   protected:
-    void MakeSchedule() {
+    void MakeSchedule(const NativeKernelOptions & options) {
         const auto & c = selection_.config;
-        if (options_.shared_mem_bytes > size_t(INT64_MAX)) {
+        if (options.shared_mem_bytes > size_t(INT64_MAX)) {
             SPINE_THROW_OVERFLOW("DirectConv TCM size overflow");
         }
         auto & p       = schedule_;
+        p              = {};
         p.m            = oh_;
         p.n            = n_;
         p.k            = icg_;
         p.groups       = c.groups;
-        p.workers      = options_.workers;
+        p.workers      = options.workers;
         p.mb           = 1;
         p.nb           = c.nb;
         p.kb           = c.kb;
@@ -208,12 +192,12 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         p.team_workers = p.workers / p.group_teams;
         p.m_tile       = p.mb;
         p.n_tile       = c.nb;
-        if (!p.m || !ow_ || !output_.shape[0]) {
+        if (!p.m || !ow_ || !output_layout_.shape[0]) {
             p.m = 0;
             return;
         }
-        const int64_t          capacity = options_.shared_mem_bytes;
-        const SpineArchInfoDef arch{ options_.arch };
+        const int64_t          capacity = options.shared_mem_bytes;
+        const SpineArchInfoDef arch{ options.arch };
         const auto             guard  = PackedAGuardBytes();
         auto                   a_size = [&](int64_t mt, int64_t) {
             const int64_t h     = Add(Multiply(mt - 1, sh_), kh_);
@@ -358,15 +342,15 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
     }
 
   protected:
-    TensorLayout                 input_layout_, output_layout_;
-    std::vector<SpineTensorInfo> specs_;
-    SpineTensorInfo              output_;
-    NativeKernelOptions          options_;
-    DirectSelection              selection_;
-    detail::DenseSchedule        schedule_;
-    bool                         has_bias_;
-    int64_t           bytes_, ic_, oc_, icg_, n_, ih_, iw_, oh_, ow_, kh_, kw_, sh_, sw_, ph_, pw_, dw_, nc_, kc_;
-    int64_t           b_block_, b_row_, b_group_, meta_bytes_;
-    AlgorithmEpilogue epilogue_;
+    const bool            quantized_;
+    const DirectSelection selection_;
+    const bool            has_bias_;
+    int64_t               bytes_, ic_, oc_, icg_, n_, kh_, kw_, sh_, sw_, dw_, nc_, kc_;
+    int64_t               b_block_, b_row_, b_group_, meta_bytes_;
+    AlgorithmEpilogue     epilogue_;
+
+    TensorLayout          input_layout_, output_layout_;
+    detail::DenseSchedule schedule_;
+    int64_t               ih_{ 0 }, iw_{ 0 }, oh_{ 0 }, ow_{ 0 }, ph_{ 0 }, pw_{ 0 };
 };
 }  // namespace spacemit::operator_impl::detail

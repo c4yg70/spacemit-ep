@@ -4,6 +4,7 @@
 
 #include <riscv_vector.h>
 
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -56,7 +57,7 @@ inline vfloat32m2_t ExpNonpositive(vfloat32m2_t x, size_t vl) {
     return __riscv_vmerge_vvm_f32m2(p, original, nan, vl);
 }
 
-// The sum is in [1, C], or NaN. Normalize its mantissa to [sqrt(1/2), sqrt(2)]
+// The sum is in [1, N], or NaN. Normalize its mantissa to [sqrt(1/2), sqrt(2)]
 // and evaluate log(m) = 2*z*(1 + z^2/3 + ... + z^10/11), z=(m-1)/(m+1).
 inline vfloat32m2_t LogSum(vfloat32m2_t x, size_t vl) {
     const auto nan  = __riscv_vmfne_vv_f32m2_b16(x, x, vl);
@@ -88,23 +89,23 @@ void Rows(const char * input,
           int64_t      input_stride,
           char *       output,
           int64_t      output_stride,
-          int64_t      n,
           int64_t      c,
+          int64_t      n,
           float *      workspace) {
     const auto negative_infinity = -std::numeric_limits<float>::infinity();
-    for (int64_t row = 0; row < n; ++row) {
+    for (int64_t row = 0; row < c; ++row) {
         const auto * in      = input + row * input_stride;
         auto *       out     = output + row * output_stride;
         auto         maximum = __riscv_vfmv_v_f_f32m1(negative_infinity, 1);
-        for (int64_t column = 0; column < c;) {
-            const size_t vl = __riscv_vsetvl_e32m2(c - column);
+        for (int64_t column = 0; column < n;) {
+            const size_t vl = __riscv_vsetvl_e32m2(n - column);
             maximum         = __riscv_vfredmax_vs_f32m2_f32m1(Load<T>(in + column * sizeof(T), vl), maximum, vl);
             column += vl;
         }
         const float max_value = __riscv_vfmv_f_s_f32m1_f32(maximum);
         double      sum       = 0;
-        for (int64_t column = 0; column < c;) {
-            const size_t vl = __riscv_vsetvl_e32m2(c - column);
+        for (int64_t column = 0; column < n;) {
+            const size_t vl = __riscv_vsetvl_e32m2(n - column);
             auto         x  = __riscv_vfsub_vf_f32m2(Load<T>(in + column * sizeof(T), vl), max_value, vl);
             if (workspace != nullptr) {
                 __riscv_vse32_v_f32m2(workspace + column, x, vl);
@@ -114,8 +115,8 @@ void Rows(const char * input,
             column += vl;
         }
         const float log_sum = static_cast<float>(std::log(sum));
-        for (int64_t column = 0; column < c;) {
-            const size_t vl = __riscv_vsetvl_e32m2(c - column);
+        for (int64_t column = 0; column < n;) {
+            const size_t vl = __riscv_vsetvl_e32m2(n - column);
             auto         x  = workspace != nullptr ? __riscv_vle32_v_f32m2(workspace + column, vl) :
                                                      __riscv_vfsub_vf_f32m2(Load<T>(in + column * sizeof(T), vl), max_value, vl);
             Store<T>(out + column * sizeof(T), __riscv_vfsub_vf_f32m2(x, log_sum, vl), vl);
@@ -129,23 +130,23 @@ void Columns(const char * input,
              int64_t      input_stride,
              char *       output,
              int64_t      output_stride,
-             int64_t      n,
              int64_t      c,
+             int64_t      n,
              float *      workspace) {
-    for (int64_t column = 0; column < n;) {
-        const size_t vl      = __riscv_vsetvl_e32m2(n - column);
+    for (int64_t column = 0; column < c;) {
+        const size_t vl      = __riscv_vsetvl_e32m2(c - column);
         const auto * in      = input + column * sizeof(T);
         auto *       out     = output + column * sizeof(T);
         auto         maximum = __riscv_vfmv_v_f_f32m2(-std::numeric_limits<float>::infinity(), vl);
-        for (int64_t row = 0; row < c; ++row) {
+        for (int64_t row = 0; row < n; ++row) {
             maximum = __riscv_vfmax_vv_f32m2(maximum, Load<T>(in + row * input_stride, vl), vl);
         }
         auto sum        = __riscv_vfmv_v_f_f32m2(0.0f, vl);
         auto correction = sum;
-        for (int64_t row = 0; row < c; ++row) {
+        for (int64_t row = 0; row < n; ++row) {
             const auto x = __riscv_vfsub_vv_f32m2(Load<T>(in + row * input_stride, vl), maximum, vl);
             if (workspace != nullptr) {
-                __riscv_vse32_v_f32m2(workspace + n + row * n + column, x, vl);
+                __riscv_vse32_v_f32m2(workspace + c + row * c + column, x, vl);
             }
             const auto corrected = __riscv_vfsub_vv_f32m2(ExpNonpositive(x, vl), correction, vl);
             const auto next      = __riscv_vfadd_vv_f32m2(sum, corrected, vl);
@@ -153,9 +154,9 @@ void Columns(const char * input,
             sum                  = next;
         }
         const auto log_sum = LogSum(sum, vl);
-        for (int64_t row = 0; row < c; ++row) {
+        for (int64_t row = 0; row < n; ++row) {
             const auto x = workspace != nullptr ?
-                               __riscv_vle32_v_f32m2(workspace + n + row * n + column, vl) :
+                               __riscv_vle32_v_f32m2(workspace + c + row * c + column, vl) :
                                __riscv_vfsub_vv_f32m2(Load<T>(in + row * input_stride, vl), maximum, vl);
             Store<T>(out + row * output_stride, __riscv_vfsub_vv_f32m2(x, log_sum, vl), vl);
         }
@@ -163,70 +164,61 @@ void Columns(const char * input,
     }
 }
 
-template <typename T, bool channel_last>
-void Run(void *  input,
-         int64_t input_offset,
-         int64_t input_stride,
-         void *  output,
-         int64_t output_offset,
-         int64_t output_stride,
-         int64_t n,
+template <typename T, bool nc>
+void Run(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+         MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
          int64_t c,
+         int64_t n,
          void *  workspace) {
-    if (n <= 0 || c <= 0) {
+    if (c <= 0 || n <= 0) {
         return;
     }
+    assert(input_stride[1] == sizeof(T) && output_stride[1] == sizeof(T));
     const auto * source      = static_cast<const char *>(input) + input_offset;
     auto *       destination = static_cast<char *>(output) + output_offset;
     if (reinterpret_cast<uintptr_t>(source) % alignof(T) != 0 ||
-        reinterpret_cast<uintptr_t>(destination) % alignof(T) != 0 || input_stride % alignof(T) != 0 ||
-        output_stride % alignof(T) != 0) {
-        if constexpr (channel_last) {
-            scalar::spe_log_softmax_nc<T>(input, input_offset, input_stride, output, output_offset, output_stride, n, c,
-                                          workspace);
-        } else {
-            scalar::spe_log_softmax_cn<T>(input, input_offset, input_stride, output, output_offset, output_stride, n, c,
-                                          workspace);
-        }
+        reinterpret_cast<uintptr_t>(destination) % alignof(T) != 0 || input_stride[0] % alignof(T) != 0 ||
+        output_stride[0] % alignof(T) != 0) {
+        auto fallback = nc ? scalar::spe_log_softmax_nc<T> : scalar::spe_log_softmax_cn<T>;
+        fallback(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
         return;
     }
-    if constexpr (channel_last) {
-        Rows<T>(source, input_stride, destination, output_stride, n, c, static_cast<float *>(workspace));
-    } else {
-        Columns<T>(source, input_stride, destination, output_stride, n, c, static_cast<float *>(workspace));
+    auto * scratch = static_cast<float *>(workspace);
+    if constexpr (nc) {
+        if (c != 1 || input_stride[0] != sizeof(T) || output_stride[0] != sizeof(T)) {
+            return Columns<T>(source, input_stride[0], destination, output_stride[0], c, n, scratch);
+        }
+        if (scratch) {
+            ++scratch;  // Preserve the reserved NC slot.
+        }
     }
+    Rows<T>(source, input_stride[0], destination, output_stride[0], c, n, scratch);
 }
 }  // namespace
 
 template <typename T>
-void spe_log_softmax_nc(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace) {
-    Run<T, true>(input, input_offset, input_stride, output, output_offset, output_stride, n, c, workspace);
+    Run<T, true>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
 }
 
 template <typename T>
-void spe_log_softmax_cn(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                         int64_t c,
+                        int64_t n,
                         void *  workspace) {
-    Run<T, false>(input, input_offset, input_stride, output, output_offset, output_stride, n, c, workspace);
+    Run<T, false>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
 }
 
-#define INSTANTIATE_LOG_SOFTMAX(T)                                                                                     \
-    template void spe_log_softmax_nc<T>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, void *); \
-    template void spe_log_softmax_cn<T>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, void *);
+#define INSTANTIATE_LOG_SOFTMAX(T)                                                                          \
+    template void spe_log_softmax_nc<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                             \
+                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *); \
+    template void spe_log_softmax_cn<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                             \
+                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *);
 INSTANTIATE_LOG_SOFTMAX(float)
 INSTANTIATE_LOG_SOFTMAX(_spe_fp16_)
 #undef INSTANTIATE_LOG_SOFTMAX

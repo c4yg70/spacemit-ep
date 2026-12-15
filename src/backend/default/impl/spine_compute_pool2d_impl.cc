@@ -3,6 +3,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_pool_schedule.h"
+#include "backend/default/impl/spine_pool_encoding.h"
 #include "backend/default/operator_item.h"
 #include "paddle/common/pool_geometry.h"
 #include "spe_kernel_artifacts.h"
@@ -151,51 +152,36 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
   public:
     SpinePool2DDispatch(const OperatorItem &                 item,
                         const std::vector<SpineTensorInfo> & inputs,
-                        const SpineTensorInfo &              output,
                         const NativeKernelOptions &          options) :
         mb_(item.GetIntAttribute("mb")),
         nb_(item.GetIntAttribute("nb")),
-        dtype_(output.dtype),
         kernel_(item.GetIntsAttribute("kernel_size")),
         strides_(item.GetIntsAttribute("strides", { 1, 1 })),
         declared_pads_(item.GetIntsAttribute("paddings", { 0, 0, 0, 0 })),
         dilations_(item.GetIntsAttribute("dilations", { 1, 1 })),
         padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")),
         include_(item.GetBoolAttribute("count_include_pad", true)),
-        specs_(inputs),
-        options_(options) {
+        encoding_(std::is_same_v<T, int8_t> ? detail::ReadPoolEncoding(item, inputs, 2, average) :
+                                              detail::PoolEncoding{}),
+        pool_(SelectKernel(item, options.arch)),
+        row_span_(detail::Add(detail::Multiply(kernel_[0] - 1, dilations_[0]), 1)) {}
+
+  private:
+    WindowKernel<T, average> SelectKernel(const OperatorItem & item, uint64_t arch) const {
         if (mb_ <= 0 || nb_ <= 0 || kernel_.size() != 2 || strides_.size() != 2 || declared_pads_.size() != 4 ||
             dilations_.size() != 2 || item.GetBoolAttribute("ceil_mode") ||
             (item.GetStringAttribute("data_format", "NHWC") != "NHWC" &&
              item.GetStringAttribute("data_format", "NHWC") != "NCHW")) {
             SPINE_THROW_INVALID_ARGUMENT("invalid pool2d row-table contract");
         }
-        if constexpr (std::is_same_v<T, int8_t>) {
-            if (inputs.size() != 6) {
-                SPINE_THROW_INVALID_ARGUMENT("quantized pool requires four boundary scalars");
-            }
-            for (size_t i = 2; i < 6; ++i) {
-                if (!item.IsConstantInput(i) || !item.GetInput(i).data || detail::Product(inputs[i].shape) != 1 ||
-                    inputs[i].dtype != (i % 2 ? core::dtype::kInt8 : core::dtype::kFloat32)) {
-                    SPINE_THROW_INVALID_ARGUMENT("pool2d quantization encodings must be immutable scalars");
-                }
-            }
-            input_scale_  = *static_cast<const float *>(item.GetInput(2).data);
-            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).data);
-            output_scale_ = *static_cast<const float *>(item.GetInput(4).data);
-            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).data);
-            if (!std::isfinite(input_scale_) || input_scale_ <= 0 || !std::isfinite(output_scale_) ||
-                output_scale_ <= 0 || (!average && (input_scale_ != output_scale_ || input_zp_ != output_zp_))) {
-                SPINE_THROW_INVALID_ARGUMENT("invalid pool2d quantization encoding");
-            }
-        }
-        pool_ = SelectWindow<T, average>(options.arch, nb_, kernel_[0], strides_[0], dilations_[0]);
-        if (!pool_) {
+        const auto kernel = SelectWindow<T, average>(arch, nb_, kernel_[0], strides_[0], dilations_[0]);
+        if (!kernel) {
             SPINE_THROW_INVALID_ARGUMENT("unsupported pool2d row-table kernel");
         }
-        ReDispatch(item, inputs, output, options);
+        return kernel;
     }
 
+  public:
     std::string_view Name() const override {
         if constexpr (std::is_same_v<T, int8_t>) {
             return average ? "pool2d_avg_int8" : "pool2d_max_int8";
@@ -204,16 +190,14 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
         }
     }
 
-    size_t WorkspaceBytes() const override { return size_t(detail::Multiply(worker_bytes_, options_.workers)); }
+    size_t WorkspaceBytes() const override { return size_t(detail::Multiply(worker_bytes_, workers_)); }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        if (item.OpType() != (average ? "pd_op.pool2d_avg" : "pd_op.pool2d_max") || options.arch != options_.arch ||
-            options.vector_bits != options_.vector_bits || inputs.size() != specs_.size() || inputs.empty() ||
-            inputs[0].dtype != dtype_ || output.dtype != dtype_ || inputs[0].shape.size() != 4 ||
+        if (item.OpType() != (average ? "pd_op.pool2d_avg" : "pd_op.pool2d_max") || inputs[0].shape.size() != 4 ||
             output.shape.size() != 4 || item.GetIntAttribute("mb") != mb_ || item.GetIntAttribute("nb") != nb_ ||
             item.GetIntsAttribute("kernel_size") != kernel_ || item.GetIntsAttribute("strides", { 1, 1 }) != strides_ ||
             item.GetIntsAttribute("paddings", { 0, 0, 0, 0 }) != declared_pads_ ||
@@ -222,15 +206,8 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
             item.GetBoolAttribute("count_include_pad", true) != include_ || item.GetBoolAttribute("ceil_mode")) {
             SPINE_THROW_INVALID_ARGUMENT("pool2d redispatch changes selected algorithm");
         }
-        for (size_t i = 1; i < inputs.size(); ++i) {
-            if (inputs[i].dtype != specs_[i].dtype || inputs[i].shape != specs_[i].shape) {
-                SPINE_THROW_INVALID_ARGUMENT("pool2d redispatch changes immutable parameters");
-            }
-        }
         input_layout_    = detail::Layout(inputs[0]);
         output_layout_   = detail::Layout(output);
-        input_bytes_     = input_layout_.span;
-        output_bytes_    = output_layout_.span;
         const auto & in  = inputs[0].shape;
         const auto & out = output.shape;
         if (in[1] <= 0 || in[2] <= 0 || in[3] <= 0 || in[0] != out[0] || in[3] != out[3]) {
@@ -257,14 +234,12 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
                 }
             }
         }
-        shape_    = in;
-        output_   = out;
-        options_  = options;
-        schedule_ = detail::Pool2DSchedule(out, nb_, options.workers);
-        row_span_ = detail::Add(detail::Multiply(kernel_[0] - 1, dilations_[0]), 1);
-        row_count_ =
+        workers_          = options.workers;
+        shared_mem_bytes_ = options.shared_mem_bytes;
+        schedule_         = detail::Pool2DSchedule(out, nb_, options.workers);
+        const auto row_count =
             schedule_.max_height ? detail::Add(detail::Multiply(schedule_.max_height - 1, strides_[0]), row_span_) : 0;
-        worker_bytes_ = detail::Align(detail::Multiply(row_count_, sizeof(void *)));
+        worker_bytes_ = detail::Align(detail::Multiply(row_count, sizeof(void *)));
         interior_h_   = detail::PoolInterior(in[1], out[1], kernel_[0], strides_[0], dilations_[0], pads_[0]);
         interior_w_   = detail::PoolInterior(in[2], out[2], kernel_[1], strides_[1], dilations_[1], pads_[1]);
     }
@@ -275,19 +250,18 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
              int64_t                         worker_id,
              int64_t                         worker_num,
              spert::Context *                context) const override {
-        detail::ValidateWorker(worker_id, worker_num, options_.workers);
-        if (!output_bytes_) {
+        detail::ValidateWorker(worker_id, worker_num, workers_);
+        if (!output_layout_.span) {
             return;
         }
         if (!detail::BufferData(inputs[0]) || !detail::BufferData(outputs[0])) {
             SPINE_THROW_INVALID_ARGUMENT("missing pool2d binding");
         }
-        const auto a = reinterpret_cast<uintptr_t>(detail::BufferData(inputs[0])),
-                   b = reinterpret_cast<uintptr_t>(detail::BufferData(outputs[0]));
-        if (!bindings_validated_ && ((a <= b && b - a < input_bytes_) || (b < a && a - b < output_bytes_))) {
+        if (!bindings_validated_ && LayoutsOverlap(detail::BufferData(inputs[0]), input_layout_.span,
+                                                   detail::BufferData(outputs[0]), output_layout_.span)) {
             SPINE_THROW_INVALID_ARGUMENT("pool2d requires nonoverlapping input/output");
         }
-        auto * local = context && options_.shared_mem_bytes >= size_t(worker_bytes_) &&
+        auto * local = context && shared_mem_bytes_ >= size_t(worker_bytes_) &&
                                context->shared_buffer().size >= size_t(worker_bytes_) ?
                            static_cast<uint8_t *>(context->shared_buffer().data) :
                            nullptr;
@@ -301,7 +275,7 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
             local = static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
         }
         auto **      rows     = reinterpret_cast<const T **>(local);
-        const auto   channels = shape_[3];
+        const auto   channels = input_layout_.shape[3];
         const auto * input    = static_cast<const T *>(detail::BufferData(inputs[0]));
         auto *       output   = static_cast<T *>(detail::BufferData(outputs[0]));
         schedule_.ForEach(
@@ -332,8 +306,9 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
                         const auto * image = input + batch * (input_layout_.strides[0] / sizeof(T)) + channel;
                         for (int64_t h = 0; h < row_count; ++h) {
                             const auto ih = top + h;
-                            rows[h] = ih >= 0 && ih < shape_[1] ? image + ih * (input_layout_.strides[1] / sizeof(T)) :
-                                                                  nullptr;
+                            rows[h]       = ih >= 0 && ih < input_layout_.shape[1] ?
+                                                image + ih * (input_layout_.strides[1] / sizeof(T)) :
+                                                nullptr;
                         }
                         const auto call = [&](int64_t x, int64_t end_x, bool interior) {
                             if (x == end_x) {
@@ -347,18 +322,20 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
                                     rows[h] += shift * (input_layout_.strides[2] / sizeof(T));
                                 }
                             }
-                            const auto begin  = interior ? 0 : pads_[1] - x * strides_[1];
-                            const auto finish = interior ? shape_[2] - shift : begin + shape_[2];
-                            auto *     destination =
+                            const auto begin = interior ? 0 : pads_[1] - x * strides_[1];
+                            const auto finish =
+                                interior ? input_layout_.shape[2] - shift : begin + input_layout_.shape[2];
+                            auto * destination =
                                 output +
-                                output_layout_.Offset(((batch * output_[1] + y) * output_[2] + x) * channels) /
+                                output_layout_.Offset(
+                                    ((batch * output_layout_.shape[1] + y) * output_layout_.shape[2] + x) * channels) /
                                     sizeof(T) +
                                 channel;
                             if constexpr (average && std::is_same_v<T, int8_t>) {
                                 pool_(rows, destination, row_count, begin, finish, input_layout_.strides[2] / sizeof(T),
                                       count, height, end_x - x, output_layout_.strides[1] / sizeof(T),
-                                      output_layout_.strides[2] / sizeof(T), include_, input_scale_, input_zp_,
-                                      output_scale_, output_zp_);
+                                      output_layout_.strides[2] / sizeof(T), include_, encoding_.input_scale,
+                                      encoding_.input_zero, encoding_.output_scale, encoding_.output_zero);
                             } else if constexpr (average) {
                                 pool_(rows, destination, row_count, begin, finish, input_layout_.strides[2] / sizeof(T),
                                       count, height, end_x - x, output_layout_.strides[1] / sizeof(T),
@@ -394,23 +371,20 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
     }
 
   private:
-    TensorLayout                       input_layout_, output_layout_;
-    const int64_t                      mb_, nb_;
-    const DLDataType                   dtype_;
-    const core::SpineDims              kernel_, strides_, declared_pads_, dilations_;
-    const std::string                  padding_algorithm_;
-    core::SpineDims                    pads_;
-    const bool                         include_;
-    const std::vector<SpineTensorInfo> specs_;
-    NativeKernelOptions                options_;
-    core::SpineDims                    shape_, output_;
-    WindowKernel<T, average>           pool_{};
-    detail::Pool2DSchedule             schedule_;
-    std::pair<int64_t, int64_t>        interior_h_, interior_w_;
-    int64_t                            row_span_{}, row_count_{}, worker_bytes_{};
-    size_t                             input_bytes_{}, output_bytes_{};
-    float                              input_scale_{}, output_scale_{};
-    int32_t                            input_zp_{}, output_zp_{};
+    const int64_t                  mb_, nb_;
+    const core::SpineDims          kernel_, strides_, declared_pads_, dilations_;
+    const std::string              padding_algorithm_;
+    const bool                     include_;
+    const detail::PoolEncoding     encoding_;
+    const WindowKernel<T, average> pool_;
+    const int64_t                  row_span_;
+
+    TensorLayout                input_layout_, output_layout_;
+    core::SpineDims             pads_;
+    detail::Pool2DSchedule      schedule_;
+    std::pair<int64_t, int64_t> interior_h_, interior_w_;
+    int64_t                     worker_bytes_{}, workers_{ 1 };
+    size_t                      shared_mem_bytes_{};
 };
 }  // namespace
 
@@ -420,21 +394,21 @@ std::unique_ptr<ComputeDispatch> CreatePool2DRowTableDispatch(const OperatorItem
                                                               const NativeKernelOptions &          options) {
     if (output.dtype == core::dtype::kInt8) {
         if (item.OpType() == "pd_op.pool2d_avg") {
-            return std::make_unique<SpinePool2DDispatch<int8_t, true>>(item, inputs, output, options);
+            return std::make_unique<SpinePool2DDispatch<int8_t, true>>(item, inputs, options);
         }
-        return std::make_unique<SpinePool2DDispatch<int8_t, false>>(item, inputs, output, options);
+        return std::make_unique<SpinePool2DDispatch<int8_t, false>>(item, inputs, options);
     }
     if (output.dtype == core::dtype::kFloat32) {
         if (item.OpType() == "pd_op.pool2d_max") {
-            return std::make_unique<SpinePool2DDispatch<float, false>>(item, inputs, output, options);
+            return std::make_unique<SpinePool2DDispatch<float, false>>(item, inputs, options);
         }
-        return std::make_unique<SpinePool2DDispatch<float, true>>(item, inputs, output, options);
+        return std::make_unique<SpinePool2DDispatch<float, true>>(item, inputs, options);
     }
     if (output.dtype == core::dtype::kFloat16) {
         if (item.OpType() == "pd_op.pool2d_max") {
-            return std::make_unique<SpinePool2DDispatch<_spe_fp16_, false>>(item, inputs, output, options);
+            return std::make_unique<SpinePool2DDispatch<_spe_fp16_, false>>(item, inputs, options);
         }
-        return std::make_unique<SpinePool2DDispatch<_spe_fp16_, true>>(item, inputs, output, options);
+        return std::make_unique<SpinePool2DDispatch<_spe_fp16_, true>>(item, inputs, options);
     }
     return nullptr;
 }

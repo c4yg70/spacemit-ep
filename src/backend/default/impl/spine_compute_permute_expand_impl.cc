@@ -4,16 +4,22 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
 #include "contrib_ops/permute_expand_single_axis.h"
-#include "core/memory.h"
 #include "spert.hpp"
 
 namespace spacemit::operator_impl {
 namespace {
-namespace whole = mlir::speir::speoperator;
+namespace expand = mlir::speir::speoperator::permute_expand_detail;
 
 class SpinePermuteExpandDispatch final : public ComputeDispatch {
   public:
-    ~SpinePermuteExpandDispatch() override { core::SpineMemoryFree(site_); }
+    explicit SpinePermuteExpandDispatch(const OperatorItem & item) :
+        selection_(expand::Select()),
+        align_(item.GetIntAttribute("channel_align")) {
+        SPINE_EXPECT(item.GetIntAttribute("from") == 1 && item.GetIntAttribute("to") == 3 &&
+                         item.GetStringAttribute("precision", "int8") == "int8",
+                     "Default permute-expand supports the shared NCHW-to-NHWC INT8 contract");
+        SPINE_EXPECT(align_ > 0, "Default permute-expand requires positive channel alignment");
+    }
 
     std::string_view Name() const override { return "permute_expand_single_axis"; }
 
@@ -22,20 +28,11 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(!site_ || arch_ == options.arch,
-                     "Default permute-expand redispatch cannot change kernel architecture");
-        arch_ = options.arch;
-        SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1) &&
-                         inputs[0].dtype == core::dtype::kInt8 && inputs[1].dtype == core::dtype::kInt8 &&
-                         output.dtype == core::dtype::kInt8 && inputs[0].shape.size() == 4 &&
-                         output.shape.size() == 4 && detail::Product(inputs[1].shape) > 0,
-                     "Default permute-expand requires rank-four INT8 data and an immutable INT8 fill");
-        SPINE_EXPECT(item.GetIntAttribute("from") == 1 && item.GetIntAttribute("to") == 3 &&
-                         item.GetStringAttribute("precision", "int8") == "int8",
-                     "Default permute-expand supports the shared NCHW-to-NHWC INT8 contract");
-        const auto pads  = item.GetIntsAttribute("paddings");
-        const auto align = item.GetIntAttribute("channel_align");
-        SPINE_EXPECT(pads.size() == 4 && align > 0, "Default permute-expand padding/alignment attributes missing");
+        SPINE_EXPECT(inputs.size() == 2 && inputs[0].shape.size() == 4 && output.shape.size() == 4 &&
+                         detail::Product(inputs[1].shape) > 0,
+                     "Default permute-expand requires rank-four data and a nonempty fill");
+        const auto pads = item.GetIntsAttribute("paddings");
+        SPINE_EXPECT(pads.size() == 4, "Default permute-expand padding attributes missing");
         for (auto pad : pads) {
             SPINE_EXPECT(pad >= 0, "Default permute-expand padding must be nonnegative");
         }
@@ -45,7 +42,7 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
         const auto &          x = inputs[0].shape;
         const core::SpineDims expected{ x[0], detail::Add(detail::Add(x[2], pads[0]), pads[2]),
                                         detail::Add(detail::Add(x[3], pads[1]), pads[3]),
-                                        detail::Multiply(detail::CeilDivide(x[1], align), align) };
+                                        detail::Multiply(detail::CeilDivide(x[1], align_), align_) };
         SPINE_EXPECT(output.shape == expected && pads[0] == pads[2] && pads[0] == pads[1],
                      "Default permute-expand descriptors must match shared shape-derived padding");
         TensorBytes(inputs[1]);
@@ -56,23 +53,8 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
         for (auto & desc : descriptors) {
             desc.data = nullptr;
         }
-        mlir::speir::SpineCompilerRuntimeContext runtime{};
-        runtime.abi_version                = mlir::speir::kSpineCompilerRuntimeABIVersion;
-        runtime.struct_size                = sizeof(runtime);
-        runtime.contrib_operator_ctx       = &site_;
-        runtime.contrib_operator_ctx_count = 1;
-        runtime.alloc_fn                   = [](int64_t, int64_t bytes, int64_t) noexcept -> void * {
-            return bytes > 0 ? core::SpineMemoryAlloc(static_cast<size_t>(bytes)) : nullptr;
-        };
-        runtime.free_fn = [](int64_t, void * data, int64_t) noexcept {
-            core::SpineMemoryFree(data);
-        };
-        // This contrib ABI initializes geometry and kernel pointers only; its
-        // metadata-only descriptors deliberately contain no tensor addresses.
-        // The fill operand and every output byte remain externally owned.
-        SPINE_EXPECT(
-            whole::PermuteExpandSingleAxisPrepare(&runtime, 0, descriptors.data(), 2, &descriptors[2], 1, "") == 0,
-            "Default shared permute-expand preparation failed");
+        const char * error = expand::BindPlan(selection_, descriptors.data(), 2, &descriptors[2], 1, state_);
+        SPINE_EXPECT(!error, "Default permute-expand preparation failed: {}", error ? error : "");
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -83,7 +65,7 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
              spert::Context *                context) const override {
         UNUSED_PARAMETER(workspace);
         detail::ValidateWorker(worker_id, worker_num, workers_);
-        SPINE_EXPECT(site_ && context && context->program_id(0) == worker_id && context->grid_dim(0) == worker_num &&
+        SPINE_EXPECT(context && context->program_id(0) == worker_id && context->grid_dim(0) == worker_num &&
                          context->grid_dim(1) == 1 && context->grid_dim(2) == 1,
                      "Default permute-expand requires its real one-dimensional Spert launch");
         SPINE_EXPECT(detail::BufferData(inputs[0]) && detail::BufferData(inputs[1]) && detail::BufferData(outputs[0]),
@@ -93,18 +75,27 @@ class SpinePermuteExpandDispatch final : public ComputeDispatch {
         SPINE_EXPECT(bindings_validated_ || (src <= dst ? dst - src >= input_bytes_ : src - dst >= output_bytes_),
                      "Default permute-expand input/output must not overlap");
         const std::array<DLTensor, 3> descriptors{ *inputs[0], *inputs[1], *outputs[0] };
-        whole::PermuteExpandSingleAxisForward(context, site_, descriptors.data(), 2, &descriptors[2], 1);
+        expand::Forward(state_, descriptors.data(), 2, &descriptors[2], 1, worker_id, worker_num);
     }
 
   private:
-    void *   site_{ nullptr };
-    uint64_t arch_{ 0 };
-    int64_t  workers_{ 1 };
-    size_t   input_bytes_{ 0 }, output_bytes_{ 0 };
+    const expand::Selection selection_;
+    const int64_t           align_;
+
+    expand::Context state_{};
+    int64_t         workers_{ 1 };
+    size_t          input_bytes_{ 0 }, output_bytes_{ 0 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreatePermuteExpandDispatch() {
-    return std::make_unique<SpinePermuteExpandDispatch>();
+std::unique_ptr<ComputeDispatch> CreatePermuteExpandDispatch(const OperatorItem &                 item,
+                                                             const std::vector<SpineTensorInfo> & inputs,
+                                                             const SpineTensorInfo &              output,
+                                                             const NativeKernelOptions &) {
+    SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.IsConstantInput(1) &&
+                     inputs[0].dtype == core::dtype::kInt8 && inputs[1].dtype == core::dtype::kInt8 &&
+                     output.dtype == core::dtype::kInt8,
+                 "Default permute-expand requires INT8 data and an immutable INT8 fill");
+    return std::make_unique<SpinePermuteExpandDispatch>(item);
 }
 }  // namespace spacemit::operator_impl

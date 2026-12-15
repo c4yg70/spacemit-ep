@@ -73,25 +73,30 @@ void SpineSoftmaxDispatch<is_quantized>::ReDispatch(SpineDefaultLegacyGraphExecu
 
     const auto       core_info_u64 = subgraph_executor.GetCoreInfoU64();
     SpineArchInfoDef core_arch_info{ .value = core_info_u64 };
-    const bool       is_nc_layout = format_output_dims[2] == 1;
+    // Only LogSoftmax uses the extension ABI. Its pre-13 suffix has
+    // already been flattened to a single contiguous reduction axis.
+    rowwise_ = logarithmic ? (operator_impl->GetNode()->SinceVersion() < 13 ||
+                              format_axis + 1 == static_cast<int64_t>(output_dims.size())) :
+                             format_output_dims[2] == 1;
     if (logarithmic) {
-        namespace ext     = mlir::speir::spekernel_ext;
-        // Reuse the stable scalar kernel on every host/target. The existing
-        // Softmax scheduler supplies disjoint distributions and FP32 scratch.
-        cache_buffer_size = ::spacemit::utils::ceil_align(
-            ext::SoftmaxWorkspaceElements(is_nc_layout, format_output_dims[2], format_output_dims[1]) *
-                static_cast<int64_t>(sizeof(float)),
-            int64_t{ SPINE_CACHE_LINE });
-        if (output_type == core::dtype::kFloat32) {
-            kernel_function =
-                is_nc_layout ? ext::scalar::spe_log_softmax_nc<float> : ext::scalar::spe_log_softmax_cn<float>;
-        } else {
-            kernel_function = is_nc_layout ? ext::scalar::spe_log_softmax_nc<_spe_fp16_> :
-                                             ext::scalar::spe_log_softmax_cn<_spe_fp16_>;
-        }
+        namespace ext       = mlir::speir::spekernel_ext;
+        const auto elements = ext::SoftmaxWorkspaceElements(!rowwise_, format_output_dims[2], format_output_dims[1]);
+        SPINE_EXPECT(elements <= (INT64_MAX - SPINE_CACHE_LINE + 1) / static_cast<int64_t>(sizeof(float)),
+                     "LogSoftmax workspace size overflow");
+        cache_buffer_size =
+            ::spacemit::utils::ceil_align(elements * static_cast<int64_t>(sizeof(float)), int64_t{ SPINE_CACHE_LINE });
+        const auto kernel =
+            output_type == core::dtype::kFloat32 ?
+                (rowwise_ ? ext::scalar::spe_log_softmax_cn<float> : ext::scalar::spe_log_softmax_nc<float>) :
+                (rowwise_ ? ext::scalar::spe_log_softmax_cn<_spe_fp16_> : ext::scalar::spe_log_softmax_nc<_spe_fp16_>);
+        kernel_function = [kernel, bytes = input_byte_size](void * input, int64_t in_offset, int64_t in_pitch,
+                                                            void * output, int64_t out_offset, int64_t out_pitch,
+                                                            int64_t c, int64_t n, void * workspace) {
+            kernel(input, in_offset, { in_pitch, bytes }, output, out_offset, { out_pitch, bytes }, c, n, workspace);
+        };
         return;
     }
-    if (is_nc_layout) {
+    if (rowwise_) {
         // NC workspace contains C FP32 exp values followed by row-max slots.
         // The f16 NC kernel processes up to 8 rows per tile and keeps one FP32
         // row maximum for each row. Reserve 8 slots for every NC kernel so EP
@@ -203,27 +208,26 @@ void SpineSoftmaxDispatch<is_quantized>::operator()(SpineComputeContext *       
     auto * input_ptr  = input_tensors[0].tensor->GetBufferRaw();
     auto * output_ptr = output_tensors[0].tensor->GetBufferRaw();
 
-    int8_t *   threaded_buffer      = nullptr;
-    int8_t *   softmax_cache_buffer = nullptr;
-    void *     quantized_temp_ptr   = nullptr;
-    int64_t    local_buffer_size    = cache_buffer_size;
-    int64_t    tile_rows            = 1;
-    int64_t    temp_buffer_total    = 0;
-    int64_t    input_batch_stride   = format_output_dims[1] * format_output_dims[2] * input_byte_size;
-    int64_t    output_batch_stride  = format_output_dims[1] * format_output_dims[2] * output_byte_size;
-    int64_t    temp_batch_stride    = format_output_dims[1] * format_output_dims[2] * temp_byte_size;
-    const bool is_nc_layout         = format_output_dims[2] == 1;
-    int64_t    kernel_input_stride  = is_nc_layout ? input_batch_stride : format_output_dims[2] * input_byte_size;
-    int64_t    kernel_output_stride = is_nc_layout ? output_batch_stride : format_output_dims[2] * output_byte_size;
-    int64_t    kernel_temp_stride   = is_nc_layout ? temp_batch_stride : format_output_dims[2] * temp_byte_size;
-    int64_t    batch_elem_count     = format_output_dims[1] * format_output_dims[2];
-    int64_t    fused_nc_tile_rows   = 1;
+    int8_t * threaded_buffer      = nullptr;
+    int8_t * softmax_cache_buffer = nullptr;
+    void *   quantized_temp_ptr   = nullptr;
+    int64_t  local_buffer_size    = cache_buffer_size;
+    int64_t  tile_rows            = 1;
+    int64_t  temp_buffer_total    = 0;
+    int64_t  input_batch_stride   = format_output_dims[1] * format_output_dims[2] * input_byte_size;
+    int64_t  output_batch_stride  = format_output_dims[1] * format_output_dims[2] * output_byte_size;
+    int64_t  temp_batch_stride    = format_output_dims[1] * format_output_dims[2] * temp_byte_size;
+    int64_t  kernel_input_stride  = rowwise_ ? input_batch_stride : format_output_dims[2] * input_byte_size;
+    int64_t  kernel_output_stride = rowwise_ ? output_batch_stride : format_output_dims[2] * output_byte_size;
+    int64_t  kernel_temp_stride   = rowwise_ ? temp_batch_stride : format_output_dims[2] * temp_byte_size;
+    int64_t  batch_elem_count     = format_output_dims[1] * format_output_dims[2];
+    int64_t  fused_nc_tile_rows   = 1;
     if constexpr (is_quantized) {
         const int64_t     rows_per_thread = ::spacemit::utils::ceil_divide<int64_t>(format_output_dims[0], nth);
         const int64_t     tcm_capacity    = context->GetSharedMemSize();
         constexpr int64_t kTileRowsCap    = 16;
 
-        if (use_fused_quantized_kernel_ && is_nc_layout) {
+        if (use_fused_quantized_kernel_ && rowwise_) {
             fused_nc_tile_rows = std::max<int64_t>(1, std::min(rows_per_thread, kTileRowsCap));
             if (tcm_capacity > 0 && cache_buffer_size > 0) {
                 fused_nc_tile_rows =
@@ -264,12 +268,12 @@ void SpineSoftmaxDispatch<is_quantized>::operator()(SpineComputeContext *       
             const int32_t input_zero_point            = input_tensors[0].zero_point_value;
             const float   softmax_kernel_output_scale = 1.0f / output_tensors[0].scale_value;
             const int32_t output_zero_point           = output_tensors[0].zero_point_value;
-            const int64_t batch_step                  = is_nc_layout ? fused_nc_tile_rows : 1;
-            const int64_t thread_step                 = is_nc_layout ? nth * fused_nc_tile_rows : nth;
+            const int64_t batch_step                  = rowwise_ ? fused_nc_tile_rows : 1;
+            const int64_t thread_step                 = rowwise_ ? nth * fused_nc_tile_rows : nth;
 
             SPINE_EXPECT(quantized_kernel_function != nullptr, "quantized softmax fused kernel is not initialized");
             for (int64_t batch_i = ith * batch_step; batch_i < format_output_dims[0]; batch_i += thread_step) {
-                const int64_t kernel_n            = is_nc_layout ?
+                const int64_t kernel_n            = rowwise_ ?
                                                         std::min<int64_t>(fused_nc_tile_rows, format_output_dims[0] - batch_i) :
                                                         format_output_dims[2];
                 auto *        input_threaded_ptr  = (void *) ((intptr_t) input_ptr + batch_i * input_batch_stride);
@@ -310,7 +314,7 @@ void SpineSoftmaxDispatch<is_quantized>::operator()(SpineComputeContext *       
             }
         }
     } else {
-        if (is_nc_layout) {
+        if (rowwise_) {
             schedule::ParallelScheduleForRange<1>(
                 ith, nth, { format_output_dims[0] },
                 [&](std::array<std::tuple<int64_t, int64_t>, 1> & range_index_cur, void *) {

@@ -17,7 +17,6 @@ void ValidateBinaryGeometry(const OperatorItem &                 item,
 
 std::unique_ptr<ComputeDispatch> SelectBinaryDispatch(const DispatchInputs & args) {
     const auto & output = args.SingleOutput();
-    ValidateBinaryGeometry(args.item, args.inputs, output);
     if (args.item.GetStringAttribute("precision") == "int8" || args.item.HasInput(2)) {
         return CreateInt8BinaryDispatch(args.item, args.inputs, output, args.options);
     }

@@ -11,6 +11,8 @@ namespace grid = mlir::speir::speoperator::grid_sample_detail;
 
 class GridSampleDispatch final : public ComputeDispatch {
   public:
+    explicit GridSampleDispatch(grid::Selection selection) : selection_(selection) {}
+
     std::string_view Name() const override { return "grid_sample"; }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -20,12 +22,8 @@ class GridSampleDispatch final : public ComputeDispatch {
         detail::ValidateOptions(options);
         SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1) && item.OutputCount() == 1,
                      "GridSample requires two inputs and one output");
-        const grid::Attributes attributes{ item.GetStringAttribute("mode", "bilinear"),
-                                           item.GetStringAttribute("padding_mode", "zeros"),
-                                           item.GetStringAttribute("data_format", "NCHW"),
-                                           item.GetBoolAttribute("align_corners", true) };
         if (const char * reason =
-                grid::PreparePlan(item.GetInput(0), item.GetInput(1), item.GetOutput(0), attributes, plan_)) {
+                grid::BindPlan(selection_, item.GetInput(0), item.GetInput(1), item.GetOutput(0), plan_)) {
             SPINE_THROW_INVALID_ARGUMENT("Default GridSample: {}", reason);
         }
         spans_   = { detail::Layout(inputs[0]).span, detail::Layout(inputs[1]).span, detail::Layout(output).span };
@@ -51,13 +49,25 @@ class GridSampleDispatch final : public ComputeDispatch {
     }
 
   private:
+    const grid::Selection  selection_;
     grid::Context          plan_{};
     int64_t                workers_{ 1 };
     std::array<int64_t, 3> spans_{};
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateGridSampleDispatch() {
-    return std::make_unique<GridSampleDispatch>();
+std::unique_ptr<ComputeDispatch> CreateGridSampleDispatch(const OperatorItem &                 item,
+                                                          const std::vector<SpineTensorInfo> & inputs,
+                                                          const SpineTensorInfo &              output,
+                                                          const NativeKernelOptions &) {
+    SPINE_EXPECT(inputs.size() == 2 && item.HasInput(1) && inputs[0].dtype == output.dtype,
+                 "GridSample requires two inputs and matching image and result types");
+    const grid::Attributes attributes{ item.GetStringAttribute("mode", "bilinear"),
+                                       item.GetStringAttribute("padding_mode", "zeros"),
+                                       item.GetStringAttribute("data_format", "NCHW"),
+                                       item.GetBoolAttribute("align_corners", true) };
+    const auto             selection = grid::Select(attributes, inputs[0].dtype, inputs[1].dtype);
+    SPINE_EXPECT(selection.sample, "GridSample interpolation, layout or data types are unsupported");
+    return std::make_unique<GridSampleDispatch>(selection);
 }
 }  // namespace spacemit::operator_impl

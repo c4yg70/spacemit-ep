@@ -17,7 +17,24 @@ class RuntimeMemoryPlan {
         size_t     end;
     };
 
-    void Plan(const std::vector<Allocation> & allocations);
+    // A placement belongs to an ordered list of allocation sizes and lifetimes.
+    // It never borrows descriptors or physical storage from the active plan.
+    class Placement {
+        friend class RuntimeMemoryPlan;
+
+        struct Slot {
+            size_t arena, offset;
+            size_t bytes, begin, end;
+        };
+
+        std::vector<Slot>   slots_;
+        std::vector<size_t> block_bytes_;
+        size_t              bytes_{ 0 };
+    };
+
+    static Placement Build(const std::vector<Allocation> & allocations);
+    void             Apply(const std::vector<Allocation> & allocations, const Placement & placement);
+    void             Plan(const std::vector<Allocation> & allocations);
 
     size_t Bytes() const { return bytes_; }
 
