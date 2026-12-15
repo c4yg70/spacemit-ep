@@ -29,7 +29,7 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 | `spacemit_ep_test_backend_tile_compiler` | `test/backend/tile_compiler/`：编译器、算子 lowering 和优化器 |
 | `spacemit_ep_test_contrib_ops` | `test/contrib_ops/`：Attention/Rotary workspace 与直接调用正确性 |
 | `spacemit_spekernel_ext_*_unit_test` | `test/spine_kernel_ext/`：标量与 RVV/IME 正确性，保留原架构开关 |
-| `spacemit_ep_micro_bench_test` | `test/benchmark/`：不依赖旧 OpTester 的 micro benchmark |
+| `spacemit_ep_micro_bench_test` | `test/benchmark/`：micro benchmark |
 | `spacemit_contrib*_perf_test` | `test/benchmark/contrib_ops/`：whole operator 正确性门禁与时延，命令见该目录 README |
 | `spacemit_spekernel_ext*_perf_test` | `test/benchmark/spine_kernel_ext/`：RVV/IME kernel 时延 |
 
@@ -38,8 +38,7 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 - CTest 的 TileCompiler 组只跑原先启用的 compiler / optimizer 覆盖；算子 lowering 用 `--gtest_filter` 单独选。
 - 汇总结果：`--gtest_output=json:<dir>/<name>.json`，再运行
   `python3 scripts/check_gtest_results.py <dir>`（退出码 0 = 全通过，可发现 crash 造成的缺失 JSON）。
-- `test/unit_test/`、`test/plugin/`、`test/backend/default_legacy/` 不接入编译。
-  旧 mixed-executor TileCompiler/MLIR e2e 与 latency harness 也仅保留源码。
+- `test/unit_test/`、`test/plugin/` 和旧 mixed-executor TileCompiler e2e 与 latency harness 仅保留源码。
   源码保留或构建成功均不表示这些旧测试、整模型数值或硬件通过。
 - 测试和 benchmark 分别由 `SPACEMIT_EP_BUILD_TESTS` / `SPACEMIT_EP_BUILD_BENCHMARKS` 控制，
   入口统一在 `test/CMakeLists.txt`，生产库目录不再注册测试。

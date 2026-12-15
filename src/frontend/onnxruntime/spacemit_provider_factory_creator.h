@@ -31,16 +31,13 @@ class SpaceMITExecutionProviderInfo {
     static ProviderOptions ToProviderOptions(const SpaceMITExecutionProviderInfo & info);
 
     std::vector<std::string> disable_op_types{};
-    std::vector<std::string> disable_passes{};
     std::vector<int>         intra_thread_affinity{};
     std::vector<std::string> disable_op_names{};
 
     bool    disable_float16_epilogue{ false };
     bool    disable_tls_release{ false };
     bool    dump_subgraphs{ false };
-    bool    is_qdq_model{ false };
     bool    use_global_thread_pool{ false };
-    bool    enable_blocklayout{ false };
     int64_t dense_accuracy_level{ 0 };
     int64_t shape_bucket_size{ ::spacemit::operator_impl::SpineDefaultExecutorOptions::kDefaultShapeBucketSize };
     // TileCompiler host-side compile fan-out; 0 = auto (see env.h).
@@ -55,7 +52,6 @@ class SpaceMITExecutionProviderInfo {
     std::string dump_tensors_prefix;
     std::string debug_profile_prefix;
     std::string spert_backend;
-    std::string plugin_lib_path;
     // Non-empty requires the selected compiler backend to export a single
     // whole-model region through the EPC sink.
     std::string epc_dir;

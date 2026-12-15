@@ -931,8 +931,8 @@ one padding edge no longer sends the entire macro tile through edge handling.
   计 0 但进除数）；`==0` 时除数是**本输出位置的有效 tap 数**（padding tap 既不进和也不进除数），
   零 tap 窗写 0。语义有效性与物理可读性分离——这是 v1 include-pad 假设之上的行为修正。
   The shared EP whitelist admits padded exclude-pad AveragePool. After graph
-  import, backend validation restricts this case to Default; TileCompiler, MLIR
-  and DefaultLegacy reject it during Compile. SAME_UPPER/SAME_LOWER follow the
+  import, only Default accepts this case. TileCompiler and MLIR reject it
+  during Compile. SAME_UPPER/SAME_LOWER follow the
   same backend restriction. The existing FP16 AveragePool kernel and schedule are unchanged.
 - max 忽略无效 tap，浮点从负无穷开始，整数从类型最小值开始。
 

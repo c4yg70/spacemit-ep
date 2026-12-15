@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "backend/default_legacy/impl/spine_kernel_def.h"
+#include "data_types.hpp"
 #include "framework/spine_graph.h"
 #include "spert_arch_info.h"
 #include "utils/utils.h"

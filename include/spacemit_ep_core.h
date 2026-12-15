@@ -7,7 +7,7 @@
 
 #include <dlpack/dlpack.h>
 
-// Borrowed tensor metadata shared by plugins and EPC. The producer owns name,
+// Borrowed tensor metadata for EPC. The producer owns name,
 // shape, and strides. Treat those arrays as read-only and copy mem before
 // setting data for a call. A metadata-only descriptor has null data.
 typedef struct SpineTensorDesc {

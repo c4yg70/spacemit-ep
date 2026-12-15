@@ -168,11 +168,8 @@ void SpineTileCompilerRuntime::Initialize() {
     DumpPirProgram(*session_->imported.program, dump_stem);
     session_->lowered = std::make_unique<cinn::hlir::framework::TileCompilerLowerResult>(
         cinn::hlir::framework::TileCompilerLowerWithMetadata(session_->imported, option));
-    // Every DefaultLegacy operator checks its staging buffer against
-    // GetSharedMemSize() before using the TCM; the TileCompiler path must do the
-    // same. Generated code addresses scratch as `ctx->shared_buffer().data +
-    // offset`, so a footprint larger than the shared buffer writes straight past
-    // it and corrupts the heap. Fail loudly instead of scribbling.
+    // Generated code addresses scratch as ctx->shared_buffer().data + offset.
+    // Reject plans that would write past a worker's shared buffer.
     const std::size_t scratch_bytes = session_->lowered->local_scratch_bytes;
     const std::size_t shared_bytes  = executor.GetSharedMemSize();
     SPINE_EXPECT(scratch_bytes <= shared_bytes,

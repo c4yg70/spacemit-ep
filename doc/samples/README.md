@@ -64,8 +64,7 @@ In a release package the runner is under `bin/`.
 ```
 
 Python applications can load the same library using
-`SessionOptions.register_custom_ops_library()`. For SpacemiT EP kernel plugins,
-see the [plugin SDK sample](../plugin/README.md).
+`SessionOptions.register_custom_ops_library()`.
 
 ## epc_model_runner
 

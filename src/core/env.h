@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <cstddef>
-
 namespace spacemit::core {
 
 constexpr const char * SPERT_BACKEND = "SPERT_BACKEND";
@@ -18,7 +16,6 @@ constexpr const char * SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD = "SPACEMIT_EP_USE_GL
 
 constexpr const char * SPACEMIT_EP_DISABLE_OP_TYPE_FILTER        = "SPACEMIT_EP_DISABLE_OP_TYPE_FILTER";
 constexpr const char * SPACEMIT_EP_DISABLE_OP_NAME_FILTER        = "SPACEMIT_EP_DISABLE_OP_NAME_FILTER";
-constexpr const char * SPACEMIT_EP_DISABLE_PASSES_FILTER         = "SPACEMIT_EP_DISABLE_PASSES_FILTER";
 // Provider-only selection, fixed for the lifetime of the EP instance.
 constexpr const char * SPACEMIT_EP_IMPL_BACKEND                  = "SPACEMIT_EP_IMPL_BACKEND";
 // Host-side compile fan-out for the tile compiler's own stages. Unset (or 0)
@@ -45,7 +42,6 @@ constexpr const char * SPACEMIT_EP_DUMP_PREFIX    = "SPACEMIT_EP_DUMP_PREFIX";
 constexpr const char * SPACEMIT_EP_DEBUG_PROFILE  = "SPACEMIT_EP_DEBUG_PROFILE";
 
 constexpr const char * SPACEMIT_EP_DISABLE_TLS_RELEASE = "SPACEMIT_EP_DISABLE_TLS_RELEASE";
-constexpr const char * SPACEMIT_EP_PLUGIN_LIB          = "SPACEMIT_EP_PLUGIN_LIB";
 
 // Non-empty switches the EP into EPC export mode: the session must keep the
 // whole model on the TileCompiler region and the artifacts are handed to the
@@ -59,12 +55,10 @@ constexpr const char * SPACEMIT_EP_EPC_DIR = "SPACEMIT_EP_EPC_DIR";
 constexpr const char * SPACEMIT_EP_EPC_KEEP_SOURCE = "SPACEMIT_EP_EPC_KEEP_SOURCE";
 
 constexpr const char * SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE = "SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE";
-constexpr const char * SPACEMIT_EP_ENABLE_BLOCKLAYOUT       = "SPACEMIT_EP_ENABLE_BLOCKLAYOUT";
 constexpr const char * SPACEMIT_EP_DENSE_ACCURACY_LEVEL     = "SPACEMIT_EP_DENSE_ACCURACY_LEVEL";
 constexpr const char * SPACEMIT_SHAPE_BUCKET_SIZE           = "SPACEMIT_SHAPE_BUCKET_SIZE";
 constexpr const char * SPACEMIT_EP_INTER_THREAD_NUM         = "SPACEMIT_EP_INTER_THREAD_NUM";
 
-constexpr const char   SPACEMIT_EP_FILTERDELIMETER        = ';';
-constexpr const size_t SPACEMIT_EP_DEFAULT_WORKSPACE_SIZE = 4 * 1024 * 1024;
+constexpr const char SPACEMIT_EP_FILTERDELIMETER = ';';
 
 }  // namespace spacemit::core

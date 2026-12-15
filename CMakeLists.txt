@@ -184,8 +184,7 @@ endif()
 
 add_subdirectory(src)
 
-install(FILES include/spacemit_ep_plugin.h
-              ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
         DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
 
 if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
@@ -310,22 +309,6 @@ if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
   install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
                 src/llm/spine_vision_engine.cc DESTINATION samples)
 endif()
-
-# ── Plugin SDK (demo sources for external plugin development) ──
-install(
-  FILES samples/plugin/CMakeLists.txt
-        doc/plugin/PLUGIN.md
-        samples/plugin/plugin_main.cc
-        samples/plugin/gelu_op.h
-        samples/plugin/gelu_op.cc
-        samples/plugin/layernorm_op.h
-        samples/plugin/layernorm_op.cc
-        samples/plugin/qgelu_op.h
-        samples/plugin/qgelu_op.cc
-  DESTINATION plugin)
-
-install(FILES test/plugin_test_model.py test/test_files/ln_qgelu.onnx
-              test/test_files/qdq_blk.onnx DESTINATION plugin/test_files)
 
 # Build-tree and installed kits share the same architecture-specific layout.
 include(cmake/spine_ccpkg.cmake)

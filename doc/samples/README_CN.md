@@ -58,7 +58,6 @@ python3 samples/onnxruntime_ep_demo.py --model "$MODEL" \
 ```
 
 Python 应用可以通过 `SessionOptions.register_custom_ops_library()` 加载同一个库。
-SpacemiT EP 算子插件见 [插件 SDK 示例](../plugin/README.md)。
 
 ## epc_model_runner
 

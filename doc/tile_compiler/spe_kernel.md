@@ -1571,9 +1571,7 @@ for i in [0, size):
 
 - **量化整数算子**（sigmoid / swish / gelu）：库先把该算子自己的逐元素多项式在每个 int8 码上求一遍、
   建成 256 项表，再按码 gather。所以对 i8→i8 site，`1` 与 `0` **逐位相同**，只是内层循环从每 VLEN
-  约 45 条向量指令降到约 7 条。这就是 DefaultImpl 侧
-  （`src/backend/default_legacy/impl/spine_compute_unary_impl.cc`）在量化 Sigmoid/Swish/Gelu 上设它的原因，
-  也是 TileCompiler 必须一致的部分：**量化 site 一律传 1**，否则整网每个激活都退回逐元素路径
+  约 45 条向量指令降到约 7 条。TileCompiler 为这些量化 site 传入 `1`，避免回到逐元素路径
   （实测占比见该次评估的 run 记录）。
 - **f16/f32 算子**：`precision_mode` 在两种**不同的近似**之间选择（例如高/低精度 exp），不是「更快的
   等价实现」，因此非量化 site 必须保持 0。codegen 不做算子名单判断，只渲染 lowering 给出的值；哪一类

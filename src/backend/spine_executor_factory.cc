@@ -3,8 +3,6 @@
 #include "backend/spine_executor_factory.h"
 #include "backend/default/spine_default_capability.h"
 #include "backend/default/spine_default_graph_executor.h"
-#include "backend/default_legacy/spine_default_legacy_capability.h"
-#include "backend/default_legacy/spine_default_legacy_graph_executor.h"
 #include "backend/mlir/spine_mlir_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_graph_executor.h"
@@ -16,8 +14,6 @@ const char * SpineBackendName(SpineImplBackendKind kind) {
     switch (kind) {
         case SpineImplBackendKind::kDefaultImpl:
             return "default";
-        case SpineImplBackendKind::kDefaultLegacyImpl:
-            return "default_legacy";
         case SpineImplBackendKind::kTileCompiler:
             return "tile_compiler";
         case SpineImplBackendKind::kSpineMLIRCompiler:
@@ -27,22 +23,21 @@ const char * SpineBackendName(SpineImplBackendKind kind) {
 }
 
 SpineImplBackendKind ParseSpineBackend(const std::string & name) {
-    for (auto kind : { SpineImplBackendKind::kDefaultImpl, SpineImplBackendKind::kDefaultLegacyImpl,
-                       SpineImplBackendKind::kTileCompiler, SpineImplBackendKind::kSpineMLIRCompiler }) {
+    for (auto kind : { SpineImplBackendKind::kDefaultImpl, SpineImplBackendKind::kTileCompiler,
+                       SpineImplBackendKind::kSpineMLIRCompiler }) {
         if (name == SpineBackendName(kind)) {
             return kind;
         }
     }
-    SPINE_THROW_EX("invalid SPACEMIT_EP_IMPL_BACKEND '{}': expected default, default_legacy, tile_compiler or mlir",
-                   name);
+    SPINE_THROW_EX("invalid SPACEMIT_EP_IMPL_BACKEND '{}': expected default, tile_compiler or mlir", name);
 }
 
 bool IsSpineBackendBuilt(SpineImplBackendKind kind) {
-    if (kind != SpineImplBackendKind::kSpineMLIRCompiler) {
+    if (kind == SpineImplBackendKind::kDefaultImpl || kind == SpineImplBackendKind::kTileCompiler) {
         return true;
     }
 #ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
-    return true;
+    return kind == SpineImplBackendKind::kSpineMLIRCompiler;
 #else
     return false;
 #endif
@@ -52,8 +47,6 @@ void CheckAndLegalizeGraph(SpineImplBackendKind kind, framework::SpineGraph & gr
     switch (kind) {
         case SpineImplBackendKind::kDefaultImpl:
             return operator_impl::CheckAndLegalizeDefaultGraph(graph);
-        case SpineImplBackendKind::kDefaultLegacyImpl:
-            return operators::CheckAndLegalizeDefaultLegacyGraph(graph);
         case SpineImplBackendKind::kTileCompiler:
             return SpineTileCompilerCapability::CheckAndLegalizeGraph(graph);
         case SpineImplBackendKind::kSpineMLIRCompiler:
@@ -70,9 +63,6 @@ std::unique_ptr<framework::SpineGraphExecutor> CreateSpineGraphExecutor(
         case SpineImplBackendKind::kDefaultImpl:
             return std::make_unique<operator_impl::SpineDefaultGraphExecutor>(std::move(graph), configuration.runtime,
                                                                               configuration.default_impl);
-        case SpineImplBackendKind::kDefaultLegacyImpl:
-            return std::make_unique<operators::SpineDefaultLegacyGraphExecutor>(std::move(graph), configuration.runtime,
-                                                                                configuration.default_legacy);
         case SpineImplBackendKind::kTileCompiler:
             return std::make_unique<SpineTileCompilerGraphExecutor>(std::move(graph), configuration.runtime,
                                                                     configuration.tile_compiler);

@@ -6,10 +6,9 @@ and bundle identities live in the modelzoo evidence directories
 (`modelzoo/epc_models/_benchmarks/<run>/`), not here.
 
 Current backend selection uses provider option `SPACEMIT_EP_IMPL_BACKEND`.
-Record the selected backend with each result. Historical DefaultImpl
-measureures refer to the implementation now selected by `default_legacy`; use
-that value or `tile_compiler` explicitly when reproducing those comparisons.
-New comparisons use `default` and `tile_compiler`.
+Record the selected backend with each result. New comparisons use `default`
+and `tile_compiler`. Reproducing historical DefaultImpl measurements requires
+the original source revision and build configuration.
 
 Compilation, execution, numerical validation and performance are separate
 statuses. Publishing a bundle does not certify its numerical accuracy. Bundles

@@ -22,17 +22,14 @@ test/
       operator/                  Lowering, ABI and code generation contracts
       optimizer/                 Shared PIR frontend and target specialization
       e2e/                       Source-only old executor tests
-    spine_mlir/                  Source-only old MLIR executor tests
-    default_legacy/              Source-only removed executor contracts
   contrib_ops/                   Direct whole-operator correctness contracts
   spine_kernel_ext/              Scalar and RVV/IME correctness contracts
   benchmark/
     contrib_ops/                 Whole-operator latency
     spine_kernel_ext/            Kernel latency (RVV builds)
-    default_legacy/              Source-only OpTester benchmarks
     tile_compiler/               Source-only old executor latency tests
-  unit_test/                     Source-only legacy OpTester/plugin tests
-  plugin/                        Source-only plugin SDK/compatibility tests
+  unit_test/                     Source-only graph attribute and capability tests
+  plugin/                        Source-only plugin header check
   test_files/                    Model fixtures
 ```
 
@@ -47,7 +44,7 @@ test/
 | `spacemit_spekernel_ext_*_unit_test` | `spine_kernel_ext/` | Existing kernel targets and architecture gates are retained |
 | `spacemit_contrib*_perf_test` | `benchmark/contrib_ops/` | Whole-operator reference gate followed by timing |
 | `spacemit_spekernel_ext*_perf_test` | `benchmark/spine_kernel_ext/` | Existing RVV/IME benchmark targets |
-| `spacemit_ep_micro_bench_test` | `benchmark/` | Micro benchmarks independent of the old OpTester |
+| `spacemit_ep_micro_bench_test` | `benchmark/` | Micro benchmarks |
 
 The old framework, operator, optimizer, tile compiler and tile compiler op
 executable names are replaced by the three `spacemit_ep_test_*` executables above.
@@ -217,15 +214,10 @@ executor harness is source-only; these cases are not current execution evidence.
 
 ## Executor migration build scope
 
-No new tests accompany the single-backend executor migration. Existing sources
-that construct the deleted mixed-backend interfaces remain in the tree but are
-excluded explicitly in CMake: `spacemit_ep_test`,
-legacy `spacemit_ep_bench_test`, TileCompiler end-to-end/latency targets and the
-MLIR end-to-end target. Framework execution-plan, backend-partitioner and legacy
-conv-add files, plus the old TileCompiler frontend partitioning file, are also
-excluded. Compiler-only lowering, symbolic-shape, optimizer, runtime-memory-plan,
-ORT import targets remain configured. Plugin tests are source-only. Building production
-with tests disabled is not numerical, model-performance or hardware validation.
+The framework target checks backend selection, plugin isolation, graph import and
+the packed attention fusion limits. The old mixed-executor TileCompiler end-to-end
+and latency sources remain excluded from the build. Building production libraries
+alone provides no numerical, model-performance or hardware validation.
 
 The excluded TileCompiler E2E/benchmark EfficientNet integer oracle describes
 the unfused SE baseline. It must be migrated to the promoted FP16-interior SE

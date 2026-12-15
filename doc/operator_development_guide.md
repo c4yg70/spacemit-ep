@@ -2,7 +2,6 @@
 
 本文适用于为 Default 新增 ONNX 算子、扩大已有算子的支持范围，以及维护 PIR 专化、
 dispatch 和布局。Default 通过 `SPACEMIT_EP_IMPL_BACKEND=default` 选择。
-`default_legacy` 已停止维护，现有兼容入口见配置参考。
 [架构总览](architecture.md) · [配置参考](configuration_reference.md)
 
 ## 标准工作流

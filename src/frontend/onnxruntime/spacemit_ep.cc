@@ -9,11 +9,7 @@
 #include "frontend/onnxruntime/ort_graph_importer.h"
 #include "spacemit_ep_core.h"
 
-#include "backend/default_legacy/plugin/spacemit_plugin_registration.h"
 #include "backend/spine_executor_factory.h"
-#include "framework/spacemit_plugin_loader.h"
-#include "framework/spacemit_plugin_registry.h"
-#include "frontend/spacemit_plugin_capability.h"
 #include "utils/utils.h"
 
 namespace onnxruntime {
@@ -99,19 +95,14 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
     if (!info.dump_tensors_prefix.empty()) {
         runtime.dump_tensors_prefix = info.dump_tensors_prefix + suffix;
     }
-    config.default_legacy.disable_float16_epilogue = info.disable_float16_epilogue;
-    config.default_legacy.enable_blocklayout       = info.enable_blocklayout;
-    config.default_legacy.is_qdq_model             = info.is_qdq_model;
-    config.default_legacy.dense_accuracy_level     = info.dense_accuracy_level;
-    config.default_legacy.disable_passes           = info.disable_passes;
-    config.default_impl.disable_float16_epilogue   = info.disable_float16_epilogue;
-    config.default_impl.dense_accuracy_level       = info.dense_accuracy_level;
-    config.default_impl.shape_bucket_size          = info.shape_bucket_size;
-    auto & tile                                    = config.tile_compiler;
-    tile.disable_float16_epilogue                  = info.disable_float16_epilogue;
-    tile.dense_accuracy_level                      = info.dense_accuracy_level;
-    tile.enable_group_profiling                    = !info.debug_profile_prefix.empty();
-    tile.enable_group_dump                         = !info.dump_tensors_prefix.empty();
+    config.default_impl.disable_float16_epilogue = info.disable_float16_epilogue;
+    config.default_impl.dense_accuracy_level     = info.dense_accuracy_level;
+    config.default_impl.shape_bucket_size        = info.shape_bucket_size;
+    auto & tile                                  = config.tile_compiler;
+    tile.disable_float16_epilogue                = info.disable_float16_epilogue;
+    tile.dense_accuracy_level                    = info.dense_accuracy_level;
+    tile.enable_group_profiling                  = !info.debug_profile_prefix.empty();
+    tile.enable_group_dump                       = !info.dump_tensors_prefix.empty();
     tile.tile_compiler_compile_threads =
         static_cast<uint32_t>(std::max<int64_t>(0, info.tile_compiler_compile_threads));
     tile.tile_compiler_cxx       = info.tile_compiler_cxx;
@@ -142,26 +133,6 @@ SpacemitEp::SpacemitEp(const OrtApi & ort_api, const OrtEpApi & ep_api, const Sp
     OnRunStart                   = OnRunStartImpl;
     OnRunEnd                     = OnRunEndImpl;
 
-    if (!info_.plugin_lib_path.empty()) {
-        for (const auto & path : ::spacemit::framework::SplitPaths(info_.plugin_lib_path)) {
-            try {
-                auto plugin_name = ::spacemit::framework::LoadPluginLibrary(path);
-                loaded_plugins_.emplace_back(path, std::move(plugin_name));
-            } catch (const std::exception & e) {
-                LOGS_DEFAULT(ERROR) << "[SpacemiT-EP] skip plugin '" << path << "': " << e.what();
-            }
-        }
-        for (const auto & entry : ::spacemit::framework::PluginRegistry::Instance().Registrations()) {
-            if (entry.kind == ::spacemit::plugin::PluginOperatorKind::DispatchOnly) {
-                continue;
-            }
-            const auto name = entry.domain.empty() ? entry.op_type : entry.domain + "." + entry.op_type;
-            op_manager_.RegisterPluginCapability(
-                name, std::make_unique<::spacemit::plugin::PluginCapabilityBridge>(entry.checker));
-        }
-        ::spacemit::plugin::RegisterDefaultLegacyPluginOperators();
-    }
-
     auto intra_thread_num = info.IntraThreadNum();
     auto inter_thread_num = info.InterThreadNum();
     if (!spine_profile_ && !info.debug_profile_prefix.empty()) {
@@ -175,21 +146,6 @@ SpacemitEp::SpacemitEp(const OrtApi & ort_api, const OrtEpApi & ep_api, const Sp
 
 SpacemitEp::~SpacemitEp() {
     node_function_states_.clear();
-    for (auto it = loaded_plugins_.rbegin(); it != loaded_plugins_.rend(); ++it) {
-        ::spacemit::framework::ReleasePluginLibrary(it->first, [this](const std::string & name) {
-            auto & registry = ::spacemit::framework::PluginRegistry::Instance();
-            for (const auto & entry : registry.Registrations()) {
-                if (entry.plugin_name != name) {
-                    continue;
-                }
-                op_manager_.UnregisterPluginCapability(entry.domain.empty() ? entry.op_type :
-                                                                              entry.domain + "." + entry.op_type);
-            }
-            ::spacemit::plugin::UnregisterDefaultLegacyPluginOperators(name);
-            registry.UnregisterPlugin(name);
-        });
-    }
-    loaded_plugins_.clear();
     if (spine_profile_) {
         try {
             spine_profile_->EndProfiling();
@@ -315,13 +271,6 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
     for (const auto * output : spine_graph.GetGraphOutputs()) {
         if (output) {
             model_outputs_.push_back(output->Name());
-        }
-    }
-    for (const auto * node : spine_graph.GetSpineNodes()) {
-        const auto & op = node->OpType();
-        if (op == "DequantizeLinear" || op == "QuantizeLinear" || op == "DynamicQuantizeLinear" ||
-            op == "DynamicQuantizeMatMul" || op == "MatMulInteger") {
-            info_.is_qdq_model = true;
         }
     }
     auto partitions = ::spacemit::framework::GraphPartitioning(

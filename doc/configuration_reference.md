@@ -10,7 +10,6 @@
 | `default` | 缺省值。共享前端生成 PIR，经目标专化后由 Default 执行器直接执行。 |
 | `tile_compiler` | 共享前端生成 PIR，再进行融合分组、分块和代码生成。EPC 编译工具选择此后端。 |
 | `mlir` | 可选 MLIR 后端。构建时需要 `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON`。 |
-| `default_legacy` | 旧配置兼容入口，已停止维护。现有 legacy 执行插件仍使用此入口。 |
 
 `SPACEMIT_EP_IMPL_BACKEND` 只读取 Provider Options。`SPERT_BACKEND` 独立选择 SpeRT
 硬件后端。`SPACEMIT_EP_DEBUG_DEFAULT_V2` 和 `SPACEMIT_EP_DISABLE_TILE_COMPILER` 的显式
@@ -20,6 +19,16 @@ ORT 分区使用共享能力表。EP 的 Compile 阶段再按所选后端检查�
 Session 创建或编译会报错。按模型中实际出现的 ONNX 节点查阅[后端支持表](supported_operators.md)。
 [配置解析](../src/frontend/onnxruntime/spacemit_provider_factory_creator.cc) ·
 [后端选择](../src/backend/spine_executor_factory.cc)
+
+### 旧后端迁移
+
+`default_legacy` 已移除，显式指定会报错。使用内置算子时改用 `default` 或省略后端选项。
+旧后端专用的 `SPACEMIT_EP_DISABLE_PASSES_FILTER`、`SPACEMIT_EP_ENABLE_BLOCKLAYOUT`
+和 `SPACEMIT_EP_STAGE_LOG` 已失效，可从配置中删除。
+
+没有执行后端支持旧算子插件。非空的 `SPACEMIT_EP_PLUGIN_LIB` 会在创建 EP 时触发错误。
+显式传入空值可覆盖同名环境变量。需要自定义算子时，可参考
+[ORT 自定义算子示例](samples/README_CN.md#onnxruntime_custom_op_demo)重新实现和注册。
 
 ## 常用 Provider Options
 
@@ -34,14 +43,11 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | `0` | 有 | 设为 `1` 时，Default 和 TileCompiler 的目标专化选择常规 epilogue 及匹配的分块。 |
 | `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | 空 | 有 | 按 ONNX op type 从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
-| `SPACEMIT_EP_DISABLE_PASSES_FILTER` | 空 | 有 | Default Legacy 后端按名字禁用指定的优化 pass，分号分隔，与 op 过滤同格式。 |
 | `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |
 | `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | `0` | — | 设为 `1` 时各执行器副本共享一个 EP 线程池，而不是每副本独立。 |
-| `SPACEMIT_EP_ENABLE_BLOCKLAYOUT` | `0` | 有 | 设为 `1` 时启用块布局（NCHW 变体）数据处理路径，仅 A100 类核心生效。 |
-| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `0` | 有 | 稠密计算与 Attention 的精度级别（缺省 `0`）。设为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行；Default Legacy 后端同时按该级别调整稠密 MatMul 与 Attention 精度。 |
+| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `0` | 有 | 稠密计算与 Attention 的精度级别（缺省 `0`）。设为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行。 |
 | `SPACEMIT_SHAPE_BUCKET_SIZE` | `5` | 有 | 所有后端均解析并校验正整数，Provider Option 优先于环境变量。仅 Default 用它限制每个子图执行器保留的输入签名数，含当前签名。`1` 仅保留当前计划，满时按 LRU 淘汰。见[动态形状缓存](architecture.md#动态形状缓存)。 |
 | `SPACEMIT_EP_DISABLE_TLS_RELEASE` | A100 为 `1`，其余 `0` | 有 | 设为 `1` 时禁用 EP 线程本地存储的运行期释放。 |
-| `SPACEMIT_EP_PLUGIN_LIB` | 空 | 有 | 额外加载的 EP 插件库路径。 |
 
 过滤列表用分号分隔，例如 `Conv;MatMul`。过滤后的节点由 ORT 继续分配。测试
 EP 覆盖时可用 `session.disable_cpu_ep_fallback=1` 检查是否仍有节点依赖 CPU EP。
@@ -122,7 +128,6 @@ bundle 格式，运行时不加载）。
 | 环境变量 | 缺省值 | 用途 |
 | --- | --- | --- |
 | `SPACEMIT_EP_DUMP_PREFIX` | 空 | TileCompiler 编译过程的 dump 前缀。设置后写出 PIR 及编译中间产物。 |
-| `SPACEMIT_EP_STAGE_LOG` | `0` | 设为 `1` 时 Default Legacy 执行器打印各编译阶段日志。 |
 | `SPERT_STACK_BYTES` | 64 KiB | SpeRT 每个 tile 的协程栈字节数，范围限制为 4～512 KiB。 |
 | `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 

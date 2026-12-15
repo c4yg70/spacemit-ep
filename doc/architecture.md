@@ -18,8 +18,8 @@ TileCompiler 将 PIR 编译成目标代码。EPC 默认用 TileCompiler 生成 b
 
 主工程使用安装好的 ORT SDK 构建 EP 和工具。EP 通过加载方传入的 `OrtApiBase` 调用 ORT 公共
 API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 ORT 图导入器，
-`spine_frontend` 提供共享 ONNX 能力表。`spine_framework` 持有语义图、分区、执行器基类
-和插件注册状态。具体后端由 `spine_backend` 的工厂装配。
+`spine_frontend` 按 Default 的能力表判断节点是否可接管。`spine_framework` 提供语义图、分区和执行器基类。
+具体后端由 `spine_backend` 的工厂装配。
 [主工程配置](../CMakeLists.txt) · [前端构建](../src/frontend/CMakeLists.txt) ·
 [框架构建](../src/framework/CMakeLists.txt) · [后端构建](../src/backend/CMakeLists.txt)
 
@@ -27,6 +27,7 @@ API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 O
 | --- | --- | --- |
 | `src/frontend/onnxruntime/` | `onnxruntime::spacemit` | ORT 工厂、EP 回调、图导入、执行器池。 |
 | `src/framework/` | `spacemit::framework` | `SpineGraph`、`SpineNode`、`SpineTensor`、`SpineGraphExecutor` 和有序图端口。 |
+| `src/optimizer/` | `spacemit::optimizer` | 保留 SpineGraph 优化 pass。TileCompiler 按需调用图规范化函数。 |
 | `src/paddle/frontend/` | `cinn::tile_compiler` | SpineGraph 到 PIR、共享规范化和目标专化。 |
 | `src/backend/default/` | `spacemit::operator_impl` | Default 执行器、`OperatorItem`、dispatch、布局和内存计划。 |
 | `src/backend/tile_compiler/` | `spacemit::backend` | TileCompiler 执行器、编译工具链、生成代码装载与运行回调。 |
@@ -35,9 +36,12 @@ API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 O
 | `src/core/`、`src/spine_kernel_ext/` | `spacemit::core` 等 | 公共运行时、硬件能力与扩展内核。 |
 
 `default` 是缺省执行后端，`tile_compiler` 是编译后端。MLIR 是可选构建路径。
-`default_legacy` 是已停止维护的兼容入口，旧执行器与插件桥接代码留在对应目录。
 可选的 `spine_llm` 通过 `SPACEMIT_EP_BUILD_WITH_LLAMACPP` 构建，其中 vision 路径直接使用 ORT SDK。
 [配置参数参考](configuration_reference.md) · [LLM 构建](../src/llm/CMakeLists.txt)
+
+算子插件仅保留[注册接口](../include/spacemit_ep_plugin.h)、[加载器](../src/framework/spacemit_plugin_loader.cc)
+和[注册表](../src/framework/spacemit_plugin_registry.cc)源码。它们与 ORT 的 EP 插件入口独立。
+EP 不加载算子插件，注册内容不参与图分区、后端校验或执行。安装包不提供算子插件头文件和动态库符号。
 
 ## ORT 插件与执行
 
@@ -118,7 +122,7 @@ sequenceDiagram
 | `SpineNode`、`SpineTensor` | 保存 op type、域、属性、输入输出槽和 tensor 的 producer/consumer 关系。Tensor 的运行时元数据优先于声明元数据。 |
 | `SpineTensorInfo` | framework 内部拥有型元数据。保存 `DLDataType`、shape 与可选的元素 stride，逻辑元素个数和字节数由元数据计算。 |
 | `SpineGraphIOTensor` | 持有图端口元数据并借用缓冲区，发布地址稳定的 `DLTensor`。借用的 shape 到端口的下一次重置、清除或销毁为止。 |
-| `SpineTensorDesc` | EPC 和插件 SDK 使用的借用描述，包含名称、逻辑字节数、对齐和 `DLTensor mem`。 |
+| `SpineTensorDesc` | EPC 使用的借用描述，包含名称、逻辑字节数、对齐和 `DLTensor mem`。 |
 
 导入器保留可选端口的缺省状态、零长度轴、逻辑标量、未知秩和符号维。`SpineTensor::HasKnownRank()`
 区分无 shape 的未知秩和有 shape 且无轴的标量。`SetDim({})` 明确设置标量。运行时形状优先于显式形状，
@@ -133,8 +137,7 @@ PIR 导入时将不可变常量的字节复制到执行器的前端常量上下�
 [公共端口绑定](../src/framework/spine_graph_executor.cc)
 
 图、PIR 和执行器端口区分逻辑 BOOL 与 UINT8。旧调用方可以在已知 BOOL 端口绑定 UINT8 缓冲区，
-执行器在绑定时使用 BOOL 视图，保留调用方的描述符。UINT8 端口要求 UINT8。DefaultLegacy 仅在内部
-记录里用 UINT8 存放布尔值，以 `[1]` 和标量标记表示零维值，返回输出时恢复逻辑类型和秩。
+执行器在绑定时使用 BOOL 视图，保留调用方的描述符。UINT8 端口要求 UINT8。
 
 框架的图端口使用 CPU device 0 和零 `byte_offset`。`DLTensor::strides` 为 `nullptr` 表示连续行主序，
 显式 stride 以元素为单位且须符合端口的连续布局。Default 内部可有带间距的视图，使用字节 stride 规划 dispatch。
@@ -323,7 +326,6 @@ MLIR 导出原始常量并在目标端绑定。原生 RISC-V 编译在发布前
 | ORT EP | `CreateEpFactories`、`ReleaseEpFactory`。使用安装 SDK 的公开 ORT 插件接口。 |
 | EPC C/C++ | [`spacemit_epc.h`](../include/spacemit_epc.h) 提供 C 适配层 ABI **2**。`SpacemitEpcAbiVersion` 检查版本，`SpacemitEpcCreate` 和 `SpacemitEpcDestroy` 管理会话，`SpacemitEpcGetInfo` 查询 I/O 数量和 grid，`SpacemitEpcGetTensorInfo` 查询元数据，`SpacemitEpcRun` 接收连续的 `DLTensor` 数组。C++ 的 `SpineModel`、`SpineRunContext` 位于 `spacemit::epc`，`SpineModel::Info()` 输出模型信息。 |
 | 生成的 EPC region | bundle schema **1**，生成 runtime ABI **1**，whole-operator registry ABI **4**，分别由 manifest、生成符号和运行时内核注册表描述。 |
-| 旧算子插件 | [`spacemit_ep_plugin.h`](../include/spacemit_ep_plugin.h) 定义 ABI **3**，`FullOperator` 和 `DispatchOnly` 由兼容桥接层接入 `default_legacy`。 |
 
 EPC 查询返回的 `SpineTensorDesc::mem.data` 为空，名称、shape 和 stride 由模型持有。
 调用方复制 `mem`，绑定满足对齐和容量要求的独立缓冲区，并保持其有效直至同步 Run 返回。

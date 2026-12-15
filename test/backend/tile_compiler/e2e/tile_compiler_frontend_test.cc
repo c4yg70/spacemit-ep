@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "backend/default_legacy_backend.h"
 #include "backend/spine_graph_backend_partitioner.h"
 #include "backend/tile_compiler_backend.h"
 #include "core/env.h"
