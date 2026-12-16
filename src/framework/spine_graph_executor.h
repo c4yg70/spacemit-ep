@@ -17,7 +17,12 @@ class SpineGraphExecutor {
     SpineGraphExecutor(const SpineGraphExecutor &)             = delete;
     SpineGraphExecutor & operator=(const SpineGraphExecutor &) = delete;
     virtual void         Compile()                             = 0;
-    virtual absl::Status Predict()                             = 0;
+
+    // JIT backends compile against bound inputs. Default compiles up front
+    // and uses this separate entry point only to prepare a concrete shape.
+    virtual void PrepareForRun() { Compile(); }
+
+    virtual absl::Status Predict() = 0;
     void                 BindInputs(const std::vector<const DLTensor *> & inputs);
     void                 BindOutputs(const std::vector<const DLTensor *> & outputs);
     void                 SetOrderedInputs(std::vector<std::string> names);

@@ -17,8 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "core/core.h"
 #include "spacemit_epc_core.h"
-#include "spert.hpp"
 
 // Contrib declarations are also emitted inline by the tile compiler.
 namespace mlir::speir::speoperator {

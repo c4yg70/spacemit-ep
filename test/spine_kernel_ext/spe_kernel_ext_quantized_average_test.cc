@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <vector>
 #if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {

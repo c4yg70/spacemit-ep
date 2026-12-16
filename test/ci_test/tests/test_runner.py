@@ -211,6 +211,7 @@ def test_native_accuracy_runner_registers_the_library_without_legacy_flags():
     assert "-X" not in argv
     assert argv[argv.index("-r") + 1] == "2"
     assert "session.qdqisint8allowed|1" in argv[argv.index("-C") + 1]
+    assert "optimization.disable_specified_optimizers|WeightBiasQuantization" in argv[argv.index("-C") + 1].split()
     assert "--cosine" not in argv
 
 
@@ -233,6 +234,7 @@ def test_native_performance_runner_cannot_silently_use_cpu_without_plugin_regist
     assert argv[argv.index("--plugin_eps") + 1] == "SpacemiTExecutionProvider"
     assert "-e" not in argv
     assert "--plugin_ep_force_cpu_allocator" not in argv
+    assert "optimization.disable_specified_optimizers|WeightBiasQuantization" in argv[argv.index("-C") + 1].split()
     assert "--cosine" not in argv
 
 

@@ -5,9 +5,8 @@
 //
 // This is a thin shell over CompileSpineModel(). Everything it can be asked to
 // do is a field of SpineEpcCompileRequest, and every failure it reports is the
-// private driver's own message. x86 uses the native Init toolchain and emits
-// device Forward code;
-// a native riscv64 compilation also executes a warm-up before publication.
+// private driver's own message. Both native and cross builds finish export
+// during ORT session creation.
 
 #include <cstdint>
 #include <cstdio>

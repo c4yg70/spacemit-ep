@@ -4,6 +4,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "spe_kernel_artifacts.h"
 
 #include <array>
@@ -230,7 +231,7 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                 }
                 const auto shared   = context->shared_buffer();
                 const auto capacity = std::min(tcm_budget_, shared.size);
-                if (!shared.data || reinterpret_cast<uintptr_t>(shared.data) % core::kSpineMemoryAlignment != 0 ||
+                if (!shared.data || reinterpret_cast<uintptr_t>(shared.data) % SPINE_CACHE_LINE != 0 ||
                     capacity < static_cast<size_t>(worker_bytes_)) {
                     return;
                 }

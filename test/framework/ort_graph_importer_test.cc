@@ -25,10 +25,11 @@ void CheckApi(OrtStatus * status) {
 // Only the public graph accessors are controlled here. Tensor/type decoding
 // uses real ORT objects so ownership and scalar metadata exercise the SDK.
 struct ImportValue {
-    std::string   name;
-    OrtTypeInfo * type{ nullptr };
-    OrtValue *    initializer{ nullptr };
-    bool          constant{ false };
+    std::string    name;
+    OrtTypeInfo *  type{ nullptr };
+    OrtValue *     initializer{ nullptr };
+    bool           constant{ false };
+    mutable size_t reads{ 0 };
 
     ~ImportValue() {
         Api().ReleaseTypeInfo(type);
@@ -123,7 +124,9 @@ class OrtGraphImportTest : public testing::Test {
         };
         api.ValueInfo_GetInitializerValue = [](const OrtValueInfo * v,
                                                const OrtValue **    value) noexcept -> OrtStatus * {
-            *value = reinterpret_cast<const ImportValue *>(v)->initializer;
+            const auto * source = reinterpret_cast<const ImportValue *>(v);
+            ++source->reads;
+            *value = source->initializer;
             return nullptr;
         };
         api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo * v, bool * value) noexcept -> OrtStatus * {
@@ -726,6 +729,156 @@ TEST_F(OrtGraphImportTest, ComputeAllocatesRankZeroBoolOutput) {
     EXPECT_EQ(rank, 0U);
     CheckApi(Api().GetTensorMutableData(ctx.output, &data));
     EXPECT_TRUE(*static_cast<const bool *>(data));
+}
+
+TEST_F(OrtGraphImportTest, CapabilityDefersOuterWeightsAndSharesParameterReads) {
+    auto *      x     = Value("x", { 1, 2 });
+    auto *      w     = Value("w", { 2, 2 });
+    auto *      bias  = Value("bias");
+    auto *      y     = Value("y", { 1, 2 });
+    const float raw[] = { 1, 2, 3, 4 };
+    TypedInitializer(*w, { 2, 2 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, raw, sizeof(raw), true);
+    Initializer(*bias, true);
+    graph.inputs                       = { x };
+    graph.outputs                      = { y };
+    graph.initializers                 = { bias };
+    Node(0, { x, w, bias }, { y })->op = "Gemm";
+    frontend::OrtGraphImportResult imported;
+    CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), imported,
+                                                frontend::OrtImportMode::Capability));
+    EXPECT_TRUE(imported.graph->IsConstantInitializer("w"));
+    EXPECT_EQ(w->reads, 0u);
+    EXPECT_EQ(bias->reads, 0u);
+    ::spacemit::framework::SpineGraph partition(*imported.graph);
+    const auto *                      param = partition.GetConstantInitializer("bias");
+    ASSERT_NE(param, nullptr);
+    EXPECT_EQ(imported.graph->GetConstantInitializer("bias"), param);
+    EXPECT_EQ(bias->reads, 1u);
+    EXPECT_EQ(w->reads, 0u);
+}
+
+TEST_F(OrtGraphImportTest, DefaultDropsOnlyImmutableWeightsAndDetachesAllReplicas) {
+    auto *      input    = Value("x", { 1, 1 });
+    auto *      w        = Value("w", { 1, 1 });
+    auto *      fallback = Value("b", { 1, 1 });
+    auto *      sum      = Value("sum", { 1, 1 });
+    auto *      y        = Value("y", { 1, 1 });
+    const float scalar   = 2.f;
+    TypedInitializer(*w, { 1, 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &scalar, sizeof(scalar), true);
+    TypedInitializer(*fallback, { 1, 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &scalar, sizeof(scalar), false);
+    graph.inputs                            = { input, fallback };
+    graph.initializers                      = { w, fallback };
+    graph.outputs                           = { y };
+    auto * matmul                           = Node(0, { input, w }, { sum });
+    matmul->op                              = "MatMul";
+    matmul->name                            = "weighted";
+    Node(1, { sum, fallback }, { y })->name = "biased";
+    const auto * source                     = reinterpret_cast<const OrtGraph *>(&graph);
+    OrtEpApi     ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo *      support, const OrtNode * const *,
+                                                  size_t                       count,
+                                                  const OrtNodeFusionOptions * options) noexcept -> OrtStatus * {
+        if (options && options->ort_version_supported == ORT_API_VERSION && options->drop_constant_initializers) {
+            *reinterpret_cast<size_t *>(support) += count;
+        }
+        return nullptr;
+    };
+    SpaceMITExecutionProviderInfo info({
+        { "SPACEMIT_EP_IMPL_BACKEND",     "default" },
+        { "SPACEMIT_EP_INTRA_THREAD_NUM", "1"       },
+        { "SPACEMIT_EP_INTER_THREAD_NUM", "2"       }
+    });
+    SpacemitEp                    provider(api, ep_api, info);
+    size_t                        dropped = 0;
+    CheckApi(provider.GetCapability(&provider, source, reinterpret_cast<OrtEpGraphSupportInfo *>(&dropped)));
+    EXPECT_EQ(dropped, 2u);
+    EXPECT_EQ(w->reads, 0u);
+
+    // The actual fused port list excludes w and is not in source input order.
+    ImportNode fused;
+    fused.name                      = "unit";
+    fused.inputs                    = { fallback, input };
+    fused.outputs                   = { y };
+    const auto *         fused_node = reinterpret_cast<const OrtNode *>(&fused);
+    OrtNodeComputeInfo * handle     = nullptr;
+    CheckApi(provider.Compile(&provider, &source, &fused_node, 1, &handle, nullptr));
+    ASSERT_NE(handle, nullptr);
+    EXPECT_EQ(w->reads, 1u);
+    void * state = nullptr;
+    CheckApi(handle->CreateState(handle, nullptr, &state));
+    auto & executors = static_cast<SpacemitEp::NodeFunctionState *>(state)->subgraphs_executors;
+    ASSERT_EQ(executors.size(), 2u);
+    void * raw = nullptr;
+    CheckApi(api.GetTensorMutableData(w->initializer, &raw));
+    *static_cast<float *>(raw) = -100;
+    values.clear();
+    for (auto & executor : executors) {
+        const auto * entry = executor->GetGraph().GetInitializer("w");
+        ASSERT_NE(entry, nullptr);
+        EXPECT_FALSE(entry->data || entry->borrowed || entry->read);
+        EXPECT_EQ(executor->GetOrderedInputs(), (std::vector<std::string>{ "b", "x" }));
+        for (bool override_bias : { false, true, false }) {
+            int64_t dims[] = { 1, 1 };
+            float   x = 3, b = -1, result = 0;
+            auto    in   = ::spacemit::core::MakeTensor(&x, ::spacemit::core::dtype::kFloat32, 2, dims);
+            auto    bias = in, out = in;
+            bias.data = &b;
+            out.data  = &result;
+            executor->BindInputs({ override_bias ? &bias : nullptr, &in });
+            executor->PrepareForRun();
+            executor->BindOutputs({ &out });
+            ASSERT_TRUE(executor->Predict().ok());
+            EXPECT_EQ(result, override_bias ? 5.f : 8.f);
+        }
+    }
+    handle->ReleaseState(handle, state);
+    provider.ReleaseNodeComputeInfos(&provider, &handle, 1);
+}
+
+TEST_F(OrtGraphImportTest, BorrowedFingerprintPreservesTheOwnedWireEncoding) {
+    // A raw_data length of 128 needs another varint byte. The enclosing
+    // decimal field length must also include this extra byte.
+    for (int64_t size : { 127, 128 }) {
+        SCOPED_TRACE(size);
+        auto *                    weight = Value("w", { size }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+        const std::vector<int8_t> bytes(size, -7);
+        TypedInitializer(*weight, { size }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, bytes.data(), bytes.size(), true);
+        graph.initializers       = { weight };
+        auto       owned         = Import();
+        const auto reference     = GraphModelHash(*owned.graph);
+        const auto borrowed_hash = [&] {
+            frontend::OrtGraphImportResult result;
+            CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result,
+                                                        frontend::OrtImportMode::BorrowForCompile));
+            const auto hash = GraphModelHash(*result.graph);
+            EXPECT_FALSE(result.graph->Initializers().at("w").data->has_raw_data());
+            return hash;
+        };
+        EXPECT_EQ(borrowed_hash(), reference);
+        void * raw = nullptr;
+        CheckApi(api.GetTensorMutableData(weight->initializer, &raw));
+        static_cast<int8_t *>(raw)[size - 1] = 3;
+        const auto changed                   = borrowed_hash();
+        EXPECT_NE(changed, reference);
+        EXPECT_EQ(changed, GraphModelHash(*Import().graph));
+    }
+}
+
+TEST_F(OrtGraphImportTest, CompileBorrowsAlignedNumericBytesWithoutMaterializingAProto) {
+    auto * weight = Value("weight");
+    Initializer(*weight, true);
+    graph.initializers   = { weight };
+    const void * address = nullptr;
+    CheckApi(api.GetTensorData(weight->initializer, &address));
+    frontend::OrtGraphImportResult result;
+    CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result,
+                                                frontend::OrtImportMode::BorrowForCompile));
+    const auto & entry = result.graph->Initializers().at("weight");
+    EXPECT_EQ(entry.RawData().data(), address);
+    EXPECT_FALSE(entry.data->has_raw_data());
+    // Reading as a shape/encoding TensorProto is lazy, and leaves the view valid.
+    ASSERT_EQ(result.graph->GetConstantInitializer("weight")->raw_data().size(), sizeof(float));
+    EXPECT_EQ(entry.RawData().data(), address);
 }
 
 TEST_F(OrtGraphImportTest, OuterWeightsAreOwnedButDefaultsStayMutable) {

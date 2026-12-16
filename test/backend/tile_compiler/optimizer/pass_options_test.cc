@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "core/core.h"
 #include "optimizer_test_utils.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.h"
@@ -46,9 +47,32 @@ TEST(OptimizerPassOptions, InitializerOrderAndReadDomains) {
         ASSERT_TRUE(outer.ReadInt64(input, &integers, 1));
         EXPECT_EQ(integers.front(), 5);
         EXPECT_FALSE(data.IsInitializer(input));
-        EXPECT_EQ(data.Find(input), nullptr);
+        EXPECT_FALSE(data.Find(input));
     }
     EXPECT_FALSE(data.HasRuntimeData(input));
+}
+
+TEST(OptimizerPassOptions, OwnedSlicesOutliveTheirWritersAndDistinguishEmptyFromMissing) {
+    pir::TensorDataContext data;
+    auto *                 ctx = pir::IrContext::Instance();
+    pir::Program           program(ctx);
+    auto                   type = pir::DenseTensorType::get(ctx, pir::UInt8Type::get(ctx), common::make_ddim({ 4 }));
+    pir::TensorDataContext::ConstantWriter writer(4);
+    auto *                                 address = writer.data();
+    std::memset(address, 9, 4);
+    const auto arg = data.RegisterBuffer(*program.block(), type, std::move(writer).Finish());
+    ASSERT_TRUE(data.Find(arg));
+    EXPECT_EQ(data.Find(arg)->data(), address);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(address) % SPINE_CACHE_LINE, 0u);
+    const auto saved = std::get<pir::TensorDataContext::OwnedSlice>(*data.LookupBuffer(arg));
+    data.ReleasePayloads();
+    EXPECT_FALSE(data.Find(arg));
+    EXPECT_TRUE(data.IsInitializer(arg));
+    EXPECT_EQ(saved.View()[3], 9);
+    auto       empty = pir::DenseTensorType::get(ctx, pir::UInt8Type::get(ctx), common::make_ddim({ 0 }));
+    const auto zero  = data.RegisterBuffer(*program.block(), empty, pir::TensorDataContext::ConstantWriter(0).Finish());
+    ASSERT_TRUE(data.Find(zero));
+    EXPECT_TRUE(data.Find(zero)->empty());
 }
 
 TEST(OptimizerPassOptions, ImportUsesGraphInitializersOnce) {
@@ -79,6 +103,10 @@ TEST(OptimizerPassOptions, ImportUsesGraphInitializersOnce) {
     EXPECT_EQ(result.tensor_data.SourceName(w), "weight");
     EXPECT_EQ(result.program->block()->front().operand_source(1), w);
     EXPECT_EQ(result.program->block()->back().operand_source(1), w);
+    // Import must share the graph's immutable storage and keep it alive independently.
+    ASSERT_TRUE(result.tensor_data.Find(w));
+    EXPECT_EQ(result.tensor_data.Find(w)->data(),
+              reinterpret_cast<const uint8_t *>(graph->GetInitializer("weight")->RawData().data()));
     graph->ReleaseCompileTimeInitializerData();
     EXPECT_EQ(result.tensor_data.Read(w), (std::vector<double>{ 1., 2. }));
 }
@@ -189,7 +217,7 @@ TEST(OptimizerPassOptions, ImportSeparatesBoolScalarStorageFromByteVector) {
     auto roles = cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, target, 1, roles);
     const auto plan = cinn::hlir::framework::RunSpineBufferization(
-        *imported.program, imported.inputs, imported.tensor_data.Initializers(), imported.outputs, roles);
+        *imported.program, imported.inputs, imported.constant_bindings.sources, imported.outputs, roles);
     const auto & scalar = plan.View(plan.ViewId(flag));
     EXPECT_TRUE(scalar.shape.empty());
     EXPECT_TRUE(scalar.strides_elements.empty());
@@ -625,7 +653,7 @@ TEST(OptimizerPassOptions, TensorDataContextUnifiesInitializersAndScopedRuntimeS
         scope.BindInt64(runtime_shape, shape);
         EXPECT_TRUE(imported.tensor_data.HasRuntimeData(runtime_shape));
         EXPECT_FALSE(imported.tensor_data.IsInitializer(runtime_shape));
-        EXPECT_EQ(imported.tensor_data.Find(runtime_shape), nullptr);
+        EXPECT_FALSE(imported.tensor_data.Find(runtime_shape));
         EXPECT_THROW(fe::RunPassesInferShape(imported, fe::ShapePhase::kPrepare, &scope), std::invalid_argument);
         fe::RunPassesInferShape(imported, fe::ShapePhase::kBound, &scope);
         EXPECT_EQ(imported.outputs.front(), output);

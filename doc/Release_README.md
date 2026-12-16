@@ -102,7 +102,8 @@ spacemit::AppendSpacemiTEpToSessionOptions(env, options, provider_options)
 Ort::Session session(env, "model.onnx", options);
 ```
 
-- 辅助函数仅使用公共 ORT API 并返回原 `Ort::SessionOptions&`，自动补齐缺失的 session 默认配置（`session.qdqisint8allowed=1`、`session.inter_op.allow_spinning=0`、`session.intra_op.allow_spinning=0`）。用户通过 `AddConfigEntry` 显式设置的值优先。
+- 辅助函数仅使用公共 ORT API 并返回原 `Ort::SessionOptions&`，自动补齐缺失的 session 默认配置（`session.qdqisint8allowed=1`、`session.inter_op.allow_spinning=0`、`session.intra_op.allow_spinning=0`）。这三项优先使用调用方显式设置的值。
+- 为保留源模型中的浮点偏置，帮助函数将 `optimization.disable_specified_optimizers` 的缺省值设为 `WeightBiasQuantization`。调用方显式提供的列表优先。直接使用 ORT API 时需在创建 Session 前自行配置。
 - EP 配置只传入 `provider_options`，不要将 ORT session 配置混入其中。
 - `RegisterSpacemiTEpLibrary` 默认读取环境变量 `SPACEMIT_EP_LIB`，也可通过第二个参数显式传入共享库路径。头文件同时公开 `SpaceMITPROVIDER_VERSION` 与 `SpaceMITPROVIDER_BUILD_DATE` 宏。
 
@@ -125,6 +126,7 @@ device = next(d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_ep_spa
 
 options = ort.SessionOptions()
 options.add_session_config_entry("session.qdqisint8allowed", "1")
+options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
 options.add_session_config_entry("session.inter_op.allow_spinning", "0")
 options.add_session_config_entry("session.intra_op.allow_spinning", "0")
 options.add_provider_for_devices(
@@ -151,7 +153,7 @@ outputs = session.run(None, {session.get_inputs()[0].name: input_data})
 ./bin/onnx_test_runner \
     -l "$SPACEMIT_EP_LIB" -e SpacemiTExecutionProvider \
     -i "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|2" \
-    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0" \
+    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 optimization.disable_specified_optimizers|WeightBiasQuantization" \
     -a 1e-4 -t 1e-4 -c 2 -r 3 "$MODEL_DATA_DIR"
 ```
 
@@ -177,7 +179,7 @@ outputs = session.run(None, {session.get_inputs()[0].name: input_data})
     --plugin_ep_libs "spacemit_ep|$SPACEMIT_EP_LIB" \
     --plugin_eps SpacemiTExecutionProvider \
     --plugin_ep_options "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|1" \
-    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0" \
+    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 optimization.disable_specified_optimizers|WeightBiasQuantization" \
     -x 1 -y 1 -m times -r 50 -I "$MODEL_PATH"
 ```
 
@@ -326,7 +328,7 @@ pkg-config --cflags --libs spacemit_epc_runtime   # 可选：spacemit_ep / space
 
 ### 编译包内示例
 
-各示例的详细说明见 [samples 指南](samples/README_CN.md)。
+各示例的详细说明见 [示例指南](samples/README_CN.md)。
 
 ```bash
 # 宿主机交叉编译（自动识别包内 scripts/*.toolchain.cmake）

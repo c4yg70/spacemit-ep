@@ -1,22 +1,20 @@
-# Where block kernel
+# Where 分块内核
 
 ## spe_where_1d
 
-| Field | Value |
+| 字段 | 内容 |
 | --- | --- |
-| Status | `stable` explicit instances |
-| Scope | `spekernel_ext` |
-| Semantic class | Pointwise selection |
-| Evidence | Public declarations, scalar and RVV instances, and artifact selection agree |
+| 状态 | `stable`，显式实例 |
+| 作用域 | `spekernel_ext` |
+| 语义分类 | 逐元素选择 |
+| 证据 | 公共声明、scalar 和 RVV 实例与 artifact 选择结果一致 |
 
-### Architecture
+### 架构
 
-`SelectSpeWhere1dNs` returns the RVV namespace when the architecture supports
-RVV and the target package advertises its capability. Otherwise it returns
-the scalar namespace. Scalar and RVV instantiate `ElementBytes` of 1, 2, 4,
-and 8. The selector rejects other widths.
+当架构支持 RVV 且目标包声明具备该能力时，`SelectSpeWhere1dNs` 返回 RVV 命名空间，否则返回 scalar 命名空间。
+scalar 和 RVV 均实例化 `ElementBytes` 为 1、2、4、8 的组合。选择器拒绝其他宽度。
 
-### Interface
+### 接口
 
 ```cpp
 namespace mlir::speir::spekernel_ext::scalar {
@@ -32,24 +30,15 @@ void spe_where_1d(const uint8_t * condition,
 }
 ```
 
-The RVV namespace exposes the same declaration. Every pointer denotes the
-logical start of its block. `count` is the number of output elements.
-`condition` contains one byte per element. A nonzero byte selects `x`, and a
-zero byte selects `y`. The kernel copies the selected element's bit pattern.
+RVV 命名空间提供相同的声明。每个指针都指向对应块的逻辑起点。`count` 是输出元素个数。`condition` 的每个元素占一个字节，非零时选择 `x`，为零时选择 `y`。内核按位复制选中的元素。
 
-The output is contiguous. Each input is independently contiguous or broadcast.
-A true broadcast flag selects element zero throughout the block, giving stride
-zero in that input's elements. A false flag gives stride one. The caller supplies
-valid spans, keeps `count * ElementBytes` representable as `int64_t`, and aligns
-both data inputs and the output to `ElementBytes`. Nonpositive counts may use
-null pointers.
+输出连续。每个输入都可以独立选择连续存储或广播。广播标志为真时，整个块都取该输入的第零个元素，元素步长为零。标志为假时，步长为一。
+调用方须保证访问范围有效、`count * ElementBytes` 可用 `int64_t` 表示，并将两个数据输入和输出都按 `ElementBytes` 对齐。
+计数为非正数时允许使用空指针。
 
-Output and input may alias at identical element positions with the same width.
-Input elements that broadcast over a larger output require disjoint output
-storage. The caller owns any partition into disjoint output ranges. The kernel
-uses no scratch space.
+当元素位置相同且宽度一致时，输入和输出可以共用存储。若输入元素要广播到更大的输出，其存储必须与输出分离。调用方负责将输出划分为互不重叠的区间。内核无需临时缓冲区。
 
-### Reference semantics
+### 参考语义
 
 ```text
 for i in [0, count):
@@ -59,20 +48,16 @@ for i in [0, count):
         output[i] = copy_bytes(y[0 if y_broadcast else i], ElementBytes)
 ```
 
-### Example
+### 示例
 
-With a byte mask and a broadcast 16-bit `x` over a contiguous 16-bit `y`, the
-scalar instance selects each of `count` output elements as follows.
+下例使用字节掩码，将 16 位 `x` 广播到连续存储的 16 位 `y` 的范围。scalar 实例逐一选择 `count` 个输出元素。
 
 ```cpp
 mlir::speir::spekernel_ext::scalar::spe_where_1d<2>(
     mask, x, y, output, count, false, true, false);
 ```
 
-### Performance notes
+### 性能说明
 
-A broadcast condition selects one input for the entire block. The kernel copies
-the selected contiguous input in bulk or fills the block with one selected value.
-For varying conditions, RVV selects per lane and stores each output vector once.
-Default derives compatible contiguous blocks from tensor pitches and broadcast
-geometry before calling the kernel.
+条件通过广播提供时，整个块只选择一个输入。内核批量复制选中的连续输入，或用选中的单个值填充整块。条件逐元素变化时，RVV 按向量通道选择，每个输出向量只写回一次。
+Default 在调用内核前，根据张量步长和广播形状推导相容的连续块。

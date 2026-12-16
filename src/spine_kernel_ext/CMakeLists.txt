@@ -48,10 +48,7 @@ target_include_directories(
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${SPINE_KERNEL_SRC_DIR}/src
           ${SPINE_KERNEL_SRC_DIR}/utils)
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
-# The common core layer is whole-archived so that every one of its objects (the
-# memory pool singleton in particular) is part of this DSO rather than being
-# pulled in object-by-object. MIMALLOC_LIB follows it on the line because the
-# pool's allocator is mimalloc; fmt is header-only (FMT_HEADER_ONLY).
+# Include the shared runtime utilities even when only generated code uses them.
 target_link_libraries(
   ${TARGET_NAME}
   PUBLIC $<BUILD_INTERFACE:spine::tensor_types>
@@ -62,8 +59,7 @@ target_link_libraries(
           ${CMAKE_DL_LIBS}
           -Wl,--whole-archive
           spacemit_core_common
-          -Wl,--no-whole-archive
-          ${MIMALLOC_LIB})
+          -Wl,--no-whole-archive)
 
 # Keep the SPE module's virtual-PC period independent of extension text growth.
 # Supported K1/K3 instruction caches span at most 64 KiB / 4 ways per index

@@ -150,10 +150,11 @@ TEST(OptimizerQdqPropagate, FloatObserversAndLateEncodingDefinitionsRemainValid)
     pir::Builder builder(imported.program->module_op().ir_context());
     builder.set_insertion_point(output_q);
     for (int i : { 1, 2 }) {
-        const auto parameter             = output_q->operand_source(i);
-        const auto value                 = builder.Build<paddle::dialect::CopyOp>(parameter).result(0);
-        imported.tensor_data.data[value] = imported.tensor_data.data.at(parameter);
+        const auto parameter = output_q->operand_source(i);
+        const auto value     = builder.Build<paddle::dialect::CopyOp>(parameter).result(0);
+        const auto bytes     = imported.tensor_data.Find(parameter).value();
         imported.tensor_data.DeclareInitializer(value);
+        imported.tensor_data.ReplaceConstant(value, { bytes.begin(), bytes.end() });
         output_q->operand(i).set_source(value);
     }
     Propagate(imported);

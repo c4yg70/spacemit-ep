@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "core/core.h"
 #include "session.h"
 #include "spacemit_epc.h"
 
@@ -31,16 +32,10 @@ const char * NpyDType(DLDataType dtype) {
     }
 }
 
-struct AlignedDelete {
-    void operator()(void * data) const noexcept {
-        ::operator delete(data, std::align_val_t(core::kSpineMemoryAlignment));
-    }
-};
-
 struct Port {
-    Tensor                               metadata;
-    DLTensor                             view;
-    std::unique_ptr<void, AlignedDelete> storage;
+    Tensor                                        metadata;
+    DLTensor                                      view;
+    std::unique_ptr<void, decltype(&spert::Free)> storage;
 };
 
 class EpcSession final : public Session {
@@ -102,8 +97,9 @@ class EpcSession final : public Session {
         Require(ElementCount(tensor.shape) <= SIZE_MAX / ElementSize(tensor.dtype) &&
                     ElementCount(tensor.shape) * ElementSize(tensor.dtype) == info.bytes,
                 "Invalid EPC tensor bytes");
-        Require(info.alignment == core::kSpineMemoryAlignment, "Unsupported EPC tensor alignment");
-        std::unique_ptr<void, AlignedDelete> storage(::operator new(info.bytes, std::align_val_t(info.alignment)));
+        Require(info.alignment == SPINE_CACHE_LINE, "Unsupported EPC tensor alignment");
+        std::unique_ptr<void, decltype(&spert::Free)> storage(spert::Alloc(info.bytes), &spert::Free);
+        Require(storage != nullptr, "Cannot allocate EPC tensor storage");
         info.mem.data = storage.get();
         return { std::move(tensor), info.mem, std::move(storage) };
     }

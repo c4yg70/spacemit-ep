@@ -10,7 +10,7 @@
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
-#include "spert.hpp"
+#include "core/core.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_artifacts.h"
 

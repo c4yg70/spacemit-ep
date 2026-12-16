@@ -24,7 +24,7 @@
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_utils.h"
 #if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {

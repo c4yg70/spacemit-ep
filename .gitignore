@@ -15,7 +15,9 @@ src/.tile_compiler/
 # QEMU runs abort by SIGSEGV and drop multi-GB core dumps into the working directory.
 core
 core.*
-# Runtime source headers are not crash dumps.
+# Keep the core implementation visible alongside crash dump exclusions.
 !/src/core/
+!/src/core/core.cc
+!/src/core/core.h
 __pycache__/
 *.py[cod]

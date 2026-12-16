@@ -7,9 +7,9 @@
 #include "utils/utils.h"
 
 #include "backend/spine_executor_factory.h"
+#include "core/core.h"
 #include "core/cpu_utils.h"
 #include "frontend/onnxruntime/onnxruntime_wraptypes.h"
-#include "spert.hpp"
 
 namespace onnxruntime {
 

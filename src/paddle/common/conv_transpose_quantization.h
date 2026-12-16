@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <vector>
 
 namespace common::conv_transpose {
@@ -31,7 +32,7 @@ inline bool QuantizedScaleSafe(const std::vector<double> & xs, const std::vector
 // IOHW symmetric weights. A fixed output receives only taps in one
 // dilation/stride residue class. Bound all partial sums, not just the final
 // signed sum; cancellation must never hide an overflowing intermediate.
-inline bool Int32AccumulationSafe(const std::vector<double> & weights, const std::vector<int64_t> & dims,
+inline bool Int32AccumulationSafe(std::basic_string_view<int8_t> weights, const std::vector<int64_t> & dims,
                                   int64_t groups, const std::vector<int64_t> & strides,
                                   const std::vector<int64_t> & dilations, double input_zp) {
     const size_t rank = dims.size() >= 2 ? dims.size() - 2 : 0;
@@ -62,9 +63,8 @@ inline bool Int32AccumulationSafe(const std::vector<double> & weights, const std
             for (int64_t t = 0; t < taps; ++t) {
                 int64_t l1 = 0;
                 for (int64_t k = 0; k < ic; ++k) {
-                    const double w = weights[((g * ic + k) * oc + c) * taps + t];
-                    if (!std::isfinite(w) || w < -128 || w > 127 || std::trunc(w) != w) return false;
-                    l1 += std::abs(static_cast<int64_t>(w));
+                    const int code = weights[((g * ic + k) * oc + c) * taps + t];
+                    l1 += std::abs(code);
                     if (l1 > bound / raw_and_correction) return false;
                 }
                 std::vector<int64_t> phase(rank);

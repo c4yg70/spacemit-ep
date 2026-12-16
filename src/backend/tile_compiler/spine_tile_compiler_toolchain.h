@@ -20,7 +20,6 @@ struct SpineEmitCToolchain {
 struct SpineEmitCToolchains {
     SpineEmitCToolchain host;
     SpineEmitCToolchain device;
-    bool                cross{ false };
 };
 
 std::string          SpineEmitCHostMachine();

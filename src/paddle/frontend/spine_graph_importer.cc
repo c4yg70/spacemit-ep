@@ -4,17 +4,8 @@
 #include "core/spine_exception.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
-#include "paddle/frontend/bitwise.h"
-#include "paddle/frontend/compare.h"
-#include "paddle/frontend/constant_of_shape.h"
-#include "paddle/frontend/grid_sample.h"
-#include "paddle/frontend/logical.h"
-#include "paddle/frontend/lstm.h"
+#include "paddle/frontend/op_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
-#include "paddle/frontend/tensor_movement.h"
-#include "paddle/frontend/utils.h"
-#include "paddle/frontend/where.h"
-#include "paddle/frontend/yolo_decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1597,8 +1588,7 @@ SpineGraphImportResult ImportGraph(const ::spacemit::framework::SpineGraph & gra
         if (sidecar && sidecar->count(name)) {
             arg = result.tensor_data.RegisterConstant(*block, type, sidecar->at(name), name);
         } else if (source && source->is_constant && source->data) {
-            const auto & raw = source->RawData();
-            arg = result.tensor_data.RegisterConstant(*block, type, {raw.begin(), raw.end()}, name);
+            arg = result.tensor_data.RegisterBuffer(*block, type, source->Buffer(), name);
         } else if (sidecar) {
             arg = block->AddArg(type);
             result.tensor_data.DeclareInitializer(arg, name);

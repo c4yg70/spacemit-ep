@@ -34,7 +34,6 @@ target_link_libraries(
           benchmark
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
-          ${MIMALLOC_LIB}
           ${ABSEIL_LIBS})
 
 install(

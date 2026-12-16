@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
-#include "paddle/frontend/tensor_movement.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::test {

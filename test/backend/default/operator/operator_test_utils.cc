@@ -6,7 +6,6 @@
 #include "backend/default/operator_item.h"
 #include "backend/default/spine_default_graph_executor.h"
 #include "backend/spine_executor_factory.h"
-#include "core/memory.h"
 #include "spe_kernel_cxx.h"
 #include "spert_arch_info.h"
 #include <gtest/gtest.h>
@@ -238,18 +237,13 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
         graph->AddInitializerData(std::move(data), true);
     }
     backend::SpineExecutorConfiguration configuration;
-    configuration.kind             = backend::SpineImplBackendKind::kDefaultImpl;
-    configuration.runtime.allocate = [](void *, size_t bytes) {
-        return core::SpineMemoryAlloc(bytes);
-    };
-    configuration.runtime.release = [](void *, void * data) {
-        core::SpineMemoryFree(data);
-    };
+    configuration.kind                = backend::SpineImplBackendKind::kDefaultImpl;
     configuration.runtime.num_threads = workers;
     const auto arch = SpineCoreArchID(spert::backend_info(configuration.runtime.backend_handle).core_arch_id);
     SpineCoreInfo::GetSpineCoreArchInfo(configuration.runtime.core_arch_info, arch);
-    auto   executor_owner = backend::CreateSpineGraphExecutor(std::move(graph), configuration);
-    auto & executor       = *executor_owner;
+    auto executor_owner = backend::CreateSpineGraphExecutor(std::move(graph), configuration);
+    executor_owner->Compile();
+    auto & executor = *executor_owner;
 
     std::vector<TensorMap> frames;
     for (const auto & inputs : input_batches) {
@@ -268,7 +262,7 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
             input_views.emplace(name, std::move(view));
         }
         executor.BindInputs(bindings);
-        executor.Compile();
+        executor.PrepareForRun();
         const auto * composite = static_cast<const operator_impl::SpineDefaultGraphExecutor *>(&executor);
         if (!expected_dispatch.empty()) {
             bool found = false;

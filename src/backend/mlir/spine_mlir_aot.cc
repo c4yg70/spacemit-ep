@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "backend/mlir/spine_mlir_aot.h"
+#include "core/core.h"
 
 #include <dlfcn.h>
 #include <sys/wait.h>
 
 #include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -61,7 +61,7 @@ std::vector<core::SpineTensorDesc> DescribeBoundary(const std::vector<std::strin
         const auto bytes = epc::EpcCompactTensorBytes(view);
         SPINE_EXPECT(bytes, "MLIR EPC boundary tensor {} has invalid geometry or dtype {}", name,
                      core::DTypeName(info.dtype));
-        descs.push_back({ name.c_str(), bytes, core::kSpineMemoryAlignment, view });
+        descs.push_back({ name.c_str(), bytes, SPINE_CACHE_LINE, view });
     }
     return descs;
 }
@@ -188,8 +188,9 @@ std::vector<uint8_t> PackConstants(const framework::SpineGraph & graph,
         SPINE_EXPECT(index < slots.size() && !slots[index], "MLIR EPC constant {} has invalid slot {}", name, index);
         slots[index] = &name;
     }
-    constexpr auto       alignment = core::kSpineMemoryAlignment;
-    std::vector<uint8_t> arena;
+    constexpr auto alignment   = SPINE_CACHE_LINE;
+    size_t         total_bytes = 0;
+    artifacts.constants.reserve(slots.size());
     for (size_t slot = 0; slot < slots.size(); ++slot) {
         SPINE_EXPECT(slots[slot], "MLIR EPC constant slot {} is unassigned", slot);
         const auto & name        = *slots[slot];
@@ -197,15 +198,22 @@ std::vector<uint8_t> PackConstants(const framework::SpineGraph & graph,
         SPINE_EXPECT(initializer && initializer->is_constant, "MLIR EPC constant {} has no immutable data", name);
         const auto & data = initializer->RawData();
         SPINE_EXPECT(!data.empty(), "MLIR EPC constant {} has no payload", name);
-        const auto padding = (alignment - arena.size() % alignment) % alignment;
-        SPINE_EXPECT(epc::kMaxTensorBytes - arena.size() >= padding &&
-                         epc::kMaxTensorBytes - arena.size() - padding >= data.size(),
+        const auto padding = (alignment - total_bytes % alignment) % alignment;
+        SPINE_EXPECT(epc::kMaxTensorBytes - total_bytes >= padding &&
+                         epc::kMaxTensorBytes - total_bytes - padding >= data.size(),
                      "MLIR EPC constant arena is too large");
-        const auto offset = arena.size() + padding;
-        arena.resize(offset + data.size());
-        std::memcpy(arena.data() + offset, data.data(), data.size());
+        const auto offset = total_bytes + padding;
+        total_bytes       = offset + data.size();
         artifacts.constants.push_back(
             { static_cast<int64_t>(slot), static_cast<int64_t>(offset), static_cast<int64_t>(data.size()), name });
+    }
+    // Reserve the final size once. Only alignment gaps need zero filling.
+    std::vector<uint8_t> arena;
+    arena.reserve(total_bytes);
+    for (const auto & view : artifacts.constants) {
+        const auto & data = graph.GetInitializer(view.name)->RawData();
+        arena.resize(static_cast<size_t>(view.offset));
+        arena.insert(arena.end(), data.begin(), data.end());
     }
     return arena;
 }

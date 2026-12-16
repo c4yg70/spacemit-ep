@@ -48,8 +48,7 @@ target_link_libraries(
           ${PROTOBUF_LIB}
           ${ABSEIL_LIBS}
           ${SPINE_RUNTIME_TARGET}
-          ${CMAKE_DL_LIBS}
-          ${MIMALLOC_LIB})
+          ${CMAKE_DL_LIBS})
 set(SPACEMIT_EP_VERSION_SCRIPT "${CMAKE_SOURCE_DIR}/cmake/spacemit_ep.lds")
 target_link_options(${TARGET_NAME} PRIVATE
                     "LINKER:--version-script=${SPACEMIT_EP_VERSION_SCRIPT}")

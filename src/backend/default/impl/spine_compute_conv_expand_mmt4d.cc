@@ -5,7 +5,7 @@
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
-#include "spert.hpp"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;

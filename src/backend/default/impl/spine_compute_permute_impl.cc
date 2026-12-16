@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "core/core.h"
 
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/operator_item.h"
 #include "core/cpu_utils.h"
-#include "spert.hpp"
 
 namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;

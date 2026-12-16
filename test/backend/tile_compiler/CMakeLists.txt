@@ -40,7 +40,6 @@ target_link_libraries(
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
           ${PROTOBUF_LIB}
-          ${MIMALLOC_LIB}
           ${ABSEIL_LIBS}
           ${CMAKE_DL_LIBS})
 

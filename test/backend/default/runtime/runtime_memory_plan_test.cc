@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/runtime_memory_plan.h"
+#include "core/core.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::operator_impl {
@@ -15,8 +16,8 @@ TEST(RuntimeMemoryPlan, ReusesExpiredStorageButKeepsSameItemInputsLive) {
     });
     EXPECT_NE(first.data, second.data);
     EXPECT_EQ(first.data, third.data);
-    EXPECT_EQ(plan.Bytes(), 2 * core::kSpineMemoryAlignment);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(second.data) % core::kSpineMemoryAlignment, 0u);
+    EXPECT_EQ(plan.Bytes(), 2 * SPINE_CACHE_LINE);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(second.data) % SPINE_CACHE_LINE, 0u);
 }
 
 TEST(RuntimeMemoryPlan, CoalescesAdjacentExpiredRanges) {

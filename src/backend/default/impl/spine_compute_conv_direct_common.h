@@ -7,7 +7,7 @@
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_item.h"
-#include "spert.hpp"
+#include "core/core.h"
 #include <cstring>
 
 namespace spacemit::operator_impl::detail {

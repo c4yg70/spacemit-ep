@@ -3,6 +3,10 @@
 
 #include "frontend/onnxruntime/spacemit_ep.h"
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+#include <google/protobuf/wire_format_lite.h>
+
 #include "core/env.h"
 #include "epc_cli/spine_epc_sink.h"
 #include "framework/spine_graph_partitioning.h"
@@ -21,46 +25,107 @@ namespace {
 
 // FNV-1a over length-delimited graph fields gives generated symbols a stable
 // identity without depending on ORT's private fused-node naming convention.
-uint64_t GraphModelHash(const ::spacemit::framework::SpineGraph & graph) {
-    uint64_t   hash = UINT64_C(14695981039346656037);
-    const auto add  = [&hash](const std::string & field) {
-        const std::string length = std::to_string(field.size()) + ":";
-        for (const auto & part : { length, field }) {
-            for (unsigned char byte : part) {
-                hash ^= byte;
-                hash *= UINT64_C(1099511628211);
-            }
+class GraphFingerprint final : public google::protobuf::io::CopyingOutputStream {
+  public:
+    void Add(std::string_view field) {
+        Append(std::to_string(field.size()) + ":");
+        Append(field);
+    }
+
+    void Add(const google::protobuf::MessageLite & message) {
+        // Preserve the original serialized field and its length prefix without
+        // allocating a second weight-sized serialization buffer.
+        Append(std::to_string(message.ByteSizeLong()) + ":");
+        AppendMessage(message);
+    }
+
+    void Add(const ::spacemit::framework::SpineGraph::Initializer & initializer) {
+        const auto & metadata = *initializer.data;
+        if (!initializer.borrowed || metadata.has_raw_data()) {
+            Add(metadata);
+            return;
         }
-    };
+
+        // ORT's numeric import emits only dims, data_type and name before raw_data.
+        // Hash the same length-delimited wire field without copying its payload
+        // into the metadata proto or invoking its lazy compatibility reader.
+        using Wire  = google::protobuf::internal::WireFormatLite;
+        using Coded = google::protobuf::io::CodedOutputStream;
+        constexpr auto tag =
+            Wire::MakeTag(ONNX_NAMESPACE::TensorProto::kRawDataFieldNumber, Wire::WIRETYPE_LENGTH_DELIMITED);
+        const auto raw = initializer.RawData();
+        SPINE_EXPECT(raw.size() <= INT32_MAX, "Initializer exceeds the protobuf size limit");
+        uint8_t header[Coded::StaticVarintSize32<tag>::value + Coded::StaticVarintSize32<INT32_MAX>::value];
+        auto *  end            = Coded::WriteTagToArray(tag, header);
+        end                    = Coded::WriteVarint32ToArray(static_cast<uint32_t>(raw.size()), end);
+        const auto header_size = static_cast<size_t>(end - header);
+        const auto size        = metadata.ByteSizeLong() + header_size + raw.size();
+        SPINE_EXPECT(size <= INT32_MAX, "Initializer exceeds the protobuf size limit");
+        Append(std::to_string(size) + ":");
+        AppendMessage(metadata);
+        Append({ reinterpret_cast<const char *>(header), header_size });
+        Append(raw);
+    }
+
+    uint64_t Value() const { return hash_; }
+
+  private:
+    void AppendMessage(const google::protobuf::MessageLite & message) {
+        google::protobuf::io::CopyingOutputStreamAdaptor stream(this);
+        SPINE_EXPECT(message.SerializeToZeroCopyStream(&stream) && stream.Flush(), "Cannot fingerprint graph metadata");
+    }
+
+    bool Write(const void * buffer, int size) override {
+        Append({ static_cast<const char *>(buffer), static_cast<size_t>(size) });
+        return true;
+    }
+
+    void Append(std::string_view bytes) {
+        for (unsigned char byte : bytes) {
+            hash_ ^= byte;
+            hash_ *= UINT64_C(1099511628211);
+        }
+    }
+
+    uint64_t hash_ = UINT64_C(14695981039346656037);
+};
+
+}  // namespace
+
+uint64_t GraphModelHash(const ::spacemit::framework::SpineGraph & graph) {
+    GraphFingerprint fingerprint;
     for (const auto & entry : graph.Source().operator_sets) {
-        add(entry.first);
-        add(std::to_string(entry.second));
+        fingerprint.Add(entry.first);
+        fingerprint.Add(std::to_string(entry.second));
     }
     for (auto index : graph.GetSpineNodesInTopologicalOrder()) {
         const auto * node = graph.GetSpineNode(index);
-        add(node->Name());
-        add(node->OpDomain());
-        add(node->OpType());
-        add(std::to_string(node->SinceVersion()));
+        fingerprint.Add(node->Name());
+        fingerprint.Add(node->OpDomain());
+        fingerprint.Add(node->OpType());
+        fingerprint.Add(std::to_string(node->SinceVersion()));
         for (const auto & args : { node->Inputs(), node->Outputs() }) {
-            add(std::to_string(args.size()));
+            fingerprint.Add(std::to_string(args.size()));
             for (const auto * arg : args) {
-                add(arg ? arg->Name() : std::string());
-                add(arg && arg->GetDeclaredType() ? arg->GetDeclaredType()->SerializeAsString() : std::string());
+                fingerprint.Add(arg ? arg->Name() : std::string());
+                fingerprint.Add(arg && arg->GetDeclaredType() ? arg->GetDeclaredType()->SerializeAsString() :
+                                                                std::string());
             }
         }
         for (const auto & attribute : node->Attributes()) {
-            add(attribute.first);
-            add(attribute.second.SerializeAsString());
+            fingerprint.Add(attribute.first);
+            fingerprint.Add(attribute.second);
         }
     }
     for (const auto & [name, initializer] : graph.Initializers()) {
-        add(name);
+        fingerprint.Add(name);
         SPINE_EXPECT(initializer.data != nullptr, "Initializer data missing before fingerprinting: {}", name);
-        add(initializer.data->SerializeAsString());
+        fingerprint.Add(initializer);
     }
-    return hash;
+    return fingerprint.Value();
 }
+
+namespace {
 
 void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
     const auto check_static = [&graph](const std::vector<::spacemit::framework::SpineTensor *> & tensors,
@@ -82,8 +147,7 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
 }
 
 ::spacemit::backend::SpineExecutorConfiguration ExecutorConfiguration(const SpaceMITExecutionProviderInfo & info,
-                                                                      uint64_t                              model_hash,
-                                                                      const std::string &                   suffix) {
+                                                                      uint64_t model_hash) {
     ::spacemit::backend::SpineExecutorConfiguration config;
     config.kind               = info.impl_backend;
     auto & runtime            = config.runtime;
@@ -93,7 +157,7 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
     runtime.model_hash        = model_hash;
     runtime.enable_graph_dump = info.dump_subgraphs;
     if (!info.dump_tensors_prefix.empty()) {
-        runtime.dump_tensors_prefix = info.dump_tensors_prefix + suffix;
+        runtime.dump_tensors_prefix = info.dump_tensors_prefix;
     }
     config.default_impl.disable_float16_epilogue = info.disable_float16_epilogue;
     config.default_impl.dense_accuracy_level     = info.dense_accuracy_level;
@@ -145,7 +209,7 @@ SpacemitEp::SpacemitEp(const OrtApi & ort_api, const OrtEpApi & ep_api, const Sp
 }
 
 SpacemitEp::~SpacemitEp() {
-    node_function_states_.clear();
+    compute_info_handles_.clear();
     if (spine_profile_) {
         try {
             spine_profile_->EndProfiling();
@@ -257,7 +321,8 @@ OrtStatus * ORT_API_CALL SpacemitEp::GetCapabilityImpl(OrtEp *                 t
 
 OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSupportInfo & graph_support_info) {
     frontend::OrtGraphImportResult imported;
-    if (auto * status = frontend::OrtGraphImporter::Import(ort_api_, graph, imported)) {
+    if (auto * status =
+            frontend::OrtGraphImporter::Import(ort_api_, graph, imported, frontend::OrtImportMode::Capability)) {
         return status;
     }
     auto & spine_graph = *imported.graph;
@@ -282,13 +347,18 @@ OrtStatus * SpacemitEp::DoGetCapability(const OrtGraph & graph, OrtEpGraphSuppor
             return op_manager_.IsNodeSupported(node, current);
         },
         !info_.epc_dir.empty());
+    OrtNodeFusionOptions fusion{};
+    fusion.ort_version_supported = ORT_API_VERSION;
+    fusion.drop_constant_initializers =
+        !info_.epc_dir.empty() || info_.impl_backend == ::spacemit::backend::SpineImplBackendKind::kDefaultImpl;
     for (const auto & partition : partitions) {
         std::vector<const OrtNode *> nodes;
         for (const auto index : partition) {
             nodes.push_back(imported.nodes_by_spine_index.at(index));
         }
         if (auto * status =
-                ep_api_.EpGraphSupportInfo_AddNodesToFuse(&graph_support_info, nodes.data(), nodes.size(), nullptr)) {
+                ep_api_.EpGraphSupportInfo_AddNodesToFuse(&graph_support_info, nodes.data(), nodes.size(),
+                                                          fusion.drop_constant_initializers ? &fusion : nullptr)) {
             return status;
         }
     }
@@ -320,23 +390,26 @@ OrtStatus * SpacemitEp::DoCompile(const OrtGraph * const * graphs,
                                   size_t                   count,
                                   OrtNodeComputeInfo **    node_compute_infos) {
     const bool epc_mode = !info_.epc_dir.empty();
-#if defined(__x86_64__)
-    const bool compile_only = epc_mode;
-#else
-    const bool compile_only = false;
-#endif
-    const auto replicas = compile_only ? int64_t{ 1 } : info_.InterThreadNum();
+    const auto replicas = epc_mode ? int64_t{ 1 } : info_.InterThreadNum();
     SPINE_EXPECT(!epc_mode || ::spacemit::epc::ActiveSpineEpcSink(), "EPC compilation requires an export sink");
+    const bool is_default  = info_.impl_backend == ::spacemit::backend::SpineImplBackendKind::kDefaultImpl;
+    // Both Default and Tile EPC consume immutable sources synchronously.
+    // A JIT replica may first initialize long after ORT releases this graph.
+    const bool tile_export = epc_mode && info_.impl_backend == ::spacemit::backend::SpineImplBackendKind::kTileCompiler;
+    const auto mode =
+        is_default || tile_export ? frontend::OrtImportMode::BorrowForCompile : frontend::OrtImportMode::Owned;
+    std::vector<std::unique_ptr<ComputeInfoHandle>> pending;
+    pending.reserve(count);
     for (size_t graph_index = 0; graph_index < count; ++graph_index) {
         frontend::OrtGraphImportResult imported;
-        if (auto * status = frontend::OrtGraphImporter::Import(ort_api_, *graphs[graph_index], imported)) {
+        if (auto * status = frontend::OrtGraphImporter::Import(ort_api_, *graphs[graph_index], imported, mode)) {
             return status;
         }
         if (!imported.unsupported_nodes.empty()) {
             return ort_api_.CreateStatus(ORT_EP_FAIL, imported.unsupported_nodes.begin()->second.c_str());
         }
         auto       graph = std::move(imported.graph);
-        const auto hash  = GraphModelHash(*graph);
+        const auto hash  = is_default ? uint64_t{ 0 } : GraphModelHash(*graph);
         ::spacemit::backend::CheckAndLegalizeGraph(info_.impl_backend, *graph);
         SPINE_EXPECT(fused_nodes && fused_nodes[graph_index], "Compile requires fused node I/O bindings");
         frontend::OrtGraphBindings bindings;
@@ -354,6 +427,15 @@ OrtStatus * SpacemitEp::DoCompile(const OrtGraph * const * graphs,
             graph->ReorderGraphInputs(model_inputs_);
             graph->ReorderGraphOutputs(model_outputs_);
             ValidateEpcRegion(*graph);
+            // The bundle has the source model's port order. Inference sessions
+            // instead use the order of the corresponding ORT fused node.
+            SPINE_EXPECT(std::is_permutation(model_inputs_.begin(), model_inputs_.end(), bindings.inputs.begin(),
+                                             bindings.inputs.end()) &&
+                             std::is_permutation(model_outputs_.begin(), model_outputs_.end(), bindings.outputs.begin(),
+                                                 bindings.outputs.end()),
+                         "EPC export requires all model ports in the compiled region");
+            bindings.inputs  = model_inputs_;
+            bindings.outputs = model_outputs_;
         }
         if (info_.dump_subgraphs) {
             ONNX_NAMESPACE::ModelProto model;
@@ -366,41 +448,38 @@ OrtStatus * SpacemitEp::DoCompile(const OrtGraph * const * graphs,
             }
             graph->SetDumpModelProto(std::move(model));
         }
-        auto state              = std::make_unique<NodeFunctionState>();
-        state->epc_compile_only = compile_only;
-        for (int64_t i = 0; i < replicas; ++i) {
-            const auto suffix        = replicas > 1 ? "_executor_" + std::to_string(i) : std::string{};
-            auto       configuration = ExecutorConfiguration(info_, hash, suffix);
-            configuration.tile_compiler.epc_compile_only = compile_only;
-            configuration.tile_compiler.epc_sink         = epc_mode ? ::spacemit::epc::ActiveSpineEpcSink() : nullptr;
-            if (epc_mode && configuration.kind == ::spacemit::backend::SpineImplBackendKind::kSpineMLIRCompiler) {
-                configuration.mlir.epc_sink             = configuration.tile_compiler.epc_sink;
-                configuration.mlir.epc_target_core_arch = configuration.tile_compiler.epc_target_core_arch;
-                configuration.mlir.ccpkg_dir            = info_.tile_compiler_ccpkg_dir;
-                configuration.mlir.device_cxx           = info_.tile_compiler_cxx;
-                configuration.mlir.device_march         = info_.tile_compiler_march;
-            }
-            auto copy = std::make_unique<::spacemit::framework::SpineGraph>(*graph);
-            copy->SetName(name + suffix);
-            auto executor = ::spacemit::backend::CreateSpineGraphExecutor(std::move(copy), configuration);
-            executor->SetOrderedInputs(std::vector<std::string>(bindings.inputs));
-            executor->SetOrderedOutputs(std::vector<std::string>(bindings.outputs));
-            if (compile_only) {
-                executor->Compile();
-            }
-            state->subgraphs_executors.push_back(std::move(executor));
+        auto state                           = std::make_unique<NodeFunctionState>();
+        state->epc_compile_only              = epc_mode;
+        auto configuration                   = ExecutorConfiguration(info_, hash);
+        configuration.tile_compiler.epc_sink = epc_mode ? ::spacemit::epc::ActiveSpineEpcSink() : nullptr;
+        if (epc_mode && configuration.kind == ::spacemit::backend::SpineImplBackendKind::kSpineMLIRCompiler) {
+            configuration.mlir.epc_sink             = configuration.tile_compiler.epc_sink;
+            configuration.mlir.epc_target_core_arch = configuration.tile_compiler.epc_target_core_arch;
+            configuration.mlir.ccpkg_dir            = info_.tile_compiler_ccpkg_dir;
+            configuration.mlir.device_cxx           = info_.tile_compiler_cxx;
+            configuration.mlir.device_march         = info_.tile_compiler_march;
         }
-        state->executor_state = std::make_unique<::spacemit::frontend::OrtExecutorPool>(static_cast<size_t>(replicas));
-        node_function_states_[name]          = std::move(state);
+        state->subgraphs_executors = ::spacemit::backend::CompilePartition(
+            std::move(graph), configuration, bindings.inputs, bindings.outputs, static_cast<size_t>(replicas));
+        if (!epc_mode) {
+            state->executor_state =
+                std::make_unique<::spacemit::frontend::OrtExecutorPool>(static_cast<size_t>(replicas));
+        }
         auto handle                          = std::make_unique<ComputeInfoHandle>();
         handle->ep                           = this;
-        handle->fused_node_name              = name;
+        handle->state                        = std::move(state);
         handle->vtable.ort_version_supported = ORT_API_VERSION;
         handle->vtable.CreateState           = CreateStateImpl;
         handle->vtable.Compute               = ComputeImpl;
         handle->vtable.ReleaseState          = ReleaseStateImpl;
-        compute_info_handles_.push_back(std::move(handle));
-        node_compute_infos[graph_index] = &compute_info_handles_.back()->vtable;
+        pending.push_back(std::move(handle));
+    }
+    // No caller-visible handles until all partitions have successfully
+    // detached from the input graphs, including the last replica.
+    compute_info_handles_.reserve(compute_info_handles_.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+        node_compute_infos[i] = &pending[i]->vtable;
+        compute_info_handles_.push_back(std::move(pending[i]));
     }
     return nullptr;
 }
@@ -409,23 +488,10 @@ OrtStatus * ORT_API_CALL SpacemitEp::CreateStateImpl(OrtNodeComputeInfo *    thi
                                                      OrtNodeComputeContext * compute_context,
                                                      void **                 compute_state) noexcept {
     auto * handle = reinterpret_cast<ComputeInfoHandle *>(this_ptr);
-    auto & ep     = *handle->ep;
-
-    try {
-        // The compute handle already identifies the fused node compiled for this callback.
-        // ORT may rename runtime nodes, so use the name copied during Compile.
-        auto it = ep.node_function_states_.find(handle->fused_node_name);
-        if (it == ep.node_function_states_.end()) {
-            return ep.ort_api_.CreateStatus(ORT_EP_FAIL, "SpacemiT-EP: no executor state for fused node");
-        }
-        (void) compute_context;
-        *compute_state = it->second.get();
-        return nullptr;
-    } catch (const std::exception & e) {
-        return ep.ort_api_.CreateStatus(ORT_EP_FAIL, e.what());
-    } catch (...) {
-        return ep.ort_api_.CreateStatus(ORT_EP_FAIL, "SpacemiT-EP: unknown exception in CreateState");
-    }
+    (void) compute_context;
+    // State belongs to this handle. Fused names can change or repeat in nested graphs.
+    *compute_state = handle->state.get();
+    return nullptr;
 }
 
 OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
@@ -441,7 +507,7 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
         }
 
         if (node_state->epc_compile_only) {
-            return ep.ort_api_.CreateStatus(ORT_FAIL, "cross EPC compile-only session cannot run inference");
+            return ep.ort_api_.CreateStatus(ORT_FAIL, "EPC compile-only session cannot run inference");
         }
         size_t executor_index = node_state->executor_state->AcquireExecutor();
 
@@ -556,7 +622,7 @@ OrtStatus * ORT_API_CALL SpacemitEp::ComputeImpl(OrtNodeComputeInfo * this_ptr,
             subgraph_executor_t->SetProfileHandle(ep.spine_profile_.get());
         }
 
-        subgraph_executor_t->Compile();
+        subgraph_executor_t->PrepareForRun();
 
         SPINE_EXPECT(context_num_outputs == subgraph_executor_t->GetOrderedOutputs().size(),
                      "ORT output binding count mismatch");

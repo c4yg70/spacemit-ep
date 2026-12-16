@@ -33,4 +33,11 @@ void CheckAndLegalizeGraph(SpineImplBackendKind kind, framework::SpineGraph & gr
 
 std::unique_ptr<framework::SpineGraphExecutor> CreateSpineGraphExecutor(std::unique_ptr<framework::SpineGraph>,
                                                                         const SpineExecutorConfiguration &);
+
+std::vector<std::unique_ptr<framework::SpineGraphExecutor>> CompilePartition(
+    std::unique_ptr<framework::SpineGraph> graph,
+    const SpineExecutorConfiguration &     configuration,
+    const std::vector<std::string> &       inputs,
+    const std::vector<std::string> &       outputs,
+    size_t                                 replicas);
 }  // namespace spacemit::backend

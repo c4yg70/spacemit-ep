@@ -192,7 +192,6 @@ pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 | **spine-runtime** | 内部 | submodule | 执行运行时及架构信息（递归包含 spine-tcm） |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
-| mimalloc | 2.1.1 | FetchContent | 高性能内存分配器 |
 | googletest | 1.17.0 | FetchContent | 单元测试框架 |
 | google_benchmark | 1.8.5 | FetchContent | 性能测试框架 |
 | Microsoft GSL | 4.0.0 | FetchContent | C++ 指导支持库 |
@@ -214,7 +213,7 @@ cmake --build "$BUILD_DIR" --target spacemit_ep_test_framework spacemit_ep_test_
 framework_test="$BUILD_DIR/test/framework/spacemit_ep_test_framework"
 default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 "$framework_test" --gtest_filter='DefaultShapeBucketOptions.*'
-cases='DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
+cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
 "$default_test" --gtest_filter="$cases" --gtest_list_tests
 "$default_test" --gtest_filter="$cases"
 ```
@@ -222,10 +221,11 @@ cases='DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:Operator
 | 用例组 | 要验证的行为 |
 | --- | --- |
 | [DefaultShapeBucketOptions](../test/framework/spine_executor_factory_test.cc) | 缺省容量为 5。检查显式选项覆盖环境变量，拒绝零、负数和格式错误。 |
+| [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
 | [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
 | [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查生命周期复用、空分配和块边界。将位置应用到新的描述符，并拒绝跨度或生命周期变化。 |
 | [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
-| [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次编译失败，后续合法请求应能重建。 |
+| [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
 
 **每组请求复用同一个 Session。** 选一个接受动态维的模型，用下列 Provider Options 分别创建两个 Session。
 把每个分区的副本数固定为 1，避免连续请求分散到不同副本。
@@ -249,7 +249,7 @@ options = {
   在 `CreateUnaryDispatch`、`SpineUnaryDispatch::ReDispatch`、`RuntimeMemoryPlan::Build` 和 `Apply` 处计数。
   按[容量 2 的七帧序列](architecture.md#动态形状缓存)，Neg 的创建和几何绑定应为 2 次与 4 次，
   整图的位置构建和应用应为 4 次与 6 次。连续复用当前计划时这四处都不会执行。
-- 记录切换开销时分开统计首次编译、沿用、历史恢复和未命中重绑。比较内存时固定输入顺序、线程和副本数，
+- 记录切换开销时分开统计分区编译、首次形状准备、沿用、历史恢复和未命中重绑。比较内存时固定输入顺序、线程和副本数，
   分开记录活动计划的中间块需求、执行器保留的工作区以及进程 RSS。
 
 ### 验证共享算子和扩展核

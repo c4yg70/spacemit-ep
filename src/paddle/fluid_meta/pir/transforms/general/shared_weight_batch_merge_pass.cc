@@ -262,7 +262,7 @@ struct SeedBucketKeyHash {
     }
 };
 
-size_t SampleBytesHash(const std::vector<uint8_t> & bytes) {
+size_t SampleBytesHash(TensorDataContext::ByteView bytes) {
     size_t       h    = bytes.size() * 0x9e3779b97f4a7c15ULL;
     const size_t n    = bytes.size();
     const size_t step = std::max<size_t>(1, n / 64);
@@ -590,7 +590,7 @@ class BatchMergeContext {
             key.op_name     = name;
             key.weight_type = raw_w.type();
             if (constants_ != nullptr) {
-                if (const auto * bytes = constants_->Find(raw_w); bytes != nullptr && !bytes->empty()) {
+                if (const auto bytes = constants_->Find(raw_w); bytes && !bytes->empty()) {
                     key.by_content  = true;
                     key.content_tag = SampleBytesHash(*bytes);
                 } else {

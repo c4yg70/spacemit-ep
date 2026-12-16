@@ -56,8 +56,7 @@ struct SpineEpcCompileResult {
 // Compiles `request` into a bundle directory. Every failure throws
 // std::runtime_error with a specific reason, and no partially published bundle
 // is left behind: the output is staged and swapped in only after the whole model
-// has been admitted and exported. A native riscv64 compilation also requires its
-// warm-up run to succeed; x86 EPC never executes the device Forward unit.
+// has been admitted and exported. Device execution is verified separately.
 //
 // `ort_api` is the caller's OrtApi (OrtGetApiBase()->GetApi(ORT_API_VERSION)) and
 // must come from the same libonnxruntime this process has loaded.

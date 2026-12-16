@@ -10,8 +10,6 @@ namespace spacemit::backend {
 // This is the handle used by generated code. It intentionally has no executor
 // pointer: callback lifetime and allocation ownership belong to the backend.
 struct SpineMlirRuntimeResources {
-    explicit SpineMlirRuntimeResources(const framework::SpineExecutorOptions & options) : memory(options) {}
-
     SpineCompiledMemory memory;
 };
 

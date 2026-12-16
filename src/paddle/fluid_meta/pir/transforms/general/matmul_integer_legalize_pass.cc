@@ -43,7 +43,7 @@ bool MatrixOperands(Operation * dot, const TensorDataContext & constants, int * 
             const auto shape = ValueDims(zero);
             if (shape.size() > 1 || (!shape.empty() && shape.front() != 1 &&
                 (slot == 0 || shape.front() != b[1] || !constants.IsInitializer(zero)))) return false;
-            if (const auto * data = constants.Find(zero); data && constants.IsInitializer(zero)) {
+            if (const auto data = constants.Find(zero); data && constants.IsInitializer(zero)) {
                 if (data->size() != static_cast<size_t>(shape.empty() ? 1 : shape.front())) return false;
                 bytes = {reinterpret_cast<const char *>(data->data()), data->size()};
             }

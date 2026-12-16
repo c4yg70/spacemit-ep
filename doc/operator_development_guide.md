@@ -9,7 +9,7 @@ dispatch 和布局。Default 通过 `SPACEMIT_EP_IMPL_BACKEND=default` 选择。
 | 步骤 | 开发动作 | 完成依据 |
 | --- | --- | --- |
 | 1. 定义 | 用代表性 ONNX 节点或最小子图确定语义和支持范围。找一个相近实现，沿能力表、导入、PIR、Item 追到实际内核。 | 写清支持的 domain、版本、dtype、shape、布局和常量条件。为新增行为选出一个可区分对错的参考用例。 |
-| 2. 实现 | 优先复用已有 PIR、Item 和 kernel。需要新的 Pass 时，落实保留输出、拒绝条件和专化后的消费者。 | 首次编译可以准备所需的常量和 dispatch。每次运行用当前 I/O，支持的形状变化可以 redispatch。 |
+| 2. 实现 | 优先复用已有 PIR、Item 和 kernel。需要新的 Pass 时，落实保留输出、拒绝条件和专化后的消费者。 | 分区编译时准备全部常量和静态 dispatch。每次运行用当前 I/O，支持的形状变化可以 redispatch。 |
 | 3. 注册 | 接通 ONNX 准入、导入、IR、dispatch 工厂和内核。沿成功路径检查必需的准备 op、可选分支和物化路径。 | 支持条件在每个阶段都成立。按实际支持更新算子支持表、PIR 定义和受影响的设计文档。 |
 | 4. 验证 | 跑相关 GTest 和最小 ONNX 用例。按影响范围验证共享前端、TileCompiler 或目标板 kernel。 | 记录构建版本、命令、用例、后端、线程和结果。需要时确认实际分区和 dispatch。 |
 
@@ -48,7 +48,7 @@ Default 的 `Sub` 源节点校验拒绝携带旧 `axis`、`broadcast` 属性或�
 [二元源约束](../src/backend/default/spine_default_capability.cc) ·
 [二元数值用例](../test/backend/default/operator/pointwise/binary_test.cc)
 
-对于依赖运行时数据值的输出形状，要先核对现有执行入口能否支持。Default 在 `Compile` 后向
+对于依赖运行时数据值的输出形状，要先核对现有执行入口能否支持。Default 在 `PrepareForRun` 后向
 ORT 提供输出 shape，随后才绑定输出数据。输入签名使用可选槽的在场状态、dtype、rank 和 shape。
 Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签名，未命中时用同一份快照推导形状。
 新增依赖数据值的形状控制输入时，需同步更新签名和绑定逻辑。
@@ -67,6 +67,10 @@ Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签�
 3. `SpineGraphImporter` 将源节点归一化为 PIR。ONNX 名称、opset 差异、缺省属性、
    负轴、可选输入和控制常量在这一层转换。空间算子按 domain、语义 rank 和布局属性确定轴，
    已由 ORT 转为 channel-last 的节点按转换后的布局解释。激活的轴变换和权重的布局分别处理。
+
+准入和 PIR 导入共用的 ONNX 算子校验与参数解析，统一在 [op_utils.h](../src/paddle/frontend/op_utils.h)
+声明，在 [op_utils.cc](../src/paddle/frontend/op_utils.cc) 实现。优先复用已有的 Resolve 函数，
+让准入和导入对同一份属性、形状及控制输入作出一致判断。后端特有的支持范围仍由对应 capability 决定。
 
 写导入规则时保留端口身份和结果顺序。可覆盖 initializer 是运行时输入，缺省时才用 initializer 的值。
 要求不可变参数的规则应核对这一属性，再读取具体内容。rank 0 表示逻辑标量，零长度维表示空张量。
@@ -158,7 +162,7 @@ rank 是否可变取决于算子语义。worker 数和共享内存预算属于�
 | 历史命中或沿用活动计划 | 复用已绑定的对象，随后 `Predict → Run` | 不会调用 `ReDispatch`。每帧变化的地址和值必须留给 `Run`。 |
 
 首次绑定失败时，Item 不发布本次选择和约束。重绑失败时，旧几何也不再可执行，
-再次成功绑定前 `Predict` 会拒绝调用。图执行器在 `Compile` 出错后还会清空整个编译状态。
+再次成功绑定前 `Predict` 会拒绝调用。动态推形或派发出错后只清空当前副本的可变状态，下次从只读前向模板恢复。
 若测试直接调用底层 `Create*Dispatch`，调用者负责满足固定契约，并在查询 `WorkspaceBytes()`
 或调用 `Run` 前显式执行一次 `ReDispatch`。经 Item 的测试只需调用一次 `KernelDispatch`。
 
@@ -196,8 +200,10 @@ rank 是否可变取决于算子语义。worker 数和共享内存预算属于�
 
 ### 常量准备和每次调用的临时存储
 
-不可变 initializer 及其准备结果由执行器持有。当前端将依赖纯常量的准备链收进
-`pd_op.module_init` 后，准备 Item 按依赖顺序执行一次，常量结果由持久内存计划分配。
+通过 `TensorDataContext::Find` 读取不可变 initializer。准备 Item 只能在执行期间读取其输入，
+不能缓存编译期借用指针。前端把纯常量准备链收进 `pd_op.module_init` 后，Default 按依赖顺序
+为分区执行一次准备。只为取得所有权的 Copy 可以直接复用布局相同、对齐且只读的独立折叠块。
+其他持久结果写入已规划的切片，前向模板和副本共享这些切片的所有者。
 准备使用单 worker、scalar/RVV 和外部工作区，`spert::Context` 可以为空。
 运行 dispatch 借用已准备好的缓冲区。随输入变化的权重、bias 或编码，按其 schema 在每次运行时读取。
 
@@ -426,7 +432,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 "$ONNX_TEST_RUNNER" "$MODEL_DATA_DIR" -n "$CASE_NAME" \
     -l "$SPACEMIT_EP_LIB" -e SpacemiTExecutionProvider \
     -i "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|1" \
-    -C "session.disable_cpu_ep_fallback|1 session.qdqisint8allowed|1"
+    -C "session.disable_cpu_ep_fallback|1 session.qdqisint8allowed|1 optimization.disable_specified_optimizers|WeightBiasQuantization"
 ```
 
 按改动范围做 riscv64 交叉构建及 K1、K3 定向验证。板端使用本次构建和部署的产物，
@@ -442,7 +448,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 | --- | --- |
 | ORT 未分给 EP | 候选图导入诊断、`IsDefaultNodeSupported` 判定、分区子图自洽性检查、节点过滤、分区分数，以及 ORT 是否已改写域或布局。 |
 | ORT Compile 报后端不支持 | 实际 fused graph、Default 校验及其控制输入的可用性。 |
-| 首次运行时编译报 Item 或 kernel 缺失 | 看专化后 PIR 的准确名称、准备 op、`OperatorManager` 注册及当前构建的 artifact。 |
+| 分区编译或首次动态形状准备报 Item 或 kernel 缺失 | 看专化后 PIR 的准确名称、准备 op、`OperatorManager` 注册及当前构建的 artifact。 |
 | 只在第二帧或换 shape 后失败 | 检查是否缓存了旧数据地址、shape、pitch、输出容量或 workspace。对比容量 1 的 redispatch 路径和历史命中时的恢复路径。 |
 | 多 worker 或带 pitch 才失败 | 检查逻辑坐标到字节地址的映射、输出划分、尾部读写、scratch 对齐和所有 worker 的同步顺序。 |
 

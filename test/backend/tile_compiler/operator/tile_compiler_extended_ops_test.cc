@@ -23,13 +23,12 @@
 
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_graph_executor.h"
-#include "core/memory.h"
+#include "core/core.h"
 #include "framework/spine_graph.h"
 #include "paddle/cinn/hlir/framework/spine_bufferization.h"
 #include "paddle/cinn/hlir/framework/spine_zero_copy_analysis.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_cxx.h"
-#include "spert.hpp"
 #include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
 

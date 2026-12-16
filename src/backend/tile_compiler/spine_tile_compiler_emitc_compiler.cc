@@ -34,7 +34,6 @@ SpineTileCompilerEmitCArtifact::SpineTileCompilerEmitCArtifact(SpineTileCompiler
     forward_march_(std::move(other.forward_march_)),
     unit_(std::move(other.unit_)),
     handle_(std::exchange(other.handle_, nullptr)),
-    init_handle_(std::exchange(other.init_handle_, nullptr)),
     initialize_(std::exchange(other.initialize_, nullptr)),
     prepare_(std::exchange(other.prepare_, nullptr)),
     forward_(std::exchange(other.forward_, nullptr)) {}
@@ -48,7 +47,6 @@ SpineTileCompilerEmitCArtifact & SpineTileCompilerEmitCArtifact::operator=(
         forward_march_      = std::move(other.forward_march_);
         unit_               = std::move(other.unit_);
         handle_             = std::exchange(other.handle_, nullptr);
-        init_handle_        = std::exchange(other.init_handle_, nullptr);
         initialize_         = std::exchange(other.initialize_, nullptr);
         prepare_            = std::exchange(other.prepare_, nullptr);
         forward_            = std::exchange(other.forward_, nullptr);
@@ -61,12 +59,6 @@ SpineTileCompilerEmitCArtifact::~SpineTileCompilerEmitCArtifact() {
 }
 
 void SpineTileCompilerEmitCArtifact::Reset() noexcept {
-    // The two handles are the same one when the units were linked together, and
-    // a handle is closed exactly once.
-    if (init_handle_ != nullptr && init_handle_ != handle_) {
-        ::dlclose(init_handle_);
-    }
-    init_handle_ = nullptr;
     if (handle_ != nullptr) {
         ::dlclose(handle_);
     }
@@ -191,18 +183,15 @@ SpineTileCompilerEmitCArtifact CompileSpineTileCompilerEmitC(cinn::backends::Spi
         LinkUnit(forward_toolchain, { init_object, forward_object }, forward_so, true);
     }
 
-    if (!resolved.cross) {
-        artifact.handle_ = ::dlopen(forward_so.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!artifact.handle_) {
-            SPINE_THROW_EX("{}", ::dlerror());
-        }
-    }
-    artifact.init_handle_ = options.split_units ? ::dlopen(init_so.c_str(), RTLD_NOW | RTLD_LOCAL) : artifact.handle_;
-    if (!artifact.init_handle_) {
+    // Even on a native build the loader for the shipped Forward DSO belongs
+    // to the device runtime. Only the combined JIT unit executes in-process.
+    const auto & local_so = options.split_units ? init_so : forward_so;
+    artifact.handle_      = ::dlopen(local_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!artifact.handle_) {
         SPINE_THROW_EX("{}", ::dlerror());
     }
     const auto hex = Hex(region_id);
-    if (!resolved.cross) {
+    if (!options.split_units) {
         using ABIVersion       = uint32_t (*)();
         const auto abi_version = Load<ABIVersion>(artifact.handle_, "SpineTileCompilerABIVersion_" + hex);
         if (abi_version() != mlir::speir::kSpineCompilerRuntimeABIVersion) {
@@ -214,7 +203,7 @@ SpineTileCompilerEmitCArtifact CompileSpineTileCompilerEmitC(cinn::backends::Spi
             Load<SpineTileCompilerEmitCArtifact::Forward>(artifact.handle_, "SpineTileCompilerForward_" + hex);
     }
     artifact.initialize_ =
-        Load<SpineTileCompilerEmitCArtifact::Initialize>(artifact.init_handle_, "SpineTileCompilerInit_" + hex);
+        Load<SpineTileCompilerEmitCArtifact::Initialize>(artifact.handle_, "SpineTileCompilerInit_" + hex);
     return artifact;
 }
 }  // namespace spacemit::backend

@@ -32,7 +32,7 @@ description: 为 Default 后端新增 ONNX 算子、扩大已有算子的支持�
 `CreateBinaryDispatch` 进入二元计算。左标量广播用例可检查操作数顺序是否被误换。
 
 同签名调用可以复用执行计划。`Run` 从当前绑定的 `DLTensor` 取地址，避免缓存上一次的输入输出地址。
-输入签名变化时，核对 `ReCompile` 与 `KernelReDispatch` 是否刷新形状、布局、工作区和任务划分。
+静态形状在分区编译期完成派发与分配。动态签名未命中时，核对 `PrepareShape` 与 `KernelReDispatch` 是否刷新形状、布局、工作区和任务划分。
 图端口使用紧凑张量，用合法的内部视图验证带间距的访问。对量化算子逐输入核对 scale、zero point、
 编码轴和舍入边界。涉及常量准备时，沿 `pd_op.module_init` 确认准备结果及其运行期消费者。
 

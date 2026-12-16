@@ -1,264 +1,173 @@
-# QDQ representation through Stage-2
+# 从导入到 Stage-2 的 QDQ 表示
 
-This interface covers import, frontend fusion, specialization, and constant
-preparation before GroupCluster. Executable lowering builds on this contract;
-see [QDQ lowering](qdq_lowering.md) for scheduling, kernels, and runtime bindings.
+本接口涵盖 GroupCluster 前的导入、前端融合、特化和常量准备。
+生成可执行代码的 lowering 以此约定为基础，调度、kernel 和运行时绑定详见 [QDQ lowering](qdq_lowering.md)。
 
-## Ordinary operations and explicit operands
+## 普通算子与显式操作数
 
-ONNX QuantizeLinear-23's integer `precision` is consumed at import, separately
-from PIR's string computation-mode attribute. The independent string
-`quantize_dtype="float16"|"float32"` records resolved division precision:
-omitted/zero ONNX precision uses scale dtype; an explicit supported override
-wins. The source real `compute_dtype` and quantization division dtype need not
-match. ONNX19/21 F16 data/scale also resolve to `float16`; their schema
-requires the data and scale types to match. Manual IR without an operator
-version and older F32-scale graphs retain reciprocal-FP32 arithmetic. BF16/FP64 division is unsupported. ONNX `output_dtype` must agree
-with the declared result; DQ23 omitted/zero output dtype also requires agreement
-with scale dtype. Result dtype is preserved as PIR DQ `dtype` independently of
-scale storage. Integer Q consumes `saturate` without changing integer clipping.
+ONNX QuantizeLinear-23 的整数 `precision` 在导入时解析，与 PIR 中表示计算模式的字符串属性分开处理。
+独立的字符串属性 `quantize_dtype="float16"|"float32"` 记录解析出的除法精度。
+ONNX 精度缺省或为零时使用缩放因子的数据类型，显式指定且受支持的精度优先。源实数计算的 `compute_dtype` 与量化除法的数据类型可以不同。
+ONNX19/21 的 F16 数据和缩放因子也会解析为 `float16`，这两个版本的算子定义要求数据与缩放因子同类型。
+未指定算子版本的手工 IR 和使用 F32 缩放因子的旧图仍以 FP32 做倒数乘法。不支持 BF16/FP64 除法。
+ONNX 的 `output_dtype` 必须与结果声明一致。DQ23 的输出类型缺省或为零时还必须与缩放因子类型一致。
+结果类型保留为 PIR DQ 的 `dtype`，独立于缩放因子的存储类型。整数 Q 读取 `saturate`，但不改变整数裁剪行为。
 
-Only Default pointwise bridges and extended normalization currently preserve
-explicit division metadata in fused operations. Shared/dense/legacy LayerNorm,
-requantization, concat retargeting and Clip epilogue rewrites keep these Q
-boundaries explicit. Composite skipping and identity-transport deletion do not
-remove them. TileCompiler capability and lowering reject explicit division
-rather than emitting its historical reciprocal kernel.
+目前只有 Default 的逐点桥接和扩展归一化会在融合算子中保留显式除法元数据。
+共享绑定、稠密算子、旧版 LayerNorm、再量化、Concat 编码调整和 Clip 收尾改写均显式保留这些 Q 边界。
+复合算子跳过内部边界或传播后消除恒等转换时也不会移除它们。
+TileCompiler 的能力检查和 lowering 会拒绝显式除法，不会为此生成原有的倒数乘法 kernel。
 
-Quantized operations retain their ordinary names. The string attribute
-`precision` is `float` by default or `int8`. It describes computation mode;
-actual tensor element types remain authoritative (including f16 float operations
-and s32 constant preparation). Scale and zero-point dependencies are SSA operands.
+量化算子沿用普通算子的名称。字符串属性 `precision` 默认为 `float`，也可取 `int8`。
+它只描述计算模式，实际类型仍以张量元素类型为准，包括 f16 浮点运算和 s32 常量准备。对缩放因子和零点的依赖用 SSA 操作数表示。
 
-| Operation | Fixed operand order |
+| 算子 | 固定操作数顺序 |
 | --- | --- |
 | Conv / MatMul | F, W, Bias, F_scale, F_zp, W_scale, W_zp, Out_scale, Out_zp |
 | Add / Subtract / Multiply / Divide | lhs, rhs, lhs_scale, lhs_zp, rhs_scale, rhs_zp, Out_scale, Out_zp |
-| Pool (window/global, average/max) | x, x_scale, x_zp, Out_scale, Out_zp |
+| Pool（窗口或全局，平均或最大） | x, x_scale, x_zp, Out_scale, Out_zp |
 | LayerNorm (S8 → FP16 → S8) | x, gamma, beta, x_scale, x_zp, Out_scale, Out_zp |
 | Swish / HardSwish / GELU / Clip | x, x_scale, x_zp, Out_scale, Out_zp |
-| SE (INT8 boundaries, promoted FP16 interior) | F, W0, B0, W1, B1, F_scale, F_zp, Sigmoid_scale, Sigmoid_zp, Out_scale, Out_zp |
+| SE（INT8 边界，内部提升为 FP16） | F, W0, B0, W1, B1, F_scale, F_zp, Sigmoid_scale, Sigmoid_zp, Out_scale, Out_zp |
 
-Float operations have null quantization operands. Bare MatMul retains a null Bias
-slot. Complete QDQ fusion connects inputs to the integer operand of DQ and
-replaces the output Q result with the ordinary operation's i8 result. An upstream
-Q remains an encoding boundary; a downstream DQ remains a decoding boundary.
-Output graph bindings are redirected with uses. An independently observed float
-result prevents this rewrite. Output Q/DQ parameter mismatches are not absorbed.
+浮点算子的量化操作数留空。无偏置的 MatMul 保留空的 Bias 槽位。
+完整的 QDQ 融合将输入接到 DQ 的整数操作数上，再用普通算子的 i8 结果替换输出 Q 的结果。上游 Q 仍是编码边界，下游 DQ 仍是解码边界。
+图输出绑定随各使用位置一并重定向。若浮点结果可被独立观察，则不执行改写。输出 Q/DQ 参数不匹配时不吸收该边界。
 
-The shared integer MatMul binder requires the RHS integer value to be an
-initializer in `TensorDataContext`. It rejects runtime RHS candidates before
-weight validation, retaining DQ -> floating MatMul -> Q for TileCompiler.
-Default enables `QdqBinding::RuntimeMatmul` in the common frontend's tail, after
-the second shape inference and before target specialization. It accepts signed
-INT8 payloads on both operands, F32 real-domain Q/DQ, and immutable scalar or
-`[1]` per-tensor F32 scales / INT8 zero points, including a nonzero RHS zero
-point. Output remains INT8. FP16 real-domain Q/DQ retains its explicit
-intermediate rounding; per-channel asymmetric RHS, runtime encodings and
-real-output integer MatMul are outside this contract. Ordinary FP32 epilogue
-metadata is staged in external forward workspace, never a persistent runtime
-weight cache. Initializer-weight MatMul retains its existing INT8 path.
+共享的整数 MatMul 绑定器要求右操作数的整数值是 `TensorDataContext` 中的初始化器。
+在权重验证之前就排除运行时右操作数的候选项，为 TileCompiler 保留 DQ → 浮点 MatMul → Q。
+Default 在公共前端的末尾、第二次形状推导之后及目标特化之前启用 `QdqBinding::RuntimeMatmul`。
+它接受两个操作数均为有符号 INT8、实数域 Q/DQ 为 F32 的情况，要求逐张量 F32 缩放因子和 INT8 零点为不可变标量或 `[1]` 张量，允许右操作数零点非零。
+输出仍为 INT8。FP16 实数域 Q/DQ 保留显式中间舍入。此约定不涵盖按通道非对称量化的右操作数、运行时编码和实数输出的整数 MatMul。
+普通 FP32 收尾元数据暂存于外部前向工作区，不使用持久化的运行时权重缓存。权重来自初始化器的 MatMul 沿用现有的 INT8 路径。
 
-Activations and weights use signed i8 storage. Feature and output parameters are
-per tensor; weights may be per tensor or per output channel. Q/DQ boundaries
-carry `quantize_type="pertensor"|"perchannel"|"perblock"`. Missing `axis`
-denotes per-tensor encoding and never inserts an implicit axis 1. Per-tensor
-parameters must be scalar or `[1]`; import removes their irrelevant axis.
-Per-channel encoding requires an explicit integer axis and matching parameter
-vectors, with negative axes normalized at import. Scalar parameters with an
-otherwise unused axis are canonicalized as per-tensor unless an explicit
-`quantize_type` selects per-channel encoding. Per-block encoding is recognized
-but remains unsupported by the compiler. Fused operations record
-`quantize_type_<data-slot>` and `quantize_type_out`; `quant_axis_<data-slot>`
-is present only for per-channel operands. Weight zero-points
-must all be zero. Scales must be positive, finite f32 values. Weight axes refer
-to the logical unpacked weight: Conv/DW axis 0, MatMul [K,N] axis 1, or transposed
-[N,K] axis 0.
+激活和权重采用有符号 i8 存储。特征和输出参数按张量提供，权重参数可按张量或按输出通道提供。
+Q/DQ 边界携带 `quantize_type="pertensor"|"perchannel"|"perblock"`。
+缺少 `axis` 表示逐张量编码，不会隐式插入轴 1。逐张量参数必须是标量或 `[1]` 张量，导入时移除无关的轴。
+逐通道编码需要显式整数轴和与之匹配的参数向量，负轴在导入时规范化。
+若标量参数附带一个未使用的轴，除非显式 `quantize_type` 选择逐通道编码，否则一律规范化为逐张量编码。编译器可以识别逐块编码，但仍不支持执行。
+融合算子记录 `quantize_type_<data-slot>` 和 `quantize_type_out`，仅逐通道操作数带有 `quant_axis_<data-slot>`。
+权重零点必须全为零，缩放因子必须为有限的 f32 正值。权重轴以未打包的逻辑权重为准。
+Conv/DW 使用轴 0，MatMul 的 [K,N] 使用轴 1，转置后的 [N,K] 使用轴 0。
 
-Swish structure fusion may cross internal QDQ under its documented policy.
-Attention core fusion deliberately omits the private score and probability QDQ
-pairs under its floating-approximation policy. A single static input Multiply
-and its matched private post-scale QDQ may also move into q/k/v_scale; the
-pre-scale decoding and final output quantization remain. It does not add an integer Attention mode. See
-[Attention fusion](operator_call.md#attention-contract) for the scalar encoding
-and shape admission rules. SE may promote its recognized interior to FP16 while preserving its INT8 boundaries.
-The transposed-output Attention form also omits validated private pairs on
-each side of its single score Multiply and on either side of the proved
-probability transpose; score scaling remains after QK. Shared input Split
-values and their positional branches remain explicit.
-External QDQ bindings remain explicit; shared intermediates and graph outputs
-prevent removal of the matched internal boundaries.
-A proved channel-major Attention closure may relocate external scalar Q/DQ
-through its input/head/restoration layouts without dropping any encoding stage.
-Its shared integer V may feed separate decodings for Attention and a positional
-branch; each retains its original parameters and dtype. All uses of a moved
-value must belong to the proved closure, and raw intermediate graph outputs
-block the packed rewrite. Boundary replay keeps original operation positions
-where needed for scalar SSA dominance. The resulting packed DQ/Attention/Q
-region remains subject to the existing final Attention precision policy.
-`IsPerTensorBoundary` and its rewrite callers first require I8 data/zero
-point and F32 scale. Other valid Q/DQ types, including FP32-to-UINT8 Q,
-are declined by this predicate rather than failing INT8 encoding validation
-during pattern matching. Numeric and shape validation still applies to
-eligible I8 encodings.
+Swish 结构融合可按文档规定的策略跨越内部 QDQ。Attention 核心融合按浮点近似策略有意省略私有的分数及概率 QDQ 对。
+单个静态输入 Multiply 及其匹配的私有缩放后 QDQ 也可移入 q/k/v_scale，保留缩放前的解码和最终输出量化。这不会新增整数 Attention 模式。
+标量编码和形状准入规则见 [Attention 融合](operator_call.md#attention-contract)。
+SE 可将已识别的内部计算提升为 FP16，同时保留 INT8 边界。
+转置输出形式的 Attention 还会省略单个分数 Multiply 前后以及经证明的概率转置前后通过验证的私有 QDQ 对，分数缩放仍在 QK 之后。
+共享的输入 Split 值及其位置分支仍显式保留。外部 QDQ 绑定也保持显式。若中间值被共享或用作图输出，则不能移除匹配的内部边界。
+经证明的通道优先 Attention 闭包可将外部标量 Q/DQ 移过输入、注意力头及形状还原的布局转换，不丢弃任何编码阶段。
+共享的整数 V 可以分别为 Attention 和位置分支提供独立解码，两者都保留原始参数和数据类型。移动值的所有使用位置都必须属于已证明的闭包。
+原始中间值若为图输出，则阻止打包改写。重新生成边界时，必要处保持原算子位置，以满足标量 SSA 支配关系。
+得到的打包 DQ/Attention/Q 区域仍受现有 Attention 最终精度策略约束。
+`IsPerTensorBoundary` 及调用它的改写逻辑首先要求数据和零点为 I8、缩放因子为 F32。
+对于其他合法的 Q/DQ 类型，包括 FP32 到 UINT8 的 Q，该判定直接返回不匹配，避免模式匹配时触发 INT8 编码验证错误。
+符合条件的 I8 编码仍须接受数值和形状验证。
 
-A separate single-path MatMul bias approximation removes private pre-bias QDQ
-while preserving the final Add encoding and ordinary INT8 binding. A separate
-post-Attention precision pass may fuse MatMul/DQ or MatMul/Split/Add/DQ into a
-real-output INT8 matrix, removing private output quantization boundaries; see
-[frontend canonicalization](frontend_canonicalization.md#matmul-dequantization-epilogue-fusion).
-These permissions do not make arbitrary Q followed by DQ an identity.
+独立的单路径 MatMul 偏置近似策略会移除加偏置前的私有 QDQ，同时保留最终 Add 编码和常规 INT8 绑定。
+Attention 精度调整后的独立变换可将 MatMul/DQ 或 MatMul/Split/Add/DQ 融合为实数输出的 INT8 矩阵，移除私有输出量化边界，详见[前端规范化](frontend_canonicalization.md#matmul-dequantization-epilogue-fusion)。
+不能据此认定任意 Q 后接 DQ 都是恒等变换。
 
-GELU uses the existing five-slot unary ABI with signed i8 data, scalar f32
-scales and signed i8 zero points. The binder accepts an ordinary FP32 GELU with
-`approximate` absent (erf default), `"none"` or `"tanh"`; bool/unknown variants,
-extra non-null parameters or unsupported arithmetic attributes remain unfused.
-Input/output maps and the approximation attribute are preserved. Floating GELU
-normalization pads its four optional quantization operands with null values.
-Unary infermeta propagates data shape/dtype from operand zero, including INT8
-for a bound operation. No new kernel or execution ABI is introduced.
+GELU 使用已有的五槽位一元 ABI，数据为有符号 i8，缩放因子为 f32 标量，零点为有符号 i8。
+绑定器接受普通 FP32 GELU，其 `approximate` 可以缺省（默认 erf）、为 `"none"` 或为 `"tanh"`。
+布尔或未知取值、多余的非空参数及不支持的算术属性均会阻止融合。输入和输出映射及近似属性保持不变。浮点 GELU 规范化时将四个可选量化操作数补为空值。
+一元 infermeta 从第 0 号操作数传播数据形状和类型，已绑定算子也可传播 INT8。不引入新的 kernel 或执行 ABI。
 
-## Clip quantization
+<a id="clip-quantization"></a>
 
-Constant-bound F32 `DQ -> Clip -> Q` uses the five-slot unary encoding above.
-Optional bound tensors are resolved before binding; real scalar `min`/`max`
-attributes hold the result. Omitted bounds use infinities and reversed bounds
-normalize to a constant maximum. Dynamic bounds, NaNs, unsupported encodings
-and unsafe conversion ranges retain explicit Q/DQ. Shared input DQs remain
-observable. Signed INT8 zero points may be nonzero; admission depends on the
-operation's scale and conversion-safety contract. The common guard checks the reachable I8 endpoints
-after F32 decode/clamp/reciprocal scaling and safe I32 conversion plus zero-point
-addition. Scalar and RVV Clip round to nearest even before adding zero point.
+## Clip 量化
 
-Stage2 activation fusion can fold same-encoding Conv/Clip into Conv's encoded
-min/max. It recovers encoding from the unexecuted preparation DAG, including HP,
-and composes existing clamps in order. Changed encodings keep a standalone
-quantized Clip. This activation support is shared by Default and TileCompiler.
+边界为常量的 F32 `DQ -> Clip -> Q` 使用上述五槽位一元编码。绑定前先解析可选的边界张量，将结果存入实数标量属性 `min` 和 `max`。
+省略的边界使用无穷值。若上下界颠倒，则规范化为恒取上界值。动态边界、NaN、不支持的编码和不安全的转换范围保留显式 Q/DQ。共享的输入 DQ 仍可观察。
+有符号 INT8 零点可以非零，是否准入取决于算子的缩放因子及转换安全约定。
+公共检查逻辑针对可达的 I8 端点，验证经过 F32 解码、裁剪和倒数缩放后能否安全地转换为 I32 并加上零点。
+标量和 RVV Clip 都先按最接近值舍入，正中间取偶数，再加零点。
 
-## LayerNorm quantization
+Stage2 激活融合可将编码相同的 Conv/Clip 折叠为 Conv 的编码最小值和最大值。
+它从尚未执行的准备 DAG（包括 HP 路径）还原编码，按顺序组合现有的裁剪操作。若编码发生变化，则保留独立的量化 Clip。
+Default 和 TileCompiler 共享此激活融合能力。
 
-The binder admits private FP32 DQ -> LayerNorm -> Q with complete-suffix normalization,
-positive rank and static dimensions and one same-shape result. Both gamma and
-beta are required FP32 tensors matching the complete suffix, optionally preceded
-by singleton dimensions; they remain original SSA values, including runtime
-inputs. They are not quantized features or dense bias to fold. The seven-slot
-binding uses only x's input encoding and the independent output encoding,
-retaining scalar f32 scales/i8 zero points and producing an i8 result.
+<a id="layernorm-quantization"></a>
 
-Axis and finite nonnegative epsilon attributes are preserved exactly. Optional
-stash_type must be integer 0/1 for the FP32 interior; other requests, unsupported
-attributes or additional statistics results remain
-unfused. A shared/exported real LayerNorm result prevents binding; shared input
-DQ and exported integer Q results remain valid. Concat producer retargeting is
-not enabled for LayerNorm. Floating normalization pads four null encoding slots.
+## LayerNorm 量化
 
-Tile lowers this form to `spekernel_ext::spe_layernorm_quantize_nc<int8_t>` with
-`C=product(shape[axis:])`; workers own every normalized suffix axis.
-The scalar/RVV kernel dequantizes one row into caller-owned FP16 workspace,
-normalizes it with FP32 statistics/affine, then quantizes the rounded FP16
-result. Scalar invokes the existing FP16 kernel in place; RVV fuses
-DQ/statistics and affine/Q into two passes, retaining ordered reduction and
-both FP16 rounding boundaries. External FP32 gamma/beta are converted to FP16
-once per call. Workspace is `LayernormQuantizeWorkspaceElements(C)` FP16 elements:
-three C-element segments for data, gamma and beta (6*C bytes per worker).
-Rows reuse the data segment; allocation and TCM budget share that contract.
-This is floating normalization with INT8 boundaries, not integer-only arithmetic.
-Execution correctness and performance have not been validated for this addition.
+绑定器接受私有的 FP32 DQ → LayerNorm → Q，要求对完整后缀归一化，秩为正，维度静态，且仅有一个与输入同形的结果。
+gamma 和 beta 都必须为匹配完整后缀的 FP32 张量，前面可带单例维度。二者保留原始 SSA 值，包括运行时输入。
+它们既不是量化特征，也不是待折叠的稠密算子偏置。七槽位绑定仅使用 x 的输入编码和独立的输出编码，保留标量 f32 缩放因子和 i8 零点，生成 i8 结果。
 
-## Explicit DQ real precision
+轴及有限非负的 epsilon 属性原样保留。若提供 stash_type，则 FP32 内部计算要求其为整数 0 或 1。
+其他取值、不支持的属性或额外的统计结果均阻止融合。若实数 LayerNorm 结果被共享或导出，则不能绑定。输入 DQ 可以共享，整数 Q 结果可以导出。
+LayerNorm 不参与 Concat 生产者输出编码的调整。浮点归一化补齐四个空编码槽位。
 
-DQ may specify the existing `dtype` DataTypeAttribute as FLOAT16 or FLOAT32,
-independently of its f32 scale operand. Absent/UNDEFINED retains the historical
-scale-derived result dtype; other explicit dtypes are rejected. Generic Build
-and InferMeta share this rule. Q always derives its storage dtype from the zero
-point, not an output floating dtype override. Symbolic inference preserves shape.
-The final AttentionPrecisionPass uses this contract for closed DQ/Attention/Q
-regions after ordinary QDQ fusion, preserving all external integer encodings.
-Per-tensor INT8 DQ with FP16 result lowers directly to the extension 2D
-FP16-output kernel; specialization retains FP32 DQ plus Cast for other forms.
-It changes only real precision; see the [Attention policy](operator_call.md#attention-contract).
+Tile 将此形式转换为 `spekernel_ext::spe_layernorm_quantize_nc<int8_t>`，其中 `C=product(shape[axis:])`，每个工作线程负责所有归一化后缀轴。
+标量和 RVV kernel 将一行反量化到调用方持有的 FP16 工作区中，用 FP32 计算统计量和仿射变换完成归一化，再量化经 FP16 舍入的结果。
+标量实现原地调用已有的 FP16 kernel。RVV 将 DQ 与统计量计算、仿射变换与 Q 分别融合，分两遍执行，保留有序归约和两处 FP16 舍入边界。
+外部 FP32 的 gamma 和 beta 每次调用只转换一次为 FP16。
+工作区含 `LayernormQuantizeWorkspaceElements(C)` 个 FP16 元素，划分为数据、gamma 和 beta 三段，每段 C 个元素（每个工作线程 6*C 字节）。
+各行复用数据段，内存分配和 TCM 预算遵循同一约定。该实现以 INT8 为输入输出边界，内部使用浮点归一化。尚未验证此新增实现的执行正确性和性能。
 
-## Initializer data and bias folding
+## 显式指定 DQ 实数精度
 
-Both execution paths use `SpineGraphImporter::Import` to copy immutable
-payloads directly from the graph. Overridable defaults remain runtime inputs.
-`ImportForAnalysis` accepts partial test data for structural analysis only.
-`SpineGraphImportResult::tensor_data` owns names, payloads and SSA binding
-order. `RegisterConstant` checks the type and size before creating a block
-argument. Generated constants have an empty source name. A present zero-byte
-payload differs from absent data. Quantization parameters stay explicit SSA
-operands. Runtime shape values live only in a scoped binding during inference.
+DQ 可通过已有的 DataTypeAttribute 属性 `dtype` 指定 FLOAT16 或 FLOAT32，不依赖 f32 缩放因子操作数。
+属性缺失或为 UNDEFINED 时，仍按原有规则从缩放因子推导结果类型。显式指定其他数据类型会被拒绝。通用 Build 和 InferMeta 共用此规则。
+Q 始终从零点推导存储类型，不受浮点输出类型覆盖设置的影响。符号推导保留形状。
+普通 QDQ 融合后的最终 AttentionPrecisionPass 对闭合的 DQ/Attention/Q 区域使用此约定，保留全部外部整数编码。
+结果为 FP16 的逐张量 INT8 DQ 直接通过 lowering 选择扩展库的二维 FP16 输出 kernel。
+对于其他形式，特化阶段保留 FP32 DQ 加 Cast。
+此变换只改变实数域精度，详见 [Attention 策略](operator_call.md#attention-contract)。
 
-Constant bias dequantization evaluates `(wide(B) - wide(B_zp)) * B_scale` into
-real-domain f32 bytes. A new block argument and initializer binding refer to these
-owned bytes. Merely casting integer bias is incorrect. Callers using these
-folded initializers must retain the context and bind the appended initializer
-values in order. The executable session imports real initializer payloads for
-QDQ regions and binds appended constants with session-owned tensor descriptors
-pointing into this context. The backend guards signed storage and constant,
-typed scale/zero-point operands before claiming Q/DQ nodes.
+## 初始化器数据与偏置折叠
 
-## Default inplace ConvAdd
+两条执行路径都使用 `SpineGraphImporter::Import`，将图中不可变数据注册为编译期内有效的视图或共享所有权的切片。允许覆盖的默认值仍作为运行时输入。
+`ImportForAnalysis` 仅在结构分析时接受不完整的测试数据。
+`SpineGraphImportResult::tensor_data` 记录源名称、可选的数据绑定和 SSA 顺序。
+`RegisterConstant` 在创建块参数前检查类型与大小。生成常量的源名称为空。存在零字节数据与数据缺失是两种不同状态。量化参数仍是显式 SSA 操作数。
+运行时形状值只在推导时的局部绑定范围内有效。
 
-Only Default enables this Stage2 rewrite, after specialization/activation and
-before init/forward separation. TileCompiler leaves Conv and Add separate.
-The executable `pd_op.conv2d_im2col_mmt4d_with_binary` is restricted to static
-INT8 NHWC Conv2D, group 1, kernel/stride/dilation 1 and zero padding, followed
-by same-shape quantized Add. Either Add input may be Conv. Constant bias or the
-canonical zero bias is accepted. No broadcasting, floating Conv, Direct/DW,
-expanded Conv, Conv1D/3D or Mul is implied.
+常量偏置反量化通过 `(wide(B) - wide(B_zp)) * B_scale` 计算实数域 f32 字节数据。
+新块参数和初始化器绑定共同引用由系统持有的这些字节数据。仅对整数偏置做类型转换会产生错误。特化后，有效源列表包含 Init 仍需使用的所有已折叠输入。
+Tile 根据该列表构建指针数组，供主机端 Init 执行期间使用。后端在接收 Q/DQ 节点前先检查有符号存储，并确认缩放因子和零点操作数为类型正确的常量。
 
-Slots 0..8 retain the dense layout above, but bias/column scale are prepared in
-real units with normalization `(1,0)`. Slots 9..13 are residual I8 data,
-residual F32 scale/I8 zero point, final F32 scale/I8 zero point. `binary_type`
-must be `add`. The operation has a side effect: result storage must be the
-residual storage. Only a writable internal residual whose old view version has
-no later reader or exported observer qualifies. CSE excludes those materialized
-roots from both lookup and insertion; DCE preserves effects and current import
-port bindings. The final native planner rechecks the overwrite obligation.
+<a id="default-inplace-convadd"></a>
 
-The pass recovers raw scales, zero points and bias from typed `col_scale`,
-`col_sum` or the two results of one `colsum_colscale_hp`, plus the original
-weight-pack producer. It rebuilds affected preparation before prerun executes;
-it never divides rounded HP buffers to recover original parameters. Original
-Conv output encoding must equal its Add input encoding. Encoded Conv clip bounds
-become real pre-Add bounds `(code - conv_zp) * conv_scale`. A post-Add activation
-stays after Add. The arithmetic intentionally follows legacy fused ConvAdd:
-clip the real Conv result, add decoded residual, then apply the existing final
-inplace quantization. Intermediate Conv integer rounding is omitted.
+## Default 原地 ConvAdd
 
-K1/VLEN256 and K3/VLEN1024 select HP480 when HP is enabled, the Conv has
-1 to 256 input channels, and every output channel's
-`input_scale * weight_scale / final_add_scale` passes the
-[HP scale check](#dense-hp-epilogue-contract) for the pointwise Conv's logical K.
-The HP blocks are `8x16x8` on K1 and `32x32x16` on K3. When HP is ineligible,
-both targets keep Conv and Add fused with the FP32 epilogue (396), using
-`8x16x8` on K1 and `16x32x16` on K3.
-Weight packing retains NB/KB. The pass checks HP eligibility once, in the final
-Add encoding, before preparing the real-domain bias and column scale. The Default
-runtime owns the fused buffers and aliases.
-Residual/output storage need not be padded to NB: the K3 HP kernel loads only
-the logical M/N extent, including N tails, and continues IME2 execution at the
-same output address. Packed feature/weight padding is a separate contract.
+仅 Default 启用这一 Stage2 改写，执行时机在特化及激活融合之后、分离初始化和前向计算之前。TileCompiler 保留独立的 Conv 和 Add。
+可执行的 `pd_op.conv2d_im2col_mmt4d_with_binary` 只适用于静态 INT8 NHWC Conv2D，要求分组数为 1，卷积核各维大小、步长和膨胀率均为 1，填充量为零，后接同形状的量化 Add。
+Conv 可位于 Add 的任一输入。偏置可以是常量或规范的零偏置。这不涵盖广播、浮点 Conv、Direct/DW、展开卷积、Conv1D/3D 或 Mul。
 
-## Native ConvTranspose
+槽位 0 至 8 保留上述稠密算子布局，但偏置和列缩放因子按实数单位准备，归一化参数为 `(1,0)`。
+槽位 9 至 13 依次为残差 I8 数据、残差 F32 缩放因子、残差 I8 零点、最终 F32 缩放因子及最终 I8 零点。
+`binary_type` 必须为 `add`。该算子有副作用，结果必须与残差共用存储。只有可写的内部残差符合条件，且其旧视图版本不能再被后续读取或导出观察。
+CSE 在查找和插入时都排除这些已分配实际存储的根对象，DCE 保留副作用及当前导入的端口绑定。最终原生规划器会再次检查是否满足覆盖写入要求。
 
-ConvTranspose uses its own prepared nine-slot contract because bias and output
-encoding apply after overlap: `x, packed_w, normalized_bias, min, max, scale,
-correction, x_zp, y_zp`. INT8 min/max are absent. Scale length is OCg, bias length
-is global OC, and correction retains group/tap/N-block axes. It uses public
-INT8-to-INT32 NONE matrix, integer col2im and one final quantization. See the
-[complete eligibility and arithmetic contract](qdq_lowering.md#native-int8-convtranspose).
+该变换根据带类型的 `col_scale`、`col_sum` 或同一 `colsum_colscale_hp` 的两个结果，结合原始权重打包算子，还原原始缩放因子、零点和偏置。
+预运行前重新构建受影响的准备操作，不会通过对已舍入的 HP 缓冲区做除法来还原原始参数。原始 Conv 输出编码必须与 Add 对应输入的编码相同。
+Conv 编码后的裁剪边界转换为 Add 前的实数边界 `(code - conv_zp) * conv_scale`。Add 后的激活函数仍在 Add 后执行。
+算术顺序有意沿用旧版融合 ConvAdd 的做法，先裁剪 Conv 的实数结果，再加解码后的残差，最后应用已有的原地量化。中间 Conv 的整数舍入被省略。
 
-## Specialized dense operations
+启用 HP、Conv 输入通道数在 1 到 256 之间，且每个输出通道的 `input_scale * weight_scale / final_add_scale` 都通过针对逐点卷积逻辑 K 的 [HP 缩放因子检查](#dense-hp-epilogue-contract)时，K1/VLEN256 和 K3/VLEN1024 选择 HP480。
+K1 的 HP 块为 `8x16x8`，K3 为 `32x32x16`。
+若不符合 HP 条件，两个目标仍融合 Conv 和 Add，使用 FP32 尾处理（396），K1 块为 `8x16x8`，K3 为 `16x32x16`。
+权重打包保留 NB/KB。该变换在准备实数域偏置与列缩放因子前，按最终 Add 编码检查一次 HP 准入条件。融合缓冲区及其别名由 Default 运行时管理。
+残差和输出存储无需补齐到 NB。K3 HP kernel 只加载逻辑 M/N 范围，包括 N 尾部，并在相同输出地址继续执行 IME2。打包特征和权重的填充遵循独立约定。
 
-Conv im2col/mmt4d, direct, depthwise, and constant MatMul share nine operands:
+## 原生 ConvTranspose
+
+ConvTranspose 在重叠累加完成后才应用偏置和输出编码，因此采用自己的九槽位准备约定 `x, packed_w, normalized_bias, min, max, scale, correction, x_zp, y_zp`。
+INT8 下 min 和 max 缺省。缩放因子长度为 OCg，偏置长度为全局 OC，修正项保留分组轴、采样点轴和 N 块轴。
+计算使用公开的 INT8 到 INT32 NONE 矩阵运算、整数 col2im 以及一次最终量化。
+详见[完整的准入条件和算术约定](qdq_lowering.md#native-int8-convtranspose)。
+
+## 特化的稠密算子
+
+Conv 的 im2col/mmt4d、直接卷积、深度卷积和常量 MatMul 共用以下九个操作数。
 
 ```text
 f, packed_w, bias, min, max, pad, scale, col_sum, out_zp
 ```
 
-The last three operands are null for float precision. For ordinary INT8 REQUANT:
+浮点精度下最后三个操作数留空。普通 INT8 REQUANT 的参数计算如下。
 
 ```text
 col_sum[nc,nb] = -int32(F_zp) * sum_reduction_axes(int32(packed_W))
@@ -268,61 +177,42 @@ pad[c]       = F_zp
 min, max     = null
 ```
 
-The explicit fill tensor contains at least `ceil(K/KB)*KB` elements for MMT4D
-algorithms, because native missing-row feature packing can read the complete
-rounded reduction row. Window gathering consumes its channel prefix. Depthwise
-fill contains `ceil(C/NB)*NB` elements, including the last channel block. These
-are shared prerun results, not private dispatch padding allocations.
+对于 MMT4D 算法，显式填充张量至少包含 `ceil(K/KB)*KB` 个元素，因为原生缺失行特征打包可能读取补齐后的整个归约行。窗口采集使用其通道前缀。
+深度卷积填充张量包含 `ceil(C/NB)*NB` 个元素，覆盖最后一个通道块。这些张量是共享的预运行结果，各派发实现不再单独分配填充空间。
 
 
-For INT8 Conv1D/2D/3D or constant MatMul with `out_dtype=FLOAT16/FLOAT32`,
-frontend slots 7/8 are null and output encoding attributes are absent.
+对于 `out_dtype=FLOAT16/FLOAT32` 的 INT8 Conv1D/2D/3D 或常量 MatMul，前端槽位 7 和 8 均为空，也没有输出编码属性。
 
-Default's dynamic real-output MatMul keeps the same semantic slots, with
-runtime scalar LHS scale and zero point in slots 3/4. Specialization uses
-them in forward `pd_op.col_scale` and `pd_op.col_sum`. Their results fill
-slots 6/7 of the nine-operand `pd_op.matmul_mmt4d_constant`. Only the RHS
-packing and other immutable preparation are hoisted. The existing kernel
-epilogue consumes the combined scales and column correction.
+Default 动态实数输出 MatMul 保留相同的语义槽位。第 3、4 号槽位分别存放运行时左操作数的标量缩放因子和零点。
+特化阶段在前向 `pd_op.col_scale` 和 `pd_op.col_sum` 中使用它们，所得结果填入九操作数 `pd_op.matmul_mmt4d_constant` 的第 6、7 号槽位。
+只将右操作数打包和其他不可变的准备操作提前。已有 kernel 的尾处理使用组合缩放因子及列修正项。
 
-The shared frontend orders QDQ processing as `QdqLegalizePass` →
-`QdqPropagatePass` → `QdqFusionPass`. Propagation reaches a fixed point before
-binding compute precision: it transports DQ through encoding-preserving views,
-nearest Resize, MaxPool, Concat and Split, and moves output Q before constant
-Clip. Fusion then binds direct boundaries, including actual no-output-Q Conv,
-without looking through activation operations. Propagation therefore exposes
-Conv's output encoding before binding and preserves integer-output depthwise
-specialization. Neither propagation nor binding requires a fully static shape.
+共享前端按 `QdqLegalizePass` → `QdqPropagatePass` → `QdqFusionPass` 的顺序处理 QDQ。
+传播阶段在绑定计算精度前迭代到不再变化，将 DQ 移过保留编码的视图、最近邻 Resize、MaxPool、Concat 和 Split，并将输出 Q 移至常量边界 Clip 之前。
+随后，融合阶段直接绑定相邻边界，包括确实没有输出 Q 的 Conv，不会穿过激活算子查找边界。因此，传播能在绑定前显露 Conv 的输出编码，保留整数输出的深度卷积特化。
+传播和绑定都不要求形状完全静态。
 
-`RunPassesFrontendCommon` takes a value-only `FrontendPassOptions`.
-The `qdq.fuse` switch enables all explicit fusion passes. With fusion disabled,
-independent legalization and propagation still run, and new DQ/Q boundaries
-remain explicit. Encoded SE also honors this switch because it binds an
-output quantizer during the structural pass. Floating SE remains eligible.
-An empty extension set leaves ordinary binding enabled.
-The optional tail follows structural optimization and any second inference.
+`RunPassesFrontendCommon` 接收仅包含值的 `FrontendPassOptions`。`qdq.fuse` 开关启用全部显式融合变换。
+禁用融合后，独立的合法化和传播仍会执行，新 DQ/Q 边界保持显式。带编码的 SE 在结构变换时绑定输出量化器，因此也遵循此开关。浮点 SE 仍可参与融合。
+扩展集合为空时常规绑定保持启用。可选的末尾处理在结构优化和可能执行的第二次推导之后运行。
 
-| Policy | Additional behavior |
+| 策略 | 附加行为 |
 | --- | --- |
-| `qdq.transport_max` | Move a proven per-tensor DQ through Max. Different output encodings require shared requantization cleanup. |
-| `qdq.dynamic_matmul` | Legalize scaled MatMulInteger and, when fusion is enabled, bind an existing dynamic activation to an eligible packed MatMul. |
-| `QdqBinding::RealConv` | Extend real-output Conv and ConvTranspose binding, preserving real bias and the dynamic activation path. |
-| `QdqBinding::RealMatmul` | Admit real-output MatMul, including eligible unpacked weights. Creating a dynamic activation quantizer additionally requires `qdq.dynamic_matmul`. |
-| `QdqBinding::RuntimeMatmul` | Bind an unpacked RHS with a proven integer output encoding. |
-| `QdqBinding::Reduction` | Bind per-tensor Mean and Sum. |
-| `QdqBinding::Normalization` | Bind extended normalization when all auxiliary outputs are private and unused. |
-| `QdqBinding::ExtendedPointwise` | Admit the extended pointwise bridge after encoding and precision checks. |
+| `qdq.transport_max` | 将经证明可移动的逐张量 DQ 移过 Max。输出编码不同时需要共享的再量化清理。 |
+| `qdq.dynamic_matmul` | 对带缩放的 MatMulInteger 做合法化，在启用融合时将已有的动态激活绑定到符合条件的打包 MatMul。 |
+| `QdqBinding::RealConv` | 扩展实数输出 Conv 和 ConvTranspose 绑定，保留实数偏置与动态激活路径。 |
+| `QdqBinding::RealMatmul` | 接受实数输出 MatMul，包括符合条件的未打包权重。创建动态激活量化器还要求启用 `qdq.dynamic_matmul`。 |
+| `QdqBinding::RuntimeMatmul` | 为具有已证实整数输出编码的 MatMul 绑定未打包的右操作数。 |
+| `QdqBinding::Reduction` | 绑定逐张量 Mean 和 Sum。 |
+| `QdqBinding::Normalization` | 所有辅助输出均为私有且未使用时，绑定扩展归一化算子。 |
+| `QdqBinding::ExtendedPointwise` | 编码和精度检查通过后，允许使用扩展逐点桥接。 |
 
-`CreateQdqFusionPass()` owns the ordinary binder and requantization cleanup.
-`CreateExtendedQdqFusionPass` only attempts the selected extensions. The two
-passes share the same visibility and numeric checks for their common patterns.
-The tail runs requested Max transport, then extended binding and shared cleanup
-when fusion is enabled, then DCE.
+`CreateQdqFusionPass()` 负责普通绑定和再量化清理。`CreateExtendedQdqFusionPass` 只尝试选中的扩展项。
+对于共同支持的模式，两者共用相同的可见性和数值检查。末尾处理先按配置执行 Max 传播，若启用融合则执行扩展绑定和共享清理，最后运行 DCE。
 
-The shared QDQ pass binds `DQ(feature), DQ(weight) -> Conv` only when there is no direct
-output-Q consumer. Precision stays `int8`; the real result is FP32 by default
-or the explicitly declared FP16 type. Exported/shared DQs remain observable.
-The specialized MMT4D result keeps that floating dtype and uses `ADD_BIAS_MINMAXCLIP_DEQUANT` (138):
+仅当没有 Q 算子直接使用 Conv 输出时，共享 QDQ 变换才会绑定 `DQ(feature), DQ(weight) -> Conv`。
+计算精度仍为 `int8`，实数结果默认为 FP32，也可显式声明为 FP16。已导出或共享的 DQ 仍可观察。
+特化后的 MMT4D 结果保留该浮点类型，使用 `ADD_BIAS_MINMAXCLIP_DEQUANT`（138），参数计算如下。
 
 ```text
 col_sum[nc,nb] = -int32(F_zp) * sum_reduction_axes(int32(packed_W))
@@ -331,405 +221,278 @@ bias[n]       = Bias_real_f32[n]
 out_zp        = null
 ```
 
-Preparation reuses ColScale with a unit denominator, keeps bias in real units,
-and retains the original signed-byte packing/padding. Only the DEQUANT
-algorithm admits a missing output zero point; integer REQUANT remains unchanged.
-Real-output INT8 Conv uses MMT4D, or the migrated legacy Direct cases: K1
-3x3 Direct2D S1/S2 and K3 Direct1D KW3/7/11 S1 D1/3/5 produce FP32.
-Direct FP16 output remains unsupported; DW/Expand still use integer-output
-artifacts. All Direct cases keep FP32 bias/scale and ordinary epilogues. Output type participates in blocking before packing: K3 uses
-m16n32k16 for both real outputs. K1 retains m8n16k8 with IME1 FP16/FP32
-DEQUANT and matching scalar references. FP16 narrows once after FP32 scale,
-bias and clipping. No wide scalar fallback is substituted.
-Floating DQ values need not be materialized before integer accumulation; FP16
-intermediate rounding is therefore not claimed bitwise equivalent for arbitrary
-scales. Bias and scale preparation remain FP32 even for FP16 output.
+准备阶段复用 ColScale，将分母设为 1，偏置保留实数单位，并沿用原有的有符号字节打包和填充方式。
+只有 DEQUANT 算法允许省略输出零点，整数 REQUANT 不变。实数输出的 INT8 Conv 使用 MMT4D，也可使用从旧版迁移的 Direct 实现。
+K1 的 3x3 Direct2D S1/S2 和 K3 的 Direct1D KW3/7/11 S1 D1/3/5 均产生 FP32 输出。
+Direct 仍不支持 FP16 输出，DW 和 Expand 仍使用整数输出产物。所有 Direct 情形均保留 FP32 偏置和缩放因子，使用普通尾处理。
+打包前，输出类型参与分块选择。K3 对两种实数输出都使用 m16n32k16。
+K1 保留 m8n16k8，使用 IME1 FP16/FP32 DEQUANT 及对应的标量参考实现。
+FP16 在 FP32 缩放、加偏置和裁剪后仅缩窄一次，不会换用较宽类型的标量回退实现。
+整数累加前无需实际生成浮点 DQ 值，因此不保证对任意缩放因子都与经过 FP16 中间舍入的结果逐位等价。即使输出为 FP16，偏置和缩放因子也仍按 FP32 准备。
 
-For ordinary REQUANT, `out_zp` remains separate: the eventual epilogue rounds the normalized real
-result before adding the output zero-point. Moving it into bias changes ties to
-even (for example, round_even(0.5)+3 differs from round_even(3.5)).
-The output quantization range may already encode a Relu/Clip, but exported
-constant bounds remain explicit until activation fusion proves the same-encoding
-fold. INT8 Conv then uses the shared min/max slots in output-code space; floating
-Conv uses real-domain bounds. Unencoded activation attributes remain unsupported.
+普通 REQUANT 中 `out_zp` 保持独立。最终尾处理先对归一化后的实数结果舍入，再加输出零点。
+将零点并入偏置会改变中点取偶的结果，例如 round_even(0.5)+3 与 round_even(3.5) 不同。
+输出量化范围可能已包含 Relu/Clip 的限制，但导出的常量边界仍需显式保留，直至激活融合证明可在相同编码下折叠。
+随后，INT8 Conv 在输出量化码域使用共享的最小值和最大值槽位，浮点 Conv 则使用实数域边界。仍不支持未经编码的激活属性。
 
-For ordinary REQUANT, `out_zp` is a scalar loaded directly into the epilogue field. It is excluded
-from TCM prepare candidates and capacity accounting, as are scalar float
-epilogue bounds. Bias, scale, and ColSum retain their channel-vector preparation.
+对普通 REQUANT，`out_zp` 是直接加载到收尾字段中的标量，与浮点尾处理中的标量边界一样，不列入 TCM 准备候选项，也不计入容量。
+偏置、缩放因子和 ColSum 仍按通道向量准备。
 
-`pd_op.col_sum(packed_W, F_zp) {weight_format}` directly computes the signed
-input zero-point correction. It consumes i8 packed weight and a scalar/per-tensor
-i8 feature zero-point; its result is s32[nc,nb]. The same packed weight value
-feeds both ColSum and the specialized compute operation. When `F_zp` is a
-runtime dynamic scalar (e.g., from `pd_op.dynamic_quantize_linear`), specialization
-emits a constant `pd_op.col_sum(packed_W, +1)` that `PrepackHoistPass` hoists
-into `pd_op.module_init` to compute `-sum(packed_W)` once, followed by runtime
-`pd_op.cast(F_zp -> i32)` (deduplicated by CSE across shared producers) and
-`pd_op.multiply(-sum(packed_W), i32(F_zp))`.
+`pd_op.col_sum(packed_W, F_zp) {weight_format}` 直接计算有符号输入的零点修正项。
+其输入为 i8 打包权重和逐张量的 i8 标量特征零点，结果为 s32[nc,nb]。ColSum 与特化计算算子共用同一打包权重。
+当 `F_zp` 为运行时动态标量（例如来自 `pd_op.dynamic_quantize_linear`）时，特化阶段生成常量 `pd_op.col_sum(packed_W, +1)`，由 `PrepackHoistPass` 提升到 `pd_op.module_init` 中，只计算一次 `-sum(packed_W)`。
+后续在运行时执行 `pd_op.cast(F_zp -> i32)`（由 CSE 在共享生产者之间去重）和 `pd_op.multiply(-sum(packed_W), i32(F_zp))`。
 
-| weight_format | Packed input | Reduced axes | Output |
+| weight_format | 打包输入 | 归约轴 | 输出 |
 | --- | --- | --- | --- |
 | nc_kc_nb_kb | [nc,kc,nb,kb] | kc,kb | [nc,nb] |
 | nc_kc_kb_nb | [nc,kc,kb,nb] | kc,kb | [nc,nb] |
 | nc_kc_kh_kw_nb_kb | [nc,kc,kh,kw,nb,kb] | kc,kh,kw,kb | [nc,nb] |
 | nc_kh_kw_nb | [nc,kh,kw,nb] | kh,kw | [nc,nb] |
 
-Conv im2col and MatMul share the first layout, or the second when perm_inner is
-true. Direct and depthwise use the third and fourth. MatMul transpose flags
-apply when packing logical weight; ColSum reads only the resulting physical
-layout. Invalid formats/ranks/dtypes are rejected rather than inferred by rank.
+Conv im2col 和 MatMul 共用第一种布局，perm_inner 为 true 时使用第二种。直接卷积和深度卷积分别使用第三、第四种。
+打包逻辑权重时应用 MatMul 的转置标志，ColSum 只读取最终的物理布局。格式、秩或数据类型无效时拒绝处理，不能仅凭秩推断。
 
-ColSum widens before negation and multiplication. Specialization validates s32
-representability using the original initializer with wider sums before emitting
-its packed preparation DAG. Zero-filled reduction tails contribute nothing;
-zero-filled output-channel tails yield zero compensation. Different feature
-zero-points may share the weight pack but have distinct ColSum operations.
-There is no separate cast/subtract/multiply correction chain.
+ColSum 在取负和乘法之前先扩宽类型。生成打包准备 DAG 前，特化阶段对原始初始化器以更宽的类型求和，验证结果是否能用 s32 表示。
+归约维度尾部补零不影响求和，输出通道尾部补零得到的补偿也为零。不同特征零点可以共用打包权重，但各自使用独立的 ColSum 操作。无需额外的类型转换、减法和乘法修正链。
 
-Scale and bias retain logical [N] (or scalar where supported), while correction
-is blocked [nc,nb]. Lowering indexes those parameters by logical channel
-and pads the packed tail; reshaping [N] to [nc,nb] is invalid when N is not a
-multiple of nb. Ordinary binary builders use broadcast shape inference so
-per-channel scale preparation retains [N] before init hoist.
+缩放因子和偏置保留逻辑形状 [N]（支持时也可为标量），修正项则采用分块形状 [nc,nb]。lowering 按逻辑通道索引这些参数并填充打包尾部。
+当 N 不是 nb 的整数倍时，不能将 [N] 直接变形为 [nc,nb]。普通二元算子构建器使用广播形状推导，使逐通道缩放因子在提升至初始化阶段前保留 [N] 形状。
 
-Existing weight pack operations are reused. Conv algorithm selection queries
-`target_capabilities`: Direct selects the complete legacy rank/target/input and
-output dtype/geometry/group contract described in [op_strategy.md](op_strategy.md#pd_opconv2d_direct).
-K1 INT8 uses m8n16k8; K3 floating Direct2D uses m16n32k8 and integer Direct uses
-m16n32k16. Missing output/epilogue artifacts retain MMT4D. Specialization
-retains the disable override and minimum TCM residency check using the actual
-element byte width. Unsupported Direct candidates use im2col/mmt4d; depthwise
-retains its separate geometry rule. The selected block governs weight packing and executable kernel dispatch. Prepacked MatMul requires a constant RHS,
-unit Gemm alpha/beta and either no bias or a logical N-vector bias. TileCompiler
-requires transA=false for this path. Default also allows a transposed LHS,
-preserving `transA` through activation fusion. Other Gemm C shapes retain the
-generic operation.
+沿用已有的权重打包操作。
+选择 Conv 算法时查询 `target_capabilities`，Direct 的选择遵循 [op_strategy.md](op_strategy.md#pd_opconv2d_direct) 中完整的旧版约定，包括秩、目标、输入与输出数据类型、几何参数及分组。
+K1 INT8 使用 m8n16k8，K3 浮点 Direct2D 使用 m16n32k8，整数 Direct 使用 m16n32k16。
+缺少对应输出或收尾产物时保留 MMT4D。特化阶段保留强制禁用设置，并按实际元素字节宽度执行最小 TCM 驻留检查。
+不支持的 Direct 候选项使用 im2col/mmt4d。深度卷积保留独立的几何规则。所选分块同时决定权重打包和可执行 kernel 的派发。
+预打包 MatMul 要求右操作数为常量，Gemm 的 alpha 和 beta 均为 1，偏置缺省或为逻辑长度 N 的向量。
+TileCompiler 在此路径要求 transA=false。Default 还允许转置左操作数，激活融合时保留 `transA`。
+Gemm 的 C 为其他形状时保留通用算子。
 
-### Dense HP epilogue contract
+### 稠密算子的权重范围证明
 
-`DecideInnerTileMMT4D` returns blocking and `InnerTile.hp_epilogue` as one
-decision. Convolution MMT4D variants and constant MatMul consume it for packing and parameter preparation;
-`OpSpecializationPass` materializes the complete epilogue mask without
-overriding the tile or reselecting HP. The decision selects `HP_ADD_BIAS | MinMaxClip` for IME2 (VLEN=1024),
-INT8/FP16 input, and original input channels in [1, 256]. INT8 additionally
-requires a constant-scale numerical proof: every F32 `Ws*Is/Os` must lie in
-`[2^-8, max_binary16/(127*127*K)]`, inclusive. `K` is the original filter's
-per-group `IC*KH*KW`, before packing/alignment/expansion. The shared internal
-`spacemit::utils::IsInt8HpRequantScaleSafe` policy is also used by Default dense initialization;
-the lower bound is its precision policy, not the binary16 minimum-normal limit.
-Specialization reads the existing quantization context and supplies the proof
-to the atomic decision; one unsafe channel or unavailable proof selects ordinary
-precision and MB16. Unknown/runtime encodings still fail the existing constant
-parameter validation rather than gaining new runtime support. Other convolutions
-use `ADD_BIAS | MinMaxClip`. Expanded convolution uses the channel count and
-logical reduction geometry before expansion. Quantized HP adds `HP_REQUANT` (224), while ordinary quantized Conv
-adds `REQUANT` (140). Direct and depthwise retain ordinary bias. All four Conv
-lowerings copy the attribute to `spe.epilogue_type` without reselecting it.
+PIR 常量上下文在归约之前检查原始有符号 INT8 数据大小及逻辑形状。根据初始化器的数据类型和维度就可能证明取值范围。
+例如，中心化后的 MatMul 激活值的绝对值最大为 255，所以 `K <= INT32_MAX / 255 / 128` 足以保证点积结果在 s32 范围内。
+列和及零点修正各有独立检查。对于动态有符号零点，必须能表示取负后的列和，且零点取值范围两端的修正都必须安全。
 
-Constant-RHS INT8 requant MatMul uses the same scale proof and HP parameter
-preparation. Its logical K and N come from the original rank-two RHS, respecting
-`transB`; the Conv-only IC limit does not apply. The proof requires an initializer
-RHS and INT8 output before reading output encodings. Missing bias is materialized
-as an FP32 zero vector of logical N before HP preparation. One unsafe scale or an
-unavailable proof retains ordinary requantization. Floating MatMul, runtime RHS,
-and FP16/FP32 DEQUANT output do not select HP.
+对称量化卷积的再量化首先将 `128 * K` 同时作为 L1 范数和权重和绝对值的上界，结合实际编码和偏置进行判断。若无法得出结论，则对原始有符号字节做顺序归约。
+融合与特化根据不可变初始化器、逻辑类型和通道轴复用所得的逐通道和及 L1 范数。替换或释放数据时，对应归约结果失效。目标特化完成后缓存失效。
+这些检查仍保留执行 ABI 所需的打包列和计算。ConvTranspose 则保留独立的逐采样点证明和基于步长、膨胀率的重叠证明。
 
-For requantization, the INT8 MMT4D artifact selector admits precisely
-`m16n32k16`/140 and `m32n32k16`/224. DEQUANT retains `m16n32k16`/138. `DecideInnerTileMMT4D` selects the matching M block;
-INT8 HP uses m32, while FP16 HP retains `m16n32k8`/192. The IME2 artifacts retain
-both quantized instances and expanded fused packs with m16/m32 and k16 for
-3x4, 6x8 and 7x8 kernels, stride 2 and dilation 1. The HP block and mask follow
-existing kernel instances; `m32n32k8` and HP with ordinary `REQUANT` (196) are
-not introduced. Codegen forwards the recorded block and epilogue unchanged.
-`kernel_abi.cc::EpilogueToken` maps 192 to
-`EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP` and 224 to
-`EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`; the generated source includes
-the kernel header defining both tokens. Artifact selection and template-token
-emission must both support an epilogue for model compilation to succeed.
+<a id="dense-hp-epilogue-contract"></a>
 
-INT8 HP uses `pd_op.colsum_colscale_hp`, lowered to the extension kernel
-`spe_colsum_colscale_hp<int8_t, _spe_fp16_>`. It computes logical
-per-output-channel vectors from packed weights:
+### 稠密算子的 HP 尾处理约定
+
+`DecideInnerTileMMT4D` 将分块和 `InnerTile.hp_epilogue` 作为同一个决策返回。
+特化先查询符合条件的目标候选项，只有在 HP 候选项可用时才进行 INT8 数值证明。若证明失败，同一策略会在打包前选择普通分块。
+卷积 MMT4D 的各个变体和常量 MatMul 都按最终选定的分块打包并准备参数。
+若为 IME2（VLEN=1024）、输入类型是 INT8 或 FP16，且原始输入通道数在 [1, 256] 内，则选择 `HP_ADD_BIAS | MinMaxClip`。
+INT8 还要求对常量缩放因子做数值证明，每个 F32 的 `Ws*Is/Os` 都必须落在闭区间 `[2^-8, max_binary16/(127*127*K)]` 内。
+`K` 是打包、对齐和展开前原始卷积核每组的 `IC*KH*KW`。
+Default 稠密算子初始化也使用内部共享策略 `spacemit::utils::IsInt8HpRequantScaleSafe`。
+下界由该策略的精度要求给出，并非 binary16 的最小正规数。给定固定的缩放因子、偏置和零点，FP32 折叠序列相对于列和单调。
+只有 `[-128*K, 127*K]` 的两个端点都通过 s32 修正和 FP16 转换检查，才能跳过读取该列量化码。若仍无法判断，则根据精确列和决定是否符合条件。
+只要有一个通道不安全或无法证明，就选用普通精度和 MB16。未知编码或运行时编码仍无法通过已有的常量参数验证，不会因此获得运行时支持。
+其他卷积使用 `ADD_BIAS | MinMaxClip`。展开卷积以展开前的通道数和逻辑归约几何参数为准。
+量化 HP 增加 `HP_REQUANT`（224），普通量化 Conv 增加 `REQUANT`（140）。直接卷积和深度卷积保留普通偏置。
+四种 Conv lowering 都直接将该属性复制到 `spe.epilogue_type` 中，不再重新选择。
+
+右操作数为常量的 INT8 再量化 MatMul 使用相同的缩放因子证明和 HP 参数准备流程。
+逻辑 K、N 根据原始二维右操作数及 `transB` 确定，不受卷积专用 IC 限制。证明时先确认右操作数为初始化器且输出为 INT8，再读取输出编码。
+若偏置缺省，在 HP 准备前生成逻辑长度为 N 的 FP32 零向量。有任何缩放因子不安全或无法完成证明时，保留普通再量化。
+浮点 MatMul、运行时右操作数以及输出 FP16/FP32 的 DEQUANT 均不会选择 HP。
+
+对于再量化，INT8 MMT4D 产物选择器仅接受 `m16n32k16`/140 和 `m32n32k16`/224。
+DEQUANT 保留 `m16n32k16`/138。
+`DecideInnerTileMMT4D` 选择相匹配的 M 块，INT8 HP 使用 m32，FP16 HP 则保留 `m16n32k8`/192。
+IME2 产物保留两个量化实例，也保留适用于 3x4、6x8 和 7x8 卷积核、步长 2、膨胀率 1 的展开融合打包实现，支持 m16/m32 与 k16。
+HP 分块及掩码遵循已有 kernel 实例，不引入 `m32n32k8` 或 HP 搭配普通 `REQUANT`（196）的组合。
+代码生成原样转发已记录的分块和尾处理类型。
+`kernel_abi.cc::EpilogueToken` 将 192 映射到 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP`，将 224 映射到 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`。
+生成的源码包含定义这两个标记的 kernel 头文件。只有产物选择和模板标记生成均支持所需的尾处理类型，模型才能编译成功。
+
+INT8 HP 使用 `pd_op.colsum_colscale_hp`，经 lowering 调用扩展 kernel `spe_colsum_colscale_hp<int8_t, _spe_fp16_>`。
+它由打包权重计算以下逐输出通道的逻辑向量。
 
 ```text
 correction = float32(-input_zp * sum(packed_weight_channel))
 scale_f32  = (input_scale * weight_scale) / output_scale
-bias_f32   = bias_real / output_scale  // zero if bias is absent
+bias_f32   = bias_real / output_scale  // 无偏置时为零
 bias_hp    = half((correction * scale_f32 + bias_f32) + float32(output_zp))
 scale_hp   = half(scale_f32)
 ```
 
-The separate correction and output-zero-point operands are null for HP. The
-schema requires half bias/scale, and lowering never applies compensation a
-second time. The kernel produces both vectors in one call; group-local N tails
-are omitted from its logical outputs. Constant preparation is hoisted to module
-initialization, whose output allocation and exports cover every result. With a
-runtime bias, the same operation executes once per invocation as a whole-vector
-preparation. No additional host initializer is registered, and the existing
-`impl_tile_compiler` initializer binding lifecycle remains unchanged.
+HP 的独立修正项和输出零点操作数留空。算子定义要求偏置和缩放因子均为半精度，lowering 不会再次应用补偿。
+kernel 一次调用生成两个向量，逻辑输出不含各组局部 N 尾部的填充。常量准备提升到模块初始化阶段，输出分配与导出覆盖每个结果。
+使用运行时偏置时，同一算子在每次调用中执行一次，准备整个向量。不注册额外的主机端初始化器，已有 `impl_tile_compiler` 初始化器绑定的生命周期保持不变。
 
-FP16 HP uses half bias and `spe_epilogue_params_t<_spe_fp16_>`. INT8 HP uses
-half bias/scale payloads in the existing `spe_epilogue_params_t<float>` container;
-codegen converts only the pointer fields after typed address arithmetic. Bias
-and scale strides, tail staging and schedule budgets use their actual two-byte
-storage width. Grouped convolution slices logical bias/scale per group and
-pads each group's tail separately.
+FP16 HP 使用半精度偏置和 `spe_epilogue_params_t<_spe_fp16_>`。
+INT8 HP 在已有的 `spe_epilogue_params_t<float>` 容器中存放半精度偏置及缩放因子数据。代码生成在按类型完成地址运算后仅转换指针字段。
+偏置和缩放因子的步幅、尾部暂存以及调度预算都按它们实际占用的双字节存储宽度计算。分组卷积按组切分逻辑偏置和缩放因子，分别填充各组尾部。
 
-HP follows the existing kernel's half arithmetic and folds output zero point
-before rounding; it is not bitwise equivalent to ordinary F32 REQUANT. This
-arithmetic also applies to eligible constant MatMul. Direct and depthwise keep
-their existing parameter preparation and arithmetic.
+HP 遵循现有 kernel 的半精度算术，在舍入之前折入输出零点，与普通 F32 REQUANT 不保证逐位相同。符合条件的常量 MatMul 也使用这种算术。
+直接卷积和深度卷积保留已有的参数准备和算术方式。
 
-## Quantized SE eligibility and fp16 interior
+<a id="quantized-se-eligibility-and-fp16-interior"></a>
 
-Shared frontend SE fusion deliberately promotes the matched interior to FP16.
-Matching activation Q/DQ pairs inside GAP/FC/activation/FC/activation are bypassed;
-this is a composite precision policy, not an identity claim for arbitrary QDQ.
-Default and TileCompiler consume the same eleven-operand contract. Partial,
-unknown or mismatched boundary encodings retain the original chain. Externally
-observed internal results and extra consumers retain their original producers.
-The final real Multiply must have a sole output Quantize and no real observer.
+## 量化 SE 准入条件与 FP16 内部计算
 
-An omitted first activation may be recovered as ReLU only when the direct,
-matching per-tensor signed INT8 QDQ between the FCs has zero point -128 and
-a known finite positive scale: its decoded lower bound is exactly zero.
-Other encodings do not imply ReLU. The interior promotion drops its rounding
-and upper saturation, while retaining this zero lower bound; no node names
-or model identities participate in the decision.
+共享前端的 SE 融合会有意将匹配的内部计算提升到 FP16。GAP/FC/激活/FC/激活内部相互匹配的激活 Q/DQ 对会被绕过。
+这项精度策略专用于复合算子，不代表任意 QDQ 都是恒等变换。Default 和 TileCompiler 使用相同的十一操作数约定。
+边界编码不完整、未知或不匹配时均保留原始链。若内部结果可被外部观察或有其他使用方，则保留对应的原始生产者。
+最终的实数 Multiply 只能有一个输出 Quantize，不能有实数域使用方。
+
+若省略第一个激活函数，只有当两个 FC 之间直接相连且编码匹配的逐张量有符号 INT8 QDQ 的零点为 -128，且缩放因子是已知的有限正数时，才能还原为 ReLU，因为其解码下界恰好为零。
+不能从其他编码推断出 ReLU。内部计算提升精度后会略去舍入和上界饱和处理，同时保留零下界。判断不依赖节点名称或模型标识。
 
 
-SE has eleven operands. F and the result are i8; W0 and W1 are owned fp16
-initializer values before specialization. Each source i8 weight DQ is evaluated
-with its original scale/zero-point and logical channel axis, then rounded to
-finite fp16 values. Both weight folds and real-domain f32 bias folds are validated before any
-new initializer is registered. The weight scales and zero-points disappear from
-the fused interface after folding. Bias initially retains its real-domain f32 contract; specialization inserts fp16 casts, hoisted to init for constant biases.
+SE 有十一个操作数。F 和结果为 i8，特化前 W0 和 W1 是持有自身数据的 fp16 初始化器值。
+各源 i8 权重 DQ 都按原始缩放因子、零点和逻辑通道轴求值，再舍入为有限的 fp16 值。注册任何新初始化器前，先验证两次权重折叠及实数域 f32 偏置折叠。
+折叠后，融合接口不再包含权重缩放因子和零点。偏置起初仍遵循实数域 f32 约定，特化阶段插入 fp16 类型转换，常量偏置的类型转换提升到初始化阶段。
 
-F_scale/F_zp describe both the global-pool input and the feature branch of the
-final Multiply. Sigmoid_scale/Sigmoid_zp come from the sigmoid output Q/DQ and
-describe its encoded gate branch. Out_scale/Out_zp describe the final result.
-The three encodings may differ and remain explicit SSA operands. Missing or
-inconsistent gate Q/DQ does not qualify for the int8 SE rewrite.
+F_scale/F_zp 同时描述全局池化输入和最终 Multiply 的特征分支。
+Sigmoid_scale/Sigmoid_zp 来自 Sigmoid 输出 Q/DQ，描述已编码的门控分支。Out_scale/Out_zp 描述最终结果。
+三套编码可以不同，均保留为显式 SSA 操作数。若门控 Q/DQ 缺失或不一致，则不满足 int8 SE 改写条件。
 
-The internal flow is:
+内部计算流程如下。
 
 ```text
-F:i8 -> global average pool/dequant -> fp16
+F:i8 -> 全局平均池化与反量化 -> fp16
      -> MV(W0:fp16) -> fp16 -> Activation0 -> fp16
      -> MV(W1:fp16) -> fp16 -> Activation1 -> fp16
      -> quant(Sigmoid_scale, Sigmoid_zp) -> gate:i8
-Multiply(F:i8, gate:i8; both encodings, Out_scale, Out_zp) -> i8
+Multiply(F:i8, gate:i8; 两路输入编码, Out_scale, Out_zp) -> i8
 ```
 
-The final operation is Multiply (channel gating). Int8 SE
-specialization packs the two folded fp16 weights using the existing mmt4d pack
-operations, which are hoisted into init. Stage-2 stops after preparation; the
-executable SE lower implements the above flow with explicit fp16 scratch and an
-i8 gate buffer. Existing float SE behavior is preserved.
+最后一个操作是 Multiply（通道门控）。INT8 SE 特化使用已有的 mmt4d 打包算子处理两个已折叠的 fp16 权重，打包操作提升到初始化阶段。
+Stage-2 到准备完成为止。可执行 SE 的 lowering 通过显式的 fp16 临时空间和 i8 门控缓冲区实现上述流程。现有浮点 SE 行为保持不变。
 
-## Pooling and shape transport
+## 池化与形状变换中的编码传播
 
-Import selects `pd_op.pool2d_avg` or `pd_op.pool2d_max` directly. Window pools
-retain six operand slots through import, QDQ binding and Stage2 preparation:
+导入时直接选择 `pd_op.pool2d_avg` 或 `pd_op.pool2d_max`。
+窗口池化在导入、QDQ 绑定及 Stage2 准备阶段始终保留以下六个操作数槽位。
 
 ```text
 x, pad, x_scale, x_zp, Out_scale, Out_zp
 ```
 
-Global average/max import directly as `pd_op.poolnd_global_avg` or
-`pd_op.poolnd_global_max`, with five fixed operands (no pad). Imported pad and
-encoding slots are null; QDQ binds the four encoding slots and Stage2 adds
-block attributes and local pad preparation. No generic Pool operation or
-`pool_type`/`global_pooling` flag is used to recover the ONNX kind. AveragePool
-input/output encodings may differ; its lower performs the output encoding.
-MaxPool preserves the input encoding: fusion moves DQ after an i8 window/global
-max and binds identical input/output parameters on the pool. A matching output
-Q is removed after the identity check; a different output encoding is a real
-requantization and becomes one `pd_op.requantize_linear` (a single
-`spe_requantize_2d` lowering) unless the moved DQ's f32 result is exported.
-Specialization rejects an int8 max with different input/output encodings. MaxPool lower emits only the comparison kernel.
-Average padding represents real zero using the input zero-point; max padding
-uses the minimum i8 value. Window geometry and `count_include_pad` remain
-explicit attributes. The existing ceil-mode and average-dilation restrictions
-remain in force. Float pool keeps null quantization operands. Pool `kernel_size`
-is a static integer-array attribute, not an additional tensor operand.
+全局平均池化和最大池化直接导入为 `pd_op.poolnd_global_avg` 或 `pd_op.poolnd_global_max`，使用五个固定操作数（不含填充）。
+导入后填充槽和编码槽为空。QDQ 绑定四个编码槽，Stage2 添加分块属性及局部池化的填充准备操作。
+无需通过通用 Pool 算子或 `pool_type`、`global_pooling` 标志还原 ONNX 池化种类。
+AveragePool 的输入和输出编码可以不同，输出编码由其 lowering 实现。MaxPool 保留输入编码。
+融合会将 DQ 移到 i8 窗口或全局最大池化之后，并为池化绑定相同的输入和输出参数。通过恒等性检查后移除匹配的输出 Q。若输出编码不同，则需要实际再量化。
+除非移动后的 DQ 的 f32 结果被导出，否则转换为一个 `pd_op.requantize_linear`，经 lowering 只调用一次 `spe_requantize_2d`。
+特化阶段会拒绝输入和输出编码不同的 int8 最大池化。MaxPool lowering 只生成比较 kernel。
+平均池化用输入零点表示填充的实数零，最大池化用最小 i8 值填充。窗口几何参数和 `count_include_pad` 保留为显式属性。
+已有的向上取整模式限制和平均池化膨胀率限制仍然有效。浮点池化的量化操作数留空。池化的 `kernel_size` 是静态整数数组属性，无需额外的张量操作数。
 
-Reshape, Flatten, Squeeze, Unsqueeze, Transpose, Slice, and Gather preserve the integer payload. They keep
-their original operands, including shape/axes tensors, and have no `precision`
-attribute. Input/output value types express i8 storage; quantization parameters
-remain on the adjacent Q/DQ boundaries. The rewrite
-moves input DQ after the integer view, retaining real-domain users and outputs.
-When a runtime Reshape has no static shape attribute, inference preserves the
-imported result type instead of treating the missing attribute as a scalar shape.
-Symbolic inference reads static shape/axes attributes or materialized integer
-arrays; unavailable runtime values retain declared dimensions with fresh symbols
-for unknown extents. Squeeze/Unsqueeze preserve surviving input dimension symbols.
-It supports per-tensor activation encoding; it does not infer a new per-channel
-axis across shape changes or permutations. Per-tensor Transpose moves the same
-scale/zero-point through the permutation without adding a precision attribute;
-per-channel/per-block Transpose retains its explicit Q/DQ boundaries.
-Slice and Gather select existing values without arithmetic. Only their data
-operand zero changes to i8; all integer shape/index operands, attributes and
-result dimensions remain unchanged, including Gather index operand one. Float
-controls do not match. Repeated local transport handles arbitrary compositions
-of these admitted operations, retaining each encoding boundary that cannot be
-proved redundant. A rank-changing transport canonicalizes the moved scalar DQ
-to explicit per-tensor encoding without axis/quant_axis and clears stale shape
-caches; it keeps exactly the original scale and zero point. Existing Gather
-execution still has its scalar-index/rank/stride restrictions. This frontend
-rule adds no GatherND, Tile, padding/fill or arithmetic capability.
+Reshape、Flatten、Squeeze、Unsqueeze、Transpose、Slice 和 Gather 保持整数数据不变。
+它们保留原有操作数，包括形状和轴张量，且不带 `precision` 属性。输入和输出值的类型表示 i8 存储，量化参数保留在相邻的 Q/DQ 边界上。
+改写将输入 DQ 移至整数视图之后，保留实数域使用方和输出。运行时 Reshape 没有静态形状属性时，推导会保留导入时的结果类型，不将缺失的属性当作标量形状。
+符号推导读取静态形状、轴属性或已生成的整数数组。若运行时值尚不可用，则保留声明的维度，并为未知长度分配新符号。
+Squeeze 和 Unsqueeze 保留其余输入维度的原始符号。该改写支持逐张量激活编码，不会跨形状变换或轴置换推导新的逐通道轴。
+逐张量 Transpose 将相同的缩放因子和零点移过轴置换，不新增精度属性。逐通道或逐块 Transpose 保留显式 Q/DQ 边界。
+Slice 和 Gather 只选择已有的值，不做算术运算。
+仅其第 0 号数据操作数改为 i8，所有整数形状或索引操作数、属性和结果维度均不变，包括 Gather 第 1 号索引操作数。浮点控制参数不匹配。
+反复执行局部传播可处理上述算子的任意组合，保留每个无法证明冗余的编码边界。
+传播时若秩发生变化，则将移动后的标量 DQ 规范化为不带 axis 或 quant_axis 的显式逐张量编码，清除过时的形状缓存，缩放因子和零点原样保留。
+现有 Gather 的标量索引、秩和步幅限制仍然有效。此前端规则没有增加 GatherND、Tile、填充或算术运算能力。
 
-A nearest Resize joins that set: every output element is one input element
-copied unchanged, so the i8 payload needs no quantization parameters of its own
-and no `precision` attribute. The sampling geometry (`out_shape`, `mode`,
-`coordinate_transformation_mode`, `nearest_mode`, `data_format`) stays on the
-operator; only the element type of the operand and the result changes. A matching
-output Q is removed after the same identity check, so the exported image may stay
-native i8. Linear interpolation does not qualify: it blends neighbouring codes,
-and its integer result is a separate rounding of the f32 result rather than a
-relocation of one element, so both boundaries and the f32 result must survive.
+最近邻 Resize 也适用这一规则。每个输出元素均由一个输入元素原样复制而来，因此 i8 数据无需额外的量化参数或 `precision` 属性。
+采样几何参数（`out_shape`、`mode`、`coordinate_transformation_mode`、`nearest_mode`、`data_format`）仍保留在算子上，只有操作数和结果的元素类型改变。
+通过相同的恒等性检查后可移除匹配的输出 Q，使导出图像保持原生 i8。线性插值会混合相邻的量化码，整数结果需要对 f32 结果单独舍入，无法通过移动单个元素得到。
+因此它不适用这一规则，必须同时保留两个边界和 f32 结果。
 
-An output Q is removed only when its scale/zero-point match the transported
-encoding and an f32 roundtrip check over all i8 values proves identity. Different
-encodings keep a real requantization, which the same pass then fuses into one
-`pd_op.requantize_linear` over the integer bytes. The moved DQ lets downstream ordinary operators
-bind the view's integer result even when no intermediate Q was present. Shared
-input DQ users and independently observed floating view results remain valid.
+只有当输出 Q 的缩放因子和零点与传播的编码匹配，且对所有 i8 值进行的 f32 往返检查证明恒等时，才会移除该 Q。
+编码不同的情况保留实际再量化，同一变换随后会将其融合为直接作用于整数字节的单个 `pd_op.requantize_linear`。
+移动 DQ 后，即使原先不存在中间 Q，下游普通算子也能绑定视图的整数结果。共享输入 DQ 的其他使用方和可独立观察的浮点视图结果仍然有效。
 
-## Lowering stages and IR dumps
+## lowering 阶段与 IR 转储
 
-`TileCompilerLowerWithMetadata` uses the following stage boundaries. A non-empty
-`TileCompilerOption::dump_ir_prefix` enables all three snapshots with that prefix;
-an empty prefix disables these dumps.
+`TileCompilerLowerWithMetadata` 使用下表所列的阶段边界。
+若 `TileCompilerOption::dump_ir_prefix` 不为空，则使用该前缀启用全部三个快照。前缀为空时禁用这些转储。
 
-| Stage | Boundary | Dump suffix |
+| 阶段 | 边界 | 转储后缀 |
 | --- | --- | --- |
-| 2 | Target-dependent row normalization, specialization, epilogue fusion, CSE, initializer copy/hoist, and verification | `_2_pir.txt` |
-| 3 | Axis-role analysis and `RunGroupCluster`, with `pd_op.parallel_dispatch` regions | `_3_pir.txt` |
-| 4 | Group lowering, region composition, and `ir::Module::Builder::Build()` | `_4_ir.txt` |
+| 2 | 针对目标硬件的行规范化、特化、尾处理融合、CSE、初始化器复制与提升，以及验证 | `_2_pir.txt` |
+| 3 | 轴角色分析和 `RunGroupCluster`，包含 `pd_op.parallel_dispatch` 区域 | `_3_pir.txt` |
+| 4 | 分组 lowering、区域组合和 `ir::Module::Builder::Build()` | `_4_ir.txt` |
 
-Stage 4 contains CINN IR for the complete built module, including its forward
-function and the init function when present. It is no longer PIR. These stage
-numbers replace the former 5/6/7 numbering; this document retains its historical
-filename so existing links remain valid.
+第 4 阶段包含构建完成的整个模块的 CINN IR，包括前向函数及可能存在的初始化函数，此时已不再是 PIR。这些阶段号取代原来的 5/6/7 编号。
+为保持现有链接有效，本文档保留原文件名。
 
-## Target-dependent constant-matmul rows
+## 按目标硬件调整常量 MatMul 的行布局
 
-The frontend restores the natural logical rank of floating constant MatMul.
-At the start of Stage2, before specialization, the CINN row pass may flatten
-FP16/FP32 generic MatMul with a shared constant RHS and a non-singleton batch.
-It uses the same target M microblock selector as specialization and requires a
-strict reduction in padded blocks: `B*ceil(M/mb) > ceil(B*M/mb)`. Aligned rows,
-an effective batch of one and tails with no net block reduction keep their
-natural rank. External shapes, parameter bindings and private Relu/scalar-Clip
-chains are preserved. Quantized MatMul remains unchanged. A restoring reshape
-retains the original matrix result's logical batch/spatial/channel signature;
-this is not a storage or alias declaration. See
-[the row normalization contract](loop_schedule.md#shared-constant-matmul-rows).
+前端还原浮点常量 MatMul 的自然逻辑秩。
+Stage2 开始时、特化之前，CINN 行变换可将共享常量右操作数且批量维度非单例的 FP16/FP32 通用 MatMul 展平。
+它与特化共用目标 M 微块选择器，并要求补齐后的块数严格减少，即 `B*ceil(M/mb) > ceil(B*M/mb)`。
+若行已对齐、有效批量为 1，或处理尾部后块数并未减少，则保留自然秩。外部形状、参数绑定及私有 Relu/标量 Clip 链均保留。量化 MatMul 保持不变。
+还原形状的 Reshape 保留原始矩阵结果的逻辑批量、空间和通道轴签名，不声明存储或别名关系。
+详见[行规范化约定](loop_schedule.md#shared-constant-matmul-rows)。
 
-## Constant preparation and the stopping point
+## 常量准备与阶段终点
 
-`RunPassesTargetSpecialization(imported, target, options)` is the shared
-pre-grouping entry. `TargetSpecializationOptions` carries dump prefix, HP
-epilogue policy, inplace ConvAdd enablement, and the Default consumer flag.
-The TileCompilerOption overload only adapts those arguments. The shared order
-is target-dependent row normalization, specialization, epilogue fusion,
-optional inplace ConvAdd, DCE, CSE, initializer copy, and preparation hoist,
-then SSA dominance, init yield types/arity, and external-output checks.
-The dump follows these checks. Default enables inplace ConvAdd and its consumer
-capabilities; TileCompiler leaves both disabled. The full lowering driver
-calls the adapter before grouping.
+`RunPassesTargetSpecialization(imported, target, options)` 是分组前的共享入口。
+`TargetSpecializationOptions` 携带转储前缀、HP 收尾策略、原地 ConvAdd 启用设置和 Default 后端标志。
+TileCompilerOption 重载仅负责适配这些参数。
+共享流程依次执行针对目标硬件的行规范化、特化、尾处理融合、可选的原地 ConvAdd、DCE、CSE、初始化器复制和准备操作提升，随后检查 SSA 支配关系、初始化区域 yield 的类型和数量，以及外部输出。
+转储在这些检查完成后进行。Default 启用原地 ConvAdd 及其专属执行能力，TileCompiler 则均不启用。
+完整的 lowering 驱动流程在分组前调用该适配器。
 
-Hoist recognizes a bounded pure set (pack, copy, cast, `pd_op.assign_value`, col_sum,
-and ordinary add/subtract/multiply/divide). Every non-null operand must be in
-the constant closure seeded by initializer bindings. Runtime block arguments do
-not qualify merely because they have no defining operation. Weight copy uses
-the same closure to avoid inserting copies into each preparation edge.
+提升变换只识别限定范围内的纯操作，包括打包、复制、类型转换、`pd_op.assign_value`、col_sum 和普通加减乘除。
+每个非空操作数都必须属于以初始化器绑定为起点构建的常量闭包。运行时块参数即使没有定义它的算子，也不能仅凭这一点判定为常量。
+权重复制共用该闭包，避免在每条准备依赖边上插入复制。
 
-Operations move into module_init in dependency order. Internal uses continue to
-refer to producers in that region; only results observed by the main graph or
-external outputs are yielded. Result i corresponds to yield operand i, not body
-operation i. This avoids init self-dependencies and unused intermediate exports.
-Hoisting means init-time evaluation, distinct from compile-time bias folding.
-The new preparation DAG is verified at PIR level; its int8 init lowering remains
-outside this stage's scope.
+各算子按依赖顺序移入 module_init。区域内部的使用方仍引用该区域中的生产者。只有主图或外部输出需要的结果才通过 yield 返回。
+第 i 个结果对应 yield 的第 i 个操作数，与区域体内第 i 个算子无关。这可避免初始化区域自依赖和导出未使用的中间值。
+提升表示在初始化时求值，与编译期偏置折叠的时机不同。新准备 DAG 在 PIR 层验证，其 int8 初始化 lowering 不属于本阶段的范围。
 
-See [executable QDQ lowering](qdq_lowering.md) for the execution contract.
+执行约定见[可执行 QDQ 的 lowering](qdq_lowering.md)。
 
-## Constant Clip QDQ propagation
+## 常量边界 Clip 的 QDQ 传播
 
-`QdqPropagatePass` rewrites `x -> Clip -> Q_y` as
-`x -> Q_y -> DQ_y -> Clip -> Q_y`, independently of the producer type. It requires
-constant scalar bounds, signed INT8 per-tensor output storage, readable FP32
-scale/INT8 zero point, FP32 real arithmetic, and a complete INT8-domain proof
-that `Q_y(DQ_y(code)) == code`. Clip's reachable conversion must also be safe.
-Monotonic quantization then preserves the clipped output codes, including
-nonzero zero points and rounding at bounds.
+`QdqPropagatePass` 将 `x -> Clip -> Q_y` 改写为 `x -> Q_y -> DQ_y -> Clip -> Q_y`，不依赖生产者的类型。
+要求上下界为常量标量，输出采用有符号 INT8 逐张量存储，FP32 缩放因子和 INT8 零点可读，实数运算使用 FP32，并证明完整 INT8 值域内都满足 `Q_y(DQ_y(code)) == code`。
+Clip 的所有可达值也必须能安全转换。此时，量化的单调性可保证裁剪后输出的量化码不变，包括零点非零及在边界处舍入的情形。
 
-An existing input DQ is an encoding barrier and remains unchanged. Dynamic
-bounds, unsupported schemas or unprovable round trips retain explicit real
-computation. Only the consuming Q edge receives a cloned Clip; float fanout
-and graph outputs retain the original Clip. New operations are inserted before
-that Q, after its encoding definitions, so late-defined constants remain valid
-SSA. The new input DQ prevents repeated insertion.
+已有的输入 DQ 是编码屏障，保持不变。若边界动态、算子定义不受支持或无法证明往返恒等，则保留显式实数计算。
+只有接入 Q 的使用边会获得克隆的 Clip，浮点分支和图输出仍使用原始 Clip。新算子插在该 Q 之前、其编码定义之后，使较晚定义的常量仍符合 SSA 规则。
+新输入 DQ 可防止重复插入。
 
-For a private `DQ(feature), DQ(weight) -> Conv -> Clip -> Q`, this exposes an
-ordinary direct Conv output Q. The binder independently fuses Conv and Clip;
-the target specialization activation pass can then merge the encoded bounds
-into the Conv epilogue. No Conv-specific activation peeking or new kernel ABI
-is needed. Bounds use the output scale/zero point, never zero point alone.
+对于私有的 `DQ(feature), DQ(weight) -> Conv -> Clip -> Q`，此变换会让普通 Q 直接使用 Conv 输出。
+绑定器分别融合 Conv 和 Clip，随后目标特化阶段的激活变换可将编码后的边界并入 Conv 的尾处理。
+无需为 Conv 单独添加跨激活算子查找边界的逻辑，也无需新 kernel ABI。计算边界时使用输出缩放因子和零点，不能仅用零点。
 
-Frontend row-view (including private Split/Add branches) and floating
-Split-column-bias normalization precede specialization;
-see [frontend_canonicalization.md](frontend_canonicalization.md) for guards, pass
-order and the FP16 bias-fusion rounding contract. Direct row-view normalization
-also admits constant INT8 MatMul with unchanged per-tensor input/output maps.
-For private Split/column-Add/restoring-view chains, the shared F32 pointwise
-binder's `compute_dtype="float32"` is validated and retained by row normalization;
-omitted metadata denotes the same historical F32 computation. Each Add keeps
-its operand order and all six independent encoding operands. Unsupported or
-unknown semantic metadata blocks this rewrite. This is separate from the
-unchanged floating-only target row pass and the Default F16 pointwise bridge.
-The separately authorized single-path QDQ bias fold runs before integer binding;
-the later MatMul dequantization pass additionally folds complete private
-Split/Add/DQ branches into a real-output matrix. It does not merge integer
-output maps.
+前端的行视图规范化（包括私有 Split/Add 分支）和浮点 Split 列偏置规范化先于特化执行。
+适用条件、变换顺序及 FP16 偏置融合的舍入约定见 [frontend_canonicalization.md](frontend_canonicalization.md)。
+直接行视图规范化也接受常量 INT8 MatMul，并保留逐张量输入和输出映射。
+对于私有的 Split/列 Add/形状还原视图链，行规范化会校验并保留共享 F32 逐点绑定器的 `compute_dtype="float32"`。
+若省略该元数据，沿用相同的原有 F32 计算约定。每个 Add 保留其操作数顺序和全部六个相互独立的编码操作数。存在不支持或未知的语义元数据时不执行此改写。
+该改写独立于仍仅处理浮点运算的目标行变换及 Default F16 逐点桥接。单独允许的单路径 QDQ 偏置折叠在整数绑定前运行。
+之后的 MatMul 反量化变换还会将完整的私有 Split/Add/DQ 分支折叠到实数输出矩阵中，不合并整数输出映射。
 
-Constant-fed Concat is part of the preparation closure. In particular, frontend
-Split-bias fusion emits Concat -> optional f32 Cast rather than a new folded
-initializer. Prepack moves that DAG into `module_init`; init lowering materializes
-all concat sections into owned storage, with element-based offsets and no
-forward concat work for that closure. Real-output INT8 MatMul fusion likewise
-emits bias DQ -> Concat -> optional FP32 Add into this closure, without creating
-a combined initializer in the fusion pass. Runtime-fed Concat is not hoisted.
+输入全为常量的 Concat 属于准备闭包。具体来说，前端 Split 偏置融合生成 Concat → 可选 f32 Cast，无需创建折叠后的新初始化器。
+预打包将这部分 DAG 移入 `module_init`。初始化 lowering 按元素偏移量将所有拼接分段写入准备阶段持有的存储，此闭包在前向计算中无需执行拼接。
+实数输出的 INT8 MatMul 融合同样在该闭包中生成偏置 DQ → Concat → 可选 FP32 Add，不在融合变换内创建合并后的初始化器。
+带运行时输入的 Concat 不会提升。
 
-Nearest payload transport applies to the dimension-specific `pd_op.resize1d`,
-`pd_op.resize2d` and `pd_op.resize3d` operations. Default executes all three;
-TileCompiler admission and lowering remain 2D only. Linear interpolation keeps
-its explicit real-domain boundaries in every dimension.
+最近邻插值的数据传递规则适用于按维度区分的 `pd_op.resize1d`、`pd_op.resize2d` 和 `pd_op.resize3d`。
+Default 支持全部三种算子，TileCompiler 的准入和 lowering 仍只支持二维。各维度的线性插值都保留显式实数域边界。
 
-### Default pointwise source precision
+<a id="default-pointwise-source-precision"></a>
 
-Default-scoped unary/binary QDQ binding records `compute_dtype="float16"` or
-`"float32"` on the fused operation; omitted metadata denotes float32 for existing
-IR. All decoded inputs and the real result must share that source dtype. Signed
-INT8 boundaries require immutable per-tensor scale/zero-point values. F16 scales
-are promoted exactly into owned F32 initializers only after all boundary,
-attribute and observability checks pass. Existing observed DQ operations retain
-their original parameters. Fused encoding operands retain the F32/I8 ABI.
+### Default 逐点算子的源精度
 
-The Default F16 bridge executes INT8 DQ to F16, the existing F16 operation, then
-F16 Q to INT8, preserving both floating storage-rounding boundaries. It does not
-select a native integer kernel that bypasses those roundings. Its two/three
-worker scratch rectangles use two-byte elements; F32 bridge rectangles retain
-four-byte elements. Input/output byte pitches and broadcasting remain independent
-of compact scratch pitches. Kernel selection occurs once at construction;
-redispatch only schedules geometry/workspace. TileCompiler pointwise admission
-remains its existing F32 subset and is not broadened by this Default policy.
+Default 专用的一元及二元 QDQ 绑定会在融合算子上记录 `compute_dtype="float16"` 或 `"float32"`。
+已有 IR 省略该元数据时表示 float32。所有解码输入和实数结果必须使用同一源数据类型。有符号 INT8 边界要求使用不可变的逐张量缩放因子和零点。
+只有所有边界、属性和可观察性检查都通过后，才将 F16 缩放因子精确提升为拥有独立数据的 F32 初始化器。已有且仍可被观察的 DQ 操作保留原始参数。
+融合后的编码操作数保持 F32/I8 ABI。
 
-Explicit quantization division always disables native integer pointwise shortcuts,
-even for an F32 source operation. The bridge selects the three-type
-`spe_quantize_2d<Input,Output,Division>` at construction; F16 division rounds both
-operands and the quotient to half before integer RNE. F32 division uses division,
-not reciprocal multiplication. Source computation storage and division precision
-are independent and both survive the binder's F16-scale-to-F32 ABI promotion.
+Default 的 F16 桥接先执行 INT8 到 F16 的 DQ，执行已有的 F16 算子，再执行 F16 到 INT8 的 Q，保留两处浮点存储舍入边界。
+它不会选择绕过这些舍入的原生整数 kernel。每个工作线程使用的两块或三块矩形临时空间采用双字节元素，F32 桥接的矩形区域仍使用四字节元素。
+输入输出的字节行跨度及广播方式独立于紧凑临时空间的行跨度。kernel 只在构造时选择一次，重新派发只调度几何参数和工作区。
+TileCompiler 的逐点准入仍限于已有的 F32 子集，不随 Default 的这项策略扩大。
+
+显式量化除法始终禁用原生整数逐点快速路径，即使源算子为 F32 也一样。
+桥接在构造时选择带三个类型参数的 `spe_quantize_2d<Input,Output,Division>`。
+F16 除法在执行整数 RNE 舍入之前，先将两个操作数和商都舍入到半精度。F32 除法直接执行除法，不使用倒数乘法。
+源计算的存储类型与除法精度相互独立，绑定器为满足 ABI 将 F16 缩放因子提升到 F32 后，两者都保持不变。

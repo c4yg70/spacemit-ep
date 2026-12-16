@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include "framework/constant_buffer.h"
 #include "utils/utils.h"
 
+#include <functional>
 #include <onnx/onnx_pb.h>
 #include <optional>
+#include <string_view>
 
 #include "spacemit_ep_core.h"
 
@@ -272,12 +275,21 @@ class SpineGraph {
         bool                           has_activation_quant{ false };
     };
 
+    using InitializerReader = std::function<const ONNX_NAMESPACE::TensorProto *()>;
+
     struct Initializer {
         std::shared_ptr<const ONNX_NAMESPACE::TensorProto> data;
         bool                                               is_constant{ false };
+        // A compatibility reader materializes parameters only when a consumer needs a proto.
+        InitializerReader                                  read{};
 
-        SpineTensorInfo     GetTensorInfo() const;
-        const std::string & RawData() const;
+        // A compile-only view into a frontend's numeric initializer. This
+        // view must be retired before publishing the execution state.
+        std::optional<std::string_view> borrowed;
+
+        SpineTensorInfo  GetTensorInfo() const;
+        std::string_view RawData() const;
+        ConstantBuffer   Buffer() const;
     };
 
     SpineGraph(const SpineGraph & other);
@@ -298,8 +310,10 @@ class SpineGraph {
 
     bool IsConstantInitializer(const std::string & name) const { return IsInitializer(name); }
 
-    void                AddInitializerData(std::shared_ptr<const ONNX_NAMESPACE::TensorProto> data, bool is_constant);
-    const Initializer * GetInitializer(const std::string & name) const;
+    void AddBorrowedInitializer(std::shared_ptr<ONNX_NAMESPACE::TensorProto> metadata, std::string_view bytes);
+    void AddInitializerData(std::shared_ptr<const ONNX_NAMESPACE::TensorProto> data, bool is_constant);
+    void AddDeferredInitializer(SpineTensor & tensor, InitializerReader read);
+    const Initializer *                 GetInitializer(const std::string & name) const;
     const ONNX_NAMESPACE::TensorProto * GetConstantInitializer(const std::string & name) const;
     bool GetInitializedTensor(const std::string & name, const ONNX_NAMESPACE::TensorProto *& value) const;
 

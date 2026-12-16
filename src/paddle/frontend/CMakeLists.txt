@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-# Paddle frontend: imports a SpineGraph into a PIR Program (pd_op dialect) and
-# runs the generic optimization pipeline (shape inference, QDQ fusion, constant
-# folding, dead-code elimination). Consumed by
-# SpineTileCompilerOperator::Compile in a later milestone.
+# Keep ONNX admission independent of PIR lowering and the execution engines.
+spine_add_static_library(paddle_op_utils op_utils.cc)
+target_link_libraries(paddle_op_utils PUBLIC spine_framework)
 
 set(PADDLE_FRONTEND_TARGET paddle_frontend)
 
@@ -22,4 +21,5 @@ target_compile_options(${PADDLE_FRONTEND_TARGET} PRIVATE -fpermissive)
 
 target_link_libraries(
   ${PADDLE_FRONTEND_TARGET} PUBLIC paddle_cinn paddle_operator_dialect paddle_pir_core
-                                   phi_meta ${GLOG_LIB} spine_framework)
+                                   phi_meta ${GLOG_LIB} spine_framework
+                            PRIVATE paddle_op_utils)

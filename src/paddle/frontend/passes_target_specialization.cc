@@ -46,12 +46,11 @@ void ValidateOperationContracts(const ::pir::Block & block) {
     }
 }
 
-// Check SSA dominance across init regions before handing the graph to grouping.
-// An init result is visible only after its body: captures of that result would
-// create a cycle even though all Value handles themselves remain valid.
-void VerifyStage2Block(::pir::Block *                    block,
-                       std::unordered_set<::pir::Value>  available,
-                       const std::vector<::pir::Value> * outputs = nullptr) {
+// Check SSA dominance, graph output visibility and the type constraints of
+// module_init and copy. An init result is visible only after its body.
+void VerifyValueDominanceAndTypes(::pir::Block *                    block,
+                                  std::unordered_set<::pir::Value>  available,
+                                  const std::vector<::pir::Value> * outputs = nullptr) {
     for (auto arg : block->args()) {
         available.insert(arg);
     }
@@ -63,7 +62,7 @@ void VerifyStage2Block(::pir::Block *                    block,
         }
         for (uint32_t r = 0; r < op.num_regions(); ++r) {
             for (auto & nested : op.region(r)) {
-                VerifyStage2Block(&nested, available);
+                VerifyValueDominanceAndTypes(&nested, available);
             }
         }
         if (auto init = op.dyn_cast<::paddle::dialect::ModuleInitOp>()) {
@@ -95,6 +94,41 @@ void VerifyStage2Block(::pir::Block *                    block,
                               ::common::errors::InvalidArgument("Stage-2 graph output is not a live top-level value"));
         }
     }
+}
+
+void FinalizeConstantBindings(tile_compiler::SpineGraphImportResult & imported) {
+    tile_compiler::ConstantBindings bindings;
+    std::unordered_set<::pir::Value> forward(imported.outputs.begin(), imported.outputs.end());
+    for (auto & op : *imported.program->block()) {
+        if (auto init = op.dyn_cast<::paddle::dialect::ModuleInitOp>()) {
+            PADDLE_ENFORCE_EQ(bindings.init == nullptr, true,
+                              ::common::errors::InvalidArgument("Expected at most one module_init"));
+            bindings.init = &op;
+            const auto & yield = init.body()->back();
+            for (uint32_t i = 0; i < init.num_results(); ++i) {
+                const auto source = yield.operand_source(i);
+                PADDLE_ENFORCE_EQ(source && source.defining_op() && source.defining_op()->GetParent() == init.body(),
+                                  true, ::common::errors::InvalidArgument("Unmaterialized module_init result"));
+                bindings.exports.emplace_back(init.result(i), source);
+            }
+        } else {
+            for (auto input : op.operands_source()) {
+                if (input && imported.tensor_data.IsInitializer(input)) forward.insert(input);
+            }
+        }
+    }
+    // Uses include captures in module_init. Outputs, however, are not SSA
+    // users. Preserve registration order and permit metadata-only lowering.
+    for (auto value : imported.tensor_data.Initializers()) {
+        if (forward.count(value)) {
+            bindings.direct.push_back(value);
+        } else if (value.use_empty()) {
+            imported.tensor_data.ReleasePayload(value);
+            continue;
+        }
+        bindings.sources.push_back(value);
+    }
+    imported.constant_bindings = std::move(bindings);
 }
 
 }  // namespace
@@ -161,7 +195,10 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
                           ::common::errors::Fatal("spine stage-2 pass pipeline failed"));
     }
 
-    VerifyStage2Block(program->block(), {}, &outputs);
+    VerifyValueDominanceAndTypes(program->block(), {}, &outputs);
+    FinalizeConstantBindings(imported);
+    // Only fusion and specialization consume these exact proof statistics.
+    imported.tensor_data.ClearInt8Statistics();
 
     // Stage-2 dump: the algorithm ops (conv2d_im2col_mmt4d / conv2d_dw /
     // matmul_mmt4d_constant) and the hoisted module_init are materialized, but

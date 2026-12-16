@@ -28,6 +28,9 @@ struct OrtKernelContext;
 namespace onnxruntime {
 namespace spacemit {
 
+// Fingerprint the original imported graph before backend legalization.
+uint64_t GraphModelHash(const ::spacemit::framework::SpineGraph & graph);
+
 /// SpacemiT execution provider, implemented as a standard ONNX Runtime plugin EP.
 ///
 /// The previous implementation derived from onnxruntime::IExecutionProvider, an ORT-internal
@@ -114,17 +117,15 @@ class SpacemitEp : public OrtEp {
     /// Per-fused-node data owned by this EP, referenced by the OrtNodeComputeInfo this EP
     /// returns from Compile.
     struct ComputeInfoHandle {
-        OrtNodeComputeInfo vtable{};
-        SpacemitEp *       ep = nullptr;
-        std::string        fused_node_name;
+        OrtNodeComputeInfo                 vtable{};
+        SpacemitEp *                       ep = nullptr;
+        std::unique_ptr<NodeFunctionState> state;
     };
 
     const OrtApi &                ort_api_;
     const OrtEpApi &              ep_api_;
     SpaceMITExecutionProviderInfo info_;
     SpineOpManager                op_manager_;
-
-    std::unordered_map<std::string, std::unique_ptr<NodeFunctionState>> node_function_states_;
 
     /// Kept alive for as long as ORT holds the OrtNodeComputeInfo pointers returned by Compile.
     std::vector<std::unique_ptr<ComputeInfoHandle>> compute_info_handles_;

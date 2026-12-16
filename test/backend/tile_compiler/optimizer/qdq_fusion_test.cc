@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/frontend/frontend_optimize.h"
 #include <limits>
 
@@ -24,6 +25,96 @@ void ExpectEncoding(const OptimizedGraph & graph, pir::Operation * operation, si
     EXPECT_EQ(graph.PreparedData(operation->operand_source(slot + 1)), (std::vector<double>{ double(zero) }));
 }
 }  // namespace
+
+TEST(OptimizerWeightProof, UsesTheLogicalReductionBeforeReadingCodes) {
+    pir::TensorDataContext    constants;
+    auto *                    context = pir::IrContext::Instance();
+    pir::Program              program(context);
+    // K=65793 admits every signed byte. With one more row a sparse
+    // matrix still fits, but a column of -128 must be rejected.
+    constexpr int64_t         limit = INT32_MAX / 255 / 128;
+    const std::vector<int8_t> worst((limit + 1) * 2, -128);
+    const auto                weight = [&](int64_t k) {
+        auto type = pir::DenseTensorType::get(context, pir::Int8Type::get(context), common::make_ddim({ k, 2 }));
+        return constants.RegisterBuffer(
+            *program.block(), type,
+            pir::TensorDataContext::ByteView(reinterpret_cast<const uint8_t *>(worst.data()),
+                                                            static_cast<size_t>(k * 2)));
+    };
+    const auto bounded = weight(limit);
+    EXPECT_TRUE(pir::MatmulInt32AccumulationSafe(bounded, false, constants));
+    EXPECT_FALSE(constants.FindInt8Statistics(bounded, 1));
+    const auto dense = weight(limit + 1);
+    EXPECT_FALSE(pir::MatmulInt32AccumulationSafe(dense, false, constants));
+    const auto stats = constants.FindInt8Statistics(dense, 1);
+    ASSERT_TRUE(stats);
+    EXPECT_EQ((*stats)[0].l1, 128 * (limit + 1));
+    EXPECT_EQ(constants.ReduceInt8(dense, 1), stats);
+    constants.RemoveInitializer(dense);
+    EXPECT_FALSE(constants.FindInt8Statistics(dense, 1));
+
+    auto type = pir::DenseTensorType::get(context, pir::Int8Type::get(context), common::make_ddim({ 2, limit + 1 }));
+    std::vector<uint8_t> sparse(worst.size());
+    sparse.back()  = 128;
+    const auto rhs = constants.RegisterConstant(*program.block(), type, std::move(sparse));
+    EXPECT_TRUE(pir::MatmulInt32AccumulationSafe(rhs, true, constants));
+    // Replacing even an equal-size value must invalidate the old proof.
+    ASSERT_TRUE(constants.FindInt8Statistics(rhs, 0));
+    std::vector<uint8_t> replacement(worst.size());
+    std::fill(replacement.begin() + limit + 1, replacement.end(), 128);
+    constants.ReplaceConstant(rhs, std::move(replacement));
+    EXPECT_FALSE(constants.FindInt8Statistics(rhs, 0));
+    EXPECT_FALSE(pir::MatmulInt32AccumulationSafe(rhs, true, constants));
+}
+
+namespace {
+OptimizedGraph QuantizedConvForProof(int64_t reduction, int8_t code, float scale, float bias) {
+    SpineGraphTestBuilder builder("conv_weight_proof");
+    InitializerData       data;
+    // The Conv1D QDQ binder validates the requantization range before fusion.
+    const SpineDims       x{ 1, 4, reduction / 4 }, w{ 2, reduction / 4, 4 }, y{ 1, 1, 2 };
+    builder.AddInput("x", x, core::dtype::kInt8);
+    builder.AddInitializer("w", w, core::dtype::kInt8);
+    builder.AddInitializer("b", { 2 }, core::dtype::kFloat32);
+    data["w"] = Bytes(std::vector<int8_t>(2 * reduction, code));
+    data["b"] = Bytes<float>({ bias, bias });
+    AddEncoding(builder, data, "x", 1.f, -128);
+    AddEncoding(builder, data, "w", scale, 0);
+    AddEncoding(builder, data, "y", 1.f, 0);
+    builder.AddTensor("dx", x, core::dtype::kFloat32);
+    builder.AddTensor("dw", w, core::dtype::kFloat32);
+    builder.AddTensor("out", y, core::dtype::kFloat32);
+    builder.AddOutput("y", y, core::dtype::kInt8);
+    builder.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "dx" });
+    builder.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "dw" });
+    builder.AddNode("conv", "Conv", { "dx", "dw", "b" }, { "out" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    builder.AddNode("q", "QuantizeLinear", { "out", "y_scale", "y_zero" }, { "y" });
+    return OptimizedGraph(builder.Build(), data);
+}
+}  // namespace
+
+TEST(OptimizerWeightProof, InconclusiveConvRangeRetainsSafeSparseRequantization) {
+    for (const int8_t code : { 0, -128 }) {
+        auto graph = QuantizedConvForProof(2304, code, 64.f, 0.f);
+        // 64 * 256 * 128 * 2304 exceeds INT32_MAX. Only the sparse
+        // instance can remove the original output quantization.
+        EXPECT_EQ(graph.Forward("pd_op.quantize_linear").empty(), code == 0);
+    }
+}
+
+TEST(OptimizerWeightProof, HpFallsBackOnlyWhenActualFoldedBiasOverflows) {
+    const auto caps = DefaultTestCapabilities();
+    for (const int8_t code : { 0, 127 }) {
+        auto       graph = QuantizedConvForProof(1024, code, 1.f / 256.f, 10000.f);
+        const auto convs = graph.Forward("pd_op.conv1d_im2col_mmt4d");
+        ASSERT_EQ(convs.size(), 1u);
+        // Scale alone is eligible. The correction raises the dense bias
+        // to 75024, whereas zero weights leave the FP16 bias finite.
+        const bool hp = caps.HasIme2() && caps.VlenBits() == 1024 && code == 0;
+        EXPECT_EQ(graph.Prepared("pd_op.colsum_colscale_hp").size(), hp ? 1u : 0u);
+        EXPECT_EQ(graph.Prepared("pd_op.col_sum").size(), hp ? 0u : 1u);
+    }
+}
 
 TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNormalization) {
     for (const int precision :

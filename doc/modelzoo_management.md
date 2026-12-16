@@ -108,8 +108,8 @@ INT8 模型的反量化浮点输出可按预先声明的浮点容差或 INT8 cos
 整数 ±1 只适用于量化值。索引、标签和布尔输出按精确值比较。
 Cosine 逐输出展平计算。浮点数值验收检查输出和参考的有限性，零范数可按逐元素条件判定。
 两个 runner 的容差选项都对整次调用生效。输出需要不同判据时，导出张量并逐输出比较。
-CLI 能力与验收口径的对应见 [ONNX runner skill](../.agents/skills/onnx-test-runner/SKILL.md)
-和 [EPC checker skill](../.agents/skills/epc_model_checker/SKILL.md)。
+CLI 能力与验收口径的对应见 [ONNX 测试工具使用指南](../.agents/skills/onnx-test-runner/SKILL.md)
+和 [EPC 数值校验指南](../.agents/skills/epc_model_checker/SKILL.md)。
 
 ## Case 文件组织
 

@@ -7,49 +7,36 @@ OpenKernelFormat 是描述 `spine-kernel` 和 `spine-kernel-ext` 的文档规范
 “只有通用声明的形式”。本目录只保留接口、布局、调度和使用约束，不展开工程
 实现细节。
 
-## Public header boundary
+## 公共头文件的职责边界
 
-`src/spine_kernel_ext/inc/spe_kernel_ext.h` provides the kernel declarations,
-required ABI types and public allocation contracts. `spe_kernel_artifacts.h`
-in the same directory provides the artifact selection API.
-`src/spine_kernel_ext/inc/spe_kernel_ext_utils.h` defines quantization helpers
-and policies shared by extension kernels and the Default backend.
+`src/spine_kernel_ext/inc/spe_kernel_ext.h` 提供内核声明、必需的 ABI 类型和公共内存分配约定。
+同目录的 `spe_kernel_artifacts.h` 提供内核实现（artifact）选择 API。
+`src/spine_kernel_ext/inc/spe_kernel_ext_utils.h` 定义扩展内核与 Default 后端共用的量化辅助函数和策略。
 
-`src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h` defines portable
-helpers and instance lists shared by extension implementations.
-Architecture-specific helpers live alongside their callers, including
-`spe_normalization_rvv_utils.h` in `src/spine_kernel_ext/src/rvv/`.
-These private headers use the source tree's implementation include paths. The public kernel
-header depends only on the SPE data and operation types, not internal block
-implementations or the aggregate public SPE function declarations. Explicit
-instantiation and specialization definitions belong in implementation files.
-Kernel templates in the public header have primary declarations only: no concrete
-instance lists, `extern template`, `template <>` declarations, or macros
-enumerating supported template arguments. Artifact registration describes the
-implementations available for dispatch.
-The extension Softmax and LogSoftmax use the same two-dimensional byte
-strides and `(c,n)` order as Reduce. NC reduces the rows of `[n,c]` and CN
-reduces the columns of `[c,n]`. `SoftmaxWorkspaceElements(nc,c,n)` returns
-`c*(n+1)` floats for NC or `n+8` for CN. Empty geometry returns zero and
-an unrepresentable count throws. Rebuild callers and EPC bundles using
-the old extension ABI. Public `spekernel` symbols keep their original ABI.
+`src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h` 定义各扩展实现共用的可移植辅助函数和实例列表。
+架构专用的辅助函数与调用方位于同一目录，例如 `spe_normalization_rvv_utils.h` 就位于 `src/spine_kernel_ext/src/rvv/`。
+这些私有头文件使用源码树中的实现层头文件搜索路径。公共内核头文件仅依赖 SPE 数据类型和操作类型，无需依赖内部块实现或汇总的 SPE 公共函数声明。
+显式实例化和特化定义应放在实现文件中。
+公共头文件仅声明内核主模板，不包含具体实例列表、`extern template`、`template <>` 声明或枚举受支持模板实参的宏。
+可供派发的实现由 artifact 注册信息给出。
+
+扩展版 Softmax 和 LogSoftmax 与 Reduce 使用相同的二维字节步长和 `(c,n)` 参数顺序。
+NC 将 `[n,c]` 中的 n 行按列归约，CN 将 `[c,n]` 中的 n 列按行归约。
+`SoftmaxWorkspaceElements(nc,c,n)` 返回所需的 float 元素数，NC 为 `c*(n+1)`，CN 为 `n+8`。
+几何尺寸为空时返回零，计数超出可表示范围时抛出异常。使用旧扩展 ABI 的调用方和 EPC 包需要重新构建。公共 `spekernel` 符号保留原有 ABI。
 
 ## 运行库打包
 
-SPE kernel、extension、contrib operator 与 Spert 运行时统一打包为
-`libspacemit_core.so`，TileCompiler JIT 只链接该库。既有 kernel namespace 和
-artifact 选择规则不变。Contrib 使用独立的 `mlir::speir::speoperator` C++ 调用及
-元素步长 `DLTensor`，不进入 SPE kernel 注册表；详见
-[whole operator 契约](../../tile_compiler/operator_call.md)。
+SPE 内核、扩展内核、Contrib 算子与 SpeRT 运行时统一打包为 `libspacemit_core.so`，TileCompiler JIT 只链接该库。
+既有内核命名空间和 artifact 选择规则不变。
+Contrib 使用独立的 `mlir::speir::speoperator` C++ 调用和以元素计步长的 `DLTensor`，不进入 SPE 内核注册表。
+详见[整算子调用约定](../../tile_compiler/operator_call.md)。
 
-Linux RISC-V 的 GNU ELF 链接将原 SPE archive 的代码放入独立的
-`.text.spekernel`，保持 archive 内部顺序及 whole-archive 行为。模块按当前
-K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 KiB）
-与 ELF common page size 的较大者对齐，同时设置 section alignment，使加载段
-及 ASLR 基址遵守该边界。扩展代码增长不再改变 SPE 模块的虚拟 PC 低位周期；
-这不保证物理缓存颜色，也不固定整个 DSO 或 extension 函数的位置。
-该布局仅对已验证的 GNU RISC-V Linux 链接配置启用，不改变导出、ABI、运行时
-后端选项或 JIT 链接接口。新增核心时应复核此资源上界及整模型回归。
+Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.text.spekernel`，保持库内顺序及 whole-archive 行为。
+模块按当前 K1/K3 所支持核心中最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 KiB）与 ELF 通用页大小中的较大者对齐，同时设置节对齐，使加载段及 ASLR 基址遵守该边界。
+扩展代码增长不再改变 SPE 模块的虚拟 PC 低位周期。这不保证物理缓存着色，也不固定整个 DSO 或扩展函数的位置。
+该布局仅对已验证的 GNU RISC-V Linux 链接配置启用，不改变导出、ABI、运行时后端选项或 JIT 链接接口。
+新增核心时应复核此资源上界并进行整模型回归测试。
 
 ## 状态与证据
 
@@ -66,85 +53,82 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 
 ## 术语
 
-- **Scope：** `spekernel` 表示公共/第三方 ABI，`spekernel_ext` 表示扩展 ABI。
-- **Arch：** `scalar`、`rvv`、`ime1`、`ime2`。
-- **Dtype：** 使用 `float`、`_spe_fp16_`、`int8_t`、`uint8_t`、`int32_t`、
-  `int64_t` 等接口中的原始拼写。
-- **Stride 单位：** 公共 `spekernel` memref 通常使用字节；扩展图像内核的
-  几何 stride 通常使用元素个数，必须以条目说明为准。
-- **连续性：** `contiguous`、`strided` 或 `restricted`。签名中出现 stride
-  参数，并不代表实现支持任意非连续视图。
+- **作用域（Scope）** 中，`spekernel` 表示公共/第三方 ABI，`spekernel_ext` 表示扩展 ABI。
+- **架构（Arch）** 包括 `scalar`、`rvv`、`ime1`、`ime2`。
+- **数据类型（Dtype）** 使用 `float`、`_spe_fp16_`、`int8_t`、`uint8_t`、`int32_t`、`int64_t` 等接口中的原始拼写。
+- **步长单位** 以条目说明为准。公共 `spekernel` 的 memref 通常使用字节，扩展图像内核的几何步长通常使用元素个数。
+- **连续性** 分为 `contiguous`、`strided` 和 `restricted`。签名中出现步长参数，并不代表实现支持任意非连续视图。
 
 ## 分类
 
 | 分类 | 文档 | 覆盖家族 |
 |---|---|---|
-| 2D pointwise extensions | [pointwise_2d.md](pointwise_2d.md) | Eight byte-pitch unary/binary/cast/Q/DQ/requantize families; Q has an explicit division overload |
+| 二维逐元素扩展 | [pointwise_2d.md](pointwise_2d.md) | 按字节指定行距的二维内核，涵盖一元、二元、类型转换、量化、反量化和再量化。量化另有显式除法重载 |
 | 一元与逐元素 | [unary.md](unary.md) | `spe_unary`、`spe_binary`、`spe_cast` |
-| 神经网络与扩展 | [nn.md](nn.md) | `spe_mmt4d`、`spe_mmt4d_transb`、`spe_permute`、卷积、池化、`spe_mv`、tile copy |
+| 神经网络与扩展 | [nn.md](nn.md) | `spe_mmt4d`、`spe_mmt4d_transb`、`spe_permute`、卷积、池化、`spe_mv`、分块复制 |
 | 数据布局转换 | [transform.md](transform.md) | `spe_pack` |
 
-## Kernel 目录
+## 内核目录
 
-| Kernel | Scope | 状态 | 架构摘要 | 文档 |
+| 内核 | 作用域 | 状态 | 架构摘要 | 文档 |
 |---|---|---|---|---|
-| `spe_resize{1,2,3}d_linear_nc` / `spe_resize{1,2,3}d_nearest_nc` | `spekernel_ext` | explicit registered instances | scalar / RVV; INT8 linear scalar; Default 1D/2D/3D, TileCompiler 2D only | [Resize](resize.md) |
-| `spe_gather<element_bytes,Index>` | `spekernel_ext` | `stable` eight instances per architecture; hardware verification separate | scalar / RVV contiguous stripes with per-element fallback, signed element strides, INT32/INT64 indices, negative-index checks | [Gather](gather.md) |
-| `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable` explicit instances | scalar / RVV, opaque 1/2/4/8-byte elements and independent broadcasts | [Where](where.md) |
-| `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | `stable` explicit FP32/FP16 instances | scalar/RVV, 2D byte strides, shared Softmax workspace, scalar fallback for unaligned tensor geometry | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
-| `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16, scalar/RVV, 2D byte strides and shared workspace. Default and TileCompiler use `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
-| `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` and fused `_2d_quantize` | `spekernel_ext` | `stable` explicit instance sets; hardware verification is separate | scalar/RVV, independent byte row pitches and binary two-axis broadcast | [pointwise_2d](pointwise_2d.md) |
-| `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_unary) |
-| `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_binary) |
-| `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [unary](unary.md#spe_cast) |
-| `spe_cast_2d<int32_t/int64_t, bool>` | `spekernel_ext` | `stable` | scalar、RVV，按整数非零转换并写入单字节 BOOL | [pointwise_2d](pointwise_2d.md#template-instances-and-selection) |
+| `spe_resize{1,2,3}d_linear_nc` / `spe_resize{1,2,3}d_nearest_nc` | `spekernel_ext` | 显式注册的实例 | scalar/RVV，INT8 线性插值使用 scalar。Default 支持 1D/2D/3D，TileCompiler 仅支持 2D | [Resize](resize.md) |
+| `spe_gather<element_bytes,Index>` | `spekernel_ext` | `stable`，每种架构八个实例，硬件验证另计 | scalar/RVV 按连续条带处理，可回退到逐元素处理。支持有符号元素步长、INT32/INT64 索引和负索引检查 | [Gather](gather.md) |
+| `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable`，显式实例 | scalar/RVV，将 1/2/4/8 字节的元素视作不透明数据，各输入可独立广播 | [Where](where.md) |
+| `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | `stable`，显式 FP32/FP16 实例 | scalar/RVV，二维字节步长，与 Softmax 共用工作区，张量几何参数未对齐时回退到 scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
+| `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16，scalar/RVV，二维字节步长和共享工作区。Default 和 TileCompiler 使用 `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
+| `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` 和融合的 `_2d_quantize` | `spekernel_ext` | `stable`，显式实例集合，硬件验证另计 | scalar/RVV，各自独立的字节行距，二元运算支持双轴广播 | [二维逐元素内核](pointwise_2d.md) |
+| `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_unary) |
+| `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_binary) |
+| `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_cast) |
+| `spe_cast_2d<int32_t/int64_t, bool>` | `spekernel_ext` | `stable` | scalar、RVV，按整数是否非零转换并写入单字节 BOOL | [二维逐元素内核](pointwise_2d.md#template-instances-and-selection) |
 | `spe_mmt4d<L,R,O,block,blockwise,epilogue>` | `spekernel` | `stable` | scalar、IME2 | [nn](nn.md#spe_mmt4d) |
-| MMT4D v2 matrix, transb and quantize | `spekernel` | Same registered instances as the corresponding v1 family | scalar/IME2 matrix, scalar/RVV transb, scalar/IME1/IME2 quantize | [MMT4D v2](nn.md#mmt4d-v2) |
-| `spe_mmt4d_quantize<i8,i8,f16,m8n16k8,false,DEQUANT>` | `spekernel` | scalar reference + IME1 specialization | VLEN256; FP32 scale/bias/clip, final FP16 store | [nn](nn.md#ime1-int8-matrix-with-fp16-output) |
-| `spe_mmt4d_quantize<i8,i8,i8,block,false,epilogue>` | `spekernel` | HP parameter ABI documented; targeted validation | scalar/IME2; m16n32k16/140 and m32n32k16/224 | [nn](nn.md#dense-depthwise-and-matrix-vector-requantization) |
+| MMT4D v2 矩阵乘法、transb 和量化 | `spekernel` | 与相应 v1 内核注册的实例相同 | 矩阵乘法为 scalar/IME2，transb 为 scalar/RVV，量化为 scalar/IME1/IME2 | [MMT4D v2](nn.md#mmt4d-v2) |
+| `spe_mmt4d_quantize<i8,i8,f16,m8n16k8,false,DEQUANT>` | `spekernel` | scalar 参考实现和 IME1 特化 | VLEN256，使用 FP32 进行缩放、加偏置和截断，最终存为 FP16 | [nn](nn.md#ime1-int8-matrix-with-fp16-output) |
+| `spe_mmt4d_quantize<i8,i8,i8,block,false,epilogue>` | `spekernel` | 已记录 HP 参数 ABI，已做针对性验证 | scalar/IME2，m16n32k16/140 和 m32n32k16/224 | [nn](nn.md#dense-depthwise-and-matrix-vector-requantization) |
 | `spe_mmt4d_transb<...>` | `spekernel` | `stable` | scalar、RVV | [nn](nn.md#spe_mmt4d_transb) |
-| `spe_conv2d_direct_pack<T,MB,KB>` | `spekernel_ext` | `stable` | scalar FP16 16×8 and INT8 8×8/16×16, RVV VLENB32 INT8 8×8/16×16, IME2 VLENB128 FP16 16×8 and INT8 16×16 | [nn](nn.md#spe_conv2d_direct_pack) |
+| `spe_conv2d_direct_pack<T,MB,KB>` | `spekernel_ext` | `stable` | scalar 支持 FP16 16×8 和 INT8 8×8/16×16，RVV VLENB32 支持 INT8 8×8/16×16，IME2 VLENB128 支持 FP16 16×8 和 INT8 16×16 | [nn](nn.md#spe_conv2d_direct_pack) |
 | `spe_permute<bytes>` | `spekernel` | `stable` | `1/2/4` 字节 scalar/RVV/IME2；`8` 字节 scalar/RVV | [nn](nn.md#spe_permute) |
-| `spe_memcpy2d<element_bytes>` | `spekernel` | `stable` | scalar/RVV, contiguous columns, independent byte row pitches | [transform](transform.md#spe_memcpy2d) |
-| `spe_pack<in_bytes,out_bytes,mb,nb,perm_inner,perm_outer>` | `spekernel` | `stable` | scalar/RVV/IME2; public 2/4-byte 8x8 false/false RVV supports dynamic VL and both byte strides | [transform](transform.md#spe_pack) |
-| Pack v2, slide and fused im2col | `spekernel` | Same selection keys as the corresponding v1 family | scalar/RVV/IME2 according to the family | [Pack v2](transform.md#pack-v2) |
-| `spe_mmt4d_quantize<i8,i8,i32,m16n32k16,false,NONE>` | `spekernel` | `stable` existing scalar/IME2 exports | Exact integer dot plus per-tap column correction; no requantization | [ConvTranspose](convtranspose.md#public-matrix-integration) |
-| `spe_conv2d_transpose_finalize_quantize` | `spekernel_ext` | `stable` I32/F32/I8 ABI; K3 validation separate | scalar/RVV separate F32 multiply/add, RNE before integer zero point and saturation | [ConvTranspose](convtranspose.md#spe_conv2d_transpose_finalize_quantize) |
-| `spe_col2im_2d_nc` / `spe_col2im_2d_nc_common` | `spekernel_ext` | `stable` explicit input/output types; K3 validation separate | scalar/RVV six fixed geometries and dynamic geometry; F16/F16, F16/F32, F32/F32, I32/I32 partial accumulation | [ConvTranspose](convtranspose.md#spe_col2im_2d_nc--spe_col2im_2d_nc_common) |
-| `spe_conv2d_transpose_mmt4d_pack_weight` / `spe_conv2d_transpose_finalize` | `spekernel_ext` | `stable` explicit FP16/FP32; pack also INT8 NB32/KB16/false | scalar/RVV IOHW per-tap packing and FP32 bias/clip/store | [ConvTranspose](convtranspose.md) |
+| `spe_memcpy2d<element_bytes>` | `spekernel` | `stable` | scalar/RVV，列方向连续，输入输出的字节行距相互独立 | [布局转换](transform.md#spe_memcpy2d) |
+| `spe_pack<in_bytes,out_bytes,mb,nb,perm_inner,perm_outer>` | `spekernel` | `stable` | scalar/RVV/IME2。公共 2/4 字节 8x8 false/false RVV 实现支持动态 VL 和两个维度的字节步长 | [布局转换](transform.md#spe_pack) |
+| Pack v2、滑动打包和融合 im2col | `spekernel` | 与相应 v1 内核的选择键相同 | 根据内核类别选择 scalar/RVV/IME2 | [Pack v2](transform.md#pack-v2) |
+| `spe_mmt4d_quantize<i8,i8,i32,m16n32k16,false,NONE>` | `spekernel` | `stable`，已有 scalar/IME2 导出 | 精确整数点积加上按卷积核采样点计算的列修正，不做再量化 | [ConvTranspose](convtranspose.md#public-matrix-integration) |
+| `spe_conv2d_transpose_finalize_quantize` | `spekernel_ext` | `stable`，I32/F32/I8 ABI，K3 验证另计 | scalar/RVV 分开执行 F32 乘法和加法，先按 RNE 舍入，再加整数零点并饱和 | [ConvTranspose](convtranspose.md#spe_conv2d_transpose_finalize_quantize) |
+| `spe_col2im_2d_nc` / `spe_col2im_2d_nc_common` | `spekernel_ext` | `stable`，显式指定输入输出类型，K3 验证另计 | scalar/RVV 支持六种固定几何配置和动态几何配置。部分和累加支持 F16/F16、F16/F32、F32/F32 和 I32/I32 | [ConvTranspose](convtranspose.md#spe_col2im_2d_nc--spe_col2im_2d_nc_common) |
+| `spe_conv2d_transpose_mmt4d_pack_weight` / `spe_conv2d_transpose_finalize` | `spekernel_ext` | `stable`，显式 FP16/FP32 实例，打包还支持 INT8 NB32/KB16/false | scalar/RVV 按采样点打包 IOHW 权重，使用 FP32 加偏置、截断和写回 | [ConvTranspose](convtranspose.md) |
 | `spe_im2col_2d_nc<T,kh,kw,sh,sw>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable` | RVV 几何特化、scalar 参考 | [nn](nn.md#spe_im2col_2d_nc) |
-| `spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` | `spekernel` | explicit scalar/RVV instances for 3x4 and 6x6 | runtime-VL RVV byte packing of padded NHWC windows; scalar handles K/M tails | [nn](nn.md#public-narrow-fused-im2col-pack) |
-| `spe_im2col_2d_nc_common<T>` | `spekernel_ext` | `stable` | 通用几何形式；rvv 按 arch 命中，K=S 快 1.5~1.95x、其余几何慢约 10% | [nn](nn.md#spe_im2col_2d_nc_common) |
-| `spe_conv2d_dw_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的 scalar 参考 + RVV 特化为 `stable`（K1/K3 实测） | NB16/32/64/128 for fp32/fp16/i8, limited by LMUL=2 on RVV; six geometries including 7x7/s1 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
-| `spe_conv2d_dw_nc_common<T,NB,epilogue>` | `spekernel_ext` | scalar 参考 + RVV 通用几何实现为 `stable`（K3 实测） | NB16/32/64/128 for fp32/fp16/i8, limited by LMUL=2 on RVV; runtime kh/kw/sh/sw/dh/dw supporting arbitrary dilation and asymmetric geometry | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
-| `spe_poolnd_max_nc` / `spe_poolnd_avg_nc` / `spe_poolnd_avg_quantize_nc` | `spekernel_ext` | `experimental`; device verification separate | scalar/RVV valid-tap channel reduction; F32/F16 max/avg, I8 max/quantized avg, explicit divisor, safe I64 sum | [nn](nn.md#spe_poolnd_max_nc--spe_poolnd_avg_nc--spe_poolnd_avg_quantize_nc) |
-| `spe_pool2d_avg_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | `stable` listed scalar/RVV instances, hardware verification of ordered ReLU separate | Include/exclude-pad divisors. NONE preserves signed values, MINMAXCLIP is legacy ReLU only | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
-| `spe_pool2d_max_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的浮点 scalar 参考 + RVV 特化为 `stable`（K3 实测）；i8 见参考页 | RVV interior/edge、scalar 参考；浮点 NB32，i8 NB32/NB128 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
-| `spe_conv2d_dw_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（v1 legacy，编译器不再发射） | RVV 几何特化、scalar 参考 | [nn](nn.md#spe_conv2d_dw_nc) |
-| `spe_pool2d_avg_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（v1 legacy，编译器不再发射） | RVV 特化、scalar 参考 | [nn](nn.md#spe_pool2d_avg_nc) |
-| `spe_pool2d_max_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（v1 legacy，编译器不再发射） | RVV 特化、scalar 参考 | [nn](nn.md#spe_pool2d_max_nc) |
-| `spe_reduce<Tin,Tout,op>` | `spekernel` | listed source-verified instances; hardware evidence separate | scalar/RVV contiguous vectors only; F32/F16 reductions and F32/F16/I8 to I64 Arg; F16 Mean/Arg caveats | [nn](nn.md#spe_reduce) |
+| `spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` | `spekernel` | 3x4 和 6x6 均有显式 scalar/RVV 实例 | RVV 以运行时 VL 按字节打包带填充的 NHWC 窗口，scalar 处理 K/M 尾块 | [nn](nn.md#public-narrow-fused-im2col-pack) |
+| `spe_im2col_2d_nc_common<T>` | `spekernel_ext` | `stable` | 通用几何形式。按架构选中 RVV 时，K=S 的速度为原来的 1.5~1.95x，其余几何配置慢约 10% | [nn](nn.md#spe_im2col_2d_nc_common) |
+| `spe_conv2d_dw_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的 scalar 参考实现和 RVV 特化为 `stable`（K1/K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。共六种几何配置，包括 7x7/s1 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
+| `spe_conv2d_dw_nc_common<T,NB,epilogue>` | `spekernel_ext` | scalar 参考实现和 RVV 通用几何实现为 `stable`（K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。运行时指定 kh/kw/sh/sw/dh/dw，支持任意膨胀率和非对称几何配置 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
+| `spe_poolnd_max_nc` / `spe_poolnd_avg_nc` / `spe_poolnd_avg_quantize_nc` | `spekernel_ext` | `experimental`，设备验证另计 | scalar/RVV 对有效采样点逐通道归约。F32/F16 支持最大和平均池化，I8 支持最大和量化平均池化。显式指定除数，使用 I64 安全求和 | [nn](nn.md#spe_poolnd_max_nc--spe_poolnd_avg_nc--spe_poolnd_avg_quantize_nc) |
+| `spe_pool2d_avg_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 列出的 scalar/RVV 实例为 `stable`，有序 ReLU 的硬件验证另计 | 除数可计入或排除填充。NONE 保留有符号值，MINMAXCLIP 仅用于旧版 ReLU | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
+| `spe_pool2d_max_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的浮点 scalar 参考实现和 RVV 特化为 `stable`（K3 实测），i8 见参考页 | RVV 内部和边界路径、scalar 参考实现。浮点支持 NB32，i8 支持 NB32/NB128 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
+| `spe_conv2d_dw_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（旧版 v1，编译器不再生成） | RVV 几何特化、scalar 参考实现 | [nn](nn.md#spe_conv2d_dw_nc) |
+| `spe_pool2d_avg_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（旧版 v1，编译器不再生成） | RVV 特化、scalar 参考实现 | [nn](nn.md#spe_pool2d_avg_nc) |
+| `spe_pool2d_max_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（旧版 v1，编译器不再生成） | RVV 特化、scalar 参考实现 | [nn](nn.md#spe_pool2d_max_nc) |
+| `spe_reduce<Tin,Tout,op>` | `spekernel` | 已从源码核对所列实例，硬件证据另计 | scalar/RVV 仅支持连续向量。支持 F32/F16 归约和 F32/F16/I8 输入、I64 输出的 Arg 运算。F16 Mean/Arg 有使用限制 | [nn](nn.md#spe_reduce) |
 | `spe_reduce_{nc,cn}<T,T,op>` | `spekernel_ext` | `stable` scalar/RVV | `op` 为 `Reduce{Sum,Mean,Min,Max}`，11 种数值类型。参数为 `c,n`，N 为归约轴，C 为输出轴，8 个实参 | [nn](nn.md#extension-reductions) |
-| `spe_reduce_quantize_{nc,cn}<I,O,op>` | `spekernel_ext` | `stable` scalar/RVV | `op` 为 `Reduce{Mean,Sum}`；I8→I8，`ReduceMean` 还支持 F16/F32 输出。显式 scale/zp，共 12 个实参 | [nn](nn.md#extension-reductions) |
-| `spe_pool2d_avg_quantize_nc` | `spekernel_ext` | `stable` scalar/RVV | i8 NB32/NB128, NONE or real-domain ReLU, valid-count padding correction | [nn](nn.md#quantized-average-pooling-and-reduction) |
-| `spe_layernorm_nc<T>` | `spekernel_ext` | `stable` scalar/RVV | f32/fp16 strided NC, byte strides, upstream moment variance; trailing reserved workspace | [nn](nn.md#spe_layernorm_nc) |
-| `spe_layernorm_quantize_nc<int8_t>` | `spekernel_ext` | registered; execution unverified | scalar/RVV, external FP32 affine, S8/FP16/S8 path and 3*C-half workspace, independent INT8 encodings | [nn](nn.md#spe_layernorm_quantize_nc) |
-| `spe_batch_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | independent positive byte S/C pitches, compact FP32 per-channel alpha/beta, no workspace | [normalization](normalization.md#compact-affine-spatial-entries) |
-| `spe_instance_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | independent positive byte S/C pitches, compact channel affine, centered variance, checked 2*C-float scratch | [normalization](normalization.md#compact-affine-spatial-entries) |
-| `spe_group_norm_spatial<T,input_precision,group_affine>` | `spekernel_ext` | experimental scalar/RVV | complete groups, compact C/G affine, version-specific rounding, checked 2*C-float scratch | [normalization](normalization.md#compact-affine-spatial-entries) |
-| `spe_mv<T,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | Explicit row-major / packed layout contracts | RVV F32 `[nc,kc,8,16]`, F16 `[nc,kc,8,32]`; IME2 F16 `[nc,kc,32,8]` (VLEN=1024); scalar references | [nn](nn.md#spe_mv) |
-| `spe_tile_cpy_nc<T,rank>` | `spekernel_ext` | rank 2 float/fp16 为 `stable` | RVV、scalar | [nn](nn.md#spe_tile_cpy_nc) |
-| `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | `stable` registered combinations | i8 ADD/MUL scalar and RVV, contiguous vectors or one scalar | [unary](unary.md#spe_binary_quantize) |
-| Public Q/DQ boundaries | `spekernel` | `stable` registered combinations | f32/fp16 Q with f32 scale; i8/i32 DQ to f32; scalar and RVV | [unary](unary.md#public-qdq-boundaries) |
-| QDQ unary | `spekernel` | scalar/RVV | Sigmoid/Swish/HardSwish; public quantization contract | [unary](unary.md#qdq-elementwise-unary) |
-| `spe_col_scale<I,O>` | `spekernel_ext` | `stable` scalar/RVV | f32 input × weight / output scale; scalar or per-channel weights | [nn](nn.md#spe_col_scale) |
-| `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` | `spekernel_ext` | `stable` declaration/implementation/registration; runtime validation separate | scalar/RVV grouped HP bias/scale preparation | [nn](nn.md#spe_colsum_colscale_hp) |
-| `spe_colsum<int8_t,int32_t>` | `spekernel_ext` | `stable` scalar/RVV | Five-dimensional packed weight correction with independent NC strides | [nn](nn.md#packed-weight-column-correction) |
-| Quantized MV | `spekernel_ext` | `stable` scalar | f32 requantization epilogue | [nn](nn.md#qdq-extension-kernels) |
-| Quantized MMT4D / direct convolution | `spekernel` | `stable` declared/registered combinations | INT8 inplace Add on IME1 m8n16k8 (FP32/HP) and IME2 m16n32k16 (FP32) or m32n32k16 (HP), with scalar fallbacks. Direct convolution supports 3x3 s1/s2. | [nn](nn.md#qdq-extension-kernels) |
-| `spe_conv2d_expand_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | `experimental` scalar i8 NB16/KB8 and NB32/KB16 | OIHW zero extension of input channels and kernel width, then `[nc,kc,nb,kb]` packing | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
-| `spe_conv2d_direct_pack_weight<T,nb,kb>` | `spekernel_ext` | explicit scalar instances; target verification separate | FP16 NB32/KB8; INT8 K1 NB16/KB8 and K3 NB32/KB16, grouped tap-preserving packing | [nn](nn.md#spe_conv2d_direct_pack_weight) |
-| `spe_conv2d_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | explicit scalar instances; target execution verification separate | grouped OIHW to im2col RHS order; K1 NB16/KB8 and K3 NB32 tuples | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |
+| `spe_reduce_quantize_{nc,cn}<I,O,op>` | `spekernel_ext` | `stable` scalar/RVV | `op` 为 `Reduce{Mean,Sum}`，I8→I8，`ReduceMean` 还支持 F16/F32 输出。显式传入缩放系数和零点，共 12 个实参 | [nn](nn.md#extension-reductions) |
+| `spe_pool2d_avg_quantize_nc` | `spekernel_ext` | `stable` scalar/RVV | i8 NB32/NB128，NONE 或实数域 ReLU，按有效计数修正填充影响 | [nn](nn.md#quantized-average-pooling-and-reduction) |
+| `spe_layernorm_nc<T>` | `spekernel_ext` | `stable` scalar/RVV | f32/fp16 跨步 NC 布局，以字节计步长，沿用上游基于矩的方差计算方式，末尾保留工作区参数 | [nn](nn.md#spe_layernorm_nc) |
+| `spe_layernorm_quantize_nc<int8_t>` | `spekernel_ext` | 已注册，执行尚未验证 | scalar/RVV，外部 FP32 仿射参数，S8/FP16/S8 路径，工作区容纳 3*C 个半精度值，INT8 编码相互独立 | [nn](nn.md#spe_layernorm_quantize_nc) |
+| `spe_batch_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，逐通道紧凑存储 FP32 alpha/beta，无需工作区 | [归一化](normalization.md#compact-affine-spatial-entries) |
+| `spe_instance_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，按通道紧凑存储仿射参数，中心化计算方差，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
+| `spe_group_norm_spatial<T,input_precision,group_affine>` | `spekernel_ext` | experimental scalar/RVV | 完整分组，按通道或组（C/G）紧凑存储仿射参数，舍入规则依版本而定，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
+| `spe_mv<T,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | 明确约定行优先布局和打包布局 | RVV 支持 F32 `[nc,kc,8,16]`、F16 `[nc,kc,8,32]`，IME2 支持 F16 `[nc,kc,32,8]`（VLEN=1024），另有 scalar 参考实现 | [nn](nn.md#spe_mv) |
+| `spe_tile_cpy_nc<T,rank>` | `spekernel_ext` | 二维 float/fp16 为 `stable` | RVV、scalar | [nn](nn.md#spe_tile_cpy_nc) |
+| `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | 已注册组合为 `stable` | i8 ADD/MUL 的 scalar 和 RVV 实现支持连续向量，或其中一个输入为标量 | [一元与逐元素内核](unary.md#spe_binary_quantize) |
+| 公共 Q/DQ 边界 | `spekernel` | 已注册组合为 `stable` | f32/fp16 量化使用 f32 缩放系数，i8/i32 反量化为 f32。支持 scalar 和 RVV | [一元与逐元素内核](unary.md#public-qdq-boundaries) |
+| QDQ 一元运算 | `spekernel` | scalar/RVV | Sigmoid/Swish/HardSwish，遵循公共量化约定 | [一元与逐元素内核](unary.md#qdq-elementwise-unary) |
+| `spe_col_scale<I,O>` | `spekernel_ext` | `stable` scalar/RVV | 以 f32 计算输入缩放系数 × 权重缩放系数 / 输出缩放系数，权重缩放系数可为标量或逐通道值 | [nn](nn.md#spe_col_scale) |
+| `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` | `spekernel_ext` | `stable`，声明、实现和注册一致，运行时验证另计 | scalar/RVV 分组准备 HP 偏置和缩放系数 | [nn](nn.md#spe_colsum_colscale_hp) |
+| `spe_colsum<int8_t,int32_t>` | `spekernel_ext` | `stable` scalar/RVV | 五维打包权重修正，NC 步长独立 | [nn](nn.md#packed-weight-column-correction) |
+| 量化 MV | `spekernel_ext` | `stable` scalar | f32 再量化后处理 | [nn](nn.md#qdq-extension-kernels) |
+| 量化 MMT4D / 直接卷积 | `spekernel` | 已声明且已注册的组合为 `stable` | IME1 m8n16k8（FP32/HP）及 IME2 m16n32k16（FP32）或 m32n32k16（HP）支持 INT8 原地 Add，可回退到 scalar。直接卷积支持 3x3 s1/s2 | [nn](nn.md#qdq-extension-kernels) |
+| `spe_conv2d_expand_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | `experimental`，scalar i8 NB16/KB8 和 NB32/KB16 | 沿输入通道和卷积核宽度对 OIHW 补零，再按 `[nc,kc,nb,kb]` 打包 | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
+| `spe_conv2d_direct_pack_weight<T,nb,kb>` | `spekernel_ext` | 显式 scalar 实例，目标机验证另计 | FP16 NB32/KB8，INT8 在 K1 上使用 NB16/KB8、在 K3 上使用 NB32/KB16。按组打包并保留各采样点 | [nn](nn.md#spe_conv2d_direct_pack_weight) |
+| `spe_conv2d_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | 显式 scalar 实例，目标机执行验证另计 | 将分组 OIHW 转换为 im2col 右操作数顺序，使用 K1 NB16/KB8 和 K3 NB32 参数组合 | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |
 
 ## 证据规则
 
@@ -152,23 +136,17 @@ K1/K3 支持核心最大的指令缓存 `size / ways` 周期（64 KiB / 4 = 16 K
 文档不展开这些信息的内部位置；如果当前构建与本文描述不一致，以当前注册
 结果和实际 ABI 为准。
 
-性能只允许记录有 benchmark 依据的数字，或者来自实现结构的定性结论，不能
-凭经验补写吞吐量。调度说明必须同时考虑 dtype、模板参数、epilogue 和目标
-架构，不能只根据函数名选择实现。
+性能只允许记录有基准测试依据的数字，或者来自实现结构的定性结论，不能凭经验补写吞吐量。调度说明必须同时考虑数据类型、模板参数、后处理和目标架构，不能只根据函数名选择实现。
 
 ## 阅读顺序
 
-1. 先在本索引中确认 kernel 家族、Scope、状态和架构范围。
+1. 先在本索引中确认内核家族、作用域、状态和架构范围。
 2. 再阅读对应分类文档的完整条目，不要只复制调用片段。
-3. 将 dtype、模板参数、epilogue 和架构作为一个整体匹配。
+3. 将数据类型、模板参数、后处理和架构作为一个整体匹配。
 4. 看到 `unverified` 时，必须把“需要重新核对”写进使用建议。
 
 
-### Default extended normalization
+### Default 扩展归一化
 
-- [Normalization rows](normalization.md): public `spe_rms_norm_nc`,
-  `spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,
-  `spe_instance_norm_nc` and `spe_group_norm_nc` scalar/RVV entries share typed
-  row engines with `spe_layernorm_nc`. Compile-time policies retain floating
-  dtype boundaries and versioned Group arithmetic; Default dispatch owns Q/DQ
-  and row staging.
+- [逐行归一化](normalization.md)中的公共 `spe_rms_norm_nc`、`spe_simplified_layer_norm_nc`、`spe_skip_simplified_layer_norm_nc`、`spe_instance_norm_nc` 和 `spe_group_norm_nc` 的 scalar/RVV 入口与 `spe_layernorm_nc` 共用按类型实现的行处理逻辑。
+  编译期策略保留浮点类型转换边界和各版本的分组归一化运算规则。Default 派发逻辑负责 Q/DQ 和逐行暂存。

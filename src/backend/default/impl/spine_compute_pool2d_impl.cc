@@ -5,11 +5,11 @@
 #include "backend/default/impl/spine_compute_pool_schedule.h"
 #include "backend/default/impl/spine_pool_encoding.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "paddle/common/pool_geometry.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_utils.h"
-#include "spert.hpp"
 
 namespace spacemit::operator_impl {
 namespace ext       = mlir::speir::spekernel_ext;
@@ -265,7 +265,7 @@ template <typename T, bool average> class SpinePool2DDispatch final : public Com
                                context->shared_buffer().size >= size_t(worker_bytes_) ?
                            static_cast<uint8_t *>(context->shared_buffer().data) :
                            nullptr;
-        if (local && reinterpret_cast<uintptr_t>(local) % core::kSpineMemoryAlignment) {
+        if (local && reinterpret_cast<uintptr_t>(local) % SPINE_CACHE_LINE) {
             local = nullptr;
         }
         if (!local) {

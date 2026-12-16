@@ -3,9 +3,9 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
 
 namespace spacemit::operator_impl {
 namespace ext       = mlir::speir::spekernel_ext;

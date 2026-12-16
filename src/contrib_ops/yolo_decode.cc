@@ -20,8 +20,8 @@
 #include "riscv_vector.h"
 #endif
 
+#include "core/core.h"
 #include "spe_kernel_cxx_helper.h"
-#include "spert.hpp"
 
 namespace mlir::speir::speoperator {
 

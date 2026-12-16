@@ -22,9 +22,16 @@ struct OrtGraphBindings {
     std::vector<std::string> outputs;
 };
 
+// Capability graphs may borrow initializer readers until GetCapability returns.
+// BorrowForCompile applies only to backends that consume the source during the Compile callback.
+enum class OrtImportMode { Owned, Capability, BorrowForCompile };
+
 class OrtGraphImporter {
   public:
-    static OrtStatus * Import(const OrtApi & api, const OrtGraph & source, OrtGraphImportResult & result);
+    static OrtStatus * Import(const OrtApi &         api,
+                              const OrtGraph &       source,
+                              OrtGraphImportResult & result,
+                              OrtImportMode          mode = OrtImportMode::Owned);
     static OrtStatus * ReadBindings(const OrtApi &                            api,
                                     const OrtNode &                           fused_node,
                                     const ::spacemit::framework::SpineGraph & graph,

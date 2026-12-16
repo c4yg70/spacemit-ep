@@ -12,6 +12,7 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
+#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -73,7 +74,27 @@ class WeightCopyPass : public ::pir::Pass {
         }
 
         ::pir::Builder builder(::pir::IrContext::Instance(), block);
+        // CSE already ran before this pass. Materialize each immutable source
+        // once at its first use. PrepackHoist still isolates writable outputs.
+        std::unordered_map<::pir::Value, ::pir::Value> copies;
+        const auto materialize = [&](::pir::Value source) {
+            auto & copy = copies[source];
+            if (!copy) copy = builder.Build<CopyOp>(source).result(0);
+            return copy;
+        };
+        const auto writable = ::pir::InplaceStorageRoots(*block);
         for (auto * consumer : consumers) {
+            // Import and port materialization can already have emitted Copy.
+            // Keep the first dominating copy, unless it must remain writable.
+            if (consumer->isa<CopyOp>() && initializer_set.count(consumer->operand_source(0)) &&
+                !writable.count(consumer->result(0))) {
+                const auto [it, inserted] = copies.emplace(consumer->operand_source(0), consumer->result(0));
+                if (!inserted) {
+                    ::pir::ReplaceValueAndOutputs(consumer->result(0), it->second, ::pir::GraphOutputs(*this));
+                    consumer->Erase();
+                }
+                continue;
+            }
             if (HasPrepackSemantics(consumer) || constant_preparation.count(consumer) != 0) {
                 continue;
             }
@@ -83,25 +104,19 @@ class WeightCopyPass : public ::pir::Pass {
                     continue;
                 }
                 builder.set_insertion_point(consumer);
-                auto copy = builder.Build<CopyOp>(operand);
-                consumer->operand(i).set_source(copy.result(0));
+                consumer->operand(i).set_source(materialize(operand));
             }
         }
         // Graph outputs have no SSA consumer. They still need owned storage
         // before hoisting, because Forward cannot retain an initializer pointer.
         if (::pir::GraphOutputs(*this) != nullptr) {
             auto & outputs = *::pir::GraphOutputs(*this);
-            std::unordered_map<::pir::Value, ::pir::Value> owned_outputs;
             builder.SetInsertionPointToBlockEnd(block);
             for (auto & output : outputs) {
                 if (initializer_set.count(output) == 0) {
                     continue;
                 }
-                auto found = owned_outputs.find(output);
-                if (found == owned_outputs.end()) {
-                    found = owned_outputs.emplace(output, builder.Build<CopyOp>(output).result(0)).first;
-                }
-                output = found->second;
+                output = materialize(output);
             }
         }
     }

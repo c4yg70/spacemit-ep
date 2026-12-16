@@ -3,6 +3,7 @@
 #pragma once
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "paddle/common/pointwise_quantization.h"
 
 namespace spacemit::operator_impl::detail {
@@ -96,7 +97,7 @@ class PointwiseQdqScratch {
             return;
         }
         SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "pointwise TCM size overflow");
-        const int64_t alignment = core::kSpineMemoryAlignment;
+        const int64_t alignment = SPINE_CACHE_LINE;
         const int64_t budget    = std::max<int64_t>(alignment, (int64_t(tcm_bytes_) / buffers / alignment) * alignment);
         capacity_               = std::min(CeilDivide(count, options.workers), budget / element_bytes);
         buffer_bytes_           = Align(Multiply(capacity_, element_bytes));
@@ -114,7 +115,7 @@ class PointwiseQdqScratch {
         if (context && tcm_bytes_ >= size_t(worker_bytes_)) {
             const auto shared = context->shared_buffer();
             if (shared.data && shared.size >= size_t(worker_bytes_) &&
-                reinterpret_cast<uintptr_t>(shared.data) % core::kSpineMemoryAlignment == 0) {
+                reinterpret_cast<uintptr_t>(shared.data) % SPINE_CACHE_LINE == 0) {
                 return shared.data;
             }
         }

@@ -132,14 +132,25 @@ bundle 格式，运行时不加载）。
 | `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 
 [编译产物导出](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
-[SpeRT 环境配置](../thirdparty/spine-runtime/docs/development.md)
+[SpeRT 环境配置](../thirdparty/spine-runtime/docs/dev/development.md)
 
 ## ORT SessionOptions
 
 C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 对缺省设置填入
 `session.qdqisint8allowed=1`、`session.intra_op.allow_spinning=0` 和
-`session.inter_op.allow_spinning=0`。已有的 SessionOptions 配置优先。
-Python 和通用工具通过 ORT 接口显式传入所需的 SessionOptions。
+`session.inter_op.allow_spinning=0`。上述三项保留用户的显式设置。
+
+ORT 在分区前可能用 `WeightBiasQuantization` 为 Conv、ConvTranspose 或 Gemm 的浮点常量插入量化。
+例如已有 INT8 权重时，浮点 bias 会先除以输入尺度与权重尺度的乘积，再舍入并转换为 INT32。
+这个过程会改变部分数值，越界时还可能丢失有效的偏置。SpacemiT 在编译时自行准备偏置。
+C++ 帮助函数、选择 SpacemiT 的 `onnx_test_runner` 和视觉会话在未设置
+`optimization.disable_specified_optimizers` 时，默认填入 `WeightBiasQuantization`。
+调用方已设置该键时，整个值原样保留，包括显式空值。需要同时禁用其他优化器时，
+请将所有名称放入同一列表，例如 `ConstantSharing;WeightBiasQuantization`。
+EPC 编译驱动直接禁用该变换。模型自带的 INT32 bias 和显式 DequantizeLinear 仍按原图处理。
+
+直接使用 ORT 注册插件时，请在创建 Session 前设置该项。它作用于整个会话，包含可能回退到 CPU 的节点。
+`session.qdqisint8allowed` 单独控制 INT8 QDQ，不能代替这项配置。
 [SDK 帮助函数](../include/onnxruntime_ep_spacemit_env.h.in)
 
 ### C++
@@ -174,6 +185,7 @@ if not devices:
 
 options = ort.SessionOptions()
 options.add_session_config_entry("session.qdqisint8allowed", "1")
+options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
 options.add_session_config_entry("session.intra_op.allow_spinning", "0")
 options.add_session_config_entry("session.inter_op.allow_spinning", "0")
 options.add_provider_for_devices(devices[:1], {

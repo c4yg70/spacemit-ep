@@ -7,7 +7,9 @@ Register ``get_library_path()`` explicitly with
 ``onnxruntime.register_execution_provider_library``. Select a device whose
 ``ep_name`` equals ``get_ep_name()`` from ``onnxruntime.get_ep_devices()``, then
 attach it with ``SessionOptions.add_provider_for_devices`` before creating a
-session. Importing this package does not modify ONNX Runtime.
+session. To preserve floating QDQ weights and bias, include
+``WeightBiasQuantization`` in the session's ``optimization.disable_specified_optimizers``
+entry before creating the session. Importing this package does not modify ONNX Runtime.
 """
 
 from pathlib import Path

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "core/core.h"
 #include "spacemit_epc_core.h"
 #include "spe_kernel_func_types.h"
-#include "spert.hpp"
 
 namespace mlir::speir::speoperator {
 namespace yolo_decode_detail {

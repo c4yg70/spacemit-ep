@@ -18,7 +18,7 @@
 #include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
 #if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {

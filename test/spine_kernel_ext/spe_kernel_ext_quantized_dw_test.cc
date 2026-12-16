@@ -9,7 +9,7 @@
 #include <limits>
 #include <vector>
 #if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 namespace {
 namespace ext  = mlir::speir::spekernel_ext;

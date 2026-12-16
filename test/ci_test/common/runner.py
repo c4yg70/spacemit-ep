@@ -103,7 +103,9 @@ def build_command(case, package_root, model_path, data_path=None):
                  "-t", str(config["rtol"]), "-a", str(config["atol"])]
         if "cosine" in config:
             argv += ["--cosine", str(config["cosine"])]
-    argv += ["-C", "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0"]
+    # Keep ORT's pre-partition QDQ rewrite identical in the accuracy and performance tools.
+    argv += ["-C", "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 "
+                   "optimization.disable_specified_optimizers|WeightBiasQuantization"]
     argv += ["-c", str(config.get("concurrency", 1)), str(model_path)]
     return argv
 

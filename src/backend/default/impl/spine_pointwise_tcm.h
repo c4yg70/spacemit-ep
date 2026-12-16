@@ -6,7 +6,7 @@
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_physical_row_schedule.h"
 #include "backend/default/impl/spine_pointwise_view.h"
-#include "spert.hpp"
+#include "core/core.h"
 
 namespace spacemit::operator_impl::detail {
 class PointwiseTcmStaging {

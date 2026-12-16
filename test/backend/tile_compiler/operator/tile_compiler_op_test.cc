@@ -103,7 +103,7 @@ TEST(TileCompilerGridSampleTest, BuilderDerivesSpatialExtentsFromGridForWholeOpe
 TEST(TileCompilerConvTransposeTest, IntegerSafetyAccountsForDilationStridePhaseOverlap) {
     using ::common::conv_transpose::Int32AccumulationSafe;
     const ::spacemit::core::SpineDims shape{ 70000, 1, 1, 4 };
-    const std::vector<double>         weights(70000 * 4, 127);
+    const std::basic_string<int8_t>   weights(70000 * 4, 127);
     // One tap per phase fits; four overlapping taps do not. A full-kernel
     // bound would unnecessarily reject the non-overlapping native algorithm.
     EXPECT_TRUE(Int32AccumulationSafe(weights, shape, 1, { 1, 4 }, { 1, 1 }, 0));
@@ -1159,7 +1159,7 @@ TEST(TileCompilerOptimizer, QuantizedGlobalAverageEmitsNcReductionAbi) {
     config.region_id                = 1;
     config.grid_size                = option.num_threads;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
     config.output_tensor_count      = imported.outputs.size();
     SpineArchInfoDef arch{};
     arch.fields.vector_info              = 128;
@@ -1221,7 +1221,7 @@ TEST(TileCompilerSumTest, LoweringAndEmitCSelectSumKernelsByLayout) {
             config.region_id                = 1;
             config.grid_size                = option.num_threads;
             config.input_tensor_count       = imported.inputs.size();
-            config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
             config.output_tensor_count      = imported.outputs.size();
             SpineArchInfoDef arch{};
             arch.fields.vector_info              = 128;
@@ -1265,7 +1265,7 @@ TEST(TileCompilerClipTest, FloatingClipLowersAndEmitsSpeClip2D) {
         config.region_id                = 1;
         config.grid_size                = option.num_threads;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         SpineArchInfoDef arch{};
         arch.fields.vector_info              = 128;
@@ -2759,11 +2759,12 @@ class FrontendCanonicalGraph {
     ::pir::Value Sections(bool constant) {
         auto value = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Int64Type::get(ctx), { 3 }));
         if (constant) {
-            const int64_t widths[] = { 2, 3, 4 };
-            auto &        bytes    = constants.data[value];
+            const int64_t        widths[] = { 2, 3, 4 };
+            std::vector<uint8_t> bytes;
             bytes.resize(sizeof(widths));
             std::memcpy(bytes.data(), widths, sizeof(widths));
             constants.DeclareInitializer(value);
+            constants.ReplaceConstant(value, std::move(bytes));
         }
         return value;
     }
@@ -3571,10 +3572,10 @@ TEST(TileCompilerFrontendCanonicalTest, QdqSplitRowsPreserveBranchPrecisionAndEn
             }
             return result;
         };
-        const auto original_data = imported.tensor_data.data;
+        const auto original_data = imported.tensor_data;
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         for (const auto & parameter : parameters) {
-            EXPECT_EQ(imported.tensor_data.data.at(parameter.second), original_data.at(parameter.second));
+            EXPECT_EQ(imported.tensor_data.Find(parameter.second), original_data.Find(parameter.second));
         }
         ASSERT_EQ(find("pd_op.matmul").size(), 1U);
         auto * mm = find("pd_op.matmul")[0];
@@ -3648,10 +3649,11 @@ TEST(TileCompilerFrontendCanonicalTest, IntegerSplitRowsRejectUnsupportedAddMeta
         FrontendCanonicalGraph g;
         g.dtype                     = ::pir::Int8Type::get(g.ctx);
         const auto integer_constant = [&](const FrontendCanonicalGraph::Dims & dims) {
-            const auto value = g.Arg(dims);
-            auto &     bytes = g.constants.data[value];
+            const auto           value = g.Arg(dims);
+            std::vector<uint8_t> bytes;
             bytes.assign(std::accumulate(dims.begin(), dims.end(), int64_t(1), std::multiplies<int64_t>()), uint8_t(1));
             g.constants.DeclareInitializer(value);
+            g.constants.ReplaceConstant(value, std::move(bytes));
             return value;
         };
         const auto          scale = g.constants.RegisterF32(g.program.block(), { 1 }, { .125f });
@@ -4054,7 +4056,7 @@ class InitViewGraph {
             arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
         config.arch                     = arch.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         return config;
     }
@@ -5390,7 +5392,7 @@ TEST(SpePermuteScheduleTest, EightByteMatrixTransposeEmitsPublicSpePermuteKernel
         config.region_id                = 1;
         config.grid_size                = option.num_threads;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         SpineArchInfoDef arch{};
         arch.fields.vector_info              = 128;
@@ -5825,7 +5827,7 @@ TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
             config.region_id                = 1;
             config.grid_size                = option.num_threads;
             config.input_tensor_count       = imported.inputs.size();
-            config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
             config.output_tensor_count      = imported.outputs.size();
             SpineArchInfoDef arch{};
             arch.fields.vector_info              = 128;
@@ -5863,7 +5865,7 @@ TEST(TileCompilerOpTest, DepthwiseEmitsTargetBoundChannelBlock) {
         config.grid_size                = option.num_threads;
         config.arch                     = caps.arch_info.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         ::cinn::backends::CodeGenCSpine codegen(option.target);
         const auto                      unit =
@@ -5915,7 +5917,7 @@ TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
         arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
     config.arch                     = arch.value;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
     config.output_tensor_count      = imported.outputs.size();
     ::cinn::backends::CodeGenCSpine codegen(option.target);
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
@@ -6643,7 +6645,7 @@ TEST(TileCompilerOpTest, WholeOperatorForwardPrepareEmitsSharedWorkspaceBinding)
         arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
     config.arch                     = arch.value;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.tensor_data.Initializers().size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
     config.output_tensor_count      = imported.outputs.size();
     ::cinn::backends::CodeGenCSpine codegen(option.target);
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));

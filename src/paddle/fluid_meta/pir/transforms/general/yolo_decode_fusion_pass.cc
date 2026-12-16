@@ -25,7 +25,7 @@ std::optional<Dims> ConstantIntegers(::pir::Value value, const TensorDataContext
     auto type = value.type().dyn_cast<::pir::DenseTensorType>();
     if (!type || type.dims().size() != 1 || type.dims()[0] <= 0) return std::nullopt;
     if (auto literal = ::paddle::dialect::ReadAssignValueIntegers(value)) return literal;
-    const auto * bytes = constants ? constants->Find(value) : nullptr;
+    const auto bytes = constants ? constants->Find(value) : std::nullopt;
     const size_t width = type.dtype().isa<::pir::Int64Type>() ? 8 : type.dtype().isa<::pir::Int32Type>() ? 4 : 0;
     if (!bytes || !width || static_cast<uint64_t>(type.dims()[0]) > std::numeric_limits<size_t>::max() / width ||
         bytes->size() != static_cast<size_t>(type.dims()[0]) * width) return std::nullopt;

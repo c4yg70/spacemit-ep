@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "core/core.h"
 #include "framework/spine_graph.h"
 #include "spacemit_ep_core.h"
-#include "spert.hpp"
 #include "utils/utils.h"
 
 namespace pir {

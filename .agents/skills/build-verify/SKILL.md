@@ -131,7 +131,8 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
 
 - **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器。默认 CINN 后端在 x86 Init 打包权重，
   MLIR 后端按 `bind_const` 槽位导出初始化器。两者都在 x86 编译、链接并导出 rv64 产物。x86 JIT 单测仍生成并运行 x86 代码。
-  rv64 EPC 保留原生 warmup。设备运行可用 K3 或 qemu-user；qemu 必须带
+  rv64 EPC 同样在创建 Session 时导出。两种宿主均不执行 Forward，设备执行和数值需单独验证。
+  设备运行可用 K3 或 qemu-user，qemu 必须带
   `-cpu max,vlen=1024,elen=64,vext_spec=v1.0`。
 - **只接受整图全静态模型**：`epc_cli --backend tile_compiler`（默认）选择 TileCompiler，启用 MLIR 构建时可用 `--backend spine_mlir`；
   ORT fused graph 整体导入并校验 I/O，不再检查或构造 CINN synthetic region。任何不支持的节点或动态 I/O 都明确失败，不切回 Default。

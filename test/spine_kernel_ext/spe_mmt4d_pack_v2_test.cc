@@ -17,7 +17,7 @@
 #include "spe_kernel_cxx_v2.h"
 #include "spert_arch_info.h"
 #if defined(__riscv)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {

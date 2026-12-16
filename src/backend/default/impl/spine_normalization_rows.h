@@ -4,6 +4,7 @@
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/impl/tensor_copy_utils.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl::detail {
 // Geometry and byte movement only. The templated normalization dispatch owns
@@ -248,7 +249,7 @@ class NormalizationScratch {
         if (context && tcm_bytes_ >= size_t(worker_bytes_)) {
             const auto shared = context->shared_buffer();
             if (shared.data && shared.size >= size_t(worker_bytes_) &&
-                reinterpret_cast<uintptr_t>(shared.data) % core::kSpineMemoryAlignment == 0) {
+                reinterpret_cast<uintptr_t>(shared.data) % SPINE_CACHE_LINE == 0) {
                 return static_cast<uint8_t *>(shared.data);
             }
         }

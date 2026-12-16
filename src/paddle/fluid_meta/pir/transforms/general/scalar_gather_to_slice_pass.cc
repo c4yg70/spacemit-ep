@@ -14,7 +14,7 @@ namespace {
 // The explicit logical-scalar marker is checked separately from unit storage.
 bool ScalarIndex(Value value, const TensorDataContext * constants, int64_t * index) {
     if (!constants || !constants->IsInitializer(value)) return false;
-    const auto * bytes = constants->Find(value);
+    const auto bytes = constants->Find(value);
     const auto dtype = ValueDtype(value);
     if (dtype.isa<Int64Type>() && bytes && bytes->size() == sizeof(int64_t)) {
         std::memcpy(index, bytes->data(), sizeof(int64_t));

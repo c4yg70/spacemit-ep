@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/native_kernel.h"
 #include "backend/default/spine_default_capability.h"
-#include "core/memory.h"
+#include "core/core.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/frontend/op_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
-#include "paddle/frontend/utils.h"
 #include "pir_item_fixture.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_data_types.h"
@@ -88,9 +88,8 @@ operator_impl::NativeKernelOptions NativeOptions(int64_t workers = 4) {
 }
 
 void RunItem(operator_impl::OperatorItem & item, int64_t workers) {
-    const auto                                              bytes = item.WorkspaceBytes();
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(bytes ? core::SpineMemoryAlloc(bytes) : nullptr,
-                                                                      &core::SpineMemoryFree);
+    const auto                                    bytes = item.WorkspaceBytes();
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(bytes ? spert::Alloc(bytes) : nullptr, &spert::Free);
     ASSERT_TRUE(!bytes || workspace);
     spert::Stream stream(spert::default_backend(), uint32_t(workers));
     auto          future = stream.launch(spert::Grid(uint32_t(workers)), [&](spert::Context * context) {
@@ -101,9 +100,8 @@ void RunItem(operator_impl::OperatorItem & item, int64_t workers) {
 }
 
 void RunOnlyWorker(operator_impl::OperatorItem & item, int64_t workers, int64_t selected) {
-    const auto                                              bytes = item.WorkspaceBytes();
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(bytes ? core::SpineMemoryAlloc(bytes) : nullptr,
-                                                                      &core::SpineMemoryFree);
+    const auto                                    bytes = item.WorkspaceBytes();
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(bytes ? spert::Alloc(bytes) : nullptr, &spert::Free);
     ASSERT_TRUE(!bytes || workspace);
     spert::Stream stream(spert::default_backend(), uint32_t(workers));
     auto          future = stream.launch(spert::Grid(uint32_t(workers)), [&](spert::Context * context) {
@@ -548,9 +546,8 @@ TEST(DefaultModelSupport, DynamicQuantizeReportsInvalidEncodingToEveryWorker) {
     item->KernelDispatch(options);
     // The finite input range overflows F32 scale computation. Empty workers
     // must reach both barriers and observe the same failure, without hanging.
-    std::atomic<int>                                        rejected{ 0 };
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(core::SpineMemoryAlloc(item->WorkspaceBytes()),
-                                                                      &core::SpineMemoryFree);
+    std::atomic<int>                              rejected{ 0 };
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
     ASSERT_NE(workspace, nullptr);
     spert::Stream stream(spert::default_backend(), uint32_t(options.workers));
     auto          future = stream.launch(spert::Grid(uint32_t(options.workers)), [&](spert::Context * context) {

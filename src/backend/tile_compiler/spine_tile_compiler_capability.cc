@@ -6,11 +6,7 @@
 #include "core/env.h"
 #include "framework/spine_graph.h"
 #include "optimizer/spine_graph_transformer.h"
-#include "paddle/frontend/bitwise.h"
-#include "paddle/frontend/constant_of_shape.h"
-#include "paddle/frontend/grid_sample.h"
-#include "paddle/frontend/logical.h"
-#include "paddle/frontend/utils.h"
+#include "paddle/frontend/op_utils.h"
 
 namespace spacemit::backend {
 

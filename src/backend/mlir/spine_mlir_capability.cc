@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 #include "backend/mlir/spine_mlir_capability.h"
 #include "backend/spine_graph_validation.h"
-#include "paddle/frontend/utils.h"
 #include "utils/spine_node_attributes.h"
 
 namespace spacemit::backend {

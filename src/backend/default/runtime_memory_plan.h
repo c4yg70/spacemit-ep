@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "core/memory.h"
+#include "core/core.h"
 #include "spacemit_ep_core.h"
 #include "utils/utils.h"
 
@@ -46,8 +46,8 @@ class RuntimeMemoryPlan {
 
   private:
     struct Block {
-        std::unique_ptr<void, decltype(&core::SpineMemoryFree)> storage{ nullptr, &core::SpineMemoryFree };
-        size_t                                                  capacity{ 0 };
+        std::unique_ptr<void, decltype(&spert::Free)> storage{ nullptr, &spert::Free };
+        size_t                                        capacity{ 0 };
     };
 
     std::vector<Block>  blocks_;

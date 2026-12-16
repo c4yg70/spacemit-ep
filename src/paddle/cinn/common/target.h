@@ -21,7 +21,7 @@
 #include <vector>
 #include "paddle/cinn/adt/adt.h"
 #include "paddle/cinn/common/arch.h"
-#include "spert.hpp"
+#include "core/core.h"
 #include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 namespace cinn {

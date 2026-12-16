@@ -1,6 +1,6 @@
-# 一元与逐元素 Kernel
+# 一元与逐元素内核
 
-For general strided 2D pointwise calls, use the eight [extension 2D APIs](pointwise_2d.md). The public APIs below remain compatibility interfaces; legacy PReLU-only 2D forms have different signatures.
+通用的跨步二维逐元素调用请使用八个[二维扩展 API](pointwise_2d.md)。以下公共 API 保留用作兼容接口，旧版仅供 PReLU 使用的二维形式采用不同签名。
 
 本页描述公共 `spekernel` 的逐元素 ABI。条目的稳定性只针对已经注册的
 dtype、操作和架构组合；枚举中存在的操作不代表所有组合都可调用。
@@ -8,7 +8,7 @@ dtype、操作和架构组合；枚举中存在的操作不代表所有组合都
 ### `spe_unary`
 
 - 状态（Status）：已注册的 scalar 和 RVV `float`/`_spe_fp16_` 组合为 `stable`
-- Scope：`spekernel`
+- 作用域（Scope）为 `spekernel`。
 - 证据：公共声明、scalar/RVV 实现和注册信息已交叉核对
 
 #### 架构（Arch）
@@ -41,8 +41,9 @@ dtype、操作和架构组合；枚举中存在的操作不代表所有组合都
   template void spe_unary<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>(...);
   template void spe_unary<_spe_fp16_, float, spe_unary_op::Exp>(...);
   ```
-scalar 是 fallback；RVV 只有在目标架构、dtype 和操作组合均匹配时才会被选择。
-Celu 的已有 scalar 模板现已同时注册 `float → float` 和 `_spe_fp16_ → _spe_fp16_`；公共 getter 在没有对应 RVV artifact 时返回这两个 scalar 实例。注册与 host 执行已验证，不代表硬件性能验证。
+scalar 提供回退路径。仅当目标架构、dtype 和操作组合均匹配时才选择 RVV。
+Celu 的已有 scalar 模板现已同时注册 `float → float` 和 `_spe_fp16_ → _spe_fp16_`。
+缺少相应 RVV artifact 时，公共获取函数返回这两个 scalar 实例。已验证注册和主机执行，尚无硬件性能验证结论。
 #### 模板参数（Template）
 
 ```cpp
@@ -71,13 +72,11 @@ void spe_unary(void *in, int64_t in_offset, int64_t in_stride_0,
                int64_t size, void *config);
 ```
 
-`in_offset`、`out_offset` 单位是字节，`size` 是元素个数。RVV 实现要求 stride
-等于对应元素大小；scalar 参考实现按 `ptr[i]` 访问，并不实现通用的跨步遍历。
-因此调用应视为 **连续的一维元素区间**，非连续视图必须先复制或改用其他
-接口。输入输出是否允许 alias 不是公共契约，默认使用不重叠缓冲区。
+`in_offset`、`out_offset` 的单位是字节，`size` 是元素个数。RVV 实现要求步长等于对应元素大小。
+scalar 参考实现按 `ptr[i]` 访问，未实现通用的跨步遍历。因此调用应视为**连续的一维元素区间**，非连续视图须先复制或改用其他接口。
+公共约定未规定输入输出是否允许别名，默认使用不重叠缓冲区。
 
-`Clip` 的最小值和最大值、`Swish` 的 alpha 必须写入正确的 union 成员；需要
-读取配置的操作不能传空指针。
+`Clip` 的最小值和最大值、`Swish` 的 alpha 必须写入正确的联合体成员。需要读取配置的操作不能传空指针。
 
 #### 参考语义（ref）
 
@@ -102,7 +101,7 @@ f32。`GeluErf` 的 QuickGelu 模式复用 `alpha=1.702f` 的这条路径。
 该实现保留已有非有限输入处理、f16 饱和及极小尾部行为；普通有限输入
 在 RNE 下的验证不代表完整 IEEE 特殊值语义或任意动态舍入模式的保证。
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_unary_config cfg{};
@@ -117,15 +116,15 @@ spe_unary<float, float, spe_unary_op::Clip>(
 实际选择时同时匹配 dtype、操作和目标架构，不能只因为模板能够实例化就认为
 特化可用。
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
 RVV 对连续区间使用向量化内层循环；scalar 是可移植参考路径。性能受数学操作、
 数据类型和区间长度影响，本文不虚构吞吐量数字。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- ABI 中有 stride 字段，不等于支持任意非连续输入。
-- `Clip` 和 `Swish` 使用 union 配置，不能写错成员。
+- ABI 中有步长字段，不代表支持任意非连续输入。
+- `Clip` 和 `Swish` 使用联合体配置，不能写错成员。
 - `spe_unary_op` 中的枚举值不保证在每个 dtype/架构上都注册。
 
 #### 证据
@@ -135,7 +134,7 @@ RVV 对连续区间使用向量化内层循环；scalar 是可移植参考路径
 ### `spe_binary`
 
 - 状态（Status）：已注册的 scalar/RVV float 和 fp16 组合为 `stable`
-- Scope：`spekernel`
+- 作用域（Scope）为 `spekernel`。
 - 证据：公共声明、scalar/RVV 实现和注册信息已交叉核对
 
 #### 架构（Arch）
@@ -156,7 +155,7 @@ RVV 对连续区间使用向量化内层循环；scalar 是可移植参考路径
   template void spe_binary<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL, false>(...);
   template void spe_binary<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU, true>(...);
   ```
-scalar 是 fallback；`vector_scalar` 是模板参数，不是运行时开关。
+scalar 提供回退路径。`vector_scalar` 是模板参数，不能在运行时切换。
 #### 模板参数（Template）
 
 ```cpp
@@ -173,10 +172,9 @@ void spe_binary(void *lhs, int64_t lhs_offset, int64_t lhs_stride_0,
 
 #### 接口（API）
 
-offset 和 stride 单位都是字节。当前实现按 `ptr[i]` 读取，因此参与计算的
-区间必须按元素连续，stride 应等于元素大小。`lhs_size`、`rhs_size` 必须覆盖
-实际访问范围；只有 `vector_scalar=true` 时，长度 1 才表示标量广播。
-`out_size` 控制写入元素数。这是 1D 接口，不接受任意 rank 的广播视图。
+偏移量和步长都以字节计。当前实现按 `ptr[i]` 读取，因此参与计算的区间必须按元素连续，步长应等于元素大小。
+`lhs_size`、`rhs_size` 必须覆盖实际访问范围。只有 `vector_scalar=true` 时，长度 1 才表示标量广播。
+`out_size` 控制写入元素数。该一维接口不接受任意秩的广播视图。
 
 #### 参考语义（ref）
 
@@ -187,7 +185,7 @@ for i in [0, out_size):
   out[i] = op(lhs_i, rhs_i)
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 float scale_value = 2.0f;
@@ -196,14 +194,14 @@ spe_binary<float, float, float, spe_binary_op::ADD, true>(
     4, 1, 4);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-长的连续区间优先选择 RVV；scalar 提供语义参考和 fallback。
+长的连续区间优先选择 RVV，scalar 提供语义参考和回退路径。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - `vector_scalar` 为编译期选择，不能把标量操作数传给 `false` 特化。
-- stride 字段不代表支持任意跨步广播。
+- 步长字段不代表支持任意跨步广播。
 - `PReLU` 将 RHS 解释为斜率，必须确认它是逐元素还是标量。
 
 #### 证据
@@ -213,7 +211,7 @@ spe_binary<float, float, float, spe_binary_op::ADD, true>(
 ### `spe_cast`
 
 - 状态（Status）：已注册的数据类型转换组合为 `stable`
-- Scope：`spekernel`
+- 作用域（Scope）为 `spekernel`。
 - 证据：转换实现、RVV 形式和 dtype 配对信息已交叉核对
 
 #### 架构（Arch）
@@ -259,9 +257,8 @@ void spe_cast(void *in, int64_t in_offset, int64_t in_stride_0,
 
 #### 接口（API）
 
-offset 和 stride 单位都是字节。当前实现要求输入 stride 等于
-`sizeof(in_type)`、输出 stride 等于 `sizeof(out_type)`，所以只支持连续区间。
-每个元素采用 C++ `static_cast` 的转换语义；alias 不是公共保证。
+偏移量和步长都以字节计。当前实现要求输入步长等于 `sizeof(in_type)`、输出步长等于 `sizeof(out_type)`，因此只支持连续区间。
+每个元素采用 C++ `static_cast` 的转换语义，公共接口不保证支持别名。
 
 #### 参考语义（ref）
 
@@ -270,23 +267,22 @@ for i in [0, size):
   out[i] = static_cast<out_type>(in[i])
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 scalar::spe_cast<float, _spe_fp16_>(
     input, 0, sizeof(float), output, 0, sizeof(_spe_fp16_), count);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-RVV 对已注册的类型对提供向量化转换，scalar 作为 fallback。转换成本取决于
-输入输出类型和尾部长度。
+RVV 对已注册的类型对提供向量化转换，scalar 提供回退路径。转换成本取决于输入输出类型和尾部长度。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - 必须核对精确的输入/输出 dtype 配对。
 - 当前实现不支持非连续视图。
-- 这是类型转换，不是量化；接口没有 scale 或 zero-point 参数。
+- 此接口只做类型转换，不涉及量化，没有缩放系数或零点参数。
 
 #### 证据
 
@@ -294,39 +290,27 @@ RVV 对已注册的类型对提供向量化转换，scalar 作为 fallback。转
 
 ### `spe_binary_quantize`
 
-- Scope: `spekernel`; Arch: scalar and RVV. The compiler selects registered
-  i8 ADD/MUL for both `vector_scalar` template values.
-- API: `spe_binary_quantize<L,R,O,op,vector_scalar>(lhs, lhs_offset,
+- 作用域为 `spekernel`，支持 scalar 和 RVV。对于 `vector_scalar` 的两种模板取值，编译器都选择已注册的 i8 ADD/MUL 实例。
+- 接口为 `spe_binary_quantize<L,R,O,op,vector_scalar>(lhs, lhs_offset,
   lhs_stride, rhs, rhs_offset, rhs_stride, out, out_offset, out_stride,
   lhs_size, rhs_size, out_size, lhs_scale, lhs_zp, rhs_scale, rhs_zp,
-  out_scale, out_zp)`. Offsets and strides are bytes; scales are float and
-  zero points are i32 scalar values.
-- Contiguity: every i8 stride is 1. The vector/vector form requires all sizes
-  equal; vector/scalar requires one size 1 and the other equal to output.
-  A row-broadcast caller advances the scalar pointer offset for each row.
-  Arbitrary strides and cyclic broadcast are not supported by this ABI's
-  implementations. Exact vector input/output alias is supported by the
-  current load-before-store loops, as used by max-pool re-encoding; shifted
-  overlap and output aliasing a broadcast scalar are outside this contract.
-- Arithmetic belongs to the public library shared with DefaultImpl. Scalar
-  uses double intermediates and rounds after adding output zp. RVV uses
-  fixed-point multiplier/shift fast paths and floating fallback; it does not
-  promise the old extension's individually rounded f32 arithmetic or its
-  explicit NaN policy. Halfway values, rounding state and backend differences
-  require independent numerical validation.
-- `SelectSpeBinaryQuantizeNs` returns public RVV when built and supported by
-  the target, otherwise public scalar. SUB/DIV have no registered artifacts;
-  the compiler keeps their float arithmetic and explicit Q/DQ boundaries.
+  out_scale, out_zp)`。偏移量和步长均以字节计。缩放系数为 float，零点为 i32 标量。
+- 每个 i8 步长都为 1。向量/向量形式要求所有长度相等。向量/标量形式要求一方长度为 1，另一方与输出等长。按行广播时，调用方逐行推进标量指针偏移量。
+  该 ABI 的实现不支持任意步长和循环广播。当前循环先加载再存储，因此支持向量输入与输出完全重合，最大池化重新编码就使用了这种方式。
+  不支持错位重叠，也不支持输出与广播标量共用存储。
+- 运算由与 DefaultImpl 共用的公共库实现。scalar 使用双精度中间值，在加输出零点后舍入。RVV 的快速路径使用定点乘数和移位，也可回退到浮点运算。
+  它不保证沿用旧扩展中逐次舍入的 f32 运算或显式 NaN 策略。等距值、舍入状态和后端差异需要独立的数值验证。
+- 已编译 RVV 且目标支持时，`SelectSpeBinaryQuantizeNs` 返回公共 RVV 实现，否则返回公共 scalar 实现。
+  SUB/DIV 未注册 artifact，编译器保留其浮点运算和显式 Q/DQ 边界。
 
-### Public Q/DQ boundaries
+<a id="public-qdq-boundaries"></a>
 
-- Scope: `spekernel`; Arch: scalar and RVV. The compiler retains public
-  `spe_quantize<float,int8_t>`,
-  `spe_quantize_with_scale_type<_spe_fp16_,float,int8_t>`, and
-  `spe_dequantize<int8_t,float>` / `spe_dequantize<int32_t,float>`.
-  These are registered library implementations; compiler/model validation is
-  required after changing their callers.
-- The runtime ABI has 14 arguments in this order:
+### 公共 Q/DQ 边界
+
+- 作用域为 `spekernel`，支持 scalar 和 RVV。
+  编译器保留公共 `spe_quantize<float,int8_t>`、`spe_quantize_with_scale_type<_spe_fp16_,float,int8_t>` 以及 `spe_dequantize<int8_t,float>` / `spe_dequantize<int32_t,float>`。
+  这些均为已注册的库实现。修改调用方后，需要验证编译器和模型。
+- 运行时 ABI 有 14 个参数，顺序如下。
 
 ```cpp
 kernel(in, in_byte_offset, in_byte_strides_2d,
@@ -335,54 +319,36 @@ kernel(in, in_byte_offset, in_byte_strides_2d,
        out, out_byte_offset, out_byte_strides_2d, n, c);
 ```
 
-Data strides are `const std::array<int64_t,2>&`; encoding strides are
-`const std::array<int64_t,1>&`. Data must be contiguous across the n*c
-segment: implementations advance rows by c times element width and do not
-implement arbitrary outer strides. Scale/zp arrays provide n contiguous entries;
-zero strides do not broadcast them. Null zp means zero. Calls use positive n/c;
-empty windows emit no call. Input/output ranges must not overlap.
+数据步长类型为 `const std::array<int64_t,2>&`，编码步长类型为 `const std::array<int64_t,1>&`。
+数据在 n*c 区段内必须连续。实现按 c 乘以元素宽度逐行推进，不支持任意外层步长。缩放系数和零点数组各提供 n 个连续值，步长为零不会触发广播。
+零点指针为空表示零。调用时 n/c 必须为正，空窗口不生成调用。输入输出范围不得重叠。
 
-The compiler emits n=1 and c=one contiguous vector segment. Each call selects its
-scale/zp pointer offset using the data axis's global coordinate, preserving
-per-axis encoding without repeating a scalar array. Float scales use four-byte
-strides. Zero-point storage matches integer storage: i8 uses one byte and
-constant i32 DQ uses four bytes. Encoding pointers refer to existing persistent
-storage; a scalar zp is not staged into TCM.
+编译器生成的调用中 n=1，c 等于一个连续向量段的长度。每次调用按数据轴的全局坐标选择缩放系数和零点的指针偏移量，保留逐轴编码，无需将标量重复展开为数组。
+float 缩放系数的步长为四字节。零点的存储宽度与整数数据一致，i8 使用一个字节，常量 i32 反量化使用四个字节。
+编码指针引用已有的持久存储，标量零点不暂存到 TCM。
 
-Half Q uses the existing three-template public form to retain f32 scale. Public
-half-output DQ only accepts fp16 scale. INT8 per-tensor DQ instead uses the
-extension `spe_dequantize_2d<int8_t,_spe_fp16_>` with FP32 scale and no separate
-Cast. Other half-output forms still normalize to FP32 DQ plus an ordinary Cast;
-that intermediate participates in preparation/schedule/lifetime rules.
-The compiler admits i32 DQ only when raw data and encoding are constant and
-hoists its complete closure into module_init; runtime activations remain i8.
+半精度量化使用现有的三模板参数公共接口以保留 f32 缩放系数。公共半精度输出反量化只接受 fp16 缩放系数。
+INT8 逐张量反量化使用带 FP32 缩放系数的扩展 `spe_dequantize_2d<int8_t,_spe_fp16_>`，无需单独的 Cast。
+其他半精度输出形式仍统一为 FP32 反量化加普通 Cast，中间值也须纳入准备、调度和生命周期管理。
+编译器仅在原始数据和编码均为常量时接收 i32 反量化，并将其完整依赖闭包提升到 module_init。运行时激活仍为 i8。
 
-Public Q multiplies by reciprocal scale and rounds an expression containing
-output zp before saturation. It is not the former extension's round-before-zp
-contract; odd-zp halfway values can differ. Public scalar/RVV arithmetic and
-exceptional-value behavior also need independent checks; no NaN-to-encoded-zero
-promise is made here. `SelectSpeQuantizeNs` uses public RVV when built and
-available, otherwise public scalar. The initializer path uses its host-safe
-architecture selection.
+公共量化先乘缩放系数的倒数，在加入输出零点后对整个表达式舍入，最后饱和。旧扩展先舍入再加零点，两者对奇数零点下的等距值可能给出不同结果。
+公共 scalar/RVV 运算和特殊值行为也需独立检查，这里不保证 NaN 会映射到零的编码。
+`SelectSpeQuantizeNs` 在已编译 RVV 且可用时选择公共 RVV 实现，否则选择公共 scalar 实现。
+初始化路径采用适合在主机上安全执行的架构选择规则。
 
-### QDQ elementwise unary
+<a id="qdq-elementwise-unary"></a>
 
-- Scope: `spekernel`; Arch: public scalar fallback and RVV.
-- `spe_unary_quantize<int8_t,int8_t,op>` supports Sigmoid, Swish and HardSwish.
-  The memref1 ABI takes byte offsets, contiguous unit strides, size, config,
-  then input scale/zp and output scale/zp. Input/output may alias exactly.
-- Swish uses `config.parameters.HardSigmoid.alpha`; HardSwish uses alpha and
-  beta. Lower always supplies the explicit operation configuration.
-- Public quantization rounds an expression containing output zp before i8
-  saturation. Positive finite scales are required. This differs at odd-zp
-  halfway values from the removed extension's round-before-zp contract.
-- `SelectSpeUnaryQuantizeNs` and `SelectSpeUnaryNs` select public artifacts;
-  no extension unary or unary-quantize implementation is maintained.
+### QDQ 逐元素一元运算
 
-### Stable scalar Softplus
+- 作用域为 `spekernel`，支持公共 scalar 回退实现和 RVV。
+- `spe_unary_quantize<int8_t,int8_t,op>` 支持 Sigmoid、Swish 和 HardSwish。
+  memref1 ABI 依次接收字节偏移量、连续的单位步长、大小、配置、输入缩放系数和零点、输出缩放系数和零点。输入输出可完全共用存储。
+- Swish 使用 `config.parameters.HardSigmoid.alpha`，HardSwish 使用 alpha 和 beta。Lower 始终显式提供操作配置。
+- 公共量化在饱和到 i8 前，对含输出零点的表达式舍入。缩放系数必须为有限正数。已移除的扩展约定先舍入再加零点，两者在零点为奇数且数值等距时结果不同。
+- `SelectSpeUnaryQuantizeNs` 和 `SelectSpeUnaryNs` 选择公共 artifact，不维护扩展的一元或量化一元实现。
 
-FP32/FP16 scalar Softplus evaluates `max(x,0) + log1p(exp(-abs(x)))` in double
-precision before converting to the output dtype. This avoids exponential
-overflow for large finite positive inputs and cancellation in negative tails.
-The public and 2D extension paths share this formula and retain existing ABIs;
-Softplus has no additional kernel configuration parameters.
+### 数值稳定的 scalar Softplus
+
+FP32/FP16 的 scalar Softplus 先以双精度计算 `max(x,0) + log1p(exp(-abs(x)))`，再转换为输出类型。
+这样可以避免较大的有限正输入引起指数溢出，以及负值尾部的相消。公共路径和二维扩展路径共用此公式，保留原有 ABI。Softplus 无额外内核配置参数。

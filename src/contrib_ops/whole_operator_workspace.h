@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "core/memory.h"
+#include "core/core.h"
 #include "spacemit_epc_core.h"
-#include "spert.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +10,7 @@
 #include <type_traits>
 
 namespace mlir::speir::speoperator::workspace_detail {
-inline constexpr size_t kAlignment = ::spacemit::core::kSpineMemoryAlignment;
+inline constexpr size_t kAlignment = SPINE_CACHE_LINE;
 inline constexpr size_t kLimit =
     std::min<uint64_t>(std::numeric_limits<ptrdiff_t>::max(), std::numeric_limits<int64_t>::max());
 inline constexpr uint64_t kSiteHeaderMagic = 0x5350455753495445ULL;  // "SPEWSITE"

@@ -5,10 +5,10 @@
 #include "backend/default/impl/spine_compute_pool_schedule.h"
 #include "backend/default/impl/spine_pool_encoding.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "paddle/common/pool_geometry.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
 #include <tuple>
 
 namespace spacemit::operator_impl {
@@ -250,7 +250,7 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
                                context->shared_buffer().size >= static_cast<size_t>(worker_bytes_) ?
                            static_cast<uint8_t *>(context->shared_buffer().data) :
                            nullptr;
-        if (local && reinterpret_cast<uintptr_t>(local) % core::kSpineMemoryAlignment) {
+        if (local && reinterpret_cast<uintptr_t>(local) % SPINE_CACHE_LINE) {
             local = nullptr;
         }
         if (!local) {

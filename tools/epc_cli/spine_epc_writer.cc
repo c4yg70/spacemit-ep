@@ -13,6 +13,7 @@
 #include "core/spine_exception.h"
 #include "epc_runtime/spine_epc_format.h"
 #include "epc_runtime/spine_epc_json.h"
+#include "epc_runtime/spine_epc_manifest.h"
 #include "epc_runtime/spine_epc_safetensors.h"
 
 #ifndef SPACEMIT_EP_VERSION
@@ -219,6 +220,9 @@ void SpineEpcWriter::Export(const SpineEpcArtifacts & artifacts) {
     manifest_path_ = staging_dir_ + "/" + std::string(kManifestFileName);
     const std::string manifest =
         BuildSpineEpcManifestText(artifacts, artifacts.target_core_arch, dso_sha256, weights_sha256);
+    // Validate the same slot, alignment and I/O contracts as the device loader
+    // while export can still fail without replacing the previous bundle.
+    ParseSpineEpcManifest(manifest);
     WriteWholeFile(manifest_path_, manifest.data(), manifest.size());
 
     if (bundle_core_lib_) {

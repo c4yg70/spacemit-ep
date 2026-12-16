@@ -1,19 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "core/core.h"
 #include "core/cpu_utils.h"
 #include "core/profiling.h"
-#include "spert.hpp"
 #include "utils/utils.h"
 
 namespace spacemit::framework {
 struct SpineExecutorOptions {
-    using AllocatorHandle = void *;
-    using AllocateFunc    = void * (*) (AllocatorHandle, size_t);
-    using DestroyFunc     = void (*)(AllocatorHandle, void *);
-    AllocateFunc         allocate{ nullptr };
-    DestroyFunc          release{ nullptr };
-    AllocatorHandle      allocator{ nullptr };
     spert::BackendHandle backend_handle{ spert::default_backend() };
     SpineArchInfoDef     core_arch_info{ .value = 0 };
     uint64_t             model_hash{ 0 };
