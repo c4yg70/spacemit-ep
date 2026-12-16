@@ -7,8 +7,9 @@
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <string_view>
 #include <vector>
+
+#include <gsl/span>
 
 namespace common::conv_transpose {
 
@@ -32,7 +33,7 @@ inline bool QuantizedScaleSafe(const std::vector<double> & xs, const std::vector
 // IOHW symmetric weights. A fixed output receives only taps in one
 // dilation/stride residue class. Bound all partial sums, not just the final
 // signed sum; cancellation must never hide an overflowing intermediate.
-inline bool Int32AccumulationSafe(std::basic_string_view<int8_t> weights, const std::vector<int64_t> & dims,
+inline bool Int32AccumulationSafe(gsl::span<const int8_t> weights, const std::vector<int64_t> & dims,
                                   int64_t groups, const std::vector<int64_t> & strides,
                                   const std::vector<int64_t> & dilations, double input_zp) {
     const size_t rank = dims.size() >= 2 ? dims.size() - 2 : 0;

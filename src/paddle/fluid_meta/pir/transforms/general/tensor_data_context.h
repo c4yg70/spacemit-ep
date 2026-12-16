@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <string_view>
 #include <string>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +14,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <gsl/span>
 
 #include "framework/constant_buffer.h"
 #include "paddle/common/ddim.h"
@@ -101,7 +102,7 @@ struct TensorDataContext {
                ValidSize(value.type().dyn_cast<DenseTensorType>(), bytes->size());
     }
 
-    std::basic_string_view<int8_t> Int8Data(Value value) const {
+    gsl::span<const int8_t> Int8Data(Value value) const {
         if (!value || !IsInitializer(value)) return {};
         const auto type = value.type().dyn_cast<DenseTensorType>();
         const auto bytes = Find(value);

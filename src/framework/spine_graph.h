@@ -121,7 +121,11 @@ class SpineTensor {
 
     const std::string &                      Name() const;
     SpineDims                                Dim() const;
-    // Dim() is empty for both a scalar and an unknown rank.
+    // Read the same metadata as Dim() without allocating a vector. Rank()
+    // is zero for both a scalar and an unknown rank. Check HasKnownRank()
+    // when the distinction matters.
+    size_t                                   Rank() const;
+    int64_t                                  DimAt(size_t axis) const;
     bool                                     HasKnownRank() const;
     // Original ONNX shape, including symbolic dimension names.
     const ONNX_NAMESPACE::TensorShapeProto * GetShape() const;
@@ -173,6 +177,8 @@ class SpineTensor {
   private:
     friend class SpineGraph;
 
+    const SpineDims * ShapeOverride() const;
+
     // Runtime metadata overrides the imported type until ClearRuntimeMeta().
     std::optional<SpineDims> explicit_shape_;
     DLDataType               explicit_dtype_{ core::dtype::kUndefined };
@@ -186,6 +192,8 @@ class SpineTensor {
     std::vector<SpineNodeArg>                  consumers_;
     bool                                       isConstant_{ false };
     bool                                       isGraphOutput_{ false };
+    // Only the owning graph can register an initializer. A constant flag alone is not membership.
+    bool                                       isInitializer_{ false };
 };
 
 class SpineNode {

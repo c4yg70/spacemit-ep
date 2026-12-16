@@ -219,6 +219,243 @@ TEST(OperatorSliceShapeDerived, RefusesLossyNarrowingBeforeResolvingBounds) {
     }
 }
 
+std::shared_ptr<ONNX_NAMESPACE::TensorProto> ShapeVector(const char * name, const Dims & values) {
+    auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+    data->set_name(name);
+    data->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+    data->add_dims(values.size());
+    for (auto value : values) {
+        data->add_int64_data(value);
+    }
+    return data;
+}
+
+TEST(OperatorReshapeShapeDerived, OnlyStaticProofReadsTheDataAxis) {
+    using namespace core::dtype;
+    GraphBuilder builder("reshape_admission");
+    builder.AddInput("x", { -1, 1 }, kFloat32);
+    for (auto name : { "start", "end", "axes" }) {
+        builder.AddInitializer(name, { 1 }, kInt64);
+    }
+    builder.AddTensor("view", { -1, 1 }, kFloat32);
+    builder.AddTensor("target", { 1 }, kInt64);
+    builder.AddOutput("y", { -1 }, kFloat32);
+    builder.AddNode("slice", "Slice", { "x", "start", "end", "axes" }, { "view" });
+    builder.AddNode("shape", "Shape", { "x" }, { "target" }).AddAttribute("end", 1);
+    auto & reshape = builder.AddNode("reshape", "Reshape", { "view", "target" }, { "y" });
+    auto   graph   = builder.Build();
+    graph->AddInitializerData(ShapeVector("start", { 0 }), true);
+    graph->AddInitializerData(ShapeVector("end", { 1 }), true);
+    auto axes  = ShapeVector("axes", { 1 });
+    int  reads = 0;
+    graph->AddDeferredInitializer(*graph->GetSpineTensor("axes"), [&] {
+        ++reads;
+        return axes.get();
+    });
+
+    // Admission accepts either a runtime or a static target. Only producing
+    // the zero marker needs proof that Slice preserved the original axis.
+    EXPECT_TRUE(operator_impl::IsDefaultNodeSupported(reshape, *graph));
+    EXPECT_EQ(reads, 0);
+    Dims target;
+    ASSERT_TRUE(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph, &target, true));
+    EXPECT_EQ(target, (Dims{ 0 }));
+    EXPECT_GT(reads, 0);
+    EXPECT_TRUE(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph));
+}
+
+TEST(OperatorReshapeShapeDerived, RuntimeAdmissionStillChecksTheTailAfterAnUnknownAxis) {
+    using namespace core::dtype;
+    const auto check = [](const Dims & tail, bool allowzero, bool valid) {
+        SCOPED_TRACE(::testing::PrintToString(tail));
+        GraphBuilder builder("reshape_dynamic_prefix");
+        const auto   rank = static_cast<int64_t>(tail.size() + 1);
+        builder.AddInput("x", { -1 }, kFloat32);
+        builder.AddInput("data", { -1 }, kFloat32);
+        builder.AddInitializer("tail", { rank - 1 }, kInt64);
+        builder.AddTensor("prefix", { 1 }, kInt64);
+        builder.AddTensor("target", { rank }, kInt64);
+        builder.AddOutput("y", Dims(rank, -1), kFloat32);
+        builder.AddNode("shape", "Shape", { "x" }, { "prefix" });
+        builder.AddNode("concat", "Concat", { "prefix", "tail" }, { "target" }).AddAttribute("axis", 0);
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        reshape.AddAttribute("allowzero", static_cast<int>(allowzero));
+        auto graph = builder.Build();
+        graph->AddInitializerData(ShapeVector("tail", tail), true);
+
+        EXPECT_EQ(operator_impl::IsDefaultNodeSupported(reshape, *graph), valid);
+        // Independent dynamic inputs cannot justify replacing the first axis with zero.
+        Dims target{ 17 };
+        EXPECT_EQ(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph, &target, true), valid);
+        EXPECT_EQ(target, (Dims{ 17 }));
+        EXPECT_FALSE(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph));
+    };
+    check({ -1 }, false, true);
+    check({ -2 }, false, false);
+    check({ -1, -1 }, false, false);
+    check({ 0 }, false, false);  // no corresponding axis to copy
+    check({ 0, -1 }, true, false);
+}
+
+TEST(OperatorReshapeShapeDerived, ShapeSelectionsDoNotResolveDiscardedAxes) {
+    using namespace core::dtype;
+    const auto check = [](bool gather, bool valid) {
+        SCOPED_TRACE(gather);
+        SCOPED_TRACE(valid);
+        GraphBuilder builder("selected_shape_axes");
+        builder.AddInput("x", { 1, -1, 3, 4 }, kFloat32);
+        builder.AddInput("data", { 12 }, kFloat32);
+        builder.AddTensor("view", { 1, -1, 3, 4 }, kFloat32);
+        builder.AddTensor("shape", { 3 }, kInt64);
+        builder.AddTensor("target", { 2 }, kInt64);
+        builder.AddOutput("y", { 4, 3 }, kFloat32);
+        for (auto name : { "lo", "hi", "axes" }) {
+            builder.AddInitializer(name, { 1 }, kInt64);
+        }
+        builder.AddNode("view", "Slice", { "x", "lo", "hi", "axes" }, { "view" });
+        builder.AddNode("shape", "Shape", { "view" }, { "shape" }).AddAttribute("start", -3);
+        if (gather) {
+            builder.AddInitializer("indices", { 2 }, kInt64);
+            builder.AddNode("select", "Gather", { "shape", "indices" }, { "target" }).AddAttribute("axis", -1);
+        } else {
+            for (auto name : { "start", "end", "step" }) {
+                builder.AddInitializer(name, { 1 }, kInt64);
+            }
+            builder.AddNode("select", "Slice", { "shape", "start", "end", "", "step" }, { "target" });
+        }
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        auto   graph   = builder.Build();
+        graph->AddInitializerData(ShapeVector("lo", { 0 }), true);
+        graph->AddInitializerData(ShapeVector("hi", { 1 }), true);
+        if (gather) {
+            graph->AddInitializerData(ShapeVector("indices", { valid ? -1 : -4, 1 }), true);
+        } else {
+            graph->AddInitializerData(ShapeVector("start", { -1 }), true);
+            graph->AddInitializerData(ShapeVector("end", { 0 }), true);
+            graph->AddInitializerData(ShapeVector("step", { valid ? -1 : 0 }), true);
+        }
+        // Resolving the omitted dynamic axis would fetch this unrelated parameter.
+        int  reads = 0;
+        auto axes  = ShapeVector("axes", { 0 });
+        graph->AddDeferredInitializer(*graph->GetSpineTensor("axes"), [&] {
+            ++reads;
+            return axes.get();
+        });
+        Dims target;
+        EXPECT_EQ(operator_impl::IsDefaultNodeSupported(reshape, *graph), valid);
+        EXPECT_EQ(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph, &target), valid);
+        EXPECT_EQ(target, (valid ? Dims{ 4, 3 } : Dims{}));
+        EXPECT_EQ(reads, 0);
+    };
+    for (bool gather : { false, true }) {
+        check(gather, true);
+        check(gather, false);  // out-of-range index or zero step
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, SelectionCannotBypassANarrowingCast) {
+    using namespace core::dtype;
+    for (int64_t extent : { int64_t{ 3 }, INT64_C(4294967297) }) {
+        SCOPED_TRACE(extent);
+        GraphBuilder builder("shape_cast_then_select");
+        builder.AddInput("x", { 2, extent }, kFloat32);
+        builder.AddInput("data", { 2 }, kFloat32);
+        builder.AddInitializer("index", { 1 }, kInt64);
+        builder.AddTensor("shape", { 2 }, kInt64);
+        builder.AddTensor("narrow", { 2 }, kInt32);
+        builder.AddTensor("selected", { 1 }, kInt32);
+        builder.AddTensor("target", { 1 }, kInt64);
+        builder.AddOutput("y", { 2 }, kFloat32);
+        builder.AddNode("shape", "Shape", { "x" }, { "shape" });
+        builder.AddNode("narrow", "Cast", { "shape" }, { "narrow" })
+            .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto::INT32));
+        builder.AddNode("select", "Gather", { "narrow", "index" }, { "selected" });
+        builder.AddNode("widen", "Cast", { "selected" }, { "target" })
+            .AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto::INT64));
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        auto   graph   = builder.Build();
+        graph->AddInitializerData(ShapeVector("index", { 0 }), true);
+
+        // The cast still applies to the second axis before Gather discards it.
+        Dims target;
+        EXPECT_EQ(operator_impl::IsDefaultNodeSupported(reshape, *graph), extent == 3);
+        EXPECT_EQ(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph, &target), extent == 3);
+        EXPECT_EQ(target, extent == 3 ? Dims{ 2 } : Dims{});
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, SelectedAxisKeepsTheOriginalRecursionBudget) {
+    using namespace core::dtype;
+    // Gather and Shape use two levels before the first producer. A known
+    // extent can still be read at the limit, but no further op may be traced.
+    for (int identities : { 22, 23 }) {
+        SCOPED_TRACE(identities);
+        GraphBuilder builder("selected_axis_depth");
+        builder.AddInput("x", { 4, 2 }, kFloat32);
+        builder.AddInput("data", { 4 }, kFloat32);
+        builder.AddTensor("transposed", { -1, -1 }, kFloat32);
+        builder.AddNode("transpose", "Transpose", { "x" }, { "transposed" });
+        std::string last = "transposed";
+        for (int i = 0; i < identities; ++i) {
+            const auto name = "id" + std::to_string(i);
+            builder.AddTensor(name, { -1, -1 }, kFloat32);
+            builder.AddNode(name, "Identity", { last }, { name });
+            last = name;
+        }
+        builder.AddInitializer("index", { 1 }, kInt64);
+        builder.AddTensor("shape", { 2 }, kInt64);
+        builder.AddTensor("target", { 1 }, kInt64);
+        builder.AddOutput("y", { 4 }, kFloat32);
+        builder.AddNode("shape", "Shape", { last }, { "shape" });
+        builder.AddNode("select", "Gather", { "shape", "index" }, { "target" });
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        reshape.AddAttribute("allowzero", 1);
+        auto graph = builder.Build();
+        graph->AddInitializerData(ShapeVector("index", { -1 }), true);
+        Dims target;
+        EXPECT_EQ(::onnxruntime::spacemit::ResolveShapeDerivedReshape(reshape, *graph, &target), identities == 22);
+        EXPECT_EQ(target, identities == 22 ? Dims{ 4 } : Dims{});
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, AxisProofCannotChangeLaterTargetValues) {
+    using namespace core::dtype;
+    using ::onnxruntime::spacemit::ResolveShapeDerivedReshape;
+    for (int64_t extent : { 0, 4 }) {
+        SCOPED_TRACE(extent);
+        GraphBuilder builder("reshape_proof_isolation");
+        builder.AddInput("x", { extent }, kFloat32);
+        builder.AddInput("mask", { -1 }, kFloat32);
+        std::string last = "x";
+        for (int i = 0; i < 24; ++i) {
+            const auto name = "relu" + std::to_string(i);
+            builder.AddTensor(name, { -1 }, kFloat32);
+            builder.AddNode(name, "Relu", { last }, { name });
+            last = name;
+        }
+        builder.AddTensor("data", { -1 }, kFloat32);
+        builder.AddNode("data", "Add", { last, "mask" }, { "data" });
+        builder.AddTensor("first", { 1 }, kInt64);
+        builder.AddTensor("second", { 1 }, kInt64);
+        builder.AddNode("first", "Shape", { "data" }, { "first" });
+        builder.AddNode("second", "Shape", { last }, { "second" });
+        builder.AddTensor("target", { 2 }, kInt64);
+        builder.AddNode("concat", "Concat", { "first", "second" }, { "target" }).AddAttribute("axis", 0);
+        builder.AddOutput("y", { -1, -1 }, kFloat32);
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        auto   graph   = builder.Build();
+
+        // Tracing the first term through Add reaches x one level earlier
+        // than evaluating the second term. The latter must remain dynamic.
+        Dims target{ 17 };
+        EXPECT_TRUE(ResolveShapeDerivedReshape(reshape, *graph, nullptr, true));
+        EXPECT_TRUE(ResolveShapeDerivedReshape(reshape, *graph, &target, true));
+        EXPECT_EQ(target, (Dims{ 17 }));
+        EXPECT_FALSE(ResolveShapeDerivedReshape(reshape, *graph));
+        EXPECT_TRUE(ResolveShapeDerivedReshape(reshape, *graph, nullptr, true));
+    }
+}
+
 TEST(OperatorReshapeShapeDerived, ScalarShapeAndUnitBroadcastHaveAnEmptyTarget) {
     using namespace core::dtype;
     for (bool reverse : { false, true }) {

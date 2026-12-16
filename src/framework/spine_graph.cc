@@ -267,16 +267,39 @@ const ONNX_NAMESPACE::TensorShapeProto * SpineTensor::GetShape() const {
     return tensor_type.has_shape() ? &tensor_type.shape() : nullptr;
 }
 
+const SpineDims * SpineTensor::ShapeOverride() const {
+    if (runtime_info_.dtype != core::dtype::kUndefined) {
+        return &runtime_info_.shape;
+    }
+    return explicit_shape_ ? &*explicit_shape_ : nullptr;
+}
+
 bool SpineTensor::HasKnownRank() const {
-    return runtime_info_.dtype != core::dtype::kUndefined || explicit_shape_.has_value() || GetShape() != nullptr;
+    return ShapeOverride() || GetShape();
+}
+
+size_t SpineTensor::Rank() const {
+    if (const auto * dims = ShapeOverride()) {
+        return dims->size();
+    }
+    const auto * declared = GetShape();
+    return declared ? declared->dim_size() : 0;
+}
+
+int64_t SpineTensor::DimAt(size_t axis) const {
+    if (const auto * dims = ShapeOverride()) {
+        SPINE_EXPECT(axis < dims->size(), "Invalid axis {} for {}", axis, Name());
+        return (*dims)[axis];
+    }
+    const auto * declared = GetShape();
+    SPINE_EXPECT(declared && axis < static_cast<size_t>(declared->dim_size()), "Invalid axis {} for {}", axis, Name());
+    const auto & dim = declared->dim(static_cast<int>(axis));
+    return dim.has_dim_value() ? dim.dim_value() : core::kSpineDynamicDim;
 }
 
 SpineDims SpineTensor::Dim() const {
-    if (runtime_info_.dtype != core::dtype::kUndefined) {
-        return runtime_info_.shape;
-    }
-    if (explicit_shape_) {
-        return *explicit_shape_;
+    if (const auto * dims = ShapeOverride()) {
+        return *dims;
     }
     SpineDims shape;
     if (const auto * declared = GetShape()) {
@@ -573,6 +596,7 @@ SpineGraph::SpineGraph(const SpineGraph & other) :
         cloned_tensor->CopyDeclaredTypeFrom(*tensor);
         cloned_tensor->isConstant_    = tensor->isConstant_;
         cloned_tensor->isGraphOutput_ = tensor->isGraphOutput_;
+        cloned_tensor->isInitializer_ = tensor->isInitializer_;
 
         tensor_map.emplace(tensor.get(), cloned_tensor.get());
         graph_tensors_.emplace(tensor_name, std::move(cloned_tensor));
@@ -755,11 +779,8 @@ SpineNode * SpineGraph::GetSpineNode(size_t node_index) const {
 }
 
 SpineTensor * SpineGraph::GetSpineTensor(const std::string & tensor_name) const {
-    if (graph_tensors_.count(tensor_name)) {
-        return graph_tensors_.at(tensor_name).get();
-    } else {
-        return nullptr;
-    }
+    const auto it = graph_tensors_.find(tensor_name);
+    return it == graph_tensors_.end() ? nullptr : it->second.get();
 }
 
 size_t SpineGraph::GetMaxNodeIndex() const {
@@ -789,16 +810,12 @@ std::vector<SpineTensor *> SpineGraph::GetGraphInitializers() const {
 }
 
 bool SpineGraph::IsInitializer(const std::string & name) const {
-    for (auto * t : initializers_) {
-        if (t != nullptr && t->Name() == name) {
-            return true;
-        }
-    }
-    return false;
+    const auto * tensor = GetSpineTensor(name);
+    return tensor && tensor->isInitializer_;
 }
 
 bool SpineGraph::HasInitializer(const std::string & name) const {
-    return initializer_data_.count(name) != 0 || IsInitializer(name);
+    return IsInitializer(name) || initializer_data_.count(name) != 0;
 }
 
 SpineTensorInfo SpineGraph::Initializer::GetTensorInfo() const {
@@ -860,7 +877,8 @@ void SpineGraph::AddBorrowedInitializer(std::shared_ptr<ONNX_NAMESPACE::TensorPr
 }
 
 void SpineGraph::AddDeferredInitializer(SpineTensor & tensor, InitializerReader read) {
-    SPINE_EXPECT(read && initializer_data_.emplace(tensor.Name(), Initializer{ nullptr, true, std::move(read) }).second,
+    SPINE_EXPECT(read && GetSpineTensor(tensor.Name()) == &tensor &&
+                     initializer_data_.emplace(tensor.Name(), Initializer{ nullptr, true, std::move(read) }).second,
                  "Invalid initializer declaration: {}", tensor.Name());
     AddGraphInitializers(&tensor);
 }
@@ -912,10 +930,13 @@ void SpineGraph::AddGraphOutputs(SpineTensor * tensor) {
 }
 
 void SpineGraph::AddGraphInitializers(SpineTensor * tensor) {
-    if (IsInitializer(tensor->Name())) {
+    auto * registered = GetSpineTensor(tensor->Name());
+    if (registered && registered->isInitializer_) {
         return;
     }
+    SPINE_EXPECT(registered == tensor, "Initializer must belong to this graph: {}", tensor->Name());
     initializers_.push_back(tensor);
+    tensor->isInitializer_ = true;
     if (!tensor->IsConstant()) {
         tensor->SetConstant();
     }
@@ -1149,21 +1170,9 @@ bool SpineGraph::EraseTensorIfUnreferenced(const std::string & tensor_name) {
     }
 
     // Check graph initializers.
-    for (auto * init : initializers_) {
-        if (init == tensor) {
-            return false;
-        }
+    if (IsInitializer(tensor_name)) {
+        return false;
     }
-
-    // Safe to erase. Also remove from inputs_/outputs_/initializers_ lists
-    // (RemoveTensor already handles this, but we do it here to be thorough).
-    inputs_.erase(std::remove_if(inputs_.begin(), inputs_.end(), [&](SpineTensor * t) { return t == tensor; }),
-                  inputs_.end());
-    outputs_.erase(std::remove_if(outputs_.begin(), outputs_.end(), [&](SpineTensor * t) { return t == tensor; }),
-                   outputs_.end());
-    initializers_.erase(
-        std::remove_if(initializers_.begin(), initializers_.end(), [&](SpineTensor * t) { return t == tensor; }),
-        initializers_.end());
 
     initializer_data_.erase(tensor_name);
     graph_tensors_.erase(it);

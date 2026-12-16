@@ -595,8 +595,19 @@ Value ApplyDeferredDenseScale(Operation * compute, Block & block, Value dot, Val
     return real;
 }
 
+// Rewrites usually erase the candidate and its producers. Only a dense
+// real-output binding can also erase a following private FP16 cast.
+void EraseDensePair(Operation * compute, Operation * output, Block::Iterator * next) {
+    if (output != compute) {
+        // Compare operations, since a nested user may belong to a different list.
+        if (next && *next != compute->GetParent()->end() && &**next == output) ++*next;
+        output->Erase();
+    }
+    compute->Erase();
+}
+
 bool TryFuseConv(Operation * compute, Operation * q, Block & block, std::vector<Value> * outputs,
-                 TensorDataContext & constants, bool extended_real_output = false,
+                 TensorDataContext & constants, Block::Iterator * next, bool extended_real_output = false,
                  bool quantize_activation = false) {
     if (!CanFuseConv(compute, q, constants, extended_real_output, quantize_activation)) return false;
     if (q && (compute->result(0).use_count() != 1 || IsOutput(compute->result(0), outputs))) return false;
@@ -681,8 +692,7 @@ bool TryFuseConv(Operation * compute, Operation * q, Block & block, std::vector<
     if (deferred_scale)
         real = ApplyDeferredDenseScale(compute, block, real, deferred_scale, real_bias, ValueDtype(result));
     ReplaceValueAndOutputs(result, real, outputs);
-    if (output != compute) output->Erase();
-    compute->Erase();
+    EraseDensePair(compute, output, next);
     return true;
 }
 
@@ -1273,7 +1283,7 @@ bool TryFuse(::pir::Operation *          q,
         return false;  // Transport DQ through MaxPool; never fuse output requantization into it.
     }
     if (name == "pd_op.conv1d" || name == "pd_op.conv3d") {
-        const bool fused = TryFuseConv(compute, q, block, outputs, constants);
+        const bool fused = TryFuseConv(compute, q, block, outputs, constants, /*next=*/nullptr);
         if (fused && commit_started) *commit_started = true;
         return fused;
     }
@@ -1651,7 +1661,7 @@ bool MatmulInt32AccumulationSafe(Value weight, bool transposed, const TensorData
 }
 
 static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> * outputs,
-                              TensorDataContext & constants,
+                              TensorDataContext & constants, Block::Iterator & next,
                               bool real_matmul, bool dynamic_matmul) {
     if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
         !mm->operand_source(0) || !mm->operand_source(1)) return false;
@@ -1752,8 +1762,7 @@ static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> 
     CopySourceProvenance(real, fused);
     if (split) fused = ApplyDeferredDenseScale(mm, block, fused, sx, bias, ValueDtype(result));
     ReplaceValueAndOutputs(result, fused, outputs);
-    if (output != mm) output->Erase();
-    mm->Erase();
+    EraseDensePair(mm, output, &next);
     return true;
 }
 
@@ -1774,6 +1783,21 @@ QdqFusionPass::QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul)
     : ::pir::Pass("qdq_fusion_pass", 2), extended_(true), bindings_(std::move(bindings)),
       dynamic_matmul_(dynamic_matmul) {}
 
+// Advance before rewriting so erasing the candidate is safe. Keep the
+// phase boundary: revisit newly inserted or newly enabled earlier matches
+// only after finishing the current sweep.
+template <typename Rewrite>
+static void SweepToFixpoint(Block & block, Rewrite rewrite) {
+    bool changed;
+    do {
+        changed = false;
+        for (auto next = block.begin(); next != block.end();) {
+            auto * candidate = &*next++;
+            if (rewrite(candidate, next)) changed = true;
+        }
+    } while (changed);
+}
+
 void QdqFusionPass::Run(::pir::Operation * op) {
     if (!::pir::GraphTensors(*this)) {
         return;
@@ -1784,73 +1808,38 @@ void QdqFusionPass::Run(::pir::Operation * op) {
     if (extended_) {
         // Bind explicit output encodings first. A scoped pass never performs
         // the shared binder's bias approximation or requantization cleanup.
-        bool changed = !bindings_.empty();
-        while (changed) {
-            changed = false;
-            for (auto & candidate : block) {
-                if (TryFuse(&candidate, block, outputs, constants, nullptr, &bindings_)) {
-                    changed = true;
-                    break;
-                }
-            }
+        if (!bindings_.empty()) {
+            SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+                return TryFuse(candidate, block, outputs, constants, nullptr, &bindings_);
+            });
         }
         const bool real_matmul = bindings_.count(QdqBinding::RealMatmul);
         const bool real_conv = bindings_.count(QdqBinding::RealConv);
         if (!real_matmul && !dynamic_matmul_ && !real_conv) return;
-        do {
-            changed = false;
-            for (auto & candidate : block) {
-                if ((real_matmul || dynamic_matmul_) &&
-                    TryBindRealMatmul(&candidate, block, outputs, constants, real_matmul, dynamic_matmul_)) {
-                    changed = true;
-                    break;
-                }
-                if (real_conv && IsQdqConvolution(&candidate) && !HasQuantizeConsumer(&candidate) &&
-                    (TryFuseConv(&candidate, nullptr, block, outputs, constants, /*extended_real_output=*/true) ||
-                     TryFuseConv(&candidate, nullptr, block, outputs, constants, true, /*quantize_activation=*/true))) {
-                    changed = true;
-                    break;
-                }
+        SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
+            if ((real_matmul || dynamic_matmul_) &&
+                TryBindRealMatmul(candidate, block, outputs, constants, next, real_matmul, dynamic_matmul_)) {
+                return true;
             }
-        } while (changed);
+            return real_conv && IsQdqConvolution(candidate) && !HasQuantizeConsumer(candidate) &&
+                   (TryFuseConv(candidate, nullptr, block, outputs, constants, &next, /*extended_real_output=*/true) ||
+                    TryFuseConv(candidate, nullptr, block, outputs, constants, &next, true, /*quantize_activation=*/true));
+        });
         return;
     }
     // Fold only single-path dense bias before producer Qs are bound to INT8.
-    bool changed;
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryFoldSingleMatmulBias(&candidate, block, outputs, constants)) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
-    // Restart after a successful rewrite: no snapshot can retain erased ops.
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryFuseQdq(&candidate, block, outputs, constants) ||
-                (IsConv(&candidate) && !HasQuantizeConsumer(&candidate) &&
-                 TryFuseConv(&candidate, nullptr, block, outputs, constants))) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
-    // The remaining explicit DQ->Q boundaries are real requantizations: no
-    // operator above could consume them, so this is the end of the pass. The
-    // rewrite only removes operations, so it cannot open a new fusion or
-    // transport opportunity and needs no second fixpoint round.
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryFuseRequantize(&candidate, block, outputs, constants)) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryFoldSingleMatmulBias(candidate, block, outputs, constants);
+    });
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
+        return TryFuseQdq(candidate, block, outputs, constants) ||
+               (IsConv(candidate) && !HasQuantizeConsumer(candidate) &&
+                TryFuseConv(candidate, nullptr, block, outputs, constants, &next));
+    });
+    // Only the DQ->Q boundaries left after binding may become requantizations.
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryFuseRequantize(candidate, block, outputs, constants);
+    });
 }
 
 std::unique_ptr<::pir::Pass> CreateQdqFusionPass() {
@@ -1868,16 +1857,9 @@ void QdqLegalizePass::Run(::pir::Operation * op) {
     const auto & constants = *::pir::GraphTensors(*this);
     auto * outputs = ::pir::GraphOutputs(*this);
     auto & block = op->dyn_cast<::pir::ModuleOp>().block();
-    bool changed;
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryLegalizeConcat(&candidate, block, outputs, constants) || TryLegalizeSplit(&candidate, block, constants)) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryLegalizeConcat(candidate, block, outputs, constants) || TryLegalizeSplit(candidate, block, constants);
+    });
 }
 
 std::unique_ptr<::pir::Pass> CreateQdqLegalizePass() {

@@ -2464,8 +2464,8 @@ bool ResolveShape(const ::spacemit::framework::SpineNode & node, int64_t * start
         !node.InputPtr(0) || node.OutputCount() != 1 || !node.OutputPtr(0) || !node.Input(0).HasKnownRank()) {
         return false;
     }
-    const auto input_dims = node.Input(0).Dim();
-    if (input_dims.size() > ::common::DDim::kMaxRank) {
+    const auto rank = static_cast<int64_t>(node.Input(0).Rank());
+    if (rank > ::common::DDim::kMaxRank) {
         return false;
     }
     const auto * output_type = node.Output(0).GetDeclaredType();
@@ -2474,7 +2474,6 @@ bool ResolveShape(const ::spacemit::framework::SpineNode & node, int64_t * start
                          output_type->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64))) {
         return false;
     }
-    const auto rank  = static_cast<int64_t>(input_dims.size());
     int64_t    start = 0;
     int64_t    end   = rank;
     for (const auto & [name, attr] : node.Attributes()) {
@@ -2513,13 +2512,14 @@ struct ShapeDimTerm {
     int64_t                                    value{ 0 };
     const ::spacemit::framework::SpineTensor * source{ nullptr };
     int64_t                                    axis{ -1 };
+    int                                        source_depth{ 0 };
 };
 
 bool ReadIntegerScalarInitializer(const ::spacemit::framework::SpineTensor & tensor,
                                   const ::spacemit::framework::SpineGraph &  graph,
                                   int64_t *                                  value) {
     const auto * data = graph.GetConstantInitializer(tensor.Name());
-    if (!data || data->dims_size() != 0 || !tensor.Dim().empty()) {
+    if (!data || data->dims_size() != 0 || tensor.Rank() != 0) {
         return false;
     }
     if (data->data_type() == ONNX_NAMESPACE::TensorProto_DataType_INT64 &&
@@ -2555,10 +2555,6 @@ bool ReadIntegerScalarInitializer(const ::spacemit::framework::SpineTensor & ten
         return true;
     }
     return false;
-}
-
-std::optional<int64_t> Constant(const ShapeDimTerm & term) {
-    return term.is_const ? std::optional<int64_t>(term.value) : std::nullopt;
 }
 
 bool IsShapePreservingOnnxOp(const std::string & op) {
@@ -2636,7 +2632,35 @@ struct ShapeVecMemoEntry {
 struct ShapeEvalMemo {
     std::unordered_map<DimKey, DimMemoEntry, DimKeyHash>                              dim;
     std::unordered_map<const ::spacemit::framework::SpineTensor *, ShapeVecMemoEntry> vec;
+
+    // An earlier, unselected axis could have populated a shared ancestor
+    // before a deeper path ran out of budget. In that case restart this
+    // query once in source order, keeping both original recursion limits.
+    enum class Mode { kSelected, kRetry, kAll };
+    Mode mode{ Mode::kSelected };
+
+    void HitLimit() {
+        if (mode == Mode::kSelected) {
+            mode = Mode::kRetry;
+        }
+    }
+
+    template <typename Read> bool Evaluate(Read read) {
+        const bool ok    = read();
+        const bool retry = mode == Mode::kRetry;
+        mode             = Mode::kAll;
+        if (!retry) {
+            return ok;
+        }
+        dim.clear();
+        vec.clear();
+        return read();
+    }
 };
+
+std::optional<int64_t> ShapeInteger(const ShapeDimTerm &                      term,
+                                    const ::spacemit::framework::SpineGraph & graph,
+                                    ShapeEvalMemo *                           memo);
 
 bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
                      const ::spacemit::framework::SpineGraph &  graph,
@@ -2660,7 +2684,7 @@ bool SameDimTerm(const ShapeDimTerm & lhs, const ShapeDimTerm & rhs) {
     const auto symbol = [](const ShapeDimTerm & term) -> std::string {
         const auto * shape = term.source->GetShape();
         if (!shape || term.axis < 0 || term.axis >= shape->dim_size() ||
-            static_cast<size_t>(shape->dim_size()) != term.source->Dim().size()) {
+            static_cast<size_t>(shape->dim_size()) != term.source->Rank()) {
             return {};
         }
         return shape->dim(static_cast<int>(term.axis)).dim_param();
@@ -2675,7 +2699,7 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
                             int                                        depth = 0,
                             std::vector<ShapeDimTerm> *                trace = nullptr,
                             ShapeEvalMemo *                            memo  = nullptr) {
-    if (!tensor || axis < 0 || !tensor->HasKnownRank()) {
+    if ((memo && memo->mode == ShapeEvalMemo::Mode::kRetry) || !tensor || axis < 0 || !tensor->HasKnownRank()) {
         return { false, 0, tensor, axis };
     }
     if (!trace && memo) {
@@ -2694,13 +2718,13 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
         }
         return result;
     };
-    const auto dims = tensor->Dim();
-    const auto rank = static_cast<int64_t>(dims.size());
+    const auto rank = static_cast<int64_t>(tensor->Rank());
     if (axis >= rank) {
         return { false, 0, tensor, axis };
     }
-    if (dims[static_cast<size_t>(axis)] >= 0) {
-        const ShapeDimTerm c{ true, dims[static_cast<size_t>(axis)], nullptr, -1 };
+    const auto extent = tensor->DimAt(static_cast<size_t>(axis));
+    if (extent >= 0) {
+        const ShapeDimTerm c{ true, extent };
         if (trace) {
             trace->push_back(c);
         }
@@ -2711,6 +2735,9 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
         trace->push_back(cur);
     }
     if (depth > 24) {
+        if (memo) {
+            memo->HitLimit();
+        }
         return store(cur);
     }
     const auto * prod = tensor->GetProducer().GetNode();
@@ -2719,19 +2746,15 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
     }
     const auto & op = prod->OpType();
     if (op == "Transpose") {
-        std::vector<int64_t> perm;
+        int64_t input_axis = rank - 1 - axis;
         if (const auto it = prod->Attributes().find("perm"); it != prod->Attributes().end()) {
-            perm.assign(it->second.ints().begin(), it->second.ints().end());
-        } else {
-            perm.resize(static_cast<size_t>(rank));
-            for (int64_t i = 0; i < rank; ++i) {
-                perm[static_cast<size_t>(i)] = rank - 1 - i;
+            if (it->second.ints_size() != rank) {
+                return store(cur);
             }
+            input_axis = it->second.ints(static_cast<int>(axis));
         }
-        if (static_cast<int64_t>(perm.size()) == rank && perm[static_cast<size_t>(axis)] >= 0 &&
-            perm[static_cast<size_t>(axis)] < rank) {
-            return store(
-                ResolveDimTerm(prod->InputPtr(0), perm[static_cast<size_t>(axis)], graph, depth + 1, trace, memo));
+        if (input_axis >= 0 && input_axis < rank) {
+            return store(ResolveDimTerm(prod->InputPtr(0), input_axis, graph, depth + 1, trace, memo));
         }
         return store(cur);
     }
@@ -2741,8 +2764,10 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
     if (op == "MatMul" || op == "Gemm") {
         if (prod->InputCount() >= 2 && prod->InputPtr(1) && prod->Input(0).HasKnownRank() &&
             prod->Input(1).HasKnownRank()) {
-            const auto a_dims  = prod->Input(0).Dim();
-            const auto b_dims  = prod->Input(1).Dim();
+            const auto & a       = prod->Input(0);
+            const auto & b       = prod->Input(1);
+            const auto   a_rank  = static_cast<int64_t>(a.Rank());
+            const auto   b_rank  = static_cast<int64_t>(b.Rank());
             bool       trans_a = false, trans_b = false;
             if (op == "Gemm") {
                 if (const auto it = prod->Attributes().find("transA"); it != prod->Attributes().end()) {
@@ -2752,24 +2777,24 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
                     trans_b = it->second.i() != 0;
                 }
             }
-            if (b_dims.size() == 2 && a_dims.size() >= 2 && static_cast<int64_t>(a_dims.size()) == rank) {
+            if (b_rank == 2 && a_rank >= 2 && a_rank == rank) {
                 if (axis + 1 < rank) {
                     const int64_t a_axis = (trans_a && rank == 2) ? 1 : axis;
                     return store(ResolveDimTerm(prod->InputPtr(0), a_axis, graph, depth + 1, trace, memo));
                 }
                 return store(ResolveDimTerm(prod->InputPtr(1), trans_b ? 0 : 1, graph, depth + 1, trace, memo));
             }
-            if (a_dims.size() >= 3 && a_dims.size() == b_dims.size() && static_cast<int64_t>(a_dims.size()) == rank) {
+            if (a_rank >= 3 && a_rank == b_rank && a_rank == rank) {
                 if (axis == rank - 2) {
                     return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
                 }
                 if (axis == rank - 1) {
                     return store(ResolveDimTerm(prod->InputPtr(1), axis, graph, depth + 1, trace, memo));
                 }
-                if (b_dims[static_cast<size_t>(axis)] == 1) {
+                if (b.DimAt(static_cast<size_t>(axis)) == 1) {
                     return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
                 }
-                if (a_dims[static_cast<size_t>(axis)] == 1) {
+                if (a.DimAt(static_cast<size_t>(axis)) == 1) {
                     return store(ResolveDimTerm(prod->InputPtr(1), axis, graph, depth + 1, trace, memo));
                 }
                 const auto ta = ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, nullptr, memo);
@@ -2787,12 +2812,12 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
             if (op == "PRelu") {
                 return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
             }
-            const auto    a_dims = prod->Input(0).Dim();
-            const auto    b_dims = prod->Input(1).Dim();
-            const int64_t a_idx  = axis - (rank - static_cast<int64_t>(a_dims.size()));
-            const int64_t b_idx  = axis - (rank - static_cast<int64_t>(b_dims.size()));
-            const bool    a_one  = a_idx < 0 || a_dims[static_cast<size_t>(a_idx)] == 1;
-            const bool    b_one  = b_idx < 0 || b_dims[static_cast<size_t>(b_idx)] == 1;
+            const auto &  a     = prod->Input(0);
+            const auto &  b     = prod->Input(1);
+            const int64_t a_idx = axis - (rank - static_cast<int64_t>(a.Rank()));
+            const int64_t b_idx = axis - (rank - static_cast<int64_t>(b.Rank()));
+            const bool    a_one = a_idx < 0 || a.DimAt(static_cast<size_t>(a_idx)) == 1;
+            const bool    b_one = b_idx < 0 || b.DimAt(static_cast<size_t>(b_idx)) == 1;
             if (b_one && a_idx >= 0) {
                 return store(ResolveDimTerm(prod->InputPtr(0), a_idx, graph, depth + 1, trace, memo));
             }
@@ -2878,7 +2903,7 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
         return store(cur);
     }
     if (op == "Squeeze" && prod->Input(0).HasKnownRank()) {
-        const auto           in_rank = static_cast<int64_t>(prod->Input(0).Dim().size());
+        const auto           in_rank = static_cast<int64_t>(prod->Input(0).Rank());
         std::vector<int64_t> axes;
         bool                 ok = false;
         if (prod->InputCount() == 2 && prod->InputPtr(1) && prod->Input(1).Exists()) {
@@ -2963,34 +2988,27 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
         return store(cur);
     }
     if (op == "Slice") {
-        std::vector<int64_t> slice_axes;
-        bool                 ok = false;
         if (prod->InputCount() > 3 && prod->InputPtr(3) && prod->Input(3).Exists()) {
-            ok = ReadIntegerVectorInitializer(prod->Input(3), graph, &slice_axes);
+            std::vector<int64_t> slice_axes;
+            if (!ReadIntegerVectorInitializer(prod->Input(3), graph, &slice_axes)) {
+                return store(cur);
+            }
+            for (auto a : slice_axes) {
+                if ((a < 0 ? a + rank : a) == axis) {
+                    return store(cur);
+                }
+            }
         } else if (prod->InputCount() >= 2 && prod->InputPtr(1)) {
-            const auto s_dims = prod->Input(1).Dim();
-            if (s_dims.size() == 1 && s_dims[0] >= 0) {
-                for (int64_t i = 0; i < s_dims[0]; ++i) {
-                    slice_axes.push_back(i);
-                }
-                ok = true;
+            // The default axes form the prefix [0, len(starts)).
+            const auto & starts = prod->Input(1);
+            const auto   count  = starts.Rank() == 1 ? starts.DimAt(0) : -1;
+            if (count < 0 || axis < count) {
+                return store(cur);
             }
+        } else {
+            return store(cur);
         }
-        if (ok) {
-            bool touched = false;
-            for (int64_t a : slice_axes) {
-                if (a < 0) {
-                    a += rank;
-                }
-                if (a == axis) {
-                    touched = true;
-                }
-            }
-            if (!touched) {
-                return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
-            }
-        }
-        return store(cur);
+        return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
     }
     if (op == "Reshape") {
         bool allowzero = false;
@@ -3019,14 +3037,15 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
             if (EvalShapeVector(prod->Input(1), graph, terms, depth + 1, memo) &&
                 static_cast<size_t>(axis) < terms.size()) {
                 const auto & t = terms[static_cast<size_t>(axis)];
-                if (t.is_const) {
-                    if (t.value > 0) {
+                if (const auto value = ShapeInteger(t, graph, memo)) {
+                    if (*value > 0) {
+                        const ShapeDimTerm result{ true, *value };
                         if (trace) {
-                            trace->push_back(t);
+                            trace->push_back(result);
                         }
-                        return store(t);
+                        return store(result);
                     }
-                    if (t.value == 0 && !allowzero) {
+                    if (*value == 0 && !allowzero) {
                         return store(ResolveDimTerm(prod->InputPtr(0), axis, graph, depth + 1, trace, memo));
                     }
                 } else if (t.source) {
@@ -3045,6 +3064,21 @@ ShapeDimTerm ResolveDimTerm(const ::spacemit::framework::SpineTensor * tensor,
         return store(cur);
     }
     return store(cur);
+}
+
+// Gather, Slice and Concat forward Shape axes without visiting their producers.
+// Keep the original recursion budget when a consumer needs the actual integer.
+std::optional<int64_t> ShapeInteger(const ShapeDimTerm &                      term,
+                                    const ::spacemit::framework::SpineGraph & graph,
+                                    ShapeEvalMemo *                           memo) {
+    if (term.is_const) {
+        return term.value;
+    }
+    if (!term.source || term.source_depth == 0) {
+        return std::nullopt;
+    }
+    const auto dim = ResolveDimTerm(term.source, term.axis, graph, term.source_depth, nullptr, memo);
+    return dim.is_const ? std::optional<int64_t>(dim.value) : std::nullopt;
 }
 
 bool SameResolvedDim(const ::spacemit::framework::SpineTensor * lhs_src,
@@ -3082,7 +3116,14 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
                    ShapeEvalMemo *                            memo  = nullptr) {
     namespace expr   = ::common::shape_expr;
     const bool int32 = tensor.Type() == ::spacemit::core::dtype::kInt32;
-    if (depth > 16 || (!int32 && tensor.Type() != ::spacemit::core::dtype::kInt64) || !tensor.HasKnownRank()) {
+    if (depth > 16) {
+        if (memo) {
+            memo->HitLimit();
+        }
+        return false;
+    }
+    if ((memo && memo->mode == ShapeEvalMemo::Mode::kRetry) ||
+        (!int32 && tensor.Type() != ::spacemit::core::dtype::kInt64) || !tensor.HasKnownRank()) {
         return false;
     }
     if (memo) {
@@ -3093,9 +3134,9 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
             return it->second.ok;
         }
     }
-    const auto dims   = tensor.Dim();
-    const bool scalar = dims.empty();
-    if (dims.size() > 1 || (!scalar && dims[0] > static_cast<int64_t>(expr::kMaxElements))) {
+    const auto rank   = tensor.Rank();
+    const bool scalar = rank == 0;
+    if (rank > 1 || (!scalar && tensor.DimAt(0) > static_cast<int64_t>(expr::kMaxElements))) {
         return false;
     }
     std::vector<ShapeDimTerm> local;
@@ -3138,15 +3179,17 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
     const auto & input = producer->Input(0);
     const size_t count = producer->InputCount();
     if (op == "Cast" || op == "Identity") {
-        if (count != 1 || input.Dim().empty() != scalar || !EvalShapeData(input, graph, local, depth + 1, memo)) {
+        if (count != 1 || (input.Rank() == 0) != scalar || !EvalShapeData(input, graph, local, depth + 1, memo)) {
             return finish(false);
         }
         if (op == "Cast" && int32 && input.Type() == ::spacemit::core::dtype::kInt64) {
             for (auto & term : local) {
-                if (term.is_const && !expr::FitsInt32(term.value)) {
-                    return finish(false);
-                }
-                if (!term.is_const) {
+                if (const auto value = ShapeInteger(term, graph, memo)) {
+                    if (!expr::FitsInt32(*value)) {
+                        return finish(false);
+                    }
+                    term = { true, *value };
+                } else {
                     term = {};  // narrowing may change the value
                 }
             }
@@ -3159,8 +3202,12 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
             return finish(false);
         }
         for (int64_t axis = start; axis < end; ++axis) {
-            const auto term = ResolveDimTerm(&input, axis, graph, depth + 1, nullptr, memo);
-            local.push_back(term.is_const ? term : ShapeDimTerm{ false, 0, &input, axis });
+            if (memo && memo->mode == ShapeEvalMemo::Mode::kAll) {
+                const auto term = ResolveDimTerm(&input, axis, graph, depth + 1, nullptr, memo);
+                local.push_back(term.is_const ? term : ShapeDimTerm{ false, 0, &input, axis });
+            } else {
+                local.push_back({ false, 0, &input, axis, depth + 1 });
+            }
         }
         return finish(true);
     }
@@ -3168,7 +3215,7 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
         if (count != 2 || !producer->InputPtr(1)) {
             return finish(false);
         }
-        if (scalar && (!input.Dim().empty() || !producer->Input(1).Dim().empty())) {
+        if (scalar && (input.Rank() != 0 || producer->Input(1).Rank() != 0)) {
             return finish(false);
         }
         std::vector<ShapeDimTerm> lhs, rhs;
@@ -3176,7 +3223,8 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
             !EvalShapeData(producer->Input(1), graph, rhs, depth + 1, memo)) {
             return finish(false);
         }
-        auto result = expr::BroadcastBinary(op, lhs, rhs, int32, Constant);
+        auto result = expr::BroadcastBinary(op, lhs, rhs, int32,
+                                            [&](const ShapeDimTerm & term) { return ShapeInteger(term, graph, memo); });
         if (!result) {
             return finish(false);
         }
@@ -3256,7 +3304,7 @@ bool EvalShapeData(const ::spacemit::framework::SpineTensor & tensor,
         return finish(true);
     }
     if ((op == "Squeeze" && scalar) || (op == "Unsqueeze" && !scalar)) {
-        if (count > 2 || input.Dim().empty() == scalar) {
+        if (count > 2 || (input.Rank() == 0) == scalar) {
             return finish(false);
         }
         std::vector<int64_t> axes;
@@ -3283,7 +3331,7 @@ bool EvalShapeVector(const ::spacemit::framework::SpineTensor & tensor,
                      std::vector<ShapeDimTerm> &                out,
                      int                                        depth,
                      ShapeEvalMemo *                            memo) {
-    return tensor.Dim().size() == 1 && EvalShapeData(tensor, graph, out, depth, memo);
+    return tensor.Rank() == 1 && EvalShapeData(tensor, graph, out, depth, memo);
 }
 }  // namespace
 
@@ -3311,15 +3359,38 @@ bool ResolveShapeDerivedReshape(const ::spacemit::framework::SpineNode &  node,
     }
     ShapeEvalMemo             memo;
     std::vector<ShapeDimTerm> terms;
-    if (!EvalShapeVector(node.Input(1), graph, terms, 0, &memo) || terms.size() > ::common::DDim::kMaxRank) {
+    // Resolve the selected integers before any axis proof. SameResolvedDim
+    // starts at depth zero and can otherwise change a later term via memo.dim.
+    const auto                read_target = [&] {
+        terms.clear();
+        if (!EvalShapeVector(node.Input(1), graph, terms, 0, &memo) || terms.size() > ::common::DDim::kMaxRank) {
+            return false;
+        }
+        for (auto & term : terms) {
+            if (!term.source) {
+                continue;
+            }
+            if (const auto value = ShapeInteger(term, graph, &memo)) {
+                term = { true, *value };
+            }
+        }
+        return true;
+    };
+    if (!memo.Evaluate(read_target)) {
         return false;
     }
     namespace expr = ::common::shape_expr;
     std::vector<int64_t> shape;
-    const auto           same_axis = [&](const ShapeDimTerm & term, size_t axis) {
-        return term.source && SameResolvedDim(term.source, term.axis, &node.Input(0), axis, graph, &memo);
+    const auto           integer = [](const ShapeDimTerm & term) {
+        return term.is_const ? std::optional<int64_t>(term.value) : std::nullopt;
     };
-    const auto resolved = expr::ReshapeTarget(terms, node.Input(0).Dim().size(), allowzero, Constant, same_axis, shape);
+    // Admission accepts either legal classification. Only producing a zero
+    // marker or requiring a static target needs the axis equivalence proof.
+    const bool prove_axes = resolved_shape || !allow_runtime_shape;
+    const auto same_axis  = [&](const ShapeDimTerm & term, size_t axis) {
+        return prove_axes && term.source && SameResolvedDim(term.source, term.axis, &node.Input(0), axis, graph, &memo);
+    };
+    const auto resolved = expr::ReshapeTarget(terms, node.Input(0).Rank(), allowzero, integer, same_axis, shape);
     if (resolved == expr::Resolution::kStatic && resolved_shape) {
         *resolved_shape = std::move(shape);
     }
@@ -3350,32 +3421,29 @@ bool ResolveShapeDerivedSlice(const ::spacemit::framework::SpineNode &  node,
         values->clear();
         values->reserve(terms.size());
         for (const auto & t : terms) {
-            if (!t.is_const) {
+            const auto value = ShapeInteger(t, graph, &memo);
+            if (!value) {
                 return false;
             }
-            values->push_back(t.value);
+            values->push_back(*value);
         }
         return true;
     };
     std::vector<int64_t> starts, ends, axes, steps;
-    if (!eval_const_vec(node.Input(1), &starts) || !eval_const_vec(node.Input(2), &ends)) {
+    const bool           has_axes  = node.InputCount() > 3 && node.InputPtr(3) && node.Input(3).Exists();
+    const bool           has_steps = node.InputCount() > 4 && node.InputPtr(4) && node.Input(4).Exists();
+    if (!memo.Evaluate([&] {
+            return eval_const_vec(node.Input(1), &starts) && eval_const_vec(node.Input(2), &ends) &&
+                   (!has_axes || eval_const_vec(node.Input(3), &axes)) &&
+                   (!has_steps || eval_const_vec(node.Input(4), &steps));
+        })) {
         return false;
     }
-    if (node.InputCount() > 3 && node.InputPtr(3) && node.Input(3).Exists()) {
-        if (!eval_const_vec(node.Input(3), &axes)) {
-            return false;
-        }
-    } else {
-        axes.reserve(starts.size());
-        for (size_t i = 0; i < starts.size(); ++i) {
-            axes.push_back(static_cast<int64_t>(i));
-        }
+    if (!has_axes) {
+        axes.resize(starts.size());
+        std::iota(axes.begin(), axes.end(), int64_t{ 0 });
     }
-    if (node.InputCount() > 4 && node.InputPtr(4) && node.Input(4).Exists()) {
-        if (!eval_const_vec(node.Input(4), &steps)) {
-            return false;
-        }
-    } else {
+    if (!has_steps) {
         steps.assign(starts.size(), 1);
     }
     if (starts.size() != ends.size() || axes.size() != starts.size() || steps.size() != starts.size()) {

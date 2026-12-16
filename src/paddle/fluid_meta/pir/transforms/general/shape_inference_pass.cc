@@ -18,10 +18,31 @@
 
 namespace pir {
 
+bool ShapeInputData::TryApply(const Block & current, InferSymbolicShapeContext & context,
+                              const TensorDataContext & source) const {
+    if (&current != block || &source != constants || current.args_size() != arg_count) return false;
+    // Validate every slot before writing any fact to the new context.
+    for (const auto & entry : entries) {
+        const auto arg = current.arg(entry.index);
+        if (arg != entry.arg || arg.type() != entry.type || !context.HasShapeOrDataForValue(arg)) return false;
+    }
+    for (const auto & entry : entries) {
+        const auto & shape = context.GetShapeOrDataForValue(entry.arg).shape();
+        context.SetShapeOrDataForValue(entry.arg, symbol::TensorShapeOrDataDimExprs(shape, entry.data));
+    }
+    return true;
+}
+
 void SeedShapeData(const Block & block, InferSymbolicShapeContext & context, const TensorDataContext * constants,
-                   const TensorDataContext::RuntimeDataScope * runtime) {
+                   const TensorDataContext::RuntimeDataScope * runtime, ShapeInputData * inputs) {
     if (!constants && !runtime) return;
-    for (Value arg : block.args()) {
+    if (runtime) inputs = nullptr;
+    if (inputs && inputs->block) {
+        if (inputs->TryApply(block, context, *constants)) return;
+        inputs = nullptr;
+    }
+    for (uint32_t i = 0; i < block.args_size(); ++i) {
+        const auto arg = block.arg(i);
         if (!context.HasShapeOrDataForValue(arg)) continue;
         const auto & entry = context.GetShapeOrDataForValue(arg);
         if (!entry.isa<symbol::TensorShapeOrDataDimExprs>() || entry.shape().size() > 1) continue;
@@ -32,8 +53,14 @@ void SeedShapeData(const Block & block, InferSymbolicShapeContext & context, con
         const bool read = runtime ? runtime->ReadInt64(arg, &values, limit) :
                                     constants->IsInitializer(arg) && constants->ReadInt64(arg, &values, limit);
         if (!read) continue;
-        const std::vector<symbol::DimExpr> data(values.begin(), values.end());
+        std::vector<symbol::DimExpr> data(values.begin(), values.end());
         context.SetShapeOrDataForValue(arg, symbol::TensorShapeOrDataDimExprs(entry.shape(), data));
+        if (inputs) inputs->entries.push_back({i, arg, arg.type(), std::move(data)});
+    }
+    if (inputs) {
+        inputs->block = &block;
+        inputs->constants = constants;
+        inputs->arg_count = block.args_size();
     }
 }
 
@@ -179,8 +206,9 @@ void InferBlock(Block & block, InferSymbolicShapeContext & context, bool bound) 
 class ShapeInferencePass : public Pass {
   public:
     ShapeInferencePass(const TensorDataContext * constants = nullptr, bool bound = false,
-                       const TensorDataContext::RuntimeDataScope * runtime = nullptr) :
-        Pass("shape_inference_pass", 1), constants_(constants), bound_(bound), runtime_(runtime) {}
+                       const TensorDataContext::RuntimeDataScope * runtime = nullptr, ShapeInputData * inputs = nullptr) :
+        Pass("shape_inference_pass", 1), constants_(constants), bound_(bound), runtime_(runtime),
+        inputs_(bound ? nullptr : inputs) {}
 
     bool CanApplyOn(Operation * op) const override { return op->isa<ModuleOp>(); }
 
@@ -197,7 +225,7 @@ class ShapeInferencePass : public Pass {
                              "Shape binding requires known input ranks and dimensions");
             }
         }
-        SeedShapeData(module.block(), *context, constants, runtime_);
+        SeedShapeData(module.block(), *context, constants, runtime_, inputs_);
         InferBlock(module.block(), *context, bound_);
         if (runtime_) {
             // Never publish the payload or any derived values, including
@@ -212,13 +240,14 @@ class ShapeInferencePass : public Pass {
     const TensorDataContext * constants_;
     bool bound_;
     const TensorDataContext::RuntimeDataScope * runtime_;
+    ShapeInputData * inputs_;
 };
 
 }  // namespace
 
 std::unique_ptr<Pass> CreateShapeInferencePass(const TensorDataContext * data, bool bound,
-                                               const TensorDataContext::RuntimeDataScope * runtime) {
-    return std::make_unique<ShapeInferencePass>(data, bound, runtime);
+                                               const TensorDataContext::RuntimeDataScope * runtime, ShapeInputData * inputs) {
+    return std::make_unique<ShapeInferencePass>(data, bound, runtime, inputs);
 }
 }  // namespace pir
 

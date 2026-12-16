@@ -14,6 +14,7 @@
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_manager.h"
 
 namespace spacemit::optimizer_test {
@@ -368,6 +369,13 @@ TEST(OptimizerSharedWeightBatchMerge, CancelsOuterSplitAndConcatThroughFrontendP
     EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.concat").empty());
     EXPECT_TRUE(FindOps(*f.imported.program, "pd_op.split").empty());
     EXPECT_EQ(convs[0]->operand_source(0), packed);
+    // The merged operators were created after the regular post-structure walk.
+    const auto & analysis = pir::ShapeAnalysisManager::Instance().Get(f.imported.program.get());
+    for (auto * conv : convs) {
+        const auto * fact = analysis.TryGetShapeOrDataForValue(conv->result(0));
+        ASSERT_NE(fact, nullptr);
+        EXPECT_EQ(fact->shape(), (std::vector<symbol::DimExpr>{ 2, 8, 8, 32 }));
+    }
 }
 
 TEST(OptimizerSharedWeightBatchMerge, RejectsInvalidNonProfitableCyclicAndCseBranches) {
@@ -549,16 +557,30 @@ TEST(OptimizerSharedWeightBatchMerge, MergesMatchingQdqSiameseChainAndPreservesM
             }
             return v;
         };
-        const pir::Value out0 = unwrap_port_copy(opt.imported.outputs[0]);
-        const pir::Value out1 = unwrap_port_copy(opt.imported.outputs[1]);
-        ASSERT_NE(out0.defining_op(), nullptr);
-        ASSERT_NE(out1.defining_op(), nullptr);
-        EXPECT_EQ(out0.defining_op()->name(), "pd_op.split");
-        EXPECT_EQ(out0.defining_op(), out1.defining_op());
-        EXPECT_EQ(out0, out0.defining_op()->result(0));
-        EXPECT_EQ(out1, out0.defining_op()->result(1));
-        ASSERT_NE(out0.defining_op()->operand_source(0).defining_op(), nullptr);
-        EXPECT_EQ(out0.defining_op()->operand_source(0).defining_op()->name().rfind("pd_op.conv2d", 0), 0u);
+        const pir::Value out0  = unwrap_port_copy(opt.imported.outputs[0]);
+        const pir::Value out1  = unwrap_port_copy(opt.imported.outputs[1]);
+        auto *           split = out0.defining_op();
+        ASSERT_NE(split, nullptr);
+        ASSERT_EQ(split->name(), "pd_op.split");
+        ASSERT_EQ(split, out1.defining_op());
+        ASSERT_EQ(split->num_results(), 2u);
+        ASSERT_EQ(concats[0]->num_operands(), 2u);
+        ASSERT_EQ(opt.imported.inputs.size(), 2u);
+        ASSERT_EQ(opt.imported.input_names, (std::vector<std::string>{ "left", "right" }));
+        ASSERT_EQ(opt.imported.output_names, (std::vector<std::string>{ "l_out", "r_out" }));
+        // Either branch can be scheduled first. Each split slot must route
+        // back to the graph port that supplied the same concat slot.
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            auto * quantize = concats[0]->operand_source(slot).defining_op();
+            ASSERT_NE(quantize, nullptr);
+            ASSERT_EQ(quantize->name(), "pd_op.quantize_linear");
+            const auto input = unwrap_port_copy(quantize->operand_source(0));
+            const auto port  = input == opt.imported.inputs[0] ? 0 : 1;
+            EXPECT_EQ(input, opt.imported.inputs[port]);
+            EXPECT_EQ(split->result(slot), port == 0 ? out0 : out1);
+        }
+        ASSERT_NE(split->operand_source(0).defining_op(), nullptr);
+        EXPECT_EQ(split->operand_source(0).defining_op()->name().rfind("pd_op.conv2d", 0), 0u);
         EXPECT_EQ(pir::ValueDims(opt.imported.outputs[0]), (SpineDims{ 1, 4, 4, 64 }));
         EXPECT_EQ(pir::ValueDims(opt.imported.outputs[1]), (SpineDims{ 1, 4, 4, 64 }));
         EXPECT_TRUE(pir::ValueDtype(opt.imported.outputs[0]).isa<pir::Int8Type>());
