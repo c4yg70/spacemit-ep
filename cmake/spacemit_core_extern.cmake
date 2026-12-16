@@ -33,39 +33,6 @@ onnxruntime_fetchcontent_makeavailable(fmt)
 set(FMT_INCLUDE_DIR ${fmt_SOURCE_DIR}/include)
 
 # --------------------------------------------------------------------------- #
-set(MI_OVERRIDE
-    OFF
-    CACHE BOOL "" FORCE)
-set(MI_BUILD_TESTS
-    OFF
-    CACHE BOOL "" FORCE)
-set(MI_DEBUG_FULL
-    OFF
-    CACHE BOOL "" FORCE)
-set(MI_BUILD_SHARED
-    OFF
-    CACHE BOOL "" FORCE)
-# libonnxruntime_ep_spacemit.so is loaded as an onnxruntime shared provider via
-# dlopen (RTLD_NOW). mimalloc's default static build uses
-# -ftls-model=initial-exec, which sets DF_STATIC_TLS and forces the loader to
-# reserve the whole TLS block (dominated by glog's 30KB thread_msg_data) in the
-# static TLS area at dlopen time, failing with "cannot allocate memory in static
-# TLS block". Use local-dynamic TLS so the EP can be dlopen'd like any other
-# shared provider.
-set(MI_LOCAL_DYNAMIC_TLS
-    ON
-    CACHE BOOL "" FORCE)
-
-FetchContent_Declare(
-  mimalloc
-  URL ${DEP_URL_mimalloc}
-  URL_HASH SHA1=${DEP_SHA1_mimalloc}
-  FIND_PACKAGE_ARGS NAMES mimalloc)
-onnxruntime_fetchcontent_makeavailable(mimalloc)
-set(MIMALLOC_INCLUDE_DIR ${mimalloc_SOURCE_DIR}/include)
-set(MIMALLOC_LIB mimalloc-static)
-
-# --------------------------------------------------------------------------- #
 # Third-party sources are vendored as git submodules under thirdparty/.
 set(SPACEMIT_THIRDPARTY_DIR ${SPACEMIT_EP_ROOT_DIR}/thirdparty)
 

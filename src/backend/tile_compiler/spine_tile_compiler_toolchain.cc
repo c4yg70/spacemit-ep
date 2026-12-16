@@ -287,7 +287,7 @@ SpineEmitCToolchains ResolveSpineEmitCToolchains(const SpineEmitCCompileOptions 
     if (host.capabilities != cinn::backends::NativeSpeKernelCapabilities()) {
         SPINE_THROW_EX("host kit and loaded host core capabilities do not match");
     }
-    SpineEmitCToolchains result{ host, device, cross };
+    SpineEmitCToolchains result{ host, device };
     result.host.compiler   = host_compiler;
     result.device.compiler = device_compiler;
     result.host.march      = IsRiscv64Machine(host_machine) ? kDeviceMarch : "";

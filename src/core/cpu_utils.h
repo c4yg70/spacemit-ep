@@ -3,13 +3,11 @@
 
 #pragma once
 
+#include "core/core.h"
 #include "spert_arch_info.h"
 #include <string_view>
 #include <thread>
 #include <vector>
-
-#define SPINE_CACHE_LINE  64
-#define SPINE_CACHE_ALIGN __attribute__((aligned(SPINE_CACHE_LINE)))
 
 // Helpers for polling loops
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))

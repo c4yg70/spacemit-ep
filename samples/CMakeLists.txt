@@ -21,11 +21,7 @@ if(DEFINED ONNXRUNTIME_PUBLIC_INCLUDE_DIRS)
   target_include_directories(epc_model_runner
                              PRIVATE ${CMAKE_SOURCE_DIR}/include)
   target_compile_features(epc_model_runner PRIVATE cxx_std_17)
-  # The core library is linked explicitly because the sample allocates its
-  # buffers through ::spacemit::core::Alloc -- the same entry point the runtime
-  # uses -- rather than passing std::vector storage, which the descriptor's
-  # alignment requirement would (correctly) reject. The runtime DSO's own
-  # dependency on it is not enough for a direct reference.
+  # The runner calls SpeRT directly to allocate its aligned I/O buffers.
   target_link_libraries(
     epc_model_runner PRIVATE spine_epc_runtime ${SPINE_RUNTIME_TARGET}
                              ${CMAKE_DL_LIBS})

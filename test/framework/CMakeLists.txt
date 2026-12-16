@@ -39,7 +39,6 @@ target_link_libraries(
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
           ${PROTOBUF_LIB}
-          ${MIMALLOC_LIB}
           ${ABSEIL_LIBS})
 
 if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)

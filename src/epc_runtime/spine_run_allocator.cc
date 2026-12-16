@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "epc_runtime/spine_run_allocator.h"
+#include "core/core.h"
 
 #include <cstddef>
 #include <limits>
@@ -18,7 +19,7 @@ SpineRunAllocator::~SpineRunAllocator() {
 }
 
 void * SpineRunAllocator::AllocateManaged(int64_t id, int64_t size, int64_t type) {
-    if (id < 0 || size <= 0) {
+    if (id < 0 || size <= 0 || static_cast<uint64_t>(size) > SIZE_MAX) {
         SPINE_THROW_EX("invalid managed allocation: id {} size {}", id, size);
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -28,12 +29,12 @@ void * SpineRunAllocator::AllocateManaged(int64_t id, int64_t size, int64_t type
         if (existing->second.size == size && existing->second.type == type) {
             return existing->second.data;
         }
-        ::spacemit::core::Free(existing->second.data, existing->second.type);
+        spert::Free(existing->second.data);
         managed_bytes_ -= static_cast<size_t>(existing->second.size);
         managed_.erase(existing);
     }
 
-    void * block = ::spacemit::core::Alloc(size, type);
+    void * block = spert::Alloc(static_cast<size_t>(size), type);
     if (block == nullptr) {
         return nullptr;
     }
@@ -43,7 +44,7 @@ void * SpineRunAllocator::AllocateManaged(int64_t id, int64_t size, int64_t type
         // The ledger is what makes the block reachable again; without an entry
         // there is nothing that would ever free it, so release it now rather
         // than leak it out of a noexcept hook.
-        ::spacemit::core::Free(block, type);
+        spert::Free(block);
         return nullptr;
     }
     managed_bytes_ += static_cast<size_t>(size);
@@ -59,30 +60,30 @@ void SpineRunAllocator::ReleaseAllManaged() {
     }
     for (const auto & [id, block] : blocks) {
         (void) id;
-        ::spacemit::core::Free(block.data, block.type);
+        spert::Free(block.data);
     }
 }
 
 void * SpineRunAllocator::AllocatePlain(int64_t size, int64_t type) {
-    if (size <= 0) {
+    if (size <= 0 || static_cast<uint64_t>(size) > SIZE_MAX) {
         return nullptr;
     }
-    void * block = ::spacemit::core::Alloc(size, type);
+    void * block = spert::Alloc(static_cast<size_t>(size), type);
     if (block == nullptr) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     try {
-        plain_.push_back(PlainBlock{ block, type });
+        plain_.push_back(PlainBlock{ block, static_cast<size_t>(size) });
     } catch (...) {
-        ::spacemit::core::Free(block, type);
+        spert::Free(block);
         return nullptr;
     }
     plain_bytes_ += static_cast<size_t>(size);
     return block;
 }
 
-void SpineRunAllocator::ReleasePlain(void * buffer, int64_t type) {
+void SpineRunAllocator::ReleasePlain(void * buffer) {
     if (buffer == nullptr) {
         return;
     }
@@ -91,12 +92,11 @@ void SpineRunAllocator::ReleasePlain(void * buffer, int64_t type) {
         if (it->data != buffer) {
             continue;
         }
-        const int64_t recorded_type = it->type;
+        plain_bytes_ -= it->size;
         plain_.erase(it);
         // Released under the lock: the ledger must not reference a block that a
         // concurrent teardown could free twice.
-        ::spacemit::core::Free(buffer, recorded_type);
-        (void) type;
+        spert::Free(buffer);
         return;
     }
     // A pointer this allocator never handed out. Freeing it would corrupt a pool
@@ -113,7 +113,7 @@ void SpineRunAllocator::ReleaseAllPlain() {
         plain_bytes_ = 0;
     }
     for (const auto & block : blocks) {
-        ::spacemit::core::Free(block.data, block.type);
+        spert::Free(block.data);
     }
 }
 

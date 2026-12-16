@@ -28,7 +28,7 @@ API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 O
 | `src/frontend/onnxruntime/` | `onnxruntime::spacemit` | ORT 工厂、EP 回调、图导入、执行器池。 |
 | `src/framework/` | `spacemit::framework` | `SpineGraph`、`SpineNode`、`SpineTensor`、`SpineGraphExecutor` 和有序图端口。 |
 | `src/optimizer/` | `spacemit::optimizer` | 保留 SpineGraph 优化 pass。TileCompiler 按需调用图规范化函数。 |
-| `src/paddle/frontend/` | `cinn::tile_compiler` | SpineGraph 到 PIR、共享规范化和目标专化。 |
+| `src/paddle/frontend/` | `onnxruntime::spacemit`、`cinn::tile_compiler` | ONNX 算子校验与属性解析、SpineGraph 到 PIR、共享规范化和目标专化。 |
 | `src/backend/default/` | `spacemit::operator_impl` | Default 执行器、`OperatorItem`、dispatch、布局和内存计划。 |
 | `src/backend/tile_compiler/` | `spacemit::backend` | TileCompiler 执行器、编译工具链、生成代码装载与运行回调。 |
 | `src/contrib_ops/` | `mlir::speir::speoperator` | 编入 core，向 Default 和 TileCompiler 提供共享整算子实现。 |
@@ -49,7 +49,9 @@ EP 不加载算子插件，注册内容不参与图分区、后端校验或执�
 `RegisterExecutionProviderLibrary` 在每个环境注册一次插件。工厂提供 CPU 设备，应用从该环境取
 `SpacemiTExecutionProvider` 设备并添加到各 Session。EP 向 ORT 声明首选 NHWC 布局。
 C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 会在缺省时启用 INT8 QDQ 并关闭 ORT intra-op、inter-op
-spinning。Python 的 `onnxruntime_ep_spacemit` 提供库路径与 EP 名称，SessionOptions 由调用方设置。
+spinning。它在调用方未指定优化器禁用列表时默认禁用 `WeightBiasQuantization`。EPC 编译入口
+直接禁用此变换。这样可以避免 ORT 在分区前将源图中的浮点 bias 额外舍入到 INT32。
+Python 的 `onnxruntime_ep_spacemit` 提供库路径与 EP 名称，SessionOptions 由调用方设置。
 [工厂入口](../src/frontend/onnxruntime/spacemit_ep_lib_entry.cc) ·
 [C++ SDK](../include/onnxruntime_ep_spacemit_env.h.in) ·
 [Python 及参数示例](configuration_reference.md#ort-sessionoptions)
@@ -67,20 +69,24 @@ flowchart TD
 
 ### 分区和编译
 
-1. `GetCapability` 用公开 ORT 图 API 导入候选图。前端接管不区分具体执行后端，统一由 `SpineOpManager`
+1. `GetCapability` 用公开 ORT 图 API 导入候选图。已知类型和形状的常量只登记声明，
+   按准入需要取值，分区复核在同次回调内共享读取结果。前端接管不区分具体执行后端，统一由 `SpineOpManager`
    直接复用 Default 能力判定（`IsDefaultNodeSupported`，并保留配置中的按算子类型/节点名禁用过滤）
    评估候选节点，`GraphPartitioning` 依据 producer/consumer 边分组并计算分区分数。
    若原图被切分为多个分区，`GraphPartitioning` 内部会对每个分区的诱导子图迭代复核自洽性，将因分区边界丢失邻居依赖
    （如常量权重 DQ 链路或 `MatMulInteger` 融合链被切开）的节点退回 ORT CPU EP 并重新分区，
    同时保持商图无环。带隐式捕获的图留在 ORT 执行。ORT 节点句柄在本次回调内用于报告分组。
-2. `SpacemitEp::DoCompile` 从实际 fused graph 重新导入，记录原图指纹，
+2. `SpacemitEp::DoCompile` 从实际 fused graph 重新导入，仅为 TileCompiler 和 MLIR 计算原图指纹，
    调用 `CheckAndLegalizeGraph` 执行当前所选后端的校验与合法化，再建立输入输出绑定。
+   Default 和 EPC 导出在申请融合时指定 `drop_constant_initializers`。编译器接管每个不可变权重的活跃表示，
+   使 ORT 可以释放无其他消费者的初始值。运行时端口顺序以实际 fused node 为准。
+   回调句柄直接拥有分区状态，同一批所有分区成功后才发布句柄。
    已入区的节点如果被所选后端（例如 `tile_compiler`）拒绝，
    EP 将后端、节点名和算子类型写入编译错误。
 3. 普通 Session 的每个 fused node 配置一个 `OrtExecutorPool`。池中的副本各自持有图和可变运行状态。
    `SPACEMIT_EP_IMPL_BACKEND` 固定这些副本的实现，`SPACEMIT_EP_INTER_THREAD_NUM` 指定副本数，
    `SPACEMIT_EP_INTRA_THREAD_NUM` 指定每个副本的 SpeRT worker 数。两者由 EP 独立于 ORT 线程池配置。
-   x86 EPC 只编译路径在此阶段立即编译单个副本。
+   EPC 在此阶段只创建一个临时编译实例，同步导出后销毁，不创建推理池。
 
 [EP 回调实现](../src/frontend/onnxruntime/spacemit_ep.cc) ·
 [图分区](../src/framework/spine_graph_partitioning.cc) ·
@@ -98,7 +104,7 @@ sequenceDiagram
     O->>E: Compute
     E->>P: 获取执行器副本
     E->>R: BindInputs
-    E->>R: Compile
+    E->>R: PrepareForRun
     R-->>E: 返回具体输出元数据
     E->>O: 请求按具体 shape 分配输出
     E->>R: BindOutputs
@@ -108,7 +114,7 @@ sequenceDiagram
 ```
 
 `SpineGraphExecutor` 统一持有完整子图、有序端口、稳定的 I/O 描述符和通用线程、硬件及 profile 配置。
-这里的 `Compile` 是 **每次推理** 都会调用的后端入口，与 ORT 创建分区时的 `SpacemitEp::DoCompile` 分开。
+`PrepareForRun` 在每次绑定输入后调用。Default 在 ORT 的 `DoCompile` 中完成分区编译，运行期仅校验或准备具体形状计划。普通 JIT 仍在绑定输入后编译。
 它必须在 ORT 申请输出之前确定本次输出的 dtype 和 shape。相同输入签名也可能换一组缓冲区，
 因此每次仍需绑定 I/O。一个执行器副本同一时刻只服务一次请求，正常和异常路径均归还给池。
 [执行器基类](../src/framework/spine_graph_executor.h) ·
@@ -130,10 +136,9 @@ sequenceDiagram
 [ORT 图导入器](../src/frontend/onnxruntime/ort_graph_importer.cc) ·
 [图与端口定义](../src/framework/spine_graph.h)
 
-SpineGraph 持有 initializer 的 ONNX payload，图副本共享不可变存储。ONNX typed-field initializer
-在加入图时规范化成原始字节。可覆盖 initializer 保有运行时输入槽，调用方提供缓冲区时使用调用方数据，
-缺省时使用图持有的初始值。执行器由有序端口表建立运行时绑定清单，保留原端口索引。
-PIR 导入时将不可变常量的字节复制到执行器的前端常量上下文，后续绑定从该上下文借用数据。
+ONNX typed-field initializer 在加入图时规范化成原始字节。可覆盖 initializer 保有运行时输入槽。
+调用方提供缓冲区时使用调用方数据，缺省时使用图持有的初始值。执行器按端口顺序建立运行时绑定清单，
+保留原端口索引。不可变 initializer 的所有权和释放时机见[常量缓冲区生命周期](#常量缓冲区生命周期)。
 [公共端口绑定](../src/framework/spine_graph_executor.cc)
 
 图、PIR 和执行器端口区分逻辑 BOOL 与 UINT8。旧调用方可以在已知 BOOL 端口绑定 UINT8 缓冲区，
@@ -145,13 +150,73 @@ PIR 导入时将不可变常量的字节复制到执行器的前端常量上下�
 公共的 `SpineDims`、`kSpineDynamicDim` 和 `ShapeSize` 定义在 `spacemit_ep_core.h` 的 C++ 部分。
 [公共 DLPack 定义](../include/spacemit_ep_core.h)
 
+## 常量缓冲区生命周期
+
+同一个逻辑权重可以同时有源字节、折叠结果和打包后的存储。下面按最后一次读取说明各块由谁持有。
+解除一个绑定只会撤销该处的引用。自有块在最后一个所有者释放时回收，借用地址始终由原持有者管理。
+
+### 从 ORT 到源图
+
+1. `GetCapability` 对类型与形状已知的常量先登记声明，准入检查需要内容时才读取。
+   这些读取器只在本次回调内有效。`DoCompile` 从最终融合子图重新导入。
+2. Default 和 Tile EPC 在编译回调内同步读取常量。不可变、非空且满足元素自然对齐的数值张量
+   可直接借用 ORT 字节。兼容读取器若需要完整 TensorProto，才为请求的参数填入 raw_data。
+   Tile EPC 的指纹同时覆盖元数据和原始字节，无需先构造一份完整权重副本。
+3. 普通 Tile JIT、MLIR 和无法借用的源使用图自有数据。图副本可共享同一个 TensorProto。
+   `ReleaseCompileTimeInitializerData` 清除不可变项的数据、延迟读取器和借用视图，保留可覆盖输入的默认值。
+4. Default 和 EPC 申请融合时设置 `drop_constant_initializers`。该标志允许 ORT 省掉本分区的不可变权重输入。
+   其他分区或 CPU 节点仍在读取的原始权重由 ORT 按需保留。
+
+[ORT 入口](../src/frontend/onnxruntime/spacemit_ep.cc) · [初始化器存储](../src/framework/spine_graph.cc) ·
+[分区和副本创建](../src/backend/spine_executor_factory.cc)
+
+### PIR 的所有权和回收
+
+[framework::ConstantBuffer](../src/framework/constant_buffer.h) 区分只读借用 `ByteView` 和自有切片
+`OwnedSlice`。切片记录内存块的共享所有者、容量、偏移和有效长度。图自有字节通过别名指针共享
+TensorProto 的生命周期。折叠计算用 `ConstantWriter` 独占由 `spert::Alloc` 分配的对齐块，
+写完调用 `Finish()` 将其交给只读切片。写入中途退出由写入器释放。源图持有的切片和分组分配的切片
+都不会被当作可以独立接管的折叠结果。
+
+[TensorDataContext](../src/paddle/fluid_meta/pir/transforms/general/tensor_data_context.h) 按 SSA 值保存可选的
+缓冲区与来源名。`Find` 返回临时视图，不延长生命周期。`ReleasePayload` 保留参数声明并清除字节绑定与
+统计缓存。合法的零字节张量仍有绑定。逐帧推形数据只在 `RuntimeDataScope` 内有效。
+
+例如 `T = Add(A, B)`、`W = Relu(T)`、`Y = Mul(X, W)`，其中 A、B 是常量。逐元素折叠会依次写出 T 和 W。
+生成 W 后，如果 T 没有其他使用者且未作为图输出，折叠 pass 当场解除 T 的绑定。有分支或输出观察时
+仍保留 T。目标专化完成后再次检查所有源和输出，稳定过滤活跃源，清除无用数据和统计缓存。
+Default 可直接保留符合条件的 W。Tile 要将 W 放入目标常量区，宿主 Init 时两块内存会短暂共存。
+
+[逐元素折叠](../src/paddle/fluid_meta/pir/transforms/general/constant_folding_pass.cc) ·
+[专化后的清单](../src/paddle/frontend/passes_target_specialization.cc)
+
+### 初始化结束后谁持有常量
+
+| 路径 | 源数据的最后使用点 | 推理期持有者与共享范围 |
+| --- | --- | --- |
+| Default 静态和动态 | 分区编译时按实际 Prerun 的最后读取解绑。临时编译 PIR 销毁后，源图完成诊断并清除不可变数据 | 分区前向模板和每个副本的 PIR 共享同一批只读切片。换形与失败重建沿用这些块 |
+| Tile JIT | 本副本首次得到具体输入后，完成宿主 Init、ForwardPrepare 和诊断，再清除 PIR 与图的源引用 | 每个执行器的 `SpineCompiledMemory` 持有各自的常量区。尚未编译的副本继续持有源数据 |
+| Tile EPC | 编译回调内宿主 Init 把结果写入目标常量区，导出器同步消费，临时编译实例随后销毁 | 文件保存准备后的布局。设备加载一次，每个运行上下文借用模型的常量表 |
+| MLIR JIT | 首次同步执行按 `ConstantIndexMap` 调用 `bind_const`。后续编译仍可使用原数据 | 执行器保留图自有的原始常量，编译模块另行管理其内部表示 |
+| MLIR EPC | 编译回调内按槽号将原始常量写入对齐的导出区，写文件后临时区释放 | 设备在 ForwardPrepare 绑定原始常量，首次 Forward 仍可能执行 MLIR 内部打包 |
+
+Default 与 Tile 共享下面的 PIR 前端。MLIR 直接从 SpineGraph 构造自己的常量槽。
+两种 EPC 都由 `SpineModelState` 持有只读文件映射或 `copy_weights` 请求的自有副本。
+`SpineRunContext` 保留模型状态的共享引用，按各自的上下文分配前向工作区。
+最后一个模型或上下文释放状态时，常量表清空，文件解除映射或释放对应堆内存。
+
+[Default](../src/backend/default/spine_default_graph_executor.cc) · [Tile 初始化](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
+[MLIR 绑定](../src/backend/mlir/spine_mlir_graph_executor.cc) · [MLIR 导出](../src/backend/mlir/spine_mlir_aot.cc) ·
+[EPC 模型释放](../src/epc_runtime/spine_model_state.cc)
+
 ## 共享 PIR 前端
 
+[op_utils](../src/paddle/frontend/op_utils.h) 集中声明 ONNX 算子准入与参数解析函数。
+节点准入、后端能力检查和 PIR 导入共用 `paddle_op_utils`，能力检查无需链接具体执行引擎。
 Default 和 TileCompiler 使用 `SpineGraphImporter` 将同一套 SpineGraph 语义转换为 PIR。
 导入器解析 ONNX 名称、属性、布局和不可变 shape/axes 输入。空间算子按源域与布局属性确定轴角色，
 执行时可转换为 NWC、NHWC 或 NDHWC。源 ONNX 节点的名称、域和版本用于诊断。
 导入器按图顺序从 SpineGraph 读取不可变初始化器，可覆盖的默认值保留为运行期输入。
-`TensorDataContext` 统一持有参数顺序、来源名和原始字节，折叠常量也使用同一套登记接口。
 两端保留各自的源图预处理、推形时机和运行期绑定。注册、属性和形状推导来自 PIR 方言定义。
 [PIR 导入器](../src/paddle/frontend/spine_graph_importer.cc) · [PIR 算子定义](pir_op_def.md)
 
@@ -159,6 +224,9 @@ PassManager 借用一个 `PirGraphContext`，从中读取输入、常量和最�
 节点来源通过 PIR 结果的非语义 property 传递，生命周期由源图保证。Default 创建 Item 时读取来源，避免污染匹配和 CSE。
 前端先运行共享规范化和融合，再由目标专化选择具体算法，显式生成布局转换、打包权重和 epilogue 等操作。
 `pd_op.module_init` 封装有依赖顺序的常量准备，运行期使用它导出的结果。
+专化校验完成后，`ConstantBindings` 按原登记顺序保留仍有读者或作为图输出的源，记录直接读取值和
+`cf.yield` 的内外值对应关系，解除无用数据绑定。Tile 的源索引、数量与宿主 Init 地址数组共用此清单。
+Forward 通过常量区槽位访问准备结果，EPC 文件沿用相同偏移。
 Default 在共享流程上启用自己的 QDQ 模式和符合布局约束的原地 ConvAdd。
 TileCompiler 按目标能力与资源条件选择专化和生成代码。静态几何不足时，相关专化规则跳过候选。
 Default 更新运行形状时复用已编译的 PIR 和布局关系。
@@ -169,24 +237,28 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 ## Default 执行与内存规划
 
 `SpineDefaultGraphExecutor` 直接执行专化后的 PIR。一个分区可有多个执行器副本。
-每个副本独立持有以下状态，切换输入签名时只替换与具体形状有关的部分。
+分区共享只读模板与准备结果。副本各自维护可变执行状态，切换输入签名时只替换与具体形状有关的部分。
 
 | 生命周期 | 持有者和内容 | 何时更新 |
 | --- | --- | --- |
-| 首次编译至整体失效 | 执行器持有 PIR、布局和别名关系、SSA 值的 `BufferRecord`、Item、常量和准备结果。每个 Item 保存其固定的端口和目标约束。 | 首次建立。编译或恢复失败后整体丢弃。 |
+| 分区 | 前向模板、诊断来源、常量和推形依赖。 | `DoCompile` 建立一次，最后一个副本销毁后释放。 |
+| 执行器 | 私有 PIR、布局与别名、稳定的 `BufferRecord` 和 Item。 | 编译时实例化，推形或重绑失败后从模板恢复。 |
 | 一个输入签名 | `ShapePlan` 记录具体类型、布局、偏移、动态 padding、可执行 Item 的整组 dispatch、内存位置和工作区需求。 | 未命中时生成或覆盖。命中时恢复。 |
 | 一个副本的物理存储 | `RuntimeMemoryPlan` 管理中间块，执行器另持有共享工作区。 | 所有签名复用。切换时按需增减块数、扩充容量。 |
 | 一次调用 | 从 ORT 借用的 I/O 地址、依赖这些地址的别名、当前 worker 的上下文和临时区。 | 每次 `Predict` 重新绑定，使用到同步执行结束。 |
 
 ### 首次编译与执行
 
-1. `CompileProgram` 导入、规范化和专化 PIR，为需要独立存储的图输出插入物化操作。
-   `TensorLayoutPlan::Analyze` 确定哪些值共享存储、哪些操作只产生视图，以及每组存储的生命周期。
-2. `ReCompile` 把本次输入类型写入 PIR，执行 `kBound` 推形。`UpdateRecords` 解析具体布局和偏移，
-   `RefreshOutputs` 发布输出元数据。此时 ORT 还没有提供输出地址。
-3. `BindForwardPlan` 首次绑定常量、创建 Item 并依次执行常量准备。随后规划中间存储，
-   为每个可执行 Item 创建 dispatch、绑定一次几何，按各 Item 最大需求分配工作区。
-   纯视图 Item 保留在图中，跳过计算。
+1. `CompilePartition` 为每个 Default 分区导入、规范化、专化一次 PIR。编译时读取不可变权重，
+   执行 `module_init`。相同来源和布局的 Pack 由 CSE 复用，直接读取的消费者共享一次 Copy。
+   原布局的独立折叠块满足对齐和只读要求时，直接进入持久槽，省去接管用的 Copy。
+   准备 Item 在最后读取源后释放对应绑定，临时结果按使用区间复用。分区模板持有各持久切片，
+   按实际内存块检查与外部 I/O 的重叠。作为图输出的常量仍需写入调用方独立的可写地址。
+2. 每个副本从模板映射位置参数、常量、操作和输出，保留非语义来源信息，独立创建 Item、
+   物化必要的输出并分析布局。计划切换会写回 PIR 类型和 padding，不能跨副本共享这些可变状态。
+3. 输入形状固定且无运行时推形值依赖时，在编译回调内直接使用声明规格调用 `PrepareShape`。
+   否则在绑定真实输入后按签名准备。两者共用 `kBound` 推形、布局解析、输出规格、初次派发和几何调度，
+   分配各副本自己的前向中间块和最大工作区。静态分区从首帧起直接校验规格并重绑地址。
 4. ORT 绑定输出后，`Predict` 校验端口容量和重叠关系，更新外部别名，启动 SpeRT。
    同一个 Item 的 worker 共同执行该项，完成同步后才进入下一项，因此相邻 Item 可以复用工作区。
 
@@ -207,9 +279,9 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 
 | 当前请求 | 对 dispatch 的操作 | 形状和内存处理 |
 | --- | --- | --- |
-| 与活动签名相同 | 直接沿用 | `Compile` 返回，仍绑定本次 I/O。 |
+| 与活动签名相同 | 直接沿用 | `PrepareForRun` 返回，仍绑定本次 I/O。 |
 | 命中历史签名 | 换回整组已就绪的 dispatch | 恢复元数据，刷新输出，`Apply` 已存位置，重建别名。跳过推形、布局求解、位置搜索和逐项重绑。 |
-| 已有活动计划，新签名且仍有空位 | 以首次绑定的规格调用工厂，创建独立对象。仅对目标形状调用一次 `KernelReDispatch`。 | 执行 `ReCompile`，为新槽 `Build` 并 `Apply`。 |
+| 已有活动计划，新签名且仍有空位 | 以首次绑定的规格调用工厂，创建独立对象。仅对目标形状调用一次 `KernelReDispatch`。 | 执行 `PrepareShape`，为新槽 `Build` 并 `Apply`。 |
 | 新签名且容量已满，容量大于 1 | 复用最久未使用槽的对象，重绑目标几何 | 重新推形并覆盖该槽的签名、几何和位置。被淘汰的签名再次出现时算未命中。 |
 | 容量为 1 且签名变化 | 直接重绑当前对象 | 重新推形，临时计算并应用位置，不保留历史快照。 |
 
@@ -223,8 +295,8 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 `SwapDispatch` 将对象所有权移入槽中。切回时执行相反操作。各槽有独立的 dispatch 对象，
 共用常量、物理中间块和工作区。
 
-无论容量如何，若 `Compile` 的任一步失败，`ResetCompiledState`
-清空全部计划、命中计数和输出元数据，下一次从源图重新建立，避免执行部分更新的状态。
+动态推形、派发或恢复失败时，`ResetCompiledState` 清空当前副本的私有计划、命中计数和输出元数据。
+下一次从分区前向模板重建，沿用已准备的常量，不影响其他副本。
 
 [输入签名](../src/framework/spine_graph_executor.cc) ·
 [配置解析](../src/frontend/onnxruntime/spacemit_provider_factory_creator.cc) ·
@@ -285,7 +357,7 @@ TileCompiler 在具体输入 shape 上编译分区。生成端执行前端优化
 
 EmitC 产物包含共享头、Init 源和 Forward 源。JIT 从匹配的 `ccpkg` 取目标架构、内核构件、
 DLPack 头和 core 库。Init 准备常量和上下文，Forward 通过生成 ABI 绑定运行输入输出，
-在 SpeRT stream 上执行并等待完成。x86 EPC 交叉编译时，Host Init 在构建主机执行，
+在 SpeRT stream 上执行并等待完成。EPC 导出时，Host Init 在构建主机执行，
 Device Forward 编译为部署架构的代码。
 [TileCompiler 执行器](../src/backend/tile_compiler/spine_tile_compiler_graph_executor.cc) ·
 [TileCompiler runtime](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
@@ -301,8 +373,9 @@ Device Forward 编译为部署架构的代码。
 
 `epc_cli` 默认采用 TileCompiler，`--backend spine_mlir` 选择 MLIR。编译时禁用 ORT 的 CPU fallback，
 要求导出一个覆盖整图的分区，并校验固定的正秩、正轴长 I/O。TileCompiler 在编译端预处理常量，
-MLIR 导出原始常量并在目标端绑定。原生 RISC-V 编译在发布前
-还通过 ORT 执行一次 warm-up，x86 交叉编译在校验 Forward 的目标 ELF 后发布。
+MLIR 导出原始常量并在目标端绑定。原生 RISC-V 与 x86 交叉编译均在 `DoCompile` 完成导出，
+无需构造假输入或执行 Forward。会话创建成功且唯一分区的产物校验通过后发布，失败保留旧目录。
+加载、运行和数值检查由独立设备 Runtime 完成。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -338,10 +411,17 @@ Python 装载方式及运维参数见[配置参考](configuration_reference.md)�
 
 ## 运行时基础设施与内核
 
-- `libspacemit_core.so` 统一承载进程级内存服务、SHA-256、profiling、SpeRT 与标准/扩展内核。
-  `Alloc`、`Free` 是执行器、生成代码 hook 和 EPC runtime 的共同入口，分配失败通过空指针报告。
-  SpeRT 负责硬件目标、worker、barrier 和共享 scratch。
-  [core 内存](../src/core/memory.h) · [core 依赖边界](tile_compiler/spine_epc_runtime.md#1-the-core-layer)
+- `libspacemit_core.so` 统一承载 SpeRT、SHA-256、profiling 与标准/扩展内核。
+  EP 内部从 [core.h](../src/core/core.h) 引入 SpeRT 公共接口与编译 ABI。
+  独立 SDK 客户端直接包含 `spert.hpp`。普通存储用 `spert::Alloc(bytes)`，
+  设备内存用 `spert::Alloc(bytes, spert::kMemMMZ)`，两者均用 `spert::Free(ptr)` 释放。
+  不支持 MMZ 的平台申请 MMZ 时返回空指针。
+- Default 持久块、折叠结果、Init 临时块、中间张量和工作区直接使用 SpeRT。
+  Tile 和 MLIR 执行器保留按 ID 的复用，EPC 运行上下文分别跟踪有 ID 和无 ID 的分配。
+  这些层负责决定分配大小、地址复用和释放时机。生成代码的分配回调保留原 ABI，
+  `SpineExecutorOptions` 不再接受外部 allocator。EPC 权重默认只读映射，选择复制时使用 SpeRT。
+  [线程缓冲区](../src/core/core.cc) 继续用线程本地的对齐分配，仅按需扩容。
+  [core 依赖边界](tile_compiler/spine_epc_runtime.md#1-the-core-layer)
 - `spine_utils` 提供引擎侧环境解析、路径、ONNX 属性和 NPY 工具。生命周期内存规划器
   `spacemit::storage` 的源码位于 `src/core/spine_memory_planner.*`，由引擎工具库编译并依赖 Abseil。
   [工具库构建](../src/utils/CMakeLists.txt) · [编译 kit](../cmake/spine_ccpkg.cmake)

@@ -21,7 +21,7 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
     const Dims    shape{ test.batch, 7, 13, test.channels };
     GraphBuilder  builder("se_module");
     TensorMap     initializers;
-    const int64_t batch = test.batch;
+    const int64_t batch = test.rebind_batch ? -1 : test.batch;
     builder.AddInput("x", { batch, 7, 13, test.channels }, test.dtype);
     builder.AddOutput("y", { batch, 7, 13, test.channels }, test.dtype);
     const auto pattern = [](int64_t count, int seed, double scale) {
@@ -111,7 +111,7 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
         }
     }
     if (test.rebind_batch) {
-        // Reuse all operations and packed weights across 1 -> 2 -> 1. The
+        // Reuse all operations and prepared weights across 1 -> 2 -> 1. The
         // previous concrete result must not constrain the next symbolic batch.
         auto doubled = x;
         doubled.shape[0] *= 2;

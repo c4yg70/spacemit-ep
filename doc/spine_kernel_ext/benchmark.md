@@ -1,38 +1,26 @@
-# Spine Kernel Extension RVV Benchmarks
+# Spine Kernel 扩展库 RVV 基准测试
 
-> **Deprecated kernels removed (2026-08-30).** The v1 dense-frame window
-> kernels — `spe_conv2d_dw_nc`, `spe_pool2d_avg_nc`, `spe_pool2d_max_nc`, and
-> the `spe_pool2d_{avg,max}_nc_common` runtime-shape variants — were deleted
-> from the kernel library and the compiler ABI. The window operators now use
-> only the v2 row-table kernels (`spe_conv2d_dw_nc`,
-> `spe_pool2d_{avg,max}_nc`). The sections below are retained as a
-> historical record of the removed kernels; their numbers no longer describe
-> anything the compiler emits.
+> **已移除弃用内核（2026-08-30）。** 内核库和编译器 ABI 已删除 v1 稠密整帧窗口内核 `spe_conv2d_dw_nc`、`spe_pool2d_avg_nc`、`spe_pool2d_max_nc` 及运行时形状变体 `spe_pool2d_{avg,max}_nc_common`。窗口算子现在只使用 v2 行表内核（`spe_conv2d_dw_nc`、`spe_pool2d_{avg,max}_nc`）。下文涉及已移除内核的章节仅保留作历史记录，其中的数据已不能代表编译器当前生成的调用。
 
-## RVV reduction matrix
+<a id="rvv-reduction-matrix"></a>
 
-Run the installed RVV benchmark on an idle device using the same test
-executable for both core libraries. Check the library path with `ldd`.
+## RVV 归约测试矩阵
+
+在空闲设备上运行已安装的 RVV 基准测试。两个核心库须使用同一测试可执行文件，并通过 `ldd` 检查库路径。
 
 ```sh
 spacemit_spekernel_ext_perf_test --benchmark_filter='rvv/reduction/' \
   --benchmark_min_time=0.008s --benchmark_out=reduce.json --benchmark_out_format=json
 ```
 
-Each run covers 160 combinations. The 12 main paths are FP16, FP32 and
-quantized INT8 Sum and Avg in NC and CN. Quantized Avg with floating output
-adds four paths. Each path measures ten shapes, including one output, one
-term, channel tails, a padded pitch and long rows. The `pad` argument is in
-elements. Use the `kernel_ns` counter for time per call. A timed batch makes
-1,000 calls on one worker with warm shared buffers. No staging or model
-dispatch time is included.
+每轮覆盖 160 种组合。主要的 12 条路径为 FP16、FP32 和量化 INT8 在 NC、CN 两种布局下的 Sum 和 Avg。
+量化 Avg 的浮点输出再增加四条路径。每条路径测试十种形状，覆盖单输出、单项、通道尾部、带填充的行距和长行。`pad` 参数以元素计。
+单次调用耗时取 `kernel_ns` 计数器。每个计时批次在一个工作线程上使用已预热的共享缓冲区调用 1,000 次，不包括数据暂存或模型派发耗时。
 
-On K3, five alternating runs per library compared the new RVV implementation
-with `93fd9915` on the common ten-shape matrix above (all shapes fit the K1
-shared arena). The table reports 100 times one minus the geometric mean of
-the per-shape median time ratios, with equal weight for all ten shapes.
+在 K3 上，用上述十种形状组成的通用矩阵比较新 RVV 实现和 `93fd9915`。两个库交替运行，各跑五轮。所有形状均能放入 K1 共享内存区。
+下表报告耗时降幅，先对各形状的耗时中位数求新旧比值，再对十个比值等权求几何平均，用 1 减去该平均值后乘以 100。
 
-| Input → output | Avg NC | Avg CN | Sum NC | Sum CN |
+| 输入 → 输出 | Avg NC | Avg CN | Sum NC | Sum CN |
 | --- | ---: | ---: | ---: | ---: |
 | FP16 → FP16 | 45.7% | 44.8% | 44.7% | 46.0% |
 | FP32 → FP32 | 54.9% | 25.3% | 54.5% | 26.5% |
@@ -40,37 +28,27 @@ the per-shape median time ratios, with equal weight for all ten shapes.
 | INT8 → FP16 | 50.6% | 51.2% | — | — |
 | INT8 → FP32 | 50.5% | 50.3% | — | — |
 
-These are aggregate kernel results at 1.8 GHz on K3 A100 cores (a second K3
-board agreed within 0.2 percentage points on all 16 paths). Short reductions
-can still cost more: FP32 Avg NC with three terms and seven outputs took
-about 4 ns more per call. On K1 (1.8 GHz X60 cores) with the same matrix,
-aggregate latency fell by 14.2%–26.9% for FP16, 9.8%–17.5% for FP32, and
-49.8%–68.1% for quantized INT8, with isolated per-shape regressions (notably
-~20% on FP32 CN `n=784, c=32`).
+以上为 K3 A100 核心在 1.8 GHz 下的内核汇总结果。另一块 K3 板的全部 16 条路径与此结果相差不到 0.2 个百分点。
+短归约仍可能更慢，例如 FP32 Avg NC 在三项、七个输出时，每次调用约多耗时 4 ns。
+K1（1.8 GHz X60 核心）使用同一矩阵时，FP16、FP32 和量化 INT8 的汇总延迟分别下降 14.2%–26.9%、9.8%–17.5% 和 49.8%–68.1%。
+个别形状出现性能回退，其中 FP32 CN `n=784, c=32` 的回退约为 20%。
 
-## LayerNorm migration from spine-kernel (2026-09-20)
+## 从 spine-kernel 迁移 LayerNorm（2026-09-20）
 
-Direct kernel measurements on K3, pinned to CPU 3, userspace governor at
-1.8 GHz. Before each run, short-interval `vmstat` samples showed 99-100% idle
-CPU and no unrelated compute workload. The baseline is the extension RVV
-LayerNorm from commit `64a7c23f`; the migrated implementation follows
-spine-kernel commit `5ce9685179bc325595fd58266c26eee0b32dae00`.
-Both kernels were freshly compiled with GCC 14.3.0, `-O3 -DNDEBUG`,
-`-march=rv64gcv_zfh_zvfh_zba_zicbop_zihintpause -mabi=lp64d`, and disabled
-compiler auto-vectorization. They run in the same executable, using the same
-buffers and alternating baseline/candidate measurement order.
+在 K3 上直接测量内核，绑定 CPU 3，通过 userspace 调频策略固定在 1.8 GHz。
+每轮运行前，短间隔 `vmstat` 采样显示 CPU 空闲率为 99-100%，没有其他计算负载。
+基线为提交 `64a7c23f` 中的扩展 RVV LayerNorm。
+迁移实现以 spine-kernel 提交 `5ce9685179bc325595fd58266c26eee0b32dae00` 为准。
+两个内核均用 GCC 14.3.0 重新编译，使用 `-O3 -DNDEBUG` 和 `-march=rv64gcv_zfh_zvfh_zba_zicbop_zihintpause -mabi=lp64d`，关闭编译器自动向量化。
+在同一可执行文件中运行两个内核，使用相同的缓冲区，并交替安排基线与候选实现的测量顺序。
 
-Each case warms both kernels ten times. The call count doubles until a baseline
-batch exceeds 15 ms, then each kernel runs seven timed batches at that call
-count. Values below are median microseconds per call from the second complete
-run; speedup ranges cover both complete runs. These are warm-buffer,
-single-thread kernel timings, excluding framework launch, staging and models.
-NC uses row stride `c*sizeof(T)` and channel stride `sizeof(T)`; CN uses row
-stride `sizeof(T)` and channel stride `n*sizeof(T)` for both input and output.
-Gamma and beta are present. Input element `i` is `((37*i)%101-50)/25`, gamma
-channel `j` is `0.5+(j%7)*0.125`, beta is `(j%5-2)*0.125`, epsilon is `1e-5`.
+每个用例对两个内核各预热十次。调用次数逐次翻倍，直至基线单批耗时超过 15 ms，再按该调用次数对每个内核计时七批。
+下表耗时取第二次完整运行中单次调用微秒数的中位数，加速比范围覆盖两次完整运行。计时仅涵盖缓冲区已预热的单线程内核执行，不含框架启动、数据暂存或模型执行。
+输入和输出的 NC 行步长为 `c*sizeof(T)`，通道步长为 `sizeof(T)`。
+CN 行步长为 `sizeof(T)`，通道步长为 `n*sizeof(T)`。gamma 和 beta 均存在。
+输入元素 `i` 的值为 `((37*i)%101-50)/25`，gamma 的通道 `j` 值为 `0.5+(j%7)*0.125`，beta 为 `(j%5-2)*0.125`，epsilon 为 `1e-5`。
 
-| Type | n x c | Layout | Baseline us | Migrated us | Speedup across two runs |
+| 类型 | n x c | 布局 | 基线（us） | 迁移后（us） | 两轮加速比范围 |
 |---|---|---|---:|---:|---:|
 | FP32 | 197 x 768 | NC | 369.28 | 126.65 | 2.92-3.12x |
 | FP16 | 197 x 768 | NC | 421.01 | 169.88 | 2.47-2.48x |
@@ -79,46 +57,34 @@ channel `j` is `0.5+(j%7)*0.125`, beta is `(j%5-2)*0.125`, epsilon is `1e-5`.
 | FP32 | 4 x 4096 | CN | 66.74 | 38.96 | 1.71-1.74x |
 | FP16 | 49 x 96 | CN | 22.19 | 22.36 | 0.992x |
 
-The FP16 `49 x 96` CN case has a repeatable approximately 0.8% regression;
-no shape-specific dispatch was added. Of the 28 dtype/layout/shape combinations
-measured, the other 27 improved. Cases with n=1 have identical NC/CN physical
-layouts; they are not independent layout evidence.
+FP16 `49 x 96` CN 用例可重复观察到约 0.8% 的性能回退，未为此添加按形状特化的派发。
+测量的 28 种数据类型、布局和形状组合中，其余 27 种均有改善。n=1 时 NC/CN 的物理布局相同，不能视为独立的布局验证证据。
 
-Correctness was checked before timing against the previous kernel for these
-ordinary inputs. Separately, freshly built spine-kernel NC assembly and the
-migrated kernel gave identical outputs in 88 cases per dtype: n=1/2/3/197,
-c=2/13/31/32/33/127/128/129/768/1025/4096, beta absent/present. Six dedicated
-unit tests pass on host Debug and K3 Release, including independent strides,
-guards, exact aliasing and the new moment-variance precision contract.
+对这些常规输入，在计时前已对照原内核检查正确性。
+另将新构建的 spine-kernel NC 汇编实现与迁移后的内核比较，每种数据类型的 88 个用例输出完全一致，覆盖 n=1/2/3/197、c=2/13/31/32/33/127/128/129/768/1025/4096，以及有无 beta 两种情况。
+六项专项单元测试均在主机 Debug 和 K3 Release 上通过，覆盖独立步长、保护区、完全别名及新的矩法方差精度约定。
 
-This migration intentionally adopts `E[x^2]-mean^2`, including its cancellation
-limitations; the former centered algorithm is not the numerical oracle for
-large-mean inputs. See the [numerical contract](../okf-helper/references/nn.md#spe_layernorm_nc).
-Validation covers the direct kernels; no full-model speedup or full EP build is
-claimed.
+此次迁移有意采用 `E[x^2]-mean^2`，保留该公式的相消限制。
+对均值较大的输入，原来的中心化算法不再作为数值参考，详见[数值约定](../okf-helper/references/nn.md#spe_layernorm_nc)。
+验证仅覆盖直接调用的内核，未给出整模型加速或完整 EP 构建的结论。
 
-## Signed depthwise requantization (2026-09-06)
+## 有符号逐通道卷积再量化（2026-09-06）
 
-K3 Release, one SPERT compute worker, fresh deployed binaries and no unrelated
-compute workload. Both implementations use shared-memory input, packed NB32
-weights, pad, channel scale, colsum, f32 bias and output. Each batch contains
-1,000 calls; Google Benchmark repeats batches for at least 0.1 seconds and
-reports three repetitions. Median `kernel_ns` is converted to microseconds.
-This compares the RVV kernel with the existing scalar extension on the same
-worker, excluding launch and staging; it is not an end-to-end model speedup.
+测试使用 K3 Release 构建和一个 SPERT 计算工作线程，已部署新构建的二进制文件，设备上没有其他计算负载。
+两种实现均在共享内存中使用输入、打包的 NB32 权重、填充值、通道缩放系数、列和、f32 偏置和输出。
+每批调用 1,000 次，Google Benchmark 在至少 0.1 秒内重复执行批次，报告三次重复测量结果。`kernel_ns` 的中位数换算为微秒。
+此处在同一工作线程上比较 RVV 内核和已有 scalar 扩展，排除启动和数据暂存时间，不能据此推断端到端模型加速比。
 
-Interior uses `oh=1,ow=16,cin=32`; edge uses `oh=1,ow=15,cin=31`, one null
-row and one clipped column. Input zp is -17, output zp is 3, scale varies by
-channel, bias is 0.5, and integer clip bounds are [-101,109]. The row-table
-extent follows each geometry, including dilation. Correctness is verified
-separately against scalar and an independent integer-dot/epilogue oracle.
+内部用例采用 `oh=1,ow=16,cin=32`。边界用例采用 `oh=1,ow=15,cin=31`，含一个空行和一个被裁剪的列。
+输入零点为 -17，输出零点为 3，缩放系数按通道变化，偏置为 0.5，整数限幅区间为 [-101,109]。行表范围随几何配置变化，并计入膨胀率。
+正确性通过 scalar 实现和独立的整数点积与后处理参考实现另行验证。
 
 ```bash
 ./spacemit_spekernel_ext_perf_test --benchmark_filter=spe_dw_quantize \
   --benchmark_min_time=0.1s --benchmark_repetitions=3
 ```
 
-| Geometry / boundary | Scalar us | RVV us | Speedup |
+| 几何配置 / 边界 | scalar（us） | RVV（us） | 加速比 |
 |---|---:|---:|---:|
 | `k3s1d1/edge_true` | 82.399 | 2.101 | 39.21x |
 | `k3s1d1/edge_false` | 90.988 | 2.360 | 38.55x |
@@ -131,14 +97,12 @@ separately against scalar and an independent integer-dot/epilogue oracle.
 | `k3s1d2/edge_true` | 82.802 | 2.328 | 35.57x |
 | `k3s1d2/edge_false` | 90.973 | 2.804 | 32.44x |
 
-## Signed pooling and packing (2026-09-06)
+## 有符号池化与打包（2026-09-06）
 
-K3, Release build, one SPERT compute worker, with fresh binaries deployed and
-no unrelated compute workload. Each batch runs 1,000 calls in shared memory;
-Google Benchmark repeats batches for at least 0.1 seconds, with three repetitions.
-The table reports median `kernel_ns` in microseconds. Baseline is the current
-scalar extension on the same worker, including its prepared average parameters.
-These are kernel timings, excluding launch, staging and end-to-end model costs.
+测试使用 K3 Release 构建和一个 SPERT 计算工作线程，已部署新构建的二进制文件，设备上没有其他计算负载。
+每批在共享内存中调用 1,000 次，Google Benchmark 在至少 0.1 秒内重复执行批次，共做三次重复测量。
+下表以微秒表示 `kernel_ns` 的中位数。基线为在同一工作线程上运行的现有 scalar 扩展，包含预先准备的平均值计算参数。
+计时仅覆盖内核，不含启动、数据暂存和端到端模型开销。
 
 ```bash
 ./spacemit_spekernel_ext_perf_test \
@@ -146,14 +110,13 @@ These are kernel timings, excluding launch, staging and end-to-end model costs.
   --benchmark_min_time=0.1s --benchmark_repetitions=3
 ```
 
-Reduction uses `n=196,c=129`. Pooling uses i8 3x3/s1, NB128, `oh=1,ow=16,c=129`,
-with include-pad and input/output zp -17/3. `edge_true` omits one row and clips
-one column. Direct pack uses i8 M16K16, input 5x23x72, packed height 3 and two
-M blocks, with top/left padding and K tails. Im2col uses the shapes selected
-by `SpeIm2col2dNc`: 1x1 input 32x32x129; 3x3 and asymmetric windows 16x16x75;
-5x5/s1 input 8x8x75; 5x5/s2 input 10x10x193; 7x7/s2 input 16x16x49.
+归约采用 `n=196,c=129`。池化采用 i8 3x3/s1、NB128、`oh=1,ow=16,c=129`，除数包含填充，输入和输出零点分别为 -17、3。
+`edge_true` 省去一行并裁剪一列。
+直接打包采用 i8 M16K16，输入为 5x23x72，打包高度为 3、有两个 M 块，包含顶部和左侧填充以及 K 尾部。
+Im2col 使用 `SpeIm2col2dNc` 选取的形状。
+1x1 输入为 32x32x129，3x3 和非对称窗口输入为 16x16x75，5x5/s1 输入为 8x8x75，5x5/s2 输入为 10x10x193，7x7/s2 输入为 16x16x49。
 
-| Kernel / case | Scalar us | RVV/IME2 us | Speedup |
+| 内核 / 用例 | scalar（us） | RVV/IME2（us） | 加速比 |
 |---|---:|---:|---:|
 | `spe_reduce_max_nc/f32/n196_c129` | 149.322 | 4.765 | 31.34x |
 | `spe_reduce_max_nc/f16/n196_c129` | 204.443 | 2.342 | 87.28x |
@@ -176,61 +139,48 @@ by `SpeIm2col2dNc`: 1x1 input 32x32x129; 3x3 and asymmetric windows 16x16x75;
 | `spe_im2col_1x7s1/i8` | 15.707 | 11.490 | 1.37x |
 | `spe_im2col_7x1s1/i8` | 79.364 | 44.688 | 1.78x |
 
-The byte im2col implementation combines contiguous window-row spans and padding
-runs. Fully valid windows bypass boundary handling; 1x1/s1 copies whole output
-rows, while single-column windows reuse adjacent vertical windows. These rules
-replace per-tap byte copies that regressed several large windows in the first
-measurement. All eleven registered geometries pass scalar cross-checks with
-nonzero padding, channel tails, groups and custom row pitches.
+字节 im2col 实现分别合并窗口行内的连续区段和连续填充段。完全有效的窗口跳过边界处理。1x1/s1 复制整条输出行，单列窗口则复用垂直相邻的窗口。
+这些规则取代了首次测量时导致多个较大窗口性能回退的逐采样点字节复制。
+所有十一种已注册的几何配置均通过了与 scalar 的交叉检查，覆盖非零填充、通道尾部、分组和自定义行距。
 
-The following sections describe earlier measurements and their own methods.
+以下各节记录较早的测量结果及各自采用的方法。
 
-## Method
+## 测量方法
 
-The measurements below were collected from Release commit
-`835e53f74a53c6d72e8be25b33d32424c44352f6`. Each Google Benchmark iteration
-creates one `stream.launch(spert::Grid{1})`, executes 100,000 RVV kernel calls in
-the launch closure, and waits for `future.sync()`. The A100 worker starts its
-timer immediately before the first kernel call and stops it immediately after
-the last call. Google Benchmark uses this interval as manual time. Launch,
-synchronization, arena allocation, and status reporting are excluded.
+以下测量数据来自提交 `835e53f74a53c6d72e8be25b33d32424c44352f6` 的 Release 构建。
+Google Benchmark 每次迭代创建一个 `stream.launch(spert::Grid{1})`，在启动闭包中执行 100,000 次 RVV 内核调用，然后等待 `future.sync()`。
+A100 工作线程在首次内核调用前立即开始计时，最后一次调用结束后立即停止计时。
+Google Benchmark 将此区间作为手动计时结果，排除启动、同步、内存区分配和状态报告的时间。
 
-Every input, weight, bias, and output region is allocated directly from
-`ctx->shared_buffer()` inside the launch closure. The benchmark does not
-initialize buffers, copy data from or to DDR, read output, or validate output.
-Correctness is covered separately by the scalar-versus-RVV unit tests.
+在启动闭包中，所有输入、权重、偏置和输出区域均直接从 `ctx->shared_buffer()` 分配。
+基准测试不初始化缓冲区，不与 DDR 互拷数据，也不读取或验证输出。正确性另由比较 scalar 和 RVV 的单元测试覆盖。
 
-`kernel_ns` is the worker-side measured interval divided by the number of inner
-kernel calls. `GB/s` is logical working-set throughput: MV counts vector,
-weight, bias, and output bytes; tile copy counts input and output bytes; im2col
-counts the full input and output regions. It is not a hardware memory-bus
-counter. MV `GFLOP/s` counts one multiply and one add per matrix element. There
-is no performance pass threshold.
+`kernel_ns` 为工作线程侧测量的时间除以内部内核调用次数。`GB/s` 表示逻辑工作集吞吐量。
+MV 统计向量、权重、偏置和输出字节数，分块复制统计输入和输出字节数，im2col 统计完整输入和输出区域。该值并非硬件内存总线计数器的读数。
+MV 的 `GFLOP/s` 按每个矩阵元素一次乘法和一次加法计算。未设性能通过阈值。
 
-## Target
+## 目标环境
 
-| Item | Value |
+| 项目 | 取值 |
 | --- | --- |
-| Board | SpacemiT K3 |
-| Kernel | Linux 6.18.3-generic, riscv64 |
-| Measured core | A100 compute core, worker CPU 8 |
-| RVV VLEN | 1,024 bits / 128 bytes on the launched A100 worker |
-| Host core VLEN | 256 bits / 32 bytes on X100; not used by the kernel launch |
-| Shared memory | 384 KiB / 393,216 bytes per worker |
-| spert resources | 8 compute cores, core architecture ID `0xA064` |
-| Compiler | GCC 14.3.0, `rv64gcv_zfh_zvfh` Release build |
+| 板卡 | SpacemiT K3 |
+| 操作系统内核 | Linux 6.18.3-generic，riscv64 |
+| 被测核心 | A100 计算核，工作线程位于 CPU 8 |
+| RVV VLEN | 1,024 位 / 128 字节（已启动的 A100 工作线程） |
+| 主机核心 VLEN | 256 位 / 32 字节（X100 上的值，启动内核时未使用） |
+| 共享内存 | 每个工作线程 384 KiB / 393,216 字节 |
+| spert 资源 | 8 个计算核，核心架构 ID 为 `0xA064` |
+| 编译器 | GCC 14.3.0，`rv64gcv_zfh_zvfh`，Release 构建 |
 | Google Benchmark | 1.8.5 |
-| Run time | 2026-08-23T23:30:44+08:00 |
+| 运行时间 | 2026-08-23T23:30:44+08:00 |
 
-CPU frequency scaling was enabled during the run. Google Benchmark reported a
-load average of 2.21, 2.64, and 2.88 at startup.
+测试期间启用 CPU 动态调频。Google Benchmark 启动时报告的平均负载依次为 2.21、2.64、2.88。
 
-## Cases
+## 测试用例
 
-All working-set sizes include the benchmark arena's worst-case initial
-alignment padding and 64-byte alignment between regions.
+所有工作集大小均计入基准测试内存区在最坏情况下的初始对齐填充，以及各区域之间的 64 字节对齐开销。
 
-| Kernel | Type | Shape | Working set |
+| 内核 | 类型 | 形状 | 工作集 |
 | --- | --- | --- | ---: |
 | `spe_mv` | F32 | K=259, M=256 | 262.1 KiB |
 | `spe_mv` | F16 | K=259, M=256 | 131.1 KiB |
@@ -243,15 +193,13 @@ alignment padding and 64-byte alignment between regions.
 | `spe_im2col_2d_nc<3,3,1,1>` | F32 | 16x16x37 | 370.1 KiB |
 | `spe_im2col_2d_nc<3,3,1,1>` | F16 | 16x16x75 | 375.1 KiB |
 
-The odd K/channel dimensions exercise vector tails and do not assume a fixed
-VLEN.
+K 和通道数取奇数以覆盖向量尾部，不假定固定 VLEN。
 
-## Results
+## 测试结果
 
-The table reports the median of five repetitions. CV is the coefficient of
-variation of worker-side kernel time across those repetitions.
+下表报告五次重复测量的中位数。CV 是各次重复测量中工作线程侧内核耗时的变异系数。
 
-| Kernel | Type | Median `kernel_ns` | `GB/s` | `GFLOP/s` | Kernel-time CV |
+| 内核 | 类型 | `kernel_ns` 中位数 | `GB/s` | `GFLOP/s` | 内核耗时 CV |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `spe_mv` | F32 | 35,138.3 | 7.636 | 3.774 | 0.003% |
 | `spe_mv` | F16 | 37,054.6 | 3.620 | 3.579 | 0.003% |
@@ -264,42 +212,30 @@ variation of worker-side kernel time across those repetitions.
 | `spe_im2col_2d_nc<3,3,1,1>` | F32 | 34,721.1 | 10.912 | - | 0.007% |
 | `spe_im2col_2d_nc<3,3,1,1>` | F16 | 34,768.6 | 11.044 | - | 0.013% |
 
-## Interpretation
+## 结果解读
 
-All ten worker-side measurements were stable across repetitions, with CV
-between 0.003% and 0.084%. These numbers are absolute RVV measurements, not
-scalar speedup claims, and they intentionally exclude runtime launch and
-synchronization overhead.
+十项工作线程侧测量在多次重复时均表现稳定，CV 在 0.003% 至 0.084% 之间。这里给出 RVV 的绝对测量值，未计算相对 scalar 的加速比，且有意排除了运行时启动与同步开销。
 
-For each channel chunk, 3x3s2 reads a 3x9 input window as 27 vectors and emits
-four patches at width offsets 0, 2, 4, and 6. The 3x3s1 specialization reads
-the same 27 vectors and emits seven patches at offsets 0 through 6. The stride
-template selects m4 for s2 and m2 for s1 based on their measured store costs.
-Compared with the same worker-side methodology before width reuse, the 3x3s2
-F32 and F16 medians improved by approximately 1.1% and 1.6%.
+对每个通道块，3x3s2 将一个 3x9 输入窗口读为 27 个向量，在宽度方向偏移 0、2、4、6 处输出四个图像块。
+3x3s1 特化读取相同的 27 个向量，在偏移 0 至 6 处输出七个图像块。根据实测的存储开销，步幅模板对 s2 选择 m4，对 s1 选择 m2。
+与引入宽度方向复用前使用相同工作线程侧测量方法所得的结果相比，3x3s2 的 F32 和 F16 耗时中位数分别改善约 1.1% 和 1.6%。
 
-All channel loops use dynamic `vsetvl` and have no fixed-VLEN branches. This
-run exercises the 1,024-bit A100 configuration; it does not replace validation
-on other hardware VLEN values.
+所有通道循环均使用动态 `vsetvl`，没有针对固定 VLEN 的分支。此次运行覆盖 1,024 位 A100 配置，不能替代其他硬件 VLEN 取值下的验证。
 
-## New RVV Specializations
+## 新增 RVV 特化
 
-### `spe_mv` epilogue and K-threshold update
+### `spe_mv` 后处理与 K 阈值更新
 
-`spe_mv` now exposes `spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE|EPILOGUE_TYPE_MINMAXCLIP, false>(..., void *epilogue)`;
-the bias remains the third pointer argument, and `epilogue` carries
-`spe_epilogue_params_t<float>` only for min/max clipping. The RVV implementation
-uses a small-K inline-assembly path for `K <= 2*V`, a four-vector path for
-`K <= 4*V`, and a general 4/1-row intrinsic fallback. On the VLEN=1024 A100
-worker, `V` is 32 for F32 and 64 for F16.
+`spe_mv` 现提供 `spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE|EPILOGUE_TYPE_MINMAXCLIP, false>(..., void *epilogue)`。
+偏置仍为第三个指针参数，`epilogue` 仅在按最小值和最大值限幅时携带 `spe_epilogue_params_t<float>`。
+RVV 实现在 `K <= 2*V` 时使用小 K 内联汇编路径，在 `K <= 4*V` 时使用四向量路径，通用回退路径使用按 4/1 行处理的内建函数。
+在 VLEN=1024 的 A100 工作线程上，F32 的 `V` 为 32，F16 为 64。
 
-The correctness/performance validation was rerun on the K3 A100 worker on
-2026-08-24 after the 8/4/1-row inline-assembly scheduler was added. Six RVV
-MV tests passed, including F32 K=64/128/129, F16 K=128/256/257, M tails,
-explicit min/max clipping, and null-epilogue output-type bounds. The benchmark
-uses `M=256`, five repetitions, and reports the worker-side kernel interval.
+增加 8/4/1 行内联汇编调度后，2026-08-24 在 K3 A100 工作线程上重新验证了正确性和性能。
+六个 RVV MV 测试通过，覆盖 F32 K=64/128/129、F16 K=128/256/257、M 尾部、显式最小值和最大值限幅，以及后处理指针为空时的输出类型边界。
+基准测试使用 `M=256`，重复五次，报告工作线程侧的内核耗时。
 
-| Kernel | Shape | Median `kernel_ns` | `GB/s` | `GFLOP/s` |
+| 内核 | 形状 | `kernel_ns` 中位数 | `GB/s` | `GFLOP/s` |
 | --- | --- | ---: | ---: | ---: |
 | `spe_mv` | F32 K=64, M=256 | 13,373.9 | 5.073 | 2.450 |
 | `spe_mv` | F32 K=128, M=256 | 15,763.4 | 8.477 | 4.157 |
@@ -310,12 +246,11 @@ uses `M=256`, five repetitions, and reports the worker-side kernel interval.
 | `spe_mv` | F16 K=257, M=256 | 29,347.4 | 4.536 | 4.484 |
 | `spe_mv` | F16 K=259, M=256 | 29,408.4 | 4.562 | 4.509 |
 
-The K259 values are collected with the current ABI and the 8/4/1-row assembly
-schedule. Relative to the earlier documented K259 measurements (F32 35,138.3
-ns, F16 37,054.6 ns), the worker-side intervals decreased in this rerun.
-CPU frequency scaling was enabled during the run.
+K259 的数值使用当前 ABI 和 8/4/1 行汇编调度采集。
+与之前记录的 K259 测量值（F32 35,138.3 ns、F16 37,054.6 ns）相比，此次复测的工作线程侧耗时有所下降。
+运行期间启用 CPU 动态调频。
 
-The MV rerun command was:
+复测 MV 使用以下命令。
 
 ```bash
 LD_LIBRARY_PATH=/usr/lib ./spacemit_spekernel_ext_perf_test \
@@ -325,14 +260,10 @@ LD_LIBRARY_PATH=/usr/lib ./spacemit_spekernel_ext_perf_test \
   --benchmark_report_aggregates_only=true
 ```
 
-The following measurements were collected on the same SpacemiT K3 board and
-worker configuration on 2026-08-24 between 11:56 and 12:01 +08:00. They cover the newly
-optimized 7x7 stride-2 im2col and nb=32 pooling specializations. Each row is
-the median of five repetitions; `kernel_ns` is the worker-side time for one
-kernel call and `GB/s` uses the logical input-plus-output working set. CPU
-frequency scaling was enabled.
+以下数据于 2026-08-24 的 11:56 至 12:01（+08:00）在同一块 SpacemiT K3 板和相同工作线程配置下采集，覆盖新优化的 7x7 步幅 2 的 im2col 和 nb=32 的池化特化。
+每行是五次重复测量的中位数。`kernel_ns` 表示工作线程侧单次内核调用耗时，`GB/s` 按输入和输出合计的逻辑工作集计算。运行期间启用 CPU 动态调频。
 
-| Kernel | Type | Shape | Median `kernel_ns` | `GB/s` | Kernel-time CV |
+| 内核 | 类型 | 形状 | `kernel_ns` 中位数 | `GB/s` | 内核耗时 CV |
 | --- | --- | --- | ---: | ---: | ---: |
 | `spe_im2col_2d_nc<7,7,2,2>` | F32 | 16x16x25 -> 8x8x49x25 | 100,391 | 3.379 | 0.03% |
 | `spe_im2col_2d_nc<7,7,2,2>` | F16 | 16x16x49 -> 8x8x49x49 | 102,126 | 3.255 | 0.05% |
@@ -343,8 +274,7 @@ frequency scaling was enabled.
 | `spe_pool2d_max_nc<32,3,3,2,2>` | F32 | 16x16x32 | 6,190 | 27.810 | 0.01% |
 | `spe_pool2d_max_nc<32,3,3,2,2>` | F16 | 16x16x32 | 11,467 | 7.507 | 0.01% |
 
-The run used the installed worker runtime (`LD_LIBRARY_PATH=/usr/lib`) and
-these commands:
+本轮使用已安装的工作线程运行时（`LD_LIBRARY_PATH=/usr/lib`）和以下命令。
 
 ```bash
 LD_LIBRARY_PATH=/usr/lib ./spacemit_spekernel_ext_perf_test \
@@ -366,20 +296,14 @@ LD_LIBRARY_PATH=/usr/lib ./spacemit_spekernel_ext_perf_test \
   --benchmark_report_aggregates_only=true
 ```
 
-The eight measurements were stable and did not show a performance anomaly
-that justified another kernel iteration. QEMU correctness runs are reported
-separately and are not hardware performance data.
+八项测量均表现稳定，未发现需要再迭代内核的性能异常。QEMU 正确性测试结果另行报告，不作为硬件性能数据。
 
-## Requested RVV Specializations (2026-08-24)
+## 按需求新增的 RVV 特化（2026-08-24）
 
-These measurements cover the requested 12 im2col and 8 depthwise-convolution
-specializations. They were collected on the same K3 board and worker runtime
-as the preceding section. Each row is the median of three repetitions. The
-benchmark still executes 100,000 kernel calls inside the worker-side timed
-closure; the shorter repetition count keeps the 5x5 cases practical while
-preserving the same measurement path.
+此次测量覆盖所需的 12 个 im2col 和 8 个逐通道卷积特化。测试使用与上一节相同的 K3 板和工作线程运行时。每行是三次重复测量的中位数。
+基准测试仍在工作线程侧的计时闭包中执行 100,000 次内核调用。减少重复次数使 5x5 用例的耗时可控，同时保持相同的测量路径。
 
-| Kernel | Type | Shape | Median `kernel_ns` | `GB/s` | `GFLOP/s` |
+| 内核 | 类型 | 形状 | `kernel_ns` 中位数 | `GB/s` | `GFLOP/s` |
 | --- | --- | --- | ---: | ---: | ---: |
 | `spe_im2col_2d_nc<1,7,1,1>` | F32 | 16x16x37 | 38,023.3 | 7.972 | - |
 | `spe_im2col_2d_nc<1,7,1,1>` | F16 | 16x16x75 | 37,974.2 | 8.090 | - |
@@ -402,32 +326,21 @@ preserving the same measurement path.
 | `spe_conv2d_dw_nc<32,5,5,2,2>` | F32 | 8x8x32 | 7,832.6 | 7.370 | 13.074 |
 | `spe_conv2d_dw_nc<32,5,5,2,2>` | F16 | 8x8x32 | 19,810.4 | 1.460 | 5.169 |
 
-The new benchmark cases stayed within the 384 KiB worker shared-memory
-budget. Raw JSON and console output are retained as
-`.agents/test-artifacts/spine_kernel_ext_benchmark_new_20260824.json` and
-`.agents/test-artifacts/benchmark_console_new_20260824.txt`; the regression
-run for existing im2col and pool cases is retained alongside them.
+新基准用例均未超出工作线程的 384 KiB 共享内存预算。
+原始 JSON 和控制台输出分别保存在 `.agents/test-artifacts/spine_kernel_ext_benchmark_new_20260824.json` 和 `.agents/test-artifacts/benchmark_console_new_20260824.txt`，同一目录还保留了已有 im2col 和池化用例的回归结果。
 
-## Depthwise RVV Scheduling Update (2026-08-25)
+## 逐通道卷积 RVV 调度更新（2026-08-25）
 
-The eight `nb=32` F32/F16 3x3/5x5 stride-1/stride-2 depthwise instances now
-process all 32 channels in one vector iteration on both supported vector
-lengths. The VLEN=1024 schedule uses `e32,m1` for F32 and `e16,mf2` inputs
-widening into `e32,m1` accumulators for F16, with eight output positions per
-block. The VLEN=256 schedule uses `e32,m4` for F32 and `e16,m2` inputs widening
-into `e32,m4` accumulators for F16, with two output positions per block. Four
-VLEN=256 outputs caused whole-register spills with GCC, so the block helper is
-kept out of line and the schedule is limited to two outputs. Smaller vector
-lengths retain a dynamic channel-loop fallback.
+八个 `nb=32` 的 F32/F16、3x3/5x5、步幅 1/2 逐通道卷积实例，现在都能在两种受支持的向量长度上通过一次向量迭代处理全部 32 个通道。
+VLEN=1024 调度中，F32 使用 `e32,m1`，F16 将 `e16,mf2` 输入扩宽到 `e32,m1` 累加器，每块处理八个输出位置。
+VLEN=256 调度中，F32 使用 `e32,m4`，F16 将 `e16,m2` 输入扩宽到 `e32,m4` 累加器，每块处理两个输出位置。
+VLEN=256 时处理四个输出会导致 GCC 将整个寄存器溢出到内存，因此分块辅助函数保持非内联，调度限制为两个输出。更短的向量仍回退到动态通道循环。
 
-The table compares Release builds from immediately before and after the
-scheduling change on the K3 A100 worker. Each value is the median of seven
-repetitions; baseline and optimized runs were adjacent, used the same matching
-runtime, and had per-case worker-side kernel-time CV below 0.1%. CPU frequency
-scaling was enabled. The benchmark executes 100,000 calls per repetition and
-reports the worker-side interval divided by that call count.
+下表比较调度变更前后紧邻的两个 Release 构建在 K3 A100 工作线程上的表现。每个值取七次重复测量的中位数。
+基线和优化版依次紧邻运行，使用相同且匹配的运行时，各用例工作线程侧内核耗时 CV 均低于 0.1%。运行期间启用 CPU 动态调频。
+基准测试每次重复执行 100,000 次调用，报告工作线程侧计时区间除以调用次数的结果。
 
-| Kernel | Type | Shape | Baseline `kernel_ns` | Optimized `kernel_ns` | Speedup |
+| 内核 | 类型 | 形状 | 基线 `kernel_ns` | 优化后 `kernel_ns` | 加速比 |
 | --- | --- | --- | ---: | ---: | ---: |
 | `spe_conv2d_dw_nc<32,3,3,1,1>` | F32 | 16x16x32 | 10,896.2 | 6,577.7 | 1.66x |
 | `spe_conv2d_dw_nc<32,3,3,1,1>` | F16 | 16x16x32 | 27,379.6 | 9,193.8 | 2.98x |
@@ -438,15 +351,12 @@ reports the worker-side interval divided by that call count.
 | `spe_conv2d_dw_nc<32,5,5,2,2>` | F32 | 8x8x32 | 7,836.7 | 4,040.5 | 1.94x |
 | `spe_conv2d_dw_nc<32,5,5,2,2>` | F16 | 8x8x32 | 19,986.2 | 5,795.7 | 3.45x |
 
-The geometric-mean speedup is 2.52x and every instance improved. Correctness
-passed all eight depthwise tests on QEMU with VLEN=256 and VLEN=1024 and on
-the K3 A100 worker. The tests include 31- and 32-channel cases, odd and even
-output widths, non-contiguous strides, bias and null bias, explicit clipping,
-and a null epilogue. Release disassembly contains fused `vfmacc.vv` and
-`vfwmacc.vv` accumulation, no separate `vfmul.vv`/`vfadd.vv` accumulation,
-and no vector register spills.
+几何平均加速比为 2.52x，所有实例均有改善。
+八个逐通道卷积正确性测试均在 VLEN=256 和 VLEN=1024 的 QEMU 以及 K3 A100 工作线程上通过。
+测试覆盖 31 和 32 通道、奇偶输出宽度、非连续步长、有无偏置、显式限幅及空后处理指针。
+Release 反汇编包含融合的 `vfmacc.vv` 和 `vfwmacc.vv` 累加，没有分开的 `vfmul.vv`/`vfadd.vv` 累加，也没有向量寄存器溢出到内存。
 
-The repeated depthwise benchmark command was:
+重复运行逐通道卷积基准测试使用以下命令。
 
 ```bash
 LD_LIBRARY_PATH=. ./spacemit_spekernel_ext_perf_test \
@@ -458,25 +368,19 @@ LD_LIBRARY_PATH=. ./spacemit_spekernel_ext_perf_test \
   --benchmark_out_format=json
 ```
 
-## Explicit Padding ABI Validation (2026-08-24)
+## 显式填充 ABI 验证（2026-08-24）
 
-The weight-pack, direct-pack, specialized im2col, and common im2col kernels now
-take a trailing `void *pad`. A null pointer preserves the historical zero-pad
-behavior; codegen passes a typed zero value, while callers can provide any
-dtype-compatible padding value. The redundant depthwise `ADD_BIAS` explicit
-instances were removed; `ADD_BIAS_MINMAXCLIP` remains the supported fused
-epilogue shape.
+权重打包、直接打包、特化 im2col 和通用 im2col 内核均在末尾增加 `void *pad` 参数。传空指针时保留原来的零填充行为。
+代码生成时传入对应类型的零值，调用方可提供任意与 dtype 兼容的填充值。
+已移除逐通道卷积冗余的 `ADD_BIAS` 显式实例，继续支持 `ADD_BIAS_MINMAXCLIP` 融合后处理形式。
 
-The RISC-V board run used the Release cross-build from commit `0d542c5f`.
-All 22 RVV/scalar correctness tests passed, including four non-zero-pad tests
-for mmt4d weight pack, direct weight pack, direct feature pack, and common
-im2col. All five artifact-selection tests passed as well.
+RISC-V 板上运行的是提交 `0d542c5f` 的 Release 交叉编译版本。
+全部 22 个 RVV/scalar 正确性测试通过，含 mmt4d 权重打包、直接权重打包、直接特征打包和通用 im2col 的四个非零填充测试。
+五个 artifact 选择测试也全部通过。
 
-The following one-iteration smoke measurements were collected on the K3 A100
-worker. They verify that the updated binaries execute on hardware; they are
-not a replacement for the repeated measurements in the sections above.
+以下单次迭代的冒烟测试数据在 K3 A100 工作线程上采集，用于验证更新的二进制文件能够在硬件上执行，不能替代上文的重复测量。
 
-| Kernel | Type | Shape | `kernel_ns` | `GB/s` | `GFLOP/s` |
+| 内核 | 类型 | 形状 | `kernel_ns` | `GB/s` | `GFLOP/s` |
 | --- | --- | --- | ---: | ---: | ---: |
 | `spe_im2col_2d_nc<7,7,2,2>` | F32 | 16x16x25 | 99,906 | 3.395 | - |
 | `spe_im2col_2d_nc<7,7,2,2>` | F16 | 16x16x49 | 101,271 | 3.282 | - |
@@ -485,43 +389,28 @@ not a replacement for the repeated measurements in the sections above.
 | `spe_pool2d_avg_nc<32,3,3,1,1>` | F32 | 16x16x32 | 26,983 | 2.751 | - |
 | `spe_pool2d_avg_nc<32,3,3,1,1>` | F16 | 16x16x32 | 43,353 | 0.856 | - |
 
-The deployment directory and binaries were temporary board artifacts and are
-not part of the repository.
+部署目录和二进制文件是板端临时产物，不属于代码仓库。
 
-## IME2 Matrix-Engine MV (2026-08-27)
+## IME2 矩阵引擎 MV（2026-08-27）
 
-The fp16 `spe_mv` now has an `ime2` artifact (`spekernel_ext::ime2::spe_mv`)
-selected ahead of the rvv artifact on vlen-1024 cores with the IME2 bit
-(vector_info 128). The kernel walks K in 64-element chunks and processes rows
-in groups of eight: one `vle16.v` loads the shared vector chunk (A operand)
-and eight `vle16.v` load the per-row weight chunks (B operand), each feeding
-one `vfwmadot` into that row's fp32 accumulator pair. Because
-`vfwmadot vd, vs1, vs2` computes `C[i][j] += sum_k vs1[i][k]*vs2[j][k]` with
-C row-major across the register pair, the chunk dot product lands on the
-diagonal of C (lanes 9*i of the pair), and the row output is a lane-0
-slide-add tree over the diagonal (a 4-lane slide aligns the odd register's
-diagonal onto the even register's, then 9/18-lane slide-adds fold all eight
-products into lane 0). K tails load zero-padded operands; M tails use a
-single-row variant; cores with VLEN < 1024 fall back to a widening-FMA loop.
+fp16 `spe_mv` 现已提供 `ime2` 实现（`spekernel_ext::ime2::spe_mv`）。
+在 VLEN=1024 且设置了 IME2 位（vector_info 128）的核心上，优先于 rvv 实现选用。内核沿 K 每次遍历 64 个元素，每组处理八行。
+一条 `vle16.v` 加载共享向量块（操作数 A），八条 `vle16.v` 加载各行权重块（操作数 B），每行通过一条 `vfwmadot` 将结果累加到该行的 fp32 累加器寄存器对。
+由于 `vfwmadot vd, vs1, vs2` 计算 `C[i][j] += sum_k vs1[i][k]*vs2[j][k]`，且 C 按行优先排列在一对寄存器中，块点积结果落在 C 的对角线上（寄存器对的第 9*i 个向量元素）。
+行输出通过树状滑动相加，将对角线归约到第 0 个元素。
+先滑动 4 个元素，将奇数寄存器的对角线与偶数寄存器的对齐，再分别滑动 9、18 个元素并相加，将八个乘积全部合入第 0 个元素。
+K 尾部加载补零后的操作数，M 尾部使用单行变体，VLEN < 1024 的核心回退到扩宽 FMA 循环。
 
-Instruction costs measured on the same worker before writing the kernel
-(isolated dependent chains, ns per op): `vfwmadot` 0.50, `vfwmacc`
-e16m1->e32m2 4.00, `vpack.vv` 2.51, `vle16.v` m1 streaming 4.38,
-`vfredusum` e32m1 15.02 (latency; the reduction is serialised when chained
-through a shared destination), `vrgather.vv` 32.01, `vslidedown.vi` e32m1
-5.00, `vfadd.vv`/`vxor.vv` e32m1 1.11. Two hardware quirks drove the final
-schedule: a group-lmul self-xor (`vxor.vv v8, v8, v8` at m8/m2) raises an
-illegal instruction on the A100 (accumulators are zeroed with per-register
-m1 self-xors), and a vfredusum-based epilogue serialises on the reduction
-unit, costing more than the entire K loop; the slide-add epilogue replaced
-it after a measured 4-8 us regression.
+编写内核前，先在同一工作线程上用独立的依赖链测量指令开销，单位为 ns/次。
+`vfwmadot` 为 0.50，`vfwmacc` e16m1->e32m2 为 4.00，`vpack.vv` 为 2.51，`vle16.v` m1 流式加载为 4.38，`vfredusum` e32m1 为 15.02（延迟，共用目标寄存器串成依赖链时，归约串行执行），`vrgather.vv` 为 32.01，`vslidedown.vi` e32m1 为 5.00，`vfadd.vv`/`vxor.vv` e32m1 为 1.11。
+最终调度主要受两个硬件特性影响。
+其一，在 A100 上对整个 LMUL 寄存器组做自身异或（m8/m2 下的 `vxor.vv v8, v8, v8`）会触发非法指令，因此逐寄存器使用 m1 自身异或清零累加器。
+其二，基于 vfredusum 的后处理会在归约单元上串行执行，耗时超过整个 K 循环。实测性能回退 4-8 us 后，改用滑动相加进行后处理。
 
-The measurements below were taken on an idle SpacemiT K3 board. Each value is the
-median of seven repetitions of the same worker-side methodology as the
-earlier MV rerun. The rvv rows are the unchanged widening-FMA kernels; the
-ime2 rows are the matrix-engine kernel dispatched for fp16.
+以下测量在空闲的 SpacemiT K3 板上进行，与前面的 MV 复测采用同一工作线程侧测量方法。每个值取七次重复测量的中位数。
+rvv 列为未更改的扩宽 FMA 内核，ime2 列为 fp16 派发的矩阵引擎内核。
 
-| Kernel | Shape | rvv `kernel_ns` | ime2 `kernel_ns` | Speedup |
+| 内核 | 形状 | rvv `kernel_ns` | ime2 `kernel_ns` | 加速比 |
 | --- | --- | ---: | ---: | ---: |
 | `spe_mv` | F16 K=64, M=256 | - | 11,518.6 | - |
 | `spe_mv` | F16 K=128, M=256 | 18,514.6 | 13,559.5 | 1.37x |
@@ -529,21 +418,15 @@ ime2 rows are the matrix-engine kernel dispatched for fp16.
 | `spe_mv` | F16 K=257, M=256 | 29,340.4 | 21,218.5 | 1.38x |
 | `spe_mv` | F16 K=259, M=256 | 29,404.4 | 21,228.5 | 1.39x |
 
-F32 dispatch is unchanged (the fp32 `vfmadot` mnemonic is rejected by the
-toolchain), so the rvv F32 rows serve as controls; their medians reproduced
-the earlier documented values within noise. The remaining ime2 cost is
-roughly one third weight streaming (K-proportional) and two thirds the
-fixed per-group cost (accumulator zeroing, the three-slide-per-row diagonal
-reduction, and the bias/convert store tail), which bounds further gains at
-this M without a cheaper lane-shift primitive. Raw JSON is retained as
-`.agents/test-artifacts/spine_kernel_ext_mv_ime2_20260827.json`.
+F32 派发不变（工具链拒绝 fp32 `vfmadot` 助记符），因此使用 rvv F32 数据作为对照，其耗时中位数在噪声范围内复现了此前记录的数值。
+ime2 剩余开销约三分之一为权重流式读取（与 K 成正比），约三分之二为每组固定开销，包括累加器清零、每行三次滑动的对角线归约，以及尾部加偏置、转换和写回。
+缺少开销更低的向量元素移位原语时，这些固定开销限制了当前 M 下的进一步收益。
+原始 JSON 保存在 `.agents/test-artifacts/spine_kernel_ext_mv_ime2_20260827.json`。
 
-Correctness: the seven-case MV unit test (now including the
-`F16Ime2CoversRowGroupsAndChunkTails` case spanning two row groups and
-K=64/65/192/259 chunk tails) passed on QEMU at VLEN=1024 (matrix-engine
-path), QEMU at VLEN=256 (fallback path), and the K3 A100 worker.
+七个用例的 MV 单元测试已在 VLEN=1024 的 QEMU（矩阵引擎路径）、VLEN=256 的 QEMU（回退路径）和 K3 A100 工作线程上通过。
+测试现包括 `F16Ime2CoversRowGroupsAndChunkTails`，覆盖两个行组和 K=64/65/192/259 的分块尾部。
 
-The rerun command was:
+复测使用以下命令。
 
 ```bash
 LD_LIBRARY_PATH=/tmp:/usr/lib ./spacemit_spekernel_ext_perf_test \
@@ -555,40 +438,26 @@ LD_LIBRARY_PATH=/tmp:/usr/lib ./spacemit_spekernel_ext_perf_test \
   --benchmark_out_format=json
 ```
 
-## IME2 Packed-Layout MV (2026-08-27)
+## IME2 打包布局 MV（2026-08-27）
 
-The ime2 `spe_mv` template is now parameterised by the weight layout:
-`spe_mv<T, nb, kb, epilogue_type, perm_inner>`, with explicit `perm_inner=false`
-for IME2. `nb=kb=1` keeps the row-major [m][k]
-weights of the kernel above; `nb=32, kb=8` consumes mmt4d-style packed
-weights `[nc][kc][32][8]` (nc = ceil(m/32), kc = ceil(k/8), both tails
-zero-padded by the packer). `SelectSpeMvNs` selects this layout for IME2
-with `perm_inner=false`; specialization prepares matching weights and codegen
-emits the explicit layout parameter. The measurements below exercise the 32/8
-instantiations directly through the unit test and benchmark.
+ime2 `spe_mv` 模板现将权重布局参数化，签名为 `spe_mv<T, nb, kb, epilogue_type, perm_inner>`，IME2 显式传入 `perm_inner=false`。
+`nb=kb=1` 沿用上一节内核的行优先 [m][k] 权重。
+`nb=32, kb=8` 使用 mmt4d 风格的打包权重 `[nc][kc][32][8]`（nc = ceil(m/32)，kc = ceil(k/8)，两个维度的尾部均由打包器补零）。
+`SelectSpeMvNs` 在 IME2 且 `perm_inner=false` 时选择此布局，特化阶段准备匹配的权重，代码生成时显式传入布局参数。
+下面的单元测试和基准测试直接调用 32/8 实例。
 
-Design: one m1 load of the packed block is an 8x8 [row][k] tile, which is
-exactly the vfwmadot B operand for eight output rows, so the broadcast
-vector needs no repacking at all — only A row 0 carries the 8-element
-segment (loaded with vl=8 under tail-undisturbed; the stale rows 1..7 are
-never consumed). Lane 0..7 of each accumulator pair's even register is then
-a group of eight finished outputs, eliminating the diagonal-extraction
-epilogue entirely. Each 32-row block runs four vfwmadots per k block; the
-tail is one vectorised bias+clip+narrow+store pass per block.
+设计上，对打包块执行一次 m1 加载，得到 8x8 的 [row][k] tile，正好是计算八个输出行的 vfwmadot 操作数 B。
+因此广播向量无需重新打包，只需让 A 的第 0 行携带这 8 个元素。加载时设置 vl=8 并保留尾部，第 1..7 行的旧值从不参与后续计算。
+这样，每对累加器中偶数寄存器的第 0..7 个元素就是八个最终输出，可完全省去提取对角线的后处理。
+每个 32 行块对每个 k 块执行四条 vfwmadot，收尾阶段每块只需一次向量化的加偏置、限幅、缩窄和写回。
 
-Two integration hazards found while validating, both worth remembering:
-mixing a raw inline-asm block (which leaves e32 m1 vl=8 in the CSR) with
-RVV intrinsics desyncs GCC 14.3's lazy vsetvli tracking and silently
-miscompiles the following loads (the intrinsic tail therefore lives in a
-noinline function); and the assembler rejects non-zero immediate offsets on
-vector loads/stores, so block stores walk a pointer instead.
+验证中发现两个集成风险。
+直接内联的汇编块会在 CSR 中留下 e32 m1 vl=8，与 RVV 内建函数混用时，GCC 14.3 延迟跟踪的 vsetvli 状态会失去同步，导致后续加载静默编译错误。
+因此使用内建函数的尾部处理放在 noinline 函数中。另一个风险是汇编器不接受向量加载和存储指令的非零立即数偏移量，因此块存储改为逐次推进指针。
 
-Same board and methodology as above; medians of seven repetitions. The
-packed kernel reaches ~27 GB/s of weight streaming, i.e. it is bandwidth
-bound (128 KiB of weights at K=256 in 4.87 us), so further compute-side
-tuning has nothing left to win at this shape.
+板卡和测量方法同上，取七次重复测量的中位数。打包内核的权重流式读取达到约 27 GB/s（K=256 时用 4.87 us 读取 128 KiB 权重）。瓶颈已是带宽，该形状下进一步优化计算无法获得收益。
 
-| Kernel | Shape | rvv `kernel_ns` | ime2 1/1 `kernel_ns` | ime2 packed `kernel_ns` | packed vs rvv | packed vs 1/1 |
+| 内核 | 形状 | rvv `kernel_ns` | ime2 1/1 `kernel_ns` | ime2 打包布局 `kernel_ns` | 打包布局相对 rvv 的加速比 | 打包布局相对 1/1 的加速比 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `spe_mv` | F16 K=64, M=256 | - | 11,517.2 | 1,589.7 | - | 7.25x |
 | `spe_mv` | F16 K=128, M=256 | 18,516.6 | 13,559.3 | 2,716.7 | 6.82x | 4.99x |
@@ -596,39 +465,26 @@ tuning has nothing left to win at this shape.
 | `spe_mv` | F16 K=257, M=256 | 29,347.3 | 21,219.3 | 5,137.9 | 5.71x | 4.13x |
 | `spe_mv` | F16 K=259, M=256 | 29,408.6 | 21,228.8 | 5,137.4 | 5.72x | 4.13x |
 
-Correctness: the packed test case (row blocks with m=32/33/40/17, k tails
-64/65/256/259, bias and clip) passes on QEMU at VLEN=1024 (matrix-engine
-path), QEMU at VLEN=256 (scalar packed fallback), and the K3 A100 worker.
-Raw JSON is retained as
-`.agents/test-artifacts/spine_kernel_ext_mv_packed_20260827.json`.
+打包布局的正确性用例（m=32/33/40/17 的行块、k=64/65/256/259 的尾部、偏置和限幅）已在 VLEN=1024 的 QEMU（矩阵引擎路径）、VLEN=256 的 QEMU（scalar 打包回退路径）和 K3 A100 工作线程上通过。
+原始 JSON 保存在 `.agents/test-artifacts/spine_kernel_ext_mv_packed_20260827.json`。
 
-## Resize2d RVV (2026-08-28)
+## Resize2d RVV（2026-08-28）
 
-`spe_resize2d_{linear,nearest}_nc` on the dominant real-world shapes: 2x
-integer upsample (nearest runs asymmetric+floor, linear runs half_pixel),
-0.5 downsample, and a 3x upsample (generic coordinate path). Each case also
-runs the legacy spine-kernel `spe_resize_{nearest,linear}_nc` (its 2x
-specialization uses hand-written asm fan-out) on the same shape as the
-baseline. `GB/s` counts input + output bytes.
+对 `spe_resize2d_{linear,nearest}_nc` 测试实际场景中的主要形状，包括 2x 整数倍上采样（最近邻使用 asymmetric+floor，线性插值使用 half_pixel）、0.5 倍下采样和 3x 上采样（通用坐标路径）。
+每个用例还在相同形状上运行旧版 spine-kernel `spe_resize_{nearest,linear}_nc` 作为基线，其 2x 特化用手写汇编将一个输入分发到多个输出。
+`GB/s` 统计输入与输出的总字节数。
 
-Optimization path (three measured rounds on the same shapes):
+在相同形状上进行了三轮优化和测量。
 
-1. Exact-rational coordinate steppers (add/carry instead of a per-pixel
-   hardware division) + wider blend vectors: linear −27%, nearest −3.5% —
-   the division was NOT the bottleneck.
-2. Input-driven fan-out for asymmetric+floor integer upsample (`o = s*i` on
-   both axes: `src = dst/s` exactly, one load serves all s*s stores; edge
-   blocks clip against the output block window): nearest up2 instruction
-   count dropped 4x (qemu test time 2456→536 ms) but device time only
-   −2.5% — the loop was memory-op bound, not instruction bound.
-3. **LMUL finding**: on the A100 a vector instruction's cost tracks the
-   LMUL, not the active `vl` — an m8 load of a 64-channel block pays the
-   full m8 price. Switching the channel move from m8 to m2 (a 64-lane f32
-   block fills m2 exactly) halved every nearest case; restructuring the
-   fan-out with the channel chunk outermost (one `vle` serving s*s `vse`)
-   then reached the write-bandwidth limit.
+1. 采用精确有理数坐标递推（用加法和进位取代逐像素硬件除法）并加宽插值向量。线性插值耗时下降 27%，最近邻下降 3.5%，表明除法并非瓶颈。
+2. 对 asymmetric+floor 整数倍上采样，改为从输入向多个输出分发。两轴均满足 `o = s*i`，因此可精确计算 `src = dst/s`。
+   一次加载可供 s*s 次存储复用，边界块按输出块窗口裁剪。
+   最近邻 up2 的指令数降至原来的 1/4（QEMU 测试时间从 2456 降至 536 ms），但设备耗时仅下降 2.5%，该循环受限于访存操作而非指令数。
+3. **LMUL 的影响** 在 A100 上，向量指令开销随 LMUL 变化，与当前有效的 `vl` 无关。
+   即使只加载 64 个通道的块，m8 加载仍付出完整的 m8 开销。将通道搬移从 m8 改为 m2（64 个 f32 元素正好填满 m2），使每个最近邻用例的耗时减半。
+   随后将通道块循环移到分发逻辑最外层，一次 `vle` 供 s*s 次 `vse` 复用，达到写带宽上限。
 
-| Kernel | Shape | Baseline | Final | vs baseline | Legacy kernel | vs legacy |
+| 内核 | 形状 | 基线 | 最终结果 | 相对基线加速比 | 旧版内核 | 相对旧版加速比 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `spe_resize2d_nearest_nc` F32 | up2 16x16x64→32x32x64 | 38,083.5 | 8,107.7 | 4.70x | 11,899.0 | 1.47x |
 | `spe_resize2d_nearest_nc` F16 | up2 16x16x128→32x32x128 | 38,085.2 | 8,187.4 | 4.65x | 260,218.0 | 31.79x |
@@ -641,40 +497,30 @@ Optimization path (three measured rounds on the same shapes):
 | `spe_resize2d_linear_nc` F32 | down0.5 32x32x64→16x16x64 | 17,713.0 | 12,898.1 | 1.37x | 46,549.2 | 3.61x |
 | `spe_resize2d_linear_nc` F16 | down0.5 32x32x128→16x16x128 | 24,984.4 | 20,118.9 | 1.24x | — | — |
 
-(`kernel_ns` medians of five repetitions; the up3 case rides the s=3
-fan-out. `GB/s` at the final numbers: nearest up2 40.0–40.4, nearest down0.5
-65.2–66.6 — the up2 number exceeds the tile-copy ceiling because three
-quarters of the working set is write-only and reads are 1:4 with writes.)
+表中 `kernel_ns` 为五次重复测量的中位数。up3 用例使用 s=3 的分发路径。
+按最终数值计算吞吐量（`GB/s`），最近邻 up2 为 40.0–40.4，最近邻 down0.5 为 65.2–66.6。
+up2 超出分块复制的吞吐上限，是因为工作集中四分之三的数据只写不读，读写比为 1:4。
 
-The nearest up2 shapes are at the write-bandwidth limit (256 KiB of stores
-in ~8.1 µs ≈ 31.6 GB/s of stores, matching `spe_tile_cpy_nc`'s combined
-33 GB/s). The legacy F16 nearest number is its per-channel scalar 2x path.
-Linear remains ~3–4x above the memory floor (4 loads + 4 `vfmacc` per
-output pixel); a 2x2-block formulation that shares the horizontal lerps
-across output-row pairs is the identified follow-up.
+最近邻 up2 的形状已达到写带宽上限。
+约 8.1 µs 写入 256 KiB，写带宽约 31.6 GB/s，与 `spe_tile_cpy_nc` 的读写合计 33 GB/s 接近。
+旧版 F16 最近邻数值来自其逐通道标量 2x 路径。线性插值耗时仍约为访存理论下限的 3–4 倍，每个输出像素需要 4 次加载和 4 条 `vfmacc`。
+已确定的后续方案是采用 2x2 分块，让相邻两行输出共用水平线性插值结果。
 
-## v2 Row-Table Window Kernels (2026-08-28)
+## v2 行表窗口内核（2026-08-28）
 
-`spe_conv2d_dw_nc` / `spe_pool2d_avg_nc` / `spe_pool2d_max_nc` (3x3
-stride 1, whole-tile oh=16 call) split by what the KERNEL branches on —
-interior (every tap of every output position valid) vs edge (null rows +
-clipped W range at the image top-left corner) — times dtype and channel tail
-(cin 32 full / 5 tail). The row table makes staging invisible at the kernel
-boundary (a DDR-frame, DDR-line-buffer, and TCM-direct call is the same table
-of row pointers), so the staging-side cost of the DDR paths is the separate
-`spe_tile_cpy_nc` benchmark; the oh=1 line-buffer call shape is measured to
-expose the per-call overhead the ABI adds today.
+`spe_conv2d_dw_nc` / `spe_pool2d_avg_nc` / `spe_pool2d_max_nc` 均使用 3x3、步幅 1、整块 oh=16 的调用。
+测试按内核实际选择的分支区分内部路径（每个输出位置的全部采样点有效）和边界路径（图像左上角存在空行，且 W 范围被裁剪），再与 dtype 和通道尾部组合（cin 为完整的 32 或尾部的 5）。
+行表在内核边界隐藏了暂存方式。
+DDR 整帧、DDR 行缓冲和 TCM 直读调用均传入同样的行指针表，因此 DDR 路径的暂存开销通过独立的 `spe_tile_cpy_nc` 基准测试测量。
+另测 oh=1 的行缓冲调用形状，以显示当前 ABI 每次调用引入的额外开销。
 
-Optimization path (two measured rounds on the same shapes): the first RVV
-form ran the edge path through a resolved tap array (dependent load chain:
-stack `taps[t]` -> stack `w_offs[t]` -> data) and the pool interior without
-load sharing — max f32 interior was 8.38 us vs the v1 kernel's 5.76. Replacing
-the tap array with arithmetic kwi ranges (`TapLower`, khi unrolled, direct
-addressing) took the edge cases down 14–40%, and adding the v1 pair-merge to
-the pool interiors (union column loads shared across adjacent output columns
-when `sw % dw == 0`) brought interior to v1 parity.
+在相同形状上进行了两轮优化和测量。
+首版 RVV 在边界路径使用预先解析的采样点数组，加载依赖链为栈上的 `taps[t]` → 栈上的 `w_offs[t]` → 数据。
+池化内部路径未共享加载，F32 最大池化内部耗时为 8.38 us，v1 内核为 5.76 us。
+用算术计算的 kwi 范围（`TapLower`、展开 khi、直接寻址）替代采样点数组后，边界用例耗时下降 14–40%。
+随后将 v1 的成对合并策略用于池化内部路径，在 `sw % dw == 0` 时让相邻输出列共享其并集中的列加载，内部路径性能恢复到与 v1 相当。
 
-| Kernel | dtype | interior | edge | v1 whole-tile |
+| 内核 | dtype | 内部 | 边界 | v1 整块 |
 | --- | --- | ---: | ---: | ---: |
 | `spe_pool2d_max_nc` | F32 full | 5,672 | 19,430 | 5,760 |
 | `spe_pool2d_max_nc` | F16 full | 8,698 | 19,444 | 8,894 |
@@ -689,28 +535,21 @@ when `sw % dw == 0`) brought interior to v1 parity.
 | `spe_conv2d_dw_nc` | F32 tail5 | 9,674 | 35,949 | — |
 | `spe_conv2d_dw_nc` | F16 tail5 | 10,407 | 39,691 | — |
 
-(`kernel_ns` on board 179, single repetition per case, `--benchmark_min_time=1x`;
-interior F16 avg is 7% FASTER than v1 — the v1 kernel divides by a hardcoded
-9.0f per pair while v2 shares one `vfdiv` per output column pair. The v1
-whole-tile numbers come from the existing `spe_pool2d_*` / `spe_conv2d_dw_nc`
-benchmarks on the same run.)
+在 179 号板上每个用例运行一次，记录 `kernel_ns`，参数为 `--benchmark_min_time=1x`。
+内部路径的 F16 平均池化比 v1 快 7%。v1 内核对每一对都执行一次除以硬编码常量 9.0f 的运算，v2 则让每对输出列共用一次 `vfdiv`。
+v1 整块数据来自同轮运行中的已有 `spe_pool2d_*` / `spe_conv2d_dw_nc` 基准测试。
 
-The oh=1 call shape (one output row per call — what the line-buffer lowering
-emits today) costs 1,301 ns (max F32) / 1,724 ns (dw F32) per call for 16
-output columns: 16 such calls cover the tile in ~20.8/27.6 us, 3.7x/4.5x the
-whole-tile call. The ABI itself supports multi-row calls (`oh > 1` is pinned
-by the row-table unit test for the future prefetch/multi-row shapes); the
-multi-row call shape is the identified follow-up on the lowering side.
+对 16 个输出列，oh=1 的调用形状（每次调用输出一行，即当前行缓冲 lowering 生成的形式）每次耗时为 1,301 ns（F32 最大池化）或 1,724 ns（F32 逐通道卷积）。
+覆盖整块需要 16 次调用，合计约 20.8/27.6 us，分别为整块调用的 3.7x/4.5x。
+ABI 本身支持多行调用，行表单元测试已覆盖 `oh > 1`，为后续预取和多行形状保留这一能力。lowering 侧已确定的后续工作是改用多行调用。
 
-Edge remains 2.5–4x interior: the boundary window runs runtime-bounded kwi
-loops (no full unroll, no cross-output load sharing) and pays the tap-validity
-arithmetic per output position. Only boundary tiles hit it, and v1 had no edge
-path at all — it computed padding zeros as data (avg divisor and dwconv FMA
-included them), which is the semantic bug the v2 ABI fixes.
+边界路径耗时仍为内部的 2.5–4 倍。边界窗口在运行时确定 kwi 循环范围，不能完全展开，也不能跨输出共享加载，且每个输出位置都要判断采样点是否有效。
+只有边界 tile 会走此路径。v1 完全没有边界路径，会把填充零当作数据参与计算，平均池化的除数和逐通道卷积的 FMA 都包含这些填充。
+v2 ABI 修复了这一语义问题。
 
-## Reproduction
+## 复现方法
 
-Configure and build the isolated target:
+单独配置并构建该目标。
 
 ```bash
 cmake -S . -B build/rv64/Release \
@@ -722,7 +561,7 @@ cmake --build build/rv64/Release \
   --target spacemit_spekernel_ext_perf_test -j20
 ```
 
-Deploy the executable and the matching `libspert.so.1`, then run:
+部署可执行文件和匹配的 `libspert.so.1`，然后运行以下命令。
 
 ```bash
 LD_LIBRARY_PATH=. ./spacemit_spekernel_ext_perf_test \
@@ -733,28 +572,20 @@ LD_LIBRARY_PATH=. ./spacemit_spekernel_ext_perf_test \
   --benchmark_out_format=json
 ```
 
-## Runtime-geometry im2col: patch extraction vs the rest (2026-09-20)
+## 运行时确定几何配置的 im2col 中图像块提取与其他场景的对比（2026-09-20）
 
-`spe_im2col_2d_nc_common` is the lowering fallback for dilated convolutions and
-for geometries outside the fixed-template inventory. Its rvv body picks one of
-two orders from the runtime geometry, and the two point in opposite directions;
-this section is the evidence behind the artifact selector riding rvv anyway.
+`spe_im2col_2d_nc_common` 是膨胀卷积以及固定模板集之外的几何配置所用的 lowering 回退路径。
+其 rvv 实现根据运行时几何配置选择两种遍历顺序之一，两者的性能变化方向相反。本节解释为何 artifact 选择器仍选用 rvv。
 
-**Patch extraction** (kernel == stride, unit dilation, no padding, single group,
-tile inside the plane) is the case with structure to exploit: the windows tile
-the input, so the kernel walks the SOURCE sequentially -- one tap row after
-another, the source pointer advancing one `kw*group_channels` run per step --
-instead of revisiting `kh` strided rows for every output pixel.
+**图像块提取**（卷积核尺寸等于步幅、膨胀率为一、无填充、单组且 tile 位于平面内）具有可利用的结构。
+各窗口无重叠地铺满输入，因此内核逐个采样点行顺序遍历源数据，源指针每步推进一个长度为 `kw*group_channels` 的连续区段，无需为每个输出像素重新访问 `kh` 个带步长的行。
 
-**Everything else** (dilation, overlapping windows, padding, split channel views)
-has nothing to restructure and degenerates into per-run copies.
+**其他情况**（膨胀、窗口重叠、填充或拆分通道视图）无法做相同的重排，只能逐个连续区段复制。
 
-K3 #178, Release, one SPERT compute worker, idle board (no unrelated compute),
-`--benchmark_min_time=0.3s --benchmark_repetitions=3`, aggregate mean `kernel_ns`
-converted to microseconds. Scalar/rvv pairs were measured back-to-back inside one
-process. Input side fixed at 64 pixels with ~32 bytes per pixel, so every row
-below moves 262144 B per call and the K sweep isolates the tap-row length
-(`K * 32` bytes): the three dtypes are directly comparable.
+在空闲且没有其他计算负载的 K3 178 号板上使用 Release 构建、一个 SPERT 计算工作线程和 `--benchmark_min_time=0.3s --benchmark_repetitions=3`。
+取 `kernel_ns` 的汇总均值并换算为微秒。scalar/rvv 在同一进程中成对连续测量。
+输入边长固定为 64 像素，每像素约 32 字节，因此下表每个用例单次调用都搬移 262144 B。
+改变 K 可单独观察采样点行长度（`K * 32` 字节）的影响，三种 dtype 的结果可直接比较。
 
 ```bash
 ./spacemit_spekernel_ext_perf_test --benchmark_filter='spe_im2col' \
@@ -762,7 +593,7 @@ below moves 262144 B per call and the K sweep isolates the tap-row length
   --benchmark_report_aggregates_only=true
 ```
 
-Patch extraction (`spe_im2col_patch_*`), scalar -> rvv:
+图像块提取（`spe_im2col_patch_*`）的结果按 scalar → rvv 列出。
 
 | K == S | f32 us | f16 us | i8 us |
 |---|---:|---:|---:|
@@ -771,50 +602,36 @@ Patch extraction (`spe_im2col_patch_*`), scalar -> rvv:
 | 16 | 12.290 -> 8.057 (**1.53x**) | 12.947 -> 8.056 (**1.61x**) | 13.488 -> 8.056 (**1.67x**) |
 | 32 | 4.756 -> 2.849 (**1.67x**) | 5.077 -> 2.849 (**1.78x**) | 5.335 -> 2.844 (**1.88x**) |
 
-The margin grows with K because the runs get longer: at K=32 a 1024-byte run is
-exactly one e8m8 vector op, so the loop is as close to a pure copy as the layout
-allows. At K=4 the same bytes arrive as 128-byte runs eight times as often, and
-per-run loop overhead dominates -- which is also why the win shrinks there.
+K 增大时，连续区段变长，收益随之增加。K=32 时，1024 字节的一个区段正好对应一条 e8m8 向量操作，循环已接近该布局允许的纯复制。
+K=4 时，相同字节数拆成 128 字节的区段，区段数为原来的八倍。此时每段的循环开销占主导，因此收益缩小。
 
-The rest of the geometry space (`spe_im2col_common_*`), where rvv trails:
+其余几何配置（`spe_im2col_common_*`）中，rvv 较慢。
 
-| Geometry | Scalar us | RVV us | Scalar / RVV |
+| 几何配置 | scalar（us） | RVV（us） | scalar / RVV |
 |---|---:|---:|---:|
-| `3x3s1d2/i8` (dilated taps, per-tap gather) | 99.400 | 109.328 | 0.909 |
-| `2x2s1/f32` (dense, coalesced) | 2781.848 | 2823.343 | 0.983 |
-| `3x3s1dw2/f16` (dilated columns) | 9968.420 | 11086.0 | 0.899 |
+| `3x3s1d2/i8` （膨胀采样，逐点收集） | 99.400 | 109.328 | 0.909 |
+| `2x2s1/f32` （稠密，合并复制） | 2781.848 | 2823.343 | 0.983 |
+| `3x3s1dw2/f16` （列方向膨胀） | 9968.420 | 11086.0 | 0.899 |
 | `3x3s1_split/i8` (gc=64) | 101.151 | 110.624 | 0.914 |
 | `3x3s1_split4/i8` (gc=4) | 103.996 | 113.737 | 0.915 |
 
-Two choices were measured rather than assumed here. The interior coalesced runs
-go through the inline `CopyChannels` loop (one e8m8/e32m8 op per run at
-VLEN=1024) and not through `spekernel::rvv::spe_memcpy`: the latter's small-size
-path drops to an m2 tail loop (256 B per iteration), which cost 14% on the dense
-f32 case (0.858 vs 0.983) and ~1% on the others. And the per-tap geometries stay
-8-10% behind the reference, whose per-run libc `memcpy` is a hair better tuned
-than a vector loop with the same trip count.
+两项实现取舍都有实测依据。内部合并后的连续段走内联 `CopyChannels` 循环（VLEN=1024 时每段一条 e8m8/e32m8 操作）。
+如果改用 `spekernel::rvv::spe_memcpy`，其小尺寸路径会退到 m2 尾部循环（每次迭代 256 B），在稠密 f32 用例上损失 14%（0.858 对 0.983），其余用例损失约 1%。
+逐采样点的几何配置仍比参考实现慢 8-10%，后者逐段调用的 libc `memcpy` 比相同迭代次数的向量循环略优。
 
-The artifact selector is dtype-keyed and cannot split by geometry, so riding rvv
-is one net call: models dominated by `K == S` stems gain 1.5-1.9x on those
-operators, models that only run dilated convolutions trail by ~10%. Re-measure
-before changing it -- `SpineKernelArtifactsTest.CommonIm2colResolvesToRvvWhereCarried`
-is the tripwire.
+artifact 选择器以 dtype 为键，无法按几何配置区分，因此统一采用 rvv 是综合权衡的结果。
+以 `K == S` 的前端网络层为主的模型，这些算子的加速比为 1.5-1.9x。只运行膨胀卷积的模型慢约 10%。
+修改选择规则前须重新测量，`SpineKernelArtifactsTest.CommonIm2colResolvesToRvvWhereCarried` 会检查此行为。
 
-## ConvTranspose floating kernels
+## ConvTranspose 浮点内核
 
-`spacemit_spekernel_ext_convtranspose_perf_test` measures the shipped scalar and
-RVV exports independently. Each case checks its output against the scalar
-reference before entering the timed loop. Names identify architecture, stage,
-geometry, dtype and channel count. Col2im includes full-tap and streamed-tap
-forms for K2S2/K3S3/K4S4/K8S8/K1X4S1X1/K1X8S1X8, FP32/FP16, C=3/64. Weight
-packing is measured separately for the same geometry matrix. Nine-argument
-byte-memref public `spekernel::spe_pack` (8x8) LHS packing and extension
-finalization are separate stages.
-Matrix compute uses public kernels and is covered by the TileCompiler operator
-benchmark; this extension executable has no private matrix stage. Col2im timing
-excludes accumulator clearing; the timed loop intentionally repeats legal
-partial additions. Benchmarks run on one caller thread and allocate outside
-the measured kernel loop.
+`spacemit_spekernel_ext_convtranspose_perf_test` 分别测量随库发布的 scalar 和 RVV 导出实现。
+每个用例进入计时循环前都将输出与 scalar 参考实现核对。用例名标明架构、阶段、几何配置、dtype 和通道数。
+Col2im 覆盖 K2S2/K3S3/K4S4/K8S8/K1X4S1X1/K1X8S1X8、FP32/FP16、C=3/64 下的全部采样点一次处理和逐采样点流式处理两种形式。
+权重打包使用同一几何配置矩阵单独测量。
+左操作数使用九参数字节 memref 公共 `spekernel::spe_pack`（8x8）打包，与扩展内核的最终处理分阶段测量。
+矩阵计算使用公共内核，由 TileCompiler 算子基准测试覆盖。该扩展测试可执行文件没有私有矩阵阶段。
+Col2im 计时不包含累加器清零，计时循环有意重复执行合法的部分和累加。基准测试在一个调用线程上运行，内存分配在被测内核循环之外完成。
 
 ```bash
 <build-dir>/test/benchmark/spine_kernel_ext/spacemit_spekernel_ext_convtranspose_perf_test \
@@ -823,15 +640,12 @@ the measured kernel loop.
   --benchmark_out_format=json
 ```
 
-Run every geometry/dtype case on a freshly deployed, otherwise idle K3. Record
-board, actual worker VLEN, compiler/build, selected symbols and absolute stage latency,
-then compute scalar/RVV ratios. QEMU validates execution only; its timings must
-not be reported as K3 performance. No hardware speedup is claimed here before
-those measurements. See the [ABI contract](../okf-helper/references/convtranspose.md).
+在已重新部署且无其他负载的 K3 上运行每个几何配置与 dtype 组合。
+记录板卡、实际工作线程的 VLEN、编译器和构建配置、选中的符号及各阶段绝对延迟，再计算 scalar/RVV 比值。
+QEMU 只验证执行，其计时不得作为 K3 性能数据报告。在完成这些测量前，此处不给出硬件加速比。
+详见 [ABI 约定](../okf-helper/references/convtranspose.md)。
 
-Direct invocation on a K3 Linux X100 CPU measures VLEN256 kernels. A100
-TileCompiler execution uses SPERT compute workers with VLEN1024. Record the
-worker's vlenb CSR when attributing lower-pipeline cost; do not compare an
-X100 direct-kernel timing with an A100 full-operator timing as equivalent
-stages. IME2 pack/matrix measurements must execute in an A100 worker with
-valid full-row padding and neutral NONE epilogue storage.
+在 K3 Linux X100 CPU 上直接调用时测量的是 VLEN256 内核。
+A100 上的 TileCompiler 则使用 VLEN1024 的 SPERT 计算工作线程。
+分析 lowering 流程的开销归属时应记录工作线程的 vlenb CSR，不能将 X100 直接内核计时与 A100 完整算子计时视为相同阶段来比较。
+IME2 打包和矩阵测量必须在 A100 工作线程中执行，并提供有效的整行填充和不改变结果的 NONE 后处理存储。

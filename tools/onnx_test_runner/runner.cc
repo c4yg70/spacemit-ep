@@ -4,6 +4,8 @@
 #include "onnx_tensor.h"
 #include "tensor_io.h"
 
+#include <onnxruntime_session_options_config_keys.h>
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -215,6 +217,8 @@ Options Parse(int argc, char ** argv) {
         }
     } else if (options.provider.empty() || options.ep_library.empty()) {
         throw std::runtime_error("Plugin EP mode requires both -e <provider name> and -l <shared library>");
+    } else if (options.provider == "SpacemiTExecutionProvider") {
+        options.session_configs.try_emplace(kOrtSessionOptionsDisableSpecifiedOptimizers, "WeightBiasQuantization");
     }
     return options;
 }

@@ -27,8 +27,6 @@ using ::spacemit::framework::SpineGraphExecutor;
 
 namespace {
 
-extern "C" void * spine_malloc(size_t size) noexcept;
-
 std::filesystem::path GetMlirCacheDir() {
     auto cache_dir =
         ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(SPACEMIT_EP_MLIR_CACHE_DIR, "");
@@ -119,7 +117,7 @@ void RemoveUnknownLocations(std::string & line) {
 
 void PromoteCurrentSharedObjectSymbols() {
     Dl_info info{};
-    if (dladdr(reinterpret_cast<void *>(&spine_malloc), &info) == 0 || info.dli_fname == nullptr) {
+    if (dladdr(reinterpret_cast<void *>(&PromoteCurrentSharedObjectSymbols), &info) == 0 || info.dli_fname == nullptr) {
         return;
     }
 
@@ -233,11 +231,9 @@ void SpineMlirGraphExecutor::Compile() {
         for (const auto & binding : GetRuntimeInputs()) {
             const auto & name   = ordered_inputs_[binding.index];
             const auto & tensor = *binding.tensor;
-            if (tensor.IsPresent()) {
-                inputs.emplace(name, MlirShapeInput{ tensor.Info(), tensor.GetBufferRaw() });
-            } else {
-                SPINE_EXPECT(mlir_options_.epc_sink, "MLIR missing runtime input {}", name);
-                // Cross compilation runs during session creation, before ORT binds inputs.
+            if (mlir_options_.epc_sink) {
+                // A runtime input may already have a default value. Its bytes cannot
+                // establish a static shape because callers may override that value.
                 const auto * port = subgraph_->GetSpineTensor(name);
                 SPINE_EXPECT(port && port->HasKnownRank() && !port->Dim().empty(),
                              "MLIR EPC input {} requires a known positive rank", name);
@@ -245,6 +241,9 @@ void SpineMlirGraphExecutor::Compile() {
                                          { port->Type(), port->Dim() },
                                          nullptr
                 });
+            } else {
+                SPINE_EXPECT(tensor.IsPresent(), "MLIR missing runtime input {}", name);
+                inputs.emplace(name, MlirShapeInput{ tensor.Info(), tensor.GetBufferRaw() });
             }
             input_names.push_back(name);
         }
@@ -299,12 +298,9 @@ void SpineMlirGraphExecutor::BuildModule(const MlirTensorInfos & infos) {
         builder.BuildModule(*subgraph_, constant_index_map_, runtime_inputs_, runtime_outputs_, mlir_entry_symbol_);
     SPINE_EXPECT(module && builder.ok(), "MLIR graph {} failed to build: {}", GetGraphName(), builder.error());
     CompileMlirSo(module, infos);
-#if !defined(__riscv)
-    if (mlir_options_.epc_sink) {
-        return;
+    if (!mlir_options_.epc_sink) {
+        LoadMlirSo();
     }
-#endif
-    LoadMlirSo();
 }
 
 void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module, const MlirTensorInfos & infos) {
@@ -359,8 +355,7 @@ void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module, const MlirTens
         SPINE_LOG(WARNING, "SpineMlir node {} could not simplify readable IR: {}", GetGraphName(), readable_error);
     }
 
-    const bool direct_compile_ok = ProbeCommand({ riscv_cxx, "-x", "c++", llvm_ir, "-c", "-o", "/dev/null" }) == 0;
-    if (!mlir_options_.epc_sink && direct_compile_ok) {
+    if (!mlir_options_.epc_sink && ProbeCommand({ riscv_cxx, "-x", "c++", llvm_ir, "-c", "-o", "/dev/null" }) == 0) {
         RunCommand({ riscv_cxx, "-march=" + target_march, "-O2", "-fPIC", "-shared", llvm_ir, "-o", mlir_so_path_ },
                    "compile MLIR LLVM IR to shared object", GetGraphName());
     } else {
@@ -400,9 +395,7 @@ void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module, const MlirTens
             ExportMlirEpcBundle(*mlir_options_.epc_sink, *subgraph_, constant_index_map_, runtime_inputs_,
                                 runtime_outputs_, infos, llc_output, mlir_entry_symbol_, riscv_cxx,
                                 mlir_options_.ccpkg_dir, std::move(artifacts));
-#if !defined(__riscv)
             return;
-#endif
         }
         RunCommand({ riscv_cxx, "-march=" + target_march, "-O2", "-fPIC", "-shared", llc_output, "-o", mlir_so_path_ },
                    "link MLIR shared object", GetGraphName());
@@ -416,7 +409,7 @@ void SpineMlirGraphExecutor::LoadMlirSo() {
 
     // A shape change creates a new module and fresh runtime allocations.
     UnloadMlirSo();
-    resources_                   = std::make_unique<SpineMlirRuntimeResources>(options_);
+    resources_                   = std::make_unique<SpineMlirRuntimeResources>();
     runtime_ctx_.abi_version     = SPINE_MLIR_ABI_VERSION;
     runtime_ctx_.executor_handle = reinterpret_cast<int64_t>(resources_.get());
 
@@ -492,6 +485,9 @@ absl::Status SpineMlirGraphExecutor::RunSynchronous(spert::Stream & stream) {
 }
 
 absl::Status SpineMlirGraphExecutor::Predict() {
+    if (mlir_options_.epc_sink) {
+        return absl::FailedPreconditionError("MLIR EPC export cannot run inference");
+    }
     Compile();
     if (!mlir_run_fn_) {
         return absl::FailedPreconditionError("MLIR graph inputs have not been bound");

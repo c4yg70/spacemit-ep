@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // The compile driver creates a session, collects its exported region and
-// atomically publishes the bundle. Native riscv64 also warms up Forward;
-// x86 never runs device code.
+// atomically publishes the bundle without invoking the device Forward unit.
 
 // clang-format off
 #include "onnxruntime_c_api.h"
@@ -15,11 +14,9 @@
 
 #include <charconv>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <unistd.h>
@@ -38,17 +35,6 @@ namespace {
 // concurrent compilations would hand each other their artifacts.
 std::mutex g_compile_mutex;
 
-struct StatusGuard {
-    const OrtApi * api;
-    OrtStatus *    status;
-
-    ~StatusGuard() {
-        if (status != nullptr) {
-            api->ReleaseStatus(status);
-        }
-    }
-};
-
 void Check(const OrtApi * api, OrtStatus * status, const std::string & what) {
     if (status == nullptr) {
         return;
@@ -56,36 +42,6 @@ void Check(const OrtApi * api, OrtStatus * status, const std::string & what) {
     const std::string message = api->GetErrorMessage(status);
     api->ReleaseStatus(status);
     SPINE_THROW_EX("{}: {}", what, message);
-}
-
-DLDataType OrtEpcDType(ONNXTensorElementDataType type) {
-    switch (type) {
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
-            return core::dtype::kFloat16;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-            return core::dtype::kFloat32;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
-            return core::dtype::kFloat64;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-            return core::dtype::kUInt8;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-            return core::dtype::kInt8;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
-            return core::dtype::kInt16;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-            return core::dtype::kUInt16;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
-            return core::dtype::kInt32;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
-            return core::dtype::kUInt32;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
-            return core::dtype::kInt64;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
-            return core::dtype::kUInt64;
-        default:
-            SPINE_THROW_EX("unsupported session input element type {}", static_cast<int>(type));
-    }
 }
 
 // A staging directory next to the destination: a rename into place is only
@@ -302,134 +258,6 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
     Check(ort_api, ort_api->CreateSession(env, request.model_path.c_str(), options, &session),
           "cannot create the compilation session for " + request.model_path);
     session_cleanup.session = session;
-
-#if defined(__riscv)
-    // Native device builds retain the warm-up execution check. On x86, session
-    // creation already exported the device artifacts; creating inputs or calling
-    // OrtApi::Run would attempt to execute a riscv64 Forward DSO in this process.
-    // Dummy inputs from the model's own static shapes. The compiled artifacts do
-    // not depend on the values -- lowering reads static shapes and attributes,
-    // and the initializers are read from the model, not from these tensors -- so
-    // the contents are irrelevant and are left zeroed.
-    size_t input_count = 0;
-    Check(ort_api, ort_api->SessionGetInputCount(session, &input_count), "cannot count session inputs");
-
-    std::vector<std::string>               input_names;
-    std::vector<std::vector<int64_t>>      input_shapes;
-    std::vector<ONNXTensorElementDataType> input_types;
-    std::vector<std::vector<uint8_t>>      input_buffers;
-    input_names.reserve(input_count);
-    input_shapes.reserve(input_count);
-    input_types.reserve(input_count);
-    input_buffers.reserve(input_count);
-
-    for (size_t i = 0; i < input_count; ++i) {
-        OrtAllocator * allocator = nullptr;
-        Check(ort_api, ort_api->GetAllocatorWithDefaultOptions(&allocator), "cannot get the default allocator");
-        char * name = nullptr;
-        Check(ort_api, ort_api->SessionGetInputName(session, i, allocator, &name), "cannot read an input name");
-        input_names.emplace_back(name != nullptr ? name : "");
-        if (name != nullptr) {
-            allocator->Free(allocator, name);
-        }
-
-        OrtTypeInfo * type_info = nullptr;
-        Check(ort_api, ort_api->SessionGetInputTypeInfo(session, i, &type_info), "cannot read an input type");
-        const OrtTensorTypeAndShapeInfo * tensor_info = nullptr;
-        Check(ort_api, ort_api->CastTypeInfoToTensorInfo(type_info, &tensor_info), "input is not a tensor");
-        ONNXTensorElementDataType element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-        Check(ort_api, ort_api->GetTensorElementType(tensor_info, &element_type), "cannot read an element type");
-        size_t rank = 0;
-        Check(ort_api, ort_api->GetDimensionsCount(tensor_info, &rank), "cannot read a rank");
-        std::vector<int64_t> shape(rank);
-        Check(ort_api, ort_api->GetDimensions(tensor_info, shape.data(), rank), "cannot read dimensions");
-        ort_api->ReleaseTypeInfo(type_info);
-
-        const auto view  = core::MakeTensor(nullptr, OrtEpcDType(element_type), shape.size(), shape.data());
-        const auto bytes = EpcCompactTensorBytes(view);
-        if (!bytes) {
-            SPINE_THROW_EX("input {} ('{}') requires positive static dimensions and an addressable byte size", i,
-                           input_names.back());
-        }
-        input_shapes.push_back(shape);
-        input_types.push_back(element_type);
-        input_buffers.emplace_back(bytes, 0);
-    }
-
-    std::vector<OrtValue *> input_values(input_count, nullptr);
-
-    struct ValueCleanup {
-        const OrtApi *          api{ nullptr };
-        std::vector<OrtValue *> values;
-
-        ~ValueCleanup() {
-            for (auto * value : values) {
-                if (value != nullptr) {
-                    api->ReleaseValue(value);
-                }
-            }
-        }
-    } value_cleanup{ ort_api, input_values };
-
-    OrtMemoryInfo * memory_info = nullptr;
-    Check(ort_api, ort_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory_info),
-          "cannot create CPU memory info");
-
-    struct MemoryInfoCleanup {
-        const OrtApi *  api{ nullptr };
-        OrtMemoryInfo * info{ nullptr };
-
-        ~MemoryInfoCleanup() {
-            if (info != nullptr) {
-                api->ReleaseMemoryInfo(info);
-            }
-        }
-    } memory_info_cleanup{ ort_api, memory_info };
-
-    std::vector<const char *> input_name_ptrs(input_count);
-    for (size_t i = 0; i < input_count; ++i) {
-        input_name_ptrs[i] = input_names[i].c_str();
-        Check(ort_api,
-              ort_api->CreateTensorWithDataAsOrtValue(memory_info, input_buffers[i].data(), input_buffers[i].size(),
-                                                      input_shapes[i].data(), input_shapes[i].size(), input_types[i],
-                                                      &input_values[i]),
-              "cannot build the dummy input tensor " + input_names[i]);
-    }
-
-    // Ask for the outputs by name rather than relying on the "all outputs" form:
-    // the array ORT fills is caller-allocated, so the size has to come from
-    // somewhere, and the session's own output list is the honest source. These
-    // names are also the parent model's IO set, which is what the region's
-    // descriptors have to match.
-    size_t output_count = 0;
-    Check(ort_api, ort_api->SessionGetOutputCount(session, &output_count), "cannot count session outputs");
-    std::vector<std::string>  output_names(output_count);
-    std::vector<const char *> output_name_ptrs(output_count);
-    for (size_t i = 0; i < output_count; ++i) {
-        OrtAllocator * allocator = nullptr;
-        Check(ort_api, ort_api->GetAllocatorWithDefaultOptions(&allocator), "cannot get the default allocator");
-        char * name = nullptr;
-        Check(ort_api, ort_api->SessionGetOutputName(session, i, allocator, &name), "cannot read an output name");
-        output_names[i]     = name != nullptr ? name : "";
-        output_name_ptrs[i] = output_names[i].c_str();
-        if (name != nullptr) {
-            allocator->Free(allocator, name);
-        }
-    }
-
-    // Native-device execution check after session compilation and export.
-    std::vector<OrtValue *> outputs(output_count, nullptr);
-    Check(ort_api,
-          ort_api->Run(session, nullptr, input_name_ptrs.data(), input_values.data(), input_count,
-                       output_name_ptrs.empty() ? nullptr : output_name_ptrs.data(), output_count, outputs.data()),
-          "the warm-up run failed");
-    for (auto * value : outputs) {
-        if (value != nullptr) {
-            ort_api->ReleaseValue(value);
-        }
-    }
-
-#endif
 
     SPINE_EXPECT(writer.Exported(),
                  "session compilation produced no region to export: the model did not partition into a {} region",

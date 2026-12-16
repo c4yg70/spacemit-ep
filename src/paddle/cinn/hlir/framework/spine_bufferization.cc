@@ -439,7 +439,7 @@ class SpineBufferizationBuilder {
                 intervals.push_back({ std::to_string(i), buffer.capacity_bytes, buffer.birth, buffer.death });
             }
         }
-        // Executor DDR allocations use SPINE_CACHE_LINE (SpineMemoryPool).
+        // SpeRT host allocations guarantee SPINE_CACHE_LINE alignment.
         // TCM callers keep their own alignment through SimulateSpmdAllocation.
         const auto layout = SimulateBufferAllocation(intervals, SPINE_CACHE_LINE);
         arena_bytes       = layout.peak_bytes;

@@ -3,7 +3,7 @@
 #include "backend/default/spine_default_capability.h"
 #include "backend/spine_executor_factory.h"
 #include "operator_test_utils.h"
-#include "paddle/frontend/tensor_movement.h"
+#include "paddle/frontend/op_utils.h"
 #include "spert_arch_info.h"
 #include <gtest/gtest.h>
 
@@ -390,7 +390,8 @@ TEST(OperatorReshapeShapeDerived, RejectsInvalidTargetAndRebuildsOnTheSameExecut
     config.runtime.num_threads = 2;
     const auto arch            = SpineCoreArchID(spert::backend_info(config.runtime.backend_handle).core_arch_id);
     SpineCoreInfo::GetSpineCoreArchInfo(config.runtime.core_arch_info, arch);
-    auto                          executor = backend::CreateSpineGraphExecutor(builder.Build(), config);
+    auto executor = backend::CreateSpineGraphExecutor(builder.Build(), config);
+    executor->Compile();
     std::array<float, 24>         data{};
     std::array<int64_t, 3>        target{ 3, 2, 4 };
     framework::SpineGraphIOTensor x(
@@ -400,14 +401,14 @@ TEST(OperatorReshapeShapeDerived, RejectsInvalidTargetAndRebuildsOnTheSameExecut
         data.data());
     framework::SpineGraphIOTensor dims({ core::dtype::kInt64, { 3 } }, target.data());
     executor->BindInputs({ &x.View(), &dims.View() });
-    executor->Compile();
+    executor->PrepareForRun();
     EXPECT_EQ(executor->GetOutputInfo("y").shape, (Dims{ 3, 2, 4 }));
     // Keep both descriptors and addresses identical. Only their contents change.
     target[0] = 5;
-    EXPECT_ANY_THROW(executor->Compile());
+    EXPECT_ANY_THROW(executor->PrepareForRun());
     EXPECT_ANY_THROW(executor->GetOutputInfo("y"));
     target = { 4, 3, 2 };
-    executor->Compile();
+    executor->PrepareForRun();
     EXPECT_EQ(executor->GetOutputInfo("y").shape, (Dims{ 4, 3, 2 }));
 }
 

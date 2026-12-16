@@ -49,6 +49,27 @@ TEST(OptimizerSEModule, PromotesQuantizedInteriorAndPreparesHalfParametersForBot
     }
 }
 
+TEST(OptimizerSEModule, SymbolicBatchKeepsTheOriginalQuantizedBoundaries) {
+    test::QuantizedSEGraph source;
+    for (auto * node : source.graph->GetSpineNodes()) {
+        for (const auto & ports : { node->Inputs(), node->Outputs() }) {
+            for (auto * value : ports) {
+                if (!value || value->IsConstant()) {
+                    continue;
+                }
+                auto dims = value->Dim();
+                if (dims.size() == 4 && dims.front() == test::QuantizedSEGraph::batch) {
+                    dims.front() = -1;
+                    value->SetDim(dims);
+                }
+            }
+        }
+    }
+    // A dynamic batch bypasses the static half-bias preparation required by encoded SE.
+    OptimizedGraph graph(std::move(source.graph), source.data, true);
+    EXPECT_TRUE(graph.Forward("pd_op.se_module").empty());
+}
+
 TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstants) {
     for (const std::string variant : { "unknown_weight", "mismatched_gate", "observable_multiply", "invalid_scale" }) {
         SCOPED_TRACE(variant);
@@ -66,7 +87,7 @@ TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstan
         if (variant == "unknown_weight") {
             for (auto & op : *imported.program->block()) {
                 if (op.name() == "pd_op.conv2d") {
-                    constants.data.erase(op.operand_source(1).defining_op()->operand_source(0));
+                    constants.ReleasePayload(op.operand_source(1).defining_op()->operand_source(0));
                     break;
                 }
             }
@@ -75,11 +96,11 @@ TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstan
         } else if (variant == "observable_multiply") {
             imported.outputs.push_back(mul->result(0));
         } else {
-            constants.data.at(q->operand_source(1)) = Bytes<float>({ -1 });
+            constants.ReplaceConstant(q->operand_source(1), Bytes<float>({ -1 }));
         }
         std::ostringstream before;
         imported.program->Print(before);
-        const auto             data         = constants.data;
+        const auto             data         = SnapshotConstants(constants);
         const auto             members      = constants.Initializers();
         const auto             initializers = imported.tensor_data.Initializers();
         const auto             outputs      = imported.outputs;
@@ -96,7 +117,7 @@ TEST(OptimizerSEModule, RejectedEncodingsDoNotMutateGraphOrRegisterFoldedConstan
         std::ostringstream after;
         imported.program->Print(after);
         EXPECT_EQ(before.str(), after.str());
-        EXPECT_EQ(constants.data, data);
+        EXPECT_EQ(SnapshotConstants(constants), data);
         EXPECT_EQ(constants.Initializers(), members);
         EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(imported.outputs, outputs);
@@ -147,7 +168,7 @@ TEST(OptimizerSEModule, RepeatedCommonPipelineDoesNotRefoldPreparedParameters) {
         ASSERT_FALSE(imported.tensor_data.Read(se->operand_source(slot)).empty());
     }
     const auto         initializers = imported.tensor_data.Initializers();
-    const auto         data         = imported.tensor_data.data;
+    const auto         data         = SnapshotConstants(imported.tensor_data);
     const auto         outputs      = imported.outputs;
     std::ostringstream before;
     imported.program->Print(before);
@@ -156,7 +177,7 @@ TEST(OptimizerSEModule, RepeatedCommonPipelineDoesNotRefoldPreparedParameters) {
     imported.program->Print(after);
     EXPECT_EQ(before.str(), after.str());
     EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
-    EXPECT_EQ(imported.tensor_data.data, data);
+    EXPECT_EQ(SnapshotConstants(imported.tensor_data), data);
     EXPECT_EQ(imported.outputs, outputs);
 }
 }  // namespace spacemit::optimizer_test

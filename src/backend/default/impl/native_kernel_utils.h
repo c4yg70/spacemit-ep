@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "backend/default/tensor_layout.h"
+#include "core/core.h"
 
 #include "backend/default/native_kernel.h"
 #include "spe_kernel_cxx_helper.h"
@@ -94,7 +95,7 @@ inline int64_t CeilDivide(int64_t value, int64_t block) {
 }
 
 inline int64_t Align(int64_t bytes) {
-    return Multiply(CeilDivide(bytes, core::kSpineMemoryAlignment), core::kSpineMemoryAlignment);
+    return Multiply(CeilDivide(bytes, SPINE_CACHE_LINE), SPINE_CACHE_LINE);
 }
 
 inline const std::type_info & FloatingType(DLDataType dtype) {

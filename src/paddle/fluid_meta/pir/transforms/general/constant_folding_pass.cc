@@ -11,6 +11,7 @@
 
 #include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include <vector>
+#include <unordered_set>
 
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
@@ -31,7 +32,7 @@ void FoldToInput(::pir::Operation * op, ::pir::Value input, std::vector<::pir::V
 // Evaluate only the unfused floating point semantic operations. Quantized
 // operands/attributes remain explicit and are outside this evaluator's contract.
 bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
-                   TensorDataContext * constants) {
+                   TensorDataContext * constants, std::unordered_set<Value> & generated) {
     if (!constants || op->num_results() != 1) return false;
     const auto & name = op->name();
     const bool unary = name == "pd_op.relu";
@@ -69,11 +70,11 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
     size_t elements;
     if (!count(dims, &elements)) return false;
     std::vector<std::vector<int64_t>> input_dims;
-    std::vector<const std::vector<uint8_t> *> input_bytes;
+    std::vector<TensorDataContext::ByteView> input_bytes;
     for (size_t i = 0; i < input_count; ++i) {
         auto value = op->operand_source(i);
         auto type = value.type().dyn_cast<::pir::DenseTensorType>();
-        const auto * bytes = constants->Find(value);
+        const auto bytes = constants->Find(value);
         if (!type || type.dims().size() < 0 || type.dtype() != dtype || !bytes) return false;
         auto shape = common::vectorize(type.dims());
         size_t size;
@@ -81,7 +82,7 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         for (size_t axis = 0; axis < shape.size(); ++axis)
             if (shape[axis] != 1 && shape[axis] != dims[dims.size() - shape.size() + axis]) return false;
         input_dims.push_back(std::move(shape));
-        input_bytes.push_back(bytes);
+        input_bytes.push_back(*bytes);
     }
     const auto read = [&](size_t input, size_t linear) {
         const auto & shape = input_dims[input];
@@ -98,31 +99,43 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         }
         if (f16) {
             phi::dtype::float16 value;
-            std::memcpy(&value, input_bytes[input]->data() + index * width, width);
+            std::memcpy(&value, input_bytes[input].data() + index * width, width);
             return static_cast<float>(value);
         }
         float value;
-        std::memcpy(&value, input_bytes[input]->data() + index * width, width);
+        std::memcpy(&value, input_bytes[input].data() + index * width, width);
         return value;
     };
-    std::vector<float> values(elements);
+    if (elements > std::numeric_limits<size_t>::max() / width) return false;
+    TensorDataContext::ConstantWriter values(elements * width);
     for (size_t i = 0; i < elements; ++i) {
         const float x = read(0, i);
         const float y = unary ? 0.0f : read(1, i);
-        values[i] = unary ? (x < 0.0f ? 0.0f : x) :
-                    name == "pd_op.add" ? x + y : name == "pd_op.subtract" ? x - y :
-                    name == "pd_op.multiply" ? x * y : x / y;
+        const float result = unary ? (x < 0.0f ? 0.0f : x) :
+                             name == "pd_op.add" ? x + y : name == "pd_op.subtract" ? x - y :
+                             name == "pd_op.multiply" ? x * y : x / y;
+        if (f16) {
+            const phi::dtype::float16 half(result);
+            std::memcpy(values.data() + i * width, &half, width);
+        } else {
+            std::memcpy(values.data() + i * width, &result, width);
+        }
     }
-    ::pir::Value folded;
-    if (f16) {
-        std::vector<phi::dtype::float16> half;
-        half.reserve(values.size());
-        for (float value : values) half.emplace_back(value);
-        folded = constants->RegisterF16(op->GetParent(), dims, half);
-    } else {
-        folded = constants->RegisterF32(op->GetParent(), dims, values);
-    }
+    auto folded = constants->RegisterBuffer(*op->GetParent(), result_type, std::move(values).Finish());
+    const auto operands = op->operands_source();
     FoldToInput(op, folded, outputs);
+    generated.insert(folded);
+    // Only values produced by this pass can be retired here. A graph output
+    // can have no SSA use, and a fixture may not supply an output list.
+    if (outputs) {
+        for (auto operand : operands) {
+            if (operand && generated.count(operand) && operand.use_empty() &&
+                std::find(outputs->begin(), outputs->end(), operand) == outputs->end()) {
+                constants->ReleasePayload(operand);
+                generated.erase(operand);
+            }
+        }
+    }
     return true;
 }
 
@@ -164,11 +177,12 @@ void ConstantFoldingPass::Run(::pir::Operation * op) {
     for (auto & o : block) {
         ops.push_back(&o);
     }
+    std::unordered_set<Value> generated;
     for (auto * o : ops) {
         if (o == nullptr || o->GetParent() == nullptr) {
             continue;
         }
-        if (!FoldPointwise(o, outputs, constants)) TryFold(o, outputs);
+        if (!FoldPointwise(o, outputs, constants, generated)) TryFold(o, outputs);
     }
 }
 

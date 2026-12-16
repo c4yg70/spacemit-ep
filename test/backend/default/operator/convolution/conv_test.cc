@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "core/core.h"
 #include "operator_test_utils.h"
-#include "spert.hpp"
 #include "spert_arch_info.h"
 
 #include <gtest/gtest.h>

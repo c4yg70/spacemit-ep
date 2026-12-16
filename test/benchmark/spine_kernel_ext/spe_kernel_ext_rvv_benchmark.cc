@@ -12,9 +12,9 @@
 #include <string>
 #include <type_traits>
 
+#include "core/core.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
 
 namespace {
 

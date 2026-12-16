@@ -140,6 +140,27 @@ std::vector<double> ReadPreparedBias(::pir::Value value, const ::pir::TensorData
     return {};
 }
 
+// The packed column reduction is stored in s32. Dynamic quantization
+// prepares -sum(W) and applies a signed zero point at execution time.
+bool ColumnCorrectionSafe(const ::pir::TensorDataContext & constants, ::pir::Value weight,
+                          int64_t axis, int64_t channels, bool dynamic_zero, int64_t zero) {
+    const auto codes = constants.Int8Data(weight);
+    if (codes.empty()) return false;
+    const auto logical_k = codes.size() / channels;
+    const auto multiplier = dynamic_zero ? 128 : std::max<int64_t>(1, std::abs(zero));
+    if (logical_k <= static_cast<size_t>(INT32_MAX / multiplier / 128)) return true;
+    const auto exact = constants.ReduceInt8(weight, axis);
+    for (const auto & channel : *exact) {
+        if (channel.sum < INT32_MIN || channel.sum > INT32_MAX) return false;
+        const auto fits = [&](int64_t zp) {
+            const int64_t correction = -zp * channel.sum;
+            return correction >= INT32_MIN && correction <= INT32_MAX;
+        };
+        if (dynamic_zero ? !(fits(-128) && fits(127) && fits(1)) : !fits(zero)) return false;
+    }
+    return true;
+}
+
 bool ReadTransB(::pir::Operation * op) {
     const auto attribute = op->attribute("transB");
     return attribute && attribute.dyn_cast<::pir::BoolAttribute>().data();
@@ -717,13 +738,14 @@ class OpSpecializationPass : public ::pir::Pass {
         const auto output_zero = context.Read(op->operand_source(8));
         if (input_zero.size() != 1 || output_zero.size() != 1 || weight_zero.empty() ||
             !std::all_of(weight_zero.begin(), weight_zero.end(), [](double value) { return value == 0; })) return false;
-        const auto weights = context.Read(op->operand_source(1));
+        const auto weight = op->operand_source(1);
+        const auto weights = context.Int8Data(weight);
         if (logical_k > std::numeric_limits<int64_t>::max() / 128 || logical_k > std::numeric_limits<int64_t>::max() / channels ||
             weights.size() != static_cast<size_t>(logical_k * channels)) return false;
         const auto bias_value = op->operand_source(2);
         const auto bias = bias_value ? ReadPreparedBias(bias_value, context) : std::vector<double>{};
         if (bias_value && bias.size() != static_cast<size_t>(channels)) return false;
-        const bool matrix_columns = op->isa<MatmulOp>() && !ReadTransB(op);
+        ::pir::TensorDataContext::Int8Statistics statistics;
         // Keep the common preparation kernel's F32 operation order. Scale
         // safety alone is insufficient: the zero-point correction and real
         // bias are folded together before narrowing the HP payload to F16.
@@ -731,22 +753,38 @@ class OpSpecializationPass : public ::pir::Pass {
             const float scale = static_cast<float>(ws[ws.size() == 1 ? 0 : channel]) * static_cast<float>(fs[0]) /
                                 static_cast<float>(os[0]);
             if (!::spacemit::utils::IsInt8HpRequantScaleSafe(scale, logical_k)) return false;
-            int64_t sum = 0;
-            for (int64_t reduction = 0; reduction < logical_k; ++reduction) {
-                const auto index = matrix_columns ? reduction * channels + channel : channel * logical_k + reduction;
-                const auto weight = weights[index];
-                if (!std::isfinite(weight) || weight < -128 || weight > 127 || std::trunc(weight) != weight) return false;
-                sum += static_cast<int64_t>(weight);
+            const auto fits = [&](int64_t sum) {
+                const double column = -input_zero[0] * static_cast<double>(sum);
+                if (!std::isfinite(column) || column < INT32_MIN || column > INT32_MAX) return false;
+                const volatile float scaled_column = static_cast<float>(column) * scale;
+                const float real_bias = bias_value ? static_cast<float>(bias[channel]) / static_cast<float>(os[0]) : 0.f;
+                const float corrected = scaled_column + real_bias;
+                const float folded = corrected + static_cast<float>(output_zero[0]);
+                return std::isfinite(static_cast<float>(phi::dtype::float16(folded)));
+            };
+            // For a fixed channel, folding is monotone in the column sum.
+            // Test both endpoints before looking at the actual INT8 codes.
+            if (fits(-128 * logical_k) && fits(127 * logical_k)) continue;
+            if (!statistics) {
+                const size_t axis = op->isa<MatmulOp>() && !ReadTransB(op) ? 1 : 0;
+                statistics = context.ReduceInt8(weight, axis);
             }
-            const double column = -input_zero[0] * static_cast<double>(sum);
-            if (!std::isfinite(column) || column < INT32_MIN || column > INT32_MAX) return false;
-            const volatile float scaled_column = static_cast<float>(column) * scale;
-            const float real_bias = bias_value ? static_cast<float>(bias[channel]) / static_cast<float>(os[0]) : 0.f;
-            const float corrected = scaled_column + real_bias;
-            const float folded = corrected + static_cast<float>(output_zero[0]);
-            if (!std::isfinite(static_cast<float>(phi::dtype::float16(folded)))) return false;
+            if (!fits((*statistics)[channel].sum)) return false;
         }
         return true;
+    }
+
+    hlir::framework::InnerTile SelectDenseTile(::pir::Operation * op, hlir::framework::Mmt4dAlgorithm algorithm) {
+        // Only pay for the numerical proof when the target, geometry and
+        // output storage admit an HP kernel. An unsafe candidate must be
+        // reselected because the ordinary epilogue also changes blocking.
+        const auto candidate = hlir::framework::DecideInnerTileMMT4D(
+            caps_, op, algorithm, true, disable_float16_epilogue_);
+        if (candidate.hp_epilogue && ::pir::ValueDtype(op->operand_source(0)).isa<::pir::Int8Type>() &&
+            !ProveInt8HpScaleSafety(op)) {
+            return hlir::framework::DecideInnerTileMMT4D(caps_, op, algorithm, false, disable_float16_epilogue_);
+        }
+        return candidate;
     }
 
     // Sized fill tensors cover window gathering and native pack kernels that
@@ -872,27 +910,10 @@ class OpSpecializationPass : public ::pir::Pass {
         PADDLE_ENFORCE_EQ(
             wz.size() == 1 || wz.size() == ws.size(), true,
             ::common::errors::InvalidArgument("weight zero-point shape is incompatible with weight scales"));
-        // Prove raw sums and correction fit s32 using the actual initializer,
-        // before constructing any narrow arithmetic in the preparation DAG.
-        const auto weights = context.Read(weight);
-        PADDLE_ENFORCE_EQ(weights.empty(), false,
-                          ::common::errors::InvalidArgument("int8 specialization requires constant logical weights"));
-        int64_t stride = 1;
-        for (size_t axis = output_channel_axis + 1; axis < shape.size(); ++axis) {
-            stride *= shape[axis];
-        }
-        PADDLE_ENFORCE_GT(stride, 0,
-                          ::common::errors::InvalidArgument("weight dimensions must be static and positive"));
-        std::vector<int64_t> sums(channels, 0);
-        for (size_t i = 0; i < weights.size(); ++i) {
-            sums[(i / stride) % channels] += static_cast<int64_t>(weights[i]);
-        }
-        for (const int64_t sum : sums) {
-            const int64_t correction = dynamic_zero ? 0 : -static_cast<int64_t>(fz[0]) * sum;
-            PADDLE_ENFORCE_EQ(
-                sum >= INT32_MIN && sum <= INT32_MAX && correction >= INT32_MIN && correction <= INT32_MAX, true,
-                ::common::errors::InvalidArgument("weight sum or zero-point correction exceeds s32"));
-        }
+        PADDLE_ENFORCE_EQ(
+            ColumnCorrectionSafe(context, weight, output_channel_axis, channels, dynamic_zero,
+                                 dynamic_zero ? 0 : static_cast<int64_t>(fz.front())),
+            true, ::common::errors::InvalidArgument("int8 weight payload or zero-point correction is invalid"));
         const auto denominator = dequant ? ::paddle::dialect::BuildAssignValue(
             builder, 1.0, { 1 }, ::pir::Float32Type::get(builder.ir_context())) : op->operand_source(7);
         QuantizedDenseRecipe recipe;
@@ -1005,8 +1026,7 @@ class OpSpecializationPass : public ::pir::Pass {
         const int64_t      kw     = kernel_size[1];
         // The fused pack's reduction domain is the EXPANDED kernel width,
         // aligned to the channel count the pack reads physically.
-        const auto tile = hlir::framework::DecideInnerTileMMT4D(
-            caps_, conv, hlir::framework::Mmt4dAlgorithm::kExpandedConv, ProveInt8HpScaleSafety(conv), disable_float16_epilogue_);
+        const auto tile = SelectDenseTile(conv, hlir::framework::Mmt4dAlgorithm::kExpandedConv);
         const int64_t width_alignment = tile.kb / kExpandChannelAlign;
         const int64_t kw_expand = ((kw + width_alignment - 1) / width_alignment) * width_alignment;
 
@@ -1171,7 +1191,7 @@ class OpSpecializationPass : public ::pir::Pass {
                 PADDLE_ENFORCE_EQ(axis, 1, ::common::errors::InvalidArgument("ConvTranspose weight scale axis must be IOHW OCg"));
             }
             PADDLE_ENFORCE_EQ(context.IsInitializer(weight) &&
-                ::common::conv_transpose::Int32AccumulationSafe(context.Read(weight), weight_shape, group,
+                ::common::conv_transpose::Int32AccumulationSafe(context.Int8Data(weight), weight_shape, group,
                     strides, ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
                     live_zero ? ::common::conv_transpose::kWorstCaseInputZeroPoint : xz.front()), true,
                 ::common::errors::InvalidArgument("INT8 ConvTranspose cannot prove matrix/correction/overlap fits INT32"));
@@ -1335,8 +1355,7 @@ class OpSpecializationPass : public ::pir::Pass {
             return;
         }
         const auto tile = reduction ? hlir::framework::InnerTile{ 1, 1, 1, false } :
-            hlir::framework::DecideInnerTileMMT4D(
-                caps_, conv, hlir::framework::Mmt4dAlgorithm::kStandard, ProveInt8HpScaleSafety(conv), disable_float16_epilogue_);
+            SelectDenseTile(conv, hlir::framework::Mmt4dAlgorithm::kStandard);
         const auto packed = spatial == 1 ?
             builder.Build<::paddle::dialect::Conv1dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner, group).result(0) :
             builder.Build<::paddle::dialect::Conv3dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner, group).result(0);
@@ -1486,8 +1505,7 @@ class OpSpecializationPass : public ::pir::Pass {
         }
 
         const auto tile = reduction ? hlir::framework::InnerTile{ 1, 1, 1, false } :
-            hlir::framework::DecideInnerTileMMT4D(
-                caps_, conv, hlir::framework::Mmt4dAlgorithm::kStandard, ProveInt8HpScaleSafety(conv), disable_float16_epilogue_);
+            SelectDenseTile(conv, hlir::framework::Mmt4dAlgorithm::kStandard);
         auto       pack        = builder.Build<Conv2dMmt4dPackWeightOp>(filter, tile.nb, tile.kb, tile.perm_inner,
                                                                   /*ic_expand=*/0, /*kw_expand=*/0, group);
         const auto prepared    = prepare(pack.result(0), tile.perm_inner ? "nc_kc_kb_nb" : "nc_kc_nb_kb", tile.hp_epilogue);
@@ -1560,8 +1578,8 @@ class OpSpecializationPass : public ::pir::Pass {
         if (policy_.matmul.require_fixed_positive_rhs && !::phi::IsFixedPositiveMatrix(ValueShape(rhs))) return false;
         if (!::pir::GraphTensors(*this)) return !rhs.defining_op();
         auto & context = *::pir::GraphTensors(*this);
-        // Quantized prepack reads the logical initializer's bytes to validate
-        // its scales and column corrections. A prepared view has no such data.
+        // Quantization must prove the logical initializer's shape and column
+        // corrections before packing. A prepared view cannot supply this proof.
         if (policy_.matmul.require_quantized_initializer && ReadStrOrDefault(matmul, "precision", "float") == "int8")
             return ::pir::HasPackedMatmulWeight(rhs, matmul->operand_source(6), context);
         if (context.IsInitializer(rhs)) return true;
@@ -1596,8 +1614,7 @@ class OpSpecializationPass : public ::pir::Pass {
         // into the epilogue bias slot. A bare MatMul has only two operands.
         const ::pir::Value bias =
             matmul->num_operands() > 2 ? matmul->operand_source(2) : ::pir::Value();
-        const auto tile = hlir::framework::DecideInnerTileMMT4D(
-            caps_, matmul, hlir::framework::Mmt4dAlgorithm::kStandard, ProveInt8HpScaleSafety(matmul), disable_float16_epilogue_);
+        const auto tile = SelectDenseTile(matmul, hlir::framework::Mmt4dAlgorithm::kStandard);
 
         const bool transB = ReadTransB(matmul);
         // The imported result type mirrors the spine-graph tensor, whose N is

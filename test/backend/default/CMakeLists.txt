@@ -75,7 +75,6 @@ target_link_libraries(
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
           ${PROTOBUF_LIB}
-          ${MIMALLOC_LIB}
           ${ABSEIL_LIBS})
 add_test(NAME backend.default.spacemit_ep COMMAND ${TARGET_DEFAULT_TEST_NAME})
 

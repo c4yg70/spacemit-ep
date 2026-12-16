@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -235,7 +236,7 @@ bool WeightDecodePreservesRealValues(const Operation * wdq, const TensorDataCont
     }
     const auto weight = wdq->operand_source(0);
     const auto dims = ValueDims(weight);
-    const auto weights = constants.Read(weight);
+    const auto weights = constants.Int8Data(weight);
     if (weights.empty()) return false;
     size_t inner = 1;
     for (size_t axis = weight_axis + 1; axis < dims.size(); ++axis) inner *= dims[axis];
@@ -331,7 +332,7 @@ bool ValidateConvTransposeQdq(const Operation * compute, const Operation * q, co
     if ((compute->HasAttribute("strides") && !strides) || (compute->HasAttribute("dilations") && !dilations) ||
         (compute->HasAttribute("groups") && !groups)) return false;
     return ::common::conv_transpose::Int32AccumulationSafe(
-               constants.Read(wdq->operand_source(0)), dims, groups.value_or(1), strides.value_or(unit),
+               constants.Int8Data(wdq->operand_source(0)), dims, groups.value_or(1), strides.value_or(unit),
                dilations.value_or(unit), input_zp);
 }
 
@@ -453,8 +454,7 @@ bool ValidateConvQdq(const Operation * compute, const Operation * q, const Tenso
         }
         if (!ConvBoundarySupported(dq, constants, slot == 1 ? 0 : -1, extended_real_output && !q) || ValueDtype(input) != real_dtype ||
             ValueDims(input).size() != rank || ValueDims(input) != ValueDims(dq->operand_source(0))) return false;
-        if (slot == 1 && (HasNonzeroWeightZeroPoint(dq, constants) || !constants.IsInitializer(dq->operand_source(0)) ||
-                          constants.Read(dq->operand_source(0)).empty()))
+        if (slot == 1 && (HasNonzeroWeightZeroPoint(dq, constants) || constants.Int8Data(dq->operand_source(0)).empty()))
             return false;
     }
     const auto xdims = ValueDims(compute->operand_source(0));
@@ -533,23 +533,25 @@ bool ValidateConvQdq(const Operation * compute, const Operation * q, const Tenso
             })) return false;
     }
     if (q) {
-        const auto weights = constants.Read(wdq->operand_source(0));
+        TensorDataContext::Int8Statistics statistics;
         const auto weight_zeros = constants.Read(wdq->operand_source(2));
         const auto xzero = static_cast<int32_t>(constants.Read(xdq->operand_source(2))[0]);
         const auto yzero = static_cast<int32_t>(constants.Read(q->operand_source(2))[0]);
         for (int64_t channel = 0; channel < wdims[0]; ++channel) {
             const size_t encoding = weight_scales.size() == 1 ? 0 : channel;
-            int64_t raw_l1 = 0, centered_sum = 0;
             const auto weight_zero = static_cast<int32_t>(weight_zeros[encoding]);
-            for (int64_t i = 0; i < reduction; ++i) {
-                const auto weight = static_cast<int32_t>(weights[channel * reduction + i]);
-                raw_l1 += std::abs(weight);
-                centered_sum += weight - weight_zero;
-            }
             const float scale = xs * static_cast<float>(weight_scales[encoding]) / ys;
             const float bias = static_cast<float>(real_bias[channel]) / ys;
-            if (!::common::conv_quantization::Int32RequantizationSafe(
-                    raw_l1, centered_sum, reduction, xzero, weight_zero, scale, bias, yzero)) return false;
+            const auto safe = [&](int64_t l1, int64_t centered_sum) {
+                return ::common::conv_quantization::Int32RequantizationSafe(
+                    l1, centered_sum, reduction, xzero, weight_zero, scale, bias, yzero);
+            };
+            // The epilogue bound is monotone in raw L1 and |centered sum|.
+            // An inconclusive upper bound must not reject a sparse channel.
+            if (!weight_zero && safe(128 * reduction, 128 * reduction)) continue;
+            if (!statistics) statistics = constants.ReduceInt8(wdq->operand_source(0), 0);
+            const auto & actual = (*statistics)[channel];
+            if (!safe(actual.l1, actual.sum - weight_zero * reduction)) return false;
         }
     }
     return true;
@@ -957,8 +959,8 @@ bool TryLegalizeSplit(::pir::Operation * split,
 
 bool EvaluateSeWeight(::pir::Operation *                 dq,
                       const TensorDataContext &        constants,
-                      std::vector<phi::dtype::float16> * folded) {
-    const auto values = constants.Read(dq->operand_source(0));
+                      TensorDataContext::ConstantWriter * folded) {
+    const auto values = constants.Int8Data(dq->operand_source(0));
     const auto scales = constants.Read(dq->operand_source(1));
     const auto zps    = constants.Read(dq->operand_source(2));
     if (values.empty() || scales.empty() || zps.empty()) {
@@ -969,7 +971,8 @@ bool EvaluateSeWeight(::pir::Operation *                 dq,
         throw std::invalid_argument("SE weight must have a static logical output-channel axis");
     }
     const size_t channel_size = values.size() / dims[0];
-    folded->reserve(values.size());
+    if (values.size() > std::numeric_limits<size_t>::max() / sizeof(phi::dtype::float16)) return false;
+    *folded = TensorDataContext::ConstantWriter(values.size() * sizeof(phi::dtype::float16));
     for (size_t i = 0; i < values.size(); ++i) {
         const size_t channel = scales.size() == 1 ? 0 : i / channel_size;
         const float  real =
@@ -978,7 +981,7 @@ bool EvaluateSeWeight(::pir::Operation *                 dq,
         if (!std::isfinite(static_cast<float>(value))) {
             throw std::invalid_argument("SE dequantized weight must be finite in fp16");
         }
-        folded->push_back(value);
+        std::memcpy(folded->data() + i * sizeof(value), &value, sizeof(value));
     }
     return true;
 }
@@ -1363,7 +1366,8 @@ bool TryFuse(::pir::Operation *          q,
             return false;
         }
     }
-    std::vector<std::vector<phi::dtype::float16>> folded_weights(2);
+    using Writer = TensorDataContext::ConstantWriter;
+    Writer folded_weights[]{Writer(0), Writer(0)};
     if (se) {
         if (!ValidateSeGateEncoding(compute, constants) || !EvaluateSeWeight(dqs[1], constants, &folded_weights[0]) ||
             !EvaluateSeWeight(dqs[2], constants, &folded_weights[1])) {
@@ -1420,10 +1424,10 @@ bool TryFuse(::pir::Operation *          q,
         }
     }
     if (se) {
-        for (size_t i = 0; i < folded_weights.size(); ++i) {
+        for (size_t i = 0; i < 2; ++i) {
             const size_t slot = data_slots[i + 1];
-            operands[slot]    = constants.RegisterF16(&block, ValueDims(compute->operand_source(slot)),
-                                                      folded_weights[i]);
+            const auto type = qdq::WithDtype(compute->operand_source(slot), Float16Type::get(compute->ir_context()));
+            operands[slot] = constants.RegisterBuffer(block, type, std::move(folded_weights[i]).Finish());
         }
     }
     size_t param = (dense || layer_norm) ? 3 : se ? 5 : paddle::dialect::IsLocalAveragePool(name) ? 2 : unary ? 1 : 2;
@@ -1634,21 +1638,16 @@ bool MatmulInt32AccumulationSafe(Value weight, bool transposed, const TensorData
     if (!weight || !ValueDtype(weight).isa<Int8Type>() || !constants.IsInitializer(weight)) return false;
     const auto dims = ValueDims(weight);
     if (dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) return false;
-    const auto columns = dims[transposed ? 0 : 1], reduction = dims[transposed ? 1 : 0];
-    const auto * bytes = constants.Find(weight);
-    if (!bytes || bytes->size() % columns || bytes->size() / columns != static_cast<size_t>(reduction)) return false;
+    if (constants.Int8Data(weight).empty()) return false;
+    const auto reduction = dims[transposed ? 1 : 0];
     // A centered activation has magnitude at most 255. For most weights the
     // dtype bound proves all raw dot products and corrections without a scan.
     constexpr int64_t limit = std::numeric_limits<int32_t>::max() / 255;
     if (reduction <= limit / 128) return true;
-    const auto * codes = reinterpret_cast<const int8_t *>(bytes->data());
-    std::vector<int64_t> magnitudes(columns);
-    for (size_t i = 0; i < bytes->size(); ++i) {
-        auto & magnitude = magnitudes[transposed ? i / reduction : i % columns];
-        magnitude += std::abs(int(codes[i]));
-        if (magnitude > limit) return false;
-    }
-    return true;
+    const auto statistics = constants.ReduceInt8(weight, transposed ? 0 : 1);
+    return std::all_of(statistics->begin(), statistics->end(), [](const auto & channel) {
+        return channel.l1 <= limit;
+    });
 }
 
 static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> * outputs,

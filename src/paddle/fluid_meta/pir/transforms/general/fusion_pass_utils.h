@@ -31,8 +31,8 @@ inline bool SameParameter(::pir::Value a, ::pir::Value b, const TensorDataContex
     if (!a || !b || a.type() != b.type() || constants == nullptr) {
         return false;
     }
-    const auto * ad = constants->Find(a);
-    const auto * bd = constants->Find(b);
+    const auto ad = constants->Find(a);
+    const auto bd = constants->Find(b);
     return ad && bd && *ad == *bd;
 }
 

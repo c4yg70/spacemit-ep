@@ -13,7 +13,7 @@
 
 #include "spe_kernel_ext.h"
 #if defined(SPINE_KERNEL_EXT_REDUCE_MAX_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {

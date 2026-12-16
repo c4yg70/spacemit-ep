@@ -5,8 +5,9 @@
 spine_add_static_library(
   spine_backend_capability default/spine_default_capability.cc
   tile_compiler/spine_tile_compiler_capability.cc mlir/spine_mlir_capability.cc)
-target_link_libraries(spine_backend_capability
-                      PRIVATE spine_framework spine_utils spine_optimizer)
+target_link_libraries(
+  spine_backend_capability PRIVATE spine_framework spine_utils spine_optimizer
+                                   paddle_op_utils)
 
 spine_add_static_library(spine_compiled_runtime spine_compiled_memory.cc)
 target_link_libraries(spine_compiled_runtime PRIVATE spine_framework

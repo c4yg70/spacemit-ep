@@ -11,8 +11,8 @@
 #include <limits>
 #include <vector>
 #ifdef POOLND_TEST_RVV
+#include "core/core.h"
 #include "rvv/quantized_average.h"
-#include "spert.hpp"
 #endif
 
 namespace {

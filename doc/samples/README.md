@@ -71,7 +71,7 @@ Python applications can load the same library using
 Use an EPC bundle compiled for the deployed target. The runner loads the bundle
 through the standalone EPC runtime and can print the compiled input and output
 signatures. Supply input files in raw little-endian format using the names and
-tensor sizes from `--info`. The runner uses zero-filled buffers for omitted inputs.
+tensor sizes from `--info`. The runner fills omitted inputs with a deterministic byte pattern.
 
 ```bash
 "$BUILD_DIR/samples/epc_model_runner" --model "$EPC_BUNDLE" --info

@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/core.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
 
 namespace {
 

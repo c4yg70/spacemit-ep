@@ -4,6 +4,7 @@
 
 #include "backend/spine_executor_factory.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
+#include "epc_cli/spine_epc_sink.h"
 #include "frontend/onnxruntime/spacemit_provider_factory_creator.h"
 #include "spine_graph_test_builder.h"
 #include <cstdlib>
@@ -24,13 +25,14 @@ TEST(SpineExecutorFactoryTest, BoolPortsAcceptByteCarriersWithoutLosingScalarRan
     builder.AddInput("flag", {}, core::dtype::kBool);
     builder.AddOutput("result", {}, core::dtype::kBool);
     builder.AddNode("copy", "Identity", { "flag" }, { "result" });
-    auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    auto executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    executor->Compile();
     uint8_t in = 1, out = 0;
     auto    input = core::MakeTensor(&in, core::dtype::kUInt8, 0, nullptr);
     executor->BindInputs({ &input });
     EXPECT_EQ(executor->Input("flag").Info().dtype, core::dtype::kBool);
     EXPECT_EQ(input.dtype, core::dtype::kUInt8);
-    executor->Compile();
+    executor->PrepareForRun();
     const auto & result = executor->GetOutputInfo(0);
     EXPECT_EQ(result.dtype, core::dtype::kBool);
     EXPECT_EQ(result.ndim, 0);
@@ -50,15 +52,59 @@ TEST(SpineExecutorFactoryTest, BytePortsRejectBoolCarriers) {
     builder.AddInput("byte", {}, core::dtype::kUInt8);
     builder.AddOutput("result", {}, core::dtype::kUInt8);
     builder.AddNode("copy", "Identity", { "byte" }, { "result" });
-    auto    executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    auto executor = ::spacemit::backend::CreateSpineGraphExecutor(builder.Build(), {});
+    executor->Compile();
     uint8_t in = 42, out = 0;
     auto    input = core::MakeTensor(&in, core::dtype::kBool, 0, nullptr);
     EXPECT_THROW(executor->BindInputs({ &input }), std::runtime_error);
     input.dtype = core::dtype::kUInt8;
     executor->BindInputs({ &input });
-    executor->Compile();
+    executor->PrepareForRun();
     auto output = core::MakeTensor(&out, core::dtype::kBool, 0, nullptr);
     EXPECT_THROW(executor->BindOutputs({ &output }), std::runtime_error);
+}
+
+TEST(SpineExecutorFactoryTest, EpcCannotUseOverridableReshapeTargetAsStaticData) {
+    struct Sink final : ::spacemit::epc::SpineEpcSink {
+        void Export(const ::spacemit::epc::SpineEpcArtifacts &) override {
+            FAIL() << "A runtime shape dependency must prevent export";
+        }
+    } sink;
+    namespace core = ::spacemit::core;
+    for (const auto kind : { Kind::kTileCompiler, Kind::kSpineMLIRCompiler }) {
+        if (!::spacemit::backend::IsSpineBackendBuilt(kind)) {
+            continue;
+        }
+        SCOPED_TRACE(::spacemit::backend::SpineBackendName(kind));
+        SpineGraphTestBuilder builder("epc_runtime_shape");
+        builder.AddInput("x", { 6 }, core::dtype::kFloat32);
+        builder.AddInput("dims", { 2 }, core::dtype::kInt64);
+        builder.AddOutput("y", { 2, 3 }, core::dtype::kFloat32);
+        builder.AddNode("reshape", "Reshape", { "x", "dims" }, { "y" }).SetSinceVersion(14);
+        auto graph = builder.Build();
+        auto dims  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        dims->set_name("dims");
+        dims->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+        dims->add_dims(2);
+        dims->add_int64_data(2);
+        dims->add_int64_data(3);
+        // The default agrees with the output declaration but can be overridden by {3, 2}.
+        graph->AddInitializerData(dims, false);
+        ::spacemit::backend::SpineExecutorConfiguration config;
+        config.kind                   = kind;
+        config.tile_compiler.epc_sink = &sink;
+        config.mlir.epc_sink          = &sink;
+        auto executor                 = ::spacemit::backend::CreateSpineGraphExecutor(std::move(graph), config);
+        try {
+            executor->Compile();
+            FAIL() << "EPC cannot infer a runtime shape from the default value";
+        } catch (const std::exception & error) {
+            const std::string message = error.what();
+            const auto        reason  = kind == Kind::kTileCompiler ? "requires a resolved I32/I64 vector" :
+                                                                      "shape input 1 payload is unavailable";
+            EXPECT_NE(message.find(reason), std::string::npos) << message;
+        }
+    }
 }
 
 TEST(SpineExecutorFactoryTest, TileCompilerMaterializesConstantAxesBeforeChecking) {

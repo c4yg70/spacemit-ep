@@ -50,7 +50,7 @@ struct SpineEpcArtifacts {
     bool                              instrumentation_profiling{ false };
     bool                              instrumentation_dump{ false };
     // Borrowed ONLY for the duration of the synchronous Export call. The arena
-    // belongs to the region executor and dies with the session.
+    // can be released as soon as the compiler regains control.
     const void *                      constant_arena{ nullptr };
     uint64_t                          constant_arena_bytes{ 0 };
     uint64_t                          forward_arena_bytes{ 0 };
@@ -58,7 +58,7 @@ struct SpineEpcArtifacts {
     // Sorted by slot index: entry i is constant pointer-table slot i.
     std::vector<SpineEpcConstantView> constants;
     // In Forward inputs[] / outputs[] order. The descriptor metadata is
-    // borrowed from the session for the synchronous Export call.
+    // borrowed from the compiler for the synchronous Export call.
     std::vector<SpineTensorDesc>      inputs;
     std::vector<SpineTensorDesc>      outputs;
 };

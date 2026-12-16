@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "contrib_ops/whole_operator_workspace.h"
+#include "core/core.h"
 #include "spacemit_epc_core.h"
 #include "spe_kernel_func_types.h"
-#include "spert.hpp"
 
 namespace mlir::speir::speoperator {
 namespace rotary_embedding_detail {

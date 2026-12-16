@@ -3,5 +3,14 @@
 
 #pragma once
 
-// Shared core memory facilities. EP-only memory planning remains an explicit consumer dependency.
-#include "core/memory.h"
+#include "spert.hpp"
+#include "spert_abi.h"
+
+#include <cstddef>
+
+namespace spacemit::core {
+
+void   SpineThreadedBufAlloc(size_t size);
+void * SpineThreadedBufGet();
+
+}  // namespace spacemit::core

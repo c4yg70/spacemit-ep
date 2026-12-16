@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
-#include "core/memory.h"
+#include "core/core.h"
 #include "pir_item_fixture.h"
 #include "spacemit_ep_core.h"
 #include <algorithm>
@@ -56,7 +56,7 @@ TEST(SharedAttentionWorkspace, DefaultBorrowsPlannedScratchWithoutAWorkerContext
     auto                                     dispatch = impl::CreateAttentionDispatch(*item, specs, spec, options);
     dispatch->ReDispatch(*item, specs, spec, options);
     ASSERT_GT(dispatch->WorkspaceBytes(), 0u);
-    auto * scratch = static_cast<uint8_t *>(spacemit::core::SpineMemoryAlloc(dispatch->WorkspaceBytes() + 128));
+    auto * scratch = static_cast<uint8_t *>(spert::Alloc(dispatch->WorkspaceBytes() + 128));
     ASSERT_NE(scratch, nullptr);
     std::memset(scratch, 0xa5, dispatch->WorkspaceBytes() + 128);
     for (int id = 0; id < 3; ++id) {
@@ -68,6 +68,6 @@ TEST(SharedAttentionWorkspace, DefaultBorrowsPlannedScratchWithoutAWorkerContext
     EXPECT_TRUE(std::all_of(scratch, scratch + 64, [](auto v) { return v == 0xa5; }));
     EXPECT_TRUE(std::all_of(scratch + 64 + dispatch->WorkspaceBytes(), scratch + 128 + dispatch->WorkspaceBytes(),
                             [](auto v) { return v == 0xa5; }));
-    spacemit::core::SpineMemoryFree(scratch);
+    spert::Free(scratch);
 }
 }  // namespace

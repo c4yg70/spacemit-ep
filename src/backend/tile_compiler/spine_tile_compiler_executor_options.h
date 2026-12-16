@@ -17,6 +17,5 @@ struct SpineTileCompilerExecutorOptions {
     std::string         tile_compiler_cxx, tile_compiler_march, tile_compiler_ccpkg_dir;
     epc::SpineEpcSink * epc_sink{ nullptr };
     std::string         epc_target_core_arch;
-    bool                epc_compile_only{ false };
 };
 }  // namespace spacemit::backend

@@ -78,6 +78,7 @@ def run_demo(args):
     devices = [device for device in ort.get_ep_devices() if device.ep_name == onnxruntime_ep_spacemit.get_ep_name()]
     if not devices:
         raise RuntimeError("SpacemiT EP reported no usable device")
+    options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
     options.add_provider_for_devices(devices[:1], args.attrs)
 
     print(f"run demo [{args.name}]")

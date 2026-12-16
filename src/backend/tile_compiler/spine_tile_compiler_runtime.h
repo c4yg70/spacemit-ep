@@ -6,10 +6,10 @@
 
 #include "backend/tile_compiler/spine_tile_compiler_emitc_compiler.h"
 #include "backend/tile_compiler/spine_tile_compiler_session.h"
+#include "core/core.h"
 #include "epc_cli/spine_epc_sink.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
 #include "spacemit_epc_core.h"
-#include "spert.hpp"
 
 namespace spacemit::backend {
 
@@ -45,7 +45,6 @@ class SpineTileCompilerRuntime final {
     void                                     ExportToSink();
     SpineTileCompilerSession *               session_;
     SpineTileCompilerGraphExecutor *         executor_{ nullptr };
-    std::vector<const void *>                initializer_ptrs_;
     std::vector<const void *>                input_ptrs_;
     std::vector<void *>                      output_ptrs_;
     mlir::speir::SpineCompilerRuntimeContext runtime_{};

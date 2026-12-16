@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "core/core.h"
 #include "pir_item_fixture.h"
 #include <gtest/gtest.h>
 
@@ -65,7 +66,7 @@ template <typename T> void CheckSoftmaxWorkspace(DLDataType dtype, float toleran
 TEST(SoftmaxWorkspace, NonLastAxisKeepsColumnWorkspaceAcrossPitchChanges) {
     // One NC column fits exactly in an aligned slice. A CN row would need extra
     // row-max slots even though the logical suffix contains just one element.
-    constexpr int64_t       n = core::kSpineMemoryAlignment / sizeof(float) - 1;
+    constexpr int64_t       n = SPINE_CACHE_LINE / sizeof(float) - 1;
     const core::SpineDims   shape{ 2, n, 1 };
     const core::SpineDims   pitched{ 2 * n, 2, 1 };
     std::vector<float>      input(4 * n), output(2 * n);
@@ -78,10 +79,10 @@ TEST(SoftmaxWorkspace, NonLastAxisKeepsColumnWorkspaceAcrossPitchChanges) {
     auto                item = ops.Wire("pd_op.softmax", { &x }, { &y }, {}, attrs);
     NativeKernelOptions options;
     item->KernelDispatch(options);
-    EXPECT_EQ(item->WorkspaceBytes(), core::kSpineMemoryAlignment);
+    EXPECT_EQ(item->WorkspaceBytes(), SPINE_CACHE_LINE);
     x = core::MakeTensor(input.data(), core::dtype::kFloat32, shape.size(), shape.data(), pitched.data());
     item->KernelReDispatch(options);
-    EXPECT_EQ(item->WorkspaceBytes(), core::kSpineMemoryAlignment);
+    EXPECT_EQ(item->WorkspaceBytes(), SPINE_CACHE_LINE);
 }
 
 TEST(SoftmaxWorkspace, NcFp32UsesPlannedFallbackWithoutSharedMemory) {

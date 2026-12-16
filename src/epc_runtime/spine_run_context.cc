@@ -62,12 +62,12 @@ void * AllocPlainHook(int64_t handle, int64_t size, int64_t type) noexcept {
     }
 }
 
-void FreePlainHook(int64_t handle, void * buffer, int64_t type) noexcept {
+void FreePlainHook(int64_t handle, void * buffer, int64_t) noexcept {
     if (handle == 0 || buffer == nullptr) {
         return;
     }
     try {
-        StateOf(handle)->allocator.ReleasePlain(buffer, type);
+        StateOf(handle)->allocator.ReleasePlain(buffer);
     } catch (...) {
         // A release the ledger does not recognize is a caller bug. The ledger is
         // unchanged and still owns the block, so teardown frees it exactly once.

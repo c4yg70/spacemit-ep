@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <spert.hpp>
+#include "core/core.h"
 
 #include "epc_runtime/spine_epc_manifest.h"
 #include "spacemit_epc.h"

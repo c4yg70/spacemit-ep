@@ -1,40 +1,29 @@
-# Optimizer test contracts
+# 优化器测试约定
 
-The tests in `test/backend/tile_compiler/optimizer/` belong to
-`spacemit_ep_test_backend_tile_compiler`. Select these suites with:
+`test/backend/tile_compiler/optimizer/` 下的测试归入 `spacemit_ep_test_backend_tile_compiler`。用以下命令选择对应测试集。
 
 ```sh
 build/x86_64/Debug/test/backend/tile_compiler/spacemit_ep_test_backend_tile_compiler \
   --gtest_filter='*Optimizer*:*FrontendLayerNorm*'
 ```
 
-Each case must establish the condition that makes a transformation legal or
-illegal, then check the resulting data dependencies and observable outputs.
-Use source graphs for import and complete-pipeline coverage. Check that the
-expected operation exists before inspecting its attributes: an empty search
-must not turn a rejection test into a pass.
+每例都要先构造使变换合法或非法的条件，再检查变换后的数据依赖和可观察输出。导入与完整流水线测试应从源图开始。检查属性前先确认预期算子存在，避免因搜索结果为空而误判拒绝用例通过。
 
-Order-sensitive alias tests isolate the real pass after source import and
-QDQ/algorithm specialization. They establish a legal PIR schedule explicitly
-and assert the relevant ordering and shared input before running destructive
-fusion. `AddNode` insertion order does not constrain independent operations
-through `SpineGraph::TopoSort`.
+对顺序敏感的别名测试在导入源图并完成 QDQ 和算法特化后，单独运行实际的优化流程。执行覆盖原数据的融合前，显式建立合法 PIR 调度，断言相关顺序和共享输入。
+`AddNode` 的插入顺序不能约束 `SpineGraph::TopoSort` 中的独立算子。
 
-| Contract | Evidence required |
+| 验证项 | 所需证据 |
 |---|---|
-| Frontend pass options | `pass_options_test.cc` checks shared/default/dynamic QDQ controls, disabled post-transport binding, and deferred inference using live SSA values and caller outputs. |
-| Target specialization options | ConvAdd tests hold the frontend fixed while toggling destructive fusion, and retain the existing consumer/HP boundary cases. |
-| ConvAdd feature-read motion | The original Conv reads before the residual overwrite; fusion cannot move that read past the write. Named outputs identify which Add remains separate. |
-| ConvAdd residual views | A real consumer reads the old view after Add; an early view alone is insufficient to prohibit overwriting. |
-| CSE and writable residuals | The fused residual and an equal-valued observer retain distinct storage roots derived from the same source. Insertion-order variants of the same DAG add no coverage. |
-| CSE and rewritten outputs | A protected canonical result absorbs a duplicate; a later protected duplicate stays live. Check operation counts and output/consumer identities for both schedules. |
-| CSE and attribute maps | Equal maps with different insertion/rehash histories merge and reconnect each result by index; same-shape operations with different attribute values remain distinct. |
-| SE idempotence | Confirm the first pass produced quantized SE and folded half weights before comparing the second run's IR, constants, initializers and outputs. |
-| Quantized reductions | Check axis, keepdim, output shape/dtype and explicit QDQ/requantization boundaries after the real pipeline. The separate encoded-builder smoke case is redundant with these checks. |
-| Runtime MatMul extents | Import and specialize source MatMul graphs with zero and symbolic broadcast dimensions; inspect the actual algorithm output and its input bindings. |
+| 前端优化选项 | `pass_options_test.cc` 使用活跃 SSA 值和调用方输出，检查共享、默认和动态 QDQ 控制项、禁用传输后绑定以及推迟推导的行为。 |
+| 目标特化选项 | ConvAdd 测试固定前端，仅切换是否允许覆盖原数据的融合，并保留已有消费者与 HP 边界用例。 |
+| ConvAdd 特征读取移动 | 原 Conv 在残差覆盖前读取特征，融合不能将读取移至写入之后。通过具名输出确认哪个 Add 仍独立执行。 |
+| ConvAdd 残差视图 | 必须有真实消费者在 Add 之后读取旧视图。仅提前创建视图不足以禁止覆盖。 |
+| CSE 与可写残差 | 融合残差和等值观察者应保留从同一来源派生的不同存储根。只改变同一 DAG 的插入顺序不会增加覆盖。 |
+| CSE 与输出改写 | 受保护的规范结果吸收重复项，后出现且受保护的重复项保持活跃。两种调度都要检查算子数及输出、消费者身份。 |
+| CSE 与属性映射 | 内容相同但插入或重哈希历史不同的映射应合并，并按索引重新连接各结果。形状相同但属性值不同的算子保持独立。 |
+| SE 幂等性 | 比较第二轮的 IR、常量、初始化器和输出前，先确认第一轮已生成量化 SE 并折叠半精度权重。 |
+| 量化归约 | 实际流水线运行后检查轴、keepdim、输出形状和类型，以及显式 QDQ 和再量化边界。单独的编码构建器冒烟用例与此重复。 |
+| 运行时 MatMul 维度 | 导入并特化含零维长和符号广播维度的 MatMul 源图，检查实际算法输出及输入绑定。 |
 
-Keep distinct admission, observable-output, quantization and preparation
-contracts even when they share a fixture. Merge or remove a case only when its
-retained replacement proves the same condition; a lower case count is not a
-correctness criterion. Builder/schema tests remain useful when they cover a
-contract not exercised by the pipeline cases.
+即使共用测试环境，准入、可观察输出、量化和准备阶段的不同约定仍应独立验证。仅当保留的替代用例能证明相同条件时才合并或删除用例。用例数量减少不能证明正确性。
+构建器和模式测试覆盖了流水线用例未验证的约定时，仍应保留。

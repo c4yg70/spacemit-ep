@@ -1,1351 +1,814 @@
-# Frontend tensor, pooling and linear canonicalization
+# 前端的张量、池化和线性运算规范化
 
-These passes run on generic PIR in `RunPassesFrontendCommon`, before
-algorithm specialization, grouping and bufferization. They use shape and
-arithmetic contracts, never model names, kernel block sizes or target geometry.
+`RunPassesFrontendCommon` 在算法特化、分组和 Bufferization 之前对通用 PIR 运行这些变换。
+变换只依赖形状和算术约定，不依赖模型名称、kernel 分块大小或目标硬件的几何参数。
 
-The shared PIR importer expands `com.microsoft::DynamicQuantizeMatMul` v1 into
-INT8 `pd_op.dynamic_quantize_linear` and `pd_op.dequantize_linear` for the
-activation, and `pd_op.dequantize_linear` with the source integer dtype for the
-weight. Column encodings use the weight's last axis. The DQ importer
-materializes an omitted weight zero point, and the two decoded values and
-optional column bias feed floating-point `pd_op.matmul`. Default executes
-this form, and its QDQ pass can bind both input decodes to an INT8 MatMul for
-symmetric constant INT8 weights. Default supports `out_dtype=FLOAT32` and
-`out_dtype=FLOAT16`. The ONNX v1 composite produces FP32, and when its FP32
-result feeds only a Cast to FP16, Default can fold that Cast into the final
-store. Other consumers and graph outputs keep their FP32 value. TileCompiler
-does not lower the runtime dynamic quantization op.
+共享的 PIR 导入器将 `com.microsoft::DynamicQuantizeMatMul` v1 展开。
+对激活值使用 INT8 `pd_op.dynamic_quantize_linear` 和 `pd_op.dequantize_linear`，对权重使用源整数类型的 `pd_op.dequantize_linear`。
+按列编码时使用权重的最后一个轴。若省略权重零点，DQ 导入器会将其显式补齐。两个解码结果与可选的列偏置一起传给浮点 `pd_op.matmul`。
+Default 可直接执行这种形式。对于对称量化的常量 INT8 权重，其 QDQ 变换可将两个输入的解码同时绑定到 INT8 MatMul。
+Default 支持 `out_dtype=FLOAT32` 和 `out_dtype=FLOAT16`。ONNX v1 复合算子产生 FP32 结果。
+如果该结果仅供一个转为 FP16 的 Cast 使用，Default 可将 Cast 折叠到最终写回操作中。其他使用方及图输出仍保留 FP32 值。
+TileCompiler 不对运行时动态量化算子做 lowering。
 
-## Integer attributes at the frontend
+## 前端整数属性
 
-ONNX import and typed PIR builders can store the same integer with different
-widths. Frontend matchers use the shared readers in `pass_utils.h` to compare
-the integer value without narrowing. The array reader accepts 32-bit and 64-bit
-elements, including mixed arrays, and can also read `IntArrayAttribute` where
-the operator uses it for parameters such as shapes. Matchers that supply
-defaults distinguish an absent attribute from a malformed one.
+ONNX 导入器和带类型的 PIR 构建器可能用不同位宽存储同一整数。前端匹配器通过 `pass_utils.h` 中的共享读取函数比较整数值，无需缩窄位宽。
+数组读取函数支持 32 位和 64 位元素，也支持二者混用的数组。若算子使用 `IntArrayAttribute` 保存形状等参数，读取函数也能解析。
+提供默认值的匹配器会区分属性缺失和属性格式错误。
 
-## Reduction normalization and adjacent fusion
+## 归约规范化与相邻归约融合
 
-ReduceMean/ReduceMax/ReduceSum normalize ONNX attribute axes and immutable
-INT64 input axes into one integer-array `axis` and Boolean `keepdim`. Capability
-reads actual graph initializer payloads. Import uses the owned graph bytes
-through TensorDataContext and proves initializer membership, exact
-byte count and rank. A constant flag alone is insufficient. Negative axes are
-normalized, duplicates/out-of-range axes rejected, and empty axes mean all axes
-unless noop is requested. This path does not call SpineGraphTransformer.
-Known-rank symbolic extents are retained; concrete and symbolic inference agree
-on logical scalar outputs. Generic PIR builders may materialize the axis as a
-rank-one INT64 `pd_op.assign_value` operand, which both inference paths decode.
+ReduceMean、ReduceMax 和 ReduceSum 将 ONNX 属性或不可变 INT64 输入指定的归约轴统一表示为整数数组 `axis`，并用布尔值 `keepdim` 表示是否保留维度。
+能力检查读取图中初始化器的实际数据。导入时通过 TensorDataContext 访问图持有的字节数据，确认输入确属初始化器，并严格核对字节数和秩。仅有常量标记还不够。
+负轴会被规范化，重复或越界的轴会被拒绝。若未请求 noop，空轴列表表示所有轴。这条路径不调用 SpineGraphTransformer。
+秩已知时保留符号维度，具体形状推导和符号形状推导对逻辑标量输出的处理一致。
+通用 PIR 构建器可将轴显式表示为一维 INT64 `pd_op.assign_value` 操作数，两种推导路径都能对其解码。
 
-ArgMax/ArgMin use one fixed `int64_t axis` attribute, Boolean `keepdims` and
-`select_last_index`. Import materializes ONNX defaults axis=0, keepdims=true,
-select_last_index=false and I64 output. Generic PIR output dtype remains a
-separate schema attribute; it does not expand Default ONNX admission.
-The older CINN conversion still accepts its constant-axis operand form, and
-cannot lower last-index selection through its first-tie-only operation.
+ArgMax 和 ArgMin 使用一个固定的 `int64_t axis` 属性以及两个布尔属性 `keepdims` 和 `select_last_index`。
+导入时显式补齐 ONNX 默认值 axis=0、keepdims=true、select_last_index=false，并将输出类型设为 I64。
+通用 PIR 的输出类型仍由独立的算子定义属性指定，Default 对 ONNX 的准入范围不变。
+旧版 CINN 转换仍接受常量轴操作数，但其算子在出现相同极值时只取第一个索引，无法实现选择最后一个索引的语义。
 
-AdjacentReductionFusion runs after initial shape inference and before composite
-SE matching. Only direct same-kind Mean/Max pairs with identical floating
-dtype and keepdim mode can merge. The first result must have one use and must
-not be a graph output. No traversal crosses Q/DQ, Cast or views. With dropped
-axes, second-stage axes map through the surviving original-axis list before
-forming the union. The merged axes must remain consecutive so a pair of legal
-TileCompiler operations cannot become unsupported. The final shape is proved
-unchanged, and the second SSA result retains every external handle. Mixed
-keepdim modes remain separate. Mean may change floating association and
-intermediate half rounding; validation uses ordinary dtype tolerances, not
-bitwise equivalence. Original axes 3 then 2 with keepdims=false become {2,3};
-after an NCHW-to-NHWC transform the same chain may instead become {1,2}.
-The rewrite uses actual imported axes, never model-specific coordinates. Sum
-chains remain separate because removing an intermediate floating sum can remove
-an observable overflow; native ReduceSum execution is unaffected.
+AdjacentReductionFusion 在初次形状推导之后、匹配 SE 复合算子之前运行。
+只有直接相连、浮点类型和 keepdim 模式均相同的两个 Mean 或两个 Max 才能合并。第一个结果必须仅有一处使用，且不能是图输出。
+遍历不会跨越 Q/DQ、Cast 或视图。如果归约会移除轴，先根据仍保留的原始轴列表映射第二阶段的轴，再求并集。
+合并后的轴必须连续，以免两个原本合法的 TileCompiler 算子合并后超出支持范围。变换会验证最终形状不变，并保留第二个 SSA 结果的所有外部句柄。
+keepdim 模式不同的算子保持独立。合并 Mean 可能改变浮点运算的结合顺序以及中间结果的半精度舍入，验证时采用相应数据类型的常规容差，无需逐位相同。
+例如 keepdims=false 时，先沿原始轴 3 再沿轴 2 归约，合并后为 {2,3}。从 NCHW 转换为 NHWC 后，同一条链可能变成 {1,2}。
+改写以实际导入的轴为准，不使用特定模型的坐标。移除中间的浮点求和可能使原本可观察到的溢出消失，因此 Sum 链保持独立，原生 ReduceSum 的执行不受影响。
 
-SE's spatial Mean/Conv/activation/Conv/activation/Mul matcher remains shared
-by both backends. Adjacent reduction does not cross QDQ; the separate SE
-composite policy authorizes half-interior promotion for complete INT8 boundaries.
+两个后端仍共用 SE 的空间 Mean/Conv/激活/Conv/激活/Mul 匹配器。相邻归约融合不会跨越 QDQ。
+只有当 INT8 边界完整时，单独的 SE 复合算子策略才允许将内部计算提升到半精度。
 
-## Split and Slice parameters
+## Split 和 Slice 参数
 
-SpineGraph Split imports as one data operand and flat dense results. Readable
-constant section inputs and legacy `split` attributes use the existing `split`
-array. Implicit equal splitting records `num`; ONNX `num_outputs` retains its
-ceil-sized parts and smaller final part. Concrete and symbolic inference use
-the same distinction, preserving nonsplit dimensions and recomputing implicit
-parts for concrete runtime shapes. A symbolic-only import without initializer
-payload keeps the section operand and declared result lengths; executable
-Default import requires immutable readable section data.
+SpineGraph 的 Split 导入后包含一个数据操作数和一组平铺的稠密结果。可读取的常量分段输入与旧版 `split` 属性都使用已有的 `split` 数组。
+隐式均分会记录 `num`，ONNX `num_outputs` 则保留向上取整的分段长度，最后一段可以较短。
+具体形状推导与符号形状推导都区分这两种情况，保留未切分的维度，并在运行时形状确定后重新计算隐式分段。
+仅用于符号推导的导入在缺少初始化器数据时会保留分段操作数和声明的结果长度。为 Default 导入可执行图时，分段数据必须不可变且可读。
 
-Slice folds immutable INT32/INT64 parameter inputs or legacy attributes into
-`axes`, `starts`, `ends`, and `strides`. Omitted axes/steps receive their ONNX
-defaults. `common::NormalizeSliceRange` owns sign-dependent clamping, negative
-indices, zero extents and overflow-safe length calculation, including INT64
-sentinels. Static positive-step ranges are still normalized at import for the
-existing TileCompiler view and frontend fusion contracts. Negative steps and
-bounds on symbolic dimensions retain their raw values until the dimension is
-known; concrete/symbolic inference and the native dispatch use the shared rule.
-Default supports these forms and empty results. TileCompiler admission remains
-restricted to its existing static, positive-step, nonempty cases. Runtime bound
-tensors remain unsupported; changing data shape does not mutate bound metadata.
+Slice 将不可变的 INT32/INT64 参数输入或旧版属性折叠为 `axes`、`starts`、`ends` 和 `strides`。
+省略的轴和步长采用 ONNX 默认值。
+`common::NormalizeSliceRange` 负责按步长符号限制范围、处理负索引和零长度维度，并以避免溢出的方式计算长度，支持 INT64 哨兵值。
+静态正步长区间仍在导入时规范化，以满足现有 TileCompiler 视图和前端融合的约定。负步长和符号维度上的边界值会保留原值，直至维度确定。
+具体形状推导、符号形状推导和原生派发共用这套规则。Default 支持上述形式及空结果。TileCompiler 仍只接受静态、正步长且结果非空的已有情形。
+仍不支持运行时提供边界张量，改变数据形状也不会修改边界元数据。
 
-Concat keeps flat variadic data operands. Concrete inference preserves an
-unknown concat extent and checks rank, dtype and known nonaxis dimensions.
-Native Split/Concat/Slice preserve all storage bits for 1/2/4-byte elements;
-they do not perform quantization conversion. Existing QDQ passes may retain
-explicit Q/DQ or move encoding boundaries according to their own proofs.
+Concat 保留平铺的可变数量数据操作数。具体形状推导保留未知的拼接轴长度，并检查秩、数据类型及其他轴上已知的维度。
+原生 Split、Concat 和 Slice 对 1、2、4 字节元素逐位保留存储内容，不执行量化转换。
+现有 QDQ 变换可根据各自的证明条件保留显式 Q/DQ，或移动编码边界。
 
-## Pad, Tile and Expand parameters
+## Pad、Tile 和 Expand 参数
 
-The global ONNX whitelist registers Pad, Tile and Expand for partitioning.
-Each backend checks its execution constraints when compiling the partition.
-Default admission and PIR import share initializer checks and shape rules.
-ONNX Pad groups all begin pads before all end pads. Import distributes
-these values as adjacent pairs in logical axis order, using the optional axes
-vector if present. Each axis is cropped before the requested padding. The
-typed constant is encoded in the attributes. INT64 fills retain the original
-integer value. Floating-point fills retain their bit patterns, including the
-sign of zero.
+ONNX 全局白名单注册了 Pad、Tile 和 Expand，供图划分使用。各后端编译分区时会检查自身的执行约束。
+Default 的准入检查与 PIR 导入共用初始化器检查和形状规则。ONNX Pad 先列出所有轴的起始端填充量，再列出所有轴的末端填充量。
+导入时按逻辑轴顺序将各轴的起始端和末端填充量成对排列，若提供了可选的轴向量，则按该向量分配。每个轴都先裁剪，再按要求填充。属性中保存带类型的填充常量。
+INT64 填充值保留原始整数值，浮点填充值保留原始位模式，包括零的符号。
 
-Tile folds an immutable INT64 repeats vector into `repeat_times`. An immutable
-Expand shape can use the same operation when its rank fits the input and
-broadcasting determines all repeat counts at import time. Concrete shape
-inference and Default dispatch check the resulting dimensions. Default copies
-tensor data using the resolved source and destination layouts. These PIR
-operations have Default dispatches.
+Tile 将不可变的 INT64 重复次数向量折叠到 `repeat_times` 中。
+若 Expand 的形状不可变、秩与输入兼容，且导入时能通过广播确定所有重复次数，也可使用同一算子。具体形状推导和 Default 派发都会检查结果维度。
+Default 按解析出的源布局和目标布局复制张量数据。这些 PIR 算子都有对应的 Default 派发实现。
 
-## GridSample import
+## GridSample 导入
 
-The importer resolves X and Y as NCHW in ONNX graphs and NHWC in the ORT
-internal NHWC domain. The grid retains its `[N,Hout,Wout,2]` coordinates in
-both layouts. It maps ONNX `linear` (opset 20+) and `bilinear` (opset 16)
-to PIR `bilinear`, and materializes the ONNX `align_corners` flag as a boolean
-with default false. Microsoft GridSample v1 uses the opset 16 mode names and
-requires matching X and grid dtypes. Both backends consume the resulting
-`pd_op.grid_sample`.
+导入器在 ONNX 图中将 X 和 Y 解析为 NCHW，在 ORT 内部 NHWC 域中则解析为 NHWC。
+两种布局的网格都保留 `[N,Hout,Wout,2]` 坐标。
+导入器将 ONNX 的 `linear`（opset 20 及以上）和 `bilinear`（opset 16）映射为 PIR 的 `bilinear`，并将 ONNX 的 `align_corners` 标志显式表示为布尔值，默认为 false。
+Microsoft GridSample v1 使用 opset 16 的模式名称，要求 X 和网格的数据类型一致。
+两个后端都能使用生成的 `pd_op.grid_sample`。
 
-## Native Gather logical rank
+<a id="native-gather-logical-rank"></a>
 
-ONNX Gather imports as a native operation with the original two operands and
-constant index payload, including negative indices. Constant membership, exact
-payload size and every bound are validated before emission.
+## 原生 Gather 的逻辑秩
 
-After AttentionFusion and its scale absorption, ScalarGatherToSlice rewrites only
-an explicit `index_is_scalar:true` with proven initializer bytes. It reads i32/i64
-exactly, checks bounds before normalizing a negative index, and creates a same-rank
-Slice with `starts=[i]`, `ends=[i+1]`, `axes=[axis]`, `strides=[1]`, followed by a
-static Reshape removing that unit axis. The first TensorViewCanonicalize and
-existing output-aware DCE clean up redundant views. True `[1]` vectors and ND
-indices remain native Gather. Missing/runtime payload, unsupported attributes or
-inconsistent shape/dtype/layout/LoD/offset metadata prevent rewriting. Shared
-input/index observers remain intact; all result users and exported output handles
-follow the replacement. The rewrite is idempotent and does not expand admission.
+ONNX Gather 导入为原生算子，保留原有的两个操作数和常量索引数据，包括负索引。生成算子前会确认索引确属常量，严格核对数据大小，并逐一检查索引是否越界。
 
-The importer sets `index_is_scalar` for a rank-zero index and keeps its PIR
-shape empty. Existing PIR can also mark a `[1]` carrier explicitly. A false
-or absent marker preserves the operand's index shape. This operation-local
-metadata does not alter initializer tensor types used by other consumers.
-Static and symbolic inference use the same scalar-marker/axis checks; the generic
-builder delegates shape inference to static InferMeta and uses a static integer
-axis attribute rather than a third tensor operand. Schema changes are made in
-`ops.yaml` and `gen_generic_op.py`, then `pd_op.h` is regenerated.
+AttentionFusion 及其缩放因子吸收完成后，ScalarGatherToSlice 只改写显式标有 `index_is_scalar:true` 且已核实初始化器字节数据的 Gather。
+它按原类型精确读取 i32/i64，先检查边界，再规范化负索引。
+随后创建与输入同秩的 Slice，参数为 `starts=[i]`、`ends=[i+1]`、`axes=[axis]`、`strides=[1]`，再通过静态 Reshape 移除该长度为 1 的轴。
+首次 TensorViewCanonicalize 和现有的保留图输出的 DCE 负责清理冗余视图。真正的 `[1]` 向量索引和多维索引仍使用原生 Gather。
+若索引数据缺失或只能在运行时获取、属性不受支持，或形状、数据类型、布局、LoD、偏移量等元数据不一致，则不改写。
+共享输入和索引的其他使用方不受影响，结果的所有使用方和已导出的输出句柄都会指向替换结果。此改写具有幂等性，不扩大准入范围。
 
-The backend preserves this logical-rank contract through explicit output-axis
-SPMD maps and a strided Gather kernel. See [native Gather](op_strategy.md#native-constant-gather-import)
-for the precise schema and limits.
+对于秩为零的索引，导入器设置 `index_is_scalar`，并保留空的 PIR 形状。已有 PIR 也可显式标记用作标量载体的 `[1]` 张量。
+标记为 false 或缺失时，保留操作数的索引形状。这项元数据仅作用于当前算子，不会改变其他使用方所见的初始化器张量类型。静态和符号形状推导采用相同的标量标记与轴检查。
+通用构建器将形状推导交给静态 InferMeta，使用静态整数轴属性，无需第三个张量操作数。
+修改算子定义时，先更新 `ops.yaml` 和 `gen_generic_op.py`，再重新生成 `pd_op.h`。
 
-## Empty Slice contributions to Concat
+后端通过显式的输出轴 SPMD 映射和支持步幅的 Gather kernel 保持这一逻辑秩约定。
+具体定义和限制见[原生 Gather](op_strategy.md#native-constant-gather-import)。
 
-When an implementation backend owns optimization, `SpineGraphTransformer` runs
-`EliminateEmptyConcatInputs(graph)` after constant shape metadata
-folding and before backend partitioning. This placement is necessary because an
-empty Slice otherwise splits the graph before PIR import. It does not enable
-DefaultImpl fusion or change PIR pass order.
+## Concat 中来自 Slice 的空输入
 
-The rewrite accepts a standard-domain Concat with positive static output, matching
-types/ranks/non-axis dimensions and an exact checked sum on its normalized axis.
-A zero-length operand is removable only if its producer is a standard-domain
-Slice whose constant INT32/INT64 starts, ends, axes and steps can be read from the
-graph's imported immutable initializer payloads. Overridable input defaults are
-not constant-folding sources. It derives the full result shape using the
-[ONNX Slice contract](https://onnx.ai/onnx/operators/onnx__Slice.html), including
-negative axes and indices, sign-dependent clamping and omitted axes/steps. The
-derived shape must exactly equal declared metadata and be empty on the Concat
-axis. Unknown producers, stale zero shapes, conflicting folded steps, malformed
-payloads, duplicate axes, zero steps and dynamic geometry are left unchanged.
-Integer length arithmetic avoids overflow, including an `INT64_MIN` step.
+当实现后端负责优化时，`SpineGraphTransformer` 在折叠常量形状元数据之后、按后端划分图之前运行 `EliminateEmptyConcatInputs(graph)`。
+必须在这里处理，否则空 Slice 会在 PIR 导入前将图切开。此变换不会启用 DefaultImpl 融合，也不会改变 PIR 变换的顺序。
 
-Reverse Slice with an `INT32_MAX` or `INT64_MAX` end remains unchanged: ORT's
-runtime helper interprets these positive sentinels differently from the ONNX
-reverse-clamping rule. The rewrite does not resolve that separate runtime
-inconsistency. All-empty concatenations are also left unchanged.
+改写适用于标准域中的 Concat，要求静态输出的各维长度为正，输入的类型、秩和非拼接轴维度一致，并在规范化后的拼接轴上校验长度之和与输出严格相等。
+仅当零长度操作数来自标准域的 Slice，且可从图中已导入的不可变初始化器数据中读取常量 INT32/INT64 的 starts、ends、axes 和 steps 时，才能移除该操作数。
+允许覆盖的输入默认值不能用于常量折叠。
+改写依据 [ONNX Slice 规范](https://onnx.ai/onnx/operators/onnx__Slice.html) 推导完整的结果形状，涵盖负轴、负索引、按步长符号限制范围以及省略 axes 或 steps 的情形。
+推导形状必须与声明的元数据完全相同，且在 Concat 轴上长度为零。
+若生产者未知、零长度形状信息已过时、折叠后的步长冲突、数据格式错误、轴重复、步长为零，或形状是动态的，则保持原状。
+整数长度计算会避免溢出，即使步长为 `INT64_MIN` 也能正确处理。
 
-The original Concat output identity is retained, including at graph outputs;
-a single surviving operand is handled by existing PIR identity cleanup. Operand
-consumer indexes are rebuilt, including repeated inputs. Only newly unobserved
-Slice producers are removed; exported or side-consumed results keep their
-producer and remain subject to the ordinary capability checks. This is a local
-Slice/Concat identity, not general empty-tensor inference or runtime support.
+若反向 Slice 的结束位置是 `INT32_MAX` 或 `INT64_MAX`，则保持原状。
+ORT 运行时辅助函数对这些正哨兵值的解释与 ONNX 的反向范围截断规则不同。该改写不处理这一独立的运行时差异。所有输入均为空的拼接也保持原状。
 
-## ConvTranspose import
+原有的 Concat 输出标识保持不变，包括作为图输出时。若只剩一个操作数，则由现有 PIR 恒等变换清理逻辑处理。操作数的使用方索引会重新构建，重复输入也计算在内。
+只有在改写后不再有任何使用方的 Slice 才会被移除。若 Slice 结果已导出或另有分支使用，则保留其生产者，仍接受常规能力检查。
+这条局部等价规则只适用于 Slice 和 Concat，不提供通用的空张量推导或运行时支持。
 
-`ResolveConvTransposeGeometry` in `paddle/common/conv_transpose_geometry.h`
-owns checked static 1D/2D/3D geometry shared by backend admission, SpineGraph
-import, infermeta and symbolic shape inference. Default admits positive
-channel-last activations, constant IO[spatial] weights, matching FP16/FP32
-input/result types, complete input-channel groups and optional matching `[Cout]`
-bias. Bias may be a runtime operand. Default permits dynamic batch and
-spatial extents. TileCompiler requires static rank-four geometry.
-Runtime weights, malformed metadata and inconsistent declared outputs are
-rejected before specialization. ORT's `com.ms.internal.nhwc` domain
-establishes channel-last layout after its layout transform; a standard-domain
-SpineGraph must explicitly declare NWC/NHWC/NDHWC. Channels-first ONNX tensors
-are never reinterpreted from rank alone.
+<a id="convtranspose-import"></a>
 
-Constant weights may be direct floating initializers or a supported
-`DequantizeLinear` over integer data, scale and optional zero-point initializers.
-The shared `SupportsQdq` predicate takes a source `QdqFormat` and checks
-storage, scale type, division precision and scalar/vector axes. Weight
-preparation allows an F16 scale only for a signed I8 weight when requested.
-The DQ input and output must have identical IO[spatial] shape. Import checks actual graph initializer membership, because partition
-boundary `IsConstant` flags can also describe runtime inputs. Original DQ axes
-are preserved and negative axes normalized against the actual weight rank, not ordinary Conv's
-OIHW. The constant preparation closure hoists weight DQ and per-tap packing for
-unfused floating computation. Eligible F32 QDQ fuses into the nine-operand
-INT8 ConvTranspose: scalar x/y encodings, symmetric constant i8 weights, and
-scalar or IO[spatial] axis 1 weight scales. Unsupported encodings retain floating
-QDQ. See [native ConvTranspose](qdq_lowering.md#native-int8-convtranspose).
+## ConvTranspose 导入
 
-For each axis, the natural output extent is
-`(I-1)*stride + (K-1)*dilation + 1 + output_padding`. Explicit ONNX `output_shape`
-takes precedence over pads. Effective total padding is `max(0, natural-output)`;
-`SAME_UPPER` places an odd extra pad at the end, while `NOTSET`, `VALID` and
-`SAME_LOWER` place it at the beginning. An explicit output larger than the
-natural extent leaves effective padding at zero and extends the output domain;
-it does not shift contributions by inventing negative leading padding.
-Without `output_shape`, explicit pads are retained; SAME selects `I*stride`
-and VALID uses zero padding. `output_padding` must be nonnegative and smaller
-than the corresponding stride or dilation. Integer products are checked before
-computing geometry or allocating tensor bytes.
+`paddle/common/conv_transpose_geometry.h` 中的 `ResolveConvTransposeGeometry` 负责计算并校验静态 1D、2D、3D 几何参数，供后端准入检查、SpineGraph 导入、infermeta 和符号形状推导共用。
+Default 接受各维长度为正且通道在末尾的激活张量、IO[spatial] 格式的常量权重、类型匹配的 FP16/FP32 输入和结果、完整的输入通道分组，以及可选且与输出匹配的 `[Cout]` 偏置。
+偏置可以是运行时操作数。Default 允许批量大小和空间维度动态变化。TileCompiler 要求静态四维形状。
+特化之前会拒绝运行时权重、格式错误的元数据以及与推导结果不一致的输出声明。ORT 完成布局转换后，由 `com.ms.internal.nhwc` 域确定通道在末尾的布局。
+标准域的 SpineGraph 必须显式声明 NWC、NHWC 或 NDHWC。不能仅凭秩重新解释通道在前的 ONNX 张量。
 
-SAME without an explicit output shape follows the
-[ONNX contract](https://onnx.ai/onnx/operators/onnx__ConvTranspose.html): output is
-`I*stride`, including when the effective kernel is smaller than stride. The
-current ORT CPU/DefaultImpl shape helper instead returns the smaller natural
-extent in that case; this implementation uses the specified output domain and
-the independent scatter test, not that helper as a shape oracle. The six
-required fixed geometries do not encounter this difference.
+常量权重可直接来自浮点初始化器，也可由受支持的 `DequantizeLinear` 对整数数据、缩放因子及可选零点的初始化器进行反量化得到。
+共享判定函数 `SupportsQdq` 接收源 `QdqFormat`，检查存储类型、缩放因子类型、除法精度及标量或向量对应的轴。
+仅在明确请求且权重为有符号 I8 时，权重准备阶段才允许使用 F16 缩放因子。DQ 输入和输出的 IO[spatial] 形状必须相同。
+由于分区边界的 `IsConstant` 标记也可能用于运行时输入，导入时会核实数据确实来自图初始化器。
+原始 DQ 轴会保留，负轴按权重的实际秩规范化，不能套用普通 Conv 的 OIHW 格式。
+对于未融合的浮点计算，常量准备闭包会将权重 DQ 和卷积核各采样点的打包提前执行。
+符合条件的 F32 QDQ 可融合为具有九个操作数的 INT8 ConvTranspose，要求 x 和 y 使用标量编码，权重为对称量化的常量 i8，权重缩放因子为标量或沿 IO[spatial] 的轴 1 分布。
+不支持的编码仍走浮点 QDQ 路径。详见[原生 ConvTranspose](qdq_lowering.md#native-int8-convtranspose)。
 
-Import preserves rank-specific `pd_op.conv1d_transpose`, `pd_op.conv2d_transpose`
-or `pd_op.conv3d_transpose`, the bias operand, matching IOW/IOHW/IODHW weight
-format and NWC/NHWC/NDHWC activation format. Canonical Int64 attributes are
-`groups`, `kernel_shape`, `strides`, `dilations`, `paddings` and `output_padding`.
-Imported pads contain all leading axes followed by all trailing axes. Direct
-semantic PIR may also use an empty array (all zeros) or one symmetric pad per
-spatial axis; specialization expands these forms before the algorithm builder.
-Only explicit
-source `output_shape` creates `output_size`; synthesizing it would redistribute
-asymmetric pads on repeated inference. `padding_algorithm` preserves auto-pad
-phase. Semantic operations have nine normalized slots: three data operands and
-six optional quantization parameters. `output_size` remains an Int64 attribute.
-Absent `kernel_shape` is inferred from positive IO[spatial] weight dimensions,
-including constant-fed DQ weights.
+每个轴的自然输出长度为 `(I-1)*stride + (K-1)*dilation + 1 + output_padding`。
+ONNX 显式指定的 `output_shape` 优先于填充量。有效总填充量为 `max(0, natural-output)`。
+若总量为奇数，`SAME_UPPER` 将多出的一项放在末端，`NOTSET`、`VALID` 和 `SAME_LOWER` 将其放在起始端。
+若显式输出长度大于自然长度，有效填充量保持为零，输出范围向外扩展，不会虚构负的起始端填充量来移动各项贡献的位置。
+未指定 `output_shape` 时保留显式填充量，SAME 选择 `I*stride`，VALID 使用零填充量。
+`output_padding` 必须非负，且小于对应的步长或膨胀率。计算几何参数或为张量分配存储空间前，会检查整数乘积是否溢出。
 
-Specialization retains rank-specific MMT4D and pack identities.
-`OpSpecializationPolicy::ConvTransposePlan::kStatic2dTcm` requires concrete
-geometry for TileCompiler's 2D schedule and per-core scratch check.
-`kRuntimeNd` permits runtime spatial geometry with fixed reduction dimensions.
-Both plans retain per-tap packed weights and the existing kernel ABI.
-Default has no zero-inserted feature allocation. See
-[Default execution](op_strategy.md#default-convtranspose-execution).
+未显式指定输出形状时，SAME 遵循 [ONNX 规范](https://onnx.ai/onnx/operators/onnx__ConvTranspose.html)，输出长度为 `I*stride`，即使有效卷积核小于步长也如此。
+在这种情况下，当前 ORT CPU/DefaultImpl 的形状辅助函数会返回较小的自然长度。
+本实现采用规范规定的输出范围，并使用独立的散射测试验证，不以该辅助函数的结果为准。要求覆盖的六组固定几何参数均不会触发这一差异。
 
-Native correctness coverage is `*OperatorConvTranspose*` in the active
-`spacemit_ep_test_backend_default`, with an independent ND input/tap scatter oracle.
-The active TileCompiler contract selection is
-`TileCompilerConvTransposeTest.*:ConvTransposeKernelAbiTest.*` in
-`spacemit_ep_test_backend_tile_compiler`. `OptimizerQdqFusion.ConvTransposeNdKeepsWeightAxisAndNativePreparationBoundary`
-in `spacemit_ep_test_backend_tile_compiler` proves native INT8 selection, per-axis weight
-interpretation, initialization ownership and explicit fallback. Historical
-frontend/e2e targets are not substitutes for executing these active tests.
+导入时按秩保留 `pd_op.conv1d_transpose`、`pd_op.conv2d_transpose` 或 `pd_op.conv3d_transpose`，同时保留偏置操作数、对应的 IOW/IOHW/IODHW 权重格式和 NWC/NHWC/NDHWC 激活格式。
+规范的 Int64 属性包括 `groups`、`kernel_shape`、`strides`、`dilations`、`paddings` 和 `output_padding`。
+导入后的填充量先列出所有轴的起始端，再列出所有轴的末端。直接构造的语义层 PIR 也可以使用空数组（全部为零），或为每个空间轴提供一个对称填充值。
+特化阶段会在进入算法构建器前展开这些形式。
+只有源图显式提供 `output_shape` 时才创建 `output_size`，否则合成该属性会使重复推导重新分配非对称填充量。
+`padding_algorithm` 保留自动填充的对齐方式。语义算子有九个规范化槽位，分别容纳三个数据操作数和六个可选量化参数。
+`output_size` 仍是 Int64 属性。
+缺少 `kernel_shape` 时，根据 IO[spatial] 权重中长度为正的维度推导，常量输入经 DQ 得到的权重也适用。
 
-## Full-domain pooling
+特化保留各秩对应的 MMT4D 和打包算子标识。
+`OpSpecializationPolicy::ConvTransposePlan::kStatic2dTcm` 要求几何参数已确定，以便 TileCompiler 执行二维调度和每核临时存储空间检查。
+`kRuntimeNd` 允许在归约维度固定时于运行时确定空间维度。两种方案均保留按卷积核采样点打包的权重和现有 kernel ABI。
+Default 无需为插零后的特征张量分配空间。
+详见 [Default 执行方式](op_strategy.md#default-convtranspose-execution)。
 
-`pool_global_canonicalize_pass` runs first in `OptimizeStructure`, using the
-imported tensor types, before composite matching (including SE) and QDQ
-binding. The production path calls `OptimizeStructure` directly after import;
-the `Optimize` convenience entry additionally runs shape inference first. The
-importer distinguishes local `pd_op.pool1d_avg/max`, `pd_op.pool2d_avg/max`,
-and `pd_op.pool3d_avg/max` by the ONNX reduction and known input rank, plus
-`pd_op.poolnd_global_avg/max` by the global ONNX type. The full-domain
-canonicalization below remains restricted to local2D in this iteration. The pass replaces a provably full-domain local window with the matching
-global operation. It redirects SSA users and graph-output handles, preserving
-result type, precision, layout and source provenance. Pool kind is encoded in
-the operation type throughout the pipeline.
+原生算子的正确性由当前 `spacemit_ep_test_backend_default` 中的 `*OperatorConvTranspose*` 覆盖，使用独立的多维输入与卷积核采样点散射实现作为参考。
+TileCompiler 约定由当前 `spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerConvTransposeTest.*:ConvTransposeKernelAbiTest.*` 检查。
+`spacemit_ep_test_backend_tile_compiler` 中的 `OptimizerQdqFusion.ConvTransposeNdKeepsWeightAxisAndNativePreparationBoundary` 验证是否选用原生 INT8 实现、如何解释逐轴权重、由谁负责初始化，以及是否显式回退。
+验证时须运行上述当前启用的测试，历史前端或端到端测试目标无法替代它们。
 
-Admission requires one data operand and one result, rank-four NHWC or NCHW
-shapes with positive concrete spatial extents, unchanged batch/channel
-dimensions, and spatial output 1x1. Batch/channel extents may remain symbolic.
-Kernel and stride have two positive extents, ONNX pads have four nonnegative
-entries, dilation is unit, and ceil mode is zero. `padding_algorithm` must be absent,
-`NOTSET`, or `VALID` with zero pads. Missing optional attributes use ONNX defaults;
-malformed attribute types/lengths are rejected. MaxPool with an indices result
-is not rewritten. Local pools have six fixed operand slots; the optional pad
-and all four encoding slots must be null, so prepared or already-bound pools
-are not admitted. The replacement global pool has five slots and no pad.
+<a id="full-domain-pooling"></a>
 
-For each spatial axis with input extent `I`, begin/end pads `Pb`/`Pe`, kernel
-`K`, and stride `S`, checked integer arithmetic independently proves
-`0 <= I + Pb + Pe - K < S` and `K - Pb >= I`. A declared 1x1 output is not
-sufficient: existing signed shape arithmetic can truncate a negative numerator
-toward zero. The first inequality establishes exactly one legal floor-mode
-window; the second establishes complete input coverage.
+## 全域池化
 
-AveragePool uses ONNX `count_include_pad=0` when omitted. Excluded padding can
-extend beyond the input because the divisor is still the real spatial area.
-With `count_include_pad=1`, each axis additionally requires `Pb=0` and `K=I` so
-no padded taps enter the divisor. Trailing padding outside the sole window is
-harmless. Import materializes the ONNX default `count_include_pad=0` as a
-canonical attribute before either this proof or window preparation.
+`pool_global_canonicalize_pass` 在 `OptimizeStructure` 中最先运行，使用导入的张量类型，先于复合算子匹配（包括 SE）和 QDQ 绑定。
+生产路径在导入后直接调用 `OptimizeStructure`，便捷入口 `Optimize` 则会先额外执行一次形状推导。
+导入器根据 ONNX 归约类型和已知输入秩区分局部池化 `pd_op.pool1d_avg/max`、`pd_op.pool2d_avg/max`、`pd_op.pool3d_avg/max`，并根据 ONNX 全局池化类型区分 `pd_op.poolnd_global_avg/max`。
+本次迭代中的全域规范化仍仅适用于局部二维池化。
+若能证明局部窗口覆盖全域，变换就用对应的全局算子替换它，重定向 SSA 使用方和图输出句柄，保留结果类型、精度、布局及来源信息。在整个流程中，池化种类均由算子类型表示。
 
-The pass precedes QDQ binding while pool has one floating data operand and
-null preparation/encoding slots. Binding retains the concrete operation type
-and fixed slot positions; repeated frontend optimization preserves the result.
-This coverage proof does not admit ceil/SAME windows. Those windows still
-undergo ordinary average/max preparation; this pass does not change their
-kernel ABI, scheduling, fusion specifications, TCM budgeting, or code emission.
+准入要求只有一个数据操作数和一个结果，形状为四维 NHWC 或 NCHW，空间维度为已知正值，批量和通道维度不变，空间输出为 1×1。批量和通道维度可保留符号值。
+池化核大小和步长各含两个正值，ONNX 填充量含四个非负值，膨胀率为 1，向上取整模式为零。
+`padding_algorithm` 必须缺省、为 `NOTSET`，或为 `VALID` 且填充量全为零。
+缺少可选属性时使用 ONNX 默认值，属性类型或长度错误时拒绝改写。带索引结果的 MaxPool 不改写。
+局部池化有六个固定操作数槽位，可选填充槽和四个编码槽都必须为空，因此已准备或已绑定的池化不参与改写。替换后的全局池化有五个槽位，不含填充槽。
 
-Focused structural coverage is `TileCompilerFrontendPoolCanonicalizationTest.*`
-in `spacemit_ep_test_backend_tile_compiler`; numerical coverage is
-`TileCompilerE2EPoolCanonicalizationTest.*` in
-`spacemit_ep_tile_compiler_e2e_test`.
+对每个空间轴，设输入长度为 `I`，起始端和末端填充量分别为 `Pb`、`Pe`，池化核长度为 `K`，步长为 `S`。
+使用带溢出检查的整数运算，分别证明 `0 <= I + Pb + Pe - K < S` 和 `K - Pb >= I`。
+仅声明 1×1 输出还不够，现有的有符号形状运算可能将负的分子向零截断。第一个不等式保证向下取整模式下恰好有一个合法窗口，第二个保证窗口覆盖完整输入。
 
-## LayerNorm rewrite legality
+AveragePool 未指定是否计入填充时，采用 ONNX 默认值 `count_include_pad=0`。
+不计入填充时，窗口可以伸出输入范围，因为除数仍为真实空间面积。
+若 `count_include_pad=1`，每个轴还必须满足 `Pb=0` 和 `K=I`，确保填充位置不计入除数。唯一窗口之外的末端填充不影响结果。
+在执行上述证明或准备窗口之前，导入器会将 ONNX 默认值 `count_include_pad=0` 显式写入规范属性。
 
-Canonical `pd_op.layer_norm(axis=-1)` normalizes the complete logical suffix
-`[axis, rank)`, matching ONNX LayerNormalization. `axis=1` on `[2,32,67]`
-normalizes two rows of 2144 values; `axis=-1` normalizes 64 rows of 67 values.
-Import preserves input/output rank and the original axis without synthetic
-Flatten/Reshape adapters. Axis/rank and known affine incompatibilities are
-checked during inference while unresolved dimensions remain symbolic; concrete
-positive extents and checked suffix products are required at execution.
+此变换先于 QDQ 绑定运行，此时池化只有一个浮点数据操作数，准备槽和编码槽均为空。绑定保留具体算子类型和固定槽位位置，重复运行前端优化仍得到相同结果。
+这项覆盖证明不适用于向上取整或 SAME 窗口。这些窗口仍按常规流程准备平均池化或最大池化，变换不改变其 kernel ABI、调度、融合规范、TCM 预算或代码生成。
 
-The inference schema has seven normalized operands
-`x, gamma, beta?, x_scale?, x_zp?, out_scale?, out_zp?` and primary Y only.
-Floating gamma and optional beta cover the full right-aligned suffix, with
-optional singleton prefix dimensions and the input dtype. An unrelated vector
-with the same element count is insufficient. Auxiliary normalization statistics
-and additional affine broadcasts are not introduced.
+结构验证使用 `spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerFrontendPoolCanonicalizationTest.*`，数值验证使用 `spacemit_ep_tile_compiler_e2e_test` 中的 `TileCompilerE2EPoolCanonicalizationTest.*`。
 
-`layernorm_fusion_pass` recognizes the centered-square decomposition with equal
-keepdims reduction axes. A contiguous suffix fuses directly. A supported single
-non-trailing axis is preserved by moving that axis last with an ordinary
-Transpose, normalizing at axis -1, then inverse-transposing. Singleton affine
-broadcast views become ordinary vector Reshapes for that transformed input.
-Existing transpose canonicalization handles these operators; the pass does not
-reinterpret a single-axis reduction as a multi-axis suffix. Internal pivot
-transposes must preserve every normalized coordinate and keep their original
-terminal ordering after the replacement.
+<a id="layernorm-rewrite-legality"></a>
 
-The square is ordered `Pow(centered, 2)` with readable scalar initializer two;
-epsilon is also a readable scalar initializer. Every erased internal result
-must remain private, including any centered transpose. An exported internal
-value blocks fusion. Replacement operators are inserted before the terminal
-bias Add, after all retained runtime parameter definitions. Terminal graph
-outputs and consumers are repointed before erasure.
+## LayerNorm 改写的合法条件
 
-The later QDQ binder admits the same closed FP32 per-tensor contract for a
-complete suffix, retaining FP32 gamma/beta, the original output Q map and
-existing S8 -> FP16 -> S8 arithmetic. This geometry change preserves closures
-previously exposed through transparent suffix views; it adds no quantization
-policy. See [LayerNorm QDQ](qdq_representation.md#layernorm-quantization).
+规范形式 `pd_op.layer_norm(axis=-1)` 对完整的逻辑后缀 `[axis, rank)` 做归一化，与 ONNX LayerNormalization 一致。
+`axis=1` 在 `[2,32,67]` 上归一化两行，每行 2144 个值。`axis=-1` 则归一化 64 行，每行 67 个值。
+导入时保留输入和输出的秩及原始轴，不额外插入用于适配的 Flatten 或 Reshape。推导时检查轴、秩以及已知的仿射参数不兼容情况，未确定的维度保留为符号。
+执行时要求各维长度为已知正值，且后缀维度的乘积通过溢出检查。
 
-Active optimizer coverage lives in `test/backend/tile_compiler/optimizer/layernorm_test.cc`
-(`spacemit_ep_test_backend_tile_compiler --gtest_filter='FrontendLayerNorm*'`). Default
-operator correctness and active Tile op ownership/storage tests exercise the
-separate runtime and compiler contracts.
+推导所用的算子定义包含七个规范化操作数 `x, gamma, beta?, x_scale?, x_zp?, out_scale?, out_zp?`，输出只有主结果 Y。
+浮点 gamma 和可选的 beta 必须与输入同类型，右对齐并覆盖整个后缀，前缀可带长度为 1 的维度。仅有相同元素数量的其他向量不符合条件。
+不会引入辅助归一化统计量或额外的仿射参数广播形式。
 
-## Tensor views
+`layernorm_fusion_pass` 识别先中心化再平方的分解形式，要求各次归约都保留维度且归约轴相同。连续后缀可直接融合。
+对于受支持的单个非末尾轴，先用普通 Transpose 将该轴移至末尾，沿轴 -1 归一化，再逆转置，保留原有语义。
+带单例维度的仿射参数广播视图会转换为适配该输入的普通向量 Reshape。这些算子由现有的转置规范化处理。此变换不会把单轴归约解释为多轴后缀归约。
+替换后，内部用于调整轴顺序的转置必须保留每个归一化坐标及其原有的最终顺序。
 
-`tensor_view_canonicalize_pass` establishes the following normal forms:
+平方的操作数顺序必须是 `Pow(centered, 2)`，指数 2 必须来自可读的标量初始化器，epsilon 也必须来自可读的标量初始化器。
+所有待删除的内部结果都必须仅在模式内部使用，包括中心化结果的任何转置。只要有内部值被导出，就不能融合。替代算子插在末尾的偏置 Add 之前、所有保留的运行时参数定义之后。
+删除原算子前，先重定向末端图输出及其使用方。
 
-| Input | Replacement | Required proof |
+后续的 QDQ 绑定器对完整后缀沿用相同的闭合 FP32 逐张量约定，保留 FP32 gamma/beta、原有输出 Q 映射和既有的 S8 → FP16 → S8 运算。
+这次形状变更保留了原先通过透明后缀视图显露的闭合子图，未增加量化策略。
+详见 [LayerNorm QDQ](qdq_representation.md#layernorm-quantization)。
+
+当前优化器测试位于 `test/backend/tile_compiler/optimizer/layernorm_test.cc`（`spacemit_ep_test_backend_tile_compiler --gtest_filter='FrontendLayerNorm*'`）。
+Default 算子正确性测试和当前 Tile 算子的归属及存储测试分别验证运行时与编译器约定。
+
+## 张量视图
+
+`tensor_view_canonicalize_pass` 将视图整理为下表所列的规范形式。
+
+| 输入 | 替换结果 | 需证明的条件 |
 | --- | --- | --- |
-| Transpose | Reshape | Removing unit axes leaves the original axis order |
-| Reshape -> Reshape | One Reshape | Both actual shape specifications resolve to static positive shapes with equal element counts |
-| Transpose -> Reshape -> Transpose | Reshape | The middle reshape merges consecutive non-unit axes; the final permutation restores their original order |
-| Same-shape Reshape | Input | No explicit result-role declaration |
-
-For example, `[B,H,W,C] -> [B,C,H,W] -> [B,C,H*W] -> [B,H*W,C]`
-reduces to one reshape for arbitrary positive extents. The proof follows
-ordered groups of original axes. It does not split non-unit axes, guess from
-matching element counts, or assume that equal-sized axes are interchangeable.
-A genuine `[B,S,C] -> [S,B,C]` permutation with both B and S greater than one
-remains a transpose.
-
-Shape operands must be rank-one integer `pd_op.assign_value` results or readable
-integer initializers. The literal reader expands a single value to the declared
-length and reads INT64 values directly.
-`allowzero` and `-1` are resolved against the immediate input before composition;
-the replacement records final positive dimensions. Runtime shape inputs,
-empty/dynamic extents, invalid permutations and overflowing products do not
-match. Shape attributes and operands, when both present, must agree.
-
-The endpoint's type and explicit `result_axis_roles` survive a rewrite.
-Intermediate explicit role declarations block composition. Exported or shared
-intermediates stay alive; output-aware DCE removes only unobserved dead values.
-These are logical order proofs, not physical alias assertions: bufferization
-still materializes a reshape when a source view has incompatible strides.
-
-`result_axis_roles` is an optional normal `pd_op.reshape` attribute, declared in
-the operator schema as an Int32 array. Entries use `AxisRole` values in result
-axis order: batch=0, spatial=1, channel=2, reduce=3, singleton=4. Omission means
-no declaration; an explicit empty array is valid only for a scalar result.
-The shared reader validates the operation kind, dense result rank, entry types
-and enum range. Builder, inference and stage-entry checks use this contract.
-CSE compares these semantic attributes: distinct declarations or an absent
-declaration cannot be merged solely because input and dimensions match.
-CSE hashes attributes as unordered name/value pairs, so insertion or rehash
-order cannot prevent reuse. Operand and result-type order remains significant.
-Identity/constant folding retains declared reshapes as semantic boundaries.
-A reshape's existing `shape` attribute/operand remains the requested transform,
-including inferred or runtime dimensions; it is not a disposable result cache.
-
-## MatMul RHS transpose
-
-`matmul_transpose_fold_pass` runs after constant folding and redundant-transpose
-simplification, before tensor-view canonicalization. Attention fusion runs
-earlier so its composite pattern still sees the original transpose.
-
-For a floating-point `pd_op.matmul`, a validated RHS transpose that preserves
-all batch axes and swaps only the last two axes is folded into the canonical
-boolean `transB` attribute. The new flag is the old flag XOR true; the RHS
-becomes the transpose's source. Rank, batch prefix, result type and all other
-operands are unchanged. Existing quantized legalization remains separate.
-
-Internal matrix operators use only `transA` / `transB`: SpineGraph
-stores integer flags, and the PIR importer converts them to booleans without
-renaming them. ONNX Gemm uses the same standard attribute names; no aliases are
-retained internally. PE, matrix strategies and specialized constant-MatMul /
-weight-pack operations use the same canonical names; a weight pack's RHS flag is
-`transB`. The `spe_mmt4d_transb` kernel symbol describes the packed inner
-layout and is independent of the original matrix transpose flag.
-
-A shared transpose stays for its other users, and an exported transpose remains
-a valid graph output even after its last MatMul use folds.
-Permutations moving a batch axis do not match, even when extents happen to agree.
-
-Runtime `pd_op.matmul_mmt4d` preserves `pd_op.matmul`'s nine operand slots and
-supports right-aligned batch broadcasting in its shared Build, symbolic and
-concrete shape inference. A known zero extent broadcast against one remains
-zero. Symbolic extents remain unresolved until runtime binding. Default consumes
-this representation directly for FP32/FP16 or F32-domain static INT8 QDQ with
-fixed per-tensor encodings. Its scoped QDQ pass runs in the optional consumer
-tail of `RunPassesFrontendCommon`, after the second shape inference and before
-`RunPassesTargetSpecialization`. TileCompiler leaves that tail disabled. TileCompiler's runtime access mapping
-and lowering explicitly require floating precision, equal operand/result rank
-and equal batch extents; the shared representation does not expand that
-consumer's broadcast/INT8 coverage.
-
-Run `spacemit_ep_test_backend_tile_compiler` with
-`--gtest_filter='TileCompilerFrontendMatmulTransposeTest.*'` for rank 2/3/4,
-existing-flag composition, idempotence, shared/exported values,
-and refusal of batch permutations. `TileCompilerRuntimeMatmulBiasTest.SpecializationUsesLogicalColumnsAndFloatEpilogue` checks that both flags survive
-SpineGraph import and runtime specialization;
-`TileCompilerMatmulAccessTest.ConstantWeightTransposeUsesCanonicalFlag` checks
-constant-MatMul and packed-weight schemas with both RHS orientations. The E2E test
-`TileCompilerE2ERuntimeMatmulTest.ColumnTilesPreserveRuntimeBiasAndTranspose`
-retains numerical coverage of the resulting matrix flags and pack directions.
-
-## Linear views
-
-`matmul_view_fold_pass` folds
-`Reshape(X) -> MatMul(W, bias) -> Reshape` into `MatMul(X, W, bias)` when the
-final shape is exactly `X.prefix + [N]`. X has rank at least two, with any
-static positive batch prefix. W is a rank-two initializer, A is not transposed,
-and K, N and dtype agree. Bias is absent or a logical `[N]` vector. Transpose-B,
-Gemm scales and operands remain unchanged. The direct row-view form also accepts
-the constant INT8 ABI with f32 bias and per-tensor feature/output encodings;
-its quantization operands are preserved unchanged. The Split form below also
-admits that integer matrix contract.
-
-The MatMul result cannot itself be exported, and all its users must be
-equivalent restoring views. Inner and outer role declarations may be absent
-or match the natural batch/spatial/channel signature of their respective
-result ranks: zero or more batch axes, then spatial and channel. For example,
-an input flatten to `[M,K]` with roles `[spatial,channel]` does not block the
-rewrite. Conflicting declarations still block folding. A shared inner view
-retains its shape and role declaration for its other observers; only the
-MatMul edge bypasses it, and ordinary DCE removes the view if it becomes dead.
-
-The same pass folds the complete private chain
-`Reshape(X) -> MatMul -> [optional Reshape] -> Split -> per-result Reshape` into
-`MatMul(X) -> Split`. A constant INT8 matrix may also have one private
-column-bias INT8 Add between each Split result and its terminal reshape.
-Every Add retains its operand order, bias, and six independent quantization
-parameters; its three maps must be readable scalar per-tensor encodings and
-any retained axis annotation must remain valid at the restored rank. The bias
-is an i8 initializer vector matching that section. Adds are cloned at their
-original position to preserve parameter dominance. This is row reframing, not
-bias fusion: differing branch output encodings remain distinct.
-The shared QDQ binder records these Adds' existing FP32 arithmetic as
-`compute_dtype="float32"`; the row fold validates and preserves that attribute.
-Omitted metadata retains the historical FP32 contract. Other computation
-precisions, malformed metadata, explicit quantization-division metadata, and
-unknown semantic attributes keep the original chain. This admission does not
-broaden TileCompiler's pointwise arithmetic or change any quantization boundary.
-This Split-chain rule requires singleton batch axes
-before M/K. Every terminal shape must equal `X.prefix + [section]`;
-a middle reshape, when present, must preserve the final N extent, and Split must partition
-that last axis with static positive sections covering N. For example,
-`[1,M,K] -> [M,K] -> [M,N] -> [M,1,N] -> [M,1,section] -> [1,M,section]`
-loses all private reshapes. Direct `[M,1,K] -> MatMul -> Split` also matches
-before row normalization introduces a middle reshape. Unequal section sizes and extra singleton batch
-axes follow the same rule.
-
-All Split branches must match before any mutation. MatMul, the middle reshape
-and raw Split results must have no other consumer or exported handle. The
-input reshape may stay alive for other observers. Its explicit role overrides
-block folding; middle and terminal roles must be absent or natural. Natural
-roles on the intermediate frame may be rebuilt only with this complete private
-row-order proof. Final output types, order and role semantics remain unchanged;
-the new Split uses the final axis of the restored rank and retains its section
-operands. Cached logical result shapes are discarded for reinference. Graph
-output handles are rewired before removing the old chain.
-
-Linear view folding restores the natural `[B...,M,K] -> MatMul -> [B...,M,N]`
-frame for both singleton and non-singleton batches. The complete static proof
-must establish unchanged row order, K and N, exactly restored prefix,
-initializer weights, matching floating dtypes or the validated constant INT8
-ABI, legal transpose flags, absent or column-only bias, and compatible natural
-role declarations. Matching
-element counts alone are insufficient when the restored prefix differs.
-
-A matrix may feed multiple restoring views only when every use is operand zero
-of an equivalent validated reshape to that exact frame. Restored results may
-have multiple consumers or be graph outputs. Exporting the original flat
-matrix, a different restored shape, a runtime shape, incompatible roles or any
-other direct consumer prevents the entire rewrite. All uses are checked before
-mutation; the replacement matrix is inserted before the old matrix to dominate
-every branch. Every restored output handle is rewired, stale logical-shape
-metadata is removed, and ordinary DCE decides whether the input reshape remains
-observable. The resulting MatMul owns the natural `B...SC` semantic signature
-at residual consumers. Repeating frontend optimization preserves that frame.
-The separate Split-chain rule above retains its singleton-batch restriction.
-
-Target-specific row normalization runs later, immediately before algorithm
-specialization. It may introduce flatten/restore views only when the selected
-M microblock proves a strict reduction in padded blocks. Aligned matrices and
-other cases with no padding savings remain naturally ranked; see
-[loop_schedule.md](loop_schedule.md#shared-constant-matmul-rows).
-
-## Split-column bias
-
-`matmul_split_bias_pass` recognizes floating constant-weight MatMul, optionally
-a static reshape preserving the final channel extent, then a last-axis Split
-whose every output feeds one Add with a constant `[section_width]` bias. Either
-Add operand order is accepted. Sections must be positive and cover all output
-channels. Existing MatMul bias, non-unit Gemm scales, quantization, missing
-branches, runtime bias or any observation of the pre-bias values prevents
-fusion.
-
-After all branches validate, emit `pd_op.concat(axis=0)` immediately before
-MatMul with bias operands in **Split result order**, bind its `[N]` result to
-MatMul operand 2, and replace each Add with its corresponding Split result.
-Frontend does not read bias payloads or register a combined initializer. Add
-graph outputs are updated; the later external-port pass materializes caller
-outputs. Specialization retains responsibility for the kernel's f32 bias cast.
-
-The shared constant-preparation analysis recognizes Concat only when every
-operand belongs to the constant closure. Prepack hoists the Concat and subsequent
-Cast into `module_init`; runtime-fed concat remains in forward. Init values have
-independent materialized allocations. Bufferization records concat sections as
-copy actions, checking normalized axes, rank, shape, dtype, coverage and overflow.
-Each init action retains the complete output identity and explicit logical
-subregion coordinates; generic `LowerInit` consumes that plan. General static
-concat ranks and axes run once during preparation rather than each inference.
-
-This arithmetic fusion is not bitwise equivalent for FP16: the original graph
-rounds the MatMul output before Add, whereas the fused epilogue adds bias to the
-f32 accumulator and rounds once. Validate against the original graph's
-independent reference and full-model golden with the existing tolerances; do
-not replace the golden or claim byte identity.
-
-## Ordering and verification
-
-After composite/QDQ passes and constant folding:
-
-1. Existing transpose composition, constant scalar Gather to Slice + Reshape, tensor-view canonicalization, Concat–Slice whole-operand elimination, output-aware DCE.
-2. Split bias fusion and MatMul view folding.
-3. Tensor-view canonicalization, external-port copies and identity cleanup.
-4. Closed DQ/Attention/Q FP16 precision adjustment.
-5. MatMul dequantization fusion, external-port copy normalization, then final DCE.
-
-The precision pass is independent of pattern fusion and follows FP32 QDQ
-binding. Explicit DQ dtype overrides survive the final shape inference; ordinary
-FP32 graphs and externally observed floating values keep their prior precision.
-
-Split bias fusion runs before view folding so it exposes terminal branch views
-in the same frontend invocation. DCE before MatMul folding removes dead view uses without weakening the private
-value guard. Identity folding preserves declared reshape roles; transpose
-composition preserves exported intermediate values. Running the full frontend
-twice must leave the same structure and initializer bindings. Target-specific
-row normalization belongs to Stage2 immediately before specialization and runs
-only when the selected microblock geometry proves fewer padded M blocks.
-
-Run `spacemit_ep_test_backend_tile_compiler` with
-`--gtest_filter='TileCompilerFrontendCanonicalTest.*:TileCompilerMatmulRowsTest.*:TileCompilerMatmulAccessTest.*'`.
-The canonicalization cases cover unrelated extents, relative shape targets,
-real permutations, runtime shapes, ports, role declarations, broadcast bias,
-branch order and rejection, constant versus runtime preparation, unchanged
-initializer bindings, and full-frontend idempotence. The focused
-`TileCompilerFrontendCanonicalTest.FlattenedMultiBatch*` cases check restored
-residual roles for rank-three/four inputs, transpose-B and column bias,
-rejection of changed prefixes/broadcast bias/conflicting declarations, and
-stable repeated optimization.
-
-Run `spacemit_ep_tile_compiler_e2e_test` with
-`--gtest_filter='TileCompilerE2EMatmulTest.*'` for independent numerical
-references, FP16/FP32, pitch/tails, and the canonical linear block at 1/2/4/8
-workers. A separate rank-two row-strided concat case checks initialization
-copies and reuse after input/output rebinding. New binaries and the matching compiler kit must be deployed for K3.
-Full-model performance claims require the separately declared benchmark
-protocol; structural simplification alone is not a timing result.
-
-Multi-section init copies retain one explicit atomic preparation boundary. The
-EmitC validator checks declared buffers and completion before dependent Casts;
-see [bufferization.md](bufferization.md#constant-concat-preparation). Run
-`spacemit_ep_test_backend_tile_compiler --gtest_filter='TileCompilerFrontendPreparationTest.*'`
-for init closure, allocation/lifetime, self-read and producer-boundary regressions.
-
-## External input role constraints
-
-Rank-based graph-input roles are fallbacks. Before axis-role propagation, an
-exact equal-shape binary join may constrain an external input from the other
-operand's static semantic signature (including declared restored MatMul roles).
-Identity adapters carry the constraint through shape-preserving unary, Cast
-and Copy chains; it applies to every use of the same input. Ordinary Reshape, permutation and Slice
-remain barriers; broadcasting does not establish this constraint. Conflicting
-explicit constraints on non-singleton axes fail; differing singleton labels merge
-to `kSingleton`. Unconstrained inputs retain the existing defaults.
-`TileCompilerAxisRoleTest.*` checks branch consistency, fallback preservation,
-view barriers and conflicting declarations.
-
-A runtime MatMul can carry the same residual constraint back along its exact
-free-axis relation: output M constrains lhs M, and output N constrains rhs N,
-with `transA`/`transB` selecting the physical axes. Only external operands
-reachable through the identity relations above receive these partial
-constraints. The output does not determine K or input batch-axis roles; those
-axes keep their fallback until independently constrained. Per-axis constraints
-combine across all uses of the same external value, with non-singleton
-conflicts rejected. This allows a runtime feature projection to join a constant
-projection without relabeling an established pairwise-position producer.
-Ordinary reshape/transpose and explicit producer signatures stay barriers.
-`TileCompilerAxisRoleTest.*` in `spacemit_ep_test_backend_tile_compiler` covers the
-partial mapping, independent-axis merging and explicit-position conflicts.
-
-## Quantized single-path MatMul bias
-
-Before ordinary QDQ binding, a private FP32 constant-weight
-`MatMul -> Q -> DQ -> Add(constant bias) -> Q` may fold the bias into MatMul.
-The intermediate encoding must be valid and matched; input/weight DQs and the
-final Add output Q remain authoritative. This deliberately removes the
-pre-bias rounding/saturation stage under the dense-bias approximation policy.
-The normal binder then emits INT8 MatMul with real f32 bias and the Add's final
-output encoding. No floating projection fallback is introduced. Bias DQ uses
-its own parameters; the replacement is inserted at Add to preserve dominance.
-Non-unit Gemm scales, unsupported attributes, existing bias, runtime weights,
-shared/exported intermediates or incompatible final consumers block the rewrite.
-
-The existing row-view fold also admits the constant INT8 MatMul operand ABI,
-including f32 bias. Feature/output maps are per-tensor without redundant axis
-annotations; weight axes are unchanged. Input K/output N and every quantization operand stay unchanged;
-static shapes and all restoring consumers must prove the same row framing.
-This row-view rule does not merge branch encodings. The earlier
-`matmul_split_bias_pass` remains floating-only. The later real-output
-`matmul_dequant_fusion_pass` below removes private branch output encodings
-under a separate approximation policy.
-
-The new single-path bias admission accepts a direct f32 initializer or DQ of
-an i8 initializer with f32 output. It does not extend to i32 bias DQ: wide
-integer subtraction can differ from the actual f32 DQ arithmetic. Existing
-shared bias folding is unchanged. INT8 row reframing requires per-tensor
-feature/output encodings; weight axes are unchanged.
-
-## MatMul dequantization epilogue fusion
-
-`matmul_dequant_fusion_pass` runs immediately after `attention_precision_pass`.
-It recognizes constant-weight INT8 MatMul followed by a matching per-tensor
-DQ to FP16 or FP32. It also recognizes a private last-axis Split whose every
-section feeds a quantized Add of a constant INT8 column bias, then a matching
-DQ. Add operand order and branch operation order are unrestricted; all final
-DQ dtypes must agree. The rule is independent of model, shape and branch count.
-
-Both forms produce `pd_op.matmul` with `precision="int8"` and an explicit
-`out_dtype` of FP16/FP32. Input encodings remain in their original slots;
-output scale/zero-point slots 7/8 are null, with no output quantization metadata.
-The Split form retains the original section geometry after the real-output
-matrix. Generic InferMeta preserves the explicit result storage type.
-
-The pass validates all branches before mutation: static matrix geometry,
-constant signed symmetric weights, per-tensor feature maps, per-tensor or
-output-channel weight maps, matching producer/consumer encodings at each
-removed boundary, unit Gemm scales and no transposed lhs. Matrix, Split and
-Add integer intermediates must be private and not graph outputs. Unsupported
-attributes, runtime weights/bias, missing branches, different real output
-precisions or mismatched maps preserve the original graph. Final DQ values may
-be shared or exported; their uses and output handles are redirected, with
-ordinary copies preserving exported Split ports. The production pipeline also
-re-runs external-port copy normalization after fusion.
-
-Bias preparation remains explicit: emit a FP32 DQ using each bias's own scale
-and zero point, then `concat(axis=0)` in **Split result order**. A pre-existing
-constant FP32 matrix bias is combined with a normal FP32 Add. The frontend
-neither decodes/concatenates payloads nor registers a combined initializer.
-The existing constant preparation closure moves DQ/Concat/Add into
-`module_init`; preparation materializes the real bias once, without forward
-bias-concat work. The direct MatMul/DQ form retains its existing optional bias.
-
-This is an intentional approximation: direct DEQUANT computes from the INT32
-accumulator and adds real bias, removing the private MatMul output rounding and
-saturation, and the Split form also removes each Add output's rounding and
-saturation. Different branch output encodings can disappear because there is
-no replacement integer output map; matching each original boundary is still
-required. This is not a QDQ identity and does not authorize removal of an
-independently observed integer boundary. Numerical accuracy and K3 performance
-have not been validated for this change; verification is build/EPC compilation
-and static generated-code inspection only.
-
-## SE spatial mean and activations
-
-`SEModuleFusionPass` recognizes `GAP -> Conv1x1 -> Activation0 -> Conv1x1 ->
-Activation1 -> Mul(feature)`. Each activation independently supports `relu`,
-`swish`, or `sigmoid`; the fused op records `activation0` and `activation1`.
-Legacy operations without these attributes retain Swish/Sigmoid. Parameterized
-Swish is not absorbed; the admitted Swish is the canonical alpha=1 operation.
-
-The local GAP matcher also accepts a rank-four NHWC `pd_op.mean` over exactly
-spatial axes 1 and 2 (equivalent negative or reversed axes are allowed), with
-keepdims and result shape `[N,1,1,C]`. Both axis/axes and keepdim/keepdims spellings
-must be typed and consistent when present. Batch/channel reduction, duplicate
-axes, rank dropping, malformed attributes, and bound extra operands are rejected.
-This recognizes the imported SEResNet mean without adding a pass or changing
-unrelated reductions or layout conversions.
-
-Both FCs must be real, unencoded, group-one pointwise convolutions with constant
-OIHW weights, zero padding, unit stride/dilation and NHWC shape chain C -> c0 -> C.
-Conv and Pool activation epilogues are not composed into SE: only absent,
-empty, or `None` activation with absent/empty parameter arrays is eligible.
-Final Multiply, FCs, activations and GAP must not carry bound encoding slots.
-Complete INT8 SE candidates deliberately promote their interior to FP16,
-bypassing matching activation QDQ. Both FC weights may come from constant DQ;
-the binder evaluates their actual encoding and retains feature/gate/output
-encodings in the eleven operand slots. Partial or mismatched encodings retain
-the original chain.
-
-An omitted first activation may be recovered as ReLU only when the direct,
-matching per-tensor signed INT8 QDQ between the FCs has zero point -128 and
-a known finite positive scale: its decoded lower bound is exactly zero.
-Other encodings do not imply ReLU. The interior promotion drops its rounding
-and upper saturation, while retaining this zero lower bound; no node names
-or model identities participate in the decision.
- This promotion does not claim bitwise integer-chain equivalence.
-Observable intermediate results and their source chains remain live. Numerical
-lowering and preparation lifetime are described in [op_strategy.md](op_strategy.md#pd_opse_module-prepared-attention-and-tiled-multiply).
-
-## Rank-four additive-mask attention
-
-The existing Attention fusion pass recognizes private floating rank-four
-`QK -> [scale] -> Add -> Softmax -> PV` cores as `pd_op.attention` with a
-fourth `attention_mask` input. A second ordered Add instead produces
-`pd_op.swin_attention` with required `attention_mask` and `shift_mask` inputs.
-Q/K geometry is `[B,H,S,Dq]`, V/output `[B,H,S,Dv]`; independent V width is
-preserved. QK may use `transB=true` or a proved `[0,1,3,2]` K transpose.
-Softmax must normalize the last score dimension. Other reduction axes keep the
-source graph unfused.
-After structural fusion, the same pass independently absorbs one eligible
-private Q/K/V scalar Multiply or exact power-of-two Divide into its existing
-scale attribute. The attribute must be omitted or equal to one; the factor
-must be nonunit, finite, same-dtype and exactly representable, with a complete
-initializer payload and supported floating arithmetic attributes. Failed
-proofs, runtime/per-channel factors and shared/exported scale results retain
-the original input SSA while the masked core stays fused. Unit factors remain
-in SSA so repeated optimization cannot peel another rounding stage. Earlier
-scales and existing nonunit attributes are never combined. This step also
-accepts already-native masked operators; it does not newly admit opaque
-post-transpose K arithmetic or move an operation across a transpose. Score
-scaling remains before both additions. The two masks are not summed or moved
-across rounding stages.
-
-An exact score view `[B,H,S,S] -> [1,B,H,S,S]`, the later Add, and the inverse
-view may be absorbed after validating the actual static reshape specifications.
-Only a leading singleton is removed from a rank-five shift-mask tensor; lower
-rank broadcast masks remain unchanged. Arbitrary batch/window flattening is
-not transparent. Both masks must broadcast into the unchanged score shape
-and have the same floating dtype. The matcher handles either Add operand order
-and optional null epilogue slots, while rejecting extra live operands,
-unsupported arithmetic attributes and ambiguous score paths.
-
-Every removed score, Add, view and probability value must be private and not
-a graph output. Shared Q/K/V and mask producers remain intact. Outer head-merge
-views stay outside the masked core; packed/QDQ matcher priority is unchanged.
-These operations survive frontend optimization and use independently validated
-contrib lowering. Their shape and arithmetic
-contract is documented in [operator_call.md](operator_call.md#attention-contract).
-
-## Shared-weight dual-branch batch merge
-
-`SharedWeightBatchMergePass` runs at the end of `RunPassesFrontendCommon`,
-after every QDQ propagation and fusion round (both structural and
-Default-consumer-specific) so inserted axis-0 `Concat`/`Split` views never
-interfere with Q/DQ binding or demote INT8 ops to floating point. When at least
-one region is merged, a scoped cleanup runs `ConcatSliceEliminationPass`,
-`GraphDeadCodeEliminationPass`, `ExternalPortCopyPass`, `IdentityOpCleanPass`,
-and (when `infer_shapes` is enabled) `RunPassesInferShape`; single-branch models
-with unique weights return in linear time with no IR changes and no extra passes.
-
-It detects connected isomorphic dual branches that share constant weights
-(seeded by `pd_op.conv1d/2d/3d`, `pd_op.conv1d/2d/3d_transpose`, and constant-RHS
-`pd_op.matmul`) and merges each region along batch axis `0`
-(`2 x [B, ...] -> 1 x [2B, ...]`) so shared weights are loaded once per merged
-invocation instead of twice.
-
-Only an explicit fail-closed whitelist of batch-independent operations may join
-a region (conv/conv_transpose/constant-RHS matmul, normalizations with
-normalized reduction/channel axis `!= 0`, elementwise unary/binary with
-batch-broadcastable shared parameters, spatial pooling, per-tensor or non-batch
-per-channel `quantize_linear`/`dequantize_linear`/`requantize_linear` with
-matching encodings, `pad` with zero batch paddings, non-batch
-`split`/`concat`/`slice`/`softmax`, `transpose` with `perm[0] == 0`, and
-`depth_to_space`). Every merged pair must agree on semantic attributes,
-metadata, non-batch dimensions, and shared parameters/QDQ encodings.
-Before rewriting, the pass verifies:
-1. **Distinct inputs**: at least one external paired activation input has
-   `va != vb` (identical-input duplicates remain CSE candidates).
-2. **Quotient-graph acyclicity**: contracting every merged pair in the block DAG
-   must remain acyclic (verified via Kahn's algorithm) so SSA dominance holds
-   after emitting merged operations.
-3. **Profitability and peak memory**: unique shared weight bytes must meet both
-   `min_shared_weight_bytes` (default 32 KiB) and
-   `min_weight_to_boundary_ratio` (default `1.0`) against entry/exit boundary
-   bytes, and no single merged activation tensor may exceed
-   `max_merged_tensor_bytes` (default 64 MiB).
-
-Entry boundaries emit deduplicated `pd_op.concat(axis=0)` nodes, internal edges
-connect directly without intermediate views, and escaping outputs emit
-`pd_op.split(axis=0)` when both halves escape or single-sided
-`pd_op.slice(axis=0)` when only one branch has an extra external consumer (for
-example, a left-image attention head). Pure entry/exit fringe conversions that
-would widen boundary element bytes (such as an entry `quantize_linear` `f32->i8`
-or exit `dequantize_linear` `i8->f32`) are trimmed from the region so boundary
-`Concat`/`Split` views operate on the narrower dtype while interior `DQ/Q/Cast`
-chains stay merged. All graph-output handles are updated via
-`ReplaceValueAndOutputs`; adjacent inverse views are then folded by
-`ConcatSliceEliminationPass` and caller-port copies are inserted by
-`ExternalPortCopyPass`.
-
-## Concat–Slice and Split–Concat view elimination
-
-`ConcatSliceEliminationPass` runs in `RunPassesFrontendStructure` immediately
-before the existing output-aware DCE (and again in the post-batch-merge cleanup
-when `SharedWeightBatchMergePass` rewrites a region).
-It iterates to a fixed point over three exact element-selection identities:
-1. **Concat–Slice whole-operand elimination**: replaces a static unit-stride
-   Slice when its ND region selects one complete operand through one or more
-   nested Concats. The operand can be first, middle or last, and successive
-   Concats may use different axes. A complete intermediate Concat result is also
-   a valid replacement.
-2. **Split–Concat inverse elimination**: replaces `Concat(Split(X, axis=a),
-   axis=a)` with `X` when all split outputs appear in exact order along the same
-   normalized axis and reconstruct the entire tensor with matching metadata.
-3. **Concat–Split inverse elimination**: replaces `Split(Concat(...), axis=a)`
-   with the matching source operands when every split result selects a complete
-   operand through one or more nested Concats with matching `DenseTensorType`.
-
-The admitted PIR is a one-input Slice with explicit typed
-`starts`/`ends`/`axes`/`strides` arrays, a one-input static Split with validated
-`split`/`sections`/`num`/`num_outputs` sections, and flat-input Concat with a typed `axis`
-attribute. Bounds must already be normalized and within the input dimensions;
-all strides are one. Negative axes are normalized after range checking, but
-negative/sentinel bounds, runtime parameters and alternate generic-builder
-forms are left unchanged. Tensor dimensions must be static and positive.
-Every traversed Concat and Split is checked for equal rank, dtype, layout,
-LoD/offset, non-axis dimensions and overflow-safe axis sums matching its
-declared results. Slice's derived result shape must match its declaration, and
-every final selected operand type must exactly equal the replaced result type.
-
-At each Concat the full selected interval must lie in one operand interval;
-subtract its prefix offset and continue. A crossing interval or partial region
-at a non-Concat endpoint is not rewritten. These are element-selection
-identities: no data payload assumptions, new partial views, reshapes or
-numerical changes. Only the matched consumer (`Slice`, `Concat`, or `Split`) is
-replaced and erased, using graph-output-aware SSA replacement. Shared/exported
-producers remain intact; existing DCE removes only those no longer needed. The
-pass neither requires exclusive producer users nor changes backend view
-ownership or port-copy policy.
-
-### Native Attention semantic view boundaries
-
-After native rank-four Attention/SwinAttention, an exactly proved transpose
-`[B,H,S,Dv] -> [B,S,H,Dv]` followed by a static head merge to `[B*S,H*Dv]` or
-`[B,S,H*Dv]` declares existing reshape result roles `[Spatial,Channel]` or
-`[Batch,Spatial,Channel]`. This names independent matrix rows without weakening
-generic mixed-role reshape checks. Independent V width, static attributes, dtype
-and checked products are validated. SSA and observers are untouched; conflicting
-existing role declarations are not overwritten.
-
-A high-rank external/init parameter reshape with no activation layout defers role
-resolution only after checked shape/type validation. A validated Attention mask
-consumer supplies right-aligned score roles `[Batch,Batch,Spatial,Spatial]`, with
-Singleton for unit dimensions. Unanchored views remain unresolved errors; this is
-not a generic high-rank input layout default.
-
-## Shared frontend and Stage2 for Default
-
-The import result owns live ports and constant data. Each synchronous pass
-pipeline attaches a borrowed `PirGraphContext` once per pass. Replacements
-update the output list, and DCE and CSE read that list at execution time.
-The input list is read-only and generated constants append directly to
-`TensorDataContext`. The non-semantic source property follows the primary
-computation through rewrites and does not participate in attribute matching.
-
-`SpineGraphImporter` retains aligned input/output names and Values, ordered
-initializer bindings and source-node provenance on result Values. The source
-graph must outlive its borrowed node pointers. Conv import distinguishes
-`pd_op.conv1d`, `pd_op.conv2d` and `pd_op.conv3d`. For Conv and Pool, the
-ORT NHWC domain takes precedence over explicit `data_format`. Both consumers
-default to the rank-appropriate channel-last format when neither is supplied.
-Both preserve logical rank zero, unknown rank and distinct BOOL/UINT8 types.
-An explicit Cast target must agree with the logical output type.
-
-`DefaultFrontendOptions(level)` and `TileFrontendOptions(level)` construct
-value-only policies at the execution entry. Both enable the attention precision
-pass for `level == 1`. Default requests inference around structural rewrites,
-Max transport, dynamic MatMul and all six [QDQ bindings](qdq_representation.md).
-TileCompiler defers inference until input binding and uses the shared binder.
-The common driver runs the extension pass after the requested shape inference.
-The pass reads immutable encoding data from the current graph and checks each
-candidate before rewriting it.
-
-`FrontendPassOptions::qdq.fuse` controls the structural, extended and cleanup
-binders. Composite matching, legalization, propagation and the separate
-MatmulDequantFusion pass have their own ordering. Max transport runs before
-the extended bindings and shared requantization cleanup. Shared-weight batch
-merge follows all QDQ rounds. A successful merge triggers view cleanup, DCE,
-port repair and the requested inference.
-
-Stage2 passes the resolved target and `TargetSpecializationOptions::algorithms`
-to the specialization pass. The MatMul policy controls vector promotion,
-prepacked transposed A, a fixed positive RHS matrix requirement and the
-quantized initializer prepack check separately. Conv policy controls the
-FP32 single-output reduction, the ConvTranspose plan and real-output INT8
-ConvTranspose. Dynamic activation zero points have their own switch.
-`DefaultSpecializationOptions` also enables in-place ConvAdd.
-`TileSpecializationOptions` forwards the dump prefix. Both preserve the
-caller's `disable_float16_epilogue` setting.
-
-Default and TileCompiler select their frontend target through
-`cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())`. The selector
-uses the backend's core architecture and retains the exact supplied handle,
-including a generic host-simulation instance:
-
-| Runtime backend | Core architecture | Named target | ISA / vector length |
+| Transpose | Reshape | 去掉长度为 1 的轴后，原始轴顺序不变 |
+| Reshape → Reshape | 单个 Reshape | 两个实际形状定义均可解析为各维长度为正且元素总数相同的静态形状 |
+| Transpose → Reshape → Transpose | Reshape | 中间的 Reshape 合并连续的非单例轴，最后的置换恢复其原始顺序 |
+| 形状不变的 Reshape | 输入 | 未显式声明结果轴角色 |
+
+例如，只要各维长度为正，`[B,H,W,C] -> [B,C,H,W] -> [B,C,H*W] -> [B,H*W,C]` 就可简化为一次 Reshape。
+证明时按顺序跟踪原始轴的分组，不拆分非单例轴，不凭元素总数相同推断等价，也不假设长度相同的轴可以互换。
+若 B 和 S 均大于 1，`[B,S,C] -> [S,B,C]` 确实改变轴顺序，仍保留转置。
+
+形状操作数必须是一维整数 `pd_op.assign_value` 的结果或可读的整数初始化器。字面量读取函数会将单个值扩展到声明的长度，并直接读取 INT64 值。
+组合前相对于各自的直接输入解析 `allowzero` 和 `-1`，替换结果记录最终的正数维度。运行时形状输入、空维度或动态维度、无效置换以及乘积溢出均不匹配。
+形状属性和形状操作数同时存在时，两者必须一致。
+
+改写保留末端的类型和显式 `result_axis_roles`。中间结果显式声明轴角色时禁止组合。
+已导出或共享的中间结果会保留，考虑图输出的 DCE 只移除无人使用的死值。这些条件仅证明逻辑顺序等价，不能据此认定物理存储可共用。
+若源视图的步幅不兼容，Bufferization 时仍会实际生成 Reshape 的结果。
+
+`result_axis_roles` 是 `pd_op.reshape` 的普通可选属性，在算子定义中声明为 Int32 数组。
+各项按结果轴顺序使用 `AxisRole` 值，分别为 batch=0、spatial=1、channel=2、reduce=3、singleton=4。
+省略该属性表示没有声明，显式空数组仅对标量结果有效。共享读取函数验证算子种类、稠密结果的秩、各项类型和枚举范围。构建器、形状推导及阶段入口检查均遵循这一约定。
+CSE 会比较这些语义属性。若声明不同或一方缺少声明，即使输入和维度一致也不能合并。CSE 将属性视为无序的名称和值对进行哈希，插入或重新哈希的顺序不会妨碍复用。
+操作数和结果类型的顺序仍然重要。恒等折叠和常量折叠会保留带声明的 Reshape，作为语义边界。
+Reshape 现有的 `shape` 属性或操作数仍表示请求的变换，包括推导得到或运行时确定的维度，不能将其当作可丢弃的结果缓存。
+
+## MatMul 右操作数转置
+
+`matmul_transpose_fold_pass` 在常量折叠和冗余转置简化之后、张量视图规范化之前运行。
+Attention 融合更早执行，以便匹配复合模式时仍能看到原始转置。
+
+对浮点 `pd_op.matmul`，若确认右操作数的转置保持所有批量轴不变，仅交换最后两个轴，则将转置折叠到规范的布尔属性 `transB` 中。
+新标志为原标志与 true 异或的结果，右操作数改用转置的源输入。秩、批量前缀、结果类型和其余操作数均不变。现有量化合法化流程保持独立。
+
+内部矩阵算子仅使用 `transA` 和 `transB`。SpineGraph 存储整数标志，PIR 导入器将其转换为布尔值并保留原名。
+ONNX Gemm 使用相同的标准属性名，内部不保留别名。PE、矩阵策略、特化的常量 MatMul 和权重打包算子共用这些规范名称。
+权重打包中的右操作数标志为 `transB`。kernel 符号 `spe_mmt4d_transb` 描述打包后的内部布局，与原始矩阵转置标志无关。
+
+共享转置会为其他使用方保留。即便最后一个使用转置的 MatMul 完成折叠，已导出的转置仍是有效的图输出。只要置换移动了批量轴，即使维度恰好相同，也不会匹配。
+
+运行时 `pd_op.matmul_mmt4d` 保留 `pd_op.matmul` 的九个操作数槽位，共享的 Build、符号形状推导和具体形状推导都支持右对齐的批量广播。
+已知的零长度维度与长度为 1 的维度广播时，结果仍为零。符号维度直到运行时绑定才确定。
+Default 直接使用这种表示，支持 FP32/FP16，以及采用固定逐张量编码的 F32 域静态 INT8 QDQ。
+其限定范围的 QDQ 变换位于 `RunPassesFrontendCommon` 末尾可选的后端处理步骤中，在第二次形状推导之后、`RunPassesTargetSpecialization` 之前运行。
+TileCompiler 未启用这一末尾步骤。TileCompiler 的运行时访问映射和 lowering 明确要求使用浮点精度，操作数与结果同秩且批量维度相等。
+共享表示不会扩大该后端对广播或 INT8 的支持范围。
+
+运行 `spacemit_ep_test_backend_tile_compiler` 并指定 `--gtest_filter='TileCompilerFrontendMatmulTransposeTest.*'`，可覆盖秩 2、3、4，已有标志的组合，幂等性，共享及导出的值，以及拒绝批量轴置换等情形。
+`TileCompilerRuntimeMatmulBiasTest.SpecializationUsesLogicalColumnsAndFloatEpilogue` 检查两个标志在 SpineGraph 导入和运行时特化后是否保留。
+`TileCompilerMatmulAccessTest.ConstantWeightTransposeUsesCanonicalFlag` 检查右操作数两种方向下的常量 MatMul 和权重打包算子定义。
+端到端测试 `TileCompilerE2ERuntimeMatmulTest.ColumnTilesPreserveRuntimeBiasAndTranspose` 继续验证最终矩阵标志和打包方向的数值结果。
+
+## 线性运算视图
+
+当最终形状恰好为 `X.prefix + [N]` 时，`matmul_view_fold_pass` 将 `Reshape(X) -> MatMul(W, bias) -> Reshape` 折叠为 `MatMul(X, W, bias)`。
+X 的秩至少为 2，批量前缀可为任意静态正值。W 是二维初始化器，A 未转置，K、N 和数据类型均匹配。偏置可缺省，也可以是逻辑形状为 `[N]` 的向量。
+B 的转置标志、Gemm 缩放因子和操作数保持不变。直接的行视图形式也接受常量 INT8 ABI，要求偏置为 f32，特征和输出使用逐张量编码，量化操作数保持不变。
+下文的 Split 形式同样接受这一整数矩阵约定。
+
+MatMul 结果本身不能导出，所有使用方都必须是等价的形状还原视图。
+内外层视图可以不声明轴角色，也可声明与各自结果秩相符的自然批量、空间和通道轴顺序，即零个或多个批量轴，随后是空间轴和通道轴。
+例如将输入展平为 `[M,K]` 并声明角色 `[spatial,channel]`，不会阻止改写。相互冲突的声明仍会阻止折叠。
+共享的内层视图为其他使用方保留形状和角色声明，只有 MatMul 的输入边绕过它。若视图不再使用，则由常规 DCE 移除。
+
+同一变换还将完整且仅供内部使用的链 `Reshape(X) -> MatMul -> [optional Reshape] -> Split -> per-result Reshape` 折叠为 `MatMul(X) -> Split`。
+对于常量 INT8 矩阵，在每个 Split 结果及其末端 Reshape 之间还可有一个私有的 INT8 列偏置 Add。
+每个 Add 都保留操作数顺序、偏置和六个独立量化参数。其三个映射都必须是可读的逐张量标量编码，保留的轴标注在还原后的秩下也必须有效。
+偏置为匹配对应分段的 i8 初始化器向量。为保持参数定义的支配关系，在原位置克隆各 Add。此处只调整行的组织方式，不融合偏置，各分支不同的输出编码仍相互独立。
+共享 QDQ 绑定器将这些 Add 既有的 FP32 运算记录为 `compute_dtype="float32"`，行视图折叠会验证并保留该属性。
+省略元数据时沿用原有 FP32 约定。若使用其他计算精度、元数据格式错误、显式指定量化除法元数据，或带有未知语义属性，则保留原链。
+这项准入规则不会扩大 TileCompiler 逐点运算的范围，也不会改变量化边界。该 Split 链规则要求 M/K 之前的批量轴长度均为 1。
+每个末端形状必须等于 `X.prefix + [section]`。
+若有中间 Reshape，则必须保持末轴 N 的长度，Split 必须沿该轴以静态正长度分段并覆盖整个 N。
+例如 `[1,M,K] -> [M,K] -> [M,N] -> [M,1,N] -> [M,1,section] -> [1,M,section]` 中所有私有的 Reshape 都会被移除。
+在行规范化引入中间 Reshape 之前，直接的 `[M,1,K] -> MatMul -> Split` 也可匹配。各分段长度不同或有额外单例批量轴时，规则相同。
+
+所有 Split 分支都必须匹配后才能修改。MatMul、中间 Reshape 和未经处理的 Split 结果不能有其他使用方或导出句柄。
+输入 Reshape 可以为其他使用方保留，但若它显式覆盖角色，则不能折叠。中间和末端角色必须缺省或符合自然顺序。
+只有完整证明这条私有链保持行顺序后，才可重建中间形状的自然角色。最终输出的类型、顺序和角色语义不变。新的 Split 使用还原后的最后一个轴，保留原有分段操作数。
+丢弃缓存的逻辑结果形状，以便重新推导。移除旧链前先重连图输出句柄。
+
+无论批量轴是否为单例，线性视图折叠都会还原自然形状 `[B...,M,K] -> MatMul -> [B...,M,N]`。
+完整的静态证明必须确认行顺序、K 和 N 不变，前缀精确还原，权重来自初始化器，浮点类型匹配或常量 INT8 ABI 通过验证，转置标志合法，偏置缺省或仅按列提供，且自然角色声明兼容。
+若还原后的前缀不同，仅元素总数相同并不足以折叠。
+
+矩阵可以供多个形状还原视图使用，前提是每处使用都位于等价且经验证的 Reshape 的第零个操作数，并精确还原为上述形状。还原结果可有多个使用方，也可作为图输出。
+若原始展平矩阵被导出、还原形状不同、形状在运行时确定、角色不兼容，或存在任何其他直接使用方，则整项改写都不执行。
+修改前会检查所有使用位置，并将替代矩阵插在旧矩阵之前，以支配每条分支。
+随后重连每个还原结果的输出句柄，移除过时的逻辑形状元数据，由常规 DCE 判断输入 Reshape 是否仍可观察。
+在残差分支的使用方处，生成的 MatMul 具有自然的 `B...SC` 语义签名。重复运行前端优化仍保留这一形状。上文独立的 Split 链规则仍要求批量轴为单例。
+
+针对目标硬件的行规范化稍后执行，紧邻算法特化之前。只有选定的 M 微块能证明补齐后的块数严格减少，才可引入展平和还原视图。
+已对齐的矩阵以及其他无法节省填充的情况保留自然秩，详见 [loop_schedule.md](loop_schedule.md#shared-constant-matmul-rows)。
+
+## Split 分支的列偏置
+
+`matmul_split_bias_pass` 识别以下结构。
+浮点常量权重 MatMul 后可接一个保持末尾通道长度不变的静态 Reshape，随后沿末轴做 Split，每个输出都送入一个带常量 `[section_width]` 偏置的 Add。
+Add 的两种操作数顺序均可。分段长度必须为正且覆盖所有输出通道。
+若 MatMul 已有偏置、Gemm 缩放因子不为 1、使用量化、分支缺失、偏置在运行时提供，或加偏置前的值可被其他位置观察，则不融合。
+
+所有分支验证通过后，紧接在 MatMul 之前生成 `pd_op.concat(axis=0)`，偏置操作数按 **Split 结果顺序** 排列。
+将其 `[N]` 结果绑定到 MatMul 的第 2 号操作数，并用对应的 Split 结果替换各 Add。前端不读取偏置数据，也不注册合并后的初始化器。
+若 Add 是图输出，则更新对应输出，之后由外部端口变换为调用方生成实际输出。kernel 所需的 f32 偏置转换仍由特化阶段负责。
+
+仅当所有操作数都属于常量闭包时，共享的常量准备分析才会识别 Concat。
+预打包阶段将 Concat 及后续 Cast 提升到 `module_init`，含运行时输入的 Concat 仍在前向计算中执行。初始化值各自分配独立的实际存储。
+Bufferization 将 Concat 分段记录为复制操作，同时检查规范化后的轴、秩、形状、数据类型、覆盖范围和溢出。每项初始化操作都保留完整的输出标识和显式逻辑子区域坐标。
+通用 `LowerInit` 根据该计划执行转换。常规静态 Concat 无论秩和轴如何，都只在准备阶段执行一次，无需每次推理重复执行。
+
+对 FP16 而言，这种算术融合不保证逐位等价。原图在 Add 前先对 MatMul 输出舍入，融合后的尾处理将偏置加到 f32 累加值上，只舍入一次。
+验证时应使用原图的独立参考结果和整模型基准结果，沿用已有容差，不能替换基准结果或宣称逐字节相同。
+
+## 执行顺序与验证
+
+完成复合算子和 QDQ 变换及常量折叠后，按以下顺序执行。
+
+1. 依次执行现有的转置组合、常量标量 Gather 到 Slice + Reshape 的转换、张量视图规范化、Concat–Slice 完整操作数消除，以及会保留图输出的 DCE。
+2. 执行 Split 偏置融合和 MatMul 视图折叠。
+3. 执行张量视图规范化、外部端口复制和恒等操作清理。
+4. 调整闭合 DQ/Attention/Q 子图的 FP16 精度。
+5. 执行 MatMul 反量化融合、外部端口复制规范化，最后执行 DCE。
+
+精度变换独立于模式融合，在 FP32 QDQ 绑定后运行。DQ 显式指定的数据类型在最终形状推导后仍保留。普通 FP32 图和外部可观察的浮点值维持原有精度。
+
+Split 偏置融合先于视图折叠运行，以便在同一次前端调用中暴露分支末端的视图。
+MatMul 折叠前的 DCE 移除已无作用的视图使用关系，同时保留对值仅供内部使用的严格要求。恒等折叠保留已声明的 Reshape 角色，转置组合保留已导出的中间值。
+完整前端运行两次，结构和初始化器绑定必须保持一致。针对目标硬件的行规范化属于 Stage2，紧接在特化之前运行，且只有选定的微块尺寸能证明补齐后的 M 块更少时才会执行。
+
+运行 `spacemit_ep_test_backend_tile_compiler` 并指定 `--gtest_filter='TileCompilerFrontendCanonicalTest.*:TileCompilerMatmulRowsTest.*:TileCompilerMatmulAccessTest.*'`。
+规范化用例覆盖无关维度、相对目标形状、实际轴置换、运行时形状、端口、角色声明、偏置广播、分支顺序与拒绝条件、常量和运行时准备的区别、初始化器绑定不变，以及整个前端的幂等性。
+专项用例 `TileCompilerFrontendCanonicalTest.FlattenedMultiBatch*` 检查三维和四维输入还原后的残差轴角色、B 转置和列偏置，验证前缀改变、偏置广播或声明冲突时会拒绝改写，并检查重复优化的稳定性。
+
+运行 `spacemit_ep_tile_compiler_e2e_test` 并指定 `--gtest_filter='TileCompilerE2EMatmulTest.*'`，以独立数值参考结果验证 FP16/FP32、行跨度与尾块，以及使用 1、2、4、8 个工作线程时的规范线性运算块。
+另有一个带行步幅的二维 Concat 用例，检查初始化复制及重新绑定输入输出后的复用。K3 上必须部署新二进制文件及配套编译工具包。
+整模型性能结论必须遵循另行声明的基准测试流程，单凭结构简化无法得出耗时结论。
+
+多段初始化复制保留单个显式且不可拆分的准备边界。
+EmitC 验证器会检查缓冲区声明，确保依赖这些复制的 Cast 在复制完成后才执行，详见 [bufferization.md](bufferization.md#constant-concat-preparation)。
+运行 `spacemit_ep_test_backend_tile_compiler --gtest_filter='TileCompilerFrontendPreparationTest.*'` 可检查初始化闭包、分配与生命周期、自读以及生产者边界相关的回归。
+
+## 外部输入的角色约束
+
+根据秩分配的图输入角色用作默认值。
+在轴角色传播前，若二元汇合算子的两个输入形状完全相同，则可根据另一操作数的静态语义签名（包括已声明的 MatMul 还原角色）约束外部输入。
+恒等适配器将约束沿保持形状的一元算子、Cast 和 Copy 链传递，作用于同一输入的所有使用位置。
+普通 Reshape、轴置换和 Slice 仍会阻断传播，广播不会产生这种约束。非单例轴上的显式约束冲突会导致失败，单例轴上的不同标签则合并为 `kSingleton`。
+不受约束的输入保留已有默认值。`TileCompilerAxisRoleTest.*` 检查分支一致性、默认值保留、视图阻断和声明冲突。
+
+运行时 MatMul 可沿精确的自由轴对应关系反向传递相同的残差约束。
+输出 M 约束左操作数的 M，输出 N 约束右操作数的 N，物理轴由 `transA` 和 `transB` 选定。
+只有通过上述恒等关系可达的外部操作数才会收到这些局部约束。输出不能决定 K 或输入批量轴的角色，这些轴在受到独立约束前沿用默认值。
+同一外部值所有使用位置的约束按轴合并，非单例轴上的冲突会被拒绝。这样，运行时特征投影可与常量投影汇合，同时保留已有成对位置数据生产者的角色标注。
+普通 Reshape、Transpose 及生产者显式声明的签名仍会阻断传播。
+`spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerAxisRoleTest.*` 覆盖局部映射、独立轴约束的合并和显式位置角色冲突。
+
+## 量化单路径 MatMul 偏置
+
+常规 QDQ 绑定前，可将私有的 FP32 常量权重链 `MatMul -> Q -> DQ -> Add(constant bias) -> Q` 中的偏置折叠到 MatMul。
+中间编码必须有效且匹配，输入和权重的 DQ 及最终 Add 输出的 Q 仍决定各自的编码。按照稠密算子偏置近似策略，有意移除加偏置前的舍入和饱和阶段。
+随后，常规绑定器生成 INT8 MatMul，使用实数域 f32 偏置及 Add 的最终输出编码，不引入浮点投影回退。
+偏置 DQ 使用自己的参数，替代算子插入 Add 所在位置，以保持支配关系。
+若 Gemm 缩放因子不为 1、属性不受支持、已有偏置、权重在运行时提供、中间值被共享或导出，或最终使用方不兼容，则不改写。
+
+现有行视图折叠也接受常量 INT8 MatMul 的操作数 ABI，包括 f32 偏置。特征和输出采用逐张量映射，无冗余轴标注，权重轴保持不变。
+输入 K、输出 N 及所有量化操作数均不变，静态形状和所有还原视图的使用方必须能证明行的组织方式一致。行视图规则不会合并分支编码。
+更早的 `matmul_split_bias_pass` 仍仅适用于浮点计算。
+下文稍后执行的实数输出 `matmul_dequant_fusion_pass` 按照独立的近似策略移除私有分支的输出编码。
+
+新的单路径偏置准入规则接受直接提供的 f32 初始化器，或对 i8 初始化器做 DQ 得到的 f32 输出。
+此规则不适用于 i32 偏置 DQ，因为宽整数减法与实际的 f32 DQ 运算可能存在差异。现有共享偏置折叠不变。
+调整 INT8 行组织方式时要求特征和输出使用逐张量编码，权重轴保持不变。
+
+<a id="matmul-dequantization-epilogue-fusion"></a>
+
+## MatMul 反量化尾处理融合
+
+`matmul_dequant_fusion_pass` 紧接在 `attention_precision_pass` 之后运行。
+它可识别常量权重 INT8 MatMul 后接匹配的逐张量 DQ，反量化结果为 FP16 或 FP32。
+它也可识别私有的末轴 Split，其中每段都先接一个带常量 INT8 列偏置的量化 Add，再接匹配的 DQ。
+Add 的操作数顺序和各分支算子的排列顺序均不限，所有末端 DQ 的数据类型必须一致。该规则与模型、形状和分支数量无关。
+
+两种形式都会生成 `pd_op.matmul`，设定 `precision="int8"` 并显式指定 `out_dtype` 为 FP16 或 FP32。
+输入编码保留在原槽位，输出缩放因子和零点所在的第 7、8 号槽位置空，不保留输出量化元数据。Split 形式在实数输出矩阵之后保留原有分段几何参数。
+通用 InferMeta 保留显式指定的结果存储类型。
+
+修改前先验证所有分支，要求矩阵几何参数静态，权重为对称量化的有符号常量，特征使用逐张量映射，权重使用逐张量或逐输出通道映射，每个待移除边界两侧的生产者和使用方编码一致，Gemm 缩放因子为 1，且左操作数未转置。
+矩阵、Split 和 Add 的整数中间值必须仅供内部使用，且不能作为图输出。若属性不受支持、权重或偏置在运行时提供、分支缺失、实数输出精度不同或映射不匹配，则保留原图。
+最终 DQ 值可以共享或导出，其使用位置和输出句柄都将重定向，已导出的 Split 端口由普通复制操作保留。生产流程在融合后还会再次运行外部端口复制规范化。
+
+偏置准备仍显式执行。先用各偏置自己的缩放因子和零点生成 FP32 DQ，再按 **Split 结果顺序** 执行 `concat(axis=0)`。
+已有的常量 FP32 矩阵偏置通过普通 FP32 Add 合并。前端不解码或拼接实际数据，也不注册合并后的初始化器。
+现有的常量准备闭包将 DQ/Concat/Add 移至 `module_init`，仅在准备时生成一次实数偏置，前向计算不再拼接偏置。
+直接的 MatMul/DQ 形式保留原有的可选偏置。
+
+这里有意采用近似计算。直接 DEQUANT 从 INT32 累加值开始计算并加上实数偏置，移除私有 MatMul 输出的舍入和饱和处理。
+Split 形式还会移除每个 Add 输出的舍入和饱和处理。由于替换后不再有整数输出映射，各分支不同的输出编码可以消失，但仍要求每个原始边界两侧的编码相匹配。
+这项变换并非 QDQ 恒等变换，不能据此移除可被独立观察的整数边界。此次变更仅做了构建、EPC 编译及生成代码的静态检查，尚未验证数值精度和 K3 性能。
+
+<a id="se-spatial-mean-and-activations"></a>
+
+## SE 空间均值与激活函数
+
+`SEModuleFusionPass` 可识别 `GAP -> Conv1x1 -> Activation0 -> Conv1x1 -> Activation1 -> Mul(feature)`。
+两个激活函数均可独立选用 `relu`、`swish` 或 `sigmoid`，融合算子记录 `activation0` 和 `activation1`。
+缺少这两个属性的旧算子仍使用 Swish 和 Sigmoid。不吸收参数化的 Swish，只接受规范的 alpha=1 形式。
+
+空间和通道维度固定且为正时，浮点 SE 允许符号批量维度。Default 可在共享只读 FC 参数的同时重新绑定批量大小。
+带编码的 SE 仍要求静态形状，以便进行 FP16 特化。
+
+局部 GAP 匹配器还接受四维 NHWC 的 `pd_op.mean`，要求仅沿空间轴 1 和 2 归约（允许等价的负轴或逆序轴），保留维度，结果形状为 `[N,1,1,C]`。
+若出现 axis/axes 或 keepdim/keepdims 中的任一拼写，属性类型必须正确，同义属性的值必须一致。
+沿批量或通道轴归约、轴重复、秩降低、属性格式错误以及绑定额外操作数都不符合条件。这样可以识别导入的 SEResNet 均值运算，无需新增变换，也不影响无关的归约和布局转换。
+
+两个 FC 都必须是实数域、未编码、分组数为 1 的逐点卷积，使用常量 OIHW 权重，填充量为零，步长和膨胀率均为 1，NHWC 形状链的通道变化为 C → c0 → C。
+SE 不会吸收 Conv 和 Pool 尾处理中的激活函数。只有当激活属性缺省、为空或为 `None`，且参数数组缺省或为空时才符合条件。
+末端 Multiply、两个 FC、激活算子和 GAP 都不能已绑定编码槽位。对完整的 INT8 SE 候选，内部计算有意提升到 FP16，绕过匹配的激活 QDQ。
+两个 FC 的权重都可来自常量 DQ。绑定器检查其实际编码，并在十一个操作数槽位中保留特征、门控和输出编码。若编码不完整或不匹配，则保留原链。
+
+若省略第一个激活函数，只有当两个 FC 之间直接相连且编码匹配的逐张量有符号 INT8 QDQ 的零点为 -128，且缩放因子是已知的有限正数时，才能还原为 ReLU，因为其解码下界恰好为零。
+不能从其他编码推断出 ReLU。内部计算提升精度后会略去舍入和上界饱和处理，同时保留零下界。判断不依赖节点名称或模型标识。这项提升不保证与整数链逐位等价。
+可观察的中间结果及其来源链仍会保留。
+数值计算的 lowering 和准备数据的生命周期见 [op_strategy.md](op_strategy.md#pd_opse_module-prepared-attention-and-tiled-multiply)。
+
+## 四维加性掩码注意力
+
+现有 Attention 融合变换将私有的四维浮点 `QK -> [scale] -> Add -> Softmax -> PV` 核心子图识别为 `pd_op.attention`，第四个输入为 `attention_mask`。
+若按顺序还有第二个 Add，则生成 `pd_op.swin_attention`，必须提供 `attention_mask` 和 `shift_mask` 输入。
+Q/K 形状为 `[B,H,S,Dq]`，V 和输出形状为 `[B,H,S,Dv]`，保留 V 独立的宽度。
+QK 可使用 `transB=true`，也可使用经验证的 K 转置 `[0,1,3,2]`。Softmax 必须沿分数张量的最后一维归一化。
+沿其他轴归约时保留原图，不融合。
+结构融合后，同一变换还可独立地将 Q、K 或 V 上一个符合条件的私有标量 Multiply，或以精确的 2 的幂为除数的 Divide，吸收到已有的缩放属性中。
+该属性必须缺省或等于 1。因子必须不为 1、有限、同类型且可精确表示，初始化器数据完整，浮点运算属性受支持。
+若无法证明上述条件、因子在运行时提供或按通道给出，或缩放结果被共享或导出，则保留原始输入 SSA，带掩码的核心子图仍保持融合。
+值为 1 的因子留在 SSA 中，以防重复优化再剥离一层舍入。不会将更早的缩放操作与已有的非 1 属性合并。
+此步骤也适用于已有的原生掩码算子，仍不接受 K 转置后语义不透明的运算，也不跨转置移动算子。分数缩放仍先于两次加法。两个掩码不会相加，也不会跨越舍入阶段移动。
+
+验证实际的静态 Reshape 定义后，可以吸收精确的分数视图 `[B,H,S,S] -> [1,B,H,S,S]`、后一个 Add 和逆向视图。
+对五维移位掩码张量，仅去掉最前面的单例维度，较低秩的广播掩码保持不变。任意展平批量轴或窗口轴的视图都不能视为透明。两个掩码都必须能广播到原有的分数形状，且浮点类型相同。
+匹配器支持 Add 的两种操作数顺序和可选的空收尾槽位。若有多余的有效操作数、存在不支持的算术属性或分数路径不明确，则拒绝匹配。
+
+所有被移除的分数、Add、视图和概率值都必须仅供内部使用，且不能是图输出。共享的 Q/K/V 和掩码生产者保持不变。
+外层合并注意力头的视图仍放在掩码核心子图之外，打包与 QDQ 匹配器的优先级不变。这些算子在前端优化后仍会保留，并使用单独验证过的 contrib lowering。
+形状和算术约定见 [operator_call.md](operator_call.md#attention-contract)。
+
+## 共享权重双分支的批量合并
+
+`SharedWeightBatchMergePass` 在 `RunPassesFrontendCommon` 末尾运行，排在所有轮次的 QDQ 传播与融合之后，包括结构变换和 Default 特有的处理。
+这样，沿轴 0 插入的 `Concat` 和 `Split` 视图就不会干扰 Q/DQ 绑定，也不会使 INT8 算子退回浮点计算。
+只要至少合并了一个区域，就会在限定范围内依次运行 `ConcatSliceEliminationPass`、`GraphDeadCodeEliminationPass`、`ExternalPortCopyPass`、`IdentityOpCleanPass`，并在启用 `infer_shapes` 时运行 `RunPassesInferShape`。
+对于权重不共享的单分支模型，变换在线性时间内返回，不修改 IR，也不执行额外变换。
+
+该变换以 `pd_op.conv1d/2d/3d`、`pd_op.conv1d/2d/3d_transpose` 和右操作数为常量的 `pd_op.matmul` 为起点，查找共享常量权重、结构同构且连通的双分支，将各区域沿批量轴 `0` 合并（`2 x [B, ...] -> 1 x [2B, ...]`）。
+每次调用合并后的区域时，共享权重只需加载一次，原先需要两次。
+
+只有明确列入白名单且各批次间相互独立的算子才能加入区域，无法确认时一律拒绝。
+白名单包括卷积、转置卷积、右操作数为常量的 MatMul，归约轴或通道轴规范化后满足 `!= 0` 的归一化算子，共享参数可沿批量轴广播的逐元素一元或二元算子，空间池化，编码匹配且按张量或沿非批量轴按通道量化的 `quantize_linear`、`dequantize_linear`、`requantize_linear`，批量轴填充量为零的 `pad`，沿非批量轴执行的 `split`、`concat`、`slice`、`softmax`，满足 `perm[0] == 0` 的 `transpose`，以及 `depth_to_space`。
+每对待合并算子的语义属性、元数据、非批量维度、共享参数及 QDQ 编码都必须一致。改写前还要验证以下条件。
+1. **输入有差异**。至少有一对外部激活输入满足 `va != vb`。输入相同的重复计算仍交由 CSE 处理。
+2. **商图无环**。将块内 DAG 中每对待合并节点收缩为单个节点后，图仍须无环。通过 Kahn 算法验证这一点，确保生成合并算子后仍满足 SSA 支配关系。
+3. **收益和内存峰值**。
+   去重后的共享权重字节数必须达到 `min_shared_weight_bytes`（默认 32 KiB），且与入口和出口边界字节数的比值必须达到 `min_weight_to_boundary_ratio`（默认 `1.0`）。
+   合并后任一激活张量的大小不得超过 `max_merged_tensor_bytes`（默认 64 MiB）。
+
+入口边界生成去重后的 `pd_op.concat(axis=0)` 节点，内部边直接相连，不插入中间视图。
+若两半输出都在区域外使用，出口生成 `pd_op.split(axis=0)`。
+若只有一个分支有额外的外部使用方（例如左图的注意力头），则生成单侧 `pd_op.slice(axis=0)`。
+如果将纯粹位于出入口边缘的转换纳入区域会增加边界元素的字节数，就把这些转换移出区域，例如入口的 `quantize_linear`（`f32->i8`）或出口的 `dequantize_linear`（`i8->f32`）。
+这样边界的 `Concat` 和 `Split` 视图使用较窄的数据类型，内部 `DQ/Q/Cast` 链仍保持合并。
+通过 `ReplaceValueAndOutputs` 更新所有图输出句柄，再由 `ConcatSliceEliminationPass` 折叠相邻的互逆视图，由 `ExternalPortCopyPass` 插入调用方端口的复制操作。
+
+## 消除 Concat–Slice 和 Split–Concat 视图
+
+`ConcatSliceEliminationPass` 在 `RunPassesFrontendStructure` 中运行，随后立即执行现有的保留图输出的 DCE。
+若 `SharedWeightBatchMergePass` 改写了某个区域，批量合并后的清理阶段还会再运行一次。
+该变换反复应用以下三条严格保持元素选择结果的恒等规则，直到不再发生变化。
+1. **消除选中完整操作数的 Concat–Slice**。
+   当静态、步长为 1 的 Slice 所选多维区域穿过一层或多层嵌套 Concat 后恰好对应一个完整操作数时，用该操作数替换 Slice。
+   它可以是第一个、中间或最后一个操作数，相邻 Concat 可使用不同的轴。完整的中间 Concat 结果也可作为替代值。
+2. **消除互逆的 Split–Concat**。
+   当所有切分结果按原顺序沿同一规范化轴拼接，能重建整个张量且元数据匹配时，将 `Concat(Split(X, axis=a), axis=a)` 替换为 `X`。
+3. **消除互逆的 Concat–Split**。
+   若每个切分结果经一层或多层嵌套 Concat 都能选中一个完整的操作数，且 `DenseTensorType` 匹配，则用对应的源操作数替换 `Split(Concat(...), axis=a)`。
+
+支持的 PIR 形式包括显式提供带类型的 `starts`、`ends`、`axes`、`strides` 数组的单输入 Slice，分段参数 `split`、`sections`、`num`、`num_outputs` 经过验证的单输入静态 Split，以及带有类型明确的 `axis` 属性、输入平铺的 Concat。
+边界值必须已规范化且在输入维度范围内，所有步长均为 1。负轴在范围检查后规范化，负边界值、哨兵边界值、运行时参数及通用构建器的其他表示形式都保持不变。张量各维须为静态正值。
+对遍历到的每个 Concat 和 Split，均检查秩、数据类型、布局、LoD、偏移量和非操作轴维度是否一致，以避免溢出的方式计算轴长度之和，并核对声明的结果。
+Slice 推导出的结果形状必须与声明相符，最终选中的每个操作数的类型也必须与被替换的结果类型完全相同。
+
+每遇到一层 Concat，所选区间必须完全落在一个操作数的区间内，减去该操作数之前的累计偏移量后继续查找。
+若区间跨越多个操作数，或到达非 Concat 端点时仅选中部分区域，则不改写。这些元素选择恒等规则不对实际数据做任何假设，不新增局部视图或 Reshape，也不改变数值。
+通过兼顾图输出的 SSA 替换机制，仅替换并删除匹配到的使用方（`Slice`、`Concat` 或 `Split`）。
+共享或已导出的生产者保持不变，现有 DCE 只移除不再需要的生产者。该变换不要求生产者仅有一个使用方，也不改变后端对视图的管理职责或端口复制策略。
+
+### 原生 Attention 的语义视图边界
+
+在原生四维 Attention/SwinAttention 后，若可严格证明转置为 `[B,H,S,Dv] -> [B,S,H,Dv]`，随后静态合并注意力头得到 `[B*S,H*Dv]` 或 `[B,S,H*Dv]`，则为已有的 Reshape 结果分别声明 `[Spatial,Channel]` 或 `[Batch,Spatial,Channel]` 角色。
+这样既能标明相互独立的矩阵行，也能保留通用 Reshape 对混合角色的检查。变换会验证 V 的独立宽度、静态属性、数据类型以及乘积是否安全。
+SSA 和各使用方保持不变，已有的冲突角色声明不会被覆盖。
+
+对于没有激活布局的外部参数或初始化参数的高秩 Reshape，只有通过形状和类型校验后，才允许推迟角色解析。
+通过验证的 Attention 掩码使用方提供右对齐的分数轴角色 `[Batch,Batch,Spatial,Spatial]`，长度为 1 的维度使用 Singleton。
+没有角色依据的视图仍会因无法解析而报错。这条规则不为任意高秩输入提供默认布局。
+
+<a id="shared-frontend-and-stage2-for-default"></a>
+
+## Default 共用的前端与 Stage2
+
+导入结果持有当前有效的端口和常量数据。在同步执行的变换流程中，每个变换挂接一次借用的 `PirGraphContext`。
+替换操作会更新输出列表，DCE 和 CSE 在执行时读取该列表。输入列表只读，新生成的常量直接追加到 `TensorDataContext`。
+不影响语义的来源属性在改写时随主计算传递，不参与属性匹配。
+
+`SpineGraphImporter` 保留一一对应的输入输出名称和 Value、有序的初始化器绑定，以及结果 Value 上的源节点信息。
+源图必须比借用的节点指针存活更久。导入 Conv 时区分 `pd_op.conv1d`、`pd_op.conv2d` 和 `pd_op.conv3d`。
+对于 Conv 和 Pool，ORT NHWC 域优先于显式 `data_format`。两者均未提供时，两个后端都按秩选择通道在末尾的默认格式。
+两个后端均保留逻辑秩为零和秩未知的区别，并区分 BOOL 和 UINT8 类型。显式 Cast 目标必须与逻辑输出类型一致。
+
+`DefaultFrontendOptions(level)` 和 `TileFrontendOptions(level)` 在执行入口构造仅包含值的策略。
+`level == 1` 时，两者都启用注意力精度变换。
+Default 要求在结构改写前后进行形状推导，并启用 Max 传递、动态 MatMul 和全部六种 [QDQ 绑定](qdq_representation.md)。
+TileCompiler 将推导推迟到输入绑定时，并使用共享绑定器。公共驱动流程在完成策略要求的形状推导后运行扩展变换。
+该变换从当前图读取不可变的编码数据，逐个检查候选项再进行改写。
+
+`FrontendPassOptions::qdq.fuse` 控制结构绑定器、扩展绑定器和清理阶段的绑定器。
+复合算子匹配、合法化、传播以及独立的 MatmulDequantFusion 变换各有自己的执行顺序。Max 传递先于扩展绑定及共享的再量化清理。
+共享权重的批量合并在所有 QDQ 处理轮次结束后执行。合并成功后触发视图清理、DCE、端口修复以及策略要求的形状推导。
+
+Stage2 将已解析的目标和 `TargetSpecializationOptions::algorithms` 传入特化变换。
+MatMul 策略分别控制向量升维、转置 A 的预打包、右操作数矩阵各维必须为固定正值的要求，以及量化初始化器的预打包检查。
+Conv 策略控制 FP32 单输出归约、ConvTranspose 方案和实数输出的 INT8 ConvTranspose。动态激活零点有独立开关。
+`DefaultSpecializationOptions` 还会启用原地 ConvAdd。`TileSpecializationOptions` 转发转储文件前缀。
+两者都保留调用方的 `disable_float16_epilogue` 设置。
+
+Default 和 TileCompiler 通过 `cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())` 选择前端目标。
+选择器依据后端的核心架构做决定，并原样保留传入的句柄，包括通用主机模拟实例的句柄。
+
+| 运行时后端 | 核心架构 | 具名目标 | 指令集 / 向量长度 |
 | --- | --- | --- | --- |
-| `spacemit-k1` | A60 | `SpacemiTK1Target` | IME1 / 256 bits |
-| `spacemit-k3` | A100 | `SpacemiTK3Target` | IME2 / 1024 bits |
-| `spacemit-k3-x100` | X100 | `SpacemiTK3X100Target` | IME1 / 256 bits |
+| `spacemit-k1` | A60 | `SpacemiTK1Target` | IME1 / 256 位 |
+| `spacemit-k3` | A100 | `SpacemiTK3Target` | IME2 / 1024 位 |
+| `spacemit-k3-x100` | X100 | `SpacemiTK3X100Target` | IME1 / 256 位 |
 
-Named constructors without a handle bind their named runtime backend. Use the
-selector without arguments to follow the process default; it rejects invalid
-or unsupported backend handles rather than assuming K3. An explicitly passed
-handle is never replaced with a named backend, since doing so would also change
-worker and TCM ownership. `MakeTargetCapabilities` continues to obtain resources
-and ISA from SPERT and `SpineCoreInfo`; target construction adds no duplicate
-ISA/VLEN/TCM table and does not pin the SPMD thread count. Kernel-artifact
-availability remains a separate capability constraint.
+具名构造函数未收到句柄时会绑定同名运行时后端。若要沿用进程默认值，可无参调用选择器。对于无效或不受支持的后端句柄，选择器会拒绝处理，不会假定目标为 K3。
+显式传入的句柄不会被具名后端替换，以免改变工作线程和 TCM 的归属。
+`MakeTargetCapabilities` 仍从 SPERT 和 `SpineCoreInfo` 获取资源及指令集信息。
+构造目标时不会重复维护 ISA/VLEN/TCM 表，也不固定 SPMD 线程数。kernel 产物是否可用仍是一项独立的能力约束。
 
-Stage2 includes matrix-row normalization, algorithm specialization, epilogue
-fusion, Default-only ConvAdd fusion, DCE, CSE, weight copies and prepack hoisting. Conv1D/2D/3D with fixed
-weight/channel/reduction dimensions, and constant-RHS MatMul with fixed K/N,
-become algorithm ops with explicit packed inputs and block attributes even when
-N/spatial/M extents are symbolic. Default consumes those contracts directly.
-The new `conv1d_im2col_mmt4d` and `conv3d_im2col_mmt4d` schemas do not imply
-TileCompiler ND grouping/lowering/codegen support; that consumer still rejects
-unimplemented algorithm families explicitly. ConvAdd is enabled only by the
-Default entry, after specialization and activation fusion and before init/forward
-separation. TileCompiler never requests this destructive native algorithm.
-Static Conv2D retains its existing
-expanded/depthwise/direct/MMT4D selection policy.
+Stage2 包括矩阵行规范化、算法特化、尾处理融合、仅 Default 启用的 ConvAdd 融合、DCE、CSE、权重复制和预打包提升。
+对于权重、通道和归约维度固定的 Conv1D/2D/3D，以及 K、N 固定且右操作数为常量的 MatMul，即使 N、空间维度或 M 仍为符号值，也会转换为显式带有打包输入和分块属性的算法算子。
+Default 直接使用这些约定。
+新增的 `conv1d_im2col_mmt4d` 和 `conv3d_im2col_mmt4d` 算子定义不代表 TileCompiler 已支持多维分组、lowering 和代码生成。
+TileCompiler 仍会明确拒绝尚未实现的算法族。仅 Default 入口启用 ConvAdd，执行时机在特化及激活融合之后、分离初始化和前向计算之前。
+TileCompiler 从不请求这种会覆盖原数据的原生算法。静态 Conv2D 保留原有的展开、深度卷积、直接卷积和 MMT4D 选择策略。
 
-Default additionally enables FP32 single-output pointwise convolution through
-the existing `conv1d/2d/3d_im2col_mmt4d` identity with
-`mb=1,nb=1,kb=1,perm_inner=false`. Eligibility requires immutable weights,
-group one, one output channel, positive fixed IC, unit spatial kernel,
-stride/dilation one and zero effective padding. Spatial/batch extents may stay
-symbolic. The existing module-init weight-pack closure produces `[1,1,C,1,1]`
-and keeps its ownership across shape changes. The native dispatch performs
-the complete FP32 channel reduction before bias and clip, using bounded
-per-worker CN/output tiles and an external scratch fallback. FP16 and INT8
-retain their existing matrix contracts. TileCompiler keeps
-`fp32_conv_reduction` disabled. This choice requires no NB1 matrix artifact,
-SPE call or lowering.
+Default 还通过已有的 `conv1d/2d/3d_im2col_mmt4d` 算子标识及 `mb=1,nb=1,kb=1,perm_inner=false` 启用 FP32 单输出逐点卷积。
+要求权重不可变，分组数和输出通道数均为 1，IC 为固定正值，卷积核各空间维长度、步长、膨胀率均为 1，有效填充量为零。空间和批量维度可以保持符号值。
+现有模块初始化阶段的权重打包闭包生成 `[1,1,C,1,1]`，形状变化时仍持有该数据。原生派发先完成整个 FP32 通道归约，再加偏置并裁剪数值。
+每个工作线程使用大小受限的 CN 块和输出块，必要时回退到外部临时存储。FP16 和 INT8 保留原有矩阵约定。
+TileCompiler 仍禁用 `fp32_conv_reduction`。此选择无需 NB1 矩阵产物、SPE 调用或 lowering。
 
-### Symbolic shape policy
+### 符号形状策略
 
-Shared optimization accepts symbolic dimensions. A pass needing concrete
-geometry checks each candidate and leaves it unchanged when required dimensions
-are unresolved. Conv/constant MatMul packing requires only fixed RHS geometry
-and matching known input channels/K. When activation C/K is symbolic, the
-immutable weight and Conv group count prove its only legal value; specialization
-keeps the input type symbolic and validates the actual value at shape binding.
-Batch/spatial/row dimensions are not an eligibility condition. Static neighbors
-still specialize. Known malformed ranks,
-attributes, dtype relationships, dimensions and SSA dominance remain errors.
-Whole-operator static ABI checks and global concrete-shape admission remain
-TileCompiler lowering responsibilities; shared Stage2 validates known concrete
-contracts locally.
+共享优化支持符号维度。需要具体几何参数的变换会逐个检查候选项，若所需维度尚未确定，则保持原样。
+卷积和常量 MatMul 打包只要求右操作数几何参数固定，已知的输入通道数或 K 与其匹配。若激活的 C 或 K 是符号值，不可变权重和卷积分组数可证明其唯一合法值。
+特化时输入类型保留符号维度，在形状绑定时验证实际值。批量、空间和行维度不影响准入。相邻静态算子仍可特化。已知的秩、属性、数据类型关系、维度及 SSA 支配关系错误仍会报错。
+完整算子的静态 ABI 检查与全局具体形状准入仍由 TileCompiler lowering 阶段负责。共享 Stage2 只在局部检查已知的具体约定。
 
-`RunPassesFrontendCommon` first folds shape-derived Reshape parameters.
-A successful fold refreshes block metadata. Structural processing repeats
-the fold only if this refresh or an intervening shape inference could have
-exposed another opportunity. `Inference::kAroundStructure` runs inference
-before and after structure. `Inference::kDeferred` leaves inference to the
-TileCompiler shape phase after binding concrete inputs. The structure-only
-helper always attempts the initial fold, honors the scaled MatMulInteger,
-shared fusion and attention settings, and omits inference and the tail.
-Preparation defers operations with unranked input tensors until binding supplies
-a rank. Shape-preserving algorithms, including SE, follow the current input
-axes even when a previous invocation left a concrete result type.
-Both consumers call
-`RunPassesInferShape(imported, phase, runtime)` in
-`src/paddle/frontend/passes_infer_shape.cc`. The program-only overload is a
-preparation entry for pass pipelines and hand-built PIR.
+`RunPassesFrontendCommon` 首先折叠由形状推导出的 Reshape 参数。折叠成功后刷新块元数据。
+只有此次刷新或期间的形状推导可能带来新的折叠机会时，结构处理阶段才会重复折叠。`Inference::kAroundStructure` 在结构处理前后运行推导。
+`Inference::kDeferred` 将推导交给 TileCompiler，在绑定具体输入后的形状阶段执行。
+仅处理结构的辅助函数始终尝试初始折叠，遵循带缩放的 MatMulInteger、共享融合及注意力设置，跳过推导和末尾处理。
+准备阶段遇到输入张量秩未知的算子时，会推迟到绑定提供秩后再处理。包括 SE 在内的保形算法都遵循当前输入轴，即使先前调用留下了具体的结果类型。
+两个后端都调用 `src/paddle/frontend/passes_infer_shape.cc` 中的 `RunPassesInferShape(imported, phase, runtime)`。
+仅接收程序的重载是供变换流程和手工构建的 PIR 使用的准备入口。
 
-| Phase | Legal inputs | Required results |
+| 阶段 | 合法输入 | 必需结果 |
 | --- | --- | --- |
-| `ShapePhase::kPrepare` | Current types, original input symbols and immutable constants | Known dimensions and symbolic relationships. Passing a runtime scope is an error. |
-| `ShapePhase::kBound` | Concrete input types and optionally a call-local `TensorDataContext::RuntimeDataScope` | Concrete dense geometry and a validated target for every operand-driven Reshape before layout or dispatch. TileCompiler supplies no runtime payload. |
+| `ShapePhase::kPrepare` | 当前类型、原始输入符号和不可变常量 | 已知维度和符号关系。传入运行时作用域会报错。 |
+| `ShapePhase::kBound` | 具体输入类型，以及可选的仅在本次调用内有效的 `TensorDataContext::RuntimeDataScope` | 在布局或派发前确定稠密张量的具体几何参数，并验证每个由操作数驱动的 Reshape 的目标形状。TileCompiler 不提供运行时数据。 |
 
-Each walk uses a fresh per-program inference context. Original ONNX
-`dim_param` identities survive rebinding. An earlier result type cannot prove
-a target in a later call. Temporary payloads and derived integer values are
-discarded before publication, including those behind a `module_init` yield.
-`ShapeConstraintIRAnalysis::TryGetShapeOrDataForValue` observes an entry
-without backtracking or seeding a missing one from the result type.
+每次遍历都为当前程序创建新的推导上下文。重新绑定后保留 ONNX 原始 `dim_param` 标识。先前的结果类型不能用于证明后续调用的目标形状。
+发布推导结果前丢弃临时数据和派生的整数值，包括经由 `module_init` 的 yield 返回的值。
+`ShapeConstraintIRAnalysis::TryGetShapeOrDataForValue` 只查看已有条目，不回溯，也不根据结果类型补建缺失条目。
 
-`InferMetaInterface` computes concrete geometry. The symbolic interface
-propagates relations and small integer values over the same SSA edges. The
-walk processes nested blocks before their parent and maps every `cf.yield`
-operand to its corresponding `module_init` result. At each result it checks
-the two current deductions, reports incompatible shapes with the operation
-and result index, and applies proven dimensions before visiting users.
-The SSA value, dtype, layout, LoD and offset remain stable. This includes a
-scalar result and a tensor with a zero-length axis.
+`InferMetaInterface` 计算具体几何参数。符号接口沿相同的 SSA 边传播关系和小规模整数值。
+遍历先处理嵌套块，再处理其父块，并将每个 `cf.yield` 操作数映射到对应的 `module_init` 结果。对每个结果，检查当前两种推导的结论。
+若形状不兼容，则报告算子和结果索引。访问使用方之前，先应用已证实的维度。SSA 值、数据类型、布局、LoD 和偏移量保持不变。标量结果和含零长度轴的张量同样适用。
 
-Conv, ConvTranspose, Pool, MatMul, Copy, SE and expanded permutation use their
-own inference interfaces. Packed weights keep immutable logical geometry,
-including the unpadded MatMul N. Conv recomputes SAME/VALID padding from the
-current input, kernel, stride and dilation. The caller commits concrete
-`pads` and `paddings` on semantic Conv and `paddings` on algorithm Conv.
-Expanded permutation applies logical padding before covering the last
-expanded tap. Pool and ConvTranspose keep declared padding for redispatch
-and use their shared geometry helpers for each frame. Fixed block sizes and
-packed constants remain unchanged.
+Conv、ConvTranspose、Pool、MatMul、Copy、SE 及展开置换分别使用自己的推导接口。
+打包权重的逻辑几何参数保持不变，包括 MatMul 未补齐的 N。Conv 根据当前输入、卷积核、步长和膨胀率重新计算 SAME/VALID 填充量。
+调用方将具体的 `pads` 和 `paddings` 写入语义层 Conv，将 `paddings` 写入算法层 Conv。
+展开置换先应用逻辑填充，再覆盖最后一个展开的采样点。Pool 和 ConvTranspose 保留声明的填充量供重新派发使用，并在每一帧调用各自共享的几何计算辅助函数。
+固定块大小和已打包常量保持不变。
 
-### Integer shape expressions
+### 整数形状表达式
 
-The source-graph resolver runs before PIR import and supplies constant Slice
-bounds. PIR folding visits the dependencies of each Reshape target using the
-symbolic interfaces before running full inference. It replaces only proved
-targets, updates external output handles and leaves unrelated types untouched
-for deferred inference. Both paths use `paddle/common/shape_expression.h`.
+源图解析器在 PIR 导入前运行，提供常量 Slice 边界。完整推导前，PIR 折叠通过符号接口遍历每个 Reshape 目标形状的依赖项。
+它只替换经证明的目标形状，更新外部输出句柄，并保留无关类型供延迟推导使用。两条路径都使用 `paddle/common/shape_expression.h`。
 
-* The analysis tracks I32/I64 scalars and vectors of up to 64 elements.
-  The final target separately obeys `DDim::kMaxRank`. A zero-element vector
-  is a known scalar target. Broadcasting it with a unit vector preserves
-  length zero in either operand order.
-* Gather normalizes negative indices and Slice uses `NormalizeSliceRange`.
-  Narrowing must preserve the integer. Overflow, division by zero and an
-  out-of-range index prevent a proof. An unresolved target remains an SSA
-  operand during preparation and fails binding when it is required.
-* Under `allowzero=0`, a target zero copies the corresponding current input
-  extent. Replacing a symbolic target by that marker requires proof of equal
-  axes, including the zero branch of a nested Reshape. Independent unknown
-  dimensions do not establish equality. With `allowzero=1` a literal zero
-  cannot accompany an inferred extent.
-* Dynamic Reshape validates the raw target using the same infermeta rule
-  as an immutable target. Dispatch consumes the resulting type. No runtime
-  payload is saved as an IR attribute. Static view rewrites additionally
-  require immutable parameters, matching declared geometry and preservation
-  of observable graph outputs.
+* 分析跟踪 I32/I64 标量和最多含 64 个元素的向量。最终目标形状还需单独满足 `DDim::kMaxRank`。空向量表示已知的标量目标形状。
+  它与长度为 1 的向量广播时，无论操作数顺序如何，结果长度仍为零。
+* Gather 规范化负索引，Slice 使用 `NormalizeSliceRange`。缩窄位宽必须保持整数值不变。若发生溢出、除零或索引越界，则无法完成证明。
+  未解析的目标形状在准备阶段仍作为 SSA 操作数保留，需要使用时若仍无法确定，则绑定失败。
+* 当 `allowzero=0` 时，目标形状中的零表示复制当前输入的对应维度。用此标记替换符号目标前，必须证明对应轴的长度相等，包括嵌套 Reshape 取零时的分支。
+  相互独立的未知维度不能证明相等。当 `allowzero=1` 时，字面值零不得与待推导的维度同时出现。
+* 动态 Reshape 使用与不可变目标相同的 infermeta 规则验证原始目标形状。派发使用由此得到的类型。运行时数据不会保存为 IR 属性。
+  静态视图改写还要求参数不可变，几何参数与声明一致，并保留可观察的图输出。
 
-Default includes the values of runtime integer inputs that determine Reshape
-targets in the [executor cache](../architecture.md#动态形状缓存) signature. A miss
-binds the same snapshot during `kBound` inference. A historical hit restores
-concrete SSA types, padding attributes, layouts and forward dispatches.
-Both paths retain the existing OperatorItems and structural specialization.
+Default 将决定 Reshape 目标形状的运行时整数输入值纳入[执行器缓存](../architecture.md#动态形状缓存)签名。
+缓存未命中时，`kBound` 推导会绑定同一份快照。命中历史记录时，还原具体的 SSA 类型、填充属性、布局和前向派发。
+两条路径都保留已有的 OperatorItems 和结构特化结果。
 
-Source provenance uses nonsemantic Value properties propagated by shared
-replacement helpers, so strict schema matchers do not see diagnostic source
-attributes. `SourceOf` reads the surviving computation directly, including
-nested preparation operations. A fused real MatMul retains the source matrix
-operation and an encoded SE retains its scaling Mul. Graph output handles are updated
-before any defining operation is erased.
+来源信息使用不影响语义的 Value 属性记录，由共享替换辅助函数传播，因此严格的算子定义匹配器看不到用于诊断的来源属性。
+`SourceOf` 直接读取仍保留的计算，包括嵌套的准备算子。融合后的实数 MatMul 保留源矩阵算子，带编码的 SE 保留执行缩放的 Mul。
+删除任何定义值的算子之前，先更新图输出句柄。
 
-### Preparation and runtime consumers
+<a id="preparation-and-runtime-consumers"></a>
 
-Floating Conv bias keeps its declared type through semantic optimization.
-Stage2 specialization alone inserts the required FP16-to-FP32 bias conversion
-using `CastBiasToF32`, then selects the ordinary or HP epilogue representation.
-There is no separate frontend bias-preparation pass. Constant casts hoist into
-init; casts of runtime bias remain in forward.
+### 准备阶段和运行时的使用方
 
-Resolvable `reshape`, `squeeze`, and `unsqueeze` literal operands are folded into
-`shape` or `axis` attributes before execution planning. A literal used only for
-these operands can be erased once no SSA use or graph output refers to it.
-Prepack hoisting partitions a pure, constant-fed closure into `pd_op.module_init`
-and exports persistent results through `cf.yield`. This includes constant bias
-DQ, F16-to-F32 bias conversion, literals, weight packs and epilogue parameter
-preparation. Constant Q/DQ preserves the declared result dtype; a FLOAT16 result
-must retain its rounding before any widening cast. Dynamic data remains in the
-runtime graph. Constness follows the shared purity and dependency rules, never
-merely zero operand count.
+浮点 Conv 的偏置在语义优化期间保留声明的类型。
+只有 Stage2 特化会通过 `CastBiasToF32` 插入所需的 FP16 到 FP32 偏置转换，随后选择普通或 HP 尾处理的表示形式。
+前端没有单独的偏置准备变换。常量类型转换会提升到初始化阶段，运行时偏置的类型转换留在前向计算中。
 
-Default creates OperatorItems on the first call to `BindForwardPlan`. It plans
-persistent prerun outputs and executes preparation once in dependency order
-using scalar/RVV. Each Item selects kernels at dispatch creation and binds
-its geometry once before use. Subsequent forward bindings update geometry
-on the selected dispatch without repeating constant preparation. Persistent
-outputs remain separate from runtime storage. Each
-prerun operation is an ordinary OperatorItem/ComputeDispatch writing externally
-planned output memory. Runtime dispatches have no Prepare/key phase or private
-packed payload allocation. Runtime OperatorItems consume the prepared Values,
-including multiple-output HP parameters, without copying them into a second
-owned buffer or reconstructing a semantic weight layout.
-Current preparation consumers include copy, `pd_op.assign_value`,
-Conv/MatMul weight packing, col_sum, col_scale, colsum_colscale_hp and Concat;
-arbitrary new preparation ops require a registered consumer. ConvTranspose
-packing is not yet migrated to Default.
+制订执行计划前，将 `reshape`、`squeeze` 和 `unsqueeze` 中可解析的字面量操作数折叠到 `shape` 或 `axis` 属性。
+仅用于提供这些操作数的字面量，在 SSA 和图输出都不再引用时即可移除。
+预打包提升将仅依赖常量的纯计算闭包划入 `pd_op.module_init`，通过 `cf.yield` 导出持久化结果。
+其中包括常量偏置 DQ、F16 到 F32 偏置转换、字面量、权重打包和收尾参数准备。常量 Q/DQ 保留声明的结果类型。
+若结果为 FLOAT16，则在任何扩宽类型的转换之前都必须保留其舍入效果。动态数据留在运行时图中。是否为常量由共享的纯度和依赖规则判定，不能只看操作数数量是否为零。
 
-Default owns stable DLTensor records shared by consumer items. Each record
-publishes element strides and retains its checked byte layout for storage
-planning. Redispatch derives kernel byte pitches from the descriptor geometry.
-BindRuntimeBuffers updates data addresses before launch. Workers read the
-current data pointers through the item's original descriptor lists. Forwarded or duplicate graph ports are materialized by explicit
-CopyOp results where shared Stage2 has not already produced distinct outputs;
-Predict has no implicit final copy.
+Stage 2 验证后，`ConstantBindings` 记录按序排列的有效数据源、直接读取项以及 Init 结果与 yield 操作数的对应关系。
+判断依据包括 SSA 的使用情况（含捕获）和图输出。释放不再使用的数据，同时保留声明供分析使用。
+若逐点折叠器能访问图输出列表，并确认自身产生的中间结果不在其中，则可以在这些结果最后一次使用后提前释放。
 
-Runtime memory planning runs on both redispatch and historical plan restoration.
-It groups compact views and explicit inplace versions, then reuses
-expired storage ranges in aligned 8 MiB arenas. An ordinary output cannot reuse
-an input still read by that same operation. Oversized tensors use dedicated
-whole allocations. Each SSA value retains its own shape/stride descriptor;
-exact views share a base while inplace versions preserve distinct read lifetimes.
-Copy remains a materialization boundary. Internal groups may anchor to one caller
-output; read-only input/persistent roots and duplicate outputs need explicit copies.
-BindRuntimeBuffers propagates the chosen bases before workers execute, without
-changing OperatorItem pointer vectors. The prerun list and persistent values remain
-unchanged across shape changes. Program inputs and outputs are excluded from
-both plans and bound to caller buffers only at invocation.
+在 ORT Compile 中，Default 对每个分区只执行一次初始化区域。
+满足对齐要求的独立折叠结果可直接提供只读槽位，也可替代保持布局不变、用于取得存储所有权的 Copy。每个槽位保留其存储块的所有者和范围。
+执行器会对照所有这些存储块检查调用方的缓冲区。剩余的准备阶段 Item 按依赖顺序用标量或 RVV 实现执行，将结果写入计划好的存储区。
+每个源绑定都可在最后一个读取它的 Item 执行后释放。共享存储只保留导出值和直接读取的值。其他准备结果按最后使用时间复用临时空间。
+使用同一不可变数据源的各方共享一次 Copy，包括导入或实际生成外部端口时已插入的复制操作。原地存储的根对象保持独立。图输出保留各自可写的目标区域。
 
-The shared external-output-copy rule protects persistent storage from caller
-rebinding. Runtime outputs retain direct caller binding; prepared graph outputs
-are copied by explicit runtime operations on each invocation. Constant values,
-shapes and dtype cannot change after preparation.
+每个执行器从模板实例化私有的前向 Item 和可修改的 PIR，模板中的常量参数引用上述存储。
+静态形状在 Compile 返回前完成 kernel 选择、几何参数调度和前向存储分配，动态形状则在输入绑定后完成这些工作。
+若形状计划失败，可从同一模板重新构建，无需重复初始化。
+当前可在准备阶段执行的操作包括复制、`pd_op.assign_value`、Conv/ConvTranspose/MatMul 权重打包、col_sum、col_scale、colsum_colscale_hp 和 Concat。
+新增准备算子必须注册相应的执行实现。
 
-### Remaining native coverage
+Default 持有稳定的 DLTensor 记录，各使用方 Item 共享这些记录。每条记录对外提供以元素为单位的步幅，并保留经过校验的字节布局供存储规划使用。
+重新派发时根据描述符的几何参数推导 kernel 所用的字节跨度。BindRuntimeBuffers 在启动前更新数据地址。
+工作线程通过 Item 原有的描述符列表读取当前数据指针。对于直接转发或重复的图端口，若共享 Stage2 尚未生成独立输出，则通过显式 CopyOp 结果生成实际输出。
+Predict 不会隐式执行最终复制。
 
-Default handles the existing semantic Conv/Unary/Binary/Pool/MatMul/tensor
-families and the migrated Stage2 algorithms. Requantize and expanded single-axis
-permute have dedicated native dispatches. Swish/Gelu use existing unary
-implementations. LayerNorm, Attention, SwinAttention, SE and YoloDecode have
-native Default consumers. Default Attention and SwinAttention share the
-strided Attention dispatch. SwinAttention passes five input descriptors in
-PIR operand order and uses a separate output descriptor and per-worker workspace.
-YoloDecode consumes the shared six-input FP32/FP16 fusion result through the
-existing contrib metadata-Prepare/worker-Forward ABI. The optional raw-layout
-rewrite and legacy custom ONNX schema remain unchanged.
-The shared fusion accepts a source scalar divisor as well as `[1]`, and inserts
-an operation-local unit-vector reshape only after proving the complete pattern.
-This keeps Default's logical scalar import policy and other scalar consumers
-unchanged while satisfying the existing six-input ABI. Runtime views share
-storage; initializer views use the common constant preparation path.
-The registry, rather than a private optimizer predicate, defines this execution boundary.
+重新派发和恢复历史计划时都要执行运行时内存规划。先对紧凑视图和显式原地版本分组，再在对齐的 8 MiB 内存区中复用生命周期已结束的存储范围。
+普通输出不能复用同一算子仍在读取的输入。超大张量单独整块分配。每个 SSA 值保留自己的形状和步幅描述符。精确视图共享基址，原地版本保留各自的读取生命周期。
+Copy 仍是独立生成实际存储的边界。内部分组可绑定到一个调用方输出。源自只读输入或持久化存储的根对象以及重复输出都需要显式复制。
+工作线程执行前，BindRuntimeBuffers 传播选定的基址，不更改 OperatorItem 指针向量。准备阶段的 Item 用后即丢弃。
+形状变化时持久化值保持不变。程序输入输出均不纳入这两类计划，只在调用时绑定到调用方缓冲区。
 
-The standalone activation, semantic ConvExpand and transpose-rewrite pass APIs
-remain available for direct use and tests. Default no longer runs a separate
-sequence of those passes: its transformations follow the complete shared
-pipeline, including specialization's transpose normalization and epilogue
-fusion. Existing tests that require semantic-only IR or consumer-scoped unary
-QDQ must instead verify the shared output contract and executable behavior.
+共享的外部输出复制规则保护持久化存储，避免其受调用方重新绑定影响。运行时输出仍直接绑定到调用方，准备阶段生成的图输出则在每次调用时由显式运行时操作复制。
+准备完成后，常量的值、形状和数据类型均不可变。
 
-### ND matrix packing and fill operands
+### 其他原生支持范围
 
-`pd_op.conv1d_im2col_mmt4d` and `pd_op.conv3d_im2col_mmt4d` use the existing
-nine-slot matrix ABI: feature, packed weight, bias, min, max, fill, scale,
-correction, output zero point. Strides/dilations/kernel_size have spatial rank
-entries; paddings lists all leading sides followed by all trailing sides. NWC
-and NDHWC are the channel-last formats. `logical_weight_shape` preserves
-`[OC, IC/group, spatial...]`; `padding_algorithm` preserves SAME/VALID policy
-across runtime shape changes. Ordinary bias is FP32; an explicit final cast or
-HP parameter preparation produces FP16 bias for the HP epilogue.
+Default 支持现有的语义层 Conv、Unary、Binary、Pool、MatMul 和张量算子族，以及已迁移的 Stage2 算法。
+Requantize 和单轴展开置换各有专用原生派发。Swish 和 Gelu 复用现有的一元算子实现。
+LayerNorm、Attention、SwinAttention、SE 和 YoloDecode 均有 Default 原生执行实现。
+Default 的 Attention 和 SwinAttention 共用支持步幅的 Attention 派发。
+SwinAttention 按 PIR 操作数顺序传递五个输入描述符，使用独立的输出描述符和每个工作线程各自的工作区。
+YoloDecode 通过已有的 contrib 元数据 Prepare 和工作线程 Forward ABI 使用共享的六输入 FP32/FP16 融合结果。
+可选的原始布局改写及旧版自定义 ONNX 算子定义均不变。
+共享融合既接受源标量除数，也接受 `[1]`，只有在证明完整模式成立后，才为该算子局部插入将标量转为长度为 1 的向量的 Reshape。
+这样既满足现有六输入 ABI，又保留 Default 的逻辑标量导入策略，不影响其他标量使用方。运行时视图共享存储，初始化器视图走公共常量准备路径。
+执行边界由注册表定义，不依赖优化器私有的判定函数。
 
-The matching `conv1d_mmt4d_pack_weight` and `conv3d_mmt4d_pack_weight` operations
-carry nb, kb, perm_inner and group. They consume logical O/I/spatial weights and
-produce `[group, ceil(OC/group/NB), ceil(K/KB), NB, KB]`, swapping the final axes
-when perm_inner is true. K traverses spatial taps then input channels. Flattening
-the spatial prefix into the height parameter of the existing scalar 2D pack
-preserves this order: 1D uses height 1 and its kernel width; 3D uses height KD*KH
-and width KW. The shared pass hoists constant DQ/cast/pack closures, so an
-unfused asymmetric-weight QDQ convolution keeps its explicit DQ and uses a
-floating packed consumer; no asymmetric fused INT8 correction ABI is implied.
+独立的激活、语义层 ConvExpand 和转置改写变换 API 仍可直接使用和测试。
+Default 不再单独按序运行这些变换，统一采用完整的共享流程，其中包括特化阶段的转置规范化和尾处理融合。
+原先要求仅含语义算子的 IR 或仅针对特定后端的一元 QDQ 的测试，应改为验证共享输出约定和实际可执行行为。
 
-The explicit fill tensor covers the whole rounded reduction row
-`ceil(K/KB)*KB` as well as the feature-channel range. This is required by IME2
-missing-row feature packing, which can read beyond the logical channel vector.
-Depthwise fill covers `ceil(C/NB)*NB`, including the last channel block. These
-shape-independent tensors are prerun results in persistent memory; consumers
-must not rebuild or privately extend them during dispatch initialization.
+### 多维矩阵打包和填充操作数
 
-The existing `disable_float16_epilogue` compile option is passed into shared
-Stage2 by both Default and TileCompiler. It participates in specialization
-before MB/NB/KB selection; runtime dispatch cannot switch the published
-epilogue/packing ABI. INT8 HP admission proves every channel scale and the full
-folded bias `bias / output_scale - input_zero * weight_sum * combined_scale +
-output_zero` is representable as finite FP16. The proof reads immutable
-initializer or bias DQ/Cast/copy closures without replacing their explicit
-prerun operations. Unknown or unsafe closures retain the ordinary epilogue.
+`pd_op.conv1d_im2col_mmt4d` 和 `pd_op.conv3d_im2col_mmt4d` 沿用九槽位矩阵 ABI，依次为特征、打包权重、偏置、最小值、最大值、填充值、缩放因子、修正值和输出零点。
+strides、dilations、kernel_size 各包含与空间秩相同数量的元素。paddings 先列出所有轴的起始端，再列出所有轴的末端。
+NWC 和 NDHWC 均为通道在末尾的格式。
+`logical_weight_shape` 保留 `[OC, IC/group, spatial...]`，`padding_algorithm` 在运行时形状变化时保留 SAME/VALID 策略。
+普通偏置使用 FP32，HP 尾处理所需的 FP16 偏置由显式的最终类型转换或 HP 参数准备生成。
 
-Shared no-output-Q Conv fusion admits Conv1D/2D/3D as INT8 computation with
-FP32/default or FP16 output. It uses the existing MMT4D DEQUANT path and preserves
-observable DQs and real outputs. With an output Q, Conv1D/Conv3D reuse the same
-validated Conv binder and constant-bias folding. Unsupported encoding,
-accumulation range or activation bounds retain explicit Q/DQ. Conv2D retains
-its existing integer-output and HP admission. Direct1D may specialize K1
-INT8 output or K3 FP32 output using the corresponding existing kernel; its
-rank-three schema and six-dimensional prepared weights remain explicit.
-The downstream TileCompiler rank-one lowering boundary is unchanged.
+对应的 `conv1d_mmt4d_pack_weight` 和 `conv3d_mmt4d_pack_weight` 算子携带 nb、kb、perm_inner 和 group。
+两者读取逻辑 O/I/空间维顺序的权重，生成 `[group, ceil(OC/group/NB), ceil(K/KB), NB, KB]`，当 perm_inner 为 true 时交换末两轴。
+K 按先空间采样点、再输入通道的顺序遍历。将空间前缀展平为已有标量二维打包实现的高度参数即可保持这一顺序。一维时高度为 1，宽度为卷积核宽度。
+三维时高度为 KD×KH，宽度为 KW。
+共享变换将常量 DQ、类型转换及打包组成的闭包提升到初始化阶段，因此未融合的非对称权重 QDQ 卷积保留显式 DQ，并交给使用打包权重的浮点算子执行。
+这不意味着支持非对称融合 INT8 修正 ABI。
 
-### Canonical native registry and Pool consumers
+显式填充张量必须同时覆盖特征通道范围和补齐后的完整归约行 `ceil(K/KB)*KB`。IME2 对缺失行进行特征打包时，读取可能超出逻辑通道向量，因此需要该范围。
+深度卷积的填充范围为 `ceil(C/NB)*NB`，覆盖最后一个通道块。这些与形状无关的张量由预运行阶段生成，保存在持久化内存中。
+使用方不得在派发初始化时重新构建或自行扩展。
 
-Default dispatches the final operation name directly. It has no ONNX alias
-registry or reverse attribute mapping; the shared importer translates
-LeakyRelu alpha to negative_slope, Swish alpha to beta, and Selu gamma to scale,
-as it already does HardSigmoid alpha/beta to slope/offset. Source provenance
-remains diagnostic. The native PRelu consumer retains directional broadcasting
-checks after runtime shape binding.
+Default 和 TileCompiler 都将现有的 `disable_float16_epilogue` 编译选项传给共享 Stage2。
+该选项在选择 MB/NB/KB 之前就参与特化。运行时派发不能切换已公布的尾处理和打包 ABI。
+INT8 HP 准入检查必须证明每个通道的缩放因子以及完整折叠后的偏置 `bias / output_scale - input_zero * weight_sum * combined_scale + output_zero` 都能表示为有限的 FP16 值。
+证明时读取不可变初始化器或偏置的 DQ/Cast/复制闭包，不替换显式预运行操作。闭包未知或不安全时保留普通尾处理。
 
-Shared global Pool algorithms are named `pd_op.poolnd_global_avg` and
-`pd_op.poolnd_global_max`; their schema, specialization, SPMD registrations and
-lowering use those exact names. Global shape inference and Default reduction
-accept rank 3/4/5, preserving N/C and reducing all spatial axes to one. The same
-NC kernel ABI consumes the checked spatial product; no new kernel is needed.
-TileCompiler global lowering retains its existing rank-four boundary.
-Native local Pool1D/Pool2D/Pool3D use explicit rank-specific operators and a shared
-valid-tap scalar/RVV fallback. Pool2D retains its existing row-table fast path. The shared frontend imports, infers and specializes
-all three local ranks, with six operand slots; global keeps five. Local1D/3D
-execute through Default, and TileCompilerBackend rejects those local ranks
-before its name-based claim set because no new tile lowering is provided. Import selects the concrete Pool type independently of symbolic
-extents and ceil mode; there is no generic `pd_op.pool2d` intermediate.
-Stage2 adds target block attributes and prepares the optional local pad without
-changing the operation type or operand positions. Before Stage2, `mb`/`nb` are
-absent; prepared operations retain their existing scheduling metadata.
-Only window-to-global equivalence needs a spatial coverage proof. The concrete
-window schema retains `padding_algorithm`, ceil, dilation and divisor attrs;
-shared geometry resolves SAME/VALID/EXPLICIT at shape refresh and native
-redispatch without changing the immutable policy. A symbolic channel dimension
-uses an empty optional pad operand, never a negative-size constant. Native
-ND fallback and row-table kernels do not consume this pad operand. ND tap tables
-use external per-worker workspace; complete interior windows slide the table
-along the final axis, while boundaries rebuild validity and declared-pad
-divisors. There is no fallback Run allocation or public runtime-tap call.
-Floating and static INT8 average support ceil/non-square geometry in all three
-local ranks. INT8 average supports independent per-tensor encodings;
-maximum preserves its input encoding and retains explicit output conversion.
-The new valid-tap kernels do not consume a pad vector. TileCompiler lowering explicitly retains
-its floor-mode boundary.
+共享的无输出 Q 的 Conv 融合允许 Conv1D/2D/3D 使用 INT8 计算，默认输出 FP32，也可输出 FP16。
+它沿用已有的 MMT4D DEQUANT 路径，保留可观察的 DQ 和实数输出。
+存在输出 Q 时，Conv1D 和 Conv3D 复用经过验证的同一个 Conv 绑定器及常量偏置折叠逻辑。若编码、累加范围或激活边界不受支持，则保留显式 Q/DQ。
+Conv2D 沿用原有的整数输出和 HP 准入规则。
+Direct1D 可以使用对应的已有 kernel，为 K1 的 INT8 输出或 K3 的 FP32 输出做特化，其三维算子定义和准备好的六维权重仍显式保留。
+下游 TileCompiler 一维 lowering 的支持边界不变。
 
-The shared identity cleanup removes a local one-point, unit-stride, zero-pad
-pool only after validating its complete shape/type and semantic attributes.
-A bound INT8 pool becomes an explicit five-operand requantization, retaining
-both input and output encodings; equal output shape alone never proves identity.
+### 规范化的原生注册表与池化执行
+
+Default 直接按最终算子名称派发，不使用 ONNX 别名注册表或属性反向映射。
+共享导入器将 LeakyRelu 的 alpha 转为 negative_slope、Swish 的 alpha 转为 beta、Selu 的 gamma 转为 scale，沿用已有的 HardSigmoid 将 alpha/beta 转为 slope/offset 的做法。
+来源信息仍用于诊断。原生 PRelu 在运行时形状绑定后仍检查广播方向。
+
+共享全局池化算法命名为 `pd_op.poolnd_global_avg` 和 `pd_op.poolnd_global_max`，算子定义、特化、SPMD 注册及 lowering 均严格使用这两个名称。
+全局形状推导与 Default 归约支持秩 3、4、5，保留 N 和 C 并将所有空间维度归约到 1。
+沿用同一个 NC kernel ABI，传入已校验的空间维度乘积，无需新增 kernel。TileCompiler 全局池化 lowering 仍仅支持四维。
+原生局部 Pool1D、Pool2D 和 Pool3D 使用按秩区分的显式算子，共享仅处理有效采样点的标量或 RVV 回退实现。Pool2D 保留现有的行表快速路径。
+共享前端负责这三种局部池化的导入、推导和特化，局部池化有六个操作数槽位，全局池化保留五个。局部一维和三维池化通过 Default 执行。
+由于未提供新的分块 lowering 实现，TileCompilerBackend 在查询按名称声明的支持集合前就会拒绝这两种局部池化。
+导入时选择具体池化类型，不受符号维度和向上取整模式影响，不经过通用 `pd_op.pool2d` 中间形式。
+Stage2 添加目标分块属性，准备可选的局部填充操作数，不改变算子类型或操作数位置。在 Stage2 前没有 `mb` 和 `nb`，已完成准备的算子保留已有调度元数据。
+只有证明窗口池化与全局池化等价时才需要验证空间覆盖范围。具体的窗口算子定义保留 `padding_algorithm`、向上取整、膨胀率和除数属性。
+共享几何计算逻辑在刷新形状和原生重新派发时解析 SAME/VALID/EXPLICIT，不改变不可变的策略。通道维度为符号值时，可选填充操作数留空，不创建大小为负的常量。
+原生多维回退和行表 kernel 不读取这一填充操作数。多维采样点表使用每个工作线程的外部工作区。
+完整的内部窗口沿末轴滑动此表，到达边界时重新计算采样点有效性和按声明填充量确定的除数。回退路径的 Run 不分配内存，也没有公开的运行时采样点调用。
+三个空间秩的局部平均池化在浮点和静态 INT8 下均支持向上取整和非方形几何参数。INT8 平均池化支持相互独立的逐张量编码。最大池化保留输入编码，并显式转换输出。
+新增的有效采样点 kernel 不读取填充向量。TileCompiler 的 lowering 仍明确限定为向下取整模式。
+
+共享恒等清理仅在完整校验形状、类型和语义属性后，才会移除单点、步长为 1、填充量为零的局部池化。已绑定的 INT8 池化会变成显式的五操作数再量化，保留输入和输出两套编码。
+仅输出形状相同不足以证明恒等。
 
 
-### Canonical view schemas
+### 规范的视图算子定义
 
-The shared importer emits `pd_op.squeeze`/`pd_op.unsqueeze` with `axis`, folds
-immutable integer axis/shape operands into a single attribute, and preserves
-symbolic activation extents. Negative axes normalize against input rank for
-Squeeze and output rank for Unsqueeze; duplicates and invalid axes fail.
-Default preserves logical rank-zero tensors; TileCompiler's existing scalar
-storage adaptation remains controlled by its import option.
+共享导入器生成带 `axis` 的 `pd_op.squeeze` 和 `pd_op.unsqueeze`，将不可变的整数轴或形状操作数折叠为单个属性，同时保留激活的符号维度。
+Squeeze 按输入秩规范化负轴，Unsqueeze 按输出秩规范化负轴。重复或无效的轴会导致失败。Default 保留逻辑秩为零的张量。
+TileCompiler 现有的标量存储适配仍由其导入选项控制。
 
-`pd_op.flatten` collapses inclusive `start_axis`/`stop_axis`. ONNX Flatten's
-prefix and suffix products therefore lower to at most two range Flatten ops;
-empty prefix/suffix uses Unsqueeze. Inference preserves both symbolic products.
-Default backend validation and import share the logical rank/axis check: input rank must
-be known and axis must be an integer in `[-rank, rank]` (default1). Negative axes
-normalize once; both endpoints remain legal. Unknown rank is rejected during
-backend validation after import, including axis0, instead of being treated as a scalar. A declared
-rank-zero scalar supports axis0; a rank-one unit vector remains rank one.
-Known rank with symbolic extents remains supported without requiring static
-products.
-Reshape handles zero-copy dimensions and one inferred extent without dividing
-by a zero known product. Identity imports as existing `pd_op.assign`, which
-IdentityOpClean can fold while updating graph outputs. ExternalPortCopy later
-materializes independent caller outputs. Constant views use the shared pure
-preparation rules, and native consumers also support residual view operations.
+`pd_op.flatten` 将 `start_axis` 到 `stop_axis` 之间的轴合并，包括两个端点。
+因此，ONNX Flatten 的前缀和后缀乘积最多转换为两次按范围执行的 Flatten。前缀或后缀为空时使用 Unsqueeze。推导时保留两个符号乘积。
+Default 后端验证与导入共用逻辑秩和轴检查，要求输入秩已知，轴为 `[-rank, rank]` 范围内的整数（默认为 1）。负轴只规范化一次，两个端点都合法。
+若秩未知，导入后的后端验证会拒绝该输入，即使轴为 0 也一样，不会将其视为标量。声明为秩零的标量支持轴 0，长度为 1 的一维向量仍为一维。
+秩已知但维度为符号值时仍受支持，无需静态求出乘积。Reshape 支持用零表示复制维度和一个待推导的维度，避免将值为零的已知乘积用作除数。
+Identity 导入为已有的 `pd_op.assign`，IdentityOpClean 可在更新图输出的同时折叠它。
+之后 ExternalPortCopy 为调用方生成独立的实际输出。常量视图使用共享的纯计算准备规则，原生执行实现也支持残留的视图算子。
 
 
-## Default reduction and legacy Softmax family
+## Default 的归约与旧版 Softmax 算子族
 
-Default enables consumer-scoped Max DQ propagation and Mean/Sum QDQ binding in
-the common frontend's tail, after its second shape inference. Only Default obtains the five-slot encoded Mean/Sum;
-Max remains one code operand and changed output encodings stay requantize.
-Softmax and LogSoftmax import normalize the ONNX axis. Opset <=12 (default axis 1)
-uses `reshape(shape=[0, ..., -1])`, the corresponding single-axis normalization at
-`axis=-1`, and a reshape back to the input shape. Opset >=13 keeps its single axis (default -1). Static
-restoration uses a shape attribute, making older schemas with fully static,
-positive dimensions available to TileCompiler without runtime shape operations.
-TileCompiler rejects legacy dynamic/empty shapes; Default retains those forms.
-Known-rank dynamic restoration
-uses `pd_op.shape64(original_input)` as the final reshape's shape operand.
-The Default Shape64 item writes current I64 dimensions at runtime; infermeta,
-symbolic inference and reshape redispatch derive the target from that source
-metadata, never from mutable constants or a not-yet-executed shape buffer.
-Multiple unknown dimensions retain their original symbols. Reshape cancels
-copied dimensions before inferring `-1`, including copied zero extents.
-Both backends consume standard single-axis Softmax and LogSoftmax with unchanged output
-shape and dtype, and surrounding views use their normal layout planning.
+Default 在公共前端的末尾、第二次形状推导之后，启用该后端专用的 Max DQ 传播以及 Mean/Sum QDQ 绑定。
+仅 Default 会得到五槽位的带编码 Mean/Sum。Max 仍仅有一个量化码操作数，输出编码发生变化时仍执行再量化。
+Softmax 和 LogSoftmax 在导入时规范化 ONNX 轴。
+opset ≤ 12（默认轴 1）先使用 `reshape(shape=[0, ..., -1])`，沿 `axis=-1` 做相应的单轴归一化，再通过 Reshape 还原输入形状。
+opset ≥ 13 保留其单轴语义（默认轴 -1）。静态还原使用形状属性，因此旧版算子定义在各维均为静态正值时可供 TileCompiler 使用，无需运行时形状操作。
+TileCompiler 拒绝旧版的动态形状或空形状，Default 仍保留这些形式。
+若秩已知且需动态还原，则用 `pd_op.shape64(original_input)` 作为最终 Reshape 的形状操作数。
+Default 的 Shape64 Item 在运行时写入当前的 I64 维度。
+infermeta、符号推导和 Reshape 重新派发从该源的元数据推导目标形状，不依赖可变常量或尚未执行写入的形状缓冲区。多个未知维度保留各自的原始符号。
+Reshape 在推导 `-1` 前先约去复制的维度，包括复制的零长度维度。
+两个后端都执行标准的单轴 Softmax 和 LogSoftmax，保持输出形状和数据类型不变，外围视图沿用常规布局规划。
 
-## Default-only extended normalization schemas
+## 仅 Default 支持的扩展归一化算子定义
 
-`pd_op.rms_norm`, `pd_op.simplified_layer_norm`,
-`pd_op.skip_simplified_layer_norm`, `pd_op.instance_norm`, and `pd_op.group_norm`
-carry ONNX semantics instead of the former unused Paddle training schemas.
-RMS/Simplified use `axis`; spatial normalization uses explicit `channel_axis`,
-and Group additionally records `groups`, `group_affine` (opset18/20), and
-`round_normalized` (opset21+). Only FP32 `stash_type=1` is admitted.
+`pd_op.rms_norm`、`pd_op.simplified_layer_norm`、`pd_op.skip_simplified_layer_norm`、`pd_op.instance_norm` 和 `pd_op.group_norm` 使用 ONNX 语义，取代此前未使用的 Paddle 训练算子定义。
+RMS 和 Simplified 使用 `axis`，空间归一化显式使用 `channel_axis`，Group 还记录 `groups`、`group_affine`（opset 18/20）和 `round_normalized`（opset 21 及以上）。
+只接受 FP32 的 `stash_type=1`。
 
-RMS/Simplified operand slots are `[x, scale, xs, xz, ys, yz]`; Instance/Group
-slots are `[x, scale, bias, xs, xz, ys, yz]`; SkipSimplified slots are
-`[x, skip, scale, bias, xs, xz, ss, sz, ys, yz]`. Encoding slots are empty in
-floating form. RMS, Instance and Group have exactly one Y result and no
-`output_mask`. Only Simplified/SkipSimplified use `output_mask` to preserve
-requested ONNX result positions.
-Simplified's optional inverse RMS has every normalized suffix dimension equal
-to one. Skip results are Y, zero mean, inverse RMS, and pre-normalization sum.
-Omitted holes before a later result receive valid reduced tensor types; no
-undefined result enters runtime memory planning.
+RMS 和 Simplified 的操作数槽位为 `[x, scale, xs, xz, ys, yz]`，Instance 和 Group 为 `[x, scale, bias, xs, xz, ys, yz]`，SkipSimplified 为 `[x, skip, scale, bias, xs, xz, ss, sz, ys, yz]`。
+浮点形式的编码槽位留空。RMS、Instance 和 Group 有且仅有一个结果 Y，不带 `output_mask`。
+只有 Simplified 和 SkipSimplified 使用 `output_mask` 保留 ONNX 请求的结果位置。
+Simplified 可选的均方根倒数结果中，每个归一化后缀维度均为 1。Skip 的各个结果依次为 Y、零均值、均方根倒数和归一化前的和。
+若请求了后面的结果，前面省略的槽位会赋予有效的归约后张量类型，运行时内存规划不会接收到未定义结果。
 
-Default-scoped QDQ binding preserves floating affine dependencies and only
-fuses the primary output when all auxiliary results are unobserved. The
-dispatch invokes separate DQ, floating normalization and Q kernels, using
-FP16 intermediates with FP32 accumulation in externally planned worker buffers.
-Default groups these items with LayerNorm in `spine_norm.cc` and uses one
-compile-time-specialized norm dispatch. Each family retains a distinct public
-floating kernel entry point; private typed policies share row mechanics and
-preserve the family's arithmetic and output contract. Q/DQ remains dispatch
-orchestration; no new quantized-normalization wrapper is introduced. Existing
-TileCompiler LayerNorm floating/quantized kernel ABIs remain unchanged.
-Shared frontend schema registration does not make these forms legal for TileCompiler: there
-is no new TileCompiler capability, SPMD interface, lowerer or CodeGen call.
+Default 专用的 QDQ 绑定保留浮点仿射参数依赖，只有全部辅助结果都不可观察时才融合主输出。
+派发分别调用 DQ、浮点归一化和 Q 的 kernel，在外部规划的工作线程缓冲区中使用 FP16 中间值并以 FP32 累加。
+Default 在 `spine_norm.cc` 中将这些 Item 与 LayerNorm 归为一组，使用同一个编译期特化的归一化派发实现。
+各算子族保留独立的公开浮点 kernel 入口，内部带类型的策略共享行处理逻辑，保留各族的算术和输出约定。Q/DQ 仍由派发层编排，不新增量化归一化包装层。
+现有 TileCompiler LayerNorm 的浮点及量化 kernel ABI 均不变。共享前端注册这些算子定义并不意味着 TileCompiler 可以执行它们。
+本次未新增 TileCompiler 能力、SPMD 接口、lowering 实现或 CodeGen 调用。

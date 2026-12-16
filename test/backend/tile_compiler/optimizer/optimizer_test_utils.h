@@ -18,6 +18,16 @@ using core::SpineDims;
 using onnxruntime::spacemit::SpineGraphTestBuilder;
 using InitializerData = std::unordered_map<std::string, std::vector<uint8_t>>;
 
+inline pir::TensorDataContext::Payloads SnapshotConstants(const pir::TensorDataContext & context) {
+    pir::TensorDataContext::Payloads result;
+    for (auto value : context.Initializers()) {
+        if (const auto bytes = context.Find(value)) {
+            result[value] = pir::TensorDataContext::Bytes(bytes->begin(), bytes->end());
+        }
+    }
+    return result;
+}
+
 // Scheduled pass fixtures must remain valid before testing a rewrite. These
 // flat imported blocks have only block arguments and earlier results in scope.
 inline ::testing::AssertionResult HasValidSsaOrder(const pir::Block & block) {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
@@ -12,17 +13,6 @@
 
 namespace spacemit::operator_impl {
 namespace {
-struct AlignedDeleter {
-    void operator()(uint8_t * p) const { ::operator delete(p, std::align_val_t(core::kSpineMemoryAlignment)); }
-};
-
-using Buffer = std::unique_ptr<uint8_t, AlignedDeleter>;
-
-Buffer Allocate(size_t size) {
-    return Buffer(size ? static_cast<uint8_t *>(::operator new(size, std::align_val_t(core::kSpineMemoryAlignment))) :
-                         nullptr);
-}
-
 SpineTensorInfo Describe(const DLTensor * view) {
     if (!view) {
         return {};
@@ -257,7 +247,11 @@ void OperatorItem::Prerun(const NativeKernelOptions & native_options) {
         SPINE_EXPECT(!HasInput(i) || IsConstantInput(i), "Default preparation depends on runtime data");
     }
     ConfigureDispatch(native_options, DispatchMode::Prerun);
-    auto workspace = Allocate(WorkspaceBytes());
+    const auto                                    bytes = WorkspaceBytes();
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(spert::Alloc(bytes), &spert::Free);
+    if (bytes && !workspace) {
+        throw std::bad_alloc();
+    }
     Predict(0, 1, nullptr, workspace.get());
     impl_->constant_prepared = true;
 }

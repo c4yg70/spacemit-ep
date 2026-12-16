@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/runtime_memory_plan.h"
 #include "backend/default/tensor_layout.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 bool RuntimeMemoryPlan::Overlaps(const void * base, size_t bytes) const {
@@ -15,7 +16,7 @@ bool RuntimeMemoryPlan::Overlaps(const void * base, size_t bytes) const {
 
 RuntimeMemoryPlan::Placement RuntimeMemoryPlan::Build(const std::vector<Allocation> & allocations) {
     constexpr size_t group_bytes = 8 * 1024 * 1024;
-    constexpr size_t alignment   = core::kSpineMemoryAlignment;
+    constexpr size_t alignment   = SPINE_CACHE_LINE;
 
     struct Range {
         size_t offset, size;
@@ -136,7 +137,7 @@ void RuntimeMemoryPlan::Apply(const std::vector<Allocation> & allocations, const
     for (size_t i = 0; i < blocks_.size(); ++i) {
         const auto bytes = placement.block_bytes_[i];
         if (blocks_[i].capacity < bytes) {
-            auto * storage = core::SpineMemoryAlloc(bytes);
+            auto * storage = spert::Alloc(bytes);
             SPINE_EXPECT(storage, "runtime arena allocation failed");
             blocks_[i].storage.reset(storage);
             blocks_[i].capacity = bytes;

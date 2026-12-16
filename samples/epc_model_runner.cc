@@ -35,6 +35,7 @@
 // the emulator, not the target: they are useful for spotting a regression
 // between two runs of the same setup and for nothing else.
 
+#include "spert.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -97,18 +98,14 @@ std::string Describe(const spacemit::core::SpineTensorDesc & desc) {
 class AlignedBuffer {
   public:
     explicit AlignedBuffer(size_t bytes) :
-        data_(static_cast<uint8_t *>(spacemit::core::Alloc(static_cast<int64_t>(bytes), 0))),
+        data_(static_cast<uint8_t *>(spert::Alloc(bytes))),
         size_(bytes) {
         if (data_ == nullptr) {
             throw std::runtime_error("cannot allocate " + std::to_string(bytes) + " bytes");
         }
     }
 
-    ~AlignedBuffer() {
-        if (data_ != nullptr) {
-            spacemit::core::Free(data_, 0);
-        }
-    }
+    ~AlignedBuffer() { spert::Free(data_); }
 
     AlignedBuffer(const AlignedBuffer &)             = delete;
     AlignedBuffer & operator=(const AlignedBuffer &) = delete;

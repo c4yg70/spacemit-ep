@@ -272,7 +272,7 @@ TEST(OptimizerPointwiseFusion, RejectedHalfBoundariesDoNotRegisterPromotedScales
             imported.outputs.push_back(compute->result(0));
         }
         const auto         initializers = imported.tensor_data.Initializers();
-        const auto         data         = imported.tensor_data.data;
+        const auto         data         = SnapshotConstants(imported.tensor_data);
         std::ostringstream before;
         imported.program->Print(before);
         pir::PassManager       pm(compute->ir_context());
@@ -285,7 +285,7 @@ TEST(OptimizerPointwiseFusion, RejectedHalfBoundariesDoNotRegisterPromotedScales
         imported.program->Print(after);
         EXPECT_EQ(before.str(), after.str());
         EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
-        EXPECT_EQ(imported.tensor_data.data, data);
+        EXPECT_EQ(SnapshotConstants(imported.tensor_data), data);
     }
 }
 }  // namespace spacemit::optimizer_test

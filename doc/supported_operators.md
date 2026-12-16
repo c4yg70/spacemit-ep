@@ -132,7 +132,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Tan` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Tanh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。 |
 | `Tile` | FP32/FP16、INT8/UINT8、INT32/INT64 或 BOOL 同型，使用与输入秩等长的不可变 INT64 `repeats` 向量。每轴重复次数非负。 | — |
-| `Transpose` | 同型支持全部 12 种 1/2/4/8 字节标量类型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64、BOOL），固定且合法的 `perm`，可由单轴搬移、位宽拷贝或形状视图实现。 | 同型支持全部 12 种 1/2/4/8 字节标量类型，有效 perm，省略时反转各轴。1/2/4/8 字节矩阵置换按 `spekernel::spe_permute<1|2|4|8>`（含标量/RVV 实现）降低，一般轴置换走通用拷贝路径。 |
+| `Transpose` | 同型支持全部 12 种 1/2/4/8 字节标量类型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64、BOOL），固定且合法的 `perm`，可由单轴搬移、位宽拷贝或形状视图实现。 | 同型支持全部 12 种 1/2/4/8 字节标量类型，有效 perm，省略时反转各轴。1/2/4/8 字节矩阵置换按 `spekernel::spe_permute<1\|2\|4\|8>`（含标量/RVV 实现）做 lowering，一般轴置换走通用拷贝路径。 |
 | `Unsqueeze` | FP16/FP32、INT8/UINT8、INT32/INT64 或 BOOL 同型。常量 axes 属性或输入，支持负轴、动态维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型，输入/输出逻辑 rank≤4、静态正尺寸，允许逻辑标量输入。必需 axes 属性或可折叠常量 INT64 轴向量，按结果 rank 归一化并插入不重复单例轴。 |
 | `Where` | 标准 ONNX 算子版本 9 起，BOOL 条件，X、Y 和输出同型，支持 FP16/FP32、INT8/UINT8、INT16/INT32/INT64 或 BOOL。三个输入按尾轴进行多向广播，支持已知秩的动态维度、标量及空张量，秩上限为 9。 | — |
 | `Xor` | opset 7+ 无旧广播属性，两输入和输出均为 BOOL，支持尾轴多向广播、动态维度、标量与空张量；非零字节按逻辑真归一输出 `0`/`1`。 | opset 7+，两输入和输出均为 BOOL，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |

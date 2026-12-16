@@ -73,6 +73,9 @@ OrtStatus * InitSpaceMITExecutionProvider(Ort::Env &                            
         values.push_back(entry.second.c_str());
     }
 
+    if (!options.HasConfigEntry(kOrtSessionOptionsDisableSpecifiedOptimizers)) {
+        options.AddConfigEntry(kOrtSessionOptionsDisableSpecifiedOptimizers, "WeightBiasQuantization");
+    }
     return api.SessionOptionsAppendExecutionProvider_V2(options, env, &spacemit_device, 1, keys.data(), values.data(),
                                                         keys.size());
 }

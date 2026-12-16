@@ -33,7 +33,6 @@ SpineGraphExecutor::SpineGraphExecutor(std::unique_ptr<SpineGraph> graph, const 
     options_(options) {
     SPINE_EXPECT(subgraph_, "executor requires a graph");
     SPINE_EXPECT(options_.num_threads > 0 && options_.backend_handle.valid(), "invalid executor runtime options");
-    SPINE_EXPECT((options_.allocate == nullptr) == (options_.release == nullptr), "allocator callbacks must be paired");
     std::vector<std::string> names;
     for (auto * tensor : subgraph_->GetGraphInputs()) {
         names.push_back(tensor ? tensor->Name() : std::string{});
@@ -60,12 +59,12 @@ void SpineGraphExecutor::SetOrderedInputs(std::vector<std::string> names) {
         auto         it   = graph_inputs_.find(name);
         if (it == graph_inputs_.end()) {
             auto tensor = std::make_unique<SpineGraphIOTensor>();
-            if (init) {
+            if (init && !init->is_constant) {
                 tensor->Reset(init->GetTensorInfo(), const_cast<char *>(init->RawData().data()));
             }
             it = graph_inputs_.emplace(name, std::move(tensor)).first;
         }
-        // Immutable payloads are already bound; only runtime/default inputs
+        // Immutable payloads are consumed by the backend. Only runtime/default inputs
         // participate in per-inference metadata and address updates.
         if (!init || !init->is_constant) {
             runtime_input_bindings_.push_back({ index, it->second.get() });

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl::detail {
 namespace {
@@ -48,7 +49,7 @@ DenseTcmLayout PlaceDenseStorage(int64_t         a_bytes,
 }
 
 bool CanUseDenseTcm(const DenseTcmLayout & layout, const void * data, size_t bytes) {
-    return data && reinterpret_cast<uintptr_t>(data) % core::kSpineMemoryAlignment == 0 && layout.required_bytes > 0 &&
+    return data && reinterpret_cast<uintptr_t>(data) % SPINE_CACHE_LINE == 0 && layout.required_bytes > 0 &&
            bytes >= static_cast<size_t>(layout.required_bytes);
 }
 

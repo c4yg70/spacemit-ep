@@ -63,7 +63,7 @@ Python 应用可以通过 `SessionOptions.register_custom_ops_library()` 加载�
 
 使用为部署目标编译的 EPC bundle。示例通过独立 EPC 运行时加载模型，`--info` 可查看
 编译后的输入输出签名。按签名中的张量名称和大小准备小端原始输入文件，省略的输入由
-示例填零。
+示例按固定的字节序列填充。
 
 ```bash
 "$BUILD_DIR/samples/epc_model_runner" --model "$EPC_BUNDLE" --info

@@ -243,21 +243,6 @@ inline int64_t StrideInBytes(int64_t elements, int64_t width) {
     return elements * width;
 }
 
-// These values cross the generated runtime ABI in its memory_type field.
-enum class SpineMemoryType : int64_t {
-    Default = 0,
-    MMZ     = 2,
-};
-
-inline constexpr size_t kSpineMemoryAlignment = 64;
-
-// Allocates from the selected pool with at least kSpineMemoryAlignment.
-// Returns nullptr on failure, including nonpositive size and unknown memory_type.
-void * Alloc(int64_t size_bytes, int64_t memory_type = 0) noexcept;
-
-// Releases a buffer using the same memory type as Alloc. Accepts nullptr.
-void Free(void * buffer, int64_t memory_type = 0) noexcept;
-
 }  // namespace spacemit::core
 
 inline size_t SpineTensorDesc::ElementCount() const {

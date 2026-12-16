@@ -31,8 +31,7 @@ SpineTileCompilerGraphExecutor::SpineTileCompilerGraphExecutor(
     const framework::SpineExecutorOptions &  options,
     const SpineTileCompilerExecutorOptions & compile_options) :
     framework::SpineGraphExecutor(std::move(graph), options),
-    compile_options_(compile_options),
-    memory_(options) {}
+    compile_options_(compile_options) {}
 
 SpineTileCompilerGraphExecutor::~SpineTileCompilerGraphExecutor() = default;
 
@@ -50,22 +49,6 @@ void SpineTileCompilerGraphExecutor::CompileProgram() {
         const auto & name = session_->imported.input_names.at(i);
         session_->runtime_inputs.push_back({ name, &Input(name) });
     }
-    for (size_t i = 0; i < session_->imported.tensor_data.Initializers().size(); ++i) {
-        const auto value = session_->imported.tensor_data.Initializers()[i];
-        const auto type  = value.type().dyn_cast<::pir::DenseTensorType>();
-        SPINE_EXPECT(type, "TileCompiler initializer has no dense type");
-        const auto * payload = session_->imported.tensor_data.Find(value);
-        SPINE_EXPECT(payload, "TileCompiler initializer has no immutable payload");
-        auto tensor = std::make_shared<framework::SpineGraphIOTensor>(
-            framework::SpineTensorInfo(cinn::tile_compiler::PirTypeToDType(type.dtype()),
-                                       ::common::vectorize<int64_t>(type.dims())),
-            const_cast<uint8_t *>(payload->data()));
-        SPINE_EXPECT(tensor->Info().GetMemSize() == static_cast<int64_t>(payload->size()),
-                     "TileCompiler constant payload mismatch");
-        const auto & name = session_->imported.tensor_data.SourceName(value);
-        session_->initializers.push_back({ name, tensor.get() });
-        session_->folded_initializers.push_back(std::move(tensor));
-    }
     for (const auto & name : session_->imported.output_names) {
         session_->runtime_outputs.push_back({ name, &Output(name) });
     }
@@ -74,7 +57,7 @@ void SpineTileCompilerGraphExecutor::CompileProgram() {
 void SpineTileCompilerGraphExecutor::Compile() {
     SPINE_EXPECT(!failed_, "TileCompiler executor cannot reuse a failed compilation");
     try {
-        if (compile_options_.epc_compile_only) {
+        if (compile_options_.epc_sink) {
             for (const auto & binding : GetRuntimeInputs()) {
                 const auto & name   = ordered_inputs_[binding.index];
                 auto *       tensor = subgraph_->GetSpineTensor(name);
@@ -94,12 +77,17 @@ void SpineTileCompilerGraphExecutor::Compile() {
         InferShape();
         auto runtime = std::make_unique<SpineTileCompilerRuntime>(*this, *session_);
         runtime->Initialize();
-        if (!compile_options_.epc_compile_only) {
+        if (!compile_options_.epc_sink) {
             runtime->Prepare();
         }
         runtime_         = std::move(runtime);
         input_signature_ = key;
         MaybeDumpSubgraph();
+        // Host Init has finished reading the source weights. Forward binds
+        // only prepared arena slots. Other, not-yet-compiled replicas still
+        // retain their own references to the same immutable graph payloads.
+        session_->imported.tensor_data.ReleasePayloads();
+        subgraph_->ReleaseCompileTimeInitializerData();
     } catch (const std::exception & error) {
         failed_ = true;
         SPINE_THROW_EX("TileCompiler compilation failed for graph {}: {}", GetGraphName(), error.what());
@@ -110,7 +98,7 @@ void SpineTileCompilerGraphExecutor::Compile() {
 }
 
 absl::Status SpineTileCompilerGraphExecutor::Predict() {
-    SPINE_EXPECT(runtime_ && !failed_ && !compile_options_.epc_compile_only, "TileCompiler forward is not ready");
+    SPINE_EXPECT(runtime_ && !failed_ && !compile_options_.epc_sink, "TileCompiler forward is not ready");
     spert::Stream stream(GetBackendHandle(), static_cast<uint32_t>(GetThreadNum()));
     const auto    start =
         options_.profile ? options_.profile->StartPoint(options_.profile_thread_offset) : core::GetTimeNow();

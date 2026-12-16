@@ -84,7 +84,8 @@ bool IsGlobalAvgPool(::pir::Operation * op) {
     const auto input = ValueDims(op->operand_source(0));
     const auto output = ValueDims(op->result(0));
     if (input.size() != 4 || output.size() != 4 ||
-        std::any_of(input.begin(), input.end(), [](int64_t d) { return d <= 0; }) ||
+        (input[0] != -1 && input[0] <= 0) ||
+        std::any_of(input.begin() + 1, input.end(), [](int64_t d) { return d <= 0; }) ||
         output != std::vector<int64_t>{ input[0], 1, 1, input[3] } ||
         ValueDtype(op->operand_source(0)) != ValueDtype(op->result(0))) return false;
     if (IsNamed(op, "pd_op.poolnd_global_avg")) {
@@ -146,7 +147,7 @@ bool ConstantRealParameter(::pir::Value value, const TensorDataContext * constan
         // The binder evaluates these parameters with their own encoding. Only
         // activation QDQ is bypassed by the half-interior precision policy.
         for (auto operand : producer->operands_source()) {
-            if (!constants->IsInitializer(operand) || constants->Read(operand).empty()) return false;
+            if (!constants->IsInitializer(operand) || !constants->HasNonemptyPayload(operand)) return false;
         }
         return true;
     }
@@ -254,6 +255,9 @@ bool TryFuseSEModule(::pir::Operation *          mul,
             std::any_of(to_erase.begin(), to_erase.end(), [](::pir::Operation * op) {
                 return IsNamed(op, "pd_op.quantize_linear") || IsNamed(op, "pd_op.dequantize_linear");
             });
+        // Floating SE preserves a symbolic batch and binds it in Forward.
+        // Encoded SE requires static specialization for its FP16 parameters.
+        if (encoded && ValueDims(gap->operand_source(0)).front() < 0) continue;
         if (encoded && (!has_gate_encoding || !is_dq(input_side) || !is_dq(conv1->operand_source(1)) ||
                         !is_dq(conv2->operand_source(1)))) {
             continue;

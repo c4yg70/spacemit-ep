@@ -4,15 +4,7 @@
 #include "utils/utils.h"
 
 #include "frontend/spacemit_node_capability.h"
-#include "paddle/frontend/bitwise.h"
-#include "paddle/frontend/compare.h"
-#include "paddle/frontend/constant_of_shape.h"
-#include "paddle/frontend/grid_sample.h"
-#include "paddle/frontend/logical.h"
-#include "paddle/frontend/lstm.h"
-#include "paddle/frontend/tensor_movement.h"
-#include "paddle/frontend/utils.h"
-#include "paddle/frontend/where.h"
+#include "paddle/frontend/op_utils.h"
 #include "utils/node_helper.h"
 
 namespace onnxruntime {

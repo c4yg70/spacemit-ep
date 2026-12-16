@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/core.h"
 #include "core/sha256.h"
 #include "epc_runtime/spine_epc_format.h"
 #include "epc_runtime/spine_epc_json.h"
@@ -41,7 +42,7 @@ inline void ValidateSpineSafetensorsHeader(const std::string & text, uint64_t fi
     Require(!text.empty() && text.front() == '{' && text.size() <= kSafetensorsMaxHeaderBytes, "weights.safetensors",
             "invalid header length or start");
     const uint64_t start = 8 + text.size();
-    Require(start % core::kSpineMemoryAlignment == 0, "weights.safetensors", "data start must be 64-byte aligned");
+    Require(start % SPINE_CACHE_LINE == 0, "weights.safetensors", "data start must be 64-byte aligned");
     Require(start <= file_bytes && file_bytes - start == arena_bytes, "weights.safetensors",
             "file length does not match arena bytes");
     const auto root = Parse(text, "weights.safetensors header");

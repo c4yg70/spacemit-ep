@@ -3,6 +3,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 
@@ -83,9 +84,8 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
             SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "Softmax shared-memory capacity overflow");
             const auto column_bytes =
                 detail::Multiply(ext::SoftmaxWorkspaceElements(true, 1, reduction_), sizeof(float));
-            const int64_t budget =
-                (int64_t(options.shared_mem_bytes) / core::kSpineMemoryAlignment) * core::kSpineMemoryAlignment;
-            columns_ = std::min(
+            const int64_t budget = (int64_t(options.shared_mem_bytes) / SPINE_CACHE_LINE) * SPINE_CACHE_LINE;
+            columns_             = std::min(
                 { inner_, detail::CeilDivide(distributions_, workers_), std::max<int64_t>(1, budget / column_bytes) });
         }
         worker_bytes_ = detail::Align(

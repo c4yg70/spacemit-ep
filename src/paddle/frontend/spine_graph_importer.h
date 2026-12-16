@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
@@ -30,13 +31,24 @@ namespace tile_compiler {
 ::pir::Type DTypeToPirType(DLDataType dtype, ::pir::IrContext * ctx);
 DLDataType  PirTypeToDType(::pir::Type dtype);
 
+// Frozen after target specialization, before grouping changes the program.
+// These are SSA bindings, never data pointers or generated constant slots.
+struct ConstantBindings {
+    std::vector<::pir::Value> sources;
+    std::vector<::pir::Value> direct;
+    ::pir::Operation * init{nullptr};
+    // Pairs of module_init result and corresponding yielded value.
+    std::vector<std::pair<::pir::Value, ::pir::Value>> exports;
+};
+
 // Binding names stay aligned with their Value vectors. Synthesized constants
 // have an empty source name and are bound through their owned context bytes.
 struct SpineGraphImportResult {
     std::unique_ptr<::pir::Program> program;
     std::vector<::pir::Value>       inputs;
     std::vector<::pir::Value>       outputs;
-    ::pir::TensorDataContext      tensor_data;
+    ::pir::TensorDataContext         tensor_data;
+    ConstantBindings                 constant_bindings;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
     // Maps canonical PIR symbol names (e.g. "S0") allocated for ONNX input
@@ -51,7 +63,7 @@ struct SpineGraphImportResult {
 /// topological order.
 class SpineGraphImporter {
   public:
-    // Production imports always own the complete, immutable graph payloads.
+    // Imports share graph storage. A compile-scoped borrow must be consumed before the callback returns.
     static SpineGraphImportResult Import(const ::spacemit::framework::SpineGraph & graph);
 
     // Analysis fixtures may supply partial sidecars and metadata-only weights.

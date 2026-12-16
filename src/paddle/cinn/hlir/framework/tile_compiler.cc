@@ -108,7 +108,7 @@ TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphI
         program->Print(dump);
     }
 
-    auto bufferized = RunSpineBufferization(*program, imported.inputs, imported.tensor_data.Initializers(), outputs, axis_role_map,
+    auto bufferized = RunSpineBufferization(*program, imported.inputs, imported.constant_bindings.sources, outputs, axis_role_map,
                                             option.enable_group_dump);
     if (!option.dump_ir_prefix.empty()) {
         std::ofstream dump(option.dump_ir_prefix + "_3_bufferization.txt");

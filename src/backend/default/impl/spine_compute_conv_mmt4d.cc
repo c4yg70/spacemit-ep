@@ -6,7 +6,7 @@
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/impl/spine_strided_im2col.h"
-#include "spert.hpp"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
@@ -155,7 +155,7 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
         }
         auto *     shared      = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
         const bool shared_fits = shared && context->shared_buffer().size >= size_t(worker_bytes_) &&
-                                 reinterpret_cast<uintptr_t>(shared) % core::kSpineMemoryAlignment == 0;
+                                 reinterpret_cast<uintptr_t>(shared) % SPINE_CACHE_LINE == 0;
         SPINE_EXPECT(detail::BufferData(inputs[0]) && detail::BufferData(inputs[1]) && detail::BufferData(inputs[2]) &&
                          detail::BufferData(outputs[0]) && (shared_fits || workspace),
                      "missing native Conv reduction buffers");

@@ -3,7 +3,9 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <optional>
+#include <string_view>
 #include <string>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "framework/constant_buffer.h"
 #include "paddle/common/ddim.h"
 #include "paddle/phi_meta/common/float16.h"
 #include "paddle/pir/include/core/block.h"
@@ -28,37 +31,132 @@ namespace pir {
 // payload (metadata-only analysis) differs from a present zero-byte tensor.
 struct TensorDataContext {
     using Bytes = std::vector<uint8_t>;
+    using ByteView = ::spacemit::framework::ByteView;
+    using ConstantBuffer = ::spacemit::framework::ConstantBuffer;
+    using ConstantWriter = ::spacemit::framework::ConstantWriter;
+    using OwnedSlice = ::spacemit::framework::OwnedSlice;
     using Payloads = std::unordered_map<Value, Bytes>;
 
     const std::vector<Value> & Initializers() const { return order_; }
-    const std::string & SourceName(Value value) const { return sources_.at(value); }
-    bool IsInitializer(Value value) const { return sources_.count(value) != 0; }
+    const std::string & SourceName(Value value) const { return entries_.at(value).name; }
+    bool IsInitializer(Value value) const { return entries_.count(value) != 0; }
 
     void RemoveInitializer(Value value) {
-        sources_.erase(value);
-        data.erase(value);
+        entries_.erase(value);
         order_.erase(std::remove(order_.begin(), order_.end(), value), order_.end());
     }
 
     void DeclareInitializer(Value value, std::string name = {}) {
-        if (!value || !sources_.emplace(value, std::move(name)).second)
+        if (!value || !entries_.try_emplace(value, Entry{std::move(name), {}, {}}).second)
             throw std::invalid_argument("Duplicate or missing initializer argument");
         order_.push_back(value);
     }
 
-    Value RegisterConstant(Block & block, DenseTensorType type, Bytes bytes, std::string name = {}) {
-        if (!ValidSize(type, bytes.size())) {
+    Value RegisterBuffer(Block & block, DenseTensorType type, ConstantBuffer buffer, std::string name = {}) {
+        if (!ValidSize(type, ::spacemit::framework::ConstantBytes(buffer).size()))
             throw std::invalid_argument("Invalid initializer shape, dtype or byte count: " + name);
-        }
         auto value = block.AddArg(type);
         DeclareInitializer(value, std::move(name));
-        data.emplace(value, std::move(bytes));
+        entries_.at(value).buffer = std::move(buffer);
         return value;
     }
 
-    const Bytes * Find(Value value) const {
-        auto it = data.find(value);
-        return it == data.end() ? nullptr : &it->second;
+    Value RegisterConstant(Block & block, DenseTensorType type, Bytes bytes, std::string name = {}) {
+        return RegisterBuffer(block, type, OwnBytes(std::move(bytes)), std::move(name));
+    }
+
+    // Replace as a unit: readers cannot mutate bytes behind a cached proof.
+    void ReplaceConstant(Value value, Bytes bytes) {
+        if (!value || !ValidSize(value.type().dyn_cast<DenseTensorType>(), bytes.size()))
+            throw std::invalid_argument("Invalid replacement constant");
+        auto & entry = entries_.at(value);
+        entry.buffer = OwnBytes(std::move(bytes));
+        entry.statistics.clear();
+    }
+
+    void ReleasePayload(Value value) {
+        auto & entry = entries_.at(value);
+        entry.buffer.reset();
+        entry.statistics.clear();
+    }
+
+    void ReleasePayloads() {
+        for (auto value : order_) ReleasePayload(value);
+    }
+
+    const ConstantBuffer * LookupBuffer(Value value) const {
+        const auto it = entries_.find(value);
+        return it == entries_.end() || !it->second.buffer ? nullptr : &*it->second.buffer;
+    }
+
+    std::optional<ByteView> Find(Value value) const {
+        if (const auto * buffer = LookupBuffer(value)) return ::spacemit::framework::ConstantBytes(*buffer);
+        return std::nullopt;
+    }
+
+    // Test for a readable tensor without materializing a numerical conversion.
+    bool HasNonemptyPayload(Value value) const {
+        const auto bytes = Find(value);
+        return value && bytes && !bytes->empty() &&
+               ValidSize(value.type().dyn_cast<DenseTensorType>(), bytes->size());
+    }
+
+    std::basic_string_view<int8_t> Int8Data(Value value) const {
+        if (!value || !IsInitializer(value)) return {};
+        const auto type = value.type().dyn_cast<DenseTensorType>();
+        const auto bytes = Find(value);
+        if (!type || !type.dtype().isa<Int8Type>() || !bytes || bytes->empty() || !ValidSize(type, bytes->size()))
+            return {};
+        return {reinterpret_cast<const int8_t *>(bytes->data()), bytes->size()};
+    }
+
+    struct ChannelStatistics {
+        int64_t sum = 0;
+        int64_t l1 = 0;
+    };
+    using Int8Statistics = std::shared_ptr<const std::vector<ChannelStatistics>>;
+
+    // Replacement and release invalidate all reductions of this SSA value.
+    Int8Statistics FindInt8Statistics(Value value, size_t axis) const {
+        const auto it = entries_.find(value);
+        if (it == entries_.end()) return {};
+        for (const auto & entry : it->second.statistics) {
+            if (entry.axis == axis && entry.type == value.type()) return entry.stats;
+        }
+        return {};
+    }
+
+    Int8Statistics ReduceInt8(Value value, size_t axis) const {
+        if (auto saved = FindInt8Statistics(value, axis)) return saved;
+        const auto codes = Int8Data(value);
+        if (codes.empty()) throw std::invalid_argument("Expected nonempty signed INT8 weights");
+        const auto type = value.type().cast<DenseTensorType>();
+        const auto rank = static_cast<size_t>(type.dims().size());
+        if (axis >= rank) throw std::invalid_argument("Invalid INT8 channel axis");
+        const size_t channels = type.dims()[axis];
+        if (codes.size() / channels > std::numeric_limits<int64_t>::max() / 128)
+            throw std::overflow_error("INT8 weight reduction exceeds int64");
+        // ValidSize has already checked the product and every extent is positive.
+        size_t inner = 1;
+        for (size_t i = axis + 1; i < rank; ++i) inner *= type.dims()[i];
+        auto stats = std::make_shared<std::vector<ChannelStatistics>>(channels);
+        const auto * p = codes.data();
+        for (size_t outer = 0; outer < codes.size(); outer += channels * inner) {
+            for (auto & channel : *stats) {
+                for (size_t i = 0; i < inner; ++i) {
+                    const int code = *p++;
+                    channel.sum += code;
+                    channel.l1 += code < 0 ? -code : code;
+                }
+            }
+        }
+        if (auto it = entries_.find(value); it != entries_.end())
+            it->second.statistics.push_back({axis, type, stats});
+        return stats;
+    }
+
+    void ClearInt8Statistics() {
+        for (auto & entry : entries_) entry.second.statistics.clear();
     }
 
     bool HasRuntimeData(Value value) const { return runtime_data.count(value) != 0; }
@@ -149,12 +247,12 @@ struct TensorDataContext {
         if (!value || !out) return false;
         const auto type = value.type().dyn_cast<DenseTensorType>();
         if (!type || (!type.dtype().isa<Int64Type>() && !type.dtype().isa<Int32Type>())) return false;
-        const Bytes * bytes = nullptr;
+        std::optional<ByteView> bytes;
         if (include_runtime) {
             const auto it = runtime_data.find(value);
-            if (it != runtime_data.end()) bytes = &it->second;
+            if (it != runtime_data.end()) bytes = ViewOf(it->second);
         }
-        const bool bound = bytes != nullptr;
+        const bool bound = bytes.has_value();
         if (!bytes && IsInitializer(value)) bytes = Find(value);
         if (!bytes || !ValidSize(type, bytes->size(), bound)) return false;
         const bool wide = type.dtype().isa<Int64Type>();
@@ -173,7 +271,7 @@ struct TensorDataContext {
     // For numerical conversions only. Exact integer consumers must use
     // ReadInt64 or Find. An empty tensor is a successful read.
     std::optional<std::vector<double>> ReadAsDouble(Value value) const {
-        const auto * bytes = Find(value);
+        const auto bytes = Find(value);
         if (!value || !bytes) return std::nullopt;
         const auto type = value.type().dyn_cast<DenseTensorType>();
         if (!ValidSize(type, bytes->size())) return std::nullopt;
@@ -212,12 +310,27 @@ struct TensorDataContext {
         return RegisterFloats<Float16Type>(block, dims, values);
     }
 
-    Payloads data;
-
   private:
+    struct WeightReduction {
+        size_t axis;
+        Type type;
+        Int8Statistics stats;
+    };
+    struct Entry {
+        std::string name;
+        std::optional<ConstantBuffer> buffer;
+        mutable std::vector<WeightReduction> statistics;
+    };
+    static OwnedSlice OwnBytes(Bytes bytes) {
+        const auto storage = std::make_shared<const Bytes>(std::move(bytes));
+        return OwnedSlice(std::shared_ptr<const uint8_t>(storage, storage->data()), storage->size(), 0, storage->size());
+    }
+    static ByteView ViewOf(const Bytes & bytes) {
+        return bytes.empty() ? ByteView{} : ByteView(bytes.data(), bytes.size());
+    }
+    std::unordered_map<Value, Entry> entries_;
     Payloads runtime_data;
     std::vector<Value> order_;
-    std::unordered_map<Value, std::string> sources_;
 
     template <typename T> static T Load(const uint8_t * ptr) {
         T value;
@@ -258,12 +371,12 @@ struct TensorDataContext {
     Value RegisterFloats(Block * block, const std::vector<int64_t> & dims,
                          const std::vector<T> & values) {
         if (!block) throw std::invalid_argument("Missing initializer bindings");
-        Bytes bytes(values.size() * sizeof(T));
-        if (!bytes.empty()) std::memcpy(bytes.data(), values.data(), bytes.size());
+        const size_t size = values.size() * sizeof(T);
+        ConstantWriter bytes(size);
+        if (size) std::memcpy(bytes.data(), values.data(), size);
         auto * ctx = IrContext::Instance();
         const auto type = DenseTensorType::get(ctx, FloatType::get(ctx), ::common::make_ddim(dims));
-        auto value = RegisterConstant(*block, type, std::move(bytes));
-        return value;
+        return RegisterBuffer(*block, type, std::move(bytes).Finish());
     }
 };
 }  // namespace pir

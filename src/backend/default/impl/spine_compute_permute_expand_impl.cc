@@ -4,7 +4,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
 #include "contrib_ops/permute_expand_single_axis.h"
-#include "spert.hpp"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 namespace {

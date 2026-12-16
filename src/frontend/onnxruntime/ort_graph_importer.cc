@@ -16,7 +16,10 @@ void Check(const OrtApi & api, OrtStatus * status) {
     }
 }
 
-void ReadTensorValue(const OrtApi & api, const OrtValue & value, ONNX_NAMESPACE::TensorProto & result) {
+void ReadTensorValue(const OrtApi &                    api,
+                     const OrtValue &                  value,
+                     ONNX_NAMESPACE::TensorProto &     result,
+                     std::optional<std::string_view> * borrow = nullptr) {
     OrtTensorTypeAndShapeInfo * info = nullptr;
     Check(api, api.GetTensorTypeAndShape(&value, &info));
     auto release = [&api](OrtTensorTypeAndShapeInfo * ptr) {
@@ -64,6 +67,16 @@ void ReadTensorValue(const OrtApi & api, const OrtValue & value, ONNX_NAMESPACE:
     Check(api, api.GetTensorData(&value, &data));
     if (!data) {
         SPINE_THROW_EX("Nonempty initializer has no tensor data");
+    }
+    if (borrow) {
+        // External initializers can start at an arbitrary file offset.
+        // Typed native kernels require at least natural element alignment.
+        size_t count = 0;
+        Check(api, api.GetTensorShapeElementCount(info, &count));
+        if (count && bytes % count == 0 && reinterpret_cast<uintptr_t>(data) % (bytes / count) == 0) {
+            *borrow = std::string_view(static_cast<const char *>(data), bytes);
+            return;
+        }
     }
     result.set_raw_data(data, bytes);
 }
@@ -178,6 +191,32 @@ ONNX_NAMESPACE::TypeProto MergeType(const ONNX_NAMESPACE::TypeProto & old_type,
         }
     }
     return incoming;
+}
+
+::spacemit::framework::SpineGraph::InitializerReader DeferredReader(const OrtApi &                    api,
+                                                                    const OrtValueInfo *              value,
+                                                                    const std::string &               name,
+                                                                    const ONNX_NAMESPACE::TypeProto & declared) {
+    auto cache = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+    return [&api, value, name, declared, cache]() {
+        if (!cache->has_data_type()) {
+            const OrtValue * source = nullptr;
+            Check(api, api.ValueInfo_GetInitializerValue(value, &source));
+            SPINE_EXPECT(source, "Missing initializer {}", name);
+            ONNX_NAMESPACE::TensorProto data;
+            data.set_name(name);
+            ReadTensorValue(api, *source, data);
+            const auto & type = declared.tensor_type();
+            SPINE_EXPECT(data.data_type() == type.elem_type() && data.dims_size() == type.shape().dim_size(),
+                         "Conflicting initializer declaration for {}", name);
+            for (int i = 0; i < data.dims_size(); ++i) {
+                SPINE_EXPECT(data.dims(i) == type.shape().dim(i).dim_value(),
+                             "Conflicting initializer dimension for {}", name);
+            }
+            cache->Swap(&data);
+        }
+        return cache.get();
+    };
 }
 
 std::string TakeErrorMessage(const OrtApi & api, OrtStatus * status) {
@@ -405,7 +444,10 @@ class AttrReader {
 
 class ImportBuilder {
   public:
-    ImportBuilder(const OrtApi & api, const OrtGraph & source) : api_(api), source_(source) {
+    ImportBuilder(const OrtApi & api, const OrtGraph & source, OrtImportMode mode) :
+        api_(api),
+        source_(source),
+        mode_(mode) {
         result_.graph = std::make_unique<::spacemit::framework::SpineGraph>();
     }
 
@@ -514,14 +556,30 @@ class ImportBuilder {
         }
         tensor->SetDeclaredType(std::move(type));
         if (examined_values_.insert(name).second) {
+            bool is_constant = false;
+            Check(api_, api_.ValueInfo_IsConstantInitializer(value, &is_constant));
+            if (mode_ == OrtImportMode::Capability) {
+                if (!is_constant) {
+                    return tensor;
+                }
+                // Querying the initializer maps external data. Most admission checks
+                // need only the declaration, even when repeated on an induced graph.
+                const auto * declared = tensor->GetDeclaredType();
+                if (declared && declared->has_tensor_type() && declared->tensor_type().elem_type() &&
+                    !tensor->IsDynamic()) {
+                    graph.AddDeferredInitializer(*tensor, DeferredReader(api_, value, name, *declared));
+                    return tensor;
+                }
+            }
             const OrtValue * initializer = nullptr;
             Check(api_, api_.ValueInfo_GetInitializerValue(value, &initializer));
+            SPINE_EXPECT(initializer || !is_constant, "Missing initializer {}", name);
             if (initializer) {
-                bool is_constant = false;
-                Check(api_, api_.ValueInfo_IsConstantInitializer(value, &is_constant));
                 auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
                 data->set_name(name);
-                ReadTensorValue(api_, *initializer, *data);
+                std::optional<std::string_view> borrowed;
+                ReadTensorValue(api_, *initializer, *data,
+                                mode_ == OrtImportMode::BorrowForCompile && is_constant ? &borrowed : nullptr);
                 ONNX_NAMESPACE::TypeProto initializer_type;
                 initializer_type.mutable_tensor_type()->set_elem_type(data->data_type());
                 auto * shape = initializer_type.mutable_tensor_type()->mutable_shape();
@@ -532,7 +590,11 @@ class ImportBuilder {
                 if (is_constant) {
                     tensor->SetDeclaredType(std::move(merged_type));
                 }
-                graph.AddInitializerData(std::move(data), is_constant);
+                if (borrowed) {
+                    graph.AddBorrowedInitializer(std::move(data), *borrowed);
+                } else {
+                    graph.AddInitializerData(std::move(data), is_constant);
+                }
             }
         }
         return tensor;
@@ -617,6 +679,7 @@ class ImportBuilder {
 
     const OrtApi &                  api_;
     const OrtGraph &                source_;
+    OrtImportMode                   mode_;
     OrtGraphImportResult            result_;
     std::unordered_set<std::string> examined_values_;
     bool                            has_implicit_inputs_{ false };
@@ -624,9 +687,12 @@ class ImportBuilder {
 
 }  // namespace
 
-OrtStatus * OrtGraphImporter::Import(const OrtApi & api, const OrtGraph & source, OrtGraphImportResult & result) {
+OrtStatus * OrtGraphImporter::Import(const OrtApi &         api,
+                                     const OrtGraph &       source,
+                                     OrtGraphImportResult & result,
+                                     OrtImportMode          mode) {
     try {
-        auto imported = ImportBuilder(api, source).Build();
+        auto imported = ImportBuilder(api, source, mode).Build();
         result        = std::move(imported);
         return nullptr;
     } catch (const std::exception & error) {

@@ -20,8 +20,8 @@ target_compile_features(epc_tool_utils PUBLIC cxx_std_17)
 target_include_directories(epc_tool_utils
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/utils)
 target_link_libraries(
-  epc_tool_utils PUBLIC model_test_tensors spine_epc_runtime onnxruntime
-                        Threads::Threads)
+  epc_tool_utils PUBLIC model_test_tensors spine_epc_runtime
+                        ${SPINE_RUNTIME_TARGET} onnxruntime Threads::Threads)
 target_link_libraries(epc_tool_utils PUBLIC onnxruntime_ep_spacemit)
 foreach(_tool IN ITEMS epc_test_runner epc_imagenet_test)
   add_executable(${_tool} ${_tool}/main.cc)

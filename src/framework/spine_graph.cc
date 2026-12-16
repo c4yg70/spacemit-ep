@@ -807,11 +807,21 @@ SpineTensorInfo SpineGraph::Initializer::GetTensorInfo() const {
                            SpineDims(data->dims().begin(), data->dims().end()));
 }
 
-const std::string & SpineGraph::Initializer::RawData() const {
-    SPINE_EXPECT(data && data->has_raw_data(), "initializer has no raw payload");
-    SPINE_EXPECT(static_cast<size_t>(GetTensorInfo().GetMemSize()) == data->raw_data().size(),
-                 "initializer {} raw size mismatch", data->name());
-    return data->raw_data();
+std::string_view SpineGraph::Initializer::RawData() const {
+    SPINE_EXPECT(data && (borrowed || data->has_raw_data()), "initializer has no raw payload");
+    const auto bytes = borrowed.value_or(data->raw_data());
+    SPINE_EXPECT(static_cast<size_t>(GetTensorInfo().GetMemSize()) == bytes.size(), "initializer {} raw size mismatch",
+                 data->name());
+    return bytes;
+}
+
+ConstantBuffer SpineGraph::Initializer::Buffer() const {
+    const auto   raw = RawData();
+    const auto * ptr = reinterpret_cast<const uint8_t *>(raw.data());
+    if (borrowed) {
+        return ByteView(ptr, raw.size());
+    }
+    return OwnedSlice(std::shared_ptr<const uint8_t>(data, ptr), raw.size(), 0, raw.size());
 }
 
 const SpineGraph::Initializer * SpineGraph::GetInitializer(const std::string & name) const {
@@ -831,14 +841,41 @@ void SpineGraph::AddInitializerData(std::shared_ptr<const ONNX_NAMESPACE::Tensor
     }
 }
 
+void SpineGraph::AddBorrowedInitializer(std::shared_ptr<ONNX_NAMESPACE::TensorProto> metadata, std::string_view bytes) {
+    const auto & name   = metadata->name();
+    auto *       tensor = GetSpineTensor(name);
+    SPINE_EXPECT(tensor && !metadata->has_raw_data(), "Invalid initializer view: {}", name);
+    // Some shape and encoding readers still require a TensorProto. Materialize
+    // only a requested parameter, never the matrix just to register it in PIR.
+    Initializer entry{ metadata, true,
+                       [metadata, bytes]() {
+                           if (!metadata->has_raw_data()) {
+                               metadata->set_raw_data(bytes.data(), bytes.size());
+                           }
+                           return metadata.get();
+                       },
+                       bytes };
+    SPINE_EXPECT(initializer_data_.emplace(name, std::move(entry)).second, "Duplicate initializer: {}", name);
+    AddGraphInitializers(tensor);
+}
+
+void SpineGraph::AddDeferredInitializer(SpineTensor & tensor, InitializerReader read) {
+    SPINE_EXPECT(read && initializer_data_.emplace(tensor.Name(), Initializer{ nullptr, true, std::move(read) }).second,
+                 "Invalid initializer declaration: {}", tensor.Name());
+    AddGraphInitializers(&tensor);
+}
+
 const ONNX_NAMESPACE::TensorProto * SpineGraph::GetConstantInitializer(const std::string & name) const {
-    const auto it = initializer_data_.find(name);
-    return it != initializer_data_.end() && it->second.is_constant ? it->second.data.get() : nullptr;
+    const auto * init = GetInitializer(name);
+    if (!init || !init->is_constant) {
+        return nullptr;
+    }
+    return init->read ? init->read() : init->data.get();
 }
 
 bool SpineGraph::GetInitializedTensor(const std::string & name, const ONNX_NAMESPACE::TensorProto *& value) const {
-    const auto it = initializer_data_.find(name);
-    value         = it == initializer_data_.end() ? nullptr : it->second.data.get();
+    const auto * init = GetInitializer(name);
+    value             = init && !init->is_constant ? init->data.get() : GetConstantInitializer(name);
     return value != nullptr;
 }
 
@@ -855,7 +892,12 @@ void SpineGraph::CopyInitializerFrom(const SpineGraph & source, const std::strin
 
 void SpineGraph::ReleaseCompileTimeInitializerData() {
     for (auto & [name, initializer] : initializer_data_) {
-        initializer.data.reset();
+        // An overridable input still needs its default on later calls.
+        if (initializer.is_constant) {
+            initializer.data.reset();
+            initializer.read = {};
+            initializer.borrowed.reset();
+        }
     }
 }
 

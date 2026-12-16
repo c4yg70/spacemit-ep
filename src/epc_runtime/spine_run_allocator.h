@@ -47,9 +47,9 @@ class SpineRunAllocator {
     void   ReleaseAllManaged();
 
     // Plain family. AllocatePlain returns nullptr on failure; ReleasePlain is a
-    // no-op for a null pointer and for a pointer this allocator does not own.
+    // no-op for null and rejects a pointer this allocator does not own.
     void * AllocatePlain(int64_t size, int64_t type);
-    void   ReleasePlain(void * buffer, int64_t type);
+    void   ReleasePlain(void * buffer);
     void   ReleaseAllPlain();
 
     size_t ManagedBytes() const;
@@ -65,8 +65,8 @@ class SpineRunAllocator {
     };
 
     struct PlainBlock {
-        void *  data{ nullptr };
-        int64_t type{ 0 };
+        void * data{ nullptr };
+        size_t size{ 0 };
     };
 
     // All four hooks and the teardown path run on the host thread today, but the

@@ -6,6 +6,7 @@ set(_spine_ccpkg_headers
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
     ${SPERT_INCLUDE_DIR}/spert.hpp
     ${SPERT_INCLUDE_DIR}/spert_engine.hpp
+    ${SPERT_INCLUDE_DIR}/spert_abi.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")
@@ -92,7 +93,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     list(APPEND _spine_device_args "-D${_option}:BOOL=${${_option}}")
   endforeach()
   # Source overrides may share read-only downloads, never a dependency's build.
-  foreach(_dep DLPACK FMT MIMALLOC)
+  foreach(_dep DLPACK FMT)
     if(FETCHCONTENT_SOURCE_DIR_${_dep})
       list(
         APPEND
@@ -166,7 +167,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
       SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
       list(APPEND _spine_ohos_args "-D${_option}:BOOL=${${_option}}")
     endforeach()
-    foreach(_dep DLPACK FMT MIMALLOC)
+    foreach(_dep DLPACK FMT)
       if(FETCHCONTENT_SOURCE_DIR_${_dep})
         list(
           APPEND
