@@ -12,12 +12,12 @@
 namespace cinn::tile_compiler {
 namespace {
 void Infer(::pir::Program * program, const ::pir::TensorDataContext * data, ShapePhase phase,
-           const ::pir::TensorDataContext::RuntimeDataScope * runtime) {
+           const ::pir::TensorDataContext::RuntimeDataScope * runtime, ::pir::ShapeInputData * inputs = nullptr) {
     if (!program || (phase == ShapePhase::kPrepare && runtime))
         SPINE_THROW_INVALID_ARGUMENT("Shape inference requires a program and accepts runtime data only while bound");
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
-    pm.AddPass(::pir::CreateShapeInferencePass(data, phase == ShapePhase::kBound, runtime));
+    pm.AddPass(::pir::CreateShapeInferencePass(data, phase == ShapePhase::kBound, runtime, inputs));
     SPINE_EXPECT(pm.Run(program), "PIR shape inference failed");
 }
 }  // namespace
@@ -25,6 +25,10 @@ void Infer(::pir::Program * program, const ::pir::TensorDataContext * data, Shap
 void RunPassesInferShape(SpineGraphImportResult & graph, ShapePhase phase,
                          const ::pir::TensorDataContext::RuntimeDataScope * runtime) {
     Infer(graph.program.get(), &graph.tensor_data, phase, runtime);
+}
+
+void RunPassesInferShape(SpineGraphImportResult & graph, ::pir::ShapeInputData & inputs) {
+    Infer(graph.program.get(), &graph.tensor_data, ShapePhase::kPrepare, nullptr, &inputs);
 }
 
 void RunPassesInferShape(::pir::Program * program, const ::pir::TensorDataContext * tensor_data) {

@@ -627,6 +627,30 @@ TEST_F(OrtGraphImportTest, UnknownRankIsNotScalarAndMetadataIsOwned) {
     EXPECT_EQ(dims.dim(1).dim_param(), "batch");
 }
 
+TEST_F(OrtGraphImportTest, AxisQueriesFollowShapeOverridesWithoutKeepingStaleMetadata) {
+    graph.inputs    = { Value("x", { 0, -1, 7 }, { "", "batch", "" }) };
+    auto   imported = Import();
+    auto * x        = imported.graph->GetSpineTensor("x");
+    ASSERT_NE(x, nullptr);
+    const auto check = [&](const SpineDims & dims) {
+        EXPECT_EQ(x->Dim(), dims);
+        ASSERT_EQ(x->Rank(), dims.size());
+        for (size_t axis = 0; axis < dims.size(); ++axis) {
+            EXPECT_EQ(x->DimAt(axis), dims[axis]);
+        }
+        EXPECT_THROW(x->DimAt(dims.size()), std::runtime_error);
+    };
+    check({ 0, ::spacemit::core::kSpineDynamicDim, 7 });
+    x->SetDim({ 2, 5 });
+    check({ 2, 5 });
+    x->SetRuntimeMeta({ 3 }, ::spacemit::core::dtype::kFloat32);
+    check({ 3 });
+    x->ClearRuntimeMeta();
+    check({ 2, 5 });
+    x->SetDim({});
+    check({});
+}
+
 TEST_F(OrtGraphImportTest, KeepsLogicalBoolScalarAndByteVectorDistinct) {
     namespace dtype = ::spacemit::core::dtype;
     using ::spacemit::framework::SpineTensorInfo;
@@ -895,6 +919,8 @@ TEST_F(OrtGraphImportTest, OuterWeightsAreOwnedButDefaultsStayMutable) {
     values.clear();
     EXPECT_TRUE(imported.graph->HasInitializer("input"));
     EXPECT_FALSE(imported.graph->IsConstantInitializer("input"));
+    EXPECT_EQ(imported.graph->GetGraphInitializers(),
+              (std::vector<::spacemit::framework::SpineTensor *>{ imported.graph->GetSpineTensor("outer_weight") }));
     // The default's stored shape must not specialize the overridable input.
     EXPECT_FALSE(imported.graph->GetSpineTensor("input")->GetShape()->dim(0).has_dim_value());
     ASSERT_TRUE(imported.graph->IsConstantInitializer("outer_weight"));
@@ -907,6 +933,9 @@ TEST_F(OrtGraphImportTest, OuterWeightsAreOwnedButDefaultsStayMutable) {
     EXPECT_TRUE(imported.graph->IsConstantInitializer("outer_weight"));
     clone.ReleaseCompileTimeInitializerData();
     EXPECT_TRUE(lifetime.expired());
+    EXPECT_TRUE(clone.HasInitializer("input"));
+    EXPECT_FALSE(clone.IsInitializer("input"));
+    EXPECT_TRUE(clone.IsInitializer("outer_weight"));
 }
 
 TEST_F(OrtGraphImportTest, MissingPayloadFailsWithoutPublishingPartialGraph) {

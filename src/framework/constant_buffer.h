@@ -4,17 +4,18 @@
 
 #include "core/core.h"
 
+#include <gsl/span>
+
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 #include <variant>
 
 namespace spacemit::framework {
-using ByteView = std::basic_string_view<uint8_t>;
+using ByteView = gsl::span<const uint8_t>;
 
 // The aliasing pointer owns the actual allocation, not its graph or SSA
 // descriptor. Keep its full extent for overlap checks even for a subview.

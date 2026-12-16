@@ -28,6 +28,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
+#include "paddle/frontend/passes_frontend_common.h"
 #include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
@@ -800,6 +801,16 @@ struct ShapeProgram {
         return x;
     }
 
+    ::pir::Value ShapeInitializer(const Dims & values) {
+        const auto type =
+            ::pir::MakeTensorType(ctx, ::pir::Int64Type::get(ctx), { static_cast<int64_t>(values.size()) });
+        std::vector<uint8_t> bytes(values.size() * sizeof(int64_t));
+        if (!bytes.empty()) {
+            std::memcpy(bytes.data(), values.data(), bytes.size());
+        }
+        return graph.tensor_data.RegisterConstant(*graph.program->block(), type, std::move(bytes));
+    }
+
     ::pir::Value Literal(int64_t value, int64_t length = 1) {
         return ::paddle::dialect::BuildAssignValue(builder, phi::Scalar(value), { length }, ::pir::Int64Type::get(ctx));
     }
@@ -825,6 +836,13 @@ struct ShapeProgram {
             ->result(0);
     }
 
+    ::pir::Value SqueezeFirstAxis(::pir::Value x) {
+        const ::pir::AttributeMap attrs{
+            { "axis", Array({ 0 }) }
+        };
+        return Emit("pd_op.squeeze", { x }, { 3 }, attrs, builder.float32_type());
+    }
+
     ::pir::Operation * Fold(::pir::Value input, ::pir::Value target, bool allow_zero = false) {
         // A stale, fully concrete declaration is not a proof of a target value.
         graph.outputs = {
@@ -839,6 +857,86 @@ struct ShapeProgram {
 
     void Bind() { fe::RunPassesInferShape(graph, fe::ShapePhase::kBound); }
 };
+
+TEST(TileCompilerSymbolicShapeTest, UnrelatedSqueezeCannotAuthorizeReshapeFold) {
+    for (bool squeeze_first : { false, true }) {
+        SCOPED_TRACE(squeeze_first);
+        ShapeProgram p;
+        auto         x = p.Input({ -1, 3 });
+        auto         t = p.Input({ 3 });
+        ::pir::Value side;
+        if (squeeze_first) {
+            side = p.SqueezeFirstAxis(x);
+        }
+        auto h = p.Emit("pd_op.shape64", { x }, { 2 });
+        auto r = p.Emit("pd_op.reshape", { t, h }, { -1, 3 }, {}, p.builder.float32_type());
+        p.ShapeInitializer({ 2, 3 });
+        if (!squeeze_first) {
+            side = p.SqueezeFirstAxis(x);
+        }
+        p.graph.outputs = { r, side };
+
+        // Prepare learns N=1 from the other output. Neither independent proof may assume it.
+        fe::RunPassesFrontendCommon(p.graph, fe::DefaultFrontendOptions(0));
+        auto * reshape = p.graph.outputs.front().defining_op();
+        ASSERT_NE(reshape, nullptr);
+        ASSERT_EQ(reshape->name(), "pd_op.reshape");
+        ASSERT_EQ(reshape->num_operands(), 2u);
+        EXPECT_EQ(reshape->operand_source(1), h);
+        EXPECT_FALSE(reshape->HasAttribute("shape"));
+    }
+}
+
+TEST(TileCompilerSymbolicShapeTest, EarlyFoldCollectsOnlyImmutableTargetData) {
+    ShapeProgram p;
+    auto         t      = p.Input({ 6 });
+    auto         target = p.ShapeInitializer({ 2, 3 });
+    p.graph.outputs     = { p.Emit("pd_op.reshape", { t, target }, { 2, 3 }, {}, p.builder.float32_type()) };
+    ::pir::ShapeInputData  inputs;
+    ::pir::PirGraphContext bindings{ p.graph.outputs, &p.graph.tensor_data };
+    ::pir::PassManager     pm(p.ctx);
+    pm.AddPass(bindings.Bind(::pir::CreateShapeReshapeFoldPass(nullptr, &inputs)));
+    ASSERT_TRUE(pm.Run(p.graph.program.get()));
+    auto * folded = p.graph.outputs.front().defining_op();
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->num_operands(), 1u);
+    EXPECT_EQ(::pir::IntArrayAttr(folded, "shape"), (ShapeProgram::Dims{ 2, 3 }));
+    ASSERT_EQ(inputs.entries.size(), 1u);
+    EXPECT_EQ(inputs.entries.front().arg, target);
+    EXPECT_EQ(inputs.entries.front().data, (std::vector<symbol::DimExpr>{ 2, 3 }));
+}
+
+TEST(TileCompilerSymbolicShapeTest, RemovedSqueezeConstraintDoesNotFreezeRelu) {
+    for (bool keep_squeeze : { false, true }) {
+        SCOPED_TRACE(keep_squeeze);
+        ShapeProgram p;
+        auto         x  = p.Input({ -1, 3 });
+        auto         t  = p.Input({ 1, 3 });
+        auto         s  = p.SqueezeFirstAxis(x);
+        auto         h  = p.Emit("pd_op.shape64", { s }, { 1 });
+        auto         r  = p.Emit("pd_op.reshape", { t, h }, { 3 }, {}, p.builder.float32_type());
+        auto         y  = p.Emit("pd_op.relu", { x }, { -1, 3 }, {}, p.builder.float32_type());
+        p.graph.outputs = { r, y };
+        if (keep_squeeze) {
+            p.graph.outputs.push_back(s);
+        }
+        p.ShapeInitializer({ 3 });
+
+        // Folding removes the only dependency on Squeeze unless it is exported.
+        // The surviving Relu must be inferred again even though its operands did not change.
+        fe::RunPassesFrontendCommon(p.graph, fe::DefaultFrontendOptions(0));
+        auto * reshape = p.graph.outputs[0].defining_op();
+        ASSERT_NE(reshape, nullptr);
+        EXPECT_EQ(reshape->num_operands(), 1u);
+        EXPECT_EQ(::pir::IntArrayAttr(reshape, "shape"), (ShapeProgram::Dims{ 3 }));
+        EXPECT_EQ(FindOp(*p.graph.program, "pd_op.squeeze") != nullptr, keep_squeeze);
+        EXPECT_EQ(::pir::ValueDims(p.graph.outputs[1]), (ShapeProgram::Dims{ keep_squeeze ? 1 : -1, 3 }));
+        auto &       analysis = ::pir::ShapeAnalysisManager::Instance().Get(p.graph.program.get());
+        const auto * input    = analysis.TryGetShapeOrDataForValue(x);
+        ASSERT_NE(input, nullptr);
+        EXPECT_EQ(input->shape()[0].isa<int64_t>(), keep_squeeze);
+    }
+}
 
 TEST(TileCompilerSymbolicShapeTest, EmptyBroadcastPreservesScalarReshapeInBothOrders) {
     for (bool reverse : { false, true }) {

@@ -103,7 +103,7 @@ TEST(TileCompilerGridSampleTest, BuilderDerivesSpatialExtentsFromGridForWholeOpe
 TEST(TileCompilerConvTransposeTest, IntegerSafetyAccountsForDilationStridePhaseOverlap) {
     using ::common::conv_transpose::Int32AccumulationSafe;
     const ::spacemit::core::SpineDims shape{ 70000, 1, 1, 4 };
-    const std::basic_string<int8_t>   weights(70000 * 4, 127);
+    const std::vector<int8_t>         weights(70000 * 4, 127);
     // One tap per phase fits; four overlapping taps do not. A full-kernel
     // bound would unnecessarily reject the non-overlapping native algorithm.
     EXPECT_TRUE(Int32AccumulationSafe(weights, shape, 1, { 1, 4 }, { 1, 1 }, 0));

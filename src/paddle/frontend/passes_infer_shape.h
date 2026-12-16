@@ -6,6 +6,7 @@
 
 namespace pir {
 class Program;
+struct ShapeInputData;
 }
 
 namespace cinn::tile_compiler {
@@ -17,6 +18,9 @@ enum class ShapePhase { kPrepare, kBound };
 // concrete result for every dense value, including each dynamic Reshape.
 void RunPassesInferShape(SpineGraphImportResult & graph, ShapePhase phase,
                          const ::pir::TensorDataContext::RuntimeDataScope * runtime = nullptr);
+
+// Only the pre-structure prepare walk can reuse the early folder's immutable inputs.
+void RunPassesInferShape(SpineGraphImportResult & graph, ::pir::ShapeInputData & inputs);
 
 // Preparation for pass pipelines and hand-built PIR without an import result.
 void RunPassesInferShape(::pir::Program * program, const ::pir::TensorDataContext * tensor_data = nullptr);

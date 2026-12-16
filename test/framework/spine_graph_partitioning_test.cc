@@ -283,6 +283,263 @@ TEST(GraphPartitioningTest, LowScoreGraphRetainsAdmissionThreshold) {
     EXPECT_TRUE(Partition(*builder.Build(), 1).empty());
 }
 
+void ExpectAcyclicPartitions(const ::spacemit::framework::SpineGraph & graph,
+                             const std::vector<std::vector<size_t>> &  regions) {
+    // Verify strict quotient-graph acyclicity across returned partitions.
+    std::map<size_t, int> owner;
+    for (size_t p = 0; p < regions.size(); ++p) {
+        for (auto idx : regions[p]) {
+            owner[idx] = static_cast<int>(p);
+        }
+    }
+    std::map<int, std::set<int>> qadj;
+    for (const auto * node : graph.GetSpineNodes()) {
+        const int u = owner.count(node->Index()) ? owner[node->Index()] : -static_cast<int>(node->Index()) - 1;
+        for (const auto * out : node->GetOutputNodes()) {
+            const int v = owner.count(out->Index()) ? owner[out->Index()] : -static_cast<int>(out->Index()) - 1;
+            if (u != v) {
+                qadj[u].insert(v);
+            }
+        }
+    }
+    std::map<int, int>       color;
+    std::function<bool(int)> has_cycle = [&](int u) {
+        color[u] = 1;
+        for (int v : qadj[u]) {
+            if (color[v] == 1) {
+                return true;
+            }
+            if (color[v] == 0 && has_cycle(v)) {
+                return true;
+            }
+        }
+        color[u] = 2;
+        return false;
+    };
+    for (const auto & [u, _] : qadj) {
+        if (color[u] == 0) {
+            EXPECT_FALSE(has_cycle(u));
+        }
+    }
+}
+
+TEST(GraphPartitioningTest, AttachedConstantsExposeCrossPartitionExits) {
+    constexpr auto f32 = ::spacemit::core::dtype::kFloat32;
+    for (bool reverse : { false, true }) {
+        for (bool low_score : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << reverse << "/" << low_score);
+            SpineGraphTestBuilder builder("crossed_constant_exits");
+            builder.AddInitializer("x", { 2, 2 }, f32);
+            builder.AddInitializer("y", { 2, 2 }, f32);
+            for (auto name : { "c1", "c2", "u", "v" }) {
+                builder.AddTensor(name, { 2, 2 }, f32);
+            }
+            builder.AddOutput("a", { 2, 2 }, f32);
+            builder.AddOutput("b", { 2, 2 }, f32);
+            for (bool first : { reverse, !reverse }) {
+                if (first) {
+                    builder.AddNode("C1", "Relu", { "x" }, { "c1" });
+                    builder.AddNode("U", "Sin", { "c1" }, { "u" });
+                } else {
+                    builder.AddNode("C2", "Relu", { "y" }, { "c2" });
+                    builder.AddNode("V", "Sin", { "c2" }, { "v" });
+                }
+            }
+            if (low_score) {
+                // This singleton loses ownership before attaching either constant.
+                builder.AddTensor("l", { 2, 2 }, f32);
+                builder.AddTensor("w", { 2, 2 }, f32);
+                builder.AddNode("L", "Relu", { "u" }, { "l" });
+                builder.AddNode("W", "Sin", { "l" }, { "w" });
+            }
+            builder.AddNode("A", "MatMul", { "c1", "v" }, { "a" });
+            builder.AddNode("B", "MatMul", { "c2", low_score ? "w" : "u" }, { "b" });
+            auto                 graph = builder.Build();
+            const SpineOpManager manager({}, { "U", "V", "W" });
+            auto                 parts = ::spacemit::framework::GraphPartitioning(
+                *graph, [&](auto * node, const auto & current) { return manager.IsNodeSupported(node, current); });
+            // Claiming both constants would close A -> U -> B -> V -> A.
+            ASSERT_EQ(parts.size(), 2u);
+            ASSERT_EQ(parts[0].size(), 2u);
+            ASSERT_EQ(parts[1].size(), 1u);
+            const auto & head = graph->GetSpineNode(parts[0].back())->Name();
+            ASSERT_TRUE(head == "A" || head == "B");
+            EXPECT_EQ(graph->GetSpineNode(parts[0].front())->Name(), head == "A" ? "C1" : "C2");
+            EXPECT_EQ(graph->GetSpineNode(parts[1].front())->Name(), head == "A" ? "B" : "A");
+            ExpectAcyclicPartitions(*graph, parts);
+        }
+    }
+}
+
+enum class ShapeSharing { kVector, kTensor, kAncestor, kNestedReshape, kLimitedRange };
+
+// The second Gather needs one more level of recursion. Only the shorter
+// path can reach the declared extents at the dimension tracing limit.
+void AddShapeSelections(SpineGraphTestBuilder & builder, int depth, int64_t extent, ShapeSharing sharing) {
+    using namespace ::spacemit::core::dtype;
+    builder.AddInput("x", { 2, extent, -1 }, kFloat32);
+    std::string last = "x";
+    if (sharing == ShapeSharing::kNestedReshape) {
+        builder.AddInitializer("dims", { 3 }, kInt64);
+        builder.AddTensor("view", { -1, -1, -1 }, kFloat32);
+        builder.AddNode("view", "Reshape", { last, "dims" }, { "view" });
+        last = "view";
+    }
+    for (int i = 0; i < depth; ++i) {
+        const auto name = "relu" + std::to_string(i);
+        builder.AddTensor(name, { -1, -1, -1 }, kFloat32);
+        builder.AddNode(name, "Relu", { last }, { name });
+        last = name;
+    }
+    builder.AddInitializer("i", { 1 }, kInt64);
+    builder.AddInitializer("j", { 1 }, kInt64);
+    const bool first_axis_only = sharing == ShapeSharing::kLimitedRange;
+    builder.AddTensor("shape", { first_axis_only ? 1 : 3 }, kInt64);
+    auto & shape = builder.AddNode("shape", "Shape", { last }, { "shape" });
+    if (first_axis_only) {
+        shape.AddAttribute("end", 1);
+    }
+    builder.AddTensor("a", { 1 }, kInt64);
+    builder.AddNode("first", "Gather", { "shape", "i" }, { "a" });
+    const bool separate = sharing != ShapeSharing::kVector;
+    if (sharing == ShapeSharing::kAncestor) {
+        // Sibling producers share the same upstream value but neither
+        // their Shape outputs nor their immediate input tensors coincide.
+        builder.AddTensor("sibling", { -1, -1, -1 }, kFloat32);
+        builder.AddNode("sibling", "Relu", { "relu" + std::to_string(depth - 2) }, { "sibling" });
+        last = "sibling";
+    }
+    if (separate) {
+        builder.AddTensor("other", { 3 }, kInt64);
+        builder.AddNode("other", "Shape", { last }, { "other" });
+    }
+    builder.AddTensor("copy", { 3 }, kInt64);
+    builder.AddNode("copy", "Identity", { separate ? "other" : "shape" }, { "copy" });
+    builder.AddTensor("b", { 1 }, kInt64);
+    builder.AddNode("second", "Gather", { "copy", "j" }, { "b" });
+}
+
+void SetInt64Vector(::spacemit::framework::SpineGraph & graph, const char * name, const SpineDims & values) {
+    auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+    data->set_name(name);
+    data->set_data_type(ONNX_NAMESPACE::TensorProto::INT64);
+    data->add_dims(values.size());
+    for (auto value : values) {
+        data->add_int64_data(value);
+    }
+    graph.AddInitializerData(std::move(data), true);
+}
+
+TEST(GraphPartitioningTest, SliceReusesOnlyAxesVisibleInsideThePartition) {
+    using namespace ::spacemit::core::dtype;
+    const auto check = [](ShapeSharing sharing, bool cut) {
+        SCOPED_TRACE(::testing::PrintToString(sharing));
+        SCOPED_TRACE(cut);
+        const bool            first_axis_only = sharing == ShapeSharing::kLimitedRange;
+        SpineGraphTestBuilder builder("shared_slice_bounds");
+        // The nested Reshape reads its target at depth 16 on the shorter
+        // path. A plain chain instead reaches the dimension limit of 24.
+        const bool            nested = sharing == ShapeSharing::kNestedReshape;
+        AddShapeSelections(builder, nested ? 13 : 23, 6, sharing);
+        builder.AddInput("data", { 8 }, kFloat32);
+        builder.AddOutput("y", { -1 }, kFloat32);
+        auto & slice = builder.AddNode("slice", "Slice", { "data", "a", "b" }, { "y" });
+        slice.SetSinceVersion(13);
+        // Force revalidation on an induced graph even without cutting relu0.
+        builder.AddOutput("unused", { 8 }, kFloat32);
+        builder.AddNode("barrier", "Relu", { "data" }, { "unused" });
+        auto graph = builder.Build();
+        SetInt64Vector(*graph, "i", { 0 });
+        SetInt64Vector(*graph, "j", { 1 });
+        if (nested) {
+            SetInt64Vector(*graph, "dims", { 2, 6, -1 });
+        }
+        std::vector<std::string> disabled{ "barrier" };
+        if (cut) {
+            disabled.push_back("relu0");
+        }
+        const SpineOpManager manager({}, disabled);
+        EXPECT_EQ(manager.IsNodeSupported(&slice, *graph).first, !first_axis_only);
+        bool       rechecked = false;
+        const auto parts     = ::spacemit::framework::GraphPartitioning(*graph, [&](auto * node, const auto & current) {
+            const auto result = manager.IsNodeSupported(node, current);
+            if (&current != graph.get() && node->Name() == "slice") {
+                rechecked = true;
+                EXPECT_EQ(result.first, !cut);
+            }
+            return result;
+        });
+        EXPECT_EQ(rechecked, !first_axis_only);
+        const bool claimed = std::any_of(parts.begin(), parts.end(), [&](const auto & part) {
+            return std::find(part.begin(), part.end(), slice.Index()) != part.end();
+        });
+        EXPECT_EQ(claimed, !cut && !first_axis_only);
+    };
+    check(ShapeSharing::kVector, false);
+    check(ShapeSharing::kTensor, false);
+    check(ShapeSharing::kAncestor, false);
+    check(ShapeSharing::kNestedReshape, false);
+    check(ShapeSharing::kLimitedRange, false);  // Shape(end=1) gives no evidence about axis 1.
+    check(ShapeSharing::kVector, true);         // The subgraph loses the original input extent.
+}
+
+TEST(GraphPartitioningTest, DeferredZeroCannotAdmitAnInvalidReshape) {
+    using namespace ::spacemit::core::dtype;
+    for (bool allowzero : { false, true }) {
+        SCOPED_TRACE(allowzero);
+        SpineGraphTestBuilder builder("shared_reshape_target");
+        // Concat consumes one extra level compared with the Slice case.
+        AddShapeSelections(builder, 22, 0, ShapeSharing::kTensor);
+        builder.AddInput("data", { -1 }, kFloat32);
+        std::vector<std::string> inputs{ "a", "b" };
+        if (allowzero) {
+            builder.AddInitializer("infer", { 1 }, kInt64);
+            inputs.push_back("infer");
+        }
+        builder.AddTensor("target", { static_cast<int64_t>(inputs.size()) }, kInt64);
+        builder.AddNode("concat", "Concat", inputs, { "target" }).AddAttribute("axis", 0);
+        builder.AddOutput("y", SpineDims(inputs.size(), -1), kFloat32);
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "data", "target" }, { "y" });
+        reshape.AddAttribute("allowzero", static_cast<int>(allowzero));
+        auto graph = builder.Build();
+        SetInt64Vector(*graph, "i", { 0 });
+        SetInt64Vector(*graph, "j", { 1 });
+        if (allowzero) {
+            SetInt64Vector(*graph, "infer", { -1 });
+        }
+        // [2,0] cannot copy an absent input axis. A literal zero conflicts with -1.
+        const SpineOpManager manager({}, {});
+        EXPECT_FALSE(manager.IsNodeSupported(&reshape, *graph).first);
+        const auto parts = ::spacemit::framework::GraphPartitioning(
+            *graph, [&](auto * node, const auto & current) { return manager.IsNodeSupported(node, current); });
+        for (const auto & part : parts) {
+            EXPECT_EQ(std::count(part.begin(), part.end(), reshape.Index()), 0);
+        }
+    }
+}
+
+TEST(GraphPartitioningTest, ExternalShapeIsReleasedOnlyWithoutInternalConsumers) {
+    using namespace ::spacemit::core::dtype;
+    for (bool internal : { false, true }) {
+        SpineGraphTestBuilder builder("shape_exit");
+        builder.AddInput("x", { 2, 2 }, kFloat32);
+        builder.AddTensor("a", { 2, 2 }, kFloat32);
+        builder.AddTensor("shape", { 2 }, kInt64);
+        builder.AddOutput("y", { 2 }, kInt64);
+        builder.AddNode("producer", "Relu", { "x" }, { "a" });
+        auto & shape = builder.AddNode("shape", "Shape", { "a" }, { "shape" });
+        builder.AddNode("barrier", "Identity", { "shape" }, { "y" });
+        if (internal) {
+            builder.AddOutput("z", { 2 }, kInt64);
+            builder.AddNode("inside", "Identity", { "shape" }, { "z" });
+        }
+        auto       graph = builder.Build();
+        const auto parts = Partition(*graph, 10, true, false);
+        ASSERT_EQ(parts.size(), 1u);
+        EXPECT_EQ(std::count(parts[0].begin(), parts[0].end(), shape.Index()), internal ? 1 : 0);
+    }
+}
+
 TEST(GraphPartitioningTest, DeepGraphAndSharedMaskMergeAcyclicallyWithoutFalseDrops) {
     constexpr auto f32 = ::spacemit::core::dtype::kFloat32;
 
@@ -387,42 +644,7 @@ TEST(GraphPartitioningTest, DeepGraphAndSharedMaskMergeAcyclicallyWithoutFalseDr
                 return std::make_pair(supported, int64_t(score));
             },
             /*prefer_whole_graph=*/false);
-        // Verify strict quotient-graph acyclicity across returned partitions.
-        std::map<size_t, int> owner;
-        for (size_t p = 0; p < regions.size(); ++p) {
-            for (auto idx : regions[p]) {
-                owner[idx] = static_cast<int>(p);
-            }
-        }
-        std::map<int, std::set<int>> qadj;
-        for (const auto * node : graph->GetSpineNodes()) {
-            const int u = owner.count(node->Index()) ? owner[node->Index()] : -static_cast<int>(node->Index()) - 1;
-            for (const auto * out : node->GetOutputNodes()) {
-                const int v = owner.count(out->Index()) ? owner[out->Index()] : -static_cast<int>(out->Index()) - 1;
-                if (u != v) {
-                    qadj[u].insert(v);
-                }
-            }
-        }
-        std::map<int, int>       color;
-        std::function<bool(int)> has_cycle = [&](int u) {
-            color[u] = 1;
-            for (int v : qadj[u]) {
-                if (color[v] == 1) {
-                    return true;
-                }
-                if (color[v] == 0 && has_cycle(v)) {
-                    return true;
-                }
-            }
-            color[u] = 2;
-            return false;
-        };
-        for (const auto & [u, _] : qadj) {
-            if (color[u] == 0) {
-                EXPECT_FALSE(has_cycle(u));
-            }
-        }
+        ExpectAcyclicPartitions(*graph, regions);
     }
 
     // 4. An upstream partition feeding an unsupported CPU barrier must not
@@ -476,6 +698,36 @@ TEST(GraphPartitioningTest, DeepGraphAndSharedMaskMergeAcyclicallyWithoutFalseDr
     }
 }
 
+TEST(GraphPartitioningTest, ConstantInputsRespectLastOwnerAndCpuBoundaries) {
+    constexpr auto        f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder("constant_owners");
+    builder.AddInput("x", { 2 }, f32);
+    builder.AddInitializer("c", { 2 }, f32);
+    for (auto name : { "first", "second", "constant", "cpu" }) {
+        builder.AddTensor(name, { 2 }, f32);
+    }
+    builder.AddOutput("other", { 2 }, f32);
+    builder.AddNode("constant", "Relu", { "c" }, { "constant" });
+    builder.AddNode("first", "Add", { "x", "constant" }, { "first" });
+    builder.AddNode("second", "Add", { "x", "constant" }, { "second" });
+    builder.AddNode("cpu", "Add", { "first", "second" }, { "cpu" });
+    builder.AddNode("other", "Add", { "cpu", "constant" }, { "other" });
+    auto       graph = builder.Build();
+    const auto parts = ::spacemit::framework::GraphPartitioning(
+        *graph, [](const auto * node, const auto &) { return std::make_pair(node->Name() != "cpu", int64_t{ 10 }); });
+    // Graph inputs have no producer. A CPU producer must still force a new partition.
+    ASSERT_EQ(parts.size(), 2u);
+    std::map<std::string, size_t> owners;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        for (auto id : parts[i]) {
+            owners.emplace(graph->GetSpineNode(id)->Name(), i);
+        }
+    }
+    EXPECT_EQ(owners.at("first"), owners.at("second"));
+    EXPECT_NE(owners.at("other"), owners.at("second"));
+    EXPECT_EQ(owners.count("cpu"), 0u);
+}
+
 TEST(GraphPartitioningTest, SplitPartitionExcludesNodesWhoseNeighborDependencyWasSevered) {
     constexpr auto        f32 = ::spacemit::core::dtype::kFloat32;
     SpineGraphTestBuilder builder("severed_neighbor_dependency");
@@ -487,6 +739,7 @@ TEST(GraphPartitioningTest, SplitPartitionExcludesNodesWhoseNeighborDependencyWa
     builder.AddTensor("mid", { 2, 3 }, f32);
     builder.AddOutput("y_broken", { 2, 3 }, f32);
     builder.AddOutput("y_keep", { 2, 3 }, f32);
+    builder.AddOutput("y_stable", { 2, 3 }, f32);
 
     // prod -> barrier (CPU) -> mid -> {needs_prod(w), keep_heavy} with direct edge prod -> needs_prod.
     // Because barrier sits between prod and mid, prod cannot merge with needs_prod;
@@ -496,32 +749,51 @@ TEST(GraphPartitioningTest, SplitPartitionExcludesNodesWhoseNeighborDependencyWa
     builder.AddNode("mid_op", "Add", { "x", "cpu_out" }, { "mid" });
     builder.AddNode("needs_prod", "Add", { "mid", "w" }, { "y_broken" });
     builder.AddNode("keep_heavy", "MatMul", { "mid", "rhs" }, { "y_keep" });
+    builder.AddNode("stable", "MatMul", { "x", "rhs" }, { "y_stable" });
 
-    auto       graph   = builder.Build();
-    const auto regions = ::spacemit::framework::GraphPartitioning(
+    auto                       graph = builder.Build();
+    std::map<std::string, int> original_calls, subgraph_calls;
+    const auto                 regions = ::spacemit::framework::GraphPartitioning(
         *graph,
-        [](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph &) {
+        [&](const ::spacemit::framework::SpineNode * node, const ::spacemit::framework::SpineGraph & current) {
+            ++(&current == graph.get() ? original_calls : subgraph_calls)[node->Name()];
             if (node->Name() == "barrier") {
                 return std::make_pair(false, int64_t{ 0 });
             }
             if (node->Name() == "needs_prod") {
                 const auto * prod = node->Input(1).GetProducer().GetNode();
                 return prod && prod->Name() == "prod" ? std::make_pair(true, int64_t{ 10 }) :
-                                                        std::make_pair(false, int64_t{ 0 });
+                                                                        std::make_pair(false, int64_t{ 0 });
             }
-            return std::make_pair(true, int64_t(node->Name() == "keep_heavy" ? 10 : 1));
+            return std::make_pair(true, int64_t(node->Name() == "keep_heavy" || node->Name() == "stable" ? 10 : 1));
         },
         /*prefer_whole_graph=*/false);
 
-    ASSERT_EQ(regions.size(), 1U);
+    ASSERT_EQ(regions.size(), 2U);
     std::set<std::string> claimed;
-    for (auto idx : regions.front()) {
-        claimed.insert(graph->GetSpineNode(idx)->Name());
+    for (const auto & region : regions) {
+        for (auto idx : region) {
+            claimed.insert(graph->GetSpineNode(idx)->Name());
+        }
     }
+    EXPECT_TRUE(claimed.count("stable"));
+    EXPECT_EQ(original_calls.at("stable"), 1);
+    EXPECT_EQ(subgraph_calls.at("stable"), 1);
+    EXPECT_EQ(subgraph_calls.at("keep_heavy"), 2);
     EXPECT_TRUE(claimed.count("mid_op"));
     EXPECT_TRUE(claimed.count("keep_heavy"));
     EXPECT_FALSE(claimed.count("needs_prod"));
     EXPECT_FALSE(claimed.count("barrier"));
+
+    // The callback can change on the next capability query, even for the same graph.
+    const auto disabled = ::spacemit::framework::GraphPartitioning(*graph, [](const auto * node, const auto &) {
+        return std::make_pair(node->Name() != "stable", int64_t{ 10 });
+    });
+    for (const auto & region : disabled) {
+        for (auto id : region) {
+            EXPECT_NE(graph->GetSpineNode(id)->Name(), "stable");
+        }
+    }
 }
 }  // namespace
 }  // namespace onnxruntime::spacemit

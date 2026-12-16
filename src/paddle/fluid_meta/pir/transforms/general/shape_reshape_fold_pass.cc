@@ -73,15 +73,15 @@ bool TryFoldReshape(Operation * op, Block & block, InferSymbolicShapeContext & c
 
 class ShapeReshapeFoldPass : public Pass {
   public:
-    explicit ShapeReshapeFoldPass(bool * changed = nullptr)
-        : Pass("shape_reshape_fold_pass", 1), changed_(changed) {}
+    explicit ShapeReshapeFoldPass(bool * changed = nullptr, ShapeInputData * inputs = nullptr)
+        : Pass("shape_reshape_fold_pass", 1), changed_(changed), inputs_(inputs) {}
     void Run(Operation * module) override {
         auto root = module->dyn_cast<ModuleOp>();
         auto & block = root.block();
         auto * outputs = ::pir::GraphOutputs(*this);
         const auto * constants = ::pir::GraphTensors(*this);
         auto context = ShapeAnalysisManager::Instance().Get(root.program()).NewInferenceContext(block);
-        SeedShapeData(block, *context, constants);
+        SeedShapeData(block, *context, constants, nullptr, inputs_);
         for (auto it = block.begin(); it != block.end();) {
             auto * op = &*it++;
             if (TryFoldReshape(op, block, *context, outputs) && changed_) *changed_ = true;
@@ -89,12 +89,13 @@ class ShapeReshapeFoldPass : public Pass {
     }
   private:
     bool * changed_;
+    ShapeInputData * inputs_;
 };
 
 }  // namespace
 
-std::unique_ptr<::pir::Pass> CreateShapeReshapeFoldPass(bool * changed) {
-    return std::make_unique<ShapeReshapeFoldPass>(changed);
+std::unique_ptr<::pir::Pass> CreateShapeReshapeFoldPass(bool * changed, ShapeInputData * inputs) {
+    return std::make_unique<ShapeReshapeFoldPass>(changed, inputs);
 }
 }  // namespace pir
 

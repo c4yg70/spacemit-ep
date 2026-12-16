@@ -27,6 +27,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/gelu_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/layernorm_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
@@ -58,14 +59,14 @@ FrontendPassOptions TileFrontendOptions(int64_t dense_accuracy_level) {
 static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & graph,
                          const ::pir::QdqPolicy & options,
                          bool fp32_attention_to_fp16,
-                         bool fold_shapes) {
+                         bool fold_shapes, ::pir::ShapeInputData * shape_inputs = nullptr) {
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
 
     const auto * graph_inputs = graph.inputs;
     // Fold Shape/Slice/Concat-derived Reshape targets before composite matching
     // so downstream passes observe concrete head/channel extents.
-    if (fold_shapes) pm.AddPass(graph.Bind(pir::CreateShapeReshapeFoldPass()));
+    if (fold_shapes) pm.AddPass(graph.Bind(pir::CreateShapeReshapeFoldPass(nullptr, shape_inputs)));
 
     // Lower source contractions before composite matching and QDQ binding.
     pm.AddPass(graph.Bind(pir::CreateEinsumLegalizePass()));
@@ -140,23 +141,26 @@ void RunPassesFrontendStructure(::pir::Program * program, ::pir::PirGraphContext
 void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {
     auto * program = imported.program.get();
     ::pir::PirGraphContext graph{imported.outputs, &imported.tensor_data, &imported.inputs};
-    // Fold Shape/Slice/Gather/Concat-derived Reshape targets before the initial
-    // symbolic shape pass so copied dynamic axes keep their original symbols
-    // instead of minting fresh Broadcast trees across deep residual chains.
-    bool folded_shapes = false;
-    {
-        ::pir::PassManager pm(program->module_op().ir_context());
-        auto fold = pir::CreateShapeReshapeFoldPass(&folded_shapes);
-        pm.AddPass(graph.Bind(std::move(fold)));
-        pm.Run(program);
-    }
     const bool infer = options.inference == FrontendPassOptions::Inference::kAroundStructure;
     const auto & qdq = options.qdq;
-    if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
-    // A successful fold changes SSA producers, and inference can refine
-    // dimensions. Without either change a second fold sees the identical IR.
-    RunStructure(program, graph, qdq,
-                 options.fp32_attention_to_fp16, infer || folded_shapes);
+    {
+        // Fold Shape/Slice/Gather/Concat-derived Reshape targets before the initial
+        // symbolic shape pass so copied dynamic axes keep their original symbols
+        // instead of minting fresh Broadcast trees across deep residual chains.
+        bool folded_shapes = false;
+        ::pir::ShapeInputData inputs;
+        ::pir::PassManager pm(program->module_op().ir_context());
+        auto fold = pir::CreateShapeReshapeFoldPass(&folded_shapes, infer ? &inputs : nullptr);
+        pm.AddPass(graph.Bind(std::move(fold)));
+        pm.Run(program);
+        if (infer) RunPassesInferShape(imported, inputs);
+        // A successful fold changes SSA producers, and inference can refine
+        // dimensions. Without either change a second fold sees the identical IR.
+        RunStructure(program, graph, qdq, options.fp32_attention_to_fp16,
+                     infer || folded_shapes, infer ? &inputs : nullptr);
+    }
+    // Structural passes can replace constants and remove the origin of an equality.
+    // Rebuild the complete analysis from the current block at every later prepare.
     if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
 
     const bool extended_fusion = qdq.fuse && (qdq.dynamic_matmul || !qdq.bindings.empty());

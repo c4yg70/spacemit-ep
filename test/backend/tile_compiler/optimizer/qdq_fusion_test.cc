@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/frontend/frontend_optimize.h"
+#include "paddle/pir/include/pass/pass_manager.h"
 #include <limits>
 
 namespace spacemit::optimizer_test {
@@ -45,9 +47,12 @@ TEST(OptimizerWeightProof, UsesTheLogicalReductionBeforeReadingCodes) {
     EXPECT_TRUE(pir::MatmulInt32AccumulationSafe(bounded, false, constants));
     EXPECT_FALSE(constants.FindInt8Statistics(bounded, 1));
     const auto dense = weight(limit + 1);
+    // The signed view must borrow the original bytes and preserve negative codes.
+    EXPECT_EQ(constants.Int8Data(dense).data(), worst.data());
     EXPECT_FALSE(pir::MatmulInt32AccumulationSafe(dense, false, constants));
     const auto stats = constants.FindInt8Statistics(dense, 1);
     ASSERT_TRUE(stats);
+    EXPECT_EQ((*stats)[0].sum, -128 * (limit + 1));
     EXPECT_EQ((*stats)[0].l1, 128 * (limit + 1));
     EXPECT_EQ(constants.ReduceInt8(dense, 1), stats);
     constants.RemoveInitializer(dense);
@@ -718,6 +723,175 @@ INSTANTIATE_TEST_SUITE_P(AllRanks,
                                     (info.param.dtype == core::dtype::kFloat16 ? "F16" : "DefaultF32");
                          });
 }  // namespace
+
+namespace {
+void RunQdqPass(cinn::tile_compiler::SpineGraphImportResult & graph, std::unique_ptr<pir::Pass> pass) {
+    pir::PirGraphContext bindings{ graph.outputs, &graph.tensor_data };
+    pir::PassManager     pm(graph.program->module_op().ir_context());
+    pm.AddPass(bindings.Bind(std::move(pass)));
+    ASSERT_TRUE(pm.Run(graph.program.get()));
+    ASSERT_TRUE(HasValidSsaOrder(*graph.program->block()));
+}
+}  // namespace
+
+TEST(OptimizerQdqFusion, AdjacentAndSeparatedCastKeepTheNextCandidate) {
+    using namespace core::dtype;
+    RealOutputConvGraph source(1, kFloat32);
+    source.builder.AddInput("a", { 2, 3 }, kFloat32);
+    source.builder.AddInitializer("b", { 3, 2 }, kInt8);
+    source.data["b"] = Bytes<int8_t>({ 2, -1, 3, 4, 5, -6 });
+    source.builder.AddOutput("dot", { 2, 2 }, kFloat32);
+    auto & dot     = source.builder.AddNode("dot", "DynamicQuantizeMatMul", { "a", "b", "x_scale" }, { "dot" });
+    dot.OpDomain() = "com.microsoft";
+    dot.SetSinceVersion(1);
+    auto original = source.builder.Build();
+    for (auto [adjacent, shared] : {
+             std::pair{ true,  false },
+             std::pair{ false, false },
+             std::pair{ true,  true  }
+    }) {
+        SCOPED_TRACE(::testing::Message() << "adjacent=" << adjacent << " shared=" << shared);
+        auto         graph = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, source.data);
+        auto *       block = graph.program->block();
+        pir::Builder builder(graph.program->module_op().ir_context());
+        // Fix the order independently of the importer. The first rewrite can
+        // erase the very next op, or a later cast beyond another live match.
+        auto         conv = graph.outputs[0], mm = graph.outputs[1];
+        conv.defining_op()->MoveTo(block, block->end());
+        mm.defining_op()->MoveTo(block, block->end());
+        builder.SetInsertionPointToBlockEnd(block);
+        auto half_mm = builder.Build<paddle::dialect::CastOp>(mm, phi::DataType::FLOAT16).result(0);
+        if (adjacent) {
+            builder.SetInsertionPointAfter(conv.defining_op());
+        }
+        auto half_conv = builder.Build<paddle::dialect::CastOp>(conv, phi::DataType::FLOAT16).result(0);
+        graph.outputs  = { half_conv, half_mm };
+        if (shared) {
+            builder.SetInsertionPointToBlockEnd(block);
+            graph.outputs.push_back(builder.Build<paddle::dialect::CopyOp>(mm).result(0));
+        }
+        ASSERT_TRUE(HasValidSsaOrder(*block));
+        RunQdqPass(graph, pir::CreateExtendedQdqFusionPass({ pir::QdqBinding::RealConv }, true));
+        ASSERT_EQ(graph.outputs[0].defining_op()->name(), "pd_op.conv1d");
+        auto matrix = graph.outputs[1];
+        if (shared) {
+            ASSERT_EQ(matrix.defining_op()->name(), "pd_op.cast");
+            matrix = matrix.defining_op()->operand_source(0);
+            EXPECT_EQ(matrix, graph.outputs[2].defining_op()->operand_source(0));
+        }
+        ASSERT_EQ(matrix.defining_op()->name(), "pd_op.matmul");
+        EXPECT_EQ(pir::ValueDtype(matrix).isa<pir::Float32Type>(), shared);
+        EXPECT_TRUE(pir::ValueDtype(graph.outputs[0]).isa<pir::Float16Type>());
+        EXPECT_TRUE(pir::ValueDtype(graph.outputs[1]).isa<pir::Float16Type>());
+        for (auto result : { graph.outputs[0], matrix }) {
+            EXPECT_EQ(result.defining_op()->attribute<pir::StrAttribute>("precision").AsString(), "int8");
+        }
+    }
+}
+
+TEST(OptimizerQdqFusion, ChainedRequantizationPreservesObservedEdges) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("chained_requantization");
+    InitializerData       data;
+    AddEncoding(builder, data, "a", .25f, 0);
+    AddEncoding(builder, data, "b", .5f, 1);
+    builder.AddInput("x", { 2 }, kInt8);
+    builder.AddTensor("real", { 2 }, kFloat32);
+    builder.AddOutput("same", { 2 }, kInt8);
+    builder.AddOutput("changed", { 2 }, kInt8);
+    builder.AddOutput("observed", { 2 }, kFloat32);
+    builder.AddOutput("encoded", { 2 }, kInt8);
+    builder.AddTensor("half", { 2 }, kFloat16);
+    builder.AddOutput("rounded", { 2 }, kInt8);
+    builder.AddNode("dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "real" });
+    builder.AddNode("identity", "QuantizeLinear", { "real", "a_scale", "a_zero" }, { "same" });
+    builder.AddNode("requant", "QuantizeLinear", { "real", "b_scale", "b_zero" }, { "changed" });
+    builder.AddNode("export", "DequantizeLinear", { "same", "a_scale", "a_zero" }, { "observed" });
+    builder.AddNode("last", "QuantizeLinear", { "observed", "b_scale", "b_zero" }, { "encoded" });
+    auto & half = builder.AddNode("half_dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "half" });
+    half.SetSinceVersion(23);
+    half.AddAttribute("output_dtype", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+    builder.AddNode("half_q", "QuantizeLinear", { "half", "b_scale", "b_zero" }, { "rounded" });
+    auto original = builder.Build();
+    auto graph    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, data);
+    RunQdqPass(graph, pir::CreateQdqFusionPass());
+    EXPECT_EQ(graph.outputs[0], graph.inputs[0]);
+    auto * requant = graph.outputs[1].defining_op();
+    ASSERT_EQ(requant->name(), "pd_op.requantize_linear");
+    EXPECT_EQ(requant->operand_source(0), graph.inputs[0]);
+    EXPECT_EQ(graph.tensor_data.Read(requant->operand_source(1)), (std::vector<double>{ .25 }));
+    EXPECT_EQ(graph.tensor_data.Read(requant->operand_source(3)), (std::vector<double>{ .5 }));
+    EXPECT_EQ(graph.outputs[2].defining_op()->operand_source(0), graph.inputs[0]);
+    ASSERT_EQ(graph.outputs[3].defining_op()->name(), "pd_op.quantize_linear");
+    EXPECT_EQ(graph.outputs[3].defining_op()->operand_source(0), graph.outputs[2]);
+    // The requantize kernel cannot reproduce a private FP16 rounding step.
+    auto * rounded = graph.outputs[4].defining_op();
+    ASSERT_EQ(rounded->name(), "pd_op.quantize_linear");
+    EXPECT_TRUE(pir::ValueDtype(rounded->operand_source(0)).isa<pir::Float16Type>());
+}
+
+TEST(OptimizerQdqFusion, LegalizationKeepsTheEarliestDominatingEncoding) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("late_concat_encoding");
+    InitializerData       data;
+    AddEncoding(builder, data, "a", .25f, 0);
+    AddEncoding(builder, data, "b", .5f, 1);
+    builder.AddInput("x", { 4 }, kInt8);
+    builder.AddTensor("real", { 4 }, kFloat32);
+    builder.AddTensor("l", { 2 }, kFloat32);
+    builder.AddTensor("r", { 2 }, kFloat32);
+    builder.AddTensor("joined", { 4 }, kFloat32);
+    builder.AddOutput("lq", { 2 }, kInt8);
+    builder.AddOutput("rq", { 2 }, kInt8);
+    builder.AddOutput("first", { 4 }, kInt8);
+    builder.AddOutput("second", { 4 }, kInt8);
+    builder.AddNode("dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "real" });
+    builder.AddNode("split", "Split", { "real" }, { "l", "r" }).AddAttribute("axis", 0);
+    builder.AddNode("left", "QuantizeLinear", { "l", "a_scale", "a_zero" }, { "lq" });
+    builder.AddNode("right", "QuantizeLinear", { "r", "b_scale", "b_zero" }, { "rq" });
+    builder.AddNode("concat", "Concat", { "l", "r" }, { "joined" }).AddAttribute("axis", 0);
+    builder.AddNode("q1", "QuantizeLinear", { "joined", "b_scale", "b_zero" }, { "first" });
+    builder.AddNode("q2", "QuantizeLinear", { "joined", "b_scale", "b_zero" }, { "second" });
+    auto original = builder.Build();
+    for (bool observed : { false, true }) {
+        SCOPED_TRACE(observed);
+        auto   graph = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, data);
+        auto * block = graph.program->block();
+        auto * first = graph.outputs[2].defining_op(), *second = graph.outputs[3].defining_op();
+        first->MoveTo(block, block->end());
+        second->MoveTo(block, block->end());
+        auto joined = first->operand_source(0);
+        if (observed) {
+            graph.outputs.push_back(joined);
+        }
+        // Distinct but equal encodings. Only the first copy dominates both Qs.
+        pir::Builder ir(graph.program->module_op().ir_context());
+        for (auto * q : { first, second }) {
+            ir.set_insertion_point(q);
+            auto scale = ir.Build<paddle::dialect::CopyOp>(q->operand_source(1)).result(0);
+            graph.tensor_data.DeclareInitializer(scale);
+            graph.tensor_data.ReplaceConstant(scale, Bytes<float>({ .5f }));
+            q->operand(1).set_source(scale);
+        }
+        ASSERT_TRUE(HasValidSsaOrder(*block));
+        RunQdqPass(graph, pir::CreateQdqLegalizePass());
+        EXPECT_EQ(graph.outputs[0].defining_op()->operand_source(0).defining_op()->name(), "pd_op.split");
+        EXPECT_EQ(graph.outputs[1].defining_op()->operand_source(0).defining_op()->name(), "pd_op.dequantize_linear");
+        EXPECT_EQ(first->operand_source(0), second->operand_source(0));
+        if (observed) {
+            EXPECT_EQ(first->operand_source(0), graph.outputs.back());
+        } else {
+            auto * concat = first->operand_source(0).defining_op();
+            for (auto input : concat->operands_source()) {
+                ASSERT_EQ(input.defining_op()->name(), "pd_op.dequantize_linear");
+                EXPECT_EQ(input.defining_op()->operand_source(1), first->operand_source(1));
+            }
+        }
+        auto size = block->size();
+        RunQdqPass(graph, pir::CreateQdqLegalizePass());
+        EXPECT_EQ(block->size(), size);
+    }
+}
 
 TEST(OptimizerQdqFusion, RealOutputConvPreservesExportedDecodeAndSharedResult) {
     RealOutputConvGraph source(2, core::dtype::kFloat32);

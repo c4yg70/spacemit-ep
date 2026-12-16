@@ -5,7 +5,9 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.h"
 #include "paddle/cinn/hlir/framework/spine_bufferization.h"
+#include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
 #include "paddle/frontend/passes_infer_shape.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 
 namespace spacemit::optimizer_test {
 TEST(OptimizerPassOptions, InitializerOrderAndReadDomains) {
@@ -606,6 +608,132 @@ TEST(OptimizerPassOptions, DeferredInferencePreservesTypesUntilShapeBinding) {
             EXPECT_EQ(pir::ValueDims(output), concrete);
         }
     }
+}
+
+TEST(OptimizerPassOptions, FailedPrepareKeepsPublishedFacts) {
+    namespace fe = cinn::tile_compiler;
+    SpineGraphTestBuilder builder("prepare_retry");
+    builder.AddInput("x", { 6 }, core::dtype::kFloat32);
+    builder.AddInput("shape", { 2 }, core::dtype::kInt64);
+    builder.AddOutput("result", { -1, -1 }, core::dtype::kFloat32);
+    builder.AddNode("reshape", "Reshape", { "x", "shape" }, { "result" });
+    auto       graph    = builder.Build();
+    auto       imported = fe::SpineGraphImporter::Import(*graph);
+    // Supply the constant after import to keep the target as an SSA operand.
+    const auto target   = imported.tensor_data.RegisterConstant(
+        *imported.program->block(), pir::AsTensorType(imported.inputs[1]), Bytes<int64_t>({ 2, 3 }));
+    const auto result = imported.outputs.front();
+    result.defining_op()->operand(1).set_source(target);
+    fe::RunPassesInferShape(imported, fe::ShapePhase::kPrepare);
+    auto & analysis = pir::ShapeAnalysisManager::Instance().Get(imported.program.get());
+    imported.tensor_data.ReplaceConstant(target, Bytes<int64_t>({ 4, 2 }));
+    // Reproduce the seed collected by the early fold before the failing prepare.
+    pir::ShapeInputData inputs;
+    auto                seeded = analysis.NewInferenceContext(*imported.program->block());
+    pir::SeedShapeData(*imported.program->block(), *seeded, &imported.tensor_data, nullptr, &inputs);
+    ASSERT_EQ(inputs.entries.size(), 1u);
+    ASSERT_EQ(inputs.entries.front().data, (std::vector<symbol::DimExpr>{ 4, 2 }));
+    EXPECT_THROW(fe::RunPassesInferShape(imported, inputs), std::invalid_argument);
+
+    // A failed walk must not replace the last complete facts with its new target.
+    const auto * old_target = analysis.TryGetShapeOrDataForValue(target);
+    const auto * old_result = analysis.TryGetShapeOrDataForValue(result);
+    ASSERT_NE(old_target, nullptr);
+    ASSERT_NE(old_result, nullptr);
+    ASSERT_TRUE(old_target->data());
+    EXPECT_EQ(*old_target->data(), (std::vector<symbol::DimExpr>{ 2, 3 }));
+    EXPECT_EQ(old_result->shape(), *old_target->data());
+    imported.tensor_data.ReplaceConstant(target, Bytes<int64_t>({ 3, 2 }));
+    fe::RunPassesInferShape(imported, fe::ShapePhase::kPrepare);
+    EXPECT_EQ(pir::ValueDims(result), (SpineDims{ 3, 2 }));
+}
+
+TEST(OptimizerPassOptions, PrepareInputsAreLocalToOneFrontendRun) {
+    pir::TensorDataContext data;
+    auto *                 ctx = pir::IrContext::Instance();
+    pir::Program           program(ctx);
+    auto &                 block = *program.block();
+    const auto             type  = [&](pir::Type dtype, const SpineDims & dims) {
+        return pir::DenseTensorType::get(ctx, dtype, common::make_ddim(dims));
+    };
+    const auto    i64     = pir::Int64Type::get(ctx);
+    const auto    scalar  = data.RegisterConstant(block, type(pir::Int32Type::get(ctx), {}), Bytes<int32_t>({ -1 }));
+    const auto    empty   = data.RegisterConstant(block, type(i64, { 0 }), {});
+    const int64_t large   = 9007199254740993LL;
+    const auto    vector  = data.RegisterConstant(block, type(i64, { 64 }), Bytes<int64_t>(SpineDims(64, large)));
+    const auto    over    = data.RegisterConstant(block, type(i64, { 65 }), Bytes<int64_t>(SpineDims(65, 1)));
+    const auto    missing = block.AddArg(type(i64, { 1 }));
+    data.DeclareInitializer(missing);
+    const auto real    = data.RegisterF32(&block, {}, { 2.f });
+    const auto input   = block.AddArg(type(i64, { 1 }));
+    auto       runtime = data.ScopeRuntimeData();
+    runtime.BindInt64(input, { 7 });
+
+    auto &              analysis = pir::ShapeAnalysisManager::Instance().Get(&program);
+    pir::ShapeInputData inputs;
+    auto                first = analysis.NewInferenceContext(block);
+    pir::SeedShapeData(block, *first, &data, nullptr, &inputs);
+    // Only decoded inputs can cross the walk boundary, even with an open runtime scope.
+    auto second = analysis.NewInferenceContext(block);
+    ASSERT_TRUE(inputs.TryApply(block, *second, data));
+    ASSERT_EQ(inputs.entries.size(), 3u);
+    for (auto value : { scalar, empty, vector }) {
+        const auto & entry = second->GetShapeOrDataForValue(value);
+        ASSERT_TRUE(entry.data());
+        EXPECT_EQ(entry, first->GetShapeOrDataForValue(value));
+    }
+    EXPECT_TRUE(second->GetShapeOrDataForValue(empty).data()->empty());
+    EXPECT_EQ(second->GetShapeOrDataForValue(vector).data()->at(63).Get<int64_t>(), large);
+    for (auto value : { over, missing, real, input }) {
+        EXPECT_FALSE(second->GetShapeOrDataForValue(value).data());
+    }
+
+    // A new block argument invalidates the entire batch before writing the first entry.
+    const auto added   = data.RegisterConstant(block, type(i64, { 1 }), Bytes<int64_t>({ 9 }));
+    auto       changed = analysis.NewInferenceContext(block);
+    EXPECT_FALSE(inputs.TryApply(block, *changed, data));
+    EXPECT_FALSE(changed->GetShapeOrDataForValue(scalar).data());
+    pir::SeedShapeData(block, *changed, &data, nullptr, &inputs);
+    ASSERT_TRUE(changed->GetShapeOrDataForValue(added).data());
+    EXPECT_EQ(changed->GetShapeOrDataForValue(added).data()->front().Get<int64_t>(), 9);
+
+    data.ReplaceConstant(added, Bytes<int64_t>({ 12 }));
+    data.ReleasePayload(vector);
+    auto                next = analysis.NewInferenceContext(block);
+    pir::ShapeInputData next_inputs;
+    pir::SeedShapeData(block, *next, &data, nullptr, &next_inputs);
+    ASSERT_TRUE(next->GetShapeOrDataForValue(added).data());
+    EXPECT_EQ(next->GetShapeOrDataForValue(added).data()->front().Get<int64_t>(), 12);
+    EXPECT_FALSE(next->GetShapeOrDataForValue(vector).data());
+}
+
+TEST(OptimizerPassOptions, PostStructureSeesNewBlockArguments) {
+    namespace fe = cinn::tile_compiler;
+    SpineGraphTestBuilder builder("post_structure_inputs");
+    builder.AddInput("x", { 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("a", { 2 }, core::dtype::kFloat32);
+    builder.AddInitializer("b", { 2 }, core::dtype::kFloat32);
+    builder.AddTensor("sum", { 2 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { 2 }, core::dtype::kFloat32);
+    builder.AddNode("fold", "Add", { "a", "b" }, { "sum" });
+    builder.AddNode("live", "Add", { "x", "sum" }, { "y" });
+    auto                  graph = builder.Build();
+    const InitializerData data{
+        { "a", Bytes<float>({ 1, 2 }) },
+        { "b", Bytes<float>({ 3, 4 }) }
+    };
+    auto imported = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+    fe::RunPassesFrontendCommon(imported, fe::DefaultFrontendOptions(0));
+    auto * live = imported.outputs.front().defining_op();
+    ASSERT_NE(live, nullptr);
+    ASSERT_EQ(live->name(), "pd_op.add");
+    const auto folded = live->operand_source(1);
+    ASSERT_TRUE(imported.tensor_data.IsInitializer(folded));
+    EXPECT_EQ(imported.tensor_data.Read(folded), (std::vector<double>{ 4, 6 }));
+    const auto & analysis = pir::ShapeAnalysisManager::Instance().Get(imported.program.get());
+    const auto * fact     = analysis.TryGetShapeOrDataForValue(folded);
+    ASSERT_NE(fact, nullptr);
+    EXPECT_EQ(fact->shape(), (std::vector<symbol::DimExpr>{ 2 }));
 }
 
 TEST(OptimizerPassOptions, TensorDataContextUnifiesInitializersAndScopedRuntimeShapeValues) {

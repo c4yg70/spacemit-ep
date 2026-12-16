@@ -157,6 +157,54 @@ TEST(SpineGraphTestBuilderTest, InitializerIsConstant) {
     EXPECT_EQ(initializers[0]->Name(), "w");
 }
 
+TEST(SpineGraphTestBuilderTest, InitializerIndexTracksCopyRemovalAndReinsertion) {
+    using ::spacemit::framework::SpineGraph;
+    using ::spacemit::framework::SpineTensor;
+    SpineGraphTestBuilder builder("initializer_membership");
+    auto &                a = builder.AddInitializer("a", { 2 }, ::spacemit::core::dtype::kFloat32);
+    auto &                b = builder.AddInitializer("b", { 2 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("unused", { 2 }, ::spacemit::core::dtype::kFloat32);
+    auto graph = builder.Build();
+    graph->AddGraphInitializers(&a);
+    graph->GetSpineTensor("unused")->SetConstant();
+    EXPECT_FALSE(graph->IsInitializer("unused"));
+    a.SetConstant(false);
+    EXPECT_TRUE(graph->IsInitializer("a"));
+    SpineGraph copy(*graph);
+    EXPECT_TRUE(copy.IsInitializer("a"));
+    EXPECT_FALSE(copy.EraseTensorIfUnreferenced("a"));
+    EXPECT_TRUE(copy.EraseTensorIfUnreferenced("unused"));
+    copy.RemoveTensor("a");
+    // A registration in the copy must never change a tensor owned by the source.
+    EXPECT_THROW(copy.AddGraphInitializers(&a), std::runtime_error);
+    EXPECT_FALSE(copy.HasInitializer("a"));
+    EXPECT_TRUE(copy.IsInitializer("b"));
+
+    // The new tensor belongs at the end of the copy, independent of the original's order.
+    copy.AddTensor(std::make_unique<SpineTensor>("a"));
+    copy.AddGraphInitializers(copy.GetSpineTensor("a"));
+    EXPECT_TRUE(copy.IsInitializer("a"));
+    EXPECT_EQ(copy.GetGraphInitializers(),
+              (std::vector<SpineTensor *>{ copy.GetSpineTensor("b"), copy.GetSpineTensor("a") }));
+    EXPECT_EQ(graph->GetGraphInitializers(), (std::vector<SpineTensor *>{ &a, &b }));
+}
+
+TEST(SpineGraphTestBuilderTest, RejectedDeferredInitializerDoesNotReserveItsName) {
+    SpineGraphTestBuilder              builder("deferred_owner");
+    auto &                             weight = builder.AddTensor("weight", { 2 }, ::spacemit::core::dtype::kFloat32);
+    auto                               graph  = builder.Build();
+    ::spacemit::framework::SpineTensor foreign("weight");
+    ONNX_NAMESPACE::TensorProto        payload;
+    const auto                         read = [&]() {
+        return &payload;
+    };
+    EXPECT_THROW(graph->AddDeferredInitializer(foreign, read), std::runtime_error);
+    ASSERT_FALSE(graph->HasInitializer("weight"));
+    graph->AddDeferredInitializer(weight, read);
+    EXPECT_TRUE(graph->IsInitializer("weight"));
+    EXPECT_EQ(graph->GetConstantInitializer("weight"), &payload);
+}
+
 // Test: MarkOutput on an existing tensor works.
 TEST(SpineGraphTestBuilderTest, MarkOutputOnExistingTensor) {
     SpineGraphTestBuilder builder("test_mark_output");
