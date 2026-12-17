@@ -34,17 +34,32 @@ repos:
         entry: shellcheck
         files: '^scripts/.*\.sh$'
 
-  # Local hook: the agent harness under .agents/ must stay internally
-  # consistent (see .agents/shared/run.md for what each check protects).
+  # Check complete inventories. Deletions have no staged filename.
   - repo: local
     hooks:
       - id: agent-harness
         name: agent harness consistency
         description: check .agents/ against AGENTS.md and the shared workflow docs
-        language: system
+        language: python
+        additional_dependencies: [markdown-it-py==3.0.0, PyYAML==6.0.2]
         entry: python3 scripts/check_agent_harness.py
         pass_filenames: false
-        files: '^(AGENTS\.md|CLAUDE\.md|\.agents/|scripts/check_agent_harness\.py)'
+        always_run: true
+
+      - id: agent-experience
+        name: OKF v0.2 experience and indexes
+        language: python
+        additional_dependencies: [markdown-it-py==3.0.0, PyYAML==6.0.2]
+        entry: python3 scripts/check_agent_experience.py
+        pass_filenames: false
+        always_run: true
+
+      - id: ocr-rules
+        name: OCR rules match the EP review contract
+        language: system
+        entry: python3 scripts/sync_ocr_rules.py
+        pass_filenames: false
+        always_run: true
 
 exclude: |
   (?x)(

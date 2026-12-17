@@ -824,7 +824,7 @@ K 轴顺序与 `spe_im2col_2d_nc` + `spe_pack` 完全一致，依次为 **kh、�
 
 ## v2 行表窗口内核：`spe_conv2d_dw_nc` / `spe_pool2d_avg/max_nc`（kernel-ext）
 
-Pool2D 和 DWConv2D 共用计算 ABI（设计见 `.agents/specs/2026-08-28-pool2d-dwconv-row-table-abi-design.md`）。
+Pool2D 和 DWConv2D 共用计算 ABI，参数约定见下方接口定义及 [OKF 行表说明](../okf-helper/references/nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc)。
 编译器路径**只生成 v2**，v1 稠密帧 ABI 保留用于兼容，见下节。
 
 DW v2 为每个受支持的几何配置注册 NB16/32/64/128，包括 7x7/s1/d1。

@@ -1,0 +1,8 @@
+# 经验变更
+
+## 2026-12-17
+
+* 新增 [高秩形状的末轴反例](default/rank-boundaries.md) 和 [协作网格的空分片](default/cooperative-barriers.md)，区分准入、计划选择与实际执行。
+* 新增 [RVV 扩宽累加](kernel/rvv-fp16-widening.md) 和 [归约次序反例](kernel/reduction-accumulation-order.md)，分别描述性能选择和数值约束。
+* 新增 [运行库身份](debugging/runtime-library-identity.md)，标注历史记录的可复核范围。
+* 将内网来源地址换成可在本地核对的固定 Git 对象，保留原始版本和位置。

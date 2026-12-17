@@ -13,8 +13,13 @@ EP 编译已分配的子图时，再通过 `CheckAndLegalizeGraph` 执行所选�
 [Default 校验](../src/backend/default/spine_default_capability.cc) ·
 [TileCompiler 校验](../src/backend/tile_compiler/spine_tile_compiler_capability.cc)
 
-Default 导入 PIR 时使用的 [`DDim`](../src/paddle/common/ddim.h) 可表示 rank 0（标量）至 16 的张量形状。
-各算子仍须满足表中更严格的 rank 和布局约束。
+<a id="default-rank"></a>
+
+Default 导入 PIR 时，[`DDim::kMaxRank`](../src/paddle/common/ddim.h) 限定已知秩为 0 到 16。
+rank 0 表示标量，`DDim` 的 rank 值为 -1 表示秩未知。各算子仍有各自的准入、布局和后端约束。
+例如，`Reshape` 由子图输入提供的运行时形状是一维整数向量，其长度才是目标秩。
+长度 16 可以进入后续校验，长度 17 在 [Default 准入](../src/backend/default/spine_default_capability.cc)阶段即被拒绝。
+见[高秩边界用例](testing/README.md#default-rank-and-attention)。
 
 表中的 QDQ 指模型中的 QuantizeLinear / DequantizeLinear 边界及其融合条件。符合条件的 signed INT8 算术融合在
 支持的实数域、形状和不可变编码上执行。独立 Q/DQ 的类型支持单列。TileCompiler 执行还要求编译时解析所需的
@@ -40,7 +45,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `And` | opset 7+ 无旧广播属性，两输入和输出均为 BOOL，支持尾轴多向广播、动态维度、标量与空张量；非零字节按逻辑真归一输出 `0`/`1`。 | opset 7+，两输入和输出均为 BOOL，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
 | `ArgMax` | FP16/FP32 或 INT8 输入，INT64 输出。已知秩、单固定轴，支持动态维度、标量结果和首个或末个并列索引，归约轴非空。 | — |
 | `ArgMin` | FP16/FP32 或 INT8 输入，INT64 输出。已知秩、单固定轴，支持动态维度、标量结果和首个或末个并列索引，归约轴非空。 | — |
-| `Attention` | **仅融合**符合条件的自注意力子图。FP16/FP32，等 Q/KV 头数与序列长度，支持独立 V head 宽度。四维 Q/K/V（含动态 batch/seq、RoPE 广播序列符号及转置前输入缩放）可带一个同型广播加性 mask，Swin 融合携带两个按序相加的同型广播 mask。 | **仅融合**匹配的自注意力原语子图。融合后要求静态形状并满足整算子约束。 |
+| `Attention` | **仅融合**符合条件的自注意力子图。FP16/FP32，等 Q/KV 头数与序列长度，支持独立 V head 宽度。四维 Q/K/V（含动态 batch/seq、RoPE 广播序列符号及转置前输入缩放）可带一个同型广播加性 mask，Swin 融合携带两个按序相加的同型广播 mask。普通 Attention 可在既有支持范围内[选择协作调度](tile_compiler/operator_call.md#default-attention-schedule)。 | **仅融合**匹配的自注意力原语子图。融合后要求静态形状并满足整算子约束。 |
 | `AveragePool` | 1D/2D/3D、单输出、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充及 `count_include_pad=0/1`，静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，仅四维二维窗口、单输出及 `ceil_mode=0`。有 padding（含 `SAME_*`）须 `count_include_pad=1`。dilation 为 `[1,1]`，也支持 3×3、stride 1、dilation 2 的组合，具体窗口须有目标构件。符合条件的逐张量 INT8 Q/DQ 可融合。 |
 | `BatchNormalization` | opset 7+ 推理模式（`training_mode=0`、单 Y 输出），同型 FP16/FP32 输入输出，支持秩 1 及以上与 NCHW/NHWC（含 ORT `com.ms.internal.nhwc`）。opset 14+ 允许 `scale`/`B` 与 `mean`/`var` 独立使用 FP16/FP32，FP32 累加。 | — |
 | `BitwiseAnd` | opset 18+，两输入与输出同型，支持全部 8 种整数类型（INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），按尾轴多向广播，支持动态维度、标量与空张量。 | opset 18+，同型全部 8 种整数类型，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |

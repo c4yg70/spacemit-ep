@@ -13,11 +13,10 @@ dispatch 和布局。Default 通过 `SPACEMIT_EP_IMPL_BACKEND=default` 选择。
 | 3. 注册 | 接通 ONNX 准入、导入、IR、dispatch 工厂和内核。沿成功路径检查必需的准备 op、可选分支和物化路径。 | 支持条件在每个阶段都成立。按实际支持更新算子支持表、PIR 定义和受影响的设计文档。 |
 | 4. 验证 | 跑相关 GTest 和最小 ONNX 用例。按影响范围验证共享前端、TileCompiler 或目标板 kernel。 | 记录构建版本、命令、用例、后端、线程和结果。需要时确认实际分区和 dispatch。 |
 
-仓库的算子工作流将单文件小改、常规算子开发和涉及多算子、新布局或内核 ABI 的变更分级。
-常规路径先侦察、再实现和验证。较大的变更按现有流程先确认布局、资源及 ABI 设计。
-验证记录和收尾沿用项目约定。
-[算子工作流](../.agents/prompts/operator-dev.md) · [工作记录](../.agents/shared/run.md) ·
-[贡献指南](CONTRIBUTING.md)
+Agent 按交付目标选择[新增能力](../.agents/prompts/feature.md)、[修复缺陷](../.agents/prompts/bug-fix.md)
+或[性能优化](../.agents/prompts/performance.md)，复用 [Default 开发技能](../.agents/skills/default-operator-dev/SKILL.md)。
+依据实际契约和影响范围[判断风险](../.agents/shared/risk.md)，按[验证证据](../.agents/shared/evidence.md)
+与[工作记录](../.agents/shared/run.md)约定交付。分支及提交要求见[贡献指南](CONTRIBUTING.md)。
 
 ## 1. 定义
 
@@ -75,6 +74,8 @@ Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签�
 写导入规则时保留端口身份和结果顺序。可覆盖 initializer 是运行时输入，缺省时才用 initializer 的值。
 要求不可变参数的规则应核对这一属性，再读取具体内容。rank 0 表示逻辑标量，零长度维表示空张量。
 未知秩、符号维和缺省槽位也应分别保留。对缺省输入的语义依赖已登记的 schema。
+扩展高秩输入时，分别核对 [PIR 形状表示上限](supported_operators.md#default-rank)、算子准入和实际 kernel 的布局要求。
+测试应使末轴参与结果，且验证超过上限的输入在预期层被拒绝。
 [ORT 图导入](../src/frontend/onnxruntime/ort_graph_importer.cc) ·
 [共享能力表](../src/frontend/spacemit_op_manager.cc) ·
 [Default 校验](../src/backend/default/spine_default_capability.cc) ·
@@ -267,9 +268,12 @@ Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 Permut
 Default 的每个 dispatch 都有自己的 Context。TileCompiler 保持 `XXXPrepare` / `XXXForward` 外层接口，
 由每个调用点保存 Context。站点通过运行时分配和释放，`Site<Context>` 必须满足标准布局且可平凡复制。
 工作区地址归调用方管理，不写入可缓存的几何。
-Default Attention 在每次形状绑定时按每核 TCM 预算选择独立或协作调度。
-协作计划还向执行器申请共享的 V 和分数缓冲区，单线程预运行仍走独立路径。
-分块、同步和回退条件见 [Attention 调度](tile_compiler/operator_call.md#default-attention-schedule)。
+
+Default 的普通 Attention 在 `ReDispatch` 时根据逻辑任务数和每核 TCM 预算选择计划。
+`WorkspaceBytes()` 计入共享的打包 V、分数矩阵和每个逻辑任务的私有切片。私有切片须容纳独立回退。
+`Run` 还会检查本次上下文、网格与对齐，单任务预运行仍走独立路径。
+见 [Attention 调度](tile_compiler/operator_call.md#default-attention-schedule)和[定向验证](testing/README.md#default-rank-and-attention)。
+
 涉及共享状态时同时验证两种入口，详见[调用点上下文](tile_compiler/operator_call.md#调用点上下文)和
 [共享工作区用例](../test/contrib_ops/shared_workspace_test.cc)。
 
@@ -440,7 +444,7 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 
 按改动范围做 riscv64 交叉构建及 K1、K3 定向验证。板端使用本次构建和部署的产物，
 确认设备负载满足项目验证要求。模型的精度结果记录 case、参考输出、容差和实际后端。
-先看具体失败位置和分区，可通过子图 dump、profile 以及测试 helper 的 dispatch 名定位路径。
+先看具体失败位置和分区。dispatch 名用于确认选中的计划，存在运行时回退的实现还要结合 trace、调用计数或断点核对实际路径。
 [构建和板端验证](../.agents/skills/build-verify/SKILL.md) ·
 [ONNX runner 参数](tools/onnx_test_runner/README.md) ·
 [调试参数](configuration_reference.md#调试与-profile)
@@ -455,5 +459,4 @@ default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 | 只在第二帧或换 shape 后失败 | 检查是否缓存了旧数据地址、shape、pitch、输出容量或 workspace。对比容量 1 的 redispatch 路径和历史命中时的恢复路径。 |
 | 多 worker 或带 pitch 才失败 | 检查逻辑坐标到字节地址的映射、输出划分、尾部读写、scratch 对齐和所有 worker 的同步顺序。 |
 
-按项目规则提交验证通过的改动。交付时列出支持范围、主要注册点、运行过的命令和仍待验证的组合。
-[贡献指南](CONTRIBUTING.md) · [工作流收尾](../.agents/prompts/operator-dev.md)
+按[风险协议](../.agents/shared/risk.md)决定提交或交接，按[工作记录](../.agents/shared/run.md)列出支持范围、主要注册点、已执行命令和未验组合。

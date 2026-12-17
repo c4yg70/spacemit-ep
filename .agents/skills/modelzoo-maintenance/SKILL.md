@@ -23,7 +23,7 @@ description: 新增、更新、迁移或验证 modelzoo 条目、ONNX 变体、g
 4. 仅在任务涉及性能时，测量前固定矩阵、输入、计时边界、重复次数、验收标准和无效样本处理。
    Default 原生基线与 AOT EPC 使用同一空闲设备、相同输入和运行条件，按轮次交替顺序。
    保留原始样本、配置、退出码、负载和亲和性证据。隔离受干扰的测量并重做受影响的完整对照。
-   回归归因或优化走 [tile-compiler-perf](../tile-compiler-perf/SKILL.md)。
+   同后端跨版本测量遵循 [performance-analysis](../performance-analysis/SKILL.md)。仅对 K3 双后端差距叠加 [tile-compiler-perf](../tile-compiler-perf/SKILL.md)。
 5. 发布完整产物前保留旧版本及其证据，传输后核对文件摘要，最后更新目录索引和结果。
    保留复现所需的命令、产物/数据身份、参考来源、原始输出和报告。
    分开记录编译、执行、数值和性能状态，标明失败、跳过和未验证项。

@@ -1,202 +1,215 @@
 #!/usr/bin/env python3
-"""Check the committed agent harness under .agents/ for internal consistency.
-
-Usage:
-    python3 scripts/check_agent_harness.py
-
-Exit code:
-    0 - the harness is consistent
-    1 - at least one violation; every violation is printed
-
-Run by pre-commit (hook id `agent-harness`). Each check encodes a drift this
-harness already produced, or that a reader would silently follow:
-
-    H1 AGENTS.md exists and CLAUDE.md imports it.
-    H2 every workflow prompt wires in the shared docs and names its run dir.
-    H3 the run-dir prefixes in use are exactly the ones Rule 14 declares.
-    H4 every artifact written to a run dir is named in the artifact table.
-    H5 every `.agents/...` reference resolves; no role or skill file is dead.
-    H6 .gitignore keeps the harness tracked and local workspace/history untracked.
-"""
+"""Validate EP workflow entry points, references and workspace boundaries."""
 
 import re
 import subprocess
 import sys
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-ROOT = Path(__file__).resolve().parent.parent
-AGENTS = ROOT / "AGENTS.md"
-CLAUDE = ROOT / "CLAUDE.md"
-SHARED_RUN = ROOT / ".agents" / "shared" / "run.md"
-SHARED_DELEGATION = ROOT / ".agents" / "shared" / "delegation.md"
-PROMPTS = sorted((ROOT / ".agents" / "prompts").glob("*.md"))
-ROLE_FILES = sorted((ROOT / ".agents" / "agents").glob("*.md"))
-SKILL_DIRS = sorted(d for d in (ROOT / ".agents" / "skills").iterdir() if d.is_dir())
-SKILL_FILES = sorted(p for d in SKILL_DIRS for p in d.rglob("*.md"))
+import yaml
+from markdown_it import MarkdownIt
 
-RUN_DIR_PREFIX_RE = re.compile(r"\.agents/workspace/([a-z][a-z-]*)-<slug>-<yyyymmdd>")
-RUN_DIR_DECL_RE = re.compile(r"\.agents/workspace/[a-z-]+-<slug>-<yyyymmdd>")
-ARTIFACT_SLOT_RE = re.compile(r"<run-dir>/([A-Za-z0-9_.-]+\.md)")
-BACKTICK_RE = re.compile(r"`([^`]+)`")
-PREFIX_LIST_RE = re.compile(r"taken from the workflow \(([^)]*)\)")
-TABLE_ROW_RE = re.compile(r"\|\s*`([^`]+)`\s*\|")
-
-violations = []
-
-
-def fail(where, message):
-    violations.append(f"{where}: {message}")
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = ROOT / ".agents"
+RULES = ROOT / "AGENTS.md"
+IMPORT = ROOT / "CLAUDE.md"
+RUN = HARNESS / "shared/run.md"
+DELEGATION = HARNESS / "shared/delegation.md"
+ROLES = HARNESS / "agents"
+PROMPTS = HARNESS / "prompts"
+SKILLS = HARNESS / "skills"
+MARKDOWN = MarkdownIt().enable("table")
+RUN_DIR = re.compile(r"\.agents/workspace/([a-z][a-z-]*)-<slug>-<yyyymmdd>/?")
+PREFIXES = re.compile(r"taken from the workflow \(([^)\n]*)\)")
+ARTIFACT = re.compile(r"<run-dir>/([a-zA-Z0-9_./-]+)")
 
 
-def read(path):
-    return path.read_text(encoding="utf-8")
-
-
-def rel(path):
+def relative(path):
     return path.relative_to(ROOT).as_posix()
 
 
-def harness_docs():
-    return [AGENTS, CLAUDE, SHARED_RUN, SHARED_DELEGATION] + PROMPTS + ROLE_FILES + SKILL_FILES
+def references(body):
+    """Only inspect inline Markdown. Fenced examples are not declarations."""
+    for token in MARKDOWN.parse(body):
+        if token.type == "inline":
+            for child in token.children:
+                if child.type == "code_inline":
+                    yield "code", child.content
+                elif child.type == "link_open":
+                    yield "link", child.attrGet("href")
 
 
-def check_agents_imported():
-    if not AGENTS.is_file():
-        fail("AGENTS.md", "missing: it is the single source of truth for the rules")
-        return
-    if not CLAUDE.is_file():
-        fail("CLAUDE.md", "missing: it imports AGENTS.md for Claude Code")
-        return
-    if "@AGENTS.md" not in read(CLAUDE):
-        fail("CLAUDE.md", "does not import AGENTS.md (expected an '@AGENTS.md' line)")
+def read_entry(path, errors):
+    text = path.read_text(encoding="utf-8")
+    if path.parent not in (PROMPTS, ROLES) and path.name != "SKILL.md":
+        return text
+    lines = text.splitlines()
+    try:
+        if not lines or lines[0] != "---":
+            raise ValueError("missing frontmatter")
+        end = lines.index("---", 1)
+        fields = yaml.safe_load("\n".join(lines[1:end]))
+        if not isinstance(fields, dict) or not str(fields.get("description") or "").strip():
+            raise ValueError("missing description")
+        if path.parent != PROMPTS:
+            name = path.stem if path.parent == ROLES else path.parent.name
+            if fields.get("name") != name:
+                raise ValueError(f"expected name {name!r}")
+        return "\n".join(lines[end + 1:])
+    except (ValueError, yaml.YAMLError) as error:
+        errors.append(f"{relative(path)}: invalid frontmatter: {error}")
+        return ""
 
 
-def check_prompts():
-    for prompt in PROMPTS:
-        text = read(prompt)
-        for shared in (SHARED_DELEGATION, SHARED_RUN):
-            if rel(shared) not in text:
-                fail(rel(prompt), f"does not reference {rel(shared)}")
-        if not RUN_DIR_DECL_RE.search(text):
-            fail(rel(prompt), "does not name its run directory "
-                              "(.agents/workspace/<prefix>-<slug>-<yyyymmdd>)")
+def check_links(path, refs, errors, *, external=False):
+    """Project paths in code spans start at the repo, links at the document."""
+    for kind, value in refs:
+        if kind == "code":
+            if not value.startswith(".agents/") or any(m in value for m in ("<", ">", "*", "...")):
+                continue
+            if value in (".agents/workspace/", ".agents/history/"):
+                continue
+            dest = ROOT / value
+        else:
+            if not value:
+                errors.append(f"{relative(path)}: empty link destination")
+                continue
+            link = urlsplit(value)
+            if link.scheme or link.netloc or not link.path:
+                continue
+            dest = path.parent / unquote(link.path)
+        dest = dest.resolve()
+        if external and HARNESS not in dest.parents:
+            continue
+        if ROOT not in dest.parents or not dest.exists():
+            errors.append(f"{relative(path)}: unresolved reference {value!r}")
+        else:
+            yield dest
 
 
-def check_prefixes():
-    declared_match = PREFIX_LIST_RE.search(read(AGENTS))
-    if not declared_match:
-        fail("AGENTS.md", "cannot locate the Rule 14 prefix list "
-                         "('taken from the workflow (...)' with backticked prefixes)")
-        return
-    declared = set(BACKTICK_RE.findall(declared_match.group(1)))
+def check_workflows(docs, refs, errors):
+    # Read the same single-line declaration as clean_agent_workspace.sh.
+    declarations = PREFIXES.findall(docs[RULES])
+    declared = set(re.findall(r"`([a-z][a-z-]*)`", declarations[0])) if len(declarations) == 1 else set()
     if not declared:
-        fail("AGENTS.md", "the Rule 14 prefix list names no prefix")
-        return
-    used = {}
-    for doc in harness_docs():
-        if not doc.is_file():
-            continue
-        for prefix in RUN_DIR_PREFIX_RE.findall(read(doc)):
-            used.setdefault(prefix, set()).add(rel(doc))
-    for prefix in sorted(set(used) - declared):
-        fail(", ".join(sorted(used[prefix])),
-             f"uses run-dir prefix '{prefix}', which AGENTS.md Rule 14 does not declare")
-    for prefix in sorted(declared - set(used)):
-        fail("AGENTS.md", f"Rule 14 declares run-dir prefix '{prefix}', "
-                          "but no workflow uses it")
+        errors.append("AGENTS.md: expected one Rule 14 workflow prefix list")
+    artifacts = set()
+    first_cell = False
+    for token in MARKDOWN.parse(docs[RUN]):
+        if token.type == "tr_open":
+            first_cell = True
+        elif token.type == "inline" and first_cell:
+            if len(token.children) == 1 and token.children[0].type == "code_inline":
+                artifacts.add(token.children[0].content)
+            first_cell = False
+    for required in ("evidence/index.tsv", "experiments.tsv"):
+        if required not in artifacts:
+            errors.append(f"{relative(RUN)}: missing artifact {required}")
+    for path, entries in refs.items():
+        tokens = [value for kind, value in entries if kind == "code"]
+        prefixes = {match[1] for token in tokens if (match := RUN_DIR.fullmatch(token))}
+        if path.parent == PROMPTS:
+            for shared in (RUN, DELEGATION):
+                if relative(shared) not in tokens:
+                    errors.append(f"{relative(path)}: missing {relative(shared)}")
+            if not prefixes:
+                errors.append(f"{relative(path)}: missing run directory declaration")
+        for prefix in sorted(prefixes - declared):
+            errors.append(f"{relative(path)}: undeclared run prefix {prefix}")
+        if path == RUN:
+            for prefix in sorted(declared - prefixes):
+                errors.append(f"{relative(RUN)}: missing directory for prefix {prefix}")
+        for token in tokens:
+            match = ARTIFACT.fullmatch(token)
+            if match and match[1] not in artifacts:
+                errors.append(f"{relative(path)}: {token!r} missing from {relative(RUN)}")
 
 
-def check_artifacts():
-    if not SHARED_RUN.is_file():
-        fail(rel(SHARED_RUN), "missing: it owns the artifact table")
-        return
-    table = set(TABLE_ROW_RE.findall(read(SHARED_RUN)))
-    if not table:
-        fail(rel(SHARED_RUN), "cannot locate the artifact table")
-        return
-    for doc in harness_docs():
-        if not doc.is_file():
-            continue
-        for name in ARTIFACT_SLOT_RE.findall(read(doc)):
-            if name not in table:
-                fail(rel(doc), f"writes '<run-dir>/{name}', which the artifact table "
-                               f"does not define (defined: {', '.join(sorted(table))})")
+def check_reachability(refs, errors):
+    # A self-reference or an isolated group of mutually linked skills is not a route.
+    names = {p.stem: p for p in refs if p.parent == ROLES}
+    for directory in SKILLS.iterdir():
+        if directory.is_dir() and not directory.name.startswith("."):
+            entry = directory / "SKILL.md"
+            if entry not in refs:
+                errors.append(f"{relative(entry)}: missing skill entry")
+            names[directory.name] = entry
+
+    edges = {}
+    for path, entries in refs.items():
+        targets = set(check_links(path, entries, errors))
+        targets.update(names[t] for kind, t in entries if kind == "code" and t in names)
+        if path.is_relative_to(SKILLS):
+            for prompt in sorted(t for t in targets if t.parent == PROMPTS):
+                errors.append(f"{relative(path)}: move routing to AGENTS.md instead of calling {relative(prompt)}")
+        edges[path] = targets
+    # Only prompt-to-prompt transitions can recursively start a playbook.
+    prompts = {p: [t for t in targets if t.parent == PROMPTS]
+               for p, targets in edges.items() if p.parent == PROMPTS}
+    try:
+        TopologicalSorter(prompts).prepare()
+    except CycleError as error:
+        errors.append("circular prompts: " + " -> ".join(relative(p) for p in error.args[1]))
+
+    pending = [RULES]
+    reached = set()
+    while pending:
+        page = pending.pop()
+        if page not in reached:
+            reached.add(page)
+            pending.extend(edges.get(page, ()))
+    for path in sorted(refs):
+        is_entry = path.parent in (ROLES, PROMPTS, HARNESS / "principles") or path.name == "SKILL.md"
+        if is_entry and path not in reached:
+            errors.append(f"{relative(path)}: no route from AGENTS.md")
+
+    # A project guide may refer to a prompt, but cannot make an orphan role reachable.
+    for path in sorted((ROOT / "doc").rglob("*.md")):
+        body = path.read_text(encoding="utf-8")
+        if ".agents/" in body:
+            list(check_links(path, references(body), errors, external=True))
 
 
-def check_references():
-    for doc in harness_docs():
-        if not doc.is_file():
-            continue
-        for token in BACKTICK_RE.findall(read(doc)):
-            if not token.startswith(".agents/"):
-                continue
-            # Skip prose placeholders: `<name>`, `*.md`, `.agents/...`.
-            if any(marker in token for marker in "<>*.."):
-                continue
-            if "/" in token.rstrip("/") and not (ROOT / token.rstrip("/")).exists():
-                fail(rel(doc), f"references '{token}', which does not exist")
-
-    pool = {doc: read(doc) for doc in harness_docs() if doc.is_file()}
-    entries = [(p.stem, "role", p) for p in ROLE_FILES] + \
-              [(d.name, "skill", d) for d in SKILL_DIRS]
-    for name, kind, definition in entries:
-        pattern = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
-        if not any(pattern.search(text) for doc, text in pool.items() if doc != definition):
-            fail(rel(definition), f"{kind} file is not referenced by any other harness doc")
-
-
-def git_ignores(path):
-    # --no-index: ask about the ignore *rules*, not about whether the path is
-    # already tracked (a tracked path is never reported as ignored).
-    proc = subprocess.run(["git", "check-ignore", "--no-index", "-q", path], cwd=ROOT,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
-    raise RuntimeError(f"git check-ignore {path} failed: {proc.stderr.strip()}")
-
-
-def check_gitignore():
-    for path in ("AGENTS.md", ".agents/shared/run.md", ".agents/prompts/operator-dev.md"):
-        if git_ignores(path):
-            fail(".gitignore", f"harness file '{path}' is ignored; it must stay committed")
-    for path in (".agents/workspace/example-20260101/handoff.md",
-                 ".agents/history/20260101/summary.md"):
-        if not git_ignores(path):
-            fail(".gitignore", f"'{path}' is not ignored; workspace and history must stay local")
-
-    tracked = subprocess.run(
-        ["git", "ls-files", "--", ".agents/workspace/", ".agents/history/"],
-        cwd=ROOT, check=True, capture_output=True, text=True,
-    ).stdout.splitlines()
-    if tracked:
-        fail(".gitignore", "local workspace/history files are tracked: " + ", ".join(tracked))
+def check_gitignore(paths, errors):
+    scratch = [".agents/workspace/example-20260101/handoff.md", ".agents/history/example/summary.md"]
+    tracked = [relative(path) for path in paths]
+    proc = subprocess.run(["git", "check-ignore", "--no-index", "--stdin"], cwd=ROOT,
+                          input="\n".join(tracked + scratch) + "\n", text=True, capture_output=True)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(proc.stderr.strip())
+    ignored = set(proc.stdout.splitlines())
+    for name in sorted(ignored.intersection(tracked)):
+        errors.append(f"{name}: harness files must not be ignored")
+    for name in sorted(set(scratch) - ignored):
+        errors.append(f"{name}: must be ignored")
+    local = subprocess.check_output(["git", "ls-files", "--", ".agents/workspace/", ".agents/history/"],
+                                    cwd=ROOT, text=True)
+    for name in local.splitlines():
+        errors.append(f"{name}: local agent data must not be tracked")
 
 
 def main():
-    checks = [
-        ("H1 AGENTS.md/CLAUDE.md", check_agents_imported),
-        ("H2 workflow prompts", check_prompts),
-        ("H3 run-dir prefixes", check_prefixes),
-        ("H4 artifact names", check_artifacts),
-        ("H5 references", check_references),
-        ("H6 .gitignore", check_gitignore),
-    ]
-    for name, check in checks:
-        try:
-            check()
-        except (OSError, RuntimeError) as error:
-            fail(name, f"check could not run: {error}")
-
-    if violations:
-        print("agent harness check failed:", file=sys.stderr)
-        for violation in violations:
-            print(f"  {violation}", file=sys.stderr)
+    paths = {RULES, IMPORT, RUN, DELEGATION}
+    for directory in ("prompts", "agents", "shared", "principles", "skills"):
+        paths.update((HARNESS / directory).rglob("*.md"))
+    errors = []
+    try:
+        docs = {p: read_entry(p, errors) for p in sorted(paths)}
+        if "@AGENTS.md" not in docs[IMPORT].splitlines():
+            errors.append("CLAUDE.md: missing @AGENTS.md import")
+        refs = {path: list(references(text)) for path, text in docs.items()}
+        check_workflows(docs, refs, errors)
+        check_reachability(refs, errors)
+        check_gitignore(paths.union((ROOT / "doc/experience").rglob("*.md")), errors)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        errors.append(str(error))
+    if errors:
+        for message in errors:
+            print(f"agent harness: {message}", file=sys.stderr)
         return 1
-
-    print(f"agent harness consistent: {len(checks)} checks over "
-          f"{len(PROMPTS)} prompts, {len(ROLE_FILES)} roles, {len(SKILL_DIRS)} skills")
+    print(f"Agent harness consistent: {len(paths)} documents checked")
     return 0
 
 

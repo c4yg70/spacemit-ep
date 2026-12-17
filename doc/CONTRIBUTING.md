@@ -4,6 +4,8 @@
 项目通用规则以 [AGENTS.md](../AGENTS.md) 为准；本指南补充面向贡献者的具体约定。
 构建环境和命令见 [开发指南](development.md#源码构建)。
 
+发现疑似安全问题或凭据泄露时，按[安全报告指南](../SECURITY.md)私下联系维护者。普通 Issue、MR 和自动评审中仅保留可公开的脱敏信息。
+
 ## 工作范围
 
 - 在开发分支完成修改，通过 MR 合入 `master`。不直接向主线提交开发改动。
@@ -168,6 +170,14 @@ python3 -m venv .venv
 # Stage only the files intended for this commit, then run the hooks.
 .venv/bin/python -m pre_commit run
 ```
+
+Agent 工作流检查由 pre-commit 独立安装解析依赖。直接运行时可使用
+`python3 -m pip install PyYAML markdown-it-py`，然后执行
+`python3 scripts/check_agent_harness.py`。运行[工作流定向回归](testing/agent_workflow.md)使用
+`python3 -m unittest discover -s test/agent_workflow`，清理测试仅在隔离目录预览。
+
+从已解决问题提炼可复用的机制、反例和验证方法时，请参考[工程经验库](experience/README.md)。
+执行 `python3 scripts/check_agent_experience.py` 可验证知识包及索引。经验文稿须注明适用的来源和限制。
 
 每次提交前：
 
