@@ -28,9 +28,12 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _case_backend(case):
+    return case.get("backend") or (case.get("test_config") or {}).get("backend", "ort_default")
+
+
 def _is_epc_backend(case):
-    backend = case.get("backend") or (case.get("test_config") or {}).get("backend", "ort_default")
-    return backend in ("epc_tile", "epc_mlir")
+    return _case_backend(case) in ("epc_tile", "epc_mlir")
 
 
 def _bundle_ready(path):
@@ -339,17 +342,17 @@ def _case_input(case, args, device, prepared):
 
 
 def _compile_epc_bundle(case, args, prepared, output):
-    """Compile an EPC bundle on demand when prebuilt bundle_path is absent."""
+    """Compile once per configuration within this run, sharing its CLI and options."""
     if not args.epc_cli or not Path(args.epc_cli).is_file():
-        raise ValueError("Prebuilt EPC bundle is missing; provide --epc-cli to compile on demand")
+        raise ValueError("EPC compilation requires --epc-cli pointing to a host epc_cli binary")
     if args.modelzoo_root is None:
-        raise ValueError("On-demand EPC compilation requires --modelzoo-root")
+        raise ValueError("EPC compilation requires --modelzoo-root")
     local_onnx = args.modelzoo_root / case["model_path"]
     if not local_onnx.is_file():
         raise ValueError(f"ONNX model does not exist for EPC compilation: {local_onnx}")
 
     config = case["test_config"]
-    backend = case.get("backend") or config.get("backend", "epc_tile")
+    backend = _case_backend(case)
     cache_key = (case["model_path"], backend, case["target"], config["threads"])
     cached = prepared["compiled_bundles"].get(cache_key)
     if cached is not None and _bundle_ready(cached):
@@ -375,14 +378,14 @@ def _compile_epc_bundle(case, args, prepared, output):
     if result.returncode != 0 or not _bundle_ready(bundle_dir):
         detail = (result.stderr or result.stdout or "").strip()
         raise ValueError(
-            f"On-demand epc_cli compilation failed (exit {result.returncode}): {detail}"
+            f"epc_cli compilation failed (exit {result.returncode}): {detail}"
         )
     prepared["compiled_bundles"][cache_key] = bundle_dir
     return bundle_dir
 
 
 def _resolve_epc_inputs(case, args, device, prepared, output):
-    """Resolve prebuilt EPC bundle or compile on demand, plus accuracy dataset if needed."""
+    """Select the EPC bundle and resolve the accuracy dataset when needed."""
     config = case["test_config"]
     if config.get("input_shapes"):
         raise ValueError("Prepare fixed-shape models and golden datasets for input_shapes configurations")
@@ -391,7 +394,8 @@ def _resolve_epc_inputs(case, args, device, prepared, output):
 
     local_bundle = None
     bundle_path = config.get("bundle_path")
-    if bundle_path and args.modelzoo_root is not None:
+    rebuild_tile = _case_backend(case) == "epc_tile" and args.rebuild_epc_tile
+    if not rebuild_tile and bundle_path and args.modelzoo_root is not None:
         candidate = args.modelzoo_root / bundle_path
         if _bundle_ready(candidate):
             local_bundle = candidate
@@ -493,7 +497,9 @@ def _parser(suite):
     parser.add_argument("--nfs-map", metavar="SERVER_ROOT=BOARD_ROOT")
     parser.add_argument("--execute-pkg", type=Path)
     parser.add_argument("--runtime-pkg", type=Path)
-    parser.add_argument("--epc-cli", type=Path, help="Host epc_cli binary for on-demand EPC bundle compilation")
+    parser.add_argument("--rebuild-epc-tile", action=argparse.BooleanOptionalAction, default=True,
+                        help="Rebuild epc_tile bundles from ONNX even when bundle_path is available (default: enabled)")
+    parser.add_argument("--epc-cli", type=Path, help="Host epc_cli binary for EPC bundle compilation")
     parser.add_argument("--epc-options", default="", help="Provider options passed to epc_cli --options")
     parser.add_argument("--modelzoo-root", type=Path)
     parser.add_argument("--test-data-root", type=Path, help="Accuracy data root (default: --modelzoo-root)")
