@@ -323,11 +323,10 @@ bool AddRegion(size_t capacity, size_t * cursor, size_t * offset, std::initializ
     return true;
 }
 
-template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t capacity) {
-    Scratch      plan;
+bool CanPack(const Context & c) {
     const auto & k = *c.kernels;
-    if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale || row_limit <= 0) {
-        return plan;
+    if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale) {
+        return false;
     }
     const uint64_t element = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     // Native pack kernels require contiguous matrix columns and positive rows.
@@ -335,13 +334,23 @@ template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t 
     for (int i = 0; i < 4; ++i) {
         if (c.strides_bytes[i][c.rank - 1] != static_cast<int64_t>(element) ||
             c.strides_bytes[i][c.rank == 3 ? 1 : 2] <= 0) {
-            return plan;
+            return false;
         }
     }
     if (c.strides_bytes[3][c.rank == 3 ? 1 : 2] > std::numeric_limits<int64_t>::max() / k.mb) {
+        return false;
+    }
+    return true;
+}
+
+template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t capacity) {
+    Scratch plan;
+    if (!CanPack(c) || row_limit <= 0) {
         return plan;
     }
-    const bool stage_q  = static_cast<T>(c.attributes.q_scale) != T(1);
+    const auto &       k       = *c.kernels;
+    constexpr uint64_t element = sizeof(T);
+    const bool         stage_q = static_cast<T>(c.attributes.q_scale) != T(1);
     const bool stage_kv = static_cast<T>(c.attributes.k_scale) != T(1) || static_cast<T>(c.attributes.v_scale) != T(1);
     const uint64_t dc = CeilDiv(c.qk_dimension, k.kb), sc = CeilDiv(c.sequence, k.kb);
     const uint64_t sn = CeilDiv(c.sequence, k.nb), dn = CeilDiv(c.value_dimension, k.nb);
@@ -408,6 +417,73 @@ void AddScoreMasks(const Context &  c,
     }
 }
 
+template <typename T> void Scale(const Kernels & k, T * data, T factor, int64_t count) {
+    if (factor != T(1)) {
+        k.scale(data, 0, sizeof(T), &factor, 0, sizeof(T), data, 0, sizeof(T), count, 1, count);
+    }
+}
+
+// Pack a logical submatrix before applying any physical padding. Scaling must
+// not touch pad lanes, even when narrowing an FP32 factor to FP16 overflows.
+template <typename T>
+void PackInput(const Context &  c,
+               const DLTensor * inputs,
+               int              operand,
+               int64_t          b,
+               int64_t          h,
+               int64_t          row,
+               int64_t          col,
+               int64_t          rows,
+               int64_t          cols,
+               void *           staged,
+               void *           packed,
+               void *           pad) {
+    const auto &  k       = *c.kernels;
+    const int64_t element = sizeof(T);
+    const auto &  a       = c.attributes;
+    const T       scale   = static_cast<T>(operand == 0 ? a.q_scale : operand == 1 ? a.k_scale : a.v_scale);
+    void *        src     = static_cast<char *>(inputs[operand].data) + Offset(c, operand, b, h, row, col);
+    int64_t       pitch   = c.strides_bytes[operand][c.rank == 3 ? 1 : 2];
+    if (scale != T(1)) {
+        k.copy(src, 0, pitch, staged, 0, cols * element, rows, cols);
+        Scale(k, static_cast<T *>(staged), scale, rows * cols);
+        src   = staged;
+        pitch = cols * element;
+    }
+    const bool             value = operand == 2;
+    const int64_t          block = operand == 0 ? k.mb : k.nb;
+    const int64_t          nc = CeilDiv(value ? cols : rows, block), kc = CeilDiv(value ? rows : cols, k.kb);
+    const int64_t          bytes = block * k.kb * element;
+    std::array<int64_t, 2> stride{ pitch, element }, shape{ rows, cols };
+    if (value && k.value_nk_view) {
+        std::swap(stride[0], stride[1]);
+        std::swap(shape[0], shape[1]);
+    }
+    const auto & pack = operand == 0 ? k.pack_a : value ? k.pack_v : k.pack_k;
+    pack(src, 0, stride, packed, 0, { kc * bytes, bytes }, shape, { nc, kc, block, k.kb }, pad);
+}
+
+template <typename T>
+void NormalizeAndPack(const Context &  c,
+                      const DLTensor * inputs,
+                      T *              scores,
+                      int64_t          b,
+                      int64_t          h,
+                      int64_t          q,
+                      int64_t          rows,
+                      void *           scratch,
+                      void *           packed,
+                      void *           pad) {
+    const auto &  k       = *c.kernels;
+    const int64_t element = sizeof(T), stride = c.sequence * element;
+    const int64_t sc = CeilDiv(c.sequence, k.kb), ab = k.mb * k.kb * element;
+    Scale(k, scores, static_cast<T>(c.attributes.qk_scale), rows * c.sequence);
+    AddScoreMasks(c, inputs, scores, b, h, q, rows);
+    k.softmax(scores, 0, stride, scores, 0, stride, rows, c.sequence, scratch);
+    k.pack_a(scores, 0, { stride, element }, packed, 0, { sc * ab, ab }, { rows, c.sequence },
+             { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);
+}
+
 template <typename T>
 void Packed(const Context &                 c,
             const DLTensor *                inputs,
@@ -419,7 +495,6 @@ void Packed(const Context &                 c,
     const auto &  k       = *c.kernels;
     auto *        base    = static_cast<char *>(shared.data);
     const int64_t element = sizeof(T), dc = CeilDiv(c.qk_dimension, k.kb), sc = CeilDiv(c.sequence, k.kb);
-    const int64_t sn = CeilDiv(c.sequence, k.nb), dn = CeilDiv(c.value_dimension, k.nb);
     const int64_t ab = k.mb * k.kb * element, bb = k.nb * k.kb * element;
     const int     row_axis = c.rank == 3 ? 1 : 2;
     // IME2 pack substitutes an entire pad row for absent source rows, unlike
@@ -430,72 +505,22 @@ void Packed(const Context &                 c,
     void *        pad      = base + p.pad;
     std::memset(pad, 0, std::max(dc, sc) * k.kb * element);
     sk::spe_epilogue_params_t<float> epilogue{};
-    // The binary ABI requires its scalar operand to have the tensor dtype.
-    T          q_scale = static_cast<T>(c.attributes.q_scale), k_scale = static_cast<T>(c.attributes.k_scale);
-    T          v_scale = static_cast<T>(c.attributes.v_scale), qk_scale = static_cast<T>(c.attributes.qk_scale);
-    const auto multiply = [&](T * data, T & scale, int64_t count) {
-        if (scale != T(1)) {
-            k.scale(data, 0, element, &scale, 0, element, data, 0, element, count, 1, count);
-        }
-    };
-    int64_t previous_head = -1;
+    int64_t                          previous_head = -1;
     for (int64_t task = begin; task < end;) {
         const int64_t q = task % c.sequence, head = task / c.sequence;
         const int64_t b = head / c.attributes.heads, h = head % c.attributes.heads;
         const int64_t rows = std::min({ p.rows, c.sequence - q, end - task });
         if (head != previous_head) {
-            // Scale logical elements before packing: reduction padding must stay
-            // zero even when a finite FP32 scale overflows after conversion to T.
-            const auto source = [&](int operand, T & scale, int64_t * pitch) -> void * {
-                auto * data = static_cast<char *>(inputs[operand].data) + Offset(c, operand, b, h, 0, 0);
-                *pitch      = c.strides_bytes[operand][row_axis];
-                if (scale == T(1)) {
-                    return data;
-                }
-                auto *     staged = reinterpret_cast<T *>(base + p.kv);
-                const auto depth  = operand == 1 ? c.qk_dimension : c.value_dimension;
-                k.copy(data, 0, *pitch, staged, 0, depth * element, c.sequence, depth);
-                multiply(staged, scale, c.sequence * depth);
-                *pitch = depth * element;
-                return staged;
-            };
-            int64_t key_pitch, value_pitch;
-            void *  key = source(1, k_scale, &key_pitch);
-            k.pack_k(key, 0, { key_pitch, element }, base + p.k, 0, { dc * bb, bb }, { c.sequence, c.qk_dimension },
-                     { sn, dc, k.nb, k.kb }, pad);
-            void *                       value        = source(2, v_scale, &value_pitch);
-            const std::array<int64_t, 2> value_stride = k.value_nk_view ?
-                                                            std::array<int64_t, 2>{ element, value_pitch } :
-                                                            std::array<int64_t, 2>{ value_pitch, element };
-            const std::array<int64_t, 2> value_shape  = k.value_nk_view ?
-                                                            std::array<int64_t, 2>{ c.value_dimension, c.sequence } :
-                                                            std::array<int64_t, 2>{ c.sequence, c.value_dimension };
-            k.pack_v(value, 0, value_stride, base + p.v, 0, { sc * bb, bb }, value_shape, { dn, sc, k.nb, k.kb }, pad);
+            PackInput<T>(c, inputs, 1, b, h, 0, 0, c.sequence, c.qk_dimension, base + p.kv, base + p.k, pad);
+            PackInput<T>(c, inputs, 2, b, h, 0, 0, c.sequence, c.value_dimension, base + p.kv, base + p.v, pad);
             previous_head = head;
         }
-        void *  query        = inputs[0].data;
-        int64_t query_offset = Offset(c, 0, b, h, q, 0), query_pitch = c.strides_bytes[0][row_axis];
-        // A unity scale leaves Q unchanged; pack its strided source directly.
-        // Only scaled Q needs writable compact storage for same-dtype MUL.
-        if (q_scale != T(1)) {
-            auto * staged = reinterpret_cast<T *>(base + p.q);
-            k.copy(query, query_offset, query_pitch, staged, 0, c.qk_dimension * element, rows, c.qk_dimension);
-            multiply(staged, q_scale, rows * c.qk_dimension);
-            query        = staged;
-            query_offset = 0;
-            query_pitch  = c.qk_dimension * element;
-        }
-        k.pack_a(query, query_offset, { query_pitch, element }, base + p.a, 0, { dc * ab, ab },
-                 { rows, c.qk_dimension }, { CeilDiv(rows, k.mb), dc, k.mb, k.kb }, pad);
+        PackInput<T>(c, inputs, 0, b, h, q, 0, rows, c.qk_dimension, base + p.q, base + p.a, pad);
         const int64_t score_row = c.sequence * element;
         k.gemm(base + p.a, 0, { dc * ab, ab }, base + p.k, 0, { dc * bb, bb }, base + p.scores, 0,
                { k.mb * score_row, score_row }, rows, c.sequence, dc * k.kb, 0, 0, &epilogue);
         auto * scores = reinterpret_cast<T *>(base + p.scores);
-        multiply(scores, qk_scale, rows * c.sequence);
-        AddScoreMasks(c, inputs, scores, b, h, q, rows);
-        k.softmax(scores, 0, score_row, scores, 0, score_row, rows, c.sequence, base + p.softmax);
-        k.pack_a(scores, 0, { score_row, element }, base + p.p, 0, { sc * ab, ab }, { rows, c.sequence },
-                 { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);
+        NormalizeAndPack(c, inputs, scores, b, h, q, rows, base + p.softmax, base + p.p, pad);
         const int64_t out_row = c.strides_bytes[3][row_axis];
         k.gemm(base + p.p, 0, { sc * ab, ab }, base + p.v, 0, { sc * bb, bb }, output.data, Offset(c, 3, b, h, q, 0),
                { k.mb * out_row, out_row }, rows, c.value_dimension, sc * k.kb, 0, 0, &epilogue);
@@ -563,6 +588,75 @@ size_t AttentionWorkspaceBytes(const Context & c) {
     return workspace_detail::Align(bytes, &result) ? result : 0;
 }
 }  // namespace
+
+// Keep the independent schedule if a whole head fits. Otherwise QK and PV
+// can reuse the same local memory on opposite sides of the grid barrier.
+CooperativePlan PlanCooperative(const Context & c, int64_t workers, size_t capacity) {
+    if (workers <= 1 || !capacity || !CanPack(c) || PlanAttention(c, c.sequence, capacity).rows) {
+        return {};
+    }
+    const auto &   k  = *c.kernels;
+    const uint64_t mb = k.mb, nb = k.nb, kb = k.kb;
+    const uint64_t element = ::spacemit::core::DTypeBytes(c.dtype);
+    const uint64_t dc = CeilDiv(c.qk_dimension, k.kb), sc = CeilDiv(c.sequence, k.kb);
+    const int64_t  key_blocks = CeilDiv(c.sequence, k.nb);
+    if (key_blocks < workers) {
+        return {};
+    }
+    const uint64_t shard = CeilDiv(key_blocks, workers);
+    const uint64_t dn    = CeilDiv(c.value_dimension, k.nb);
+    const size_t   limit = workspace_detail::kLimit;
+    capacity             = std::min(capacity, limit);
+    CooperativePlan plan;
+    size_t          cursor = 0, unused = 0;
+    if (!AddRegion(capacity, &cursor, &unused, { shard, dc, nb, kb, element }) ||
+        !workspace_detail::Align(cursor, &plan.packed_q)) {
+        return {};
+    }
+    // V scaling fits in one V panel and K scaling in the packed K footprint.
+    // Once normalized scores are packed, V can overwrite the score tile and
+    // softmax scratch. Only the packed probabilities survive into the PV phase.
+    size_t panel = 0;
+    if (!AddRegion(capacity, &panel, &unused, { sc, nb, kb, element })) {
+        return {};
+    }
+    const bool    stage_q    = c.dtype == ::spacemit::core::dtype::kFloat16 ?
+                                   static_cast<_Float16>(c.attributes.q_scale) != _Float16(1) :
+                                   c.attributes.q_scale != 1;
+    const int64_t max_blocks = (capacity - panel) / (sc * kb * mb * element);
+    // Each worker owns an integral number of M blocks except at the sequence tail.
+    for (int64_t blocks = std::min(max_blocks, CeilDiv(CeilDiv(c.sequence, k.mb), workers)); blocks > 0;
+         blocks         = blocks == 1 ? 0 : CeilDiv(blocks, 2)) {
+        const int64_t rows = std::min(c.sequence, blocks * workers * k.mb);
+        size_t        qk = plan.packed_q, pv = 0;
+        if (!AddRegion(capacity, &qk, &unused, { uint64_t(CeilDiv(rows, k.mb)), dc, mb, kb, element }) ||
+            (stage_q &&
+             !AddRegion(capacity, &qk, &plan.staged_q, { uint64_t(rows), uint64_t(c.qk_dimension), element })) ||
+            !AddRegion(capacity, &pv, &unused, { uint64_t(blocks), mb, uint64_t(c.sequence), element }) ||
+            !AddRegion(capacity, &pv, &plan.softmax, { uint64_t(c.sequence) + 8, sizeof(float) })) {
+            continue;
+        }
+        pv = std::max(pv, panel);
+        if (!AddRegion(capacity, &pv, &plan.packed_p, { uint64_t(blocks), sc, mb, kb, element })) {
+            continue;
+        }
+        plan.local_bytes = std::max(qk, pv);
+        // A private copy of the packed K shard survives sync even for an
+        // oversubscribed grid. Reserve separate storage for a missing TCM view.
+        size_t scratch = plan.packed_q, shared = 0;
+        if (!AddRegion(limit, &scratch, &unused, { plan.local_bytes }) ||
+            !AddRegion(limit, &scratch, &plan.pad, { std::max(dc, sc), kb, element }) ||
+            !workspace_detail::Align(scratch, &plan.worker_bytes) ||
+            !AddRegion(limit, &shared, &unused, { dn, sc, nb, kb, element }) ||
+            !AddRegion(limit, &shared, &plan.scores, { uint64_t(rows), uint64_t(c.sequence), element }) ||
+            !workspace_detail::Align(shared, &plan.shared_bytes)) {
+            return {};
+        }
+        plan.rows = rows;
+        return plan;
+    }
+    return {};
+}
 
 // The function objects are process-lifetime registry results, never members of the allocator-owned POD site context.
 static const Kernels & ResolveKernels(DLDataType dtype, uint64_t arch, int64_t vector_bits) {
@@ -652,15 +746,13 @@ int32_t Prepare(SpineCompilerRuntimeContext * runtime,
     return workspace_detail::Prepare(runtime, site, prepared.context, prepared.worker_bytes);
 }
 
-void Forward(const Context &         c,
-             const DLTensor *        inputs,
-             int64_t                 input_size,
-             const DLTensor *        outputs,
-             int64_t                 output_size,
-             int64_t                 id,
-             int64_t                 workers,
-             spert::SharedBufferView shared,
-             spert::SharedBufferView external) {
+static bool ValidateForward(const Context &  c,
+                            const DLTensor * inputs,
+                            int64_t          input_size,
+                            const DLTensor * outputs,
+                            int64_t          output_size,
+                            int64_t          id,
+                            int64_t          workers) {
     if (!c.kernels || c.mask_count < 0 || c.mask_count > 2) {
         Fail("invalid prepared context");
     }
@@ -693,15 +785,28 @@ void Forward(const Context &         c,
     if (workers <= 0 || id < 0 || id >= workers) {
         Fail("invalid worker grid");
     }
-    // Consecutive output rows keep K/V packing local to a head. Workers sharing
-    // a head duplicate its pack, but never synchronize or share temporary storage.
-    const auto [begin, end] = workspace_detail::PartitionWork(c.batch * c.attributes.heads * c.sequence, id, workers);
-    bool          aligned   = true;
-    const int64_t element   = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
+    bool          aligned = true;
+    const int64_t element = c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4;
     for (int i = 0; i < 4; ++i) {
         const auto & value = i < 3 ? inputs[i] : outputs[0];
         aligned &= reinterpret_cast<uintptr_t>(value.data) % element == 0;
     }
+    return aligned;
+}
+
+void Forward(const Context &         c,
+             const DLTensor *        inputs,
+             int64_t                 input_size,
+             const DLTensor *        outputs,
+             int64_t                 output_size,
+             int64_t                 id,
+             int64_t                 workers,
+             spert::SharedBufferView shared,
+             spert::SharedBufferView external) {
+    const bool aligned      = ValidateForward(c, inputs, input_size, outputs, output_size, id, workers);
+    // Consecutive output rows keep K/V packing local to a head. Workers sharing
+    // a head duplicate its pack, but never synchronize or share temporary storage.
+    const auto [begin, end] = workspace_detail::PartitionWork(c.batch * c.attributes.heads * c.sequence, id, workers);
     Scratch    plan{};
     const auto packed_view = [&](spert::SharedBufferView view, int64_t rows) {
         return aligned && view.data && workspace_detail::AlignPadding(reinterpret_cast<uintptr_t>(view.data)) == 0 ?
@@ -734,6 +839,98 @@ void Forward(const Context &         c,
             Reference<float>(c, inputs, outputs[0], begin, end, shared);
         }
     }
+}
+
+namespace {
+template <typename T>
+void Cooperative(const Context &         c,
+                 const CooperativePlan & plan,
+                 const DLTensor *        inputs,
+                 const DLTensor &        output,
+                 spert::Context &        worker,
+                 char *                  shared,
+                 char *                  local) {
+    const auto &  k  = *c.kernels;
+    const int64_t id = worker.program_id(), workers = worker.grid_dim();
+    const int64_t element = sizeof(T), dc = CeilDiv(c.qk_dimension, k.kb), sc = CeilDiv(c.sequence, k.kb);
+    const int64_t ab = k.mb * k.kb * element, bb = k.nb * k.kb * element;
+    const int64_t score_row = c.sequence * element, out_row = c.strides_bytes[3][c.rank == 3 ? 1 : 2];
+    const auto    keys  = workspace_detail::PartitionWork(CeilDiv(c.sequence, k.nb), id, workers);
+    const int64_t first = keys.begin * k.nb, cols = std::min(c.sequence, keys.end * k.nb) - first;
+    const int64_t key_bytes   = (keys.end - keys.begin) * dc * bb;
+    const int64_t panel_bytes = sc * bb;
+    auto *        scores      = reinterpret_cast<T *>(shared + plan.scores);
+    // A grid may have more tiles than resident workers. Never hold a
+    // blocking shared allocation while another tile needs it to reach sync.
+    const auto    scratch     = [&]() {
+        const auto view = workspace_detail::AlignView(worker.shared_buffer());
+        return view.size >= plan.local_bytes ? static_cast<char *>(view.data) : local + plan.packed_q;
+    };
+    void * pad = local + plan.pad;
+    std::memset(pad, 0, std::max(dc, sc) * k.kb * element);
+    sk::spe_epilogue_params_t<float> epilogue{};
+    for (int64_t head = 0; head < c.batch * c.attributes.heads; ++head) {
+        const int64_t b = head / c.attributes.heads, h = head % c.attributes.heads;
+        // Disjoint complete panels preserve the v2 pack kernel's compact output strides.
+        for (int64_t panel = id; panel < CeilDiv(c.value_dimension, k.nb); panel += workers) {
+            const int64_t d = panel * k.nb;
+            PackInput<T>(c, inputs, 2, b, h, 0, d, c.sequence, std::min(k.nb, c.value_dimension - d), scratch(),
+                         shared + panel * panel_bytes, pad);
+        }
+        PackInput<T>(c, inputs, 1, b, h, first, 0, cols, c.qk_dimension, scratch(), local, pad);
+        for (int64_t q = 0; q < c.sequence;) {
+            const int64_t rows = std::min(plan.rows, c.sequence - q);
+            auto *        tile = scratch();
+            k.copy(local, 0, key_bytes, tile, 0, key_bytes, 1, key_bytes / element);
+            PackInput<T>(c, inputs, 0, b, h, q, 0, rows, c.qk_dimension, tile + plan.staged_q, tile + plan.packed_q,
+                         pad);
+            k.gemm(tile + plan.packed_q, 0, { dc * ab, ab }, tile, 0, { dc * bb, bb }, scores + first, 0,
+                   { k.mb * score_row, score_row }, rows, cols, dc * k.kb, 0, 0, &epilogue);
+            // Publish the V panels and every column of these rows before normalization.
+            if (worker.sync() != spert::Status::Ok) {
+                Fail("cooperative QK synchronization failed");
+            }
+            const auto    slice = workspace_detail::PartitionWork(rows, id, workers);
+            const int64_t count = slice.end - slice.begin;
+            if (count) {
+                auto * panel    = scratch();
+                auto * packed_p = panel + plan.packed_p;
+                k.copy(scores + slice.begin * c.sequence, 0, score_row, panel, 0, score_row, 1, count * c.sequence);
+                NormalizeAndPack(c, inputs, reinterpret_cast<T *>(panel), b, h, q + slice.begin, count,
+                                 panel + plan.softmax, packed_p, pad);
+                for (int64_t d = 0; d < c.value_dimension; d += k.nb) {
+                    k.copy(shared, d / k.nb * panel_bytes, panel_bytes, panel, 0, panel_bytes, 1,
+                           panel_bytes / element);
+                    k.gemm(packed_p, 0, { sc * ab, ab }, panel, 0, { panel_bytes, bb }, output.data,
+                           Offset(c, 3, b, h, q + slice.begin, d), { k.mb * out_row, out_row }, count,
+                           std::min(k.nb, c.value_dimension - d), sc * k.kb, 0, 0, &epilogue);
+                }
+            }
+            // Even workers without tail rows must wait before scores or V can be overwritten.
+            if (worker.sync() != spert::Status::Ok) {
+                Fail("cooperative PV synchronization failed");
+            }
+            q += rows;
+        }
+    }
+}
+}  // namespace
+
+void ForwardCooperative(const Context &         c,
+                        const CooperativePlan & plan,
+                        const DLTensor *        inputs,
+                        int64_t                 input_size,
+                        const DLTensor *        output,
+                        spert::Context &        worker,
+                        void *                  shared,
+                        void *                  local) {
+    const int64_t id = worker.program_id(), workers = worker.grid_dim();
+    if (!ValidateForward(c, inputs, input_size, output, 1, id, workers)) {
+        Forward(c, inputs, input_size, output, 1, id, workers, {}, { local, plan.worker_bytes });
+        return;
+    }
+    auto run = c.dtype == ::spacemit::core::dtype::kFloat16 ? Cooperative<_Float16> : Cooperative<float>;
+    run(c, plan, inputs, *output, worker, static_cast<char *>(shared), static_cast<char *>(local));
 }
 
 void Forward(spert::Context * worker,

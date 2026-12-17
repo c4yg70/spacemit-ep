@@ -616,6 +616,45 @@ TEST(OperatorSliceShapeDerived, FoldsRoPEAndMlpShapeExpressionsAcrossDynamicInpu
     }
 }
 
+TEST(OperatorReshapeShapeDerived, PreservesTrailingAxesThroughRank16) {
+    using namespace core::dtype;
+    const auto input = MakeBytePatternTensor(kFloat16, { 6 });
+    for (int64_t rank = 10; rank <= 16; ++rank) {
+        SCOPED_TRACE(rank);
+        GraphBuilder builder("high_rank_reshape");
+        builder.AddInput("x", { 6 }, kFloat16);
+        builder.AddInput("dims", { rank }, kInt64);
+        builder.AddOutput("y", Dims(rank, -1), kFloat16);
+        auto & reshape = builder.AddNode("reshape", "Reshape", { "x", "dims" }, { "y" });
+        reshape.SetSinceVersion(14);
+        ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(reshape, builder.Graph()));
+
+        // Both non-unit extents must survive shape inference, including the last slot.
+        Dims target(rank, 1);
+        target[rank - 2]     = 2;
+        target[rank - 1]     = 3;
+        const auto      dims = MakeTensor(kInt64, { rank }, std::vector<double>(target.begin(), target.end()));
+        const TensorMap inputs{
+            { "x",    input },
+            { "dims", dims  }
+        };
+        const auto out = RunGraph(builder.Build(), inputs, {});
+        EXPECT_EQ(out.at("y").dtype, kFloat16);
+        EXPECT_EQ(out.at("y").shape, target);
+        EXPECT_EQ(out.at("y").bytes, input.bytes);
+    }
+}
+
+TEST(OperatorReshapeShapeDerived, RejectsRuntimeTargetBeyondRank16BeforeImport) {
+    GraphBuilder builder("oversized_reshape");
+    builder.AddInput("x", { 6 }, core::dtype::kFloat16);
+    builder.AddInput("dims", { 17 }, core::dtype::kInt64);
+    builder.AddOutput("y", Dims(17, -1), core::dtype::kFloat16);
+    auto & reshape = builder.AddNode("reshape", "Reshape", { "x", "dims" }, { "y" });
+    reshape.SetSinceVersion(14);
+    EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(reshape, builder.Graph()));
+}
+
 TEST(OperatorReshapeShapeDerived, RejectsInvalidTargetAndRebuildsOnTheSameExecutor) {
     GraphBuilder builder("runtime_shape_recovery");
     builder.AddInput("x", { 2, 12 }, core::dtype::kFloat32);

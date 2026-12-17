@@ -267,6 +267,9 @@ Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 Permut
 Default 的每个 dispatch 都有自己的 Context。TileCompiler 保持 `XXXPrepare` / `XXXForward` 外层接口，
 由每个调用点保存 Context。站点通过运行时分配和释放，`Site<Context>` 必须满足标准布局且可平凡复制。
 工作区地址归调用方管理，不写入可缓存的几何。
+Default Attention 在每次形状绑定时按每核 TCM 预算选择独立或协作调度。
+协作计划还向执行器申请共享的 V 和分数缓冲区，单线程预运行仍走独立路径。
+分块、同步和回退条件见 [Attention 调度](tile_compiler/operator_call.md#default-attention-schedule)。
 涉及共享状态时同时验证两种入口，详见[调用点上下文](tile_compiler/operator_call.md#调用点上下文)和
 [共享工作区用例](../test/contrib_ops/shared_workspace_test.cc)。
 
