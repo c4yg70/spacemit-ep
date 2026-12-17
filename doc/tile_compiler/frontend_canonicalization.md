@@ -816,3 +816,12 @@ Default 在 `spine_norm.cc` 中将这些 Item 与 LayerNorm 归为一组，使�
 各算子族保留独立的公开浮点 kernel 入口，内部带类型的策略共享行处理逻辑，保留各族的算术和输出约定。Q/DQ 仍由派发层编排，不新增量化归一化包装层。
 现有 TileCompiler LayerNorm 的浮点及量化 kernel ABI 均不变。共享前端注册这些算子定义并不意味着 TileCompiler 可以执行它们。
 本次未新增 TileCompiler 能力、SPMD 接口、lowering 实现或 CodeGen 调用。
+
+## Slice 到 Split 规范化与 GeGLU / SwiGLU 融合
+
+公共前端 `RunStructure` 新增三项与后端无关的通用变换，Default 与 TileCompiler 共用：
+
+- **`slice_to_split_pass`**（位于 `tensor_view_canonicalize_pass` 之后、`concat_slice_elimination_pass` 之前）：将作用于同一源张量、同一规范化轴、单位步长（`strides=[1]`）的一组单轴 `pd_op.slice`（切片轴源维度为静态正值，未切片轴允许为 `-1`）在证明其规范化区间无重叠且完整覆盖 `[0, extent)` 后，按区间升序合并为单个 `pd_op.split`，支持任意顺序排列、重复相同区间共享输出以及定点重扫安全处理嵌套切片。改写会保留外部图输出句柄并同步符号形状（`pd_op.split` 同步支持 1D 形状张量的符号 `data()` 按段传播）；合并为 `pd_op.split` 后，后续 `concat_slice_elimination_pass`、`matmul_split_bias_pass`、`external_port_copy_pass` 与 Default 的末轴/首轴零拷贝跨步视图规划可直接生效。
+- **`geglu_fusion_pass` / `swiglu_fusion_pass`**（位于 `matmul_split_bias_pass` / `matmul_view_fold_pass` / `tensor_view_canonicalize_pass` 之后、`external_port_copy_pass` 之前）：分别将 `pd_op.multiply(pd_op.gelu(x), gate)` 与 `pd_op.multiply(pd_op.swish(x), gate)`（均支持交换操作数顺序）融合为 `pd_op.geglu(x, gate)`（保留 `approximate` 属性 `"none"` 或 `"tanh"`）与 `pd_op.swiglu(x, gate)`（前序 `swish_fusion_pass` 已将 `x * sigmoid(x)` 规范化为 `pd_op.swish(x)`）。准入条件要求激活与乘法均同块且非量化、数据类型为匹配的 FP32 或 FP16、激活结果仅有单处使用且非图输出，并且必须严格证明 `x` 与 `gate` 形状完全一致（全静态相等、`x == gate`、`ShapeConstraintIRAnalysis` 逐维相等、同一 `pd_op.split` 等长分段或同一 `pd_op.slice` 源/轴的等长切片）；任何可广播或无法证明同形的情形均保持原状。
+
+Default 通过 `SelectBinaryDispatch`（`pd_op.geglu` / `pd_op.geglu_tanh` / `pd_op.swiglu`）绑定 `spe_binary_2d<T, T, T, GegluErf/GegluTanh/Swiglu>`，可直接消费 `pd_op.split` 生成的跨步视图；TileCompiler 通过 `spmd_parallel_interface`、`spmd_temp_buffer_interface`、`LowerEltwise` 与 `kernel_abi` 接通 `spe_binary_2d` 同形 lowering。

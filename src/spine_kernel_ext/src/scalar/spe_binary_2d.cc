@@ -23,6 +23,18 @@ void spe_binary_2d(void *  lhs,
                    int64_t x1,
                    int64_t x2,
                    int64_t x3) {
+    if constexpr (op == spe_binary_op::GegluErf || op == spe_binary_op::GegluTanh || op == spe_binary_op::Swiglu) {
+        if (x0 < 0 || x1 < 0 || x2 < 0 || x3 < 0) {
+            throw std::invalid_argument("negative pointwise extent");
+        }
+        if (x0 != x2 || x1 != x3) {
+            if constexpr (op == spe_binary_op::Swiglu) {
+                throw std::invalid_argument("SwiGLU requires identical input shapes without broadcasting");
+            } else {
+                throw std::invalid_argument("GeGLU requires identical input shapes without broadcasting");
+            }
+        }
+    }
     const int64_t rows = pointwise_detail::BroadcastExtent(x0, x2);
     const int64_t cols = pointwise_detail::BroadcastExtent(x1, x3);
     if (pointwise_detail::Empty(rows, cols)) {
@@ -32,6 +44,25 @@ void spe_binary_2d(void *  lhs,
         auto * lhs_ptr = pointwise_detail::Row<lhs_type>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
         auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
         auto * out_ptr = pointwise_detail::Row<out_type>(out, out_offset, out_stride, row);
+        if constexpr (op == spe_binary_op::GegluErf || op == spe_binary_op::GegluTanh || op == spe_binary_op::Swiglu) {
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            for (int64_t i = 0; i < cols; ++i) {
+                const float x    = static_cast<float>(lhs_ptr[i]);
+                const float gate = static_cast<float>(rhs_ptr[i]);
+                float       act  = 0.0f;
+                if constexpr (op == spe_binary_op::GegluErf) {
+                    act = 0.5f * x * (1.0f + std::erf(x * kInvSqrt2));
+                } else if constexpr (op == spe_binary_op::GegluTanh) {
+                    const float inner =
+                        SpeGeluTanhConstants.SQRT_2_OVER_PI * (x + SpeGeluTanhConstants.GELU_COEF_A * x * x * x);
+                    act = 0.5f * x * (1.0f + std::tanh(inner));
+                } else {
+                    act = x * (1.0f / (1.0f + std::exp(-x)));
+                }
+                out_ptr[i] = static_cast<out_type>(act * gate);
+            }
+            continue;
+        }
         for (int64_t i = 0; i < cols; i++) {
             double out_val, lhs_val, rhs_val;
             lhs_val = static_cast<double>(lhs_ptr[x1 == 1 ? 0 : i]);
@@ -552,5 +583,83 @@ template void spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::P
                                                                                       int64_t,
                                                                                       int64_t,
                                                                                       int64_t);
+template void spe_binary_2d<float, float, float, spe_binary_op::GegluErf>(void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          void *,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t,
+                                                                          int64_t);
+template void spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>(void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           void *,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t,
+                                                                           int64_t);
+template void spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>(void *,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         void *,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         void *,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         int64_t,
+                                                                                         int64_t);
+template void spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh>(void *,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          void *,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          void *,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          int64_t);
+template void spe_binary_2d<float, float, float, spe_binary_op::Swiglu>(void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        void *,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t,
+                                                                        int64_t);
+template void spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>(void *,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       void *,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       void *,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       int64_t,
+                                                                                       int64_t);
 
 }  // namespace mlir::speir::spekernel_ext::scalar

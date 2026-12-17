@@ -300,6 +300,52 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return {};
     }
 
+    if (name == "pd_op.geglu" || name == "pd_op.swiglu") {
+        if (inputs.size() != 2 || !inputs[0] || !inputs[1]) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires two tensor inputs (x, gate)", name);
+        }
+        const auto x    = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        const auto gate = inputs[1].type().dyn_cast<::pir::DenseTensorType>();
+        if (!x || !gate) {
+            SPINE_THROW_INVALID_ARGUMENT("{} inputs must be DenseTensorType", name);
+        }
+        if ((!x.dtype().isa<::pir::Float32Type>() && !x.dtype().isa<::pir::Float16Type>()) ||
+            x.dtype() != gate.dtype()) {
+            SPINE_THROW_INVALID_ARGUMENT("{} supports matching FP32 or FP16 inputs only", name);
+        }
+        if (const auto it = attrs.find("precision"); it != attrs.end()) {
+            const auto prec = it->second.dyn_cast<::pir::StrAttribute>();
+            if (!prec || prec.AsString() != "float") {
+                SPINE_THROW_INVALID_ARGUMENT("{} does not support quantized execution", name);
+            }
+        }
+        if (name == "pd_op.geglu") {
+            if (const auto it = attrs.find("approximate"); it != attrs.end()) {
+                const auto approx = it->second.dyn_cast<::pir::StrAttribute>();
+                if (!approx || (approx.AsString() != "none" && approx.AsString() != "tanh")) {
+                    SPINE_THROW_INVALID_ARGUMENT("pd_op.geglu approximate must be \"none\" or \"tanh\"");
+                }
+            }
+        }
+        if (x.dims().size() < 0 || gate.dims().size() < 0) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires ranked inputs", name);
+        }
+        const auto x_dims    = ::common::vectorize<int64_t>(x.dims());
+        const auto gate_dims = ::common::vectorize<int64_t>(gate.dims());
+        if (x_dims.size() != gate_dims.size()) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires same-rank inputs without broadcasting", name);
+        }
+        std::vector<int64_t> out_dims(x_dims.size(), -1);
+        for (size_t i = 0; i < x_dims.size(); ++i) {
+            if (x_dims[i] >= 0 && gate_dims[i] >= 0 && x_dims[i] != gate_dims[i]) {
+                SPINE_THROW_INVALID_ARGUMENT("{} requires identical input shapes without broadcasting", name);
+            }
+            out_dims[i] = x_dims[i] >= 0 ? x_dims[i] : gate_dims[i];
+        }
+        return { ::pir::DenseTensorType::get(ctx, x.dtype(), ::common::make_ddim(out_dims), x.data_layout(), x.lod(),
+                                             x.offset()) };
+    }
+
     if (IsUnary(name) && inputs.size() >= 1) {
         phi::MetaTensor x = MakeMeta(inputs[0]);
         phi::MetaTensor out;

@@ -590,8 +590,8 @@ struct SpmdTempBufferInterfaceRegistrar {
         for (const char * name :
              { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
                "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
-               "softplus", "sin", "cos", "pow", "prelu", "logical_not", "logical_and", "logical_or", "logical_xor",
-               "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
+               "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
                "quantize_linear", "dequantize_linear", "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer

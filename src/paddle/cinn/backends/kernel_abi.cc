@@ -660,6 +660,7 @@ std::string SpeUnaryOpEnum(const std::string & semantic) {
                std::string("spe_unary_op::") + op->opcode : "spe_unary_op::UNARY_NONE";
 }
 std::string SpeBinaryOpEnum(const std::string & semantic) {
+    if (semantic == "pd_op.geglu_tanh") return "spe_binary_op::GegluTanh";
     const auto * op = ::spacemit::core::FindPointwise(semantic);
     return op && op->family == ::spacemit::core::PointwiseFamily::kBinary ?
                std::string("spe_binary_op::") + op->opcode : "spe_binary_op::BINARY_NONE";

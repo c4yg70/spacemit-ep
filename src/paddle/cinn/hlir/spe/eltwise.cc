@@ -284,6 +284,45 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         const auto & operand = RequireTensorOperand(invocation, slot);
         views.push_back({ &*operand.tensor, &RequireOperandAccess(operand, slot) });
     }
+    if (op->name() == "pd_op.geglu" || op->name() == "pd_op.swiglu") {
+        const auto & op_name = op->name();
+        PADDLE_ENFORCE_EQ(quantized, false,
+                          ::common::errors::InvalidArgument("%s does not support quantized lowering", op_name.c_str()));
+        const auto & rhs = RequireTensorOperand(invocation, 1).tensor->tensor;
+        PADDLE_ENFORCE_EQ(in->type() == out->type() && rhs->type() == out->type() &&
+                              (out->type().is_float(32) || out->type().is_float16()),
+                          true,
+                          ::common::errors::InvalidArgument("%s supports matching FP32 or FP16 tensors only",
+                                                            op_name.c_str()));
+        const auto & out_axes = output.storage.logical_domain.axes;
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            const auto & in_axes = views[slot].storage->logical_domain.axes;
+            PADDLE_ENFORCE_EQ(in_axes.size(), out_axes.size(),
+                              ::common::errors::InvalidArgument("%s requires same-rank inputs without broadcasting",
+                                                                op_name.c_str()));
+            PADDLE_ENFORCE_EQ(
+                views[slot].access->input_axes.size(), out_axes.size(),
+                ::common::errors::InvalidArgument("%s access rank must match output rank", op_name.c_str()));
+            for (size_t axis = 0; axis < out_axes.size(); ++axis) {
+                const auto in_sz  = Fold(in_axes[axis].size);
+                const auto out_sz = Fold(out_axes[axis].size);
+                if (const auto * ic = in_sz.As<ir::IntImm>()) {
+                    if (const auto * oc = out_sz.As<ir::IntImm>()) {
+                        PADDLE_ENFORCE_EQ(ic->value, oc->value,
+                                          ::common::errors::InvalidArgument("%s requires identical input shapes",
+                                                                            op_name.c_str()));
+                    }
+                }
+                const auto & mapping = views[slot].access->input_axes[axis];
+                if (mapping.kind == framework::AxisAccessKind::kBroadcast) {
+                    const auto * oc = out_sz.As<ir::IntImm>();
+                    PADDLE_ENFORCE_EQ(
+                        oc != nullptr && oc->value == 1, true,
+                        ::common::errors::InvalidArgument("%s does not support broadcasted inputs", op_name.c_str()));
+                }
+            }
+        }
+    }
     const bool use_2d = !boundary || parameter_axis < 0;
     auto loop = MakePointwiseLoopNest(output, views, "tile_axis_", parameter_axis);
     Pointwise2DLoopNest rectangle;
@@ -398,8 +437,8 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
             }
         }
     }
-    // GELU selects between two kernels by its `approximate` attribute rather
-    // than by op name, so the semantic tag carries the variant.
+    // GELU and GeGLU select between erf and tanh kernels by their `approximate`
+    // attribute rather than by op name, so the semantic tag carries the variant.
     std::string semantic = op->name();
     if (semantic == "pd_op.gelu") {
         const auto approximate = op->attribute("approximate");
@@ -407,6 +446,25 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         if (value && value.AsString() == "tanh") {
             semantic = "pd_op.gelu_tanh";
         }
+    } else if (semantic == "pd_op.geglu") {
+        PADDLE_ENFORCE_EQ(!spans[0].broadcast && !spans[1].broadcast, true,
+                          ::common::errors::InvalidArgument("pd_op.geglu does not support broadcasted spans"));
+        const auto  approximate = op->attribute("approximate");
+        std::string mode        = "none";
+        if (approximate) {
+            const auto value = approximate.dyn_cast<::pir::StrAttribute>();
+            PADDLE_ENFORCE_EQ(static_cast<bool>(value), true,
+                              ::common::errors::InvalidArgument("pd_op.geglu approximate attribute must be string"));
+            mode = value.AsString();
+        }
+        PADDLE_ENFORCE_EQ(mode == "none" || mode == "tanh", true,
+                          ::common::errors::InvalidArgument("pd_op.geglu approximate must be \"none\" or \"tanh\""));
+        if (mode == "tanh") {
+            semantic = "pd_op.geglu_tanh";
+        }
+    } else if (semantic == "pd_op.swiglu") {
+        PADDLE_ENFORCE_EQ(!spans[0].broadcast && !spans[1].broadcast, true,
+                          ::common::errors::InvalidArgument("pd_op.swiglu does not support broadcasted spans"));
     }
     std::map<std::string, ir::attr_t> attrs = {
         {"spe.name_space", use_2d ? "spekernel_ext" : "spekernel" },

@@ -1,9 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/native_kernel.h"
 #include "backend/default/spine_default_capability.h"
+#include "backend/default/spine_default_graph_executor.h"
+#include "backend/spine_executor_factory.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "operator_test_utils.h"
+#include "pir_item_fixture.h"
 
+#include <cmath>
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
@@ -337,6 +342,441 @@ TEST(OperatorBinaryInt64, SupportsAddSubMulDivBroadcastAndRejectsTileCompiler) {
             }
         }
     }
+}
+
+TEST(OperatorBinaryGeGLU, SliceSplitGeGLUDynamicStridedAndRejectsBroadcast) {
+    constexpr double kInvSqrt2    = 0.70710678118654752440;
+    constexpr double kSqrt2OverPi = 0.79788456080286535588;
+    constexpr double kGeluCoefA   = 0.044715;
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const std::string approx : { "none", "tanh" }) {
+            for (bool gelu_on_rhs : { false, true }) {
+                SCOPED_TRACE(std::string(dtype == core::dtype::kFloat16 ? "f16_" : "f32_") + approx +
+                             (gelu_on_rhs ? "_rhs" : "_lhs"));
+                constexpr int64_t width = 64, half = 32;
+                auto              make_case = [&]() {
+                    GraphBuilder builder("default_slice_geglu");
+                    TensorMap    initializers;
+                    builder.AddInput("x", { -1, -1, width }, dtype);
+                    builder.AddTensor("gate", { -1, -1, half }, dtype);
+                    builder.AddTensor("act", { -1, -1, half }, dtype);
+                    builder.AddTensor("g", { -1, -1, half }, dtype);
+                    builder.AddOutput("y", { -1, -1, half }, dtype);
+                    AddInitializer(builder, initializers, "st0", core::dtype::kInt64, { 1 }, { half });
+                    AddInitializer(builder, initializers, "en0", core::dtype::kInt64, { 1 }, { width });
+                    AddInitializer(builder, initializers, "st1", core::dtype::kInt64, { 1 }, { 0 });
+                    AddInitializer(builder, initializers, "en1", core::dtype::kInt64, { 1 }, { half });
+                    AddInitializer(builder, initializers, "ax", core::dtype::kInt64, { 1 }, { 2 });
+                    AddInitializer(builder, initializers, "sp", core::dtype::kInt64, { 1 }, { 1 });
+                    builder.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+                    builder.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+                    auto & gelu = builder.AddNode("gelu", "Gelu", { "act" }, { "g" });
+                    gelu.AddAttribute("approximate", approx);
+                    builder.AddNode(
+                        "mul", "Mul",
+                        gelu_on_rhs ? std::vector<std::string>{ "gate", "g" } : std::vector<std::string>{ "g", "gate" },
+                        { "y" });
+                    return std::make_pair(builder.Build(), std::move(initializers));
+                };
+
+                // Verify SliceToSplit + GeGLUFusion actually fired in Default's compiled program.
+                {
+                    auto [probe_graph, probe_inits] = make_case();
+                    for (const auto & [name, tensor] : probe_inits) {
+                        auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+                        data->set_name(name);
+                        data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+                        for (auto d : tensor.shape) {
+                            data->add_dims(d);
+                        }
+                        data->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+                        probe_graph->AddInitializerData(std::move(data), true);
+                    }
+                    backend::SpineExecutorConfiguration cfg;
+                    cfg.kind                = backend::SpineImplBackendKind::kDefaultImpl;
+                    cfg.runtime.num_threads = 2;
+                    auto exec_owner         = backend::CreateSpineGraphExecutor(std::move(probe_graph), cfg);
+                    exec_owner->Compile();
+                    const auto * exec = static_cast<const operator_impl::SpineDefaultGraphExecutor *>(exec_owner.get());
+                    const std::string dump = exec->DumpProgram();
+                    EXPECT_NE(dump.find("pd_op.split"), std::string::npos) << dump;
+                    EXPECT_NE(dump.find("pd_op.geglu"), std::string::npos) << dump;
+                    EXPECT_EQ(dump.find("pd_op.slice"), std::string::npos) << dump;
+                    EXPECT_EQ(dump.find("pd_op.gelu"), std::string::npos) << dump;
+                }
+
+                // Cover dynamic re-dispatch, zero-element batch {0, 5, width}, and
+                // repeat shape cache hit.
+                auto [run_graph, initializers] = make_case();
+                const std::vector<Dims> shapes = {
+                    { 2, 5, width },
+                    { 3, 7, width },
+                    { 0, 5, width },
+                    { 2, 5, width }
+                };
+                std::vector<TensorMap>           batches;
+                std::vector<std::vector<double>> expected_batches;
+                for (size_t b = 0; b < shapes.size(); ++b) {
+                    const auto &        sh = shapes[b];
+                    const int64_t       n  = core::ShapeSize(sh);
+                    std::vector<double> raw(static_cast<size_t>(n));
+                    for (int64_t i = 0; i < n; ++i) {
+                        raw[static_cast<size_t>(i)] = -3.0 + static_cast<double>((i * 11 + b * 7) % 61) * 0.1;
+                    }
+                    Tensor              in_tensor = MakeTensor(dtype, sh, raw);
+                    const auto          vals      = Values(in_tensor);
+                    const int64_t       rows      = sh[0] * sh[1];
+                    std::vector<double> exp(static_cast<size_t>(rows * half));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        for (int64_t c = 0; c < half; ++c) {
+                            const double xv = vals[static_cast<size_t>(r * width + c)];
+                            const double gv = vals[static_cast<size_t>(r * width + half + c)];
+                            const double gu =
+                                approx == "none" ?
+                                    0.5 * xv * (1.0 + std::erf(xv * kInvSqrt2)) :
+                                    0.5 * xv * (1.0 + std::tanh(kSqrt2OverPi * (xv + kGeluCoefA * xv * xv * xv)));
+                            exp[static_cast<size_t>(r * half + c)] = gu * gv;
+                        }
+                    }
+                    expected_batches.push_back(Values(MakeTensor(dtype, { sh[0], sh[1], half }, exp)));
+                    batches.push_back({
+                        { "x", std::move(in_tensor) }
+                    });
+                }
+
+                const auto outputs = RunGraphSequence(std::move(run_graph), batches, initializers, 3, "binary");
+                ASSERT_EQ(outputs.size(), shapes.size());
+                const double atol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+                const double rtol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+                for (size_t b = 0; b < shapes.size(); ++b) {
+                    ExpectTensorNear(outputs[b].at("y"), dtype, { shapes[b][0], shapes[b][1], half },
+                                     expected_batches[b], atol, rtol);
+                }
+            }
+        }
+    }
+
+    // Narrow-width (half=4) strided Split->GeGLU exercises PointwiseTcmStaging.
+    {
+        constexpr int64_t width = 8, half = 4;
+        GraphBuilder      builder("default_narrow_tcm_geglu");
+        TensorMap         initializers;
+        builder.AddInput("x", { 4, 6, width }, core::dtype::kFloat16);
+        builder.AddTensor("gate", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddTensor("act", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddTensor("g", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddOutput("y", { 4, 6, half }, core::dtype::kFloat16);
+        AddInitializer(builder, initializers, "st0", core::dtype::kInt64, { 1 }, { half });
+        AddInitializer(builder, initializers, "en0", core::dtype::kInt64, { 1 }, { width });
+        AddInitializer(builder, initializers, "st1", core::dtype::kInt64, { 1 }, { 0 });
+        AddInitializer(builder, initializers, "en1", core::dtype::kInt64, { 1 }, { half });
+        AddInitializer(builder, initializers, "ax", core::dtype::kInt64, { 1 }, { 2 });
+        AddInitializer(builder, initializers, "sp", core::dtype::kInt64, { 1 }, { 1 });
+        builder.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        builder.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        builder.AddNode("gelu", "Gelu", { "act" }, { "g" }).AddAttribute("approximate", std::string("none"));
+        builder.AddNode("mul", "Mul", { "g", "gate" }, { "y" });
+        std::vector<double> raw(4 * 6 * width);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = -2.0 + static_cast<double>(i % 41) * 0.1;
+        }
+        Tensor              in_t = MakeTensor(core::dtype::kFloat16, { 4, 6, width }, raw);
+        const auto          vals = Values(in_t);
+        std::vector<double> exp(4 * 6 * half);
+        for (int64_t r = 0; r < 24; ++r) {
+            for (int64_t c = 0; c < half; ++c) {
+                const double xv                        = vals[static_cast<size_t>(r * width + c)];
+                const double gv                        = vals[static_cast<size_t>(r * width + half + c)];
+                exp[static_cast<size_t>(r * half + c)] = 0.5 * xv * (1.0 + std::erf(xv * kInvSqrt2)) * gv;
+            }
+        }
+        const auto out = RunGraph(builder.Build(),
+                                  {
+                                      { "x", std::move(in_t) }
+        },
+                                  initializers, 2, "binary");
+        ExpectTensorNear(out.at("y"), core::dtype::kFloat16, { 4, 6, half },
+                         Values(MakeTensor(core::dtype::kFloat16, { 4, 6, half }, exp)), 2e-3, 2e-3);
+    }
+
+    // Direct PIR pd_op.geglu must reject broadcasted, invalid dtype, invalid
+    // approximate, rank-mismatched, and quantized forms.
+    PirItems               items;
+    std::vector<float>     x_buf(2 * 4 * 8, 1.0f), g_buf(2 * 1 * 8, 1.0f), y_buf(2 * 4 * 8, 0.0f);
+    std::array<int64_t, 3> x_shape{ 2, 4, 8 }, g_shape{ 2, 1, 8 };
+    std::array<int64_t, 2> r2_shape{ 4, 8 };
+    auto                   x_t  = core::MakeTensor(x_buf.data(), core::dtype::kFloat32, 3, x_shape.data());
+    auto                   g_t  = core::MakeTensor(g_buf.data(), core::dtype::kFloat32, 3, g_shape.data());
+    auto                   y_t  = core::MakeTensor(y_buf.data(), core::dtype::kFloat32, 3, x_shape.data());
+    auto                   r2_t = core::MakeTensor(x_buf.data(), core::dtype::kFloat32, 2, r2_shape.data());
+    EXPECT_THROW(
+        items.Wire("pd_op.geglu", { &x_t, &g_t }, { &y_t })->KernelDispatch(operator_impl::NativeKernelOptions{}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        items.Wire("pd_op.geglu", { &x_t, &r2_t }, { &y_t })->KernelDispatch(operator_impl::NativeKernelOptions{}),
+        std::invalid_argument);
+    EXPECT_THROW(items
+                     .Wire("pd_op.geglu",
+                           {
+                               &x_t, &x_t
+    },
+                           { &y_t }, {}, { { "approximate", items.builder.str_attr("bad") } })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
+    EXPECT_THROW(items
+                     .Wire("pd_op.geglu",
+                           {
+                               &x_t, &x_t
+    },
+                           { &y_t }, {}, { { "approximate", items.builder.bool_attr(true) } })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
+    EXPECT_THROW(items
+                     .Wire("pd_op.geglu",
+                           {
+                               &x_t, &x_t
+    },
+                           { &y_t }, {}, { { "approximate", items.builder.bool_attr(false) } })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
+    EXPECT_THROW(items
+                     .Wire("pd_op.geglu",
+                           {
+                               &x_t, &x_t
+    },
+                           { &y_t }, {}, { { "precision", items.builder.str_attr("int8") } })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
+    std::vector<int32_t> i32_buf(2 * 4 * 8, 1);
+    auto                 i32_t = core::MakeTensor(i32_buf.data(), core::dtype::kInt32, 3, x_shape.data());
+    EXPECT_THROW(
+        items.Wire("pd_op.geglu", { &i32_t, &i32_t }, { &i32_t })->KernelDispatch(operator_impl::NativeKernelOptions{}),
+        std::invalid_argument);
+}
+
+TEST(OperatorBinarySwiGLU, SliceSplitSwiGLUDynamicStridedAndRejectsBroadcast) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (bool swish_on_rhs : { false, true }) {
+            SCOPED_TRACE(std::string(dtype == core::dtype::kFloat16 ? "f16" : "f32") +
+                         (swish_on_rhs ? "_rhs" : "_lhs"));
+            constexpr int64_t width = 64, half = 32;
+            auto              make_case = [&]() {
+                GraphBuilder builder("default_slice_swiglu");
+                TensorMap    initializers;
+                builder.AddInput("x", { -1, -1, width }, dtype);
+                builder.AddTensor("gate", { -1, -1, half }, dtype);
+                builder.AddTensor("act", { -1, -1, half }, dtype);
+                builder.AddTensor("sig", { -1, -1, half }, dtype);
+                builder.AddTensor("sw", { -1, -1, half }, dtype);
+                builder.AddOutput("y", { -1, -1, half }, dtype);
+                AddInitializer(builder, initializers, "st0", core::dtype::kInt64, { 1 }, { half });
+                AddInitializer(builder, initializers, "en0", core::dtype::kInt64, { 1 }, { width });
+                AddInitializer(builder, initializers, "st1", core::dtype::kInt64, { 1 }, { 0 });
+                AddInitializer(builder, initializers, "en1", core::dtype::kInt64, { 1 }, { half });
+                AddInitializer(builder, initializers, "ax", core::dtype::kInt64, { 1 }, { 2 });
+                AddInitializer(builder, initializers, "sp", core::dtype::kInt64, { 1 }, { 1 });
+                builder.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+                builder.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+                builder.AddNode("sigmoid", "Sigmoid", { "act" }, { "sig" });
+                builder.AddNode("swish_mul", "Mul", { "act", "sig" }, { "sw" });
+                builder.AddNode(
+                    "mul", "Mul",
+                    swish_on_rhs ? std::vector<std::string>{ "gate", "sw" } : std::vector<std::string>{ "sw", "gate" },
+                    { "y" });
+                return std::make_pair(builder.Build(), std::move(initializers));
+            };
+
+            // Verify Swish + SliceToSplit + SwiGLUFusion all fired in Default's compiled program.
+            {
+                auto [probe_graph, probe_inits] = make_case();
+                for (const auto & [name, tensor] : probe_inits) {
+                    auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+                    data->set_name(name);
+                    data->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+                    for (auto d : tensor.shape) {
+                        data->add_dims(d);
+                    }
+                    data->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+                    probe_graph->AddInitializerData(std::move(data), true);
+                }
+                backend::SpineExecutorConfiguration cfg;
+                cfg.kind                = backend::SpineImplBackendKind::kDefaultImpl;
+                cfg.runtime.num_threads = 2;
+                auto exec_owner         = backend::CreateSpineGraphExecutor(std::move(probe_graph), cfg);
+                exec_owner->Compile();
+                const auto * exec = static_cast<const operator_impl::SpineDefaultGraphExecutor *>(exec_owner.get());
+                const std::string dump = exec->DumpProgram();
+                EXPECT_NE(dump.find("pd_op.split"), std::string::npos) << dump;
+                EXPECT_NE(dump.find("pd_op.swiglu"), std::string::npos) << dump;
+                EXPECT_EQ(dump.find("pd_op.slice"), std::string::npos) << dump;
+                EXPECT_EQ(dump.find("pd_op.sigmoid"), std::string::npos) << dump;
+                EXPECT_EQ(dump.find("pd_op.swish"), std::string::npos) << dump;
+            }
+
+            auto [run_graph, initializers] = make_case();
+            const std::vector<Dims> shapes = {
+                { 2, 5, width },
+                { 3, 7, width },
+                { 0, 5, width },
+                { 2, 5, width }
+            };
+            std::vector<TensorMap>           batches;
+            std::vector<std::vector<double>> expected_batches;
+            for (size_t b = 0; b < shapes.size(); ++b) {
+                const auto &        sh = shapes[b];
+                const int64_t       n  = core::ShapeSize(sh);
+                std::vector<double> raw(static_cast<size_t>(n));
+                for (int64_t i = 0; i < n; ++i) {
+                    raw[static_cast<size_t>(i)] = -3.0 + static_cast<double>((i * 11 + b * 7) % 61) * 0.1;
+                }
+                Tensor              in_tensor = MakeTensor(dtype, sh, raw);
+                const auto          vals      = Values(in_tensor);
+                const int64_t       rows      = sh[0] * sh[1];
+                std::vector<double> exp(static_cast<size_t>(rows * half));
+                for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t c = 0; c < half; ++c) {
+                        const double xv                        = vals[static_cast<size_t>(r * width + c)];
+                        const double gv                        = vals[static_cast<size_t>(r * width + half + c)];
+                        const double sw                        = xv / (1.0 + std::exp(-xv));
+                        exp[static_cast<size_t>(r * half + c)] = sw * gv;
+                    }
+                }
+                expected_batches.push_back(Values(MakeTensor(dtype, { sh[0], sh[1], half }, exp)));
+                batches.push_back({
+                    { "x", std::move(in_tensor) }
+                });
+            }
+
+            const auto outputs = RunGraphSequence(std::move(run_graph), batches, initializers, 3, "binary");
+            ASSERT_EQ(outputs.size(), shapes.size());
+            const double atol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+            const double rtol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+            for (size_t b = 0; b < shapes.size(); ++b) {
+                ExpectTensorNear(outputs[b].at("y"), dtype, { shapes[b][0], shapes[b][1], half }, expected_batches[b],
+                                 atol, rtol);
+            }
+        }
+    }
+
+    // Narrow-width (half=4) strided Split->SwiGLU exercises PointwiseTcmStaging.
+    {
+        constexpr int64_t width = 8, half = 4;
+        GraphBuilder      builder("default_narrow_tcm_swiglu");
+        TensorMap         initializers;
+        builder.AddInput("x", { 4, 6, width }, core::dtype::kFloat16);
+        builder.AddTensor("gate", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddTensor("act", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddTensor("sig", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddTensor("sw", { 4, 6, half }, core::dtype::kFloat16);
+        builder.AddOutput("y", { 4, 6, half }, core::dtype::kFloat16);
+        AddInitializer(builder, initializers, "st0", core::dtype::kInt64, { 1 }, { half });
+        AddInitializer(builder, initializers, "en0", core::dtype::kInt64, { 1 }, { width });
+        AddInitializer(builder, initializers, "st1", core::dtype::kInt64, { 1 }, { 0 });
+        AddInitializer(builder, initializers, "en1", core::dtype::kInt64, { 1 }, { half });
+        AddInitializer(builder, initializers, "ax", core::dtype::kInt64, { 1 }, { 2 });
+        AddInitializer(builder, initializers, "sp", core::dtype::kInt64, { 1 }, { 1 });
+        builder.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        builder.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        builder.AddNode("sigmoid", "Sigmoid", { "act" }, { "sig" });
+        builder.AddNode("swish_mul", "Mul", { "act", "sig" }, { "sw" });
+        builder.AddNode("mul", "Mul", { "sw", "gate" }, { "y" });
+        std::vector<double> raw(4 * 6 * width);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = -2.0 + static_cast<double>(i % 41) * 0.1;
+        }
+        Tensor              in_t = MakeTensor(core::dtype::kFloat16, { 4, 6, width }, raw);
+        const auto          vals = Values(in_t);
+        std::vector<double> exp(4 * 6 * half);
+        for (int64_t r = 0; r < 24; ++r) {
+            for (int64_t c = 0; c < half; ++c) {
+                const double xv                        = vals[static_cast<size_t>(r * width + c)];
+                const double gv                        = vals[static_cast<size_t>(r * width + half + c)];
+                exp[static_cast<size_t>(r * half + c)] = (xv / (1.0 + std::exp(-xv))) * gv;
+            }
+        }
+        const auto out = RunGraph(builder.Build(),
+                                  {
+                                      { "x", std::move(in_t) }
+        },
+                                  initializers, 2, "binary");
+        ExpectTensorNear(out.at("y"), core::dtype::kFloat16, { 4, 6, half },
+                         Values(MakeTensor(core::dtype::kFloat16, { 4, 6, half }, exp)), 2e-3, 2e-3);
+    }
+
+    // Imported ONNX Swish node (SpineGraphImporter publishes beta=1.0f) + Mul
+    // must fuse into pd_op.swiglu and match reference numerically on Default.
+    {
+        auto make_swish_graph = []() {
+            GraphBuilder builder("default_imported_swish_swiglu");
+            builder.AddInput("x", { 2, 4, 16 }, core::dtype::kFloat16);
+            builder.AddInput("gate", { 2, 4, 16 }, core::dtype::kFloat16);
+            builder.AddTensor("sw", { 2, 4, 16 }, core::dtype::kFloat16);
+            builder.AddOutput("y", { 2, 4, 16 }, core::dtype::kFloat16);
+            builder.AddNode("swish", "Swish", { "x" }, { "sw" });
+            builder.AddNode("mul", "Mul", { "sw", "gate" }, { "y" });
+            return builder.Build();
+        };
+        backend::SpineExecutorConfiguration cfg;
+        cfg.kind                = backend::SpineImplBackendKind::kDefaultImpl;
+        cfg.runtime.num_threads = 2;
+        auto exec_owner         = backend::CreateSpineGraphExecutor(make_swish_graph(), cfg);
+        exec_owner->Compile();
+        const auto *      exec = static_cast<const operator_impl::SpineDefaultGraphExecutor *>(exec_owner.get());
+        const std::string dump = exec->DumpProgram();
+        EXPECT_NE(dump.find("pd_op.swiglu"), std::string::npos) << dump;
+        EXPECT_EQ(dump.find("pd_op.swish"), std::string::npos) << dump;
+
+        std::vector<double> xraw(2 * 4 * 16), graw(2 * 4 * 16);
+        for (size_t i = 0; i < xraw.size(); ++i) {
+            xraw[i] = -2.5 + static_cast<double>((i * 7) % 51) * 0.1;
+            graw[i] = -1.5 + static_cast<double>((i * 5) % 31) * 0.1;
+        }
+        Tensor              xt = MakeTensor(core::dtype::kFloat16, { 2, 4, 16 }, xraw);
+        Tensor              gt = MakeTensor(core::dtype::kFloat16, { 2, 4, 16 }, graw);
+        const auto          xv = Values(xt), gv = Values(gt);
+        std::vector<double> exp(xv.size());
+        for (size_t i = 0; i < xv.size(); ++i) {
+            exp[i] = (xv[i] / (1.0 + std::exp(-xv[i]))) * gv[i];
+        }
+        const auto out = RunGraph(make_swish_graph(),
+                                  {
+                                      { "x",    std::move(xt) },
+                                      { "gate", std::move(gt) }
+        },
+                                  {}, 2, "binary");
+        ExpectTensorNear(out.at("y"), core::dtype::kFloat16, { 2, 4, 16 },
+                         Values(MakeTensor(core::dtype::kFloat16, { 2, 4, 16 }, exp)), 2e-3, 2e-3);
+    }
+
+    // Direct PIR pd_op.swiglu must reject broadcasted, rank-mismatched,
+    // quantized, and non-FP32/FP16 forms.
+    PirItems               items;
+    std::vector<float>     x_buf(2 * 4 * 8, 1.0f), g_buf(2 * 1 * 8, 1.0f), y_buf(2 * 4 * 8, 0.0f);
+    std::array<int64_t, 3> x_shape{ 2, 4, 8 }, g_shape{ 2, 1, 8 };
+    std::array<int64_t, 2> r2_shape{ 4, 8 };
+    auto                   x_t  = core::MakeTensor(x_buf.data(), core::dtype::kFloat32, 3, x_shape.data());
+    auto                   g_t  = core::MakeTensor(g_buf.data(), core::dtype::kFloat32, 3, g_shape.data());
+    auto                   y_t  = core::MakeTensor(y_buf.data(), core::dtype::kFloat32, 3, x_shape.data());
+    auto                   r2_t = core::MakeTensor(x_buf.data(), core::dtype::kFloat32, 2, r2_shape.data());
+    EXPECT_THROW(
+        items.Wire("pd_op.swiglu", { &x_t, &g_t }, { &y_t })->KernelDispatch(operator_impl::NativeKernelOptions{}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        items.Wire("pd_op.swiglu", { &x_t, &r2_t }, { &y_t })->KernelDispatch(operator_impl::NativeKernelOptions{}),
+        std::invalid_argument);
+    EXPECT_THROW(items
+                     .Wire("pd_op.swiglu",
+                           {
+                               &x_t, &x_t
+    },
+                           { &y_t }, {}, { { "precision", items.builder.str_attr("int8") } })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
+    std::vector<int32_t> i32_buf(2 * 4 * 8, 1);
+    auto                 i32_t = core::MakeTensor(i32_buf.data(), core::dtype::kInt32, 3, x_shape.data());
+    EXPECT_THROW(items.Wire("pd_op.swiglu", { &i32_t, &i32_t }, { &i32_t })
+                     ->KernelDispatch(operator_impl::NativeKernelOptions{}),
+                 std::invalid_argument);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllOperations,

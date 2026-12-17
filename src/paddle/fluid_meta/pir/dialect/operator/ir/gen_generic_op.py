@@ -747,6 +747,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
         "atol",
         ::pir::DoubleAttribute::get(::pir::IrContext::Instance(), 1e-8));
     add_if_missing("equal_nan", boolean(false));
+  } else if (op_name == "pd_op.geglu") {
+    add_if_missing("approximate", ::pir::StrAttribute::get(builder.ir_context(), "none"));
   } else if (op_name == "pd_op.isclose") {
     if (argument.inputs.size() < 3) argument.AddInput(scalar_input(1e-5));
     if (argument.inputs.size() < 4) argument.AddInput(scalar_input(1e-8));
@@ -770,7 +772,8 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.bitwise_or" || op_name == "pd_op.bitwise_xor" ||
       op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
-      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {
+      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu" ||
+      op_name == "pd_op.geglu" || op_name == "pd_op.swiglu") {
     const auto types = InferMetaForOp(op_name, argument.inputs, argument.attributes);
     if (!types.empty()) {
       argument.AddOutputs(types);

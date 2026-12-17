@@ -59,14 +59,16 @@ struct PointwiseOpDescriptor {
     X(ceil,         Ceil,        kSpecial,  true,  false, true,  false, false)           \
     X(exp,          Exp,         kPreserve, false, true,  false, false, false)
 
-// Binary columns: PIR suffix, opcode, Tile QDQ, native QDQ.
-#define SPINE_POINTWISE_BINARY(X)     \
-    X(add,      ADD,   true,  true)   \
-    X(subtract, SUB,   false, false)  \
-    X(multiply, MUL,   true,  true)   \
-    X(divide,   DIV,   false, false)  \
-    X(pow,      POW,   false, false)  \
-    X(prelu,    PReLU, false, true)
+// Binary columns: PIR suffix, opcode, Default QDQ, Tile QDQ, native QDQ.
+#define SPINE_POINTWISE_BINARY(X)             \
+    X(add,      ADD,      true,  true,  true)  \
+    X(subtract, SUB,      true,  false, false) \
+    X(multiply, MUL,      true,  true,  true)  \
+    X(divide,   DIV,      true,  false, false) \
+    X(pow,      POW,      true,  false, false) \
+    X(prelu,    PReLU,    true,  false, true)  \
+    X(geglu,    GegluErf, false, false, false) \
+    X(swiglu,   Swiglu,   false, false, false)
 
 #define SPINE_POINTWISE_LOGICAL(X)         \
     X(logical_not, Not, 1, kPreserve)      \
@@ -84,8 +86,8 @@ inline constexpr PointwiseOpDescriptor kPointwiseOps[] = {
     { "pd_op." #name, PointwiseFamily::kUnary, 1, AxisRule::rule, def, tile, dq, tq, native, #op },
     SPINE_POINTWISE_UNARY(UNARY_ROW)
 #undef UNARY_ROW
-#define BINARY_ROW(name, op, tq, native) \
-    { "pd_op." #name, PointwiseFamily::kBinary, 2, AxisRule::kBroadcast, true, true, true, tq, native, #op },
+#define BINARY_ROW(name, op, dq, tq, native) \
+    { "pd_op." #name, PointwiseFamily::kBinary, 2, AxisRule::kBroadcast, true, true, dq, tq, native, #op },
     SPINE_POINTWISE_BINARY(BINARY_ROW)
 #undef BINARY_ROW
 #define LOGICAL_ROW(name, op, arity, rule) \
@@ -113,8 +115,9 @@ constexpr const PointwiseOpDescriptor * FindPointwise(std::string_view name) {
     return nullptr;
 }
 
-// The family determines the enum type. The GELU tanh variant is resolved by
-// the consumer from its attribute or lowered tag, never as a second PIR name.
+// The family determines the enum type. The GELU and GeGLU tanh variants are
+// resolved by the consumer from their attribute or lowered tag, never as a
+// second PIR name.
 #define SPINE_OPCODE(name, op, ...) \
     if (semantic == "pd_op." #name) \
         return static_cast<int>(Enum::op);
