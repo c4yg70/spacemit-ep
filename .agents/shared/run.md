@@ -1,73 +1,60 @@
-# 工作流运行周期
+# 运行目录、决策和交付
 
-所有工作流提示共用本说明。每次执行工作流记为一次运行。
+## 启动
 
-## 每次运行使用独立目录
+简单查询可直接答复，无需创建目录。需要跨阶段证据的任务使用 `.agents/workspace/<prefix>-<slug>-<yyyymmdd>/`。采用本地开始日期，slug 用小写英文、数字和连字符。同日重名给 slug 追加序号，再单独记录前次运行位置。继续同一运行前核对其负责人和真实工作树。
 
-目录为 `.agents/workspace/<prefix>-<slug>-<yyyymmdd>/`。`<prefix>` 由工作流指定，
-`<slug>` 是本次改动的简短英文标识（规则 14）。临时产物全部写入该目录。
-Git 忽略该目录，禁止暂存或提交其中的文件。
+依次按主目标选目录。独立评审运行关联父运行，串行阶段可以共用父运行已核实的资料。
 
-并发运行不得共用工作树或 Git 索引，以免 `git add` 或 `git commit` 互相干扰。
-为每次运行建立独立的 `git worktree`，或串行执行。
+| 任务范围 | 目录 |
+|---|---|
+| 性能 | `.agents/workspace/perf-<slug>-<yyyymmdd>/` |
+| 独立边界评审 | `.agents/workspace/review-<slug>-<yyyymmdd>/` |
+| 独立 Tile 架构审查 | `.agents/workspace/tc-review-<slug>-<yyyymmdd>/` |
+| 算子开发 | `.agents/workspace/opdev-<slug>-<yyyymmdd>/` |
+| 编译器开发 | `.agents/workspace/tile-<slug>-<yyyymmdd>/` |
+| 扩展 kernel 开发 | `.agents/workspace/spk-<slug>-<yyyymmdd>/` |
+| 其他结构化任务，启动时写 `task.md` 作为受管目录标记 | `.agents/workspace/task-<slug>-<yyyymmdd>/` |
 
-## 固定产物名称
+## 按需保存
 
-固定文件名让后续代理可以定位证据，并从中断处继续工作。
-
-| 产物 | 编写者 | 内容 |
+| 位置 | 编写者 | 内容 |
 |---|---|---|
-| `scout.md` | `codebase-scout` | 源码位置、调用链和注册点 |
-| `design.md` | 实现角色 | 改动点、接口影响、风险和文档同步清单 |
-| `impl.md` | 实现角色 | 实现内容及所在位置 |
-| `review.md` | `qa-inspector` | 问题位置（`文件:行号`）、证据和 PASS/FAIL |
-| `arch-review.md` | `tile-compiler-architect` | 架构问题和 PASS/FAIL |
-| `handoff.md` | 编排者 | 最后编写的交接摘要 |
+| `task.md` | 主 Agent | 原始目标、约束、参考版本、验收、测量协议、当前阶段及停止条件 |
+| `scout.md` | 侦察者或主 Agent | 调用链、证据、已知约束、未解释部分 |
+| `design.md` | 设计者 | 候选方案、代价、适用条件、风险、需要的决策、批准范围和反例 |
+| `impl.md` | 实现者 | 行为变化、文件、注册、测试、文档、候选身份 |
+| `arch-review.md` | 独立领域专家 | 设计结论、触发等级、批准范围、实现一致性及复核结果 |
+| `review.md` | QA 或独立评审者 | 版本、验证状态、意见及旧意见核销 |
+| `experiments.tsv` | 实验负责人 | 每个假设一次决定，保留失败和无效测量 |
+| `evidence/` | 执行者 | 原始结果、命令、输入和产物身份 |
+| `evidence/index.tsv` | 执行者 | 复杂实验按结论定位原始证据 |
+| `handoff.md` | 主 Agent | 交付摘要，阻塞或暂停时说明恢复动作 |
 
-各工作流提示指定实现角色。该角色始终编写 `impl.md`，存在设计阶段时也编写 `design.md`。
+简单变更可在实现记录中内联必要证据。复杂任务按需保存。每项有运行目录的工作以交接摘要结束。阶段间复用已经记录的位置，避免复制整份报告。多轮评审在文件内用版本标题追加，保留旧判断的适用范围。
 
-## 收尾
+### 记录格式
 
-每次运行以 `handoff.md` 收尾。记录改动、验证命令与实际结果，以及未解决事项。
+下列字段以 Tab 分隔，单元格内换行和 Tab 转义。路径相对本次运行目录，较长输出存文件。每个快照标识可在 `task.md` 或证据清单中解析至完整身份。证据 ID 在一次运行内唯一。
 
-- 验证为 PASS 且工作流允许提交时，按规则 10 提交。
-- 工作流设有人工检查点时，按提示指定的时机交接，由用户决定后续操作。
-- 验证为 FAIL 或还有未验证事项时，保留未提交状态，并在 `handoff.md` 说明（规则 12）。
+```text
+experiments.tsv
+round	hypothesis	change	base	candidate	metric	before	after	delta	checks	decision	evidence	note
 
-## 保留策略
+evidence/index.tsv
+id	claim	kind	snapshot	environment	method	expected	actual	status	artifact	limits
+```
 
-临时目录可能被清理。影响合入判断的发现写进 MR/PR 说明。
+例如，某轮确认插件仍加载基线库时，保留错误绑定记录，将该轮标为 INCONCLUSIVE，注明从正式统计排除的依据。修正后重新完整采集受影响对照，不能只替换表现差的一侧。
 
-`scripts/clean_agent_workspace.sh` 落实保留策略。目录超过 `--days` 指定的天数（默认 14），
-且不在同前缀最新的 `--keep` 个目录内（默认 3）时，会被列为待删除项。
-如果目录仍是 Git 工作树，脚本先执行 `git worktree remove --force`。
-脚本默认只预览，传入 `--apply` 才实际操作。它只处理规则 14 声明的前缀，
-并跳过其他名称，同时报告跳过项。
+## 暂停、恢复与失败
 
-## 清理前先归档
+- 在阶段边界记录已完成、证据摘要、正在运行的作业、未提交内容、设备使用、未决条件和下一项动作。暂停不强制制造 WIP 提交。
+- 恢复时读 `task.md`、最新交接和相关实验行，再查分支、工作区、子模块和产物。按 [证据协议](evidence.md) 判断有效性，只补受影响项。用户追加约束改变方案时记录失效范围。
+- 同一根因同一前提下的修复连续两次失败，停止重复补丁，直接验证共同前提。没有新证据或替代路径时交接。具有新证据的独立性能假设按目标与预算推进，不能把反复重试改名为新实验。
+- 不完整的接口、stride 或 ABI 回查声明、调用点、注册与 scalar。确认无匹配实现时记录缺口，只有已支持的 fallback 可以作为回退。
+- 交付写清原目标、最终版本、有效证据、未验项、技术选择、文档与决定。按 [风险协议](risk.md) 选择报告、本地提交或交接。提交前若 hook 改动被测行为，补做相应验证。
 
-用户要求整理或清理历史运行时，使用 `.agents/skills/workspace-cleanup/SKILL.md`。
-删除源目录前，先把重要结论、验证限制、待完成设计和可恢复的独有改动保存在
-`.agents/history/`。Git 忽略临时目录和历史目录，禁止暂存或提交其中的内容。
-现行文档与 MR/PR 说明仍应记录各自职责内的信息。
+## 留存
 
-保留脚本只选择和删除目录。执行 `--apply` 前，先检查预览列表、活跃任务和归档内容。
-用户可明确覆盖保留天数及数量。清理范围排除活跃任务、共享数据和无关工作树。
-板端清理遵循 `build-verify` 中共享运行树和任务目录的边界。
-
-## 一致性检查
-
-`scripts/check_agent_harness.py` 是提交前的 `agent-harness` 检查。
-它验证工作流提示是否引用两份共享说明并声明运行目录，前缀是否在规则 14 中，
-产物名是否列在表中，`.agents/...` 引用是否有效，以及每个角色和技能是否有入口。
-它还检查 Git 是否忽略 `.agents/workspace/` 和 `.agents/history/`，以及二者是否有文件被跟踪。
-
-## 通用错误处理
-
-- 验证为 FAIL 时，交给原实现角色修复，保持任务范围，最多往返两次。仍失败时在
-  `handoff.md` 列出未解决根因并停止。
-- 找不到可用参考实现或同类条目时，说明缺口，回退到 scalar 参考实现或升级处理。
-  避免强行复用不适用的实现或用特判掩盖缺口。
-- 接口、stride 单位或 ABI 不明确时，回查权威来源并交叉核对，例如 `spe_kernel_ext.h`、
-  `MakeSpeCall` 或 scalar 参考实现。澄清后再实现。
-- 设计与现有文档冲突时，选用较新或验证更充分的约定，并说明取舍（规则 7）。
+工作区和历史目录均忽略。合入相关证据按贡献指南写进 MR。长期知识进入项目经验库，正式测量成果按对应 benchmark 规范保存。用户要求清理时按 `workspace-cleanup` 预览、核对活跃任务和未提交恢复材料，重要资料先归档到 `.agents/history/`，再在获准范围内清理。`scripts/clean_agent_workspace.sh` 默认预览，默认天数 14，保留参数 3。仅有 `task.md` 的通用任务目录才进入候选，已有的其他前缀保持兼容。脚本会处理已注册的工作树，应用前必须复核预览和归档。禁止向仓库提交临时材料。

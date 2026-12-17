@@ -1,5 +1,7 @@
 # 测试目录结构
 
+[Agent 工作流验证与回放](agent_workflow.md)覆盖工作流检查、OKF 知识包、决策权限和行为场景，单独执行，无需构建 EP。
+
 所有 EP 测试和基准由 `test/CMakeLists.txt` 统一管理，生产库目录不注册测试。
 正确性测试需启用 `SPACEMIT_EP_BUILD_TESTS=ON`，基准测试独立受 `SPACEMIT_EP_BUILD_BENCHMARKS=ON` 控制。
 
@@ -64,6 +66,27 @@ TileCompiler 的 CTest 保留此前启用的编译器和优化器用例，算子
 在 K1/K3 上运行前，重新构建并部署 RISC-V 产物。
 部署见 [build-verify](../../.agents/skills/build-verify/SKILL.md)，延迟测试命令见[扩展算子基准](contrib_benchmarks.md)。
 
+<a id="default-rank-and-attention"></a>
+
+### Default 高秩形状与协作调度
+
+按上节构建 x86_64 Debug 的 Default 测试目标后，在仓库根目录运行这两组边界用例。
+
+```sh
+build/x86_64/Debug/test/backend/default/spacemit_ep_test_backend_default --gtest_filter='OperatorReshapeShapeDerived.*Rank16*:OperatorAttentionSchedule.*'
+```
+
+| 用例与源码 | 直接验证的行为 | 结论边界 |
+|---|---|---|
+| [`PreservesTrailingAxesThroughRank16`](../../test/backend/default/operator/tensor/slice_test.cc) | 运行时指定秩 10 至 16 的目标形状，末两轴为 2、3。逐项核对 shape、dtype 和输出字节 | 验证这条 Reshape 导入与执行路径，其他算子仍按各自约束判定 |
+| `RejectsRuntimeTargetBeyondRank16BeforeImport` | 长度 17 的运行时目标向量在 `IsDefaultNodeSupported` 被拒绝 | 不推断分区后可以自动回退 CPU |
+| [`CooperatesOnlyWhenShardedKvFitsPerWorker`](../../test/backend/default/operator/attention/attention_test.cc) | 3 个逻辑任务、序列长 145、Dq 11、Dv 19，在 20 KiB 预算下核对协作计划和参考输出 | 重绑至 128 KiB 或 1 KiB 检查恢复独立计划。这两次只断言计划名 |
+| `CooperativeTilesCanShareOnePhysicalWorker` | 两个逻辑任务共用一个物理工作线程，核对同步完成和输出 | 验证该网格的执行进展，不能据此推断目标机加速 |
+
+确认过滤器实际命中用例。若要证明[协作计算](../tile_compiler/operator_call.md#default-attention-schedule)确实执行，
+在 `attention_impl.cc` 的 `Cooperative` 内记录 QK 和 PV 两处 `worker.sync()` 的到达情况。
+按头和查询块核对参与者，包括没有分到输出行的任务。仅看 `DispatchName()` 无法排除运行时回退。
+
 ## 覆盖范围
 
 优化器用例按类别分文件，覆盖卷积特化、激活融合、逐元素融合、静态及实数输出 INT8 QDQ 融合、池化规范化和常量准备。
@@ -93,7 +116,7 @@ TileCompiler 的 CTest 保留此前启用的编译器和优化器用例，算子
   FP32/FP16 用例覆盖独立 Dv 的多头布局、带四个非 1 缩放系数的打包拆分与合并、广播加性掩码及两帧不同输入。
   外部闭合的 INT8 QDQ 图沿用共享 FP16 Attention 策略。独立参考实现按文档在各同类型阶段舍入。
   规范化的符号 Attention 图在同一执行器上改变 B/S/Dq/Dv，验证元数据重新派发和输出绑定。
-  `OperatorAttentionSchedule.*` 用可控的每核预算检查协作分派、非整除的序列与通道、重绑回退，以及多个逻辑任务共用一个物理工作线程时的屏障进展。
+  [调度用例](#default-rank-and-attention)另外检查非整除的序列与通道、预算重绑和共享物理线程时的同步进展。
 
 - LayerNorm 用独立的中心化方差参考验证 FP32/FP16 后缀归一化、可选 beta 及共享的逐张量 INT8 QDQ。
   分解后的归一化链通过统一后缀语义保留末轴及非末轴的单轴归约。一维、轴为零的用例及两个独立的符号前缀维度验证同一执行器处理多种形状的能力。

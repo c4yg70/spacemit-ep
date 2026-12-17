@@ -39,7 +39,8 @@ X 和网格各自可为 FP16 或 FP32，Y 保留 X 的 dtype 和通道数。
 ## Attention 契约
 
 `pd_op.attention(Q, K, V, q_num_heads, q_scale=1.0, k_scale=1.0, v_scale=1.0, qk_scale=1.0, kv_num_heads)` 是由 `src/contrib_ops/attention.cc` 实现的三输入、单输出整体算子。
-所有张量的维度均为静态正值，秩、dtype（`float32` 或 `float16`）、批次大小、序列长度和注意力头数均相同。
+执行时 Q、K、V 和输出的各维均需解析为正值，秩、dtype（`float32` 或 `float16`）、批次大小、序列长度和注意力头数均相同。
+Default 可在绑定时解析动态形状，TileCompiler 整算子入口仍要求静态形状。
 Q 与 K 形状一致，每头宽度均为 `Dq`，V 的每头宽度 `Dv` 独立。
 三阶布局中 Q/K 为 `[B,S,H*Dq]`，V 和输出为 `[B,S,H*Dv]`。
 四阶布局中依次为 `[B,H,S,Dq]` 和 `[B,H,S,Dv]`。`H=q_num_heads` 为必填正整数。
@@ -69,7 +70,7 @@ AttentionPrepare/AttentionForward 接受三个或四个实际输入描述符，S
 Prepare 检查广播关系和字节跨度能否表示，并复制掩码元数据。Forward 拒绝任何元数据变化。
 打包路径和参考路径（包括无分配的参考路径）都在 QK 缩放后分别执行每次同 dtype 的掩码相加。
 打包执行时，若掩码行对齐、键元素连续且内核匹配分数存储类型，则使用已注册的逐元素 ADD 内核。相邻查询行的掩码数据也连续时合并为一次调用。
-其他键步幅和未对齐掩码采用按字节安全加载元素的方式。工作线程按完整查询行划分任务，共享只读掩码。
+其他键步幅和未对齐掩码采用按字节安全加载元素的方式。加掩码与 Softmax 按完整查询行分工，共享只读掩码。
 打包和参考 Softmax 沿用按容差判断的数值契约，不保证逐位相同。
 
 各缩放因子均为可选的有限 FP32 属性，默认值为 `1.0`，不隐式应用 `1/sqrt(D)`。
@@ -198,21 +199,39 @@ INT8 模型保留显式边界和已有的封闭区域 FP16 策略，未提供原
 
 <a id="default-attention-schedule"></a>
 
-Default 的普通 Attention 在 `ReDispatch` 中先检查每个工作线程的 TCM 能否容纳完整打包 K/V 和至少一个查询行的暂存。
-若能容纳，保留按连续查询行独立执行的计划。否则，多个工作线程可用同一套 v2 打包和矩阵乘内核协作处理一个头。
-协作要求每个线程至少有一个 K 列块，且单核预算能容纳各阶段的峰值暂存，包括 K 分片和 Q 块、Softmax 工作区、打包的 P 和一个 V 列块。
-查询块按线程数和微内核行数对齐，末块使用实际行数。单线程、零预算、分片仍放不下或内核与步幅不满足要求时沿用独立执行及其回退逻辑。
+### Default Attention 的计划与执行
 
-协作时，各线程每头一次打包自己的 K 分片，并按互斥的输出列块打包共享 V。
-各线程将 K 分片调入本地暂存，按列写同一查询块的分数矩阵。第一次同步后，线程按完整行取回分数，执行缩放、可选掩码和 Softmax。
-打包概率矩阵 P 后，V 的列块可以复用原先存放分数和 Softmax 工作区的本地空间，按块计算 PV 并写回对应输出行。
-第二次同步保证下一块可以覆盖分数或下一头可以覆盖 V。没有尾行的线程也必须参加两次同步。
-跨同步的打包 K、V 和分数保存在外部工作区。每阶段借用当前核的 TCM，实际容量不足时使用已预留的线程私有空间。
-缺少同步上下文的调用保持独立执行。SwinAttention 和 TileCompiler 的整算子入口保持原有独立调度。
+[Default 适配器](../../src/backend/default/impl/spine_compute_attention_impl.cc)在 `ReDispatch` 时为普通 Attention 调用
+[`PlanCooperative`](../../src/contrib_ops/attention_impl.cc)，先检查每核 TCM 预算能否容纳完整打包 K/V 和至少一个查询行的暂存。
+若能容纳，保留按连续查询行独立执行的计划。否则，多个逻辑任务可用同一套 v2 打包和矩阵乘内核协作处理一个头。
+协作要求每个任务至少分得一个 K 列块，且单核预算能容纳两个阶段中较大的临时需求。
+QK 阶段需要 K 分片和 Q 块，PV 阶段保留打包的 P，并复用分数、Softmax 和 V 列块的暂存。
+查询块按逻辑任务数和微内核行数对齐，末块使用实际行数。只有一个逻辑任务、预算为零、分片仍放不下或内核与步幅不满足要求时，沿用独立执行及其回退逻辑。
 
-lowering 时创建仅含一个整体算子的组，复用区域现有的启动机制。
+`DispatchName()` 返回 `attention_cooperative` 表示计划的查询块行数大于零。实际走哪条路径还取决于本次绑定。
+
+| 阶段 | 执行条件与回退 |
+|---|---|
+| `Run` | 协作计划要求存在同步上下文，实际任务数与计划一致，网格为对应的一维网格，外部工作区满足对齐。条件不全时走独立 `Forward`。 |
+| `ForwardCooperative` | 校验当前描述符。Q、K、V 或输出的基址不满足元素自然对齐时改走独立路径。描述符与已绑定元数据不一致时直接报错。 |
+| 协作计算 | 每阶段重新取得所在核的 TCM 视图。可用容量小于 `local_bytes` 时改用预留的外部私有暂存，协作分工和同步次数保持不变。 |
+
+对每个头，各逻辑任务打包一次私有 K 分片，并按互斥的输出列块打包共享 V。
+外部工作区的共享区保存 V 和分数矩阵，私有切片保存跨同步的 K 分片、临时空间和填充区。
+每个查询块按两个阶段执行。
+
+1. 各任务把 K 分片调入本地暂存，按列写分数矩阵。第一次同步发布完整分数和 V。
+2. 各任务按完整行取回分数，执行缩放、可选掩码和 Softmax。打包概率矩阵 P 后，V 列块可复用原分数和 Softmax 暂存。
+   计算 PV 并写回输出行后，全体再次同步，才允许下一块覆盖分数或下一头覆盖 V。
+
+没有分到尾行的任务仍要参与两次同步。逻辑任务可以多于物理工作线程，跨屏障的数据不能依赖持续独占同一核的暂存。
+见[调度与同步的定向验证](../testing/README.md#default-rank-and-attention)。
+
+### 整算子入口与独立路径
+
+SwinAttention 和 TileCompiler 的整算子入口保持独立调度。TileCompiler lowering 时创建仅含一个整体算子的组，复用区域现有的启动机制。
 `AttentionPrepare` 校验仅含元数据的描述符，并保存不含张量基址的 POD 调用点上下文。
-`AttentionForward` 对照该上下文校验当前描述符，以完整的 `(batch, head, query tile)` 为单位在工作线程间分配任务，不分配内存。
+`AttentionForward` 对照该上下文校验当前描述符，将展平的 `batch × head × sequence` 查询行连续分给各工作线程。每个线程在自己的范围内按头分块，不在 Forward 中分配内存。
 各线程使用已有的共享缓冲区，依次缩放并打包 K/V、缩放并打包 Q、计算 QK、执行全序列 Softmax、打包 P、计算 PV 并直接写入各头的最终位置。
 Default、Attention 和 SwinAttention 共用 v2 MMT4D 和打包工厂的选择逻辑。K 从 `[N,K]` 视图打包。
 V 从 `[K,N]` 打包并交换两个分块轴，若可用实例为转置 RHS 打包，则从带步幅的 `[N,K]` 视图打包。
@@ -434,7 +453,7 @@ Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 Permut
   Attention 和 RotaryEmbedding 通过 `Prepared<Context>` 一并返回每个工作线程的工作区需求。
 - `Forward` 只读 Context，另行接收本次 I/O 和执行资源。调用方可以按值保留多份 Context，使用时须匹配对应布局和分工。
   工作线程结束前不能覆盖其读取的计划。
-- Default 直接持有计划，暂存区来自执行器。
+- Default 直接持有计划，外部工作区由执行器提供。普通 Attention 另持有[协作计划](#default-attention-schedule)，不改变共享 Context 和公共整算子 ABI。
   TileCompiler 沿用原有整体算子 ABI，每个调用点存储一份 Context，公共工作区地址由 SiteHeader 单独管理。
   EPC 在每个运行上下文的 ForwardPrepare 阶段生成本地状态。
 

@@ -24,4 +24,6 @@
 | 扩展内核 | [Scalar](spine_kernel_ext/scalar.md)、[RVV](spine_kernel_ext/rvv.md)、[IME1](spine_kernel_ext/ime1.md)、[IME2](spine_kernel_ext/ime2.md) 和[基准记录](spine_kernel_ext/benchmark.md) |
 | [测试目录与目标](testing/README.md) | 定向单测、[优化器测试约定](testing/tile_compiler_optimizer.md)和[算子基准](testing/contrib_benchmarks.md) |
 | [整模型 CI](ci_test.md) · [CI 运行器配置](testing/ci_runner.md) · [Modelzoo 管理](modelzoo_management.md) | 用例分片、golden 数据、测试与报告 |
+| [工程经验库](experience/index.md) · [维护指南](experience/README.md) | 通过技术机制检索已解决问题、失败反例和复验方法（Open Knowledge Format v0.2） |
+| [安全报告](../SECURITY.md) | 安全问题的保密报告、材料脱敏和披露边界 |
 | [OCR 审查规则](ocr_review.md) | 项目审查范围和规则验证 |

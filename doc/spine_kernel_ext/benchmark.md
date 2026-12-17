@@ -327,7 +327,7 @@ LD_LIBRARY_PATH=/usr/lib ./spacemit_spekernel_ext_perf_test \
 | `spe_conv2d_dw_nc<32,5,5,2,2>` | F16 | 8x8x32 | 19,810.4 | 1.460 | 5.169 |
 
 新基准用例均未超出工作线程的 384 KiB 共享内存预算。
-原始 JSON 和控制台输出分别保存在 `.agents/test-artifacts/spine_kernel_ext_benchmark_new_20260824.json` 和 `.agents/test-artifacts/benchmark_console_new_20260824.txt`，同一目录还保留了已有 im2col 和池化用例的回归结果。
+历史记录提到的 `spine_kernel_ext_benchmark_new_20260824.json`、`benchmark_console_new_20260824.txt` 和 im2col、池化回归原始输出未随仓库分发。
 
 ## 逐通道卷积 RVV 调度更新（2026-08-25）
 
@@ -421,7 +421,7 @@ rvv 列为未更改的扩宽 FMA 内核，ime2 列为 fp16 派发的矩阵引擎
 F32 派发不变（工具链拒绝 fp32 `vfmadot` 助记符），因此使用 rvv F32 数据作为对照，其耗时中位数在噪声范围内复现了此前记录的数值。
 ime2 剩余开销约三分之一为权重流式读取（与 K 成正比），约三分之二为每组固定开销，包括累加器清零、每行三次滑动的对角线归约，以及尾部加偏置、转换和写回。
 缺少开销更低的向量元素移位原语时，这些固定开销限制了当前 M 下的进一步收益。
-原始 JSON 保存在 `.agents/test-artifacts/spine_kernel_ext_mv_ime2_20260827.json`。
+历史原始数据 `spine_kernel_ext_mv_ime2_20260827.json` 未随仓库分发。
 
 七个用例的 MV 单元测试已在 VLEN=1024 的 QEMU（矩阵引擎路径）、VLEN=256 的 QEMU（回退路径）和 K3 A100 工作线程上通过。
 测试现包括 `F16Ime2CoversRowGroupsAndChunkTails`，覆盖两个行组和 K=64/65/192/259 的分块尾部。
@@ -466,7 +466,7 @@ ime2 `spe_mv` 模板现将权重布局参数化，签名为 `spe_mv<T, nb, kb, e
 | `spe_mv` | F16 K=259, M=256 | 29,408.6 | 21,228.8 | 5,137.4 | 5.72x | 4.13x |
 
 打包布局的正确性用例（m=32/33/40/17 的行块、k=64/65/256/259 的尾部、偏置和限幅）已在 VLEN=1024 的 QEMU（矩阵引擎路径）、VLEN=256 的 QEMU（scalar 打包回退路径）和 K3 A100 工作线程上通过。
-原始 JSON 保存在 `.agents/test-artifacts/spine_kernel_ext_mv_packed_20260827.json`。
+历史原始数据 `spine_kernel_ext_mv_packed_20260827.json` 未随仓库分发。
 
 ## Resize2d RVV（2026-08-28）
 

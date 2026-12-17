@@ -33,6 +33,8 @@ Prepare 使用注册的最大工作线程网格作为正容量，一整块原始
 这些用例不带注意力掩码。对比改动前后的耗时，可发现 QK 缩放与 Softmax 之间多余的分数遍历。准备阶段得到的掩码数为零时，打包实现必须完全跳过掩码循环。
 
 复用流和准备好的算子上下文。计时排除 Prepare、张量分配、输入生成和正确性检查。每次计时迭代启动完整的 `AttentionForward` 网格并等待完成。
+该入口测量独立调度。要验证 [Default 协作计划](../tile_compiler/operator_call.md#default-attention-schedule)，
+请使用 [Default 调度用例](README.md#default-rank-and-attention)核对实际执行路径。此基准的耗时不能直接代表协作路径的收益。
 
 - `Time` 和 `kernel_us` 记录最慢工作线程的用时，包含该线程的内部规划、打包、缩放、两次 GEMM 和 Softmax（或选中的标量回退）。测试不强制内核路径，也不改变临时空间预算。
 - `launch_us` 记录从 `stream.launch` 到 `future.sync` 的实际耗时，包含线程调度及计时开销。

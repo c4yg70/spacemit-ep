@@ -49,8 +49,6 @@ description: spine-kernel-ext 扩展 kernel 的开发流程：scalar 参考 + �
 
 ## 5. 验证
 - 复用 `build-verify`（`.agents/skills/build-verify/SKILL.md`）的 x86/riscv64 构建与单测流程
-- rvv/ime2 需 K3/仿真硬件验证（规则 5）时，确认产物全新构建、设备无干扰负载
+- 按受影响的架构选择 K1 或 K3 实机和定向测试。核对实际选中的架构实现及未命中时的原路径。仿真结果单列，不能作实机通过依据。
 
-## 原则
-- 证据优先：每次「语义一致 / 注册命中 / 构建通过」必须附带命令输出或 `文件:行号`
-- 跳过任何一步都要显式说明，不允许静默跳过
+新增特化前核对[选择条件和回退](../../principles/specialization.md)。按[证据协议](../../shared/evidence.md)给出实际覆盖和限制。

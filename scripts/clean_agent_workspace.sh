@@ -29,7 +29,7 @@ Usage: scripts/clean_agent_workspace.sh [options]
 
 Only directories named <prefix>-<slug>-<yyyymmdd> with a prefix AGENTS.md Rule 14
 declares are considered; the age comes from that date, not from the file system
-timestamp.
+timestamp. The generic task prefix also requires a task.md file.
 EOF
 }
 
@@ -90,9 +90,13 @@ candidates=()
 for path in "${root}"/*; do
   name=$(basename -- "${path}")
   run_prefix=""
-  if [[ -d "${path}" ]]; then
+  if [[ -d "${path}" && ! -L "${path}" ]]; then
     for candidate in "${prefixes[@]}"; do
       if [[ "${name}" =~ ^"${candidate}"-[a-z0-9-]+-[0-9]{8}$ ]]; then
+        # Avoid claiming pre-existing task-* directories by name alone.
+        if [[ "${candidate}" == task && ! -f "${path}/task.md" ]]; then
+          break
+        fi
         run_prefix="${candidate}"
         break
       fi
@@ -103,6 +107,10 @@ for path in "${root}"/*; do
     continue
   fi
   date_part="${name##*-}"
+  if [[ "$(date -d "${date_part}" +%Y%m%d 2>/dev/null || true)" != "${date_part}" ]]; then
+    unmanaged+=("${path}")
+    continue
+  fi
   if (( 10#${date_part} < 10#${cutoff} )); then
     candidates+=("${run_prefix}|${date_part}|${path}")
   fi

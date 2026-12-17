@@ -117,7 +117,8 @@ with spacemit_epc.InferenceSession("bundle-k3") as session:
 
 ## 参与贡献
 
-欢迎通过 Issue 反馈问题，或通过 Merge Request 改进代码、算子支持和文档。
+疑似安全问题或敏感信息泄露，请按[安全报告指南](SECURITY.md)私下报告。
+一般问题可通过 Issue 反馈，也欢迎通过 Merge Request 改进代码、算子支持和文档。
 反馈模型兼容性问题时，请附上目标设备、模型精度、复现命令和错误信息。
 分支、提交和验证要求见[贡献指南](doc/CONTRIBUTING.md)。
 
