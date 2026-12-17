@@ -25,6 +25,16 @@ struct BackendCase {
     int64_t         vlen_bits;
     bool            ime2;
     int64_t         tcm_bytes;
+    int64_t         l1d_bytes;
+    int64_t         cluster_l2_bytes;
+    bool            has_hw_tcm;
+    double          ddr_bw;
+    double          tcm_bw;
+    double          l2_bw;
+    double          cluster_l2_bw;
+    double          fp32_flops;
+    double          int8_flops;
+    double          fp16_flops;
 };
 
 class TileCompilerNamedTarget : public ::testing::TestWithParam<BackendCase> {};
@@ -50,23 +60,74 @@ TEST_P(TileCompilerNamedTarget, PreservesNamedBackendAndArchitectureCapabilities
         EXPECT_EQ(caps.HasIme2(), test.ime2);
         EXPECT_EQ(caps.VlenBits(), test.vlen_bits);
         EXPECT_EQ(caps.PerCoreTcmBytes(), test.tcm_bytes);
+        EXPECT_EQ(caps.hardware_profile.l1d_bytes, test.l1d_bytes);
+        EXPECT_EQ(caps.hardware_profile.cluster_l2_bytes, test.cluster_l2_bytes);
+        EXPECT_EQ(caps.hardware_profile.has_hardware_tcm, test.has_hw_tcm);
+        EXPECT_DOUBLE_EQ(caps.ddr_bandwidth_bytes_per_sec, test.ddr_bw);
+        EXPECT_DOUBLE_EQ(caps.tcm_bandwidth_bytes_per_sec, test.tcm_bw);
+        EXPECT_DOUBLE_EQ(caps.hardware_profile.l2_bandwidth_bytes_per_sec, test.l2_bw);
+        EXPECT_DOUBLE_EQ(caps.hardware_profile.cluster_l2_bandwidth_bytes_per_sec, test.cluster_l2_bw);
+        EXPECT_DOUBLE_EQ(caps.per_core_flops_per_sec, test.fp32_flops);
+        EXPECT_DOUBLE_EQ(caps.per_core_int8_matrix_flops_per_sec, test.int8_flops);
+        EXPECT_DOUBLE_EQ(caps.per_core_fp16_matrix_flops_per_sec, test.fp16_flops);
+
+        // Verify ComputeFlopsPerSecond across INT8/FP16/FP32 MatMul and ConvTranspose.
+        paddle::dialect::RegisterOperatorDialect();
+        ::pir::IrContext * ctx = ::pir::IrContext::Instance();
+        ::pir::Program     program(ctx);
+        auto &             block   = program.module_op().block();
+        auto               f32     = ::pir::Float32Type::get(ctx);
+        auto               f16     = ::pir::Float16Type::get(ctx);
+        auto               i8      = ::pir::Int8Type::get(ctx);
+        auto               a_f32   = block.AddArg(::pir::MakeTensorType(ctx, f32, { 16, 32 }));
+        auto               a_f16   = block.AddArg(::pir::MakeTensorType(ctx, f16, { 16, 32 }));
+        auto               a_i8    = block.AddArg(::pir::MakeTensorType(ctx, i8, { 16, 32 }));
+        auto               make_op = [&](const std::string & name, ::pir::Value in, ::pir::Type out_dtype,
+                           ::pir::AttributeMap attrs = {}) {
+            auto * op = ::pir::Operation::Create({ in }, attrs, { ::pir::MakeTensorType(ctx, out_dtype, { 16, 32 }) },
+                                                               ctx->GetRegisteredOpInfo(name));
+            block.push_back(op);
+            return op;
+        };
+        auto * mm_f32 = make_op("pd_op.matmul_mmt4d_constant", a_f32, f32);
+        auto * mm_f16 = make_op("pd_op.matmul_mmt4d_constant", a_f16, f16);
+        auto * mm_i8  = make_op("pd_op.matmul_mmt4d_constant", a_i8, i8);
+        EXPECT_DOUBLE_EQ(caps.ComputeFlopsPerSecond(*mm_f32), test.fp32_flops);
+        EXPECT_DOUBLE_EQ(caps.ComputeFlopsPerSecond(*mm_f16), test.fp16_flops);
+        EXPECT_DOUBLE_EQ(caps.ComputeFlopsPerSecond(*mm_i8), test.int8_flops);
+
+        auto sim_caps                = caps;
+        sim_caps.kernel_capabilities = test.ime2 ? (backends::kSpeKernelIme2 | backends::kSpeKernelRvv) :
+                                                   (backends::kSpeKernelIme1 | backends::kSpeKernelRvv);
+        const auto ct_f16_cfg        = hlir::framework::DecideConvTransposeMmt4d(sim_caps, f16);
+        auto *     ct_f16            = make_op("pd_op.conv2d_transpose_mmt4d", a_f16, f16,
+                                               {
+                                    { "matrix_kernel", ::pir::StrAttribute::get(ctx,   ct_f16_cfg.matrix_kernel) },
+                                    { "mb",            ::pir::Int64Attribute::get(ctx, ct_f16_cfg.tile.mb)       },
+                                    { "nb",            ::pir::Int64Attribute::get(ctx, ct_f16_cfg.tile.nb)       },
+                                    { "kb",            ::pir::Int64Attribute::get(ctx, ct_f16_cfg.tile.kb)       }
+        });
+        EXPECT_DOUBLE_EQ(sim_caps.ComputeFlopsPerSecond(*ct_f16), test.fp16_flops);
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(BackendProfiles,
-                         TileCompilerNamedTarget,
-                         ::testing::Values(BackendCase{ "spacemit-k1", []() -> Target { return SpacemiTK1Target{}; },
-                                                        SpineCoreArchID::CoreArchA60, 256, false, 128 * 1024 },
-                                           BackendCase{ "spacemit-k3", []() -> Target { return SpacemiTK3Target{}; },
-                                                        SpineCoreArchID::CoreArchA100, 1024, true, 384 * 1024 },
-                                           BackendCase{ "spacemit-k3-x100",
-                                                        []() -> Target { return SpacemiTK3X100Target{}; },
-                                                        SpineCoreArchID::CoreArchX100, 256, false, 384 * 1024 }),
-                         [](const ::testing::TestParamInfo<BackendCase> & info) {
-                             return info.param.arch == SpineCoreArchID::CoreArchA60  ? "K1" :
-                                    info.param.arch == SpineCoreArchID::CoreArchX100 ? "K3X100" :
-                                                                                       "K3";
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    BackendProfiles,
+    TileCompilerNamedTarget,
+    ::testing::Values(BackendCase{ "spacemit-k1", []() -> Target { return SpacemiTK1Target{}; },
+                                   SpineCoreArchID::CoreArchA60, 256, false, 128 * 1024, 32 * 1024, 512 * 1024, true,
+                                   6.0e9, 25.0e9, 8.0e9, 20.0e9, 6.0e9, 80.0e9, 12.0e9 },
+                      BackendCase{ "spacemit-k3", []() -> Target { return SpacemiTK3Target{}; },
+                                   SpineCoreArchID::CoreArchA100, 1024, true, 384 * 1024, 64 * 1024, 1024 * 1024, true,
+                                   30.0e9, 100.0e9, 45.0e9, 100.0e9, 20.0e9, 600.0e9, 400.0e9 },
+                      BackendCase{ "spacemit-k3-x100", []() -> Target { return SpacemiTK3X100Target{}; },
+                                   SpineCoreArchID::CoreArchX100, 256, false, 384 * 1024, 64 * 1024, 4096 * 1024, false,
+                                   20.0e9, 40.0e9, 15.0e9, 35.0e9, 10.0e9, 120.0e9, 20.0e9 }),
+    [](const ::testing::TestParamInfo<BackendCase> & info) {
+        return info.param.arch == SpineCoreArchID::CoreArchA60  ? "K1" :
+               info.param.arch == SpineCoreArchID::CoreArchX100 ? "K3X100" :
+                                                                  "K3";
+    });
 #endif
 
 TEST(TileCompilerTarget, KeepsTheSuppliedRuntimeInstanceIncludingGenericSimulation) {

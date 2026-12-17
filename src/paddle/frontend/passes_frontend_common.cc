@@ -99,12 +99,17 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     // pm.AddPass(graph.Bind(pir::CreateYoloDecodeTransposeEliminationPass()));
     pm.AddPass(graph.Bind(pir::CreateQdqLegalizePass()));
     pm.AddPass(graph.Bind(pir::CreateQdqPropagatePass()));
+    // Fuse trailing constant bias Add into constant-RHS MatMul before QDQ
+    // binding so Q(MatMul + bias) binds as a single quantized dense op.
+    pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
     if (options.fuse) {
         pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
     }
     pm.AddPass(graph.Bind(pir::CreateConstantFoldingPass()));
     pm.AddPass(graph.Bind(pir::CreateRemoveRedundantTransposePass()));
     pm.AddPass(graph.Bind(pir::CreateMatmulTransposeFoldPass()));
+    // Catch MatMul+Add exposed by RHS transpose folding before view folding.
+    pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
     // Preserve native Gather through attention matching and scale absorption.
     pm.AddPass(graph.Bind(pir::CreateScalarGatherToSlicePass()));
     pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
@@ -132,6 +137,8 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     // Precision policy follows structural/QDQ binding, before the final shape pass.
     pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(fp32_attention_to_fp16)));
     pm.AddPass(graph.Bind(pir::CreateMatmulDequantFusionPass()));
+    // Catch MatMul+Add exposed by transpose folding, view folding, or real-output dequant fusion.
+    pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
     // Real-output MatMul fusion can expose a new floating Split at a caller port.
     if (graph_inputs != nullptr) {
         pm.AddPass(graph.Bind(pir::CreateExternalPortCopyPass(*graph_inputs)));

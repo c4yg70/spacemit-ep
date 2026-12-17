@@ -50,20 +50,37 @@ double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) co
             const auto ns = backends::SelectSpeMmt4dQuantizeNs(
                 KernelTarget(), backends::SpeKernelDTypeId("int8_t"), backends::SpeKernelDTypeId("int8_t"),
                 backends::SpeKernelDTypeId("int32_t"), mb, nb, kb, EPILOGUE_TYPE_NONE);
-            return ns.arch == backends::SpeKernelArch::kIme2 ? per_core_int8_matrix_flops_per_sec : per_core_flops_per_sec;
+            return (ns.arch == backends::SpeKernelArch::kIme2 || ns.arch == backends::SpeKernelArch::kIme1) ?
+                       per_core_int8_matrix_flops_per_sec :
+                       per_core_flops_per_sec;
         }
         const int dtype = backends::SpeKernelDTypeId("_spe_fp16_");
-        const bool ime2 = family && family.AsString() == "spe_mmt4d" &&
+        if (family && family.AsString() == "spe_mmt4d" &&
             backends::SelectSpeMmt4dNs(KernelTarget(), dtype, dtype, dtype, 16, 32, 8, EPILOGUE_TYPE_NONE).arch ==
-                backends::SpeKernelArch::kIme2;
-        return ime2 ? per_core_fp16_matrix_flops_per_sec : per_core_flops_per_sec;
+                backends::SpeKernelArch::kIme2) {
+            return per_core_fp16_matrix_flops_per_sec;
+        }
+        if (family && family.AsString() == "spe_mmt4d_transb") {
+            const auto type = op.num_operands() && op.operand_source(0) ?
+                                  op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>() :
+                                  ::pir::DenseTensorType{};
+            const auto mb = op.HasAttribute("mb") ? op.attribute<::pir::Int64Attribute>("mb").data() : 8;
+            const auto nb = op.HasAttribute("nb") ? op.attribute<::pir::Int64Attribute>("nb").data() : 16;
+            const auto kb = op.HasAttribute("kb") ? op.attribute<::pir::Int64Attribute>("kb").data() : 8;
+            if (type && type.dtype().isa<::pir::Float16Type>() &&
+                backends::SelectSpeMmt4dTransbNs(KernelTarget(), dtype, dtype, dtype, mb, nb, kb, EPILOGUE_TYPE_NONE)
+                        .arch == backends::SpeKernelArch::kRvv) {
+                return per_core_fp16_matrix_flops_per_sec;
+            }
+        }
+        return per_core_flops_per_sec;
     }
     const bool matrix = op.name() == "pd_op.conv2d_direct" || op.name() == "pd_op.conv2d_im2col_mmt4d" ||
                         op.name() == "pd_op.matmul_mmt4d_constant";
     const auto type = op.num_operands() && op.operand_source(0) ?
                           op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>() :
                           ::pir::DenseTensorType{};
-    if (HasIme2() && matrix && type) {
+    if ((HasIme2() || HasIme1()) && matrix && type) {
         if (type.dtype().isa<::pir::Int8Type>()) return per_core_int8_matrix_flops_per_sec;
         if (type.dtype().isa<::pir::Float16Type>()) return per_core_fp16_matrix_flops_per_sec;
     }
@@ -475,17 +492,18 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, pir::Operation * o
 
 TargetCapabilities MakeTargetCapabilities(const common::Target & target) {
     TargetCapabilities caps;
-    // Populate only the backend-exposed fields from spert::backend_info. The
-    // bandwidth / FLOPs / cost-weight fields keep their declaration defaults
-    // (see target_capabilities.h): BackendInfo has no bandwidth or throughput
-    // model, so they are deliberately NOT re-derived here.
-    auto               backend_handle = target.backend_handle();
-    auto               backend_info   = spert::backend_info(backend_handle);
+    // Populate backend-exposed runtime facts from spert::backend_info and
+    // per-target bandwidth / cache / throughput parameters from the shared
+    // core TargetHardwareProfile table.
+    auto       backend_handle = target.backend_handle();
+    auto       backend_info   = spert::backend_info(backend_handle);
+    const auto arch_id        = static_cast<SpineCoreArchID>(backend_info.core_arch_id);
 
-    caps.per_core_tcm_bytes = backend_info.shared_mem_size;
+    caps.ApplyHardwareProfile(::spacemit::core::GetTargetHardwareProfile(arch_id));
+    caps.per_core_tcm_bytes  = backend_info.shared_mem_size;
     caps.kernel_capabilities = target.kernel_capabilities;
 
-    SpineCoreInfo::GetSpineCoreArchInfo(caps.arch_info, static_cast<SpineCoreArchID>(backend_info.core_arch_id));
+    SpineCoreInfo::GetSpineCoreArchInfo(caps.arch_info, arch_id);
 
     return caps;
 }

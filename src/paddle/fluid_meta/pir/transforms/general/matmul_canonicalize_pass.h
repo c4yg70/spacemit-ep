@@ -6,4 +6,5 @@ namespace pir {
 std::unique_ptr<Pass> CreateMatmulTransposeFoldPass();
 std::unique_ptr<Pass> CreateMatmulViewFoldPass();
 std::unique_ptr<Pass> CreateMatmulSplitBiasPass();
+std::unique_ptr<Pass> CreateMatmulBiasFusionPass();
 }  // namespace pir

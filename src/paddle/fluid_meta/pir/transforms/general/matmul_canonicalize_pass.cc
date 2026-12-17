@@ -4,8 +4,12 @@
 #include "paddle/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.h"
 
 #include <cmath>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
 
@@ -150,6 +154,344 @@ bool UnitScales(Operation * op) {
         const auto attr = op->attribute(key);
         if (attr && (!attr.isa<FloatAttribute>() || attr.dyn_cast<FloatAttribute>().data() != 1.0f)) return false;
     }
+    return true;
+}
+
+bool HasNoActivation(Operation * op) {
+    const auto attr = op->attribute("activation");
+    if (!attr) return true;
+    const auto str = attr.dyn_cast<StrAttribute>();
+    return str && (str.AsString().empty() || str.AsString() == "None");
+}
+
+bool IsMetadataAttr(const std::string & key) {
+    return key == "sym_shape_str" || key == "source_name" || key == "source_domain" ||
+           key == "source_opset" || key.rfind("spine.", 0) == 0;
+}
+
+bool PlainAdd(Operation * add) {
+    if (!IsNamed(add, "pd_op.add") || add->num_operands() < 2 || add->num_results() != 1 || !FloatOp(add, 2)) {
+        return false;
+    }
+    for (const auto & item : add->attributes()) {
+        const auto & key = item.first;
+        if (IsMetadataAttr(key)) continue;
+        if (key == "precision") {
+            const auto str = item.second.dyn_cast<StrAttribute>();
+            if (str && str.AsString() == "float") continue;
+            return false;
+        }
+        if (key == "activation") {
+            const auto str = item.second.dyn_cast<StrAttribute>();
+            if (str && (str.AsString().empty() || str.AsString() == "None")) continue;
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MatchesPhiDataType(Type type, phi::DataType dtype) {
+    return (type.isa<Float32Type>() && dtype == phi::DataType::FLOAT32) ||
+           (type.isa<Float16Type>() && dtype == phi::DataType::FLOAT16);
+}
+
+bool IsConstantDerivable(Value v, const TensorDataContext * constants, std::unordered_map<Value, bool> * memo);
+
+bool ConstantDequantLinear(Operation * dq,
+                           const TensorDataContext * constants,
+                           std::unordered_map<Value, bool> * memo) {
+    if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_regions() != 0 || dq->num_operands() != 3 ||
+        dq->num_results() != 1) {
+        return false;
+    }
+    const auto out_dtype = ValueDtype(dq->result(0));
+    if (!out_dtype.isa<Float32Type>() && !out_dtype.isa<Float16Type>()) {
+        return false;
+    }
+    const auto data = dq->operand_source(0);
+    const auto scale = dq->operand_source(1);
+    const auto zp = dq->operand_source(2);
+    if (!data || !scale || !zp) return false;
+    for (Value operand : {data, scale, zp}) {
+        if (!IsConstantDerivable(operand, constants, memo)) return false;
+    }
+    const auto int_dtype = ValueDtype(data);
+    const auto scale_dtype = ValueDtype(scale);
+    if (ValueDtype(zp) != int_dtype) return false;
+    if (!int_dtype.isa<Int8Type>() && !int_dtype.isa<UInt8Type>() && !int_dtype.isa<Int16Type>() &&
+        !int_dtype.isa<Int32Type>()) {
+        return false;
+    }
+    if (!scale_dtype.isa<Float32Type>() &&
+        !((int_dtype.isa<Int8Type>() || int_dtype.isa<UInt8Type>() || int_dtype.isa<Int16Type>()) &&
+          scale_dtype.isa<Float16Type>())) {
+        return false;
+    }
+    const auto dims = ValueDims(dq->result(0));
+    int64_t count = 0;
+    if (dims.empty() || ValueDims(data) != dims || !Product(dims, &count)) return false;
+    const auto rank = static_cast<int64_t>(dims.size());
+
+    std::string explicit_quantize_type;
+    bool has_axis = false;
+    int64_t axis_value = 0;
+    for (const auto & item : dq->attributes()) {
+        const auto & key = item.first;
+        if (IsMetadataAttr(key)) continue;
+        if (key == "dtype") {
+            const auto attr = item.second.dyn_cast<paddle::dialect::DataTypeAttribute>();
+            if (!attr || !MatchesPhiDataType(out_dtype, attr.data())) return false;
+            continue;
+        }
+        if (key == "quantize_type") {
+            const auto str = item.second.dyn_cast<StrAttribute>();
+            if (!str || (str.AsString() != "pertensor" && str.AsString() != "perchannel")) return false;
+            explicit_quantize_type = str.AsString();
+            continue;
+        }
+        if (key == "block_size") {
+            const auto value = ReadIntegerAttr(item.second);
+            if (!value || *value != 0) return false;
+            continue;
+        }
+        if (key == "axis" || key == "quant_axis") {
+            const auto value = ReadIntegerAttr(item.second);
+            if (!value || *value < -rank || *value >= rank) return false;
+            has_axis = true;
+            axis_value = *value;
+            continue;
+        }
+        return false;
+    }
+    const auto scale_dims = ValueDims(scale);
+    int64_t scale_count = 0;
+    if (scale_dims != ValueDims(zp) || !Product(scale_dims, &scale_count) || scale_count <= 0) return false;
+    if (constants->IsInitializer(scale)) {
+        const auto scales = constants->Read(scale);
+        if (scales.size() != static_cast<size_t>(scale_count)) return false;
+        for (double s : scales) {
+            if (!std::isfinite(s) || s <= 0.0) return false;
+        }
+    }
+    const bool scalar_params = scale_dims.empty() || scale_dims == Dims{1};
+    const std::string quantize_type =
+        !explicit_quantize_type.empty() ? explicit_quantize_type : (!has_axis || scalar_params ? "pertensor" : "perchannel");
+    if (quantize_type == "pertensor") {
+        return scale_count == 1 && scalar_params;
+    }
+    if (quantize_type == "perchannel") {
+        if (!has_axis || scale_dims.size() != 1) return false;
+        int64_t axis = axis_value < 0 ? axis_value + rank : axis_value;
+        if (axis < 0 || axis >= rank) return false;
+        return dims[axis] == scale_count;
+    }
+    return false;
+}
+
+bool IsConstantDerivable(Value v, const TensorDataContext * constants, std::unordered_map<Value, bool> * memo) {
+    if (!v || !constants) return false;
+    if (const auto it = memo->find(v); it != memo->end()) return it->second;
+    if (constants->IsInitializer(v)) {
+        (*memo)[v] = true;
+        return true;
+    }
+    // Insert false defensively to guard against malformed cyclic IR.
+    (*memo)[v] = false;
+    auto * op = v.defining_op();
+    if (!op || op->num_regions() != 0 || op->num_results() != 1) return false;
+    const auto dims = ValueDims(v);
+    int64_t count = 0;
+    if (!Product(dims, &count)) return false;
+    if (op->name() == "pd_op.dequantize_linear") {
+        const bool ok = ConstantDequantLinear(op, constants, memo);
+        (*memo)[v] = ok;
+        return ok;
+    }
+    static const std::unordered_set<std::string> kPurePrepOps{
+        "pd_op.cast",
+        "pd_op.copy",
+        "pd_op.assign",
+        "pd_op.assign_value",
+        "pd_op.reshape",
+        "pd_op.flatten",
+        "pd_op.permute_single_axis",
+        "pd_op.squeeze",
+        "pd_op.unsqueeze",
+        "pd_op.concat",
+        "pd_op.multiply",
+        "pd_op.divide",
+        "pd_op.subtract",
+        "pd_op.add",
+    };
+    if (kPurePrepOps.count(op->name()) == 0) return false;
+    if (const auto precision = op->attribute("precision")) {
+        const auto str = precision.dyn_cast<StrAttribute>();
+        if (!str || str.AsString() != "float") return false;
+    }
+    bool has_operand = false;
+    for (uint32_t i = 0; i < op->num_operands(); ++i) {
+        const auto operand = op->operand_source(i);
+        if (!operand) continue;
+        has_operand = true;
+        if (!IsConstantDerivable(operand, constants, memo)) return false;
+    }
+    const bool ok = has_operand || op->name() == "pd_op.assign_value";
+    (*memo)[v] = ok;
+    return ok;
+}
+
+bool ValidMatmulAttrsForBiasFusion(Operation * mm, bool is_int8, Type y_dtype) {
+    for (const auto & item : mm->attributes()) {
+        const auto & key = item.first;
+        if (IsMetadataAttr(key)) continue;
+        if (key == "precision" || key == "transA" || key == "transB" || key == "alpha" || key == "beta" ||
+            key == "activation") {
+            continue;
+        }
+        if (is_int8) {
+            if (key == "out_dtype") {
+                const auto attr = item.second.dyn_cast<paddle::dialect::DataTypeAttribute>();
+                if (!attr || !MatchesPhiDataType(y_dtype, attr.data())) return false;
+                continue;
+            }
+            if (key == "quantize_type_0" || key == "quantize_type_1" || key == "quant_axis_0" ||
+                key == "quant_axis_1") {
+                continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool FuseMatmulBias(Operation * mm, Block & block, const TensorDataContext * constants, std::vector<Value> * outputs) {
+    if (!constants || !IsNamed(mm, "pd_op.matmul") || mm->num_operands() < 2 || mm->num_results() != 1) return false;
+    if (mm->num_operands() > 2 && mm->operand_source(2)) return false;
+    if (!Private(mm->result(0), outputs) || !UnitScales(mm) || !HasNoActivation(mm)) return false;
+
+    const auto y = mm->result(0);
+    const auto y_dtype = ValueDtype(y);
+    if (!y_dtype.isa<Float32Type>() && !y_dtype.isa<Float16Type>()) return false;
+
+    const auto precision_attr = mm->attribute("precision");
+    std::string precision = "float";
+    if (precision_attr) {
+        const auto str = precision_attr.dyn_cast<StrAttribute>();
+        if (!str) return false;
+        precision = str.AsString();
+    }
+    const bool is_int8 = precision == "int8";
+    if (precision != "float" && !is_int8) return false;
+    if (!ValidMatmulAttrsForBiasFusion(mm, is_int8, y_dtype)) return false;
+
+    std::unordered_map<Value, bool> const_memo;
+    const auto a = mm->operand_source(0);
+    const auto b = mm->operand_source(1);
+    if (!a || !b) return false;
+    if (is_int8) {
+        if (mm->num_operands() != 9 || !ValueDtype(a).isa<Int8Type>() || !ValueDtype(b).isa<Int8Type>()) return false;
+        for (uint32_t i = 3; i < 7; ++i) {
+            if (!mm->operand_source(i)) return false;
+        }
+        for (uint32_t i = 7; i < 9; ++i) {
+            if (mm->operand_source(i)) return false;
+        }
+        if (!HasPackedMatmulWeight(b, mm->operand_source(6), *constants)) return false;
+    } else {
+        if (!FloatOp(mm, 3) || ValueDtype(a) != y_dtype || ValueDtype(b) != y_dtype) return false;
+        if (!IsConstantDerivable(b, constants, &const_memo)) {
+            return false;
+        }
+    }
+
+    bool trans_b = false;
+    for (const char * key : {"transA", "transB"}) {
+        const auto attr = mm->attribute(key);
+        if (attr && !attr.isa<BoolAttribute>()) return false;
+        const bool flag = attr && attr.dyn_cast<BoolAttribute>().data();
+        if (std::string(key) == "transA" && flag) return false;
+        if (std::string(key) == "transB") trans_b = flag;
+    }
+
+    const auto a_dims = ValueDims(a);
+    const auto b_dims = ValueDims(b);
+    const auto y_dims = ValueDims(y);
+    if (a_dims.size() < 2 || b_dims.size() != 2 || y_dims.size() != a_dims.size()) return false;
+    if (b_dims[0] <= 0 || b_dims[1] <= 0) return false;
+    const int64_t rhs_k = b_dims[trans_b ? 1 : 0];
+    const int64_t rhs_n = b_dims[trans_b ? 0 : 1];
+    if ((a_dims.back() >= 0 && a_dims.back() != rhs_k) || y_dims.back() != rhs_n) return false;
+    if (!std::equal(a_dims.begin(), a_dims.end() - 1, y_dims.begin())) return false;
+
+    auto * add = y.use_begin()->owner();
+    if (!PlainAdd(add) || ValueDtype(add->result(0)) != y_dtype || ValueDims(add->result(0)) != y_dims) return false;
+    const bool lhs = add->operand_source(0) == y;
+    const bool rhs = add->operand_source(1) == y;
+    if (lhs == rhs) return false;
+    const auto raw_bias = add->operand_source(lhs ? 1 : 0);
+    if (!raw_bias || ValueDtype(raw_bias) != y_dtype) return false;
+
+    const auto bias_dims = ValueDims(raw_bias);
+    if (bias_dims.empty() || bias_dims.size() > y_dims.size() || bias_dims.back() != rhs_n) return false;
+    for (size_t i = 0; i + 1 < bias_dims.size(); ++i) {
+        if (bias_dims[i] != 1) return false;
+    }
+
+    // Any constant-derivable bias (FP32/FP16 initializer, DQ(bias), Cast, Reshape,
+    // etc.) can be fused into both requant and dequant/real-output MatMul paths and
+    // evaluated in QDQ folding or hoisted to module_init.
+    if (!IsConstantDerivable(raw_bias, constants, &const_memo)) {
+        return false;
+    }
+
+    auto * ctx = mm->ir_context();
+    Value bias = raw_bias;
+    Operation * squeeze = nullptr;
+    if (bias_dims.size() > 1) {
+        std::vector<Attribute> axes;
+        axes.reserve(bias_dims.size() - 1);
+        for (size_t i = 0; i + 1 < bias_dims.size(); ++i) {
+            axes.push_back(Int64Attribute::get(ctx, static_cast<int64_t>(i)));
+        }
+        squeeze = CreateOpBefore(add, block, "pd_op.squeeze", {raw_bias},
+                                 {{"axis", ArrayAttribute::get(ctx, axes)}},
+                                 MakeTensorType(ctx, y_dtype, {rhs_n}));
+        if (!squeeze) return false;
+        bias = squeeze->result(0);
+    }
+
+    Operation * cast = nullptr;
+    if (is_int8 && ValueDtype(bias).isa<Float16Type>()) {
+        // Real-output INT8 dense epilogues require an FP32 bias operand.
+        cast = CreateOpBefore(
+            add, block, "pd_op.cast", {bias},
+            {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)}},
+            MakeTensorType(ctx, Float32Type::get(ctx), {rhs_n}));
+        if (!cast) {
+            if (squeeze) squeeze->Erase();
+            return false;
+        }
+        bias = cast->result(0);
+    }
+
+    auto operands = mm->operands_source();
+    if (operands.size() < 3) operands.resize(3);
+    operands[2] = bias;
+    auto attrs = mm->attributes();
+    attrs.erase("sym_shape_str");
+    // Recreate before `add` so any bias preparation op (such as DQ) placed
+    // between `mm` and `add` dominates the fused matmul.
+    auto * fused = CreateOpBefore(add, block, mm->name(), operands, attrs, add->result(0).type());
+    if (!fused) {
+        if (cast) cast->Erase();
+        if (squeeze) squeeze->Erase();
+        return false;
+    }
+    CopySourceProvenance(mm->result(0), fused->result(0));
+    ReplaceValueAndOutputs(add->result(0), fused->result(0), outputs);
+    add->Erase();
+    mm->Erase();
     return true;
 }
 
@@ -373,8 +715,21 @@ class MatmulSplitBiasPass : public Pass {
         for (auto * split : splits) FuseBias(split, constants, outputs);
     }
 };
+class MatmulBiasFusionPass : public Pass {
+  public:
+    MatmulBiasFusionPass() : Pass("matmul_bias_fusion_pass", 2) {}
+    void Run(Operation * module) override {
+        auto & block = module->dyn_cast<ModuleOp>().block();
+        auto * outputs = ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
+        std::vector<Operation *> matrices;
+        for (auto & op : block) if (IsNamed(&op, "pd_op.matmul")) matrices.push_back(&op);
+        for (auto * mm : matrices) FuseMatmulBias(mm, block, constants, outputs);
+    }
+};
 }  // namespace
 std::unique_ptr<Pass> CreateMatmulTransposeFoldPass() { return std::make_unique<MatmulTransposeFoldPass>(); }
 std::unique_ptr<Pass> CreateMatmulViewFoldPass() { return std::make_unique<MatmulViewFoldPass>(); }
 std::unique_ptr<Pass> CreateMatmulSplitBiasPass() { return std::make_unique<MatmulSplitBiasPass>(); }
+std::unique_ptr<Pass> CreateMatmulBiasFusionPass() { return std::make_unique<MatmulBiasFusionPass>(); }
 }  // namespace pir

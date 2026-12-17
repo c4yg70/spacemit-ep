@@ -22,7 +22,7 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                                             detail::FloatingType(input_dtype_),
                                             detail::FloatingType(input_dtype_),
                                             sk::spe_reduce_op::ReduceMinMax)),
-        quantize_(detail::SelectQuantize2D(options.arch, input_dtype_, dtype_, core::dtype::kFloat32)),
+        quantize_(detail::SelectQuantize2D(options.arch, input_dtype_, dtype_)),
         copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(minmax_ && quantize_ && copy_, "DynamicQuantizeLinear kernels unavailable");
     }
@@ -117,12 +117,15 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                 }
                 scale = std::max(scale, min_scale_);
             }
-            valid &= std::isfinite(scale) && scale > 0 && std::isfinite(1.f / scale);
+            const bool  scale_ok  = std::isfinite(scale) && scale > 0.f;
+            const float inv_scale = scale_ok ? static_cast<float>(1.0 / static_cast<double>(scale)) : 0.f;
+            valid &= scale_ok && std::isfinite(inv_scale);
             slot(0).valid = valid;
             if (valid) {
-                // Rebase the rounded U8 encoding to I8. Shifting the float
-                // before rounding can lose precision near half integers.
-                const auto unsigned_zero = int32_t(std::nearbyintf(std::clamp(-low / scale, 0.f, 255.f)));
+                // Rebase the rounded U8 encoding to I8 using the same reciprocal
+                // factor as spe_quantize_2d so the minimum endpoint maps consistently
+                // to qmin and avoids half-integer tie drift vs element quantization.
+                const auto unsigned_zero = int32_t(std::nearbyintf(std::clamp(-low * inv_scale, 0.f, 255.f)));
                 const auto zero          = unsigned_zero - (dtype_ == core::dtype::kInt8 ? 128 : 0);
                 copy_(detail::BufferData(outputs[1]), &scale, sizeof(scale));
                 if (dtype_ == core::dtype::kInt8) {

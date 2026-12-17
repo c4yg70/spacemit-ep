@@ -15,6 +15,8 @@ using detail::Align;
 using detail::CeilDivide;
 using detail::Multiply;
 
+constexpr int64_t kMinSharedPackedABytes = 16 * 1024;
+
 class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
   public:
     SpineMatmulMmt4dConstantDispatch(const OperatorItem &                 item,
@@ -53,7 +55,9 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         return quantized_ ? "matmul_mmt4d_constant_int8" : "matmul_mmt4d_constant";
     }
 
-    size_t WorkspaceBytes() const override { return static_cast<size_t>(Multiply(worker_bytes_, schedule_.workers)); }
+    size_t WorkspaceBytes() const override {
+        return static_cast<size_t>(Add(schedule_.shared_a_bytes, Multiply(worker_bytes_, schedule_.workers)));
+    }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
@@ -81,14 +85,21 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             !std::equal(inputs[0].shape.begin(), inputs[0].shape.end() - 2, output.shape.begin())) {
             SPINE_THROW_INVALID_ARGUMENT("constant MatMul requires matching batch/row dimensions");
         }
-        const auto m   = detail::Product({ output.shape.begin(), output.shape.end() - 1 });
-        input_layout_  = detail::Layout(inputs[0]);
-        output_layout_ = detail::Layout(output);
-        schedule_      = detail::MakeDenseSchedule(
+        const auto m                 = detail::Product({ output.shape.begin(), output.shape.end() - 1 });
+        input_layout_                = detail::Layout(inputs[0]);
+        output_layout_               = detail::Layout(output);
+        const int64_t total_packed_a = m > 0 ? Align(Multiply(CeilDivide(m, config_.mb), packed_.a_row)) : 0;
+        const bool    allow_shared_a = options.workers > 1 && m > 0 && input_layout_.Compact() &&
+                                    output_layout_.Compact() && !trans_a_ && total_packed_a >= kMinSharedPackedABytes &&
+                                    total_packed_a <= detail::kDensePackedACacheBudget;
+        const bool allow_a_cache = input_layout_.Compact() && output_layout_.Compact() && !(trans_a_ && rank > 2);
+        schedule_                = detail::MakeDenseSchedule(
             m, packed_.n, packed_.k, config_.groups, packed_.bytes,
-            [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, false, config_, options);
+            [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, false, config_, options, allow_shared_a,
+            allow_a_cache);
         if (!input_layout_.Compact() || !output_layout_.Compact() || (trans_a_ && rank > 2)) {
-            schedule_.a_cache_bytes = 0;
+            schedule_.a_cache_bytes  = 0;
+            schedule_.shared_a_bytes = 0;
         }
         stage_offset_ = schedule_.worker_bytes;
         stage_bytes_  = trans_a_ || input_layout_.Compact() ?
@@ -107,6 +118,27 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         if (worker_num != schedule_.workers) {
             SPINE_THROW_INVALID_ARGUMENT("algorithm worker count mismatch");
         }
+        const bool use_shared_a = schedule_.shared_a_bytes > 0 && context != nullptr;
+        if (use_shared_a) {
+            if ((input_layout_.count && !detail::BufferData(inputs[0])) || !workspace ||
+                !detail::BufferData(inputs[5])) {
+                SPINE_THROW_INVALID_ARGUMENT("missing prepared dense algorithm buffers");
+            }
+            const int64_t mc          = CeilDivide(schedule_.m, config_.mb);
+            const int64_t panel_begin = detail::PartitionStart(mc, worker_id, worker_num);
+            const int64_t panel_end   = detail::PartitionStart(mc, worker_id + 1, worker_num);
+            if (panel_begin < panel_end) {
+                const int64_t row_begin = panel_begin * config_.mb;
+                const int64_t rows      = std::min(panel_end * config_.mb, schedule_.m) - row_begin;
+                const auto *  x         = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
+                auto *        dst       = static_cast<uint8_t *>(workspace) + panel_begin * packed_.a_row;
+                pack_(const_cast<uint8_t *>(x), input_layout_.Offset(row_begin * packed_.ic),
+                      { input_layout_.RowStride(), packed_.bytes }, dst, 0, { packed_.a_row, packed_.a_block },
+                      { rows, packed_.k }, { panel_end - panel_begin, packed_.kc, config_.mb, config_.kb },
+                      detail::BufferData(inputs[5]));
+            }
+            SPINE_EXPECT(context->sync() == spert::Status::Ok, "shared packed A synchronization failed");
+        }
         const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
         if (range.m_begin == range.m_end || range.n_begin == range.n_end || range.group_begin >= 1) {
             return;
@@ -115,13 +147,15 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5])) {
             SPINE_THROW_INVALID_ARGUMENT("missing prepared dense algorithm buffers");
         }
-        auto *     scratch = static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
+        auto *     scratch = static_cast<uint8_t *>(workspace) + schedule_.shared_a_bytes + worker_id * worker_bytes_;
         auto *     shared  = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
         const bool tcm     = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
-        auto * a = tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-        auto * b_tcm    = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
-                                                                  scratch + schedule_.bias_offset;
+        const bool a_in_tcm             = tcm && schedule_.tcm.a_offset >= 0;
+        const bool copy_shared_a_to_tcm = a_in_tcm && schedule_.tcm.has_hardware_tcm;
+        auto *     a                    = a_in_tcm ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+        auto *     b_tcm    = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+        auto *     metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
+                                                                      scratch + schedule_.bias_offset;
         epilogue_.CopyGroup(metadata, 0, inputs);
         int64_t previous_m = -1, previous_n = -1;
         auto    tile = [&](int64_t mi, int64_t ni) {
@@ -133,7 +167,20 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 rows = std::min(rows, matrix_m - mi % matrix_m);
             }
             const auto packed_bytes = Multiply(CeilDivide(rows, config_.mb), packed_.a_row);
-            if (mi != previous_m) {
+            auto *     a_ptr        = a;
+            if (use_shared_a) {
+                auto * shared_a_src = static_cast<uint8_t *>(workspace) + (mi / config_.mb) * packed_.a_row;
+                if (copy_shared_a_to_tcm) {
+                    if (mi != previous_m) {
+                        spe_memcpy(a, shared_a_src, packed_bytes);
+                        previous_m = mi;
+                    }
+                    a_ptr = a;
+                } else {
+                    a_ptr      = shared_a_src;
+                    previous_m = mi;
+                }
+            } else if (mi != previous_m) {
                 auto * cache = schedule_.a_cache_bytes ?
                                       scratch + schedule_.a_cache_offset +
                                        ((mi - range.m_begin) / schedule_.m_tile) * schedule_.a_bytes :
@@ -181,7 +228,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             }
             previous_n = ni;
             auto ep    = epilogue_.Bind(inputs, ni, config_.nb, metadata);
-            matrix_kernel_(a, 0, { packed_.a_row, packed_.a_block }, b, 0, { packed_.b_row, packed_.b_block },
+            matrix_kernel_(a_ptr, 0, { packed_.a_row, packed_.a_block }, b, 0, { packed_.b_row, packed_.b_block },
                               detail::BufferData(outputs[0]), output_layout_.Offset(linear_m * packed_.n + ni),
                               { config_.mb * output_layout_.RowStride(), output_layout_.RowStride() }, rows, cols,
                               packed_.k, 0, 0, &ep);

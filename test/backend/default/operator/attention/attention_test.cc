@@ -204,7 +204,10 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
         references.push_back(std::move(expected));
         frames.push_back(std::move(inputs));
     }
-    const auto actual = RunGraphSequence(builder.Build(), frames, initializers, 3, "attention");
+    auto       graph = builder.Build();
+    const auto actual =
+        RunGraphSequence(std::make_unique<framework::SpineGraph>(*graph), frames, initializers, 3, "attention",
+                         /*dense_accuracy_level=*/0);
     // Match the existing contrib Attention absolute gate: the public RVV
     // Softmax uses an exp approximation, including near signed-V cancellation.
     for (size_t frame = 0; frame < actual.size(); ++frame) {
@@ -212,6 +215,12 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
                          quantized                        ? 1 :
                          compute == core::dtype::kFloat16 ? .002 :
                                                             2e-4);
+    }
+    if (test.precision == Precision::F32) {
+        const auto default_actual = RunGraphSequence(std::move(graph), frames, initializers, 3, "attention");
+        for (size_t frame = 0; frame < default_actual.size(); ++frame) {
+            ExpectTensorNear(default_actual[frame].at("y"), dtype, vshape, references[frame], .002);
+        }
     }
 }
 
@@ -284,11 +293,19 @@ TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
                                                            core::dtype::kFloat32, false, B, 3, S, D, V, scales)));
         frames.push_back(std::move(inputs));
     }
-    const auto actual = RunGraphSequence(builder.Build(), frames, {}, 3, "attention");
+    auto       graph  = builder.Build();
+    const auto actual = RunGraphSequence(std::make_unique<framework::SpineGraph>(*graph), frames, {}, 3, "attention",
+                                         /*dense_accuracy_level=*/0);
     ASSERT_EQ(actual.size(), references.size());
     for (size_t frame = 0; frame < actual.size(); ++frame) {
         ExpectTensorNear(actual[frame].at("y"), core::dtype::kFloat32, references[frame].shape,
                          Values(references[frame]), 2e-4);
+    }
+    const auto default_actual = RunGraphSequence(std::move(graph), frames, {}, 3, "attention");
+    ASSERT_EQ(default_actual.size(), references.size());
+    for (size_t frame = 0; frame < default_actual.size(); ++frame) {
+        ExpectTensorNear(default_actual[frame].at("y"), core::dtype::kFloat32, references[frame].shape,
+                         Values(references[frame]), .002);
     }
 }
 

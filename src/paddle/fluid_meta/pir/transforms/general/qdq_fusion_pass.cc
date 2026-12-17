@@ -71,6 +71,7 @@ bool EvaluateBias(::pir::Value                bias,
                   ::pir::Value *              direct,
                   std::vector<float> *        folded,
                   bool                        allow_extended_dq) {
+    (void)allow_extended_dq;
     if (!bias) {
         return true;
     }
@@ -78,7 +79,20 @@ bool EvaluateBias(::pir::Value                bias,
         *direct = bias;
         return true;
     }
-    auto *              dq = bias.defining_op();
+    ::pir::Value source = bias;
+    bool squeezed_vector = false;
+    if (auto * view = bias.defining_op();
+        (IsNamed(view, "pd_op.squeeze") || IsNamed(view, "pd_op.reshape")) && view->num_operands() >= 1 &&
+        view->operand_source(0) && ValueDims(bias).size() == 1 && ValueDims(bias)[0] > 0) {
+        const auto inner = view->operand_source(0);
+        const auto inner_dims = ValueDims(inner);
+        if (!inner_dims.empty() && inner_dims.back() == ValueDims(bias)[0] &&
+            std::all_of(inner_dims.begin(), inner_dims.end() - 1, [](int64_t d) { return d == 1; })) {
+            source = inner;
+            squeezed_vector = true;
+        }
+    }
+    auto *              dq = source.defining_op();
     std::vector<double> values;
     if (IsNamed(dq, "pd_op.dequantize_linear")) {
         if (dq->num_operands() != 3) {
@@ -93,14 +107,14 @@ bool EvaluateBias(::pir::Value                bias,
         const auto dtype = ValueDtype(dq->operand_source(0));
         const auto scale_dtype = ValueDtype(dq->operand_source(1));
         if ((!dtype.isa<::pir::Int32Type>() && !dtype.isa<::pir::Int8Type>() &&
-             !(allow_extended_dq && dtype.isa<::pir::Int16Type>())) ||
+             !dtype.isa<::pir::UInt8Type>() && !dtype.isa<::pir::Int16Type>()) ||
             ValueDtype(dq->operand_source(2)) != dtype ||
-            (!scale_dtype.isa<::pir::Float32Type>() &&
-             !(allow_extended_dq && scale_dtype.isa<::pir::Float16Type>()))) {
+            (!scale_dtype.isa<::pir::Float32Type>() && !scale_dtype.isa<::pir::Float16Type>())) {
             throw std::invalid_argument("bias DQ storage or scale dtype is unsupported by this consumer");
         }
+        const auto source_dims = ValueDims(source);
         if ((scales.size() != 1 && scales.size() != values.size()) || scales.size() != zps.size() ||
-            ValueDims(bias).size() != 1) {
+            (!squeezed_vector && source_dims.size() != 1)) {
             throw std::invalid_argument("bias DQ broadcast must be scalar or channel vector");
         }
         const auto quantize_type = paddle::dialect::QuantizationType(dq);
@@ -112,7 +126,8 @@ bool EvaluateBias(::pir::Value                bias,
         }
         if (quantize_type == "perchannel") {
             const auto axis = paddle::dialect::QuantizationAxis(dq->attributes());
-            if (axis != 0 && axis != -1) {
+            const auto channel_axis = static_cast<int64_t>(source_dims.size()) - 1;
+            if (axis != channel_axis && axis != -1) {
                 throw std::invalid_argument("bias DQ axis must select its channel dimension");
             }
         }
@@ -122,8 +137,8 @@ bool EvaluateBias(::pir::Value                bias,
                 throw std::invalid_argument("invalid bias DQ scale");
             }
             values[i] = (values[i] - zps[j]) * scales[j];
-            if (allow_extended_dq && ValueDtype(bias).isa<::pir::Float16Type>()) {
-                // Fold the original DQ result before widening the Conv bias.
+            if (ValueDtype(source).isa<::pir::Float16Type>()) {
+                // Fold the original DQ result before widening the dense bias.
                 values[i] = static_cast<float>(phi::dtype::float16(static_cast<float>(values[i])));
             }
         }
@@ -133,8 +148,14 @@ bool EvaluateBias(::pir::Value                bias,
         // an initializer. Known DQ biases still use the folding path above.
         *direct = bias;
         return true;
-    } else if (ValueDtype(bias).isa<::pir::Float16Type>()) {
-        values = constants.Read(bias);
+    } else if (ValueDtype(source).isa<::pir::Float16Type>()) {
+        values = constants.Read(source);
+        if (values.empty()) {
+            // Non-initializer FP16 bias (e.g. Cast/Reshape/elementwise over constants
+            // hoisted to module_init): keep SSA dependency and widen to FP32 at consumer.
+            *direct = bias;
+            return true;
+        }
     } else if (ValueDtype(bias).isa<::pir::Int32Type>()) {
         throw std::invalid_argument("QDQ bias requires real-domain f32 or an explicit bias dequantize operation");
     } else {
@@ -785,8 +806,12 @@ bool TryFoldSingleMatmulBias(Operation * q, Block & block, std::vector<Value> * 
              !ValueDtype(bias_dq->operand_source(0)).isa<Int8Type>())) continue;
         Value direct;
         std::vector<float> folded;
-        if (!EvaluateBias(bias, constants, &direct, &folded) ||
-            std::any_of(folded.begin(), folded.end(), [](float v) { return !std::isfinite(v); })) continue;
+        try {
+            if (!EvaluateBias(bias, constants, &direct, &folded) ||
+                std::any_of(folded.begin(), folded.end(), [](float v) { return !std::isfinite(v); })) continue;
+        } catch (const std::invalid_argument &) {
+            continue;
+        }
         // All graph and constant validation precedes this commit point.
         if (!folded.empty()) direct = constants.RegisterF32(&block, ValueDims(bias), folded);
         auto operands = mm->operands_source();
@@ -1415,7 +1440,11 @@ bool TryFuse(::pir::Operation *          q,
                     throw std::invalid_argument("QDQ Conv/SE bias must have one value per logical output channel");
                 }
             }
-            if (!EvaluateBias(bias, constants, &operands[slot], &folded_biases[slot])) {
+            try {
+                if (!EvaluateBias(bias, constants, &operands[slot], &folded_biases[slot])) {
+                    return false;
+                }
+            } catch (const std::invalid_argument &) {
                 return false;
             }
         }
@@ -1431,6 +1460,11 @@ bool TryFuse(::pir::Operation *          q,
         if (!folded_biases[slot].empty()) {
             operands[slot] = constants.RegisterF32(&block, ValueDims(compute->operand_source(slot)),
                                                    folded_biases[slot]);
+        } else if (operands[slot] && ValueDtype(operands[slot]).isa<Float16Type>()) {
+            operands[slot] = CreateOpBefore(
+                compute, block, "pd_op.cast", {operands[slot]},
+                {{"dtype", paddle::dialect::DataTypeAttribute::get(compute->ir_context(), phi::DataType::FLOAT32)}},
+                WithDtype(operands[slot], Float32Type::get(compute->ir_context())))->result(0);
         }
     }
     if (se) {
@@ -1520,7 +1554,11 @@ bool SupportsRuntimeMatmulQdq(const Operation * compute, const Operation * outpu
         const auto dims = ValueDims(bias), result = ValueDims(compute->result(0));
         if (dims.size() != 1 || result.empty() || dims[0] < 0 || dims[0] != result.back()) return false;
         Value direct; std::vector<float> folded;
-        if (!EvaluateBias(bias, constants, &direct, &folded)) return false;
+        try {
+            if (!EvaluateBias(bias, constants, &direct, &folded)) return false;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
     }
     return true;
 }

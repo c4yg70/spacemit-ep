@@ -11,10 +11,13 @@ inline ConvIm2colPlacement SelectConvIm2colPlacement(const DenseSchedule & sched
     if (!with_im2col || !schedule.m) {
         return ConvIm2colPlacement::None;
     }
-    // Outloop shares each transformed row between both N threads and N loops.
+    // Outloop shares each transformed row between both active N teams and N loops.
     // The bounded packed-A cache is independent: a miss may repeat pack only.
-    const auto n_loops = CeilDivide(schedule.n, Multiply(schedule.n_tile, schedule.n_threads));
-    return schedule.n_threads > 1 || n_loops > 1 ? ConvIm2colPlacement::OutLoop : ConvIm2colPlacement::InLoop;
+    const auto n_blocks     = CeilDivide(schedule.n, schedule.nb);
+    const auto per_n_blocks = CeilDivide(n_blocks, schedule.n_threads);
+    const auto active_n     = CeilDivide(n_blocks, per_n_blocks);
+    const auto n_loops      = CeilDivide(Multiply(per_n_blocks, schedule.nb), schedule.n_tile);
+    return active_n > 1 || n_loops > 1 ? ConvIm2colPlacement::OutLoop : ConvIm2colPlacement::InLoop;
 }
 
 // Disjoint producers for the shared [G,M,K] matrix, independent of GEMM teams.
