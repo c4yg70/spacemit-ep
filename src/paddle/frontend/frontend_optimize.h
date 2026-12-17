@@ -15,7 +15,7 @@ class FrontendOptimizer {
     static void Optimize(SpineGraphImportResult & imported,
                          const common::Target & target = common::MakeSpacemiTTarget(),
                          bool disable_float16_epilogue = false,
-                         int64_t dense_accuracy_level = 0);
+                         int64_t dense_accuracy_level = 1);
 };
 
 }  // namespace cinn::tile_compiler

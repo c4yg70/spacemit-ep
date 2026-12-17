@@ -185,11 +185,19 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
                                         ::spacemit::core::SPACEMIT_EP_DISABLE_OP_NAME_FILTER, ""),
                                     disable_op_names);
 
-    // set accurate level of dynam_quant matmul
-    dense_accuracy_level = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
-        ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL, 0);
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL); it != po.end()) {
-        dense_accuracy_level = std::stoi(it->second);
+    // Shared frontend dense/attention accuracy policy (0 = FP32 attention, 1 = FP16 attention).
+    dense_accuracy_level      = 1;
+    const auto   accuracy_key = ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL;
+    const auto   accuracy_it  = po.find(accuracy_key);
+    const char * accuracy_env = accuracy_it == po.end() ? std::getenv(accuracy_key) : nullptr;
+    const char * accuracy_val = accuracy_it != po.end() ?
+                                    accuracy_it->second.c_str() :
+                                    (accuracy_env && accuracy_env[0] != '\0' ? accuracy_env : nullptr);
+    if (accuracy_val != nullptr) {
+        std::istringstream input(accuracy_val);
+        SPINE_EXPECT(
+            (input >> dense_accuracy_level) && input.eof() && (dense_accuracy_level == 0 || dense_accuracy_level == 1),
+            "{} requires 0 or 1, got '{}'", accuracy_key, accuracy_val);
     }
 
     const auto bucket_key = ::spacemit::core::SPACEMIT_SHAPE_BUCKET_SIZE;

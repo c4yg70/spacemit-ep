@@ -2,9 +2,12 @@
 // Licensed under the MIT License
 #pragma once
 #include "backend/default/impl/spine_compute_dense_storage.h"
+#include "core/target_hardware_profile.h"
 
-// Retain legacy candidate ordering and workload scores; actual storage placement
-// determines residency for the cache score.
+// Physical-time Roofline cost model shared across GEMM and Conv schedules.
+// Residency is evaluated through the same storage placement contract used at
+// execution time, and hardware bandwidth/throughput parameters come from the
+// shared per-target TargetHardwareProfile table.
 namespace spacemit::operator_impl::detail {
 
 struct MatMulTileConfig {
@@ -13,6 +16,21 @@ struct MatMulTileConfig {
     int64_t k_tile{ 0 };
     int64_t m_thread{ 1 };
     int64_t n_thread{ 1 };
+    bool    prefer_nm{ false };
+};
+
+struct DenseAnalysisOptions {
+    int64_t                                         element_bytes{ 1 };
+    double                                          ops_per_mnk{ 2.0 };
+    // Number of micro-kernel reads of each B panel per M block (1 for GEMM / Conv1D,
+    // ceil(ow / mb) for DirectConv2D where M iterates over output height only).
+    int64_t                                         b_reuse_per_m_block{ 1 };
+    bool                                            allow_shared_packed_a{ false };
+    bool                                            allow_a_cache{ false };
+    bool                                            allow_nm{ true };
+    bool                                            allow_2d_grid{ false };
+    bool                                            with_im2col{ false };
+    const ::spacemit::core::TargetHardwareProfile * profile{ nullptr };
 };
 
 class MatMulTileAnalysis {
@@ -28,7 +46,8 @@ class MatMulTileAnalysis {
                        const int64_t                  tcm_size,
                        const SpineCoreArchID          core_arch_id,
                        const DenseMetadataSize &      metadata_size,
-                       const storage_placement_func & placement = {});
+                       const storage_placement_func & placement = {},
+                       const DenseAnalysisOptions &   options   = {});
     ~MatMulTileAnalysis();
     void BestTileConfig(MatMulTileConfig & tile_config);
 
@@ -39,7 +58,6 @@ class MatMulTileAnalysis {
     int64_t                  n_{ 0 };
     int64_t                  k_{ 0 };
     int64_t                  threads_{ 1 };
-    SpineCoreArchID          core_arch_id_{ SpineCoreArchID::CoreArchA60 };
 };
 
 }  // namespace spacemit::operator_impl::detail

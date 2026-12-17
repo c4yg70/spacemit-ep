@@ -45,7 +45,7 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |
 | `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | `0` | — | 设为 `1` 时各执行器副本共享一个 EP 线程池，而不是每副本独立。 |
-| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `0` | 有 | 稠密计算与 Attention 的精度级别（缺省 `0`）。设为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行。 |
+| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `1` | 有 | 稠密计算与 Attention 的精度级别（缺省 `1`）。为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行；设为 `0` 可保持严格 FP32 Attention。 |
 | `SPACEMIT_SHAPE_BUCKET_SIZE` | `5` | 有 | 所有后端均解析并校验正整数，Provider Option 优先于环境变量。仅 Default 用它限制每个子图执行器保留的输入签名数，含当前签名。`1` 仅保留当前计划，满时按 LRU 淘汰。见[动态形状缓存](architecture.md#动态形状缓存)。 |
 | `SPACEMIT_EP_DISABLE_TLS_RELEASE` | A100 为 `1`，其余 `0` | 有 | 设为 `1` 时禁用 EP 线程本地存储的运行期释放。 |
 

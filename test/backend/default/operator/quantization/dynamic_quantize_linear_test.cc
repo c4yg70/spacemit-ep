@@ -39,13 +39,14 @@ TEST_P(OperatorDynamicQuantize, PublishesAllThreeResultsAndRefreshesEncodingEver
     const auto actual = RunGraphSequence(builder.Build(), frames, {}, 4);
     const int  qmin = dtype == core::dtype::kInt8 ? -128 : 0, qmax = qmin + 255;
     for (size_t i = 0; i < values.size(); ++i) {
-        const float         low   = std::min(0.0, *std::min_element(values[i].begin(), values[i].end()));
-        const float         high  = std::max(0.0, *std::max_element(values[i].begin(), values[i].end()));
-        const float         scale = high == low ? 1 : (high - low) / 255;
-        const auto          zp    = std::nearbyint(std::clamp(float(qmin) - low / scale, float(qmin), float(qmax)));
+        const float         low       = std::min(0.0, *std::min_element(values[i].begin(), values[i].end()));
+        const float         high      = std::max(0.0, *std::max_element(values[i].begin(), values[i].end()));
+        const float         scale     = high == low ? 1 : (high - low) / 255;
+        const float         inv_scale = static_cast<float>(1.0 / static_cast<double>(scale));
+        const auto          zp        = std::nearbyint(std::clamp(-low * inv_scale, 0.0f, 255.0f)) + float(qmin);
         std::vector<double> expected;
         for (double v : values[i]) {
-            expected.push_back(std::clamp(std::nearbyint(float(v) / scale) + zp, float(qmin), float(qmax)));
+            expected.push_back(std::clamp(std::nearbyint(float(v) * inv_scale) + zp, float(qmin), float(qmax)));
         }
         ExpectTensorNear(actual[i].at("y"), dtype, { 3 }, expected, 0);
         ExpectTensorNear(actual[i].at("scale"), core::dtype::kFloat32, {}, { scale }, 1e-8);
@@ -101,10 +102,11 @@ TEST_P(OperatorDynamicQuantize, FeedsDequantizeLinearAndRefreshesEncodingEveryFr
         const float         low        = std::min(0.0, *std::min_element(input_vals.begin(), input_vals.end()));
         const float         high       = std::max(0.0, *std::max_element(input_vals.begin(), input_vals.end()));
         const float         scale      = high == low ? 1.0f : (high - low) / 255.0f;
-        const float         zp = std::nearbyint(std::clamp(float(qmin) - low / scale, float(qmin), float(qmax)));
+        const float         inv_scale  = static_cast<float>(1.0 / static_cast<double>(scale));
+        const float         zp         = std::nearbyint(std::clamp(-low * inv_scale, 0.0f, 255.0f)) + float(qmin);
         std::vector<double> expected;
         for (double v : input_vals) {
-            const float q = std::clamp(std::nearbyint(float(v) / scale) + zp, float(qmin), float(qmax));
+            const float q = std::clamp(std::nearbyint(float(v) * inv_scale) + zp, float(qmin), float(qmax));
             expected.push_back(double((q - zp) * scale));
         }
         expected = Values(MakeTensor(float_dtype, { 2, 4 }, expected));
@@ -227,15 +229,17 @@ TEST(OperatorDynamicQuantize, ResidualBranchWithLargeKMatMulIntegerMatchesRefere
     },
                                   {}, 2);
 
-    // Compute exact reference from UINT8 DynamicQuantizeLinear formula.
-    const float         low   = std::min(0.0, *std::min_element(x_vals.begin(), x_vals.end()));
-    const float         high  = std::max(0.0, *std::max_element(x_vals.begin(), x_vals.end()));
-    const float         scale = high == low ? 1.0f : (high - low) / 255.0f;
-    const int           zp    = static_cast<int>(std::nearbyint(std::clamp(-low / scale, 0.0f, 255.0f)));
+    // Compute exact reference from UINT8 DynamicQuantizeLinear formula using
+    // the reciprocal-multiply quantization contract (vfmul.vf).
+    const float         low       = std::min(0.0, *std::min_element(x_vals.begin(), x_vals.end()));
+    const float         high      = std::max(0.0, *std::max_element(x_vals.begin(), x_vals.end()));
+    const float         scale     = high == low ? 1.0f : (high - low) / 255.0f;
+    const float         inv_scale = static_cast<float>(1.0 / static_cast<double>(scale));
+    const int           zp        = static_cast<int>(std::nearbyint(std::clamp(-low * inv_scale, 0.0f, 255.0f)));
     std::vector<int>    q_vals(M * K);
     std::vector<double> expected_res(M * K);
     for (int64_t i = 0; i < M * K; ++i) {
-        q_vals[i]       = static_cast<int>(std::clamp(std::nearbyint(float(x_vals[i]) / scale) + zp, 0.0f, 255.0f));
+        q_vals[i]       = static_cast<int>(std::clamp(std::nearbyint(float(x_vals[i]) * inv_scale) + zp, 0.0f, 255.0f));
         expected_res[i] = double(float(x_vals[i]) - float(q_vals[i] - zp) * scale);
     }
     std::vector<double> expected_proj(M * N, 0.0);
@@ -277,15 +281,113 @@ TEST(OperatorDynamicQuantize, DynamicUInt8DequantizeBeforeSignedInt8QuantizeDoes
     },
                                                  initializers, 2);
 
-    const float         scale = (4.0f - (-4.0f)) / 255.0f;
-    const float         zp    = std::nearbyint(std::clamp(4.0f / scale, 0.0f, 255.0f));
+    const float         scale     = (4.0f - (-4.0f)) / 255.0f;
+    const float         inv_scale = static_cast<float>(1.0 / static_cast<double>(scale));
+    const float         zp        = std::nearbyint(std::clamp(4.0f * inv_scale, 0.0f, 255.0f));
     std::vector<double> expected;
     for (double v : x_vals) {
-        const float q    = std::clamp(std::nearbyint(float(v) / scale) + zp, 0.0f, 255.0f);
+        const float q    = std::clamp(std::nearbyint(float(v) * inv_scale) + zp, 0.0f, 255.0f);
         const float dq_v = std::max(0.0f, (q - zp) * scale);
         expected.push_back(std::clamp(std::nearbyint(dq_v / 0.125f), -128.0f, 127.0f));
     }
     ExpectTensorNear(outputs.at("y_i8"), core::dtype::kInt8, { 2, 4 }, expected, 0);
+}
+
+TEST(OperatorDynamicQuantize, ReciprocalZeroPointMatchesElementQuantizationAndHandlesEdgeCases) {
+    // Symmetric range [-24.625, +24.625]: exact division -low/scale = 127.5 rounds to 128,
+    // whereas -low * inv_scale = 127.499992 rounds to 127, matching low * inv_scale = -127
+    // so the minimum endpoint maps consistently to qmin (-128 for INT8 / 0 for UINT8).
+    for (const DType quant_dtype : { core::dtype::kUInt8, core::dtype::kInt8 }) {
+        SCOPED_TRACE(quant_dtype == core::dtype::kInt8 ? "int8" : "uint8");
+        GraphBuilder builder("dql_symmetric_tie_and_const");
+        builder.AddInput("x", { 4 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 4 }, quant_dtype);
+        builder.AddOutput("scale", {}, core::dtype::kFloat32);
+        builder.AddOutput("zp", {}, quant_dtype);
+        auto & dql = builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "y", "scale", "zp" });
+        if (quant_dtype == core::dtype::kInt8) {
+            dql.AddAttribute("dtype", int(ONNX_NAMESPACE::TensorProto_DataType_INT8));
+        }
+        const std::vector<std::vector<double>> frames_data{
+            { -24.625, -12.3125, 0.0,  24.625 },
+            { -0.0,    -0.0,     -0.0, -0.0   },
+            { 5.0,     5.0,      5.0,  5.0    },
+        };
+        std::vector<TensorMap> frames;
+        for (const auto & v : frames_data) {
+            frames.push_back({
+                { "x", MakeTensor(core::dtype::kFloat32, { 4 }, v) }
+            });
+        }
+        const auto actual = RunGraphSequence(builder.Build(), frames, {}, 2);
+        const int  qmin   = quant_dtype == core::dtype::kInt8 ? -128 : 0;
+        const int  qmax   = qmin + 255;
+        for (size_t f = 0; f < frames_data.size(); ++f) {
+            const float         low   = std::min(0.0, *std::min_element(frames_data[f].begin(), frames_data[f].end()));
+            const float         high  = std::max(0.0, *std::max_element(frames_data[f].begin(), frames_data[f].end()));
+            const float         scale = high == low ? 1.0f : (high - low) / 255.0f;
+            const float         inv_scale = static_cast<float>(1.0 / static_cast<double>(scale));
+            const float         zp        = std::nearbyint(std::clamp(-low * inv_scale, 0.0f, 255.0f)) + float(qmin);
+            std::vector<double> expected;
+            for (double v : frames_data[f]) {
+                expected.push_back(std::clamp(std::nearbyint(float(v) * inv_scale) + zp, float(qmin), float(qmax)));
+            }
+            if (f == 0) {
+                // Verify minimum endpoint maps directly to qmin.
+                EXPECT_DOUBLE_EQ(expected[0], double(qmin));
+            }
+            ExpectTensorNear(actual[f].at("y"), quant_dtype, { 4 }, expected, 0);
+            ExpectTensorNear(actual[f].at("scale"), core::dtype::kFloat32, {}, { scale }, 1e-8);
+            ExpectTensorNear(actual[f].at("zp"), quant_dtype, {}, { zp }, 0);
+        }
+    }
+
+    // Exercise odd RVV tail lengths (1, 7, 17, 65).
+    for (const int64_t len : { 1, 7, 17, 65 }) {
+        SCOPED_TRACE(len);
+        GraphBuilder builder("dql_odd_len");
+        builder.AddInput("x", { len }, core::dtype::kFloat32);
+        builder.AddOutput("y", { len }, core::dtype::kInt8);
+        builder.AddOutput("scale", {}, core::dtype::kFloat32);
+        builder.AddOutput("zp", {}, core::dtype::kInt8);
+        auto & dql = builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "y", "scale", "zp" });
+        dql.AddAttribute("dtype", int(ONNX_NAMESPACE::TensorProto_DataType_INT8));
+        std::vector<double> vals(static_cast<size_t>(len));
+        for (int64_t i = 0; i < len; ++i) {
+            vals[static_cast<size_t>(i)] = double((i % 19) - 9) * 0.375;
+        }
+        const auto          actual = RunGraph(builder.Build(),
+                                              {
+                                         { "x", MakeTensor(core::dtype::kFloat32, { len }, vals) }
+        },
+                                              {}, 2);
+        const float         low    = std::min(0.0, *std::min_element(vals.begin(), vals.end()));
+        const float         high   = std::max(0.0, *std::max_element(vals.begin(), vals.end()));
+        const float         scale  = high == low ? 1.0f : (high - low) / 255.0f;
+        const float         inv_s  = static_cast<float>(1.0 / static_cast<double>(scale));
+        const float         zp     = std::nearbyint(std::clamp(-low * inv_s, 0.0f, 255.0f)) - 128.0f;
+        std::vector<double> expected;
+        expected.reserve(static_cast<size_t>(len));
+        for (double v : vals) {
+            expected.push_back(std::clamp(std::nearbyint(float(v) * inv_s) + zp, -128.0f, 127.0f));
+        }
+        ExpectTensorNear(actual.at("y"), core::dtype::kInt8, { len }, expected, 0);
+        ExpectTensorNear(actual.at("zp"), core::dtype::kInt8, {}, { zp }, 0);
+    }
+
+    // Subnormal scale whose reciprocal overflows FP32 must throw rather than emit Inf/NaN.
+    {
+        GraphBuilder builder("dql_subnormal_scale_overflow");
+        builder.AddInput("x", { 2 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2 }, core::dtype::kUInt8);
+        builder.AddOutput("scale", {}, core::dtype::kFloat32);
+        builder.AddOutput("zp", {}, core::dtype::kUInt8);
+        builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "y", "scale", "zp" });
+        const TensorMap frame{
+            { "x", MakeTensor(core::dtype::kFloat32, { 2 }, { 0.0, double(std::numeric_limits<float>::min()) }) }
+        };
+        EXPECT_THROW(RunGraph(builder.Build(), frame, {}, 1), std::exception);
+    }
 }
 }  // namespace
 }  // namespace spacemit::test

@@ -131,11 +131,29 @@ std::vector<double> ReadPreparedBias(::pir::Value value, const ::pir::TensorData
         }
         return values;
     }
+    if ((producer->name() == "pd_op.squeeze" || producer->name() == "pd_op.reshape") && producer->num_operands() >= 1) {
+        const auto inner = producer->operand_source(0);
+        if (inner && inner.defining_op() && inner.defining_op()->name() == "pd_op.dequantize_linear") {
+            try {
+                ::pir::Value direct;
+                std::vector<float> folded;
+                if (!::pir::EvaluateBias(value, context, &direct, &folded, true)) return {};
+                return direct ? context.Read(direct) : std::vector<double>(folded.begin(), folded.end());
+            } catch (const std::invalid_argument &) {
+                return {};
+            }
+        }
+        return ReadPreparedBias(inner, context);
+    }
     if (producer->name() == "pd_op.dequantize_linear") {
-        ::pir::Value direct;
-        std::vector<float> folded;
-        if (!::pir::EvaluateBias(value, context, &direct, &folded, true)) return {};
-        return direct ? context.Read(direct) : std::vector<double>(folded.begin(), folded.end());
+        try {
+            ::pir::Value direct;
+            std::vector<float> folded;
+            if (!::pir::EvaluateBias(value, context, &direct, &folded, true)) return {};
+            return direct ? context.Read(direct) : std::vector<double>(folded.begin(), folded.end());
+        } catch (const std::invalid_argument &) {
+            return {};
+        }
     }
     return {};
 }

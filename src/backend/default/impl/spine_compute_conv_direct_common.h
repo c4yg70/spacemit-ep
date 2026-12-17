@@ -8,6 +8,7 @@
 #include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_item.h"
 #include "core/core.h"
+#include "core/target_hardware_profile.h"
 #include <cstring>
 
 namespace spacemit::operator_impl::detail {
@@ -212,24 +213,29 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         const auto place = [&](int64_t a, int64_t b, int64_t metadata) {
             return PlaceStorage(a, b, metadata, capacity, arch.fields.core_arch_id);
         };
+        detail::DenseAnalysisOptions analysis_options;
+        analysis_options.element_bytes = bytes_;
+        analysis_options.ops_per_mnk =
+            2.0 * static_cast<double>(ow_) * static_cast<double>(kh_) * static_cast<double>(kw_);
+        analysis_options.b_reuse_per_m_block = CeilDivide(ow_, c.mb);
+        analysis_options.allow_a_cache       = selection_.compact_rows;
         detail::MatMulTileAnalysis analysis(
             p.m, p.n, kc_ * c.kb, p.team_workers, a_size, b_size, capacity, arch.fields.core_arch_id,
-            [&](int64_t, int64_t) { return meta_bytes_; }, place);
+            [&](int64_t, int64_t) { return meta_bytes_; }, place, analysis_options);
         detail::MatMulTileConfig tile{ p.mb, c.nb, c.kb, 1, 1 };
         analysis.BestTileConfig(tile);
-        p.m_tile         = tile.m_tile;
-        p.n_tile         = tile.n_tile;
-        p.m_threads      = tile.m_thread;
-        p.n_threads      = tile.n_thread;
-        p.a_bytes        = a_size(p.m_tile, 0);
-        p.b_bytes        = b_size(p.n_tile, 0);
-        p.bias_bytes     = meta_bytes_;
-        p.tcm            = place(p.a_bytes, p.b_bytes, p.bias_bytes);
-        // When weights stay in DDR, MN retains A across N without adding B
-        // copies. With resident B, preserve the existing weight-reuse order.
-        p.order          = p.tcm.b_offset >= 0 && CeilDivide(n_, Multiply(p.n_tile, p.n_threads)) > 1 ?
-                               detail::DenseLoopOrder::NM :
-                               detail::DenseLoopOrder::MN;
+        p.m_tile     = tile.m_tile;
+        p.n_tile     = tile.n_tile;
+        p.m_threads  = tile.m_thread;
+        p.n_threads  = tile.n_thread;
+        p.a_bytes    = a_size(p.m_tile, 0);
+        p.b_bytes    = b_size(p.n_tile, 0);
+        p.bias_bytes = meta_bytes_;
+        p.tcm        = place(p.a_bytes, p.b_bytes, p.bias_bytes);
+        // Honor the loop order selected by MatMulTileAnalysis so runtime execution
+        // matches the analyzed packing and DRAM traffic contract.
+        p.order = tile.prefer_nm && CeilDivide(n_, Multiply(p.n_tile, p.n_threads)) > 1 ? detail::DenseLoopOrder::NM :
+                                                                                          detail::DenseLoopOrder::MN;
         p.bias_offset    = p.a_bytes;
         p.a_cache_offset = Align(Add(p.a_bytes, meta_bytes_));
         // Cache only the compact-row contract changed here; physical rows
@@ -280,9 +286,10 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         if (layout.a_offset >= 0) {
             return layout;
         }
-        const auto payload = a_bytes - PackedAGuardBytes();
-        if (selection_.compact_rows && b_bytes <= layout.data_capacity && payload <= layout.data_capacity - b_bytes &&
-            a_bytes <= capacity) {
+        const auto payload    = a_bytes - PackedAGuardBytes();
+        const bool use_hw_tcm = ::spacemit::core::GetTargetHardwareProfile(arch).has_hardware_tcm;
+        if (use_hw_tcm && selection_.compact_rows && b_bytes <= layout.data_capacity &&
+            payload <= layout.data_capacity - b_bytes && a_bytes <= capacity) {
             // Pack writes only logical panels. The trailing activation read
             // belongs to unstored M lanes and may borrow the following B bytes.
             // Run packs A, copies B, then invokes the read-only kernel.
@@ -291,11 +298,6 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             const auto end        = Add(payload, b_bytes);
             layout.bias_offset    = metadata && Align(metadata) <= capacity - end ? end : -1;
             layout.required_bytes = std::max(a_bytes, Add(end, layout.bias_offset >= 0 ? Align(metadata) : 0));
-        } else if (layout.b_offset < 0 && a_bytes <= layout.data_capacity) {
-            // B already spills: use otherwise idle TCM without evicting it.
-            layout.a_offset       = 0;
-            layout.bias_offset    = metadata && Align(metadata) <= capacity - a_bytes ? a_bytes : -1;
-            layout.required_bytes = Add(a_bytes, layout.bias_offset >= 0 ? Align(metadata) : 0);
         }
         return layout;
     }

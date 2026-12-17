@@ -186,8 +186,10 @@ TensorMap RunGraph(std::unique_ptr<framework::SpineGraph> graph,
                    const TensorMap &                      inputs,
                    const TensorMap &                      initializers,
                    int64_t                                workers,
-                   std::string_view                       expected_dispatch) {
-    auto frames = RunGraphSequence(std::move(graph), { inputs }, initializers, workers, expected_dispatch);
+                   std::string_view                       expected_dispatch,
+                   int64_t                                dense_accuracy_level) {
+    auto frames =
+        RunGraphSequence(std::move(graph), { inputs }, initializers, workers, expected_dispatch, dense_accuracy_level);
     return std::move(frames.front());
 }
 
@@ -195,7 +197,8 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
                                         const std::vector<TensorMap> &         input_batches,
                                         const TensorMap &                      initializers,
                                         int64_t                                workers,
-                                        std::string_view                       expected_dispatch) {
+                                        std::string_view                       expected_dispatch,
+                                        int64_t                                dense_accuracy_level) {
     for (const auto & [name, tensor] : initializers) {
         auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
         data->set_name(name);
@@ -237,8 +240,9 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
         graph->AddInitializerData(std::move(data), true);
     }
     backend::SpineExecutorConfiguration configuration;
-    configuration.kind                = backend::SpineImplBackendKind::kDefaultImpl;
-    configuration.runtime.num_threads = workers;
+    configuration.kind                              = backend::SpineImplBackendKind::kDefaultImpl;
+    configuration.runtime.num_threads               = workers;
+    configuration.default_impl.dense_accuracy_level = dense_accuracy_level;
     const auto arch = SpineCoreArchID(spert::backend_info(configuration.runtime.backend_handle).core_arch_id);
     SpineCoreInfo::GetSpineCoreArchInfo(configuration.runtime.core_arch_info, arch);
     auto executor_owner = backend::CreateSpineGraphExecutor(std::move(graph), configuration);

@@ -7,7 +7,7 @@ namespace spacemit::operator_impl {
 struct SpineDefaultExecutorOptions {
     static constexpr int64_t kDefaultShapeBucketSize = 5;
     bool                     disable_float16_epilogue{ false };
-    int64_t                  dense_accuracy_level{ 0 };
+    int64_t                  dense_accuracy_level{ 1 };
     int64_t                  shape_bucket_size{ kDefaultShapeBucketSize };
 };
 }  // namespace spacemit::operator_impl

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 
+#include "backend/default/spine_default_executor_options.h"
 #include "backend/spine_executor_factory.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
+#include "backend/tile_compiler/spine_tile_compiler_executor_options.h"
 #include "epc_cli/spine_epc_sink.h"
 #include "frontend/onnxruntime/spacemit_provider_factory_creator.h"
 #include "spine_graph_test_builder.h"
@@ -256,6 +258,43 @@ TEST(DefaultShapeBucketOptions, RejectsUnboundedOrMalformedCapacity) {
         SCOPED_TRACE(value);
         EXPECT_THROW(SpaceMITExecutionProviderInfo({
                          { "SPACEMIT_SHAPE_BUCKET_SIZE", value }
+        }),
+                     std::exception);
+    }
+}
+
+TEST(DenseAccuracyLevelOptions, DefaultsToOneAndHonorsEnvAndProviderOverride) {
+    constexpr auto    key = "SPACEMIT_EP_DENSE_ACCURACY_LEVEL";
+    ScopedEnvironment clear(key, nullptr);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo{}.dense_accuracy_level, 1);
+    EXPECT_EQ(::spacemit::operator_impl::SpineDefaultExecutorOptions{}.dense_accuracy_level, 1);
+    EXPECT_EQ(::spacemit::backend::SpineTileCompilerExecutorOptions{}.dense_accuracy_level, 1);
+    // Provider option "0" overrides unset env.
+    EXPECT_EQ(SpaceMITExecutionProviderInfo({
+                                                { key, "0" }
+    })
+                  .dense_accuracy_level,
+              0);
+    ScopedEnvironment env_one(key, "1");
+    EXPECT_EQ(SpaceMITExecutionProviderInfo{}.dense_accuracy_level, 1);
+    // Provider option "0" overrides env "1".
+    EXPECT_EQ(SpaceMITExecutionProviderInfo({
+                                                { key, "0" }
+    })
+                  .dense_accuracy_level,
+              0);
+    ScopedEnvironment process(key, "0");
+    EXPECT_EQ(SpaceMITExecutionProviderInfo{}.dense_accuracy_level, 0);
+    const SpaceMITExecutionProviderInfo session({
+        { key, "1" }
+    });
+    EXPECT_EQ(session.dense_accuracy_level, 1);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(session).at(key), "1");
+
+    for (const auto * invalid : { "", "-1", "2", "0abc" }) {
+        SCOPED_TRACE(invalid);
+        EXPECT_THROW(SpaceMITExecutionProviderInfo({
+                         { key, invalid }
         }),
                      std::exception);
     }

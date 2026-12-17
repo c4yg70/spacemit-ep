@@ -105,19 +105,35 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
         if (m) {
             const SpineArchInfoDef arch{ options.arch };
             SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "expanded Conv TCM size overflow");
-            const auto capacity = static_cast<int64_t>(options.shared_mem_bytes);
-            auto       a_size   = [&](int64_t pixels, int64_t) {
-                // Score in pixels, but price the complete rows execution packs.
-                const auto rows = std::min(output.shape[1], std::max<int64_t>(1, pixels / output.shape[2]));
-                return Align(Multiply(CeilDivide(Multiply(rows, output.shape[2]), config_.mb), packed_.a_row));
+            const auto    capacity     = static_cast<int64_t>(options.shared_mem_bytes);
+            const int64_t image_pixels = Multiply(output.shape[1], output.shape[2]);
+            auto          a_size       = [&](int64_t pixels, int64_t) {
+                // Score in pixels, pricing complete rows per image and scaling across batches.
+                const auto full_images = pixels / image_pixels;
+                const auto rem_pixels  = pixels % image_pixels;
+                int64_t    bytes       = 0;
+                if (full_images > 0) {
+                    bytes = Multiply(full_images, Align(Multiply(CeilDivide(image_pixels, config_.mb), packed_.a_row)));
+                }
+                if (rem_pixels > 0 || full_images == 0) {
+                    const auto rows = std::min(output.shape[1], std::max<int64_t>(1, rem_pixels / output.shape[2]));
+                    bytes = Add(
+                        bytes, Align(Multiply(CeilDivide(Multiply(rows, output.shape[2]), config_.mb), packed_.a_row)));
+                }
+                return bytes;
             };
             auto b_size = [&](int64_t channels, int64_t) {
                 return Align(Multiply(CeilDivide(channels, config_.nb), packed_.b_row));
             };
-            detail::MatMulTileAnalysis analysis(m, packed_.n, Multiply(packed_.kc, config_.kb), options.workers, a_size,
-                                                b_size, capacity, arch.fields.core_arch_id,
-                                                [&](int64_t, int64_t) { return schedule_.bias_bytes; });
-            detail::MatMulTileConfig   tile{ config_.mb, config_.nb, config_.kb, 1, 1 };
+            detail::DenseAnalysisOptions analysis_options;
+            analysis_options.element_bytes = 1;
+            analysis_options.ops_per_mnk   = 2.0;
+            analysis_options.allow_a_cache = false;
+            analysis_options.allow_nm      = false;
+            detail::MatMulTileAnalysis analysis(
+                m, packed_.n, Multiply(packed_.kc, config_.kb), options.workers, a_size, b_size, capacity,
+                arch.fields.core_arch_id, [&](int64_t, int64_t) { return schedule_.bias_bytes; }, {}, analysis_options);
+            detail::MatMulTileConfig tile{ config_.mb, config_.nb, config_.kb, 1, 1 };
             analysis.BestTileConfig(tile);
             schedule_.m_tile        = std::min(output.shape[1], std::max<int64_t>(1, tile.m_tile / output.shape[2]));
             schedule_.n_tile        = tile.n_tile;

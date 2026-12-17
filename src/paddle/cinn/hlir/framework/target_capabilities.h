@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/target_hardware_profile.h"
 #include "paddle/cinn/common/target.h"
 #include "paddle/pir/include/core/operation.h"
 #include "spert_arch_info.h"
@@ -24,32 +25,48 @@ namespace cinn::hlir::framework {
 /// from the backend ABI.
 ///
 /// The backend-exposed fields (per-core TCM size, arch info) are populated by
-/// MakeTargetCapabilities from `spert::backend_info`. The bandwidth / FLOPs /
-/// cost-weight fields are DECLARATION-DEFAULT constants: `spert::BackendInfo`
-/// carries only shared_mem_size / vlen / num_cores / core_arch_id and has no
-/// memory-bandwidth or throughput model, so those defaults stand until the
-/// backend ABI grows a bandwidth query. They are never re-derived (or silently
-/// defaulted) inside MakeTargetCapabilities — the default lives here, in the
-/// definition.
+/// MakeTargetCapabilities from `spert::backend_info`. Microarchitectural
+/// bandwidth, cache-hierarchy, throughput, and cost-weight fields are populated
+/// per target (`spacemit-k3`, `spacemit-k1`, `spacemit-k3-x100`) from the shared
+/// `spacemit::core::TargetHardwareProfile` table, with K3 defaults preserved for
+/// default-constructed test instances.
 struct TargetCapabilities {
-    int64_t          per_core_tcm_bytes{ 384 * 1024 };  // per-core TCM scratch budget
-    // Bandwidth / throughput / weight defaults below are phase-1 constants (see
-    // the header note above); populated from the backend ABI when it exists.
-    double           ddr_bandwidth_bytes_per_sec{ 30.0e9 };   // per SoC
-    double           tcm_bandwidth_bytes_per_sec{ 100.0e9 };  // per core
-    double           per_core_flops_per_sec{ 20.0e9 };
-    // Calibrated K3 IME2 matrix estimates, not hardware peak throughput.
-    // Other dtype/implementation families keep the generic FP32 estimate.
-    double           per_core_int8_matrix_flops_per_sec{ 600.0e9 };
-    double           per_core_fp16_matrix_flops_per_sec{ 400.0e9 };
-    double           group_cost_ddr_weight{ 1.0 };
-    double           group_cost_tcm_weight{ 1.0 };
-    double           group_cost_compute_weight{ 1.0 };
-    double           group_cost_imbalance_weight{ 1.0 };
-    double           group_cost_halo_weight{ 1.0 };
-    int64_t          max_parallel_loop_size{ 4 };
+    int64_t                                 per_core_tcm_bytes{ 384 * 1024 };  // per-core TCM/scratch budget
+    ::spacemit::core::TargetHardwareProfile hardware_profile{ ::spacemit::core::kK3HardwareProfile };
+    // Convenience mirrors of TileCompiler-consumed hardware_profile fields,
+    // kept in sync by ApplyHardwareProfile so tests may override individual knobs.
+    double           ddr_bandwidth_bytes_per_sec{ ::spacemit::core::kK3HardwareProfile.ddr_bandwidth_bytes_per_sec };
+    double           tcm_bandwidth_bytes_per_sec{ ::spacemit::core::kK3HardwareProfile.tcm_bandwidth_bytes_per_sec };
+    double           per_core_flops_per_sec{ ::spacemit::core::kK3HardwareProfile.per_core_flops_per_sec };
+    double           per_core_int8_matrix_flops_per_sec{
+        ::spacemit::core::kK3HardwareProfile.per_core_int8_matrix_flops_per_sec
+    };
+    double           per_core_fp16_matrix_flops_per_sec{
+        ::spacemit::core::kK3HardwareProfile.per_core_fp16_matrix_flops_per_sec
+    };
+    double           group_cost_ddr_weight{ ::spacemit::core::kK3HardwareProfile.group_cost_ddr_weight };
+    double           group_cost_tcm_weight{ ::spacemit::core::kK3HardwareProfile.group_cost_tcm_weight };
+    double           group_cost_compute_weight{ ::spacemit::core::kK3HardwareProfile.group_cost_compute_weight };
+    double           group_cost_imbalance_weight{ ::spacemit::core::kK3HardwareProfile.group_cost_imbalance_weight };
+    double           group_cost_halo_weight{ ::spacemit::core::kK3HardwareProfile.group_cost_halo_weight };
+    int64_t          max_parallel_loop_size{ ::spacemit::core::kK3HardwareProfile.max_parallel_loop_size };
     SpineArchInfoDef arch_info{ 0 };
     uint32_t kernel_capabilities{ backends::NativeSpeKernelCapabilities() };
+
+    void ApplyHardwareProfile(const ::spacemit::core::TargetHardwareProfile & profile) {
+        hardware_profile                   = profile;
+        ddr_bandwidth_bytes_per_sec        = profile.ddr_bandwidth_bytes_per_sec;
+        tcm_bandwidth_bytes_per_sec        = profile.tcm_bandwidth_bytes_per_sec;
+        per_core_flops_per_sec             = profile.per_core_flops_per_sec;
+        per_core_int8_matrix_flops_per_sec = profile.per_core_int8_matrix_flops_per_sec;
+        per_core_fp16_matrix_flops_per_sec = profile.per_core_fp16_matrix_flops_per_sec;
+        group_cost_ddr_weight              = profile.group_cost_ddr_weight;
+        group_cost_tcm_weight              = profile.group_cost_tcm_weight;
+        group_cost_compute_weight          = profile.group_cost_compute_weight;
+        group_cost_imbalance_weight        = profile.group_cost_imbalance_weight;
+        group_cost_halo_weight             = profile.group_cost_halo_weight;
+        max_parallel_loop_size             = profile.max_parallel_loop_size;
+    }
 
     backends::SpeKernelTarget KernelTarget() const { return {arch_info.value, kernel_capabilities}; }
 

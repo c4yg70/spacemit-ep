@@ -71,28 +71,31 @@ GroupCost(g) = min over (macro_steps, axis_order):
 
 单调有界保证**不动点迭代必然收敛**，无需依赖启发式判断。循环调度的宏步长决策会改变预算，预算又反过来约束宏步长，所以两者必须迭代至不动点，无法通过单次变换完成优化。
 
-## 3. 带宽建模（已实现的目标参数）
+## 3. 带宽建模（分目标硬件画像参数）
 
-`TargetCapabilities`（`target_capabilities.h`）新增两个固定的 K3 硬件带宽参数，供代价模型将数据量**折算为时间**。
+`TargetCapabilities`（`target_capabilities.h`）按目标架构（`spacemit-k3` / `spacemit-k1` / `spacemit-k3-x100`）从共享的 `src/core/target_hardware_profile.h`（`spacemit::core::TargetHardwareProfile`，内嵌为 `TargetCapabilities::hardware_profile` 并同步 TileCompiler 常用顶层字段）加载带宽、缓存与算力参数，供 TileCompiler 与 Default 后端的代价模型将数据量与计算量**统一折算为物理时间（秒）**。
 
-| 字段 | 值 | 物理含义 |
-|---|---|---|
-| `ddr_bandwidth_bytes_per_sec` | `30 GB/s` | DRAM 带宽，按**整颗 SoC** 计算，所有 CC 核心共享 |
-| `tcm_bandwidth_bytes_per_sec` | `100 GB/s` | TCM 带宽，按**每个核心**计算，各工作线程独占 |
-| `per_core_flops_per_sec` | `20 GOP/s` | FP32 与未单独校准实现的通用回退估计 |
-| `per_core_int8_matrix_flops_per_sec` | `600 GOP/s` | K3 IME2 有符号 INT8 矩阵实现的有效计算速率估计，不代表硬件峰值 |
-| `per_core_fp16_matrix_flops_per_sec` | `400 GFLOP/s` | K3 IME2 FP16 矩阵实现的有效计算速率估计，不代表硬件峰值 |
+| 字段 | K3 (`A100`) | K1 (`A60`) | K3-X100 (`X100`) | 物理含义 |
+|---|---:|---:|---:|---|
+| `ddr_bandwidth_bytes_per_sec` | `30 GB/s` | `6 GB/s` | `20 GB/s` | DRAM 带宽，按**整颗 SoC / 目标核群**计算，所有工作核共享 |
+| `tcm_bandwidth_bytes_per_sec` | `100 GB/s` | `25 GB/s` | `40 GB/s` | TCM/scratch 带宽，按**每个核心**计算 |
+| `l2_bandwidth_bytes_per_sec` | `45 GB/s` | `8 GB/s` | `15 GB/s` | 单核 L2 流式带宽（有硬件 TCM 时用于计算非 TCM 惩罚） |
+| `cluster_l2_bandwidth_bytes_per_sec` | `100 GB/s` | `20 GB/s` | `35 GB/s` | 单 Cluster 共享 L2 聚合带宽（无硬件 TCM 时按活跃 Cluster 数约束 L2 流量） |
+| `l1d_bytes` / `cluster_l2_bytes` | `64 KB` / `1 MB` | `32 KB` / `512 KB` | `64 KB` / `4 MB` | 实测每核私有 L1D 与 4 核 Cluster 共享 L2 容量 |
+| `has_hardware_tcm` | `true` | `true` | `false` | `shared_buffer()` 是否为独立硬件 TCM SRAM（`X60`/`X200` 同样为 `false`） |
+| `per_core_flops_per_sec` | `20 GOP/s` | `6 GOP/s` | `10 GOP/s` | FP32 RVV 通用计算速率估计 |
+| `per_core_int8_matrix_flops_per_sec` | `600 GOP/s` | `80 GOP/s` | `120 GOP/s` | IME2 / IME1 有符号 INT8 矩阵有效计算速率估计 |
+| `per_core_fp16_matrix_flops_per_sec` | `400 GFLOP/s` | `12 GFLOP/s` | `20 GFLOP/s` | IME2 / RVV FP16 矩阵有效计算速率估计 |
 
-代价模型按 `time = bytes / bandwidth` 将字节数换算成耗时，从而比较以下两类不同性质的代价。
+代价模型按 `time = bytes / bandwidth` 与 `time = ops / flops` 统一换算耗时，从而比较不同性质的开销：
 
-- **DDR 往返传输**用于外层融合决策，耗时按 `system_total_boundary_bytes / ddr_bandwidth` 计算。
+- **DDR 往返传输**用于外层融合决策与 Default Roofline，耗时按 `system_total_boundary_bytes / ddr_bandwidth` 计算。
   整颗 SoC 共享 DDR，不能再将带宽除以工作线程数，否则分片后的激活和输出开销会重复乘以工作线程数。
-- **TCM 内临时存储流量**用于内层 `TrafficOfOrder`，耗时按 `max_worker(read_bytes + write_bytes) / tcm_bandwidth` 计算。
+- **TCM 内临时存储流量**用于内层 `TrafficOfOrder` 与 Default TCM 拷贝，耗时按 `max_worker(read_bytes + write_bytes) / tcm_bandwidth` 计算。
   每个核心独占 TCM，不分摊带宽，读写量均根据实际调用中的访问信息计算。
 
-> 带宽是固定硬件常量，存放在汇集编译期决策参数的 `TargetCapabilities` 中。当前 `spert::BackendInfo` 未提供带宽。
-> `BackendInfo` 用于查询运行时资源，不含带宽信息，且修改 `spine-runtime` 子模块需要独立的功能分支。
-> 待 `BackendInfo` 扩展带宽字段后，只需修改 `MakeTargetCapabilities` 一处即可覆盖默认值。
+> 分目标静态微架构画像统一存放在 `src/core/target_hardware_profile.h`（不改动 `spine-runtime` 的 `spert::BackendInfo` ABI）。
+> `MakeTargetCapabilities` 与 Default 的 `MatMulTileAnalysis` 均按 `core_arch_id` 查同一份表；待 `BackendInfo` 未来扩展带宽查询字段后，只需在桥接处覆盖。
 
 ## 4. 内层迭代闭环（要点 1 + 2）
 

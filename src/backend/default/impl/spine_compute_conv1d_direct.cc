@@ -243,26 +243,31 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         const auto b_size = [&](int64_t nt, int64_t) {
             return detail::Align(detail::Multiply(detail::CeilDivide(nt, c.nb), b_row_));
         };
-        const int64_t              capacity = options.shared_mem_bytes;
-        const auto                 metadata = detail::Align(epilogue_.MetadataBytes());
-        const SpineArchInfoDef     arch{ options.arch };
-        detail::MatMulTileAnalysis analysis(p.m, p.n, detail::Multiply(kc_, c.kb), p.team_workers, a_size, b_size,
-                                            capacity, arch.fields.core_arch_id,
-                                            [=](int64_t, int64_t) { return metadata; });
-        detail::MatMulTileConfig   tile{ c.mb, c.nb, c.kb, 1, 1 };
+        const int64_t                capacity = options.shared_mem_bytes;
+        const auto                   metadata = detail::Align(epilogue_.MetadataBytes());
+        const SpineArchInfoDef       arch{ options.arch };
+        detail::DenseAnalysisOptions analysis_options;
+        analysis_options.element_bytes = 1;
+        analysis_options.ops_per_mnk   = 2.0 * static_cast<double>(c.kernel[0]);
+        analysis_options.allow_a_cache = false;
+        detail::MatMulTileAnalysis analysis(
+            p.m, p.n, detail::Multiply(kc_, c.kb), p.team_workers, a_size, b_size, capacity, arch.fields.core_arch_id,
+            [=](int64_t, int64_t) { return metadata; }, {}, analysis_options);
+        detail::MatMulTileConfig tile{ c.mb, c.nb, c.kb, 1, 1 };
         analysis.BestTileConfig(tile);
-        p.m_tile     = tile.m_tile;
-        p.n_tile     = tile.n_tile;
-        p.m_threads  = tile.m_thread;
-        p.n_threads  = tile.n_thread;
-        p.a_bytes    = a_size(p.m_tile, 0);
-        p.b_bytes    = b_size(p.n_tile, 0);
-        p.bias_bytes = metadata;
-        p.tcm        = detail::PlaceDenseStorage(p.a_bytes, p.b_bytes, metadata, capacity, arch.fields.core_arch_id);
-        p.order = detail::CeilDivide(n_, detail::Multiply(p.n_tile, p.n_threads)) > 1 ? detail::DenseLoopOrder::NM :
-                                                                                        detail::DenseLoopOrder::MN;
-        p.bias_offset     = p.a_bytes;
-        p.worker_bytes    = detail::Align(detail::Add(detail::Add(p.a_bytes, metadata), shuffle_pad_bytes_));
+        p.m_tile       = tile.m_tile;
+        p.n_tile       = tile.n_tile;
+        p.m_threads    = tile.m_thread;
+        p.n_threads    = tile.n_thread;
+        p.a_bytes      = a_size(p.m_tile, 0);
+        p.b_bytes      = b_size(p.n_tile, 0);
+        p.bias_bytes   = metadata;
+        p.tcm          = detail::PlaceDenseStorage(p.a_bytes, p.b_bytes, metadata, capacity, arch.fields.core_arch_id);
+        p.order        = tile.prefer_nm && detail::CeilDivide(n_, detail::Multiply(p.n_tile, p.n_threads)) > 1 ?
+                             detail::DenseLoopOrder::NM :
+                             detail::DenseLoopOrder::MN;
+        p.bias_offset  = p.a_bytes;
+        p.worker_bytes = detail::Align(detail::Add(detail::Add(p.a_bytes, metadata), shuffle_pad_bytes_));
         p.workspace_bytes = detail::Multiply(p.worker_bytes, p.workers);
     }
 

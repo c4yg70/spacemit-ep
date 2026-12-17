@@ -36,7 +36,7 @@
 | `SpmdParallelInterface::DescribeTileAccess`（逻辑读取约定） | ✅ 已实现。预算通过唯一的兼容入口 `PropagateInputTiles` 投影，各算子族不另设反推公式 |
 | `AnalyzeTempBuffers`（A/B/C 三级统一按生命周期以首次适配法复用空间，并提供 `schedule_available`） | ✅ 已实现。`BuildGroupScratchIntervals` 统一构造区间，`EvaluateUnifiedFootprint` 按求解器的 B 级结果重新运行同一模拟，聚类评分与分配变换共用一个模拟器 |
 | `SolveLoopScheduleScored` 和 `TrafficOfOrder`（每个算子的宏步长及块顺序代价模型） | ✅ 已实现。分别统计 DDR、TCM、变换和计算代价。搜索根据当前算子的 live-C 或统一的 peak-C 方案扣除所有常驻数据，再通过 `external_loop_schedule` 回传和回放决策 |
-| 将带宽参数纳入 `TargetCapabilities`（DDR/TCM 的 bytes_per_sec 和代价权重） | ✅ 已实现。先声明默认常量，待后端 ABI 可用后接入 |
+| 将带宽参数纳入 `TargetCapabilities`（DDR/TCM 的 bytes_per_sec 和代价权重） | ✅ 已实现。按 `spacemit-k3` / `spacemit-k1` / `spacemit-k3-x100` 从 `src/core/target_hardware_profile.h` 填充 |
 | 注入驻留方案与可用容量 | ✅ 已实现。`prepare_capacity` 独立选择 A 级集合，`operation_schedule_budgets[i] = tcm − resident_A − live_C[i]` 只约束 B 级，同时保留统一的 peak-C 预算候选。预算和准备集合均写入派发算子，由 lowering 原样回放 |
 | 按生命周期复用（`SpmdAllocTempBuffersPass` 从连续累加改为按区间分配） | ✅ 已实现。WalkOps 穿过派发层循环（worker/tile_inner）继续向内遍历，用分块保护条件 IfThenElse 的结构判定算子边界，不依赖循环变量名。准备阶段的 memcpy 和 barrier 各占独立的算子序号 |
 | 将宏步长决策提取为纯函数（抽出 `DeclareXxxSchedule`，由 `LowerOp` 接收外部决策） | ✅ 已实现。通过共享入口 `framework::DeclareLoopSchedule` 调用，借助 `external_loop_schedule` 回传 |
@@ -313,9 +313,7 @@ INT8 声明的固定临时空间为 `LayernormQuantizeWorkspaceElements(C) * siz
 两者都排除模型中相同的边界读取项，并统计实际访问 H/W/N 右操作数微块的次数。能否预先准备以及对应的 A 级代价，仍由外层根据准备容量选择。
 获胜方案将右操作数的局部驻留方式与物化几何参数一起冻结。
 
-`TargetCapabilities::ComputeFlopsPerSecond` 按实现族选择计算速率，内层求解器和外层分组代价模型使用相同结果。
-IME2 INT8 矩阵算子估计每核 600 GOP/s，FP16 矩阵为 400 GFLOP/s，FP32 与其他实现保留 20 GOP/s 的通用回退值。
-这些是 K3 有效计算速率的校准值，不代表硬件峰值。
-只有目标具备 IME2 且 `conv2d_direct`、`conv2d_im2col_mmt4d`、`matmul_mmt4d_constant` 使用有符号 INT8 或 FP16 输入时，才采用矩阵速率。
-其他数据类型、非矩阵算子和不支持 IME2 的目标不使用矩阵吞吐率。打包与尾处理的数据搬运仍单独统计流量。
+`TargetCapabilities::ComputeFlopsPerSecond` 按实现族与目标硬件画像（`TargetHardwareProfile`）选择计算速率，内层求解器和外层分组代价模型使用相同结果。
+在具备 IME2 或 IME1 的目标上，`conv2d_direct`、`conv2d_im2col_mmt4d`、`matmul_mmt4d_constant` 的有符号 INT8/FP16 实现以及对应 `conv2d_transpose_mmt4d` 矩阵实现（K3 IME2 `spe_mmt4d`、K1/K3-X100 RVV `spe_mmt4d_transb` 与 IME1/IME2 `spe_mmt4d_quantize`）采用各自目标的矩阵有效吞吐率（例如 K3：INT8 600 GOP/s、FP16 400 GFLOP/s、FP32 20 GOP/s；K1：80 / 12 / 6；K3-X100：120 / 20 / 10）。
+这些参数为各目标有效计算速率的校准值，不代表硬件峰值；其他数据类型和非矩阵算子保留各自目标的 `per_core_flops_per_sec` 通用回退值。打包与尾处理的数据搬运仍单独统计流量。
 已声明调度的 kernel 先将运算量换算为秒，未声明的算子继续按回退速率计入代价。扩大融合范围仍须权衡 halo 重算和数据驻留，不强制将所有合法的相邻算子放入同一组。

@@ -149,7 +149,7 @@ Bufferization 阶段仍会证明步幅合法或插入必要的复制。
 
 
 独立的 `AttentionPrecisionPass` 在结构、QDQ 和恒等操作清理后运行。
-显式 FP16 精度策略仅应用于采用逐张量标量参数的封闭 `DQ -> Attention -> Q` 区域。
+不插入 `pd_op.cast` 的原地边界 FP16 转换仅应用于采用逐张量标量参数的封闭 `DQ -> Attention -> Q` 区域。
 三个 FP32 输入均须为仅供该 Attention 使用的 DQ 结果，其 FP32 输出仅送入一个 Q，不能导出浮点值。
 闭包内重复的 Q/K/V 输入边可共用同一个 DQ。共享整数来源以及共享或导出的整数 Q 结果均合法，但任何外部浮点观察者都会阻止转换。
 所有边界都要求可读取的有限正 f32 缩放因子和 i8 零点。不同的输入、输出编码保持独立且不变。
@@ -158,8 +158,7 @@ Bufferization 阶段仍会证明步幅合法或插入必要的复制。
 输出侧 Q 接收 FP16，保留原有 i8 结果和参数。
 Attention 头数和所有 q/k/v/qk 缩放属性不变，不插入新的 Attention 属性或类型转换。形状和布局元数据也保留。
 这项精度调整不保证与 FP32 闭包数值等价，不改变全局默认浮点精度或此前融合阶段的 dtype 策略。
-默认情况下，已为 FP16、部分共享或混合精度的闭包保持不变。
-若通过 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1` 启用显式 FP32 到 FP16 的 Attention 降精度处理（`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true)`），对于其余通过半精度校验的 FP32 `pd_op.attention`（3 或 4 个操作数）或 `pd_op.swin_attention`（5 个操作数），会在操作数前插入 FP32→FP16 的 `pd_op.cast`，在结果后插入 FP16→FP32 的 `pd_op.cast`，并相应更新图输出和符号形状分析。
+默认情况下（`SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1`），会启用显式 FP32 到 FP16 的 Attention 降精度处理（`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true)`），对于其余通过半精度校验的 FP32 `pd_op.attention`（3 或 4 个操作数）或 `pd_op.swin_attention`（5 个操作数），会在操作数前插入 FP32→FP16 的 `pd_op.cast`，在结果后插入 FP16→FP32 的 `pd_op.cast`，并相应更新图输出和符号形状分析；将 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` 设为 `0` 可关闭该降精度并保持 FP32 执行。
 同一块内共享的源值（如共享注意力掩码）只需一次转换。
 
 对普通浮点模式，该优化吸收分头的形状变换和转置、独立的 Q/K/V 与分数缩放、QK MatMul、末轴 Softmax、PV MatMul 以及存在时的合头转置和形状变换。

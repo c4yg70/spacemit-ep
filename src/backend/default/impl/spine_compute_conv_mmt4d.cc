@@ -296,7 +296,9 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         output_layout_ = detail::Layout(output);
         schedule_      = detail::MakeDenseSchedule(
             m_, packed_.n, packed_.k, config_.groups, packed_.bytes,
-            [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, with_im2col_, config_, options);
+            [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, with_im2col_, config_, options,
+            /*allow_shared_packed_a=*/false,
+            /*allow_a_cache=*/input_layout_.Compact() && output_layout_.Compact());
         im2col_placement_ = detail::SelectConvIm2colPlacement(schedule_, with_im2col_);
         im2col_bytes_     = im2col_placement_ == detail::ConvIm2colPlacement::OutLoop ?
                                 Align(Multiply(Multiply(Multiply(config_.groups, m_), packed_.k), packed_.bytes)) :

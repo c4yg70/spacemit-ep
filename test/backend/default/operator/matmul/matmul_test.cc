@@ -225,11 +225,12 @@ TEST(OperatorDynamicQuantizeMatMul, RefreshesActivationEncodingAndAppliesWeightS
     // Round the unsigned zero point before translating to signed. Rounding
     // after subtracting 128 can lose the last bit and clip the minimum to zero.
     ExpectTensorNear(outputs[2].at("y"), kFloat32, { 2, 3 }, { 508, 378, 65.5, 3, -.5, 3.25 }, 0);
-    // FP32 division gives 1.5 (round to 2), while reciprocal multiplication
-    // gives a value just below 1.5.
+    // DynamicQuantizeLinear uses reciprocal multiplication (vfmul.vf) rather
+    // than per-element division (vfdiv.vf): 0.00058823527f * float(1.0 / step)
+    // is just below 1.5 and rounds to 1 (whereas exact FP32 division gives 1.5).
     const float step = .1f / 255;
     ExpectTensorNear(outputs[3].at("y"), kFloat32, { 2, 3 },
-                     { 1 + 4 * step, -2 + 3 * step, 3 + .5 * step, 1.1, -1.9, 3.1 }, 1e-6);
+                     { 1 + 2 * step, -2 + 1.5 * step, 3 + .25 * step, 1.1, -1.9, 3.1 }, 1e-6);
 }
 
 TEST(OperatorDynamicQuantizeMatMul, ConvertsF32EpilogueToFp16WithRuntimeEncoding) {
@@ -942,5 +943,221 @@ INSTANTIATE_TEST_SUITE_P(All,
                                     "_M" + std::to_string(test.rows) + "_N" + std::to_string(test.columns) + "_K" +
                                     std::to_string(test.contraction);
                          });
+
+TEST(OperatorMatmulBiasFusion, DynamicScaledMatmulIntegerAndDequantizedBiasMatchReference) {
+    using namespace core::dtype;
+    constexpr int64_t K = 16, N = 8;
+    GraphBuilder      builder("dynamic_mmi_fused_bias_add");
+    TensorMap         initializers;
+    builder.AddInput("x", { 1, core::kSpineDynamicDim, K }, kFloat32);
+    builder.AddTensor("q", { 1, core::kSpineDynamicDim, K }, kUInt8);
+    builder.AddTensor("a_scale", {}, kFloat32);
+    builder.AddTensor("a_zp", {}, kUInt8);
+    std::vector<double> w_vals(K * N);
+    for (int64_t i = 0; i < K * N; ++i) {
+        w_vals[i] = static_cast<double>((i * 11 % 19) - 9);
+    }
+    const std::vector<double> w_scale = { 0.125, 0.25, 0.0625, 0.5, 0.125, 0.25, 0.0625, 0.5 };
+    const std::vector<double> bias_q  = { 4, -8, 12, -16, 20, -24, 28, -32 };
+    constexpr double          bias_s  = 0.125;
+    AddInitializer(builder, initializers, "w_i8", kInt8, { K, N }, w_vals);
+    AddInitializer(builder, initializers, "w_scale", kFloat32, { N }, w_scale);
+    AddInitializer(builder, initializers, "bias_q", kInt8, { 1, N }, bias_q);
+    AddInitializer(builder, initializers, "bias_s", kFloat32, {}, { bias_s });
+    AddInitializer(builder, initializers, "bias_z", kInt8, {}, { 0 });
+    builder.AddTensor("mm_i32", { 1, core::kSpineDynamicDim, N }, kInt32);
+    builder.AddTensor("mm_f32", { 1, core::kSpineDynamicDim, N }, kFloat32);
+    builder.AddTensor("comb_scale", { N }, kFloat32);
+    builder.AddTensor("scaled", { 1, core::kSpineDynamicDim, N }, kFloat32);
+    builder.AddTensor("bias_dq", { 1, N }, kFloat32);
+    builder.AddOutput("y", { 1, core::kSpineDynamicDim, N }, kFloat32);
+
+    builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "q", "a_scale", "a_zp" }).SetSinceVersion(11);
+    builder.AddNode("mmi", "MatMulInteger", { "q", "w_i8", "a_zp" }, { "mm_i32" }).SetSinceVersion(10);
+    auto & cast = builder.AddNode("cast_mm", "Cast", { "mm_i32" }, { "mm_f32" });
+    cast.SetSinceVersion(13);
+    cast.AddAttribute("to", 1);
+    builder.AddNode("mul_s", "Mul", { "a_scale", "w_scale" }, { "comb_scale" }).SetSinceVersion(13);
+    builder.AddNode("mul_out", "Mul", { "mm_f32", "comb_scale" }, { "scaled" }).SetSinceVersion(13);
+    builder.AddNode("dq_bias", "DequantizeLinear", { "bias_q", "bias_s", "bias_z" }, { "bias_dq" }).SetSinceVersion(13);
+    builder.AddNode("add_bias", "Add", { "bias_dq", "scaled" }, { "y" }).SetSinceVersion(13);
+
+    auto make_frame = [&](int64_t T, double offset) {
+        std::vector<double> x_vals(T * K);
+        for (int64_t i = 0; i < T * K; ++i) {
+            x_vals[i] = ((i * 7 % 23) - 11) * 0.25 + offset;
+        }
+        return std::pair<TensorMap, std::vector<double>>{
+            TensorMap{ { "x", MakeTensor(kFloat32, { 1, T, K }, x_vals) } }, x_vals
+        };
+    };
+    const auto [frame1, x1] = make_frame(3, 0.0);
+    const auto [frame2, x2] = make_frame(11, 0.5);
+    const auto results =
+        RunGraphSequence(builder.Build(), { frame1, frame2 }, initializers, 2, "matmul_mmt4d_constant_int8");
+
+    auto check = [&](const Tensor & got, int64_t T, const std::vector<double> & x_vals) {
+        double lo = 0.0, hi = 0.0;
+        for (double v : x_vals) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        const float scale     = static_cast<float>((hi - lo) / 255.0);
+        const float inv_scale = static_cast<float>(1.0 / static_cast<double>(scale));
+        const int zp = std::clamp(static_cast<int>(std::nearbyint(static_cast<float>(-lo * inv_scale))), 0, 255) - 128;
+        std::vector<int> qx(T * K);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const float scaled_val = static_cast<float>(x_vals[i]) * inv_scale;
+            qx[i]                  = std::clamp(static_cast<int>(std::nearbyint(scaled_val)) + zp, -128, 127);
+        }
+        std::vector<double> expected(T * N, 0.0);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t n = 0; n < N; ++n) {
+                int64_t acc = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += static_cast<int64_t>(qx[t * K + k] - zp) * static_cast<int64_t>(w_vals[k * N + n]);
+                }
+                expected[t * N + n] = static_cast<float>(acc) * (scale * static_cast<float>(w_scale[n])) +
+                                      static_cast<float>(bias_q[n] * bias_s);
+            }
+        }
+        ExpectTensorNear(got, kFloat32, { 1, T, N }, expected, 1e-4);
+    };
+    check(results[0].at("y"), 3, x1);
+    check(results[1].at("y"), 11, x2);
+}
+
+TEST(OperatorMatmulConstant, CooperativeSharedPackedAMatchesReferenceAcrossThreadGrids) {
+    using namespace core::dtype;
+    // Exercise shared packed_a (>= 16 KiB) with non-divisible M/N/K tails across
+    // 1, 4, and 8 workers for both FP32 and StaticInt8 constant-RHS MatMul.
+    for (const auto precision : { Precision::F32, Precision::StaticInt8 }) {
+        const bool    quantized = precision == Precision::StaticInt8;
+        const int64_t M         = quantized ? 67 : 37;
+        const int64_t K         = quantized ? 509 : 253;
+        const int64_t N         = 131;
+        const auto    dtype     = StorageType(precision);
+        GraphBuilder  builder("shared_packed_a_matmul");
+        TensorMap     initializers;
+        builder.AddInput("x", { M, K }, dtype);
+        std::vector<double> x_vals(M * K), w_vals(K * N);
+        for (int64_t i = 0; i < M * K; ++i) {
+            x_vals[i] =
+                quantized ? static_cast<double>((i * 7 % 17) - 8) : static_cast<double>((i * 5 % 19) - 9) * 0.05;
+        }
+        for (int64_t i = 0; i < K * N; ++i) {
+            w_vals[i] =
+                quantized ? static_cast<double>((i * 11 % 15) - 7) : static_cast<double>((i * 3 % 17) - 8) * 0.05;
+        }
+        AddInitializer(builder, initializers, "w", dtype, { K, N }, w_vals);
+        builder.AddOutput("y", { M, N }, dtype);
+        constexpr double xs = 0.0625, ws = 0.0625, ys = 0.25;
+        constexpr int    xz = -3, yz = 5;
+        std::string      x_in = "x", w_in = "w", y_out = "y";
+        if (quantized) {
+            AddInitializer(builder, initializers, "xs", kFloat32, {}, { xs });
+            AddInitializer(builder, initializers, "xz", kInt8, {}, { double(xz) });
+            AddInitializer(builder, initializers, "ws", kFloat32, {}, { ws });
+            AddInitializer(builder, initializers, "wz", kInt8, {}, { 0 });
+            AddInitializer(builder, initializers, "ys", kFloat32, {}, { ys });
+            AddInitializer(builder, initializers, "yz", kInt8, {}, { double(yz) });
+            builder.AddTensor("xr", { M, K }, kFloat32);
+            builder.AddTensor("wr", { K, N }, kFloat32);
+            builder.AddTensor("yr", { M, N }, kFloat32);
+            builder.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+            builder.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" });
+            x_in  = "xr";
+            w_in  = "wr";
+            y_out = "yr";
+        }
+        builder.AddNode("mm", "MatMul", { x_in, w_in }, { y_out });
+        if (quantized) {
+            builder.AddNode("qy", "QuantizeLinear", { y_out, "ys", "yz" }, { "y" });
+        }
+
+        const auto          input = MakeTensor(dtype, { M, K }, x_vals);
+        const auto          dec_x = Values(input);
+        const auto          dec_w = Values(initializers.at("w"));
+        std::vector<double> expected(M * N, 0.0);
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += (dec_x[m * K + k] - (quantized ? xz : 0)) * dec_w[k * N + n];
+                }
+                if (quantized) {
+                    acc = std::clamp(std::nearbyint(acc * xs * ws / ys) + yz, -128.0, 127.0);
+                }
+                expected[m * N + n] = acc;
+            }
+        }
+        auto graph = builder.Build();
+        for (const int64_t workers : { 1, 4, 8 }) {
+            SCOPED_TRACE(::testing::Message() << PrecisionName(precision) << " workers=" << workers);
+            const auto out =
+                RunGraph(std::make_unique<framework::SpineGraph>(*graph),
+                         {
+                             { "x", input }
+            },
+                         initializers, workers, quantized ? "matmul_mmt4d_constant_int8" : "matmul_mmt4d_constant");
+            ExpectTensorNear(out.at("y"), dtype, { M, N }, expected, quantized ? 1.0 : 1e-4);
+        }
+    }
+}
+
+TEST(OperatorMatmulConstant, CooperativeSharedPackedADynamicReDispatch3DTransitions) {
+    using namespace core::dtype;
+    // Exercise 3D compact [B, T, K] dynamic-shape ReDispatch transitions across
+    // shared_a active (B*T=42), small M below worker count (B*T=4, shared_a off,
+    // mc < worker_num=8), and larger shared_a active again (B*T=66) with non-divisible K.
+    constexpr int64_t K = 253, N = 131;
+    GraphBuilder      builder("shared_packed_a_dynamic_3d");
+    TensorMap         initializers;
+    builder.AddInput("x", { core::kSpineDynamicDim, core::kSpineDynamicDim, K }, kFloat32);
+    std::vector<double> w_vals(K * N);
+    for (int64_t i = 0; i < K * N; ++i) {
+        w_vals[i] = static_cast<double>((i * 3 % 17) - 8) * 0.05;
+    }
+    AddInitializer(builder, initializers, "w", kFloat32, { K, N }, w_vals);
+    builder.AddOutput("y", { core::kSpineDynamicDim, core::kSpineDynamicDim, N }, kFloat32);
+    builder.AddNode("mm", "MatMul", { "x", "w" }, { "y" });
+
+    const std::vector<std::pair<int64_t, int64_t>> shapes{
+        { 2, 21 },
+        { 1, 4  },
+        { 3, 22 },
+    };
+    std::vector<TensorMap>           frames;
+    std::vector<std::vector<double>> refs;
+    for (const auto & [B, T] : shapes) {
+        const int64_t       M = B * T;
+        std::vector<double> x_vals(M * K);
+        for (int64_t i = 0; i < M * K; ++i) {
+            x_vals[i] = static_cast<double>(((i + B * 7) * 5 % 19) - 9) * 0.05;
+        }
+        auto                t     = MakeTensor(kFloat32, { B, T, K }, x_vals);
+        const auto          dec_x = Values(t);
+        const auto          dec_w = Values(initializers.at("w"));
+        std::vector<double> expected(M * N, 0.0);
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += dec_x[m * K + k] * dec_w[k * N + n];
+                }
+                expected[m * N + n] = acc;
+            }
+        }
+        frames.push_back({
+            { "x", std::move(t) }
+        });
+        refs.push_back(std::move(expected));
+    }
+    const auto results = RunGraphSequence(builder.Build(), frames, initializers, 8, "matmul_mmt4d_constant");
+    ASSERT_EQ(results.size(), shapes.size());
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        ExpectTensorNear(results[i].at("y"), kFloat32, { shapes[i].first, shapes[i].second, N }, refs[i], 1e-4);
+    }
+}
 }  // namespace
 }  // namespace spacemit::test
