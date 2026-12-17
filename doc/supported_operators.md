@@ -13,6 +13,9 @@ EP 编译已分配的子图时，再通过 `CheckAndLegalizeGraph` 执行所选�
 [Default 校验](../src/backend/default/spine_default_capability.cc) ·
 [TileCompiler 校验](../src/backend/tile_compiler/spine_tile_compiler_capability.cc)
 
+Default 导入 PIR 时使用的 [`DDim`](../src/paddle/common/ddim.h) 可表示 rank 0（标量）至 16 的张量形状。
+各算子仍须满足表中更严格的 rank 和布局约束。
+
 表中的 QDQ 指模型中的 QuantizeLinear / DequantizeLinear 边界及其融合条件。符合条件的 signed INT8 算术融合在
 支持的实数域、形状和不可变编码上执行。独立 Q/DQ 的类型支持单列。TileCompiler 执行还要求编译时解析所需的
 形状、索引或轴，并满足内核构件、布局和 TCM 预算。EPC 对整图另有静态 I/O 约束。

@@ -47,11 +47,18 @@ namespace common {
         PADDLE_VISIT_DDIM_BASE(7, callback);                                       \
         PADDLE_VISIT_DDIM_BASE(8, callback);                                       \
         PADDLE_VISIT_DDIM_BASE(9, callback);                                       \
+        PADDLE_VISIT_DDIM_BASE(10, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(11, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(12, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(13, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(14, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(15, callback);                                      \
+        PADDLE_VISIT_DDIM_BASE(16, callback);                                      \
         default:                                                                   \
             PD_THROW(                                                              \
                 "Unimplemented error. Invalid dimension to be accessed. Now only " \
                 "supports access to "                                              \
-                "dimension 0 to 9, but received dimension is ",                    \
+                "dimension 0 to 16, but received dimension is ",                   \
                 rank, ".");                                                        \
     }
 
@@ -65,11 +72,11 @@ template <typename T1, typename T2> inline void dynamic_dim_assign(const T1 * in
 /**
  * \brief A dynamically sized dimension.
  *
- * The number of dimensions must be between [1, 9].
+ * Known ranks range from 0 (scalar) to kMaxRank. Rank -1 denotes unknown rank.
  */
 class TEST_API DDim {
   public:
-    constexpr static int kMaxRank = 9;
+    constexpr static int kMaxRank = 16;
 
     DDim();
 
@@ -164,7 +171,7 @@ class TEST_API DDim {
 /**
  * \brief Make a DDim from std::vector<int64_t>
  *
- * \param dims An vector of ints. Must be sized between [1, 9]
+ * \param dims A vector of at most DDim::kMaxRank extents.
  */
 TEST_API DDim make_ddim(const std::vector<int64_t> & dims);
 
@@ -173,7 +180,7 @@ TEST_API DDim make_ddim(const std::vector<int> & dims);
 /**
  * \brief Make a DDim from an initializer list
  *
- * \param dims An initializer list of ints. Must be sized between [1, 9]
+ * \param dims An initializer list of at most DDim::kMaxRank extents.
  *
  */
 TEST_API DDim make_ddim(std::initializer_list<int64_t> dims);

@@ -53,6 +53,24 @@ const char * BindPlan(const Selection &                     selection,
                       bool                                  plan_workspace,
                       workspace_detail::Prepared<Context> * result);
 
+// Default can split one head across a synchronized grid. A zero row count
+// keeps the independent Forward path, including for the whole-operator ABI.
+struct CooperativePlan {
+    int64_t rows{};
+    size_t  packed_q{}, staged_q{}, softmax{}, packed_p{}, local_bytes{}, pad{}, worker_bytes{};
+    size_t  scores{}, shared_bytes{};
+};
+
+CooperativePlan PlanCooperative(const Context &, int64_t workers, size_t capacity);
+void            ForwardCooperative(const Context &,
+                                   const CooperativePlan &,
+                                   const DLTensor * inputs,
+                                   int64_t          input_size,
+                                   const DLTensor * output,
+                                   spert::Context &,
+                                   void * shared,
+                                   void * local);
+
 // Unified metadata, kernel selection, and per-worker workspace preparation
 // shared by Default and contrib/EPC entry points.
 const char * PreparePlan(const DLTensor *,

@@ -37,9 +37,16 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         ranks_[kOutputPort] = output.shape.size();
     }
 
-    std::string_view Name() const override { return selection_.swin ? "swin_attention" : "attention"; }
+    std::string_view Name() const override {
+        if (cooperative_.rows) {
+            return "attention_cooperative";
+        }
+        return selection_.swin ? "swin_attention" : "attention";
+    }
 
-    size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
+    size_t WorkspaceBytes() const override {
+        return detail::Add(cooperative_.shared_bytes, detail::Multiply(worker_bytes_, workers_));
+    }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
@@ -63,7 +70,9 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
                      "Default Attention workspace overflow");
         geometry_     = prepared.context;
-        worker_bytes_ = static_cast<int64_t>(prepared.worker_bytes);
+        cooperative_  = selection_.swin ? attention::CooperativePlan{} :
+                                          attention::PlanCooperative(geometry_, workers_, options.shared_mem_bytes);
+        worker_bytes_ = static_cast<int64_t>(std::max(prepared.worker_bytes, cooperative_.worker_bytes));
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -86,9 +95,17 @@ class SpineAttentionDispatch final : public ComputeDispatch {
                 bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[kOutputPort]),
                 "Default Attention input/output must not overlap");
         }
-        attention::Forward(geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id,
-                           worker_num, context ? context->shared_buffer() : spert::SharedBufferView{},
-                           { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) });
+        auto * local = static_cast<uint8_t *>(workspace) + cooperative_.shared_bytes + worker_id * worker_bytes_;
+        if (cooperative_.rows && context && worker_num == workers_ && context->grid_dim() == worker_num &&
+            context->grid_dim(1) == 1 && context->grid_dim(2) == 1 &&
+            workspace::AlignPadding(reinterpret_cast<uintptr_t>(workspace)) == 0) {
+            attention::ForwardCooperative(geometry_, cooperative_, descriptors.data(), input_count_,
+                                          &descriptors[kOutputPort], *context, workspace, local);
+        } else {
+            attention::Forward(geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id,
+                               worker_num, context ? context->shared_buffer() : spert::SharedBufferView{},
+                               { local, size_t(worker_bytes_) });
+        }
     }
 
   private:
@@ -103,6 +120,7 @@ class SpineAttentionDispatch final : public ComputeDispatch {
     const size_t                        input_count_;
     std::array<size_t, kOutputPort + 1> ranks_{}, bytes_{};
     attention::Context                  geometry_{};
+    attention::CooperativePlan          cooperative_{};
     int64_t                             worker_bytes_{ 0 };
     int64_t                             workers_{ 1 };
 };
