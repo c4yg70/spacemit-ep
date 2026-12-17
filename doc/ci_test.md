@@ -98,6 +98,21 @@ TensorProto 输入，独立上传模式会部署整个精度目录。可用 `inp
 `--test-data-root` 仅用于兼容独立存放 golden 的手动运行，指定时覆盖精度数据根目录。
 手动运行默认保留工作目录；添加 `--cleanup-work-dir` 后只删除本次运行目录，保留主控报告。
 
+## 运行 EPC Tile 用例
+
+省略 `--backend` 时仅运行 `ort_default`。选择 `--backend epc_tile` 后，精度和性能测试默认
+从 ONNX 重新编译 bundle，即使已有预编译产物也会使用本次编译的结果。沿用上文的 `COMMON_ARGS`，
+将 `EPC_CLI` 设为主控端的 `epc_cli` 路径后即可运行。
+
+```bash
+python3 test/ci_test/ci_perf_test.py "${COMMON_ARGS[@]}" \
+  --backend epc_tile --epc-cli "${EPC_CLI}" \
+  --output-dir "${REPORT_ROOT}/epc-tile-performance"
+```
+
+需要优先复用已有 bundle 时添加 `--no-rebuild-epc-tile`。产物缺失时仍需现场编译。
+两种模式都不会覆盖 Modelzoo 中的 bundle。详见 [EPC bundle 选择规则](testing/ci_runner.md#epc-bundle-选择规则)。
+
 ## 用例选择、线程和跳过
 
 同一模型 ID 下的 `accuracy`、`performance` 各为配置列表，每个列表项就是一个用例。

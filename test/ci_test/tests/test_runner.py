@@ -578,7 +578,17 @@ def test_epc_command_and_metric_parsers():
     assert acc_metrics == {"models": 1, "total": 5, "succeeded": 5, "failed": 0, "not_implemented": 0}
 
 
-def test_epc_uses_prebuilt_bundle_or_compiles_on_demand_when_missing(tmp_path):
+def _write_prebuilt_bundle(path):
+    path.mkdir(parents=True)
+    for name in ("model.json", "model.so", "weights.safetensors"):
+        (path / name).write_bytes(b"prebuilt-" + name.encode())
+
+
+@pytest.mark.parametrize("flags, t4_source, compiled_threads", [
+    ([], "compiled", ["4", "8"]),
+    (["--no-rebuild-epc-tile"], "prebuilt", ["8"]),
+])
+def test_epc_tile_bundle_selection_and_run_cache(tmp_path, flags, t4_source, compiled_threads):
     modelzoo = tmp_path / "modelzoo"
     onnx_file = modelzoo / "classification" / "net" / "fp16" / "net.fp16.onnx"
     onnx_file.parent.mkdir(parents=True)
@@ -589,19 +599,20 @@ def test_epc_uses_prebuilt_bundle_or_compiles_on_demand_when_missing(tmp_path):
     fake_epc_cli.write_text(
         "#!/usr/bin/env python3\n"
         "import pathlib, sys\n"
+        "threads = sys.argv[sys.argv.index('--threads') + 1]\n"
+        "with pathlib.Path(__file__).with_suffix('.log').open('a') as log:\n"
+        "    print(threads, file=log)\n"
         "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
         "out.mkdir(parents=True, exist_ok=True)\n"
         "for name in ('model.json', 'model.so', 'weights.safetensors'):\n"
-        "    (out / name).write_bytes(b'compiled-' + name.encode())\n",
+        "    (out / name).write_bytes(f'compiled-{threads}-{name}'.encode())\n",
         encoding="utf-8",
     )
     fake_epc_cli.chmod(0o755)
 
     # Prebuilt t4 exists; t8 is absent and must be compiled on demand.
     prebuilt = onnx_file.parent / "epc_model_k3_t4"
-    prebuilt.mkdir()
-    for name in ("model.json", "model.so", "weights.safetensors"):
-        (prebuilt / name).write_bytes(b"prebuilt-" + name.encode())
+    _write_prebuilt_bundle(prebuilt)
 
     document = {
         "schema_version": 1,
@@ -637,11 +648,14 @@ def test_epc_uses_prebuilt_bundle_or_compiles_on_demand_when_missing(tmp_path):
             }
         },
     }
-    FakeDevice.instances = []
+    # A second case with the same compile inputs must not invoke epc_cli again.
+    configs = document["models"]["net_fp16"]["performance"]
+    configs.append(dict(configs[0], id="t4_again"))
     FakeDevice.responses = [
         (0, "ctx 0 min 1.0 mean 1.2 median 1.1 p90 1.3 max 1.4 ms (10 runs, 10 warmup)\nwall 12.0 ms\npeak ws 32.0 MiB (VmHWM)\n"),
         (0, "ctx 0 min 0.8 mean 0.9 median 0.9 p90 1.0 max 1.1 ms (10 runs, 10 warmup)\nwall 9.0 ms\npeak ws 36.0 MiB (VmHWM)\n"),
     ]
+    FakeDevice.responses.append(FakeDevice.responses[0])
     cases_path = tmp_path / "cases.json"
     cases_path.write_text(json.dumps(document), encoding="utf-8")
     pkg = tmp_path / "ort.tar.gz"
@@ -656,12 +670,41 @@ def test_epc_uses_prebuilt_bundle_or_compiles_on_demand_when_missing(tmp_path):
         "--modelzoo-root", str(modelzoo),
         "--execute-pkg", str(pkg),
         "--epc-cli", str(fake_epc_cli),
+        *flags,
     ]
     assert main("performance", argv, device_factory=FakeDevice) == 0
     report = results(tmp_path)
     by_id = {c["config_id"]: c for c in report["cases"]}
-    assert by_id["epc_tile_k3_t4"]["status"] == "PASS"
-    assert by_id["epc_tile_k3_t4"]["bundle_source"] == "prebuilt"
-    assert by_id["epc_tile_k3_t8"]["status"] == "PASS"
+    assert all(case["status"] == "PASS" for case in report["cases"])
+    assert fake_epc_cli.with_suffix(".log").read_text().splitlines() == compiled_threads
+    assert (prebuilt / "model.so").read_bytes() == b"prebuilt-model.so"
+    assert by_id["epc_tile_k3_t4"]["bundle_source"] == by_id["t4_again"]["bundle_source"] == t4_source
+    assert by_id["epc_tile_k3_t4"]["bundle_sha256"] == by_id["t4_again"]["bundle_sha256"]
     assert by_id["epc_tile_k3_t8"]["bundle_source"] == "compiled"
     assert by_id["epc_tile_k3_t4"]["bundle_sha256"] != by_id["epc_tile_k3_t8"]["bundle_sha256"]
+
+
+def test_epc_tile_rebuild_failure_does_not_fall_back_or_block_prebuilt_mlir(tmp_path):
+    document = configuration()
+    document["models"]["model"]["accuracy"] = [
+        {"id": backend, "backend": backend, "target": "k3", "threads": 4, "timeout_seconds": 10,
+         "bundle_path": backend, "data_path": "golden", "repeat": 1, "rtol": 0, "atol": 0}
+        for backend in ("epc_tile", "epc_mlir")
+    ]
+    for backend in ("epc_tile", "epc_mlir"):
+        _write_prebuilt_bundle(tmp_path / backend)
+    compiler = tmp_path / "epc_cli"
+    compiler.write_text("#!/bin/sh\nexit 3\n")
+    compiler.chmod(0o755)
+    argv = invocation(tmp_path, document) + [
+        "--backend", "epc_tile", "--backend", "epc_mlir", "--rebuild-epc-tile",
+        "--epc-cli", str(compiler), "--remote-test-data-root", "datasets",
+    ]
+    FakeDevice.responses = [(0, "OK samples=2 compared=2 failed=0 unchecked=0\n")]
+
+    assert main("accuracy", argv, device_factory=FakeDevice) == 2
+    tile, mlir = results(tmp_path)["cases"]
+    assert tile["status"] == "ERROR" and not tile["executed"]
+    assert "epc_cli compilation failed (exit 3)" in tile["message"]
+    assert mlir["status"] == "PASS" and mlir["bundle_source"] == "prebuilt"
+    assert len(FakeDevice.instances[0].calls) == 1

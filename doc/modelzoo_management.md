@@ -216,8 +216,9 @@ cosine 判断，整数输出仍精确比较。精度与性能使用同一个模�
 并保证数据集数量及设备核心数足够。可选的 `tags` 是字符串列表，用于 CLI 的 `--tag` 选择。
 同一模型下可通过配置项的 `backend`（默认 `ort_default`，可选 `epc_tile`、`epc_mlir`）和
 `bundle_path`（仅 EPC 后端使用，相对 `MODELZOO_ROOT` 指向 `epc_model_<target>_t<threads>`）
-统一维护 ORT 与 AOT EPC 用例；预编译 bundle 尚未入库时可显式标记 `skip: true`，或运行时提供
-`--epc-cli` 现场编译。
+统一维护 ORT 与 AOT EPC 用例。`epc_tile` 默认用主控的 `--epc-cli` 重新编译，不覆盖入库的 bundle。
+传入 `--no-rebuild-epc-tile` 后，Tile 与 `epc_mlir` 一样优先使用完整的预编译产物，缺失时现场编译。
+暂不可测的配置可显式标记 `skip: true`。详见 [EPC bundle 选择规则](testing/ci_runner.md#epc-bundle-选择规则)。
 
 ## Skip 的维护
 
