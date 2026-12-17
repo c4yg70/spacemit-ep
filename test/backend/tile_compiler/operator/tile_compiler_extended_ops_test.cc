@@ -25,8 +25,16 @@
 #include "backend/tile_compiler/spine_tile_compiler_graph_executor.h"
 #include "core/core.h"
 #include "framework/spine_graph.h"
+#include "paddle/cinn/backends/codegen_c_spine_ir.h"
+#include "paddle/cinn/backends/kernel_abi.h"
 #include "paddle/cinn/hlir/framework/spine_bufferization.h"
 #include "paddle/cinn/hlir/framework/spine_zero_copy_analysis.h"
+#include "paddle/cinn/hlir/framework/tile_compiler.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/frontend/passes_frontend_common.h"
+#include "paddle/frontend/spine_graph_importer.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
+#include "paddle/pir/include/core/program.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_cxx.h"
 #include "spert_arch_info.h"
@@ -793,6 +801,434 @@ TEST(TileCompilerExtendedOps, ExecuteGatherElementsAcrossAllFourWidthsAndThreads
                                                4, 0x710dULL);
     run_ge.template operator()<int64_t, int64_t>(::spacemit::core::dtype::kInt64, ::spacemit::core::dtype::kInt64, 1, 4,
                                                  0x710eULL);
+}
+
+TEST(TileCompilerExtendedOps, ExecuteSliceSplitGeGLUAcrossPrecisionAndVariants) {
+    constexpr double  kInvSqrt2    = 0.70710678118654752440;
+    constexpr double  kSqrt2OverPi = 0.79788456080286535588;
+    constexpr double  kGeluCoefA   = 0.044715;
+    constexpr int64_t B = 2, S = 5, W = 32, H = 16;
+
+    uint64_t seed     = 0x7200ULL;
+    auto     run_case = [&]<typename T>(DLDataType dtype, const std::string & approx, bool gelu_on_rhs,
+                                        int64_t num_threads) {
+        SCOPED_TRACE(std::string(dtype == ::spacemit::core::dtype::kFloat16 ? "f16_" : "f32_") + approx +
+                         (gelu_on_rhs ? "_rhs_" : "_lhs_") + std::to_string(num_threads) + "t");
+        SpineGraphTestBuilder b("tc_e2e_slice_geglu_" + approx);
+        b.AddInput("x", { B, S, W }, dtype);
+        b.AddInitializer("st0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("st1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("ax", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("sp", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddTensor("gate", { B, S, H }, dtype);
+        b.AddTensor("act", { B, S, H }, dtype);
+        b.AddTensor("g", { B, S, H }, dtype);
+        b.AddOutput("y", { B, S, H }, dtype);
+        b.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        b.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        b.AddNode("gelu", "Gelu", { "act" }, { "g" }).AddAttribute("approximate", approx);
+        b.AddNode("mul", "Mul",
+                  gelu_on_rhs ? std::vector<std::string>{ "gate", "g" } : std::vector<std::string>{ "g", "gate" },
+                      { "y" });
+
+        auto           in = HostTensorBuffer::Make("x", dtype, { B, S, W });
+        std::vector<T> vals(static_cast<size_t>(B * S * W));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = static_cast<T>(-3.0f + static_cast<float>((i * 7) % 61) * 0.1f);
+        }
+        WriteTyped(in, vals);
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+            { "st0", PackBytes<int64_t>({ H }) },
+            { "en0", PackBytes<int64_t>({ W }) },
+            { "st1", PackBytes<int64_t>({ 0 }) },
+            { "en1", PackBytes<int64_t>({ H }) },
+            { "ax",  PackBytes<int64_t>({ 2 }) },
+            { "sp",  PackBytes<int64_t>({ 1 }) },
+        };
+        const auto outputs = ExecuteGraph(b.Build(), inits, { in }, num_threads, seed++);
+        const auto actual  = ReadTyped<T>(outputs[0]);
+        ASSERT_EQ(actual.size(), static_cast<size_t>(B * S * H));
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 1e-5;
+        for (int64_t r = 0; r < B * S; ++r) {
+            for (int64_t c = 0; c < H; ++c) {
+                const float xv = static_cast<float>(vals[static_cast<size_t>(r * W + c)]);
+                const float gv = static_cast<float>(vals[static_cast<size_t>(r * W + H + c)]);
+                const float gu =
+                    approx == "none" ?
+                            0.5f * xv * (1.0f + static_cast<float>(std::erf(xv * kInvSqrt2))) :
+                            0.5f * xv *
+                            (1.0f + static_cast<float>(std::tanh(kSqrt2OverPi * (xv + kGeluCoefA * xv * xv * xv))));
+                const float exp_v = static_cast<float>(static_cast<T>(gu * gv));
+                const float act_v = static_cast<float>(actual[static_cast<size_t>(r * H + c)]);
+                EXPECT_NEAR(act_v, exp_v, tol + tol * std::abs(exp_v)) << "r=" << r << " c=" << c;
+            }
+        }
+    };
+
+    for (const std::string approx : { "none", "tanh" }) {
+        for (bool gelu_on_rhs : { false, true }) {
+            for (int64_t threads : { 1, 4 }) {
+                run_case.template operator()<float>(::spacemit::core::dtype::kFloat32, approx, gelu_on_rhs, threads);
+                run_case.template operator()<_spe_fp16_>(::spacemit::core::dtype::kFloat16, approx, gelu_on_rhs,
+                                                         threads);
+            }
+        }
+    }
+
+    // Multi-op fused TileCompiler group: Slice+Slice -> Gelu+Mul -> Add -> Relu
+    // (lowered as Split -> GeGLU -> Add -> Relu, exercising group scratch staging).
+    auto run_fused_chain = [&]<typename T>(DLDataType dtype, const std::string & approx) {
+        SCOPED_TRACE(std::string("tc_fused_chain_") + (dtype == ::spacemit::core::dtype::kFloat16 ? "f16_" : "f32_") +
+                     approx);
+        SpineGraphTestBuilder b("tc_fused_geglu_chain_" + approx);
+        b.AddInput("x", { B, S, W }, dtype);
+        b.AddInput("bias", { B, S, H }, dtype);
+        b.AddInitializer("st0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("st1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("ax", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("sp", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddTensor("gate", { B, S, H }, dtype);
+        b.AddTensor("act", { B, S, H }, dtype);
+        b.AddTensor("g", { B, S, H }, dtype);
+        b.AddTensor("geglu_out", { B, S, H }, dtype);
+        b.AddTensor("added", { B, S, H }, dtype);
+        b.AddOutput("y", { B, S, H }, dtype);
+        b.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        b.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        b.AddNode("gelu", "Gelu", { "act" }, { "g" }).AddAttribute("approximate", approx);
+        b.AddNode("mul", "Mul", { "g", "gate" }, { "geglu_out" });
+        b.AddNode("add", "Add", { "geglu_out", "bias" }, { "added" });
+        b.AddNode("relu", "Relu", { "added" }, { "y" });
+
+        auto           in   = HostTensorBuffer::Make("x", dtype, { B, S, W });
+        auto           bias = HostTensorBuffer::Make("bias", dtype, { B, S, H });
+        std::vector<T> vals(static_cast<size_t>(B * S * W)), bvals(static_cast<size_t>(B * S * H));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = static_cast<T>(-2.5f + static_cast<float>((i * 5) % 51) * 0.1f);
+        }
+        for (size_t i = 0; i < bvals.size(); ++i) {
+            bvals[i] = static_cast<T>(-0.5f + static_cast<float>((i * 3) % 15) * 0.1f);
+        }
+        WriteTyped(in, vals);
+        WriteTyped(bias, bvals);
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+            { "st0", PackBytes<int64_t>({ H }) },
+            { "en0", PackBytes<int64_t>({ W }) },
+            { "st1", PackBytes<int64_t>({ 0 }) },
+            { "en1", PackBytes<int64_t>({ H }) },
+            { "ax",  PackBytes<int64_t>({ 2 }) },
+            { "sp",  PackBytes<int64_t>({ 1 }) },
+        };
+        const auto outputs = ExecuteGraph(b.Build(), inits, { in, bias }, 4, seed++);
+        const auto actual  = ReadTyped<T>(outputs[0]);
+        ASSERT_EQ(actual.size(), static_cast<size_t>(B * S * H));
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 3e-3 : 1e-5;
+        for (int64_t r = 0; r < B * S; ++r) {
+            for (int64_t c = 0; c < H; ++c) {
+                const float xv = static_cast<float>(vals[static_cast<size_t>(r * W + c)]);
+                const float gv = static_cast<float>(vals[static_cast<size_t>(r * W + H + c)]);
+                const float bv = static_cast<float>(bvals[static_cast<size_t>(r * H + c)]);
+                const float gu =
+                    approx == "none" ?
+                        0.5f * xv * (1.0f + static_cast<float>(std::erf(xv * kInvSqrt2))) :
+                        0.5f * xv *
+                            (1.0f + static_cast<float>(std::tanh(kSqrt2OverPi * (xv + kGeluCoefA * xv * xv * xv))));
+                const float exp_v = std::max(0.0f, static_cast<float>(static_cast<T>(gu * gv)) + bv);
+                const float act_v = static_cast<float>(actual[static_cast<size_t>(r * H + c)]);
+                EXPECT_NEAR(act_v, exp_v, tol + tol * std::abs(exp_v)) << "r=" << r << " c=" << c;
+            }
+        }
+    };
+    run_fused_chain.template operator()<float>(::spacemit::core::dtype::kFloat32, "none");
+    run_fused_chain.template operator()<_spe_fp16_>(::spacemit::core::dtype::kFloat16, "tanh");
+}
+
+TEST(TileCompilerExtendedOps, ExecuteSliceSplitSwiGLUAcrossPrecisionAndChains) {
+    constexpr int64_t B = 2, S = 4, H = 24, W = 48;
+    uint32_t          seed = 0x55170001u;
+
+    auto run_case = [&]<typename T>(DLDataType dtype, bool swish_on_rhs, int64_t num_threads) {
+        SCOPED_TRACE(std::string("tc_swiglu_") + (dtype == ::spacemit::core::dtype::kFloat16 ? "f16" : "f32") +
+                     (swish_on_rhs ? "_rhs" : "_lhs") + "_t" + std::to_string(num_threads));
+        SpineGraphTestBuilder b("tc_slice_split_swiglu");
+        b.AddInput("x", { B, S, W }, dtype);
+        b.AddInitializer("st0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("st1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("ax", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("sp", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddTensor("gate", { B, S, H }, dtype);
+        b.AddTensor("act", { B, S, H }, dtype);
+        b.AddTensor("sig", { B, S, H }, dtype);
+        b.AddTensor("sw", { B, S, H }, dtype);
+        b.AddOutput("y", { B, S, H }, dtype);
+        b.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        b.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        b.AddNode("sigmoid", "Sigmoid", { "act" }, { "sig" });
+        b.AddNode("swish_mul", "Mul", { "act", "sig" }, { "sw" });
+        b.AddNode("mul", "Mul",
+                  swish_on_rhs ? std::vector<std::string>{ "gate", "sw" } : std::vector<std::string>{ "sw", "gate" },
+                  { "y" });
+
+        auto           in = HostTensorBuffer::Make("x", dtype, { B, S, W });
+        std::vector<T> vals(static_cast<size_t>(B * S * W));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = static_cast<T>(-3.0f + static_cast<float>((i * 7) % 61) * 0.1f);
+        }
+        WriteTyped(in, vals);
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+            { "st0", PackBytes<int64_t>({ H }) },
+            { "en0", PackBytes<int64_t>({ W }) },
+            { "st1", PackBytes<int64_t>({ 0 }) },
+            { "en1", PackBytes<int64_t>({ H }) },
+            { "ax",  PackBytes<int64_t>({ 2 }) },
+            { "sp",  PackBytes<int64_t>({ 1 }) },
+        };
+        const auto outputs = ExecuteGraph(b.Build(), inits, { in }, num_threads, seed++);
+        const auto actual  = ReadTyped<T>(outputs[0]);
+        ASSERT_EQ(actual.size(), static_cast<size_t>(B * S * H));
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 1e-5;
+        for (int64_t r = 0; r < B * S; ++r) {
+            for (int64_t c = 0; c < H; ++c) {
+                const float xv    = static_cast<float>(vals[static_cast<size_t>(r * W + c)]);
+                const float gv    = static_cast<float>(vals[static_cast<size_t>(r * W + H + c)]);
+                const float sw    = xv / (1.0f + std::exp(-xv));
+                const float exp_v = static_cast<float>(static_cast<T>(sw * gv));
+                const float act_v = static_cast<float>(actual[static_cast<size_t>(r * H + c)]);
+                EXPECT_NEAR(act_v, exp_v, tol + tol * std::abs(exp_v)) << "r=" << r << " c=" << c;
+            }
+        }
+    };
+
+    for (bool swish_on_rhs : { false, true }) {
+        for (int64_t threads : { 1, 4 }) {
+            run_case.template operator()<float>(::spacemit::core::dtype::kFloat32, swish_on_rhs, threads);
+            run_case.template operator()<_spe_fp16_>(::spacemit::core::dtype::kFloat16, swish_on_rhs, threads);
+        }
+    }
+
+    // Multi-op fused TileCompiler group: Split -> SwiGLU -> Add -> Relu.
+    auto run_fused_chain = [&]<typename T>(DLDataType dtype) {
+        SCOPED_TRACE(std::string("tc_swiglu_chain_") + (dtype == ::spacemit::core::dtype::kFloat16 ? "f16" : "f32"));
+        SpineGraphTestBuilder b("tc_fused_swiglu_chain");
+        b.AddInput("x", { B, S, W }, dtype);
+        b.AddInput("bias", { B, S, H }, dtype);
+        b.AddInitializer("st0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en0", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("st1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("en1", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("ax", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddInitializer("sp", { 1 }, ::spacemit::core::dtype::kInt64);
+        b.AddTensor("gate", { B, S, H }, dtype);
+        b.AddTensor("act", { B, S, H }, dtype);
+        b.AddTensor("sig", { B, S, H }, dtype);
+        b.AddTensor("sw", { B, S, H }, dtype);
+        b.AddTensor("swiglu_out", { B, S, H }, dtype);
+        b.AddTensor("added", { B, S, H }, dtype);
+        b.AddOutput("y", { B, S, H }, dtype);
+        b.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+        b.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+        b.AddNode("sigmoid", "Sigmoid", { "act" }, { "sig" });
+        b.AddNode("swish_mul", "Mul", { "act", "sig" }, { "sw" });
+        b.AddNode("mul", "Mul", { "sw", "gate" }, { "swiglu_out" });
+        b.AddNode("add", "Add", { "swiglu_out", "bias" }, { "added" });
+        b.AddNode("relu", "Relu", { "added" }, { "y" });
+
+        auto           in   = HostTensorBuffer::Make("x", dtype, { B, S, W });
+        auto           bias = HostTensorBuffer::Make("bias", dtype, { B, S, H });
+        std::vector<T> vals(static_cast<size_t>(B * S * W)), bvals(static_cast<size_t>(B * S * H));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = static_cast<T>(-2.5f + static_cast<float>((i * 5) % 51) * 0.1f);
+        }
+        for (size_t i = 0; i < bvals.size(); ++i) {
+            bvals[i] = static_cast<T>(-0.5f + static_cast<float>((i * 3) % 15) * 0.1f);
+        }
+        WriteTyped(in, vals);
+        WriteTyped(bias, bvals);
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+            { "st0", PackBytes<int64_t>({ H }) },
+            { "en0", PackBytes<int64_t>({ W }) },
+            { "st1", PackBytes<int64_t>({ 0 }) },
+            { "en1", PackBytes<int64_t>({ H }) },
+            { "ax",  PackBytes<int64_t>({ 2 }) },
+            { "sp",  PackBytes<int64_t>({ 1 }) },
+        };
+        const auto outputs = ExecuteGraph(b.Build(), inits, { in, bias }, 4, seed++);
+        const auto actual  = ReadTyped<T>(outputs[0]);
+        ASSERT_EQ(actual.size(), static_cast<size_t>(B * S * H));
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 3e-3 : 1e-5;
+        for (int64_t r = 0; r < B * S; ++r) {
+            for (int64_t c = 0; c < H; ++c) {
+                const float xv    = static_cast<float>(vals[static_cast<size_t>(r * W + c)]);
+                const float gv    = static_cast<float>(vals[static_cast<size_t>(r * W + H + c)]);
+                const float bv    = static_cast<float>(bvals[static_cast<size_t>(r * H + c)]);
+                const float sw    = xv / (1.0f + std::exp(-xv));
+                const float exp_v = std::max(0.0f, static_cast<float>(static_cast<T>(sw * gv)) + bv);
+                const float act_v = static_cast<float>(actual[static_cast<size_t>(r * H + c)]);
+                EXPECT_NEAR(act_v, exp_v, tol + tol * std::abs(exp_v)) << "r=" << r << " c=" << c;
+            }
+        }
+    };
+    run_fused_chain.template operator()<float>(::spacemit::core::dtype::kFloat32);
+    run_fused_chain.template operator()<_spe_fp16_>(::spacemit::core::dtype::kFloat16);
+}
+
+TEST(TileCompilerExtendedOps, GLULoweringEmitCAndContractRejection) {
+    namespace codegen               = ::cinn::backends;
+    constexpr int64_t             B = 2, S = 4, H = 16, W = 32;
+    framework::TileCompilerOption option;
+    option.num_threads = 2;
+    SpineArchInfoDef arch{};
+    arch.fields.vector_info              = 128;
+    arch.fields.core_ext_info.fields.rvv = 1;
+
+    // 1. Verify Slice+Slice -> Split and Gelu(none/tanh)/Swish+Mul -> GeGLU/SwiGLU
+    //    lower to spe_binary_2d with the exact expected op enum in both scalar and rvv EmitC.
+    struct Case {
+        const char * name;
+        const char * approx;  // nullptr => Swish -> SwiGLU
+        const char * enum_name;
+    };
+
+    const std::vector<Case> cases = {
+        { "geglu_erf",  "none",  "spe_binary_op::GegluErf"  },
+        { "geglu_tanh", "tanh",  "spe_binary_op::GegluTanh" },
+        { "swiglu",     nullptr, "spe_binary_op::Swiglu"    },
+    };
+    for (const auto & tc : cases) {
+        for (const bool fp16 : { false, true }) {
+            const auto   dtype   = fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+            const char * storage = fp16 ? "_spe_fp16_" : "float";
+            SCOPED_TRACE(std::string(tc.name) + "_" + storage);
+
+            SpineGraphTestBuilder b(std::string("tc_emitc_") + tc.name);
+            b.AddInput("x", { B, S, W }, dtype);
+            b.AddInitializer("st0", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddInitializer("en0", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddInitializer("st1", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddInitializer("en1", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddInitializer("ax", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddInitializer("sp", { 1 }, ::spacemit::core::dtype::kInt64);
+            b.AddTensor("gate", { B, S, H }, dtype);
+            b.AddTensor("act", { B, S, H }, dtype);
+            b.AddTensor("a_out", { B, S, H }, dtype);
+            b.AddOutput("y", { B, S, H }, dtype);
+            b.AddNode("s0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "gate" });
+            b.AddNode("s1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "act" });
+            if (tc.approx != nullptr) {
+                b.AddNode("gelu", "Gelu", { "act" }, { "a_out" }).AddAttribute("approximate", std::string(tc.approx));
+            } else {
+                b.AddNode("swish", "Swish", { "act" }, { "a_out" });
+            }
+            b.AddNode("mul", "Mul", { "a_out", "gate" }, { "y" });
+
+            const std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+                { "st0", PackBytes<int64_t>({ H }) },
+                { "en0", PackBytes<int64_t>({ W }) },
+                { "st1", PackBytes<int64_t>({ 0 }) },
+                { "en1", PackBytes<int64_t>({ H }) },
+                { "ax",  PackBytes<int64_t>({ 2 }) },
+                { "sp",  PackBytes<int64_t>({ 1 }) },
+            };
+            auto graph = b.Build();
+            AttachInitializers(*graph, inits);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, inits);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported, ::cinn::tile_compiler::TileFrontendOptions(0));
+
+            size_t            splits = 0, slices = 0, fused = 0;
+            const std::string expected_op = tc.approx != nullptr ? "pd_op.geglu" : "pd_op.swiglu";
+            for (const auto & op : *imported.program->block()) {
+                splits += (op.name() == "pd_op.split");
+                slices += (op.name() == "pd_op.slice");
+                fused += (op.name() == expected_op);
+            }
+            EXPECT_EQ(slices, 0u);
+            EXPECT_EQ(splits, 1u);
+            EXPECT_EQ(fused, 1u);
+
+            const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            config.arch                     = arch.value;
+            const std::string sig =
+                std::string("spe_binary_2d<") + storage + ", " + storage + ", " + storage + ", " + tc.enum_name + ">(";
+            for (const bool rvv : { false, true }) {
+                config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+                codegen::CodeGenCSpine emitter(option.target);
+                const auto             unit =
+                    emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+                const std::string ns = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+                EXPECT_NE(unit.forward_source.find(ns + sig), std::string::npos) << unit.forward_source;
+            }
+        }
+    }
+
+    // 2. Direct PIR TileCompiler lowering must reject broadcasted, quantized,
+    //    unsupported-dtype, and non-string approximate pd_op.geglu / pd_op.swiglu.
+    auto expect_lowering_throws = [&](const char * op_name, ::pir::Type dtype, const std::vector<int64_t> & lhs_dims,
+                                      const std::vector<int64_t> & rhs_dims, const std::vector<int64_t> & out_dims,
+                                      const ::pir::AttributeMap & attrs) {
+        auto * ctx = ::pir::IrContext::Instance();
+        ::paddle::dialect::RegisterOperatorDialect();
+        auto make_type = [&](const std::vector<int64_t> & dims) {
+            return ::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(dims));
+        };
+        ::cinn::tile_compiler::SpineGraphImportResult imported;
+        imported.program = std::make_unique<::pir::Program>(ctx);
+        auto * block     = imported.program->block();
+        auto * in0       = ::pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", ::pir::StrAttribute::get(ctx, "x") } }, { make_type(lhs_dims) },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        auto * in1 = ::pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", ::pir::StrAttribute::get(ctx, "g") } }, { make_type(rhs_dims) },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        auto * op = ::pir::Operation::Create({ in0->result(0), in1->result(0) }, attrs, { make_type(out_dims) },
+                                             ctx->GetRegisteredOpInfo(op_name));
+        block->push_back(in0);
+        block->push_back(in1);
+        block->push_back(op);
+        imported.inputs  = { in0->result(0), in1->result(0) };
+        imported.outputs = { op->result(0) };
+        EXPECT_THROW(framework::TileCompilerLowerWithMetadata(imported, option), std::exception);
+    };
+
+    auto *     ctx = ::pir::IrContext::Instance();
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    const auto i32 = ::pir::Int32Type::get(ctx);
+    for (const char * op_name : { "pd_op.geglu", "pd_op.swiglu" }) {
+        SCOPED_TRACE(op_name);
+        expect_lowering_throws(op_name, f32, { 2, 4, 8 }, { 2, 1, 8 }, { 2, 4, 8 }, {});
+        expect_lowering_throws(op_name, f32, { 2, 4, 8 }, { 4, 8 }, { 2, 4, 8 }, {});
+        expect_lowering_throws(op_name, i32, { 2, 4, 8 }, { 2, 4, 8 }, { 2, 4, 8 }, {});
+        expect_lowering_throws(op_name, f32,
+                               {
+                                   2, 4, 8
+        },
+                               { 2, 4, 8 }, { 2, 4, 8 }, { { "precision", ::pir::StrAttribute::get(ctx, "int8") } });
+    }
+    expect_lowering_throws("pd_op.geglu", f32,
+                           {
+                               2, 4, 8
+    },
+                           { 2, 4, 8 }, { 2, 4, 8 }, { { "approximate", ::pir::BoolAttribute::get(ctx, true) } });
+    expect_lowering_throws("pd_op.geglu", f32,
+                           {
+                               2, 4, 8
+    },
+                           { 2, 4, 8 }, { 2, 4, 8 }, { { "approximate", ::pir::StrAttribute::get(ctx, "bad") } });
 }
 
 }  // namespace

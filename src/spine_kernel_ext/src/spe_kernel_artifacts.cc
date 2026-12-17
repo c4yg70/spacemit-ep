@@ -1128,6 +1128,9 @@ int SpeKernelBitwiseOpId(std::string_view semantic) {
 }
 
 int SpeKernelBinaryOpId(std::string_view semantic) {
+    if (semantic == "pd_op.geglu_tanh") {
+        return static_cast<int>(spe_binary_op::GegluTanh);
+    }
     return ::spacemit::core::BinaryOpcode<spe_binary_op>(semantic);
 }
 
@@ -2064,6 +2067,10 @@ SpeKernelNs SelectSpeBinaryNs(SpeKernelTarget arch,
                               int             out_dtype,
                               int             op,
                               bool            vector_scalar) {
+    if (op == static_cast<int>(spe_binary_op::GegluErf) || op == static_cast<int>(spe_binary_op::GegluTanh) ||
+        op == static_cast<int>(spe_binary_op::Swiglu)) {
+        throw std::invalid_argument("GeGLU/SwiGLU is only supported through 2D spe_binary_2d kernels");
+    }
     static constexpr std::array kArtifacts = {
 #define BINARY_ARTIFACT(dtype, op, scalar)                                                                          \
     Artifact(SpeKernelArch::kRvv, 0, DType(dtype), DType(dtype), DType(dtype), static_cast<int>(spe_binary_op::op), \
@@ -2640,6 +2647,18 @@ bool SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
                         DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::PReLU)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::PReLU)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::GegluErf)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::GegluTanh)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::Swiglu)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::GegluErf)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::GegluTanh)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::Swiglu)),
     };
     return std::find(scalar_instances.begin(), scalar_instances.end(), requested) != scalar_instances.end();
 }
@@ -2664,6 +2683,12 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
                         DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::POW)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::PReLU)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::GegluErf)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::GegluTanh)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::Swiglu)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::ADD)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
@@ -2678,6 +2703,12 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::POW)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::PReLU)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::GegluErf)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::GegluTanh)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::Swiglu)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::MUL)),
     };
@@ -3216,6 +3247,15 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
+                                                                    spe_binary_op::GegluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
+                                                                    spe_binary_op::GegluTanh>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
+                                                                    spe_binary_op::Swiglu>>();
 #define RETAIN_EXT_ABS_SCALAR(T) \
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<T, T, spe_unary_op::Abs>>();
     RETAIN_EXT_ABS_SCALAR(double)
@@ -3406,6 +3446,9 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::POW>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ADD>>();
     RetainKernel<
@@ -3420,6 +3463,12 @@ void RetainPointwise2DKernels() {
         &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::POW>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
+                                                                 spe_binary_op::GegluTanh>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>>();
 #define RETAIN_EXT_ABS_RVV(T) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<T, T, spe_unary_op::Abs>>();
     RETAIN_EXT_ABS_RVV(double)

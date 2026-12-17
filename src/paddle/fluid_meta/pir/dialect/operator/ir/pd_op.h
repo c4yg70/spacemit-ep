@@ -466,6 +466,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
   if (op_name == "pd_op.dynamic_quantize_linear")
     return {{"dtype", Kind::kDataType},
             {"min_scale", Kind::kFloat}};
+  if (op_name == "pd_op.geglu")
+    return {{"approximate", Kind::kString}};
   return {};
 }
 
@@ -966,6 +968,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
         "atol",
         ::pir::DoubleAttribute::get(::pir::IrContext::Instance(), 1e-8));
     add_if_missing("equal_nan", boolean(false));
+  } else if (op_name == "pd_op.geglu") {
+    add_if_missing("approximate", ::pir::StrAttribute::get(builder.ir_context(), "none"));
   } else if (op_name == "pd_op.isclose") {
     if (argument.inputs.size() < 3) argument.AddInput(scalar_input(1e-5));
     if (argument.inputs.size() < 4) argument.AddInput(scalar_input(1e-8));
@@ -989,7 +993,8 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.bitwise_or" || op_name == "pd_op.bitwise_xor" ||
       op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
-      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {
+      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu" ||
+      op_name == "pd_op.geglu" || op_name == "pd_op.swiglu") {
     const auto types = InferMetaForOp(op_name, argument.inputs, argument.attributes);
     if (!types.empty()) {
       argument.AddOutputs(types);
@@ -1214,6 +1219,8 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.rotary_embedding") return 3;
   if (op_name == "pd_op.yolo_decode") return 6;
   if (op_name == "pd_op.lstm_recurrence") return 5;
+  if (op_name == "pd_op.geglu") return 2;
+  if (op_name == "pd_op.swiglu") return 2;
   return 1;
 }
 
@@ -1390,6 +1397,8 @@ PD_DEFINE_GENERIC_OP(WindowReverseOp, "window_reverse");
 PD_DEFINE_GENERIC_OP(YoloDecodeOp, "yolo_decode");
 PD_DEFINE_GENERIC_OP(DynamicQuantizeLinearOp, "dynamic_quantize_linear");
 PD_DEFINE_GENERIC_OP(LstmRecurrenceOp, "lstm_recurrence");
+PD_DEFINE_GENERIC_OP(GegluOp, "geglu");
+PD_DEFINE_GENERIC_OP(SwigluOp, "swiglu");
 
 #undef PD_DEFINE_GENERIC_OP
 
@@ -1540,6 +1549,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowReverseOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::YoloDecodeOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GegluOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
 
 #define SPACEMIT_PD_OP_LIST(X) \
   X(AccuracyCheckOp) \
@@ -1677,4 +1688,6 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
   X(WindowReverseOp) \
   X(YoloDecodeOp) \
   X(DynamicQuantizeLinearOp) \
-  X(LstmRecurrenceOp)
+  X(LstmRecurrenceOp) \
+  X(GegluOp) \
+  X(SwigluOp)

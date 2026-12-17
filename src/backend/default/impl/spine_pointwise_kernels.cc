@@ -161,6 +161,12 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::POW);
             case B::PReLU:
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::PReLU);
+            case B::GegluErf:
+                return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::GegluErf);
+            case B::GegluTanh:
+                return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::GegluTanh);
+            case B::Swiglu:
+                return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::Swiglu);
             default:
                 SPINE_THROW_INVALID_ARGUMENT("unavailable Default binary 2D instance");
         }

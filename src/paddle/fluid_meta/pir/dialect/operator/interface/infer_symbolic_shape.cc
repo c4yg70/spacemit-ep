@@ -343,6 +343,51 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         return true;
     }
 
+    if (name == "pd_op.geglu" || name == "pd_op.swiglu") {
+        if (op->num_operands() != 2 || op->num_results() != 1 || !op->operand_source(0) || !op->operand_source(1)) {
+            return false;
+        }
+        if (const auto prec = op->attribute("precision")) {
+            const auto str = prec.dyn_cast<::pir::StrAttribute>();
+            if (!str || str.AsString() != "float") {
+                return false;
+            }
+        }
+        const auto x_type    = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+        const auto gate_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
+        if (!x_type || !gate_type || x_type.dims().size() < 0 || gate_type.dims().size() < 0 ||
+            x_type.dtype() != gate_type.dtype() ||
+            (!x_type.dtype().isa<::pir::Float32Type>() && !x_type.dtype().isa<::pir::Float16Type>())) {
+            return false;
+        }
+        if (name == "pd_op.geglu") {
+            if (const auto approx = op->attribute("approximate")) {
+                const auto str = approx.dyn_cast<::pir::StrAttribute>();
+                if (!str || (str.AsString() != "none" && str.AsString() != "tanh")) {
+                    return false;
+                }
+            }
+        }
+        auto x    = GetShape(ctx, op->operand_source(0));
+        auto gate = GetShape(ctx, op->operand_source(1));
+        if (x.size() != gate.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (x[i].isa<int64_t>() && gate[i].isa<int64_t>() && x[i].Get<int64_t>() != gate[i].Get<int64_t>()) {
+                return false;
+            }
+        }
+        std::vector<DimExpr> out;
+        out.reserve(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+            ctx->AddEqualCstr(x[i], gate[i]);
+            out.push_back(gate[i].isa<int64_t>() ? gate[i] : x[i]);
+        }
+        SetShape(ctx, op->result(0), out);
+        return true;
+    }
+
     if (IsUnary(name)) {
         auto in = GetShape(ctx, op->operand_source(0));
         if (name == "pd_op.assign") SetViewShape(ctx, op, in);
@@ -647,6 +692,8 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         if (!sections) sections = ViewArgument(op, "split");  // ONNX attribute spelling.
         if (sections && sections->size() != n) return false;
         const bool section_operand = op->num_operands() > 1 && op->operand_source(1);
+        std::vector<std::vector<DimExpr>> out_shapes;
+        out_shapes.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
             auto dims = in;
             if (sections) {
@@ -675,7 +722,44 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                     dims[axis] = smaller_last && i + 1 == n ? in[axis] - chunk * C(count - 1) : chunk;
                 }
             }
-            SetShape(ctx, op->result(i), dims);
+            out_shapes.push_back(std::move(dims));
+        }
+
+        // Propagate 1D symbolic shape-vector data across split outputs (mirroring
+        // pd_op.slice) so Shape -> Gather/Slice -> Split -> Reshape keeps data().
+        if (in.size() == 1 && axis == 0) {
+            if (auto in_data = GetData(ctx, op->operand_source(0))) {
+                int64_t total = 0;
+                bool    concrete = true;
+                for (const auto & dims : out_shapes) {
+                    if (!dims[0].isa<int64_t>()) {
+                        concrete = false;
+                        break;
+                    }
+                    const int64_t len = dims[0].dyn_cast<int64_t>();
+                    if (len < 0) {
+                        concrete = false;
+                        break;
+                    }
+                    total += len;
+                }
+                if (concrete && total == static_cast<int64_t>(in_data->size())) {
+                    size_t cursor = 0;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const auto len = static_cast<size_t>(out_shapes[i][0].dyn_cast<int64_t>());
+                        std::vector<DimExpr> out_data(in_data->begin() + static_cast<ptrdiff_t>(cursor),
+                                                      in_data->begin() + static_cast<ptrdiff_t>(cursor + len));
+                        cursor += len;
+                        ctx->SetShapeOrDataForValue(
+                            op->result(i),
+                            symbol::TensorShapeOrDataDimExprs(std::move(out_shapes[i]), std::move(out_data)));
+                    }
+                    return true;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            SetShape(ctx, op->result(i), out_shapes[i]);
         }
         return true;
     }

@@ -25,12 +25,15 @@
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/se_module_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/gelu_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/geglu_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/swiglu_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/layernorm_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_inference_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/slice_to_split_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/swish_fusion_pass.h"
@@ -105,12 +108,17 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     // Preserve native Gather through attention matching and scale absorption.
     pm.AddPass(graph.Bind(pir::CreateScalarGatherToSlicePass()));
     pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateSliceToSplitPass()));
     pm.AddPass(graph.Bind(pir::CreateConcatSliceEliminationPass()));
     pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
     // Bias fusion exposes terminal Split views for whole-chain folding.
     pm.AddPass(graph.Bind(pir::CreateMatmulSplitBiasPass()));
     pm.AddPass(graph.Bind(pir::CreateMatmulViewFoldPass()));
     pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
+    // Fuse GELU/Swish + gate Multiply into GeGLU/SwiGLU after Slice->Split and
+    // MatMul split-bias/view canonicalization so split outputs carry refined shapes.
+    pm.AddPass(graph.Bind(pir::CreateGeGLUFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateSwiGLUFusionPass()));
     // Atomic view ops (concat / split) must never straddle a caller port: an
     // edge that is a graph input or a graph output gets its own pd_op.copy so
     // the view op stays a pure alias and the data movement becomes an ordinary

@@ -4,9 +4,15 @@
 #include "optimizer_test_utils.h"
 #include "paddle/cinn/backends/kernel_abi.h"
 #include "paddle/common/pointwise_quantization.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/transforms/general/geglu_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/slice_to_split_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/swiglu_fusion_pass.h"
 #include "paddle/pir/include/pass/pass_manager.h"
+#include <climits>
 
 namespace spacemit::optimizer_test {
 namespace {
@@ -55,9 +61,9 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "subtract", "divide", "pow" }) {
         check(name, false, true, false, false);
     }
-    for (const auto * name : { "exp", "quantize_linear", "dequantize_linear", "requantize_linear", "cast", "copy",
-                               "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not", "bitwise_and",
-                               "bitwise_or", "bitwise_xor", "gelu_tanh", "unknown" }) {
+    for (const auto * name : { "exp", "geglu", "swiglu", "quantize_linear", "dequantize_linear", "requantize_linear",
+                               "cast", "copy", "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not",
+                               "bitwise_and", "bitwise_or", "bitwise_xor", "gelu_tanh", "geglu_tanh", "unknown" }) {
         check(name, false, false, false, false);
     }
 }
@@ -82,7 +88,7 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
                                "cosh", "floor", "ceil" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kSpecial, false);
     }
-    for (const auto * name : { "add", "subtract", "multiply", "divide", "pow", "prelu" }) {
+    for (const auto * name : { "add", "subtract", "multiply", "divide", "pow", "prelu", "geglu", "swiglu" }) {
         check(name, PointwiseFamily::kBinary, 2, AxisRule::kBroadcast, true);
     }
     for (const auto * name : { "quantize_linear", "dequantize_linear" }) {
@@ -101,6 +107,7 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
         check(name, PointwiseFamily::kBitwise, 2, AxisRule::kBroadcast, true);
     }
     EXPECT_EQ(core::FindPointwise("pd_op.gelu_tanh"), nullptr);
+    EXPECT_EQ(core::FindPointwise("pd_op.geglu_tanh"), nullptr);
     EXPECT_EQ(core::FindPointwise("pd_op.unknown"), nullptr);
 }
 
@@ -130,12 +137,15 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
         EXPECT_EQ(SpeUnaryOpEnum(std::string("pd_op.") + name), std::string("spe_unary_op::") + token);
     }
     for (const auto & [name, token] : std::initializer_list<std::pair<const char *, const char *>>{
-             { "prelu",    "PReLU" },
-             { "pow",      "POW"   },
-             { "add",      "ADD"   },
-             { "subtract", "SUB"   },
-             { "multiply", "MUL"   },
-             { "divide",   "DIV"   }
+             { "prelu",      "PReLU"     },
+             { "pow",        "POW"       },
+             { "add",        "ADD"       },
+             { "subtract",   "SUB"       },
+             { "multiply",   "MUL"       },
+             { "divide",     "DIV"       },
+             { "geglu",      "GegluErf"  },
+             { "geglu_tanh", "GegluTanh" },
+             { "swiglu",     "Swiglu"    }
     }) {
         EXPECT_EQ(SpeBinaryOpEnum(std::string("pd_op.") + name), std::string("spe_binary_op::") + token);
     }
@@ -286,6 +296,866 @@ TEST(OptimizerPointwiseFusion, RejectedHalfBoundariesDoNotRegisterPromotedScales
         EXPECT_EQ(before.str(), after.str());
         EXPECT_EQ(imported.tensor_data.Initializers(), initializers);
         EXPECT_EQ(SnapshotConstants(imported.tensor_data), data);
+    }
+}
+
+namespace {
+void AddI64Init(SpineGraphTestBuilder & builder,
+                InitializerData &       data,
+                const std::string &     name,
+                std::vector<int64_t>    values) {
+    builder.AddInitializer(name, { static_cast<int64_t>(values.size()) }, core::dtype::kInt64);
+    data[name] = Bytes<int64_t>(values);
+}
+
+struct SliceGeGLUGraph {
+    std::unique_ptr<framework::SpineGraph> graph;
+    InitializerData                        data;
+
+    SliceGeGLUGraph(DLDataType          dtype,
+                    const SpineDims &   input_shape,
+                    const std::string & approximate,
+                    bool                gelu_on_rhs,
+                    bool                reversed_slices,
+                    bool                expose_gelu = false) {
+        SpineGraphTestBuilder builder("slice_geglu");
+        const int64_t         half = input_shape.back() / 2;
+        SpineDims             part = input_shape;
+        part.back()                = half;
+        builder.AddInput("x", input_shape, dtype);
+        builder.AddTensor("s0", part, dtype);
+        builder.AddTensor("s1", part, dtype);
+        builder.AddTensor("g", part, dtype);
+        builder.AddOutput("y", part, dtype);
+
+        AddI64Init(builder, data, "st0", { reversed_slices ? half : 0 });
+        AddI64Init(builder, data, "en0", { reversed_slices ? 2 * half : half });
+        AddI64Init(builder, data, "st1", { reversed_slices ? 0 : half });
+        AddI64Init(builder, data, "en1", { reversed_slices ? half : 2 * half });
+        AddI64Init(builder, data, "ax", { static_cast<int64_t>(input_shape.size()) - 1 });
+        AddI64Init(builder, data, "sp", { 1 });
+
+        builder.AddNode("slice0", "Slice", { "x", "st0", "en0", "ax", "sp" }, { "s0" });
+        builder.AddNode("slice1", "Slice", { "x", "st1", "en1", "ax", "sp" }, { "s1" });
+        const std::string gelu_in = reversed_slices ? "s1" : "s0";
+        const std::string gate_in = reversed_slices ? "s0" : "s1";
+        auto &            gelu    = builder.AddNode("gelu", "Gelu", { gelu_in }, { "g" });
+        if (!approximate.empty()) {
+            gelu.AddAttribute("approximate", approximate);
+        }
+        builder.AddNode(
+            "mul", "Mul",
+            gelu_on_rhs ? std::vector<std::string>{ gate_in, "g" } : std::vector<std::string>{ "g", gate_in }, { "y" });
+        if (expose_gelu) {
+            builder.MarkOutput("g");
+        }
+        graph = builder.Build();
+    }
+};
+}  // namespace
+
+TEST(OptimizerSliceToSplitAndGeGLU, ReversedDynamicSlicesFoldToSplitAndGeGLU) {
+    for (bool default_consumer : { true, false }) {
+        for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+            for (const std::string approx : { "none", "tanh" }) {
+                for (bool gelu_on_rhs : { false, true }) {
+                    SCOPED_TRACE(std::string(default_consumer ? "default_" : "tile_") + approx +
+                                 (gelu_on_rhs ? "_rhs" : "_lhs"));
+                    // Dynamic shape for Default; static shape for TileCompiler specialization.
+                    const SpineDims shape = default_consumer ? SpineDims{ -1, -1, 2304 } : SpineDims{ 2, 5, 64 };
+                    SliceGeGLUGraph source(dtype, shape, approx, gelu_on_rhs, /*reversed_slices=*/true);
+                    OptimizedGraph  optimized(std::move(source.graph), source.data, default_consumer);
+
+                    EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+                    EXPECT_TRUE(optimized.Forward("pd_op.slice").empty());
+                    EXPECT_TRUE(optimized.Forward("pd_op.gelu").empty());
+                    EXPECT_TRUE(optimized.Forward("pd_op.multiply").empty());
+
+                    const auto splits = optimized.Forward("pd_op.split");
+                    const auto geglus = optimized.Forward("pd_op.geglu");
+                    ASSERT_EQ(splits.size(), 1u);
+                    ASSERT_EQ(geglus.size(), 1u);
+                    const auto sections = pir::ReadIntegerArrayAttr(splits.front()->attribute("split"));
+                    ASSERT_TRUE(sections.has_value());
+                    EXPECT_EQ(*sections, (std::vector<int64_t>{ shape.back() / 2, shape.back() / 2 }));
+                    // Reversed slices (1152:2304 -> gate, 0:1152 -> gelu) must map
+                    // split->result(0) to x (operand 0) and split->result(1) to gate (operand 1).
+                    EXPECT_EQ(geglus.front()->operand_source(0), splits.front()->result(0));
+                    EXPECT_EQ(geglus.front()->operand_source(1), splits.front()->result(1));
+                    EXPECT_EQ(geglus.front()->attribute<pir::StrAttribute>("approximate").AsString(), approx);
+                }
+            }
+        }
+    }
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, SliceToSplitRejectsPartialOverlapAndNonUnitStride) {
+    struct BadSliceCase {
+        std::string          name;
+        std::vector<int64_t> s0, e0, st0, s1, e1, st1;
+    };
+
+    const std::vector<BadSliceCase> cases = {
+        { "gap",         { 0 }, { 4 },  { 1 }, { 6 }, { 12 }, { 1 } },
+        { "overlap",     { 0 }, { 8 },  { 1 }, { 4 }, { 12 }, { 1 } },
+        { "non_unit_st", { 0 }, { 12 }, { 2 }, { 1 }, { 12 }, { 2 } },
+    };
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        SpineGraphTestBuilder builder("bad_slice_" + tc.name);
+        InitializerData       data;
+        builder.AddInput("x", { 2, 12 }, core::dtype::kFloat32);
+        builder.AddOutput("y0", { 2, -1 }, core::dtype::kFloat32);
+        builder.AddOutput("y1", { 2, -1 }, core::dtype::kFloat32);
+        AddI64Init(builder, data, "s0", tc.s0);
+        AddI64Init(builder, data, "e0", tc.e0);
+        AddI64Init(builder, data, "st0", tc.st0);
+        AddI64Init(builder, data, "s1", tc.s1);
+        AddI64Init(builder, data, "e1", tc.e1);
+        AddI64Init(builder, data, "st1", tc.st1);
+        AddI64Init(builder, data, "ax", { 1 });
+        builder.AddNode("sl0", "Slice", { "x", "s0", "e0", "ax", "st0" }, { "y0" });
+        builder.AddNode("sl1", "Slice", { "x", "s1", "e1", "ax", "st1" }, { "y1" });
+        OptimizedGraph optimized(builder.Build(), data, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.split").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.slice").size(), 2u);
+    }
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, GeGLURejectsBroadcastUnprovenDynamicAndObservedGelu) {
+    // 1. Observed gelu result must not fuse.
+    {
+        SliceGeGLUGraph source(core::dtype::kFloat32, { 2, 4, 16 }, "none", false, true, /*expose_gelu=*/true);
+        OptimizedGraph  optimized(std::move(source.graph), source.data, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.geglu").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.gelu").size(), 1u);
+        EXPECT_EQ(optimized.Forward("pd_op.multiply").size(), 1u);
+        EXPECT_EQ(optimized.Forward("pd_op.split").size(), 1u);
+    }
+    // 2. Broadcasted gate shape [2, 1, 8] vs [2, 4, 8] must not fuse.
+    {
+        SpineGraphTestBuilder builder("geglu_broadcast_reject");
+        builder.AddInput("x", { 2, 4, 8 }, core::dtype::kFloat32);
+        builder.AddInput("gate", { 2, 1, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("g", { 2, 4, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 4, 8 }, core::dtype::kFloat32);
+        builder.AddNode("gelu", "Gelu", { "x" }, { "g" });
+        builder.AddNode("mul", "Mul", { "g", "gate" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.geglu").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.gelu").size(), 1u);
+        EXPECT_EQ(optimized.Forward("pd_op.multiply").size(), 1u);
+    }
+    // 3. Unproven distinct dynamic inputs [-1, 8] and [-1, 8] must not fuse.
+    {
+        SpineGraphTestBuilder builder("geglu_unproven_dynamic_reject");
+        builder.AddInput("x", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddInput("gate", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("g", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddNode("gelu", "Gelu", { "x" }, { "g" });
+        builder.AddNode("mul", "Mul", { "g", "gate" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.geglu").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.gelu").size(), 1u);
+        EXPECT_EQ(optimized.Forward("pd_op.multiply").size(), 1u);
+    }
+    // 4. Self-multiply gelu(x) * gelu(x) must NOT fuse; x == gate dynamic MUST fuse.
+    {
+        SpineGraphTestBuilder builder("geglu_self_mul_reject");
+        builder.AddInput("x", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("g", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddNode("gelu", "Gelu", { "x" }, { "g" });
+        builder.AddNode("mul", "Mul", { "g", "g" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.geglu").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.gelu").size(), 1u);
+    }
+    {
+        SpineGraphTestBuilder builder("geglu_same_value_dynamic_fuse");
+        builder.AddInput("x", { -1, -1, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("g", { -1, -1, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { -1, -1, 8 }, core::dtype::kFloat32);
+        builder.AddNode("gelu", "Gelu", { "x" }, { "g" });
+        builder.AddNode("mul", "Mul", { "g", "x" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_EQ(optimized.Forward("pd_op.geglu").size(), 1u);
+        EXPECT_TRUE(optimized.Forward("pd_op.gelu").empty());
+        EXPECT_TRUE(optimized.Forward("pd_op.multiply").empty());
+    }
+    // 5. Partial equal-length slices (not folded to split) still prove same shape for GeGLU.
+    {
+        SpineGraphTestBuilder builder("geglu_partial_equal_slices");
+        InitializerData       data;
+        builder.AddInput("x", { -1, 24 }, core::dtype::kFloat32);
+        builder.AddTensor("a", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("b", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("g", { -1, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { -1, 8 }, core::dtype::kFloat32);
+        AddI64Init(builder, data, "s0", { 0 });
+        AddI64Init(builder, data, "e0", { 8 });
+        AddI64Init(builder, data, "s1", { 12 });
+        AddI64Init(builder, data, "e1", { 20 });
+        AddI64Init(builder, data, "ax", { 1 });
+        AddI64Init(builder, data, "sp", { 1 });
+        builder.AddNode("sl0", "Slice", { "x", "s0", "e0", "ax", "sp" }, { "a" });
+        builder.AddNode("sl1", "Slice", { "x", "s1", "e1", "ax", "sp" }, { "b" });
+        builder.AddNode("gelu", "Gelu", { "a" }, { "g" });
+        builder.AddNode("mul", "Mul", { "g", "b" }, { "y" });
+        OptimizedGraph optimized(builder.Build(), data, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.split").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.slice").size(), 2u);
+        EXPECT_EQ(optimized.Forward("pd_op.geglu").size(), 1u);
+    }
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, NestedAndDuplicateSlicesFoldSafelyWithoutUaf) {
+    // Regression for nested slices (slice-of-slice) and duplicate slices:
+    // %s0 = slice(%x, axis=1, [0:8]), %s0_dup = slice(%x, axis=1, [0:8]),
+    // %s1 = slice(%x, axis=1, [8:16]),
+    // %t0 = slice(%s0, axis=2, [0:4]), %t1 = slice(%s0_dup, axis=2, [4:8]).
+    SpineGraphTestBuilder builder("nested_and_dup_slices");
+    InitializerData       data;
+    builder.AddInput("x", { -1, 16, 8 }, core::dtype::kFloat32);
+    builder.AddTensor("s0", { -1, 8, 8 }, core::dtype::kFloat32);
+    builder.AddTensor("s0_dup", { -1, 8, 8 }, core::dtype::kFloat32);
+    builder.AddOutput("s1", { -1, 8, 8 }, core::dtype::kFloat32);
+    builder.AddOutput("t0", { -1, 8, 4 }, core::dtype::kFloat32);
+    builder.AddOutput("t1", { -1, 8, 4 }, core::dtype::kFloat32);
+    AddI64Init(builder, data, "z", { 0 });
+    AddI64Init(builder, data, "e8", { 8 });
+    AddI64Init(builder, data, "e16", { 16 });
+    AddI64Init(builder, data, "e4", { 4 });
+    AddI64Init(builder, data, "a1", { 1 });
+    AddI64Init(builder, data, "a2", { -1 });  // negative axis mixed with positive
+    AddI64Init(builder, data, "sp", { 1 });
+    builder.AddNode("sl0", "Slice", { "x", "z", "e8", "a1", "sp" }, { "s0" });
+    builder.AddNode("sl0_dup", "Slice", { "x", "z", "e8", "a1", "sp" }, { "s0_dup" });
+    builder.AddNode("sl1", "Slice", { "x", "e8", "e16", "a1", "sp" }, { "s1" });
+    builder.AddNode("tl0", "Slice", { "s0", "z", "e4", "a2", "sp" }, { "t0" });
+    builder.AddNode("tl1", "Slice", { "s0_dup", "e4", "e8", "a2", "sp" }, { "t1" });
+
+    OptimizedGraph optimized(builder.Build(), data, true);
+    EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+    EXPECT_TRUE(optimized.Forward("pd_op.slice").empty());
+    EXPECT_EQ(optimized.Forward("pd_op.split").size(), 2u);
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, DynamicShapeSliceSplitReshapePreservesSymbolicData) {
+    // Regression: Shape(x) -> 1D Slice([0:1],[1:2],[2:3]) -> SliceToSplitPass
+    // -> pd_op.split must propagate 1D symbolic data() across split outputs so
+    // downstream Concat/Reshape resolve symbolic shapes without losing data().
+    SpineGraphTestBuilder builder("shape_split_reshape");
+    InitializerData       data;
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddTensor("sh", { 3 }, core::dtype::kInt64);
+    builder.AddTensor("d0", { 1 }, core::dtype::kInt64);
+    builder.AddTensor("d1", { 1 }, core::dtype::kInt64);
+    builder.AddTensor("d2", { 1 }, core::dtype::kInt64);
+    builder.AddTensor("tgt", { 3 }, core::dtype::kInt64);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
+    AddI64Init(builder, data, "i0", { 0 });
+    AddI64Init(builder, data, "i1", { 1 });
+    AddI64Init(builder, data, "i2", { 2 });
+    AddI64Init(builder, data, "i3", { 3 });
+    AddI64Init(builder, data, "ax0", { 0 });
+    AddI64Init(builder, data, "st1", { 1 });
+    builder.AddNode("shape", "Shape", { "x" }, { "sh" });
+    builder.AddNode("s0", "Slice", { "sh", "i0", "i1", "ax0", "st1" }, { "d0" });
+    builder.AddNode("s1", "Slice", { "sh", "i1", "i2", "ax0", "st1" }, { "d1" });
+    builder.AddNode("s2", "Slice", { "sh", "i2", "i3", "ax0", "st1" }, { "d2" });
+    builder.AddNode("cat", "Concat", { "d0", "d2", "d1" }, { "tgt" }).AddAttribute("axis", 0);
+    builder.AddNode("reshape", "Reshape", { "x", "tgt" }, { "y" }).AddAttribute("allowzero", 1);
+    // Keep tgt observed so DCE retains the split->concat->reshape chain
+    // through ShapeInferencePass.
+    builder.MarkOutput("tgt");
+
+    OptimizedGraph optimized(builder.Build(), data, true);
+    EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+    auto splits = optimized.Forward("pd_op.split");
+    ASSERT_EQ(splits.size(), 1u);
+    EXPECT_TRUE(optimized.Forward("pd_op.slice").empty());
+    ASSERT_EQ(splits.front()->num_results(), 3u);
+
+    const auto & analysis = pir::ShapeAnalysisManager::Instance().Get(optimized.imported.program.get());
+    auto *       x_sd     = analysis.TryGetShapeOrDataForValue(optimized.imported.inputs.front());
+    ASSERT_NE(x_sd, nullptr);
+    ASSERT_EQ(x_sd->shape().size(), 3u);
+    for (uint32_t i = 0; i < 3; ++i) {
+        auto * out_sd = analysis.TryGetShapeOrDataForValue(splits.front()->result(i));
+        ASSERT_NE(out_sd, nullptr);
+        ASSERT_TRUE(out_sd->data().has_value()) << "split output " << i << " lost 1D symbolic data()";
+        ASSERT_EQ(out_sd->data()->size(), 1u);
+        EXPECT_EQ((*out_sd->data())[0], x_sd->shape()[i]);
+    }
+    auto reshapes = optimized.Forward("pd_op.reshape");
+    ASSERT_EQ(reshapes.size(), 1u);
+    auto * tgt_sd = analysis.TryGetShapeOrDataForValue(reshapes.front()->operand_source(1));
+    ASSERT_NE(tgt_sd, nullptr);
+    ASSERT_TRUE(tgt_sd->data().has_value());
+    ASSERT_EQ(tgt_sd->data()->size(), 3u);
+    EXPECT_EQ((*tgt_sd->data())[0], x_sd->shape()[0]);
+    EXPECT_EQ((*tgt_sd->data())[1], x_sd->shape()[2]);
+    EXPECT_EQ((*tgt_sd->data())[2], x_sd->shape()[1]);
+    auto * y_sd = analysis.TryGetShapeOrDataForValue(reshapes.front()->result(0));
+    ASSERT_NE(y_sd, nullptr);
+    ASSERT_EQ(y_sd->shape().size(), 3u);
+    EXPECT_EQ(y_sd->shape()[0], x_sd->shape()[0]);
+    EXPECT_EQ(y_sd->shape()[1], x_sd->shape()[2]);
+    EXPECT_EQ(y_sd->shape()[2], x_sd->shape()[1]);
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, SliceNegativeBoundsClampingAndThreeUnequalSections) {
+    SpineGraphTestBuilder builder("slice_neg_clamped_3way");
+    InitializerData       data;
+    builder.AddInput("x", { -1, 10 }, core::dtype::kFloat32);
+    builder.AddOutput("y0", { -1, 3 }, core::dtype::kFloat32);
+    builder.AddOutput("y1", { -1, 2 }, core::dtype::kFloat32);
+    builder.AddOutput("y2", { -1, 5 }, core::dtype::kFloat32);
+    AddI64Init(builder, data, "s0", { INT64_MIN });
+    AddI64Init(builder, data, "e0", { -7 });         // [0, 3)
+    AddI64Init(builder, data, "s1", { 3 });
+    AddI64Init(builder, data, "e1", { 5 });          // [3, 5)
+    AddI64Init(builder, data, "s2", { -5 });
+    AddI64Init(builder, data, "e2", { INT64_MAX });  // [5, 10)
+    AddI64Init(builder, data, "ax", { -1 });
+    AddI64Init(builder, data, "sp", { 1 });
+    builder.AddNode("sl0", "Slice", { "x", "s0", "e0", "ax", "sp" }, { "y0" });
+    builder.AddNode("sl1", "Slice", { "x", "s1", "e1", "ax", "sp" }, { "y1" });
+    builder.AddNode("sl2", "Slice", { "x", "s2", "e2", "ax", "sp" }, { "y2" });
+
+    OptimizedGraph optimized(builder.Build(), data, true);
+    EXPECT_TRUE(optimized.Forward("pd_op.slice").empty());
+    const auto splits = optimized.Forward("pd_op.split");
+    ASSERT_EQ(splits.size(), 1u);
+    const auto sections = pir::ReadIntegerArrayAttr(splits.front()->attribute("split"));
+    ASSERT_TRUE(sections.has_value());
+    EXPECT_EQ(*sections, (std::vector<int64_t>{ 3, 2, 5 }));
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, RejectsUnrankedDDimAndMalformedSplitOrSliceAttrs) {
+    // Direct PIR tests for unranked DDim(-1), malformed strides, decrease_axis,
+    // and split attribute variants (num vs num_outputs vs array num_or_sections).
+    auto * ctx = pir::IrContext::Instance();
+    paddle::dialect::RegisterOperatorDialect();
+
+    auto make_unranked = [&]() {
+        return pir::DenseTensorType::get(ctx, pir::Float32Type::get(ctx), common::DDim{});
+    };
+    auto make_dyn = [&](std::vector<int64_t> dims) {
+        return pir::DenseTensorType::get(ctx, pir::Float32Type::get(ctx), common::make_ddim(dims));
+    };
+
+    // 1. InferMetaForOp("pd_op.geglu") must reject unranked DDim(-1) and precision="int8".
+    {
+        pir::Program prog(ctx);
+        auto *       b      = prog.block();
+        const auto   p_info = ctx->GetRegisteredOpInfo("builtin.parameter");
+        auto *       p0     = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_unranked() }, p_info);
+        auto * p1 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "g") } }, { make_unranked() }, p_info);
+        b->push_back(p0);
+        b->push_back(p1);
+        EXPECT_THROW(paddle::dialect::InferMetaForOp("pd_op.geglu", { p0->result(0), p1->result(0) }, {}),
+                     std::invalid_argument);
+        auto * p2 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x2") } }, { make_dyn({ 2, 4 }) }, p_info);
+        auto * p3 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "g2") } }, { make_dyn({ 2, 4 }) }, p_info);
+        b->push_back(p2);
+        b->push_back(p3);
+        EXPECT_THROW(paddle::dialect::InferMetaForOp("pd_op.geglu",
+                                                     {
+                                                         p2->result(0), p3->result(0)
+        },
+                                                     { { "precision", pir::StrAttribute::get(ctx, "int8") } }),
+                     std::invalid_argument);
+    }
+
+    // 2. GeGLUFusionPass must reject unranked DDim(-1) inputs (vectorize(DDim(-1)) == {0} trap).
+    {
+        pir::Program prog(ctx);
+        auto *       b  = prog.block();
+        auto *       p0 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_unranked() },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        auto * p1 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "g") } }, { make_unranked() },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        auto * gelu =
+            pir::Operation::Create({ p0->result(0) }, {}, { make_unranked() }, ctx->GetRegisteredOpInfo("pd_op.gelu"));
+        auto * mul = pir::Operation::Create({ gelu->result(0), p1->result(0) }, {}, { make_unranked() },
+                                            ctx->GetRegisteredOpInfo("pd_op.multiply"));
+        b->push_back(p0);
+        b->push_back(p1);
+        b->push_back(gelu);
+        b->push_back(mul);
+        pir::PassManager pm(ctx);
+        pm.AddPass(pir::CreateGeGLUFusionPass());
+        pm.Run(&prog);
+        bool has_geglu = false;
+        for (auto & op : *b) {
+            has_geglu |= (op.name() == "pd_op.geglu");
+        }
+        EXPECT_FALSE(has_geglu);
+    }
+
+    // 3. SameSplitEqualSections: scalar "num"=2 fuses; "num_outputs"=2 (ceil-split)
+    //    and array "num_or_sections"=[4, 8] must NOT fuse.
+    for (const std::string kind : { "num_ok", "num_outputs_bad", "num_or_sections_array_bad" }) {
+        SCOPED_TRACE(kind);
+        pir::Program prog(ctx);
+        auto *       b   = prog.block();
+        auto *       src = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_dyn({ -1, -1 }) },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        pir::AttributeMap attrs;
+        attrs["axis"] = pir::Int64Attribute::get(ctx, 1);
+        if (kind == "num_ok") {
+            attrs["num"] = pir::Int64Attribute::get(ctx, 2);
+        } else if (kind == "num_outputs_bad") {
+            attrs["num_outputs"] = pir::Int64Attribute::get(ctx, 2);
+        } else {
+            attrs["num_or_sections"] =
+                pir::ArrayAttribute::get(ctx, { pir::Int64Attribute::get(ctx, 4), pir::Int64Attribute::get(ctx, 8) });
+        }
+        auto * sp   = pir::Operation::Create({ src->result(0) }, attrs, { make_dyn({ -1, -1 }), make_dyn({ -1, -1 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.split"));
+        auto * gelu = pir::Operation::Create({ sp->result(0) }, {}, { make_dyn({ -1, -1 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.gelu"));
+        auto * mul  = pir::Operation::Create({ gelu->result(0), sp->result(1) }, {}, { make_dyn({ -1, -1 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.multiply"));
+        b->push_back(src);
+        b->push_back(sp);
+        b->push_back(gelu);
+        b->push_back(mul);
+        pir::PassManager pm(ctx);
+        pm.AddPass(pir::CreateGeGLUFusionPass());
+        pm.Run(&prog);
+        bool has_geglu = false;
+        for (auto & op : *b) {
+            has_geglu |= (op.name() == "pd_op.geglu");
+        }
+        EXPECT_EQ(has_geglu, kind == "num_ok");
+    }
+
+    // 4. SliceToSplitPass & GeGLUFusionPass reject malformed non-array strides and decrease_axis.
+    {
+        pir::Program prog(ctx);
+        auto *       b   = prog.block();
+        auto *       src = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_dyn({ -1, 16 }) },
+            ctx->GetRegisteredOpInfo("builtin.parameter"));
+        auto arr = [&](int64_t v) {
+            return pir::ArrayAttribute::get(ctx, { pir::Int64Attribute::get(ctx, v) });
+        };
+        pir::AttributeMap a0{
+            { "starts", arr(0) },
+            { "ends", arr(8) },
+            { "axes", arr(1) },
+            { "strides", pir::StrAttribute::get(ctx, "bad") }
+        };
+        pir::AttributeMap a1{
+            { "starts", arr(8) },
+            { "ends", arr(16) },
+            { "axes", arr(1) },
+            { "strides", pir::StrAttribute::get(ctx, "bad") }
+        };
+        auto * sl0  = pir::Operation::Create({ src->result(0) }, a0, { make_dyn({ -1, 8 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.slice"));
+        auto * sl1  = pir::Operation::Create({ src->result(0) }, a1, { make_dyn({ -1, 8 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.slice"));
+        auto * gelu = pir::Operation::Create({ sl0->result(0) }, {}, { make_dyn({ -1, 8 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.gelu"));
+        auto * mul  = pir::Operation::Create({ gelu->result(0), sl1->result(0) }, {}, { make_dyn({ -1, 8 }) },
+                                             ctx->GetRegisteredOpInfo("pd_op.multiply"));
+        b->push_back(src);
+        b->push_back(sl0);
+        b->push_back(sl1);
+        b->push_back(gelu);
+        b->push_back(mul);
+        pir::PassManager pm(ctx);
+        pm.AddPass(pir::CreateSliceToSplitPass());
+        pm.AddPass(pir::CreateGeGLUFusionPass());
+        pm.Run(&prog);
+        bool has_split = false, has_geglu = false;
+        for (auto & op : *b) {
+            has_split |= (op.name() == "pd_op.split");
+            has_geglu |= (op.name() == "pd_op.geglu");
+        }
+        EXPECT_FALSE(has_split);
+        EXPECT_FALSE(has_geglu);
+    }
+}
+
+TEST(OptimizerSliceToSplitAndGeGLU, SwiGLUFusionPatternsAndRejections) {
+    // 1. Reversed dynamic Slice x2 + Sigmoid + Mul + Mul -> Split + SwiGLU across
+    //    FP32/FP16, Default/TileCompiler consumers, and both Mul operand orders.
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (bool default_consumer : { false, true }) {
+            for (bool swish_on_rhs : { false, true }) {
+                SCOPED_TRACE(std::string(dtype == core::dtype::kFloat16 ? "f16" : "f32") +
+                             (default_consumer ? "_default" : "_tile") + (swish_on_rhs ? "_rhs" : "_lhs"));
+                SpineGraphTestBuilder builder("swiglu_slice_split");
+                InitializerData       data;
+                builder.AddInput("x", { -1, -1, 32 }, dtype);
+                builder.AddTensor("gate", { -1, -1, 16 }, dtype);
+                builder.AddTensor("act", { -1, -1, 16 }, dtype);
+                builder.AddTensor("sig", { -1, -1, 16 }, dtype);
+                builder.AddTensor("sw", { -1, -1, 16 }, dtype);
+                builder.AddOutput("y", { -1, -1, 16 }, dtype);
+                AddI64Init(builder, data, "s0", { 16 });
+                AddI64Init(builder, data, "e0", { 32 });
+                AddI64Init(builder, data, "s1", { 0 });
+                AddI64Init(builder, data, "e1", { 16 });
+                AddI64Init(builder, data, "ax", { 2 });
+                AddI64Init(builder, data, "sp", { 1 });
+                builder.AddNode("sl0", "Slice", { "x", "s0", "e0", "ax", "sp" }, { "gate" });
+                builder.AddNode("sl1", "Slice", { "x", "s1", "e1", "ax", "sp" }, { "act" });
+                builder.AddNode("sigmoid", "Sigmoid", { "act" }, { "sig" });
+                builder.AddNode("sw_mul", "Mul", { "act", "sig" }, { "sw" });
+                builder.AddNode(
+                    "mul", "Mul",
+                    swish_on_rhs ? std::vector<std::string>{ "gate", "sw" } : std::vector<std::string>{ "sw", "gate" },
+                    { "y" });
+
+                OptimizedGraph optimized(builder.Build(), data, default_consumer);
+                EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+                EXPECT_TRUE(optimized.Forward("pd_op.slice").empty());
+                EXPECT_TRUE(optimized.Forward("pd_op.sigmoid").empty());
+                EXPECT_TRUE(optimized.Forward("pd_op.swish").empty());
+                EXPECT_TRUE(optimized.Forward("pd_op.multiply").empty());
+                ASSERT_EQ(optimized.Forward("pd_op.split").size(), 1u);
+                const auto swiglus = optimized.Forward("pd_op.swiglu");
+                ASSERT_EQ(swiglus.size(), 1u);
+                auto * split  = optimized.Forward("pd_op.split").front();
+                auto * swiglu = swiglus.front();
+                // Operand 0 must be x (act = [0:16]), operand 1 must be gate ([16:32]).
+                EXPECT_EQ(swiglu->operand_source(0), split->result(0));
+                EXPECT_EQ(swiglu->operand_source(1), split->result(1));
+            }
+        }
+    }
+
+    // 2. Two-MatMul dynamic SwiGLU (Llama/Qwen MLP pattern: MatMul(W_gate), MatMul(W_up)).
+    {
+        SpineGraphTestBuilder builder("swiglu_two_matmul");
+        InitializerData       data;
+        builder.AddInput("h", { -1, -1, 8 }, core::dtype::kFloat32);
+        builder.AddInitializer("wg", { 8, 16 }, core::dtype::kFloat32);
+        builder.AddInitializer("wu", { 8, 16 }, core::dtype::kFloat32);
+        data["wg"] = Bytes<float>(std::vector<float>(8 * 16, 0.25f));
+        data["wu"] = Bytes<float>(std::vector<float>(8 * 16, 0.5f));
+        builder.AddTensor("xg", { -1, -1, 16 }, core::dtype::kFloat32);
+        builder.AddTensor("xu", { -1, -1, 16 }, core::dtype::kFloat32);
+        builder.AddTensor("sig", { -1, -1, 16 }, core::dtype::kFloat32);
+        builder.AddTensor("sw", { -1, -1, 16 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { -1, -1, 16 }, core::dtype::kFloat32);
+        builder.AddNode("mm_g", "MatMul", { "h", "wg" }, { "xg" });
+        builder.AddNode("mm_u", "MatMul", { "h", "wu" }, { "xu" });
+        builder.AddNode("sigmoid", "Sigmoid", { "xg" }, { "sig" });
+        builder.AddNode("sw_mul", "Mul", { "xg", "sig" }, { "sw" });
+        builder.AddNode("mul", "Mul", { "sw", "xu" }, { "y" });
+
+        OptimizedGraph optimized(builder.Build(), data, true);
+        EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+        EXPECT_EQ(optimized.Forward("pd_op.swiglu").size(), 1u);
+        EXPECT_TRUE(optimized.Forward("pd_op.swish").empty());
+        EXPECT_TRUE(optimized.Forward("pd_op.multiply").empty());
+    }
+
+    // 3. Reject broadcast, unproven dynamic, observed swish, self-mul swish(x)*swish(x).
+    for (const std::string kind : { "broadcast", "unproven_dyn", "observed_swish", "self_mul" }) {
+        SCOPED_TRACE(kind);
+        SpineGraphTestBuilder builder("swiglu_reject_" + kind);
+        const SpineDims       x_shape    = kind == "unproven_dyn" ? SpineDims{ -1, 8 } : SpineDims{ 2, 8 };
+        const SpineDims       gate_shape = kind == "broadcast" ? SpineDims{ 1, 8 } : x_shape;
+        builder.AddInput("x", x_shape, core::dtype::kFloat32);
+        if (kind != "self_mul") {
+            builder.AddInput("gate", gate_shape, core::dtype::kFloat32);
+        }
+        builder.AddTensor("sig", x_shape, core::dtype::kFloat32);
+        builder.AddTensor("sw", x_shape, core::dtype::kFloat32);
+        builder.AddOutput("y", x_shape, core::dtype::kFloat32);
+        builder.AddNode("sigmoid", "Sigmoid", { "x" }, { "sig" });
+        builder.AddNode("sw_mul", "Mul", { "x", "sig" }, { "sw" });
+        if (kind == "self_mul") {
+            builder.AddNode("mul", "Mul", { "sw", "sw" }, { "y" });
+        } else {
+            builder.AddNode("mul", "Mul", { "sw", "gate" }, { "y" });
+        }
+        if (kind == "observed_swish") {
+            builder.MarkOutput("sw");
+        }
+
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_TRUE(optimized.Forward("pd_op.swiglu").empty());
+        EXPECT_EQ(optimized.Forward("pd_op.swish").size(), 1u);
+        EXPECT_EQ(optimized.Forward("pd_op.multiply").size(), 1u);
+    }
+
+    // 4. Direct PIR checks: InferMetaForOp and SwiGLUFusionPass reject unranked DDim(-1) and precision="int8".
+    {
+        auto * ctx = pir::IrContext::Instance();
+        paddle::dialect::RegisterOperatorDialect();
+        auto make_unranked = [&]() {
+            return pir::DenseTensorType::get(ctx, pir::Float32Type::get(ctx), common::DDim{});
+        };
+        auto make_static = [&](std::vector<int64_t> dims) {
+            return pir::DenseTensorType::get(ctx, pir::Float32Type::get(ctx), common::make_ddim(dims));
+        };
+
+        pir::Program prog(ctx);
+        auto *       b      = prog.block();
+        const auto   p_info = ctx->GetRegisteredOpInfo("builtin.parameter");
+        auto *       p0     = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_unranked() }, p_info);
+        auto * p1 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "g") } }, { make_unranked() }, p_info);
+        auto * sw =
+            pir::Operation::Create({ p0->result(0) }, {}, { make_unranked() }, ctx->GetRegisteredOpInfo("pd_op.swish"));
+        auto * ml = pir::Operation::Create({ sw->result(0), p1->result(0) }, {}, { make_unranked() },
+                                           ctx->GetRegisteredOpInfo("pd_op.multiply"));
+        b->push_back(p0);
+        b->push_back(p1);
+        b->push_back(sw);
+        b->push_back(ml);
+        EXPECT_THROW(paddle::dialect::InferMetaForOp("pd_op.swiglu", { p0->result(0), p1->result(0) }, {}),
+                     std::invalid_argument);
+        auto * s0 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "sx") } }, { make_static({ 2, 4 }) }, p_info);
+        auto * s1 = pir::Operation::Create(
+            {
+        },
+            { { "parameter_name", pir::StrAttribute::get(ctx, "sg") } }, { make_static({ 2, 4 }) }, p_info);
+        b->push_back(s0);
+        b->push_back(s1);
+        EXPECT_THROW(paddle::dialect::InferMetaForOp("pd_op.swiglu",
+                                                     {
+                                                         s0->result(0), s1->result(0)
+        },
+                                                     { { "precision", pir::StrAttribute::get(ctx, "int8") } }),
+                     std::invalid_argument);
+
+        pir::PassManager pm(ctx);
+        pm.AddPass(pir::CreateSwiGLUFusionPass());
+        pm.Run(&prog);
+        bool has_swiglu = false;
+        for (auto & op : *b) {
+            has_swiglu |= (op.name() == "pd_op.swiglu");
+        }
+        EXPECT_FALSE(has_swiglu);
+    }
+
+    // 5. Imported Swish node (SpineGraphImporter publishes beta=1.0f) fuses into
+    //    pd_op.swiglu, while non-unit Swish(alpha=1.702f -> beta=1.702f) is rejected.
+    for (const bool unit_beta : { true, false }) {
+        SCOPED_TRACE(unit_beta ? "imported_swish_unit_beta" : "imported_swish_non_unit_beta");
+        SpineGraphTestBuilder builder(unit_beta ? "swiglu_imported_swish_ok" : "swiglu_imported_swish_reject");
+        builder.AddInput("x", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddInput("gate", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddTensor("sw", { 2, 8 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 2, 8 }, core::dtype::kFloat32);
+        auto & sw = builder.AddNode("swish", "Swish", { "x" }, { "sw" });
+        if (!unit_beta) {
+            sw.AddAttribute("alpha", 1.702f);
+        }
+        builder.AddNode("mul", "Mul", { "sw", "gate" }, { "y" });
+
+        OptimizedGraph optimized(builder.Build(), {}, true);
+        EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+        if (unit_beta) {
+            EXPECT_EQ(optimized.Forward("pd_op.swiglu").size(), 1u);
+            EXPECT_TRUE(optimized.Forward("pd_op.swish").empty());
+            EXPECT_TRUE(optimized.Forward("pd_op.multiply").empty());
+        } else {
+            EXPECT_TRUE(optimized.Forward("pd_op.swiglu").empty());
+            EXPECT_EQ(optimized.Forward("pd_op.swish").size(), 1u);
+            EXPECT_EQ(optimized.Forward("pd_op.multiply").size(), 1u);
+        }
+    }
+
+    // 6. Direct PIR checks for pd_op.swish beta attr types (DoubleAttribute(1.0)
+    //    accepted; non-unit float or non-float rejected) and diagnostic provenance
+    //    attributes (source_name/source_domain/source_opset) ignored by SliceToSplit,
+    //    GeGLUFusion, and SwiGLUFusion.
+    {
+        auto * ctx = pir::IrContext::Instance();
+        paddle::dialect::RegisterOperatorDialect();
+        auto make_static = [&](std::vector<int64_t> dims) {
+            return pir::DenseTensorType::get(ctx, pir::Float32Type::get(ctx), common::make_ddim(dims));
+        };
+        const auto p_info = ctx->GetRegisteredOpInfo("builtin.parameter");
+
+        for (int mode = 0; mode < 3; ++mode) {
+            SCOPED_TRACE(mode);
+            pir::Program prog(ctx);
+            auto *       b  = prog.block();
+            auto *       p0 = pir::Operation::Create(
+                {
+            },
+                { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_static({ 2, 8 }) }, p_info);
+            auto * p1 = pir::Operation::Create(
+                {
+            },
+                { { "parameter_name", pir::StrAttribute::get(ctx, "g") } }, { make_static({ 2, 8 }) }, p_info);
+            pir::AttributeMap sw_attrs;
+            if (mode == 0) {
+                sw_attrs["beta"] = pir::DoubleAttribute::get(ctx, 1.0);
+            } else if (mode == 1) {
+                sw_attrs["beta"] = pir::FloatAttribute::get(ctx, 2.0f);
+            } else {
+                sw_attrs["beta"] = pir::Int64Attribute::get(ctx, 1);
+            }
+            auto * sw = pir::Operation::Create({ p0->result(0) }, sw_attrs, { make_static({ 2, 8 }) },
+                                               ctx->GetRegisteredOpInfo("pd_op.swish"));
+            auto * ml = pir::Operation::Create({ sw->result(0), p1->result(0) }, {}, { make_static({ 2, 8 }) },
+                                               ctx->GetRegisteredOpInfo("pd_op.multiply"));
+            b->push_back(p0);
+            b->push_back(p1);
+            b->push_back(sw);
+            b->push_back(ml);
+
+            pir::PassManager pm(ctx);
+            pm.AddPass(pir::CreateSwiGLUFusionPass());
+            pm.Run(&prog);
+            bool has_swiglu = false;
+            for (auto & op : *b) {
+                has_swiglu |= (op.name() == "pd_op.swiglu");
+            }
+            EXPECT_EQ(has_swiglu, mode == 0);
+        }
+
+        // Provenance attrs on Slice/Gelu/Swish/Mul must not block fusion.
+        for (const bool is_geglu : { true, false }) {
+            SCOPED_TRACE(is_geglu ? "provenance_geglu" : "provenance_swiglu");
+            pir::Program prog(ctx);
+            auto *       b  = prog.block();
+            auto *       in = pir::Operation::Create(
+                {
+            },
+                { { "parameter_name", pir::StrAttribute::get(ctx, "x") } }, { make_static({ 2, 16 }) }, p_info);
+            auto int_arr = [&](std::vector<int64_t> v) {
+                return paddle::dialect::IntArrayAttribute::get(ctx, phi::IntArray(v));
+            };
+            pir::AttributeMap prov = {
+                { "source_name",   pir::StrAttribute::get(ctx,   "node_0") },
+                { "source_domain", pir::StrAttribute::get(ctx,   "")       },
+                { "source_opset",  pir::Int64Attribute::get(ctx, 13)       },
+            };
+            auto make_slice_attrs = [&](int64_t st, int64_t en) {
+                pir::AttributeMap m = prov;
+                m["starts"]         = int_arr({ st });
+                m["ends"]           = int_arr({ en });
+                m["axes"]           = int_arr({ 1 });
+                m["strides"]        = int_arr({ 1 });
+                return m;
+            };
+            auto * s0 = pir::Operation::Create({ in->result(0) }, make_slice_attrs(0, 8), { make_static({ 2, 8 }) },
+                                               ctx->GetRegisteredOpInfo("pd_op.slice"));
+            auto * s1 = pir::Operation::Create({ in->result(0) }, make_slice_attrs(8, 16), { make_static({ 2, 8 }) },
+                                               ctx->GetRegisteredOpInfo("pd_op.slice"));
+            pir::AttributeMap act_attrs = prov;
+            if (is_geglu) {
+                act_attrs["approximate"] = pir::StrAttribute::get(ctx, "tanh");
+            } else {
+                act_attrs["beta"] = pir::FloatAttribute::get(ctx, 1.0f);
+            }
+            auto * act = pir::Operation::Create({ s0->result(0) }, act_attrs, { make_static({ 2, 8 }) },
+                                                ctx->GetRegisteredOpInfo(is_geglu ? "pd_op.gelu" : "pd_op.swish"));
+            auto * mul = pir::Operation::Create({ act->result(0), s1->result(0) }, prov, { make_static({ 2, 8 }) },
+                                                ctx->GetRegisteredOpInfo("pd_op.multiply"));
+            b->push_back(in);
+            b->push_back(s0);
+            b->push_back(s1);
+            b->push_back(act);
+            b->push_back(mul);
+
+            pir::PassManager pm(ctx);
+            pm.AddPass(pir::CreateSliceToSplitPass());
+            pm.AddPass(is_geglu ? pir::CreateGeGLUFusionPass() : pir::CreateSwiGLUFusionPass());
+            pm.Run(&prog);
+            size_t splits = 0, slices = 0, fused = 0;
+            for (auto & op : *b) {
+                splits += (op.name() == "pd_op.split");
+                slices += (op.name() == "pd_op.slice");
+                fused += (op.name() == (is_geglu ? "pd_op.geglu" : "pd_op.swiglu"));
+            }
+            EXPECT_EQ(slices, 0u);
+            EXPECT_EQ(splits, 1u);
+            EXPECT_EQ(fused, 1u);
+        }
+    }
+
+    // 7. QDQ-wrapped Gelu/Swish + Mul must stay quantized and NOT be stolen by
+    //    GeGLUFusionPass / SwiGLUFusionPass.
+    for (const bool is_geglu : { true, false }) {
+        for (const bool default_consumer : { true, false }) {
+            SCOPED_TRACE(std::string(is_geglu ? "qdq_geglu_" : "qdq_swiglu_") +
+                         (default_consumer ? "default" : "tile"));
+            SpineGraphTestBuilder builder(is_geglu ? "qdq_geglu_guard" : "qdq_swiglu_guard");
+            InitializerData       data;
+            const SpineDims       shape = { 2, 8 };
+            auto                  enc   = [&](const std::string & prefix, float scale) {
+                builder.AddInitializer(prefix + "s", { 1 }, core::dtype::kFloat32);
+                builder.AddInitializer(prefix + "z", { 1 }, core::dtype::kInt8);
+                data[prefix + "s"] = Bytes<float>({ scale });
+                data[prefix + "z"] = Bytes<int8_t>({ 0 });
+            };
+            enc("x", 0.1f);
+            enc("g", 0.2f);
+            enc("a", 0.15f);
+            enc("y", 0.05f);
+            builder.AddInput("xq", shape, core::dtype::kInt8);
+            builder.AddInput("gq", shape, core::dtype::kInt8);
+            builder.AddTensor("x", shape, core::dtype::kFloat32);
+            builder.AddTensor("g", shape, core::dtype::kFloat32);
+            builder.AddTensor("act", shape, core::dtype::kFloat32);
+            builder.AddTensor("act_q", shape, core::dtype::kInt8);
+            builder.AddTensor("act_dq", shape, core::dtype::kFloat32);
+            builder.AddTensor("prod", shape, core::dtype::kFloat32);
+            builder.AddOutput("yq", shape, core::dtype::kInt8);
+            builder.AddNode("dq_x", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+            builder.AddNode("dq_g", "DequantizeLinear", { "gq", "gs", "gz" }, { "g" });
+            if (is_geglu) {
+                builder.AddNode("act_op", "Gelu", { "x" }, { "act" }).AddAttribute("approximate", std::string("none"));
+            } else {
+                builder.AddNode("act_op", "Swish", { "x" }, { "act" });
+            }
+            builder.AddNode("q_a", "QuantizeLinear", { "act", "as", "az" }, { "act_q" });
+            builder.AddNode("dq_a", "DequantizeLinear", { "act_q", "as", "az" }, { "act_dq" });
+            builder.AddNode("mul", "Mul", { "act_dq", "g" }, { "prod" });
+            builder.AddNode("q_y", "QuantizeLinear", { "prod", "ys", "yz" }, { "yq" });
+
+            OptimizedGraph optimized(builder.Build(), data, default_consumer);
+            EXPECT_TRUE(HasValidSsaOrder(*optimized.imported.program->block()));
+            EXPECT_TRUE(optimized.Forward("pd_op.geglu").empty());
+            EXPECT_TRUE(optimized.Forward("pd_op.swiglu").empty());
+        }
     }
 }
 }  // namespace spacemit::optimizer_test

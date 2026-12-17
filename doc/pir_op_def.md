@@ -47,6 +47,8 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.floor` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向下取整。 |
 | `pd_op.floor_divide` | `x, y` → `out` | 无 | 逐元素相除后向下取整。 |
 | `pd_op.gelu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `approximate: bool = false`, `precision: str = "float"` | 高斯误差线性激活。YAML 的 `approximate` 为布尔值，Default 执行使用字符串 `"none"`（erf 公式）或 `"tanh"`。 [Default 一元算子] |
+| `pd_op.geglu` | `x, gate` → `out` | `approximate: str = "none"` | 融合 GeGLU：`gelu(x, approximate) * gate`。`approximate` 须为 `"none"` 或 `"tanh"`；仅支持非量化同类型 FP32/FP16 且要求 `x`、`gate`、`out` 严格同形（不支持广播）。Default 与 TileCompiler 均支持。 |
+| `pd_op.swiglu` | `x, gate` → `out` | 无 | 融合 SwiGLU：`swish(x) * gate = (x * sigmoid(x)) * gate`。仅支持非量化同类型 FP32/FP16 且要求 `x`、`gate`、`out` 严格同形（不支持广播）。Default 与 TileCompiler 均支持。 |
 | `pd_op.greater_than` | `x, y` → `out` | 无 | 逐元素大于比较。 |
 | `pd_op.greater_equal` | `x, y` → `out` | 无 | 逐元素大于等于比较。 |
 | `pd_op.hard_sigmoid` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `slope: float = 0.2`, `offset: float = 0.5`, `precision: str = "float"` | 将 `slope * x + offset` 限制在 `[0, 1]`。 |

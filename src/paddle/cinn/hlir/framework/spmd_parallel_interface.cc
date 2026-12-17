@@ -852,8 +852,8 @@ struct SpmdInterfaceRegistrar {
         for (const char * name :
              { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
                "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
-               "softplus", "sin", "cos", "pow", "prelu", "logical_not", "logical_and", "logical_or", "logical_xor",
-               "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor" }) {
+               "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<IdentitySpmdParallelInterface>());
         }
         for (const char * name : { "reduce_sum", "reduce_mean", "reduce_max", "reduce_min", "reduce_prod" }) {

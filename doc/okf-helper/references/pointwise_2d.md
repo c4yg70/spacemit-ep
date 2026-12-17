@@ -110,6 +110,7 @@ Requantize 是独立的转换，不能通过给 memcpy 函数指针改名来替�
 artifact 语义解析器将 `pd_op.log`、`pd_op.sin` 和 `pd_op.cos` 映射到现有的 `U::Log`、`U::Sin` 和 `U::Cos` FP16/FP32 实例，沿用其他一元调用的 scalar/RVV 选择规则。
 `pd_op.prelu` 解析为 `B::PReLU`，对应现有 scalar/RVV 中同类型的 FP32/FP16 二元实例和有符号 int8 量化二元实例。
 数据始终为左操作数，斜率为右操作数。量化形式分别携带数据、斜率和输出的独立编码。注册该内核不代表前端会融合 PRelu 的 Q/DQ。
+`pd_op.geglu`、`pd_op.geglu_tanh` 与 `pd_op.swiglu` 分别解析为 `B::GegluErf`、`B::GegluTanh` 与 `B::Swiglu`，对应 scalar/RVV 中同类型的 FP32/FP16 二元实例（不提供量化实例）。左操作数为激活输入 `x`，右操作数为门控输入 `gate`，要求 `lhs_rows == rhs_rows && lhs_cols == rhs_cols`，任何广播几何均抛出 `std::invalid_argument`。
 
 ## 布局、边界与别名
 
@@ -141,7 +142,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 | 限幅 | 全部 11 种数值类型（`spe_clip_2d<T>`），使用对应类型的 `(min_val, max_val)` 参数，按 `min(max(x, min_val), max_val)` 的顺序计算 | 同样的 11 种数值类型 |
 | 逻辑运算 | `spe_logical_unary_2d<Not>` 和 `spe_logical_binary_2d<And\|Or\|Xor>`（将输入字节按是否非零规范化为 `0`/`1`，支持完整二维广播） | 同左（`Not`、`And`、`Or`、`Xor`） |
 | 按位运算 | `spe_bitwise_unary_2d<T, Not>` 和 `spe_bitwise_binary_2d<T, And\|Or\|Xor>` 覆盖全部 8 种整数类型（`i8..u64`），支持完整二维广播 | 同样覆盖全部 8 种整数类型 |
-| 二元运算 | f32 到 f32/f16、f16 到 f16/f32、i32 到 i32、i64 到 i64 支持 ADD/SUB/MUL/DIV/MUL_ADD/POW，f32/f16 同类型还支持 PReLU | f32/f16 同类型支持七种操作，另有 f32 到 f16 的 MUL |
+| 二元运算 | f32 到 f32/f16、f16 到 f16/f32、i32 到 i32、i64 到 i64 支持 ADD/SUB/MUL/DIV/MUL_ADD/POW，f32/f16 同类型还支持 PReLU、GegluErf、GegluTanh、Swiglu | f32/f16 同类型支持十种操作（含 PReLU、GegluErf、GegluTanh、Swiglu），另有 f32 到 f16 的 MUL |
 | 量化一元运算 | i8/u8 同类型的 Relu、LeakyRelu、Tanh、Sigmoid、Clip、HardSigmoid、Swish、HardSwish、Elu、GeluTanh、GeluErf、Abs、Erf，另有 i8 到 f32 的 Exp | 除 Abs/Erf 外同左 |
 | 量化二元运算 | i8 的 ADD/MUL/PReLU 和 u8 的 ADD/MUL，均为同类型 | 同左，支持所有合法广播方向 |
 | 类型转换 | 完整的 12×12 标量类型矩阵（`bool`、`i8/u8/i16/u16/i32/u32/i64/u64`、`f16/f32/f64`）。所有 `X -> bool` 均在缩窄前判断是否非零。浮点 `±0.0` 为假，非零值或 NaN 为真 | 完整的 12×12 标量类型矩阵。支持的组合使用 RVV 向量化，其余回退到标量循环 |
@@ -178,6 +179,7 @@ RVV 路径先将全宽整数或浮点值与零比较，float/f16 使用 `vmfne`�
 
 普通运算保留对应架构已有的计算方式。二元运算先按广播规则选择各输入的行和列，再按操作数顺序执行。
 只有 `MUL_ADD` 同时读写输出，即 `out = lhs * rhs + old_out`。其他二元运算均只赋值。
+`GegluErf`、`GegluTanh` 与 `Swiglu` 禁止广播（`lhs_rows != rhs_rows || lhs_cols != rhs_cols` 时抛出异常），FP32 与 FP16 均在 FP32 域计算 `act_f32(float(x)) * float(gate)` 后向输出类型窄化一次。RVV `GegluErf` 沿用现有分段 erf 多项式近似，RVV `GegluTanh` 沿用现有 Padé 有理近似（仅将 Padé 自变量钳位到 `[-9, 9]`，不对最终输出做 `[-256, 256]` 截断），RVV `Swiglu` 沿用现有 `SpeSigmoidConstants` 指数多项式与 2 步 Newton-Raphson 倒数近似（直接通过 IEEE-754 `vfncvt` 窄化到 FP16，不做 `±65504` 截断以保留 `NaN`/`±Inf`）。
 scalar 普通运算保留双精度中间值，包括已有的 i64 精度限制。浮点 RVV Sigmoid/Swish 保留近似指数、倒数修正及 f16 提升和尾部处理方式。
 有符号 RVV INT8 Sigmoid 在舍入、加输出零点前，采用与 F32 Sigmoid 相同的指数范围缩减和两步倒数精化。
 普通路径和查表路径均保持显式 DQ → F32 Sigmoid → Q 的输出编码。这项修正不保证无符号 Sigmoid 或其他量化一元运算也满足同样的等价性。

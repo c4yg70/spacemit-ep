@@ -1064,3 +1064,15 @@
   optional: bias, initial_h, initial_c
   output: Tensor(y), Tensor(y_h), Tensor(y_c)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: geglu
+  # Fused GeGLU: out = gelu(x, approximate) * gate.
+  # Same-shape only (no broadcasting), FP32 and FP16 only, non-quantized.
+  args: (Tensor x, Tensor gate, str approximate = "none")
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: swiglu
+  # Fused SwiGLU: out = swish(x) * gate = (x * sigmoid(x)) * gate.
+  # Same-shape only (no broadcasting), FP32 and FP16 only, non-quantized.
+  args: (Tensor x, Tensor gate)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
