@@ -520,6 +520,7 @@ ColSum 与通道循环准备从打包布局推导形状和步幅。池化使用�
 深度卷积的四个档位均为 FP32、FP16 和有符号 INT8 注册 7x7/s1/d1 实例。
 
 `group == cin == cout` 时，每个输出通道从**同一**输入通道的 `kh*kw` 窗口聚集读取，无跨通道归约。
+对 NWC 布局的一维深度卷积（`pd_op.conv1d`，`group > 1` 且 `cin == cout == group`、非 real-output INT8），Stage2 特化也会将其沿 `axis=1` 升维为零拷贝视图 `pd_op.unsqueeze -> pd_op.conv2d_dw(kh=1, kw=K, sh=1, sw=S, dh=1, dw=D, pads=[0,p0,0,p1]) -> pd_op.squeeze`，权重直接由 `pd_op.conv2d_dw_pack_weight` 从 `[C,1,K]` 打包为 `[NC,1,K,NB]` 并记录四维 `logical_weight_shape=[C,1,1,K]`，从而复用 `1xK` 深度卷积内核与 RVV 滑窗快路径。
 权重在 `pd_op.conv2d_dw_pack_weight`（module_init）中由 `[ic,kh,kw]` 转置为分块的 `[nc,kh,kw,nb]`（`nc = ceil(ic/nb)`，尾块补零），卷积体内**不重复转置**。
 输入聚集与输出写入的坐标空间通过 `ih_stride/iw_stride` 和 `oh_stride/ow_stride` **彻底解耦**，避免在输入完整、输出分块的错位场景（efficientnet）中读错区段。
 

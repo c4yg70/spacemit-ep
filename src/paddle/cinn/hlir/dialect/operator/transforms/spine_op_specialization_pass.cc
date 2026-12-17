@@ -1353,6 +1353,56 @@ class OpSpecializationPass : public ::pir::Pass {
         const auto bias = CastBiasToF32(builder, conv->num_operands() > 2 ? conv->operand_source(2) : ::pir::Value());
         const auto act = ResolveActivation(builder, conv);
         const auto input_type = input.type().cast<DenseTensorType>();
+        const bool real_output_int8 = ReadStrOrDefault(conv, "precision", "float") == "int8" &&
+            !output_dtype.isa<::pir::Int8Type>();
+        const auto input_shape = ValueShape(input);
+        const auto output_shape = OutputShape(conv);
+        if (spatial == 1 && !real_output_int8 && format == "NWC" && input_type.dtype() == output_dtype &&
+            strides.size() == 1U && dilations.size() == 1U && pads.size() == 2U &&
+            pads[0] >= 0 && pads[1] >= 0 &&
+            input_shape.size() == 3U && output_shape.size() == 3U &&
+            group > 1 && weight_shape[1] == 1 && weight_shape[0] == group &&
+            (input_shape[2] < 0 || input_shape[2] == group) && output_shape[2] == group) {
+            const std::vector<int64_t> kernel_2d{ 1, kernel[0] };
+            const std::vector<int64_t> strides_2d{ 1, strides[0] };
+            const std::vector<int64_t> dilations_2d{ 1, dilations[0] };
+            const std::vector<int64_t> paddings_2d{ 0, pads[0], 0, pads[1] };
+            if (hlir::framework::SupportsDepthwiseKernel(caps_, conv, group, kernel_2d, strides_2d, dilations_2d)) {
+                auto * ctx = builder.ir_context();
+                const auto view = [&](const char * name, ::pir::Value value) {
+                    const ::pir::AttributeMap attrs{
+                        { "axis", ::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, 1) }) }
+                    };
+                    return builder.Build({ value }, attrs, ::paddle::dialect::InferMetaForOp(name, { value }, attrs),
+                                         ctx->GetRegisteredOpInfo(name))->result(0);
+                };
+                const auto tile = hlir::framework::DecideInnerTileDepthwise(caps_, conv, group);
+                const auto input_2d = view("pd_op.unsqueeze", input);
+                auto pack = builder.Build<Conv2dDwPackWeightOp>(weight, tile.nb);
+                const auto prepared = PrepareQuantization(builder, conv, bias, act, 0, group,
+                                                          pack.result(0), "nc_kh_kw_nb", false);
+                const std::vector<int64_t> output_shape_2d{ output_shape[0], 1, output_shape[1], output_shape[2] };
+                auto specialized = builder.Build<Conv2dDwOp>(
+                    input_2d, pack.result(0), prepared.bias, prepared.min, prepared.max, prepared.pad,
+                    output_shape_2d, tile.mb, tile.nb, "NHWC", strides_2d, paddings_2d, dilations_2d, kernel_2d,
+                    DenseEpilogue(/*hp_bias=*/false, prepared.precision),
+                    prepared.scale, prepared.correction, prepared.out_zp, prepared.precision);
+                PreserveAlgorithmGeometry(conv, specialized.operation());
+                specialized->set_attribute(
+                    "logical_weight_shape",
+                    ::pir::ArrayAttribute::get(ctx, {
+                        ::pir::Int64Attribute::get(ctx, weight_shape[0]),
+                        ::pir::Int64Attribute::get(ctx, 1),
+                        ::pir::Int64Attribute::get(ctx, 1),
+                        ::pir::Int64Attribute::get(ctx, weight_shape[2]),
+                    }));
+                ::pir::CopySourceProvenance(conv->result(0), specialized.result(0));
+                const auto output_1d = view("pd_op.squeeze", specialized.result(0));
+                ::pir::ReplaceValueAndOutputs(conv->result(0), output_1d, outputs);
+                conv->Erase();
+                return;
+            }
+        }
         const bool reduction = UseFp32ConvReduction(conv);
         const auto direct = spatial == 1 && !reduction ? hlir::framework::QueryDirectConvCapability(
             caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group, weight_shape[1]) :
