@@ -33,9 +33,11 @@ namespace mlir::speir::spekernel_ext::rvv {
 namespace {
 
 struct F32M1Ops {
-    using Element     = float;
-    using InputVector = vfloat32m1_t;
-    using Accumulator = vfloat32m1_t;
+    using Element                          = float;
+    using InputVector                      = vfloat32m1_t;
+    using Accumulator                      = vfloat32m1_t;
+    static constexpr size_t kMax1xKOutputs = 8;
+    static constexpr size_t kMaxKx1Outputs = 16;
 
     static size_t SetVl(int64_t count) { return __riscv_vsetvl_e32m1(count); }
 
@@ -46,6 +48,14 @@ struct F32M1Ops {
     static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle32_v_f32m1(source, vl); }
 
     static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m1(source, vl); }
+
+    static void StoreAcc(float * destination, Accumulator value, size_t vl) {
+        __riscv_vse32_v_f32m1(destination, value, vl);
+    }
+
+    static bool HasNonZero(InputVector value, size_t vl) {
+        return __riscv_vcpop_m_b32(__riscv_vmfne_vf_f32m1_b32(value, 0.0f, vl), vl) != 0;
+    }
 
     static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
         return __riscv_vfmacc_vv_f32m1(acc, input, weight, vl);
@@ -61,9 +71,11 @@ struct F32M1Ops {
 };
 
 struct F32M2Ops {
-    using Element     = float;
-    using InputVector = vfloat32m2_t;
-    using Accumulator = vfloat32m2_t;
+    using Element                          = float;
+    using InputVector                      = vfloat32m2_t;
+    using Accumulator                      = vfloat32m2_t;
+    static constexpr size_t kMax1xKOutputs = 4;
+    static constexpr size_t kMaxKx1Outputs = 8;
 
     static size_t SetVl(int64_t count) { return __riscv_vsetvl_e32m2(count); }
 
@@ -74,6 +86,14 @@ struct F32M2Ops {
     static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle32_v_f32m2(source, vl); }
 
     static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m2(source, vl); }
+
+    static void StoreAcc(float * destination, Accumulator value, size_t vl) {
+        __riscv_vse32_v_f32m2(destination, value, vl);
+    }
+
+    static bool HasNonZero(InputVector value, size_t vl) {
+        return __riscv_vcpop_m_b16(__riscv_vmfne_vf_f32m2_b16(value, 0.0f, vl), vl) != 0;
+    }
 
     static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
         return __riscv_vfmacc_vv_f32m2(acc, input, weight, vl);
@@ -89,9 +109,11 @@ struct F32M2Ops {
 };
 
 struct F16Mf2M1Ops {
-    using Element     = _spe_fp16_;
-    using InputVector = vfloat16mf2_t;
-    using Accumulator = vfloat32m1_t;
+    using Element                          = _spe_fp16_;
+    using InputVector                      = vfloat16mf2_t;
+    using Accumulator                      = vfloat32m1_t;
+    static constexpr size_t kMax1xKOutputs = 8;
+    static constexpr size_t kMaxKx1Outputs = 16;
 
     static size_t SetVl(int64_t count) { return __riscv_vsetvl_e16mf2(count); }
 
@@ -102,6 +124,14 @@ struct F16Mf2M1Ops {
     static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle16_v_f16mf2(source, vl); }
 
     static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m1(source, vl); }
+
+    static void StoreAcc(float * destination, Accumulator value, size_t vl) {
+        __riscv_vse32_v_f32m1(destination, value, vl);
+    }
+
+    static bool HasNonZero(InputVector value, size_t vl) {
+        return __riscv_vcpop_m_b32(__riscv_vmfne_vf_f16mf2_b32(value, static_cast<_spe_fp16_>(0.0f), vl), vl) != 0;
+    }
 
     static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
         return __riscv_vfwmacc_vv_f32m1(acc, input, weight, vl);
@@ -117,9 +147,11 @@ struct F16Mf2M1Ops {
 };
 
 struct F16M1M2Ops {
-    using Element     = _spe_fp16_;
-    using InputVector = vfloat16m1_t;
-    using Accumulator = vfloat32m2_t;
+    using Element                          = _spe_fp16_;
+    using InputVector                      = vfloat16m1_t;
+    using Accumulator                      = vfloat32m2_t;
+    static constexpr size_t kMax1xKOutputs = 8;
+    static constexpr size_t kMaxKx1Outputs = 8;
 
     static size_t SetVl(int64_t count) { return __riscv_vsetvl_e16m1(count); }
 
@@ -130,6 +162,14 @@ struct F16M1M2Ops {
     static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle16_v_f16m1(source, vl); }
 
     static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m2(source, vl); }
+
+    static void StoreAcc(float * destination, Accumulator value, size_t vl) {
+        __riscv_vse32_v_f32m2(destination, value, vl);
+    }
+
+    static bool HasNonZero(InputVector value, size_t vl) {
+        return __riscv_vcpop_m_b16(__riscv_vmfne_vf_f16m1_b16(value, static_cast<_spe_fp16_>(0.0f), vl), vl) != 0;
+    }
 
     static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
         return __riscv_vfwmacc_vv_f32m2(acc, input, weight, vl);
@@ -145,9 +185,11 @@ struct F16M1M2Ops {
 };
 
 struct F16M2M4Ops {
-    using Element     = _spe_fp16_;
-    using InputVector = vfloat16m2_t;
-    using Accumulator = vfloat32m4_t;
+    using Element                          = _spe_fp16_;
+    using InputVector                      = vfloat16m2_t;
+    using Accumulator                      = vfloat32m4_t;
+    static constexpr size_t kMax1xKOutputs = 4;
+    static constexpr size_t kMaxKx1Outputs = 4;
 
     static size_t SetVl(int64_t count) { return __riscv_vsetvl_e16m2(count); }
 
@@ -158,6 +200,14 @@ struct F16M2M4Ops {
     static InputVector LoadWeight(const Element * source, size_t vl) { return __riscv_vle16_v_f16m2(source, vl); }
 
     static Accumulator LoadBias(const float * source, size_t vl) { return __riscv_vle32_v_f32m4(source, vl); }
+
+    static void StoreAcc(float * destination, Accumulator value, size_t vl) {
+        __riscv_vse32_v_f32m4(destination, value, vl);
+    }
+
+    static bool HasNonZero(InputVector value, size_t vl) {
+        return __riscv_vcpop_m_b8(__riscv_vmfne_vf_f16m2_b8(value, static_cast<_spe_fp16_>(0.0f), vl), vl) != 0;
+    }
 
     static Accumulator Fma(Accumulator acc, InputVector input, InputVector weight, size_t vl) {
         return __riscv_vfwmacc_vv_f32m4(acc, input, weight, vl);
@@ -724,6 +774,697 @@ __attribute__((noinline)) void ConvRunBlockCommon(const typename Ops::Element * 
     }
 }
 
+// Register ring-buffer sliding window for 1xK unit-stride unit-dilation runs
+// (kh == 1, sw == 1, dw == 1): computes `blocks` consecutive blocks of
+// `outputs` adjacent output columns over a constant valid tap span [k_lo,
+// k_hi). Each block preloads `outputs` inputs and shifts in 1 new input per
+// tap via compile-time register rotation (zero vector moves, zero out-of-bounds
+// reads beyond p + (k_len + outputs - 2) * iw_stride), cutting input loads from
+// outputs * k_len down to k_len + outputs - 1.
+template <typename Ops, size_t outputs, size_t nb>
+__attribute__((noinline)) void Conv1xKRunLoop(const typename Ops::Element * row_start_ptr,
+                                              int64_t                       blocks,
+                                              int64_t                       k_len,
+                                              int64_t                       iw_stride,
+                                              const typename Ops::Element * weight_start,
+                                              const float *                 init_buf,
+                                              typename Ops::Element *       output,
+                                              float                         min_v,
+                                              float                         max_v,
+                                              int64_t                       ow_stride,
+                                              size_t                        vl) {
+    static_assert(outputs == 2 || outputs == 4 || outputs == 8);
+    constexpr int64_t kNb = static_cast<int64_t>(nb);
+
+    for (int64_t blk = 0; blk < blocks; ++blk) {
+        const auto * p    = row_start_ptr + blk * static_cast<int64_t>(outputs) * iw_stride;
+        const auto * wp   = weight_start;
+        auto *       outp = output + blk * static_cast<int64_t>(outputs) * ow_stride;
+        const auto   init = init_buf != nullptr ? Ops::LoadBias(init_buf, vl) : Ops::Zero(vl);
+
+        if constexpr (outputs == 8) {
+            auto s0 = init, s1 = init, s2 = init, s3 = init;
+            auto s4 = init, s5 = init, s6 = init, s7 = init;
+
+            auto x0 = Ops::LoadInput(p + 0 * iw_stride, vl);
+            auto x1 = Ops::LoadInput(p + 1 * iw_stride, vl);
+            auto x2 = Ops::LoadInput(p + 2 * iw_stride, vl);
+            auto x3 = Ops::LoadInput(p + 3 * iw_stride, vl);
+            auto x4 = Ops::LoadInput(p + 4 * iw_stride, vl);
+            auto x5 = Ops::LoadInput(p + 5 * iw_stride, vl);
+            auto x6 = Ops::LoadInput(p + 6 * iw_stride, vl);
+            auto x7 = Ops::LoadInput(p + 7 * iw_stride, vl);
+            p += 8 * iw_stride;
+
+#define DW1XK_STEP8(A0, A1, A2, A3, A4, A5, A6, A7, W_OFF) \
+    do {                                                   \
+        const auto w = Ops::LoadWeight(wp + (W_OFF), vl);  \
+        s0           = Ops::Fma(s0, (A0), w, vl);          \
+        s1           = Ops::Fma(s1, (A1), w, vl);          \
+        s2           = Ops::Fma(s2, (A2), w, vl);          \
+        s3           = Ops::Fma(s3, (A3), w, vl);          \
+        s4           = Ops::Fma(s4, (A4), w, vl);          \
+        s5           = Ops::Fma(s5, (A5), w, vl);          \
+        s6           = Ops::Fma(s6, (A6), w, vl);          \
+        s7           = Ops::Fma(s7, (A7), w, vl);          \
+    } while (0)
+
+            int64_t t = 0;
+            for (; t + 8 <= k_len; t += 8, wp += 8 * kNb) {
+                DW1XK_STEP8(x0, x1, x2, x3, x4, x5, x6, x7, 0 * kNb);
+                x0 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x1, x2, x3, x4, x5, x6, x7, x0, 1 * kNb);
+                x1 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x2, x3, x4, x5, x6, x7, x0, x1, 2 * kNb);
+                x2 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x3, x4, x5, x6, x7, x0, x1, x2, 3 * kNb);
+                x3 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x4, x5, x6, x7, x0, x1, x2, x3, 4 * kNb);
+                x4 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x5, x6, x7, x0, x1, x2, x3, x4, 5 * kNb);
+                x5 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x6, x7, x0, x1, x2, x3, x4, x5, 6 * kNb);
+                x6 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP8(x7, x0, x1, x2, x3, x4, x5, x6, 7 * kNb);
+                if (t + 8 < k_len) {
+                    x7 = Ops::LoadInput(p, vl);
+                    p += iw_stride;
+                }
+            }
+            const int64_t rem = k_len - t;
+            if (rem >= 1) {
+                DW1XK_STEP8(x0, x1, x2, x3, x4, x5, x6, x7, 0 * kNb);
+                if (rem > 1) {
+                    x0 = Ops::LoadInput(p, vl);
+                    p += iw_stride;
+                    DW1XK_STEP8(x1, x2, x3, x4, x5, x6, x7, x0, 1 * kNb);
+                    if (rem > 2) {
+                        x1 = Ops::LoadInput(p, vl);
+                        p += iw_stride;
+                        DW1XK_STEP8(x2, x3, x4, x5, x6, x7, x0, x1, 2 * kNb);
+                        if (rem > 3) {
+                            x2 = Ops::LoadInput(p, vl);
+                            p += iw_stride;
+                            DW1XK_STEP8(x3, x4, x5, x6, x7, x0, x1, x2, 3 * kNb);
+                            if (rem > 4) {
+                                x3 = Ops::LoadInput(p, vl);
+                                p += iw_stride;
+                                DW1XK_STEP8(x4, x5, x6, x7, x0, x1, x2, x3, 4 * kNb);
+                                if (rem > 5) {
+                                    x4 = Ops::LoadInput(p, vl);
+                                    p += iw_stride;
+                                    DW1XK_STEP8(x5, x6, x7, x0, x1, x2, x3, x4, 5 * kNb);
+                                    if (rem > 6) {
+                                        x5 = Ops::LoadInput(p, vl);
+                                        p += iw_stride;
+                                        DW1XK_STEP8(x6, x7, x0, x1, x2, x3, x4, x5, 6 * kNb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#undef DW1XK_STEP8
+
+            Ops::Store(outp + 0 * ow_stride, Ops::Clip(s0, min_v, max_v, vl), vl);
+            Ops::Store(outp + 1 * ow_stride, Ops::Clip(s1, min_v, max_v, vl), vl);
+            Ops::Store(outp + 2 * ow_stride, Ops::Clip(s2, min_v, max_v, vl), vl);
+            Ops::Store(outp + 3 * ow_stride, Ops::Clip(s3, min_v, max_v, vl), vl);
+            Ops::Store(outp + 4 * ow_stride, Ops::Clip(s4, min_v, max_v, vl), vl);
+            Ops::Store(outp + 5 * ow_stride, Ops::Clip(s5, min_v, max_v, vl), vl);
+            Ops::Store(outp + 6 * ow_stride, Ops::Clip(s6, min_v, max_v, vl), vl);
+            Ops::Store(outp + 7 * ow_stride, Ops::Clip(s7, min_v, max_v, vl), vl);
+        } else if constexpr (outputs == 4) {
+            auto s0 = init, s1 = init, s2 = init, s3 = init;
+
+            auto x0 = Ops::LoadInput(p + 0 * iw_stride, vl);
+            auto x1 = Ops::LoadInput(p + 1 * iw_stride, vl);
+            auto x2 = Ops::LoadInput(p + 2 * iw_stride, vl);
+            auto x3 = Ops::LoadInput(p + 3 * iw_stride, vl);
+            p += 4 * iw_stride;
+
+#define DW1XK_STEP4(A0, A1, A2, A3, W_OFF)                \
+    do {                                                  \
+        const auto w = Ops::LoadWeight(wp + (W_OFF), vl); \
+        s0           = Ops::Fma(s0, (A0), w, vl);         \
+        s1           = Ops::Fma(s1, (A1), w, vl);         \
+        s2           = Ops::Fma(s2, (A2), w, vl);         \
+        s3           = Ops::Fma(s3, (A3), w, vl);         \
+    } while (0)
+
+            int64_t t = 0;
+            for (; t + 4 <= k_len; t += 4, wp += 4 * kNb) {
+                DW1XK_STEP4(x0, x1, x2, x3, 0 * kNb);
+                x0 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP4(x1, x2, x3, x0, 1 * kNb);
+                x1 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP4(x2, x3, x0, x1, 2 * kNb);
+                x2 = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                DW1XK_STEP4(x3, x0, x1, x2, 3 * kNb);
+                if (t + 4 < k_len) {
+                    x3 = Ops::LoadInput(p, vl);
+                    p += iw_stride;
+                }
+            }
+            const int64_t rem = k_len - t;
+            if (rem >= 1) {
+                DW1XK_STEP4(x0, x1, x2, x3, 0 * kNb);
+                if (rem > 1) {
+                    x0 = Ops::LoadInput(p, vl);
+                    p += iw_stride;
+                    DW1XK_STEP4(x1, x2, x3, x0, 1 * kNb);
+                    if (rem > 2) {
+                        x1 = Ops::LoadInput(p, vl);
+                        p += iw_stride;
+                        DW1XK_STEP4(x2, x3, x0, x1, 2 * kNb);
+                    }
+                }
+            }
+#undef DW1XK_STEP4
+
+            Ops::Store(outp + 0 * ow_stride, Ops::Clip(s0, min_v, max_v, vl), vl);
+            Ops::Store(outp + 1 * ow_stride, Ops::Clip(s1, min_v, max_v, vl), vl);
+            Ops::Store(outp + 2 * ow_stride, Ops::Clip(s2, min_v, max_v, vl), vl);
+            Ops::Store(outp + 3 * ow_stride, Ops::Clip(s3, min_v, max_v, vl), vl);
+        } else {
+            auto s0 = init, s1 = init;
+            auto x0 = Ops::LoadInput(p + 0 * iw_stride, vl);
+            auto x1 = Ops::LoadInput(p + 1 * iw_stride, vl);
+            p += 2 * iw_stride;
+
+            int64_t t = 0;
+            for (; t + 2 <= k_len; t += 2, wp += 2 * kNb) {
+                const auto w0 = Ops::LoadWeight(wp + 0 * kNb, vl);
+                s0            = Ops::Fma(s0, x0, w0, vl);
+                s1            = Ops::Fma(s1, x1, w0, vl);
+                x0            = Ops::LoadInput(p, vl);
+                p += iw_stride;
+                const auto w1 = Ops::LoadWeight(wp + 1 * kNb, vl);
+                s0            = Ops::Fma(s0, x1, w1, vl);
+                s1            = Ops::Fma(s1, x0, w1, vl);
+                if (t + 2 < k_len) {
+                    x1 = Ops::LoadInput(p, vl);
+                    p += iw_stride;
+                }
+            }
+            if (t < k_len) {
+                const auto w0 = Ops::LoadWeight(wp, vl);
+                s0            = Ops::Fma(s0, x0, w0, vl);
+                s1            = Ops::Fma(s1, x1, w0, vl);
+            }
+
+            Ops::Store(outp + 0 * ow_stride, Ops::Clip(s0, min_v, max_v, vl), vl);
+            Ops::Store(outp + 1 * ow_stride, Ops::Clip(s1, min_v, max_v, vl), vl);
+        }
+    }
+}
+
+// Multi-output edge block for 1xK unit-stride unit-dilation (kh == 1, sw == 1,
+// dw == 1): computes `outputs` adjacent columns [owi, owi + outputs) that have
+// varying left/right valid tap intervals (edge columns or narrow widths where
+// ow < kw). Sharing the weight load across all valid outputs in the block and
+// keeping `outputs` independent accumulators eliminates the serial 1-way FMA
+// latency stall of single-column edge execution.
+template <typename Ops, size_t outputs, size_t nb>
+__attribute__((noinline)) void Conv1xKEdgeBlock(const typename Ops::Element * row,
+                                                int64_t                       owi,
+                                                int64_t                       kw,
+                                                int64_t                       valid_w_begin,
+                                                int64_t                       valid_w_end,
+                                                int64_t                       iw_stride,
+                                                const typename Ops::Element * weight,
+                                                const float *                 bias,
+                                                const typename Ops::Element * pad,
+                                                bool                          has_pad,
+                                                typename Ops::Element *       outp,
+                                                float                         min_v,
+                                                float                         max_v,
+                                                int64_t                       ow_stride,
+                                                size_t                        vl) {
+    static_assert(outputs == 4 || outputs == 8);
+    constexpr int64_t kNb  = static_cast<int64_t>(nb);
+    constexpr int64_t kOut = static_cast<int64_t>(outputs);
+    const auto        init = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
+    const auto        pvec = has_pad ? Ops::LoadInput(pad, vl) : Ops::LoadInput(weight, vl);
+    const auto *      base = row + (owi - valid_w_begin) * iw_stride;
+
+    auto s0 = init, s1 = init, s2 = init, s3 = init;
+    auto s4 = init, s5 = init, s6 = init, s7 = init;
+
+    // If !has_pad, only taps that touch at least one valid column in [owi, owi + outputs) contribute.
+    int64_t k_begin = 0;
+    int64_t k_end   = kw;
+    if (!has_pad) {
+        const int64_t lo = valid_w_begin - (owi + kOut - 1);
+        const int64_t hi = valid_w_end - owi;
+        if (lo > k_begin) {
+            k_begin = lo;
+        }
+        if (hi < k_end) {
+            k_end = hi;
+        }
+    }
+
+    for (int64_t kwi = k_begin; kwi < k_end; ++kwi) {
+        const auto    w  = Ops::LoadWeight(weight + kwi * kNb, vl);
+        const int64_t w0 = owi + kwi;
+        const auto *  p  = base + kwi * iw_stride;
+        if (w0 >= valid_w_begin && w0 + kOut <= valid_w_end) {
+            s0 = Ops::Fma(s0, Ops::LoadInput(p + 0 * iw_stride, vl), w, vl);
+            s1 = Ops::Fma(s1, Ops::LoadInput(p + 1 * iw_stride, vl), w, vl);
+            s2 = Ops::Fma(s2, Ops::LoadInput(p + 2 * iw_stride, vl), w, vl);
+            s3 = Ops::Fma(s3, Ops::LoadInput(p + 3 * iw_stride, vl), w, vl);
+            if constexpr (outputs == 8) {
+                s4 = Ops::Fma(s4, Ops::LoadInput(p + 4 * iw_stride, vl), w, vl);
+                s5 = Ops::Fma(s5, Ops::LoadInput(p + 5 * iw_stride, vl), w, vl);
+                s6 = Ops::Fma(s6, Ops::LoadInput(p + 6 * iw_stride, vl), w, vl);
+                s7 = Ops::Fma(s7, Ops::LoadInput(p + 7 * iw_stride, vl), w, vl);
+            }
+        } else {
+#define DW1XK_EDGE_LANE(J, ACC)                                                      \
+    do {                                                                             \
+        const int64_t pos = w0 + (J);                                                \
+        if (pos >= valid_w_begin && pos < valid_w_end) {                             \
+            (ACC) = Ops::Fma((ACC), Ops::LoadInput(p + (J) * iw_stride, vl), w, vl); \
+        } else if (has_pad) {                                                        \
+            (ACC) = Ops::Fma((ACC), pvec, w, vl);                                    \
+        }                                                                            \
+    } while (0)
+            DW1XK_EDGE_LANE(0, s0);
+            DW1XK_EDGE_LANE(1, s1);
+            DW1XK_EDGE_LANE(2, s2);
+            DW1XK_EDGE_LANE(3, s3);
+            if constexpr (outputs == 8) {
+                DW1XK_EDGE_LANE(4, s4);
+                DW1XK_EDGE_LANE(5, s5);
+                DW1XK_EDGE_LANE(6, s6);
+                DW1XK_EDGE_LANE(7, s7);
+            }
+#undef DW1XK_EDGE_LANE
+        }
+    }
+
+    Ops::Store(outp + 0 * ow_stride, Ops::Clip(s0, min_v, max_v, vl), vl);
+    Ops::Store(outp + 1 * ow_stride, Ops::Clip(s1, min_v, max_v, vl), vl);
+    Ops::Store(outp + 2 * ow_stride, Ops::Clip(s2, min_v, max_v, vl), vl);
+    Ops::Store(outp + 3 * ow_stride, Ops::Clip(s3, min_v, max_v, vl), vl);
+    if constexpr (outputs == 8) {
+        Ops::Store(outp + 4 * ow_stride, Ops::Clip(s4, min_v, max_v, vl), vl);
+        Ops::Store(outp + 5 * ow_stride, Ops::Clip(s5, min_v, max_v, vl), vl);
+        Ops::Store(outp + 6 * ow_stride, Ops::Clip(s6, min_v, max_v, vl), vl);
+        Ops::Store(outp + 7 * ow_stride, Ops::Clip(s7, min_v, max_v, vl), vl);
+    }
+}
+
+// Fast path for kh == 1, sw == 1, dw == 1 (1xK horizontal strip DWConv).
+template <typename Ops, size_t nb>
+void DispatchCommon1xK(const typename Ops::Element * const * input_rows,
+                       const typename Ops::Element *         weight,
+                       const float *                         bias,
+                       typename Ops::Element *               output,
+                       float                                 min_v,
+                       float                                 max_v,
+                       int64_t                               input_row_count,
+                       int64_t                               valid_w_begin,
+                       int64_t                               valid_w_end,
+                       int64_t                               iw_stride,
+                       int64_t                               oh,
+                       int64_t                               ow,
+                       int64_t                               oh_stride,
+                       int64_t                               ow_stride,
+                       int64_t                               kw,
+                       int64_t                               sh,
+                       const typename Ops::Element *         pad,
+                       bool                                  has_pad,
+                       size_t                                vl) {
+    constexpr size_t  kMaxOutputs  = Ops::kMax1xKOutputs;
+    constexpr size_t  kEdgeOutputs = kMaxOutputs == 8 ? 8 : 4;
+    constexpr int64_t kNb          = static_cast<int64_t>(nb);
+    const auto        initial      = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
+    const auto        pad_vec      = has_pad ? Ops::LoadInput(pad, vl) : Ops::LoadInput(weight, vl);
+
+    // Dense interior span [dense_lo, dense_hi) where every tap [0, kw) is valid.
+    int64_t dense_lo = valid_w_begin > 0 ? valid_w_begin : 0;
+    int64_t dense_hi = valid_w_end - kw + 1;
+    if (dense_lo > ow) {
+        dense_lo = ow;
+    }
+    if (dense_hi < dense_lo) {
+        dense_hi = dense_lo;
+    }
+    if (dense_hi > ow) {
+        dense_hi = ow;
+    }
+
+    auto process_edge_span = [&](const typename Ops::Element * row, typename Ops::Element * row_output, int64_t beg,
+                                 int64_t end) {
+        int64_t owi = beg;
+        while (owi + static_cast<int64_t>(kEdgeOutputs) <= end) {
+            Conv1xKEdgeBlock<Ops, kEdgeOutputs, nb>(row, owi, kw, valid_w_begin, valid_w_end, iw_stride, weight, bias,
+                                                    pad, has_pad, row_output + owi * ow_stride, min_v, max_v, ow_stride,
+                                                    vl);
+            owi += static_cast<int64_t>(kEdgeOutputs);
+        }
+        if constexpr (kEdgeOutputs == 8) {
+            if (owi + 4 <= end) {
+                Conv1xKEdgeBlock<Ops, 4, nb>(row, owi, kw, valid_w_begin, valid_w_end, iw_stride, weight, bias, pad,
+                                             has_pad, row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += 4;
+            }
+        }
+        while (owi < end) {
+            const int64_t k_lo     = DepthwiseTapLower(valid_w_begin, owi, 1, kw);
+            const int64_t k_hi     = DepthwiseTapLower(valid_w_end, owi, 1, kw);
+            const int64_t k_hi_eff = k_hi > k_lo ? k_hi : k_lo;
+            const int64_t k_len    = k_hi_eff - k_lo;
+            auto          sum0     = initial;
+            if (has_pad) {
+                for (int64_t kwi = 0; kwi < k_lo; ++kwi) {
+                    sum0 = Ops::Fma(sum0, pad_vec, Ops::LoadWeight(weight + kwi * kNb, vl), vl);
+                }
+                for (int64_t kwi = k_hi_eff; kwi < kw; ++kwi) {
+                    sum0 = Ops::Fma(sum0, pad_vec, Ops::LoadWeight(weight + kwi * kNb, vl), vl);
+                }
+            }
+            const auto * p  = row + (owi + k_lo - valid_w_begin) * iw_stride;
+            const auto * wp = weight + k_lo * kNb;
+            for (int64_t t = 0; t < k_len; ++t, p += iw_stride, wp += kNb) {
+                sum0 = Ops::Fma(sum0, Ops::LoadInput(p, vl), Ops::LoadWeight(wp, vl), vl);
+            }
+            Ops::Store(row_output + owi * ow_stride, Ops::Clip(sum0, min_v, max_v, vl), vl);
+            ++owi;
+        }
+    };
+
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        const int64_t           row_index = ohi * sh;
+        const auto *            row = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
+        typename Ops::Element * row_output = output + ohi * oh_stride;
+        if (row == nullptr) {
+            auto row_acc = initial;
+            if (has_pad) {
+                for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                    row_acc = Ops::Fma(row_acc, pad_vec, Ops::LoadWeight(weight + kwi * kNb, vl), vl);
+                }
+            }
+            const auto clipped = Ops::Clip(row_acc, min_v, max_v, vl);
+            for (int64_t owi = 0; owi < ow; ++owi) {
+                Ops::Store(row_output + owi * ow_stride, clipped, vl);
+            }
+            continue;
+        }
+
+        if (dense_lo > 0) {
+            process_edge_span(row, row_output, 0, dense_lo);
+        }
+
+        int64_t owi = dense_lo;
+        if (owi < dense_hi) {
+            if (owi + static_cast<int64_t>(kMaxOutputs) <= dense_hi) {
+                const int64_t blocks = (dense_hi - owi) / static_cast<int64_t>(kMaxOutputs);
+                Conv1xKRunLoop<Ops, kMaxOutputs, nb>(row + (owi - valid_w_begin) * iw_stride, blocks, kw, iw_stride,
+                                                     weight, bias, row_output + owi * ow_stride, min_v, max_v,
+                                                     ow_stride, vl);
+                owi += blocks * static_cast<int64_t>(kMaxOutputs);
+            }
+            if constexpr (kMaxOutputs == 8) {
+                if (owi + 4 <= dense_hi) {
+                    Conv1xKRunLoop<Ops, 4, nb>(row + (owi - valid_w_begin) * iw_stride, 1, kw, iw_stride, weight, bias,
+                                               row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                    owi += 4;
+                }
+            }
+            if (owi + 2 <= dense_hi) {
+                Conv1xKRunLoop<Ops, 2, nb>(row + (owi - valid_w_begin) * iw_stride, 1, kw, iw_stride, weight, bias,
+                                           row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += 2;
+            }
+            if (owi < dense_hi) {
+                auto         sum0 = initial;
+                const auto * p    = row + (owi - valid_w_begin) * iw_stride;
+                const auto * wp   = weight;
+                for (int64_t t = 0; t < kw; ++t, p += iw_stride, wp += kNb) {
+                    sum0 = Ops::Fma(sum0, Ops::LoadInput(p, vl), Ops::LoadWeight(wp, vl), vl);
+                }
+                Ops::Store(row_output + owi * ow_stride, Ops::Clip(sum0, min_v, max_v, vl), vl);
+                ++owi;
+            }
+        }
+
+        if (dense_hi < ow) {
+            process_edge_span(row, row_output, dense_hi, ow);
+        }
+    }
+}
+
+// Compacted Kx1 vertical strip loop (kw == 1): valid (rebased_row, weight)
+// pairs are compacted once per output row by the caller, removing all per-block
+// row bounds checks, null-row branches, and 1-iteration kwi loops. Because no
+// horizontal input ring registers are needed, column blocking widens up to 16 /
+// 8 / 4 outputs without spilling.
+template <typename Ops, size_t outputs>
+__attribute__((noinline)) void ConvKx1RunLoop(const typename Ops::Element * const * valid_rows,
+                                              const typename Ops::Element * const * valid_weights,
+                                              int64_t                               valid_count,
+                                              int64_t                               blocks,
+                                              int64_t                               base_col_off,
+                                              int64_t                               out_step,
+                                              const float *                         init_buf,
+                                              typename Ops::Element *               output,
+                                              float                                 min_v,
+                                              float                                 max_v,
+                                              int64_t                               ow_stride,
+                                              size_t                                vl) {
+    static_assert(outputs == 1 || outputs == 2 || outputs == 4 || outputs == 8 || outputs == 16);
+
+    for (int64_t blk = 0; blk < blocks; ++blk) {
+        const int64_t col_off = base_col_off + blk * static_cast<int64_t>(outputs) * out_step;
+        auto *        outp    = output + blk * static_cast<int64_t>(outputs) * ow_stride;
+        const auto    init    = init_buf != nullptr ? Ops::LoadBias(init_buf, vl) : Ops::Zero(vl);
+
+        auto s0  = init;
+        auto s1  = init;
+        auto s2  = init;
+        auto s3  = init;
+        auto s4  = init;
+        auto s5  = init;
+        auto s6  = init;
+        auto s7  = init;
+        auto s8  = init;
+        auto s9  = init;
+        auto s10 = init;
+        auto s11 = init;
+        auto s12 = init;
+        auto s13 = init;
+        auto s14 = init;
+        auto s15 = init;
+
+        for (int64_t t = 0; t < valid_count; ++t) {
+            const auto   w = Ops::LoadWeight(valid_weights[t], vl);
+            const auto * p = valid_rows[t] + col_off;
+            s0             = Ops::Fma(s0, Ops::LoadInput(p + 0 * out_step, vl), w, vl);
+            if constexpr (outputs > 1) {
+                s1 = Ops::Fma(s1, Ops::LoadInput(p + 1 * out_step, vl), w, vl);
+            }
+            if constexpr (outputs > 2) {
+                s2 = Ops::Fma(s2, Ops::LoadInput(p + 2 * out_step, vl), w, vl);
+                s3 = Ops::Fma(s3, Ops::LoadInput(p + 3 * out_step, vl), w, vl);
+            }
+            if constexpr (outputs > 4) {
+                s4 = Ops::Fma(s4, Ops::LoadInput(p + 4 * out_step, vl), w, vl);
+                s5 = Ops::Fma(s5, Ops::LoadInput(p + 5 * out_step, vl), w, vl);
+                s6 = Ops::Fma(s6, Ops::LoadInput(p + 6 * out_step, vl), w, vl);
+                s7 = Ops::Fma(s7, Ops::LoadInput(p + 7 * out_step, vl), w, vl);
+            }
+            if constexpr (outputs > 8) {
+                s8  = Ops::Fma(s8, Ops::LoadInput(p + 8 * out_step, vl), w, vl);
+                s9  = Ops::Fma(s9, Ops::LoadInput(p + 9 * out_step, vl), w, vl);
+                s10 = Ops::Fma(s10, Ops::LoadInput(p + 10 * out_step, vl), w, vl);
+                s11 = Ops::Fma(s11, Ops::LoadInput(p + 11 * out_step, vl), w, vl);
+                s12 = Ops::Fma(s12, Ops::LoadInput(p + 12 * out_step, vl), w, vl);
+                s13 = Ops::Fma(s13, Ops::LoadInput(p + 13 * out_step, vl), w, vl);
+                s14 = Ops::Fma(s14, Ops::LoadInput(p + 14 * out_step, vl), w, vl);
+                s15 = Ops::Fma(s15, Ops::LoadInput(p + 15 * out_step, vl), w, vl);
+            }
+        }
+
+        Ops::Store(outp + 0 * ow_stride, Ops::Clip(s0, min_v, max_v, vl), vl);
+        if constexpr (outputs > 1) {
+            Ops::Store(outp + 1 * ow_stride, Ops::Clip(s1, min_v, max_v, vl), vl);
+        }
+        if constexpr (outputs > 2) {
+            Ops::Store(outp + 2 * ow_stride, Ops::Clip(s2, min_v, max_v, vl), vl);
+            Ops::Store(outp + 3 * ow_stride, Ops::Clip(s3, min_v, max_v, vl), vl);
+        }
+        if constexpr (outputs > 4) {
+            Ops::Store(outp + 4 * ow_stride, Ops::Clip(s4, min_v, max_v, vl), vl);
+            Ops::Store(outp + 5 * ow_stride, Ops::Clip(s5, min_v, max_v, vl), vl);
+            Ops::Store(outp + 6 * ow_stride, Ops::Clip(s6, min_v, max_v, vl), vl);
+            Ops::Store(outp + 7 * ow_stride, Ops::Clip(s7, min_v, max_v, vl), vl);
+        }
+        if constexpr (outputs > 8) {
+            Ops::Store(outp + 8 * ow_stride, Ops::Clip(s8, min_v, max_v, vl), vl);
+            Ops::Store(outp + 9 * ow_stride, Ops::Clip(s9, min_v, max_v, vl), vl);
+            Ops::Store(outp + 10 * ow_stride, Ops::Clip(s10, min_v, max_v, vl), vl);
+            Ops::Store(outp + 11 * ow_stride, Ops::Clip(s11, min_v, max_v, vl), vl);
+            Ops::Store(outp + 12 * ow_stride, Ops::Clip(s12, min_v, max_v, vl), vl);
+            Ops::Store(outp + 13 * ow_stride, Ops::Clip(s13, min_v, max_v, vl), vl);
+            Ops::Store(outp + 14 * ow_stride, Ops::Clip(s14, min_v, max_v, vl), vl);
+            Ops::Store(outp + 15 * ow_stride, Ops::Clip(s15, min_v, max_v, vl), vl);
+        }
+    }
+}
+
+// Fast path for kw == 1 with kh <= 64 (Kx1 vertical strip DWConv).
+template <typename Ops, size_t nb>
+void DispatchCommonKx1(const typename Ops::Element * const * input_rows,
+                       const typename Ops::Element *         weight,
+                       const float *                         bias,
+                       typename Ops::Element *               output,
+                       float                                 min_v,
+                       float                                 max_v,
+                       int64_t                               input_row_count,
+                       int64_t                               valid_w_begin,
+                       int64_t                               valid_w_end,
+                       int64_t                               iw_stride,
+                       int64_t                               oh,
+                       int64_t                               ow,
+                       int64_t                               oh_stride,
+                       int64_t                               ow_stride,
+                       int64_t                               kh,
+                       int64_t                               sh,
+                       int64_t                               sw,
+                       int64_t                               dh,
+                       const typename Ops::Element *         pad,
+                       bool                                  has_pad,
+                       size_t                                vl) {
+    constexpr size_t  kMaxOutputs     = Ops::kMaxKx1Outputs;
+    constexpr int64_t kMaxCompactRows = 64;
+    constexpr int64_t kNb             = static_cast<int64_t>(nb);
+
+    const auto        initial  = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
+    const auto        pad_vec  = has_pad ? Ops::LoadInput(pad, vl) : Ops::LoadInput(weight, vl);
+    const int64_t     out_step = sw * iw_stride;
+    alignas(64) float row_init_storage[128];
+
+    // Valid output column span [col_lo, col_hi) where valid_w_begin <= owi*sw < valid_w_end.
+    int64_t col_lo = valid_w_begin <= 0 ? 0 : (valid_w_begin + sw - 1) / sw;
+    int64_t col_hi = valid_w_end <= 0 ? 0 : (valid_w_end + sw - 1) / sw;
+    if (col_lo > ow) {
+        col_lo = ow;
+    }
+    if (col_hi > ow) {
+        col_hi = ow;
+    }
+    if (col_hi < col_lo) {
+        col_hi = col_lo;
+    }
+
+    const typename Ops::Element * valid_rows[kMaxCompactRows];
+    const typename Ops::Element * valid_weights[kMaxCompactRows];
+
+    for (int64_t ohi = 0; ohi < oh; ++ohi) {
+        const int64_t row_start     = ohi * sh;
+        auto          row_base_acc  = initial;
+        bool          added_pad_acc = false;
+        int64_t       valid_count   = 0;
+
+        for (int64_t khi = 0; khi < kh; ++khi) {
+            const int64_t row_index = row_start + khi * dh;
+            const auto *  row       = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
+            const auto *  w_ptr     = weight + khi * kNb;
+            if (row != nullptr) {
+                valid_rows[valid_count]    = row;
+                valid_weights[valid_count] = w_ptr;
+                ++valid_count;
+            } else if (has_pad) {
+                row_base_acc  = Ops::Fma(row_base_acc, pad_vec, Ops::LoadWeight(w_ptr, vl), vl);
+                added_pad_acc = true;
+            }
+        }
+
+        typename Ops::Element * row_output = output + ohi * oh_stride;
+        if (valid_count == 0) {
+            const auto clipped = Ops::Clip(row_base_acc, min_v, max_v, vl);
+            for (int64_t owi = 0; owi < ow; ++owi) {
+                Ops::Store(row_output + owi * ow_stride, clipped, vl);
+            }
+            continue;
+        }
+
+        if (col_lo > 0 || col_hi < ow) {
+            auto pad_col_acc = row_base_acc;
+            if (has_pad) {
+                for (int64_t t = 0; t < valid_count; ++t) {
+                    pad_col_acc = Ops::Fma(pad_col_acc, pad_vec, Ops::LoadWeight(valid_weights[t], vl), vl);
+                }
+            }
+            const auto clipped = Ops::Clip(pad_col_acc, min_v, max_v, vl);
+            for (int64_t owi = 0; owi < col_lo; ++owi) {
+                Ops::Store(row_output + owi * ow_stride, clipped, vl);
+            }
+            for (int64_t owi = col_hi; owi < ow; ++owi) {
+                Ops::Store(row_output + owi * ow_stride, clipped, vl);
+            }
+        }
+
+        if (col_lo == col_hi) {
+            continue;
+        }
+
+        const float * init_ptr = bias;
+        if (added_pad_acc) {
+            Ops::StoreAcc(row_init_storage, row_base_acc, vl);
+            init_ptr = row_init_storage;
+        }
+
+        int64_t owi = col_lo;
+        if (owi + static_cast<int64_t>(kMaxOutputs) <= col_hi) {
+            const int64_t blocks = (col_hi - owi) / static_cast<int64_t>(kMaxOutputs);
+            ConvKx1RunLoop<Ops, kMaxOutputs>(valid_rows, valid_weights, valid_count, blocks,
+                                             (owi * sw - valid_w_begin) * iw_stride, out_step, init_ptr,
+                                             row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+            owi += blocks * static_cast<int64_t>(kMaxOutputs);
+        }
+        if constexpr (kMaxOutputs >= 16) {
+            if (owi + 8 <= col_hi) {
+                ConvKx1RunLoop<Ops, 8>(valid_rows, valid_weights, valid_count, 1,
+                                       (owi * sw - valid_w_begin) * iw_stride, out_step, init_ptr,
+                                       row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += 8;
+            }
+        }
+        if constexpr (kMaxOutputs >= 8) {
+            if (owi + 4 <= col_hi) {
+                ConvKx1RunLoop<Ops, 4>(valid_rows, valid_weights, valid_count, 1,
+                                       (owi * sw - valid_w_begin) * iw_stride, out_step, init_ptr,
+                                       row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+                owi += 4;
+            }
+        }
+        if (owi + 2 <= col_hi) {
+            ConvKx1RunLoop<Ops, 2>(valid_rows, valid_weights, valid_count, 1, (owi * sw - valid_w_begin) * iw_stride,
+                                   out_step, init_ptr, row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+            owi += 2;
+        }
+        if (owi < col_hi) {
+            ConvKx1RunLoop<Ops, 1>(valid_rows, valid_weights, valid_count, 1, (owi * sw - valid_w_begin) * iw_stride,
+                                   out_step, init_ptr, row_output + owi * ow_stride, min_v, max_v, ow_stride, vl);
+        }
+    }
+}
+
 // Piecewise-constant valid-tap run decomposition for arbitrary (kh, kw, sh,
 // sw, dh, dw): every contiguous column run sharing the same valid tap interval
 // [k_lo, k_hi) hoists all padding contributions once and executes unchecked
@@ -753,8 +1494,22 @@ void DispatchCommon(const typename Ops::Element * const * input_rows,
                     const typename Ops::Element *         pad) {
     static_assert(max_outputs == 2 || max_outputs == 4 || max_outputs == 8);
     const size_t vl      = Ops::SetVl(cin);
-    const auto   initial = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
     const auto   pad_vec = pad != nullptr ? Ops::LoadInput(pad, vl) : Ops::LoadInput(weight, vl);
+    const bool   has_pad = pad != nullptr && Ops::HasNonZero(pad_vec, vl);
+
+    if (kh == 1 && sw == 1 && dw == 1) {
+        DispatchCommon1xK<Ops, nb>(input_rows, weight, bias, output, min_v, max_v, input_row_count, valid_w_begin,
+                                   valid_w_end, iw_stride, oh, ow, oh_stride, ow_stride, kw, sh, pad, has_pad, vl);
+        return;
+    }
+    if (kw == 1 && kh <= 64) {
+        DispatchCommonKx1<Ops, nb>(input_rows, weight, bias, output, min_v, max_v, input_row_count, valid_w_begin,
+                                   valid_w_end, iw_stride, oh, ow, oh_stride, ow_stride, kh, sh, sw, dh, pad, has_pad,
+                                   vl);
+        return;
+    }
+
+    const auto initial = bias != nullptr ? Ops::LoadBias(bias, vl) : Ops::Zero(vl);
 
     for (int64_t ohi = 0; ohi < oh; ++ohi) {
         const int64_t row_start     = ohi * sh;
@@ -765,7 +1520,7 @@ void DispatchCommon(const typename Ops::Element * const * input_rows,
             const auto *  row       = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
             if (row != nullptr) {
                 has_valid_row = true;
-            } else if (pad != nullptr) {
+            } else if (has_pad) {
                 const auto * w_row = weight + khi * kw * static_cast<int64_t>(nb);
                 for (int64_t kwi = 0; kwi < kw; ++kwi) {
                     row_base_acc = Ops::Fma(row_base_acc, pad_vec,
@@ -794,7 +1549,7 @@ void DispatchCommon(const typename Ops::Element * const * input_rows,
             const int64_t k_hi_eff = k_hi > k_lo ? k_hi : k_lo;
 
             auto run_init = row_base_acc;
-            if (pad != nullptr && (k_lo > 0 || k_hi_eff < kw)) {
+            if (has_pad && (k_lo > 0 || k_hi_eff < kw)) {
                 for (int64_t khi = 0; khi < kh; ++khi) {
                     const int64_t row_index = row_start + khi * dh;
                     const auto *  row = row_index >= 0 && row_index < input_row_count ? input_rows[row_index] : nullptr;
