@@ -255,6 +255,40 @@ TEST(TileCompilerTarget, SEKeepsOneCompatibleLayoutForBothMatrixVectorCalls) {
     EXPECT_ANY_THROW(hlir::framework::DecideSEWeightTile(caps, ::pir::Float32Type::get(ctx), "unknown", "sigmoid"));
 }
 
+TEST(TileCompilerTarget, DecideMvWeightTileMatchesTargetAndDType) {
+    auto *                              ctx = ::pir::IrContext::Instance();
+    hlir::framework::TargetCapabilities k3_caps;
+    k3_caps.arch_info.fields.core_ext_info.fields.ime = 2;
+    k3_caps.arch_info.fields.vector_info              = 128;  // 1024-bit VLEN
+    const auto k3_f16 = hlir::framework::DecideMvWeightTile(k3_caps, ::pir::Float16Type::get(ctx));
+    EXPECT_EQ(k3_f16.nb, 32);
+    EXPECT_EQ(k3_f16.kb, 8);
+    EXPECT_FALSE(k3_f16.perm_inner);
+    const auto k3_f32 = hlir::framework::DecideMvWeightTile(k3_caps, ::pir::Float32Type::get(ctx));
+    EXPECT_EQ(k3_f32.nb, 16);
+    EXPECT_EQ(k3_f32.kb, 8);
+    EXPECT_TRUE(k3_f32.perm_inner);
+
+    hlir::framework::TargetCapabilities k1_caps;
+    k1_caps.arch_info.fields.core_ext_info.fields.rvv = 1;
+    k1_caps.arch_info.fields.core_ext_info.fields.ime = 1;
+    k1_caps.arch_info.fields.vector_info              = 32;  // 256-bit VLEN
+    const auto k1_f16 = hlir::framework::DecideMvWeightTile(k1_caps, ::pir::Float16Type::get(ctx));
+    EXPECT_EQ(k1_f16.nb, 32);
+    EXPECT_EQ(k1_f16.kb, 8);
+    EXPECT_TRUE(k1_f16.perm_inner);
+    const auto k1_f32 = hlir::framework::DecideMvWeightTile(k1_caps, ::pir::Float32Type::get(ctx));
+    EXPECT_EQ(k1_f32.nb, 16);
+    EXPECT_EQ(k1_f32.kb, 8);
+    EXPECT_TRUE(k1_f32.perm_inner);
+
+    // Unsupported dtype returns 1x1 unpacked sentinel.
+    const auto i8_tile = hlir::framework::DecideMvWeightTile(k3_caps, ::pir::Int8Type::get(ctx));
+    EXPECT_EQ(i8_tile.nb, 1);
+    EXPECT_EQ(i8_tile.kb, 1);
+    EXPECT_FALSE(i8_tile.perm_inner);
+}
+
 TEST(TileCompilerTarget, RejectsMissingBackendInsteadOfAssumingK3) {
     EXPECT_ANY_THROW(MakeSpacemiTTarget(spert::BackendHandle{}));
 }

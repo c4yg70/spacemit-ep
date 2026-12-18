@@ -354,13 +354,28 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     return DirectConvCapability{tile, half ? 2 : 1};
 }
 
+InnerTile DecideMvWeightTile(const TargetCapabilities & caps, ::pir::Type weight_dtype) {
+    using namespace backends;
+    const int compute = DenseKernelDType(weight_dtype);
+    const bool half = compute == static_cast<int>(SpeKernelDType::kFloat16);
+    const bool single = compute == static_cast<int>(SpeKernelDType::kFloat32);
+    if (!half && !single) {
+        return { 1, 1, 1 };
+    }
+    const InnerTile tile{ 1, half ? 32 : 16, 8, !half || !caps.HasIme2() || caps.VlenBits() != 1024 };
+    if (SupportsSpeConv2dMmt4dPackWeight(compute, tile.nb, tile.kb, tile.perm_inner) &&
+        SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner)) {
+        return tile;
+    }
+    return { 1, 1, 1 };
+}
+
 InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type feature_dtype,
                              const std::string & activation0, const std::string & activation1) {
     using namespace backends;
     const int feature = DenseKernelDType(feature_dtype);
     const bool quantized = feature == static_cast<int>(SpeKernelDType::kInt8);
     const int compute = quantized ? static_cast<int>(SpeKernelDType::kFloat16) : feature;
-    const bool half = compute == static_cast<int>(SpeKernelDType::kFloat16);
     const auto target = caps.KernelTarget();
     const auto mul = SpeKernelBinaryOpId("pd_op.multiply");
     const bool gate = quantized ? SupportsSpeQuantize2D(compute, feature) &&
@@ -376,9 +391,10 @@ InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type featur
     } else {
         SelectSpeReduceNcExtNs(target, feature, compute, mean);
     }
-    const InnerTile tile{ 1, half ? 32 : 16, 8, !half || !caps.HasIme2() || caps.VlenBits() != 1024 };
-    if (SupportsSpeConv2dMmt4dPackWeight(compute, tile.nb, tile.kb, tile.perm_inner) &&
-        SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner)) {
+    const ::pir::Type compute_dtype =
+        quantized ? ::pir::Type(::pir::Float16Type::get(feature_dtype.ir_context())) : feature_dtype;
+    const auto tile = DecideMvWeightTile(caps, compute_dtype);
+    if (tile.nb != 1 || tile.kb != 1) {
         return tile;
     }
     PADDLE_ENFORCE_EQ(SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, 1, 1, false), true,

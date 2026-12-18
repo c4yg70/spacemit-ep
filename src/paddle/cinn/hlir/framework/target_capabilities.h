@@ -156,6 +156,11 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
                                                               int64_t group,
                                                               int64_t group_input_channels);
 
+/// Select the packed MV weight layout for FP32/FP16 matrix-vector ops (SE,
+/// LSTM recurrence). A 1x1 inner block keeps row-major weights when no packed
+/// candidate is available.
+InnerTile DecideMvWeightTile(const TargetCapabilities & caps, ::pir::Type weight_dtype);
+
 /// SE uses one MV layout for both FCs. A 1x1 inner block keeps the
 /// original row-major weights when the packed candidate is unavailable.
 InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type feature_dtype,
