@@ -300,6 +300,40 @@ TEST(DenseAccuracyLevelOptions, DefaultsToOneAndHonorsEnvAndProviderOverride) {
     }
 }
 
+TEST(SpineExecutorFactoryTest, ResolvesSpertBackendDirectlyFromRuntime) {
+    constexpr auto    key = "SPERT_BACKEND";
+    ScopedEnvironment clear(key, nullptr);
+
+    const SpaceMITExecutionProviderInfo default_info{};
+    EXPECT_TRUE(default_info.backend_handle.valid());
+    EXPECT_TRUE(default_info.spert_backend.empty());
+    EXPECT_NE(*spert::backend_name(default_info.backend_handle), '\0');
+
+    for (const char * name : { "spacemit-k1", "spacemit-k3", "spacemit-k3-x100" }) {
+        SCOPED_TRACE(name);
+        const SpaceMITExecutionProviderInfo info({
+            { key, name }
+        });
+        ASSERT_TRUE(info.backend_handle.valid());
+        EXPECT_EQ(info.spert_backend, name);
+        EXPECT_STREQ(spert::backend_name(info.backend_handle), name);
+        EXPECT_EQ(static_cast<int64_t>(info.core_arch_info.fields.core_arch_id),
+                  spert::backend_info(info.backend_handle).core_arch_id);
+    }
+
+    const SpaceMITExecutionProviderInfo alias_info({
+        { key, "spacemit" }
+    });
+    ASSERT_TRUE(alias_info.backend_handle.valid());
+    EXPECT_EQ(alias_info.spert_backend, "spacemit-k3");
+    EXPECT_STREQ(spert::backend_name(alias_info.backend_handle), "spacemit-k3");
+
+    EXPECT_THROW(SpaceMITExecutionProviderInfo({
+                     { key, "spacemit-unknown" }
+    }),
+                 std::exception);
+}
+
 #ifdef SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
 TEST(SpineExecutorFactoryTest, MlirCompilerReceivesSelectedDeviceTarget) {
     using namespace ::spacemit::backend;
@@ -308,15 +342,19 @@ TEST(SpineExecutorFactoryTest, MlirCompilerReceivesSelectedDeviceTarget) {
     ScopedEnvironment compiler(SPACEMIT_EP_MLIR_GRAPH_OPT, "false");
     ScopedEnvironment cache(SPACEMIT_EP_MLIR_CACHE_DIR, testing::TempDir().c_str());
     ScopedEnvironment pipeline(SPACEMIT_EP_MLIR_PIPELINE, nullptr);
-    for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
-        SCOPED_TRACE(target.name);
+    for (const char * target_name : { "spacemit-k1", "spacemit-k3", "spacemit-k3-x100" }) {
+        SCOPED_TRACE(target_name);
         SpineGraphTestBuilder builder("mlir_target");
         builder.AddInput("x", { 4 }, ::spacemit::core::dtype::kFloat32);
         builder.AddOutput("y", { 4 }, ::spacemit::core::dtype::kFloat32);
         builder.AddNode("relu", "Relu", { "x" }, { "y" });
         SpineExecutorConfiguration configuration;
-        configuration.kind                                       = Kind::kSpineMLIRCompiler;
-        configuration.runtime.core_arch_info.fields.core_arch_id = target.arch;
+        configuration.kind                   = Kind::kSpineMLIRCompiler;
+        configuration.runtime.backend_handle = spert::backend(target_name);
+        ASSERT_TRUE(configuration.runtime.backend_handle.valid());
+        const auto core_arch_id =
+            static_cast<SpineCoreArchID>(spert::backend_info(configuration.runtime.backend_handle).core_arch_id);
+        SpineCoreInfo::GetSpineCoreArchInfo(configuration.runtime.core_arch_info, core_arch_id);
         auto     executor = CreateSpineGraphExecutor(builder.Build(), configuration);
         float    data[4]{};
         int64_t  shape[]{ 4 };
@@ -332,7 +370,7 @@ TEST(SpineExecutorFactoryTest, MlirCompilerReceivesSelectedDeviceTarget) {
             const std::string message = error.what();
             EXPECT_NE(message.find("failed to lower MLIR module"), std::string::npos) << message;
             EXPECT_NE(message.find("--spine-graph-e2e-ref-pipeline"), std::string::npos) << message;
-            EXPECT_NE(message.find("-mtarget=" + std::string(target.name)), std::string::npos) << message;
+            EXPECT_NE(message.find("-mtarget=" + std::string(target_name)), std::string::npos) << message;
         }
     }
 }

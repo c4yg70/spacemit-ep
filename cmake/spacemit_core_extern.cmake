@@ -57,6 +57,7 @@ FetchContent_Declare(spine-runtime SOURCE_DIR "${SPINE_RUNTIME_SOURCE_DIR}"
                                    EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(spine-runtime)
 FetchContent_GetProperties(spine-runtime SOURCE_DIR SPINE_RUNTIME_SOURCE_DIR)
+FetchContent_GetProperties(mimalloc SOURCE_DIR SPERT_MIMALLOC_SOURCE_DIR)
 
 # Make sure submodules have been checked out before configuring.
 set(_required_spine_sources
