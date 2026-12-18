@@ -46,19 +46,6 @@ std::string VecStrToStr(const std::vector<std::string> & str_vec) {
 std::string VecIntToStr(const std::vector<int> & str_vec) {
     return VecToStr<int>(str_vec, [](const int v) { return std::to_string(v); });
 }
-
-const char * SpineCoreArchName(SpineCoreArchID arch) {
-    return ::spacemit::core::SpineCoreArchName(arch);
-}
-
-SpineCoreArchID ParseSpertBackend(const std::string & prefer_core_arch) {
-    for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
-        if (target.name == prefer_core_arch) {
-            return target.arch;
-        }
-    }
-    SPINE_THROW_EX("Unsupported prefer core arch id: {0}", prefer_core_arch);
-}
 }  // namespace spacemit
 
 SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordered_map<std::string, std::string> & po) {
@@ -104,10 +91,7 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         use_global_thread_pool = std::stoi(it->second) > 0;
     }
 
-    backend_handle    = spert::default_backend();
-    auto core_arch_id = SpineCoreArchID(spert::backend_info(backend_handle).core_arch_id);
-    SpineCoreInfo::GetSpineCoreArchInfo(core_arch_info, core_arch_id);
-
+    backend_handle = spert::default_backend();
     spert_backend =
         ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(::spacemit::core::SPERT_BACKEND, "");
     epc_dir =
@@ -120,13 +104,14 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
     }
 
     if (!spert_backend.empty()) {
-        core_arch_id   = spacemit::ParseSpertBackend(spert_backend);
         backend_handle = spert::backend(spert_backend);
         if (!backend_handle.valid()) {
             SPINE_THROW_EX("Failed to select backend for core arch id: {0}", spert_backend);
         }
-        SpineCoreInfo::GetSpineCoreArchInfo(core_arch_info, core_arch_id);
+        spert_backend = spert::backend_name(backend_handle);
     }
+    const auto core_arch_id = SpineCoreArchID(spert::backend_info(backend_handle).core_arch_id);
+    SpineCoreInfo::GetSpineCoreArchInfo(core_arch_info, core_arch_id);
 
     // disable_float16_epilogue
     disable_float16_epilogue = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
