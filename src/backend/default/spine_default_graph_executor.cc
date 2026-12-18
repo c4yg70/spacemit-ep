@@ -81,7 +81,7 @@ struct ConstantMemory {
         const auto [it, added] = ranges.emplace(reinterpret_cast<uintptr_t>(slice.Base()), slice.Capacity());
         SPINE_EXPECT(it->second == slice.Capacity(), "Inconsistent constant block extent");
         if (added && slice.IsStandalone()) {
-            adopted_bytes += slice.Capacity();
+            adopted_bytes += slice.View().size();
         }
     }
 
@@ -106,10 +106,16 @@ using ConstantSlices = std::unordered_map<BufferRecord *, framework::OwnedSlice>
 
 // Group new outputs in program order. Keep each slice's true block owner
 // so an adopted fold and a newly packed tensor can coexist in one program.
-void AllocateConstants(const std::vector<BufferRecord *> & records, ConstantSlices & slices) {
-    constexpr size_t    group_bytes = 8 * 1024 * 1024;
-    constexpr size_t    alignment   = SPINE_CACHE_LINE;
-    std::vector<size_t> capacities;
+void AllocateConstants(const std::vector<BufferRecord *> & records,
+                       ConstantSlices &                    slices,
+                       size_t                              first_stagger_slot = 0) {
+    constexpr size_t group_bytes = 8 * 1024 * 1024;
+    constexpr size_t alignment   = SPINE_CACHE_LINE;
+
+    struct BlockPlan {
+        size_t capacity{ 0 };
+        bool   has_large{ false };
+    };
 
     struct Slot {
         BufferRecord * record;
@@ -117,7 +123,9 @@ void AllocateConstants(const std::vector<BufferRecord *> & records, ConstantSlic
         size_t         offset;
     };
 
-    std::vector<Slot> slots;
+    std::vector<BlockPlan> block_plans;
+    std::vector<Slot>      slots;
+    size_t                 large_index = first_stagger_slot;
     for (auto * record : records) {
         const auto bytes = record->Bytes();
         if (!bytes) {
@@ -125,26 +133,60 @@ void AllocateConstants(const std::vector<BufferRecord *> & records, ConstantSlic
             slices.emplace(record, framework::OwnedSlice(nullptr, 0, 0, 0));
             continue;
         }
-        SPINE_EXPECT(bytes <= static_cast<size_t>(INT64_MAX) - alignment + 1, "Default memory size overflow");
-        const size_t aligned = (bytes + alignment - 1) / alignment * alignment;
-        if (capacities.empty() || aligned > group_bytes || capacities.back() > group_bytes - aligned) {
-            capacities.push_back(0);
+        const bool   is_large = bytes >= framework::kLargeConstantStaggerThreshold;
+        const size_t reserve  = is_large ? framework::kConstantStaggerPeriod : 0;
+        SPINE_EXPECT(bytes <= static_cast<size_t>(INT64_MAX) - alignment + 1 - 2 * reserve,
+                     "Default memory size overflow");
+        const size_t aligned    = (bytes + alignment - 1) / alignment * alignment;
+        const size_t target_mod = is_large ? framework::ConstantStaggerTargetMod(large_index++) : 0;
+        const auto   pad_for    = [&](size_t offset) -> size_t {
+            return is_large ? framework::ConstantStaggerPadding(offset, target_mod) : 0;
+        };
+        const size_t tail_reserve = (is_large || (!block_plans.empty() && block_plans.back().has_large)) ?
+                                        framework::kConstantStaggerPeriod :
+                                        0;
+        bool         new_block = block_plans.empty() || aligned > group_bytes || tail_reserve > group_bytes - aligned;
+        if (!new_block) {
+            const size_t cur     = block_plans.back().capacity;
+            const size_t pad     = pad_for(cur);
+            const size_t max_cur = group_bytes - aligned - tail_reserve;
+            new_block            = pad > max_cur || cur > max_cur - pad;
         }
-        slots.push_back({ record, capacities.size() - 1, capacities.back() });
-        capacities.back() += aligned;
+        if (new_block) {
+            block_plans.push_back({});
+        }
+        auto &       plan   = block_plans.back();
+        const size_t pad    = pad_for(plan.capacity);
+        const size_t offset = plan.capacity + pad;
+        plan.capacity       = offset + aligned;
+        plan.has_large |= is_large;
+        slots.push_back({ record, block_plans.size() - 1, offset });
     }
-    std::vector<std::shared_ptr<uint8_t>> blocks;
-    blocks.reserve(capacities.size());
-    for (size_t capacity : capacities) {
-        auto * ptr = static_cast<uint8_t *>(spert::Alloc(capacity));
+
+    struct AllocatedBlock {
+        std::shared_ptr<uint8_t> storage;
+        size_t                   capacity{ 0 };
+        size_t                   base_shift{ 0 };
+    };
+
+    std::vector<AllocatedBlock> blocks;
+    blocks.reserve(block_plans.size());
+    for (const auto & plan : block_plans) {
+        // Reserve one stagger period on blocks carrying large constants so the
+        // logical base can be anchored to 0 mod kConstantStaggerPeriod even when
+        // the allocator returns a pointer not aligned to kConstantStaggerPeriod.
+        const size_t capacity = plan.capacity + (plan.has_large ? framework::kConstantStaggerPeriod : 0);
+        auto *       ptr      = static_cast<uint8_t *>(spert::Alloc(capacity));
         SPINE_EXPECT(ptr, "Default memory allocation failed");
-        blocks.emplace_back(ptr, &spert::Free);
+        const size_t base_shift =
+            plan.has_large ? framework::ConstantStaggerPadding(reinterpret_cast<uintptr_t>(ptr), 0) : 0;
+        blocks.push_back({ std::shared_ptr<uint8_t>(ptr, &spert::Free), capacity, base_shift });
     }
     for (const auto & slot : slots) {
         const auto & block     = blocks[slot.block];
-        slot.record->view.data = block.get() + slot.offset;
-        slices.emplace(slot.record,
-                       framework::OwnedSlice(block, capacities[slot.block], slot.offset, slot.record->Bytes()));
+        const size_t offset    = block.base_shift + slot.offset;
+        slot.record->view.data = block.storage.get() + offset;
+        slices.emplace(slot.record, framework::OwnedSlice(block.storage, block.capacity, offset, slot.record->Bytes()));
     }
 }
 
@@ -537,7 +579,7 @@ struct SpineDefaultGraphExecutor::Impl {
                 preparation.push_back(CreateItem(op));
             }
         }
-        AllocateConstants(persistent, slices);
+        AllocateConstants(persistent, slices, imported.tensor_data.LargeStaggerSlotsUsed());
         for (auto value : copies) {
             auto & record = Record(value);
             if (record.Bytes()) {

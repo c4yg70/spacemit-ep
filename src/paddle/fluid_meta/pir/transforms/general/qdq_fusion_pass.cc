@@ -992,9 +992,9 @@ bool TryLegalizeSplit(::pir::Operation * split,
     return !quantizes.empty();
 }
 
-bool EvaluateSeWeight(::pir::Operation *                 dq,
-                      const TensorDataContext &        constants,
-                      TensorDataContext::ConstantWriter * folded) {
+bool EvaluateSeWeight(::pir::Operation *                    dq,
+                      TensorDataContext &                   constants,
+                      TensorDataContext::ConstantWriter *   folded) {
     const auto values = constants.Int8Data(dq->operand_source(0));
     const auto scales = constants.Read(dq->operand_source(1));
     const auto zps    = constants.Read(dq->operand_source(2));
@@ -1007,7 +1007,7 @@ bool EvaluateSeWeight(::pir::Operation *                 dq,
     }
     const size_t channel_size = values.size() / dims[0];
     if (values.size() > std::numeric_limits<size_t>::max() / sizeof(phi::dtype::float16)) return false;
-    *folded = TensorDataContext::ConstantWriter(values.size() * sizeof(phi::dtype::float16));
+    *folded = constants.CreateConstantWriter(values.size() * sizeof(phi::dtype::float16));
     for (size_t i = 0; i < values.size(); ++i) {
         const size_t channel = scales.size() == 1 ? 0 : i / channel_size;
         const float  real =

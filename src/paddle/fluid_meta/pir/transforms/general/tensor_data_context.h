@@ -42,6 +42,18 @@ struct TensorDataContext {
     const std::string & SourceName(Value value) const { return entries_.at(value).name; }
     bool IsInitializer(Value value) const { return entries_.count(value) != 0; }
 
+    // Assigns deterministic per-compilation stagger slots for large constants
+    // created during folding so adopted and executor-allocated tensors do not
+    // collide on the same cache-set band.
+    ConstantWriter CreateConstantWriter(size_t size) {
+        if (size >= ::spacemit::framework::kLargeConstantStaggerThreshold) {
+            return ConstantWriter(size, large_stagger_slot_++);
+        }
+        return ConstantWriter(size);
+    }
+
+    size_t LargeStaggerSlotsUsed() const { return large_stagger_slot_; }
+
     void RemoveInitializer(Value value) {
         entries_.erase(value);
         order_.erase(std::remove(order_.begin(), order_.end(), value), order_.end());
@@ -332,6 +344,7 @@ struct TensorDataContext {
     std::unordered_map<Value, Entry> entries_;
     Payloads runtime_data;
     std::vector<Value> order_;
+    size_t large_stagger_slot_{ 0 };
 
     template <typename T> static T Load(const uint8_t * ptr) {
         T value;
@@ -373,7 +386,7 @@ struct TensorDataContext {
                          const std::vector<T> & values) {
         if (!block) throw std::invalid_argument("Missing initializer bindings");
         const size_t size = values.size() * sizeof(T);
-        ConstantWriter bytes(size);
+        auto bytes = CreateConstantWriter(size);
         if (size) std::memcpy(bytes.data(), values.data(), size);
         auto * ctx = IrContext::Instance();
         const auto type = DenseTensorType::get(ctx, FloatType::get(ctx), ::common::make_ddim(dims));

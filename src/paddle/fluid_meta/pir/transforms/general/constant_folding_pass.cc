@@ -107,7 +107,7 @@ bool FoldPointwise(::pir::Operation * op, std::vector<::pir::Value> * outputs,
         return value;
     };
     if (elements > std::numeric_limits<size_t>::max() / width) return false;
-    TensorDataContext::ConstantWriter values(elements * width);
+    auto values = constants->CreateConstantWriter(elements * width);
     for (size_t i = 0; i < elements; ++i) {
         const float x = read(0, i);
         const float y = unary ? 0.0f : read(1, i);
