@@ -13,12 +13,6 @@
 
 namespace onnxruntime {
 
-namespace spacemit {
-// The spert backend name a core arch was resolved from, or nullptr when this
-// build has no name for it. Uses the shared mapping in core/cpu_utils.h.
-const char * SpineCoreArchName(SpineCoreArchID arch);
-}  // namespace spacemit
-
 class SpaceMITExecutionProviderInfo {
   public:
     SpaceMITExecutionProviderInfo() : SpaceMITExecutionProviderInfo(std::unordered_map<std::string, std::string>{}) {}

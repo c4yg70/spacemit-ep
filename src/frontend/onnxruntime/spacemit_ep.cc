@@ -172,8 +172,7 @@ void ValidateEpcRegion(const ::spacemit::framework::SpineGraph & graph) {
     tile.tile_compiler_cxx       = info.tile_compiler_cxx;
     tile.tile_compiler_march     = info.tile_compiler_march;
     tile.tile_compiler_ccpkg_dir = info.tile_compiler_ccpkg_dir;
-    const auto * name            = spacemit::SpineCoreArchName(info.core_arch_info.fields.core_arch_id);
-    tile.epc_target_core_arch    = !info.spert_backend.empty() ? info.spert_backend : (name ? name : "");
+    tile.epc_target_core_arch    = spert::backend_name(info.backend_handle);
     return config;
 }
 

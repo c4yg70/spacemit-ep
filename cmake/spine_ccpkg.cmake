@@ -119,6 +119,10 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     -DCMAKE_BUILD_TYPE:STRING=$<CONFIG>
     -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${SPACEMIT_EP_ROOT_DIR}/cmake/linux_riscv64.toolchain.cmake
     -DCMAKE_INSTALL_PREFIX:PATH=${CMAKE_BINARY_DIR}/ccpkg-riscv64/staging)
+  if(SPERT_MIMALLOC_SOURCE_DIR)
+    list(APPEND _spine_device_args
+         "-DFETCHCONTENT_SOURCE_DIR_MIMALLOC:PATH=${SPERT_MIMALLOC_SOURCE_DIR}")
+  endif()
   ExternalProject_Add(
     spine_ccpkg_riscv64
     SOURCE_DIR "${SPACEMIT_EP_ROOT_DIR}/cmake/spine_ccpkg_runtime"
@@ -190,6 +194,11 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
       -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${SPACEMIT_EP_ROOT_DIR}/cmake/oh_riscv64.toolchain.cmake
       -DCMAKE_INSTALL_PREFIX:PATH=${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/staging
     )
+    if(SPERT_MIMALLOC_SOURCE_DIR)
+      list(
+        APPEND _spine_ohos_args
+        "-DFETCHCONTENT_SOURCE_DIR_MIMALLOC:PATH=${SPERT_MIMALLOC_SOURCE_DIR}")
+    endif()
     ExternalProject_Add(
       spine_ccpkg_riscv64_ohos
       SOURCE_DIR "${SPACEMIT_EP_ROOT_DIR}/cmake/spine_ccpkg_runtime"

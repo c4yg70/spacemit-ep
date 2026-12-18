@@ -320,8 +320,9 @@ void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module, const MlirTens
     auto         spine_graph_opt = ResolveMlirTool(SPACEMIT_EP_MLIR_GRAPH_OPT, "spine-graph-opt");
     auto         mlir_translate  = ResolveMlirTool(SPACEMIT_EP_MLIR_TRANSLATE, "mlir-translate");
     auto         llc             = ResolveMlirTool(SPACEMIT_EP_MLIR_LLC, "llc");
-    const char * target_name     = core::SpineCoreArchName(GetCoreArchID());
-    SPINE_EXPECT(target_name != nullptr, "SpineMlir node {} has unsupported target arch 0x{:04X}", GetGraphName(),
+    const char * target_name     = spert::backend_name(GetBackendHandle());
+    SPINE_EXPECT(target_name != nullptr && *target_name != '\0',
+                 "SpineMlir node {} has unsupported target arch 0x{:04X}", GetGraphName(),
                  static_cast<uint16_t>(GetCoreArchID()));
     const std::string target_flag  = std::string("-mtarget=") + target_name;
     // The device C++ compiler comes from the shared SPACEMIT_EPC_DEVICE_CXX
