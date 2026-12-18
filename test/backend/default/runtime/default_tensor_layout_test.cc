@@ -8,6 +8,7 @@
 #include "backend/default/tensor_layout.h"
 #include "backend/spine_executor_factory.h"
 #include "core/core.h"
+#include "framework/constant_buffer.h"
 #include "pir_item_fixture.h"
 #include "spacemit_ep_core.h"
 #include "spert_arch_info.h"
@@ -17,6 +18,7 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace spacemit::test::internal_layout {
@@ -555,6 +557,109 @@ TEST(DefaultPartition, FoldedConstantIsAdoptedAndProtectedAcrossReplicas) {
         EXPECT_EQ(w.Get(i), std::max(0.f, 2 * data[i]));
         EXPECT_EQ(y.Get(i), 3 * w.Get(i));
     }
+}
+
+TEST(DefaultPartition, LargeConstantsStaggerCacheSetOffsetsWithoutChangingValues) {
+    const auto         dtype = core::dtype::kFloat32;
+    constexpr int64_t  count = 131072;  // 512 KiB (at large-constant stagger threshold)
+    std::vector<float> w0(count), w1(count), fa(count), fb(count);
+    for (int64_t i = 0; i < count; ++i) {
+        w0[i] = static_cast<float>((i % 17) - 8);
+        w1[i] = static_cast<float>((i % 13) - 6) * 0.5f;
+        fa[i] = static_cast<float>((i % 11) - 5) * 0.25f;
+        fb[i] = static_cast<float>((i % 7) - 3) * 0.25f;
+    }
+    const auto build_graph = [&]() {
+        Builder builder("staggered_large_constants");
+        builder.AddInput("x", { count }, dtype);
+        builder.AddInitializer("small_bias", { 1 }, dtype);
+        builder.AddInitializer("w0", { count }, dtype);
+        builder.AddInitializer("w1", { count }, dtype);
+        builder.AddInitializer("fa", { count }, dtype);
+        builder.AddInitializer("fb", { count }, dtype);
+        builder.AddTensor("folded", { count }, dtype);
+        builder.AddTensor("s0", { count }, dtype);
+        builder.AddTensor("s1", { count }, dtype);
+        builder.AddTensor("s2", { count }, dtype);
+        builder.AddOutput("y", { count }, dtype);
+        builder.AddNode("fold_add", "Add", { "fa", "fb" }, { "folded" }).SetSinceVersion(13);
+        builder.AddNode("add_small", "Add", { "x", "small_bias" }, { "s0" }).SetSinceVersion(13);
+        builder.AddNode("add_w0", "Add", { "s0", "w0" }, { "s1" }).SetSinceVersion(13);
+        builder.AddNode("add_w1", "Add", { "s1", "w1" }, { "s2" }).SetSinceVersion(13);
+        builder.AddNode("add_folded", "Add", { "s2", "folded" }, { "y" }).SetSinceVersion(13);
+
+        auto graph      = builder.Build();
+        auto attach_f32 = [&](const char * name, const std::vector<float> & values) {
+            auto proto = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            proto->set_name(name);
+            proto->set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT);
+            proto->add_dims(static_cast<int64_t>(values.size()));
+            proto->set_raw_data(values.data(), values.size() * sizeof(float));
+            graph->AddInitializerData(std::move(proto), true);
+        };
+        attach_f32("small_bias", { 1.5f });
+        attach_f32("w0", w0);
+        attach_f32("w1", w1);
+        attach_f32("fa", fa);
+        attach_f32("fb", fb);
+        return graph;
+    };
+
+    const auto check_large_address = [](const void * ptr) -> uintptr_t {
+        EXPECT_NE(ptr, nullptr);
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        EXPECT_EQ(addr % SPINE_CACHE_LINE, 0u);
+        EXPECT_EQ(addr % framework::kConstantStaggerUnit, 0u);
+        EXPECT_EQ(addr % (2 * framework::kConstantStaggerUnit), framework::kConstantStaggerUnit);
+        EXPECT_NE(addr % 4096u, 0u);
+        EXPECT_NE(addr % framework::kConstantStaggerPeriod, 0u);
+        return addr;
+    };
+
+    auto   executors = backend::CompilePartition(build_graph(), {}, { "x" }, { "y" }, 1);
+    auto & executor  = dynamic_cast<operator_impl::SpineDefaultGraphExecutor &>(*executors[0]);
+    ASSERT_EQ(executor.PreparedConstantCount(), 4u);
+    EXPECT_EQ(executor.AdoptedConstantBytes(), static_cast<size_t>(count) * sizeof(float));
+    ASSERT_EQ(executor.OperatorCount(), 4u);
+
+    const void * small_ptr = executor.OperatorAt(0).GetInput(1).data;
+    ASSERT_NE(small_ptr, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(small_ptr) % SPINE_CACHE_LINE, 0u);
+    const auto                addr_w0     = check_large_address(executor.OperatorAt(1).GetInput(1).data);
+    const auto                addr_w1     = check_large_address(executor.OperatorAt(2).GetInput(1).data);
+    const auto                addr_folded = check_large_address(executor.OperatorAt(3).GetInput(1).data);
+    // Adopted (ConstantWriter) and executor-allocated (AllocateConstants) large
+    // constants share one deterministic slot sequence and must not collide.
+    const std::set<uintptr_t> bands{
+        addr_w0 % framework::kConstantStaggerPeriod,
+        addr_w1 % framework::kConstantStaggerPeriod,
+        addr_folded % framework::kConstantStaggerPeriod,
+    };
+    EXPECT_EQ(bands.size(), 3u);
+
+    // Recompiling the same graph in the same process must assign the exact same bands.
+    auto   executors2 = backend::CompilePartition(build_graph(), {}, { "x" }, { "y" }, 1);
+    auto & executor2  = dynamic_cast<operator_impl::SpineDefaultGraphExecutor &>(*executors2[0]);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(executor2.OperatorAt(1).GetInput(1).data) % framework::kConstantStaggerPeriod,
+              addr_w0 % framework::kConstantStaggerPeriod);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(executor2.OperatorAt(2).GetInput(1).data) % framework::kConstantStaggerPeriod,
+              addr_w1 % framework::kConstantStaggerPeriod);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(executor2.OperatorAt(3).GetInput(1).data) % framework::kConstantStaggerPeriod,
+              addr_folded % framework::kConstantStaggerPeriod);
+
+    Buffer x(dtype, { count }), y(dtype, { count });
+    for (int64_t i = 0; i < count; ++i) {
+        x.Set(i, static_cast<float>((i % 23) - 11));
+    }
+    executor.BindInputs({ &x.view });
+    executor.PrepareForRun();
+    executor.BindOutputs({ &y.view });
+    ASSERT_TRUE(executor.Predict().ok());
+    for (int64_t i = 0; i < count; ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(y.Get(i)),
+                        static_cast<float>(x.Get(i)) + 1.5f + w0[i] + w1[i] + fa[i] + fb[i]);
+    }
+    y.ExpectGuards();
 }
 
 TEST(DefaultPartition, DynamicFailureReusesPackedStorageAfterFirstReplicaDies) {

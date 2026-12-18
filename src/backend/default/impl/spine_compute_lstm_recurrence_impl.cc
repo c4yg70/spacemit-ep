@@ -23,35 +23,57 @@ using Mv                      = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILO
 // Operand slots of pd_op.lstm_recurrence.
 enum Slot : size_t { kXw = 0, kR = 1, kBias = 2, kInitialH = 3, kInitialC = 4, kInputSlots = 5 };
 
-Mv SelectMv(uint64_t arch, DLDataType r_dtype) {
-    if (r_dtype == dtype::kFloat16) {
-        const auto selected = artifacts::SelectSpeMvNs(arch, static_cast<int>(artifacts::SpeKernelDType::kFloat16),
-                                                       EPILOGUE_TYPE_NONE, 1, 1, false)
-                                  .arch;
+template <typename T, int NB, int KB> Mv SelectRowOrImeMv(artifacts::SpeKernelArch selected) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_IME2
+    if constexpr (std::is_same_v<T, _spe_fp16_>) {
         if (selected == artifacts::SpeKernelArch::kIme2) {
-            return ext::ime2::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
+            return ext::ime2::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
+    }
 #endif
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+    if constexpr (NB == 1 && KB == 1) {
         if (selected == artifacts::SpeKernelArch::kRvv) {
-            return ext::rvv::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
+            return ext::rvv::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
-#endif
-        SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar,
-                     "Default LSTM recurrence row-major FP16 MV unavailable");
-        return ext::scalar::spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>;
     }
-    const auto selected = artifacts::SelectSpeMvNs(arch, static_cast<int>(artifacts::SpeKernelDType::kFloat32),
-                                                   EPILOGUE_TYPE_NONE, 1, 1, false)
-                              .arch;
+#endif
+    SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar, "Default LSTM recurrence MV artifact unavailable");
+    return ext::scalar::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+}
+
+template <typename T> Mv SelectPermutedMv(artifacts::SpeKernelArch selected) {
+    constexpr int NB = std::is_same_v<T, float> ? 16 : 32;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (selected == artifacts::SpeKernelArch::kRvv) {
-        return ext::rvv::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>;
+        return ext::rvv::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
     }
 #endif
-    SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar, "Default LSTM recurrence row-major MV unavailable");
-    return ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>;
+    SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar,
+                 "Default LSTM recurrence permuted MV artifact unavailable");
+    return ext::scalar::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
+}
+
+Mv SelectMv(uint64_t arch, DLDataType r_dtype, bool packed, int64_t nb, int64_t kb, bool perm_inner) {
+    const int  id = static_cast<int>(r_dtype == dtype::kFloat16 ? artifacts::SpeKernelDType::kFloat16 :
+                                                                  artifacts::SpeKernelDType::kFloat32);
+    const auto selected =
+        artifacts::SelectSpeMvNs(arch, id, EPILOGUE_TYPE_NONE, packed ? nb : 1, packed ? kb : 1, perm_inner).arch;
+    if (r_dtype == dtype::kFloat32) {
+        return packed ? SelectPermutedMv<float>(selected) : SelectRowOrImeMv<float, 1, 1>(selected);
+    }
+    return perm_inner ? SelectPermutedMv<_spe_fp16_>(selected) :
+           packed     ? SelectRowOrImeMv<_spe_fp16_, 32, 8>(selected) :
+                        SelectRowOrImeMv<_spe_fp16_, 1, 1>(selected);
+}
+
+int64_t ResolveHiddenWidth(const std::vector<SpineTensorInfo> & inputs, bool packed) {
+    if (packed) {
+        const auto & xw_shape = inputs.at(kXw).shape;
+        return xw_shape.size() == 3 && xw_shape[2] > 0 && xw_shape[2] % 4 == 0 ? xw_shape[2] / 4 : 0;
+    }
+    const auto & r_shape = inputs.at(kR).shape;
+    return r_shape.size() == 2 ? r_shape[1] : 0;
 }
 
 int64_t Reserve(int64_t & bytes, int64_t count, int64_t width = kFloatBytes) {
@@ -84,18 +106,33 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         io_half_(inputs[kXw].dtype == dtype::kFloat16),
         r_half_(inputs[kR].dtype == dtype::kFloat16),
         r_bytes_(r_half_ ? kHalfBytes : kFloatBytes),
-        hidden_width_(inputs.at(kR).shape.size() == 2 ? inputs[kR].shape[1] : 0),
+        packed_(inputs.at(kR).shape.size() == 5),
+        nb_(packed_ ? (r_half_ ? 32 : 16) : 1),
+        kb_(packed_ ? 8 : 1),
+        perm_inner_(packed_ && inputs[kR].shape[3] == kb_),
+        hidden_width_(ResolveHiddenWidth(inputs, packed_)),
         gate_width_(detail::Multiply(hidden_width_, 4)),
+        nc_(packed_ && hidden_width_ > 0 ? detail::CeilDivide(hidden_width_, nb_) : 0),
+        kc_(packed_ && hidden_width_ > 0 ? detail::CeilDivide(hidden_width_, kb_) : 0),
+        block_bytes_(packed_ ? detail::Multiply(detail::Multiply(detail::Multiply(kc_, nb_), kb_), r_bytes_) : 0),
         has_bias_(inputs.size() > kBias && item.HasInput(kBias)),
-        mv_(SelectMv(options.arch, inputs[kR].dtype)),
         copy_(sk::get_spe_memcpy_function(options.arch)),
         fill_(sk::get_spe_fill_n_function(options.arch, kFloatBytes)),
         sigmoid_(detail::SelectUnary2D(options.arch, dtype::kFloat32, sk::spe_unary_op::Sigmoid)),
         tanh_(detail::SelectUnary2D(options.arch, dtype::kFloat32, sk::spe_unary_op::Tanh)),
         add_(detail::SelectBinary2D(options.arch, dtype::kFloat32, sk::spe_binary_op::ADD)),
         multiply_(detail::SelectBinary2D(options.arch, dtype::kFloat32, sk::spe_binary_op::MUL)) {
-        SPINE_EXPECT(hidden_width_ > 0 && inputs[kR].shape[0] == gate_width_,
-                     "Default LSTM recurrence requires a [4H,H] recurrent weight");
+        if (packed_) {
+            SPINE_EXPECT(hidden_width_ > 0, "Default LSTM recurrence requires positive hidden_size for packed R");
+            SPINE_EXPECT(perm_inner_ || r_half_, "Default LSTM recurrence packed FP32 R requires the permuted layout");
+            const core::SpineDims expected_r{ 4, nc_, kc_, perm_inner_ ? kb_ : nb_, perm_inner_ ? nb_ : kb_ };
+            SPINE_EXPECT(inputs[kR].shape == expected_r,
+                         "Default LSTM recurrence requires a [4,nc,kc,inner0,inner1] packed recurrent weight");
+        } else {
+            SPINE_EXPECT(inputs.at(kR).shape.size() == 2 && hidden_width_ > 0 && inputs[kR].shape[0] == gate_width_,
+                         "Default LSTM recurrence requires a [4H,H] recurrent weight");
+        }
+        mv_ = SelectMv(options.arch, inputs[kR].dtype, packed_, nb_, kb_, perm_inner_);
         SPINE_EXPECT(copy_ && fill_ && sigmoid_ && tanh_ && add_ && multiply_,
                      "Default LSTM recurrence helper kernel unavailable");
         if (io_half_ || r_half_) {
@@ -114,13 +151,16 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == 2,
-                     "Default LSTM recurrence requires rank-3 XW and rank-2 R");
+        SPINE_EXPECT(inputs[kXw].shape.size() == 3 && inputs[kR].shape.size() == (packed_ ? 5U : 2U),
+                     "Default LSTM recurrence requires rank-3 XW and rank-2 or packed rank-5 R");
         sequences_ = inputs[kXw].shape[0];
         batch_     = inputs[kXw].shape[1];
-        SPINE_EXPECT(sequences_ >= 0 && batch_ >= 0 && inputs[kXw].shape[2] == gate_width_ &&
-                         inputs[kR].shape == (core::SpineDims{ gate_width_, hidden_width_ }),
-                     "Default LSTM recurrence xw/r shape mismatch");
+        const core::SpineDims expected_r =
+            packed_ ? core::SpineDims{ 4, nc_, kc_, perm_inner_ ? kb_ : nb_, perm_inner_ ? nb_ : kb_ } :
+                      core::SpineDims{ gate_width_, hidden_width_ };
+        SPINE_EXPECT(
+            sequences_ >= 0 && batch_ >= 0 && inputs[kXw].shape[2] == gate_width_ && inputs[kR].shape == expected_r,
+            "Default LSTM recurrence xw/r shape mismatch");
         workers_       = options.workers;
         input_layouts_ = {};
         for (size_t slot = 0; slot < inputs.size(); ++slot) {
@@ -178,14 +218,20 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
         // rows need no cross-worker traffic; when there are fewer rows than workers
         // the hidden columns (and with them the matching R rows) are split instead,
         // at the price of one barrier per step to publish the new hidden state.
-        const bool gate_split = batch_ < worker_num;
-        const auto b0         = gate_split ? 0 : detail::PartitionStart(batch_, worker, worker_num);
-        const auto b1         = gate_split ? batch_ : detail::PartitionStart(batch_, worker + 1, worker_num);
-        const auto j0         = gate_split ? detail::PartitionStart(hidden_width_, worker, worker_num) : 0;
-        const auto j1   = gate_split ? detail::PartitionStart(hidden_width_, worker + 1, worker_num) : hidden_width_;
-        const bool owns = b0 < b1 && j0 < j1;
-        auto *     base = static_cast<uint8_t *>(workspace);
-        const auto at   = [&](int64_t offset) {
+        const bool gate_split  = batch_ < worker_num;
+        const auto b0          = gate_split ? 0 : detail::PartitionStart(batch_, worker, worker_num);
+        const auto b1          = gate_split ? batch_ : detail::PartitionStart(batch_, worker + 1, worker_num);
+        const auto block_start = packed_ ? (gate_split ? detail::PartitionStart(nc_, worker, worker_num) : 0) : 0;
+        const auto block_end   = packed_ ? (gate_split ? detail::PartitionStart(nc_, worker + 1, worker_num) : nc_) : 0;
+        const auto j0          = packed_    ? std::min(hidden_width_, block_start * nb_) :
+                                 gate_split ? detail::PartitionStart(hidden_width_, worker, worker_num) :
+                                              0;
+        const auto j1          = packed_    ? std::min(hidden_width_, block_end * nb_) :
+                                 gate_split ? detail::PartitionStart(hidden_width_, worker + 1, worker_num) :
+                                              hidden_width_;
+        const bool owns        = b0 < b1 && j0 < j1;
+        auto *     base        = static_cast<uint8_t *>(workspace);
+        const auto at          = [&](int64_t offset) {
             return reinterpret_cast<float *>(base + offset);
         };
         // Row splits update hidden in place (hidden[1] aliases hidden[0]); column
@@ -218,6 +264,8 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
             auto *     xw              = detail::BufferData(inputs[kXw]);
             auto *     r               = static_cast<uint8_t *>(detail::BufferData(inputs[kR]));
             const auto row_bytes       = static_cast<size_t>(hidden_width_) * static_cast<size_t>(r_bytes_);
+            const auto gate_blocks     = block_end - block_start;
+            const auto slice_bytes     = static_cast<size_t>(gate_blocks) * static_cast<size_t>(block_bytes_);
             auto *     scratch         = at(worker_offset_ + worker * worker_bytes_);
             // A barrier may resume this tile on another physical worker. Borrow
             // TCM only for an uninterrupted slice, and keep shared state in DDR.
@@ -235,17 +283,31 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     capacity < static_cast<size_t>(worker_bytes_)) {
                     return;
                 }
-                scratch               = static_cast<float *>(shared.data);
-                const auto owned_rows = 4 * (j1 - j0);
+                scratch = static_cast<float *>(shared.data);
                 // Reuse R across batch rows, or across time only without barriers.
-                if ((b1 - b0 > 1 || (!synchronizes && sequences_ > 1)) &&
-                    static_cast<size_t>(owned_rows) <= (capacity - worker_bytes_) / row_bytes) {
-                    cached_r   = reinterpret_cast<uint8_t *>(scratch) + worker_bytes_;
-                    auto * dst = cached_r;
-                    ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                        copy_(dst, r + begin * row_bytes, static_cast<int64_t>(count * row_bytes));
-                        dst += count * row_bytes;
-                    });
+                if (b1 - b0 > 1 || (!synchronizes && sequences_ > 1)) {
+                    if (packed_) {
+                        if (static_cast<size_t>(4 * gate_blocks) <=
+                            (capacity - worker_bytes_) / static_cast<size_t>(block_bytes_)) {
+                            cached_r   = reinterpret_cast<uint8_t *>(scratch) + worker_bytes_;
+                            auto * dst = cached_r;
+                            for (int64_t gate = 0; gate < 4; ++gate) {
+                                copy_(dst, r + (gate * nc_ + block_start) * block_bytes_,
+                                      static_cast<int64_t>(slice_bytes));
+                                dst += slice_bytes;
+                            }
+                        }
+                    } else {
+                        const auto owned_rows = 4 * (j1 - j0);
+                        if (static_cast<size_t>(owned_rows) <= (capacity - worker_bytes_) / row_bytes) {
+                            cached_r   = reinterpret_cast<uint8_t *>(scratch) + worker_bytes_;
+                            auto * dst = cached_r;
+                            ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                                copy_(dst, r + begin * row_bytes, static_cast<int64_t>(count * row_bytes));
+                                dst += count * row_bytes;
+                            });
+                        }
+                    }
                 }
             };
             if (!synchronizes) {
@@ -277,28 +339,41 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
                     const auto row    = time * batch_ + batch;
                     const auto offset = batch * hidden_width_;
                     ReadGates(xw, row, j0, j1, gates);
-                    auto * input  = previous + offset;
-                    auto * next_r = cached_r;
+                    auto *     input   = previous + offset;
+                    auto *     next_r  = cached_r;
+                    const auto project = [&](void * vec, void * out_buf, auto && post) {
+                        if (packed_) {
+                            const auto count = j1 - j0;
+                            for (int64_t gate = 0; gate < 4; ++gate) {
+                                const auto begin = gate * hidden_width_ + j0;
+                                auto *     w_ptr = next_r ? next_r : r + (gate * nc_ + block_start) * block_bytes_;
+                                mv_(vec, w_ptr, nullptr, static_cast<uint8_t *>(out_buf) + begin * r_bytes_,
+                                    hidden_width_, count, nullptr);
+                                post(begin, count);
+                                if (next_r) {
+                                    next_r += slice_bytes;
+                                }
+                            }
+                        } else {
+                            ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
+                                mv_(vec, next_r ? next_r : r + begin * row_bytes, nullptr,
+                                    static_cast<uint8_t *>(out_buf) + begin * r_bytes_, hidden_width_, count, nullptr);
+                                post(begin, count);
+                                if (next_r) {
+                                    next_r += count * row_bytes;
+                                }
+                            });
+                        }
+                    };
                     if (r_half_) {
                         f32_to_f16_(input, 0, hidden_width_ * kFloatBytes, h_half, 0, hidden_width_ * kHalfBytes, 1,
                                     hidden_width_);
-                        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                            mv_(h_half, next_r ? next_r : r + begin * row_bytes, nullptr, mv_half + begin,
-                                hidden_width_, count, nullptr);
+                        project(h_half, mv_half, [&](int64_t begin, int64_t count) {
                             f16_to_f32_(mv_half + begin, 0, count * kHalfBytes, recurrent_gates + begin, 0,
                                         count * kFloatBytes, 1, count);
-                            if (next_r) {
-                                next_r += count * row_bytes;
-                            }
                         });
                     } else {
-                        ForEachGateSpan(j0, j1, [&](int64_t begin, int64_t count) {
-                            mv_(input, next_r ? next_r : r + begin * row_bytes, nullptr, recurrent_gates + begin,
-                                hidden_width_, count, nullptr);
-                            if (next_r) {
-                                next_r += count * row_bytes;
-                            }
-                        });
+                        project(input, recurrent_gates, [](int64_t, int64_t) {});
                     }
                     UpdateGates(gates, recurrent_gates, bias, next + offset, cell + offset, j0, j1);
                     StoreRow(next + offset + j0, detail::BufferData(outputs[0]), output_layouts_[0],
@@ -426,9 +501,13 @@ class SpineLstmRecurrenceDispatch final : public ComputeDispatch {
 
     const bool                            io_half_, r_half_;
     const int64_t                         r_bytes_;
+    const bool                            packed_;
+    const int64_t                         nb_, kb_;
+    const bool                            perm_inner_;
     const int64_t                         hidden_width_, gate_width_;
+    const int64_t                         nc_, kc_, block_bytes_;
     const bool                            has_bias_;
-    const Mv                              mv_;
+    Mv                                    mv_{ nullptr };
     const sk::spe_memcpy_function_def     copy_;
     const sk::spe_fill_n_function_def     fill_;
     const detail::Unary2DFunction         sigmoid_, tanh_;

@@ -585,6 +585,7 @@ class OpSpecializationPass : public ::pir::Pass {
         std::vector<::pir::Operation *> pool_ops;
         std::vector<::pir::Operation *> transpose_ops;
         std::vector<::pir::Operation *> se_ops;
+        std::vector<::pir::Operation *> lstm_ops;
         std::vector<::pir::Operation *> half_dequantize_ops;
         for (auto & sub : *block) {
             // Transpose decomposition does not require concrete extents and
@@ -644,6 +645,8 @@ class OpSpecializationPass : public ::pir::Pass {
                 transpose_ops.push_back(&sub);
             } else if (sub.isa<SEModuleOp>()) {
                 se_ops.push_back(&sub);
+            } else if (sub.name() == "pd_op.lstm_recurrence") {
+                lstm_ops.push_back(&sub);
             } else if (sub.name() == "pd_op.dequantize_linear" &&
                        sub.result(0).type().dyn_cast<DenseTensorType>().dtype().isa<::pir::Float16Type>()) {
                 // The 2D INT8 per-tensor kernel writes FP16 directly, including
@@ -702,6 +705,9 @@ class OpSpecializationPass : public ::pir::Pass {
         }
         for (auto * se : se_ops) {
             RewriteSEModule(builder, se);
+        }
+        for (auto * lstm : lstm_ops) {
+            RewriteLstmRecurrence(builder, lstm);
         }
     }
 
@@ -1912,6 +1918,58 @@ class OpSpecializationPass : public ::pir::Pass {
             auto pack = builder.Build<Conv2dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner);
             se->operand(slot).set_source(pack.result(0));
         }
+    }
+
+    bool IsConstantPreparedValue(::pir::Operation * consumer, ::pir::Value value) {
+        if (!value) return false;
+        if (!::pir::GraphTensors(*this)) return !value.defining_op();
+        const auto & context = *::pir::GraphTensors(*this);
+        if (context.IsInitializer(value)) return true;
+        std::unordered_set<::pir::Value> constants;
+        for (auto arg : consumer->GetParent()->args()) {
+            if (context.IsInitializer(arg)) constants.insert(arg);
+        }
+        for (auto & previous : *consumer->GetParent()) {
+            if (&previous == consumer) break;
+            if (HasConstantPreparationInputs(&previous, constants)) {
+                for (auto result : previous.results()) constants.insert(result);
+            }
+        }
+        return constants.count(value) != 0;
+    }
+
+    // Pack constant recurrent weight R [4H, H] into per-gate 5D MV layout
+    // [4, ceil(H/nb), ceil(H/kb), inner0, inner1] via Reshape + Conv2dMmt4dPackWeightOp(group=4).
+    // Runs after half-dequant and transpose rewrites so DynamicQuantizeLSTM's
+    // DQ -> [cast] -> squeeze -> permute_single_axis chain is recognized as constant preparation
+    // and hoisted cleanly into module_init.
+    void RewriteLstmRecurrence(::pir::Builder & builder, ::pir::Operation * lstm) {
+        if (lstm->num_operands() < 2 || !lstm->operand_source(0) || !lstm->operand_source(1)) return;
+        const auto xw = lstm->operand_source(0);
+        const auto r = lstm->operand_source(1);
+        const auto xw_type = xw.type().dyn_cast<DenseTensorType>();
+        const auto r_type = r.type().dyn_cast<DenseTensorType>();
+        if (!xw_type || !r_type ||
+            (!r_type.dtype().isa<::pir::Float32Type>() && !r_type.dtype().isa<::pir::Float16Type>())) {
+            return;
+        }
+        const auto xw_dims = ::common::vectorize<int64_t>(xw_type.dims());
+        const auto r_dims = ::common::vectorize<int64_t>(r_type.dims());
+        if (xw_dims.size() != 3 || r_dims.size() != 2) return;
+        const int64_t hidden = r_dims[1];
+        if (hidden <= 0 || hidden > std::numeric_limits<int64_t>::max() / 4) return;
+        const int64_t gate = hidden * 4;
+        if (r_dims[0] != gate || xw_dims[2] != gate) return;
+        if (!IsConstantPreparedValue(lstm, r)) return;
+
+        const auto tile = hlir::framework::DecideMvWeightTile(caps_, r_type.dtype());
+        if (tile.nb == 1 && tile.kb == 1) return;
+
+        builder.set_insertion_point(lstm);
+        auto r_4d = builder.Build<::paddle::dialect::ReshapeOp>(r, std::vector<int64_t>{ gate, hidden, 1, 1 });
+        auto packed = builder.Build<Conv2dMmt4dPackWeightOp>(
+            r_4d.result(0), tile.nb, tile.kb, tile.perm_inner, /*ic_expand=*/0, /*kw_expand=*/0, /*group=*/4);
+        lstm->operand(1).set_source(packed.result(0));
     }
 
     hlir::framework::TargetCapabilities caps_;

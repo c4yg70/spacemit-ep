@@ -387,4 +387,81 @@ TEST(DenseSchedule, BoundedSearchAndOptionContractsAcrossEdgeCases) {
     EXPECT_EQ(detail::SelectConvIm2colPlacement(im2col_narrow, /*with_im2col=*/true),
               detail::ConvIm2colPlacement::InLoop);
 }
+
+TEST(DenseSchedule, ConvExpandSchedulePricesCompleteRowsAndAvoidsTileCollapse) {
+    namespace detail = spacemit::operator_impl::detail;
+    // SqueezeNet first Conv on K3 (CoreArchA100, 384 KB TCM, mb=32, nb=32, kb=16):
+    // [1, 3, 224, 224] with k=3, s=2, p=0, oc=64 -> expanded k=4*(3*4)=48, output 111x111.
+    spacemit::operator_impl::ConvKernelConfig kcfg;
+    kcfg.mb = 32;
+    kcfg.nb = 32;
+    kcfg.kb = 16;
+
+    auto make_k3_options = [](int64_t workers) {
+        spacemit::operator_impl::NativeKernelOptions opts;
+        opts.workers          = workers;
+        opts.shared_mem_bytes = 384 * 1024;
+        SpineArchInfoDef k3_arch{ 0 };
+        k3_arch.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
+        opts.arch                   = k3_arch.value;
+        return opts;
+    };
+
+    // t1: ceiling row pricing avoids collapsing m_tile to 1 row; multi-tile
+    // execution snaps full tiles to row_step = 32 / gcd(111, 32) = 32 for the
+    // zero-copy pack fast path while keeping A and B resident in TCM.
+    const auto t1 = detail::MakeConvExpandSchedule(
+        /*batch=*/1, /*output_height=*/111, /*output_width=*/111, /*n=*/64, /*k=*/48, /*bias_bytes=*/256,
+        /*compact_output=*/true, /*compact_input_channels=*/true, kcfg, make_k3_options(1));
+    EXPECT_EQ(t1.m_threads, 1);
+    EXPECT_EQ(t1.n_threads, 1);
+    EXPECT_GE(t1.m_tile, 32);
+    EXPECT_EQ((t1.m_tile * 111) % kcfg.mb, 0);
+    EXPECT_GE(t1.tcm.a_offset, 0);
+    EXPECT_GE(t1.tcm.b_offset, 0);
+
+    // t4: CeilDivide(111, 4) = 28 rows per worker; m_tile must be 28 (not floored
+    // to 27) so workers 0..2 finish in a single tile without a 1-row tail split.
+    const auto t4 = detail::MakeConvExpandSchedule(
+        /*batch=*/1, /*output_height=*/111, /*output_width=*/111, /*n=*/64, /*k=*/48, /*bias_bytes=*/256,
+        /*compact_output=*/true, /*compact_input_channels=*/true, kcfg, make_k3_options(4));
+    EXPECT_EQ(t4.m_threads, 4);
+    EXPECT_EQ(t4.n_threads, 1);
+    EXPECT_EQ(t4.m_tile, 28);
+    EXPECT_GE(t4.tcm.a_offset, 0);
+    EXPECT_GE(t4.tcm.b_offset, 0);
+    for (int64_t w = 0; w < 4; ++w) {
+        const auto r = detail::GetDenseWorkerRange(t4, w);
+        EXPECT_LE(r.m_end - r.m_begin, t4.m_tile);
+    }
+
+    // t8: clamped to per-worker row count CeilDivide(111, 8) = 14.
+    const auto t8 = detail::MakeConvExpandSchedule(
+        /*batch=*/1, /*output_height=*/111, /*output_width=*/111, /*n=*/64, /*k=*/48, /*bias_bytes=*/256,
+        /*compact_output=*/true, /*compact_input_channels=*/true, kcfg, make_k3_options(8));
+    EXPECT_EQ(t8.m_threads, 8);
+    EXPECT_EQ(t8.n_threads, 1);
+    EXPECT_EQ(t8.m_tile, 14);
+    EXPECT_GE(t8.tcm.a_offset, 0);
+    EXPECT_GE(t8.tcm.b_offset, 0);
+
+    // Non-compact output forces single-row execution and recomputes a_bytes consistently.
+    const auto non_compact = detail::MakeConvExpandSchedule(
+        /*batch=*/1, /*output_height=*/111, /*output_width=*/111, /*n=*/64, /*k=*/48, /*bias_bytes=*/256,
+        /*compact_output=*/false, /*compact_input_channels=*/true, kcfg, make_k3_options(1));
+    EXPECT_EQ(non_compact.m_tile, 1);
+    EXPECT_EQ(non_compact.a_bytes, detail::Align(detail::CeilDivide(111, kcfg.mb) * kcfg.mb * 48));
+    EXPECT_GE(non_compact.tcm.a_offset, 0);
+
+    // Multi-batch at t4: CeilDivide(222, 4) = 56 rows per worker; keeps single-tile
+    // workers unsplit and stays within TCM capacity.
+    const auto batch2 = detail::MakeConvExpandSchedule(
+        /*batch=*/2, /*output_height=*/111, /*output_width=*/111, /*n=*/64, /*k=*/48, /*bias_bytes=*/256,
+        /*compact_output=*/true, /*compact_input_channels=*/true, kcfg, make_k3_options(4));
+    EXPECT_EQ(batch2.m_threads, 4);
+    EXPECT_EQ(batch2.n_threads, 1);
+    EXPECT_EQ(batch2.m_tile, 56);
+    EXPECT_GE(batch2.tcm.a_offset, 0);
+    EXPECT_GE(batch2.tcm.b_offset, 0);
+}
 }  // namespace

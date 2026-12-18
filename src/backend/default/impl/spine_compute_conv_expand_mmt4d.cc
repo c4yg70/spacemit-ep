@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include <numeric>
+
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
+#include "backend/default/impl/spine_compute_conv_mmt4d_schedule.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
@@ -86,81 +89,18 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
                 SPINE_THROW_INVALID_ARGUMENT("packed Conv output shape mismatch");
             }
         }
-        const auto m     = Multiply(output.shape[0], detail::Product(out_spatial_));
-        input_layout_    = detail::Layout(inputs[0]);
-        output_layout_   = detail::Layout(output);
-        // Score in pixels, as Default does, before rounding execution to full
-        // output rows. Pricing a row as one pixel can move packed A out of TCM.
-        schedule_        = {};
-        schedule_.m      = m ? Multiply(output.shape[0], output.shape[1]) : 0;
-        schedule_.n      = packed_.n;
-        schedule_.k      = packed_.k;
-        schedule_.groups = schedule_.group_teams = 1;
-        schedule_.workers = schedule_.team_workers = options.workers;
-        schedule_.mb                               = 1;
-        schedule_.nb                               = config_.nb;
-        schedule_.kb                               = config_.kb;
-        schedule_.bias_bytes                       = Align(epilogue_.MetadataBytes());
+        input_layout_  = detail::Layout(inputs[0]);
+        output_layout_ = detail::Layout(output);
+        schedule_      = detail::MakeConvExpandSchedule(output.shape[0], output.shape[1], output.shape[2], packed_.n,
+                                                        packed_.k, epilogue_.MetadataBytes(), output_layout_.Compact(),
+                                                        input_layout_.strides[2] == packed_.ic, config_, options);
         stage_h_ = stage_bytes_ = 0;
-        if (m) {
-            const SpineArchInfoDef arch{ options.arch };
-            SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "expanded Conv TCM size overflow");
-            const auto    capacity     = static_cast<int64_t>(options.shared_mem_bytes);
-            const int64_t image_pixels = Multiply(output.shape[1], output.shape[2]);
-            auto          a_size       = [&](int64_t pixels, int64_t) {
-                // Score in pixels, pricing complete rows per image and scaling across batches.
-                const auto full_images = pixels / image_pixels;
-                const auto rem_pixels  = pixels % image_pixels;
-                int64_t    bytes       = 0;
-                if (full_images > 0) {
-                    bytes = Multiply(full_images, Align(Multiply(CeilDivide(image_pixels, config_.mb), packed_.a_row)));
-                }
-                if (rem_pixels > 0 || full_images == 0) {
-                    const auto rows = std::min(output.shape[1], std::max<int64_t>(1, rem_pixels / output.shape[2]));
-                    bytes = Add(
-                        bytes, Align(Multiply(CeilDivide(Multiply(rows, output.shape[2]), config_.mb), packed_.a_row)));
-                }
-                return bytes;
-            };
-            auto b_size = [&](int64_t channels, int64_t) {
-                return Align(Multiply(CeilDivide(channels, config_.nb), packed_.b_row));
-            };
-            detail::DenseAnalysisOptions analysis_options;
-            analysis_options.element_bytes = 1;
-            analysis_options.ops_per_mnk   = 2.0;
-            analysis_options.allow_a_cache = false;
-            analysis_options.allow_nm      = false;
-            detail::MatMulTileAnalysis analysis(
-                m, packed_.n, Multiply(packed_.kc, config_.kb), options.workers, a_size, b_size, capacity,
-                arch.fields.core_arch_id, [&](int64_t, int64_t) { return schedule_.bias_bytes; }, {}, analysis_options);
-            detail::MatMulTileConfig tile{ config_.mb, config_.nb, config_.kb, 1, 1 };
-            analysis.BestTileConfig(tile);
-            schedule_.m_tile        = std::min(output.shape[1], std::max<int64_t>(1, tile.m_tile / output.shape[2]));
-            schedule_.n_tile        = tile.n_tile;
-            schedule_.m_threads     = tile.m_thread;
-            schedule_.n_threads     = tile.n_thread;
-            const auto tile_pixels  = Multiply(schedule_.m_tile, output.shape[2]);
-            schedule_.a_bytes       = a_size(tile_pixels, 0);
-            schedule_.b_bytes       = b_size(schedule_.n_tile, 0);
-            schedule_.a_offset      = 0;
-            schedule_.a_cache_bytes = 0;
-            schedule_.order         = detail::DenseLoopOrder::MN;
-            schedule_.worker_bytes  = schedule_.a_bytes;
+        if (schedule_.m) {
+            const auto tile_pixels = Multiply(schedule_.m_tile, output.shape[2]);
             const auto guarded_rows =
                 CeilDivide(Multiply(CeilDivide(tile_pixels, config_.mb), config_.mb), output.shape[2]);
             stage_h_     = Add(Multiply(guarded_rows - 1, config_.strides[0]), config_.kernel[0]);
             stage_bytes_ = Align(Multiply(Multiply(stage_h_, inputs[0].shape[2]), packed_.ic));
-        }
-        if (!output_layout_.Compact()) {
-            schedule_.m_tile = 1;
-        }
-        if (m) {
-            schedule_.bias_offset    = Add(schedule_.a_offset, schedule_.a_bytes);
-            schedule_.a_cache_offset = Add(schedule_.bias_offset, schedule_.bias_bytes);
-            schedule_.worker_bytes   = Align(Add(schedule_.a_cache_offset, schedule_.a_cache_bytes));
-            const SpineArchInfoDef arch{ options.arch };
-            schedule_.tcm = detail::PlaceDenseStorage(schedule_.a_bytes, schedule_.b_bytes, schedule_.bias_bytes,
-                                                      options.shared_mem_bytes, arch.fields.core_arch_id);
         }
         worker_bytes_             = Add(schedule_.worker_bytes, stage_bytes_);
         schedule_.workspace_bytes = Multiply(worker_bytes_, schedule_.workers);
@@ -286,6 +226,114 @@ class SpineConvExpandMmt4dDispatch final : public ComputeDispatch {
     core::SpineDims       in_spatial_, out_spatial_;
 };
 }  // namespace
+
+namespace detail {
+DenseSchedule MakeConvExpandSchedule(int64_t                     batch,
+                                     int64_t                     output_height,
+                                     int64_t                     output_width,
+                                     int64_t                     n,
+                                     int64_t                     k,
+                                     int64_t                     bias_bytes,
+                                     bool                        compact_output,
+                                     bool                        compact_input_channels,
+                                     const ConvKernelConfig &    config,
+                                     const NativeKernelOptions & options) {
+    ValidateOptions(options);
+    SPINE_EXPECT(options.shared_mem_bytes <= static_cast<size_t>(INT64_MAX), "expanded Conv TCM size overflow");
+    if (batch < 0 || output_height < 0 || output_width < 0 || n <= 0 || k <= 0 || bias_bytes < 0 || config.mb <= 0 ||
+        config.nb <= 0 || config.kb <= 0) {
+        SPINE_THROW_INVALID_ARGUMENT("invalid expanded Conv schedule geometry");
+    }
+    const int64_t image_pixels = Multiply(output_height, output_width);
+    const int64_t m            = Multiply(batch, image_pixels);
+    const int64_t kc           = CeilDivide(k, config.kb);
+    const int64_t k_aligned    = Multiply(kc, config.kb);
+    const int64_t a_row        = Multiply(config.mb, k_aligned);
+    const int64_t b_row        = Multiply(config.nb, k_aligned);
+
+    // Score in pixels, as Default does, before rounding execution to full
+    // output rows. Pricing a row as one pixel can move packed A out of TCM.
+    DenseSchedule schedule{};
+    schedule.m            = m ? Multiply(batch, output_height) : 0;
+    schedule.n            = n;
+    schedule.k            = k;
+    schedule.groups       = 1;
+    schedule.group_teams  = 1;
+    schedule.workers      = options.workers;
+    schedule.team_workers = options.workers;
+    schedule.mb           = 1;
+    schedule.nb           = config.nb;
+    schedule.kb           = config.kb;
+    schedule.bias_bytes   = Align(bias_bytes);
+    if (!m) {
+        return schedule;
+    }
+
+    const SpineArchInfoDef arch{ options.arch };
+    const auto             capacity = static_cast<int64_t>(options.shared_mem_bytes);
+    auto                   a_size   = [&](int64_t pixels, int64_t) {
+        // Score in pixels, pricing complete output rows per image and scaling across batches.
+        // Ceiling division keeps partial-row pixel counts monotonic and prevents under-pricing.
+        const auto full_images = pixels / image_pixels;
+        const auto rem_pixels  = pixels % image_pixels;
+        int64_t    bytes       = 0;
+        if (full_images > 0) {
+            bytes = Multiply(full_images, Align(Multiply(CeilDivide(image_pixels, config.mb), a_row)));
+        }
+        if (rem_pixels > 0 || full_images == 0) {
+            const auto rows = std::min(output_height, std::max<int64_t>(1, CeilDivide(rem_pixels, output_width)));
+            bytes = Add(bytes, Align(Multiply(CeilDivide(Multiply(rows, output_width), config.mb), a_row)));
+        }
+        return bytes;
+    };
+    auto b_size = [&](int64_t channels, int64_t) {
+        return Align(Multiply(CeilDivide(channels, config.nb), b_row));
+    };
+    DenseAnalysisOptions analysis_options;
+    analysis_options.element_bytes = 1;
+    analysis_options.ops_per_mnk   = 2.0;
+    analysis_options.allow_a_cache = false;
+    analysis_options.allow_nm      = false;
+    MatMulTileAnalysis analysis(
+        m, n, k_aligned, options.workers, a_size, b_size, capacity, arch.fields.core_arch_id,
+        [&](int64_t, int64_t) { return schedule.bias_bytes; }, {}, analysis_options);
+    MatMulTileConfig tile{ config.mb, config.nb, config.kb, 1, 1 };
+    analysis.BestTileConfig(tile);
+
+    schedule.n_tile             = tile.n_tile;
+    schedule.m_threads          = tile.m_thread;
+    schedule.n_threads          = tile.n_thread;
+    const int64_t per_m_rows    = CeilDivide(schedule.m, schedule.m_threads);
+    const int64_t max_tile_rows = std::min(output_height, per_m_rows);
+    // Match the ceiling row count priced by a_size so execution does not truncate
+    // a worker's single tile and split off a tiny tail row.
+    schedule.m_tile             = std::min(max_tile_rows, std::max<int64_t>(1, CeilDivide(tile.m_tile, output_width)));
+    if (!compact_output) {
+        schedule.m_tile = 1;
+    } else if (compact_input_channels) {
+        // When a worker already executes multiple tiles per image, snap full tiles
+        // down to a full-MB row multiple so non-tail tiles use the zero-copy pack path.
+        const int64_t row_step = config.mb / std::gcd(output_width, config.mb);
+        if (schedule.m_tile < max_tile_rows && schedule.m_tile >= row_step) {
+            schedule.m_tile = (schedule.m_tile / row_step) * row_step;
+        }
+    }
+
+    const auto tile_pixels   = Multiply(schedule.m_tile, output_width);
+    schedule.a_bytes         = a_size(tile_pixels, 0);
+    schedule.b_bytes         = b_size(schedule.n_tile, 0);
+    schedule.a_offset        = 0;
+    schedule.a_cache_bytes   = 0;
+    schedule.order           = DenseLoopOrder::MN;
+    schedule.bias_offset     = Add(schedule.a_offset, schedule.a_bytes);
+    schedule.a_cache_offset  = Add(schedule.bias_offset, schedule.bias_bytes);
+    schedule.worker_bytes    = Align(Add(schedule.a_cache_offset, schedule.a_cache_bytes));
+    schedule.workspace_bytes = Multiply(schedule.worker_bytes, schedule.workers);
+    schedule.tcm =
+        PlaceDenseStorage(schedule.a_bytes, schedule.b_bytes, schedule.bias_bytes, capacity, arch.fields.core_arch_id);
+    return schedule;
+}
+}  // namespace detail
 
 std::unique_ptr<ComputeDispatch> CreateConvExpandMmt4dDispatch(const OperatorItem &                 item,
                                                                const std::vector<SpineTensorInfo> & inputs,

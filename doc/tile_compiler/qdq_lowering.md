@@ -58,10 +58,10 @@ Default PIR 导入器则将 LSTM 和 DynamicQuantizeLSTM 拆成独立算子。�
 X 量化为 i8，相当于将 ONNX u8 编码的零点平移 128，缩放因子不变，反量化值完全相同。
 若所有使用方都按上述角色读取 W 及其逐门缩放因子和零点，则导入器声明它们时省去长度为 1 的方向轴（形状分别为 `[K,4H]` 和 `[4H]`，字节内容不变），使 W 的反量化与 MatMul 之间没有 Squeeze。
 当 W 为 i8 且满足动态 MatMul 的 QDQ 条件时，反量化会融合进 MatMul，后者使用打包后的 i8 权重 W 执行整数 `matmul_mmt4d_constant`，无需 W 的 FP32 副本。
-u8 权重 W 没有整数路径，其反量化仍在常量准备阶段执行，投影使用 FP32 MatMul。两种情况下，循环权重的 DQ、Squeeze 和轴置换链都属于常量准备。
-如果 R 的缩放因子能使所有 8 位解码值落在 FP16 正规数的表示范围内，则将 R 直接解码为 FP16，`pd_op.lstm_recurrence` 使用 FP16 MV kernel 计算 `R * h`，门和单元运算仍用 FP32。
-否则将 R 解码为 FP32。
-Forward 中只留下 X 侧的量化、打包后的 MatMul（产生 FP32 的 `xw`）以及不带属性的 `pd_op.lstm_recurrence`。
+u8 权重 W 没有整数路径，其反量化仍在常量准备阶段执行，投影使用 FP32 MatMul。两种情况下，循环权重的 DQ、Squeeze、轴置换、Reshape 与按门打包（`group=4` 的 `pd_op.conv2d_mmt4d_pack_weight`）链都属于常量准备并提升至 `module_init`。
+如果 R 的缩放因子能使所有 8 位解码值落在 FP16 正规数的表示范围内，则将 R 直接解码为 FP16 并按目标 MV 布局打包，`pd_op.lstm_recurrence` 使用对应的打包 FP16 MV kernel 计算 `R * h`，门和单元运算仍用 FP32。
+否则将 R 解码为 FP32 并打包为 FP32 RVV MV 布局。
+Forward 中只留下 X 侧的量化、打包后的 MatMul（产生 FP32 的 `xw`）以及消费已打包 `R` 且不带属性的 `pd_op.lstm_recurrence`。
 
 显式标记为 `IsFoldConstantCandidate()` 的节点仍由 Default 在编译期负责准备，即使某个编译器后端支持它们的算子类型也如此。
 这样可以在下游 Default 派发打包权重前生成这些节点的实际值。该标记本身不足以证明常量性，每个算子折叠前仍须验证输入。未标记的常量计算仍可纳入编译器区域。

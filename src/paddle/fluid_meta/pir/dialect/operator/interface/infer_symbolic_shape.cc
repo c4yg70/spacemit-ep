@@ -445,18 +445,41 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
                      "pd_op.lstm_recurrence requires xw, r and three results");
         const auto xw = GetShape(ctx, op->operand_source(0));
         const auto r = GetShape(ctx, op->operand_source(1));
-        SPINE_EXPECT(xw.size() == 3 && r.size() == 2, "pd_op.lstm_recurrence requires rank-3 xw and rank-2 r");
+        SPINE_EXPECT(xw.size() == 3 && (r.size() == 2 || r.size() == 5),
+                     "pd_op.lstm_recurrence requires rank-3 xw and rank-2 or packed rank-5 r");
+        DimExpr hidden;
+        if (r.size() == 2) {
+            hidden = r[1];
+        } else {
+            const auto gate = Integer(xw[2]);
+            SPINE_EXPECT(gate && *gate > 0 && *gate % 4 == 0,
+                         "pd_op.lstm_recurrence with packed r requires static positive xw[2] divisible by 4");
+            const auto r_type = op->operand_source(1).type().dyn_cast<::pir::DenseTensorType>();
+            SPINE_EXPECT(r_type && (r_type.dtype().isa<::pir::Float32Type>() || r_type.dtype().isa<::pir::Float16Type>()),
+                         "pd_op.lstm_recurrence packed r requires FP32 or FP16");
+            const int64_t h = *gate / 4;
+            const bool r_f32 = r_type.dtype().isa<::pir::Float32Type>();
+            const int64_t nb = r_f32 ? 16 : 32;
+            const int64_t kb = 8;
+            const auto g = Integer(r[0]), nc = Integer(r[1]), kc = Integer(r[2]),
+                       inner0 = Integer(r[3]), inner1 = Integer(r[4]);
+            const bool valid_inner = r_f32 ? (inner0 == kb && inner1 == nb)
+                                           : ((inner0 == nb && inner1 == kb) || (inner0 == kb && inner1 == nb));
+            SPINE_EXPECT(g == 4 && valid_inner && nc == (h + nb - 1) / nb && kc == (h + kb - 1) / kb,
+                         "pd_op.lstm_recurrence packed r shape mismatch");
+            hidden = C(h);
+        }
         for (uint32_t slot : {3, 4}) {
             if (slot < op->num_operands() && op->operand_source(slot)) {
                 const auto state = GetShape(ctx, op->operand_source(slot));
                 SPINE_EXPECT(state.size() == 3, "pd_op.lstm_recurrence requires rank-3 initial states");
                 ctx->AddEqualCstr(xw[1], state[1]);
-                ctx->AddEqualCstr(r[1], state[2]);
+                ctx->AddEqualCstr(hidden, state[2]);
             }
         }
-        SetShape(ctx, op->result(0), {xw[0], C(1), xw[1], r[1]});
-        SetShape(ctx, op->result(1), {C(1), xw[1], r[1]});
-        SetShape(ctx, op->result(2), {C(1), xw[1], r[1]});
+        SetShape(ctx, op->result(0), {xw[0], C(1), xw[1], hidden});
+        SetShape(ctx, op->result(1), {C(1), xw[1], hidden});
+        SetShape(ctx, op->result(2), {C(1), xw[1], hidden});
         return true;
     }
     if (name == "pd_op.argmax" || name == "pd_op.argmin") {
