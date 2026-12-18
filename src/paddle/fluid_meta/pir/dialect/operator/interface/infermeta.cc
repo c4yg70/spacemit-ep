@@ -410,14 +410,34 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
             SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires FP32/FP16 xw and r");
         const auto xd = ::common::vectorize(xw.dims());
         const auto rd = ::common::vectorize(r.dims());
-        if (xd.size() != 3 || rd.size() != 2)
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires rank-3 xw[S,B,4H] and rank-2 r[4H,H]");
-        const int64_t hidden = rd[1];
-        if (hidden <= 0 || hidden > std::numeric_limits<int64_t>::max() / 8)
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires positive non-overflowing hidden_size");
-        const int64_t gate = hidden * 4;
-        if (rd[0] != gate || (xd[2] >= 0 && xd[2] != gate))
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence xw/r dimensions mismatch hidden_size");
+        if (xd.size() != 3 || (rd.size() != 2 && rd.size() != 5))
+            SPINE_THROW_INVALID_ARGUMENT(
+                "pd_op.lstm_recurrence requires rank-3 xw[S,B,4H] and rank-2 r[4H,H] or packed rank-5 r");
+        int64_t hidden = 0;
+        if (rd.size() == 2) {
+            hidden = rd[1];
+            if (hidden <= 0 || hidden > std::numeric_limits<int64_t>::max() / 8)
+                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires positive non-overflowing hidden_size");
+            const int64_t gate = hidden * 4;
+            if (rd[0] != gate || (xd[2] >= 0 && xd[2] != gate))
+                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence xw/r dimensions mismatch hidden_size");
+        } else {
+            if (xd[2] <= 0 || xd[2] % 4 != 0)
+                SPINE_THROW_INVALID_ARGUMENT(
+                    "pd_op.lstm_recurrence with packed r requires static positive xw[2] divisible by 4");
+            hidden = xd[2] / 4;
+            if (hidden > std::numeric_limits<int64_t>::max() / 8)
+                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence requires positive non-overflowing hidden_size");
+            const bool r_f32 = r.dtype().isa<::pir::Float32Type>();
+            const int64_t nb = r_f32 ? 16 : 32;
+            const int64_t kb = 8;
+            const bool valid_inner = r_f32 ? (rd[3] == kb && rd[4] == nb)
+                                           : ((rd[3] == nb && rd[4] == kb) || (rd[3] == kb && rd[4] == nb));
+            const int64_t nc = (hidden + nb - 1) / nb;
+            const int64_t kc = (hidden + kb - 1) / kb;
+            if (rd[0] != 4 || !valid_inner || rd[1] != nc || rd[2] != kc)
+                SPINE_THROW_INVALID_ARGUMENT("pd_op.lstm_recurrence packed r shape mismatch");
+        }
         if (inputs.size() > 2 && inputs[2]) {
             const auto b = inputs[2].type().dyn_cast<::pir::DenseTensorType>();
             const auto bd = b ? ::common::vectorize(b.dims()) : std::vector<int64_t>{};
