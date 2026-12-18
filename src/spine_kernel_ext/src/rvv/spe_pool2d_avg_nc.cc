@@ -19,9 +19,20 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
+
+// Match the scalar ordered test: NaN and negative zero pass through. A
+// vector maximum against +0 would replace both lanes with positive zero.
+inline vfloat32m1_t Relu(vfloat32m1_t value, size_t vl) {
+    return __riscv_vfmerge_vfm_f32m1(value, 0.0f, __riscv_vmflt_vf_f32m1_b32(value, 0.0f, vl), vl);
+}
+
+inline vfloat32m2_t Relu(vfloat32m2_t value, size_t vl) {
+    return __riscv_vfmerge_vfm_f32m2(value, 0.0f, __riscv_vmflt_vf_f32m2_b16(value, 0.0f, vl), vl);
+}
 
 struct F32M1Ops {
     using Element = float;
@@ -36,8 +47,6 @@ struct F32M1Ops {
     static Vector Add(Vector lhs, Vector rhs, size_t vl) { return __riscv_vfadd_vv_f32m1(lhs, rhs, vl); }
 
     static Vector Divide(Vector value, float divisor, size_t vl) { return __riscv_vfdiv_vf_f32m1(value, divisor, vl); }
-
-    static Vector Clip(Vector value, size_t vl) { return __riscv_vfmax_vf_f32m1(value, 0.0f, vl); }
 
     static void Store(Element * destination, Vector value, size_t vl) { __riscv_vse32_v_f32m1(destination, value, vl); }
 };
@@ -55,8 +64,6 @@ struct F32M2Ops {
     static Vector Add(Vector lhs, Vector rhs, size_t vl) { return __riscv_vfadd_vv_f32m2(lhs, rhs, vl); }
 
     static Vector Divide(Vector value, float divisor, size_t vl) { return __riscv_vfdiv_vf_f32m2(value, divisor, vl); }
-
-    static Vector Clip(Vector value, size_t vl) { return __riscv_vfmax_vf_f32m2(value, 0.0f, vl); }
 
     static void Store(Element * destination, Vector value, size_t vl) { __riscv_vse32_v_f32m2(destination, value, vl); }
 };
@@ -76,8 +83,6 @@ struct F16M1Ops {
     static Vector Add(Vector lhs, Vector rhs, size_t vl) { return __riscv_vfadd_vv_f32m2(lhs, rhs, vl); }
 
     static Vector Divide(Vector value, float divisor, size_t vl) { return __riscv_vfdiv_vf_f32m2(value, divisor, vl); }
-
-    static Vector Clip(Vector value, size_t vl) { return __riscv_vfmax_vf_f32m2(value, 0.0f, vl); }
 
     static void Store(Element * destination, Vector value, size_t vl) {
         __riscv_vse16_v_f16m1(destination, __riscv_vfncvt_f_f_w_f16m1(value, vl), vl);
@@ -102,8 +107,6 @@ struct F16MF2Ops {
     static Vector Add(Vector lhs, Vector rhs, size_t vl) { return __riscv_vfadd_vv_f32m1(lhs, rhs, vl); }
 
     static Vector Divide(Vector value, float divisor, size_t vl) { return __riscv_vfdiv_vf_f32m1(value, divisor, vl); }
-
-    static Vector Clip(Vector value, size_t vl) { return __riscv_vfmax_vf_f32m1(value, 0.0f, vl); }
 
     static void Store(Element * destination, Vector value, size_t vl) {
         __riscv_vse16_v_f16mf2(destination, __riscv_vfncvt_f_f_w_f16mf2(value, vl), vl);
@@ -146,7 +149,7 @@ inline bool WindowFullyValid(const T * const * input_rows,
     return true;
 }
 
-template <typename Ops, bool kClip>
+template <typename Ops, bool kRelu>
 void PoolAvg3x3S1D1Fast8(const typename Ops::Element * const * rows,
                          typename Ops::Element *               output,
                          int64_t                               ow,
@@ -159,7 +162,7 @@ void PoolAvg3x3S1D1Fast8(const typename Ops::Element * const * rows,
 // count IS kh*kw). When adjacent output columns live on the same tap lattice
 // (sw % dw == 0, sw/dw < kw) the pair form loads each union column ONCE and
 // feeds both accumulators — the v1 kernel's load sharing.
-template <typename Ops, bool kClip, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
+template <typename Ops, bool kRelu, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
 void PoolAvgInterior(const typename Ops::Element * const * rows,
                      typename Ops::Element *               output,
                      int64_t                               ow,
@@ -172,12 +175,12 @@ void PoolAvgInterior(const typename Ops::Element * const * rows,
             for (int64_t channel = 0; channel < cin;) {
                 const auto         vl         = F16MF2Ops::SetVl(cin - channel);
                 const _spe_fp16_ * shifted[3] = { rows[0] + channel, rows[1] + channel, rows[2] + channel };
-                PoolAvg3x3S1D1Fast8<F16MF2Ops, kClip>(shifted, output + channel, ow, iw_stride, vl, ow_stride);
+                PoolAvg3x3S1D1Fast8<F16MF2Ops, kRelu>(shifted, output + channel, ow, iw_stride, vl, ow_stride);
                 channel += vl;
             }
             return;
         } else if (static_cast<int64_t>(Ops::SetVl(cin)) == cin) {
-            PoolAvg3x3S1D1Fast8<Ops, kClip>(rows, output, ow, iw_stride, cin, ow_stride);
+            PoolAvg3x3S1D1Fast8<Ops, kRelu>(rows, output, ow, iw_stride, cin, ow_stride);
             return;
         }
     }
@@ -209,9 +212,9 @@ void PoolAvgInterior(const typename Ops::Element * const * rows,
                 }
                 a0 = Ops::Divide(a0, divisor, vl);
                 a1 = Ops::Divide(a1, divisor, vl);
-                if constexpr (kClip) {
-                    a0 = Ops::Clip(a0, vl);
-                    a1 = Ops::Clip(a1, vl);
+                if constexpr (kRelu) {
+                    a0 = Relu(a0, vl);
+                    a1 = Relu(a1, vl);
                 }
                 Ops::Store(out_row + channel, a0, vl);
                 Ops::Store(out_row + ow_stride + channel, a1, vl);
@@ -231,8 +234,8 @@ void PoolAvgInterior(const typename Ops::Element * const * rows,
                 }
             }
             sum = Ops::Divide(sum, divisor, vl);
-            if constexpr (kClip) {
-                sum = Ops::Clip(sum, vl);
+            if constexpr (kRelu) {
+                sum = Relu(sum, vl);
             }
             Ops::Store(out_row + channel, sum, vl);
             channel += static_cast<int64_t>(vl);
@@ -247,7 +250,7 @@ void PoolAvgInterior(const typename Ops::Element * const * rows,
 // and the adds keeps the compiler from interleaving them and compressing the
 // 8-accumulator ILP spacing below the vfadd latency — the same grouping that
 // fixed the dwconv and max-pool fast paths.
-template <typename Ops, bool kClip>
+template <typename Ops, bool kRelu>
 __attribute__((noinline)) void PoolAvg3x3S1D1Fast8(const typename Ops::Element * const * rows,
                                                    typename Ops::Element *               output,
                                                    int64_t                               ow,
@@ -315,15 +318,15 @@ __attribute__((noinline)) void PoolAvg3x3S1D1Fast8(const typename Ops::Element *
         a5 = Ops::Divide(a5, divisor, vl);
         a6 = Ops::Divide(a6, divisor, vl);
         a7 = Ops::Divide(a7, divisor, vl);
-        if constexpr (kClip) {
-            a0 = Ops::Clip(a0, vl);
-            a1 = Ops::Clip(a1, vl);
-            a2 = Ops::Clip(a2, vl);
-            a3 = Ops::Clip(a3, vl);
-            a4 = Ops::Clip(a4, vl);
-            a5 = Ops::Clip(a5, vl);
-            a6 = Ops::Clip(a6, vl);
-            a7 = Ops::Clip(a7, vl);
+        if constexpr (kRelu) {
+            a0 = Relu(a0, vl);
+            a1 = Relu(a1, vl);
+            a2 = Relu(a2, vl);
+            a3 = Relu(a3, vl);
+            a4 = Relu(a4, vl);
+            a5 = Relu(a5, vl);
+            a6 = Relu(a6, vl);
+            a7 = Relu(a7, vl);
         }
 
         Ops::Store(output + (owi + 0) * ow_stride, a0, vl);
@@ -346,8 +349,8 @@ __attribute__((noinline)) void PoolAvg3x3S1D1Fast8(const typename Ops::Element *
             a                = Ops::Add(a, Ops::Load(row + 2 * iw_stride, vl), vl);
         }
         a = Ops::Divide(a, divisor, vl);
-        if constexpr (kClip) {
-            a = Ops::Clip(a, vl);
+        if constexpr (kRelu) {
+            a = Relu(a, vl);
         }
         Ops::Store(output + owi * ow_stride, a, vl);
     }
@@ -361,7 +364,7 @@ __attribute__((noinline)) void PoolAvg3x3S1D1Fast8(const typename Ops::Element *
 // dependent load chain sits between the validity check and the vector loads.
 // The divisor follows the count mode (design §9.3); a zero-tap window stores
 // zeros — never a divide-by-zero.
-template <typename Ops, bool kClip, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
+template <typename Ops, bool kRelu, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw>
 void PoolAvgEdge(const typename Ops::Element * const * rows,
                  typename Ops::Element *               output,
                  int64_t                               valid_w_begin,
@@ -402,8 +405,8 @@ void PoolAvgEdge(const typename Ops::Element * const * rows,
             if (tap_count > 0) {
                 sum = Ops::Divide(sum, divisor, vl);
             }
-            if constexpr (kClip) {
-                sum = Ops::Clip(sum, vl);
+            if constexpr (kRelu) {
+                sum = Relu(sum, vl);
             }
             Ops::Store(out + channel, sum, vl);
             channel += static_cast<int64_t>(vl);
@@ -427,7 +430,7 @@ void spe_pool2d_avg_nc(const T * const * input_rows,
                        int64_t           ow_stride,
                        int64_t           count_include_pad) {
     (void) nb;
-    constexpr bool kClip = (epilogue_type & 128) != 0;  // SpineEpilogue::kRelu
+    constexpr bool kRelu = AveragePoolRelu<epilogue_type>();
     auto *         out_t = static_cast<T *>(out);
 
     const bool interior =
@@ -443,27 +446,27 @@ void spe_pool2d_avg_nc(const T * const * input_rows,
         if (interior) {
             if constexpr (std::is_same<T, float>::value) {
                 if (__riscv_vsetvlmax_e32m1() >= 32) {
-                    PoolAvgInterior<F32M1Ops, kClip, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
+                    PoolAvgInterior<F32M1Ops, kRelu, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
                                                                              oh_stride, ow_stride);
                 } else {
-                    PoolAvgInterior<F32M2Ops, kClip, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
+                    PoolAvgInterior<F32M2Ops, kRelu, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
                                                                              oh_stride, ow_stride);
                 }
             } else {
-                PoolAvgInterior<F16M1Ops, kClip, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
+                PoolAvgInterior<F16M1Ops, kRelu, kh, kw, sh, sw, dh, dw>(rows, row_output, ow, iw_stride, cin,
                                                                          oh_stride, ow_stride);
             }
         } else {
             if constexpr (std::is_same<T, float>::value) {
                 if (__riscv_vsetvlmax_e32m1() >= 32) {
-                    PoolAvgEdge<F32M1Ops, kClip, kh, kw, sh, sw, dh, dw>(
+                    PoolAvgEdge<F32M1Ops, kRelu, kh, kw, sh, sw, dh, dw>(
                         rows, row_output, valid_w_begin, valid_w_end, ow, iw_stride, cin, ow_stride, count_include_pad);
                 } else {
-                    PoolAvgEdge<F32M2Ops, kClip, kh, kw, sh, sw, dh, dw>(
+                    PoolAvgEdge<F32M2Ops, kRelu, kh, kw, sh, sw, dh, dw>(
                         rows, row_output, valid_w_begin, valid_w_end, ow, iw_stride, cin, ow_stride, count_include_pad);
                 }
             } else {
-                PoolAvgEdge<F16M1Ops, kClip, kh, kw, sh, sw, dh, dw>(rows, row_output, valid_w_begin, valid_w_end, ow,
+                PoolAvgEdge<F16M1Ops, kRelu, kh, kw, sh, sw, dh, dw>(rows, row_output, valid_w_begin, valid_w_end, ow,
                                                                      iw_stride, cin, ow_stride, count_include_pad);
             }
         }

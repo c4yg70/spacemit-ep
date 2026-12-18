@@ -5,11 +5,16 @@
 #include "paddle/pir/include/pass/pass.h"
 
 namespace pir {
-// Lower precision only inside a closed, quantized Attention boundary.
+// Lower precision inside closed quantized Attention boundaries, and optionally
+// cast FP32 Attention/SwinAttention operations to FP16 when requested by
+// dense accuracy policy (SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1).
 class AttentionPrecisionPass : public ::pir::Pass {
  public:
-    AttentionPrecisionPass();
+    explicit AttentionPrecisionPass(bool cast_fp32_to_fp16 = false);
     void Run(::pir::Operation * op) override;
+
+ private:
+    bool cast_fp32_to_fp16_{false};
 };
-std::unique_ptr<::pir::Pass> CreateAttentionPrecisionPass();
+std::unique_ptr<::pir::Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16 = false);
 }  // namespace pir

@@ -19,6 +19,7 @@ target_link_directories(${TARGET_NAME} PRIVATE ${LLAMACPP_LIB_DIR})
 # Vision sessions are ORT clients and declare their SDK dependency explicitly.
 target_link_libraries(${TARGET_NAME} PRIVATE llama ggml ggml-cpu ggml-base
                                              ${ONNXRUNTIME_LIB})
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 install(
   TARGETS ${TARGET_NAME}

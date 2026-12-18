@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "epc_runtime/spine_epc_manifest.h"
+#include "core/core.h"
 
 #include <algorithm>
 #include <limits>
@@ -47,7 +48,7 @@ SpineTensorDesc ParseTensor(const Json &        value,
     Require(expected != 0, path, "expected positive compact row-major tensor geometry within byte size limits");
     const auto bytes = static_cast<size_t>(Size(value.at("bytes"), path + ".bytes"));
     Require(bytes == expected, path, "bytes does not match shape/dtype");
-    return { name.c_str(), bytes, core::kSpineMemoryAlignment, view };
+    return { name.c_str(), bytes, SPINE_CACHE_LINE, view };
 }
 }  // namespace
 
@@ -169,7 +170,7 @@ SpineEpcManifest ParseSpineEpcManifest(const std::string & text) {
         Require(static_cast<uint64_t>(view.bytes) <= m.constant_arena_bytes &&
                     static_cast<uint64_t>(view.offset) <= m.constant_arena_bytes - static_cast<uint64_t>(view.bytes),
                 "constant", "view leaves arena");
-        Require(view.offset % core::kSpineMemoryAlignment == 0, "constant.offset", "must be 64-byte aligned");
+        Require(view.offset % SPINE_CACHE_LINE == 0, "constant.offset", "must be 64-byte aligned");
         m.constants.push_back(std::move(view));
     }
     return m;

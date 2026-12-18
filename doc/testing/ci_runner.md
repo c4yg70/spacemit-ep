@@ -78,6 +78,11 @@
 
 - `threads` 是 EP 内部线程数，`concurrency` 是同时执行的请求数，
   `executors` 是 EP 执行器数。后两者默认分别为 1 和 concurrency；执行器最多 4 个。
+- `backend` 为可选字段，默认为 `ort_default`，支持 `ort_default`、`epc_tile`、`epc_mlir`。
+  运行器通过 `--backend` 选择后端（省略时默认仅执行 `ort_default`，保证既有 ORT CI 行为不变）。
+- `bundle_path` 仅允许用于 `epc_tile` / `epc_mlir` 用例，相对 `--modelzoo-root` 指向预编译 EPC
+  bundle 目录（如 `classification/resnet50/fp16/epc_model_k3_t4`）。是否读取该目录由
+  [EPC bundle 选择规则](#epc-bundle-选择规则)决定。
 - 性能支持 `mode=times` 配合 `iterations`，或 `mode=duration` 配合
   `duration_seconds`；`samples` 指完整采样次数。times 模式完成请求数必须等于
   iterations；两种模式均拒绝工具记录的推理异常，即使进程退出码为 0。
@@ -95,6 +100,25 @@
 - `--case-filter` 使用大小写敏感 glob，匹配完整
   `model_id__accuracy|performance__config_id`。重复传入时取并集，与 target、tag 取交集。
   例如 `--case-filter 'classifier_fp32__*'`。过滤排除项不计作 SKIP。
+
+## EPC bundle 选择规则
+
+精度和性能入口共用全局命令行开关 `--rebuild-epc-tile`，默认开启，无需修改用例 JSON。
+
+| 后端与选项 | `bundle_path` 指向完整产物 | 未配置路径或产物不完整 |
+| --- | --- | --- |
+| `epc_tile`（默认或显式 `--rebuild-epc-tile`） | 重新编译 | 重新编译 |
+| `epc_tile --no-rebuild-epc-tile` | 复用预编译 bundle | 现场编译 |
+| `epc_mlir`（不受开关影响） | 复用预编译 bundle | 现场编译 |
+
+运行器检查的完整产物包括 `model.json`、`model.so` 和 `weights.safetensors`。
+现场编译使用主控的 `--epc-cli` 和 `--modelzoo-root` 下的 ONNX 模型，可通过 `--epc-options` 传入编译选项。
+新 bundle 写入本次运行目录的 `epc_bundles/`，NFS 模式下写入本次共享工作目录，不覆盖预编译目录。
+缺少编译器、源模型或编译失败时，相关用例标记为 `ERROR`，不会回退到旧 bundle。
+
+同一次运行共用编译器和编译选项。模型路径、后端、目标平台和线程数相同的用例可以共享本次编译的 bundle。
+重新启动运行器后缓存失效。编译在性能采样前完成，推理延迟不包含编译耗时。
+结果中的 `bundle_source` 为 `compiled`（本次编译，含缓存命中）或 `prebuilt`（预编译产物）。
 
 ## 配置分片
 

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/native_kernel.h"
 #include "operator_test_utils.h"
+#include "pir_item_fixture.h"
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
@@ -204,7 +206,10 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
         references.push_back(std::move(expected));
         frames.push_back(std::move(inputs));
     }
-    const auto actual = RunGraphSequence(builder.Build(), frames, initializers, 3, "attention");
+    auto       graph = builder.Build();
+    const auto actual =
+        RunGraphSequence(std::make_unique<framework::SpineGraph>(*graph), frames, initializers, 3, "attention",
+                         /*dense_accuracy_level=*/0);
     // Match the existing contrib Attention absolute gate: the public RVV
     // Softmax uses an exp approximation, including near signed-V cancellation.
     for (size_t frame = 0; frame < actual.size(); ++frame) {
@@ -212,6 +217,12 @@ TEST_P(OperatorAttention, FusedPrimitivesRespectLayoutScalesMaskAndLiveBindings)
                          quantized                        ? 1 :
                          compute == core::dtype::kFloat16 ? .002 :
                                                             2e-4);
+    }
+    if (test.precision == Precision::F32) {
+        const auto default_actual = RunGraphSequence(std::move(graph), frames, initializers, 3, "attention");
+        for (size_t frame = 0; frame < default_actual.size(); ++frame) {
+            ExpectTensorNear(default_actual[frame].at("y"), dtype, vshape, references[frame], .002);
+        }
     }
 }
 
@@ -245,6 +256,89 @@ TEST(OperatorAttentionFusion, SoftmaxOverQueriesPreservesTheSourceReduction) {
     // last-axis Softmax here would normalize the first row to [0.5, 0.5].
     const double first  = 1.0 / (1.0 + std::exp(1.0));
     ExpectTensorNear(result.at("y"), dtype, heads, { first, 1.0 - first }, .001);
+}
+
+TEST(OperatorAttentionSchedule, CooperatesOnlyWhenShardedKvFitsPerWorker) {
+    constexpr int64_t  S = 145, D = 11, V = 19;
+    constexpr uint32_t workers    = 3;
+    const auto         dtype      = core::dtype::kFloat32;
+    const auto         make_input = [=](int64_t width, int64_t seed) {
+        std::vector<double> data(S * width);
+        for (int64_t i = 0; i < S * width; ++i) {
+            data[i] = ((i * 13 + i / 7 + seed) % 31 - 15) * .0625;
+        }
+        return MakeTensor(dtype, { 1, 1, S, width }, data);
+    };
+    auto q = make_input(D, 0), k = make_input(D, 5), v = make_input(V, 9), y = v;
+    std::fill(y.bytes.begin(), y.bytes.end(), 0xff);
+    const auto view = [](Tensor & t) {
+        return core::MakeTensor(t.bytes.data(), t.dtype, t.shape.size(), t.shape.data());
+    };
+    auto mask                     = make_input(1, 4);
+    mask.shape                    = { S };
+    auto                       qv = view(q), kv = view(k), vv = view(v), yv = view(y), mv = view(mask);
+    const std::array<float, 4> scales{ .5f, -.75f, 1.25f, .25f };
+    const auto                 expected =
+        AttentionReference(Values(q), Values(k), Values(v), Values(mask), dtype, false, 1, 1, S, D, V, scales);
+    PirItems          ops;
+    pir::AttributeMap attrs{
+        { "q_num_heads", ops.builder.int64_attr(1) }
+    };
+    size_t i = 0;
+    for (const char * key : { "q_scale", "k_scale", "v_scale", "qk_scale" }) {
+        attrs[key] = ops.builder.float_attr(scales[i++]);
+    }
+    auto item = ops.Wire("pd_op.attention", { &qv, &kv, &vv, &mv }, { &yv }, {}, attrs);
+
+    // The last query group has one row. All three workers must still synchronize.
+    operator_impl::NativeKernelOptions options{ 0, 128, workers, 20 * 1024 };
+    item->KernelDispatch(options);
+    EXPECT_EQ(item->DispatchName(), "attention_cooperative");
+    std::unique_ptr<void, decltype(&spert::Free)> scratch(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
+    ASSERT_NE(scratch, nullptr);
+    spert::Stream stream(spert::default_backend(), workers);
+    auto          future = stream.launch(spert::Grid(workers), [&](spert::Context * context) {
+        item->Predict(context->program_id(0), workers, context, scratch.get());
+        context->sync();
+    });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+    ExpectTensorNear(y, dtype, v.shape, expected, 2e-4);
+
+    // Rebinding must drop the cooperative plan when full K/V fits or even a shard cannot fit.
+    for (size_t budget : { 128 * 1024, 1024 }) {
+        options.shared_mem_bytes = budget;
+        item->KernelReDispatch(options);
+        EXPECT_EQ(item->DispatchName(), "attention");
+    }
+}
+
+TEST(OperatorAttentionSchedule, CooperativeTilesCanShareOnePhysicalWorker) {
+    // Each shard fits alone. A tile holding TCM while waiting at the grid
+    // barrier would prevent the second tile from ever reaching that barrier.
+    constexpr int64_t  sequence = 1024, depth = 64;
+    int64_t            shape[]{ 1, 1, sequence, depth };
+    std::vector<float> q(sequence * depth), k(q), v(q.size(), 1.f), y(q);
+    const auto         view = [&](auto & data) {
+        return core::MakeTensor(data.data(), core::dtype::kFloat32, 4, shape);
+    };
+    auto                    qv = view(q), kv = view(k), vv = view(v), yv = view(y);
+    PirItems                ops;
+    const pir::AttributeMap attrs{
+        { "q_num_heads", ops.builder.int64_attr(1) }
+    };
+    auto item = ops.Wire("pd_op.attention", { &qv, &kv, &vv }, { &yv }, {}, attrs);
+    item->KernelDispatch({ 0, 128, 2, 384 * 1024 });
+    ASSERT_EQ(item->DispatchName(), "attention_cooperative");
+    std::unique_ptr<void, decltype(&spert::Free)> scratch(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
+    ASSERT_NE(scratch, nullptr);
+    spert::Stream stream(spert::default_backend(), 1);
+    auto          future = stream.launch(spert::Grid(2), [&](spert::Context * context) {
+        item->Predict(context->program_id(), 2, context, scratch.get());
+    });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+    EXPECT_TRUE(std::all_of(y.begin(), y.end(), [](float v) { return std::abs(v - 1.f) < 1e-5f; }));
 }
 
 TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
@@ -284,11 +378,19 @@ TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
                                                            core::dtype::kFloat32, false, B, 3, S, D, V, scales)));
         frames.push_back(std::move(inputs));
     }
-    const auto actual = RunGraphSequence(builder.Build(), frames, {}, 3, "attention");
+    auto       graph  = builder.Build();
+    const auto actual = RunGraphSequence(std::make_unique<framework::SpineGraph>(*graph), frames, {}, 3, "attention",
+                                         /*dense_accuracy_level=*/0);
     ASSERT_EQ(actual.size(), references.size());
     for (size_t frame = 0; frame < actual.size(); ++frame) {
         ExpectTensorNear(actual[frame].at("y"), core::dtype::kFloat32, references[frame].shape,
                          Values(references[frame]), 2e-4);
+    }
+    const auto default_actual = RunGraphSequence(std::move(graph), frames, {}, 3, "attention");
+    ASSERT_EQ(default_actual.size(), references.size());
+    for (size_t frame = 0; frame < default_actual.size(); ++frame) {
+        ExpectTensorNear(default_actual[frame].at("y"), core::dtype::kFloat32, references[frame].shape,
+                         Values(references[frame]), .002);
     }
 }
 

@@ -8,7 +8,7 @@
 // constants read directly by compute ops (e.g. a f32 conv bias or SE-module
 // weights). The copy is constant-fed, so the following PrepackHoist folds it
 // into pd_op.module_init and LowerInit emits spe_memcpy — decoupling constant
-// handling from emitC. When kGraphOutputsAttr is provided, initializer values
+// handling from emitC. When PirGraphContext is provided, initializer values
 // referenced directly by graph outputs receive the same owned preparation.
 
 #pragma once

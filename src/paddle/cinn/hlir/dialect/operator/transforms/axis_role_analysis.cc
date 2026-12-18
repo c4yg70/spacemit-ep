@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "core/pointwise_ops.h"
 #include "paddle/common/ddim.h"
 #include "paddle/common/enforce.h"
 #include "paddle/pir/include/core/block.h"
@@ -139,7 +140,8 @@ std::vector<AxisRole> RolesOf(const Value & value, const RoleAssignments & map) 
 std::vector<AxisRole> RankFourLayoutRoles(const Operation * op) {
     PADDLE_ENFORCE_EQ(DenseDims(op->result(0)).size(), 4U,
                       ::common::errors::InvalidArgument("{} requires rank-four layout roles", op->name()));
-    const auto layout = op->attribute<::pir::StrAttribute>("data_format").AsString();
+    const auto format = op->attribute<::pir::StrAttribute>("data_format");
+    const auto layout = format ? format.AsString() : (op->name() == "pd_op.resize2d" ? "NHWC" : "NCHW");
     PADDLE_ENFORCE_EQ(layout == "NHWC" || layout == "NCHW", true,
                       ::common::errors::InvalidArgument("{} has unsupported layout {}", op->name(), layout));
     return layout == "NHWC" ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel}
@@ -147,16 +149,13 @@ std::vector<AxisRole> RankFourLayoutRoles(const Operation * op) {
 }
 
 bool IsUnary(const std::string & name) {
-    return name == "pd_op.tanh" || name == "pd_op.sigmoid" || name == "pd_op.relu" ||
-           name == "pd_op.exp" || name == "pd_op.clip" || name == "pd_op.swish" ||
-           name == "pd_op.hard_sigmoid" || name == "pd_op.hard_swish" || name == "pd_op.cast" ||
-           name == "pd_op.copy" || name == "pd_op.quantize_linear" || name == "pd_op.dequantize_linear" ||
-           name == "pd_op.requantize_linear" || name == "pd_op.gelu" || name == "pd_op.erf" || name == "pd_op.sqrt" || name == "pd_op.log" || name == "pd_op.neg" || name == "pd_op.softplus" || name == "pd_op.sin" || name == "pd_op.cos";
+    const auto * op = ::spacemit::core::FindPointwise(name);
+    return op && op->axis_rule == ::spacemit::core::AxisRule::kPreserve;
 }
 
 bool IsBinary(const std::string & name) {
-    return name == "pd_op.add" || name == "pd_op.subtract" || name == "pd_op.multiply" ||
-           name == "pd_op.divide" || name == "pd_op.pow" || name == "pd_op.prelu";
+    const auto * op = ::spacemit::core::FindPointwise(name);
+    return op && op->axis_rule == ::spacemit::core::AxisRule::kBroadcast;
 }
 
 // Elementwise unary / cast / copy: role follows the (single) data operand.
@@ -719,7 +718,7 @@ bool IsSignatureOp(const Operation * op) {
         return true;
     }
     const std::string name = op->name();
-    return name == "pd_op.resize1d" || name == "pd_op.resize3d" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d" || name == "pd_op.yolo_decode" || name == "pd_op.attention" || name == "pd_op.swin_attention" ||
+    return name == "pd_op.grid_sample" || name == "pd_op.resize1d" || name == "pd_op.resize3d" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d" || name == "pd_op.yolo_decode" || name == "pd_op.attention" || name == "pd_op.swin_attention" ||
            name == "pd_op.permute_expand_single_axis";
 }
 
@@ -763,7 +762,7 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
             return roles;
         }
     }
-    if (name == "pd_op.depth_to_space" || name == "pd_op.resize2d") {
+    if (name == "pd_op.grid_sample" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d") {
         return RankFourLayoutRoles(op);
     }
     if (name == "pd_op.attention" || name == "pd_op.swin_attention" || name == "pd_op.rotary_embedding") {
@@ -799,9 +798,9 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
     if (name == "pd_op.softmax" || name == "pd_op.log_softmax") {
         return SoftmaxRoles(op, map);
     }
-    // Mean removes reduced axes (or keeps singleton outputs); independent
+    // Mean/Sum remove reduced axes (or keep singleton outputs); independent
     // output coordinates inherit the corresponding input roles.
-    if (name == "pd_op.mean") {
+    if (name == "pd_op.mean" || name == "pd_op.sum") {
         const auto input = RolesOf(op->operand_source(0), map);
         const auto axes = ReadAxesAttr(op);
         const bool keep = op->attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();
@@ -830,6 +829,12 @@ std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAs
         if (!scalar) roles.insert(roles.begin() + axis, dims.size(), selected);
         PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
                          ::common::errors::InvalidArgument("Gather output rank disagrees with logical indices"));
+        return roles;
+    }
+    if (name == "pd_op.gather_elements") {
+        const auto roles = RolesOf(op->operand_source(0), map);
+        PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
+                          ::common::errors::InvalidArgument("GatherElements output rank disagrees with data rank"));
         return roles;
     }
 

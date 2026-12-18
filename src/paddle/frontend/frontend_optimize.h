@@ -11,12 +11,11 @@ namespace cinn::tile_compiler {
 // programs are accepted; each execution consumer validates its own capabilities.
 class FrontendOptimizer {
   public:
-    // Updates types and concrete padding only; keeps operation/value identity.
-    static void InferShape(::pir::Program * program);
     // Run once before retaining operation handles. Includes module_init hoisting.
     static void Optimize(SpineGraphImportResult & imported,
                          const common::Target & target = common::MakeSpacemiTTarget(),
-                         bool disable_float16_epilogue = false);
+                         bool disable_float16_epilogue = false,
+                         int64_t dense_accuracy_level = 1);
 };
 
 }  // namespace cinn::tile_compiler

@@ -5,26 +5,13 @@
 
 #include "optimizer/spine_graph_transformer.h"
 
-#include "backend/default_legacy/spine_attention_head_parallel_schedule.h"
-#include "backend/default_legacy/spine_attention_route.h"
-#include "core/env.h"
-
 namespace spacemit::optimizer {
 
+using ::spacemit::core::SpineDims;
 using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineNode;
 using ::spacemit::framework::SpineNodeArg;
 using ::spacemit::framework::SpineTensor;
-using ::spacemit::operators::AttentionKVRoute;
-using ::spacemit::operators::CanUseHeadParallelAttention;
-using ::spacemit::operators::HeadParallelAttentionKernelConfig;
-using ::spacemit::operators::HeadParallelAttentionProblem;
-using ::spacemit::operators::HeadParallelAttentionScratchPlan;
-using ::spacemit::operators::TryBuildStandardAttentionKVRoute;
-using ::spacemit::operators::TryGetHeadParallelAttentionKernelConfig;
-using ::spacemit::operators::TryPlanHeadParallelAttentionScratch;
-
-using ::spacemit::core::SpineDims;
 
 namespace {
 
@@ -253,45 +240,50 @@ int64_t GetHeadParallelFusionTcmCapacityBytes(size_t capacity) {
 }
 
 bool PassesHeadParallelTargetGate(const PackedAttentionMatch & match, int64_t scratch_capacity_bytes) {
-    HeadParallelAttentionKernelConfig kernel_config;
-    if (!TryGetHeadParallelAttentionKernelConfig(match.kv_sequence, kernel_config)) {
+    // MatchPackedShapes has already proved positive static dimensions, packed
+    // hidden sizes and equal or singleton KV heads. Only the batch route remains.
+    if (match.batch_index_map.empty()) {
+        if (match.q_batch != match.kv_batch && match.kv_batch != 1) {
+            return false;
+        }
+    } else if (match.batch_index_map.size() != static_cast<size_t>(match.q_batch) ||
+               std::any_of(match.batch_index_map.begin(), match.batch_index_map.end(),
+                           [&](int64_t batch) { return batch < 0 || batch >= match.kv_batch; })) {
         return false;
     }
 
-    // The optimizer is independent of the executor's thread pool. One logical
-    // worker is sufficient for static geometry, route, and overflow checks;
-    // runtime Support() repeats them with the actual thread count.
-    const HeadParallelAttentionProblem problem{
-        match.q_batch,
-        match.kv_batch,
-        match.q_heads,
-        match.kv_heads,
-        match.q_sequence,
-        match.kv_sequence,
-        match.qk_head_size,
-        match.value_head_size,
-        match.q_hidden_size,
-        match.k_hidden_size,
-        match.v_hidden_size,
-        match.output_hidden_size,
-        1,
-        std::max({ kernel_config.packed_a_element_bytes, kernel_config.packed_b_element_bytes,
-                   kernel_config.score_element_bytes }),
+    // Each packed FP16 tensor must be addressable with signed byte offsets.
+    constexpr int64_t kElementBytes = sizeof(_spe_fp16_);
+    const auto        tensor_fits   = [](int64_t batch, int64_t sequence, int64_t hidden) {
+        return batch <= std::numeric_limits<int64_t>::max() / kElementBytes / sequence / hidden;
     };
-    AttentionKVRoute kv_route;
-    if (!TryBuildStandardAttentionKVRoute(match.q_batch, match.kv_batch, match.q_heads, match.kv_heads,
-                                          match.batch_index_map, kv_route) ||
-        !CanUseHeadParallelAttention(problem, kv_route)) {
+    if (!tensor_fits(match.q_batch, match.q_sequence, match.q_hidden_size) ||
+        !tensor_fits(match.kv_batch, match.kv_sequence, match.k_hidden_size) ||
+        !tensor_fits(match.kv_batch, match.kv_sequence, match.v_hidden_size) ||
+        !tensor_fits(match.q_batch, match.q_sequence, match.output_hidden_size)) {
         return false;
     }
 
-    // Fusion only proves that the minimum legal tile fits. Runtime Support()
-    // selects the actual M tile using the real thread count and the same TCM
-    // capacity, so optimizer policy stays independent of executor scheduling.
-    HeadParallelAttentionScratchPlan minimum_plan;
-    return TryPlanHeadParallelAttentionScratch(kernel_config, match.q_sequence, match.kv_sequence, match.qk_head_size,
-                                               match.value_head_size, kernel_config.m_block, minimum_plan) &&
-           minimum_plan.scratch_bytes <= scratch_capacity_bytes;
+    // A100 packs K and V in N x K blocks. The smallest Q tile has one M block.
+    // Q, probabilities and the softmax cache reuse the same aligned buffer.
+    // Widen before padding so even shapes near the offset limit fail closed.
+    constexpr int64_t kM = 16, kN = 32, kK = 8;
+    constexpr int64_t kAlignment            = 64;
+    constexpr int64_t kSoftmaxExtraElements = 8;
+    const auto        align                 = [](__int128 value, int64_t block) {
+        return (value + block - 1) / block * block;
+    };
+    const __int128 sequence = match.kv_sequence;
+    const auto     qk_width = align(match.qk_head_size, kK);
+    const auto     pv_width = align(sequence, kK);
+    const auto     packed_k = align(sequence, kN) * qk_width * kElementBytes;
+    const auto     packed_v = align(match.value_head_size, kN) * pv_width * kElementBytes;
+    const auto     score    = sequence * kM * kElementBytes;
+    const auto     cache    = (sequence + kSoftmaxExtraElements) * sizeof(float);
+    const auto     reuse    = std::max({ kM * qk_width * kElementBytes, kM * pv_width * kElementBytes, cache });
+    const auto     minimum =
+        align(packed_k, kAlignment) + align(packed_v, kAlignment) + align(score, kAlignment) + align(reuse, kAlignment);
+    return minimum <= scratch_capacity_bytes;
 }
 
 bool MatchPackedShapes(PackedAttentionMatch & match) {
@@ -488,9 +480,7 @@ void SpineGraphTransformer::PackedAttentionFusion(SpineGraph & subgraph) {
             continue;
         }
 
-        // Non-uniform Q/KV geometry has no legacy Attention fallback. Only
-        // replace the source subgraph after proving that the head-parallel
-        // kernel, route, and minimum per-thread TCM plan are all viable.
+        // Only fuse when the batch mapping and minimum per-thread TCM footprint are valid.
         if (!PassesHeadParallelTargetGate(match, scratch_capacity_bytes)) {
             continue;
         }

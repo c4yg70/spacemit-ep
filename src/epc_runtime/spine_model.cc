@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "core/core.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -17,7 +18,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "core/memory.h"
 #include "core/sha256.h"
 #include "core/spine_exception.h"
 #include "epc_runtime/spine_epc_format.h"
@@ -263,7 +263,7 @@ std::shared_ptr<SpineModel> SpineModel::Load(const std::string & bundle_dir, con
             state->weights_mapping_bytes = file_bytes;
             state->weights_base          = static_cast<const unsigned char *>(mapped) + prefix.size();
         } else {
-            auto * copy = static_cast<unsigned char *>(core::Alloc(static_cast<int64_t>(arena_bytes), 0));
+            auto * copy = static_cast<unsigned char *>(spert::Alloc(arena_bytes));
             if (copy == nullptr) {
                 SPINE_THROW_EX("cannot allocate {} bytes for the constant arena", arena_bytes);
             }

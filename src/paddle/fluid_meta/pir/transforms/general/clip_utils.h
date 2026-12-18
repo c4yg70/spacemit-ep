@@ -7,7 +7,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 
 namespace pir {
 
@@ -20,7 +20,7 @@ inline bool ReadClipAttribute(Attribute attr, float * value) {
     return !std::isnan(*value);
 }
 
-inline bool ReadClipScalar(Value value, const QuantizationContext * constants, float * result) {
+inline bool ReadClipScalar(Value value, const TensorDataContext * constants, float * result) {
     if (!value) return false;
     const auto values = constants ? constants->Read(value) : std::vector<double>{};
     if (values.size() == 1) {
@@ -46,7 +46,7 @@ enum class ClipBoundsStatus { kInvalid, kRuntime, kConstant };
 // Encoded Clip has five slots: data plus two encoding pairs. Its bounds are
 // attributes. Floating Clip keeps optional tensor bounds, which override attrs.
 // An unreadable known constant is invalid, not a dynamic runtime bound.
-inline ClipBoundsStatus ReadClipBounds(const Operation * op, const QuantizationContext * constants,
+inline ClipBoundsStatus ReadClipBounds(const Operation * op, const TensorDataContext * constants,
                                       ::common::pointwise_quantization::ClipBounds * bounds) {
     if (!op || op->name() != "pd_op.clip" || !op->num_operands() || !op->operand_source(0))
         return ClipBoundsStatus::kInvalid;
@@ -88,7 +88,7 @@ inline ClipBoundsStatus ReadClipBounds(const Operation * op, const QuantizationC
                                                                          ClipBoundsStatus::kInvalid;
 }
 
-inline bool ReadConstantClipBounds(const Operation * op, const QuantizationContext * constants,
+inline bool ReadConstantClipBounds(const Operation * op, const TensorDataContext * constants,
                                    ::common::pointwise_quantization::ClipBounds * bounds) {
     return ReadClipBounds(op, constants, bounds) == ClipBoundsStatus::kConstant;
 }

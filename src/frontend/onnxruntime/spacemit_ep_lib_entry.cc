@@ -11,10 +11,10 @@
 
 #include <onnxruntime_c_api.h>
 
+#include "core/core.h"
 #include "core/env.h"
 #include "frontend/onnxruntime/spacemit_ep.h"
 #include "frontend/onnxruntime/spacemit_provider_factory_creator.h"
-#include "spert.hpp"
 
 #if defined(_WIN32)
 #define SPACEMIT_EXPORT_SYMBOL __declspec(dllexport)

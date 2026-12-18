@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // The compile driver creates a session, collects its exported region and
-// atomically publishes the bundle. Init runs on the compilation host to pack
-// weights. Native riscv64 also warms up Forward; x86 never runs device code.
+// atomically publishes the bundle without invoking the device Forward unit.
 
 // clang-format off
 #include "onnxruntime_c_api.h"
@@ -13,16 +12,14 @@
 #include "epc_cli/spine_epc_writer.h"
 #include "epc_runtime/spine_epc_format.h"
 
+#include <charconv>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
 
 #include "core/spine_exception.h"
@@ -34,20 +31,9 @@ namespace spacemit::epc {
 namespace {
 
 // One EPC compilation at a time. The export sink is process-global -- the
-// tile-compiler dispatch reaches it through ActiveSpineEpcSink() -- so two
+// ORT frontend reaches it through ActiveSpineEpcSink() -- so two
 // concurrent compilations would hand each other their artifacts.
 std::mutex g_compile_mutex;
-
-struct StatusGuard {
-    const OrtApi * api;
-    OrtStatus *    status;
-
-    ~StatusGuard() {
-        if (status != nullptr) {
-            api->ReleaseStatus(status);
-        }
-    }
-};
 
 void Check(const OrtApi * api, OrtStatus * status, const std::string & what) {
     if (status == nullptr) {
@@ -56,30 +42,6 @@ void Check(const OrtApi * api, OrtStatus * status, const std::string & what) {
     const std::string message = api->GetErrorMessage(status);
     api->ReleaseStatus(status);
     SPINE_THROW_EX("{}: {}", what, message);
-}
-
-DLDataType OrtEpcDType(ONNXTensorElementDataType type) {
-    switch (type) {
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
-            return core::dtype::kFloat16;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-            return core::dtype::kFloat32;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
-            return core::dtype::kFloat64;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-            return core::dtype::kUInt8;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-            return core::dtype::kInt8;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
-            return core::dtype::kInt16;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
-            return core::dtype::kInt32;
-        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
-            return core::dtype::kInt64;
-        default:
-            SPINE_THROW_EX("unsupported session input element type {}", static_cast<int>(type));
-    }
 }
 
 // A staging directory next to the destination: a rename into place is only
@@ -120,15 +82,15 @@ void PublishStaging(const std::string & staging, const std::string & output_dir)
 }  // namespace
 
 SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, const OrtApi * ort_api) {
-    const auto device_override = [](const std::string & canonical, const std::string & alias,
-                                    const char * canonical_name, const char * alias_name) {
-        if (!canonical.empty() && !alias.empty() && canonical != alias) {
-            SPINE_THROW_EX("conflicting EPC options {} and {}", canonical_name, alias_name);
-        }
-        return !canonical.empty() ? canonical : alias;
-    };
-    const std::string device_cxx   = device_override(request.device_cxx, request.cxx, "device_cxx", "cxx");
-    const std::string device_march = device_override(request.device_march, request.march, "device_march", "march");
+    SPINE_EXPECT(request.backend == "tile_compiler" || request.backend == "spine_mlir",
+                 "--backend must be 'tile_compiler' or 'spine_mlir', got '{}'", request.backend);
+    auto provider_options = request.provider_options;
+    SPINE_EXPECT(!provider_options.count(core::SPACEMIT_EP_EPC_DIR), "{} is managed by --output",
+                 core::SPACEMIT_EP_EPC_DIR);
+    SPINE_EXPECT(!provider_options.count(core::SPACEMIT_EP_IMPL_BACKEND), "{} is managed by --backend",
+                 core::SPACEMIT_EP_IMPL_BACKEND);
+    const std::string backend  = request.backend == "spine_mlir" ? "mlir" : "tile_compiler";
+    const bool        use_mlir = backend == "mlir";
     if (ort_api == nullptr) {
         SPINE_THROW_EX("CompileSpineModel needs the caller's OrtApi");
     }
@@ -141,6 +103,21 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
     if (request.num_threads < 1) {
         SPINE_THROW_EX("SpineEpcCompileRequest::num_threads must be at least 1, got {}", request.num_threads);
     }
+    // The SPMD grid is burned into the bundle and the deployment must match it,
+    // so a --options value disagreeing with --threads is a configuration error,
+    // not something to resolve silently in favor of either side.
+    if (auto it = provider_options.find(core::SPACEMIT_EP_INTRA_THREAD_NUM); it != provider_options.end()) {
+        SPINE_THROW_EX("{} must match --threads: the grid is burned into the bundle and deployment must agree",
+                       core::SPACEMIT_EP_INTRA_THREAD_NUM);
+    }
+    const auto & threads =
+        provider_options.emplace(core::SPACEMIT_EP_INTRA_THREAD_NUM, std::to_string(request.num_threads)).first->second;
+    provider_options[core::SPACEMIT_EP_IMPL_BACKEND] = backend;
+    int32_t    count                                 = 0;
+    const auto end                                   = threads.data() + threads.size();
+    const auto parsed                                = std::from_chars(threads.data(), end, count);
+    SPINE_EXPECT(parsed.ec == std::errc{} && parsed.ptr == end && count > 0, "{} must be a positive integer",
+                 core::SPACEMIT_EP_INTRA_THREAD_NUM);
     {
         std::error_code error;
         if (!std::filesystem::exists(request.model_path, error)) {
@@ -177,46 +154,22 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
         }
     } cleanup{ staging };
 
-    SpineEpcWriter    writer(staging, request.keep_generated_source, request.bundle_core_lib);
+    // EPC-only diagnostic: keep the generated Forward, Init and shared header
+    // sources next to the bundle. Reads the provider option so the flag purge
+    // keeps a single channel for it.
+    const bool keep_generated_source = provider_options.count(core::SPACEMIT_EP_EPC_KEEP_SOURCE) > 0 &&
+                                       provider_options.at(core::SPACEMIT_EP_EPC_KEEP_SOURCE) == "1";
+
+    SpineEpcWriter    writer(staging, keep_generated_source, request.bundle_core_lib);
     SpineEpcSinkScope sink_scope(&writer);
 
     // Everything the compilation needs travels as a provider option: the export
     // staging directory, the thread count, the core arch and device
     // toolchain overrides. None of it touches the process environment, so a
     // session in this process that is not this compilation is unaffected.
-    std::unordered_map<std::string, std::string> provider_options;
-    provider_options[::spacemit::core::SPACEMIT_EP_IMPL_BACKEND]     = "tile_compiler";
-    provider_options[::spacemit::core::SPACEMIT_EP_EPC_DIR]          = staging;
-    provider_options[::spacemit::core::SPACEMIT_EP_INTRA_THREAD_NUM] = std::to_string(request.num_threads);
-    // Keep session diagnostics outside staging: the session's profile is flushed
-    // on destruction, after publication has renamed the staging directory.
-    // Unset flags retain the existing, independent environment defaults.
-    if (request.enable_dump || request.enable_profiling) {
-        auto diagnostic_prefix = std::filesystem::absolute(request.output_dir).lexically_normal();
-        if (diagnostic_prefix.filename().empty()) {
-            diagnostic_prefix = diagnostic_prefix.parent_path();
-        }
-        if (request.enable_dump) {
-            provider_options[::spacemit::core::SPACEMIT_EP_DUMP_TENSORS] = diagnostic_prefix.string() + ".dump";
-        }
-        if (request.enable_profiling) {
-            provider_options[::spacemit::core::SPACEMIT_EP_DEBUG_PROFILE] = diagnostic_prefix.string() + ".profile";
-        }
-    }
-    // The toolchain overrides are set only when the request carries one. A
-    // provider option wins over its environment variable, so setting an empty
-    // one would mask a kit the caller exported from cc_env.sh instead of
-    // deferring to it.
-    const auto set_toolchain_override = [&provider_options](const char * name, const std::string & value) {
-        if (!value.empty()) {
-            provider_options[name] = value;
-        }
-    };
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX, device_cxx);
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH, device_march);
-    set_toolchain_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR, request.ccpkg_dir);
-    if (!request.prefer_core_arch.empty()) {
-        provider_options[::spacemit::core::SPERT_BACKEND] = request.prefer_core_arch;
+    provider_options[core::SPACEMIT_EP_EPC_DIR] = staging;
+    if (!request.target.empty()) {
+        provider_options.try_emplace(core::SPERT_BACKEND, request.target);
     }
 
     OrtEnv *            env     = nullptr;
@@ -306,138 +259,9 @@ SpineEpcCompileResult CompileSpineModel(const SpineEpcCompileRequest & request, 
           "cannot create the compilation session for " + request.model_path);
     session_cleanup.session = session;
 
-#if defined(__riscv)
-    // Native device builds retain the warm-up execution check. On x86, session
-    // creation already exported the device artifacts; creating inputs or calling
-    // OrtApi::Run would attempt to execute a riscv64 Forward DSO in this process.
-    // Dummy inputs from the model's own static shapes. The compiled artifacts do
-    // not depend on the values -- lowering reads static shapes and attributes,
-    // and the initializers are read from the model, not from these tensors -- so
-    // the contents are irrelevant and are left zeroed.
-    size_t input_count = 0;
-    Check(ort_api, ort_api->SessionGetInputCount(session, &input_count), "cannot count session inputs");
-
-    std::vector<std::string>               input_names;
-    std::vector<std::vector<int64_t>>      input_shapes;
-    std::vector<ONNXTensorElementDataType> input_types;
-    std::vector<std::vector<uint8_t>>      input_buffers;
-    input_names.reserve(input_count);
-    input_shapes.reserve(input_count);
-    input_types.reserve(input_count);
-    input_buffers.reserve(input_count);
-
-    for (size_t i = 0; i < input_count; ++i) {
-        OrtAllocator * allocator = nullptr;
-        Check(ort_api, ort_api->GetAllocatorWithDefaultOptions(&allocator), "cannot get the default allocator");
-        char * name = nullptr;
-        Check(ort_api, ort_api->SessionGetInputName(session, i, allocator, &name), "cannot read an input name");
-        input_names.emplace_back(name != nullptr ? name : "");
-        if (name != nullptr) {
-            allocator->Free(allocator, name);
-        }
-
-        OrtTypeInfo * type_info = nullptr;
-        Check(ort_api, ort_api->SessionGetInputTypeInfo(session, i, &type_info), "cannot read an input type");
-        const OrtTensorTypeAndShapeInfo * tensor_info = nullptr;
-        Check(ort_api, ort_api->CastTypeInfoToTensorInfo(type_info, &tensor_info), "input is not a tensor");
-        ONNXTensorElementDataType element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-        Check(ort_api, ort_api->GetTensorElementType(tensor_info, &element_type), "cannot read an element type");
-        size_t rank = 0;
-        Check(ort_api, ort_api->GetDimensionsCount(tensor_info, &rank), "cannot read a rank");
-        std::vector<int64_t> shape(rank);
-        Check(ort_api, ort_api->GetDimensions(tensor_info, shape.data(), rank), "cannot read dimensions");
-        ort_api->ReleaseTypeInfo(type_info);
-
-        const auto view  = core::MakeTensor(nullptr, OrtEpcDType(element_type), shape.size(), shape.data());
-        const auto bytes = EpcCompactTensorBytes(view);
-        if (!bytes) {
-            SPINE_THROW_EX("input {} ('{}') requires positive static dimensions and an addressable byte size", i,
-                           input_names.back());
-        }
-        input_shapes.push_back(shape);
-        input_types.push_back(element_type);
-        input_buffers.emplace_back(bytes, 0);
-    }
-
-    std::vector<OrtValue *> input_values(input_count, nullptr);
-
-    struct ValueCleanup {
-        const OrtApi *          api{ nullptr };
-        std::vector<OrtValue *> values;
-
-        ~ValueCleanup() {
-            for (auto * value : values) {
-                if (value != nullptr) {
-                    api->ReleaseValue(value);
-                }
-            }
-        }
-    } value_cleanup{ ort_api, input_values };
-
-    OrtMemoryInfo * memory_info = nullptr;
-    Check(ort_api, ort_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory_info),
-          "cannot create CPU memory info");
-
-    struct MemoryInfoCleanup {
-        const OrtApi *  api{ nullptr };
-        OrtMemoryInfo * info{ nullptr };
-
-        ~MemoryInfoCleanup() {
-            if (info != nullptr) {
-                api->ReleaseMemoryInfo(info);
-            }
-        }
-    } memory_info_cleanup{ ort_api, memory_info };
-
-    std::vector<const char *> input_name_ptrs(input_count);
-    for (size_t i = 0; i < input_count; ++i) {
-        input_name_ptrs[i] = input_names[i].c_str();
-        Check(ort_api,
-              ort_api->CreateTensorWithDataAsOrtValue(memory_info, input_buffers[i].data(), input_buffers[i].size(),
-                                                      input_shapes[i].data(), input_shapes[i].size(), input_types[i],
-                                                      &input_values[i]),
-              "cannot build the dummy input tensor " + input_names[i]);
-    }
-
-    // Ask for the outputs by name rather than relying on the "all outputs" form:
-    // the array ORT fills is caller-allocated, so the size has to come from
-    // somewhere, and the session's own output list is the honest source. These
-    // names are also the parent model's IO set, which is what the region's
-    // descriptors have to match.
-    size_t output_count = 0;
-    Check(ort_api, ort_api->SessionGetOutputCount(session, &output_count), "cannot count session outputs");
-    std::vector<std::string>  output_names(output_count);
-    std::vector<const char *> output_name_ptrs(output_count);
-    for (size_t i = 0; i < output_count; ++i) {
-        OrtAllocator * allocator = nullptr;
-        Check(ort_api, ort_api->GetAllocatorWithDefaultOptions(&allocator), "cannot get the default allocator");
-        char * name = nullptr;
-        Check(ort_api, ort_api->SessionGetOutputName(session, i, allocator, &name), "cannot read an output name");
-        output_names[i]     = name != nullptr ? name : "";
-        output_name_ptrs[i] = output_names[i].c_str();
-        if (name != nullptr) {
-            allocator->Free(allocator, name);
-        }
-    }
-
-    // Native-device execution check after session compilation and export.
-    std::vector<OrtValue *> outputs(output_count, nullptr);
-    Check(ort_api,
-          ort_api->Run(session, nullptr, input_name_ptrs.data(), input_values.data(), input_count,
-                       output_name_ptrs.empty() ? nullptr : output_name_ptrs.data(), output_count, outputs.data()),
-          "the warm-up run failed");
-    for (auto * value : outputs) {
-        if (value != nullptr) {
-            ort_api->ReleaseValue(value);
-        }
-    }
-
-#endif
-
-    if (!writer.Exported()) {
-        SPINE_THROW_EX(
-            "session compilation produced no region to export: the model did not partition into a TileCompiler region");
-    }
+    SPINE_EXPECT(writer.Exported(),
+                 "session compilation produced no region to export: the model did not partition into a {} region",
+                 use_mlir ? "MLIR" : "TileCompiler");
 
     PublishStaging(staging, request.output_dir);
     cleanup.armed = false;

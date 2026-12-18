@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "contrib_ops/attention_impl.h"
-#include "contrib_ops/rotary_embedding_internal.h"
+#include "contrib_ops/attention.h"
+#include "contrib_ops/grid_sample.h"
+#include "contrib_ops/permute_expand_single_axis.h"
+#include "contrib_ops/rotary_embedding.h"
 #include "contrib_ops/whole_operator_workspace.h"
+#include "contrib_ops/yolo_decode.h"
 #include "sched/internal.h"
 #include "spacemit_ep_core.h"
 #include <algorithm>
@@ -15,29 +18,11 @@
 #include <map>
 #include <vector>
 
-namespace mlir::speir::speoperator {
-int32_t SwinAttentionPrepare(SpineCompilerRuntimeContext *,
-                             int64_t,
-                             const DLTensor *,
-                             int64_t,
-                             const DLTensor *,
-                             int64_t,
-                             const char *);
-void    SwinAttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
-int32_t RotaryEmbeddingPrepare(SpineCompilerRuntimeContext *,
-                               int64_t,
-                               const DLTensor *,
-                               int64_t,
-                               const DLTensor *,
-                               int64_t,
-                               const char *);
-void    RotaryEmbeddingForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
-}  // namespace mlir::speir::speoperator
-
 namespace {
 namespace whole     = mlir::speir::speoperator;
-namespace attention = whole::detail;
-namespace rotary    = whole::rotary_detail;
+namespace attention = whole::attention_detail;
+namespace rotary    = whole::rotary_embedding_detail;
+namespace grid      = whole::grid_sample_detail;
 namespace workspace = whole::workspace_detail;
 
 // Deliberately only naturally aligned hooks prove that the owned site's slack
@@ -49,17 +34,58 @@ struct Owner {
     };
 
     std::map<void *, Block>                  blocks;
-    void *                                   slot{};
+    std::map<int64_t, Block>                 managed_blocks;
+    std::map<int64_t, void *>                managed_ptrs;
+    std::vector<void *>                      slots;
+    void *&                                  slot;
     bool                                     fail{};
-    int                                      allocations{}, frees{};
+    bool                                     fail_managed{};
+    int                                      allocations{}, frees{}, managed_allocations{};
     mlir::speir::SpineCompilerRuntimeContext runtime{};
 
-    explicit Owner(uint32_t workers) {
+    explicit Owner(uint32_t workers, int64_t site_count = 1) :
+        slots(static_cast<size_t>(std::max<int64_t>(1, site_count)), nullptr),
+        slot(slots[0]) {
         runtime.executor_handle            = reinterpret_cast<int64_t>(this);
         runtime.num_threads                = workers;
-        runtime.contrib_operator_ctx       = &slot;
-        runtime.contrib_operator_ctx_count = 1;
-        runtime.alloc_fn                   = [](int64_t handle, int64_t bytes, int64_t) noexcept -> void * {
+        runtime.contrib_operator_ctx       = site_count > 0 ? slots.data() : nullptr;
+        runtime.contrib_operator_ctx_count = site_count;
+        runtime.alloc_with_id_fn           = [](int64_t handle, int64_t id, int64_t bytes, int64_t) noexcept -> void * {
+            auto & owner = *reinterpret_cast<Owner *>(handle);
+            ++owner.managed_allocations;
+            if (owner.fail_managed || id < 0 || bytes <= 0) {
+                return nullptr;
+            }
+            if (auto found = owner.managed_blocks.find(id); found != owner.managed_blocks.end()) {
+                if (found->second.bytes == size_t(bytes)) {
+                    return owner.managed_ptrs[id];
+                }
+                auto * old_ptr = static_cast<uint8_t *>(owner.managed_ptrs[id]);
+                EXPECT_TRUE(std::all_of(old_ptr - 64, old_ptr, [](auto v) { return v == 0xa5; }));
+                EXPECT_TRUE(std::all_of(old_ptr + found->second.bytes, old_ptr + found->second.bytes + 64,
+                                                  [](auto v) { return v == 0xa5; }));
+                std::free(found->second.raw);
+                owner.managed_blocks.erase(found);
+                owner.managed_ptrs.erase(id);
+            }
+            auto * raw = static_cast<uint8_t *>(std::malloc(size_t(bytes) + 256));
+            if (!raw) {
+                return nullptr;
+            }
+            auto * data = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(raw + 64) + 63) / 64 * 64 + 16);
+            std::memset(data - 64, 0xa5, size_t(bytes) + 128);
+            try {
+                owner.managed_blocks.emplace(id, Block{ raw, size_t(bytes) });
+                owner.managed_ptrs.emplace(id, data);
+            } catch (...) {
+                std::free(raw);
+                return nullptr;
+            }
+            return data;
+        };
+        runtime.free_with_id_fn = [](int64_t, int64_t, void *) noexcept {
+        };
+        runtime.alloc_fn = [](int64_t handle, int64_t bytes, int64_t) noexcept -> void * {
             auto & owner = *reinterpret_cast<Owner *>(handle);
             ++owner.allocations;
             if (owner.fail) {
@@ -97,8 +123,16 @@ struct Owner {
     }
 
     ~Owner() {
-        if (slot) {
-            runtime.free_fn(runtime.executor_handle, slot, 0);
+        for (void * entry : slots) {
+            if (entry) {
+                runtime.free_fn(runtime.executor_handle, entry, 0);
+            }
+        }
+        for (const auto & [id, block] : managed_blocks) {
+            auto * bytes = static_cast<uint8_t *>(managed_ptrs.at(id));
+            EXPECT_TRUE(std::all_of(bytes - 64, bytes, [](auto v) { return v == 0xa5; }));
+            EXPECT_TRUE(std::all_of(bytes + block.bytes, bytes + block.bytes + 64, [](auto v) { return v == 0xa5; }));
+            std::free(block.raw);
         }
         EXPECT_TRUE(blocks.empty());
     }
@@ -122,7 +156,46 @@ template <typename T> constexpr DLDataType Dtype() {
     return sizeof(T) == 2 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
 }
 
-std::string Inventory(const attention::AttentionContext & context) {
+TEST(SharedGridSample, UsesEachDescriptorsStridesAndPreservesOutputHoles) {
+    int64_t            x_shape[]{ 1, 1, 3, 2 }, grid_shape[]{ 1, 1, 2, 2 }, y_shape[]{ 1, 1, 2, 2 };
+    int64_t            x_step[]{ 10, 10, -1, 5 }, grid_step[]{ 8, 8, 1, 3 }, y_step[]{ 9, 9, 5, 2 };
+    DLTensor           inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, x_shape, x_step),
+                                 ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, grid_shape, grid_step) };
+    auto               output  = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, y_shape, y_step);
+    constexpr uint32_t workers = 3;
+    Owner              owner(workers);
+    ASSERT_EQ(whole::GridSamplePrepare(&owner.runtime, 0, inputs, 2, &output, 1,
+                                       "align_corners=true;data_format=NHWC;mode=bilinear;padding_mode=zeros"),
+              0);
+
+    float                x[]{ 3, 2, 1, 0, 0, 13, 12, 11 };
+    float                coords[]{ 0, -1, 42, 0, 0 };
+    std::array<float, 8> values;
+    values.fill(-99);
+    inputs[0].data = x + 2;  // Logical column zero of a reversed row.
+    inputs[1].data = coords;
+    output.data    = values.data();
+    spert::Stream stream(spert::default_backend(), workers);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, workers, [&](spert::Context * worker) {
+        whole::GridSampleForward(worker, owner.slot, inputs, 2, &output, 1);
+    }));
+    const std::array<float, 8> expected{ 2, -99, 12, -99, -99, 1, -99, 11 };
+    EXPECT_EQ(values, expected);
+
+    // Reuse the same sampling state after an incompatible grid is rejected.
+    grid::Context state{};
+    const auto    selection = grid::Select({ "bilinear", "zeros", "NHWC", true }, inputs[0].dtype, inputs[1].dtype);
+    ASSERT_EQ(grid::BindPlan(selection, inputs[0], inputs[1], output, state), nullptr);
+    auto invalid  = inputs[1];
+    invalid.dtype = ::spacemit::core::dtype::kFloat16;
+    ASSERT_NE(grid::BindPlan(selection, inputs[0], invalid, output, state), nullptr);
+    values.fill(-99);
+    grid::Forward(state, inputs[0].data, inputs[1].data, values.data(), 0, 1);
+    EXPECT_EQ(values, expected);
+}
+
+std::string Inventory(const attention::Context & context) {
     const auto & k = *context.kernels;
     return "mb=" + std::to_string(k.mb) + " nb=" + std::to_string(k.nb) + " gemm=" + std::to_string(bool(k.gemm)) +
            " pack_a=" + std::to_string(bool(k.pack_a)) + " pack_k=" + std::to_string(bool(k.pack_k)) +
@@ -136,28 +209,19 @@ TEST(SharedAttentionWorkspace, KernelBlockPlanKeepsLargeKvPackedWithoutQuadratic
         int64_t  shape[]{ 2, 4, 512, 64 }, strides[]{ 4 * 512 * 64, 512 * 64, 64, 1 };
         DLTensor view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 4, shape, strides);
         DLTensor inputs[]{ view, view, view };
-        attention::AttentionContext context{};
-        ASSERT_EQ(attention::ConfigureAttention(inputs, 3, &view, 1, "q_num_heads=4", false, 0, vector_bits, &context),
+        workspace::Prepared<attention::Context> prepared{};
+        ASSERT_EQ(attention::PreparePlan(inputs, 3, &view, 1, "q_num_heads=4", false, 0, vector_bits, true, &prepared),
                   nullptr);
-        const auto plan = attention::PlanAttention(context, context.kernels->mb);
-        ASSERT_GT(plan.rows, 0) << Inventory(context);
-        EXPECT_LE(plan.rows, context.kernels->mb);
-        EXPECT_GT(plan.bytes, size_t(128 * 1024));
-        EXPECT_EQ(attention::PlanAttention(context, context.sequence, 64 * 1024).rows, 0);
-        auto incomplete     = *context.kernels;
-        incomplete.copy     = {};
-        auto unavailable    = context;
-        unavailable.kernels = &incomplete;
-        EXPECT_EQ(attention::PlanAttention(unavailable, incomplete.mb).rows, 0)
-            << "packed execution requires a complete tuple even with unity scales";
-        const size_t original = plan.bytes;
+        ASSERT_GT(prepared.worker_bytes, size_t(128 * 1024)) << Inventory(prepared.context);
+        EXPECT_EQ(prepared.worker_bytes % workspace::kAlignment, 0u);
+        const size_t original = prepared.worker_bytes;
         shape[2] *= 2;
         strides[0] *= 2;
         strides[1] *= 2;
-        ASSERT_EQ(attention::ConfigureAttention(inputs, 3, &view, 1, "q_num_heads=4", false, 0, vector_bits, &context),
+        workspace::Prepared<attention::Context> doubled{};
+        ASSERT_EQ(attention::PreparePlan(inputs, 3, &view, 1, "q_num_heads=4", false, 0, vector_bits, true, &doubled),
                   nullptr);
-        EXPECT_LT(attention::PlanAttention(context, context.kernels->mb).bytes, original * 3)
-            << "doubling sequence must not create a full score matrix";
+        EXPECT_LT(doubled.worker_bytes, original * 3) << "doubling sequence must not create a full score matrix";
     }
 }
 
@@ -166,10 +230,8 @@ TEST(SharedAttentionWorkspace, PackedExtentOverflowFailsInsteadOfSilentlyUsingRe
     int64_t       shape[]{ 1, 1, sequence, 64 }, strides[]{ sequence * 64, sequence * 64, 64, 1 };
     DLTensor      view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 4, shape, strides),
              inputs[]{ view, view, view };
-    attention::AttentionContext context{};
-    ASSERT_EQ(attention::ConfigureAttention(inputs, 3, &view, 1, "q_num_heads=1", false, 0, 128, &context), nullptr);
-    EXPECT_TRUE(attention::PlanAttention(context, context.kernels->mb).overflow);
-    EXPECT_EQ(attention::AttentionWorkspaceBytes(context), 0u);
+    workspace::Prepared<attention::Context> prepared{};
+    EXPECT_NE(attention::PreparePlan(inputs, 3, &view, 1, "q_num_heads=1", false, 0, 128, true, &prepared), nullptr);
     Owner owner(2);
     EXPECT_EQ(whole::AttentionPrepare(&owner.runtime, 0, inputs, 3, &view, 1, "q_num_heads=1"), -1);
     EXPECT_EQ(owner.slot, nullptr);
@@ -205,12 +267,12 @@ template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_r
     ASSERT_EQ(whole::SwinAttentionPrepare(&owner.runtime, 0, inputs.data(), 5, &result, 1,
                                           "q_num_heads=2;q_scale=0.75;k_scale=1.25;v_scale=-0.5;qk_scale=0.25"),
               0);
-    const auto & site = *static_cast<workspace::Site<attention::AttentionContext> *>(owner.slot);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    const auto & site = *static_cast<workspace::Site<attention::Context> *>(owner.slot);
     if (capacity) {
-        ASSERT_GT(attention::PlanAttention(site.context, site.context.kernels->mb, site.worker_bytes).rows, 0)
-            << Inventory(site.context);
+        ASSERT_GT(site.header.worker_bytes, size_t(S) * sizeof(T)) << Inventory(site.context);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(workspace::Worker(site, 0).data) % workspace::kAlignment, 0u);
-        EXPECT_LE(site.scratch_offset + site.worker_bytes * capacity, site.allocation_bytes);
+        EXPECT_EQ(site.header.allocation_bytes, sizeof(workspace::Site<attention::Context>));
     }
     for (int i = 0; i < 3; ++i) {
         inputs[i].data = data[i].data();
@@ -244,8 +306,8 @@ template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_r
                         if (worker->program_id(0) != id) {
                             return;
                         }
-                        attention::ExecuteAttention(site.context, inputs.data(), 5, &result, 1, id, workers, {},
-                                                    workspace::Worker(site, id), true);
+                        attention::Forward(site.context, inputs.data(), 5, &result, 1, id, workers, {},
+                                           workspace::Worker(site, id));
                     }));
                     if (!other.empty()) {
                         EXPECT_EQ(std::memcmp(workspace::Worker(site, id + 1).data, other.data(), other.size()), 0)
@@ -316,7 +378,7 @@ TEST(SharedAttentionWorkspace, UnspecifiedWorkerCapacityRetainsLegacyReference) 
     CheckAttention<float>(0);
 }
 
-TEST(SharedAttentionWorkspace, FailedGrowthPreservesPublishedMetadataAndSuccessfulGrowthReleasesOldBlock) {
+TEST(SharedAttentionWorkspace, FailedPreparePreservesPublishedMetadataAndReusesMetadataBlock) {
     int64_t  shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8, 17 * 8, 8, 1 };
     DLTensor view = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat32, 4, shape, strides),
              inputs[]{ view, view, view };
@@ -324,30 +386,38 @@ TEST(SharedAttentionWorkspace, FailedGrowthPreservesPublishedMetadataAndSuccessf
     auto  prepare = [&] {
         return whole::AttentionPrepare(&owner.runtime, 0, inputs, 3, &view, 1, "q_num_heads=1");
     };
-    ASSERT_EQ(prepare(), 0);
-    void * old = owner.slot;
-    shape[2]   = 129;
-    strides[0] = strides[1] = 129 * 8;
-    owner.fail              = true;
+    owner.fail = true;
     EXPECT_EQ(prepare(), -2);
-    EXPECT_EQ(owner.slot, old);
-    EXPECT_EQ(static_cast<workspace::Site<attention::AttentionContext> *>(old)->context.sequence, 17);
-    EXPECT_EQ(owner.frees, 0);
+    EXPECT_EQ(owner.slot, nullptr);
     owner.fail = false;
     ASSERT_EQ(prepare(), 0);
-    EXPECT_NE(owner.slot, old);
-    EXPECT_EQ(owner.frees, 1);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    void *       old        = owner.slot;
+    const size_t small_pool = owner.managed_blocks.at(6000).bytes;
+    EXPECT_EQ(owner.allocations, 2);
     EXPECT_EQ(owner.blocks.size(), 1u);
-    old        = owner.slot;
-    shape[2]   = 1;
-    strides[0] = strides[1] = 8;
+
+    // Growing sequence reuses the fixed-size site metadata block in place and
+    // grows only the shared workspace when BindContribOperatorWorkspace runs.
+    shape[2]   = 129;
+    strides[0] = strides[1] = 129 * 8;
     ASSERT_EQ(prepare(), 0);
     EXPECT_EQ(owner.slot, old);
-    EXPECT_EQ(owner.frees, 1);
+    EXPECT_EQ(owner.allocations, 2);
+    EXPECT_EQ(owner.frees, 0);
+    EXPECT_FALSE(workspace::IsWorkspaceReady(*static_cast<workspace::Site<attention::Context> *>(old)));
+
+    owner.fail_managed = true;
+    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -2);
+    owner.fail_managed = false;
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_GT(owner.managed_blocks.at(6000).bytes, small_pool);
+
+    // Invalid metadata leaves the previously published site untouched.
     shape[3] = 0;
     EXPECT_EQ(prepare(), -1);
     EXPECT_EQ(owner.slot, old);
-    EXPECT_EQ(static_cast<workspace::Site<attention::AttentionContext> *>(old)->context.sequence, 1);
+    EXPECT_EQ(static_cast<workspace::Site<attention::Context> *>(old)->context.sequence, 129);
 }
 
 TEST(SharedRotaryWorkspace, PlannerUsesBoundedMultipleRowsAndAllCachePlanes) {
@@ -357,22 +427,19 @@ TEST(SharedRotaryWorkspace, PlannerUsesBoundedMultipleRowsAndAllCachePlanes) {
     DLTensor cache = ::spacemit::core::MakeTensor(nullptr, ::spacemit::core::dtype::kFloat16, 3, cache_shape,
                                                   cache_strides),
              inputs[]{ data, cache, cache };
-    rotary::RotaryContext context{};
-    ASSERT_EQ(rotary::Configure(inputs, 3, &data, 1, { 2, 1, 0 }, &context), nullptr);
-    const auto dense = rotary::PlanWorkspace(context, 13);
-    EXPECT_EQ(dense.rows, 13);
-    EXPECT_EQ(dense.bytes, 5 * dense.plane_bytes);
-    const auto limited = rotary::PlanWorkspace(context, 13, dense.bytes / 2);
-    EXPECT_GT(limited.rows, 1);
-    EXPECT_LT(limited.rows, dense.rows);
-    EXPECT_EQ(rotary::PlanWorkspace(context, 13, 1).rows, 0);
-    EXPECT_GT(rotary::WorkspaceBytes(context, 13, 1), 0u) << "preferred budget retains one complete row";
+    // total = 2 * 2 * 19 = 76; workers = 6 -> row_limit = ceil(76 / 6) = 13; half_bytes = 32 * 2 = 64.
+    workspace::Prepared<rotary::Context> dense{}, limited{}, min_row{}, gathered{};
+    ASSERT_EQ(rotary::PreparePlan(inputs, 3, &data, 1, { 2, 1, 0 }, 0, 6, 0, &dense), nullptr);
+    EXPECT_EQ(dense.worker_bytes, size_t(5 * 13 * 64));
+    ASSERT_EQ(rotary::PreparePlan(inputs, 3, &data, 1, { 2, 1, 0 }, 0, 6, dense.worker_bytes / 2, &limited), nullptr);
+    EXPECT_GT(limited.worker_bytes, size_t(5 * 64));
+    EXPECT_LT(limited.worker_bytes, dense.worker_bytes);
+    ASSERT_EQ(rotary::PreparePlan(inputs, 3, &data, 1, { 2, 1, 0 }, 0, 6, 1, &min_row), nullptr);
+    EXPECT_EQ(min_row.worker_bytes, size_t(5 * 64)) << "preferred budget retains one complete row";
     cache_strides[1] += 8;
     cache_strides[0] = 19 * cache_strides[1];
-    ASSERT_EQ(rotary::Configure(inputs, 3, &data, 1, { 2, 1, 0 }, &context), nullptr);
-    const auto gathered = rotary::PlanWorkspace(context, 13);
-    EXPECT_EQ(gathered.rows, 13);
-    EXPECT_EQ(gathered.bytes, 7 * gathered.plane_bytes);
+    ASSERT_EQ(rotary::PreparePlan(inputs, 3, &data, 1, { 2, 1, 0 }, 0, 6, 0, &gathered), nullptr);
+    EXPECT_EQ(gathered.worker_bytes, size_t(7 * 13 * 64));
 }
 
 template <typename T> void CheckRotaryExternal(uint32_t capacity) {
@@ -399,13 +466,14 @@ template <typename T> void CheckRotaryExternal(uint32_t capacity) {
     ASSERT_EQ(whole::RotaryEmbeddingPrepare(&owner.runtime, 0, inputs, 3, &output, 1,
                                             "num_heads=2;interleaved=1;rotary_embedding_dim=8"),
               0);
-    const auto & site = *static_cast<workspace::Site<rotary::RotaryContext> *>(owner.slot);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    const auto & site = *static_cast<workspace::Site<rotary::Context> *>(owner.slot);
     ASSERT_TRUE(site.context.kernels->multiply);
     ASSERT_TRUE(site.context.kernels->add);
     ASSERT_TRUE(site.context.kernels->subtract);
     ASSERT_TRUE(site.context.kernels->permute);
     if (capacity) {
-        EXPECT_GT(rotary::PlanWorkspace(site.context, S, site.worker_bytes).rows, 1);
+        EXPECT_GE(site.header.worker_bytes, size_t(7) * workspace::kAlignment);
     }
     inputs[0].data                 = x.data();
     inputs[1].data                 = cos.data();
@@ -427,7 +495,7 @@ template <typename T> void CheckRotaryExternal(uint32_t capacity) {
                 const int64_t begin = id * quotient + std::min(id, remainder);
                 const int64_t end   = begin + quotient + (id < remainder);
                 DLTensor *    views[]{ &inputs[0], &inputs[1], &inputs[2] };
-                rotary::ExecuteRows(site.context, views, output, begin, end, workspace::Worker(site, id));
+                rotary::Forward(site.context, views, output, begin, end, workspace::Worker(site, id));
             }
         }));
         EXPECT_EQ(owner.allocations, allocations);
@@ -463,6 +531,317 @@ TEST(SharedRotaryWorkspace, NoTcmExternalChunksRespectCachePitchHeadsAndSuffix) 
 
 TEST(SharedRotaryWorkspace, UnspecifiedWorkerCapacityRetainsLegacyScalar) {
     CheckRotaryExternal<_Float16>(0);
+}
+
+TEST(SharedContribWorkspace, MultiOpSitesShareMaxSizedPoolWithFixedWorkerStride) {
+    constexpr uint32_t workers      = 3;
+    constexpr int64_t  kWorkspaceId = 6000;
+    Owner              owner(workers, 4);
+
+    // Site 0: small FP32 Attention.
+    constexpr int64_t B0 = 1, H0 = 2, S0 = 17, D0 = 8;
+    int64_t           attn0_shape[]{ B0, H0, S0, D0 }, attn0_strides[]{ H0 * S0 * D0, S0 * D0, D0, 1 };
+    DLTensor          attn0_view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, attn0_shape, attn0_strides);
+    DLTensor          attn0_inputs[]{ attn0_view, attn0_view, attn0_view };
+    ASSERT_EQ(whole::AttentionPrepare(&owner.runtime, 0, attn0_inputs, 3, &attn0_view, 1, "q_num_heads=2"), 0);
+
+    // Site 1: larger FP32 Attention (drives the shared max per-worker demand).
+    constexpr int64_t B1 = 1, H1 = 2, S1 = 129, D1 = 16;
+    int64_t           attn1_shape[]{ B1, H1, S1, D1 }, attn1_strides[]{ H1 * S1 * D1, S1 * D1, D1, 1 };
+    DLTensor          attn1_view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, attn1_shape, attn1_strides);
+    DLTensor          attn1_inputs[]{ attn1_view, attn1_view, attn1_view };
+    ASSERT_EQ(whole::AttentionPrepare(&owner.runtime, 1, attn1_inputs, 3, &attn1_view, 1, "q_num_heads=2"), 0);
+
+    // Site 2: FP32 RotaryEmbedding (different contrib op sharing the same workspace pool).
+    constexpr int64_t BR = 2, HR = 2, SR = 7, DR = 12, RR = 8;
+    int64_t           rot_shape[]{ BR, HR, SR, DR }, rot_strides[]{ HR * SR * DR, SR * DR, DR, 1 };
+    int64_t           cache_shape[]{ BR, SR, RR / 2 }, cache_strides[]{ SR * (RR / 2), RR / 2, 1 };
+    DLTensor          rot_inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, rot_shape, rot_strides),
+                                    ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 3, cache_shape, cache_strides),
+                                    ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 3, cache_shape, cache_strides) };
+    DLTensor          rot_output = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, rot_shape, rot_strides);
+    ASSERT_EQ(whole::RotaryEmbeddingPrepare(&owner.runtime, 2, rot_inputs, 3, &rot_output, 1,
+                                            "num_heads=2;interleaved=1;rotary_embedding_dim=8"),
+              0);
+
+    // Site 3: GridSample (zero external workspace demand).
+    int64_t  gs_x_shape[]{ 1, 1, 3, 2 }, gs_g_shape[]{ 1, 1, 2, 2 }, gs_y_shape[]{ 1, 1, 2, 2 };
+    int64_t  gs_x_step[]{ 6, 6, 2, 1 }, gs_g_step[]{ 4, 4, 2, 1 }, gs_y_step[]{ 4, 4, 2, 1 };
+    DLTensor gs_inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, gs_x_shape, gs_x_step),
+                          ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, gs_g_shape, gs_g_step) };
+    DLTensor gs_output = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, gs_y_shape, gs_y_step);
+    ASSERT_EQ(whole::GridSamplePrepare(&owner.runtime, 3, gs_inputs, 2, &gs_output, 1,
+                                       "align_corners=true;data_format=NHWC;mode=bilinear;padding_mode=zeros"),
+              0);
+
+    const auto & site0 = *static_cast<workspace::Site<attention::Context> *>(owner.slots[0]);
+    const auto & site1 = *static_cast<workspace::Site<attention::Context> *>(owner.slots[1]);
+    const auto & site2 = *static_cast<workspace::Site<rotary::Context> *>(owner.slots[2]);
+    const auto & site3 = *static_cast<workspace::Site<grid::Context> *>(owner.slots[3]);
+
+    // Each site owns metadata only (no per-site inline scratch).
+    EXPECT_EQ(site0.header.allocation_bytes, sizeof(workspace::Site<attention::Context>));
+    EXPECT_EQ(site1.header.allocation_bytes, sizeof(workspace::Site<attention::Context>));
+    EXPECT_EQ(site2.header.allocation_bytes, sizeof(workspace::Site<rotary::Context>));
+    EXPECT_EQ(site3.header.allocation_bytes, sizeof(workspace::Site<grid::Context>));
+    EXPECT_FALSE(workspace::IsWorkspaceReady(site0));
+    EXPECT_FALSE(workspace::IsWorkspaceReady(site2));
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site3));
+    EXPECT_EQ(owner.managed_allocations, 0);
+
+    // Bind once: allocates a single shared pool sized to workers * max(worker_bytes) + slack.
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, kWorkspaceId), 0);
+    ASSERT_EQ(owner.managed_allocations, 1);
+    ASSERT_EQ(owner.managed_blocks.count(kWorkspaceId), 1u);
+
+    const size_t max_bytes =
+        std::max({ site0.header.worker_bytes, site1.header.worker_bytes, site2.header.worker_bytes });
+    const size_t sum_bytes = site0.header.worker_bytes + site1.header.worker_bytes + site2.header.worker_bytes;
+    EXPECT_GT(site1.header.worker_bytes, site0.header.worker_bytes);
+    EXPECT_GT(site2.header.worker_bytes, 0u);
+    EXPECT_EQ(site3.header.worker_bytes, 0u);
+    EXPECT_EQ(owner.managed_blocks.at(kWorkspaceId).bytes, size_t(workers) * max_bytes + workspace::kAlignment - 1);
+    EXPECT_LT(owner.managed_blocks.at(kWorkspaceId).bytes, size_t(workers) * sum_bytes);
+
+    // All workspace-using sites share the exact same aligned base and uniform stride.
+    ASSERT_NE(site0.header.workspace_base, nullptr);
+    EXPECT_EQ(site1.header.workspace_base, site0.header.workspace_base);
+    EXPECT_EQ(site2.header.workspace_base, site0.header.workspace_base);
+    EXPECT_EQ(site3.header.workspace_base, nullptr);
+    EXPECT_EQ(site0.header.workspace_stride, max_bytes);
+    EXPECT_EQ(site1.header.workspace_stride, max_bytes);
+    EXPECT_EQ(site2.header.workspace_stride, max_bytes);
+    EXPECT_EQ(site3.header.workspace_stride, 0u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(site0.header.workspace_base) % workspace::kAlignment, 0u);
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site0));
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site1));
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site2));
+
+    // Across heterogeneous ops, worker id uses the exact same base + id * stride
+    // while seeing its own site's planned worker_bytes capacity.
+    for (uint32_t id = 0; id < workers; ++id) {
+        const auto v0 = workspace::Worker(site0, id);
+        const auto v1 = workspace::Worker(site1, id);
+        const auto v2 = workspace::Worker(site2, id);
+        EXPECT_EQ(v0.data, v1.data);
+        EXPECT_EQ(v0.data, v2.data);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(v0.data) % workspace::kAlignment, 0u);
+        EXPECT_EQ(v0.size, site0.header.worker_bytes);
+        EXPECT_EQ(v1.size, site1.header.worker_bytes);
+        EXPECT_EQ(v2.size, site2.header.worker_bytes);
+        if (id + 1 < workers) {
+            const auto next = workspace::Worker(site1, id + 1);
+            EXPECT_EQ(static_cast<uint8_t *>(next.data) - static_cast<uint8_t *>(v0.data), ptrdiff_t(max_bytes));
+        }
+    }
+
+    // Execute Attention (site 0) and Rotary (site 2) without TCM to verify real
+    // computation and per-worker slice isolation in the shared workspace.
+    std::vector<float> qkv(B0 * H0 * S0 * D0), attn_out(qkv.size(), -999.f);
+    for (size_t i = 0; i < qkv.size(); ++i) {
+        qkv[i] = float(int(i % 19) - 9) * .05f;
+    }
+    attn0_inputs[0].data = attn0_inputs[1].data = attn0_inputs[2].data = qkv.data();
+    attn0_view.data                                                    = attn_out.data();
+
+    std::vector<float> rx(BR * HR * SR * DR), rcos(BR * SR * (RR / 2)), rsin(rcos.size()), ry(rx.size(), -999.f);
+    for (size_t i = 0; i < rx.size(); ++i) {
+        rx[i] = float(int(i % 29) - 14) * .125f;
+    }
+    for (size_t i = 0; i < rcos.size(); ++i) {
+        rcos[i] = std::cos(float(i) * .03f);
+        rsin[i] = std::sin(float(i) * .03f);
+    }
+    rot_inputs[0].data = rx.data();
+    rot_inputs[1].data = rcos.data();
+    rot_inputs[2].data = rsin.data();
+    rot_output.data    = ry.data();
+
+    spert::Stream stream(spert::default_backend(), workers);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, workers, [&](spert::Context * worker) {
+        whole::AttentionForward(worker, owner.slots[0], attn0_inputs, 3, &attn0_view, 1);
+        whole::RotaryEmbeddingForward(worker, owner.slots[2], rot_inputs, 3, &rot_output, 1);
+    }));
+    // Verify outputs were written and non-trivial (no NaN, no sentinel left).
+    for (float v : attn_out) {
+        ASSERT_TRUE(std::isfinite(v));
+        EXPECT_NE(v, -999.f);
+    }
+    for (int64_t b = 0; b < BR; ++b) {
+        for (int64_t h = 0; h < HR; ++h) {
+            for (int64_t s = 0; s < SR; ++s) {
+                const auto base = ((b * HR + h) * SR + s) * DR;
+                for (int64_t p = 0; p < RR / 2; ++p) {
+                    const float c = rcos[(b * SR + s) * (RR / 2) + p], t = rsin[(b * SR + s) * (RR / 2) + p];
+                    EXPECT_FLOAT_EQ(ry[base + 2 * p], rx[base + 2 * p] * c - rx[base + 2 * p + 1] * t);
+                    EXPECT_FLOAT_EQ(ry[base + 2 * p + 1], rx[base + 2 * p + 1] * c + rx[base + 2 * p] * t);
+                }
+                for (int64_t d = RR; d < DR; ++d) {
+                    EXPECT_FLOAT_EQ(ry[base + d], rx[base + d]);
+                }
+            }
+        }
+    }
+}
+
+TEST(SharedContribWorkspace, PermuteExpandKeepsIndependentGeometryAfterRebind) {
+    namespace expand      = whole::permute_expand_detail;
+    constexpr auto  dtype = ::spacemit::core::dtype::kInt8;
+    int64_t         src_shape[]{ 1, 2, 1, 2 }, dst_shape[]{ 1, 1, 2, 4 }, pitches[]{ 10, 10, 6, 1 };
+    DLTensor        inputs[]{ ::spacemit::core::MakeTensor(nullptr, dtype, 4, src_shape),
+                              ::spacemit::core::MakeTensor(nullptr, dtype, 0, nullptr) };
+    auto            result = ::spacemit::core::MakeTensor(nullptr, dtype, 4, dst_shape);
+    expand::Context plan{};
+    ASSERT_EQ(expand::BindPlan(expand::Select(), inputs, 2, &result, 1, plan), nullptr);
+    // Keep the dense state alive after the temporary selection expires and a
+    // different row mapping is bound. Each launch must use its current fill.
+    const auto dense = plan;
+    result.strides   = pitches;
+    ASSERT_EQ(expand::BindPlan(expand::Select(), inputs, 2, &result, 1, plan), nullptr);
+    int8_t                 data[]{ 1, 2, 3, 4 }, fill = -5;
+    std::array<int8_t, 10> output{};
+    inputs[0].data = data;
+    inputs[1].data = &fill;
+    result.data    = output.data();
+    spert::Stream stream(spert::default_backend(), 1);
+    ASSERT_TRUE(stream.valid());
+    const auto run = [&](const expand::Context & state) {
+        return LaunchWorkers(stream, 1, [&](spert::Context *) { expand::Forward(state, inputs, 2, &result, 1, 0, 1); });
+    };
+    ASSERT_TRUE(run(plan));
+    EXPECT_EQ(output, (std::array<int8_t, 10>{ 1, 3, -5, -5, 0, 0, 2, 4, -5, -5 }));
+    result.strides = nullptr;
+    fill           = 7;
+    output.fill(0);
+    ASSERT_TRUE(run(dense));
+    EXPECT_EQ(output, (std::array<int8_t, 10>{ 1, 3, 7, 7, 2, 4, 7, 7, 0, 0 }));
+}
+
+TEST(SharedContribWorkspace, YoloDecodePlanSurvivesFailedBindAndMatchesSite) {
+    namespace yolo   = whole::yolo_decode_detail;
+    const auto dtype = Dtype<float>();
+    int64_t    raw_shape[]{ 1, 2, 3 }, weight_shape[]{ 1, 1, 1, 1 }, offset_shape[]{ 1, 1, 1 };
+    int64_t    scalar[]{ 1 }, scales[]{ 1, 2 }, output_shape[]{ 1, 3, 2 };
+    using ::spacemit::core::MakeTensor;
+    DLTensor      inputs[]{ MakeTensor(nullptr, dtype, 3, raw_shape),    MakeTensor(nullptr, dtype, 4, weight_shape),
+                            MakeTensor(nullptr, dtype, 3, offset_shape), MakeTensor(nullptr, dtype, 3, offset_shape),
+                            MakeTensor(nullptr, dtype, 1, scalar),       MakeTensor(nullptr, dtype, 2, scales) };
+    auto          output = MakeTensor(nullptr, dtype, 3, output_shape);
+    yolo::Context state{};
+    ASSERT_EQ(yolo::BindPlan(yolo::Select(dtype, true), inputs, 6, &output, 1, state), nullptr);
+    // A rejected NCW layout must leave the valid NWC plan ready for execution.
+    ASSERT_NE(yolo::BindPlan(yolo::Select(dtype, false), inputs, 6, &output, 1, state), nullptr);
+    Owner owner(2);
+    ASSERT_EQ(whole::YoloDecodePrepare(&owner.runtime, 0, inputs, 6, &output, 1, "data_format=NWC"), 0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_EQ(owner.managed_allocations, 0);
+
+    float raw[]{ 5, 6, 0, 7, 8, 0 }, weight = 1, left = 1, right = 9, divisor = 2, scale[]{ 1, 2 };
+    inputs[0].data = raw;
+    inputs[1].data = &weight;
+    inputs[2].data = &left;
+    inputs[3].data = &right;
+    inputs[4].data = &divisor;
+    inputs[5].data = scale;
+    std::array<float, 6> direct{}, through_site{};
+    output.data   = direct.data();
+    auto via_site = output;
+    via_site.data = through_site.data();
+    spert::Stream stream(spert::default_backend(), 2);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, 2, [&](spert::Context * worker) {
+        yolo::Forward(state, inputs, 6, &output, 1, worker->program_id(0), 2, worker->shared_buffer());
+        whole::YoloDecodeForward(worker, owner.slot, inputs, 6, &via_site, 1);
+    }));
+    // With one bin per side each projection is one. The unscaled endpoints are 0 and 10.
+    EXPECT_EQ(direct, (std::array<float, 6>{ 5, 10, 10, 20, .5f, .5f }));
+    EXPECT_EQ(through_site, direct);
+}
+
+TEST(SharedContribWorkspace, ZeroWorkspaceSitesSkipSharedAllocation) {
+    Owner    owner(3, 1);
+    int64_t  x_shape[]{ 1, 1, 3, 2 }, g_shape[]{ 1, 1, 2, 2 }, y_shape[]{ 1, 1, 2, 2 };
+    int64_t  x_step[]{ 6, 6, 2, 1 }, g_step[]{ 4, 4, 2, 1 }, y_step[]{ 4, 4, 2, 1 };
+    DLTensor inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, x_shape, x_step),
+                       ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, g_shape, g_step) };
+    DLTensor output = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, y_shape, y_step);
+    ASSERT_EQ(whole::GridSamplePrepare(&owner.runtime, 0, inputs, 2, &output, 1,
+                                       "align_corners=true;data_format=NHWC;mode=bilinear;padding_mode=zeros"),
+              0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_EQ(owner.managed_allocations, 0);
+    EXPECT_TRUE(owner.managed_blocks.empty());
+}
+
+TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoudAndBindValidatesErrors) {
+    int64_t  shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8, 17 * 8, 8, 1 };
+    DLTensor view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, shape, strides);
+    DLTensor inputs[]{ view, view, view };
+    Owner    owner(2, 2);
+    ASSERT_EQ(whole::AttentionPrepare(&owner.runtime, 0, inputs, 3, &view, 1, "q_num_heads=1"), 0);
+    // Site 1 still null -> BindContribOperatorWorkspace rejects incomplete table.
+    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -1);
+    ASSERT_EQ(whole::AttentionPrepare(&owner.runtime, 1, inputs, 3, &view, 1, "q_num_heads=1"), 0);
+
+    // Allocation failure returns -2 without binding sites.
+    owner.fail_managed = true;
+    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -2);
+    const auto & site0 = *static_cast<workspace::Site<attention::Context> *>(owner.slots[0]);
+    EXPECT_EQ(site0.header.workspace_base, nullptr);
+    EXPECT_FALSE(workspace::IsWorkspaceReady(site0));
+
+    // Calling Forward before BindContribOperatorWorkspace must abort loudly.
+    std::vector<float> data(17 * 8, 0.f), out(17 * 8, 0.f);
+    inputs[0].data = inputs[1].data = inputs[2].data = data.data();
+    view.data                                        = out.data();
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    spert::detail::Tile tile{};
+    EXPECT_DEATH(whole::AttentionForward(Worker(tile, 0, 2), owner.slots[0], inputs, 3, &view, 1),
+                 "shared workspace is not bound");
+
+    // Mismatched runtime.num_threads vs prepared site workers is rejected.
+    owner.fail_managed        = false;
+    owner.runtime.num_threads = 4;
+    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -1);
+    owner.runtime.num_threads = 2;
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site0));
+}
+
+TEST(SharedContribWorkspace, UnifiedPreparePlansReturnConsistentContextAndWorkspace) {
+    int64_t  shape[]{ 1, 2, 19, 16 }, strides[]{ 2 * 19 * 16, 19 * 16, 16, 1 };
+    DLTensor view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, shape, strides);
+    DLTensor attn_inputs[]{ view, view, view };
+    workspace::Prepared<attention::Context> attn_plan{};
+    ASSERT_EQ(attention::PreparePlan(attn_inputs, 3, &view, 1, "q_num_heads=2", false, 0, 128, true, &attn_plan),
+              nullptr);
+    EXPECT_GT(attn_plan.worker_bytes, 0u);
+    EXPECT_EQ(attn_plan.worker_bytes % workspace::kAlignment, 0u);
+    EXPECT_NE(attn_plan.context.kernels, nullptr);
+
+    workspace::Prepared<attention::Context> attn_no_ws{};
+    // The temporary selection expires before either plan is inspected.
+    ASSERT_EQ(attention::BindPlan(attention::Select({ 2 }, view.dtype, 0, 128, false), attn_inputs, 3, &view, 1, false,
+                                  &attn_no_ws),
+              nullptr);
+    EXPECT_EQ(attn_no_ws.context.kernels, attn_plan.context.kernels);
+    EXPECT_EQ(attn_no_ws.context.attributes.heads, attn_plan.context.attributes.heads);
+    EXPECT_EQ(attn_no_ws.worker_bytes, 0u);
+
+    int64_t  cache_shape[]{ 1, 19, 8 }, cache_strides[]{ 19 * 8, 8, 1 };
+    DLTensor cache = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 3, cache_shape, cache_strides);
+    DLTensor rot_inputs[]{ view, cache, cache };
+    workspace::Prepared<rotary::Context> rot_plan{};
+    ASSERT_EQ(rotary::PreparePlan(rot_inputs, 3, &view, 1, { 2, 1, 0 }, 0, 3, 0, &rot_plan), nullptr);
+    EXPECT_NE(rot_plan.context.kernels, nullptr);
+    EXPECT_GT(rot_plan.worker_bytes, 0u);
+    workspace::Prepared<rotary::Context> rot_no_ws{};
+    ASSERT_EQ(rotary::BindPlan(rotary::Select({ 2, 1, 0 }, view.dtype, 0), rot_inputs, 3, &view, 1, 0, 0, &rot_no_ws),
+              nullptr);
+    EXPECT_EQ(rot_no_ws.context.kernels, rot_plan.context.kernels);
+    EXPECT_EQ(rot_no_ws.context.geometry.sequence, rot_plan.context.geometry.sequence);
+    EXPECT_EQ(rot_no_ws.worker_bytes, 0u);
 }
 
 }  // namespace

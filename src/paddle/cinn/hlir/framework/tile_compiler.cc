@@ -35,7 +35,7 @@
 #include "paddle/cinn/utils/task_pool.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/block.h"
 #include "paddle/pir/include/core/ir_context.h"
@@ -56,6 +56,7 @@ void ValidateNativeOperations(const ::pir::Block & block) {
     for (const auto & op : block) {
         if (FindOperatorCallSpec(op.name())) ValidateWholeOperator(op);
         if (op.name() == "pd_op.gather") ::paddle::dialect::ValidateGatherOperation(op);
+        if (op.name() == "pd_op.gather_elements") ::paddle::dialect::ValidateGatherElementsOperation(op);
         for (uint32_t r = 0; r < op.num_regions(); ++r) {
             for (const auto & nested : op.region(r)) ValidateNativeOperations(nested);
         }
@@ -65,10 +66,8 @@ void ValidateNativeOperations(const ::pir::Block & block) {
 }  // namespace
 
 void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const TileCompilerOption & option) {
-    TargetSpecializationOptions options;
-    options.dump_ir_prefix = option.dump_ir_prefix;
-    options.disable_float16_epilogue = option.disable_float16_epilogue;
-    RunPassesTargetSpecialization(imported, option.target, options);
+    RunPassesTargetSpecialization(imported, option.target,
+                                  TileSpecializationOptions(option.disable_float16_epilogue, option.dump_ir_prefix));
 }
 
 TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphImportResult & imported,
@@ -109,7 +108,7 @@ TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphI
         program->Print(dump);
     }
 
-    auto bufferized = RunSpineBufferization(*program, imported.inputs, imported.initializers, outputs, axis_role_map,
+    auto bufferized = RunSpineBufferization(*program, imported.inputs, imported.constant_bindings.sources, outputs, axis_role_map,
                                             option.enable_group_dump);
     if (!option.dump_ir_prefix.empty()) {
         std::ofstream dump(option.dump_ir_prefix + "_3_bufferization.txt");

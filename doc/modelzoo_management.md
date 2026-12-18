@@ -79,8 +79,12 @@ case 的 `model_path`、`data_path` 都相对这一根目录。独立 golden 根
 
 数据集数量至少为配置的 concurrency，并应让 runner 摘要覆盖全部目录。
 精度目录不允许 `config.txt`，包括同名符号链接，避免工具覆盖 case 中声明的容差或后处理。
-非空的 `input_shapes` 配置目前会在运行阶段报 ERROR；动态模型应先准备实际可运行的
-固定形状模型及配套 golden，不会自动将未知维度替换为 1。
+`ort_default` 的 performance 配置可通过 `input_shapes` 为动态形状模型显式指定 `--data_shape`。
+对依赖输入值的模型，设置 `use_dataset_inputs: true`，使 `onnxruntime_perf_test` 读取 ONNX 同目录下的
+`test_case_N/input_*.pb`。TensorProto 的名称、dtype、形状和值应与对应的 NPY 一致。
+`input_shapes` 此时用于选择形状匹配的数据集。accuracy 仍使用各 `test_case_N` 中的 NPY 输入与参考输出，
+一组数据的两种输入格式应放在同一个用例目录。AOT EPC 仅支持静态形状模型，配置非空 `input_shapes`
+会在运行阶段报 ERROR。
 
 同名模型若 SHA-256 不同，保留独立变体及其数据。例如 `yolo12n` 与
 `yolo12n_runner` 使用不同目录和模型 ID，不把后者的 golden 直接挂到前者。
@@ -104,8 +108,8 @@ INT8 模型的反量化浮点输出可按预先声明的浮点容差或 INT8 cos
 整数 ±1 只适用于量化值。索引、标签和布尔输出按精确值比较。
 Cosine 逐输出展平计算。浮点数值验收检查输出和参考的有限性，零范数可按逐元素条件判定。
 两个 runner 的容差选项都对整次调用生效。输出需要不同判据时，导出张量并逐输出比较。
-CLI 能力与验收口径的对应见 [ONNX runner skill](../.agents/skills/onnx-test-runner/SKILL.md)
-和 [EPC checker skill](../.agents/skills/epc_model_checker/SKILL.md)。
+CLI 能力与验收口径的对应见 [ONNX 测试工具使用指南](../.agents/skills/onnx-test-runner/SKILL.md)
+和 [EPC 数值校验指南](../.agents/skills/epc_model_checker/SKILL.md)。
 
 ## Case 文件组织
 
@@ -210,6 +214,11 @@ cosine 判断，整数输出仍精确比较。精度与性能使用同一个模�
 
 需要并发测试时，新增显式配置项，设置 `concurrency`、`executors`、线程数和独立 `id`，
 并保证数据集数量及设备核心数足够。可选的 `tags` 是字符串列表，用于 CLI 的 `--tag` 选择。
+同一模型下可通过配置项的 `backend`（默认 `ort_default`，可选 `epc_tile`、`epc_mlir`）和
+`bundle_path`（仅 EPC 后端使用，相对 `MODELZOO_ROOT` 指向 `epc_model_<target>_t<threads>`）
+统一维护 ORT 与 AOT EPC 用例。`epc_tile` 默认用主控的 `--epc-cli` 重新编译，不覆盖入库的 bundle。
+传入 `--no-rebuild-epc-tile` 后，Tile 与 `epc_mlir` 一样优先使用完整的预编译产物，缺失时现场编译。
+暂不可测的配置可显式标记 `skip: true`。详见 [EPC bundle 选择规则](testing/ci_runner.md#epc-bundle-选择规则)。
 
 ## Skip 的维护
 

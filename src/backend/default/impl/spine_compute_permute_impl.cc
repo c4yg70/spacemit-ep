@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "core/core.h"
 
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/operator_item.h"
 #include "core/cpu_utils.h"
-#include "spert.hpp"
 
 namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
@@ -17,31 +17,24 @@ constexpr int64_t kBlockBuffers = 3;
 
 class SpinePermuteDispatch final : public ComputeDispatch {
   public:
-    SpinePermuteDispatch(const OperatorItem &                 item,
-                         const std::vector<SpineTensorInfo> & inputs,
-                         const SpineTensorInfo &              output,
-                         const NativeKernelOptions &          options) :
+    SpinePermuteDispatch(const OperatorItem &        item,
+                         const SpineTensorInfo &     output,
+                         const NativeKernelOptions & options) :
         from_(item.GetIntAttribute("from", -1)),
         to_(item.GetIntAttribute("to", -1)),
         dtype_(output.dtype),
-        arch_(options.arch),
-        vector_bits_(options.vector_bits) {
-        bytes_ = core::DTypeBytes(dtype_);
-        if (bytes_ != 1 && bytes_ != 2 && bytes_ != 4 && bytes_ != 8) {
-            SPINE_THROW_INVALID_ARGUMENT("Default permute requires a 1/2/4/8-byte element type");
-        }
-        permute_     = sk::get_spe_permute_function(arch_, bytes_);
-        // IME specializations assume compact matrix tiles. Select the generic
-        // RVV/scalar function now for arbitrary DDR row pitches and slices.
-        ddr_permute_ = sk::get_spe_permute_function(detail::PreparationArch(arch_), bytes_);
-        copy_        = sk::get_spe_memcpy2d_function(arch_, bytes_);
-        // SPE has no 8-byte permute artifact; memcpy2d preserves its bit pattern.
-        if (!copy_ || (bytes_ != 8 && (!permute_ || !ddr_permute_))) {
+        bytes_(ElementBytes(dtype_)),
+        block_elements_(kBlockBytes / bytes_),
+        block_bytes_(block_elements_ * block_elements_ * bytes_),
+        can_tile_(bytes_ != 8 && SpineArchInfoDef{ options.arch }.fields.core_arch_id == SpineCoreArchID::CoreArchA100),
+        permute_(sk::get_spe_permute_function(options.arch, bytes_)),
+        // IME specializations assume compact matrix tiles. Retain the generic
+        // RVV/scalar function for arbitrary DDR row pitches and slices.
+        ddr_permute_(sk::get_spe_permute_function(detail::PreparationArch(options.arch), bytes_)),
+        copy_(sk::get_spe_memcpy2d_function(options.arch, bytes_)) {
+        if (!copy_ || !permute_ || !ddr_permute_) {
             SPINE_THROW_INVALID_ARGUMENT("Default permute kernel unavailable");
         }
-        block_elements_ = kBlockBytes / bytes_;
-        block_bytes_    = block_elements_ * block_elements_ * bytes_;
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "permute_single_axis"; }
@@ -52,9 +45,7 @@ class SpinePermuteDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
-        if (inputs.size() != 1 || inputs[0].dtype != dtype_ || output.dtype != dtype_ ||
-            item.GetIntAttribute("from", -1) != from_ || item.GetIntAttribute("to", -1) != to_ ||
-            options.arch != arch_ || options.vector_bits != vector_bits_) {
+        if (inputs.size() != 1 || item.GetIntAttribute("from", -1) != from_ || item.GetIntAttribute("to", -1) != to_) {
             SPINE_THROW_INVALID_ARGUMENT("Default permute redispatch cannot change kernel metadata");
         }
         const auto &  shape = inputs[0].shape;
@@ -147,8 +138,7 @@ class SpinePermuteDispatch final : public ComputeDispatch {
                 output_batch_stride_ = output_matrix.strides[0];
             }
         }
-        const SpineArchInfoDef arch{ arch_ };
-        tiled_ = matrix_ && bytes_ != 8 && arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 &&
+        tiled_ = matrix_ && can_tile_ &&
                  options.shared_mem_bytes >= static_cast<size_t>(kBlockBuffers * block_bytes_) &&
                  n_ * bytes_ >= kBlockBytes && m_ * bytes_ >= kBlockBytes;
     }
@@ -291,28 +281,35 @@ class SpinePermuteDispatch final : public ComputeDispatch {
         }
     }
 
-    TensorLayout                  input_layout_, output_layout_;
-    core::SpineDims               mapped_strides_;
-    int64_t                       physical_inner_{ 1 };
-    const int64_t                 from_, to_;
-    const DLDataType              dtype_;
-    const uint64_t                arch_;
-    const int64_t                 vector_bits_;
-    sk::spe_permute_function_def  permute_{ nullptr }, ddr_permute_{ nullptr };
-    sk::spe_memcpy2d_function_def copy_{ nullptr };
-    int64_t                       bytes_{ 0 }, total_bytes_{ 0 }, workers_{ 1 };
-    int64_t                       block_elements_{ 0 }, block_bytes_{ 0 };
-    int64_t                       batch_{ 1 }, m_{ 1 }, n_{ 1 }, m_axes_{ 1 }, n_axes_{ 1 };
-    int64_t                       input_m_stride_{ 0 }, batch_stride_{ 0 }, output_batch_stride_{ 0 };
-    int64_t                       output_m_stride_{ 0 }, output_m_axes_stride_{ 0 }, output_n_stride_{ 0 };
-    bool                          copy_only_{ false }, tiled_{ false }, matrix_{ false };
+    static int64_t ElementBytes(DLDataType dtype) {
+        const auto bytes = core::DTypeBytes(dtype);
+        if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
+            SPINE_THROW_INVALID_ARGUMENT("Default permute requires a 1/2/4/8-byte element type");
+        }
+        return bytes;
+    }
+
+    const int64_t                       from_, to_;
+    const DLDataType                    dtype_;
+    const int64_t                       bytes_, block_elements_, block_bytes_;
+    const bool                          can_tile_;
+    const sk::spe_permute_function_def  permute_, ddr_permute_;
+    const sk::spe_memcpy2d_function_def copy_;
+
+    TensorLayout    input_layout_, output_layout_;
+    core::SpineDims mapped_strides_;
+    int64_t         physical_inner_{ 1 }, total_bytes_{ 0 }, workers_{ 1 };
+    int64_t         batch_{ 1 }, m_{ 1 }, n_{ 1 }, m_axes_{ 1 }, n_axes_{ 1 };
+    int64_t         input_m_stride_{ 0 }, batch_stride_{ 0 }, output_batch_stride_{ 0 };
+    int64_t         output_m_stride_{ 0 }, output_m_axes_stride_{ 0 }, output_n_stride_{ 0 };
+    bool            copy_only_{ false }, tiled_{ false }, matrix_{ false };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem &                 item,
-                                                       const std::vector<SpineTensorInfo> & inputs,
-                                                       const SpineTensorInfo &              output,
-                                                       const NativeKernelOptions &          options) {
-    return std::make_unique<SpinePermuteDispatch>(item, inputs, output, options);
+std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem & item,
+                                                       const std::vector<SpineTensorInfo> &,
+                                                       const SpineTensorInfo &     output,
+                                                       const NativeKernelOptions & options) {
+    return std::make_unique<SpinePermuteDispatch>(item, output, options);
 }
 }  // namespace spacemit::operator_impl

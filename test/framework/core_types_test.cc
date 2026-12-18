@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "core/memory.h"
+#include "backend/spine_compiled_memory.h"
+#include "core/core.h"
 #include "epc_runtime/spine_epc_format.h"
+#include "framework/constant_buffer.h"
 #include "spacemit_ep_core.h"
 #include "spacemit_ep_plugin.h"
 #include "utils/utils.h"
@@ -21,8 +23,8 @@ static_assert(dtype::kInt32 == DLDataType{ kDLInt, 32, 1 });
 static_assert(dtype::kInt64 == DLDataType{ kDLInt, 64, 1 });
 static_assert(dtype::kFloat64 == DLDataType{ kDLFloat, 64, 1 });
 static_assert(dtype::kBFloat16 == DLDataType{ kDLBfloat, 16, 1 });
-static_assert(static_cast<int64_t>(SpineMemoryType::Default) == 0);
-static_assert(static_cast<int64_t>(SpineMemoryType::MMZ) == 2);
+static_assert(static_cast<int64_t>(spert::MemType::Default) == 0);
+static_assert(static_cast<int64_t>(spert::MemType::MMZ) == 2);
 
 TEST(CoreTypesTest, PackedAndVariableWidthTypesRejectWholeElementSizing) {
     for (auto dtype : {
@@ -49,6 +51,11 @@ TEST(CoreTypesTest, ExtendedVocabularyHasExplicitStorageWidths) {
 
 TEST(CoreTypesTest, ShapeProductsPreserveScalarEmptyAndLargeTensors) {
     EXPECT_EQ(ShapeSize(SpineDims{}), 1);
+    EXPECT_EQ(::spacemit::epc::EpcCompactTensorBytes(MakeTensor(nullptr, dtype::kBool, 0, nullptr)), 0U);
+    int64_t one = 1;
+    for (const auto type : { dtype::kBool, dtype::kUInt8 }) {
+        EXPECT_EQ(::spacemit::epc::EpcCompactTensorBytes(MakeTensor(nullptr, type, 1, &one)), 1U);
+    }
     EXPECT_EQ(ShapeSize(SpineDims{ 2, 0, 3 }), 0);
     const SpineDims shape{ 65536, 65536, 2 };
     EXPECT_EQ(ShapeSize(shape), int64_t{ 1 } << 33);
@@ -76,25 +83,30 @@ TEST(CoreOptionsTest, PreservesSpacesInStringPaths) {
     EXPECT_EQ(path, std::optional<std::string>("artifacts/model bundles"));
 }
 
-TEST(CoreMemoryTest, RetiredKindCannotAllocateOrAliasMmz) {
-    // Removing TCM must not renumber MMZ to the retired wire value 1.
-    EXPECT_EQ(Alloc(64, 1), nullptr);
-    EXPECT_EQ(Alloc(64, -1), nullptr);
-    EXPECT_EQ(Alloc(0), nullptr);
-    EXPECT_EQ(Alloc(-1), nullptr);
-    Free(nullptr, 1);
+TEST(CoreMemoryTest, CompiledBuffersReuseIdsAndRejectUnknownKinds) {
+    backend::SpineCompiledMemory memory;
+    auto *                       block = memory.AllocateDataWithId(5, 65, spert::kMemDefault);
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(block) % SPINE_CACHE_LINE, 0u);
+    EXPECT_EQ(memory.AllocateDataWithId(5, 65, spert::kMemDefault), block);
+    // A different kind cannot reuse the cached host address, even at the same size.
+    EXPECT_THROW(memory.AllocateDataWithId(5, 65, 1), std::exception);
+    EXPECT_EQ(memory.AllocateDataWithId(5, 65, spert::kMemDefault), block);
+    EXPECT_THROW(memory.AllocateDataWithId(6, -1, spert::kMemDefault), std::exception);
 }
 
-TEST(CoreMemoryTest, DefaultHeapKeepsAlignmentAndNonThrowingFailure) {
-    void * buffer = Alloc(65);
+TEST(CoreMemoryTest, ConstantSlicesRejectInvalidRanges) {
+    EXPECT_THROW(framework::OwnedSlice(nullptr, 64, 0, 64), std::invalid_argument);
+    EXPECT_THROW(framework::OwnedSlice(nullptr, 0, 1, 0), std::invalid_argument);
+}
+
+TEST(CoreMemoryTest, ThreadBufferRetainsCapacityForSmallerRequests) {
+    SpineThreadedBufAlloc(65);
+    void * buffer = SpineThreadedBufGet();
     ASSERT_NE(buffer, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer) % kSpineMemoryAlignment, 0u);
-    EXPECT_TRUE(SpineMemoryCheck());
-    Free(buffer);
-    SetAllocFailureCountdownForTesting(0);
-    EXPECT_EQ(Alloc(65), nullptr);
-    SetAllocFailureCountdownForTesting(-1);
-    EXPECT_TRUE(SpineMemoryCheck());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer) % SPINE_CACHE_LINE, 0u);
+    SpineThreadedBufAlloc(64);
+    EXPECT_EQ(SpineThreadedBufGet(), buffer);
 }
 
 }  // namespace spacemit::core

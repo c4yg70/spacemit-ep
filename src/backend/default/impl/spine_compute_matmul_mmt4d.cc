@@ -3,7 +3,8 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
-#include "spert.hpp"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
@@ -19,57 +20,69 @@ using detail::Align;
 using detail::CeilDivide;
 using detail::Multiply;
 
-// Both matrix payloads belong to forward. Only immutable scalar encodings are
-// retained here; packed tiles and epilogue arrays use the executor's workspace.
+// Both matrix payloads and live DEQUANT encodings belong to forward.
+// Packed tiles and epilogue arrays use the executor's workspace.
 class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
   public:
     SpineMatmulMmt4dDispatch(const OperatorItem &                 item,
                              const std::vector<SpineTensorInfo> & inputs,
                              const SpineTensorInfo &              output,
                              const NativeKernelOptions &          options) :
-        specs_(inputs),
-        output_(output),
-        options_(options),
+        config_(ReadConfig(item)),
+        output_dtype_(output.dtype),
         trans_a_(item.GetBoolAttribute("transA")),
         trans_b_(item.GetBoolAttribute("transB")),
-        quantized_(inputs.at(0).dtype == core::dtype::kInt8) {
-        SPINE_EXPECT(inputs.size() == 9 && item.HasInput(0) && item.HasInput(1),
-                     "runtime MatMul requires its nine-slot operand schema");
-        config_.mb         = item.GetIntAttribute("mb");
-        config_.nb         = item.GetIntAttribute("nb");
-        config_.kb         = item.GetIntAttribute("kb");
-        config_.perm_inner = item.GetBoolAttribute("perm_inner");
-        flags_             = item.GetIntAttribute("epilogue");
-        SPINE_EXPECT(config_.mb > 0 && config_.nb > 0 && config_.kb > 0 && inputs[1].dtype == inputs[0].dtype &&
-                         output.dtype == inputs[0].dtype &&
-                         (quantized_ || output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16),
-                     "runtime MatMul dtype/block contract mismatch");
-        bytes_    = core::DTypeBytes(output.dtype);
-        has_bias_ = item.HasInput(2);
+        quantized_(inputs.at(0).dtype == core::dtype::kInt8),
+        has_bias_(item.HasInput(2)),
+        flags_(item.GetIntAttribute("epilogue")),
+        dequant_(quantized_ && output.dtype != core::dtype::kInt8),
+        bytes_(core::DTypeBytes(inputs[0].dtype)),
+        a_block_(Multiply(Multiply(config_.mb, config_.kb), bytes_)),
+        b_block_(Multiply(Multiply(config_.nb, config_.kb), bytes_)) {
         if (quantized_) {
-            SPINE_EXPECT(!config_.perm_inner && flags_ == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT,
+            SPINE_EXPECT(!config_.perm_inner && flags_ == (dequant_ ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT :
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
                          "runtime INT8 MatMul requires the ordinary FP32 epilogue");
-            for (size_t i = 3; i < inputs.size(); ++i) {
-                SPINE_EXPECT(item.HasInput(i) && item.IsConstantInput(i) && detail::Product(inputs[i].shape) == 1 &&
-                                 inputs[i].shape.size() <= 1 &&
-                                 inputs[i].dtype == (i % 2 ? core::dtype::kFloat32 : core::dtype::kInt8),
-                             "runtime INT8 MatMul requires immutable per-tensor encodings");
+            SPINE_EXPECT(!dequant_ || (!item.HasInput(7) && !item.HasInput(8)),
+                         "real-output MatMul cannot have an output quantization encoding");
+            const size_t count = dequant_ ? 7 : 9;
+            encoding_shapes_.reserve(count - 3);
+            for (size_t i = 3; i < count; ++i) {
+                encoding_shapes_.push_back(inputs[i].shape);
+                const bool column = dequant_ && i >= 5 && inputs[i].shape.size() == 1 && inputs[i].shape[0] > 0;
+                SPINE_EXPECT(item.HasInput(i) && (dequant_ || item.IsConstantInput(i)) && inputs[i].shape.size() <= 1 &&
+                                 (column || detail::Product(inputs[i].shape) == 1),
+                             "invalid runtime INT8 MatMul encoding");
             }
-            const auto scalar = [&](size_t slot) {
-                return *static_cast<const float *>(item.GetInput(slot).data);
-            };
-            const auto zero = [&](size_t slot) {
-                return *static_cast<const int8_t *>(item.GetInput(slot).data);
-            };
-            const auto sa = scalar(3), sb = scalar(5), sy = scalar(7);
-            scale_                = static_cast<float>(double(sa) * sb / sy);
-            inverse_output_scale_ = 1.0f / sy;
-            SPINE_EXPECT(std::isfinite(sa) && sa > 0 && std::isfinite(sb) && sb > 0 && std::isfinite(sy) && sy > 0 &&
-                             std::isfinite(scale_) && scale_ > 0 && std::isfinite(inverse_output_scale_),
-                         "runtime INT8 MatMul has unrepresentable scales");
-            lhs_zp_    = zero(4);
-            rhs_zp_    = zero(6);
-            output_zp_ = zero(8);
+            if (dequant_) {
+                SPINE_EXPECT(inputs[5].shape == inputs[6].shape,
+                             "runtime MatMul RHS scale and zero-point shapes differ");
+                per_column_scale_ = detail::Product(inputs[5].shape) > 1;
+                if (per_column_scale_) {
+                    SPINE_EXPECT(item.IsConstantInput(6), "runtime MatMul requires a uniform RHS zero point");
+                    const auto * zeros = static_cast<const int8_t *>(detail::BufferData(&item.GetInput(6)));
+                    SPINE_EXPECT(
+                        std::all_of(zeros, zeros + inputs[6].shape[0], [&](int8_t z) { return z == zeros[0]; }),
+                        "runtime MatMul requires a uniform RHS zero point");
+                }
+            }
+            if (!dequant_) {
+                const auto scalar = [&](size_t slot) {
+                    return *static_cast<const float *>(detail::BufferData(&item.GetInput(slot)));
+                };
+                const auto zero = [&](size_t slot) {
+                    return *static_cast<const int8_t *>(detail::BufferData(&item.GetInput(slot)));
+                };
+                const auto sa = scalar(3), sb = scalar(5), sy = scalar(7);
+                scale_                = static_cast<float>(double(sa) * sb / sy);
+                inverse_output_scale_ = 1.0f / sy;
+                SPINE_EXPECT(std::isfinite(sa) && sa > 0 && std::isfinite(sb) && sb > 0 && std::isfinite(sy) &&
+                                 sy > 0 && std::isfinite(scale_) && scale_ > 0 && std::isfinite(inverse_output_scale_),
+                             "runtime INT8 MatMul has unrepresentable scales");
+                lhs_zp_    = zero(4);
+                rhs_zp_    = zero(6);
+                output_zp_ = zero(8);
+            }
         } else {
             SPINE_EXPECT(flags_ == (has_bias_ ? EPILOGUE_TYPE_ADD_BIAS : EPILOGUE_TYPE_NONE),
                          "runtime floating MatMul has an unsupported epilogue");
@@ -77,51 +90,44 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                 SPINE_EXPECT(!item.HasInput(i), "floating MatMul has unexpected quantization operands");
             }
         }
-        const auto &             type = detail::PointwiseType(output.dtype);
-        const std::array<int, 3> block{ int(config_.mb), int(config_.nb), int(config_.kb) };
-        matrix_ = quantized_ ?
-                      sk::get_spe_mmt4d_quantize_function(options.arch, type, type, type, block, false, flags_) :
-                  config_.perm_inner ?
-                      sk::get_spe_mmt4d_transb_function(options.arch, type, type, type, block, false, flags_) :
-                      sk::get_spe_mmt4d_function(options.arch, type, type, type, block, false, flags_);
-        // The public factory has no stride argument. A transposed LHS uses the
-        // scalar strided reference; RHS axis exchange retains contiguous input.
-        pack_a_ = sk::get_spe_pack_function(trans_a_ ? 0 : options.arch, bytes_, bytes_, config_.mb, config_.kb, false,
-                                            false);
-        pack_b_ = trans_b_ ? sk::get_spe_pack_function(options.arch, bytes_, bytes_, config_.nb, config_.kb,
-                                                       config_.perm_inner, false) :
-                             sk::get_spe_pack_function(options.arch, bytes_, bytes_, config_.kb, config_.nb,
-                                                       !config_.perm_inner, true);
-        exchange_rhs_axes_ = !trans_b_ && pack_b_;
-        if (!pack_b_) {
-            // Some retained FP32 blocks expose only the direct scalar packed
-            // form. Its strided [N,K] view has the same physical result.
-            pack_b_ = sk::get_spe_pack_function(0, bytes_, bytes_, config_.nb, config_.kb, config_.perm_inner, false);
+        const auto lhs_tile = detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb);
+        pack_a_             = sk::get_spe_pack_function_v2(options.arch, lhs_tile);
+        if (!trans_b_) {
+            // Exchanging the tile axes lets a [K,N] source keep its row order
+            // while producing the same packed RHS as the strided [N,K] view.
+            const auto rhs_kn_tile =
+                detail::PackTileLayout(inputs[1].dtype, config_.kb, config_.nb, !config_.perm_inner, true);
+            pack_b_            = sk::get_spe_pack_function_v2(options.arch, rhs_kn_tile);
+            exchange_rhs_axes_ = static_cast<bool>(pack_b_);
         }
-        SPINE_EXPECT(matrix_ && pack_a_ && pack_b_, "runtime MatMul MMT4D artifact unavailable");
-        ReDispatch(item, inputs, output, options);
+        if (!pack_b_) {
+            const auto rhs_nk_tile =
+                detail::PackTileLayout(inputs[1].dtype, config_.nb, config_.kb, config_.perm_inner);
+            pack_b_ = sk::get_spe_pack_function_v2(options.arch, rhs_nk_tile);
+        }
+        SPINE_EXPECT(pack_a_ && pack_b_, "runtime MatMul pack artifact unavailable");
+        matrix_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                            config_.kb, config_.perm_inner, flags_);
+        SPINE_EXPECT(matrix_, "runtime MatMul MMT4D artifact unavailable");
     }
 
     std::string_view Name() const override { return quantized_ ? "matmul_mmt4d_int8" : "matmul_mmt4d"; }
 
-    size_t WorkspaceBytes() const override { return static_cast<size_t>(Multiply(worker_bytes_, options_.workers)); }
+    size_t WorkspaceBytes() const override { return static_cast<size_t>(Multiply(worker_bytes_, schedule_.workers)); }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == specs_.size() && inputs[0].dtype == specs_[0].dtype &&
-                         inputs[1].dtype == specs_[1].dtype && output.dtype == output_.dtype &&
-                         options.arch == options_.arch && options.vector_bits == options_.vector_bits &&
-                         item.GetIntAttribute("mb") == config_.mb && item.GetIntAttribute("nb") == config_.nb &&
-                         item.GetIntAttribute("kb") == config_.kb &&
+        SPINE_EXPECT(inputs.size() == 9 && item.GetIntAttribute("mb") == config_.mb &&
+                         item.GetIntAttribute("nb") == config_.nb && item.GetIntAttribute("kb") == config_.kb &&
                          item.GetBoolAttribute("perm_inner") == config_.perm_inner &&
                          item.GetBoolAttribute("transA") == trans_a_ && item.GetBoolAttribute("transB") == trans_b_ &&
                          item.GetIntAttribute("epilogue") == flags_,
                      "runtime MatMul redispatch changes kernel selection");
-        for (size_t i = 3; i < inputs.size(); ++i) {
-            SPINE_EXPECT(inputs[i].dtype == specs_[i].dtype && inputs[i].shape == specs_[i].shape,
+        for (size_t i = 0; i < encoding_shapes_.size(); ++i) {
+            SPINE_EXPECT(inputs[i + 3].shape == encoding_shapes_[i],
                          "runtime MatMul redispatch changes immutable encodings");
         }
         SPINE_EXPECT(inputs[0].shape.size() >= 2 && inputs[1].shape.size() >= 2,
@@ -138,6 +144,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         k_             = a[a.size() - (trans_a_ ? 2 : 1)];
         n_             = b[b.size() - (trans_b_ ? 2 : 1)];
         SPINE_EXPECT(k_ == b[b.size() - (trans_b_ ? 1 : 2)], "runtime MatMul contraction mismatch");
+        SPINE_EXPECT(!per_column_scale_ || inputs[5].shape[0] == n_, "runtime MatMul scale count must match N");
         const auto batch_rank = std::max(a.size(), b.size()) - 2;
         batch_shape_.assign(batch_rank, 1);
         lhs_batch_strides_.assign(batch_rank, 0);
@@ -159,16 +166,14 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         expected.insert(expected.end(), { m_, n_ });
         SPINE_EXPECT(expected == output.shape, "runtime MatMul output shape mismatch");
         if (has_bias_) {
-            SPINE_EXPECT(inputs[2].dtype == core::dtype::kFloat32 && inputs[2].shape == core::SpineDims{ n_ },
-                         "runtime MatMul bias must be FP32 [N]");
+            SPINE_EXPECT(inputs[2].shape == core::SpineDims{ n_ }, "runtime MatMul bias must be FP32 [N]");
         }
         batches_ = detail::Product(batch_shape_);
-        options_ = options;
-        specs_   = inputs;
-        output_  = output;
-        empty_   = TensorBytes(output) == 0;
+        empty_   = output_layout_.count == 0;
         if (empty_) {
-            worker_bytes_ = 0;
+            schedule_         = {};
+            schedule_.workers = options.workers;
+            worker_bytes_     = 0;
             return;
         }
         // K=0 is a valid empty reduction. Keep its zero/bias result in forward,
@@ -184,10 +189,9 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
             detail::MakeDenseSchedule(m_, n_, scheduled_k, batches_, bytes_, metadata_size, false, config_, options);
         kp_ = Multiply(CeilDivide(scheduled_k, config_.kb), config_.kb);
         if (quantized_) {
-            SPINE_EXPECT(kp_ <= INT32_MAX / (4 * 128 * 128), "runtime INT8 MatMul reduction may overflow INT32");
+            SPINE_EXPECT((dequant_ ? k_ : kp_) <= INT32_MAX / (4 * 128 * 128),
+                         "runtime INT8 MatMul reduction may overflow INT32");
         }
-        a_block_         = Multiply(Multiply(config_.mb, config_.kb), bytes_);
-        b_block_         = Multiply(Multiply(config_.nb, config_.kb), bytes_);
         a_row_           = Multiply(kp_ / config_.kb, a_block_);
         b_row_           = Multiply(kp_ / config_.kb, b_block_);
         const auto np    = Multiply(CeilDivide(schedule_.n_tile, config_.nb), config_.nb);
@@ -200,7 +204,6 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         pad_offset_      = Add(metadata_offset_, metadata_bytes_);
         pad_bytes_       = Align(Multiply(std::max(kp_, np), bytes_));
         worker_bytes_    = Align(Add(pad_offset_, Multiply(pad_bytes_, 2)));
-        tcm_             = schedule_.tcm;
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -209,8 +212,8 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
              int64_t                         worker_id,
              int64_t                         worker_num,
              spert::Context *                context) const override {
-        detail::ValidateWorker(worker_id, worker_num, options_.workers);
-        SPINE_EXPECT(worker_num == options_.workers, "runtime MatMul worker count mismatch");
+        detail::ValidateWorker(worker_id, worker_num, schedule_.workers);
+        SPINE_EXPECT(worker_num == schedule_.workers, "runtime MatMul worker count mismatch");
         if (empty_) {
             return;
         }
@@ -218,23 +221,36 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         if (range.m_begin == range.m_end || range.n_begin == range.n_end || range.group_begin >= batches_) {
             return;
         }
-        auto *     scratch  = static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
-        auto *     shared   = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
-        const bool use_tcm  = detail::CanUseDenseTcm(tcm_, shared, context ? context->shared_buffer().size : 0);
-        auto *     packed_a = use_tcm && tcm_.a_offset >= 0 ? shared + tcm_.a_offset : scratch;
-        auto *     packed_b = use_tcm && tcm_.b_offset >= 0 ? shared + tcm_.b_offset : scratch + a_bytes_;
-        auto *     metadata = use_tcm && tcm_.bias_offset >= 0 ? shared + tcm_.bias_offset : scratch + metadata_offset_;
-        auto *     pad_a    = scratch + pad_offset_;
-        auto *     pad_b    = pad_a + pad_bytes_;
-        const auto pad_a_value = quantized_ ? uint8_t(lhs_zp_) : uint8_t(0);
-        const auto pad_b_value = quantized_ ? uint8_t(rhs_zp_) : uint8_t(0);
+        auto *     scratch = static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
+        auto *     shared  = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
+        const bool use_tcm = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
+        auto *     packed_a = use_tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch;
+        auto * packed_b = use_tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : scratch + a_bytes_;
+        auto * metadata =
+            use_tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset : scratch + metadata_offset_;
+        auto *       pad_a         = scratch + pad_offset_;
+        auto *       pad_b         = pad_a + pad_bytes_;
+        const auto   lhs_zp        = dequant_ ? *static_cast<const int8_t *>(detail::BufferData(inputs[4])) : lhs_zp_;
+        const auto   rhs_zp        = dequant_ ? *static_cast<const int8_t *>(detail::BufferData(inputs[6])) : rhs_zp_;
+        const float  input_scale   = dequant_ ? *static_cast<const float *>(detail::BufferData(inputs[3])) : 1.f;
+        const auto * weight_scales = dequant_ ? static_cast<const float *>(detail::BufferData(inputs[5])) : nullptr;
+        float        scale         = dequant_ ? input_scale * weight_scales[0] : scale_;
+        // For DEQUANT, zero-filled packed tails add nothing to the raw dot.
+        // Both zero-point corrections use exactly the logical reduction.
+        const auto   encoded_k     = dequant_ ? k_ : kp_;
+        const auto   pad_a_value   = dequant_ ? uint8_t{ 0 } : uint8_t(lhs_zp);
+        const auto   pad_b_value   = dequant_ ? uint8_t{ 0 } : uint8_t(rhs_zp);
         spe_fill_n<1>(pad_a, pad_bytes_, const_cast<uint8_t *>(&pad_a_value));
         spe_fill_n<1>(pad_b, pad_bytes_, const_cast<uint8_t *>(&pad_b_value));
         const auto np     = CeilDivide(schedule_.n_tile, config_.nb) * config_.nb;
         auto *     cols   = quantized_ ? reinterpret_cast<int32_t *>(metadata) : nullptr;
         auto *     scales = quantized_ ? reinterpret_cast<float *>(cols + np) : nullptr;
-        auto *     biases = quantized_ ? scales + np : has_bias_ ? reinterpret_cast<float *>(metadata) : nullptr;
-        auto *     rows   = quantized_ ? reinterpret_cast<int32_t *>(biases + np) : nullptr;
+        auto *     biases = has_bias_ ? (quantized_ ? scales + np : reinterpret_cast<float *>(metadata)) : nullptr;
+        auto *     rows   = rhs_zp != 0 ? reinterpret_cast<int32_t *>(scales + 2 * np) : nullptr;
+        // A zero bias enables the one-panel fast path for symmetric weights.
+        if (quantized_ && !rows && !has_bias_) {
+            biases = scales + np;
+        }
         for (auto batch = range.group_begin; batch < batches_; batch += range.group_step) {
             int64_t remaining = batch, ai = 0, bi = 0;
             for (size_t rev = 0; rev < batch_shape_.size(); ++rev) {
@@ -262,14 +278,14 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                         for (int64_t j = 0; j < nt; ++j) {
                             const auto value =
                                 has_bias_ ? static_cast<const float *>(detail::BufferData(inputs[2]))[ni + j] : 0.0f;
-                            const auto index = output_layout_.Offset((batch * m_ + mi + i) * n_ + ni + j) / bytes_;
-                            if (quantized_) {
-                                reinterpret_cast<int8_t *>(y)[index] = static_cast<int8_t>(std::clamp(
+                            auto * dest = y + output_layout_.Offset((batch * m_ + mi + i) * n_ + ni + j);
+                            if (output_dtype_ == core::dtype::kInt8) {
+                                *reinterpret_cast<int8_t *>(dest) = static_cast<int8_t>(std::clamp(
                                     std::nearbyint(value * inverse_output_scale_) + output_zp_, -128.0f, 127.0f));
-                            } else if (bytes_ == 4) {
-                                reinterpret_cast<float *>(y)[index] = value;
+                            } else if (output_dtype_ == core::dtype::kFloat32) {
+                                *reinterpret_cast<float *>(dest) = value;
                             } else {
-                                reinterpret_cast<_spe_fp16_ *>(y)[index] = _spe_fp16_(value);
+                                *reinterpret_cast<_spe_fp16_ *>(dest) = _spe_fp16_(value);
                             }
                         }
                     }
@@ -279,14 +295,14 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                     pack_a_(a, a_base + mi * a_m_stride, { a_m_stride, a_k_stride }, packed_a, 0, { a_row_, a_block_ },
                             { mt, k_ }, { CeilDivide(mt, config_.mb), kp_ / config_.kb, config_.mb, config_.kb },
                             pad_a);
-                    if (quantized_) {
+                    if (rows) {
                         for (int64_t i = 0; i < mt; ++i) {
-                            int64_t sum = (kp_ - k_) * lhs_zp_;
+                            int64_t sum = (encoded_k - k_) * lhs_zp;
                             for (int64_t k = 0; k < k_; ++k) {
                                 sum += *reinterpret_cast<const int8_t *>(a + a_base + (mi + i) * a_m_stride +
                                                                          k * a_k_stride);
                             }
-                            const auto correction = -int64_t(rhs_zp_) * sum + kp_ * lhs_zp_ * rhs_zp_;
+                            const auto correction = -int64_t(rhs_zp) * sum + encoded_k * lhs_zp * rhs_zp;
                             SPINE_EXPECT(correction >= INT32_MIN && correction <= INT32_MAX,
                                          "MatMul row correction overflow");
                             rows[i] = static_cast<int32_t>(correction);
@@ -307,19 +323,22 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                     int32_t zero = 0;
                     if (quantized_) {
                         spe_fill_n<4>(cols, np, &zero);
-                        spe_fill_n<4>(scales, np, const_cast<float *>(&scale_));
+                        spe_fill_n<4>(scales, np, &scale);
                     }
                     if (biases) {
                         spe_fill_n<4>(biases, np, &zero);
                     }
                     for (int64_t j = 0; j < nt; ++j) {
                         if (quantized_) {
-                            int64_t sum = (kp_ - k_) * rhs_zp_;
+                            if (per_column_scale_) {
+                                scales[j] = input_scale * weight_scales[ni + j];
+                            }
+                            int64_t sum = (encoded_k - k_) * rhs_zp;
                             for (int64_t k = 0; k < k_; ++k) {
                                 sum += *reinterpret_cast<const int8_t *>(b + b_base + (ni + j) * b_n_stride +
                                                                          k * b_k_stride);
                             }
-                            const auto correction = -int64_t(lhs_zp_) * sum;
+                            const auto correction = -int64_t(lhs_zp) * sum;
                             SPINE_EXPECT(correction >= INT32_MIN && correction <= INT32_MAX,
                                          "MatMul column correction overflow");
                             cols[j] = static_cast<int32_t>(correction);
@@ -345,6 +364,8 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                 ep.parameters.ReQuantAndDeQuant.scale_stride_0 = scales ? config_.nb * sizeof(float) : 0;
                 ep.parameters.ReQuantAndDeQuant.scale_stride_1 = scales ? sizeof(float) : 0;
                 ep.parameters.ReQuantAndDeQuant.zero_point     = output_zp_;
+                ep.parameters.MinMaxClip.f_min_value           = -std::numeric_limits<float>::infinity();
+                ep.parameters.MinMaxClip.f_max_value           = std::numeric_limits<float>::infinity();
                 ep.parameters.MinMaxClip.min_value             = -128;
                 ep.parameters.MinMaxClip.max_value             = 127;
                 matrix_(packed_a, 0, { a_row_, a_block_ }, packed_b, 0, { b_row_, b_block_ },
@@ -370,24 +391,37 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
     }
 
   private:
-    TensorLayout                 lhs_layout_, rhs_layout_, output_layout_;
-    std::vector<SpineTensorInfo> specs_;
-    SpineTensorInfo              output_;
-    NativeKernelOptions          options_;
-    ConvKernelConfig             config_;
-    bool    trans_a_, trans_b_, quantized_, has_bias_{ false }, empty_{ false }, exchange_rhs_axes_{ false };
-    int64_t flags_, bytes_, m_{ 0 }, n_{ 0 }, k_{ 0 }, batches_{ 0 }, kp_{ 0 };
-    int64_t a_block_{ 0 }, b_block_{ 0 }, a_row_{ 0 }, b_row_{ 0 };
-    int64_t a_bytes_{ 0 }, b_bytes_{ 0 }, metadata_bytes_{ 0 }, metadata_offset_{ 0 }, pad_offset_{ 0 },
+    static ConvKernelConfig ReadConfig(const OperatorItem & item) {
+        ConvKernelConfig config;
+        config.mb         = item.GetIntAttribute("mb");
+        config.nb         = item.GetIntAttribute("nb");
+        config.kb         = item.GetIntAttribute("kb");
+        config.perm_inner = item.GetBoolAttribute("perm_inner");
+        SPINE_EXPECT(config.mb > 0 && config.nb > 0 && config.kb > 0, "runtime MatMul requires positive blocks");
+        return config;
+    }
+
+    const ConvKernelConfig       config_;
+    const DLDataType             output_dtype_;
+    const bool                   trans_a_, trans_b_, quantized_, has_bias_;
+    const int64_t                flags_;
+    const bool                   dequant_;
+    const int64_t                bytes_, a_block_, b_block_;
+    bool                         per_column_scale_{ false }, exchange_rhs_axes_{ false };
+    std::vector<core::SpineDims> encoding_shapes_;
+    int32_t                      lhs_zp_{ 0 }, rhs_zp_{ 0 }, output_zp_{ 0 };
+    float                        scale_{ 1 }, inverse_output_scale_{ 1 };
+    sk::spe_pack_function_def    pack_a_, pack_b_;
+    sk::spe_mmt4d_function_def   matrix_;
+
+    TensorLayout lhs_layout_, rhs_layout_, output_layout_;
+    bool         empty_{ false };
+    int64_t      m_{ 0 }, n_{ 0 }, k_{ 0 }, batches_{ 0 }, kp_{ 0 };
+    int64_t      a_row_{ 0 }, b_row_{ 0 };
+    int64_t      a_bytes_{ 0 }, b_bytes_{ 0 }, metadata_bytes_{ 0 }, metadata_offset_{ 0 }, pad_offset_{ 0 },
         pad_bytes_{ 0 }, worker_bytes_{ 0 };
-    int32_t                   lhs_zp_{ 0 }, rhs_zp_{ 0 }, output_zp_{ 0 };
-    float                     scale_{ 1 }, inverse_output_scale_{ 1 };
-    core::SpineDims           batch_shape_, lhs_batch_strides_, rhs_batch_strides_;
-    detail::DenseSchedule     schedule_;
-    detail::DenseTcmLayout    tcm_;
-    sk::spe_pack_function_def pack_a_, pack_b_;
-    decltype(sk::get_spe_mmt4d_function(0, typeid(float), typeid(float), typeid(float), { 8, 16, 8 }, false, 0))
-        matrix_;
+    core::SpineDims       batch_shape_, lhs_batch_strides_, rhs_batch_strides_;
+    detail::DenseSchedule schedule_;
 };
 }  // namespace
 
@@ -395,6 +429,21 @@ std::unique_ptr<ComputeDispatch> CreateMatmulMmt4dDispatch(const OperatorItem & 
                                                            const std::vector<SpineTensorInfo> & inputs,
                                                            const SpineTensorInfo &              output,
                                                            const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 9 && item.HasInput(0) && item.HasInput(1),
+                 "runtime MatMul requires its nine-slot operand schema");
+    SPINE_EXPECT(inputs[1].dtype == inputs[0].dtype, "runtime MatMul input types must match");
+    SPINE_EXPECT(!item.HasInput(2) || inputs[2].dtype == core::dtype::kFloat32, "runtime MatMul bias must be FP32");
+    const bool floating = output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16;
+    if (inputs[0].dtype == core::dtype::kInt8) {
+        SPINE_EXPECT(floating || output.dtype == core::dtype::kInt8, "unsupported INT8 MatMul result type");
+        const size_t count = floating ? 7 : 9;
+        for (size_t i = 3; i < count; i += 2) {
+            SPINE_EXPECT(inputs[i].dtype == core::dtype::kFloat32 && inputs[i + 1].dtype == core::dtype::kInt8,
+                         "runtime INT8 MatMul requires FP32/I8 encodings");
+        }
+    } else {
+        SPINE_EXPECT(floating && inputs[0].dtype == output.dtype, "floating MatMul input and output types must match");
+    }
     return std::make_unique<SpineMatmulMmt4dDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

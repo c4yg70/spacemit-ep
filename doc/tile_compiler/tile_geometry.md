@@ -1,357 +1,205 @@
-# Logical tile geometry and group windows
+# 逻辑分块几何与组窗口
 
-The production geometry path is logical tensor types → explicit operand accesses →
-`GroupWindowPlan` → storage binding → slot-preserving invocation → normalized
-kernel arguments. Each value keeps its own logical coordinate system through
-strided operators, layout changes, views and grouping. Physical allocation capacity is a separate window-plan fact.
-[Tile storage coordinates](tile_tensor_offset_model.md) specifies binding,
-addressing, coverage proofs, and preparation. [spe_kernel.md](spe_kernel.md)
-remains the authority for individual kernel ABIs and units.
+实际编译路径依次处理逻辑张量类型、显式操作数访问、`GroupWindowPlan`、存储绑定、保留槽位的调用和规范化的内核参数。
+经过跨步算子、布局变换、视图和分组时，每个值都保留自己的逻辑坐标系。物理分配容量由窗口计划单独记录。
+绑定、寻址、覆盖证明和预处理见[分块存储坐标](tile_tensor_offset_model.md)，具体内核的 ABI 和单位以 [spe_kernel.md](spe_kernel.md) 为准。
 
-| Fact | Owner |
+| 信息 | 负责维护的接口或模块 |
 |---|---|
-| Complete logical result shape | PIR `DenseTensorType::dims()` |
-| Frozen nominal tile and worker decision | `spine.operation_tile_plan` |
-| An original operand use's logical reads | `OperandAccess` |
-| Required, materialized, defined, iteration, and owned regions | `AnalyzeGroupWindows` |
-| Existing buffer base, logical storage origin, strides, capacity, availability | `TileStorageView` |
-| Original operand/result slots and access identities | `OpTileInvocation` |
-| Kernel frame and element/byte argument conversion | Shared access helpers and family lowerers |
-| Validity of the bound invocation and emitted ordinal loops | Coverage verification and `VerifyTileLoopBounds` |
+| 完整的逻辑结果形状 | PIR `DenseTensorType::dims()` |
+| 固定的标称分块和工作线程决策 | `spine.operation_tile_plan` |
+| 原操作数某次使用的逻辑读取 | `OperandAccess` |
+| 需求区、物化区、定义区、迭代区和归属区 | `AnalyzeGroupWindows` |
+| 已有缓冲区基址、逻辑存储原点、步长、容量及可用性 | `TileStorageView` |
+| 原始操作数和结果槽位、访问标识 | `OpTileInvocation` |
+| 内核坐标系及元素和字节参数的换算 | 共享的访问辅助函数和各算子族的 lowering 实现 |
+| 已绑定调用和生成的序号循环是否合法 | 覆盖验证与 `VerifyTileLoopBounds` |
 
-The former `TileTensor` core-relative coordinate recovery is no longer the
-production contract. Historical halo formulas are retained in
-[spmd_halo_rules.md](spmd_halo_rules.md) as background; they do not run alongside
-an independent production window analysis.
+实际编译已不再按旧版 `TileTensor` 的核心区相对坐标反推位置。
+[spmd_halo_rules.md](spmd_halo_rules.md) 中的历史 halo 公式仅供参考，不与现行窗口分析并行执行。
 
-## Logical shape ownership
+## 逻辑形状的归属
 
-PIR dense tensor types always describe the complete logical value, before and
-inside grouping. Clustering reparents operations and freezes execution plans;
-it does not replace result dimensions with tile capacities. `ReadLogicalShape`
-reads the value's type directly. Each result of a multi-result operation keeps
-its own rank and dimensions; an empty dimension vector is a scalar.
+分组前和组内的 PIR 稠密张量类型始终描述完整逻辑值。聚类改变算子的父节点并固定执行计划，结果维度仍为原逻辑维度，不替换为分块容量。
+`ReadLogicalShape` 直接读取值的类型。多结果算子的各个结果保留自身的秩和维度，空维度向量表示标量。
 
-`ReadLogicalShapes` is a transient projection for planner inputs, not another
-persistent shape store. It visits tensor results and positional/keyword block
-arguments with IR uses. Unused optional initializer arguments may be empty and
-are omitted without changing external binding order. Used arguments and tensor
-results require static positive extents; rank-zero domains remain valid.
+`ReadLogicalShapes` 只为规划器临时提取输入信息，不另存一套持久形状。它遍历张量结果和在 IR 中有使用点的位置、关键字块参数。
+未使用的可选初始化器参数可以为空，跳过后不影响外部绑定顺序。已使用参数和张量结果的各维长度须为静态正数，零秩域仍合法。
 
-`extract_tensor` returns exactly its source type and symbolic shape/data. Its
-`sizes` and `origin` describe a tile-zero read-demand envelope, including halo,
-not a narrowed allocation or logical domain. Ordinary slice/reshape/transpose
-results have their own logical dimensions. `insert_tensor` is a side-effecting
-write marker: its value and destination retain complete types, while owned and
-defined regions limit actual worker stores.
+`extract_tensor` 原样返回源类型及符号形状和数据。
+其 `sizes` 与 `origin` 描述第 0 个分块含 halo 的读取需求包围盒，不缩小实际分配或逻辑域。
+普通 slice/reshape/transpose 结果各有自身逻辑维度。
+`insert_tensor` 是有副作用的写标记，值与目标都保留完整类型，工作线程实际写入受归属区和定义区限制。
 
-Before creating runtime placeholders, `BucketLower` builds one `GroupWindowPlan`
-from the frozen member plans and current logical types. Unbufferized scratch is
-allocated from that plan's `capacity_shape`. Existing bufferized DDR, alias and
-atomic-output descriptors retain their full storage geometry. The same plan
-then supplies binding and coverage proof; missing scratch capacity is an error.
-`LowerInit` remains untiled and uses bufferized full tensors. The CINN singleton
-allocation bridge for a scalar does not change its logical rank.
+创建运行时占位符前，`BucketLower` 根据固定的成员计划和当前逻辑类型构建唯一的 `GroupWindowPlan`。
+尚未完成 bufferization 的临时空间按计划中的 `capacity_shape` 分配。已有 DDR、别名及原子输出缓冲区描述符保留完整存储几何。
+绑定和覆盖证明沿用同一计划，缺少临时空间容量时报错。`LowerInit` 不分块，使用完成 bufferization 的完整张量。
+CINN 为标量分配单元素存储的适配逻辑不改变其逻辑秩。
 
-Operation cloning copies the logical type directly; no captured shape attribute
-or shape-registry remapping is needed. Public frontend/Stage-2 entries reject
-retired `spine.logical_result_shapes` and `spine.reshape_result_roles` before
-rewrites: old grouped PIR may carry physical types and must be regenerated.
-The unimplemented `Program::Parse` is not a supported interchange path.
+克隆算子直接复制逻辑类型，无需额外捕获形状属性或重映射形状注册表。
+前端和 Stage-2 公开入口在改写前拒绝已废弃的 `spine.logical_result_shapes` 和 `spine.reshape_result_roles`。
+旧版分组 PIR 可能携带物理类型，必须重新生成。`Program::Parse` 尚未实现，不能作为交换接口。
 
-Symbolic expressions and shape-tensor data remain in the existing typed shape
-analysis. Upstream PIR/CINN passes retain their `sym_shape_str` diagnostic
-attribute and its existing printing/cache filters. This first-result rendering
-is not a logical-shape source for TileCompiler; shape-changing rewrites retain
-their existing stale-diagnostic invalidation. Runtime operator serialization
-excludes it. `ShapeConstraintIRAnalysis::PrintHook` provides current per-result
-diagnostics, and typed `SymbolAttribute` values used by computation remain
-supported.
+符号表达式和形状张量数据仍由现有类型化形状分析维护。上游 PIR/CINN pass 保留 `sym_shape_str` 诊断属性及其打印和缓存过滤规则。
+它仅展示首个结果，TileCompiler 不从中读取逻辑形状。改变形状的改写仍使过时诊断失效。运行时算子序列化排除此属性。
+`ShapeConstraintIRAnalysis::PrintHook` 提供各结果的当前诊断，计算使用的类型化 `SymbolAttribute` 值仍受支持。
 
-## Frozen operation tile decisions
+## 固定算子分块决策
 
-Before moving group members, clustering records each member's
-`spine.operation_tile_plan`. Its versioned array contains the worker grid, tiles
-per worker, slicing order, channel alignment, and nominal size array.
-`ReadOperationTilePlan` reconstructs and validates the decision against the
-preserved logical result shape. Halo remains a derived window fact.
+聚类在移动组成员前记录每个成员的 `spine.operation_tile_plan`。
+该带版本的数组包含工作线程网格、每个线程的分块数、切分顺序、通道对齐和标称大小数组。
+`ReadOperationTilePlan` 重建决策并按保留的逻辑结果形状校验。halo 仍由窗口推导。
 
-The dispatch's `parallel_tile_sizes` describes the canonical escaping output.
-It cannot reconstruct another member's nominal tile through a strided consumer.
-Both clustering and `BucketLower` use the member decisions with
-`AnalyzeGroupWindows`; lowering does not rerun strategy selection on tile types.
-The actual tile ID is `worker * parallel_loop_size + inner`.
+dispatch 的 `parallel_tile_sizes` 描述规范的组外输出，无法跨过带步长的消费者反推其他成员的标称分块。
+聚类与 `BucketLower` 都将成员决策交给 `AnalyzeGroupWindows`。lowering 不会按分块类型重新选择策略。
+实际分块 ID 为 `worker * parallel_loop_size + inner`。
 
-Schedule capacity is an explicit static fact, separate from an active region's
-symbolic size. Search and DDR output lowering use the frozen nominal tile;
-scratch lowering uses the materialized `capacity_shape`. Convolution declarers
-receive both active `extent` and static `nominal_extent`. A clipped expression
-such as `Max(0, Min(origin + size, full) - Max(origin, 0))` is not a capacity
-encoding. NN lowering and convolution declarers do not recover capacity with
-`NominalTileExtentOf`.
+调度容量是显式的静态信息，独立于活跃区域的符号大小。
+搜索与 DDR 输出 lowering 使用固定的标称分块，临时空间 lowering 使用物化后的 `capacity_shape`。
+卷积声明器同时接收活跃范围 `extent` 和静态范围 `nominal_extent`。
+`Max(0, Min(origin + size, full) - Max(origin, 0))` 一类裁剪表达式不能表示容量。
+NN lowering 和卷积声明器均不通过 `NominalTileExtentOf` 反推容量。
 
-## Regions and operand accesses
+## 区域与操作数访问
 
-`AxisInterval` denotes `[begin, begin + size)` in logical element coordinates.
-`TensorRegion` is the Cartesian product of its axes. A zero-sized axis makes
-the whole region empty; its explicit `empty` predicate also distinguishes an
-empty rank-zero request from the scalar singleton. Consumers use `RegionIsEmpty`.
-Intersection clamps sizes to zero. Cover ignores an empty box on every axis,
-so unrelated coordinates of an empty request cannot enlarge another box.
-Cover is a bounding box, allowing gaps between taps or consumers to be
-materialized when necessary.
+`AxisInterval` 表示逻辑元素坐标中的 `[begin, begin + size)`。`TensorRegion` 是各轴区间的笛卡尔积。
+任一轴长度为零，整个区域即为空。显式 `empty` 谓词还能区分空的零秩请求和单个标量。消费者用 `RegionIsEmpty` 判断。
+求交时长度下限为零，求包围盒时在所有轴上忽略空区域，避免空请求的无关坐标扩大其他区域。必要时，包围盒允许物化不同采样点或消费者之间的间隙。
 
-`SimplifyTileExpr` folds static geometry and compares int64 predicates exactly.
-It checks constant addition, subtraction, and multiplication for overflow
-before generic folding, and handles static Min/Max without converting integer
-comparisons through `double`. Empty requests skip unused mapped coordinates.
-Symbolic arithmetic still requires representable bounds from the frozen grid
-and verified output ordinals.
+`SimplifyTileExpr` 折叠静态几何表达式，精确比较 int64 谓词。通用折叠前检查常量加减乘的溢出。
+静态 Min/Max 直接比较整数，不经过 `double`。空请求跳过未使用的映射坐标。符号运算仍要求固定网格和已验证的输出序号给出的边界可表示。
 
-Ordinary scalar Int64 and Bool literals reuse the visitor's exact checked
-scalar operations without constructing transient binary IR or visiting the
-folded operands again. Other types retain the existing factory/folder path.
-`RequiredInputRegion` keeps one mapping equation for literal and symbolic
-coordinates, including every intermediate overflow check. Literal empty
-predicates avoid a temporary OR tree while still validating every axis, even
-after an empty flag or zero extent. Empty requests still validate their access
-descriptors before skipping unused coordinates. Boolean folding evaluates
-both operands; a constant Select evaluates only its chosen branch. These
-representation optimizations do not change candidate selection or its facts.
+普通 Int64 和 Bool 标量字面量复用访问器中带检查的精确标量运算，不构造临时二元 IR，也不重复访问已折叠操作数。其他类型沿用原工厂和折叠路径。
+`RequiredInputRegion` 对字面量和符号坐标使用同一映射公式，保留所有中间溢出检查。
+字面量空谓词无需临时 OR 树，即使已有空标记或零长度仍校验每一轴。空请求先验证访问描述符再跳过无用坐标。
+布尔折叠求值两侧操作数，常量 Select 只求值选中的分支。这些表示优化不改变候选选择及其依据。
 
-Every `OperandAccess` names the original `operand_index`, an operation-unique
-`access_id`, and the `output_index` whose iteration induces the read. Input axes
-are described explicitly:
+每个 `OperandAccess` 指明原始 `operand_index`、算子内唯一的 `access_id` 以及触发此次读取的输出迭代对应的 `output_index`。输入轴按下表显式描述。
 
-| Axis kind | Logical read |
+| 轴类型 | 逻辑读取方式 |
 |---|---|
-| `kMapped` | `scale * output[output_axis] + shift + tap_stride * tap`; scale, tap stride, and tap count are positive |
-| `kBroadcast` | Logical coordinate zero on a singleton input axis |
-| `kFull` | Complete logical input axis, independently of the output tile |
+| `kMapped` | `scale * output[output_axis] + shift + tap_stride * tap`，缩放系数、采样步长和采样点数均为正数 |
+| `kBroadcast` | 读取长度为 1 的输入轴上的逻辑坐标零 |
+| `kFull` | 读取完整逻辑输入轴，与输出分块无关 |
 
-For an output interval `[o, o + n)`, a mapped axis's bounding request begins at
-`scale * o + shift` and, for nonempty output, has size
-`scale * (n - 1) + tap_stride * (tap_count - 1) + 1`.
-`RequiredInputRegion` computes this request; `MapInputPoint` applies the same
-descriptor to a point. Full-read and tap coordinates remain input-axis aligned.
-Empty output requests remain empty, including full, broadcast, and scalar
-reads. Descriptors contain no physical pointers or strides.
+对输出区间 `[o, o + n)`，映射轴的需求包围区间从 `scale * o + shift` 开始，输出非空时长度为 `scale * (n - 1) + tap_stride * (tap_count - 1) + 1`。
+`RequiredInputRegion` 计算该请求，`MapInputPoint` 对单点应用同一描述符。完整读取和采样点坐标按输入轴对齐。
+输出请求为空时，包括全轴、广播和标量读取在内的所有请求都为空。描述符不含物理指针或步长。
 
-`SpmdParallelInterface::FullOutputAxes` separately declares axes of result zero
-that each executing tile must own completely. It defaults to empty. LayerNorm,
-Softmax and LogSoftmax return their normalized reduction axis. All three retain
-the activation coordinate roles; full-axis access and coverage checks enforce
-complete reduction rows independently of those roles.
-`TileStrategySearchSpace::full_output_axes` excludes these axes from splitting
-and spatial search bounds; operation planning also honors them without role
-metadata. Frozen window analysis rejects a plan that tiles a constrained axis
-with `WindowPlanRejection`. Untiled axes materialize as complete logical axes.
-An input `kFull` access alone does not imply this output ownership constraint:
-full reads may also serve partially owned outputs.
+`SpmdParallelInterface::FullOutputAxes` 单独声明每个执行分块必须完整拥有的第 0 个结果的轴，默认集合为空。
+LayerNorm、Softmax 与 LogSoftmax 返回规范化后的归约轴。三者保留激活坐标角色，全轴访问和覆盖检查独立于这些角色，确保归约行完整。
+`TileStrategySearchSpace::full_output_axes` 从切分和空间搜索边界中排除这些轴。即使没有角色元数据，算子规划也遵守该约束。
+固定计划的窗口分析用 `WindowPlanRejection` 拒绝切分受限轴的计划。未切分轴按完整逻辑轴物化。
+输入的 `kFull` 访问本身不要求完整拥有输出轴，因为只拥有部分输出也可能需要完整读取输入。
 
-Complete reduction ownership does not prohibit recomputing independent rows.
-For example, a MatMul partitioned along output N can require the full normalized
-lhs on every worker. Such a fused candidate is legal, but its materialized rows
-and repeated input reads must be charged by the work model; the normalized
-producer's axis index must not be copied onto the consumer's different N axis.
+完整拥有归约轴并不禁止重复计算相互独立的行。例如沿输出 N 切分的 MatMul 可能要求每个线程都取得完整的归一化左操作数。
+这种融合候选合法，但工作量模型须计入物化行和重复的输入读取，且不能把归一化生产者的轴索引照搬到消费者语义不同的 N 轴上。
 
-`DescribeTileAccess` uses explicit family registrations. Runtime inputs come
-from `CompatibleInfo::RuntimeOperandIndices`, preserving attribute and absent
-slots. Unsupported descriptions cannot silently become identity accesses.
-Window geometry reads the original PIR `Int32Attribute`/`Int64Attribute` arrays
-as int64, including generic dilation, rather than the narrowing legacy CINN
-attribute projection.
+`DescribeTileAccess` 使用显式的算子族注册。
+运行时输入取自 `CompatibleInfo::RuntimeOperandIndices`，保留属性槽和缺省槽。不支持的描述不能静默退回恒等访问。
+窗口几何直接以 int64 读取原始 PIR `Int32Attribute`/`Int64Attribute` 数组，包括通用膨胀率，避免旧 CINN 属性投影的窄化。
 
-The registered access envelopes preserve these preparation and execution rules:
+注册的访问包围范围遵循以下准备和执行规则。
 
-- Pointwise, Q/DQ, and single-axis permutation use explicit axis and broadcast
-  mappings. Global pooling and reductions mark their complete reduction axes.
-- Convolution, depthwise convolution, and window pooling describe stride,
-  padding phase, dilation, and taps in the input's own coordinates.
-- Packed Matmul maps lhs M and keeps K full. Packed RHS retains a full backing
-  envelope. Bias also remains full because tail-N preparation copies the whole
-  vector before compute; frozen schedule facts retain exact block traffic.
-- SE feature slot 0 has a full-domain GAP access with ID 0, including batch,
-  and a separate mapped gate access with ID `op.num_operands()`. Its existing
-  boundary-feature requirement remains. Worker preparation may restrict batch
-  reads only within that complete logical input domain.
-- Resize declares a full input envelope and retains its dedicated sampling
-  formula and kernel ABI.
-- Atomic view, data-movement, and multi-result families explicitly describe
-  full reads for each relevant result slot. Their frozen plan has one active
-  worker and one tile. Every result uses its own complete logical shape and
-  capacity, including unequal Split sections.
-- Initialization-only pack and preparation registrations describe full runtime
-  reads. A `pd_op.assign_value` literal has zero tensor accesses. Shared runtime/init
-  operations retain their explicit ordinary mappings over a full init output;
-  initialization does not receive an invented worker tiling path.
+- 逐元素、Q/DQ 和单轴置换显式映射轴与广播。全局池化和归约标记完整归约轴。
+- 卷积、逐通道卷积及窗口池化在输入自身坐标系中描述步长、填充相位、膨胀率及采样点。
+- 打包 MatMul 映射左操作数的 M，保留完整 K。打包右操作数保留完整的底层存储范围。由于 N 尾部预处理会在计算前复制整个偏置向量，偏置也保留完整范围。固定的调度信息记录精确的块传输量。
+- SE 的特征槽 0 有两次访问。ID 0 对应包含批维的全域 GAP 访问，ID `op.num_operands()` 对应独立映射的门控访问。仍要求特征来自边界。
+  工作线程预处理只能在完整逻辑输入域内限制批次读取。
+- Resize 声明完整的输入范围，保留专用采样公式和内核 ABI。
+- 原子视图、数据搬移及多结果算子族对每个相关结果槽显式描述完整读取。固定计划只有一个活跃工作线程和一个分块。每个结果使用自己的完整逻辑形状和容量，包括 Split 的不等长分段。
+- 仅初始化时使用的打包与预处理注册项描述完整运行时读取。`pd_op.assign_value` 字面量的张量访问数为零。
+  运行时和初始化共用的算子在完整初始化输出上保留原有显式映射，不额外为初始化引入工作线程分块逻辑。
 
-An explicit legacy marker remains a diagnostic for an unsupported interface;
-it is not permission for production invocation lowering to guess coordinates.
+显式的旧版标记用于诊断接口不受支持的情况，不能据此在实际调用的 lowering 中猜测坐标。
 
-## Group window analysis
+## 组窗口分析
 
-`AnalyzeGroupWindows` consumes an unchanged topological group DAG, full logical
-shapes, frozen per-operation plans, escaping outputs, and execution axis roles.
-It runs during candidate evaluation and again before final materialization.
-It is also the lowerer's source of regions after grouping.
+`AnalyzeGroupWindows` 接收拓扑不变的组 DAG、完整逻辑形状、各算子的固定计划、组外可见输出和执行轴角色。
+它在评估候选时运行一次，最终物化前再运行一次。分组后，lowering 也从这里获取区域信息。
 
-The analysis anchors compatible escaping outputs to the canonical frozen grid.
-It propagates each consumer's access backward, retaining operand and access
-identities while combining demand for the same SSA value. Positive affine
-scales compose across strided chains. Different moving frames cannot be
-silently unioned; incompatible frame or ownership demands reject a candidate.
+分析先把相容的组外输出锚定到固定的规范网格，再反向传播各消费者的访问。合并同一 SSA 值的需求时保留操作数与访问标识。跨步算子链上的正仿射缩放系数可以复合。
+不能直接合并不同的移动坐标系。坐标系或归属需求不兼容时拒绝候选。
 
-A nonescaping producer covers both its frozen nominal region and downstream
-requirements before its own input reads are propagated. Spatial halo may
-therefore enlarge its materialized region and static capacity. Fanout combines
-all demands. Escaping outputs keep their worker-owned nominal region; consumers
-inside the group may read only the region that this worker produces. A full DDR
-allocation does not authorize reads of another worker's unfinished output.
+仅供组内使用的生产者要先覆盖固定的标称区域和下游需求，再传播自身的输入读取。因此空间 halo 可能扩大物化区和静态容量。一值多用时合并所有需求。
+组外可见输出保留各工作线程拥有的标称区，组内消费者只能读取本线程生成的区域。即使 DDR 分配覆盖整个张量，也不能读取其他线程尚未完成的输出。
 
-For every value, the resulting plan separates:
+计划为每个值分别记录下列信息。
 
-| Region or size | Meaning |
+| 区域或大小 | 含义 |
 |---|---|
-| `nominal_region` | Frozen nominal tile in this value's logical frame |
-| `required_region` | Cover of consumer requests |
-| `materialized_region` | Chosen execution/storage window, including permitted spatial halo |
-| `iteration_region` | Actual producer execution interval |
-| `defined_region` | Image-valid data produced by that execution |
-| `owned_region` | Optional disjoint escaping output domain |
-| `capacity_shape` | Static allocation dimensions; never an active tail expression |
+| `nominal_region` | 该值逻辑坐标系内固定的标称分块 |
+| `required_region` | 消费者请求的包围盒 |
+| `materialized_region` | 选定的执行与存储窗口，包含允许的空间 halo |
+| `iteration_region` | 生产者实际执行区间 |
+| `defined_region` | 本次执行产生的图像范围内有效数据 |
+| `owned_region` | 可选的、互不重叠的组外输出归属域 |
+| `capacity_shape` | 静态分配维度，不使用活跃尾块表达式 |
 
-For escaping outputs, the materialized, iteration, and owned regions are clipped
-to their own logical domain. Scratch retains its materialized spatial window;
-nonspatial execution axes are clipped to the logical domain. Its defined region
-is the image-valid part of its iteration. Static capacity and physical strides
-stay unchanged on partial or inactive tiles. Inactive tile predicates propagate
-through requests, so halo cannot revive an empty output tile.
+组外可见输出的物化区、迭代区及归属区均裁剪到自身逻辑域。临时空间保留物化后的空间窗口，非空间执行轴裁剪到逻辑域。定义区是迭代区内图像有效的部分。
+分块不完整或未激活时，静态容量和物理步长保持不变。未激活分块的谓词随请求传播，halo 不会使空输出分块重新有效。
 
-Boundary inputs expose their complete logical storage. A planned read region
-and tile-zero Extract attributes describe demand without narrowing that storage
-binding. Every operand's semantic-valid region is its request intersected with
-its own logical domain. This region must be contained in producer-defined data.
-Only the request outside the logical domain is semantic padding.
+边界输入暴露完整逻辑存储。计划读取区和第 0 个分块的 Extract 属性只表达需求，不缩小存储绑定。
+操作数的语义有效区是请求与其自身逻辑域的交集，必须包含在生产者已定义的数据内。只有逻辑域外的请求部分才属于语义填充。
 
-Static relative-frame containment proves internal coverage for every active
-tile: both endpoints move by the same positive scaled canonical origin. A full
-stationary logical axis contains every semantic-valid request. The exhaustive
-`GroupWindowPlan::Verify` diagnostic is separate from candidate search; search
-uses the static proof, not a tile-zero sample.
+根据静态相对坐标系的包含关系，可证明所有活跃分块的内部覆盖，因为两个端点都随规范原点按同一正比例移动。静止的完整逻辑轴包含所有语义有效请求。
+穷举诊断 `GroupWindowPlan::Verify` 独立于候选搜索。搜索依赖静态证明，不能只抽查第 0 个分块。
 
-## Schedule and budget ownership
+## 调度与预算职责
 
-The new analysis preserves existing capability cuts, nominal-core eligibility,
-macro-step constraints, frozen feature plans, and allocation/lifetime policy.
-`ProjectLegacyHalos` projects derived windows into the existing budget and
-schedule interfaces; it does not perform another propagation. For a tiled
-scratch axis, the projection satisfies
-`capacity = nominal + before + after`, with nonnegative before/after. Untiled
-axes retain their complete size. Search adds this projection once; lowering
-already has the materialized capacity and does not add halo again.
+新分析沿用现有能力限制、标称核心区准入条件、宏步长约束、固定特征计划及分配与生命周期策略。
+`ProjectLegacyHalos` 仅把推导出的窗口投影到现有预算和调度接口，不重新传播。
+对已分块的临时空间轴，投影满足 `capacity = nominal + before + after`，其中 before 和 after 非负。
+未切分的轴保留完整大小。搜索只加一次该投影。lowering 已取得物化容量，无需再加 halo。
 
-The remaining `PropagateInputTiles` entry is a non-overridable budget adapter:
-it reads logical shapes, calls `DescribeTileAccess` and `RequiredInputRegion`,
-and covers multiple accesses at each original slot. Attribute/absent slots
-remain empty. Only the budget boundary projects rank-zero tensors to a unit
-axis. Atomic additional results use their own full domain. The former
-`ForwardFullShape`, unit-probe `DeriveInputTileAffine`, and independent
-`ComputeGroupHalo` algorithm have been removed; no family maintains a second
-set of window formulas.
+保留的 `PropagateInputTiles` 入口是不可重写的预算适配器。
+它读取逻辑形状，调用 `DescribeTileAccess` 和 `RequiredInputRegion`，在原始各槽位上求多次访问的包围盒。
+属性槽和缺省槽保持为空。仅在预算边界将零秩张量投影到长度为 1 的轴。原子算子的其他结果各用自身完整域。
+原 `ForwardFullShape`、基于单位探测的 `DeriveInputTileAffine` 和独立 `ComputeGroupHalo` 算法均已移除，各算子族无需再维护第二套窗口公式。
 
-Structural errors, missing metadata, invalid descriptors, and arithmetic
-overflow fail explicitly. Search catches only designated `WindowPlanRejection`
-legality failures. Disabling halo materialization is a debugging option and does
-not waive the binder's requirement to reject missing real input.
+结构错误、缺失元数据、无效描述符和算术溢出都会显式失败。搜索只捕获指定的 `WindowPlanRejection` 合法性错误。禁用 halo 物化仅用于调试，缺少真实输入时绑定器仍须拒绝。
 
-## Binding, proof, and validation boundary
+## 绑定、证明与验证边界
 
-The driver instantiates planned regions on the actual worker/inner grid, binds
-storage and original operand/result slots, then proves the complete invocation
-before calling `LowerOpMulti(invocation, ctx)`. Normalization derives each kernel
-block from the output's own iteration. The opaque coverage certificate is tied
-to the bound operation and access/output facts; changed bindings require a new
-proof. Unknown coverage fails.
+驱动程序在实际 worker/inner 网格上实例化计划区域，绑定存储及原操作数和结果槽，证明整个调用合法后才执行 `LowerOpMulti(invocation, ctx)`。
+规范化依据输出自身迭代区推导各内核块。不透明覆盖证书与已绑定的算子、访问及输出信息关联，绑定变化必须重新证明。无法确定覆盖时失败。
 
-After the initial proof, the certificate independently snapshots the raw scalar
-binding expressions and actual Tensor/Buffer shape, dtype, and stride fields.
-Subsequent accesses compare the exact node types, values, ordered children,
-raw index flags, and variable names/tags/bounds/flags, together with original
-slot/access/result identities and output ownership. Tensor/Buffer handles only
-retain identity lifetime; aliased mutable fields have separate snapshots.
-Unchanged facts reuse the initial proof without rebuilding its output/access
-guards. Every normalized block and actual loop still requires its own checks.
-If any initial expression lies outside the private snapshot grammar, the
-entire invocation retains the existing guard-copy/rebuild comparison. An exact
-certificate encountering a later changed or unsupported expression is stale;
-it cannot downgrade into that compatibility path without fresh certification.
-Certificates are consumed within the same frozen lowering and symbolic-shape
-constraint context; they are not a cross-context or persistent proof cache.
+初次证明后，证书独立保存原始标量绑定表达式及实际 Tensor/Buffer 的形状、数据类型、步长快照。
+后续访问精确比较节点类型、值、子节点顺序、原始索引标志、变量名称、标签、边界和标志，以及原槽位、访问、结果标识和输出归属。
+Tensor/Buffer 句柄只维持对象身份，可变的别名字段另存快照。信息未变时复用初始证明，无需重建输出和访问保护条件。每个规范化块及实际循环仍需单独检查。
+任一初始表达式超出内部快照语法时，整个调用沿用复制并重建保护条件再比较的方式。精确证书遇到后续变化或不支持的表达式即失效，未经重新认证不得退回兼容路径。
+证书仅在同一次固定的 lowering 和符号形状约束上下文中使用，不跨上下文或持久缓存。
 
-Whole-parameter kernels retain their complete logical-output ABI.
-`VerifyWholeOutput` checks the bound output proof and proves on its frozen grid
-that every nonempty iteration covers the complete logical domain in both the
-iteration and defined regions. It permits inactive workers, but rejects active
-partial outputs and unknown predicates. The transform lowerer guards the whole
-call, including pointer arguments, with the iteration's nonempty condition.
-Constant initialization remains an unguarded whole-output call when that
-condition is statically true; runtime `col_scale` still runs once per invocation.
+整参数内核保留完整逻辑输出 ABI。`VerifyWholeOutput` 检查已绑定的输出证明，并在固定网格上证明每次非空迭代的迭代区和定义区都覆盖完整逻辑域。
+允许工作线程不活跃，拒绝活跃但不完整的输出和未知谓词。变换算子的 lowering 以迭代非空条件保护整个调用，包括指针参数。
+条件静态为真时，常量初始化仍直接调用完整输出路径。运行时 `col_scale` 每次调用仍只运行一次。
 
-`MakeOutputAxisBlock` marks a pure ordinal variable and declares
-`[0, ceil(output.size / step))`. Composite expressions receive no guessed range.
-Only tagged output ordinals may justify remaining block predicates after grid
-substitution. Declared bounds alone are insufficient: before optimization,
-`VerifyTileLoopBounds` checks the actual lexical `For` and every runtime use's
-dominating loop. CINN's `For::extent` is the exclusive end, so the actual
-`[min, extent)` must fit the declaration or be provably empty. Unknown bounds,
-free uses, conflicting shadowing, or a same-name variable with different tag or
-bounds fail. Variable copying must preserve the tag.
+`MakeOutputAxisBlock` 标记纯序号变量，声明范围 `[0, ceil(output.size / step))`。不为复合表达式猜测范围。
+网格替换后，只有带标记的输出序号能用于证明剩余块谓词。
+仅声明边界还不够，优化前 `VerifyTileLoopBounds` 会检查实际词法 `For` 和支配每个运行时使用点的循环。
+CINN 的 `For::extent` 为不含上界的终点，实际 `[min, extent)` 必须在声明范围内或可证为空。
+边界未知、自由引用、遮蔽冲突、同名变量标签或边界不同均会失败。复制变量时必须保留标签。
 
-The current C emitter declares every For counter as `int32_t`, even when its
-IR variable has int64 type. The verifier therefore also checks every actual
-For minimum is representable and its exclusive end is at most `INT32_MAX`.
-It checks the original endpoint arithmetic before normalization can cancel an
-unsupported divisor or erase an overflowing intermediate. Constant Select
-conditions check only the executed branch. The shared geometry folder also
-rejects constant zero divisors with symbolic numerators before calling the
-generic arithmetic normalizer.
-Conservative bounds through Min/Max, Select, and supported integer arithmetic
-may prove a symbolic tail. Remainders require a positive int32-representable
-constant divisor and a scalar signed numerator with finite, representable bounds
-from actual enclosing loops. Nonnegative ranges can use quotient-bucket bounds;
-ranges that may contain negative values cover both signed C++ remainder and the
-C emitter's power-of-two bitmask. Unknown operands and arithmetic overflow fail;
-a missing finite endpoint bound fails. This is the existing
-backend counter limit, not an expansion of the kernel ABI.
+当前 C 生成器将所有 For 计数器声明为 `int32_t`，即便 IR 变量类型为 int64。
+因此验证器还检查实际 For 下界能否表示，以及不含上界的终点是否不超过 `INT32_MAX`。
+在规范化可能约去不支持的除数或消去溢出的中间值前，先检查原始端点运算。常量 Select 条件只检查执行的分支。
+即使被除数为符号值，共享几何折叠器也会在调用通用算术规范化器前拒绝常量零除数。通过 Min/Max、Select 和支持的整数运算推导保守边界，可证明符号尾块。
+取余要求除数是 int32 可表示的正常量，分子是有符号标量，且实际外层循环能提供有限、可表示的边界。非负范围可按商分段确定边界。
+范围可能含负数时，须同时覆盖 C++ 有符号余数和 C 生成器对二次幂使用的位掩码。操作数未知、算术溢出或缺少有限端点边界时失败。
+这是既有后端计数器限制，未扩展内核 ABI。
 
-The geometry, storage, invocation and window-plan contract suites have been
-removed: they asserted compiler-internal facts rather than observable behaviour,
-and their coverage overlapped the executable suites. This document keeps
-specifying the contract; it no longer names a unit-test entry point. The
-observable consequences are checked by the frontend optimization and E2E suites
-(access envelopes by the halo-dependent model blocks, unavailable real data by
-the padded pool geometries, ownership by the view cases), and by
-`TileCompilerOpTest` for the caller-port grouping and backend ownership.
-Kernel, emitted-code, and K3 checks validate the complete integration separately.
-This document does not assert that a particular build or test run has passed;
-current suite boundaries are in [the build and verification skill](../../.agents/skills/build-verify/SKILL.md).
+几何、存储、调用及窗口计划的约定测试已移除，原因是这些测试断言编译器内部状态，与可执行测试的覆盖重复。本文继续定义约定，不再指定对应单测入口。
+前端优化与端到端测试验证可观察行为，包括依赖 halo 的模型块验证访问范围、带填充的池化验证真实数据不可用的情况、视图用例验证归属。
+`TileCompilerOpTest` 验证调用方端口分组和后端归属。内核、生成代码及 K3 测试分别验证完整集成。本文不代表任何一次具体构建或测试已通过。
+当前测试范围见[构建和验证指南](../../.agents/skills/build-verify/SKILL.md)。
 
-## Gather output coordinates
+## Gather 输出坐标
 
-Gather keeps its source gathered axis Full and maps retained source axes to the
-matching output prefix/suffix. Logical index axes map to the inserted output
-coordinates; a marked scalar uses a Full parameter read without inventing an
-output axis. RequiresBoundaryFeatureInput prevents non-affine index selection
-from propagating a tile into the source producer while preserving output tiling.
-The stripe lowering intersects each worker's iteration region with the logical
-output and forms addresses from bound view origins/element strides.
+Gather 将源张量的被收集轴保持为 Full，将保留的源轴映射到对应的输出前缀或后缀。索引的逻辑轴映射到插入的输出坐标。
+已标记的标量按 Full 参数读取，不新增输出轴。RequiresBoundaryFeatureInput 阻止非仿射索引选择向源生产者传播分块，同时保留输出分块。
+条带 lowering 将各工作线程的迭代区与逻辑输出求交，再按已绑定视图的原点和元素步长生成地址。
 
-Gather retains outer-first independent-output partitioning, including splitting
-retained axes when there are fewer indices than workers. Within each worker,
-lowering joins retained suffix axes only when their actual source/output strides
-equal the accumulated clipped suffix extent and no index coordinate varies.
-This turns a contiguous rectangle into one kernel stripe without changing worker
-ownership. A partial inner dimension leaves row gaps and prevents joining its
-outer axis, even if the underlying tensor is dense. Unproven continuity and
-signed/noncontiguous views retain the strided loop.
+Gather 保留外轴优先的独立输出划分方式，索引数量少于工作线程数时也会切分保留轴。
+在线程内，仅当源与输出的实际步长都等于裁剪后后缀维度的累计长度，且索引坐标不变时，lowering 才合并保留的后缀轴。
+这样能将连续矩形转为单个内核条带，同时保持线程归属。即使底层张量紧密排列，内维仅覆盖一部分也会在行间留下间隙，不能合并其外轴。
+连续性未能证明、带符号步长或非连续的视图均保留跨步循环。

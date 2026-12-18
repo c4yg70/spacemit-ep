@@ -4,6 +4,7 @@ coremltools;https://github.com/apple/coremltools/archive/refs/tags/7.1.zip;f1bab
 cxxopts;https://github.com/jarro2783/cxxopts/archive/3c73d91c0b04e2b59462f0a741be8c07024c1bc0.zip;6c6ca7f8480b26c8d00476e0e24b7184717fe4f0
 date;https://github.com/HowardHinnant/date/archive/refs/tags/v3.0.1.zip;2dac0c81dc54ebdd8f8d073a75c053b04b56e159
 dlpack;https://github.com/dmlc/dlpack/archive/5c210da409e7f1e51ddf445134a4376fdbd70d7d.zip;e499c86e4e5c5268a87661d7ea39c27fae10907c
+spine_tensor_types;https://github.com/spacemit-com/spine-tensor-types/archive/9984de2152bd3b69ebd297fa5ce853901e27ec58.tar.gz;f63dc2a363d85f43a44009504e5cb3b955c7cc88
 eigen;https://github.com/eigen-mirror/eigen/archive/1d8b82b0740839c0de7f1242a3585e3390ff5f33.zip;05b19b49e6fbb91246be711d801160528c135e34
 flatbuffers;https://github.com/google/flatbuffers/archive/refs/tags/v23.5.26.zip;59422c3b5e573dd192fead2834d25951f1c1670c
 fp16;https://github.com/Maratyszcza/FP16/archive/0a92994d729ff76a58f692d3028ca1b64b145d91.zip;b985f6985a05a1c03ff1bb71190f66d8f98a1494
@@ -14,7 +15,6 @@ googlexnnpack;https://github.com/google/XNNPACK/archive/3cf85e705098622d59056dcb
 json;https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.zip;5e88795165cc8590138d1f47ce94ee567b85b4d6
 microsoft_gsl;https://github.com/microsoft/GSL/archive/refs/tags/v4.0.0.zip;cf368104cd22a87b4dd0c80228919bb2df3e2a14
 microsoft_wil;https://github.com/microsoft/wil/archive/refs/tags/v1.0.230629.1.zip;e4a542a323c070376f7c2d1973d0f7ddbc1d2fa5
-mimalloc;https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.1.zip;d5ee7d34223d0567892db5179849939c8769dc41
 mp11;https://github.com/boostorg/mp11/archive/refs/tags/boost-1.82.0.zip;9bc9e01dffb64d9e0773b2e44d2f22c51aace063
 onnx;https://github.com/onnx/onnx/archive/refs/tags/v1.20.1.zip;30b80c81a1a381188896e86abe460c3c3f3091fd
 onnx_tensorrt;https://github.com/onnx/onnx-tensorrt/archive/d5dce67db7c2e64b07e055571f5ec06f7f254de2.zip;01114d3b67650857281fa50faa2e412130a63b69
@@ -41,3 +41,6 @@ kleidiai;https://github.com/ARM-software/kleidiai/archive/refs/tags/v1.15.0.tar.
 duktape;https://github.com/svaarala/duktape/releases/download/v2.7.0/duktape-2.7.0.tar.xz;8200c8e417dbab7adcc12c4dbdef7651cfc55794
 glog;https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz;31376c7916aee2fc6375994468744123ad6179b9
 isl;https://libisl.sourceforge.io/isl-0.25.tar.bz2;67d74a756d0f77ac93eb47cb3ff947e372e5f3ac
+onnxruntime_rv64;https://github.com/spacemit-com/onnxruntime/releases/download/1.31.1%2Bspacemit.a0/onnxruntime-rv64-1.31.1%2Bspacemit.a0.tar.gz;83775958f776c9fd9f37e5688f02716c74332a26
+onnxruntime_rv64_ohos;https://github.com/spacemit-com/onnxruntime/releases/download/1.31.1%2Bspacemit.a0/onnxruntime-rv64-ohos-1.31.1%2Bspacemit.a0.tar.gz;fd13ca387a08850abde16cd7073edca5c0b5d3a0
+onnxruntime_x86_64;https://github.com/spacemit-com/onnxruntime/releases/download/1.31.1%2Bspacemit.a0/onnxruntime-x86_64-1.31.1%2Bspacemit.a0.tar.gz;9503584c8b99135de2ac5de504510ccc051efd25

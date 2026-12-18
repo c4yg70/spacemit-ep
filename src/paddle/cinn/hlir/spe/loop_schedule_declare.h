@@ -66,7 +66,7 @@
 
 #pragma once
 
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 #include <cstddef>
 #include <cstdint>

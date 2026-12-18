@@ -4,65 +4,49 @@
 [架构文档](architecture.md)说明源码模块、公共接口和依赖边界。
 从发布包运行模型或接入应用，见[产品首页](../README.md)和[发布包使用说明](Release_README.md)。
 
+## 选择开发入口
+
+| 要改的行为 | 从哪里开始 | 怎样确认 |
+| --- | --- | --- |
+| Session 选项、分区和执行器副本 | [选项解析](../src/frontend/onnxruntime/spacemit_provider_factory_creator.cc)、[ORT 回调](../src/frontend/onnxruntime/spacemit_ep.cc) | 用 framework 单测检查默认值、覆盖顺序与错误输入，再核对实际 EP 分区。 |
+| Default 的形状推导、布局、缓存或重绑 | [执行器生命周期](architecture.md#default-执行与内存规划)、[Item 与 dispatch](operator_development_guide.md#itemdispatch-与-kernel-的职责) | 在同一副本上依次执行多帧，检查历史恢复和未命中重绑。见[动态形状验证](#验证-default-动态形状)。 |
+| 新算子或已有算子的支持范围 | [算子开发指南](operator_development_guide.md)、[后端支持表](supported_operators.md) | 从共享准入追到实际 kernel，验证成功、拒绝和需要物化的路径。 |
+| Default 与 TileCompiler 共用的整算子 | [共享状态](tile_compiler/operator_call.md#default-与-tilecompiler-共用的状态) | 分别检查 Default 重绑、contrib 直接调用和 TileCompiler 的 Prepare/Forward。 |
+| 扩展核 ABI 或生成代码 | [内核接口](okf-helper/references/INDEX.md)、[TileCompiler 调用约定](tile_compiler/spe_kernel.md) | 核对注册、lowering、EmitC、工作区与实际链接的实现，在相应目标上验证尾块和 stride。 |
+
 ## 源码构建
 
 ### 前提条件
 
-- **ONNX Runtime**: `1.31.1`（需预编译并安装目标架构 SDK）
-- **SpacemiT RV 工具链**: `spacemit-toolchain-linux-glibc-x86_64-v1.1.2`（RISC-V 交叉编译）
-- **CMake**: >= 3.30
-- **编译器**: GCC 或 Clang，支持 C++17
+- CMake 3.30 或更高版本，支持 C++17 的 GCC 或 Clang。
+- ONNX Runtime SDK 的默认版本为 `1.31.1+spacemit.a0`，可通过 `ONNXRUNTIME_INSTALL_DIR` 覆盖。
+- 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链，例如 `spacemit-toolchain-linux-glibc-x86_64-v1.1.2`。
 
 ### 构建
 
-EP 只消费已安装的 ONNX Runtime SDK，不再隐式构建 ORT。先设置
-`ONNXRUNTIME_INSTALL_DIR` 指向匹配目标架构的 SDK（包含 `include` 和 `lib`）。
-支持发行包的平铺头文件及 CMake install 的 `include/onnxruntime` 目录，无需 pkg-config。
-以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，
-`ORT_SDK_ROOT` 设为目标架构的 ORT SDK 安装目录，然后初始化子模块。
+EP 使用预编译或已安装的 ONNX Runtime SDK。
+未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake 会按目标平台自动从 `cmake/deps.txt` 下载对应架构的
+预编译 SDK（`rv64`、`rv64-ohos`、`x86_64`）。如需使用本地自定义 SDK，可将 `ONNXRUNTIME_INSTALL_DIR`
+指向包含 `include` 和 `lib` 的安装目录（支持发行包的平铺头文件及 CMake install 的 `include/onnxruntime` 目录，无需 pkg-config）。
+以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，然后初始化子模块。
 
 ```bash
 git submodule update --init --recursive
 ```
 
-#### 构建 ONNX Runtime SDK
-
-当前 `thirdparty/onnxruntime` 的 `feat/spacemit-riscv64-1.31.1` 分支提供统一入口，
-构建并安装 ORT SDK 和 `onnxruntime_perf_test`：
-
-```bash
-export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash thirdparty/onnxruntime/tools/scripts/build_riscv64.spacemit.sh \
-    thirdparty/onnxruntime rv64 Release Linux gcc
-export ONNXRUNTIME_INSTALL_DIR="$PWD/thirdparty/onnxruntime/build/Linux/rv64/Release/installed"
-```
-
-脚本参数为 `<src> <x86|rv64> <config> [Linux|OHOS] [gcc|clang] [python_dir]`。
-Linux Clang 使用 `Linux clang`，OpenHarmony 使用 `OHOS clang`；对应默认输出目录为
-`build/Linux/rv64-clang`、`build/OHOS/rv64`。可用 `ORT_BUILD_ROOT` 指定输出目录，
-SDK 安装到其 `<config>/installed`，并用 `CMAKE_BUILD_PARALLEL_LEVEL` 控制构建并行度。
-
-Linux 交叉编译 Python wheel 时，第六个参数传入目标 Python 安装目录，需包含匹配宿主
-Python 版本和 ABI 的 Python、NumPy 头文件。`PYTHON_EXECUTABLE` 可指定宿主 Python。
-SDK 脚本保留 ORT 共享库供 C++ 使用；单独使用 `build.py --enable_pybind --build_wheel`
-构建 Python 时，不要求 `--build_shared_lib`。
-
 #### RISC-V 64 交叉编译
 
 ```bash
 export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-export ONNXRUNTIME_INSTALL_DIR="$ORT_SDK_ROOT"
 bash scripts/build.sh riscv64 Release --release
 ```
 
 #### 本地 x86 构建（调试用）
 
-将 `X86_ORT_SDK_ROOT` 设为 x86_64 的 ORT SDK 安装目录。
 RISC-V 工具链用于构建 EPC 交叉编译所需的运行库。
 
 ```bash
 export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-export ONNXRUNTIME_INSTALL_DIR="$X86_ORT_SDK_ROOT"
 bash scripts/build.sh x86_64 Debug
 ```
 
@@ -70,38 +54,59 @@ bash scripts/build.sh x86_64 Debug
 
 ```bash
 export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-export ONNXRUNTIME_INSTALL_DIR="$ORT_SDK_ROOT"
 bash scripts/build.sh riscv64.clang Release --release
 ```
 
 #### RISC-V 64 OpenHarmony 交叉编译
 
-将 `OHOS_TOOLCHAIN_ROOT` 和 `OHOS_ORT_SDK_ROOT` 分别设为 OpenHarmony 工具链与 ORT SDK 的根目录。
+将 `OHOS_TOOLCHAIN_ROOT` 设为 OpenHarmony 工具链根目录。
 
 ```bash
-export RISCV_ROOT_PATH="$OHOS_TOOLCHAIN_ROOT"
-export ONNXRUNTIME_INSTALL_DIR="$OHOS_ORT_SDK_ROOT"
+export RISCV_OHOS_ROOT_PATH="$OHOS_TOOLCHAIN_ROOT"
 bash scripts/build.sh riscv64.ohos Release --release
+```
+
+#### 使用本地 ONNX Runtime SDK（可选）
+
+如需覆盖默认下载的预编译 SDK，可在构建前设置 `ONNXRUNTIME_INSTALL_DIR` 或传入 `-DONNXRUNTIME_INSTALL_DIR=<SDK prefix>`：
+
+```bash
+export ONNXRUNTIME_INSTALL_DIR="$ORT_SDK_ROOT"
+bash scripts/build.sh riscv64 Release --release
 ```
 
 统一构建入口格式：
 
 ```text
-bash scripts/build.sh <riscv64|x86_64|riscv64.clang|riscv64.ohos> <Release|Debug|RelWithDebInfo|MinSizeRel> [--release] [extra_cmake_args...]
+bash scripts/build.sh <riscv64|x86_64|riscv64.clang|riscv64.ohos> <Release|Debug|RelWithDebInfo|MinSizeRel> [--release] [--with-spine-mlir] [extra_cmake_args...]
 ```
 
-`--release` 会关闭测试、benchmark 和内核调试 Profile，保留工具和示例。
-`release-build-spacemit-ort.sh` 默认启用这些发布选项。
+`--with-spine-mlir` 启用 spine_mlir 后端（等价 `-DSPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON`），
+仅 x86_64 宿主构建有效；riscv64 交叉构建会忽略并提示。启用时必须提供预编译
+LLVM/MLIR 工具链路径（`SPINE_MLIR_LLVM_DIR` 环境变量或 `-DSPINE_MLIR_LLVM_DIR=<dir>`），
+且需已初始化 `thirdparty/spine-mlir` 子模块；缺失时脚本会在配置前报错。
+
+MLIR 后端从 executor 的目标架构解析规范名称，向 `spine-graph-opt` 的编译和能力探测
+传入 `-mtarget=<target>`。`SPERT_BACKEND` 的 `spacemit-k1`、
+`spacemit-k3`、`spacemit-k3-x100` 分别选择 A60、A100、X100；llc 使用匹配的 CPU
+和矩阵指令特性，EPC 元数据记录同一目标。所用 spine-mlir 工具须支持该选项；
+工具路径仍可通过 `SPACEMIT_EP_MLIR_GRAPH_OPT` 指定。
+固定的 spine-mlir 版本提供 reference Graph 流水线，默认使用 `ref`。
+`SPACEMIT_EP_MLIR_PIPELINE=base` 保留完整优化流水线入口，需配合提供
+`--spine-graph-e2e-pipeline` 的编译器。
+
+`Release` 是编译配置，`--release` 选择发布构建选项。需要优化构建并运行单测时，使用
+`bash scripts/build.sh riscv64 Release`。加 `--release` 会关闭测试、benchmark、I/O 张量导出和内核调试 Profile。
+两种方式均默认构建工具、示例和 Python 包。可追加 CMake 参数覆盖脚本设置。
 构建目录为 `build/<平台目录>/<config>`，平台目录依次为 `rv64`、`x86_64`、
 `rv64-clang` 或 `rv64-ohos`，可用 `SPACEMIT_EP_BUILD_ROOT` 指定构建根目录。
-额外 CMake 参数可直接追加。
 
 ```bash
 bash scripts/build.sh riscv64 Release -DSPACEMIT_EP_BUILD_WITH_LLAMACPP=ON
 ```
 
 默认安装目录为 `build/<平台目录>/<config>/installed`，可用 `SPACEMIT_EP_INSTALL_DIR` 覆盖。
-构建完成后，使用同一个 ORT SDK 打包：
+构建完成后直接打包（未显式设置 `ONNXRUNTIME_INSTALL_DIR` 时自动复用本次构建记录的 SDK）：
 
 ```bash
 bash scripts/release-package-spacemit-ort.sh riscv64 Release
@@ -114,7 +119,27 @@ bash scripts/release-package-spacemit-ort.sh riscv64 Release
 只依赖 ORT 公共 SDK 和 ONNX/protobuf，支持 CPU 或标准 plugin EP 精度测试，不使用 ORT 内部测试源码。
 `-c` 控制同一 Session 的数据集并发，`-r` 在串行和并发模式下均生效；任一数据集失败时返回非零退出码。
 
+### 更新运行库和生成产物
+
+- 修改 Default 与 [contrib 整算子](../src/contrib_ops/) 之间的 C++ 接口时，配套重编并部署
+  `libonnxruntime_ep_spacemit.so` 与 `libspacemit_core.so`。例如 Default 按值保存的 Context
+  在 core 中填充，双方必须使用相同的结构定义。运行前核对动态库的实际加载路径。
+- 修改生成代码使用的 kernel ABI 时，同时更新编译机的 `ccpkg` 和目标机的 core。
+  含旧 `spekernel_ext` Softmax 或 LogSoftmax 调用的 JIT 代码要重新生成，相关 EPC bundle 需重新导出。
+  公共 `spekernel` 的同名入口保留原接口。详见[内核调用约定](tile_compiler/spe_kernel.md)。
+- 依赖子模块修复时，核对父仓记录的版本和子模块工作区。仅在本地修改的内核不会随父仓提交交付。
+  下面的前两条命令分别显示父仓提交记录和子模块实际检出的提交，第三条检查未提交的文件。
+
+```bash
+git ls-tree HEAD thirdparty/spine-kernel
+git -C thirdparty/spine-kernel rev-parse HEAD
+git -C thirdparty/spine-kernel status --short
+```
+
 ## CMake 构建选项
+
+下表列出直接配置 [CMake](../CMakeLists.txt) 的默认值。
+[`scripts/build.sh`](../scripts/build.sh) 在开发构建中会显式打开测试和 benchmark。
 
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
@@ -128,22 +153,17 @@ bash scripts/release-package-spacemit-ort.sh riscv64 Release
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 启用内核调试 Profile |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile |
 | `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化 |
+| `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 在 x86 主机构建中启用可选 MLIR 后端 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
 
-主项目固定构建 CINN 编译器、ONNX Runtime EP 和独立 EPC runtime，配置时需要 ORT SDK。
+主项目固定构建 CINN 编译器、ONNX Runtime EP 和独立 EPC runtime，配置时自动获取匹配的预编译 ORT SDK（或使用 `ONNXRUNTIME_INSTALL_DIR` 覆盖）。
 x86 构建还需要 RISC-V 工具链，用于编译器运行库包；设备库由内部 `cmake/spine_ccpkg_runtime` 子工程构建，不引入设备 ORT/ONNX/CINN。
 Python wheel 仍由 `SPACEMIT_EP_BUILD_PYTHON` 和 `SPACEMIT_EP_BUILD_EPC_PYTHON` 分别控制。
 共享库 target 定义位于 `src/CMakeLists.txt`，产物为 `libonnxruntime_ep_spacemit.so`。
 
 ## 外部依赖
 
-SpacemiT 内部依赖通过 `git submodule`（位于 `thirdparty/`）管理；其余第三方库通过 `cmake/deps.txt` + FetchContent 管理。
-
-首次克隆后需初始化子模块：
-
-```bash
-git submodule update --init --recursive
-```
+SpacemiT 内部依赖通过 `git submodule`（位于 `thirdparty/`）管理；其余第三方库与预编译 ONNX Runtime SDK 通过 `cmake/deps.txt` + FetchContent 管理。
 
 ### 更新子模块版本
 
@@ -155,12 +175,11 @@ SUBMODULE_PATH=thirdparty/spine-runtime
 git -C "$SUBMODULE_PATH" fetch
 git -C "$SUBMODULE_PATH" checkout "$SUBMODULE_REVISION"
 git add "$SUBMODULE_PATH"
-git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
+pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 ```
 
-`spine-arch-info` 和 `spine-tcm` 由 `spine-runtime` 递归管理。更新这两个依赖时，
-应先在 `spine-runtime` 仓库中提交对应的嵌套 gitlink，再在本仓库更新并提交
-`thirdparty/spine-runtime` gitlink。
+架构信息由 `spine-runtime` 提供。更新其子模块 `spine-tcm` 时，先在 `spine-runtime`
+仓库提交新的嵌套 gitlink，再在本仓库更新并提交 `thirdparty/spine-runtime` gitlink。
 
 同时需更新 `cmake/spacemit_extern.cmake` 中对应的注释（如有）。
 
@@ -168,12 +187,11 @@ git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 
 | 依赖 | 版本 | 来源 | 说明 |
 |------|------|------|------|
-| **onnxruntime** | feat/spacemit-riscv64-1.31.1 | submodule | ONNX Runtime（`thirdparty/onnxruntime`） |
+| **onnxruntime** | 1.31.1+spacemit.a0 | FetchContent | 预编译 ONNX Runtime SDK（`cmake/deps.txt`） |
 | **spine-kernel** | 内部 | submodule | SpacemiT 高性能 RVV 内核库 |
-| **spine-runtime** | 内部 | submodule | 执行运行时（递归包含 spine-arch-info 与 spine-tcm） |
+| **spine-runtime** | 内部 | submodule | 执行运行时及架构信息（递归包含 spine-tcm） |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
-| mimalloc | 2.1.1 | FetchContent | 高性能内存分配器 |
 | googletest | 1.17.0 | FetchContent | 单元测试框架 |
 | google_benchmark | 1.8.5 | FetchContent | 性能测试框架 |
 | Microsoft GSL | 4.0.0 | FetchContent | C++ 指导支持库 |
@@ -183,27 +201,104 @@ git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 
 ## 测试
 
+从仓库根目录运行以下命令。先按[源码构建](#源码构建)生成启用测试的主机构建树。
+示例采用 x86 Debug，使用现有构建时将 `BUILD_DIR` 设为实际目录。
+更改了共享前端或 kernel 时，按影响范围补充相应的后端或目标架构测试。
+
+### 验证 Default 动态形状
+
 ```bash
-# 默认构建会启用测试；追加 --release 时会关闭测试
-bash scripts/build.sh riscv64 Release
-
-# 从本次构建目录部署测试到目标板；分类与筛选见 doc/testing/README.md
-build/rv64/Release/test/framework/spacemit_ep_test_framework --gtest_filter='CoreTypesTest.*'
-build/rv64/Release/test/backend/default/spacemit_ep_test_backend_default --gtest_filter='*OperatorCast*'
-build/rv64/Release/test/backend/tile_compiler/spacemit_ep_test_backend_tile_compiler --gtest_filter='*OptimizerResize*'
-
-# 性能测试（需 SPACEMIT_EP_BUILD_BENCHMARKS=ON；在目标板运行部署后的程序）
-build/rv64/Release/test/benchmark/contrib_ops/spacemit_contrib_perf_test --benchmark_list_tests
-
-# CI 整模型测试（配置、SSH/NFS 参数见 doc/ci_test.md）
-python3 test/ci_test/ci_accuracy_test.py --help
-python3 test/ci_test/ci_perf_test.py --help
+BUILD_DIR="${SPACEMIT_EP_BUILD_ROOT:-build}/x86_64/Debug"
+cmake --build "$BUILD_DIR" --target spacemit_ep_test_framework spacemit_ep_test_backend_default
+framework_test="$BUILD_DIR/test/framework/spacemit_ep_test_framework"
+default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
+"$framework_test" --gtest_filter='DefaultShapeBucketOptions.*'
+cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
+"$default_test" --gtest_filter="$cases" --gtest_list_tests
+"$default_test" --gtest_filter="$cases"
 ```
 
-整模型测试流程见 [CI 测试指南](ci_test.md)，模型目录、golden 数据及配置分片维护见
-[modelzoo 管理指南](modelzoo_management.md)。
+| 用例组 | 要验证的行为 |
+| --- | --- |
+| [DefaultShapeBucketOptions](../test/framework/spine_executor_factory_test.cc) | 缺省容量为 5。检查显式选项覆盖环境变量，拒绝零、负数和格式错误。 |
+| [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
+| [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
+| [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查生命周期复用、空分配和块边界。将位置应用到新的描述符，并拒绝跨度或生命周期变化。 |
+| [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
+| [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
 
-更多定向用例、CTest 名称和架构约束见[测试目录与目标](testing/README.md)。
+**每组请求复用同一个 Session。** 选一个接受动态维的模型，用下列 Provider Options 分别创建两个 Session。
+把每个分区的副本数固定为 1，避免连续请求分散到不同副本。
+
+```python
+options = {
+    "SPACEMIT_EP_IMPL_BACKEND": "default",
+    "SPACEMIT_EP_INTER_THREAD_NUM": "1",
+    "SPACEMIT_SHAPE_BUCKET_SIZE": "2",  # 对照组设为 "1"
+}
+```
+
+按 `169 → 26 → 169` 改变同一个动态维，保持其他控制量一致。两组使用相同的输入序列。
+每帧换一组实际数据和 I/O 地址，核对输出 shape、dtype 和数值。容量 1 在第三帧重新绑定，
+容量 2 在第三帧恢复历史计划。若模型被切成多个分区，分别按每个分区实际收到的输入签名判断。
+
+- ORT 通过 [Provider Options](configuration_reference.md#常用-provider-options) 解析容量。
+  直接构造 Default 执行器的 C++ 单测通过 `SpineDefaultExecutorOptions::shape_bucket_size` 设置容量，
+  跳过 Provider 的环境解析。
+- 若需证明实际调用次数，运行 `DefaultShapeCache.RevisitPromotesTheWholeInputSignatureAndRebindsArenaStorage`，
+  在 `CreateUnaryDispatch`、`SpineUnaryDispatch::ReDispatch`、`RuntimeMemoryPlan::Build` 和 `Apply` 处计数。
+  按[容量 2 的七帧序列](architecture.md#动态形状缓存)，Neg 的创建和几何绑定应为 2 次与 4 次，
+  整图的位置构建和应用应为 4 次与 6 次。连续复用当前计划时这四处都不会执行。
+- 记录切换开销时分开统计分区编译、首次形状准备、沿用、历史恢复和未命中重绑。比较内存时固定输入顺序、线程和副本数，
+  分开记录活动计划的中间块需求、执行器保留的工作区以及进程 RSS。
+
+### 验证共享算子和扩展核
+
+从上一节的 `BUILD_DIR` 中选择受影响的目标。以下示例覆盖共享计划及工作区、扩展 Softmax 的两种布局、
+LogSoftmax 以及 Reduce 的连续单列和尾部。JIT 单测使用同一构建的 `ccpkg`。
+
+```bash
+cmake --build "$BUILD_DIR" --target spacemit_ep_test_contrib_ops spacemit_ep_test_backend_tile_compiler \
+    spacemit_spekernel_ext_log_softmax_unit_test spacemit_spekernel_ext_reduce_unit_test \
+    spacemit_spekernel_ext_reduce_quantize_unit_test
+"$BUILD_DIR/test/contrib_ops/spacemit_ep_test_contrib_ops" --gtest_filter='Shared*Workspace.*:SharedGridSample.*'
+"$BUILD_DIR/test/backend/tile_compiler/spacemit_ep_test_backend_tile_compiler" \
+    --gtest_filter='*Softmax*:*WholeOperatorForwardPrepare*'
+ext="$BUILD_DIR/test/spine_kernel_ext"
+"$ext/spacemit_spekernel_ext_log_softmax_unit_test" --gtest_filter='SoftmaxExtensionTest.*:LogSoftmaxTest.*:SoftmaxWorkspaceTest.*'
+"$ext/spacemit_spekernel_ext_reduce_unit_test" --gtest_filter='SpeReduceAllTest.*'
+"$ext/spacemit_spekernel_ext_reduce_quantize_unit_test" --gtest_filter='SpeReduceQuantized.*'
+```
+
+### 目标设备与整模型
+
+交叉编译用 `bash scripts/build.sh riscv64 Release`。将本次构建的测试、依赖库和所需的
+`ccpkg` 部署到目标设备，确认无干扰负载后，在设备上运行选定的用例。
+例如核对 IME2 INT8 MatMul 的单面板行补偿时，将 `DEVICE_TEST_DIR` 设为目标端测试程序所在目录。
+
+```bash
+matmul_cases='DefaultInternalLayout.RuntimeMatmulKeepsAsymmetricRequantizationAcrossKBlocks'
+matmul_cases+=':OperatorMatmulRank.AsymmetricConstantGemmAppliesRowCorrectionAndColumnBiasBeforeRounding'
+"$DEVICE_TEST_DIR/spacemit_ep_test_backend_default" --gtest_filter="$matmul_cases"
+```
+
+Default 原生路径可用 [onnx_test_runner](tools/onnx_test_runner/README.md) 对照独立参考，
+确认实际分区、后端和输出。TileCompiler 的 JIT 用于单测，整模型验证通过 `epc_cli` 导出静态 AOT EPC，
+再用目标端 [epc_test_runner](tools/README.md) 和带参考输出的数据集验证。分别报告构建、运行、
+数值和性能结果。无参考的执行只证明模型可运行。
+
+需要运行现有 ONNX CI 或单独列出整算子 benchmark 时，分别从以下入口查看参数和名称。
+CI 命令在开发机执行。benchmark 需要 `SPACEMIT_EP_BUILD_BENCHMARKS=ON`，
+并将 `DEVICE_BENCHMARK_DIR` 设为目标端程序所在目录。
+
+```bash
+python3 test/ci_test/ci_accuracy_test.py --help
+python3 test/ci_test/ci_perf_test.py --help
+"$DEVICE_BENCHMARK_DIR/spacemit_contrib_perf_test" --benchmark_list_tests
+```
+
+[测试目录与架构约束](testing/README.md) · [CI 测试指南](ci_test.md) ·
+[模型和 golden 数据](modelzoo_management.md) · [构建与板端验证](../.agents/skills/build-verify/SKILL.md)
 
 ## 提交前检查
 

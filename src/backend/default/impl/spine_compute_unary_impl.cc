@@ -15,35 +15,15 @@ namespace sk = mlir::speir::spekernel;
 namespace {
 class SpineUnaryDispatch final : public ComputeDispatch {
   public:
-    SpineUnaryDispatch(const OperatorItem &                 item,
-                       const std::vector<SpineTensorInfo> & inputs,
-                       const SpineTensorInfo &              output,
-                       const NativeKernelOptions &          options) :
-        kind_(item.OpType()),
-        arch_(options.arch) {
-        ValidateMetadata(item, inputs, output);
-        config_       = detail::UnaryConfig(item, false);
-        clip_         = kind_ == "pd_op.clip";
-        min_input_    = clip_ && item.HasInput(1);
-        max_input_    = clip_ && item.HasInput(2);
-        constant_min_ = min_input_ && item.IsConstantInput(1);
-        constant_max_ = max_input_ && item.IsConstantInput(2);
-        dtype_        = inputs[0].dtype;
-        if (constant_min_) {
-            config_.parameters.Clip.minimum = ReadBound(item.GetInput(1).data);
-        }
-        if (constant_max_) {
-            config_.parameters.Clip.maximum = ReadBound(item.GetInput(2).data);
-        }
-        if (clip_ && !(min_input_ && !constant_min_) && !(max_input_ && !constant_max_)) {
-            detail::NormalizeClipBounds(config_);
-        }
-        function_ = detail::SelectUnary2D(arch_, dtype_, config_.op);
+    SpineUnaryDispatch(const OperatorItem & item, DLDataType dtype, const NativeKernelOptions & options) :
+        dtype_(dtype),
+        bytes_(core::DTypeBytes(dtype)),
+        config_(detail::UnaryConfig(item, false)),
+        function_(detail::SelectUnary2D(options.arch, dtype_, config_.op)),
+        staging_(dtype_, options) {
         if (!function_) {
-            SPINE_THROW_INVALID_ARGUMENT("Default floating unary kernel unavailable: {}", kind_);
+            SPINE_THROW_INVALID_ARGUMENT("Default unary kernel unavailable: {}", item.OpType());
         }
-        bytes_ = core::DTypeBytes(dtype_);
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "unary"; }
@@ -53,17 +33,14 @@ class SpineUnaryDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        ValidateMetadata(item, inputs, output);
-        if (item.OpType() != kind_ || options.arch != arch_ || inputs[0].dtype != dtype_ ||
-            (clip_ && (item.HasInput(1) != min_input_ || item.HasInput(2) != max_input_ ||
-                       (min_input_ && item.IsConstantInput(1) != constant_min_) ||
-                       (max_input_ && item.IsConstantInput(2) != constant_max_)))) {
-            SPINE_THROW_INVALID_ARGUMENT("Default unary redispatch cannot change its kernel or constant contract");
+        ValidateDataSlots(item, 1);
+        if (inputs.empty() || inputs[0].shape != output.shape) {
+            SPINE_THROW_INVALID_ARGUMENT("Default unary requires matching input/output shapes");
         }
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        staging_.Prepare(dtype_, options);
+        staging_.Schedule(options);
         count_   = TensorBytes(output) / bytes_;
         workers_ = options.workers;
     }
@@ -90,70 +67,23 @@ class SpineUnaryDispatch final : public ComputeDispatch {
             detail::ValidateElementwiseAlias(input, input_layout_, output, output_layout_, dtype_);
         }
         auto config = config_;
-        if (min_input_ && !constant_min_) {
-            config.parameters.Clip.minimum = ReadBound(detail::BufferData(inputs[1]));
-        }
-        if (max_input_ && !constant_max_) {
-            config.parameters.Clip.maximum = ReadBound(detail::BufferData(inputs[2]));
-        }
-        if ((min_input_ && !constant_min_) || (max_input_ && !constant_max_)) {
-            detail::NormalizeClipBounds(config);
-        }
         for (auto pos = begin; pos < end;) {
             const auto rectangle = rows_.Slice(input_layout_, output_layout_, pos, end);
-            const bool staged =
-                staging_.RunUnary(rectangle, output, context, [&](int64_t offset, void * scratch, int64_t count) {
-                    const auto pitch = count * bytes_;
-                    function_(input, offset, pitch, scratch, 0, pitch, 1, count, &config);
-                });
-            if (!staged) {
-                function_(input, rectangle.input_offset, rectangle.input_pitch, output, rectangle.output_offset,
-                          rectangle.output_pitch, rectangle.rows, rectangle.columns, &config);
-            }
+            staging_.ComputeUnary(function_, rectangle, input, output, context, &config);
             pos += rectangle.Count();
         }
     }
 
   private:
-    void ValidateMetadata(const OperatorItem &                 item,
-                          const std::vector<SpineTensorInfo> & inputs,
-                          const SpineTensorInfo &              output) const {
-        if (inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype || inputs[0].shape != output.shape) {
-            SPINE_THROW_INVALID_ARGUMENT("Default unary output metadata mismatch");
-        }
-        if (item.OpType() != "pd_op.clip") {
-            ValidateDataSlots(item, 1);
-        } else {
-            for (size_t i = 1; i < inputs.size(); ++i) {
-                if (item.HasInput(i) && (i > 2 || inputs[i].dtype != inputs[0].dtype ||
-                                         !(inputs[i].shape.empty() || inputs[i].shape == core::SpineDims{ 1 }))) {
-                    SPINE_THROW_INVALID_ARGUMENT("Default Clip bounds must be optional matching scalar tensors");
-                }
-            }
-        }
-    }
-
-    float ReadBound(const void * data) const {
-        if (!data) {
-            SPINE_THROW_INVALID_ARGUMENT("missing Clip bound binding");
-        }
-        if (dtype_ == core::dtype::kFloat32) {
-            return *static_cast<const float *>(data);
-        }
-        return static_cast<float>(*static_cast<const _spe_fp16_ *>(data));
-    }
+    const DLDataType              dtype_;
+    const int64_t                 bytes_;
+    const sk::spe_unary_config    config_;
+    const detail::Unary2DFunction function_;
 
     TensorLayout                input_layout_, output_layout_;
     detail::PhysicalRowSchedule rows_;
     detail::PointwiseTcmStaging staging_;
-    const std::string           kind_;
-    const uint64_t              arch_;
-    sk::spe_unary_config        config_{};
-    detail::Unary2DFunction     function_{ nullptr };
-    DLDataType                  dtype_{ core::dtype::kFloat32 };
-    int64_t                     bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
-    bool                        clip_{ false }, min_input_{ false }, max_input_{ false };
-    bool                        constant_min_{ false }, constant_max_{ false };
+    int64_t                     count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
@@ -161,6 +91,9 @@ std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &       
                                                      const std::vector<SpineTensorInfo> & inputs,
                                                      const SpineTensorInfo &              output,
                                                      const NativeKernelOptions &          options) {
-    return std::make_unique<SpineUnaryDispatch>(item, inputs, output, options);
+    if (inputs.empty() || !item.HasInput(0) || inputs[0].dtype != output.dtype) {
+        SPINE_THROW_INVALID_ARGUMENT("Default unary requires an input with matching dtype");
+    }
+    return std::make_unique<SpineUnaryDispatch>(item, output.dtype, options);
 }
 }  // namespace spacemit::operator_impl

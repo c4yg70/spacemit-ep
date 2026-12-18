@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #include "backend/tile_compiler/spine_tile_compiler_emitc_compiler.h"
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 namespace spacemit::backend {
 namespace {
@@ -64,7 +64,7 @@ std::vector<std::string> Flags(const std::string & text) {
         }
     }
     if (quote || escape) {
-        throw std::runtime_error("unterminated TileCompiler compiler flag");
+        SPINE_THROW_EX("unterminated TileCompiler compiler flag");
     }
     if (!word.empty()) {
         result.push_back(word);
@@ -87,8 +87,7 @@ Path LocateKit(const std::string & override) {
             }
         }
     }
-    throw std::runtime_error(
-        "cannot locate ccpkg relative to loaded compiler; set SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR");
+    SPINE_THROW_EX("cannot locate ccpkg relative to loaded compiler; set SPACEMIT_EPC_DEVICE_CCPKG_DIR");
 }
 
 SpineEmitCToolchain ReadKit(const Path & root, const std::string & machine) {
@@ -96,20 +95,20 @@ SpineEmitCToolchain ReadKit(const Path & root, const std::string & machine) {
     std::ifstream file(lib / "target.txt");
     std::string   line;
     if (!file) {
-        throw std::runtime_error("missing or unsupported TileCompiler kit: " + (lib / "target.txt").string());
+        SPINE_THROW_EX("missing or unsupported TileCompiler kit: {}", (lib / "target.txt").string());
     }
     std::map<std::string, std::string> fields;
     while (std::getline(file, line)) {
         const auto space = line.find(' ');
         if (space == std::string::npos || !fields.emplace(line.substr(0, space), line.substr(space + 1)).second) {
-            throw std::runtime_error("invalid or duplicate TileCompiler kit record: " + line);
+            SPINE_THROW_EX("invalid or duplicate TileCompiler kit record: {}", line);
         }
     }
     if (fields.size() != 2 || !fields.count("machine") || !fields.count("kernel_caps")) {
-        throw std::runtime_error("TileCompiler target.txt requires only machine and kernel_caps");
+        SPINE_THROW_EX("TileCompiler target.txt requires only machine and kernel_caps");
     }
     if (fields.at("machine") != machine) {
-        throw std::runtime_error("TileCompiler kit machine mismatch");
+        SPINE_THROW_EX("TileCompiler kit machine mismatch");
     }
     SpineEmitCToolchain tc;
     tc.machine     = machine;
@@ -129,24 +128,24 @@ SpineEmitCToolchain ReadKit(const Path & root, const std::string & machine) {
             bit = cinn::backends::kSpeKernelIme2;
         } else if (cap == "scalar") {
             if (has_scalar) {
-                throw std::runtime_error("duplicate kit kernel capability");
+                SPINE_THROW_EX("duplicate kit kernel capability");
             }
             has_scalar = true;
         } else {
-            throw std::runtime_error("unknown kit kernel capability: " + cap);
+            SPINE_THROW_EX("unknown kit kernel capability: {}", cap);
         }
         if (bit && (tc.capabilities & bit)) {
-            throw std::runtime_error("duplicate kit kernel capability");
+            SPINE_THROW_EX("duplicate kit kernel capability");
         }
         tc.capabilities |= bit;
     }
     if (!has_scalar) {
-        throw std::runtime_error("kit kernel capabilities must include scalar");
+        SPINE_THROW_EX("kit kernel capabilities must include scalar");
     }
     for (const char * header : { "spacemit_ep_core.h", "spacemit_epc_core.h", "spert.hpp", "spert_engine.hpp",
                                  "spe_kernel_data_types.h", "spe_kernel_op_types.h", "dlpack/dlpack.h" }) {
         if (!std::filesystem::is_regular_file(root / "include" / header)) {
-            throw std::runtime_error("missing kit header " + (root / "include" / header).string());
+            SPINE_THROW_EX("missing kit header {}", (root / "include" / header).string());
         }
     }
     VerifySpineElfMachine(tc.core_lib, machine);
@@ -158,9 +157,13 @@ std::string SpineEmitCHostMachine() {
 #if defined(__x86_64__)
     return "x86_64";
 #elif defined(__riscv) && __riscv_xlen == 64
-    return "riscv64";
+#if defined(__OHOS__)
+    return "riscv64_ohos";
 #else
-    throw std::runtime_error("unsupported TileCompiler host machine");
+    return "riscv64";
+#endif
+#else
+    SPINE_THROW_EX("unsupported TileCompiler host machine");
 #endif
 }
 
@@ -176,13 +179,13 @@ std::string RunSpineCompiler(const SpineEmitCToolchain & tc, const std::vector<s
     argv.push_back(nullptr);
     int output[2];
     if (::pipe(output)) {
-        throw std::runtime_error("cannot create compiler output pipe");
+        SPINE_THROW_EX("cannot create compiler output pipe");
     }
     const pid_t child = ::fork();
     if (child < 0) {
         ::close(output[0]);
         ::close(output[1]);
-        throw std::runtime_error("cannot start compiler");
+        SPINE_THROW_EX("cannot start compiler");
     }
     if (child == 0) {
         ::close(output[0]);
@@ -211,73 +214,93 @@ std::string RunSpineCompiler(const SpineEmitCToolchain & tc, const std::vector<s
         waited = ::waitpid(child, &status, 0);
     } while (waited < 0 && errno == EINTR);
     if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        throw std::runtime_error("TileCompiler compiler failed: " + tc.compiler +
-                                 (args.empty() ? "" : " " + args.back()));
+        SPINE_THROW_EX("TileCompiler compiler failed: {}{}", tc.compiler, (args.empty() ? "" : " " + args.back()));
     }
     return result;
+}
+
+bool IsRiscv64Machine(const std::string & machine) {
+    return machine == "riscv64" || machine == "riscv64_ohos";
 }
 
 void VerifySpineElfMachine(const Path & path, const std::string & machine) {
     std::ifstream                 in(path, std::ios::binary);
     std::array<unsigned char, 20> elf{};
     in.read(reinterpret_cast<char *>(elf.data()), elf.size());
-    const unsigned expected = machine == "x86_64" ? 62 : machine == "riscv64" ? 243 : 0;
+    const unsigned expected = machine == "x86_64" ? 62 : IsRiscv64Machine(machine) ? 243 : 0;
     if (!in || !expected || elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2 ||
         elf[5] != 1 || (elf[18] | (unsigned(elf[19]) << 8)) != expected) {
-        throw std::runtime_error("TileCompiler ELF machine mismatch (expected " + machine + "): " + path.string());
+        SPINE_THROW_EX("TileCompiler ELF machine mismatch (expected {}): {}", machine, path.string());
     }
 }
 
 SpineEmitCToolchains ResolveSpineEmitCToolchains(const SpineEmitCCompileOptions & options) {
-    const auto host_machine   = SpineEmitCHostMachine();
-    const auto output_machine = options.split_units && host_machine == "x86_64" ? "riscv64" : host_machine;
-    const auto root           = LocateKit(options.ccpkg_dir);
-    const auto host           = ReadKit(root, host_machine);
-    const auto device         = ReadKit(root, output_machine);
-    if (host.capabilities != cinn::backends::NativeSpeKernelCapabilities()) {
-        throw std::runtime_error("host kit and loaded host core capabilities do not match");
-    }
-    SpineEmitCToolchains result{ host, device, host_machine != output_machine };
+    const auto  host_machine = SpineEmitCHostMachine();
+    const bool  cross        = options.split_units && host_machine == "x86_64";
+    std::string host_compiler;
     // On rv64 an explicit device compiler also compiles host Init. It must
     // not require an additional native compiler on PATH.
-    if (host_machine != "riscv64" || options.cxx_override.empty()) {
-        result.host.compiler = FindCompiler("g++");
-        if (result.host.compiler.empty()) {
-            result.host.compiler = FindCompiler("clang++");
+    if (!IsRiscv64Machine(host_machine) || options.cxx_override.empty()) {
+        host_compiler = FindCompiler("g++");
+        if (host_compiler.empty()) {
+            host_compiler = FindCompiler("clang++");
         }
-        if (result.host.compiler.empty()) {
-            throw std::runtime_error("TileCompiler needs a host g++ or clang++ on PATH");
+        if (host_compiler.empty()) {
+            SPINE_THROW_EX("TileCompiler needs a host g++ or clang++ on PATH");
         }
     }
-    result.host.march = host_machine == "riscv64" ? kDeviceMarch : "";
+    std::string device_compiler;
     if (!options.cxx_override.empty()) {
-        result.device.compiler = FindCompiler(options.cxx_override);
-    } else if (!result.cross) {
-        result.device.compiler = result.host.compiler;
+        device_compiler = FindCompiler(options.cxx_override);
+    } else if (!cross) {
+        device_compiler = host_compiler;
     } else {
         if (const char * root_path = std::getenv("RISCV_ROOT_PATH")) {
-            result.device.compiler = FindCompiler((Path(root_path) / "bin" / kRiscvCxx).string());
+            device_compiler = FindCompiler((Path(root_path) / "bin" / kRiscvCxx).string());
         }
-        if (result.device.compiler.empty()) {
-            result.device.compiler = FindCompiler(kRiscvCxx);
+        if (device_compiler.empty()) {
+            device_compiler = FindCompiler(kRiscvCxx);
         }
     }
-    if (result.device.compiler.empty()) {
-        throw std::runtime_error(
-            "device compiler not found; set SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX or RISCV_ROOT_PATH");
+    if (device_compiler.empty()) {
+        SPINE_THROW_EX("device compiler not found; set SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX or RISCV_ROOT_PATH");
     }
-    if (host_machine == "riscv64") {
-        result.host.compiler = result.device.compiler;
+    if (IsRiscv64Machine(host_machine)) {
+        host_compiler = device_compiler;
     }
-    result.device.march = output_machine == "riscv64" ? kDeviceMarch : "";
+
+    std::string output_machine = host_machine;
+    if (cross) {
+        SpineEmitCToolchain probe;
+        probe.compiler    = device_compiler;
+        const auto triple = RunSpineCompiler(probe, { "-dumpmachine" });
+        if (triple.find("musl") != std::string::npos || triple.find("ohos") != std::string::npos) {
+            output_machine = "riscv64_ohos";
+        } else {
+            output_machine = "riscv64";
+        }
+    }
+
+    const auto root   = LocateKit(options.ccpkg_dir);
+    const auto host   = ReadKit(root, host_machine);
+    const auto device = ReadKit(root, output_machine);
+    if (host.capabilities != cinn::backends::NativeSpeKernelCapabilities()) {
+        SPINE_THROW_EX("host kit and loaded host core capabilities do not match");
+    }
+    SpineEmitCToolchains result{ host, device };
+    result.host.compiler   = host_compiler;
+    result.device.compiler = device_compiler;
+    result.host.march      = IsRiscv64Machine(host_machine) ? kDeviceMarch : "";
+    result.device.march    = IsRiscv64Machine(output_machine) ? kDeviceMarch : "";
     if (!options.march_override.empty()) {
         result.device.march = options.march_override;
     }
     for (const auto * tc : { &result.host, &result.device }) {
-        const auto triple = RunSpineCompiler(*tc, { "-dumpmachine" });
-        if (triple.rfind(tc->machine, 0) != 0) {
-            throw std::runtime_error("compiler output architecture is incompatible with mode: expected " + tc->machine +
-                                     ", got " + triple);
+        const auto        triple          = RunSpineCompiler(*tc, { "-dumpmachine" });
+        const std::string expected_prefix = IsRiscv64Machine(tc->machine) ? "riscv64" : tc->machine;
+        if (triple.rfind(expected_prefix, 0) != 0) {
+            SPINE_THROW_EX("compiler output architecture is incompatible with mode: expected {}, got {}", tc->machine,
+                           triple);
         }
     }
     return result;

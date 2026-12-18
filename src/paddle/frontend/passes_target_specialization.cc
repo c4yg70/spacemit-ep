@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/frontend/passes_target_specialization.h"
 #include <fstream>
 #include <unordered_set>
@@ -45,12 +46,11 @@ void ValidateOperationContracts(const ::pir::Block & block) {
     }
 }
 
-// Check SSA dominance across init regions before handing the graph to grouping.
-// An init result is visible only after its body: captures of that result would
-// create a cycle even though all Value handles themselves remain valid.
-void VerifyStage2Block(::pir::Block *                    block,
-                       std::unordered_set<::pir::Value>  available,
-                       const std::vector<::pir::Value> * outputs = nullptr) {
+// Check SSA dominance, graph output visibility and the type constraints of
+// module_init and copy. An init result is visible only after its body.
+void VerifyValueDominanceAndTypes(::pir::Block *                    block,
+                                  std::unordered_set<::pir::Value>  available,
+                                  const std::vector<::pir::Value> * outputs = nullptr) {
     for (auto arg : block->args()) {
         available.insert(arg);
     }
@@ -62,7 +62,7 @@ void VerifyStage2Block(::pir::Block *                    block,
         }
         for (uint32_t r = 0; r < op.num_regions(); ++r) {
             for (auto & nested : op.region(r)) {
-                VerifyStage2Block(&nested, available);
+                VerifyValueDominanceAndTypes(&nested, available);
             }
         }
         if (auto init = op.dyn_cast<::paddle::dialect::ModuleInitOp>()) {
@@ -96,7 +96,65 @@ void VerifyStage2Block(::pir::Block *                    block,
     }
 }
 
+void FinalizeConstantBindings(tile_compiler::SpineGraphImportResult & imported) {
+    tile_compiler::ConstantBindings bindings;
+    std::unordered_set<::pir::Value> forward(imported.outputs.begin(), imported.outputs.end());
+    for (auto & op : *imported.program->block()) {
+        if (auto init = op.dyn_cast<::paddle::dialect::ModuleInitOp>()) {
+            PADDLE_ENFORCE_EQ(bindings.init == nullptr, true,
+                              ::common::errors::InvalidArgument("Expected at most one module_init"));
+            bindings.init = &op;
+            const auto & yield = init.body()->back();
+            for (uint32_t i = 0; i < init.num_results(); ++i) {
+                const auto source = yield.operand_source(i);
+                PADDLE_ENFORCE_EQ(source && source.defining_op() && source.defining_op()->GetParent() == init.body(),
+                                  true, ::common::errors::InvalidArgument("Unmaterialized module_init result"));
+                bindings.exports.emplace_back(init.result(i), source);
+            }
+        } else {
+            for (auto input : op.operands_source()) {
+                if (input && imported.tensor_data.IsInitializer(input)) forward.insert(input);
+            }
+        }
+    }
+    // Uses include captures in module_init. Outputs, however, are not SSA
+    // users. Preserve registration order and permit metadata-only lowering.
+    for (auto value : imported.tensor_data.Initializers()) {
+        if (forward.count(value)) {
+            bindings.direct.push_back(value);
+        } else if (value.use_empty()) {
+            imported.tensor_data.ReleasePayload(value);
+            continue;
+        }
+        bindings.sources.push_back(value);
+    }
+    imported.constant_bindings = std::move(bindings);
+}
+
 }  // namespace
+
+TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_epilogue) {
+    TargetSpecializationOptions options;
+    options.disable_float16_epilogue = disable_float16_epilogue;
+    options.enable_inplace_conv_add = true;
+    auto & policy = options.algorithms;
+    policy.conv_transpose = dialect::ir::OpSpecializationPolicy::ConvTransposePlan::kRuntimeNd;
+    policy.real_conv_transpose_output = true;
+    policy.dynamic_zero_point = true;
+    policy.fp32_conv_reduction = true;
+    policy.matmul.promote_vectors = true;
+    policy.matmul.prepacked_transpose_a = true;
+    policy.matmul.require_fixed_positive_rhs = true;
+    policy.matmul.require_quantized_initializer = true;
+    return options;
+}
+
+TargetSpecializationOptions TileSpecializationOptions(bool disable_float16_epilogue, const std::string & dump_ir_prefix) {
+    TargetSpecializationOptions options;
+    options.disable_float16_epilogue = disable_float16_epilogue;
+    options.dump_ir_prefix = dump_ir_prefix;
+    return options;
+}
 
 void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & imported, const common::Target & target,
                                    const TargetSpecializationOptions & options) {
@@ -121,55 +179,26 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
     ::pir::IrContext::Instance()->GetOrRegisterDialect<::pir::ControlFlowDialect>();
     {
         ::pir::PassManager pm(::pir::IrContext::Instance());
-        auto rows = dialect::ir::CreateMatmulRowsPass(target);
-        rows->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        rows->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                     &imported.quantization_context);
-        pm.AddPass(std::move(rows));
-        auto specialize = dialect::ir::CreateOpSpecializationPass(target, options.disable_float16_epilogue, options.default_consumer);
-        specialize->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        specialize->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                            &imported.quantization_context);
-        pm.AddPass(std::move(specialize));
-        auto epilogue = dialect::ir::CreateEpilogueFusionPass();
-        epilogue->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        epilogue->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                         &imported.quantization_context);
-        pm.AddPass(std::move(epilogue));
-        if (options.enable_inplace_conv_add) {
-            auto residual = dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-            residual->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr,
-                                                             &imported.initializers);
-            residual->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr,
-                                                              &imported.quantization_context);
-            pm.AddPass(std::move(residual));
-        }
-        auto dead = ::pir::CreateGraphDeadCodeEliminationPass();
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-        dead->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
-        pm.AddPass(std::move(dead));
-        // Graph inputs/initializers/outputs are referenced from OUTSIDE the IR
-        // (binding tables later in this function), so the CSE must never erase
-        // an op defining one of them.
-        auto cse = ::pir::CreateCommonSubexpressionEliminationPass();
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphInputsAttr, &imported.inputs);
-        cse->SetNotOwned<std::vector<::pir::Value>>(::pir::kQuantizationInitializersAttr, &imported.initializers);
-        pm.AddPass(std::move(cse));
-        auto weight_copy = dialect::ir::CreateWeightCopyPass(imported.initializers);
-        weight_copy->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        pm.AddPass(std::move(weight_copy));
-        auto hoist = dialect::ir::CreatePrepackHoistPass(imported.initializers);
-        hoist->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
-        pm.AddPass(std::move(hoist));
+        ::pir::PirGraphContext graph{outputs, &imported.tensor_data, &imported.inputs};
+        pm.AddPass(graph.Bind(dialect::ir::CreateMatmulRowsPass(target)));
+        pm.AddPass(graph.Bind(dialect::ir::CreateOpSpecializationPass(
+            target, options.disable_float16_epilogue, options.algorithms)));
+        pm.AddPass(graph.Bind(dialect::ir::CreateEpilogueFusionPass()));
+        if (options.enable_inplace_conv_add)
+            pm.AddPass(graph.Bind(dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue)));
+        pm.AddPass(graph.Bind(::pir::CreateGraphDeadCodeEliminationPass()));
+        pm.AddPass(graph.Bind(::pir::CreateCommonSubexpressionEliminationPass()));
+        const auto & initializers = imported.tensor_data.Initializers();
+        pm.AddPass(graph.Bind(dialect::ir::CreateWeightCopyPass(initializers)));
+        pm.AddPass(graph.Bind(dialect::ir::CreatePrepackHoistPass(initializers)));
         PADDLE_ENFORCE_EQ(pm.Run(program), true,
                           ::common::errors::Fatal("spine stage-2 pass pipeline failed"));
     }
 
-    VerifyStage2Block(program->block(), {}, &outputs);
+    VerifyValueDominanceAndTypes(program->block(), {}, &outputs);
+    FinalizeConstantBindings(imported);
+    // Only fusion and specialization consume these exact proof statistics.
+    imported.tensor_data.ClearInt8Statistics();
 
     // Stage-2 dump: the algorithm ops (conv2d_im2col_mmt4d / conv2d_dw /
     // matmul_mmt4d_constant) and the hoisted module_init are materialized, but

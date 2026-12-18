@@ -12,6 +12,7 @@
 #include "paddle/cinn/hlir/framework/spine_group_halo.h"
 #include "paddle/cinn/hlir/framework/spine_operation_tile_plan.h"
 #include "paddle/cinn/hlir/framework/spmd_temp_buffer_interface.h"
+#include "paddle/cinn/hlir/spe/loop_schedule.h"
 #include "paddle/pir/include/core/operation.h"
 #include "paddle/pir/include/core/value.h"
 
@@ -48,11 +49,15 @@ struct SpmdTempBufferAnalysisResult {
 /// preparation, group lifetimes or allocator results.
 class SpmdTempBufferCalibrationCache {
   private:
+    struct Entry {
+        SpmdTempBufferBudget budget;
+        std::vector<int64_t> constant_buffers;
+    };
     using Key = std::pair<std::vector<int64_t>, int64_t>;
-    std::unordered_map<const ::pir::Operation *, std::map<Key, SpmdTempBufferBudget>> budgets_;
+    std::unordered_map<const ::pir::Operation *, std::map<Key, Entry>> budgets_;
 
-    SpmdTempBufferBudget Get(const ::pir::Operation & op, const OperationTilePlan & plan,
-                             const std::vector<int64_t> & nominal, int64_t capacity);
+    Entry Get(const ::pir::Operation & op, const OperationTilePlan & plan,
+              const std::vector<int64_t> & nominal, int64_t capacity);
 
     friend SpmdTempBufferAnalysisResult AnalyzeTempBuffers(
         const std::vector<::pir::Operation *> & ops, const std::vector<OperationTilePlan> & plans,
@@ -125,5 +130,22 @@ int64_t EvaluateUnifiedFootprint(const std::vector<::pir::Operation *> &        
                                  const std::unordered_map<::pir::Operation *, GroupHalo> * halos            = nullptr,
                                  int64_t                                                   prepare_capacity = -1,
                                  const std::vector<int64_t> * prepared_bytes_by_plan                        = nullptr);
+
+/// Multi-phase, per-tensor unified scratch footprint matching lowering's
+/// SpmdAllocTempBuffersPass::WalkOps granularity:
+/// - `op_phases_by_plan` carries each plan's rule-derived multi-phase scratch
+///   intervals (`EvaluateScratchPhases`, or a 1-phase entry for undeclared ops),
+///   so preamble-hoisted calls (e.g. 2D materialized pack/im2col) and compute
+///   loops occupy their exact sequential epochs.
+/// - `prepared_buffers_by_plan`, when supplied, carries each plan's per-tensor
+///   Level-A prepared candidate resident bytes (one interval per prepared tensor
+///   so 64B alignment and placement match lowering exactly).
+int64_t EvaluateUnifiedFootprint(const std::vector<::pir::Operation *> &                   ops,
+                                 const std::vector<OperationTilePlan> &                    plans,
+                                 const std::vector<spe::ScheduledOpPhases> &               op_phases_by_plan,
+                                 int64_t                                                   tcm_buffer_size,
+                                 const std::unordered_map<::pir::Operation *, GroupHalo> * halos                    = nullptr,
+                                 int64_t                                                   prepare_capacity         = -1,
+                                 const std::vector<std::vector<int64_t>> *                 prepared_buffers_by_plan = nullptr);
 
 }  // namespace cinn::hlir::framework

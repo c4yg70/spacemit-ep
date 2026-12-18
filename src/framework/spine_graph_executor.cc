@@ -6,6 +6,12 @@
 
 namespace spacemit::framework {
 namespace {
+// Legacy DLTensor callers may pass a byte buffer for a logical BOOL port.
+// The reverse direction would silently reinterpret numeric UINT8 data.
+bool MatchesPortDType(DLDataType logical, DLDataType carrier) {
+    return logical == carrier || (logical == core::dtype::kBool && carrier == core::dtype::kUInt8);
+}
+
 // The caller has validated shape and byte size through SpineTensorInfo.
 bool HasCompactStrides(const DLTensor & tensor, int64_t numel) {
     if (!tensor.strides || numel == 0) {
@@ -27,7 +33,6 @@ SpineGraphExecutor::SpineGraphExecutor(std::unique_ptr<SpineGraph> graph, const 
     options_(options) {
     SPINE_EXPECT(subgraph_, "executor requires a graph");
     SPINE_EXPECT(options_.num_threads > 0 && options_.backend_handle.valid(), "invalid executor runtime options");
-    SPINE_EXPECT((options_.allocate == nullptr) == (options_.release == nullptr), "allocator callbacks must be paired");
     std::vector<std::string> names;
     for (auto * tensor : subgraph_->GetGraphInputs()) {
         names.push_back(tensor ? tensor->Name() : std::string{});
@@ -54,12 +59,12 @@ void SpineGraphExecutor::SetOrderedInputs(std::vector<std::string> names) {
         auto         it   = graph_inputs_.find(name);
         if (it == graph_inputs_.end()) {
             auto tensor = std::make_unique<SpineGraphIOTensor>();
-            if (init) {
+            if (init && !init->is_constant) {
                 tensor->Reset(init->GetTensorInfo(), const_cast<char *>(init->RawData().data()));
             }
             it = graph_inputs_.emplace(name, std::move(tensor)).first;
         }
-        // Immutable payloads are already bound; only runtime/default inputs
+        // Immutable payloads are consumed by the backend. Only runtime/default inputs
         // participate in per-inference metadata and address updates.
         if (!init || !init->is_constant) {
             runtime_input_bindings_.push_back({ index, it->second.get() });
@@ -102,7 +107,9 @@ void SpineGraphExecutor::BindInputs(const std::vector<const DLTensor *> & inputs
         if (source.ndim) {
             shape.assign(source.shape, source.shape + source.ndim);
         }
-        SpineTensorInfo info(source.dtype, std::move(shape));
+        const auto type = subgraph_->GetSpineTensor(name)->Type();
+        SPINE_EXPECT(MatchesPortDType(type, source.dtype), "input dtype mismatch for {}", name);
+        SpineTensorInfo info(type, std::move(shape));
         const auto      count = info.ElementCount();
         SPINE_EXPECT(count >= 0, "unresolved graph input {}", name);
         SPINE_EXPECT(HasCompactStrides(source, count), "noncompact graph input {}", name);
@@ -118,8 +125,9 @@ void SpineGraphExecutor::BindOutputs(const std::vector<const DLTensor *> & outpu
         SPINE_EXPECT(tensor.IsPresent() && outputs[i], "graph output {} is not inferred or bound", ordered_outputs_[i]);
         const auto & view = *outputs[i];
         const auto & info = tensor.Info();
-        SPINE_EXPECT(core::IsHostTensor(view) && view.dtype == info.dtype && view.ndim == tensor.View().ndim,
-                     "output dtype/rank mismatch");
+        SPINE_EXPECT(
+            core::IsHostTensor(view) && MatchesPortDType(info.dtype, view.dtype) && view.ndim == tensor.View().ndim,
+            "output dtype/rank mismatch");
         for (int64_t axis = 0; axis < view.ndim; ++axis) {
             SPINE_EXPECT(view.shape && view.shape[axis] == info.shape[axis], "output shape mismatch");
         }

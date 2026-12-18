@@ -27,7 +27,8 @@ inline bool ResolveConvTransposeGeometry(const std::vector<int64_t> & input,
                                             const std::vector<int64_t> & output_padding,
                                             const std::vector<int64_t> & output_size,
                                             int64_t groups, const std::string & auto_pad,
-                                            ConvTransposeGeometry * result) {
+                                            ConvTransposeGeometry * result,
+                                            bool allow_dynamic = false) {
     const size_t rank = input.size() >= 2 ? input.size() - 2 : 0;
     if (!result || rank < 1 || rank > 3 || weight.size() != input.size() || groups <= 0 ||
         (!strides.empty() && strides.size() != rank) || (!dilations.empty() && dilations.size() != rank) ||
@@ -35,14 +36,27 @@ inline bool ResolveConvTransposeGeometry(const std::vector<int64_t> & input,
         (!output_padding.empty() && output_padding.size() != rank) ||
         (!output_size.empty() && output_size.size() != rank)) return false;
     const auto limit = std::numeric_limits<int64_t>::max();
-    for (const auto * shape : { &input, &weight }) {
+    {
         int64_t count = 1;
-        for (auto dim : *shape) {
+        for (auto dim : weight) {
             if (dim <= 0 || count > limit / dim) return false;
             count *= dim;
         }
     }
-    if (input.back() != weight[0] || input.back() % groups != 0 || weight[1] > limit / groups) return false;
+    if (input.back() <= 0 || input.back() != weight[0] || input.back() % groups != 0 || weight[1] > limit / groups)
+        return false;
+    {
+        int64_t count = 1;
+        for (size_t i = 0; i < input.size(); ++i) {
+            const auto dim = input[i];
+            if (dim < 0) {
+                if (!allow_dynamic || i == input.size() - 1) return false;
+                continue;
+            }
+            if (dim == 0 || count > limit / dim) return false;
+            count *= dim;
+        }
+    }
     const bool same_upper = auto_pad == "SAME_UPPER", same_lower = auto_pad == "SAME_LOWER";
     if (!auto_pad.empty() && auto_pad != "NOTSET" && auto_pad != "VALID" && !same_upper && !same_lower)
         return false;
@@ -62,15 +76,34 @@ inline bool ResolveConvTransposeGeometry(const std::vector<int64_t> & input,
         const auto adj = output_padding.empty() ? 0 : output_padding[axis];
         // ONNX permits an adjustment smaller than stride OR dilation.
         if (s <= 0 || d <= 0 || adj < 0 || (adj >= s && adj >= d)) return false;
+        int64_t head = pads.empty() ? 0 : pads[axis];
+        int64_t tail = pads.empty() ? 0 : pads[pads.size() == rank ? axis : axis + rank];
+        if (head < 0 || tail < 0) return false;
+        if (k - 1 > (limit - 1) / d) return false;
         const auto in = input[axis + 1];
-        if (k - 1 > (limit - 1) / d || in - 1 > limit / s) return false;
+        if (in < 0) {
+            int64_t requested = -1;
+            if (!output_size.empty()) {
+                requested = output_size[axis];
+                if (requested <= 0) return false;
+            }
+            if (auto_pad == "VALID" || same_upper || same_lower) {
+                head = tail = 0;
+            }
+            geometry.kernel[axis] = k;
+            geometry.strides[axis] = s;
+            geometry.dilations[axis] = d;
+            geometry.pads[axis] = head;
+            geometry.pads[axis + rank] = tail;
+            geometry.output_padding[axis] = adj;
+            geometry.output_shape[axis + 1] = requested;
+            continue;
+        }
+        if (in - 1 > limit / s) return false;
         const int64_t effective_kernel = (k - 1) * d + 1;
         const int64_t input_span = (in - 1) * s;
         if (input_span > limit - effective_kernel || input_span + effective_kernel > limit - adj) return false;
         const int64_t natural = input_span + effective_kernel + adj;
-        int64_t head = pads.empty() ? 0 : pads[axis];
-        int64_t tail = pads.empty() ? 0 : pads[pads.size() == rank ? axis : axis + rank];
-        if (head < 0 || tail < 0) return false;
         int64_t requested = 0;
         if (!output_size.empty()) {
             requested = output_size[axis];
@@ -104,7 +137,11 @@ inline bool ResolveConvTransposeGeometry(const std::vector<int64_t> & input,
     }
     int64_t count = 1;
     for (auto dim : geometry.output_shape) {
-        if (dim <= 0 || count > limit / dim) return false;
+        if (dim < 0) {
+            if (!allow_dynamic) return false;
+            continue;
+        }
+        if (dim == 0 || count > limit / dim) return false;
         count *= dim;
     }
     *result = geometry;

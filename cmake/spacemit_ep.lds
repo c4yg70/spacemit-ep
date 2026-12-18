@@ -1,8 +1,11 @@
 VERS_1 {
 global:
- *OrtSessionOptionsSpaceMITEnvInit*;
- *Ort*SessionOptionsSpaceMITEnvInit*;
- GetSpaceMITSharedProviderFactory;
+  CreateEpFactories;
+  ReleaseEpFactory;
+  extern "C++" {
+    spacemit::epc::SpineEpcSinkScope::*;
+    spacemit::epc::ActiveSpineEpcSink*;
+  };
 local:
- *;
+  *;
 };

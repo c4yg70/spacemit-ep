@@ -19,17 +19,25 @@
 #include "paddle/pir/include/core/operation.h"
 #include "paddle/pir/include/core/value.h"
 
-namespace pir {
+namespace spacemit::framework { class SpineNode; }
 
-/// Pass attribute key carrying the graph output values (std::vector<pir::Value>),
-/// set by the optimizer so fusion passes can re-point outputs they replace and
-/// dead-code elimination knows which values are live.
-inline constexpr char kGraphOutputsAttr[] = "graph_outputs";
-inline constexpr char kGraphInputsAttr[] = "graph_inputs";
+namespace pir {
 
 // Diagnostic provenance is non-semantic and must not affect matcher attribute
 // schemas or CSE. The source graph owns this pointer for the program lifetime.
 inline constexpr char kSourceNodeProperty[] = "spine.source_node";
+inline void SetSource(Operation & op, ::spacemit::framework::SpineNode & node) {
+    for (auto value : op.results()) value.set_property(kSourceNodeProperty, {&node, [](void *) {}});
+}
+
+inline const ::spacemit::framework::SpineNode * SourceOf(const Operation & op) {
+    for (uint32_t i = 0; i < op.num_results(); ++i) {
+        if (auto * source = op.result(i).property(kSourceNodeProperty))
+            return static_cast<const ::spacemit::framework::SpineNode *>(source);
+    }
+    return nullptr;
+}
+
 inline void CopySourceProvenance(::pir::Value from, ::pir::Value to) {
     if (from && to && to.defining_op() && !to.property(kSourceNodeProperty)) {
         if (auto * source = from.property(kSourceNodeProperty)) {

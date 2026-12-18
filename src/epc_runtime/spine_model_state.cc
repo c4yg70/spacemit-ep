@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "epc_runtime/spine_model_state.h"
+#include "core/core.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -10,8 +11,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 
-#include "core/memory.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace spacemit::epc::detail {
 namespace {
@@ -48,7 +48,7 @@ SpineModelState::~SpineModelState() {
         if (weights_mapping != nullptr) {
             ::munmap(weights_mapping, weights_mapping_bytes);
         } else {
-            ::spacemit::core::Free(const_cast<unsigned char *>(weights_base), 0);
+            spert::Free(const_cast<unsigned char *>(weights_base));
         }
         weights_base  = nullptr;
         weights_bytes = 0;

@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string_view>
+#include "core/pointwise_ops.h"
 #include "paddle/common/enforce.h"
 
 namespace common::pointwise_quantization {
@@ -75,27 +76,23 @@ inline bool NativeClipEncodingSupported(float input, int input_zero, float outpu
 
 // Semantic/consumer support is independent of a native quantized instance.
 inline bool DefaultUnaryKind(std::string_view kind) {
-    return kind == "pd_op.relu" || kind == "pd_op.leaky_relu" || kind == "pd_op.hard_sigmoid" ||
-           kind == "pd_op.hard_swish" || kind == "pd_op.sigmoid" || kind == "pd_op.swish" || kind == "pd_op.gelu" ||
-           kind == "pd_op.elu" || kind == "pd_op.celu" || kind == "pd_op.selu" || kind == "pd_op.clip" ||
-           kind == "pd_op.sqrt" || kind == "pd_op.rsqrt" || kind == "pd_op.abs" || kind == "pd_op.neg" ||
-           kind == "pd_op.log" || kind == "pd_op.erf" || kind == "pd_op.reciprocal" || kind == "pd_op.softplus" ||
-           kind == "pd_op.softsign" || kind == "pd_op.sin" || kind == "pd_op.cos" || kind == "pd_op.tan" ||
-           kind == "pd_op.sinh" || kind == "pd_op.cosh" || kind == "pd_op.tanh" || kind == "pd_op.floor" ||
-           kind == "pd_op.ceil";
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    return op && op->default_qdq && op->data_arity == 1;
 }
 
 inline bool DefaultBinaryKind(std::string_view kind) {
-    return kind == "pd_op.add" || kind == "pd_op.subtract" || kind == "pd_op.multiply" || kind == "pd_op.divide" ||
-           kind == "pd_op.pow" || kind == "pd_op.prelu";
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    return op && op->default_qdq && op->data_arity == 2;
 }
 
 inline bool TileCompilerUnaryKind(std::string_view kind) {
-    return kind == "pd_op.clip" || kind == "pd_op.swish" || kind == "pd_op.hard_swish" || kind == "pd_op.gelu";
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    return op && op->tile_qdq && op->data_arity == 1;
 }
 
 inline bool TileCompilerBinaryKind(std::string_view kind) {
-    return kind == "pd_op.add" || kind == "pd_op.multiply";
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    return op && op->tile_qdq && op->data_arity == 2;
 }
 
 inline bool ValidScale(float scale) {
@@ -108,9 +105,8 @@ inline bool ValidEncoding(float lhs, float rhs, float output, int output_zero, b
 }
 
 inline bool NativeUnaryKind(std::string_view kind) {
-    return kind == "pd_op.relu" || kind == "pd_op.leaky_relu" || kind == "pd_op.tanh" || kind == "pd_op.sigmoid" ||
-           kind == "pd_op.clip" || kind == "pd_op.hard_sigmoid" || kind == "pd_op.swish" || kind == "pd_op.hard_swish" ||
-           kind == "pd_op.elu" || kind == "pd_op.gelu" || kind == "pd_op.abs" || kind == "pd_op.erf";
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    return op && op->native_qdq && op->data_arity == 1;
 }
 
 inline bool NativeUnaryEncodingSupported(std::string_view kind, float input, float output, int output_zero) {
@@ -135,7 +131,9 @@ inline bool NativeEncodingSupported(std::string_view kind, float lhs, float rhs,
     if (!std::isfinite(a) || a <= 0) {
         return false;
     }
-    if (NativeUnaryKind(kind)) {
+    const auto * op = ::spacemit::core::FindPointwise(kind);
+    if (!op || !op->native_qdq) return false;
+    if (op->data_arity == 1) {
         // RVV converts to i32 before saturation. The largest centered i8 is
         // 255; reserve a factor of two for intermediate float rounding.
         return NativeUnaryEncodingSupported(kind, lhs, output, output_zero);

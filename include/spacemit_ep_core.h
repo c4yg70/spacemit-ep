@@ -7,7 +7,7 @@
 
 #include <dlpack/dlpack.h>
 
-// Borrowed tensor metadata shared by plugins and EPC. The producer owns name,
+// Borrowed tensor metadata for EPC. The producer owns name,
 // shape, and strides. Treat those arrays as read-only and copy mem before
 // setting data for a call. A metadata-only descriptor has null data.
 typedef struct SpineTensorDesc {
@@ -242,21 +242,6 @@ inline int64_t StrideInBytes(int64_t elements, int64_t width) {
     }
     return elements * width;
 }
-
-// These values cross the generated runtime ABI in its memory_type field.
-enum class SpineMemoryType : int64_t {
-    Default = 0,
-    MMZ     = 2,
-};
-
-inline constexpr size_t kSpineMemoryAlignment = 64;
-
-// Allocates from the selected pool with at least kSpineMemoryAlignment.
-// Returns nullptr on failure, including nonpositive size and unknown memory_type.
-void * Alloc(int64_t size_bytes, int64_t memory_type = 0) noexcept;
-
-// Releases a buffer using the same memory type as Alloc. Accepts nullptr.
-void Free(void * buffer, int64_t memory_type = 0) noexcept;
 
 }  // namespace spacemit::core
 

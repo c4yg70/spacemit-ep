@@ -1,688 +1,486 @@
-# Tile-body loop scheduling
+# 分块计算体的循环调度
 
-This document describes the implemented loop-scheduling contract. The source
-interfaces are `src/paddle/cinn/hlir/spe/loop_schedule.h`,
-`loop_schedule_declare.h` and `loop_schedule_declare.cc`. Search consumes them
-through `src/paddle/cinn/hlir/framework/spine_loop_schedule_analysis.cc`;
-operator lowering binds calls in `src/paddle/cinn/hlir/spe/nn.cc`.
+本文说明已实现的循环调度契约。
+源接口见 `src/paddle/cinn/hlir/spe/loop_schedule.h`、`loop_schedule_declare.h` 和 `loop_schedule_declare.cc`。
+搜索阶段通过 `src/paddle/cinn/hlir/framework/spine_loop_schedule_analysis.cc` 使用这些接口，算子 lowering 阶段在 `src/paddle/cinn/hlir/spe/nn.cc` 中绑定调用。
 
-## Decision ownership
+## 决策分工
 
-Micro-tiles come from target capabilities. Group fusion and tile strategy search
-own group membership, worker tiles and TCM headroom. The loop scheduler owns
-axis order and macro steps inside one tile body. It neither reorders operations
-across groups nor changes a kernel's internal algorithm or ABI.
+微块大小由目标硬件能力决定。组融合和分块策略搜索负责确定组成员、工作线程的分块及 TCM 余量。
+循环调度器只决定单个分块计算体内的轴顺序和宏步长，不跨组调整算子顺序，也不改变内核内部算法或 ABI。
 
-The search and lowering share one `LoopScheduleProblem`: calls, axes, scratch
-footprints and optional staged operand identities. Declarers return calls with
-empty IR expressions. Lowering fills `SpeCallDecl::call` by stable call `id`
-and does not redeclare dependencies, read/write volumes or footprint formulas.
-Axis identity is the variable name, not a vector position.
+搜索和 lowering 共用一个 `LoopScheduleProblem`，包含调用、轴、暂存空间占用和可选的暂存操作数标识。
+声明器返回的调用中，IR 表达式为空。
+lowering 时按稳定的调用 `id` 填入 `SpeCallDecl::call`，无须重新声明依赖、读写量或空间占用公式。
+轴以变量名标识，与向量中的位置无关。
 
-## Axes, placement and legality
+## 轴、调用位置与合法性
 
-`LoopAxis::block == 0` denotes an element axis; a positive block denotes a
-blocked axis. Every emitted loop starts at ordinal zero. `MakeOutputAxisBlock`
-maps that ordinal into the output iteration interval and derives active counts.
-Halo changes logical coordinates, not the loop's lower bound.
+`LoopAxis::block == 0` 表示逐元素轴，块大小为正表示分块轴。生成的循环均从序号零开始。
+`MakeOutputAxisBlock` 将序号映射到输出迭代区间，并推导有效数量。halo 只改变逻辑坐标，循环下界保持不变。
 
-`LoopScheduleDecision::axis_order` contains the full outer-to-inner axis order;
-`steps` records block sizes by axis name. Empty fields mean declaration order
-and base steps. `staged_read_operands` records the selected residency alternative.
-The old block-only decision and positional-axis migration proposals are not
-current interfaces.
+`LoopScheduleDecision::axis_order` 给出从外到内的完整轴序，`steps` 按轴名记录块大小。
+两字段为空时分别使用声明顺序和基础步长。`staged_read_operands` 记录选定的驻留方案。
+旧版仅包含分块轴的决策和按位置标识轴的迁移方案都不属于当前接口。
 
-Call placement is derived from its addressing dependencies:
+根据调用的寻址依赖即可推导其放置位置。
 
 ```text
 placement(call) = max(index of each loop dependency in the selected order)
 ```
 
-Calls independent of an inner axis are hoisted outside it. `DeriveSwappableAxes`
-checks legal adjacent exchanges: element axes retain relative order; block axes
-cross element axes only with `allow_interchange`; order-sensitive output writes
-lock dependent axes; scratch producer/consumer dependencies prevent RAW hazards.
-`writes_disjoint_output` is an explicit output non-aliasing contract, not an
-inference from scratch reads. Lowering must retain declared call order where
-placements coincide.
+与某内层轴无关的调用会外提至该轴之外。`DeriveSwappableAxes` 检查相邻轴能否交换。
+逐元素轴须保持相对顺序，分块轴仅在设置 `allow_interchange` 时才能跨越逐元素轴。
+对顺序敏感的输出写入会锁定依赖轴，暂存数据的生产者与消费者之间的依赖则用于避免写后读（RAW）冲突。
+`writes_disjoint_output` 显式约定输出互不别名，不能从暂存读取推断。多个调用的放置位置相同时，lowering 必须保留声明顺序。
 
-## Capacity and traffic
+## 容量与访存量
 
-A `ScratchFootprint` has a base byte count and named affine growth terms.
-`SolveLoopScheduleScored` compares legal full-axis orders and macro-step
-multiples subject to total scratch capacity. `requires_full` can constrain an
-axis to grow only after another axis covers its full range. Halo eligibility
-is separately controlled by `allow_macro_steps_with_halo`.
+`ScratchFootprint` 给出基础字节数和具名的仿射增长项。
+`SolveLoopScheduleScored` 在暂存总容量约束下比较合法的全轴顺序和宏步长倍数。
+`requires_full` 可要求一条轴覆盖全部范围后，另一条轴才能增长。
+带 halo 时能否使用宏步长由 `allow_macro_steps_with_halo` 单独控制。
 
-Capacity and access volume are distinct facts. `LoopScheduleTraffic` records
-DDR reads, TCM reads/writes, transform work and compute operations. Execution
-counts come from placement; declared scaling and tail clipping determine the
-active work. Fixed scratch is counted once for capacity, while repeated calls
-still incur traffic. Group scoring applies the target's bandwidth/compute
-weights and uses the same per-buffer footprints as physical allocation.
+分配容量与访问量分别计算。`LoopScheduleTraffic` 记录 DDR 读、TCM 读写、变换工作量和计算操作数。
+放置位置决定执行次数，声明的缩放和尾部裁剪决定有效工作量。固定暂存空间只计一次容量，重复调用仍会产生流量。
+组评分应用目标硬件的带宽和算力权重，各缓冲区占用量与物理分配时一致。
 
-Unknown or non-positive extents cannot justify a solved schedule or suppression
-of ordinary group reads. A known base schedule that exceeds capacity still has
-a traffic ledger but is unsolved. A static element-only problem has an identity
-schedule with complete traffic; zero search dimensions do not imply zero work.
+轴长度未知或非正时，不能判定调度已求解，也不能省略组内的常规读取。已知基础调度即使超出容量，仍保留流量记录并标记为未求解。
+仅含静态逐元素轴的问题采用恒等调度，完整计入流量。搜索维数为零时仍可能有实际工作量。
 
-Convolution declarers receive runtime `extent` and independent static
-`nominal_extent`. Capacity comes from the frozen plan or materialized storage,
-not from pattern-matching runtime tail clamps. Search widens nominal geometry
-once; lowering receives the already materialized capacity. Frozen decisions
-are replayed, including residency, rather than selected again with different
-headroom. The detailed contracts below describe the operator-specific facts.
+卷积声明器分别接收运行时 `extent` 和独立的静态 `nominal_extent`。
+容量取自冻结方案或已物化的存储，不能根据运行时尾部截断表达式的形式推断。搜索只扩展一次名义几何范围，lowering 直接接收物化后的容量。
+lowering 会回放包含驻留方案的冻结决策，即使可用余量变化也不重新选择。各算子的具体约定见下文。
 
 ## 4. 调度域边界与三层驻留（已落地）
 
-### 4.1 loop schedule 的作用域止于 tile body
+### 4.1 循环调度的作用域限于分块计算体
 
-solver 只决策 tile body **内部**的结构：循环轴序（`axis_order`）与 block 轴宏步长（`steps`）。
-凡是必须**越过 tile 循环**存活的量，都不在调度域内：
+求解器只决定分块计算体**内部**的循环轴序（`axis_order`）和分块轴宏步长（`steps`）。
+凡是必须**跨越分块循环**存活的数据，都在调度域之外。
 
-- **per-worker 常量（kTcmPrepared 层）**：conv 族 whole-staged 的 weight + bias（A 级集合），由
-  BucketLower 的 **group_prepare 段**在 tile 循环之前每 worker 拷贝一次。它不进 loop schedule 的
-  facts（无 `kCallWeightCopy` 条目、footprint 不含 weight），TCM 占用由 A 级预算**唯一计价**——
-  由此消除「A 级 + solver footprint 各计一次」的双计税。prepare 开关 = declarer 的
-  `weight_full_fits` 容量规则（经 `DerivePreparePlan`，单一出处，搜索与执行同判），不是 per-op
-  名单；k=1 / k>1 是同一「per-worker prepare + per-tile compute」结构，无特判。
-- **per-tile 数据（kTcmScratch 层）**：im2col / pack / feature 帧等 macro-step scratch——solver 的
-  唯一管辖对象。
-- **kDdr 层**：组边界张量，由逻辑 output block 与自身 storage origin/stride 寻址。
+- **各工作线程的常量（kTcmPrepared 层）**。
+  卷积族整体暂存的权重和偏置（A 级集合）由 BucketLower 的 **group_prepare 段**在分块循环前为每个工作线程复制一次。
+  循环调度声明中没有 `kCallWeightCopy` 条目，空间占用也不含权重。TCM 占用**只计入 A 级预算**，避免求解器重复计算。
+  是否准备由声明器的 `weight_full_fits` 容量规则决定，搜索与执行统一通过 `DerivePreparePlan` 判断，无须维护算子名单。
+  k=1 和 k>1 均按工作线程准备、按分块计算，无须特判。
+- **各分块的数据（kTcmScratch 层）**。求解器只管理 im2col、打包、特征帧等宏步暂存空间。
+- **kDdr 层**。组边界张量根据逻辑输出块及自身的存储原点和步幅寻址。
 
-`Residency` 三态定义在 `tile_tensor_view.h`，仅表示位置和生命周期；prepared origin 为 0，
-producer scratch origin 为自身 materialized begin，可读域由各自 available region 明确给出。
-prepare 的 dst 按 source op 和原始 operand slot 绑定到 `OpTileInvocation`，weight
-据该 slot 的 residency 跳过 staging copy，bias 的 `AddBias.bias` 直接引用绑定的 TCM 缓冲。**misaligned OC
-的 bias 在 prepare 段即按补齐布局驻留**（candidate 的 `resident_bytes` 是
-`ceil(oc/nb)·nb`，拷贝只搬真实 oc 个值，补齐区可读垃圾——与 bias_pad 同一 kernel 契约），
-tile 内不再有任何 bias 补齐拷贝；per-block 形态才保留每条带的 `bias_pad` staging。
+`Residency` 的三种状态定义在 `tile_tensor_view.h` 中，仅表示位置和生命周期。
+已准备数据的原点为 0，生产者暂存区的原点为自身的物化起点，可读域由各自的可用区域明确给出。
+准备阶段按源算子和原始操作数槽位将目标缓冲区绑定到 `OpTileInvocation`。
+权重根据该槽位的驻留状态跳过暂存复制，偏置的 `AddBias.bias` 直接引用绑定的 TCM 缓冲区。
+**OC 未对齐时，偏置在准备阶段就按补齐后的布局驻留**。
+候选的 `resident_bytes` 为 `ceil(oc/nb)·nb`，只复制真实的 oc 个值，允许内核读到补齐区中的无效值，与 bias_pad 的内核契约一致。
+因此分块内无须再复制和补齐偏置，只有按块暂存时才保留各条带的 `bias_pad` 暂存。
 
-### 4.2 feature source（dwconv / window pool / im2col）
+### 4.2 特征来源（深度卷积、窗口池化和 im2col）
 
-window op 只保留 direct read：operand 0 若来自 group boundary，访问记到 DDR；若来自 fused producer，
-访问记到 TCM tensor read。im2col 同样按 source residency 声明每个 M/K window 的读量。Level-C 仍
-负责 producer 的一次 materialized write，但被 schedule 精确覆盖的 consumer read 不再按“一次完整
-遍历”重复计价。
+窗口算子只保留直接读取路径。操作数 0 来自组边界时计为 DDR 读，来自已融合的生产者时计为 TCM 张量读。
+im2col 同样按源数据的驻留状态声明每个 M/K 窗口的读取量。
+C 级仍计入生产者的一次物化写入，调度已精确覆盖的消费者读取不再按一次完整遍历重复计费。
 
 ### 4.3 决策回传
 
-搜索收敛的 per-op decision 经 `parallel_dispatch` 的 `external_loop_schedule` 属性
-（`EncodeLoopSchedules` / `DecodeLoopSchedules`，按组程序序）回传；lowering **replay** 而非重解。
-存在 stamped decision 时直接使用该决策，跳过 `SolveLoopSchedule`；只有
-`external_loop_schedule` 缺失时才调用求解器。两条路径仍由 `ApplyLoopSchedule`
-校验轴序、声明依赖与真实调用的寻址依赖。
-`operation_schedule_budgets` 与 `external_loop_schedule` 按相同的 compute-op 程序序冻结，
-lowering 绑定到克隆后的对应 operation；每项必须是非负且不超过目标容量的 int64，数量必须完整匹配。
-旧 IR 缺少该向量时使用标量 `schedule_budget`，显式零预算保持为零，只有缺省预算才读取目标容量。
-独立的 `prepare_capacity` 重放 prepared 集合；已解 level-B 不再扣第二次。容量为 0 时 solver 回退默认序，
-但默认序的 DDR/TCM/compute traffic 仍进入 group cost。
+搜索收敛后，各算子的决策按组内程序顺序通过 `parallel_dispatch` 的 `external_loop_schedule` 属性（`EncodeLoopSchedules` / `DecodeLoopSchedules`）回传，lowering 时直接**回放**。
+已有记录的决策会跳过 `SolveLoopSchedule`，只有缺少 `external_loop_schedule` 时才调用求解器。
+两条路径均由 `ApplyLoopSchedule` 校验轴序、声明依赖和实际调用的寻址依赖。
+`operation_schedule_budgets` 与 `external_loop_schedule` 按相同的计算算子程序顺序冻结，lowering 时绑定到克隆后的对应算子。
+每个预算项必须是非负且不超过目标容量的 int64，项数必须完全匹配。
+旧 IR 缺少该向量时使用标量 `schedule_budget`，显式零预算保持为零，只有预算缺省时才读取目标容量。
+独立的 `prepare_capacity` 用于回放已准备集合，不再对已求解的 B 级重复扣减。
+容量为 0 时求解器回退到默认序，其 DDR、TCM 访问量和计算量仍计入组成本。
 
-条目编码由**单一** codec（`EncodeScheduleEntry` / `DecodeScheduleEntry`）读写：决策恒占
-`<order>|<steps>` 两槽，窗口算子的 feature plan 追加 `<source>|<staging>` 两槽——**steps 槽在
-无宏步长时也保留**（`"n,h,ci,wi||ddr|line"`），解析器按位寻址 source/staging，plan 的存在性
-不依赖决策形态。历史缺陷：编码器在 steps 为空时跳过该槽产生 3 字段条目，两个各自假设字段数的
-解析器一侧丢 plan、一侧丢 steps——回放协议静默退化为本地重推导。3 字段视为非法并 fail loud。
+条目统一由**一套**编解码器（`EncodeScheduleEntry` / `DecodeScheduleEntry`）读写。
+决策固定占 `<order>|<steps>` 两个槽位，窗口算子的特征方案另占 `<source>|<staging>` 两个槽位。
+**即使没有宏步长，也保留 steps 槽位**（`"n,h,ci,wi||ddr|line"`）。
+解析器按固定位置读取 source 和 staging，方案是否存在与决策形态无关。
+过去编码器曾在 steps 为空时跳过该槽位，生成只有 3 个字段的条目。
+两个解析器对字段数的假设不同，分别丢失方案和 steps，导致回放静默退化为本地重新推导。现在遇到 3 字段条目会直接报错。
 
 变体可用性两侧一致的两条规则：
 
-- **line-buffer 变体**：环形缓冲需要编译期 tile 宽度，lowering 侧 W extent 仅在 W 未被
-  SPMD 切分时折叠为常量（切分轴保持运行时 `min(core, full − iter*core)` 尾钳制）。搜索侧
-  声明用的是常量 nominal extent、看不到切分，故由 `LineBufferAvailable`（nominal tile W ==
-  全图 W）在 `SelectScheduledProblem` 里排除——不可声明的变体**不被选择、不被定价**，而不是
-  盖章后在 lowering 侧丢弃或空发射。lowering 侧保留 fail loud：选中的变体若为空 problem
-  直接报错（搜索与 lowering 对变体可用性分歧）。
-- **direct（kTcmScratch）变体的通道宏步长**：固定为基块 nb（与 mmt4d 声明器的 N 步 ABI 规则
-  同源）。staged 变体（frame/line）的 feature buffer 按 n_tile 构造、宏步长回放已验证；direct
-  发射在 ci 步长 > nb 时出现 **仅 F16** 的数值发散（F32 正确、任意非基步长、确定性，机制未
-  定位），在定位前求解器不提供该步长（`DirectAxes`）。
+- **行缓冲变体**。环形缓冲区要求在编译期已知分块宽度。lowering 时，只有 W 未被 SPMD 切分，W 长度才会折叠为常量。
+  切分轴保留运行时的 `min(core, full − iter*core)` 尾部截断。
+  搜索声明使用名义长度常量，无法感知切分，因此 `SelectScheduledProblem` 通过 `LineBufferAvailable`（分块名义宽度等于全图宽度）排除不可声明的变体。
+  这些变体**不参与选择和计价**，避免记录决策后在 lowering 时丢弃或生成空代码。
+  如果选中的变体在 lowering 时得到空问题，说明搜索与 lowering 对可用性的判断不一致，此时直接报错。
+- **直接读取（kTcmScratch）变体的通道宏步长**固定为基础块大小 nb，与 mmt4d 声明器的 N 步长 ABI 规则同源。
+  暂存变体（帧缓冲或行缓冲）按 n_tile 构造特征缓冲区，已验证宏步长回放。
+  直接读取路径在 ci 步长 > nb 时**仅 F16** 出现数值发散。任意非基础步长均可稳定复现，F32 结果正确。
+  原因尚未查明，在此之前求解器不提供这些步长（`DirectAxes`）。
 
-## 5. 2D 全窗物化调度（a_materialized，已落地）
+## 5. 2D 全窗物化调度（a_materialized，已实现）
 
-conv 族的第三种 problem 形态：整窗折叠进**一个** full-M A 矩阵——`im2col + pack`（或
-`1x1 s1` 的直接 pack）外提到所有循环之上（facts `loop_deps = {}`），`ocb` 循环只重跑 weight
-staging + 计算。问题轴只剩 `[n, ocb]`（无 `oh/wi`），mmt4d 的 `m` 参数即全窗（内核按 mb
-内部分块）；`spe_direct_conv2d` 的 `h × m` 亦由内核内部遍历。三种 feature 形态全覆盖：
+卷积族的第三种调度问题将整窗折叠为**一个**覆盖完整 M 的 A 矩阵。
+`im2col + pack`（或 `1x1 s1` 的直接打包）外提至所有循环之前（声明 `loop_deps = {}`），`ocb` 循环只重复暂存权重和计算。
+问题轴只剩 `[n, ocb]`，不含 `oh/wi`。mmt4d 的 `m` 参数覆盖全窗，内核按 mb 分块。
+`spe_direct_conv2d` 的 `h × m` 也由内核内部遍历。此方案覆盖以下三种特征处理方式。
 
-- 显式 im2col（非 1x1 几何）：`temp_im2col`（M_local×K）→ `temp_pack`；
-- `1x1 s1` 直接 pack：无 im2col 暂存，输入 `[n*h*w, ic]` 平面即 A 矩阵（四轴 pointwise
-  因行跨越 W 边界 stride 不均匀而无法折叠 H，物化形式恰好解锁该折叠）；
-- `conv2d_direct`：整窗 pack 成输入行 slab `[packed_h, mc, kc, mb, kb]`
-  （`packed_h = kh + (H_win−1)·sh`，`mc = ceil(W_win/mr) − 1 + mc_window`）。
+- 显式 im2col（非 1x1 几何）使用 `temp_im2col`（M_local×K）→ `temp_pack`。
+- `1x1 s1` 直接打包时无须 im2col 暂存，输入 `[n*h*w, ic]` 平面就是 A 矩阵。
+  四轴逐点路径在跨越 W 边界时行步幅不均，无法折叠 H，全窗物化后即可折叠。
+- `conv2d_direct` 将整窗打包为输入行块 `[packed_h, mc, kc, mb, kb]`（`packed_h = kh + (H_win−1)·sh`，`mc = ceil(W_win/mr) − 1 + mc_window`）。
 
-### 5.1 容量：求和视图（唯一合法共享视图）
+### 5.1 容量：求和视图与候选仲裁（唯一合法共享视图）
 
-per-op level-B 模型把一个 op 的**所有** buffer 放在同一 op 点上，无法表达 op 内部的相位
-生命周期。因此物化 gate 与 footprints 必须把全部相位 buffer **求和**定价：im2col 暂存 +
-packed A + 一个 weight N-block（+ bias pad），weight_prepared 时再加 staged-constant 集
-（prepared weight 与两个相位共存）。物理 layout 的真实峰值更低（im2col 在 weight staging
-诞生前已死），但求和是其上界——省略暂存曾让搜索接受物理 layout 溢出的组（resnet mid s2
-f16：prepared weight 262144 + im2col 100352 + pack 106496 = 471040 > 393216）。空窗 veto
-（W-halo 等）不能漏进求和 gate：零和恒 fits，会盖出空 2D 决策。
+按算子计算的 B 级模型将一个算子的**所有**缓冲区放在同一算子位置上，无法表达算子内部各阶段的生命周期。
+因此，计算物化占用时必须将所有阶段的缓冲区大小**相加**，包括 im2col 暂存区、打包后的 A、一个权重 N 块及可选的偏置补齐区。
+启用 weight_prepared 时还要加上暂存常量集合，已准备的权重与两个阶段共存，其占用由 A 级扣除。
+由于 im2col 暂存区在暂存权重前已释放，实际物理布局的峰值更低，求和结果是上界。
+曾因漏计暂存区而接受物理布局溢出的组（resnet 中段 s2 f16，已准备权重 262144 + im2col 100352 + 打包 106496 = 471040 > 393216）。
+求和检查前必须排除因 W 方向 halo、W 切分等产生的空窗，否则总和为零必然通过检查，导致记录空的 2D 决策。
+
+图搜索（`DeclareLoopSchedule`）中，`prepare_capacity` **只**决定是否准备整份权重（`weight_prepared`），与 `DerivePreparePlan` 共用判断依据，不再用于判定 2D 物化容量是否足够。
+当几何条件允许 2D 物化时，`DeclareLoopSchedule` 以四轴问题为主候选，确保回退时占用最小，同时将 2D 物化问题作为与预算无关的 `alternatives`，交给 `SolveLoopScheduleCandidates` 按实际 `operation_budget`（`tcm - Level A - Level C`）选择。
+这样既不会在 `prepare_capacity == 0`（如沿 OC 切分的分块）或部分准备阈值下错误排除 2D 物化，也能在 C 级占用挤压预算时安全回退到四轴形态。
+没有外部决策的独立 lowering 仍由声明器根据 `ctx.TcmCapacity()` 检查各项占用之和。
 
 ### 5.2 halo 与 W 窗约束
 
-2D 问题无 `oh/wi` 轴，`WidenLoopScheduleForOutputHalo` 触碰不到它——consumer halo 经
-`DeclareLoopSchedule` 直达 declarer，gate/footprints 按 `nominal ⊕ halo` 定价。`1x1 s1`
-的平面 pack 还要求 W 窗是**一条完整图像行**（W 不被切分/halo）：W 被切时有效列不连续，
-保持四轴（im2col gather 与 direct pack 按轴越界检查，无此约束）。
+2D 问题没有 `oh/wi` 轴，因此 `WidenLoopScheduleForOutputHalo` 无法扩展它。
+消费者的 halo 通过 `DeclareLoopSchedule` 直接传给声明器，容量检查和空间占用均按 `nominal ⊕ halo` 计算。
+`1x1 s1` 的平面打包还要求 W 窗口覆盖**一整条图像行**。
+展开多行（`oh_nominal + halo_h > 1`）时，声明器和 `DeclareLoopSchedule` 共同要求 `halo_w == 0` 且 `ow_nominal == in_w`（W 未切分）。
+若 W 被切分或带 W 方向 halo，有效列不连续，需保留四轴形态。im2col 的聚集读取和直接卷积的打包会逐轴检查越界，不受此约束。
 
-### 5.3 回放：stamped decision 双向钉死形态
+### 5.3 回放时按已记录的决策固定两种形态
 
-lowering 侧 declarer 调用不带 staged-constant 集，容量输入与搜索侧不同——**未钉死**的
-gate 可能返回另一种形态，apply 侧轴数校验即拒绝 stamped order。回放规则：materialized
-决策的 axis order 恒写全且无 `oh/wi`（cluster pass 补全）；四轴决策含 `oh/wi` 或空序。
-lowering 据此把 `a_materialized_replay` 设为 true/false 双向钉死，nullopt 才走自身 gate。
+lowering 时调用声明器不传入暂存常量集合，因此容量输入与搜索时不同。
+如果**未固定形态**，容量检查可能返回另一种形态，应用调度时的轴数检查就会拒绝已记录的轴序。
+物化决策总是写入完整轴序且不含 `oh/wi`（由聚类阶段补全）。四轴决策包含 `oh/wi` 或使用空序。
+lowering 据此将 `a_materialized_replay` 设为 true 或 false，分别固定两种形态，只有值为 nullopt 时才自行检查容量。
 
-### 5.4 物化窗口、输出 ordinal 与存储坐标
+### 5.4 物化窗口、输出序号与存储坐标
 
-`TileOutput.iteration_region` 是输出执行区间；`MakeOutputAxisBlock` 将非负 ordinal
-映射为该输出自身的逻辑起点与 active count。输入窗口由该 block 的 `OperandAccess`
-和 `NormalizeWindow2D` 推导，输入、输出地址分别通过各自 `TileStorageView` 的
-origin 与实际元素 stride 转换。1x1 pack/compute 共同使用精确有效 span，leading halo
-只调整逻辑起点和有效数量；图内缺失输入必须拒绝，不能缩小计算来把缺失数据当 pad。
+`TileOutput.iteration_region` 表示输出执行区间。
+`MakeOutputAxisBlock` 将非负序号映射为该输出自身的逻辑起点和有效数量。
+输入窗口由该块的 `OperandAccess` 和 `NormalizeWindow2D` 推导，输入和输出地址分别通过各自 `TileStorageView` 的原点与实际元素步幅转换。
+1x1 打包和计算共用精确的有效跨度，前侧 halo 只调整逻辑起点和有效数量。图像内缺失输入时必须拒绝执行，不能通过缩小计算范围将缺失数据当作填充。
 
-SE gate 使用输出执行区间的 image-valid 部分，GAP 仍读取完整 boundary input；
-worker preparation 的 batch 范围和生命周期保持原规则。Unary/Cast/Copy、permute、
-Resize 同样使用自身输出域的非负 ordinal。逻辑 halo 起点可以为负，ordinal 不为负。
+SE 门控使用输出执行区间中位于图像内的有效部分，GAP 仍读取完整的边界输入。工作线程准备阶段的批次范围和生命周期保持原规则。
+Unary、Cast、Copy、轴置换和 Resize 同样使用自身输出域的非负序号。halo 的逻辑起点可以为负，序号始终非负。
 
-`LoopAxis::min`、`SpanHaloWindow`、`HaloWindowBlockBase`、`halo_origin_in_base`、
-`LegacyOutputAxisInterval` 和旧 `TileTensor` 兼容重载均已移除。
-`allow_macro_steps_with_halo` 仅保留首轮冻结的宏步资格，不承担坐标语义。
-静态容量单独来自 DDR frozen nominal 或 scratch materialized capacity，
-不能从 clipped active extent 的表达式结构反推。
+`LoopAxis::min`、`SpanHaloWindow`、`HaloWindowBlockBase`、`halo_origin_in_base`、`LegacyOutputAxisInterval` 和旧 `TileTensor` 兼容重载均已移除。
+`allow_macro_steps_with_halo` 仅保留首轮冻结的宏步长使用资格，不承担坐标语义。
+静态容量单独取自 DDR 的冻结名义值或暂存区的物化容量，不能从裁剪后的有效长度表达式结构反推。
 
-1x1 stride-one 的直接 pack 仅用于 top/left/bottom/right 全为零的 padding。
-任一侧有 padding 时保留 im2col 路径，因为图像外 tap 对应的合法输出仍须计算
-bias/epilogue。SE 和 Resize 在整个输出 region 非空时才进入返回的计算体；
-这个守卫保留独立的 `TensorRegion.empty` 以及任意空轴，且支配指针形成。
-SE 的 worker preparation 仍保持原来的 worker-entry 生命周期。
+步长为一的 1x1 卷积仅在上下左右的填充均为零时直接打包。
+任一侧有填充时保留 im2col 路径，因为图像外采样点对应的合法输出仍须计算偏置并执行后处理。
+SE 和 Resize 只在整个输出区域非空时才进入返回的计算体。
+该保护条件同时保留独立的 `TensorRegion.empty` 和任意空轴检查，并支配指针的形成。
+SE 准备阶段的生命周期不变，仍从工作线程入口开始。
 
-NN lowering 直接取 declarer 的 `LoopAxis.var` 构造输出 block，使认证 ordinal
-和实际发射的 `For` 共享同一节点；同名的新 Var 不能替代这项绑定。
-四轴 im2col/pack 显式声明 batch 地址依赖 `{n, oh, wi}`；固定轴关系中
-`n` 已在 `oh/wi` 外，因此补齐该依赖不改变冻结的 placement、宏步或成本。
+NN lowering 直接使用声明器的 `LoopAxis.var` 构造输出块，让已验证的序号与实际生成的 `For` 共享同一节点。
+同名的新 Var 无法替代这种绑定。四轴 im2col 和打包显式声明批次地址依赖 `{n, oh, wi}`。
+在固定轴关系中，`n` 已位于 `oh/wi` 外层，补全依赖不会改变冻结的调用位置、宏步长或成本。
 
-`MakeOutputAxisBlock` 为纯 ordinal Var 标记已知半开范围；完整 worker grid 的
-coverage proof 与 block guard proof 消费该范围。实际生成的 For 还必须通过
-`VerifyTileLoopBounds` 检查词法支配和真实循环上下界，未知证明失败。
-`OutputBlockOrdinalsCoverTheSameOrderedLogicalPoints` 使用独立逐点序列检查起点、
-空窗、尾块及步长；`WidenedScheduleUsesZeroOrdinalsAndRetainsMacroLimits` 检查实际
-For 下界和冻结宏步限制。完整绑定契约见 [tile_geometry.md](tile_geometry.md) 与
-[tile_tensor_offset_model.md](tile_tensor_offset_model.md)。
+`MakeOutputAxisBlock` 为纯序号 Var 标注已知的半开区间，供证明整个工作线程网格的覆盖性和分块保护条件使用。
+实际生成的 For 还必须通过 `VerifyTileLoopBounds` 检查词法支配关系和真实循环上下界，无法确定时证明失败。
+`OutputBlockOrdinalsCoverTheSameOrderedLogicalPoints` 使用独立逐点序列检查起点、空窗、尾块和步长。
+`WidenedScheduleUsesZeroOrdinalsAndRetainsMacroLimits` 检查实际 For 下界和冻结的宏步长限制。
+完整绑定契约见[分块几何](tile_geometry.md) 和[分块张量偏移模型](tile_tensor_offset_model.md)。
 
 ### 5.5 扩展卷积：`[n, oh]` 问题（`conv2d_expand_im2col_mmt4d`）
 
-扩展 int8 卷积的 A 侧是**一次**融合的 `spe_im2col_pack_2d`（无 `temp_im2col` 暂存、无单独的
-`spe_pack`），它每次调用写**整条对齐输出行**，所以 W 与 C 都不能成为循环轴。问题轴只有
-`[n, oh]`：`oh` 以 1 行为基步、宏步上限取 H 的常量 extent，M = 行数 × 窗口全宽；W 固定为
-窗口全宽，C 一次覆盖（**没有 `ocb`**）。K 用**扩展后**的 `kh × kw_expand × channel_align`，
-与零扩展权重包的 K 一致。
+扩展 int8 卷积的 A 侧只执行**一次**融合的 `spe_im2col_pack_2d`，无须 `temp_im2col` 暂存或独立的 `spe_pack`。
+每次调用都会写入**整条对齐的输出行**，因此 W 和 C 都不能成为循环轴。问题轴只有 `[n, oh]`。
+`oh` 以 1 行为基础步长，宏步长上限为 H 的常量长度。
+M = 行数 × 窗口全宽，W 固定为窗口全宽，C 一次覆盖（**没有 `ocb`**）。
+K 取**扩展后**的 `kh × kw_expand × channel_align`，与补零扩展的权重包的 K 一致。
 
-权重没有 per-block staging 形态：没有 `ocb` 循环就不存在更小的重复切片，所以整份放得下就在
-全部循环之上 memcpy 进 TCM，否则由 compute 直接从 DDR 读——declarer 不会声明一个 lowering
-永不发出的拷贝。`weight_full_fits` 的容量门用**一步 A 的最小驻留**（一行输出的 packed A）
-而非整窗，因为放大 `oh` 宏步是求解器的决定。
+权重不按块暂存。
+没有 `ocb` 循环就不存在更小的重复切片，因此整份权重放得下时在全部循环前通过 memcpy 复制到 TCM，否则计算时直接从 DDR 读取。
+声明器不会声明 lowering 时永不生成的复制。
+`weight_full_fits` 按**一步 A 的最小驻留量**（一行输出对应的打包 A）检查容量，无须整窗驻留，因为是否增大 `oh` 宏步长由求解器决定。
 
-问题轴之外的约束（W/C 不切）由本 op 自己的契约承担，而不是给通用 im2col 算子加隐藏标记：
-通用算子的四轴/materialized 形态与它的 1x1 s1 直接 pack 都不适用。
+问题轴之外的约束（W/C 不切分）由本算子的契约承担，无须给通用 im2col 算子添加隐藏标记。
+通用算子的四轴形态、物化形态及 1x1 s1 直接打包均不适用。
 
-## 6. Direct 卷积的紧凑打包与尾块成本
+## 6. 直接卷积的紧凑打包与尾块成本
 
 ### 6.1 单 W 步的紧凑行与物理读取保护
 
-当已知的 nominal W 不超过 `mr=mb/sw`、输出没有 W halo，且有效感受野
-`(W-1)*sw+kw <= mb` 时，direct-conv 的有效输出只使用一个 packed W block。
-但 IME2 仍会为无效 M lane 无条件读取第二个 block，不能直接缩短分配。
+当已知的名义 W 不超过 `mr=mb/sw`、输出在 W 方向没有 halo，且有效感受野满足 `(W-1)*sw+kw <= mb` 时，直接卷积的有效输出只使用一个打包后的 W 块。
+但 IME2 仍会为无效 M 向量通道无条件读取第二个块，不能直接缩小分配。
 
-`DeclareConv2dDirectSchedule` 在原 `mc_window==2` 的这一类窗口上使用
-`mc_window=1`，并返回 `pack_guard_rows=1`。物理 pack 行数为
-`kh+(h_tile-1)*sh+pack_guard_rows`，而 compute 的 `h_count` 仍由有效输出 H
-决定。现有 pack 调用显式打包额外一行（图像内数据或 padding），因此最后一次
-无条件读取有合法、已初始化的存储；其它行的额外读取落入下一 packed 行，仅对应
-无效输出 lane。
+`DeclareConv2dDirectSchedule` 对原本 `mc_window==2` 的此类窗口使用 `mc_window=1`，并返回 `pack_guard_rows=1`。
+物理打包行数为 `kh+(h_tile-1)*sh+pack_guard_rows`，计算时的 `h_count` 仍由有效输出 H 决定。
+现有打包调用显式多打包一行图像内数据或填充值，确保最后一次无条件读取访问合法且已初始化的存储。其他行的额外读取落在下一个打包行内，仅对应无效输出通道。
 
-同一声明器同步修改全窗 gate、pack 访问事实和 scratch footprint：基础占用为
-`(kh+1)*kc*mb*kb*elem_bytes`，H 每增长一步增加 `sh*kc*mb*kb*elem_bytes`。
-Lowering 直接消费声明结果，不重新判断几何条件。额外行属于物理存储与 pack
-写入量，不增加逻辑输出和计算行数。
+同一声明器同步修改全窗容量检查、打包访问信息和暂存空间占用。
+基础占用为 `(kh+1)*kc*mb*kb*elem_bytes`，H 每增长一步增加 `sh*kc*mb*kb*elem_bytes`。
+lowering 直接使用声明结果，无须重新判断几何条件。额外一行只计入物理存储和打包写入量，不增加逻辑输出和计算行数。
 
-未知 W、多 W 步、W halo 和感受野跨两个 block 的窗口继续使用保守布局。
-Specialization 的最小驻留检查和 SPMD 预估仍采用保守上界，本规则不扩大算子支持
-范围。回归覆盖宽度/stride 边界、halo 反例，以及板端保护页和 NaN guard 检查。
+W 未知、W 方向有多步或 halo、感受野跨两个块的窗口继续使用保守布局。
+特化阶段的最小驻留检查和 SPMD 预估仍使用保守上界，本规则不扩大算子支持范围。
+回归测试覆盖宽度和步长边界、带 halo 的反例，以及板端保护页和 NaN 保护检查。
 
 ### 6.2 按内核契约计算宏块尾部
 
-`SpeCallDecl::compute_tail_clipped_axes` 是 `compute_scale_axes` 的子集，
-声明内核对该轴最后一个宏块只执行实际剩余的基础块。该轴必须同时属于
-`loop_deps`，且具有静态 extent 和正的基础 block。成本计算把该轴的
-`ceil(extent / macro_step) * scale` 替换为 `ceil(extent / base_block)`；
-只影响计算量，打包、访存和调用开销仍使用实际调用次数。
+`SpeCallDecl::compute_tail_clipped_axes` 是 `compute_scale_axes` 的子集，声明内核对该轴最后一个宏块只执行实际剩余的基础块。
+该轴必须同时属于 `loop_deps`，且具有静态长度和正的基础块大小。
+成本计算把该轴的 `ceil(extent / macro_step) * scale` 替换为 `ceil(extent / base_block)`。
+这只影响计算量，打包、访存和调用开销仍按实际调用次数计算。
 
-Direct convolution 的 H 参数为 `min(h_tile, remaining_h)`，内核逐行循环，
-因此其 `oh` 轴声明此契约。W/N 仍执行完整 IME2 微块，不作尾部裁剪估算。
-例如 H=7 时，H 步长 1、2、3 都只计算 7 行；最后一块的打包缓冲区仍按
-名义步长分配和填充。这避免把不存在的尾行计算作为扩大 H 步长的惩罚。
+直接卷积的 H 参数为 `min(h_tile, remaining_h)`，内核逐行循环，因此其 `oh` 轴声明此契约。
+W/N 仍执行完整 IME2 微块，不按尾部裁剪估算。
+例如 H=7 时，H 步长取 1、2、3 都只计算 7 行，最后一块的打包缓冲区仍按名义步长分配和填充。
+这样可以避免将不存在的尾行计算计入增大 H 步长的代价。
 
-## Logical parameter extents under channel tiling
+## 通道分块时参数的逻辑长度
 
-Per-channel epilogue safety uses the full logical output channel count. An
-aligned nominal worker window does not prove that the final tensor boundary
-is aligned to `nb`. The convolution schedule declares an unprepared padded
-bias copy from `conv.output_channels()`, matching lowering, and accounts for
-the complete f32 copy in both materialized-A and four-axis schedules. Tile
-extents still determine iteration and weight-window geometry. Prepared bias
-is already padded and does not receive a duplicate tile-body copy.
+逐通道后处理按完整的逻辑输出通道数检查安全性。工作线程的名义窗口对齐，无法保证最终张量边界也与 `nb` 对齐。
+卷积调度与 lowering 一致，根据 `conv.output_channels()` 声明未预先准备的偏置补齐复制，并在 A 物化和四轴调度中计入完整的 f32 复制。
+迭代和权重窗口的几何范围仍由分块长度决定。预先准备的偏置已补齐，无须在分块计算体中重复复制。
 
-The Conv classifier E2E case covers aligned and unaligned logical outputs
-across floating and QDQ precisions and 1/2/4/8 threads. The full MobileNet V1
-classifier provides a separate production geometry with 1001 output channels.
+Conv 分类器端到端（E2E）用例覆盖逻辑输出对齐与未对齐、浮点与 QDQ 精度以及 1/2/4/8 线程。
+完整的 MobileNet V1 分类器另提供一种生产环境中的几何配置，输出通道数为 1001。
 
-## Fixed boundary input windows
+## 固定的边界输入窗口
 
-Boundary offsets, global origins and extents have the tensor's rank, including
-rank-changing views and packed operands. Group origins supply only mapped axes;
-unmapped axes start at zero with their own full extent. A moving anchor indexes
-the original group coordinate vector through its explicit group-axis mapping.
+边界偏移、全局原点和长度向量的维数均与张量的秩一致，包括变秩视图和打包后的操作数。组原点只提供已映射轴的坐标，未映射轴从零开始，覆盖自身完整长度。
+可移动锚点通过显式的组轴映射索引原始组坐标向量。
 
-A boundary input axis with a fixed affine start is independent of the group
-output tile. Its physical and global origins are zero and its extent is the
-input tensor's complete logical dimension. In particular, an output-channel
-tile of an expanding convolution must not move the input-channel origin of
-an upstream injective producer. A fixed anchor is distinct from missing
-geometry. Direct fixed maps require the supported zero-start full-read
-contract. An axis whose group origin is provably constant zero has a fixed
-canonical anchor, so an identity consumer and a full-read consumer can share
-that boundary. Conflicting consumers with genuinely moving origins are rejected.
+仿射起点固定的边界输入轴与组输出分块无关。其物理原点和全局原点均为零，长度等于输入张量对应逻辑维的完整大小。
+尤其是扩展卷积沿输出通道分块时，不能移动上游单射算子的输入通道原点。锚点固定不代表缺少几何信息。直接固定映射必须满足受支持的从零开始完整读取契约。
+如果可以证明某轴的组原点恒为零，该轴就有固定的规范锚点，恒等映射消费者和完整读取消费者可以共享该边界。
+若消费者的原点确实随分块移动且彼此冲突，则拒绝共享。
 
-Moving boundary axes retain the consumer-output coordinate frame. Gather
-kernels apply their own stride and padding; boundary addressing must not
-apply those factors again. A propagated halo shift also does not change the
-fixed boundary's core origin.
+可移动的边界轴保留消费者输出的坐标系。聚集读取内核自行应用步长和填充，边界寻址不得重复应用这些因素。
+传播的 halo 偏移也不改变固定边界的核心区原点。
 
-## Pool image shapes and channel windows
+## 池化的图像形状与通道窗口
 
-All pool geometries preserve batch and channel axes. Their full output N/C
-come from the full feature shape, while input tile N/C start and size follow
-the output tile. Ordinary avg/max pool uses the existing stride, asymmetric
-padding and effective-kernel formula for H/W. Global avg/max pool reduces only
-H/W: these input axes start at zero and cover the complete spatial plane,
-while output H/W are one. A channel tile of width one is still a channel tile,
-not evidence of a channel reduction.
+所有池化几何配置均保留批次轴和通道轴。完整输出的 N/C 取自完整特征形状，输入分块的 N/C 起点和大小与输出分块一致。
+普通平均池化和最大池化沿用现有的步长、非对称填充及有效池化核公式计算 H/W。
+全局平均池化和最大池化只归约 H/W，这两个输入轴从零开始覆盖整个空间平面，输出 H/W 均为一。
+宽度为一的通道分块仍是通道分块，不能据此推断发生了通道归约。
 
-The generic and Stage-2 pool interfaces use these same semantics for floating
-and QDQ precision. Pad, scale and zero-point operands keep their complete
-shape and zero origin. Full-shape inference never substitutes the pool's
-scratch-window channel count for its logical channel count. The existing
-unsupported-ceil-mode check remains in force.
+通用池化接口和第二阶段（Stage-2）池化接口对浮点及 QDQ 精度均采用上述语义。填充、缩放因子和零点操作数保留完整形状和零原点。
+推断完整形状时，绝不能用池化暂存窗口的通道数代替逻辑通道数。仍按现有规则检查并拒绝不支持的向上取整模式。
 
-The shared `BuildPoolChannelTail` fixture places a pool before a normal Mul
-consumer so the pool is an intermediate in a channel-tiled group. Frontend
-checks cover its full shape, explicit final-channel mapping, actual nonzero
-channel tiles and a one-channel tail; E2E checks cover avg/max, ordinary/global,
-FP16/QDQ and 1/2/4/8 threads.
+共用的 `BuildPoolChannelTail` 测试夹具将池化放在普通 Mul 消费者之前，使其成为按通道分块的组内中间算子。
+前端检查涵盖完整形状、显式的末通道映射、实际起点非零的通道分块及单通道尾块。
+端到端（E2E）检查覆盖平均和最大池化、普通和全局池化、FP16/QDQ 及 1/2/4/8 线程。
 
-## View data and shape metadata
+## 视图数据与形状元数据
 
-A single-result contiguous Reshape, Flatten, Squeeze or Unsqueeze aliases
-operand zero's full data buffer. Its shape/axes operand may be a separate
-extracted region input; region input count therefore does not determine the
-number of aliases. Lowering finds the full destination through the compute
-result's `output_full_values` mapping, verifies equal dtype and full element
-count, and registers only that destination-to-data association. Shape metadata
-keeps its own binding and existing validation.
+单结果且连续的 Reshape、Flatten、Squeeze 或 Unsqueeze 与操作数零共用整个数据缓冲区。
+其形状或轴操作数可以是单独提取的区域输入，因此不能根据区域输入数量判断别名数量。
+lowering 时通过计算结果的 `output_full_values` 映射找到完整目标，校验 dtype 和总元素数一致后，只登记该目标与数据的关联。
+形状元数据保留独立绑定和现有校验。
 
-Logical view dimensions remain distinct from physical buffer identity.
-`ResolveViewSource` peels extraction wrappers; `ResolveBufferSource` follows
-view aliases to the ultimate storage. An internal view chain emits no data
-movement when bufferization proves compatible contiguous stride chunks.
-Otherwise bufferization materializes a copy, including incompatible pitched
-sources and external view outputs that require separate caller-buffer ownership.
+视图的逻辑维度与物理缓冲区的身份相互独立。
+`ResolveViewSource` 剥离提取操作的包装层，`ResolveBufferSource` 沿视图别名追踪到最终存储。
+若 Bufferization 阶段能证明连续区段的步幅兼容，内部视图链无须搬移数据。
+否则该阶段会物化一份副本，例如行距不兼容的源数据，或需要由调用方独立持有缓冲区的外部视图输出。
 
-`BuildViewMetadataTail` covers a size-one transpose followed by raw
-`Reshape(data, i64_shape)` and Gemm, with an attribute-only control. The tests
-retain real i64 shape payloads and INT64 ONNX dumps, verify independent data
-and metadata bindings, and compare FP16/FP32 execution at 1/2/4/8 threads.
+`BuildViewMetadataTail` 覆盖长度为一的维度转置后依次执行原始 `Reshape(data, i64_shape)` 和 Gemm 的情况，并提供仅使用属性的对照。
+测试保留真实的 i64 形状数据和 INT64 ONNX 转储，验证数据和元数据独立绑定，并比较 1/2/4/8 线程下的 FP16/FP32 执行结果。
 
 
-## Shared constant-matmul rows
+<a id="shared-constant-matmul-rows"></a>
 
-The frontend first applies the reusable [tensor and linear canonicalization rules](frontend_canonicalization.md)
-and preserves the natural logical rank of constant MatMul. In
-`RunPassesTargetSpecialization`, the CINN `matmul_rows_pass` runs immediately before
-algorithm specialization. Its target argument feeds the same
-`DecideInnerTileMMT4D` selector used by specialization; it has no separate tile
-table. For static positive `[batch..., M, K] -> [batch..., M, N]`, let `B` be the
-batch product and `mb` the selected M microblock. The pass merges the leading
-dimensions into `[B*M,K] -> [B*M,N]` only if
-`B*ceil(M/mb) > ceil(B*M/mb)`, and then restores the original output shape.
-This strictly reduces padded matrix blocks. Integer division and remainders
-avoid overflow in rounded sums; validated row/element products bound the
-remaining arithmetic. Aligned M, an effective batch of one and tails with no
-net block reduction keep their natural rank.
+## 常量矩阵乘法的共享行处理规则
 
-The pass requires matching input/output prefixes, representable element
-counts, compatible K/N, and non-transposed A. Bias is absent or `[N]`; row/batch
-broadcasting is not reinterpreted. Rank-two, dynamic, empty, overflowing and
-quantized cases keep their existing frame. The float path is limited to
-FP16/FP32; runtime or batched weights are not candidates.
+前端先应用可复用的[张量与线性运算规范化规则](frontend_canonicalization.md)，保留常量 MatMul 原有的逻辑秩。
+在 `RunPassesTargetSpecialization` 中，CINN 的 `matmul_rows_pass` 紧接在算法特化之前执行。
+它将目标参数传给特化阶段共用的 `DecideInnerTileMMT4D` 选择器，不单独维护分块表。
+对于各维均为静态正值的 `[batch..., M, K] -> [batch..., M, N]`，设 `B` 为批次维度之积，`mb` 为选定的 M 微块大小。
+仅在 `B*ceil(M/mb) > ceil(B*M/mb)` 时，才将前导维度合并为 `[B*M,K] -> [B*M,N]`，再恢复原始输出形状，严格减少补齐后的矩阵块数。
+通过整除和取余避免向上取整时的加法溢出，其余运算则受已校验的行数和元素数乘积约束。M 已对齐、有效批次为一或合并尾块不能实际减少块数时，保留原有秩。
 
-Generic attributes and parameter operands retain their meaning; rewritten
-results carry their new logical dimensions directly in the tensor type. A private, single-use Relu/scalar
-Clip following MatMul is moved into the same row frame before restoring shape,
-preserving adjacency and the existing Relu epilogue fusion opportunity. This
-does not add MatMul Clip fusion. Exported intermediate values and additional
-consumers remain observable. SPMD and the existing schedule/lowering support
-both the natural batch frame and a normalized matrix; kernel ABI and K
-contraction remain unchanged.
+此优化要求输入和输出前缀一致、元素数可表示、K/N 兼容且 A 未转置。偏置可缺省或为 `[N]`，不重新解释行广播和批次广播。
+二阶、动态、空、溢出和量化情形均保留原有坐标系。浮点路径限于 FP16/FP32，运行时权重和带批次的权重均不参与。
 
-The restoring reshape preserves the original MatMul output's semantic signature
-`[batch..., spatial, channel]` in `result_axis_roles`. The shared dialect
-setter/reader validates a single dense reshape result, matching rank and legal
-role enums. Only this reshape result is a semantic boundary; its declared roles
-are not propagated backward onto the flat matrix. Shape-changing rewrites must
-update or remove this declaration, rather than copy stale roles. Ordinary
-unannotated reshapes retain the existing fold/unfold relation. Constant-matmul
-operand zero also uses the ordinary matrix input signature when resolving a
-mixed-role input fold; its packed RHS is never interpreted as an activation.
+通用属性和参数操作数的含义不变，改写后结果的张量类型直接携带新的逻辑维度。
+若 MatMul 紧跟只使用一次的内部 Relu 或标量 Clip，先将其移至同一行坐标系再恢复形状，以保留相邻关系和已有的 Relu 后处理融合机会。
+这里不新增 MatMul 与 Clip 的融合。导出的中间值和其他消费者仍然可见。
+SPMD 和现有调度及 lowering 均支持原始批次坐标系和规范化矩阵，内核 ABI 与 K 维收缩不变。
 
-The inserted reshapes use the existing stride proof and copy fallback; the
-pass does not infer physical contiguity from logical dimensions. They also
-introduce grouping boundaries, so a canonical row frame is not a guarantee of
-whole-graph speedup. Pitched sources, neighboring pointwise
-operations and small geometries require numerical and performance regressions.
+若折叠外部激活的多个非单例行轴，恢复形状的 reshape 会在 `result_axis_roles` 中保留原始 MatMul 输出按秩默认赋予的语义签名 `[batch..., spatial, channel]`。
+若行前缀中只有一个非单例轴（如序列在前的 `[S, 1, C]`），或激活由生产者定义，恢复形状的 reshape 不加标注，使 `RunAxisRoleAnalysis` 保留生产者已证明的行轴角色，避免被批次或空间的回退角色覆盖。
+方言共用的读写接口检查 reshape 只有一个稠密结果、秩匹配且角色枚举合法。
+只有标注过的 reshape 结果才构成语义边界，声明的角色不向后传播至展平的矩阵。改变形状的改写必须更新或移除该声明，不能复制过期的角色。
+未标注的普通 reshape 保留现有折叠和展开关系。
+常量矩阵乘法的操作数零在解析混合角色的输入折叠时也沿用普通矩阵输入签名，打包后的右操作数（RHS）绝不会被视为激活。
 
-## Bounded permute and post-schedule matrix coalescing
+插入的 reshape 沿用已有步幅证明和复制回退机制，不根据逻辑维度推断物理连续性。它们也会引入分组边界，因此行坐标系规范化无法保证整图提速。
+带行距的源数据、相邻逐点操作和小规模几何配置都需要数值及性能回归验证。
 
-`DeclarePermuteSchedule` preserves the original matrix M/N and every outer
-axis. Unstamped staging requires a one-byte IME2 artifact in the selected output
-kit inventory (not necessarily the compiler host inventory), at least
-49,152 bytes of independent `schedule_headroom`, and full-operator logical
-family admissibility. It reserves three fixed 16,384-byte Level-B buffers;
-otherwise the family declares a valid zero-workspace direct problem. The
-framework passes `prepare_capacity` separately for weight residency rules.
-A stamped zero headroom is zero, never an invitation to use the raw TCM size.
-The one-byte direct algorithm is explicitly vector-only at emission: its
-`spe.permute_vector_only` integer attribute disables IME in the selector's
-local target copy while preserving compiled RVV/scalar fallback. Staged byte
-calls keep IME2 eligibility; this choice does not alter the schedule ledger,
-physical pitches, loop order or the eight runtime arguments.
+## 有界轴置换与调度后矩阵合并
 
-`PermuteStagingAdmissible` selects only the rank-four staged family; other legal
-ranks retain the direct path. Axis and block validity checks still fail loudly.
-Direct execution retains the existing contiguous matrix-inner-axis contract,
-not arbitrary inner strides. Eligibility uses the complete operator shape. Full N
-must reach block.n, and full M may multiply one common adjacent logical prefix
-to reach block.m. M must exceed one to join a prefix; batch and N never join,
-and multiplication is checked. Unknown shapes do not authorize staging.
-This family policy is invariant across an op's candidate tile sizes within the
-same fitting resource interval. Shrinking nominal H/N must not expose a direct
-competitor merely because the current traffic model lacks architecture-specific
-strided-RVV/IME2 throughput. Capacity-short candidates retain the existing direct
-fallback. The original nominal tile still owns all axes and traffic facts.
+`DeclarePermuteSchedule` 保留原始矩阵 M/N 和全部外层轴。没有已记录的决策时，启用暂存需满足三个条件。
+所选输出套件的产物清单中有单字节 IME2 实现（编译主机的清单可以不同），独立的 `schedule_headroom` 至少有 49,152 字节，且完整算子的逻辑形状符合该算法族的准入条件。
+满足条件时预留三个固定的 16,384 字节 B 级缓冲区，否则声明一个无需工作空间的合法直接执行问题。
+框架另传 `prepare_capacity` 供权重驻留规则使用。已记录的余量为零时按零处理，不能改用原始 TCM 大小。
+单字节直接算法在生成代码时明确指定只用向量路径，其整数属性 `spe.permute_vector_only` 在选择器的局部目标副本中禁用 IME，并保留已编译的 RVV 和标量回退路径。
+暂存的单字节调用仍可使用 IME2。此选择不改变调度计量、物理行距、循环顺序或八个运行时参数。
 
-Full-op admissibility does not prove that any particular worker executes a
-complete IME2 block. A worker may execute RVV tails, and actual storage gaps
-may preserve the original staged frame. Lowering still independently proves
-both endpoint strides, full active width and the complete covered rectangle.
-The conservative 128x128 family screen excludes the existing pure 128x16 fast
-path and some profitable RVV staging; it does not guarantee speedup. Halo only
-expands the read ledger and never changes logical family eligibility.
-With no stamp, lowering uses the same helper on the bound full logical domain,
-independently of an extracted read-demand envelope. A present stamp bypasses family selection:
-short tails, halo and failed coalescing preserve its resource-validated algorithm.
+`PermuteStagingAdmissible` 只为四阶张量选择暂存算法族，其他合法秩使用直接路径。轴或块非法时仍直接报错。
+直接执行要求矩阵内轴连续，不支持任意内轴步幅。准入判定基于算子的完整形状。
+完整 N 必须达到 block.n，完整 M 可乘以一个共有的相邻逻辑前缀以达到 block.m。
+只有 M 大于一时才能合并前缀，批次和 N 永不参与，乘法需校验。形状未知时禁止暂存。
+对同一算子，在资源均能满足要求的同一区间内，各候选分块大小采用相同的算法族策略。
+当前流量模型缺少各架构跨步 RVV/IME2 吞吐量，不能因此在缩小名义 H/N 时引入直接路径参与竞争。容量不足的候选保留原有直接回退路径。
+所有轴和流量信息仍归原始名义分块所有。
 
-Staged replay writes the complete canonical axis order including real
-`m_block/n_block`, both fixed at 128 with max_scale 1; direct has neither axis.
-A present external stamp must have a complete nonempty axis order; only an
-absent stamp permits local planning. Malformed/partial axis sets or nonfixed
-steps fail loudly. Missing step entries
-(including an empty steps field) use the fixed 128 base; every explicitly supplied
-step must name a unique block axis and equal 128. Stage-out retains
-the conservative output-order lock. Workspace is never selected again during
-replay and its budget is not subtracted twice. The existing budget-interval
-cache cannot reuse a staged schedule below 49,152 or cache a capacity-dependent
-direct choice as unconditional declaration absence.
+整个算子符合准入条件，无法保证特定工作线程执行完整的 IME2 块。工作线程可能执行 RVV 尾块，实际存储间隙也可能要求保留原暂存坐标系。
+lowering 仍须独立证明两端步幅、完整有效宽度和整个覆盖矩形。
+保守的 128x128 算法族筛选排除了现有纯 128x16 快速路径及部分有收益的 RVV 暂存，不能保证加速。
+halo 只增加计入的读取量，绝不改变逻辑准入条件。没有决策记录时，lowering 在已绑定的完整逻辑域上使用同一辅助函数，与提取出的读取需求包围范围无关。
+已有记录则跳过算法族选择，即使尾块很短、带有 halo 或合并失败，也保留已通过资源校验的算法。
 
-For cost, each original outer rectangle contributes
-`ceil(M/128)*ceil(N/128)` nominal blocks. Each block prices input read plus
-A/B/C writes and A/B/C reads; C is always charged even when that original tail
-would use RVV. Final output writes remain in the group output/Level-C ledger,
-and scheduled operand 0 reads replace the ordinary boundary/Level-C input walk.
-Workspace is exact; these nominal byte and call counts are explicit upper bounds.
-For direct calls, explicit M/N total halos enlarge the embedded read rectangle;
-only outer axes use generic widening. Staged block axes use generic widening
-for all dimensions. Active lowering extents pass zero additional matrix halo.
+暂存回放写入完整的规范轴序，包含实际的 `m_block/n_block`，两轴均固定为 128，max_scale 为 1。直接路径不含这两条轴。
+外部决策记录必须有完整且非空的轴序，只有缺少记录时才允许本地规划。轴集合格式错误、不完整或步长不固定时直接报错。
+缺少步长项（包括 steps 字段为空）时使用固定基础步长 128，显式提供的每个步长必须指定唯一的分块轴且等于 128。
+暂存结果写回时保留保守的输出顺序锁定。回放时不重新选择工作空间，也不重复扣除预算。
+现有预算区间缓存不得在预算低于 49,152 时复用暂存调度，也不能把因容量限制选择的直接路径缓存为无条件缺少声明。
 
-Lowering may prove a single adjacent-prefix frame reshape `[H,W]->[1,H*W]`
-on both physical views after validating the original stamp. Singleton W is
-kept uncoalesced: a stride irrelevant for one element cannot be assumed
-contiguous after flattening. Its original
-covered rectangle and coordinate bijection are preserved; only emission axis
-extents change before `ApplyLoopSchedule`. Because
-`ceil(H*W/128) <= H*ceil(W/128)`, every nominal access/call upper bound stays
-valid and the same buffers are reused. The canonical problem is never repriced
-from folded extents. This is a family-local equivalence proof, not permission
-for arbitrary post-solver call changes. Hardware retention still requires real
-block and full-model paired measurements; the cost model does not predict a
-universal benefit for small rectangles.
+计价时，每个原始外层矩形贡献 `ceil(M/128)*ceil(N/128)` 个名义块。每块计入输入读取及 A/B/C 的写入和读取。
+即使原尾块会使用 RVV，也始终计入 C。最终输出写入仍由组输出或 C 级计入，调度声明的操作数 0 读取替代原有边界或 C 级输入遍历。
+工作空间大小为精确值，名义字节数和调用次数则是明确的上界。直接调用中，显式的 M/N 总 halo 扩大内嵌读取矩形，只有外层轴使用通用扩展。
+暂存分块轴在所有维度上都使用通用扩展。lowering 传入有效长度时，额外矩阵 halo 为零。
 
-### Static identity schedules and unknown traffic
+校验原始决策记录后，lowering 可在两个物理视图上证明一次相邻前缀合并 `[H,W]->[1,H*W]` 合法。
+若 W 为单例则不合并，单个元素无需考虑的步幅不能在展平后假定为连续。
+合并保持原覆盖矩形和坐标双射不变，只在 `ApplyLoopSchedule` 前改变生成代码所用的轴长度。
+由于 `ceil(H*W/128) <= H*ceil(W/128)`，名义访存量和调用次数的各项上界仍成立，并复用同一组缓冲区。
+不得按折叠后的长度重新计算规范问题的成本。此等价性证明只适用于该算法族，求解后不能任意修改调用。
+在硬件上保留该优化仍需真实模型块和完整模型的成对实测，成本模型无法预测小矩形普遍受益。
 
-A problem with only static positive element axes has one legal identity order;
-even a whole call with no axes executes once and has a complete priced ledger.
-`SolveLoopScheduleScored` therefore returns finite traffic/cost for these cases,
-with `solved` recording whether the fixed workspace fits. Insufficient capacity
-must not erase known traffic. All element axes are checked before solving,
-including symbolic outer axes alongside ordinary block axes: unknown or
-non-positive extents return an undetermined, infinite-cost result. Fusion search
-requires finite schedule cost before suppressing ordinary input reads; an
-unknown ledger cannot make a candidate appear free.
+### 静态恒等调度与未知流量
 
-## Constant MatMul macro tiles and RHS residency
+仅含静态正长度逐元素轴的问题只有一种合法的恒等顺序。即使是无轴的整体调用，也会执行一次并完整计价。
+因此 `SolveLoopScheduleScored` 对这些情况返回有限的流量和成本，由 `solved` 表示固定工作空间能否放下。
+容量不足时也必须保留已知流量。求解前检查所有逐元素轴，包括与普通分块轴并存的符号外层轴。长度未知或非正时，返回未确定且成本为无穷大的结果。
+融合搜索只在调度成本有限时才省略常规输入读取，避免因流量未知而将候选误判为零成本。
 
-A constant matrix kernel's `mb`/`nb` are internal microblocks, not limits on
-an external call. The declarer exposes all positive M/N macro multiples up
-to the worker tile's block ceilings. Packed A occupies
-`Mstep * ceil(K/kb) * kb * element_bytes`; its pack depends on batch and M.
-The packed non-permuted RHS family also has a staged candidate with an
-`Nstep * ceil(K/kb) * kb * element_bytes` scratch buffer and an N-dependent
-copy. The existing dependency rules determine loop order and copy/pack reuse.
-The permuted RVV family retains direct RHS reads.
+## 常量 MatMul 的宏块与右操作数驻留
 
-Direct and staged problems exist independently of budget. They use the same
-cost weights, halo widening and solver; the cheapest feasible candidate wins,
-with direct winning a tie. If none fits, the primary remains explicitly
-unsolved with its known traffic. The selected problem owns the per-buffer
-footprint used for group admission and cache reuse. A cached winner may be
-reused only at a smaller budget that still accommodates that footprint.
-There is no shape-specific full-M preference: full M is selected only when
-its pack, staged weights, parameters and group intermediates fit together.
+常量矩阵内核的 `mb`/`nb` 表示内部微块大小，不限制外部调用规模。声明器提供 M/N 宏步长的所有正整数倍，直至工作线程分块各轴的块数上限。
+打包后的 A 占用 `Mstep * ceil(K/kb) * kb * element_bytes`，打包依赖批次和 M。
+已打包且未置换的 RHS 算法族还提供暂存候选，使用 `Nstep * ceil(K/kb) * kb * element_bytes` 大小的暂存缓冲区，复制依赖 N。
+现有依赖规则决定循环顺序以及复制和打包的复用方式。置换后的 RVV 算法族保留直接读取 RHS 的路径。
 
-`LoopScheduleProblem::staged_read_operands` travels with the decision. Existing
-one/two/three-field schedule encodings remain unchanged; a residency decision
-adds a fourth field, `order|steps|source|operand_indices`. The source slot is
-empty when there is no feature-source plan. Constant MatMul accepts only
-an empty list or `[1]`. Lowering replays this field and the named M/N steps;
-it never reselects residency from the remaining capacity. All solver wrappers,
-including identity and unsolved decisions, retain the field.
+直接和暂存问题均独立于预算存在，使用相同的成本权重、halo 扩展规则和求解器。选择成本最低的可行候选，同价时优先直接路径。
+若均放不下，主问题显式保留未求解状态及已知流量。组准入和缓存复用依据选中问题的各缓冲区占用量。
+仅在预算减小且仍能容纳该占用量时，才可复用缓存中的最优方案。
+不会针对特定形状优先选择完整 M，只有打包结果、暂存权重、参数和组内中间值可同时放下时才选择完整 M。
 
-Aggregation changes launch count, but does not eliminate the kernel's internal
-microblock accesses. Constant MatMul declares A, RHS and epilogue reads with
-both M/N scales and per-access tail clipping. The shared volume calculation
-replaces `ceil(extent/macro_step) * macro_scale` with
-`ceil(extent/base_block)` on clipped axes. For example, 197 rows at mb16 and
-Mstep64 represent 13 microblocks, not 16. Optional slot-aligned
-`read_scale_axes` supersedes the older single `read_scale`; clipped axes must
-be defined, unique, known, scaled loop dependencies with static positive
-extents. The compute ledger uses the same calculation.
+`LoopScheduleProblem::staged_read_operands` 随决策传递。现有单字段、双字段和三字段调度编码保持不变。
+驻留决策增加第四个字段，编码为 `order|steps|source|operand_indices`。没有特征来源方案时，source 槽位为空。
+常量 MatMul 只接受空列表或 `[1]`。lowering 回放该字段和按名称记录的 M/N 步长，不根据剩余容量重新选择驻留方式。
+所有求解器包装层都保留此字段，包括恒等决策和未求解决策。
 
-Capacity and write traffic are distinct. Staged RHS allocates the whole Nstep
-but copies only `ceil(active_N/nb)` packed blocks. Its explicit
-`write_tail_clipped_axes` uses `write_numel` and `write_scale` to charge that
-actual copy volume. Other writes retain the existing full-footprint rule:
-A pack clears every allocated mc row, including padding. A's source reads
-are a microblock-rounded upper bound. All these are modeled kernel accesses,
-not measured cache misses or physical DDR counters.
+合并会改变启动次数，内核内部的微块访问仍然存在。常量 MatMul 为 A、RHS 和后处理读取同时声明 M/N 缩放及逐次访问的尾部裁剪。
+公共访问量公式在裁剪轴上将 `ceil(extent/macro_step) * macro_scale` 替换为 `ceil(extent/base_block)`。
+例如 197 行在 mb16、Mstep64 下对应 13 个微块，按完整宏步长计算则会高估为 16 个。
+可选的 `read_scale_axes` 按槽位对齐，取代旧的单一 `read_scale`。
+裁剪轴必须已定义、唯一、已知，属于参与缩放的循环依赖，且长度为静态正值。计算量也使用同一公式。
 
-Operand-zero residency comes from the existing group-boundary rule: only a
-non-exported value with entirely internal consumers is TCM scratch. Once the
-schedule describes this source and the RHS/parameters, the ordinary group
-ledger suppresses their reads to avoid charging them twice.
+分配容量与写流量分别计算。暂存 RHS 时分配整个 Nstep 的空间，但只复制 `ceil(active_N/nb)` 个打包块。
+显式声明的 `write_tail_clipped_axes` 通过 `write_numel` 和 `write_scale` 计入实际复制量。
+其他写入仍按完整占用计量，例如打包 A 时会清零分配的每个 mc 行，包括填充部分。A 的源读取量是按微块向上取整的上界。
+以上均为模型估算的内核访问量，不代表实测缓存未命中次数或物理 DDR 计数器读数。
 
-The constant-matrix pack uses the existing `kGatherWriteCost` transformation
-proxy (8), because IME2 `spe_pack` performs row gathers and layout conversion.
-Real-TCM pack/copy calibration shows this work cannot be priced as only raw
-contiguous traffic. The value is a conservative proxy, not an exact measured
-multiplier. For the selected IME2 FP16 m16k8 pack, explicit
-`operation_bytes` measures transformation work in 64-element K chunks,
-including partial chunks: the kernel still performs a full vector transpose.
-`operation_scale_axes` and `operation_tail_clipped_axes` charge only active M
-microblocks; pure M-padding blocks perform zero stores but no transpose.
-Physical writes still cover the complete allocation. This explicit work
-replaces the pack write multiplier, avoiding duplicate charges. Both planner
-and lowering pass the same kernel target to the declarer; artifact selection
-must actually choose that family. Other families retain the existing proxy. Existing convolution sites retain their historical `kPackWriteCost`
-assumption and have not been recalibrated, even where they share the kernel.
-This distinction changes costs, not kernel semantics. Repeated A packs can
-therefore outweigh RHS reuse; both candidates and every legal order remain
-available. Thread partitioning also consumes the corrected cost, so a large-K
-matrix can prefer smaller M worker tiles over repeatedly packing all rows.
+操作数零沿用组边界规则确定驻留状态。只有未导出且所有消费者均在组内的值才是 TCM 暂存数据。
+调度一旦描述了该来源、RHS 和参数，组常规计量就会省略其读取，避免重复计价。
 
-### Consistent local and group cost units
+常量矩阵打包使用现有的 `kGatherWriteCost` 估算变换成本（8），因为 IME2 `spe_pack` 要执行逐行聚集和布局转换。
+真实 TCM 上的打包与复制校准表明，不能只按连续流量计价。这个值是保守估计，并非精确的实测倍率。
+对于实际选中的 IME2 FP16 m16k8 打包，显式的 `operation_bytes` 以 K 方向每 64 个元素为一块衡量变换工作量。
+不足一块也计入，因为内核仍执行完整向量转置。
+`operation_scale_axes` 和 `operation_tail_clipped_axes` 只计有效 M 微块，纯 M 填充块只写零，不转置。
+物理写入仍覆盖全部分配空间。显式工作量取代打包写入倍率，避免重复计价。规划和 lowering 向声明器传递同一内核目标，产物选择也必须实际命中该算法族。
+其他算法族沿用原估算值。现有卷积调用点即便共用内核，也保留历史 `kPackWriteCost` 假设，尚未重新校准。这只影响成本，内核语义保持不变。
+重复打包 A 的代价可能超过复用 RHS 的收益，因此保留两个候选和所有合法顺序。
+线程划分也使用修正后的成本，大 K 矩阵可能更倾向于让工作线程处理较小的 M 分块，以免重复打包全部行。
 
-Local schedule facts describe one tile. Let `T` be the anchor tile count and
-`Q = ceil(T / active_workers)` the slowest worker's tile count. The final group
-objective charges DDR traffic `T` times against SoC bandwidth and TCM,
-transformation work and compute `Q` times against per-core rates.
-`GroupTileScheduleCostModel` therefore scales only the local DDR coefficient
-by `T/Q`. Multiplying that local objective by `Q` reproduces the variable part
-of the final objective. Using worker count directly would be wrong for
-underfilled or uneven grids (for example, five tiles on two workers use 5/3).
-All declared schedules use this normalization. Cache identity includes integer
-`(T,Q)` as well as geometry, residency and halo, so schedules solved under a
-different cost ratio cannot be reused. Setup and boundary terms are unchanged.
+### 统一局部成本与组成本的计量单位
+
+局部调度信息描述单个分块。设 `T` 为锚点分块数，`Q = ceil(T / active_workers)` 为最慢工作线程处理的分块数。
+最终组目标按 SoC 带宽计算 `T` 份 DDR 流量，按每核速率计算 `Q` 份 TCM 流量、变换工作量和计算量。
+因此 `GroupTileScheduleCostModel` 只将局部 DDR 系数乘以 `T/Q`。
+将局部目标乘以 `Q` 即可得到最终目标的可变部分。网格未占满线程或负载不均时，直接使用工作线程数会出错。例如两个线程处理五个分块时应使用 5/3。
+所有已声明调度均采用这种归一化方式。缓存键除几何、驻留和 halo 外还包含整数对 `(T,Q)`，避免复用成本比例不同的调度。初始化和边界项不变。
 
 
-## Runtime MatMul tile capacity and bias
+## 运行时 MatMul 的分块容量与偏置
 
-`DeclareMatmulMmt4dSchedule` receives both active `extent` and static
-`nominal_extent`. Its returned `rhs_nc = ceil(nominal_N / nb)` is the shared
-capacity for the RHS scratch footprint, `MakeTempTensor`, and `spe_pack`
-output size. Planning supplies `BuildNominalTileShape(plan)`; lowering supplies
-`OutputScheduleCapacity`, which uses the frozen plan for DDR output and the
-materialized allocation capacity for TCM output. A symbolic or clipped active
-tail never determines allocation capacity. The existing schedule cache includes
-nominal tile geometry.
+`DeclareMatmulMmt4dSchedule` 同时接收有效的 `extent` 和静态的 `nominal_extent`。
+返回的 `rhs_nc = ceil(nominal_N / nb)` 是 RHS 暂存空间、`MakeTempTensor` 和 `spe_pack` 输出大小共用的容量。
+规划时传入 `BuildNominalTileShape(plan)`，lowering 时传入 `OutputScheduleCapacity`，后者对 DDR 输出使用冻结方案，对 TCM 输出使用物化分配容量。
+符号形式或裁剪后的有效尾块不决定分配容量。现有调度缓存已包含名义分块几何信息。
 
-The RHS pack begins at the tile's logical N origin, reads only active N and K,
-and zero-fills the remaining allocated blocks. Compute indexes the packed RHS
-using tile-local `ni`; output and epilogue coordinates retain global N.
-Declared RHS input traffic is the nominal bound `nominal_N * K`, while scratch
-writes include all padded blocks. Dimension and packed-byte products are checked.
-The contraction remains complete within each worker, for either transpose layout.
+打包 RHS 从分块的逻辑 N 原点开始，只读取有效 N 和 K，其余已分配的块填零。
+计算时使用分块内的局部 `ni` 索引打包后的 RHS，输出和后处理坐标仍使用全局 N。
+声明的 RHS 输入流量为名义上界 `nominal_N * K`，暂存写入包含所有补齐的块。维度乘积和打包字节数乘积均须校验。
+无论采用哪种转置布局，收缩计算均在各工作线程内完整执行。
 
-Runtime bias is optional and must be a logical `[N]` vector, where N comes from
-RHS and `transB` and agrees with the output's final dimension. FP16 bias
-is converted to FP32 during specialization: initializer-fed casts can move to
-`module_init`, while runtime casts remain in forward. Direct malformed
-specialized ops fail lowering unless bias is FP32. The existing float AddBias
-ABI uses global N offsets and a byte stride of `nb * sizeof(float)`; a tail
-stages the full logical bias vector into padded full-N backing. Neither bias
-storage nor that full-vector copy becomes a tile-local slice.
+运行时偏置可选，必须是逻辑 `[N]` 向量。N 由 RHS 和 `transB` 决定，且与输出最后一维一致。
+特化时将 FP16 偏置转换为 FP32。来自初始化器的转换可移至 `module_init`，运行时转换保留在前向执行阶段。
+直接构造的非规范特化算子若偏置类型不是 FP32，lowering 将失败。
+现有浮点 AddBias ABI 使用全局 N 偏移和 `nb * sizeof(float)` 的字节步幅。
+出现尾块时，将完整逻辑偏置向量暂存到补齐后的全 N 存储区。偏置存储和整向量复制都不会变成分块内的局部切片。
 
-### Constant projection row-coordinate constraints
+### 常量投影的行坐标约束
 
-The program axis-role solver treats a constant last-axis projection as a row
-relation with independently declared input K and output N channel contracts.
-Established LHS prefix roles survive unchanged. Projection-local per-axis
-queries share the complete reshape solver's fold interval and singleton rules;
-they may resolve the row prefix even when the final contracted reshape axis
-merges head and channel roles. Queries traverse exact shape-preserving unary,
-reshape/flatten and permutation relations only, and consume existing resolved
-facts before inspecting relations. Unknown noncontracted coordinates defer;
-no unresolved runtime contraction is guessed. Reverse projection propagation
-keeps the prefix and independently names its input K feature coordinate.
-External equal-shape residual constraints consume these facts per axis before
-forward propagation: output N remains a known channel even when some projection
-prefix coordinates are unknown. Only known coordinates constrain an external
-input; an unknown prefix is not replaced with a rank-default semantic fact.
-The existing runtime-matrix inverse likewise consumes only known output M/N
-facts for its external free coordinates, never contraction or batch coordinates.
-Normal forward propagation still requires every result coordinate to be known
-before publishing an operation role list. This prevents an external cast from
-fixing a fallback role before an independently known residual feature constraint.
-The external rank fallback and interface-only signature remain available, but
-cannot overwrite established producer roles. Existing broadcast and mixed-fold
-checks remain in force. This changes semantic planning facts, not kernel ABI
-or numerical computation.
+程序轴角色求解器将末轴常量投影视为行关系，分别声明输入 K 和输出 N 的通道契约。左操作数（LHS）已确定的前缀角色保持不变。
+投影局部的逐轴查询与完整 reshape 求解器共用折叠区间和单例规则，即使 reshape 的最后一个收缩轴合并了注意力头与通道角色，仍可解析行前缀。
+查询只遍历严格保形的一元关系、reshape/flatten 和置换关系，先使用已有的解析结果，再检查关系。
+未知的非收缩坐标推迟处理，不猜测尚未解析的运行时收缩关系。反向投影传播保留前缀，并单独指定输入 K 的特征坐标。
+外部等形状残差约束在正向传播前逐轴使用这些信息，即使某些投影前缀坐标未知，输出 N 仍是已知通道。
+只有已知坐标才约束外部输入，未知前缀不能用按秩默认赋予的语义替代。
+现有运行时矩阵逆向推导同样只依据已知的输出 M/N 约束外部自由坐标，不涉及收缩或批次坐标。
+正常正向传播仍要求所有结果坐标均已知后才能发布算子的角色列表，避免外部类型转换在独立已知的残差特征约束生效前固定回退角色。
+仍可使用外部按秩回退和仅接口签名，但不能覆盖已确定的生产者角色。现有广播和混合折叠检查仍然有效。这只改变语义规划信息，内核 ABI 和数值计算不变。
 
-### Runtime MatMul row halo
+### 运行时 MatMul 的行 halo
 
-Runtime MatMul's `mi` axis permits halo widening at its existing fixed `mb`
-block and `max_scale=1`. Extra rows add pack/compute iterations, each bounded
-by one LHS microblock and its active row count. RHS packing remains once per
-batch over unchanged N, so neither packed capacity nor its traffic grows with
-M halo. This does not enable macro-block scaling or loop interchange. The `ni`
-axis retains its prior restriction: nominal RHS capacity/traffic do not yet
-carry column halo. General halo contract assertions remain enforced.
+运行时 MatMul 的 `mi` 轴允许扩展 halo，块大小仍固定为 `mb`，且 `max_scale=1`。
+额外的行会增加打包和计算迭代次数，每次迭代以一个 LHS 微块及其有效行数为限。
+N 不变，RHS 仍按批次打包一次，因此打包容量和流量都不随 M 方向的 halo 增长。这不启用宏块缩放或循环交换。
+`ni` 轴保留原有限制，名义 RHS 容量和流量尚未计入列 halo。通用 halo 契约断言继续生效。
 
-## Optional DirectConv RHS residency
+## DirectConv 可选的右操作数驻留
 
-`DeclareConv2dDirectSchedule(..., stage_rhs)` describes local weight staging
-independently from whole prepared constants. Effective local staging requires
-`stage_rhs && !weight_prepared`. Unprepared search supplies two complete
-problems, staged first and DDR second; exact ties retain staging. Both use the
-same macro-step solver and boundary-read suppression. Prepared constants keep
-one problem and the existing Level-A eligibility rule.
+`DeclareConv2dDirectSchedule(..., stage_rhs)` 独立描述局部权重暂存，与预先准备的整份常量分开。
+局部暂存仅在 `stage_rhs && !weight_prepared` 时生效。
+未准备权重时，搜索依次提供暂存和 DDR 两个完整问题，成本完全相同时保留暂存方案。二者共用宏步长求解器及省略边界读取的规则。
+已准备的常量只保留一个问题，沿用 A 级准入规则。
 
-`staged_read_operands={1}` freezes local RHS staging; an empty list means no
-local copy. Lowering rejects other lists and a prepared/local-staged conflict.
-Replay also pins materialized `[n,ocb]` versus four-axis geometry, regardless of
-lowering headroom. A DDR candidate has neither weight scratch nor a weight-copy
-call. Its bound packed operand retains its original storage origin.
+`staged_read_operands={1}` 固定在局部暂存 RHS，空列表表示不做局部复制。
+lowering 会拒绝其他列表以及预先准备和局部暂存同时启用的情况。回放还会固定物化 `[n,ocb]` 或四轴几何形态，不受 lowering 时可用余量影响。
+DDR 候选没有权重暂存区和权重复制调用，绑定的打包操作数保留原始存储原点。
 
-The direct kernel rereads a packed RHS microblock for every effective output
-row, W microblock and N microblock. Both DDR and TCM compute reads therefore
-cost `H*ceil(W/mr)*ceil(N/nb)` blocks. Four-axis metadata scales and clips
-`oh,wi,ocb`; materialized metadata embeds `H*ceil(W/mr)` and clips `ocb`.
-Allocation capacity and copy placement remain separate from these active reads.
-All per-read metadata arrays stay aligned when INT8 adds scale/correction slots.
+直接卷积内核对每个有效输出行、W 微块和 N 微块的组合都重新读取一个打包后的 RHS 微块。
+因此无论从 DDR 还是 TCM 读取，计算时的读取量都为 `H*ceil(W/mr)*ceil(N/nb)` 块。
+四轴元数据对 `oh,wi,ocb` 缩放并裁剪，物化元数据内含 `H*ceil(W/mr)` 并裁剪 `ocb`。
+分配容量和复制位置与这些有效读取独立。INT8 添加缩放和校正槽位时，各次读取对应的元数据数组仍然对齐。
 
-## ConvTranspose ordered tap recurrence
+## ConvTranspose 的有序采样点递推
 
-`DeclareConv2dTransposeMmt4dSchedule` declares N/output-H/output-W/output-C
-loops. H remains one output row; C remains one `nb` block. The W base step is
-`stride_w * mb`, with capacity-bounded integer macro multiples. This provides
-`mb` useful source positions for stride-expanded outputs without a geometry-
-specific table of spatial tile sizes. Grouped convolution uses OCg as the C
-problem extent and a declared group axis over the owner's whole groups. This
-axis prices every group iteration while reusing the same four data buffers and optional pack zero row.
+`DeclareConv2dTransposeMmt4dSchedule` 声明 N、输出 H、输出 W 和输出 C 循环。
+H 仍为一个输出行，C 仍为一个 `nb` 块。W 的基础步长为 `stride_w * mb`，宏步长取容量允许的整数倍。
+这样，按步长扩展的输出能获得 `mb` 个有效源位置，无须针对特定几何配置建立空间分块大小表。
+分组卷积将 OCg 作为 C 轴的问题长度，并声明一个组轴，覆盖当前执行单元负责的所有完整组。
+该轴为每次组迭代计价，同时复用相同的四个数据缓冲区和可选的打包零行。
 
-One `SpeCallDecl` with `lowered_stmts` contains clear, all conditional tap calls,
-and finalize. Every output ordinal is a dependency, and distinct ordinals own
-disjoint output rectangles. Keeping this ordered composition prevents a legal
-outer-loop interchange from moving the epilogue through a partial accumulation.
-The col2im `ir::Call` itself includes the accumulator in both reads and writes.
-No atomic update, barrier or split reduction is needed.
+带 `lowered_stmts` 的单个 `SpeCallDecl` 按顺序包含清零、全部有条件执行的采样点调用和最终处理。
+每个输出序号都是依赖项，不同序号各自负责互不重叠的输出矩形。保留这一有序组合可以防止合法的外层循环交换把后处理移到部分累加之间。
+col2im 的 `ir::Call` 本身将累加器同时列入读集和写集。整个过程无须原子更新、屏障或拆分归约。
 
-The shared declaration carries all data/pad scratch footprints and byte-unit
-read/write volumes, because input and column/accumulator widths differ.
-Native INT8 inputs use four-byte col and accumulator storage, and add explicit
-scale, per-tap correction and zero-point reads.
-It prices feature packing, weight staging, MMT4D, overlap accumulation and
-finalization, plus optional FP32 bias reads for every output pixel. Explicit
-write volumes opt into the evaluator's clipped-volume accounting, including
-each tap's writes to the same reusable buffers. Matrix scratch reads use a
-per-output-element upper bound, so the shared declaration does not depend on a
-private RVV register grouping or VLEN; register reuse reduces physical traffic. Tap work uses a conservative
-boundary-independent stride/dilation phase bound:
-`ceil(KH / (SH / gcd(SH,DH))) * KW`; actual lower-time empty windows are skipped.
-It does not bill KH*KW GEMMs for every K8S8 output row. Boundary clipping can
-reduce real traffic below this nominal bound. Only an actually selected public IME2 artifact uses the matching FP16/INT8
-matrix throughput estimate; public scalar keeps the generic compute estimate. The FP16 pad row is
-cleared once per compound invocation and its reads/writes are priced explicitly.
-Its aligned capacity comes from the same allocator used by physical lowering.
+由于输入与列数据、累加器的元素宽度不同，共用声明携带全部数据和填充暂存空间的占用量，以及以字节为单位的读写量。
+原生 INT8 输入使用四字节列数据和累加器存储，并显式增加缩放因子、逐采样点校正量和零点的读取。
+计价范围包括特征打包、权重暂存、MMT4D、重叠累加和最终处理，以及每个输出像素可选的 FP32 偏置读取。
+显式声明写入量后，评估器按裁剪后的量计价，包括每个采样点写入同一组可复用缓冲区的流量。
+矩阵暂存读取使用逐输出元素的上界，因此共用声明不依赖内部 RVV 寄存器分组或 VLEN，寄存器复用可降低物理流量。
+采样点工作量采用与边界无关的保守步长和膨胀相位上界 `ceil(KH / (SH / gcd(SH,DH))) * KW`，lowering 时跳过实际空窗。
+不会对每个 K8S8 输出行都计入 KH*KW 次 GEMM。边界裁剪可使实际流量低于这一名义上界。
+只有实际选择了公共 IME2 产物时才使用对应的 FP16/INT8 矩阵吞吐量估计，公共标量路径保留通用计算估计。
+FP16 填充行每次复合调用清零一次，显式计算其读写成本。对齐容量由物理 lowering 共用的分配器给出。
 
-See [ConvTranspose strategy](op_strategy.md#convtranspose) and
-[workspace capacity](tcm_budget_fusion_schedule.md#convtranspose-workspace).
+参见 [ConvTranspose 策略](op_strategy.md#convtranspose) 和[工作空间容量](tcm_budget_fusion_schedule.md#convtranspose-workspace)。

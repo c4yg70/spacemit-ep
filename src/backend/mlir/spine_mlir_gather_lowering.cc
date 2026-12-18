@@ -19,11 +19,8 @@ namespace spacemit::backend {
 
 using ::spacemit::framework::SpineNode;
 
-// ONNX Gather(data, indices, axis): this lowering supports scalar 0-D indices
-// only, which is the form used by the ViT model (CLS-token extraction).
-// The scalar index is a runtime SSA value (tensor_ext.assume_const); we emit
-// a dynamic tensor.extract_slice to take a slice of size 1 along `axis` and
-// then collapse that dimension away, producing an output with rank = input_rank-1.
+// Initializer-backed scalar Gather becomes a static slice and an identity copy.
+// The generic fallback keeps data-dependent addressing inside its body.
 bool SpineMlirGatherLowering::Apply(SpineMlirLoweringContext & context, SpineNode * node) {
     if (node == nullptr || node->InputCount() < 2 || node->OutputCount() != 1) {
         context.SetError("Gather '" + (node ? node->Name() : "") + "': expects data, indices, and one output");
@@ -78,10 +75,45 @@ bool SpineMlirGatherLowering::Apply(SpineMlirLoweringContext & context, SpineNod
         return false;
     }
 
-    auto &     builder = context.builder();
-    auto       loc     = context.LocForOutputs(node);
-    auto &     ctx     = context.mlir_context();
-    mlir::Type idx_ty  = builder.getIndexType();
+    auto &        builder     = context.builder();
+    auto          loc         = context.LocForOutputs(node);
+    auto &        ctx         = context.mlir_context();
+    mlir::Type    idx_ty      = builder.getIndexType();
+    const int64_t output_rank = output_type.getRank();
+
+    int64_t constant_index;
+    if (context.ReadScalarInitializer(*node, 1, constant_index)) {
+        const int64_t axis_size = data_type.getDimSize(axis);
+        if (constant_index < 0) {
+            constant_index += axis_size;
+        }
+        if (constant_index < 0 || constant_index >= axis_size) {
+            context.SetError("Gather '" + node->Name() + "': initializer index is out of range");
+            return false;
+        }
+
+        llvm::SmallVector<mlir::OpFoldResult> offsets;
+        llvm::SmallVector<mlir::OpFoldResult> sizes;
+        llvm::SmallVector<mlir::OpFoldResult> strides;
+        for (int64_t dim = 0; dim < data_rank; ++dim) {
+            offsets.push_back(builder.getIndexAttr(dim == axis ? constant_index : 0));
+            sizes.push_back(builder.getIndexAttr(dim == axis ? 1 : data_type.getDimSize(dim)));
+            strides.push_back(builder.getIndexAttr(1));
+        }
+        auto slice = builder.create<mlir::tensor::ExtractSliceOp>(loc, output_type, data, offsets, sizes, strides);
+
+        // Materialize an output buffer using identity indexing so the copy can fuse.
+        auto identity = mlir::AffineMap::getMultiDimIdentityMap(output_rank, &ctx);
+        llvm::SmallVector<mlir::utils::IteratorType> iterators(output_rank, mlir::utils::IteratorType::parallel);
+        auto                                         copy = builder.create<mlir::linalg::GenericOp>(
+            loc, mlir::TypeRange{ output_type }, mlir::ValueRange{ slice.getResult() },
+            mlir::ValueRange{ context.MakeEmpty(output_type) }, llvm::ArrayRef<mlir::AffineMap>{ identity, identity },
+            iterators, [](mlir::OpBuilder & b, mlir::Location l, mlir::ValueRange args) {
+                b.create<mlir::linalg::YieldOp>(l, args.front());
+            });
+        context.BindValue(node->Output(0).Name(), copy.getResult(0));
+        return true;
+    }
 
     // The scalar index comes from a tensor_ext.assume_const value. Extracting
     // it to a bare `index` in the parent block would let FoldAssumeConstSubgraphs
@@ -90,8 +122,6 @@ bool SpineMlirGatherLowering::Apply(SpineMlirLoweringContext & context, SpineNod
     // ins operand is the (constant) indices tensor: the constant stays in tensor
     // form (a legal scope result) and all scalar index arithmetic happens inside
     // the generic body, which is not IsolatedFromAbove and may reference `data`.
-    const int64_t output_rank = output_type.getRank();
-
     llvm::SmallVector<mlir::AffineExpr> indices_result_exprs;
     if (indices_type.getRank() == 1) {
         // Single-element rank-1 indices: always read element 0.

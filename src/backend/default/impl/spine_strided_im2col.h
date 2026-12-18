@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "backend/default/impl/native_kernel_utils.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_kernel_artifacts.h"
 
 namespace spacemit::operator_impl::detail {
 class StridedIm2col {
@@ -90,11 +90,13 @@ class StridedIm2col {
              const TensorLayout &     input,
              const core::SpineDims &  output,
              const ConvKernelConfig & config,
+             const core::SpineDims &  paddings,
              int64_t                  group_channels,
              int64_t                  first,
              int64_t                  rows,
              void *                   destination,
-             void *                   pad) const {
+             void *                   pad,
+             bool                     scalar_pad) const {
         const auto rank   = config.kernel.size();
         const auto bytes  = input.element_bytes;
         const auto k      = Product(config.kernel) * group_channels;
@@ -114,13 +116,13 @@ class StridedIm2col {
                 const std::array<int64_t, 2> start{ one ? 0 : position / width, column }, extent{ height, count };
                 auto *                       destination_row = result + done * k * bytes;
                 if (fixed_) {
-                    fixed_(source, destination_row, size, stride, start, extent, config.paddings[0], config.paddings[1],
+                    fixed_(source, destination_row, size, stride, start, extent, paddings[0], paddings[1],
                            group_channels, input.shape.back(), pad);
                 } else {
                     common_(source, destination_row, size, stride, start, extent, one ? 1 : config.kernel[0],
                             config.kernel.back(), one ? 1 : config.strides[0], config.strides.back(),
-                            one ? 1 : config.dilations[0], config.dilations.back(), one ? 0 : config.paddings[0],
-                            config.paddings[rank - 1], group_channels, input.shape.back(), pad);
+                            one ? 1 : config.dilations[0], config.dilations.back(), one ? 0 : paddings[0],
+                            paddings[rank - 1], group_channels, input.shape.back(), pad);
                 }
                 done += height * count;
             }
@@ -140,7 +142,7 @@ class StridedIm2col {
                 int64_t offset     = 0;
                 bool    inside     = true;
                 for (size_t axis = rank; axis-- > 0;) {
-                    const auto point = coordinate[axis] * config.strides[axis] - config.paddings[axis] +
+                    const auto point = coordinate[axis] * config.strides[axis] - paddings[axis] +
                                        (tap_cursor % config.kernel[axis]) * config.dilations[axis];
                     tap_cursor /= config.kernel[axis];
                     inside = inside && point >= 0 && point < input.shape[axis + 1];
@@ -148,8 +150,13 @@ class StridedIm2col {
                         offset += point * input.strides[axis + 1];
                     }
                 }
-                spe_memcpy(result + (row * k + tap * group_channels) * bytes,
-                           inside ? static_cast<const uint8_t *>(source) + offset : pad, group_channels * bytes);
+                auto * dst = result + (row * k + tap * group_channels) * bytes;
+                if (!inside && scalar_pad) {
+                    std::memset(dst, *static_cast<const uint8_t *>(pad), group_channels);
+                } else {
+                    spe_memcpy(dst, inside ? static_cast<const uint8_t *>(source) + offset : pad,
+                               group_channels * bytes);
+                }
             }
         }
     }

@@ -93,8 +93,25 @@ NFS 模式直接使用共享模型、golden 和工作目录，不上传模型。
 精度用例优先读取 NPY 输入与参考输出。尚未迁移的用例继续读取 PB，精度 CI 要求每个输出有参考。
 精度和性能默认共用主控的 `--modelzoo-root`：性能读取 case 的 `model_path`，
 精度读取 `data_path`，再通过 NFS 映射转换为板端路径。
+`ort_default` 性能用例默认生成输入。设置 `use_dataset_inputs: true` 时读取 ONNX 同目录中的
+TensorProto 输入，独立上传模式会部署整个精度目录。可用 `input_shapes` 选择匹配的样本。
 `--test-data-root` 仅用于兼容独立存放 golden 的手动运行，指定时覆盖精度数据根目录。
 手动运行默认保留工作目录；添加 `--cleanup-work-dir` 后只删除本次运行目录，保留主控报告。
+
+## 运行 EPC Tile 用例
+
+省略 `--backend` 时仅运行 `ort_default`。选择 `--backend epc_tile` 后，精度和性能测试默认
+从 ONNX 重新编译 bundle，即使已有预编译产物也会使用本次编译的结果。沿用上文的 `COMMON_ARGS`，
+将 `EPC_CLI` 设为主控端的 `epc_cli` 路径后即可运行。
+
+```bash
+python3 test/ci_test/ci_perf_test.py "${COMMON_ARGS[@]}" \
+  --backend epc_tile --epc-cli "${EPC_CLI}" \
+  --output-dir "${REPORT_ROOT}/epc-tile-performance"
+```
+
+需要优先复用已有 bundle 时添加 `--no-rebuild-epc-tile`。产物缺失时仍需现场编译。
+两种模式都不会覆盖 Modelzoo 中的 bundle。详见 [EPC bundle 选择规则](testing/ci_runner.md#epc-bundle-选择规则)。
 
 ## 用例选择、线程和跳过
 
@@ -255,17 +272,18 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 ## 手动发布 Linux 与 OpenHarmony 包
 
 在 GitLab 的 Run pipeline 页面设置 `BUILD_COMMIT`，指定要发布的 Git 分支、tag 或完整
-commit SHA。web pipeline 将运行 `release-riscv64-linux`、`release-riscv64-ohos`，
-先获取远端引用和 tag，再检出该版本并分别构建、打包；常规构建和模型测试任务不参与该发布流程。
+commit SHA。web pipeline 将运行 `release-riscv64-linux`、`release-riscv64-ohos` 与
+`release-x86_64-linux`，先获取远端引用和 tag，再检出该版本并分别构建、打包；其中
+`release-x86_64-linux` 同时配置 `RISCV_ROOT_PATH` 与 `RISCV_OHOS_ROOT_PATH`，在包内一并
+产出 `x86_64`、`riscv64` 与 `riscv64_ohos` 三套 `ccpkg`。常规构建和模型测试任务不参与该发布流程。
 
-需要上传 Nexus 时，通过 CI secret 提供 `NEXUS_USER`，格式为 `username:password`。
-两个发布任务会将本次生成的 `.tar.gz` 和对应 `.tar.gz.sha256` 分别上传到
-`https://nexus.bianbu.xyz/repository/ai/onnxruntime/`，保留原文件名；OHOS 包名中含
-`riscv64.ohos`，与 Linux 包区分。
+需要上传 Nexus 时，通过 CI secret 或 Run pipeline 变量提供非空的 `NEXUS_USER`（格式为 `username:password`）。
+三个发布任务会将本次生成的 `.tar.gz` 和对应 `.tar.gz.sha256` 分别上传到
+`https://nexus.bianbu.xyz/repository/ai/spacemit-ep/`，保留原文件名；包名中分别含
+`riscv64`、`riscv64.ohos`、`x86_64` 以区分平台。
 
-未设置或留空 `NEXUS_USER` 时跳过上传，仍保留 CI artifacts。提供凭据后，缺失压缩包或
-校验文件、网络请求失败、HTTP 状态不是 200/201 都会使发布任务失败。
-两种平台的压缩包、SHA-256 文件和 `build.log` 均按 artifacts 配置保留 7 天。
+未设置或留空 `NEXUS_USER` 时跳过上传；CI artifacts 仅保留 `build.log`（保留 7 天），不再保留发布压缩包。
+提供 `NEXUS_USER` 后，缺失压缩包或校验文件、网络请求失败、HTTP 状态不是 200/201 都会使发布任务失败。
 
 常见问题可先按以下顺序定位：零匹配检查完整用例键和过滤条件；精度预检失败检查
 模型摘要、数据目录和 `config.txt`；ERROR 查看设备/进程日志；FAIL/WARN 展开原始比较日志。

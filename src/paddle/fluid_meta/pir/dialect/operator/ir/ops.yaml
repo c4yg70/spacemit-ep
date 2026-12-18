@@ -69,6 +69,14 @@
   inplace: (x -> out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: paddle::dialect::ForwardOnlyTrait, pir::BinaryElementWiseTrait
+- op: bitwise_not
+  args: (Tensor x)
+  output: Tensor(out)
+  infer_meta: {func: UnaryInferMeta}
+  kernel: {func: bitwise_not, data_type: x, backend: x}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: paddle::dialect::ForwardOnlyTrait, pir::UnaryElementWiseTrait
 - op: bitwise_or
   args: (Tensor x, Tensor y)
   output: Tensor(out)
@@ -225,6 +233,12 @@
   kernel: {func: gather, data_type: x}
   backward: gather_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+- op: gather_elements
+  args: (Tensor x, Tensor index, int64_t axis=0)
+  output: Tensor(out)
+  infer_meta: {func: GatherElementsInferMeta}
+  kernel: {func: gather_elements, data_type: x}
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: isclose
   args: (Tensor x, Tensor y, Scalar(double) rtol=1e-5, Scalar(double) atol=1e-8,  bool equal_nan=false)
   output: Tensor(out)
@@ -242,6 +256,14 @@
   inplace: (x -> out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   traits: paddle::dialect::ForwardOnlyTrait
+- op: logical_not
+  args: (Tensor x)
+  output: Tensor(out)
+  infer_meta: {func: UnaryInferMeta}
+  kernel: {func: logical_not, data_type: x, backend: x}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  traits: paddle::dialect::ForwardOnlyTrait, pir::UnaryElementWiseTrait
 - op: logical_or
   args: (Tensor x, Tensor y)
   output: Tensor(out)
@@ -480,7 +502,7 @@
 - op: conv1d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1}, int64_t[] paddings={0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1}, str
-    data_format="NCW", str weight_format="IOW", str precision="float")
+    data_format="NCW", str weight_format="IOW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv1dTransposeInferMeta, spmd_rule: Conv1dTransposeInferSpmd}
@@ -490,7 +512,7 @@
 - op: conv2d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1, 1}, int64_t[] paddings={0, 0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1, 1}, str
-    data_format="NCHW", str weight_format="IOHW", str precision="float")
+    data_format="NCHW", str weight_format="IOHW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv2dTransposeInferMeta, spmd_rule: Conv2dTransposeInferSpmd}
@@ -500,7 +522,7 @@
 - op: conv3d_transpose
   args: (Tensor x, Tensor filter, Tensor bias, Tensor input_scale, Tensor input_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] strides={1, 1, 1}, int64_t[] paddings={0, 0, 0}, int64_t[] output_padding={},
     int64_t[] output_size={}, str padding_algorithm="NOTSET", int64_t groups=1, int64_t[] dilations={1, 1, 1}, str
-    data_format="NCDHW", str weight_format="IODHW", str precision="float")
+    data_format="NCDHW", str weight_format="IODHW", str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
   optional: bias, input_scale, input_zp, weight_scale, weight_zp, out_scale, out_zp
   infer_meta: {func: Conv3dTransposeInferMeta, spmd_rule: Conv3dTransposeInferSpmd}
@@ -732,7 +754,7 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: grid_sample
   args: (Tensor x, Tensor grid, str mode = "bilinear", str padding_mode = "zeros", bool align_corners
-    = true)
+    = true, str data_format = "NCHW")
   output: Tensor(out)
   infer_meta:
     func: GridSampleBaseInferMeta
@@ -843,6 +865,15 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
   kernel: {func: remainder}
+- op: einsum
+  args: (Tensor[] operands, str equation)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: matmul_integer
+  args: (Tensor a, Tensor b, Tensor a_zero_point, Tensor b_zero_point)
+  optional: a_zero_point, b_zero_point
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: matmul
   args: (Tensor x, Tensor y, Tensor bias, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, bool transA=false, bool transB=false, str precision="float", DataType out_dtype=DataType::UNDEFINED)
   output: Tensor(out)
@@ -908,7 +939,7 @@
   kernel: {func: dequantize_linear}
 - op: batch_norm
   args: (Tensor x, Tensor scale, Tensor bias, Tensor mean, Tensor variance, float epsilon=1e-5, float
-    momentum=0.9, bool is_test=true, bool use_global_stats=false)
+    momentum=0.9, bool is_test=true, bool use_global_stats=false, int64_t channel_axis=-1)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: BatchNormInferMeta}
@@ -1019,7 +1050,29 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # InferMetaForOp validates the whole-operator contract; no phi/SPE kernel dispatch.
 - op: dynamic_quantize_linear
-  args: (Tensor x, DataType dtype = DataType::UINT8)
+  # A weight-DQ rewrite can request a representable lower bound for the activation scale.
+  args: (Tensor x, DataType dtype = DataType::UINT8, float min_scale = 0.0)
   output: Tensor(out), Tensor(scale), Tensor(zero_point)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   # Three-result shape/dtype inference is implemented by InferMetaForOp.
+- op: lstm_recurrence
+  # Recurrence of a forward LSTM whose input projection X*W is a separate matmul.
+  # xw is [S,B,4H] in the I/O dtype, R is canonical row-major FP32 or FP16 [4H,H],
+  # and the optional FP32 bias keeps both ONNX halves as [1,8H]. Initial states
+  # and all results use the I/O dtype. Absent optional inputs retain their slots.
+  args: (Tensor xw, Tensor r, Tensor bias, Tensor initial_h, Tensor initial_c)
+  optional: bias, initial_h, initial_c
+  output: Tensor(y), Tensor(y_h), Tensor(y_c)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: geglu
+  # Fused GeGLU: out = gelu(x, approximate) * gate.
+  # Same-shape only (no broadcasting), FP32 and FP16 only, non-quantized.
+  args: (Tensor x, Tensor gate, str approximate = "none")
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: swiglu
+  # Fused SwiGLU: out = swish(x) * gate = (x * sigmoid(x)) * gate.
+  # Same-shape only (no broadcasting), FP32 and FP16 only, non-quantized.
+  args: (Tensor x, Tensor gate)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface

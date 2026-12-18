@@ -7,7 +7,7 @@ if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
 else()
   message(STATUS "Skipping spine_kernel_ext RVV benchmarks: RVV is unavailable")
 endif()
-# default_legacy/ and tile_compiler/ retain old executor latency sources only.
+# tile_compiler/ retains old executor latency sources only.
 
 set(TARGET_MICRO_BENCH_NAME spacemit_ep_micro_bench_test)
 
@@ -34,7 +34,6 @@ target_link_libraries(
           benchmark
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
-          ${MIMALLOC_LIB}
           ${ABSEIL_LIBS})
 
 install(

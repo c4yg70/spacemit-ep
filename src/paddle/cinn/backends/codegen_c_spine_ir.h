@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,6 +52,7 @@ inline constexpr int64_t kConstantArena = 2000;
 inline constexpr int64_t kConstantPointerTable = 3000;
 inline constexpr int64_t kIntermediatePointerTable = 4000;
 inline constexpr int64_t kContribOperatorCtxTable = 5000;
+inline constexpr int64_t kContribOperatorWorkspace = 6000;
 
 /// One operator invocation emitted inside the generated Forward scheduler.
 struct SpineEmitCOperatorCall {
@@ -249,6 +250,8 @@ class CodeGenCSpine : public CodeGenC {
     // Half constants use spine-kernel's `_spe_fp16_` (constructible from
     // float/double) instead of cinn::common::float16, which the generated
     // source does not provide.
+    void Visit(const ir::IntImm * op) override;
+    void Visit(const ir::UIntImm * op) override;
     void Visit(const ir::FloatImm * op) override;
     // Casts into `_spe_fp16_` go through `(float)` first so an integer source
     // does not hit the float/double/int32/int64 constructor overload set.

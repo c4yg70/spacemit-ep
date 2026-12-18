@@ -62,12 +62,12 @@ void * AllocPlainHook(int64_t handle, int64_t size, int64_t type) noexcept {
     }
 }
 
-void FreePlainHook(int64_t handle, void * buffer, int64_t type) noexcept {
+void FreePlainHook(int64_t handle, void * buffer, int64_t) noexcept {
     if (handle == 0 || buffer == nullptr) {
         return;
     }
     try {
-        StateOf(handle)->allocator.ReleasePlain(buffer, type);
+        StateOf(handle)->allocator.ReleasePlain(buffer);
     } catch (...) {
         // A release the ledger does not recognize is a caller bug. The ledger is
         // unchanged and still owns the block, so teardown frees it exactly once.
@@ -345,9 +345,10 @@ const std::vector<SpineTensorDesc> & SpineRunContext::Outputs() const {
 }
 
 size_t SpineRunContext::ArenaBytes() const {
-    // Only allocation id 1000, the intermediate arena. The pointer tables, the
-    // site table and every site's own context are additional per-context memory
-    // that this number does not cover.
+    // Total bytes managed by alloc_with_id_fn (the intermediate arena, its
+    // pointer table, and any shared whole-operator workspace). Plain-family
+    // allocations (the site table and per-site metadata blocks) are tracked
+    // separately.
     return state_->arena_bytes;
 }
 

@@ -102,8 +102,11 @@ class IR_API DenseTensorType : public Type::TypeBase<DenseTensorType,
   __macro(Int8Type, "t_i8");               \
   __macro(UInt8Type, "t_ui8");             \
   __macro(Int16Type, "t_i16");             \
+  __macro(UInt16Type, "t_ui16");           \
   __macro(Int32Type, "t_i32");             \
+  __macro(UInt32Type, "t_ui32");           \
   __macro(Int64Type, "t_i64");             \
+  __macro(UInt64Type, "t_ui64");           \
   __macro(IndexType, "t_index");           \
   __macro(BoolType, "t_bool");             \
   __macro(Complex64Type, "t_c64");         \
@@ -126,8 +129,11 @@ IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Float16Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Float32Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Float64Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Int16Type)
+IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::UInt16Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Int32Type)
+IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::UInt32Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Int64Type)
+IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::UInt64Type)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::BoolType)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::IndexType)
 IR_EXPORT_DECLARE_EXPLICIT_TYPE_ID(pir::Complex64Type)

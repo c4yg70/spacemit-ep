@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/pointwise_ops.h"
 #include "paddle/cinn/hlir/framework/pir/utils.h"
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 #include "paddle/cinn/lang/placeholder.h"
@@ -192,6 +193,9 @@ OpTileInvocation MakeOpTileInvocation(const ::pir::Operation *                  
 // --- shared lowering helpers ------------------------------------------------
 
 std::string SpeDtypeName(common::Type type) {
+    if (type.is_bool()) {
+        return "bool";
+    }
     if (type.is_float(32)) {
         return "float";
     }
@@ -210,11 +214,23 @@ std::string SpeDtypeName(common::Type type) {
     if (type.is_int(8)) {
         return "int8_t";
     }
+    if (type.is_int(16)) {
+        return "int16_t";
+    }
+    if (type.is_uint(16)) {
+        return "uint16_t";
+    }
     if (type.is_int(32)) {
         return "int32_t";
     }
+    if (type.is_uint(32)) {
+        return "uint32_t";
+    }
     if (type.is_int(64)) {
         return "int64_t";
+    }
+    if (type.is_uint(64)) {
+        return "uint64_t";
     }
     PADDLE_THROW(::common::errors::InvalidArgument("unsupported spe kernel dtype"));
 }
@@ -360,9 +376,8 @@ WindowRowTable BuildWindowRowTable(const WindowGeometry &      geometry,
                                    const std::string &         dtype) {
     // The table length is a COMPILE-TIME count (the generated std::array<const
     // T*, N> is statically sized), so the call's oh must be a constant. The
-    // dwconv lowering passes its solved oh macro step (h_tile folds output rows
-    // into one multi-row call); pool still calls per row (oh == 1). Either way
-    // the constant rides through and the table grows accordingly.
+    // window lowering passes the solved h_tile macro step. The kernel sees
+    // the live output row count, which can shrink at the tail.
     PADDLE_ENFORCE_EQ(output_h_count.is_constant(), true,
                       ::common::errors::InvalidArgument("window row table requires a compile-time output row count"));
     PADDLE_ENFORCE_EQ(frame.col_stride.defined(), true,
@@ -383,14 +398,14 @@ WindowRowTable BuildWindowRowTable(const WindowGeometry &      geometry,
         ClampExpr(ir::Sub::Make(ir::Expr(int64_t(0)), start_w), ir::Expr(int64_t(0)), required_w);
     const ir::Expr valid_w_end = ClampExpr(ir::Sub::Make(readable_w, start_w), valid_w_begin, required_w);
 
-    // Row pointers, one per LOGICAL window row i. Semantic validity always
-    // derives from the image placement: row i is valid iff the image-clipped
-    // frame contains start_h + i.
+    // When the entire width is padding there is no first readable column.
+    // Even a real image row must then short-circuit before pointer formation.
+    const auto has_columns = ir::LT::Make(valid_w_begin, valid_w_end);
     std::vector<ir::Expr> rows;
     rows.reserve(static_cast<std::size_t>(required_rows_ct));
     for (int64_t i = 0; i < required_rows_ct; ++i) {
         const ir::Expr row_frame = ir::Add::Make(start_h, ir::Expr(i));
-        const ir::Expr valid =
+        const ir::Expr valid_row =
             ir::And::Make(ir::GE::Make(row_frame, ir::Expr(int64_t(0))), ir::LT::Make(row_frame, readable_h));
         // Direct (design §7.6): the buffer is the input itself, read in place.
         // Row i's physical row is start_h + i and the row's first valid column
@@ -406,7 +421,7 @@ WindowRowTable BuildWindowRowTable(const WindowGeometry &      geometry,
         const ir::Expr row_base = ir::Add::Make(
             ir::Add::Make(frame.col_base, ir::Mul::Make(ir::Add::Make(start_h, ir::Expr(i)), frame.row_stride)),
             ir::Mul::Make(ir::Add::Make(start_w, valid_w_begin), frame.col_stride));
-        rows.push_back(MakeSpeRowPointer(valid, ir::Add::Make(frame.staged, row_base)));
+        rows.push_back(MakeSpeRowPointer(ir::And::Make(valid_row, has_columns), ir::Add::Make(frame.staged, row_base)));
     }
 
     // iw_stride: the input's physical W stride (element step between adjacent
@@ -464,28 +479,6 @@ ir::Expr MakeSpeUnaryConfig(const std::string & kind, const std::vector<ir::Expr
 
 // --- dispatch ---------------------------------------------------------------
 
-namespace {
-
-// Whether `op_name` is a pd_op elementwise op, and if so whether it is binary
-// (unary otherwise).
-enum class ElemwiseKind { kNone, kUnary, kBinary };
-
-ElemwiseKind ElemwiseKindFromName(const std::string & op_name) {
-    if (op_name == "pd_op.tanh" || op_name == "pd_op.sigmoid" || op_name == "pd_op.relu" || op_name == "pd_op.exp" ||
-        op_name == "pd_op.clip" || op_name == "pd_op.swish" || op_name == "pd_op.hard_sigmoid" ||
-        op_name == "pd_op.hard_swish" || op_name == "pd_op.gelu" || op_name == "pd_op.quantize_linear" ||
-        op_name == "pd_op.dequantize_linear" || op_name == "pd_op.erf" || op_name == "pd_op.sqrt" || op_name == "pd_op.log" || op_name == "pd_op.neg" || op_name == "pd_op.softplus" || op_name == "pd_op.sin" || op_name == "pd_op.cos") {
-        return ElemwiseKind::kUnary;
-    }
-    if (op_name == "pd_op.add" || op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
-        op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {
-        return ElemwiseKind::kBinary;
-    }
-    return ElemwiseKind::kNone;
-}
-
-}  // namespace
-
 bool HasNonOverlappingPositiveStrides(const std::vector<int64_t> & shape,
                                       const std::vector<int64_t> & strides_elements) {
     if (shape.empty() || shape.size() != strides_elements.size()) {
@@ -509,7 +502,8 @@ bool HasNonOverlappingPositiveStrides(const std::vector<int64_t> & shape,
 bool SupportsStridedPointwiseOutput(const ::pir::Operation & op,
                                     const std::vector<int64_t> & shape,
                                     const std::vector<int64_t> & strides_elements) {
-    if (ElemwiseKindFromName(op.name()) == ElemwiseKind::kNone && op.name() != "pd_op.cast") {
+    const auto * pointwise = ::spacemit::core::FindPointwise(op.name());
+    if ((!pointwise || !pointwise->tile_elementwise) && op.name() != "pd_op.cast") {
         return false;
     }
     if ((op.name() == "pd_op.quantize_linear" || op.name() == "pd_op.dequantize_linear") &&
@@ -555,6 +549,9 @@ bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
         return false;
     }
     const auto & name = op.name();
+    if (name == "pd_op.grid_sample") {
+        return shape.size() == 4;
+    }
     if (name == "pd_op.permute_expand_single_axis") {
         // PermuteExpandSingleAxisForward supports pitched pixels via per-column
         // fill_n and passes out.strides[2] to permute; only the innermost
@@ -638,7 +635,7 @@ bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool outp
         }
         return HasNonOverlappingPositiveStrides(shape, strides_elements);
     }
-    if (op.name() == "pd_op.mean") {
+    if (op.name() == "pd_op.mean" || op.name() == "pd_op.sum") {
         // Multi-axis reduction is one accumulation. A section with row gaps
         // must be materialized by bufferization before its axes can flatten.
         if (shape.size() != strides_elements.size()) return false;
@@ -718,14 +715,9 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
         return LowerPool2dMax(invocation, ctx);
     }
 
-    // Elementwise (unary / binary), dispatched by op name.
-    switch (ElemwiseKindFromName(op->name())) {
-        case ElemwiseKind::kUnary:
-            return LowerUnary(invocation, ctx);
-        case ElemwiseKind::kBinary:
-            return LowerBinary(invocation, ctx);
-        case ElemwiseKind::kNone:
-            break;
+    if (const auto * pointwise = ::spacemit::core::FindPointwise(op->name());
+        pointwise && pointwise->tile_elementwise) {
+        return pointwise->data_arity == 2 ? LowerBinary(invocation, ctx) : LowerUnary(invocation, ctx);
     }
 
     // Auxiliary quantized-convolution parameter operations.
@@ -811,6 +803,9 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
     if (op->name() == "pd_op.gather") {
         return LowerGather(invocation, ctx);
     }
+    if (op->name() == "pd_op.gather_elements") {
+        return LowerGatherElements(invocation, ctx);
+    }
 
     // Bufferization owns the bound result views and any required storage
     // copies. These alias operations emit no data movement themselves.
@@ -824,7 +819,7 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
         return LowerLayerNormalization(invocation, ctx);
     }
 
-    if (op->name() == "pd_op.mean") { return LowerMean(invocation, ctx); }
+    if (op->name() == "pd_op.mean" || op->name() == "pd_op.sum") { return LowerMean(invocation, ctx); }
 
     // Both variants share partitioning, worker geometry and workspace; only
     // their final numerical kernels differ.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/yolo_decode_fusion_pass.h"
 
 #include <algorithm>
@@ -19,12 +20,12 @@ namespace pir {
 namespace {
 using Dims = std::vector<int64_t>;
 
-std::optional<Dims> ConstantIntegers(::pir::Value value, const QuantizationContext * constants) {
+std::optional<Dims> ConstantIntegers(::pir::Value value, const TensorDataContext * constants) {
     if (!value) return std::nullopt;
     auto type = value.type().dyn_cast<::pir::DenseTensorType>();
     if (!type || type.dims().size() != 1 || type.dims()[0] <= 0) return std::nullopt;
     if (auto literal = ::paddle::dialect::ReadAssignValueIntegers(value)) return literal;
-    const auto * bytes = constants ? constants->Find(value) : nullptr;
+    const auto bytes = constants ? constants->Find(value) : std::nullopt;
     const size_t width = type.dtype().isa<::pir::Int64Type>() ? 8 : type.dtype().isa<::pir::Int32Type>() ? 4 : 0;
     if (!bytes || !width || static_cast<uint64_t>(type.dims()[0]) > std::numeric_limits<size_t>::max() / width ||
         bytes->size() != static_cast<size_t>(type.dims()[0]) * width) return std::nullopt;
@@ -93,7 +94,7 @@ bool SamePair(::pir::Operation * op, ::pir::Value a, ::pir::Value b) {
            (op->operand_source(0) == b && op->operand_source(1) == a);
 }
 
-bool Reshape(::pir::Operation * op, const Dims & expected, const QuantizationContext * constants) {
+bool Reshape(::pir::Operation * op, const Dims & expected, const TensorDataContext * constants) {
     if (!Attributes(op, {"shape", "allowzero"}) ||
         (!Integer(op, "allowzero", 0, 0) && !Integer(op, "allowzero", 1, 0))) return false;
     const auto shape = op->attribute("shape");
@@ -140,7 +141,7 @@ bool Slice(::pir::Operation * op, int64_t start, int64_t end) {
 }
 
 bool TryFuse(::pir::Operation * root, ::pir::Block & block, std::vector<::pir::Value> * outputs,
-             const QuantizationContext * constants) {
+             const TensorDataContext * constants) {
     if (!IsNamed(root, "pd_op.concat") || root->num_results() != 1 || !PlainInputs(root, 2) ||
         !Attributes(root, {"axis"}) || !Axis(root, 1, 3)) return false;
     auto * multiply = Producer(root->operand_source(0), "pd_op.multiply", 2);
@@ -287,8 +288,8 @@ YoloDecodeFusionPass::YoloDecodeFusionPass() : ::pir::Pass("yolo_decode_fusion_p
 
 void YoloDecodeFusionPass::Run(::pir::Operation * op) {
     auto & block = op->dyn_cast<::pir::ModuleOp>().block();
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
-    auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto * outputs = ::pir::GraphOutputs(*this);
+    auto * constants = ::pir::GraphTensors(*this);
     bool changed;
     do {
         changed = false;

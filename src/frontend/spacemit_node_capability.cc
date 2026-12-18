@@ -4,10 +4,8 @@
 #include "utils/utils.h"
 
 #include "frontend/spacemit_node_capability.h"
-#include "paddle/frontend/utils.h"
+#include "paddle/frontend/op_utils.h"
 #include "utils/node_helper.h"
-
-#include "backend/default_legacy/spine_default_legacy_capability.h"
 
 namespace onnxruntime {
 
@@ -65,7 +63,13 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
                                                                const ::spacemit::framework::SpineGraph & graph) const {
     // A plugin EP is only shown nodes that are not yet assigned, so there is no
     // EProvider-type pre-check here.
-    UNUSED_PARAMETER(graph);
+    // The LSTM family is implemented by the Default backend. Its source contract
+    // checks every dtype itself, and the generic check below would reject a node
+    // that omits Y and keeps only Y_h or Y_c.
+    if (node->OpType() == "LSTM" || node->OpType() == "DynamicQuantizeLSTM") {
+        return ResolveDefaultLstm(*node, graph) ? std::make_pair<bool, int64_t>(true, 10) :
+                                                  std::make_pair<bool, int64_t>(false, 0);
+    }
     if (!IsTypeSupported(node, graph)) {
         return std::make_pair<bool, int64_t>(false, 0);
     }
@@ -77,6 +81,7 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         { "ConvTranspose",         10 },
         { "Gemm",                  10 },
         { "MatMul",                10 },
+        { "Einsum",                10 },
         { "DynamicQuantizeMatMul", 10 },
         { "DynamicQuantizeLSTM",   10 },
         { "LSTM",                  10 },
@@ -111,20 +116,9 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
         }
     }
 
-    // Claim only outer-product Einsum; other equations stay on ORT CPU.
-    if (node_type == "Einsum") {
-        const auto & attrs = node->Attributes();
-        auto         eq_it = attrs.find("equation");
-        if (eq_it == attrs.end() || !::spacemit::operators::IsEinsumOuterProductEquation(eq_it->second.s())) {
-            return std::make_pair<bool, int64_t>(false, 0);
-        }
-    }
-
-    if (node_type == "DynamicQuantizeLSTM" && !::spacemit::operators::IsDynamicQuantizeLstmSupported(node, graph)) {
-        return std::make_pair<bool, int64_t>(false, 0);
-    }
-    if (node_type == "LSTM" && !::spacemit::operators::IsLstmSupported(node, graph)) {
-        return std::make_pair<bool, int64_t>(false, 0);
+    if (node_type == "Shape") {
+        return ResolveShape(*node) ? std::make_pair<bool, int64_t>(true, std::move(score)) :
+                                     std::make_pair<bool, int64_t>(false, 0);
     }
 
     return std::make_pair<bool, int64_t>(true, std::move(score));
@@ -132,7 +126,7 @@ std::pair<bool, int64_t> SpineNodeDefaultCapability::Supported(const ::spacemit:
 
 bool SpineNodeDefaultCapability::IsTypeSupported(const ::spacemit::framework::SpineNode *  node,
                                                  const ::spacemit::framework::SpineGraph & graph) const {
-    const auto * input       = node->InputPtr(node->OpType() == "Where" ? 1 : 0);
+    const auto * input       = node->InputPtr(0);
     const auto * output      = node->OutputCount() ? node->OutputPtr(0) : nullptr;
     const auto * input_type  = input ? input->GetDeclaredType() : nullptr;
     const auto * output_type = output ? output->GetDeclaredType() : nullptr;
@@ -151,27 +145,23 @@ std::pair<bool, int64_t> SpineConvNodeCapability::Supported(const ::spacemit::fr
     bool    supported          = false;
     int64_t score              = 0;
     std::tie(supported, score) = SpineNodeDefaultCapability::Supported(node, graph);
-    auto node_type             = node->OpType();
-
     if (supported) {
-        const auto & attrs = node->Attributes();
-        // kernel rank should be less than 1 or 2
+        const auto & attrs  = node->Attributes();
+        const auto * weight = node->InputPtr(1);
         if (attrs.find("kernel_shape") != attrs.end()) {
             auto & kernel_shape_attr = attrs.at("kernel_shape");
             if (kernel_shape_attr.ints_size() > 3) {
                 supported = false;
             }
-        } else if (node_type == "ConvTranspose" && node->Inputs().size() > 1 && node->Inputs()[1]) {
-            // Initializer membership (including constant-fed DQ) is checked
-            // below; both forms retain IO[spatial] shape without kernel_shape.
-            const auto & dims = node->Inputs()[1]->Dim();
+        } else if (weight && weight->Exists()) {
+            // ONNX defaults kernel_shape to the spatial dimensions of W for both convolutions.
+            const auto & dims = weight->Dim();
             supported         = dims.size() >= 3 && dims.size() <= 5 &&
                         std::all_of(dims.begin(), dims.end(), [](int64_t dim) { return dim > 0; });
         } else {
             supported = false;
         }
-        const auto * weight           = node->InputPtr(1);
-        bool         check_b_constant = weight && weight->Exists() && graph.IsConstantInitializer(weight->Name());
+        bool check_b_constant = weight && weight->Exists() && graph.IsConstantInitializer(weight->Name());
         if (weight && weight->GetProducer().Exists()) {
             const auto * producer = weight->GetProducer().GetNode();
             check_b_constant =
@@ -413,14 +403,19 @@ std::pair<bool, int64_t> SpineTensorNodeCapability::Supported(const ::spacemit::
         auto & op_name = node->Name();
         if (op_type == "Reshape" || op_type == "Squeeze" || op_type == "Unsqueeze" || op_type == "Split" ||
             op_type == "Slice" || op_type == "Tile" || op_type == "Expand") {
-            int  input_idx   = 0;
-            auto node_inputs = node->Inputs();
-            for (auto input_def : node_inputs) {
-                auto input_name = input_def ? input_def->Name() : std::string();
-                if (input_idx != 0) {
-                    supported = supported && (!input_def || graph.IsConstantInitializer(input_name));
+            const bool shape_derived_reshape =
+                op_type == "Reshape" && ResolveShapeDerivedReshape(*node, graph, nullptr, /*allow_runtime_shape=*/true);
+            const bool shape_derived_slice = op_type == "Slice" && ResolveShapeDerivedSlice(*node, graph);
+            if (!shape_derived_slice) {
+                int  input_idx   = 0;
+                auto node_inputs = node->Inputs();
+                for (auto input_def : node_inputs) {
+                    auto input_name = input_def ? input_def->Name() : std::string();
+                    if (input_idx != 0 && !(shape_derived_reshape && input_idx == 1)) {
+                        supported = supported && (!input_def || graph.IsConstantInitializer(input_name));
+                    }
+                    ++input_idx;
                 }
-                ++input_idx;
             }
         }
         if (op_type == "Slice") {
@@ -466,23 +461,50 @@ std::pair<bool, int64_t> SpineScatterNDNodeCapability::Supported(
     return std::make_pair<bool, int64_t>(std::move(supported), std::move(score));
 }
 
-std::pair<bool, int64_t> SpineGridSampleNodeCapability::Supported(
+std::pair<bool, int64_t> SpineGridSampleNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                                  const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveGridSample(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineWhereNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                             const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveWhere(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineCompareNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveCompare(*node);
+    if (!supported) {
+        return { false, 0 };
+    }
+    return { true, node->OpType() == "Equal" ? 10 : 1 };
+}
+
+std::pair<bool, int64_t> SpineLogicalNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveLogical(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineBitwiseNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                               const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveBitwise(*node);
+    return { supported, supported ? 1 : 0 };
+}
+
+std::pair<bool, int64_t> SpineConstantOfShapeNodeCapability::Supported(
     const ::spacemit::framework::SpineNode *  node,
     const ::spacemit::framework::SpineGraph & graph) const {
-    bool    supported          = false;
-    int64_t score              = 0;
-    std::tie(supported, score) = SpineNodeDefaultCapability::Supported(node, graph);
+    const bool supported = ResolveConstantOfShape(*node, graph);
+    return { supported, supported ? 1 : 0 };
+}
 
-    if (supported) {
-        auto node_inputs = node->Inputs();
-        if (node_inputs.empty() || node_inputs[0] == nullptr || node_inputs[0]->GetShape() == nullptr) {
-            supported = false;
-        } else {
-            supported = node_inputs[0]->GetShape()->dim_size() == 4;
-        }
-    }
-
-    return std::make_pair<bool, int64_t>(std::move(supported), std::move(score));
+std::pair<bool, int64_t> SpineGatherElementsNodeCapability::Supported(const ::spacemit::framework::SpineNode * node,
+                                                                      const ::spacemit::framework::SpineGraph &) const {
+    const bool supported = ResolveGatherElements(*node, nullptr, /*allow_dynamic=*/true);
+    return { supported, supported ? 1 : 0 };
 }
 
 std::pair<bool, int64_t> SpinePadNodeCapability::Supported(const ::spacemit::framework::SpineNode *  node,

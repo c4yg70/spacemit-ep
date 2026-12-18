@@ -2,14 +2,14 @@
 
 基于 ONNX Runtime **公共 C++ API** 的精简精度测试工具，仅支持 CPU 和标准 plugin EP。
 不编译、包含或链接 ONNX Runtime 的内部源码；TensorProto 解析使用独立的 ONNX/protobuf。
-当前匹配本项目的 ONNX Runtime 1.31.1 SDK。
+最低支持 ONNX Runtime 1.31.1 SDK（默认使用项目配置的预编译 SDK）。
 
 ## 构建
 
 项目构建通过 `SPACEMIT_EP_BUILD_TOOLS=ON` 启用，`scripts/build.sh` 默认启用。
 安装和发布包中的路径为 `bin/onnx_test_runner`。
 
-也可仅用安装后的依赖单独构建，无需 EP 或 ONNX Runtime 源码：
+也可从本仓库单独构建工具，只需工具代码和已安装的依赖。
 
 ```bash
 cmake -S tools/onnx_test_runner -B build/onnx_test_runner \
@@ -64,13 +64,15 @@ onnx_test_runner -e cpu "$MODEL_DATA_DIR"
 onnx_test_runner \
     -l "$SPACEMIT_EP_LIB" -e SpacemiTExecutionProvider \
     -i "SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|2" \
-    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0" \
+    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 optimization.disable_specified_optimizers|WeightBiasQuantization" \
     -c 2 -r 3 "$MODEL_DATA_DIR"
 ```
 
 EP 通过 `RegisterExecutionProviderLibrary` 注册，从 `GetEpDevices` 中选择首个名称匹配的设备，
 再通过 `AppendExecutionProvider_V2` 加入 Session。`-e` 必须是 factory 返回的完整名称。
-工具不隐式注入 SpacemiT session 配置；上述 `-C` 显式配置 int8 QDQ 和 spinning。
+选择 `SpacemiTExecutionProvider` 且 `-C` 未指定 `optimization.disable_specified_optimizers` 时，
+工具默认将它设为 `WeightBiasQuantization`，避免 ORT 提前把浮点偏置舍入为 INT32。
+显式传入的完整禁用列表优先。CPU 和其他 EP 沿用各自设置。INT8 QDQ 和 spinning 仍由 `-C` 指定。
 未接管的节点默认允许 ORT 回退 CPU；检查全图 EP 支持时，可在 `-C` 中增加
 `session.disable_cpu_ep_fallback|1`。
 

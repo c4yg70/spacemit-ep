@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "paddle/cinn/ir/utils/ir_compare.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/permute_expand_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
@@ -21,6 +22,8 @@ namespace cinn::hlir::framework {
 namespace {
 
 constexpr OperatorCallSpec kOperators[] = {
+    { "pd_op.grid_sample", "mlir::speir::speoperator", "GridSampleForward", "GridSamplePrepare",
+      4, 2, 2, 1, GroupExecutionKind::kWholeOperator },
     { "pd_op.rotary_embedding",           "mlir::speir::speoperator", "RotaryEmbeddingForward",         "RotaryEmbeddingPrepare", 4, 3, 3,
      1,                                                                                                                                       GroupExecutionKind::kWholeOperator },
     { "pd_op.attention",                  "mlir::speir::speoperator", "AttentionForward",               "AttentionPrepare",       4, 3, 4, 1,
@@ -240,7 +243,9 @@ void ValidateWholeOperator(const ::pir::Operation & op, bool require_static) {
     }
     // Semantic validation belongs beside the registry, before dispatch planning.
     std::vector<int64_t> shape;
-    if (op.name() == "pd_op.rotary_embedding") {
+    if (op.name() == "pd_op.grid_sample") {
+        shape = paddle::dialect::ValidateGridSample(inputs, op.attributes(), require_static);
+    } else if (op.name() == "pd_op.rotary_embedding") {
         shape = paddle::dialect::ValidateRotaryEmbedding(inputs, op.attributes(), require_static);
     } else if (op.name() == "pd_op.attention") {
         shape = paddle::dialect::ValidateAttention(inputs, op.attributes(), require_static);

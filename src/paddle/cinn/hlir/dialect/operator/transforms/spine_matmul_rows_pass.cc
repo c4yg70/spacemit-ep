@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_matmul_rows_pass.h"
 
 #include <algorithm>
@@ -27,14 +28,12 @@ using ::pir::MakeTensorType;
 using ::pir::ModuleOp;
 using ::pir::Operation;
 using ::pir::Pass;
-using ::pir::QuantizationContext;
+using ::pir::TensorDataContext;
 using ::pir::ReplaceValueAndOutputs;
 using ::pir::StrAttribute;
 using ::pir::Value;
 using ::pir::ValueDims;
 using ::pir::ValueDtype;
-using ::pir::kGraphOutputsAttr;
-using ::pir::kQuantizationContextAttr;
 namespace static_tensor = ::pir::static_tensor;
 
 bool IsOutput(Value value, const std::vector<Value> * outputs) {
@@ -46,7 +45,7 @@ bool FloatPrecision(Operation * op) {
     return !precision || (precision.isa<StrAttribute>() && precision.dyn_cast<StrAttribute>().AsString() == "float");
 }
 
-bool MatchRows(Operation * op, const QuantizationContext * constants, int64_t * rows) {
+bool MatchRows(Operation * op, const TensorDataContext * constants, int64_t * rows) {
     if (!IsNamed(op, "pd_op.matmul") || !constants || op->num_results() != 1 || op->num_operands() < 2 ||
         !FloatPrecision(op) || !constants->IsInitializer(op->operand_source(1))) return false;
     const auto lhs = ValueDims(op->operand_source(0));
@@ -108,8 +107,8 @@ class MatmulRowsPass : public Pass {
 
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-        auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
         std::vector<Operation *> matrices;
         for (auto & op : block) {
             if (IsNamed(&op, "pd_op.matmul")) matrices.push_back(&op);
@@ -150,14 +149,23 @@ class MatmulRowsPass : public Pass {
             }
             builder.set_insertion_point(endpoint);
             const auto restored = builder.Build<paddle::dialect::ReshapeOp>(folded->result(0), original_shape);
-            // Preserve the removed MatMul's semantic boundary. Expanding a
-            // flat spatial row axis alone cannot recover the original batch
-            // roles, which remain observable at residual consumers.
-            using Role = paddle::dialect::AxisRole;
-            std::vector<Role> roles(original_shape.size(), Role::kBatch);
-            roles[roles.size() - 2] = Role::kSpatial;
-            roles.back() = Role::kChannel;
-            paddle::dialect::SetReshapeResultRoles(restored.operation(), roles);
+            // Only an external activation with multiple non-singleton row axes
+            // needs the rank-default [batch..., spatial, channel] boundary on
+            // the restoring reshape. Single non-singleton row axes (such as
+            // sequence-first [S, 1, C]) and producer-defined activations must
+            // keep their proven row roles through ordinary reshape propagation
+            // instead of overwriting them with a batch/spatial fallback.
+            size_t non_singleton_row_axes = 0;
+            for (size_t i = 0; i + 1 < original_shape.size(); ++i) {
+                if (original_shape[i] > 1) ++non_singleton_row_axes;
+            }
+            if (non_singleton_row_axes > 1 && !mm->operand_source(0).defining_op()) {
+                using Role = paddle::dialect::AxisRole;
+                std::vector<Role> roles(original_shape.size(), Role::kBatch);
+                roles[roles.size() - 2] = Role::kSpatial;
+                roles.back() = Role::kChannel;
+                paddle::dialect::SetReshapeResultRoles(restored.operation(), roles);
+            }
             ReplaceValueAndOutputs(endpoint->result(0), restored.result(0), outputs);
             if (activation) activation->Erase();
             mm->Erase();

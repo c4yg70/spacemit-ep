@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
+#include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_pointwise_view.h"
+#include <array>
 #include <gtest/gtest.h>
 
 namespace spacemit::operator_impl::detail {
@@ -19,6 +22,42 @@ int64_t BroadcastIndex(int64_t flat, const core::SpineDims & output, const core:
         }
     }
     return index;
+}
+
+TEST(PointwiseAddress, MixedWidthsPreserveOffsetsPitchesAndTailGuards) {
+    // The two element offsets are equal, but the physical offsets and pitches differ.
+    std::array<_spe_fp16_, 32> input;
+    std::array<float, 32>      output, expected;
+    input.fill(static_cast<_spe_fp16_>(-1.f));
+    output.fill(-99.0f);
+    expected.fill(-99.0f);
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 7; ++col) {
+            const size_t index = 1 + row * 10 + col;
+            expected[index]    = 10.f * row + col;
+            input[index]       = static_cast<_spe_fp16_>(expected[index]);
+        }
+    }
+    CallUnary2D(&ext::scalar::spe_cast_2d<_spe_fp16_, float>,
+                InputView::FromElements(input.data(), 1, 10, sizeof(_spe_fp16_)),
+                OutputView::FromElements(output.data(), 1, 10, sizeof(float)), 3, 7);
+    EXPECT_EQ(output, expected);
+}
+
+TEST(PointwiseAddress, BinaryBroadcastPreservesIndependentRowGeometry) {
+    std::array<int32_t, 15> left{ 0, 1, 2, 3, 0, 0, 4, 5, 6, 0, 0, 7, 8, 9, 0 };
+    std::array<int32_t, 6>  right{ 0, 0, 10, 20, 30, 0 };
+    std::array<int32_t, 18> output{}, expected{};
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            expected[2 + 6 * row + col] = left[1 + 5 * row + col] - right[2 + col];
+        }
+    }
+    CallBinary2D(&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, sk::spe_binary_op::SUB>,
+                 InputView::FromElements(left.data(), 1, 5, sizeof(int32_t)),
+                 InputView::FromElements(right.data(), 2, 3, sizeof(int32_t)),
+                 OutputView::FromElements(output.data(), 2, 6, sizeof(int32_t)), 3, 3, 1, 3);
+    EXPECT_EQ(output, expected);
 }
 
 TEST(BinaryBroadcastSchedule, CoalescesWholeTensorWithoutChangingScalarOperandRoles) {

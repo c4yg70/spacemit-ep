@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
@@ -25,7 +26,7 @@ Value MakeReshape(Operation * anchor, Block & block, Value input) {
 
 // A merged axis owns an ordered sequence of original axes. Prove the final
 // order after the outer transpose, ignoring unit axes which move no elements.
-bool RoundTrip(Operation * outer, const QuantizationContext * constants, Value * input) {
+bool RoundTrip(Operation * outer, const TensorDataContext * constants, Value * input) {
     Dims last_perm, first_perm;
     if (!Permutation(outer, &last_perm)) return false;
     auto * reshape = outer->operand_source(0).defining_op();
@@ -57,7 +58,7 @@ bool RoundTrip(Operation * outer, const QuantizationContext * constants, Value *
     return true;
 }
 
-bool Rewrite(Operation * op, Block & block, const QuantizationContext * constants, std::vector<Value> * outputs) {
+bool Rewrite(Operation * op, Block & block, const TensorDataContext * constants, std::vector<Value> * outputs) {
     Value input;
     if (IsNamed(op, "pd_op.transpose")) {
         Dims perm;
@@ -92,8 +93,8 @@ class TensorViewCanonicalizePass : public Pass {
     TensorViewCanonicalizePass() : Pass("tensor_view_canonicalize_pass", 2) {}
     void Run(Operation * module) override {
         auto & block = module->dyn_cast<ModuleOp>().block();
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-        auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
+        auto * constants = ::pir::GraphTensors(*this);
         // Only replace the current endpoint. Intermediates can be exported or
         // shared and remain alive until the output-aware DCE proves otherwise.
         bool changed;

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "poolnd_quantization.h"
 #include "spe_kernel_ext.h"
-#include "spe_quantization_utils.h"
+#include "spe_kernel_ext_common_inner.h"
+#include "spe_kernel_ext_utils.h"
 #include <algorithm>
 #include <cassert>
 #include <limits>
@@ -61,7 +61,7 @@ void spe_poolnd_avg_quantize_nc(const T * const * input_taps,
         for (int64_t tap = 0; tap < valid_taps; ++tap) {
             sum += input_taps[tap][c];
         }
-        output[c] = QuantizePoolNdInt8(divisor ? float(sum) * params.scale : 0, output_zero_point);
+        output[c] = QuantizeInt8Rne(divisor ? float(sum) * params.scale : 0, output_zero_point);
     }
 }
 

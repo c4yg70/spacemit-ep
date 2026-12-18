@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/adjacent_reduction_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -38,8 +39,8 @@ class AdjacentReductionFusionPass final : public Pass {
   public:
     AdjacentReductionFusionPass() : Pass("adjacent_reduction_fusion_pass", 1) {}
     void Run(Operation * module) override {
-        if (!Has(kGraphOutputsAttr)) return;
-        const auto & outputs = Get<std::vector<Value>>(kGraphOutputsAttr);
+        if (!::pir::GraphOutputs(*this)) return;
+        const auto & outputs = *::pir::GraphOutputs(*this);
         auto & block = module->dyn_cast<ModuleOp>().block();
         for (auto it = block.begin(); it != block.end();) {
             auto * second = &*it++;

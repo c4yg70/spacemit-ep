@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include <algorithm>
@@ -18,7 +19,7 @@ bool Scalar(::pir::Value value, ::pir::Type dtype) {
     return std::all_of(dims.begin(), dims.end(), [](int64_t d) { return d == 1; });
 }
 
-bool IsOne(::pir::Value value, const ::pir::QuantizationContext & constants) {
+bool IsOne(::pir::Value value, const ::pir::TensorDataContext & constants) {
     auto data = constants.Read(value);
     if (data.size() == 1) {
         return data[0] == 1;
@@ -49,7 +50,7 @@ bool QuantizedAlgorithm(::pir::Operation * op) {
 }  // namespace
 
 std::optional<DenseOutputEncoding> ReadDenseOutputEncoding(::pir::Operation *                 op,
-                                                           const ::pir::QuantizationContext & constants) {
+                                                           const ::pir::TensorDataContext & constants) {
     (void) constants;
     if (!QuantizedAlgorithm(op)) {
         return {};
@@ -77,7 +78,7 @@ std::optional<DenseOutputEncoding> ReadDenseOutputEncoding(::pir::Operation *   
 }
 
 std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *                 op,
-                                                            const ::pir::QuantizationContext & constants) {
+                                                            const ::pir::TensorDataContext & constants) {
     const auto encoding = ReadDenseOutputEncoding(op, constants);
     if (!encoding || !op->isa<Conv2dIm2colMmt4dOp>()) {
         return {};
@@ -140,6 +141,22 @@ std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *  
     return recipe;
 }
 
+::pir::Value BuildColSum(::pir::Builder &    builder,
+                         ::pir::Value        packed_weight,
+                         ::pir::Value        feature_zero,
+                         const std::string & weight_format,
+                         bool                dynamic_feature_zero) {
+    if (!dynamic_feature_zero) {
+        return builder.Build<ColSumOp>(packed_weight, feature_zero, weight_format).result(0);
+    }
+    // Using +1 as the constant zero point lets ColSumOp compute -sum(W) once
+    // inside module_init; runtime then multiplies that [nc, nb] vector by int32(zp).
+    auto one_i8 = BuildAssignValue(builder, 1.0, { 1 }, ::pir::Int8Type::get(builder.ir_context()));
+    auto neg_weight_sum = builder.Build<ColSumOp>(packed_weight, one_i8, weight_format).result(0);
+    auto zp_i32 = builder.Build<CastOp>(feature_zero, ::phi::DataType::INT32).result(0);
+    return builder.Build<MultiplyOp>(neg_weight_sum, zp_i32).result(0);
+}
+
 PreparedDenseParameters BuildDenseQuantization(::pir::Builder &             builder,
                                                const QuantizedDenseRecipe & recipe,
                                                bool                         hp,
@@ -153,8 +170,8 @@ PreparedDenseParameters BuildDenseQuantization(::pir::Builder &             buil
         result.bias   = prepared.result(0);
         result.scale  = prepared.result(1);
     } else {
-        result.correction =
-            builder.Build<ColSumOp>(recipe.packed_weight, recipe.feature_zero, recipe.weight_format).result(0);
+        result.correction = BuildColSum(builder, recipe.packed_weight, recipe.feature_zero, recipe.weight_format,
+                                        recipe.dynamic_feature_zero);
         result.scale =
             builder.Build<ColScaleOp>(recipe.feature_scale, recipe.weight_scale, recipe.output_scale, recipe.channels)
                 .result(0);

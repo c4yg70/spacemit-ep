@@ -95,7 +95,7 @@ TEST(TileCompilerE2ESETest, IndependentActivationsMatchUnfusedFloatChain) {
                                                      precision == ModelPrecision::kF16 ? 0.01f : 0.0001f, 0.001f));
 
             auto graph    = build();
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             size_t se_count = 0;
             for (auto & op : *imported.program->block()) {
@@ -308,7 +308,7 @@ TEST(TileCompilerE2EGatherTest, StridedSourceSupportsLogicalScalarAndNdIndicesAc
                 }
             }
             auto graph    = builder.Build();
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, constants);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, constants);
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             size_t gathers = 0, slices = 0, reshapes = 0;
             for (auto & op : *imported.program->block()) {
@@ -378,9 +378,9 @@ TEST(TileCompilerGatherCapabilityTest, RejectsUnsupportedIndexSchemasAndPayloads
         if (!bytes.empty()) {
             std::memcpy(bytes.data(), indices.data(), bytes.size());
         }
-        EXPECT_THROW(::cinn::tile_compiler::SpineGraphImporter::Import(*graph,
-                                                                       {
-                                                                           { "indices", bytes }
+        EXPECT_THROW(::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph,
+                                                                                  {
+                                                                                      { "indices", bytes }
         }),
                      std::invalid_argument);
     }
@@ -470,7 +470,7 @@ TEST(TileCompilerE2ERuntimeMatmulTest, ColumnTilesPreserveRuntimeBiasAndTranspos
                 expected[n] = sum + (with_bias ? bias[n] : 0.0f);
             }
             auto graph    = builder.Build();
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             ::cinn::hlir::framework::TileCompilerOption option;
             option.target =
@@ -783,9 +783,9 @@ void CheckAttentionWholeOperator(bool packed, bool sequence_major, bool exporter
             SCOPED_TRACE(::testing::Message() << "precision=" << static_cast<int>(precision) << " threads=" << threads);
             if (threads == 1) {
                 auto graph    = BuildAttentionBlock(precision, B, packed, sequence_major, true, exporter_views);
-                auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, payloads);
+                auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, payloads);
                 ::cinn::tile_compiler::RunPassesFrontendStructure(
-                    imported.program.get(), imported.outputs, &imported.quantization_context, &imported.initializers);
+                    imported.program.get(), { imported.outputs, &imported.tensor_data, &imported.inputs });
                 ::cinn::hlir::framework::TileCompilerOption option;
                 option.target =
                     ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -798,7 +798,7 @@ void CheckAttentionWholeOperator(bool packed, bool sequence_major, bool exporter
                 SpineCoreInfo::GetSpineCoreArchInfo(arch, SpineCoreArchID(spert::backend_info().core_arch_id));
                 config.arch                     = arch.value;
                 config.input_tensor_count       = imported.inputs.size();
-                config.initializer_tensor_count = imported.initializers.size();
+                config.initializer_tensor_count = imported.tensor_data.Initializers().size();
                 config.output_tensor_count      = imported.outputs.size();
                 ::cinn::backends::CodeGenCSpine codegen(option.target);
                 const auto                      unit =
@@ -877,10 +877,10 @@ TEST(TileCompilerE2EAttentionTest, IndependentValueWidthFusedGraphsPreserveShare
             }
             if (!packed) {
                 auto graph    = BuildAttentionValueWidthBlock(precision, Dq, Dv, false, 2, 3);
-                auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(
+                auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
                     *graph, BuildAttentionValueWidthInitializerData(precision, Dq, Dv));
                 ::cinn::tile_compiler::RunPassesFrontendStructure(
-                    imported.program.get(), imported.outputs, &imported.quantization_context, &imported.initializers);
+                    imported.program.get(), { imported.outputs, &imported.tensor_data, &imported.inputs });
                 ::cinn::hlir::framework::TileCompilerOption option;
                 option.target =
                     ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -893,7 +893,7 @@ TEST(TileCompilerE2EAttentionTest, IndependentValueWidthFusedGraphsPreserveShare
                 SpineCoreInfo::GetSpineCoreArchInfo(arch, SpineCoreArchID(spert::backend_info().core_arch_id));
                 config.arch                     = arch.value;
                 config.input_tensor_count       = imported.inputs.size();
-                config.initializer_tensor_count = imported.initializers.size();
+                config.initializer_tensor_count = imported.tensor_data.Initializers().size();
                 config.output_tensor_count      = imported.outputs.size();
                 ::cinn::backends::CodeGenCSpine codegen(option.target);
                 const auto                      unit =
@@ -988,9 +988,9 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
         }
     }
     auto graph    = BuildAttentionValueWidthBlock(precision, Dq, Dv, false, 2, 3);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, payloads);
-    ::cinn::tile_compiler::RunPassesFrontendStructure(imported.program.get(), imported.outputs,
-                                                      &imported.quantization_context, &imported.initializers);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, payloads);
+    ::cinn::tile_compiler::RunPassesFrontendStructure(imported.program.get(),
+                                                      { imported.outputs, &imported.tensor_data, &imported.inputs });
     size_t attention_count = 0;
     for (auto & op : *imported.program->block()) {
         if (op.name() != "pd_op.attention") {
@@ -1012,7 +1012,7 @@ TEST(TileCompilerE2EAttentionTest, QuantizedChannelMajorClosurePreservesEncodedV
     SpineCoreInfo::GetSpineCoreArchInfo(arch, SpineCoreArchID(spert::backend_info().core_arch_id));
     config.arch                     = arch.value;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.initializers.size();
+    config.initializer_tensor_count = imported.tensor_data.Initializers().size();
     config.output_tensor_count      = imported.outputs.size();
     ::cinn::backends::CodeGenCSpine codegen(option.target);
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
@@ -1694,7 +1694,7 @@ TEST_P(TileCompilerE2ETest, MatchesReferenceAcrossThreads) {
         // including the packed fp16 weights of floating SE.
         auto                       graph = model.build(model.precision);
         test_helpers::E2EModelData data(*graph, model.precision);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data.initializers);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data.initializers);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -2107,7 +2107,7 @@ TEST(TileCompilerE2EGeluTest, FloatingGeluRequestsErfPrecision) {
         auto graph    = builder.Build();
         // The RVV null-config default is QuickGELU. Verify that lowering
         // explicitly requests the model's erf activation on every backend.
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -2370,11 +2370,11 @@ TEST_P(TileCompilerE2EHpConvTest, PreparedHalfParametersMatchIndependentArithmet
     } else {
         constants["w"] = EncodeRealValues(weights, dtype);
     }
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, constants);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, constants);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
-    const auto initializer_count = imported.initializers.size();
+    const auto initializer_count = imported.tensor_data.Initializers().size();
     ::cinn::hlir::framework::RunPassesTargetSpecialization(imported, option);
-    EXPECT_EQ(imported.initializers.size(), initializer_count)
+    EXPECT_EQ(imported.tensor_data.Initializers().size(), initializer_count)
         << "HP preparation must use kernel outputs without adding runtime initializer bindings";
     size_t hp_convs = 0;
     for (auto & op : *imported.program->block()) {
@@ -2667,7 +2667,7 @@ TEST(TileCompilerE2ETcmConcatTest, InternalConcatUsesResidentGroupStorage) {
             return BuildFireConcatConsumer(ModelPrecision::kF16, geometry[0], geometry[1], geometry[2]);
         };
         auto graph    = build();
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::SpacemiTK3Target(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -2819,7 +2819,7 @@ TEST(TileCompilerE2EPreparedOutputTest, PerTensorQdqReadsChannelSections) {
                                             {
                                                 { "x", input }
             });
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data.initializers);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data.initializers);
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             ::cinn::hlir::framework::TileCompilerOption option;
             option.target =
@@ -2895,7 +2895,7 @@ TEST(TileCompilerE2EViewTest, NativeDequantizeWritesConcatSections) {
     {
         auto                       graph = build();
         test_helpers::E2EModelData data(*graph, ModelPrecision::kF32, parameters, inputs);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data.initializers);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data.initializers);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -2979,7 +2979,7 @@ TEST(TileCompilerE2EViewTest, DequantizeConcatPreservesOutputAnchorsAndConsumerL
                 { "zp", { 3 } }
         },
             { { "x", std::vector<uint8_t>(30) } });
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data.initializers);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data.initializers);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         ::cinn::hlir::framework::TileCompilerOption option;
         option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
@@ -3134,7 +3134,7 @@ TEST(TileCompilerE2EDepthToSpaceTest, PermutationIsBitExactWithMultipleWorkers) 
 TEST(TileCompilerE2ETest, SoftmaxColumnBlocksPreserveOuterSlicesAndTail) {
     for (auto precision : { ModelPrecision::kF32, ModelPrecision::kF16 }) {
         // Non-divisible columns require a short final workspace block. A
-        // leading-axis case also exercises the same bounded CN lowering.
+        // leading-axis case also exercises the same bounded NC lowering.
         for (const auto & shape : {
                  ::spacemit::core::SpineDims{ 2, 3, 16, 8403 },
                  ::spacemit::core::SpineDims{ 16, 73 }
@@ -3283,9 +3283,9 @@ void CheckYoloDecodeWholeOperator(bool concat_input) {
             SCOPED_TRACE("precision=" + std::to_string(static_cast<int>(precision)) +
                          " threads=" + std::to_string(threads));
             auto graph    = build();
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, payloads);
-            ::cinn::tile_compiler::RunPassesFrontendStructure(imported.program.get(), imported.outputs,
-                                                              &imported.quantization_context, &imported.initializers);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, payloads);
+            ::cinn::tile_compiler::RunPassesFrontendStructure(
+                imported.program.get(), { imported.outputs, &imported.tensor_data, &imported.inputs });
             size_t fused = 0;
             for (auto & op : *imported.program->block()) {
                 fused += op.name() == "pd_op.yolo_decode";
@@ -3362,7 +3362,7 @@ void CheckYoloDecodeWholeOperator(bool concat_input) {
                 arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
             config.arch                     = arch.value;
             config.input_tensor_count       = imported.inputs.size();
-            config.initializer_tensor_count = imported.initializers.size();
+            config.initializer_tensor_count = imported.tensor_data.Initializers().size();
             config.output_tensor_count      = imported.outputs.size();
             ::cinn::backends::CodeGenCSpine codegen(option.target);
             const auto                      unit =
@@ -3557,7 +3557,7 @@ TEST(TileCompilerE2EUnaryConfigTest, QuantizedSitesAskForTheTableImplementation)
     const auto source_for = [](ModelPrecision precision) {
         auto       graph     = BuildEfficientNetBlock(precision);
         const bool quantized = precision == ModelPrecision::kQdqInt8;
-        auto       imported  = ::cinn::tile_compiler::SpineGraphImporter::Import(
+        auto       imported  = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
             *graph, quantized ? test_helpers::InitializerData(BuildQdqModelInitializerData(*graph)) :
                                        test_helpers::InitializerData{});
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
@@ -3573,7 +3573,7 @@ TEST(TileCompilerE2EUnaryConfigTest, QuantizedSitesAskForTheTableImplementation)
             arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
         config.arch                     = arch.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.initializers.size();
+        config.initializer_tensor_count = imported.tensor_data.Initializers().size();
         config.output_tensor_count      = imported.outputs.size();
         ::cinn::backends::CodeGenCSpine codegen(option.target);
         return codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
@@ -3623,7 +3623,7 @@ TEST(TileCompilerE2EUnaryConfigTest, QuantizedClipKeepsRealBoundsSeparateFromEnc
         { "minimum", EncodeRealValues({ -.5f }, ::spacemit::core::dtype::kFloat32) },
         { "maximum", EncodeRealValues({ 1.5f }, ::spacemit::core::dtype::kFloat32) }
     };
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     ::cinn::hlir::framework::TileCompilerOption option;
     option.target  = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);

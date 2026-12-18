@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.h"
 
 #include <cmath>
@@ -31,7 +32,7 @@ bool Axis(Operation * op, const std::string & key, int64_t rank, int64_t * value
     return true;
 }
 
-bool ScalarMap(Value scale, Value zp, const QuantizationContext & constants) {
+bool ScalarMap(Value scale, Value zp, const TensorDataContext & constants) {
     if (!scale || !zp || !ValueDtype(scale).isa<Float32Type>() || !ValueDtype(zp).isa<Int8Type>() ||
         ValueDims(scale) != ValueDims(zp) || (!ValueDims(scale).empty() && ValueDims(scale) != Dims{1}) ||
         !constants.IsInitializer(scale) || !constants.IsInitializer(zp)) return false;
@@ -40,7 +41,7 @@ bool ScalarMap(Value scale, Value zp, const QuantizationContext & constants) {
 }
 
 bool ScalarEncoding(Operation * op, const std::string & suffix, uint32_t slot, Value data,
-                    const QuantizationContext & constants) {
+                    const TensorDataContext & constants) {
     const auto type = op->attribute("quantize_type_" + suffix).dyn_cast<StrAttribute>();
     int64_t axis = 0;
     return type && type.AsString() == "pertensor" &&
@@ -48,7 +49,7 @@ bool ScalarEncoding(Operation * op, const std::string & suffix, uint32_t slot, V
            ScalarMap(op->operand_source(slot), op->operand_source(slot + 1), constants);
 }
 
-bool IntegerMatrix(Operation * mm, const QuantizationContext & constants, const std::vector<Value> & outputs) {
+bool IntegerMatrix(Operation * mm, const TensorDataContext & constants, const std::vector<Value> & outputs) {
     if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
         !Private(mm->result(0), &outputs) ||
         !Attributes(mm, {"precision", "transA", "transB", "alpha", "beta", "quantize_type_0",
@@ -97,7 +98,7 @@ bool IntegerMatrix(Operation * mm, const QuantizationContext & constants, const 
            std::all_of(zps.begin(), zps.end(), [](double v) { return v == 0; });
 }
 
-bool Dequant(Operation * dq, Value input, Value scale, Value zp, const QuantizationContext & constants) {
+bool Dequant(Operation * dq, Value input, Value scale, Value zp, const TensorDataContext & constants) {
     if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3 || dq->num_results() != 1 ||
         dq->operand_source(0) != input || ValueDims(dq->result(0)) != ValueDims(input) ||
         !Attributes(dq, {"dtype", "quantize_type", "axis", "quant_axis", "block_size"})) return false;
@@ -122,11 +123,13 @@ Operation * RealMatrix(Operation * mm, Value bias, Type dtype) {
         attrs.erase(key);
     attrs["out_dtype"] = paddle::dialect::DataTypeAttribute::get(mm->ir_context(),
         dtype.isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
-    return CreateOpBefore(mm, *mm->GetParent(), mm->name(), operands, attrs,
-                           MakeTensorType(mm->ir_context(), dtype, ValueDims(mm->result(0))));
+    auto * fused = CreateOpBefore(mm, *mm->GetParent(), mm->name(), operands, attrs,
+                                  MakeTensorType(mm->ir_context(), dtype, ValueDims(mm->result(0))));
+    CopySourceProvenance(mm->result(0), fused->result(0));
+    return fused;
 }
 
-bool FuseSplit(Operation * mm, const QuantizationContext & constants, std::vector<Value> & outputs) {
+bool FuseSplit(Operation * mm, const TensorDataContext & constants, std::vector<Value> & outputs) {
     auto * split = mm->result(0).use_begin()->owner();
     Dims sections;
     if (!ColumnSections(split, &constants, &sections) || split->operand_source(0) != mm->result(0) ||
@@ -207,9 +210,9 @@ class MatmulDequantFusionPass : public Pass {
  public:
     MatmulDequantFusionPass() : Pass("matmul_dequant_fusion_pass", 1) {}
     void Run(Operation * module) override {
-        if (!Has(kQuantizationContextAttr) || !Has(kGraphOutputsAttr)) return;
-        auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-        auto & outputs = Get<std::vector<Value>>(kGraphOutputsAttr);
+        if (!::pir::GraphTensors(*this) || !::pir::GraphOutputs(*this)) return;
+        auto & constants = *::pir::GraphTensors(*this);
+        auto & outputs = *::pir::GraphOutputs(*this);
         std::vector<Operation *> matrices;
         for (auto & op : module->dyn_cast<ModuleOp>().block()) if (IsNamed(&op, "pd_op.matmul")) matrices.push_back(&op);
         for (auto * mm : matrices) {

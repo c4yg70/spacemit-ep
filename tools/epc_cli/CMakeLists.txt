@@ -17,8 +17,9 @@ endif()
 
 # Compilation is a private CLI implementation, not an installed library API.
 # Only the sink lives in the EP; the driver and bundle writer live here.
-add_executable(epc_cli spine_epc_cli.cc spine_epc_compile.cc
-                       spine_epc_writer.cc)
+add_executable(
+  epc_cli spine_epc_cli.cc spine_epc_compile.cc spine_epc_writer.cc
+          ${CMAKE_SOURCE_DIR}/src/epc_runtime/spine_epc_manifest.cc)
 spine_configure_target(epc_cli)
 target_include_directories(epc_cli PRIVATE ${CMAKE_SOURCE_DIR}/tools)
 target_compile_definitions(epc_cli
@@ -26,4 +27,5 @@ target_compile_definitions(epc_cli
 target_link_libraries(
   epc_cli PRIVATE onnxruntime_ep_spacemit ${ONNXRUNTIME_LIB}
                   ${SPINE_RUNTIME_TARGET} nlohmann_json::nlohmann_json)
-install(TARGETS epc_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+set_property(TARGET epc_cli PROPERTY INSTALL_RPATH "$ORIGIN/../../lib")
+install(TARGETS epc_cli RUNTIME DESTINATION tools/epc_aot)

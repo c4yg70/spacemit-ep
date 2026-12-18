@@ -56,10 +56,8 @@ class SpineTileCompilerEmitCArtifact {
     std::filesystem::path                 init_shared_object_;
     std::string                           forward_march_;
     cinn::backends::SpineEmitCUnit        unit_;
-    // Native JIT has one handle, native EPC has two, and cross EPC loads Init
-    // only. A handle is dlclose'd exactly once.
+    // JIT loads the combined unit. EPC loads only the host Init unit.
     void *                                handle_{ nullptr };
-    void *                                init_handle_{ nullptr };
     Initialize                            initialize_{ nullptr };
     Prepare                               prepare_{ nullptr };
     Forward                               forward_{ nullptr };
@@ -84,7 +82,7 @@ struct SpineEmitCCompileOptions {
 
 // Write `unit`'s three files, compile each source under its own toolchain, and
 // link them into one DSO (or two, see `split_units`). The returned artifact
-// resolves native entry points; cross EPC resolves only the host Init entry.
+// resolves all JIT entry points or just the host Init entry for EPC.
 //
 // Dispatch supplies the same resolved toolchains used before lowering; direct
 // callers may omit them to resolve their options here.

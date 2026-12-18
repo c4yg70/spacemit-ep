@@ -55,6 +55,8 @@ struct _CINNValuePack_ : public cinn::common::Object {
    */
   static CINNValuePack Make(const std::vector<CINNValue>& array);
 
+  virtual ~_CINNValuePack_();
+
   //! Get i-th element in mutable mode.
   CINNValue& operator[](int offset);
   //! Get i-th element in readonly mode.
@@ -66,16 +68,16 @@ struct _CINNValuePack_ : public cinn::common::Object {
   //! Remove all the values.
   void Clear();
 
-  size_t size() const { return values_.size(); }
+  size_t size() const;
 
-  bool empty() const { return values_.empty(); }
+  bool empty() const;
 
   CINN_DISALLOW_COPY_AND_ASSIGN(_CINNValuePack_);
 
   const char* type_info() const override;
 
  private:
-  _CINNValuePack_() = default;
+  _CINNValuePack_();
   std::vector<CINNValue> values_;
   static constexpr char* __type_info__ = "CINNValuePack";
 };
@@ -241,6 +243,11 @@ class CINNValue : public cinn_pod_value_t {
  protected:
   std::any shared_;
 };
+
+inline _CINNValuePack_::_CINNValuePack_() = default;
+inline _CINNValuePack_::~_CINNValuePack_() = default;
+inline size_t _CINNValuePack_::size() const { return values_.size(); }
+inline bool _CINNValuePack_::empty() const { return values_.empty(); }
 
 }  // namespace common
 }  // namespace cinn

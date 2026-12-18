@@ -4,8 +4,8 @@
 // dimension becomes row-local broadcast geometry; row math stays architecture specific.
 
 #include "asm/spe_binary_inner_kernel.h"
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 using namespace mlir::speir::spekernel;
@@ -105,6 +105,47 @@ void spe_binary_2d(void *  lhs,
                    int64_t x1,
                    int64_t x2,
                    int64_t x3) {
+    if constexpr (op == spe_binary_op::GegluErf || op == spe_binary_op::GegluTanh || op == spe_binary_op::Swiglu) {
+        if (x0 < 0 || x1 < 0 || x2 < 0 || x3 < 0) {
+            throw std::invalid_argument("negative pointwise extent");
+        }
+        if (x0 != x2 || x1 != x3) {
+            if constexpr (op == spe_binary_op::Swiglu) {
+                throw std::invalid_argument("SwiGLU requires identical input shapes without broadcasting");
+            } else {
+                throw std::invalid_argument("GeGLU requires identical input shapes without broadcasting");
+            }
+        }
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {
+            return;
+        }
+        const auto * lhs_ptr = spekernel_ext::pointwise_detail::Row<L>(lhs, lhs_offset, lhs_stride, 0);
+        const auto * rhs_ptr = spekernel_ext::pointwise_detail::Row<R>(rhs, rhs_offset, rhs_stride, 0);
+        auto *       out_ptr = spekernel_ext::pointwise_detail::Row<O>(out, out_offset, out_stride, 0);
+        if constexpr (std::is_same_v<L, float>) {
+            if constexpr (op == spe_binary_op::GegluErf) {
+                _spe_binary_f32f32f32_geglu_erf_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr,
+                                                   out_stride);
+            } else if constexpr (op == spe_binary_op::GegluTanh) {
+                _spe_binary_f32f32f32_geglu_tanh_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr,
+                                                    out_stride);
+            } else {
+                _spe_binary_f32f32f32_swiglu_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr, out_stride);
+            }
+        } else {
+            static_assert(std::is_same_v<L, _spe_fp16_>);
+            if constexpr (op == spe_binary_op::GegluErf) {
+                _spe_binary_f16f16f16_geglu_erf_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr,
+                                                   out_stride);
+            } else if constexpr (op == spe_binary_op::GegluTanh) {
+                _spe_binary_f16f16f16_geglu_tanh_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr,
+                                                    out_stride);
+            } else {
+                _spe_binary_f16f16f16_swiglu_2d(x0, x1, lhs_ptr, lhs_stride, rhs_ptr, rhs_stride, out_ptr, out_stride);
+            }
+        }
+        return;
+    }
     const int64_t rows = spekernel_ext::pointwise_detail::BroadcastExtent(x0, x2);
     const int64_t cols = spekernel_ext::pointwise_detail::BroadcastExtent(x1, x3);
     if (spekernel_ext::pointwise_detail::Empty(rows, cols)) {
@@ -139,14 +180,17 @@ void spe_binary_2d(void *  lhs,
     template void spe_binary_2d<L, R, O, spe_binary_op::OP>(void *, int64_t, int64_t, void *, int64_t, int64_t,  \
                                                             void *, int64_t, int64_t, int64_t, int64_t, int64_t, \
                                                             int64_t);
-#define INSTANTIATE_SAME(T)              \
-    INSTANTIATE_BINARY(T, T, T, ADD)     \
-    INSTANTIATE_BINARY(T, T, T, SUB)     \
-    INSTANTIATE_BINARY(T, T, T, MUL)     \
-    INSTANTIATE_BINARY(T, T, T, DIV)     \
-    INSTANTIATE_BINARY(T, T, T, MUL_ADD) \
-    INSTANTIATE_BINARY(T, T, T, POW)     \
-    INSTANTIATE_BINARY(T, T, T, PReLU)
+#define INSTANTIATE_SAME(T)                \
+    INSTANTIATE_BINARY(T, T, T, ADD)       \
+    INSTANTIATE_BINARY(T, T, T, SUB)       \
+    INSTANTIATE_BINARY(T, T, T, MUL)       \
+    INSTANTIATE_BINARY(T, T, T, DIV)       \
+    INSTANTIATE_BINARY(T, T, T, MUL_ADD)   \
+    INSTANTIATE_BINARY(T, T, T, POW)       \
+    INSTANTIATE_BINARY(T, T, T, PReLU)     \
+    INSTANTIATE_BINARY(T, T, T, GegluErf)  \
+    INSTANTIATE_BINARY(T, T, T, GegluTanh) \
+    INSTANTIATE_BINARY(T, T, T, Swiglu)
 
 INSTANTIATE_SAME(float)
 INSTANTIATE_SAME(_spe_fp16_)

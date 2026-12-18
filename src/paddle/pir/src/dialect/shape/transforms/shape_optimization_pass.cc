@@ -14,6 +14,8 @@
 
 #include "paddle/pir/include/dialect/shape/transforms/shape_optimization_pass.h"
 
+#include <limits>
+
 #include "paddle/common/errors.h"
 #include "paddle/common/flags.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -178,7 +180,7 @@ void CheckInferSymWithInferMeta(pir::Operation * op, pir::InferSymbolicShapeCont
             // Check each dim.
             for (size_t i = 0; i < infer_meta_shape.size(); ++i) {
                 // Check Static shape should NOT be a symbol.
-                if (infer_meta_shape[i] != -1) {
+                if (infer_meta_shape[i] >= 0) {
                     if (!infer_sym_shape[i].isa<int64_t>()) {
                         std::ostringstream print_stream;
                         print_stream << "Warning : Check InferSymbolicShape for " << op->name() << " [id:" << op->id()
@@ -402,19 +404,85 @@ void InferSymExprForAllValues(ModuleOp module_op) {
     ShapeConstraintIRAnalysis & shape_analysis = ShapeAnalysisManager::Instance().Get(module_op.program());
     auto *                      infer_context  = shape_analysis.MutInferSymbolicShapeContext();
 
-    const auto seed_current_binding = [&](Value value) {
-        bool refresh = !infer_context->HasShapeOrDataForValue(value);
-        const auto type = value.type().dyn_cast<DenseTensorType>();
-        if (!refresh && type) {
-            const auto & cached = infer_context->GetShapeOrDataForValue(value).shape();
-            refresh = cached.size() != static_cast<size_t>(type.dims().size());
-            for (size_t i = 0; !refresh && i < cached.size(); ++i) {
-                const auto dim = type.dims()[i];
-                refresh = dim >= 0 ? (!cached[i].isa<int64_t>() || cached[i].dyn_cast<int64_t>() != dim)
-                                   : cached[i].isa<int64_t>();
+    const auto record_used_sym = [](const symbol::ShapeOrDataDimExprs & entry, int64_t * min_next_idx) {
+        const auto scan_vec = [min_next_idx](const std::vector<symbol::DimExpr> & exprs) {
+            for (const auto & expr : exprs) {
+                if (!expr.isa<std::string>()) continue;
+                const auto & name = expr.Get<std::string>();
+                if (name.size() < 2 || name[0] != 'S') continue;
+                int64_t idx = 0;
+                bool    ok  = true;
+                for (size_t i = 1; i < name.size(); ++i) {
+                    if (name[i] < '0' || name[i] > '9') {
+                        ok = false;
+                        break;
+                    }
+                    if (idx > (std::numeric_limits<int64_t>::max() - 10) / 10) {
+                        ok = false;
+                        break;
+                    }
+                    idx = idx * 10 + (name[i] - '0');
+                }
+                if (ok && idx + 1 > *min_next_idx) {
+                    *min_next_idx = idx + 1;
+                }
+            }
+        };
+        if (entry.isa<symbol::TensorShapeOrDataDimExprs>()) {
+            scan_vec(entry.shape());
+            if (entry.data().has_value()) {
+                scan_vec(entry.data().value());
             }
         }
-        if (refresh) infer_context->SetSymbolForValueByStaticShape(value);
+    };
+
+    // Advance past any pre-seeded input symbols (e.g. from ONNX dim_param)
+    // before allocating fresh symbols for unseeded arguments.
+    int64_t min_next_sym_idx = 0;
+    for (const auto & [_, value] : module_op.block().kwargs()) {
+        if (infer_context->HasShapeOrDataForValue(value)) {
+            record_used_sym(infer_context->GetShapeOrDataForValue(value), &min_next_sym_idx);
+        }
+    }
+    for (auto value : module_op.block().args()) {
+        if (infer_context->HasShapeOrDataForValue(value)) {
+            record_used_sym(infer_context->GetShapeOrDataForValue(value), &min_next_sym_idx);
+        }
+    }
+    infer_context->AdvanceNextSymIdx(min_next_sym_idx);
+
+    const auto seed_current_binding = [&](Value value) {
+        if (!infer_context->HasShapeOrDataForValue(value)) {
+            infer_context->SetSymbolForValueByStaticShape(value);
+            return;
+        }
+        const auto type = value.type().dyn_cast<DenseTensorType>();
+        if (!type) {
+            return;
+        }
+        const auto & cached_entry = infer_context->GetShapeOrDataForValue(value);
+        const auto & cached       = cached_entry.shape();
+        if (cached.size() != static_cast<size_t>(type.dims().size())) {
+            infer_context->SetSymbolForValueByStaticShape(value);
+            return;
+        }
+        std::vector<symbol::DimExpr> updated = cached;
+        bool                         changed = false;
+        for (size_t i = 0; i < cached.size(); ++i) {
+            const auto dim = type.dims()[i];
+            if (dim >= 0) {
+                if (!updated[i].isa<int64_t>() || updated[i].dyn_cast<int64_t>() != dim) {
+                    updated[i] = symbol::DimExpr{ dim };
+                    changed    = true;
+                }
+            } else if (updated[i].isa<int64_t>()) {
+                updated[i] = symbol::DimExpr{ infer_context->GetNextSymName() };
+                changed    = true;
+            }
+        }
+        if (changed) {
+            infer_context->SetShapeOrDataForValue(value, symbol::TensorShapeOrDataDimExprs(std::move(updated)));
+        }
     };
 
     // hold the kwargs and block-args symbol shape info to avoid be cleared when
@@ -425,16 +493,21 @@ void InferSymExprForAllValues(ModuleOp module_op) {
         std::unordered_map<pir::Value, symbol::ShapeOrDataDimExprs> symbol_shape_map;
         for (const auto & [_, value] : module_op.block().kwargs()) {
             seed_current_binding(value);
-            symbol_shape_map.emplace(value, infer_context->GetShapeOrDataForValue(value));
+            const auto & entry = infer_context->GetShapeOrDataForValue(value);
+            record_used_sym(entry, &min_next_sym_idx);
+            symbol_shape_map.emplace(value, entry);
         }
         for (auto value : module_op.block().args()) {
             seed_current_binding(value);
-            symbol_shape_map.emplace(value, infer_context->GetShapeOrDataForValue(value));
+            const auto & entry = infer_context->GetShapeOrDataForValue(value);
+            record_used_sym(entry, &min_next_sym_idx);
+            symbol_shape_map.emplace(value, entry);
         }
         return symbol_shape_map;
     }();
 
     shape_analysis.InitInferContext();
+    infer_context->AdvanceNextSymIdx(min_next_sym_idx);
     // init the kwarg / block-arg symbol shape info
     for (const auto & kv : symbol_shape_map) {
         infer_context->SetShapeOrDataForValue(kv.first, kv.second);

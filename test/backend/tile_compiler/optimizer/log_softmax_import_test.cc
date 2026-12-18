@@ -1,3 +1,4 @@
+#include "paddle/frontend/passes_infer_shape.h"
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
@@ -17,7 +18,7 @@ TEST(OptimizerLogSoftmax, LegacySchemaBecomesSingleAxisBetweenExplicitViews) {
         auto & node = builder.AddNode("legacy", "LogSoftmax", { "x" }, { "y" });
         node.SetSinceVersion(11);
         auto                          graph    = builder.Build();
-        auto                          imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+        auto                          imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
         std::vector<pir::Operation *> ops;
         for (auto & op : *imported.program->block()) {
             ops.push_back(&op);
@@ -57,7 +58,7 @@ TEST(OptimizerLogSoftmax, LegacySchemaBecomesSingleAxisBetweenExplicitViews) {
             }) {
                 imported.inputs[0].set_type(pir::MakeTensorType(
                     pir::IrContext::Instance(), pir::Float32Type::get(pir::IrContext::Instance()), live));
-                cinn::tile_compiler::FrontendOptimizer::InferShape(imported.program.get());
+                cinn::tile_compiler::RunPassesInferShape(imported.program.get());
                 EXPECT_EQ(pir::ValueDims(imported.outputs[0]), live);
             }
         }
@@ -70,11 +71,35 @@ TEST(OptimizerLogSoftmax, ModernSchemaRetainsOneAxisWithoutViews) {
     builder.AddOutput("y", { 2, 3, 7 }, core::dtype::kFloat32);
     builder.AddNode("modern", "LogSoftmax", { "x" }, { "y" }).SetSinceVersion(13);
     auto graph    = builder.Build();
-    auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     ASSERT_EQ(imported.program->block()->size(), 1u);
     auto * op = imported.outputs[0].defining_op();
     EXPECT_EQ(op->name(), "pd_op.log_softmax");
     EXPECT_EQ(op->attribute<pir::Int32Attribute>("axis").data(), 2);
     EXPECT_FALSE(op->HasAttribute("flatten_suffix"));
+}
+
+TEST(OptimizerLogSoftmax, LegacyLastAxisOmitsRedundantIdentityViews) {
+    for (const char * op_type : { "Softmax", "LogSoftmax" }) {
+        for (const SpineDims shape : {
+                 SpineDims{ 12, 197, 197 },
+                 SpineDims{ -1, -1,  -1  }
+        }) {
+            SpineGraphTestBuilder builder("legacy_last_axis_softmax");
+            builder.AddInput("x", shape, core::dtype::kFloat32);
+            builder.AddOutput("y", shape, core::dtype::kFloat32);
+            auto & node = builder.AddNode("legacy_last", op_type, { "x" }, { "y" });
+            node.SetSinceVersion(11);
+            node.AddAttribute("axis", 2);
+            auto graph    = builder.Build();
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
+            ASSERT_EQ(imported.program->block()->size(), 1u)
+                << "legacy " << op_type << " already on the last axis must not emit identity reshapes";
+            auto * op = imported.outputs[0].defining_op();
+            EXPECT_EQ(op->name(), std::string(op_type) == "Softmax" ? "pd_op.softmax" : "pd_op.log_softmax");
+            EXPECT_EQ(op->attribute<pir::Int32Attribute>("axis").data(), 2);
+            EXPECT_FALSE(op->HasAttribute("flatten_suffix"));
+        }
+    }
 }
 }  // namespace spacemit::optimizer_test

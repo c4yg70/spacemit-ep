@@ -10,6 +10,7 @@ struct SECase {
     DType       dtype;
     int64_t     batch, channels, hidden;
     std::string activation0, activation1;
+    bool        rebind_batch{ false };
 };
 
 class OperatorSEModule : public ::testing::TestWithParam<SECase> {};
@@ -20,8 +21,9 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
     const Dims    shape{ test.batch, 7, 13, test.channels };
     GraphBuilder  builder("se_module");
     TensorMap     initializers;
-    builder.AddInput("x", shape, test.dtype);
-    builder.AddOutput("y", shape, test.dtype);
+    const int64_t batch = test.rebind_batch ? -1 : test.batch;
+    builder.AddInput("x", { batch, 7, 13, test.channels }, test.dtype);
+    builder.AddOutput("y", { batch, 7, 13, test.channels }, test.dtype);
     const auto pattern = [](int64_t count, int seed, double scale) {
         std::vector<double> values(count);
         for (int64_t i = 0; i < count; ++i) {
@@ -36,10 +38,10 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
                    pattern(test.channels * test.hidden, 11, .0625));
     AddInitializer(builder, initializers, "b0", test.dtype, { test.hidden }, pattern(test.hidden, 13, .0625));
     AddInitializer(builder, initializers, "b1", test.dtype, { test.channels }, pattern(test.channels, 17, .03125));
-    builder.AddTensor("pooled", { test.batch, 1, 1, test.channels }, test.dtype);
+    builder.AddTensor("pooled", { batch, 1, 1, test.channels }, test.dtype);
     builder.AddNode("gap", "GlobalAveragePool", { "x" }, { "pooled" }).OpDomain() = framework::kMSInternalNHWCDomain;
     const auto fc = [&](const std::string & in, const std::string & out, int stage, int64_t channels) {
-        builder.AddTensor(out, { test.batch, 1, 1, channels }, test.dtype);
+        builder.AddTensor(out, { batch, 1, 1, channels }, test.dtype);
         auto & conv =
             builder.AddNode(out, "Conv", { in, "w" + std::to_string(stage), "b" + std::to_string(stage) }, { out });
         conv.OpDomain() = framework::kMSInternalNHWCDomain;
@@ -51,7 +53,7 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
     };
     const auto activation = [&](const std::string & in, const std::string & out, const std::string & kind,
                                 int64_t channels) {
-        const Dims dims{ test.batch, 1, 1, channels };
+        const Dims dims{ batch, 1, 1, channels };
         builder.AddTensor(out, dims, test.dtype);
         if (kind == "swish") {
             builder.AddTensor(out + "_sigmoid", dims, test.dtype);
@@ -108,6 +110,22 @@ TEST_P(OperatorSEModule, FusedAttentionMatchesSourceGraphArithmetic) {
             }
         }
     }
+    if (test.rebind_batch) {
+        // Reuse all operations and prepared weights across 1 -> 2 -> 1. The
+        // previous concrete result must not constrain the next symbolic batch.
+        auto doubled = x;
+        doubled.shape[0] *= 2;
+        doubled.bytes.insert(doubled.bytes.end(), x.bytes.begin(), x.bytes.end());
+        auto reference = expected;
+        reference.insert(reference.end(), expected.begin(), expected.end());
+        auto frames = RunGraphSequence(builder.Build(), { { { "x", x } }, { { "x", doubled } }, { { "x", x } } },
+                                       initializers, 3, "se_module");
+        ASSERT_EQ(frames.size(), 3u);
+        ExpectTensorNear(frames[0].at("y"), test.dtype, shape, expected, 3e-6, 2e-5);
+        ExpectTensorNear(frames[1].at("y"), test.dtype, doubled.shape, reference, 3e-6, 2e-5);
+        ExpectTensorNear(frames[2].at("y"), test.dtype, shape, expected, 3e-6, 2e-5);
+        return;
+    }
     const auto actual = RunGraph(builder.Build(),
                                  {
                                      { "x", x }
@@ -125,6 +143,7 @@ std::vector<SECase> SECases() {
             cases.push_back({ dtype, 4, 64, 16, "swish", activation });
         }
     }
+    cases.push_back({ core::dtype::kFloat32, 1, 35, 9, "relu", "sigmoid", true });
     return cases;
 }
 

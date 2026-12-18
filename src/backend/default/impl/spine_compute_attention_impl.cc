@@ -3,65 +3,58 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
-#include "contrib_ops/attention_impl.h"
+#include "contrib_ops/attention.h"
 
 namespace spacemit::operator_impl {
 namespace {
-namespace whole = mlir::speir::speoperator;
+namespace attention = mlir::speir::speoperator::attention_detail;
+namespace workspace = mlir::speir::speoperator::workspace_detail;
 
 constexpr size_t kOutputPort = 5;
 
-std::string AttentionAttributes(const OperatorItem & item) {
-    std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text.precision(std::numeric_limits<float>::max_digits10);
-    text << "q_num_heads=" << item.GetIntAttribute("q_num_heads");
-    if (item.HasAttribute("kv_num_heads")) {
-        text << ";kv_num_heads=" << item.GetIntAttribute("kv_num_heads");
-    }
-    for (const char * key : { "q_scale", "k_scale", "v_scale", "qk_scale" }) {
-        const float scale = item.GetFloatAttribute(key, 1);
-        SPINE_EXPECT(std::isfinite(scale), "Default Attention scales must be finite");
-        text << ';' << key << '=' << scale;
-    }
-    return text.str();
+attention::Attributes AttentionAttributes(const OperatorItem & item) {
+    const auto heads = item.GetIntAttribute("q_num_heads");
+    SPINE_EXPECT(heads > 0 && item.GetIntAttribute("kv_num_heads", heads) == heads,
+                 "Default Attention requires equal positive Q/KV head counts");
+    const auto scale = [&](const char * key) {
+        const float value = item.GetFloatAttribute(key, 1);
+        SPINE_EXPECT(std::isfinite(value), "Default Attention scales must be finite");
+        return value;
+    };
+    return { heads, scale("q_scale"), scale("k_scale"), scale("v_scale"), scale("qk_scale") };
 }
 
 class SpineAttentionDispatch final : public ComputeDispatch {
   public:
-    SpineAttentionDispatch(const OperatorItem &                 item,
+    SpineAttentionDispatch(attention::Selection                 selection,
                            const std::vector<SpineTensorInfo> & inputs,
-                           const SpineTensorInfo &              output,
-                           const NativeKernelOptions &          options) :
-        dtype_(output.dtype),
-        arch_(options.arch),
-        vector_bits_(options.vector_bits),
-        input_count_(inputs.size()),
-        swin_(item.OpType() == "pd_op.swin_attention"),
-        attributes_(AttentionAttributes(item)) {
-        SPINE_EXPECT(swin_ ? input_count_ == 5 : (input_count_ == 3 || input_count_ == 4),
-                     "Default Attention requires Q/K/V and an optional mask, or both masks for Swin");
-        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16,
-                     "Default Attention requires floating-point operands");
+                           const SpineTensorInfo &              output) :
+        selection_(selection),
+        input_count_(inputs.size()) {
         for (size_t i = 0; i < input_count_; ++i) {
             ranks_[i] = inputs[i].shape.size();
         }
         ranks_[kOutputPort] = output.shape.size();
     }
 
-    std::string_view Name() const override { return swin_ ? "swin_attention" : "attention"; }
+    std::string_view Name() const override {
+        if (cooperative_.rows) {
+            return "attention_cooperative";
+        }
+        return selection_.swin ? "swin_attention" : "attention";
+    }
 
-    size_t WorkspaceBytes() const override { return detail::Multiply(worker_bytes_, workers_); }
+    size_t WorkspaceBytes() const override {
+        return detail::Add(cooperative_.shared_bytes, detail::Multiply(worker_bytes_, workers_));
+    }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(options.arch == arch_ && options.vector_bits == vector_bits_ && vector_bits_ > 0 &&
-                         inputs.size() == input_count_ && item.OutputCount() == 1 &&
-                         AttentionAttributes(item) == attributes_,
-                     "Default Attention redispatch must preserve its kernel contract");
+        SPINE_EXPECT(inputs.size() == input_count_ && item.OutputCount() == 1,
+                     "Default Attention redispatch must preserve the operand count");
         std::array<DLTensor, kOutputPort + 1> descriptors{};
         for (size_t i = 0; i < input_count_; ++i) {
             SPINE_EXPECT(item.HasInput(i), "Default Attention has an empty operand");
@@ -69,15 +62,17 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         }
         SetDescriptor(kOutputPort, output, item.GetOutput(0), descriptors[kOutputPort]);
         workers_ = options.workers;
-        whole::detail::AttentionContext candidate{};
-        const char *                    error =
-            whole::detail::ConfigureAttention(descriptors.data(), input_count_, &descriptors[kOutputPort], 1,
-                                              attributes_.c_str(), swin_, arch_, vector_bits_, &candidate);
+        workspace::Prepared<attention::Context> prepared{};
+        const char *                            error =
+            attention::BindPlan(selection_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1,
+                                /*plan_workspace=*/true, &prepared);
         SPINE_EXPECT(!error, "Default Attention metadata preparation failed: {}", error ? error : "");
-        const size_t bytes = whole::detail::AttentionWorkspaceBytes(candidate);
-        SPINE_EXPECT(bytes > 0 && bytes <= size_t(INT64_MAX), "Default Attention workspace overflow");
-        geometry_     = candidate;
-        worker_bytes_ = static_cast<int64_t>(bytes);
+        SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
+                     "Default Attention workspace overflow");
+        geometry_     = prepared.context;
+        cooperative_  = selection_.swin ? attention::CooperativePlan{} :
+                                          attention::PlanCooperative(geometry_, workers_, options.shared_mem_bytes);
+        worker_bytes_ = static_cast<int64_t>(std::max(prepared.worker_bytes, cooperative_.worker_bytes));
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -100,29 +95,32 @@ class SpineAttentionDispatch final : public ComputeDispatch {
                 bindings_validated_ || (src <= dst ? dst - src >= bytes_[i] : src - dst >= bytes_[kOutputPort]),
                 "Default Attention input/output must not overlap");
         }
-        whole::detail::ExecuteAttention(
-            geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id, worker_num,
-            context ? context->shared_buffer() : spert::SharedBufferView{},
-            { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) }, swin_);
+        auto * local = static_cast<uint8_t *>(workspace) + cooperative_.shared_bytes + worker_id * worker_bytes_;
+        if (cooperative_.rows && context && worker_num == workers_ && context->grid_dim() == worker_num &&
+            context->grid_dim(1) == 1 && context->grid_dim(2) == 1 &&
+            workspace::AlignPadding(reinterpret_cast<uintptr_t>(workspace)) == 0) {
+            attention::ForwardCooperative(geometry_, cooperative_, descriptors.data(), input_count_,
+                                          &descriptors[kOutputPort], *context, workspace, local);
+        } else {
+            attention::Forward(geometry_, descriptors.data(), input_count_, &descriptors[kOutputPort], 1, worker_id,
+                               worker_num, context ? context->shared_buffer() : spert::SharedBufferView{},
+                               { local, size_t(worker_bytes_) });
+        }
     }
 
   private:
     void SetDescriptor(size_t index, const SpineTensorInfo & spec, const DLTensor & live, DLTensor & desc) {
-        SPINE_EXPECT(spec.dtype == dtype_ && spec.shape.size() == ranks_[index],
-                     "Default Attention redispatch cannot change dtype/rank");
+        SPINE_EXPECT(spec.shape.size() == ranks_[index], "Default Attention redispatch cannot change rank");
         bytes_[index] = detail::Layout(spec).span;
         desc          = live;
         desc.data     = nullptr;
     }
 
-    const DLDataType                    dtype_;
-    const uint64_t                      arch_;
-    const int64_t                       vector_bits_;
+    const attention::Selection          selection_;
     const size_t                        input_count_;
-    const bool                          swin_;
-    const std::string                   attributes_;
     std::array<size_t, kOutputPort + 1> ranks_{}, bytes_{};
-    whole::detail::AttentionContext     geometry_{};
+    attention::Context                  geometry_{};
+    attention::CooperativePlan          cooperative_{};
     int64_t                             worker_bytes_{ 0 };
     int64_t                             workers_{ 1 };
 };
@@ -132,6 +130,17 @@ std::unique_ptr<ComputeDispatch> CreateAttentionDispatch(const OperatorItem &   
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    return std::make_unique<SpineAttentionDispatch>(item, inputs, output, options);
+    const bool swin = item.OpType() == "pd_op.swin_attention";
+    SPINE_EXPECT(swin ? inputs.size() == 5 : (inputs.size() == 3 || inputs.size() == 4),
+                 "Default Attention requires Q/K/V and an optional mask, or both masks for Swin");
+    SPINE_EXPECT(
+        (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) && options.vector_bits > 0,
+        "Default Attention requires floating-point operands and a valid vector length");
+    for (const auto & input : inputs) {
+        SPINE_EXPECT(input.dtype == output.dtype, "Default Attention requires matching operand types");
+    }
+    return std::make_unique<SpineAttentionDispatch>(
+        attention::Select(AttentionAttributes(item), output.dtype, options.arch, options.vector_bits, swin), inputs,
+        output);
 }
 }  // namespace spacemit::operator_impl

@@ -12,12 +12,12 @@ ONNX 执行可用于生成参考、数据诊断或 Default 原生基线，分别
 
 ## 1. x86 快速验证（改动后首选）
 ```bash
-export ONNXRUNTIME_INSTALL_DIR="$X86_ORT_SDK_ROOT"  # 已安装的 ONNX Runtime 1.31.1 SDK
+# 未设置 ONNXRUNTIME_INSTALL_DIR 时，CMake 自动从 cmake/deps.txt 下载匹配的预编译 ORT SDK
 bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 ```
 `scripts/build.sh <platform> <build_type>` 默认开启 `SPACEMIT_EP_BUILD_TESTS` /
 `SPACEMIT_EP_BUILD_BENCHMARKS`，CINN、EP 和 EPC runtime 固定构建，安装前缀 `installed/`；只有加
-`--release` 才关闭测试与 benchmark。先确认构建成功，再跑测试。
+`--release` 才关闭测试与 benchmark。如需使用本地 ORT SDK，可额外设置 `ONNXRUNTIME_INSTALL_DIR`。先确认构建成功，再跑测试。
 
 ## 2. 单元测试
 测试二进制在 `build/<arch>/<build_type>/test/`（例如 `build/x86_64/Debug/test/`）。主要目标：
@@ -29,7 +29,7 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 | `spacemit_ep_test_backend_tile_compiler` | `test/backend/tile_compiler/`：编译器、算子 lowering 和优化器 |
 | `spacemit_ep_test_contrib_ops` | `test/contrib_ops/`：Attention/Rotary workspace 与直接调用正确性 |
 | `spacemit_spekernel_ext_*_unit_test` | `test/spine_kernel_ext/`：标量与 RVV/IME 正确性，保留原架构开关 |
-| `spacemit_ep_micro_bench_test` | `test/benchmark/`：不依赖旧 OpTester 的 micro benchmark |
+| `spacemit_ep_micro_bench_test` | `test/benchmark/`：micro benchmark |
 | `spacemit_contrib*_perf_test` | `test/benchmark/contrib_ops/`：whole operator 正确性门禁与时延，命令见该目录 README |
 | `spacemit_spekernel_ext*_perf_test` | `test/benchmark/spine_kernel_ext/`：RVV/IME kernel 时延 |
 
@@ -38,18 +38,16 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 - CTest 的 TileCompiler 组只跑原先启用的 compiler / optimizer 覆盖；算子 lowering 用 `--gtest_filter` 单独选。
 - 汇总结果：`--gtest_output=json:<dir>/<name>.json`，再运行
   `python3 scripts/check_gtest_results.py <dir>`（退出码 0 = 全通过，可发现 crash 造成的缺失 JSON）。
-- `test/unit_test/`、`test/plugin/`、`test/backend/default_legacy/` 不接入编译。
-  旧 mixed-executor TileCompiler/MLIR e2e 与 latency harness 也仅保留源码。
+- `test/unit_test/`、`test/plugin/` 和旧 mixed-executor TileCompiler e2e 与 latency harness 仅保留源码。
   源码保留或构建成功均不表示这些旧测试、整模型数值或硬件通过。
 - 测试和 benchmark 分别由 `SPACEMIT_EP_BUILD_TESTS` / `SPACEMIT_EP_BUILD_BENCHMARKS` 控制，
   入口统一在 `test/CMakeLists.txt`，生产库目录不再注册测试。
 
-## 3. riscv64 交叉构建（提交前必须）
+## 3. riscv64 交叉构建（影响目标端实现或产物时，提交前必须）
 交叉构建沿用原有 `linux_riscv64.toolchain.cmake`，先设置 `RISCV_ROOT_PATH`
 （根目录含配套 gcc/g++ 与 sysroot）：
 ```bash
 export RISCV_ROOT_PATH="${RISCV_ROOT_PATH:?请设置 RISC-V 工具链根目录}"
-export ONNXRUNTIME_INSTALL_DIR="$RISCV_ORT_SDK_ROOT"  # 已安装的目标架构 SDK
 bash scripts/build.sh riscv64 Release
 ```
 交叉构建失败（工具链头文件/ABI 问题）与 x86 语义无关，但要与 x86 结果分别报告。
@@ -66,7 +64,7 @@ bash scripts/build.sh riscv64 Release
   `spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。kernel 声明由代码生成按需内联。
 - `ccpkg/lib/x86_64` / `ccpkg/lib/riscv64` — 对应架构的 `libspacemit_core.so*`、完整 SONAME 链与 `target.txt`。
   x86 CINN 产品同时携带两套 core，普通 `installed/lib` 仍为 x86 core；riscv64 产品只携带 riscv64 kit。
-- `installed/cc_env.sh` — 只导出 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
+- `installed/cc_env.sh` — 只导出 `SPACEMIT_EPC_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
 
 x86 CINN 构建要求 `RISCV_ROOT_PATH` 可用。设备 core 由内部 `cmake/spine_ccpkg_runtime` 入口的 `ccpkg-riscv64/runtime-build` 子构建生成，
 沿用项目现有 RISC-V toolchain，不接收运行时 DEVICE 编译选项。
@@ -128,14 +126,15 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
 
 # 2）在目标设备冒烟检查已部署的 bundle。
 "$RUNNER_BUILD_DIR/samples/epc_model_runner" \
-    --model "$BUNDLE_DIR" --runs 5 --warmup 1 --contexts 2
+    --model "$BUNDLE_DIR" --runs 5 --warmup 1 --concurrency 2
 ```
 
-- **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器，x86 Init 打包权重，
-  rv64 Forward 只编译/链接并导出，不在 x86 加载或执行。x86 JIT 单测仍生成并运行 x86 代码。
-  rv64 EPC 保留原生 warmup。设备运行可用 K3 或 qemu-user；qemu 必须带
+- **x86 EPC 默认交叉编译 K3**：CreateSession 阶段读取真实初始化器。默认 CINN 后端在 x86 Init 打包权重，
+  MLIR 后端按 `bind_const` 槽位导出初始化器。两者都在 x86 编译、链接并导出 rv64 产物。x86 JIT 单测仍生成并运行 x86 代码。
+  rv64 EPC 同样在创建 Session 时导出。两种宿主均不执行 Forward，设备执行和数值需单独验证。
+  设备运行可用 K3 或 qemu-user，qemu 必须带
   `-cpu max,vlen=1024,elen=64,vext_spec=v1.0`。
-- **只接受整图全静态模型**：编译工具显式选择 `SPACEMIT_EP_IMPL_BACKEND=tile_compiler`；
+- **只接受整图全静态模型**：`epc_cli --backend tile_compiler`（默认）选择 TileCompiler，启用 MLIR 构建时可用 `--backend spine_mlir`；
   ORT fused graph 整体导入并校验 I/O，不再检查或构造 CINN synthetic region。任何不支持的节点或动态 I/O 都明确失败，不切回 Default。
 - 运行面的 `NEEDED` 只有 `libspacemit_epc_runtime.so` + `libspacemit_core.so` + 系统库——该 runner
   **不链 onnxruntime，也不链 EP**，所以它跑通本身就是「产物不依赖 ORT/EP」的证据。
@@ -143,7 +142,7 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
   真实输入数值验证使用 `epc_test_runner --epc_model <bundle> --dataset <case-dir>`：
   每个 `test_case_*` 子目录包含 `input_N.npy` 和可选的 `output_N.npy` 参考输出。
   同时传入 `--onnx_model <model>` 时以 ONNX 的运行结果为参考；加 `--spacemit`
-  才启用 SpaceMIT EP，`--attr 'KEY|VALUE ...'` 传入 provider options。
+  才启用 SpaceMIT EP，`--options 'KEY|VALUE ...'` 传入 provider options。
   `epc_imagenet_test` 使用 `img_list.txt` / `img_label.txt` 和预处理 f32 NPY，
   每次选择 EPC 或 ONNX 一个模型，报告 Top-1/Top-5；归一化由 `--mean` / `--scale` 指定。
   两个工具均支持 `--context N`，以独立会话均分样本。
@@ -197,17 +196,16 @@ NFS root_squash：板端 root 写不进非 other-writable 的 NFS 目录，无�
 
 ## 7. K3 硬件验证（规则 5，仅当需要时）
 1. SSH 到 `root@10.3.91.178` 或 `root@10.3.91.179`，密码 `bianbu`，更多的板子可以从http://10.3.92.13:10086/ 去获得IP，所有板子的 root 密码都是 bianbu
-2. 部署前确认所有二进制与执行产物为**全新构建**
+2. 部署前确认所有二进制与执行产物为**全新构建**。核对源版本、子模块、工具链、架构开关，
+   比较构建和部署两端的 runner、插件及核心库摘要。EPC 还需核对 bundle、目标平台和线程数。
+   对每套候选分别核对依赖解析和实际进程映射或装载记录，覆盖运行时加载的插件。
+   仅检查部署目录或 `ldd` 不能证明进程实际选择了哪一份库。误载时保留原因，纠正后重跑整组配对。
 3. 确认设备无无关负载（`top`/`ps`）干扰结果，有显著负载需要更换板子进行测试
 4. 运行目标用例，记录可复现命令与输出
 5. 无 K3 条件时显式声明「未做硬件验证」，不得声称已通过
 
-## 8. 提交前检查（规则 10）
-1. 只暂存预期文件：`git add <files>`
-2. 对暂存改动运行 `pre-commit run`
-3. 若 hook 改动了文件，检查改动、重新暂存、重跑 `pre-commit run`
-4. 全部 hook 通过后再 commit
+## 8. 验证与交付
 
-## 原则
-- 证据优先：每次「通过」必须附带命令输出/退出码
-- 跳过任何一步都要显式说明，不允许静默跳过
+按[证据协议](../../shared/evidence.md)记录实际执行的命令、退出码、用例命中、失败和跳过项。
+文档、工作流和独立工具按实际影响做链接、配置、负例或工具回归检查。
+提交范围、钩子和重跑要求以 [AGENTS.md](../../../AGENTS.md) 的 Rule 10 为准。

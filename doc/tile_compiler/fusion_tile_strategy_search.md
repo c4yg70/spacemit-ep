@@ -1,69 +1,63 @@
-# Fusion / Tile 策略搜索与 Group 代价模型
+# 融合与分块策略搜索及分组代价模型
 
-> 状态：已实现，本文档记录当前规则式打分、tile 策略与调度回放接口。
-> 前提：先读 `tcm_budget_fusion_schedule.md`（GroupCost 双层搜索 + 带宽时间化 + headroom 注入 + lifetime 复用）。
+> 本文记录已实现的规则评分、分块策略与调度回放接口。
+> 请先阅读 `tcm_budget_fusion_schedule.md`，了解 GroupCost 双层搜索、按带宽折算时间、注入剩余可用容量及按生命周期复用存储的方式。
 >
-> 权威依据（落码前回读源码核对，禁止凭印象）：
-> - 聚类：`src/paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.cc`（`RunGroupCluster`）
-> - tile plan：`src/paddle/cinn/hlir/framework/spine_operation_tile_plan.{h,cc}`（`BuildOperationTilePlan` / `DeriveNominalTiles`）
-> - 窗口与访问：`src/paddle/cinn/hlir/framework/spine_group_window_plan.{h,cc}`（`AnalyzeGroupWindows`）与 `SpmdParallelInterface::DescribeTileAccess`
-> - 预算：`src/paddle/cinn/hlir/framework/spmd_temp_buffer_analysis.{h,cc}`（`AnalyzeTempBuffers`）
-> - loop schedule 代价模型：`src/paddle/cinn/hlir/spe/loop_schedule.{h,cc}`（`SolveLoopScheduleScored` / `TrafficOfOrder`）
-> - 轴角色：`src/paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h`（`AxisRole`）、`axis_role_analysis.cc`
+> 开始编码前请查阅以下权威源码，逐项核对实现，不要凭印象判断。
+> - 聚类逻辑见 `src/paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.cc`（`RunGroupCluster`）
+> - 分块计划见 `src/paddle/cinn/hlir/framework/spine_operation_tile_plan.{h,cc}`（`BuildOperationTilePlan` / `DeriveNominalTiles`）
+> - 窗口与访问规则见 `src/paddle/cinn/hlir/framework/spine_group_window_plan.{h,cc}`（`AnalyzeGroupWindows`）及 `SpmdParallelInterface::DescribeTileAccess`
+> - 预算分析见 `src/paddle/cinn/hlir/framework/spmd_temp_buffer_analysis.{h,cc}`（`AnalyzeTempBuffers`）
+> - 循环调度代价模型见 `src/paddle/cinn/hlir/spe/loop_schedule.{h,cc}`（`SolveLoopScheduleScored` / `TrafficOfOrder`）
+> - 轴角色见 `src/paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h`（`AxisRole`）、`axis_role_analysis.cc`
 
 ## 共享窗口与冻结计划
 
-候选的 nominal、worker grid 和 alignment 确定后，`AnalyzeGroupWindows` 一次生成
-materialized capacity、输入读取包络及 owned-domain 证明。候选 cost、Level C、
-extract and runtime scratch allocation use the same facts，schedule declarer 的旧 halo 参数只由该计划投影。
-非法候选只通过有类型的 `WindowPlanRejection` 拒绝；元数据或接口错误不能当成
-另一种合法 strategy。静态 frame/端点证明不枚举 tile 数，完整 `Verify()` 仅用于诊断。
+确定候选的标称分块、工作线程网格和对齐方式后，`AnalyzeGroupWindows` 一次生成物化容量、输入读取包络及所属域证明。
+候选代价评估、C 级预算、输入提取及运行时临时存储分配使用同一组数据。调度声明器的旧版 halo 参数只从该计划投影得到。
+非法候选仅通过带类型的 `WindowPlanRejection` 拒绝。元数据或接口错误不能视作另一种合法策略。
+静态坐标框架和端点证明无需逐个枚举分块，完整的 `Verify()` 仅用于诊断。
 
-原子 hard-cut 算子从候选阶段起即使用 `grid=1, k=1`，与冻结物化规则一致。
-（口径差：原子组的整窗存储拷贝在 lowering 里可能按行切给全部 worker，见
-`op_strategy.md` 的复制一节，因此"单 worker 完整域"对该拷贝是**高估**；该差尚未进入计价，
-登记为已知口径差。）
-旧实现曾在候选阶段按多 worker nominal 估值，物化才改为完整域；该不一致已修复，
-原子组仍只含单个算子，实际执行及其自身的 hard-cut 边界不变，成本按单 worker 完整域计算。
-这是旧计价错误的修正：full-read operand 不能按不存在的多个 tile 重复收取整份输入费用。
-外层 DP 仍以 `double` 累加前缀成本并作严格比较；修正前缀可能使后续理论同价的融合候选
-从相差一个浮点 ULP 变成精确平价，进而改变后续分组。此类拓扑变化应单独核对费用来源和
-候选重放，不能宣称与旧计划完全等价，也不能通过虚构多 tile 费用或修改比较 epsilon 恢复旧赢家。
-非原子组保留已有 nominal-cover、切分顺序、alignment 和 schedule 决策；冻结后
-Only replay is allowed after freezing; logical PIR types never substitute for
-physical capacity or trigger another strategy selection.
+原子算子构成硬切点，从候选阶段起即使用 `grid=1, k=1`，与冻结后的物化规则一致。这里有一处已知的估值差异。
+原子组的整窗存储复制可能在 lowering 中按行分给全部工作线程，详见 `op_strategy.md` 的复制一节。
+因此，按单个工作线程处理完整域会**高估**该复制的代价，当前代价模型尚未计入这一区别。
+旧实现曾在候选阶段按多个工作线程的标称分块估值，到物化时才改用完整域，这一差异已修复。原子组仍只含单个算子，实际执行方式及其硬切边界不变，代价按单个工作线程处理完整域计算。
+需要读取全部数据的操作数不应按实际并不存在的多个分块重复计入整份输入的开销。外层 DP 仍以 `double` 累加前缀代价并严格比较。
+修正前缀后，后续理论上同价的融合候选可能从相差一个浮点 ULP 变为完全相等，进而改变后续分组。
+此类拓扑变化应单独核对代价来源和候选回放，不能宣称与旧计划完全等价，也不能通过虚构多分块费用或修改比较用的 epsilon 恢复原先的选择。
+非原子组保留已有的标称覆盖范围、切分顺序、对齐和调度决策。计划冻结后只能回放，不能用逻辑 PIR 类型替代物理容量或重新选择策略。
 
-## 1. Current implementation
+## 1. 当前实现
 
 | 项 | 状态 |
 |---|---|
-| `AxisRole` 标注（kBatch/kSpatial/kChannel/kReduce/kSingleton）+ `DeriveNominalTiles` 按 role 切 batch/spatial/channel | ✅ 已落地；搜索同时比较 spatial-first 与 channel-first，reduce/singleton 不切 |
-| `OperationTilePlan` / `BuildTileCoordinates/Origins/ActualTileExtents` / `BuildNominalTileShape` | ✅ 已落地 |
-| `SpmdParallelInterface::DescribeTileAccess`（逻辑读取契约） | ✅ 已落地；预算用唯一 `PropagateInputTiles` 兼容入口投影，无 family 独立反推公式 |
-| `AnalyzeTempBuffers`（A/B/C 三级统一 first-fit lifetime 复用 + `schedule_available`） | ✅ 已落地；统一口径的 interval 构造已提取（`BuildGroupScratchIntervals`），`EvaluateUnifiedFootprint` 以 solver 的 level-B 重估同一模拟——cluster score 与 alloc pass 共用一个 simulator |
-| `SolveLoopScheduleScored` + `TrafficOfOrder`（per-op 宏步长 + block order 代价模型） | ✅ 已落地；DDR/TCM/变换成本/compute 分账，搜索侧预算按当前算子的 live-C 或 uniform peak-C 方案扣除全部 residents，决策经 `external_loop_schedule` 回传并 replay |
-| 带宽参数进 `TargetCapabilities`（ddr/tcm bytes_per_sec + cost 权重） | ✅ 已落地（声明默认常量，backend ABI 出现后再接管） |
-| residency 与 headroom 注入 | ✅ 已落地；`prepare_capacity` 独立选择 level-A 集合，`operation_schedule_budgets[i] = tcm − resident_A − live_C[i]` 只约束 level-B，保留统一 peak-C 预算候选；预算与 prepare 集合均 stamp 到 dispatch，lowering 原样 replay |
-| lifetime 复用（`SpmdAllocTempBuffersPass` 连续累加 → interval） | ✅ 已落地；WalkOps 对 dispatch 层循环（worker/tile_inner）透明 descend，op 边界 = tile guard IfThenElse（结构判据，非循环变量名），prepare memcpy / barrier 各占独立 op 序号 |
-| 宏步长决策纯函数化（`DeclareXxxSchedule` 抽出，`LowerOp` 收外部 decision） | ✅ 已落地（`framework::DeclareLoopSchedule` 共享入口 + `external_loop_schedule` 回传） |
-| imbalance / halo 量纲 | ✅ 最慢 worker 的 tile 数已直接进入 TCM/compute wall time；imbalance 与 halo 不再单列重复计税 |
-| DDR/TCM 访问账本 | ✅ 已落地；边界 activation/output、scheduled weight/bias/feature read、prepared DDR→TCM、组内 TCM producer/consumer read 全部分账，unsolved default 也保留流量 |
-| fusion 搜索（BFS 拓扑区间） | ✅ 按硬切点分段，动态规划比较完整区间的总成本；不以局部 append 的失败提前剪枝，复用 per-op plan 缓存 |
-| score 锚定 | ✅ 搜索空间与 tile_count 锚定**组输出 producer**（与 3a 的 parallel_tile_sizes 取法一致），不再取 `candidate.front()` |
-| `TileStorageView` + `OpTileInvocation` | ✅ 已落地；origin/stride/available 与输出 iteration/defined/owned 分离，prepare dst 按 op + 原 operand slot 绑定，lower 不按名字重找 |
-| SPMD 接口注册表 fail loud | ✅ 已落地；`GetSpmdParallelInterface` / `GetSpmdTempBufferInterface` 未注册直接抛错——identity（单射/零预算）语义只能来自**显式注册**（elementwise 家族在注册表里点名），不再有静默回退把感受野/gather 算子误当恒等传播 |
-| TileCompiler capability coverage | Implemented: backend capability admits executable import/specialize/lower paths. Representative frontend and E2E cases, including QDQ, verify this integration; `TileCompilerOpTest.BackendClaimsEveryRetainedOperator` asserts that every retained operator stays claimed. |
-| 搜索侧轴角色事实 | ✅ 已落地；`RunGroupCluster` 直接吃 `RunAxisRoleAnalysis` 的程序级表（与 lowering 同一份事实），anchor 无表项即 fail loud。旧的「per-op `AxisRoleInterface` + 未知 anchor 全 kSpatial 静默回退」已删除——elementwise/reshape anchor 不再把 batch/channel 当可切空间轴 |
-| 轴角色的双向求解 | ✅ 已落地；`RunAxisRoleAnalysis` 是**前向 + 反向的不动点**，不是单遍前向。签名类算子（conv/pool/常量权重 matmul）自己定角色；运行时 matmul 从 lhs M 与 rhs N 的自由轴继承角色，前导维按矩阵 batch 处理，反向求解不猜测被收缩的 K 轴；view/elementwise 类算子只把「算子↔操作数」的关系写成约束，哪一端先说出结论就用哪一端。reshape 折叠出混合角色（attention 头合并回特征）时**不再直接报错**，而是等消费它的算子（残差 add、投影 matmul）命名；无人命名才带着折叠细节报错。角色列表必须与结果 rank 一一对应（少一条会被所有按轴索引的规则越界读） |
-| NC blocking 单一决策点 | ✅ 已落地；nb 由 specialization 写入 op 属性（dwconv 固定 `kDepthwiseNb=32`、pool RVV 形状覆写 `tile.nb=32`、conv 家族 `DecideInnerTileNC` 按 VLEN/dtype），声明器（`DeclareDwConvSchedule`）与 lowering（`LowerDwConv`）只**读/校验** `dw.nb()`——lowering 校验 nb=32（v2 kernel 实例化面），越界 fail loud |
-| 不可变 GroupPlan | ✅ 已落地；管线固化为 **AnalysisFacts → Search → GroupPlan（冻结）→ Verify → PIR Materialize → Lowering Replay**：搜索收敛结果（ops 程序序 / 冻结 tile plans / loop schedules / feature plans / strategy 标量 / 边界 outputs）一次性冻进 `GroupPlan`，`VerifyGroupPlan` 在任何 PIR 构建前校验结构不变式（非空、输出 producer 有 plan、atomic 单算子、decision 键属于组内），物化**只读**该结构——旧的五个平行结构（按索引的 raw 组表、per-op 侧信道 map、物化期重建 plans）已删除。边界 **inputs** 不冻结（前序组物化会重接 value，物化期从当时操作数推导）；outputs 可冻结（只重接 uses，defining_op/type 稳定） |
+| `AxisRole` 标注（kBatch/kSpatial/kChannel/kReduce/kSingleton），`DeriveNominalTiles` 按角色切分批量、空间和通道轴 | ✅ 已实现。搜索同时比较空间优先与通道优先两种顺序，不切分归约轴和单例轴 |
+| `OperationTilePlan` / `BuildTileCoordinates/Origins/ActualTileExtents` / `BuildNominalTileShape` | ✅ 已实现 |
+| `SpmdParallelInterface::DescribeTileAccess`（逻辑读取约定） | ✅ 已实现。预算通过唯一的兼容入口 `PropagateInputTiles` 投影，各算子族不另设反推公式 |
+| `AnalyzeTempBuffers`（A/B/C 三级统一按生命周期以首次适配法复用空间，并提供 `schedule_available`） | ✅ 已实现。`BuildGroupScratchIntervals` 统一构造区间，`EvaluateUnifiedFootprint` 按求解器的 B 级结果重新运行同一模拟，聚类评分与分配变换共用一个模拟器 |
+| `SolveLoopScheduleScored` 和 `TrafficOfOrder`（每个算子的宏步长及块顺序代价模型） | ✅ 已实现。分别统计 DDR、TCM、变换和计算代价。搜索根据当前算子的 live-C 或统一的 peak-C 方案扣除所有常驻数据，再通过 `external_loop_schedule` 回传和回放决策 |
+| 将带宽参数纳入 `TargetCapabilities`（DDR/TCM 的 bytes_per_sec 和代价权重） | ✅ 已实现。按 `spacemit-k3` / `spacemit-k1` / `spacemit-k3-x100` 从 `src/core/target_hardware_profile.h` 填充 |
+| 注入驻留方案与可用容量 | ✅ 已实现。`prepare_capacity` 独立选择 A 级集合，`operation_schedule_budgets[i] = tcm − resident_A − live_C[i]` 只约束 B 级，同时保留统一的 peak-C 预算候选。预算和准备集合均写入派发算子，由 lowering 原样回放 |
+| 按生命周期复用（`SpmdAllocTempBuffersPass` 从连续累加改为按区间分配） | ✅ 已实现。WalkOps 穿过派发层循环（worker/tile_inner）继续向内遍历，用分块保护条件 IfThenElse 的结构判定算子边界，不依赖循环变量名。准备阶段的 memcpy 和 barrier 各占独立的算子序号 |
+| 将宏步长决策提取为纯函数（抽出 `DeclareXxxSchedule`，由 `LowerOp` 接收外部决策） | ✅ 已实现。通过共享入口 `framework::DeclareLoopSchedule` 调用，借助 `external_loop_schedule` 回传 |
+| 负载不均和 halo 的计量 | ✅ 已将最慢工作线程的分块数直接计入 TCM 和计算耗时，不再单独重复计入负载不均和 halo 的代价 |
+| DDR/TCM 访问统计 | ✅ 已实现。分别统计边界激活和输出、调度中的权重及偏置和特征读取、准备阶段 DDR → TCM 的传输，以及组内 TCM 生产者与使用方的读取。未求解时采用的默认方案也保留流量统计 |
+| 融合搜索（BFS 拓扑区间） | ✅ 按硬切点分段，用动态规划比较完整区间的总代价。局部追加失败时不提前剪枝，复用各算子的计划缓存 |
+| 评分基准 | ✅ 搜索空间和 tile_count 以**组输出的生产者**为基准，与 3a 中 parallel_tile_sizes 的取法一致，不再取 `candidate.front()` |
+| `TileStorageView` 和 `OpTileInvocation` | ✅ 已实现。存储的原点、步幅和可用范围与输出的迭代域、定义域和所属域分开表示。准备操作的目标按算子和原操作数槽位绑定，lowering 无需按名称重新查找 |
+| SPMD 接口缺失时显式报错 | ✅ 已实现。若 `GetSpmdParallelInterface` 或 `GetSpmdTempBufferInterface` 未注册，直接抛错。恒等语义（单射、零预算）必须通过**显式注册**获得。注册表逐一列出逐元素算子，不再静默回退，避免将涉及感受野或 Gather 的算子误当作恒等传播 |
+| TileCompiler 能力覆盖 | ✅ 已实现。后端能力检查只接受具有可执行导入、特化和 lowering 路径的算子。包含 QDQ 的代表性前端及端到端用例验证了这些路径的集成，`TileCompilerOpTest.BackendClaimsEveryRetainedOperator` 断言后端仍接收所有保留的算子 |
+| 搜索所用的轴角色信息 | ✅ 已实现。`RunGroupCluster` 直接读取 `RunAxisRoleAnalysis` 的程序级表，与 lowering 共用同一份信息。若基准算子缺少表项，则立即报错。已删除原先逐算子调用 `AxisRoleInterface` 并对未知基准算子静默回退为全 kSpatial 的逻辑，逐元素或 Reshape 基准算子不再将批量轴和通道轴误当作可切分的空间轴 |
+| 轴角色的双向求解 | ✅ 已实现。`RunAxisRoleAnalysis` 通过**前向与反向传播求不动点**，不能只做一次前向遍历。具有固定签名的算子（卷积、池化、常量权重 MatMul）自行确定角色。运行时 MatMul 从左操作数的 M 和右操作数的 N 两个自由轴继承角色，前导维度按矩阵批量处理，反向求解不猜测被收缩的 K 轴角色。视图和逐元素算子将算子与操作数之间的关系表示为约束，任一端先确定角色即可用于求解。若 Reshape 折叠后混合了多种角色（例如将注意力头合并回特征），则**先等待使用方给出角色**，例如残差 Add 或投影 MatMul。若仍无法确定，再附上折叠细节报错。角色列表必须与结果各轴一一对应，否则所有按轴索引的规则都可能越界读取 |
+| NC 分块的唯一决策点 | ✅ 已实现。特化阶段将 nb 写入算子属性，深度卷积固定 `kDepthwiseNb=32`，池化的 RVV 形状覆写为 `tile.nb=32`，卷积族由 `DecideInnerTileNC` 根据 VLEN 和数据类型选择。声明器（`DeclareDwConvSchedule`）和 lowering（`LowerDwConv`）只**读取和校验** `dw.nb()`。lowering 根据 v2 kernel 实例化范围校验 nb=32，超出范围即报错 |
+| 不可变的 GroupPlan | ✅ 已实现。固定流程为 **AnalysisFacts → Search → GroupPlan（冻结）→ Verify → PIR 物化 → lowering 回放**。搜索收敛后，将程序顺序排列的算子、分块计划、循环调度、特征计划、策略标量和边界输出一次性冻结到 `GroupPlan`。在构建任何 PIR 之前，`VerifyGroupPlan` 检查结构不变量，包括组非空、输出生产者有计划、原子组只有单个算子、决策键属于组内。物化对这一结构**只读**。依赖五个并行结构的旧做法已删除，包括按索引访问的原始组表、逐算子的旁路映射，以及物化期间重建计划。边界**输入**不冻结，因为前序组的物化会重连值，须在物化时从当前操作数推导。边界输出可以冻结，因为仅重连使用位置，defining_op 和类型都保持稳定 |
 
-用户本轮新增的三点（相对 `tcm_budget_fusion_schedule.md`）：
-1. **BFS 遍历**（而非贪心 + 局部扰动）。
-2. **切分顺序由代价选择**：batch 始终优先，随后同时枚举 spatial → channel 与 channel → spatial。
-3. **parallel_loop_size 可增长**（tile_count = k × num_threads，当前固定 k=1）。
+结合 `tcm_budget_fusion_schedule.md` 中的预算约束，搜索采用以下三项策略。
+1. 采用 **BFS 遍历**，取代贪心搜索与局部扰动的组合。
+2. **切分顺序由代价决定**。批量轴始终优先，随后同时枚举空间轴 → 通道轴和通道轴 → 空间轴两种顺序。
+3. **按代价选择 parallel_loop_size**。原子组固定 k=1，普通组可为每个工作线程分配多个分块（tile_count = k × num_threads）。
 
-## 2. 三层决策栈（规则式）
+## 2. 三层规则决策
 
 ```
 轴角色标注（一次） ──► Tile 策略枚举（外层） ──► Group 代价打分（外层）
@@ -72,287 +66,254 @@ physical capacity or trigger another strategy selection.
                         loop schedule（内层：宏步长 + block order，SolveLoopSchedule）
 ```
 
-- **外层**：选融合边界 + tile 策略（切分 + parallel_loop_size），用 Group 代价模型打分。
-- **内层**：给定 tile 策略，per-op `SolveLoopSchedule` 选宏步长 + block order；其结果（footprint）回填外层做 TCM budget 约束与 tcm_time。
-- 外层/内层靠 `tcm_budget_fusion_schedule.md` 的**固定点迭代**闭环（宏步长 ↑ → level_B ↑ → headroom ↓ → 宏步长 ↓，单调有界必收敛）。
+- **外层**选择融合边界及分块策略（切分方式和 parallel_loop_size），并用分组代价模型评分。
+- **内层**根据给定的分块策略，为各算子调用 `SolveLoopSchedule` 选择宏步长和块顺序，再将内存占用结果反馈到外层，用于检查 TCM 预算和计算 tcm_time。
+- 内外层通过 `tcm_budget_fusion_schedule.md` 中的**不动点迭代**相互反馈（宏步长 ↑ → B 级占用 ↑ → 剩余容量 ↓ → 宏步长 ↓，单调有界保证收敛）。
 
-## 3. Tile 策略枚举（batch 固定优先，spatial/channel 双顺序）
+## 3. 分块策略枚举（批量轴优先，空间与通道轴按两种顺序切分）
 
-Packed matrix column alignment is a coordinate constraint, independent of
-logical axis roles. `OperationAxisAlignments` assigns `nb` to the output N axis
-of either mmt4d form. `TileStrategySearchSpace::axis_alignments` combines these
-constraints with role-based alignment using a checked least common multiple.
-Anchor strategy enumeration and each materialized operation plan call the same
-helper. The frozen operation plan records the resulting nominal tiles; runtime
-replays those tiles without recomputing alignment. Runtime matrix `nb` no longer
-contributes to the group's channel alignment: a pairwise score's N axis is a
-position, while a feature projection's N axis is a channel.
+打包矩阵的列对齐是一项独立于逻辑轴角色的坐标约束。对于两种 mmt4d 形式，`OperationAxisAlignments` 均将输出 N 轴的对齐量设为 `nb`。
+`TileStrategySearchSpace::axis_alignments` 通过计算带溢出检查的最小公倍数，将这些约束与基于角色的对齐要求合并。
+枚举基准算子策略和物化每个算子的计划时调用同一个辅助函数。冻结的算子计划记录最终标称分块，运行时原样回放，不重新计算对齐量。
+运行时矩阵的 `nb` 不再计入组的通道对齐要求。成对打分时 N 轴表示位置，特征投影时 N 轴才表示通道。
 
-### 3.1 规则：切分优先级
+### 3.1 切分优先级规则
 
 ```
 spatial_first = { kBatch: 0, kSpatial: 1, kChannel: 2 }
 channel_first = { kBatch: 0, kChannel: 1, kSpatial: 2 }
 ```
 
-- **只切 extent > 1 的轴**；kReduce / kSingleton 永不切（reduce 整轴读，singleton 是广播 size-1）。
-- 分配 tile budget 时按 priority 升序：高优先级轴先分到 tile，耗尽（extent 已切到 1 或 budget 用尽）才轮到低优先级。
-- **batch 优先切的规则式依据**：卷积/pool 的 receptive field 不跨 N 轴，所以切 N 轴**零 halo**（零重算、零 over-produce），是唯一「负载均衡零代价」的切分维度。这取代「kBatch 不切」的旧语义——旧语义是保守正确性假设，代价模型应按零 halo 这一访问事实推导，而非硬编码不切。
-- spatial-first 把 feature plane 分给 worker，但高通道常量可能被每个 worker 重读；channel-first 让 worker 读取互不重叠的输出通道权重块，但每个 channel strip 会重新遍历所需 feature。两者只由 DDR/TCM/compute 账本裁决，不使用 H/W/C 阈值。
-- 同一 role 的轴保持原始顺序；两种 policy 产生相同 nominal tile 时去重，平局保留 canonical spatial-first。
+- **只切分长度大于 1 的轴**。kReduce 和 kSingleton 永不切分，因为归约轴需整轴读取，单例轴是长度为 1 的广播维度。
+- 按优先级数值从小到大分配分块预算。先给高优先级轴分配分块，将其切到长度为 1 后再轮到低优先级轴，预算用尽即停止。
+- **优先切分批量轴**的依据是卷积与池化的感受野不跨 N 轴，因此切分 N 轴时**没有 halo**，无需重算或额外生成输出。它是唯一能以零代价均衡负载的切分维度。
+  此前不切分 kBatch 是为了保守地保证正确性。现在代价模型根据无 halo 这一访问特性推导切分方式，不再固定禁止切分。
+- 空间优先策略将特征平面分给各工作线程，但通道数多时每个线程可能重复读取大量常量。通道优先策略让各线程读取互不重叠的输出通道权重块，但每个通道条带都会重新遍历所需特征。
+  两者只按 DDR、TCM 和计算代价比较，不使用 H/W/C 阈值。
+- 角色相同的轴保留原始顺序。若两种策略生成相同的标称分块，则去重，平局时保留规范的空间优先策略。
 
 ### 3.2 parallel_loop_size
 
-- `tile_count = k × num_threads`，`k = parallel_loop_size ∈ [1, max_k]`（max_k 由切分轴 numel 上限与块对齐决定）。
-- `k > 1` 时每个 worker 拥有 k 个 tile，lowering 时 `iter = dispatch_iter × k + inner(0..k-1)`。
-- `k` 增大 → tile 更细 → 负载更均衡、DDR/TCM 局部性可能更好，但 spatial 切分更细 → halo over-produce 比例上升（重算增加）。这是 `k` 的代价 tradeoff，由 Group 代价模型裁决，不是硬编码 1。
+- `tile_count = k × num_threads`，`k = parallel_loop_size ∈ [1, max_k]`。
+  非原子组以目标平台的上限为起点。若有可切分的空间轴，还要把上限扩大到至少能将首个可切分空间轴按每块一个元素划分。切分结果按分块形状去重。
+- `k > 1` 时，每个工作线程负责 k 个分块，lowering 中使用 `iter = dispatch_iter × k + inner(0..k-1)`。
+- 增大 `k` 会细化分块，使负载更均衡，并可能改善 DDR/TCM 局部性。不过，空间切分越细，因 halo 而额外生成的输出比例越高，重算也越多。
+  分组代价模型据此权衡选择 `k`，不将其硬编码为 1。
 
 ### 3.3 块对齐
 
-- N/channel 轴 nominal_tile 须对齐 `nb`；M/spatial 块轴对齐 `mb`。对齐是正确性约束（mmt4d 按 n_start/nb 选块），不参与代价比较。
-- 一个 group 内所有携带 `nb` 的 op 取 `lcm(nb...)` 作为共同 channel alignment；generic epilogue anchor 与 algorithm producer 必须使用同一 channel grid。该 alignment 与 slicing order 一起进入 plan-cache key 并冻结到 `GroupPlan`，物化阶段只能回放，不得重选。
+- N/通道轴的 nominal_tile 必须对齐 `nb`，M/空间块轴对齐 `mb`。
+  这是正确性约束，因为 mmt4d 按 n_start/nb 选择块，不将对齐要求纳入代价比较。
+- 组内所有带 `nb` 的算子取 `lcm(nb...)` 作为共同的通道对齐量。通用尾处理的基准算子和算法生产者必须使用相同的通道网格。
+  对齐量和切分顺序共同组成计划缓存键，并冻结到 `GroupPlan`，物化阶段只能回放，不可重新选择。
 
 ### 3.4 枚举空间
 
-- 每 `k` 枚举 spatial-first 与 channel-first 两个主策略并按实际 tile shape 去重。枚举空间 O(2 × max_k × num_axes)，可穷举打分。
-- 去重阶段若两种 policy 生成相同 tile shape，保留先枚举的 canonical spatial-first；对实际进入打分的不同 shape，候选冻结采用确定性的字典序：先比较 `GroupCost::total`，严格更低者胜；总成本精确相等时按以下链裁决——**prepared weight/bias 字节数更多者胜**（tie 意味着流量模型无差异，prepared 形态是 canonical 外提：常量每 worker 付一次、per-block 每 tile 付一次，k==1 恒等、k>1 严格更差）；若双方都已达「全部可 prepare 常量均已 prepare」且 prepared 字节相同，**schedule_budget 更大者胜**（组已定型时剩余容量没有保留价值，留最多 solver headroom；该规则只作用于确有可 prepare 常量的组，无常量组的平局仍走下一条）；然后 spatial-first 胜过 channel-first；成本、prepared 字节与 slicing order 都相同时保留先枚举候选，因此同一 order 的递增 `k` 稳定性不变。已访问的严格更低成本候选仍然胜出；完整搜索规则见 §5.2；全量 prepare 优先访问不构成提前停止条件。
+- 每个 `k` 都枚举空间优先和通道优先两种主策略，按实际分块形状去重。枚举空间为 O(2 × max_k × num_axes)，可穷举评分。
+- 若两种策略生成相同的分块形状，去重时保留先枚举的规范空间优先策略。对于实际参与评分的不同形状，按确定的字典序选择待冻结的候选项。
+  先比较 `GroupCost::total`，代价严格较低者胜。总代价完全相等时，**优先选择已准备权重和偏置字节数较多的方案**。
+  平局表示流量模型无法区分两者，此时采用将常量提前准备的规范形式。
+  每个工作线程只需为常量付费一次，逐块处理则在每个分块付费一次，k==1 时两者相同，k>1 时逐块处理代价严格更高。
+  若两者已准备的常量都覆盖全部可准备常量，且准备字节数相同，则**优先选择 schedule_budget 更大的方案**。
+  组已确定后无需继续保留剩余容量，应让求解器尽量使用。这条规则只适用于确有可准备常量的组，无常量组平局时直接应用下一条规则。随后优先选择空间优先策略。
+  若代价、已准备字节数和切分顺序均相同，则保留先枚举的候选项，保证同一顺序下的 `k` 递增枚举仍然稳定。已访问的候选项若代价严格更低，仍会胜出。
+  完整搜索规则见 §5.2。优先访问全量准备方案不构成提前停止条件。
 
-## 4. Group 代价模型（六维度，访问事实 → 规则）
+## 4. 分组代价模型（从访问特性推导六个维度的规则）
 
-对候选 `(group, tile 策略, 各 op loop schedule decision)` 打一个标量代价。**每个维度是规则式公式，输入是「访问事实」**（哪个 tensor 是 DDR boundary / TCM scratch、tile 字节数、kernel FLOPs、halo over-produce 字节），不是 case-by-case 特判。
+为每个候选 `(group, tile 策略, 各 op loop schedule decision)` 计算一个标量代价。
+**每个维度都根据实际访问信息套用统一公式**，包括张量属于 DDR 边界还是 TCM 临时存储、分块字节数、kernel FLOPs 和因 halo 额外产生的字节数，无需逐例特判。
 
 ```
 GroupCost = w_ddr·ddr_time + w_tcm·tcm_time + w_compute·compute_time
           + w_balance·imbalance + w_halo·halo_time + budget_penalty
 ```
 
-| 维度 | 规则式公式 | 事实来源 |
+| 维度 | 计算规则 | 数据来源 |
 |---|---|---|
-| `ddr_time` | `system_total(read + write bytes) / ddr_bw_per_soc` | boundary + `SpeCallDecl::ddr_reads`；weight/bias/feature 由实际 placement、宏步长、tile 数决定 |
-| `tcm_time` | `(setup_per_worker + tiles_per_worker·tile_traffic) / tcm_bw_per_core` | prepared 写入、loop-local scratch、组内 tensor read、Level-C producer write |
-| `compute_time` | `tiles_per_worker·Σ(tile_compute_ops(op) / implementation_flops(op))` | conv/matmul 的真实 K/M/N 运算量；LN 的固定算法工作量；未声明族按输出元素回退 |
-| `imbalance` | 已包含在 `tiles_per_worker` 的最慢 worker wall time，不再重复计税 | tile 数 |
-| `halo_time` | halo 已进入物化 Level-C read/write 与 boundary window，不再单列重复计税 | `GroupWindowPlan` materialized / semantic-valid windows |
-| `budget_penalty` | `fits ? 0 : +∞`（硬约束）；紧度 `headroom_frac` 可作软项 | `AnalyzeTempBuffers` |
+| `ddr_time` | `system_total(read + write bytes) / ddr_bw_per_soc` | 边界和 `SpeCallDecl::ddr_reads`。权重、偏置及特征的读取由实际存放位置、宏步长和分块数决定 |
+| `tcm_time` | `(setup_per_worker + tiles_per_worker·tile_traffic) / tcm_bw_per_core` | 已准备数据的写入、循环内局部临时存储、组内张量读取和 C 级生产者写入 |
+| `compute_time` | `tiles_per_worker·Σ(tile_compute_ops(op) / implementation_flops(op))` | 卷积和 MatMul 的实际 K/M/N 运算量、LN 的固定算法工作量。未声明的算子族按输出元素数估算 |
+| `imbalance` | 已计入 `tiles_per_worker` 对应的最慢工作线程耗时，不重复计算 | 分块数 |
+| `halo_time` | halo 已计入物化后的 C 级读写和边界窗口，不再单独计算 | `GroupWindowPlan` 中的物化窗口和语义有效窗口 |
+| `budget_penalty` | `fits ? 0 : +∞`（硬约束）。可将余量比例 `headroom_frac` 用作软约束 | `AnalyzeTempBuffers` |
 
-- 权重 `w_ddr / w_tcm / w_compute / w_balance / w_halo` 与带宽常数进 `TargetCapabilities`（**恢复被 revert 的带宽字段**），规则式常量，不硬编码在 cluster pass 里。
-- `budget_penalty` 是硬约束：`fits=false` 的策略直接剪枝，不进入打分（等价「塞不下必不融合」的旧语义，但提升到策略级）。
+- 权重 `w_ddr / w_tcm / w_compute / w_balance / w_halo` 和带宽常量放在 `TargetCapabilities` 中（**恢复此前回退的带宽字段**），作为统一规则的常量，不硬编码在聚类变换中。
+- `budget_penalty` 属于硬约束。若 `fits=false`，直接剪除该策略，不参与评分。这将原有的容量不足就不能融合的规则应用到策略层。
 
-### Fixed normalization work
+### 归一化的固定工作量
 
-LayerNorm has no macro-loop search, but declares a fixed work ledger through
-`DeclareLoopSchedule`. Its independent row count uses nominal extents plus the
-materialized prefix halo, bounded by the logical domain; every axis of the
-complete normalized suffix is never split or enlarged. C is the checked suffix
-product. The estimate bounds tail tiles, rather than
-pretending that allocation padding is additional active work.
+LayerNorm 不搜索宏循环，而是通过 `DeclareLoopSchedule` 声明固定工作量。独立行数按标称长度加上物化的前缀 halo 计算，并限制在逻辑域内。
+完整归一化后缀的各轴均不得切分或扩大。C 是经校验的后缀维度乘积。估算会限制尾块的有效范围，不把分配时的填充算作额外的实际工作量。
 
-Per element, the arithmetic proxy counts sum/square accumulation (three
-operations), normalization and gamma (three), optional beta (one), and for
-INT8, DQ subtract/multiply (two) plus Q multiply/clamp/clamp/zero-point add
-(four). Row statistics contribute eight scalar operations. INT8 additionally
-converts gamma and optional beta once per kernel call, charged as one operation
-per affine element. Kernel call count is the product of materialized extents
-in the prefix before the lowering's batched row axis (one call when the prefix
-is empty). Finer tiles
-therefore pay their repeated affine setup even when total row work is unchanged.
-These counts use the existing target throughput assumption; other conversions, ordered reductions,
-private workspace turnover and measured instruction latency are not calibrated
-by this model. A cost change is not evidence of a measured speedup.
+估算每个元素的算术工作量时，求和与平方累加计三次操作，归一化及乘 gamma 计三次，可选的加 beta 计一次。
+对于 INT8，另计 DQ 的减法和乘法两次，以及 Q 的乘法、两次裁剪和加零点共四次。每行的统计量计算计八次标量操作。
+INT8 每次调用 kernel 还要转换一次 gamma 和可选的 beta，每个仿射参数元素计一次操作。
+kernel 调用次数等于 lowering 中批处理行轴之前的前缀各维物化长度之积，前缀为空时调用一次。
+因此，即使行计算总量不变，较细的分块仍会产生重复准备仿射参数的开销。这些计数沿用现有目标吞吐率假设，模型没有校准其他类型转换、有序归约、私有工作区周转以及实测指令延迟。
+代价变化本身不能证明实际加速。
 
-The feature ledger follows actual DDR/TCM residency, including escaping
-in-group producers that remain DDR-backed. Floating LN reads the feature twice;
-INT8 reads the external S8 feature once. Scheduled operand 0 replaces its
-ordinary boundary traversal, so multiplying the declared traffic by group tile
-count charges replicated reads for every rank. Affine and encoding parameters
-retain their existing fallback accounting. The declared fixed INT8 scratch is
-`LayernormQuantizeWorkspaceElements(C) * sizeof(_spe_fp16_)`, preserving the
-same `6*C` capacity used by lowering without mistaking it for traffic volume.
+特征访问按实际的 DDR/TCM 驻留情况统计，包括结果流出组外、仍使用 DDR 存储的组内生产者。浮点 LN 读取特征两次，INT8 只读取一次外部 S8 特征。
+对第 0 号操作数，调度中已统计的读取替代常规边界遍历，因此无论秩是多少，将声明的流量乘以组分块数即可计入重复读取。仿射和编码参数仍沿用原有的回退统计方式。
+INT8 声明的固定临时空间为 `LayernormQuantizeWorkspaceElements(C) * sizeof(_spe_fp16_)`，与 lowering 使用的 `6*C` 容量一致，不将其误计为流量。
 
-For LN followed by MatMul, output-N partitioning can cause each worker to
-normalize the same complete lhs. This remains a legal candidate; its repeated
-work competes with row-partitioned fusion and materializing LN separately.
-`FullOutputAxes` protects reduction completeness, not profitability.
+当 LN 后接 MatMul 时，沿输出 N 轴切分可能导致每个工作线程都对同一个完整左操作数做归一化。
+这仍是合法候选，其重复计算代价要与按行切分的融合方案及单独物化 LN 的方案比较。`FullOutputAxes` 只保证归约完整性，不保证收益。
 
 ## 5. BFS 拓扑区间融合搜索
 
-保留两个确定性的 BFS 拓扑序，分别优化后比较总成本：
+保留两种确定性的 BFS 拓扑序，分别优化后再比较总代价。
 
-1. **Op BFS**：按原程序序选取一个零入度根，用局部 FIFO 处理它新解锁的后继，
-   队列耗尽后才选择下一个根。后继按程序序入队，重复 operand 的依赖边去重；
-   join 必须等所有前驱完成才能入队。这是原搜索序，始终保留。
-2. **线性链 BFS**：仅在 `u` 有唯一后继且 `v` 有唯一前驱时把 `u -> v` 收入同一
-   极大线性链；度数只统计当前候选 universe 内的去重依赖。链作为商图节点，
-   去重跨链边，按链头原程序序逐根 FIFO 遍历后展开链内 Op。线性链收缩不引入环；
-   分叉和汇合仍在商图中保留。展开序与 Op BFS 相同则不增加第二次搜索。
+1. **算子 BFS** 按原程序顺序选取一个零入度根节点，用局部 FIFO 队列处理它新解锁的后继，队列清空后才选择下一个根节点。
+   后继按程序顺序入队，重复操作数的依赖边去重。汇合节点必须等所有前驱完成才能入队。始终保留这一原有搜索顺序。
+2. **线性链 BFS** 仅在 `u` 有唯一后继且 `v` 有唯一前驱时，将 `u -> v` 纳入同一条极大线性链。度数只统计当前候选集合内去重后的依赖。
+   以链为商图节点，去重跨链边，按链头在原程序中的顺序逐根进行 FIFO 遍历，随后展开链内算子。线性链收缩不会引入环，商图中仍保留分叉与汇合。
+   展开后的顺序与算子 BFS 相同时，无需第二次搜索。
 
-例如 `R -> A,B; A -> a; B -> b` 的 Op BFS 为 `R,A,B,a,b`，
-线性链 BFS 为 `R,A,a,B,b`，后者使 `A,a` 与 `B,b` 都能进入完整评分。
-链只是遍历单元，**不强制融合**；链内部仍逐 Op 检查硬切点与完整策略合法性。
-候选内除首个 op 外，每个新增 op 必须与已有成员存在直接 producer–consumer 边；
-共享外部输入、同层或拓扑序相邻都不构成连接。每个序单独对连通前缀连续区间做 DP：
-`best[end] = min(best[begin] + score([begin,end)))`。每个区间内部仍联合搜索
-外层 tile、prepare 容量及各 op 的 loop schedule。序内总成本相同时保留更早起点；
-两个序的总成本相同时保留原 Op BFS。原候选集合及其最优成本不会被新遍历丢弃。
+例如，`R -> A,B; A -> a; B -> b` 的算子 BFS 顺序为 `R,A,B,a,b`，线性链 BFS 顺序为 `R,A,a,B,b`，后者使 `A,a` 和 `B,b` 都能进入完整评分。
+链只作为遍历单元，**不强制融合**。链内仍逐个算子检查硬切点和完整策略的合法性。候选内除首个算子外，每个新增算子必须通过直接的生产者与使用方依赖边连接已有成员。
+共享外部输入、位于同一层或拓扑序相邻都不构成连接。
+每种顺序单独对前缀连通的连续区间做动态规划，递推式为 `best[end] = min(best[begin] + score([begin,end)))`。
+每个区间内部仍联合搜索外层分块、准备容量及各算子的循环调度。同一顺序内总代价相等时保留起点更早的方案。两种顺序的总代价相等时保留原算子 BFS。
+新遍历不会丢弃原候选集合及其最优代价。
 
-两个序的候选按**精确有序 Op 序列**去重，避免重复昂贵评分；不能仅按成员集合去重，
-因为公共评分回调允许依赖输入顺序。保存 `order/begin/end` 与候选 ID，滚动哈希只定位
-桶，桶内做精确比较解决碰撞；不保存所有候选的完整副本。区间数量与元数据空间均为
-O(n²)，不是任意连通子集的指数搜索；回调与精确序列比较的耗时不包含在空间界内。
-这是两个拓扑连续区间最优划分中的较优者，不混合两序的部分划分，也不声称是所有
-DAG 分组方式的全局最优。只有选定获胜序之后才移动完整策略、loop/feature plan。
+两种顺序的候选按**完全一致的有序算子序列**去重，避免重复执行开销较高的评分。由于公共评分回调允许依赖输入顺序，不能只按成员集合去重。
+仅保存 `order/begin/end` 与候选 ID，不保存所有候选的完整副本。滚动哈希只用于定位桶，桶内通过精确比较处理冲突。
+区间数量与元数据空间均为 O(n²)，无需对任意连通子集做指数级搜索。回调和精确序列比较的耗时不计入该空间界限。
+最终选择两种拓扑连续区间最优划分中较好的一种，不混合两种顺序的局部划分，也不保证在所有 DAG 分组方式中全局最优。只有选定获胜顺序后才移动完整策略、循环计划和特征计划。
 
-不能因为一次 append 暂时更贵、甚至当前候选不合法就终止该起点：加入后续
-消费者会改变中间值的逃逸状态、DDR 流量、halo 与 scratch 生命周期。
-例如两层 Conv/Swish 与 residual Add，在消费完整分支前可能暂时比拆开贵。
-连通前缀断开或单调的语义硬切点终止区间枚举，TCM/坐标域/成本由各完整候选独立判断。
-回溯后、物化前验证每个 op 恰好归属一个组、组内连通前缀成立以及所有跨组依赖
-均朝前。评分器仍按原程序序建立生命周期与物化计划，不把 BFS 顺序当作存储生命周期。
+不能因为一次追加后代价暂时增加，甚至当前候选不合法，就终止从该起点开始的搜索。加入后续使用方会改变中间值的逃逸状态、DDR 流量、halo 及临时存储的生命周期。
+例如，两层 Conv/Swish 与残差 Add 在完整分支尚未纳入时，代价可能暂时比拆开执行更高。当前缀不再连通或遇到具有单调性的语义硬切点时，才终止区间枚举。
+每个完整候选独立检查 TCM、坐标域和代价。回溯后、物化前验证每个算子恰好归属一个组，组内各前缀均连通，且所有跨组依赖都指向前方。
+评分器仍按原程序顺序建立生命周期和物化计划，不依据 BFS 顺序判断存储生命周期。
 
-- **硬约束只表达语义/ABI 合法性，不表达 profitability**：atomic、incompatible shared input frames、跨 worker 的 escaping-output 读取、实际边界切分域冲突仍切；相邻 op 不再要求相同 full extent，而是要求同一 worker/tile grid，随后用 `AnalyzeGroupWindows` 的 descriptor 映射和静态移动 frame 包含关系验证 consumer window 与 producer core。stride/layout 的 scale/shift 由 affine window 传播，224→112→56 这类正常尺度链可进入 cost 比较。需要 full feature 的 op 通过 `SpmdParallelInterface::RequiresBoundaryFeatureInput` 声明：permute（layout frame）和 SE（完整 GAP/FC）都在自身之前切组；这不等于 atomic，SE 仍可写 spatial tile，permute 也可作为组头与下游计算融合。搜索侧 feature-source 必须镜像 lowering 的逃逸规则：producer 在组内但结果外流（或为图输出）时是 DDR 而非 scratch。
-- **External fan-in**: a predecessor in an earlier completed group may supply
-  a DDR operand to a fused residual consumer. Topological group intervals
-  preserve execution order. When multiple members consume one boundary value, search and materialization
-  share `GroupWindowPlan.boundary_inputs`: cover the image-clipped read envelopes,
-  including propagated consumer halo. Moving axes must retain identical
-  affine scale, output-axis mapping and tile step. Untiled axes may have
-  different full-read versus identity mappings. A Conv halo read and residual
-  Add core read can therefore share an extract. Ownership, output escape and
-  memory constraints still apply. Direct convolution can read
-  producer scratch through the normalized image-clipped pack frame.
-- **Multiple consumers and outputs**: a result may escape to a later group
-  while remaining an input inside its producer group. It is still written
-  directly to DDR. After halo convergence, `HasLocalBoundaryReads` propagates
-  every consumer's widened output window and requires reads of escaping values
-  to stay within the producer's owned tile on each tiled axis. This permits
-  pointwise fan-out and windows over untiled axes, but rejects direct or
-  transitive halo reads from another worker. No inter-worker synchronization
-  is introduced. Materialization rewrites only external uses to dispatch
-  results, preserving internal SSA edges. The same rule applies to every dtype.
-- **Strategy-specific legality**: default-plan ownership and full-spatial-plane
-  prefilters have been removed. Candidate plans themselves prove ownership
-  and compatible boundary steps before costing; a rejected default slicing
-  order must not hide another legal order or parallel loop size.
+- **硬约束只规定语义和 ABI 合法性，不衡量收益**。原子算子、共享输入坐标框架不兼容、跨工作线程读取逃逸输出、实际边界切分域冲突时仍须切组。
+  相邻算子的完整维度可不同，但必须使用同一工作线程和分块网格。
+  随后根据 `AnalyzeGroupWindows` 的描述符映射及移动坐标框架的静态包含关系，检查使用方窗口与生产者核心区域。
+  仿射窗口传播步幅及布局的缩放和偏移，因此 224→112→56 这类常见尺度链可以参与代价比较。
+  需要完整特征的算子通过 `SpmdParallelInterface::RequiresBoundaryFeatureInput` 声明要求。
+  Permute（布局坐标框架）和 SE（完整 GAP/FC）均在自身之前切组，但不属于原子算子。SE 仍可写入空间分块，Permute 也可作为组首与下游计算融合。
+  搜索时选择特征来源必须遵循 lowering 的逃逸规则。若生产者在组内但结果流向组外或作为图输出，则数据来自 DDR，而非临时存储。
+- **外部输入汇合**。已在前序组完成的前驱可以向融合后的残差使用方提供 DDR 操作数。按拓扑顺序划分的组区间保证执行顺序。
+  当多个成员使用同一边界值时，搜索和物化共用 `GroupWindowPlan.boundary_inputs`，覆盖裁剪到图像范围内的各读取包络，包括由使用方传播而来的 halo。
+  移动轴必须保持相同的仿射缩放、输出轴映射和分块步长。未切分的轴可以分别使用整轴读取和恒等映射。
+  因此，卷积的 halo 读取和残差 Add 的核心区域读取可以共用一次提取。归属、输出逃逸和内存约束仍适用。
+  直接卷积可以通过经规范化且裁剪至图像范围的打包坐标框架读取生产者的临时存储。
+- **多个使用方和输出**。结果可以在流向后续组的同时作为生产者所在组的内部输入，此时仍直接写入 DDR。
+  halo 收敛后，`HasLocalBoundaryReads` 传播每个使用方已扩大的输出窗口，要求对逃逸值的读取在每个分块轴上都落在生产者所属的分块内。
+  这允许逐点结果分发到多个使用方，也允许在未分块轴上开窗，但禁止直接或间接读取其他工作线程的 halo。不会引入线程间同步。
+  物化时只将外部使用位置重连到派发结果，保留内部 SSA 边。所有数据类型都遵循相同规则。
+- **按策略检查合法性**。已移除基于默认计划归属和完整空间平面的预筛选。每个候选计划在计价前自行证明归属和边界步长兼容。
+  默认切分顺序被拒绝时，仍须检查其他可能合法的顺序或并行循环大小。
 
-- **实际切分域合法性**（`HasCompatibleBoundaryTileDomain`）：每个候选 strategy 的 per-op plans 建立后，所有逃逸输出必须与实际 `group.outputs[0]` anchor 共享同一元素坐标域。按顺序比较实际 `tile_axes` 的轴索引、轴角色、完整 extent、nominal tile 和 tile count，同时比较 `parallel_grid`、`parallel_loop_size` 和总 tile count；两侧的实际切分轴集合必须完全一致。只比较实际切分轴，未切轴的完整尺寸可以不同，rank 必须相同，即使两侧均不切分；lowering 当前共享一个固定 rank 的输出坐标向量。此检查在 cost 计算之前拒绝不兼容 strategy；它取代全空间平面相等的提前剪枝，`VerifyGroupPlan` 冻结时复核相同不变式；内部 scratch 仍通过 affine/halo 传播。当前 lowering 没有独立边界输出坐标映射，因此不能把首个输出的 tile 原点与 extent 套给不同切分域。单 worker 的 `k > 1` 仍可能切分，不能按线程数豁免。
+- **实际切分域的合法性**由 `HasCompatibleBoundaryTileDomain` 检查。
+  为每个候选策略建立逐算子计划后，所有逃逸输出都必须与实际的基准输出 `group.outputs[0]` 共用同一元素坐标域。
+  按顺序比较实际 `tile_axes` 中的轴索引、轴角色、完整长度、标称分块及分块数，同时比较 `parallel_grid`、`parallel_loop_size` 和总分块数。
+  两侧实际切分的轴集合必须完全一致。只有实际切分的轴需要比较，未切分轴的完整长度可以不同。
+  即使两侧都不切分，秩也必须相同，因为当前 lowering 共用一个固定秩的输出坐标向量。该检查在计算代价前拒绝不兼容的策略，取代要求完整空间平面相等的提前剪枝。
+  `VerifyGroupPlan` 冻结时复核同一不变量，内部临时存储仍通过仿射映射和 halo 传播。
+  当前 lowering 没有独立的边界输出坐标映射，不能将首个输出的分块原点与长度套用于其他切分域。单个工作线程在 `k > 1` 时仍可能切分，不能按线程数豁免检查。
 
 ### 5.1 编译期重复计算与容量下界
 
-区间评分共享的缓存仅存活于一次 `RunGroupCluster`，其间 op、target、线程数及
-axis-role 表不变，不跨图或物化阶段复用。
+区间评分共享的缓存只在一次 `RunGroupCluster` 调用中有效，期间算子、目标、线程数及轴角色表均不变。缓存不跨图或物化阶段复用。
 
-搜索分三阶段执行，串行与并行采用相同的双序候选集合、代价比较和平局规则：
+搜索分为三个阶段，串行与并行执行使用相同的双序候选集合、代价比较及平局规则。
 
-1. **串行枚举**两序的合法区间，在连通性断开或第一个硬切点处 break，得到候选 ID 行并做精确有序去重；
-2. **并行打分**：按 resolved compile worker 数创建任务，每个任务持有一份 scorer，
-   动态领取多条 `begin` 行并复用上述缓存；任务之间不共享可变缓存。保留每个区间的**完整** `FusionCandidateScore` 而不是
-   只留 total，于是"被定价的策略"就是"被冻结的策略"；
-3. **串行 DP + 冻结**：分别优化两序，严格较低成本才替换原序，最后只冻结获胜划分的完整 payload。
+1. **串行枚举**两种顺序中的合法区间，在连通性断开或遇到首个硬切点时停止，得到各行候选 ID，按精确有序序列去重。
+2. **并行评分**时，按已确定的编译工作线程数创建任务。每个任务持有一个评分器，动态领取多条 `begin` 行，并复用上述缓存。任务间不共享可变缓存。
+   保留每个区间的**完整** `FusionCandidateScore`，包括总代价和策略详情，保证评分和冻结使用同一策略。
+3. **串行动态规划与冻结**阶段分别优化两种顺序，只有代价严格更低时才替换原顺序，最后只冻结获胜划分的完整数据。
 
-因此并行不改变任何决策：`plan_cache` / `budget_cache` / `prepare_cache` /
-`schedule_cache` / `calibration_cache` 都是纯 memo（键完整）。每个 scorer 在自己的
-多条行之间复用缓存，串行路径只有一份 scorer；所有结果仍写回固定区间槽位。
-scorer factory 与候选评分的异常都归属该唯一候选首次出现的行，全部任务完成后
-先按原 Op BFS 的最低 `begin`、再按线性链 BFS 的最低 `begin` 重抛，保证失败可复现。宿主侧 fan-out 由 `TileCompilerOption::compile_threads`
-控制。
+并行执行不改变任何决策。
+`plan_cache`、`budget_cache`、`prepare_cache`、`schedule_cache`、`calibration_cache` 都使用完整的键，仅缓存计算结果。
+每个评分器在自己处理的多行之间复用缓存，串行路径只有一个评分器。所有结果仍写回固定的区间槽位。创建评分器和评估候选时出现的异常，都归属去重后该候选首次出现的行。
+全部任务完成后，先按原算子 BFS 中最低的 `begin`，再按线性链 BFS 中最低的 `begin` 重新抛出异常，使失败可复现。
+主机端并行度由 `TileCompilerOption::compile_threads` 控制。
 
-- prepare 缓存按 `(op, nominal tile shape)` 保存全容量候选集合及原有单调规则的
-  最小开启容量。相同 tile 不再随每个融合区间重复二分并构造调度声明；
-  `DerivePreparePlan` 仍是阈值的唯一定义，halo 和 feature 驻留不属于该函数输入。
-- loop schedule 缓存按 `(op, nominal tile shape, feature source, prepare capacity,
-  halo before, halo after)` 隔离。每份结果记录已求解的容量上界，以及该决策实际
-  scratch footprint 所需的容量下界。在这个闭区间内可复用相同决策、traffic 和
-  cost：减小容量只会删去其他候选，当前最优仍然可行，枚举顺序与平局规则不变。
-  无可行解时，更小容量仍使用同一 fallback。超出已证明区间必须重新求解，
-  不对预算取整、不用近似相等合并上下文。lookup 在 declaration 构造前执行；缓存
-  normalized decision、traffic、逐 buffer 的 solved B、setup writes、原始 read operand
-  slots 及必要的 feature plan，命中直接 replay，不保存完整 call IR。无声明的静态
-  fallback 也缓存；halo、escaping 和全组 layout 不借用这个 op-level key。
-- 单次共享输入检查中，每个 consumer 仅传播一次完整输入窗口列表，仿射输入映射
-  也按 op 延迟计算并复用；各 operand 仍分别做图像裁剪和共享坐标框架验证。
-- 在完整窗口分析前，按当前 tile plan 计算不可避免的 computed worker residents；
-  仅此常驻集合已超过 TCM 就拒绝当前 tile，setup ledger 随后跨 prepare capacity 复用。
-  可选 prepared weights 不作为否决所有 residency 分支的下界。
-- 固定 tile 和 prepare 集合后，若 `prepared_A + computed_resident + intermediate_C`
-  已大于 TCM，直接拒绝该策略，无需构造或求解 level B。此下界只裁剪当前策略，
-  不终止更大融合区间或其他 tile/prepare 集合的搜索。
-- 调度创建的普通 iterator 不应为符号识别反复编译正则。IR 变量仍按完整的
-  `S[0-9]+` 名称判定 symbolic constant，直接扫描 ASCII 数字保持原有语义。
+- 准备缓存按 `(op, nominal tile shape)` 保存全容量下的候选集合及原有单调规则下的最小启用容量。
+  对相同分块，无需为每个融合区间重复二分查找并构造调度声明。阈值仍只由 `DerivePreparePlan` 定义，halo 和特征驻留均不属于该函数的输入。
+- 循环调度缓存按 `(op, nominal tile shape, feature source, prepare capacity, halo before, halo after)` 隔离。
+  每份结果都记录已求解的容量上界，以及该决策的实际临时存储占用所要求的容量下界。在此闭区间内可以复用同一决策、流量和代价。
+  缩小容量只会排除其他候选，当前最优方案仍然可行，枚举顺序和平局规则不变。若无可行解，更小的容量仍使用同一回退方案。
+  超出已证明的区间必须重新求解，不对预算取整，也不以近似相等为由合并上下文。构造声明前先查询缓存。
+  缓存保存规范化后的决策、流量、各缓冲区求解后的 B 级占用、准备阶段写入、原始读取操作数槽位及必要的特征计划。命中后直接回放，不保存完整的调用 IR。
+  未声明调度时的静态回退方案也会缓存。halo、逃逸情况和整组布局不借用这一算子级缓存键。
+- 单次共享输入检查中，每个使用方只传播一次完整输入窗口列表。仿射输入映射也按算子延迟计算并复用，但每个操作数仍须分别做图像裁剪和共享坐标框架验证。
+- 在完整窗口分析前，根据当前分块计划计算工作线程必须通过计算生成的常驻数据。若仅这部分常驻数据就已超出 TCM，则拒绝当前分块。
+  后续在不同准备容量之间复用准备阶段的统计数据。不把可选的预备权重计入否决全部驻留分支的容量下界。
+- 固定分块和准备集合后，若 `prepared_A + computed_resident + intermediate_C` 已大于 TCM，直接拒绝该策略，无需构造或求解 B 级调度。
+  该下界只剪除当前策略，不终止对更大融合区间或其他分块及准备集合的搜索。
+- 识别符号时，不应为调度创建的普通迭代器反复编译正则表达式。IR 变量仍按完整的 `S[0-9]+` 名称判断是否为符号常量，直接扫描 ASCII 数字即可保持原有语义。
 
-### 5.2 Complete spatial strategy search
+### 5.2 完整的空间分块策略搜索
 
-Within each canonical tile strategy, visit full TCM prepare capacity first, then
-all remaining thresholds in their original ascending order. Tile generation and
-deduplication retain their canonical representatives. Exact-cost ties retain the
-original strategy/capacity rank, independently of visit order.
+对每种规范分块策略，先尝试将全部 TCM 容量用于准备，再按原有升序遍历其余阈值。生成分块和去重时保留规范代表。
+代价完全相同时沿用原始的策略与容量顺序，不受实际访问顺序影响。
 
-Evaluate every distinct strategy in the shape-derived search space, even when
-all weights and biases fit in a small fraction of TCM. Full constant residency
-bounds neither intermediate halo storage nor kernel schedule cost: a smaller
-outer tile can release intermediate storage and enable a cheaper inner schedule.
-The former full-prepare early return could therefore reject profitable fusion.
-Only the existing legality/capacity lower bounds reject candidates; plan and
-schedule caches reuse equivalent work without changing the chosen minimum.
+即使全部权重和偏置只占用少量 TCM，也要评估由形状推导出的搜索空间内每种不同策略。全部常量驻留既不能约束中间 halo 的存储量，也不能约束 kernel 调度代价。
+缩小外层分块可以释放中间存储，使内层能选用代价更低的调度。因此，过去在全量准备方案成功后提前返回，可能会排除有收益的融合。仅使用既有的合法性检查和容量下界拒绝候选。
+计划与调度缓存可复用等价的工作，不改变最终选出的最小值。
 
-Compare Stage3 time and final grouping/schedules together with actual inference
-performance. Reduced candidate counts alone do not establish inference quality.
+应将 Stage3 耗时、最终分组和调度与实际推理性能一起比较。仅候选数量减少，不能证明推理效果改善。
 
-## 6. parallel_loop_size 接线
+## 6. parallel_loop_size 的传递与使用
 
-- `OperationTilePlan` 加 `parallel_loop_size`（= `tile_count / parallel_grid`）。
-- `ParallelDispatchOp` / `RunGroupCluster` 记录 k（由 `parallel_tile_sizes` 反推 `tile_count` 再除 `num_threads`）。
-- lowering：`BucketLower` 把 `iter` 拆成 `dispatch_iter × k + inner(0..k-1)`，inner 是新增的 tile 内层循环；`BuildTileCoordinates` 的 `tile_id` 域从 `[0, num_threads)` 扩到 `[0, k·num_threads)`。
+- `OperationTilePlan` 增加 `parallel_loop_size`，其值等于 `tile_count / parallel_grid`。
+- `ParallelDispatchOp` 和 `RunGroupCluster` 记录 k。
+  先由 `parallel_tile_sizes` 反推 `tile_count`，再除以 `num_threads`。
+- lowering 时，`BucketLower` 将 `iter` 拆为 `dispatch_iter × k + inner(0..k-1)`，其中 inner 是新增的分块内层循环。
+  `BuildTileCoordinates` 的 `tile_id` 范围从 `[0, num_threads)` 扩大到 `[0, k·num_threads)`。
 
-## 7. 与 storage / invocation / ctx 的关系（residency + headroom 注入）
+## 7. 驻留方案及剩余容量与存储、调用和上下文的关系
 
-- `prepare_capacity` 决定哪些 whole constant 进入 `kTcmPrepared`。逐算子的 `operation_schedule_budgets` 只供对应 tile-body loop solver 使用，标量 `schedule_budget` 保留统一 peak-C 基线和旧 IR 回放；把 solver 预算反过来判断 prepare 会把同一份常量扣两次。
-- 逐算子预算复用统一 lifetime 分析的 live-C；prepared residents 保守预留。完整 uniform 候选先求解、计价，local 候选独立执行相同流程；两个方案都必须通过 unified per-buffer first-fit，避免局部 headroom 忽略物理碎片。
-- 搜索枚举 `DerivePreparePlan` 发生翻转的全部 capacity 阈值；每个阈值下重新计算 `prepared_A`、level-B schedule、访问流量和总 cost，不含模型 pattern。
-- `TcmCapacity()` 返回该算子的 stamped budget，缺少向量时回退标量 `schedule_budget`；显式零保持零，未指定才使用目标容量；`BucketLower` 以 stamped `prepare_capacity` 重放同一 prepare 集合。
-- halo 成本和容量来自 `GroupWindowPlan`。`ProjectLegacyHalos` 仅给仍需 before/after 的预算与 schedule 接口提供兼容投影；`ComputeGroupHalo` 和 family 独立传播已删除。Static materialized capacity determines scratch allocation; active tails do not change physical strides.
-- `OpTileInvocation` 保留原始参数与结果 slot。`TileStorageView` 承载自身逻辑 origin、实际 stride、完整 logical domain 和实际 available region；完整 worker grid 与实际输出 block 的 coverage proof 在发射前验证。ctx 只携带 target、冻结 schedule、预算与 prepare 生命周期事实。
+- `prepare_capacity` 决定哪些完整常量进入 `kTcmPrepared`。
+  逐算子的 `operation_schedule_budgets` 只供对应的分块循环求解器使用，标量 `schedule_budget` 保留统一的 peak-C 基线并支持回放旧 IR。
+  若反过来用求解器的预算决定准备集合，就会对同一份常量扣减两次容量。
+- 逐算子预算复用统一生命周期分析得到的 live-C，对已准备的常驻数据保守预留。先完整求解并评估统一预算候选，再对局部预算候选独立执行相同流程。
+  两种方案都必须通过按缓冲区执行的统一首次适配检查，避免仅考虑局部可用容量而忽略物理碎片。
+- 搜索枚举 `DerivePreparePlan` 会改变决策的全部容量阈值。
+  对每个阈值重新计算 `prepared_A`、B 级调度、访问流量和总代价，不依赖特定模型的模式。
+- `TcmCapacity()` 返回已写入的逐算子预算，缺少预算向量时回退到标量 `schedule_budget`。显式指定的零值保持为零，未指定时才使用目标容量。
+  `BucketLower` 根据已写入的 `prepare_capacity` 回放同一准备集合。
+- halo 的代价和容量来自 `GroupWindowPlan`。`ProjectLegacyHalos` 只为仍需要前后两侧 halo 的预算和调度接口提供兼容投影。
+  `ComputeGroupHalo` 及各算子族的独立传播逻辑已删除。临时存储按静态物化容量分配，尾块的实际有效长度不影响物理步幅。
+- `OpTileInvocation` 保留原始参数和结果槽位。`TileStorageView` 携带自身的逻辑原点、实际步幅、完整逻辑域及实际可用区域。
+  生成代码前验证完整工作线程网格及实际输出块的覆盖证明。上下文只携带目标、已冻结的调度、预算及准备数据的生命周期信息。
 
-## 8. 模块划分 + 落点清单
+## 8. 模块划分与实现位置
 
 | 新模块 | 职责 |
 |---|---|
-| `spine_tile_strategy.{h,cc}` | Tile 策略枚举（切分优先级 + parallel_loop_size + 块对齐） |
-| `spine_group_cost_model.{h,cc}` | 六维 Group 代价模型（访问事实 → 规则式公式，时间化） |
-| `spine_fusion_search.{h,cc}` | Op/线性链双 BFS 连通区间动态规划，分组验证与完整候选评分 |
-| `target_capabilities.{h,cc}` | 恢复带宽字段 + 代价权重常量 |
-| `spine_operation_tile_plan.{h,cc}` | 加 `parallel_loop_size`；`DeriveNominalTiles` 改切分优先级 |
-| `spine_group_cluster_pass.cc` | Phase 1 调用区间搜索；halo 与共享输入窗口统一推导 |
-| `loop_schedule.{h,cc}` / `nn.cc` | 宏步长决策纯函数化，`LowerOp` 收外部 decision |
-| `spmd_alloc_temp_buffers_pass.cc` | 连续累加 → interval（lifetime 复用） |
-| `spine_group_lowering.cc` / `spine_op_lowering_impl.cc` | headroom 注入 + parallel_loop_size 内层循环接线 |
+| `spine_tile_strategy.{h,cc}` | 枚举分块策略，包括切分优先级、parallel_loop_size 和块对齐 |
+| `spine_group_cost_model.{h,cc}` | 按访问信息和统一公式计算六维分组代价，并折算为时间 |
+| `spine_fusion_search.{h,cc}` | 对算子 BFS 和线性链 BFS 的连通区间做动态规划，验证分组并评估完整候选 |
+| `target_capabilities.{h,cc}` | 恢复带宽字段和代价权重常量 |
+| `spine_operation_tile_plan.{h,cc}` | 增加 `parallel_loop_size`，调整 `DeriveNominalTiles` 的切分优先级 |
+| `spine_group_cluster_pass.cc` | 第 1 阶段调用区间搜索，统一推导 halo 与共享输入窗口 |
+| `loop_schedule.{h,cc}` / `nn.cc` | 将宏步长决策提取为纯函数，`LowerOp` 接收外部决策 |
+| `spmd_alloc_temp_buffers_pass.cc` | 从连续累加改为按区间分配，依据生命周期复用空间 |
+| `spine_group_lowering.cc` / `spine_op_lowering_impl.cc` | 注入剩余容量，接入 parallel_loop_size 内层循环 |
 
-## 9. 边界与不覆盖
+## 9. 适用范围与限制
 
-- 不引入外部 MILP solver；BFS 区间 DP + 有限策略搜索（含全量 prepare 局部早停）+ 内层精确调度是自足的结构式优化。
-- 不碰 spine-kernel / call 内部；不做 polyhedral 变换。
-- 硬约束（atomic / boundary-feature / tile-ownership / 块对齐）是正确性约束，永不被代价模型放宽。
-- 带宽与权重是固定常量，不做 runtime 标定（后续可在 `BackendInfo` 扩展后回填）。
-- E2E 以 `ResNetMidS2F16` 和 `ResNetHeadF16/F32` 覆盖跨 stride、direct→im2col、stem halo 与多线程策略一致性。
+- 使用 BFS 区间动态规划、有限策略空间内的完整搜索和内层精确调度即可完成结构优化，无需外部 MILP 求解器。
+- 不改动 spine-kernel 和调用内部逻辑，不做多面体变换。
+- 原子算子、边界特征、分块归属及块对齐均属保证正确性的硬约束，代价模型不得放宽。
+- 带宽和权重使用固定常量，不做运行时标定。后续可在 `BackendInfo` 扩展后回填。
+- 端到端测试用 `ResNetMidS2F16` 和 `ResNetHeadF16/F32` 覆盖跨步长、直接卷积转 im2col、网络起始层的 halo 以及多线程策略一致性。
 
 ## DirectConv 的驻留与计算代价
 
-DirectConv 和 im2col/Depthwise 一样，内部非逃逸 feature 以 `kTcmScratch`
-传入声明，避免将组内读取误计为 DDR。带 H halo 的 DirectConv 使用非负循环
-ordinal 加 `window_start` 计算物理起点，H 宏步长仍可大于 1；尾部 extent 按
-ordinal 计算，不能用已经偏移的起点再次扣除 halo。
+与 im2col 和深度卷积一样，DirectConv 将组内不逃逸的特征以 `kTcmScratch` 传入声明，避免将组内读取误计为 DDR 访问。
+带 H 轴 halo 的 DirectConv 用非负循环序号加 `window_start` 计算物理起点，H 轴宏步长仍可大于 1。
+尾部长度按循环序号计算，不能用已偏移的起点再次扣除 halo。
 
-Unprepared DirectConv offers complete staged-RHS and DDR-RHS schedule
-alternatives through the existing candidate solver. Both suppress the same
-modeled boundary reads and count actual H/W/N RHS microblock visits. Prepared
-eligibility and its Level-A costs remain an outer prepare-capacity choice.
-The winner freezes local RHS residency together with materialization geometry.
+未预先准备权重的 DirectConv 通过现有候选求解器提供两种完整调度选择，可暂存右操作数，或直接从 DDR 读取右操作数。
+两者都排除模型中相同的边界读取项，并统计实际访问 H/W/N 右操作数微块的次数。能否预先准备以及对应的 A 级代价，仍由外层根据准备容量选择。
+获胜方案将右操作数的局部驻留方式与物化几何参数一起冻结。
 
-`TargetCapabilities::ComputeFlopsPerSecond` 按实现族选择计算速率，内层 solver
-和外层 group cost 使用同一结果。IME2 INT8 矩阵算子估计为每核 600 GOP/s，
-FP16 矩阵为 400 GFLOP/s，FP32 与其他实现保留 20 GOP/s 通用回退值。
-这些是 K3 有效计算速率校准值，不是硬件峰值声明。矩阵速率仅用于
-`conv2d_direct`、`conv2d_im2col_mmt4d`、`matmul_mmt4d_constant`
-的 signed INT8 / FP16 输入且目标具备 IME2；其他 dtype、非矩阵算子和
-无 IME2 目标不借用矩阵吞吐率。pack 和 epilogue 的搬运仍走独立流量账本。
-已声明 kernel 将运算量先换算为秒，未声明算子继续按回退速率计费。
-更大融合仍需权衡 halo 重算与驻留，不强制把所有合法相邻算子放进同一组。
+`TargetCapabilities::ComputeFlopsPerSecond` 按实现族与目标硬件画像（`TargetHardwareProfile`）选择计算速率，内层求解器和外层分组代价模型使用相同结果。
+在具备 IME2 或 IME1 的目标上，`conv2d_direct`、`conv2d_im2col_mmt4d`、`matmul_mmt4d_constant` 的有符号 INT8/FP16 实现以及对应 `conv2d_transpose_mmt4d` 矩阵实现（K3 IME2 `spe_mmt4d`、K1/K3-X100 RVV `spe_mmt4d_transb` 与 IME1/IME2 `spe_mmt4d_quantize`）采用各自目标的矩阵有效吞吐率（例如 K3：INT8 600 GOP/s、FP16 400 GFLOP/s、FP32 20 GOP/s；K1：80 / 12 / 6；K3-X100：120 / 20 / 10）。
+这些参数为各目标有效计算速率的校准值，不代表硬件峰值；其他数据类型和非矩阵算子保留各自目标的 `per_core_flops_per_sec` 通用回退值。打包与尾处理的数据搬运仍单独统计流量。
+已声明调度的 kernel 先将运算量换算为秒，未声明的算子继续按回退速率计入代价。扩大融合范围仍须权衡 halo 重算和数据驻留，不强制将所有合法的相邻算子放入同一组。

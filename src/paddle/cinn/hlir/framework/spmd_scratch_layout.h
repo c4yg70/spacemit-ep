@@ -24,7 +24,7 @@ struct SpmdScratchInterval {
     int64_t     death{ 0 };
 };
 
-/// Physical scratch layout produced by deterministic largest-first placement over a
+/// Physical scratch layout produced by deterministic offline placement over a
 /// set of live intervals. Two intervals whose [birth, death] ranges are disjoint
 /// may share one byte offset, so `peak_bytes` is the lifetime PEAK (max
 /// offset + size), not the sum. This is the single source of truth for both the
@@ -35,9 +35,12 @@ struct SpmdAllocationPlan {
     int64_t                                  peak_bytes{ 0 };
 };
 
-/// Largest-first interval allocation with 64-byte TCM alignment. Ties are
-/// resolved by birth/death/name; closed lifetimes with shared endpoints overlap.
-/// Pure and deterministic:
+/// Deterministic offline interval allocation with 64-byte TCM alignment.
+/// Universal-conflict (full-span resident) intervals are placed first at the
+/// arena base so they never fragment transient buffers; the remaining intervals
+/// are evaluated under two deterministic orders (largest-first and bottleneck-
+/// pressure-first) and the lower-peak layout wins (largest-first breaks ties).
+/// Closed lifetimes with shared endpoints overlap. Pure and deterministic:
 /// callers in the analysis phase (budget/fits/headroom) and the mechanical alloc
 /// pass (offset application) MUST feed it the SAME intervals so their peak and
 /// offsets agree exactly.

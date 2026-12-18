@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_prepack_hoist_pass.h"
 
 #include <algorithm>
@@ -72,7 +73,7 @@ class PrepackHoistPass : public ::pir::Pass {
         auto * block = &op->dyn_cast<::pir::ModuleOp>().block();
 
         auto * outputs =
-            Has(::pir::kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr) : nullptr;
+            ::pir::GraphOutputs(*this);
 
         // Reopen an existing preparation region before collecting new work.
         // Flatten at its original position so its dependencies remain ordered;

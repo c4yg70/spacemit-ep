@@ -1,26 +1,22 @@
-# Gather stripe kernel
+# Gather 条带内核
 
 ## spe_gather
 
-- Status: `stable` explicit instances; x86 scalar semantics verified, hardware execution is separate.
-- Scope: `spekernel_ext`.
-- Semantic class: layout / indexed copy.
-- Evidence: public declaration, eight scalar and eight RVV instantiations and artifact selection agree.
+- 状态为 `stable`，有显式实例。x86 上已验证 scalar 语义，硬件执行另行验证。
+- 作用域为 `spekernel_ext`。
+- 语义分类为布局转换中的索引复制。
+- 公共声明、八个 scalar 实例、八个 RVV 实例和 artifact 选择结果一致。
 
-### Arch
+### 架构
 
-`mlir::speir::spekernel_ext::rvv` is selected when the requested architecture
-supports RVV and the target package advertises RVV capability; otherwise
-`mlir::speir::spekernel_ext::scalar` is selected. Target capabilities may describe
-a cross-EPC package independently of the compiler host. RVV source compilation
-and symbol retention remain gated by the native build's RVV enablement.
-The selector rejects unsupported element widths and index types before dispatch.
+当请求的架构支持 RVV 且目标包声明具备 RVV 能力时，选择 `mlir::speir::spekernel_ext::rvv`，否则选择 `mlir::speir::spekernel_ext::scalar`。
+目标能力可以独立于编译主机，描述交叉编译生成的 EPC 包。RVV 源码的编译和符号保留仍取决于本机构建是否启用 RVV。
+选择器在派发前拒绝不支持的元素宽度和索引类型。
 
-### Template
+### 模板参数
 
-- `element_bytes`: 1, 2, 4 or 8, describing opaque storage elements. No floating
-  arithmetic, conversion or NaN canonicalization occurs.
-- `Index`: `int32_t` or `int64_t`. All eight width/index combinations are instantiated in both namespaces.
+- `element_bytes` 可为 1、2、4 或 8，表示不透明存储元素的字节数。内核不做浮点运算、类型转换或 NaN 规范化。
+- `Index` 可为 `int32_t` 或 `int64_t`。两个命名空间都实例化了全部八种宽度与索引类型组合。
 
 ### API
 
@@ -35,31 +31,21 @@ void spe_gather(const void* data, const void* indices, void* output,
 }
 ```
 
-The three pointers already denote the logical origins for this output stripe.
-`data` has coordinate zero on the gathered axis; all other coordinates have been
-applied by the caller. No pointer offset is added implicitly.
+三个指针已分别指向该输出条带对应的逻辑原点。`data` 在收集轴上的坐标为零，其余坐标由调用方预先计入。内核不会隐式叠加指针偏移。
 
-- `axis_extent` is the full gathered-axis length.
-- `axis_stride`, `data_step`, and `output_step` use **data elements** of
-  `element_bytes` bytes. `index_step` uses **Index elements** of `sizeof(Index)` bytes.
-- `data_step` advances the source's retained coordinates for each output lane;
-  `index_step` advances the index coordinates. Either or both read steps may be zero.
-- `output_step` advances the output lane. It must be nonzero when `count > 1`.
-- Continuity: `strided`, including negative strides and broadcast read strides.
-  The caller must adjust logical-zero pointers for reverse views and prove every
-  reachable span is inside its allocation. The kernel does not receive allocation sizes.
-- Alignment: byte alignment suffices for all pointers. Index loads use `memcpy`,
-  including unaligned INT64 index storage. Data copies use `memcpy` in scalar
-  and the byte-oriented `spekernel::rvv::spe_memcpy` in RVV.
-- Alias: the output write span must be disjoint from both input read spans. The
-  two read-only inputs may overlap. Separate concurrent callers must have disjoint
-  output elements. In-place Gather is not supported.
-- Arithmetic: the caller proves all lane/stride products, summed element offsets,
-  and byte offsets are representable as signed int64 and valid pointer offsets.
-  This includes intermediate products even if their mathematical sum cancels.
-- No scratch, padding, epilogue, allocation, worker parameter or internal threading.
+- `axis_extent` 是收集轴的完整长度。
+- `axis_stride`、`data_step` 和 `output_step` 以**数据元素**计，每个元素占 `element_bytes` 字节。
+  `index_step` 以 **Index 元素**计，每个元素占 `sizeof(Index)` 字节。
+- 每处理一个输出元素，`data_step` 推进源张量中保留轴的坐标，`index_step` 推进索引坐标。两个读取步长都允许为零，也可仅一个为零。
+- `output_step` 用于推进输出位置。`count > 1` 时必须非零。
+- 连续性为 `strided`，支持负步长和广播读取步长。调用方须为反向视图调整逻辑零点指针，并保证可访问的范围全部位于已分配的存储内。内核不接收分配大小。
+- 所有指针按字节对齐即可。索引通过 `memcpy` 加载，也支持未对齐的 INT64 索引存储。
+  复制数据时，scalar 使用 `memcpy`，RVV 使用按字节操作的 `spekernel::rvv::spe_memcpy`。
+- 输出写入范围必须与两个输入的读取范围分离。两个只读输入可以重叠。并发调用的输出元素必须互不重叠。不支持原地 Gather。
+- 调用方须保证所有位置与步长的乘积、累加后的元素偏移量和字节偏移量均可用有符号 int64 表示，且都是有效的指针偏移量。即使求和时会相互抵消，中间乘积也须符合这些条件。
+- 无临时缓冲区、填充、后处理、内存分配、工作线程参数或内部线程调度。
 
-### Reference semantics
+### 参考语义
 
 ```text
 reject count < 0
@@ -74,13 +60,11 @@ for t in [0, count):
            element_bytes)
 ```
 
-Geometry rejection throws `std::invalid_argument`. Invalid index throws
-`std::out_of_range` before forming its data address. Validation never negates the
-index, so `INT64_MIN` is safely rejected. An exception on a later lane may follow
-writes from preceding valid lanes: this is an execution failure, not an atomic update.
-A zero-count call permits null pointers and ignores the other geometry values.
+几何参数无效时抛出 `std::invalid_argument`。索引无效时，在计算对应数据地址之前抛出 `std::out_of_range`。
+检查过程不会对索引取负，因此可以安全拒绝 `INT64_MIN`。后续元素触发异常时，先前的有效元素可能已经写入。此时调用执行失败，更新不具备原子性。
+计数为零时允许传入空指针，其他几何参数均被忽略。
 
-### Example
+### 示例
 
 ```cpp
 int32_t data[] = {10, 11, 12, 20, 21, 22};
@@ -91,27 +75,18 @@ mlir::speir::spekernel_ext::scalar::spe_gather<4, int64_t>(
 // output = {20, 21, 22}
 ```
 
-A caller may split these three retained-axis elements into independent stripes,
-even though the index tensor contains only one element. It adjusts `data` and
-`output` to each stripe's start and passes that stripe's `count`; it never adds a
-second partition inside the kernel. General ND Gather is represented by outer
-coordinate loops and these stripes, without a fixed-rank tensor descriptor.
+即使索引张量只有一个元素，调用方也可将保留轴上的这三个元素划分为独立条带。
+调用方将 `data` 和 `output` 调整到各条带起点，传入该条带的 `count`，内核内部不再二次划分。
+一般的多维 Gather 由外层坐标循环和这些条带表示，无需固定秩的张量描述符。
 
-### Performance notes and pitfalls
+### 性能说明与已知陷阱
 
-Both implementations keep `count` as an element count. If `index_step == 0`,
-`data_step == 1`, and `output_step == 1`, a checked index selects a contiguous
-stripe: one chunk contains all `count` elements. Otherwise each chunk contains
-one element. The count loop validates and normalizes the index for each chunk,
-then copies `chunk_elements * element_bytes` bytes; RVV calls
-`spekernel::rvv::spe_memcpy` inside this loop. Unaligned byte storage remains
-supported. A contiguous byte count exceeding signed int64 is rejected before
-multiplication or pointer dereference. Signed/noncontiguous strides and varying
-indices retain the per-element fallback. Kernel coalescing requires the same
-non-aliasing contract as the reference semantics.
-No vector speedup or throughput number is claimed without hardware measurement.
+两种实现的 `count` 都表示元素个数。
+当 `index_step == 0`、`data_step == 1` 且 `output_step == 1` 时，用经过检查的索引选取一个连续条带，一块便包含全部 `count` 个元素。
+其他情况每块只包含一个元素。计数循环逐块校验索引并将其规范化，再复制 `chunk_elements * element_bytes` 字节。
+RVV 在此循环内调用 `spekernel::rvv::spe_memcpy`。仍支持未对齐的字节存储。
+连续字节数若超出有符号 int64 的范围，会在乘法或指针解引用前被拒绝。对于有符号步长、非连续步长和变化的索引，保留逐元素回退路径。
+内核合并复制时仍须遵守参考语义中的无别名约定。未经硬件实测，不给出向量加速比或吞吐量数据。
 
-Do not pass byte strides, assume dense source storage, narrow normalized INT64
-indices to INT32, or use the number of indices as the available output work.
-Bounds checks on index values cannot validate a wrong pointer/span supplied by
-the caller. Frontend ONNX admission may be narrower than this public kernel ABI.
+不要传入字节步长、假定源数据稠密存储、将规范化后的 INT64 索引缩窄为 INT32，或用索引数量代表可处理的输出元素数。
+索引值的边界检查无法验证调用方提供的指针或访问范围是否正确。前端对 ONNX 的接入限制可能比此公共内核 ABI 更严格。

@@ -8,37 +8,16 @@
 
 namespace spacemit::operator_impl {
 namespace {
-namespace sk = mlir::speir::spekernel;
 
 class SpineBinaryDispatch final : public ComputeDispatch {
   public:
-    SpineBinaryDispatch(const std::string &         kind,
-                        const SpineTensorInfo &     lhs,
-                        const SpineTensorInfo &     rhs,
-                        const SpineTensorInfo &     output,
-                        const NativeKernelOptions & options) :
-        kind_(kind),
-        dtype_(output.dtype),
-        arch_(options.arch),
-        prelu_(kind == "pd_op.prelu") {
-        sk::spe_binary_op op;
-        if (kind_ == "pd_op.add") {
-            op = sk::spe_binary_op::ADD;
-        } else if (kind_ == "pd_op.multiply") {
-            op = sk::spe_binary_op::MUL;
-        } else if (kind_ == "pd_op.subtract") {
-            op = sk::spe_binary_op::SUB;
-        } else if (kind_ == "pd_op.divide") {
-            op = sk::spe_binary_op::DIV;
-        } else if (kind_ == "pd_op.pow") {
-            op = sk::spe_binary_op::POW;
-        } else if (prelu_) {
-            op = sk::spe_binary_op::PReLU;
-        } else {
-            SPINE_THROW_INVALID_ARGUMENT("unsupported native binary operation: {}", kind_);
+    SpineBinaryDispatch(const std::string & kind, DLDataType dtype, const NativeKernelOptions & options) :
+        dtype_(dtype),
+        function_(detail::SelectBinary2D(options.arch, dtype_, detail::BinaryOperation(kind))),
+        staging_(dtype_, options, dtype_ != core::dtype::kInt32 && dtype_ != core::dtype::kInt64) {
+        if (!function_) {
+            SPINE_THROW_INVALID_ARGUMENT("native binary kernel unavailable");
         }
-        function_ = detail::SelectBinary2D(arch_, dtype_, op);
-        Schedule(lhs, rhs, output, options);
     }
 
     std::string_view Name() const override { return "binary"; }
@@ -49,9 +28,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         ValidateBinaryGeometry(item, inputs, output);
         ValidateDataSlots(item, 2);
-        if (inputs.size() < 2 || item.OpType() != kind_ || options.arch != arch_) {
-            SPINE_THROW_INVALID_ARGUMENT("binary redispatch cannot change operation or kernel architecture");
-        }
+        SPINE_EXPECT(inputs.size() >= 2, "Default binary requires two data operands");
         Schedule(inputs[0], inputs[1], output, options);
     }
 
@@ -82,18 +59,8 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         }
         while (begin < end) {
             const auto rectangle = schedule_.Slice(begin, end);
-            const bool staged =
-                staging_.RunBinary(rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]), output,
-                                   context, [&](void * lhs, void * rhs, void * result, int64_t count) {
-                                       const auto pitch = count * bytes_;
-                                       function_(lhs, 0, pitch, rhs, 0, pitch, result, 0, pitch, 1, count, 1, count);
-                                   });
-            if (!staged) {
-                function_(detail::BufferData(inputs[0]), rectangle.lhs_offset * bytes_, rectangle.lhs_pitch * bytes_,
-                          detail::BufferData(inputs[1]), rectangle.rhs_offset * bytes_, rectangle.rhs_pitch * bytes_,
-                          output, rectangle.output_offset * bytes_, rectangle.output_pitch * bytes_, rectangle.lhs_rows,
-                          rectangle.lhs_cols, rectangle.rhs_rows, rectangle.rhs_cols);
-            }
+            staging_.ComputeBinary(function_, rectangle, detail::BufferData(inputs[0]), detail::BufferData(inputs[1]),
+                                   output, context);
             begin += rectangle.rows * rectangle.cols;
         }
     }
@@ -104,36 +71,24 @@ class SpineBinaryDispatch final : public ComputeDispatch {
                   const SpineTensorInfo &     output,
                   const NativeKernelOptions & options) {
         detail::ValidateOptions(options);
-        if (lhs.dtype != dtype_ || rhs.dtype != dtype_ || output.dtype != dtype_) {
-            SPINE_THROW_INVALID_ARGUMENT("native binary dispatch dtype mismatch");
-        }
         TensorBytes(lhs);
         TensorBytes(rhs);
-        if (prelu_ && (rhs.shape.size() > lhs.shape.size() || output.shape != lhs.shape)) {
-            SPINE_THROW_INVALID_ARGUMENT("pd_op.prelu slope must broadcast into the data shape");
-        }
-        bytes_   = core::DTypeBytes(dtype_);
         workers_ = options.workers;
         TensorBytes(output);
         lhs_layout_    = detail::Layout(lhs);
         rhs_layout_    = detail::Layout(rhs);
         output_layout_ = detail::Layout(output);
         schedule_.ScheduleTensors(lhs, rhs, output);
-        staging_.Prepare(dtype_, options, dtype_ != core::dtype::kInt32 && lhs.shape == rhs.shape);
-        if (!function_) {
-            SPINE_THROW_INVALID_ARGUMENT("native binary kernel unavailable for current broadcast");
-        }
+        staging_.Schedule(options, lhs.shape == rhs.shape);
     }
 
+    const DLDataType               dtype_;
+    const detail::Binary2DFunction function_;
+
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
-    std::string                     kind_;
-    DLDataType                      dtype_;
-    uint64_t                        arch_;
-    detail::Binary2DFunction        function_{ nullptr };
     detail::BinaryBroadcastSchedule schedule_;
     detail::PointwiseTcmStaging     staging_;
-    int64_t                         workers_{ 1 }, bytes_{ 0 };
-    bool                            prelu_{ false };
+    int64_t                         workers_{ 1 };
 };
 
 }  // namespace
@@ -143,7 +98,10 @@ std::unique_ptr<ComputeDispatch> CreateBinaryDispatch(const std::string &       
                                                       const SpineTensorInfo &     rhs,
                                                       const SpineTensorInfo &     output,
                                                       const NativeKernelOptions & options) {
-    return std::make_unique<SpineBinaryDispatch>(kind, lhs, rhs, output, options);
+    if (lhs.dtype != output.dtype || rhs.dtype != output.dtype) {
+        SPINE_THROW_INVALID_ARGUMENT("native binary dispatch dtype mismatch");
+    }
+    return std::make_unique<SpineBinaryDispatch>(kind, output.dtype, options);
 }
 
 }  // namespace spacemit::operator_impl

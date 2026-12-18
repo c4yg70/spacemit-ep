@@ -116,13 +116,20 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/transpose_rewrite_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/conv_expand_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/gelu_fusion_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/geglu_fusion_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/swiglu_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/attention_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/attention_precision_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/layernorm_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_canonicalize_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/einsum_legalize_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_integer_legalize_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/slice_to_split_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/adjacent_reduction_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/pool_global_canonicalize_pass.cc

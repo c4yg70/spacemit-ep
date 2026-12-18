@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/spine_compiled_memory.h"
+#include "core/core.h"
+#include "core/spine_exception.h"
+#include <limits>
 
 namespace spacemit::backend {
 SpineCompiledMemory::~SpineCompiledMemory() {
@@ -10,34 +13,21 @@ SpineCompiledMemory::~SpineCompiledMemory() {
     }
 }
 
-void * SpineCompiledMemory::AllocateData(size_t size, core::SpineMemoryType type) {
+void * SpineCompiledMemory::AllocateData(size_t size, spert::MemType type) {
     SPINE_EXPECT(size > 0, "compiled allocation must have positive size");
-    void * data = nullptr;
-    if (type == core::SpineMemoryType::Default) {
-        data = options_.allocate ? options_.allocate(options_.allocator, size) : core::SpineMemoryAlloc(size);
-    } else if (type == core::SpineMemoryType::MMZ) {
-        data = core::SpineMMZMemoryAlloc(size);
-    } else {
-        SPINE_THROW_EX("unsupported compiled memory type {}", static_cast<int>(type));
-    }
+    void * data = spert::Alloc(size, static_cast<int64_t>(type));
     SPINE_EXPECT(data, "compiled allocation failed for {} bytes", size);
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         allocations_.emplace(data, type);
     } catch (...) {
-        if (type == core::SpineMemoryType::MMZ) {
-            core::SpineMMZMemoryFree(data);
-        } else if (options_.release) {
-            options_.release(options_.allocator, data);
-        } else {
-            core::SpineMemoryFree(data);
-        }
+        spert::Free(data);
         throw;
     }
     return data;
 }
 
-void SpineCompiledMemory::ReleaseData(void * data, core::SpineMemoryType type) {
+void SpineCompiledMemory::ReleaseData(void * data, spert::MemType type) {
     if (!data) {
         return;
     }
@@ -47,18 +37,13 @@ void SpineCompiledMemory::ReleaseData(void * data, core::SpineMemoryType type) {
         SPINE_EXPECT(found != allocations_.end() && found->second == type, "compiled free has no matching allocation");
         allocations_.erase(found);
     }
-    if (type == core::SpineMemoryType::MMZ) {
-        core::SpineMMZMemoryFree(data);
-    } else if (options_.release) {
-        options_.release(options_.allocator, data);
-    } else {
-        core::SpineMemoryFree(data);
-    }
+    spert::Free(data);
 }
 
 void * SpineCompiledMemory::AllocateDataWithId(int64_t id, int64_t size, int64_t type) {
-    SPINE_EXPECT(id >= 0 && size > 0, "invalid compiled buffer id or size");
-    const auto memory_type = static_cast<core::SpineMemoryType>(type);
+    SPINE_EXPECT(id >= 0 && size > 0 && static_cast<uint64_t>(size) <= std::numeric_limits<size_t>::max(),
+                 "invalid compiled buffer id or size");
+    const auto memory_type = static_cast<spert::MemType>(type);
     const auto cached      = buffers_.find(id);
     if (cached != buffers_.end() && cached->second.size == size && cached->second.type == memory_type) {
         return cached->second.data;

@@ -3,6 +3,7 @@
 #pragma once
 #include "backend/spine_compiled_memory.h"
 #include "backend/tile_compiler/spine_tile_compiler_executor_options.h"
+#include "core/core.h"
 #include "framework/spine_graph_executor.h"
 
 namespace spacemit::epc {
@@ -26,13 +27,11 @@ class SpineTileCompilerGraphExecutor final : public framework::SpineGraphExecuto
 
     const SpineTileCompilerExecutorOptions * GetCompileOptions() const { return &compile_options_; }
 
-    void * AllocateData(size_t size, core::SpineMemoryType type = core::SpineMemoryType::Default) {
+    void * AllocateData(size_t size, spert::MemType type = spert::MemType::Default) {
         return memory_.AllocateData(size, type);
     }
 
-    void ReleaseData(void * data, core::SpineMemoryType type = core::SpineMemoryType::Default) {
-        memory_.ReleaseData(data, type);
-    }
+    void ReleaseData(void * data, spert::MemType type = spert::MemType::Default) { memory_.ReleaseData(data, type); }
 
     void * AllocateDataWithId(int64_t id, int64_t size, int64_t type) {
         return memory_.AllocateDataWithId(id, size, type);

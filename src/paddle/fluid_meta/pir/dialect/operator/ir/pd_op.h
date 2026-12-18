@@ -145,6 +145,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
   if (op_name == "pd_op.gather")
     return {{"axis", Kind::kInt64},
             {"index_is_scalar", Kind::kBool}};
+  if (op_name == "pd_op.gather_elements")
+    return {{"axis", Kind::kInt64}};
   if (op_name == "pd_op.isclose")
     return {{"rtol", Kind::kScalar, true},
             {"atol", Kind::kScalar, true},
@@ -227,7 +229,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.conv2d_transpose")
     return {{"strides", Kind::kInt64Array},
             {"paddings", Kind::kInt64Array},
@@ -238,7 +241,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.conv3d_transpose")
     return {{"strides", Kind::kInt64Array},
             {"paddings", Kind::kInt64Array},
@@ -249,7 +253,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"dilations", Kind::kInt64Array},
             {"data_format", Kind::kString},
             {"weight_format", Kind::kString},
-            {"precision", Kind::kString}};
+            {"precision", Kind::kString},
+            {"out_dtype", Kind::kDataType}};
   if (op_name == "pd_op.cos")
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.cosh")
@@ -336,7 +341,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
   if (op_name == "pd_op.grid_sample")
     return {{"mode", Kind::kString},
             {"padding_mode", Kind::kString},
-            {"align_corners", Kind::kBool}};
+            {"align_corners", Kind::kBool},
+            {"data_format", Kind::kString}};
   if (op_name == "pd_op.layer_norm")
     return {{"epsilon", Kind::kDouble},
             {"axis", Kind::kInt64},
@@ -350,6 +356,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.divide")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.einsum")
+    return {{"equation", Kind::kString}};
   if (op_name == "pd_op.matmul")
     return {{"transA", Kind::kBool},
             {"transB", Kind::kBool},
@@ -391,7 +399,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"epsilon", Kind::kFloat},
             {"momentum", Kind::kFloat},
             {"is_test", Kind::kBool},
-            {"use_global_stats", Kind::kBool}};
+            {"use_global_stats", Kind::kBool},
+            {"channel_axis", Kind::kInt64}};
   if (op_name == "pd_op.hard_sigmoid")
     return {{"slope", Kind::kFloat},
             {"offset", Kind::kFloat},
@@ -455,7 +464,10 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"data_format", Kind::kString},
             {"out_format", Kind::kString}};
   if (op_name == "pd_op.dynamic_quantize_linear")
-    return {{"dtype", Kind::kDataType}};
+    return {{"dtype", Kind::kDataType},
+            {"min_scale", Kind::kFloat}};
+  if (op_name == "pd_op.geglu")
+    return {{"approximate", Kind::kString}};
   return {};
 }
 
@@ -763,6 +775,7 @@ inline ::pir::Type InferPdOutputType(
       dtype = TransToIrDataType(requested);
   }
   if (op_name == "pd_op.matmul") dtype = MatmulResultDtype(argument.inputs, argument.attributes);
+  if (op_name == "pd_op.matmul_integer") dtype = ::pir::Int32Type::get(ctx);
   // Q produces the zero-point storage type. DQ may explicitly select its
   // real result precision independently of its scale's dtype.
   if ((op_name == "pd_op.quantize_linear" ||
@@ -876,6 +889,7 @@ inline ::pir::Type InferPdOutputType(
       op_name == "pd_op.less_equal" ||
       op_name == "pd_op.greater_than" ||
       op_name == "pd_op.greater_equal" ||
+      op_name == "pd_op.logical_not" ||
       op_name == "pd_op.logical_and" ||
       op_name == "pd_op.logical_or" ||
       op_name == "pd_op.logical_xor" ||
@@ -930,6 +944,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
   if (op_name == "pd_op.gather") {
     add_if_missing("axis", ::pir::Int64Attribute::get(builder.ir_context(), 0));
     add_if_missing("index_is_scalar", boolean(false));
+  } else if (op_name == "pd_op.gather_elements") {
+    add_if_missing("axis", ::pir::Int64Attribute::get(builder.ir_context(), 0));
   } else if (op_name == "pd_op.concat") {
     if (argument.inputs.size() < 2) argument.AddInput(scalar_input(0.0));
   } else if (op_name == "pd_op.empty" ||
@@ -952,6 +968,8 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
         "atol",
         ::pir::DoubleAttribute::get(::pir::IrContext::Instance(), 1e-8));
     add_if_missing("equal_nan", boolean(false));
+  } else if (op_name == "pd_op.geglu") {
+    add_if_missing("approximate", ::pir::StrAttribute::get(builder.ir_context(), "none"));
   } else if (op_name == "pd_op.isclose") {
     if (argument.inputs.size() < 3) argument.AddInput(scalar_input(1e-5));
     if (argument.inputs.size() < 4) argument.AddInput(scalar_input(1e-8));
@@ -965,12 +983,18 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (op_name == "pd_op.assign_value" ||
       op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
-      op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
+      op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
+      op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
-      op_name == "pd_op.pad" || op_name == "pd_op.tile" ||
-      op_name == "pd_op.gather" || op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
+      op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
+      op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
+      op_name == "pd_op.logical_not" || op_name == "pd_op.logical_and" || op_name == "pd_op.logical_or" ||
+      op_name == "pd_op.logical_xor" || op_name == "pd_op.bitwise_not" || op_name == "pd_op.bitwise_and" ||
+      op_name == "pd_op.bitwise_or" || op_name == "pd_op.bitwise_xor" ||
+      op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
       op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
-      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu") {
+      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu" ||
+      op_name == "pd_op.geglu" || op_name == "pd_op.swiglu") {
     const auto types = InferMetaForOp(op_name, argument.inputs, argument.attributes);
     if (!types.empty()) {
       argument.AddOutputs(types);
@@ -1118,6 +1142,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.full") return 0;
   if (op_name == "pd_op.gather_nd") return 2;
   if (op_name == "pd_op.gather") return 2;
+  if (op_name == "pd_op.gather_elements") return 2;
   if (op_name == "pd_op.isclose") return 2;
   if (op_name == "pd_op.logical_and") return 2;
   if (op_name == "pd_op.logical_or") return 2;
@@ -1176,6 +1201,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.minimum") return 2;
   if (op_name == "pd_op.floor_divide") return 2;
   if (op_name == "pd_op.remainder") return 2;
+  if (op_name == "pd_op.matmul_integer") return 4;
   if (op_name == "pd_op.matmul") return 9;
   if (op_name == "pd_op.arange") return 0;
   if (op_name == "pd_op.assign_value") return 0;
@@ -1192,6 +1218,9 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.swin_attention") return 5;
   if (op_name == "pd_op.rotary_embedding") return 3;
   if (op_name == "pd_op.yolo_decode") return 6;
+  if (op_name == "pd_op.lstm_recurrence") return 5;
+  if (op_name == "pd_op.geglu") return 2;
+  if (op_name == "pd_op.swiglu") return 2;
   return 1;
 }
 
@@ -1219,7 +1248,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
         const std::vector<::pir::Value>& input_values,                     \
         ::pir::AttributeMap* p_attributes) {                               \
       return paddle::dialect::InferMetaForOp(                              \
-          name(), input_values, *p_attributes);                            \
+          name(), input_values, *p_attributes, p_attributes);              \
     }                                                                      \
     bool InferSymbolicShape(::pir::InferSymbolicShapeContext* ctx) {       \
       return paddle::dialect::RunInferSymbolicShape(operation(), ctx);    \
@@ -1239,6 +1268,7 @@ PD_DEFINE_GENERIC_OP(ArgminOp, "argmin");
 PD_DEFINE_GENERIC_OP(AssignValue_Op, "assign_value_");
 PD_DEFINE_GENERIC_OP(Atan2Op, "atan2");
 PD_DEFINE_GENERIC_OP(BitwiseAndOp, "bitwise_and");
+PD_DEFINE_GENERIC_OP(BitwiseNotOp, "bitwise_not");
 PD_DEFINE_GENERIC_OP(BitwiseOrOp, "bitwise_or");
 PD_DEFINE_GENERIC_OP(BitwiseXorOp, "bitwise_xor");
 PD_DEFINE_GENERIC_OP(CastOp, "cast");
@@ -1256,8 +1286,10 @@ PD_DEFINE_GENERIC_OP(FullOp, "full");
 PD_DEFINE_GENERIC_OP(FullWithTensorOp, "full_with_tensor");
 PD_DEFINE_GENERIC_OP(GatherNdOp, "gather_nd");
 PD_DEFINE_GENERIC_OP(GatherOp, "gather");
+PD_DEFINE_GENERIC_OP(GatherElementsOp, "gather_elements");
 PD_DEFINE_GENERIC_OP(IscloseOp, "isclose");
 PD_DEFINE_GENERIC_OP(LogicalAndOp, "logical_and");
+PD_DEFINE_GENERIC_OP(LogicalNotOp, "logical_not");
 PD_DEFINE_GENERIC_OP(LogicalOrOp, "logical_or");
 PD_DEFINE_GENERIC_OP(LogicalXorOp, "logical_xor");
 PD_DEFINE_GENERIC_OP(MaxOp, "max");
@@ -1332,6 +1364,8 @@ PD_DEFINE_GENERIC_OP(MaximumOp, "maximum");
 PD_DEFINE_GENERIC_OP(MinimumOp, "minimum");
 PD_DEFINE_GENERIC_OP(FloorDivideOp, "floor_divide");
 PD_DEFINE_GENERIC_OP(RemainderOp, "remainder");
+PD_DEFINE_GENERIC_OP(EinsumOp, "einsum");
+PD_DEFINE_GENERIC_OP(MatmulIntegerOp, "matmul_integer");
 PD_DEFINE_GENERIC_OP(MatmulOp, "matmul");
 PD_DEFINE_GENERIC_OP(MinOp, "min");
 PD_DEFINE_GENERIC_OP(ArangeOp, "arange");
@@ -1362,6 +1396,9 @@ PD_DEFINE_GENERIC_OP(WindowPartitionOp, "window_partition");
 PD_DEFINE_GENERIC_OP(WindowReverseOp, "window_reverse");
 PD_DEFINE_GENERIC_OP(YoloDecodeOp, "yolo_decode");
 PD_DEFINE_GENERIC_OP(DynamicQuantizeLinearOp, "dynamic_quantize_linear");
+PD_DEFINE_GENERIC_OP(LstmRecurrenceOp, "lstm_recurrence");
+PD_DEFINE_GENERIC_OP(GegluOp, "geglu");
+PD_DEFINE_GENERIC_OP(SwigluOp, "swiglu");
 
 #undef PD_DEFINE_GENERIC_OP
 
@@ -1383,6 +1420,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArgminOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignValue_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Atan2Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseAndOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseNotOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseOrOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseXorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::CastOp)
@@ -1400,8 +1438,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullWithTensorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GatherNdOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GatherOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GatherElementsOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::IscloseOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalAndOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalNotOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalOrOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogicalXorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaxOp)
@@ -1476,6 +1516,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaximumOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinimumOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FloorDivideOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RemainderOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EinsumOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulIntegerOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArangeOp)
@@ -1506,6 +1548,9 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowPartitionOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WindowReverseOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::YoloDecodeOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GegluOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
 
 #define SPACEMIT_PD_OP_LIST(X) \
   X(AccuracyCheckOp) \
@@ -1515,6 +1560,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
   X(AssignValue_Op) \
   X(Atan2Op) \
   X(BitwiseAndOp) \
+  X(BitwiseNotOp) \
   X(BitwiseOrOp) \
   X(BitwiseXorOp) \
   X(CastOp) \
@@ -1532,8 +1578,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
   X(FullWithTensorOp) \
   X(GatherNdOp) \
   X(GatherOp) \
+  X(GatherElementsOp) \
   X(IscloseOp) \
   X(LogicalAndOp) \
+  X(LogicalNotOp) \
   X(LogicalOrOp) \
   X(LogicalXorOp) \
   X(MaxOp) \
@@ -1608,6 +1656,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
   X(MinimumOp) \
   X(FloorDivideOp) \
   X(RemainderOp) \
+  X(EinsumOp) \
+  X(MatmulIntegerOp) \
   X(MatmulOp) \
   X(MinOp) \
   X(ArangeOp) \
@@ -1637,4 +1687,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
   X(WindowPartitionOp) \
   X(WindowReverseOp) \
   X(YoloDecodeOp) \
-  X(DynamicQuantizeLinearOp)
+  X(DynamicQuantizeLinearOp) \
+  X(LstmRecurrenceOp) \
+  X(GegluOp) \
+  X(SwigluOp)

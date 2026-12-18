@@ -13,13 +13,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "backend/default_legacy_backend.h"
 #include "backend/spine_graph_backend_partitioner.h"
 #include "backend/tile_compiler_backend.h"
+#include "core/core.h"
 #include "core/env.h"
 #include "executor/spine_onnx_graph_executor.h"
-#include "spert.hpp"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 #include "spine_model_test_builder.h"
 #include "tile_compiler_qdq_reference.h"
 #include "tile_compiler_test_env.h"
@@ -309,7 +308,6 @@ class E2EModelRunner {
                        std::vector<::spacemit::backend::SpineImplBackend *>{ &default_backend_ };
         ::spacemit::backend::SpineGraphBackendPartitioner(backends).Apply(*graph_);
         executor_ = std::make_unique<::spacemit::framework::SpineONNXGraphExecutor>(*graph_, data_->storage);
-        executor_->SetAllocator(Allocate, Free, nullptr);
         executor_->SetThreadNum(threads);
         executor_->SetOrderedInputs(Names(graph_->GetGraphInputs()));
         executor_->SetOrderedOutputs(Names(graph_->GetGraphOutputs()));
@@ -396,14 +394,6 @@ class E2EModelRunner {
     bool IsSingleCinnRegion() const { return HasOnlyCinnRegions(1); }
 
   private:
-    static void * Allocate(void *, size_t size) {
-        constexpr size_t alignment = 64;
-        void *           result    = nullptr;
-        return ::posix_memalign(&result, alignment, size) == 0 ? result : nullptr;
-    }
-
-    static void Free(void *, void * buffer) { std::free(buffer); }
-
     static std::vector<std::string> Names(const std::vector<::spacemit::framework::SpineTensor *> & tensors) {
         std::vector<std::string> names;
         for (auto * tensor : tensors) {

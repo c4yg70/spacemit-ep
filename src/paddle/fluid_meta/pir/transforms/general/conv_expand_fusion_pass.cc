@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/conv_expand_fusion_pass.h"
 
 #include <algorithm>
@@ -91,11 +92,11 @@ bool IsExpandCandidate(Operation * conv, const std::vector<Value> & inputs, cons
 ConvExpandFusionPass::ConvExpandFusionPass() : Pass("conv_expand_fusion_pass", 1) {}
 
 void ConvExpandFusionPass::Run(Operation * op) {
-    if (!Has(kGraphInputsAttr)) {
+    if (!::pir::GraphInputs(*this)) {
         return;
     }
-    auto & inputs  = Get<std::vector<Value>>(kGraphInputsAttr);
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+    auto & inputs  = *::pir::GraphInputs(*this);
+    auto * outputs = ::pir::GraphOutputs(*this);
     auto & block   = op->dyn_cast<ModuleOp>().block();
     for (auto it = block.begin(); it != block.end();) {
         auto * conv = &*it++;

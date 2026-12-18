@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct OrtApi;  // forward declaration: the caller supplies OrtGetApiBase()->GetApi(ORT_API_VERSION)
@@ -25,32 +26,23 @@ struct SpineEpcCompileRequest {
     // The SPMD grid burned into the model. Deployment must use the same value:
     // it is a compile-time constant of the generated unit, not a run-time knob.
     int32_t     num_threads{ 1 };
-    // Empty selects the process default backend; otherwise a spert backend name
-    // such as "spacemit-k3".
-    std::string prefer_core_arch;
-    // Device Forward compiler/ISA overrides. Empty defers to the matching
-    // SPACEMIT_EP_TILE_COMPILER_DEVICE_* environment setting, then the backend
-    // default. On rv64, Init uses the resolved device compiler too; on x86,
-    // Init uses the automatically selected native host compiler.
-    // x86 EPC can produce a riscv64 bundle without loading its Forward DSO.
-    std::string device_cxx;
-    std::string device_march;
-    // Compatibility aliases. A different non-empty canonical value is an error.
-    std::string cxx;
-    std::string march;
-    std::string ccpkg_dir;
-    // Keep model.so.cc (Forward), model.init.cc and their generated shared header in the bundle.
-    bool        keep_generated_source{ false };
+    // Empty selects the process default target; otherwise one of the spert
+    // target names "spacemit-k1", "spacemit-k3" or "spacemit-k3-x100".
+    std::string target;
+    // "tile_compiler" uses TileCompiler; "spine_mlir" uses the spine-mlir
+    // lowering and requires a build with SPACEMIT_EP_BUILD_WITH_SPINE_MLIR.
+    std::string backend{ "tile_compiler" };
     // The deployment machine is expected to resolve libspacemit_core.so by
     // SONAME; this only exists as an escape hatch for a bundle that must be
     // self-contained.
     bool        bundle_core_lib{ false };
-    // Independently compile group dump/profile hooks into the bundle. False
-    // preserves the corresponding SPACEMIT_EP_* environment setting. Explicit
-    // enablement uses output_dir + ".dump" / ".profile" as compilation-session
-    // diagnostic prefixes; deployment recording is configured by the runtime.
-    bool        enable_dump{ false };
-    bool        enable_profiling{ false };
+
+    // Toolchain overrides, dump/profile prefixes and every other provider
+    // option travel here. TileCompiler keys: SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX /
+    // _MARCH / _CCPKG_DIR; diagnostic keys: SPACEMIT_EP_DUMP_TENSORS /
+    // SPACEMIT_EP_DEBUG_PROFILE. Values set here override the matching CLI
+    // flag and environment defaults.
+    std::unordered_map<std::string, std::string> provider_options;
 };
 
 struct SpineEpcCompileResult {
@@ -64,8 +56,7 @@ struct SpineEpcCompileResult {
 // Compiles `request` into a bundle directory. Every failure throws
 // std::runtime_error with a specific reason, and no partially published bundle
 // is left behind: the output is staged and swapped in only after the whole model
-// has been admitted and exported. A native riscv64 compilation also requires its
-// warm-up run to succeed; x86 EPC never executes the device Forward unit.
+// has been admitted and exported. Device execution is verified separately.
 //
 // `ort_api` is the caller's OrtApi (OrtGetApiBase()->GetApi(ORT_API_VERSION)) and
 // must come from the same libonnxruntime this process has loaded.

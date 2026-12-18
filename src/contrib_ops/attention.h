@@ -1,13 +1,111 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "contrib_ops/whole_operator_workspace.h"
+#include "core/core.h"
 #include "spacemit_epc_core.h"
-
-namespace spert {
-class Context;
-}
+#include "spe_kernel_func_types.h"
 
 namespace mlir::speir::speoperator {
+namespace attention_detail {
+// Shared by the Default and whole-operator paths. Callers own their tensor
+// descriptors, prepared metadata and invocation scratch.
+struct Attributes {
+    int64_t heads{};
+    float   q_scale{ 1 }, k_scale{ 1 }, v_scale{ 1 }, qk_scale{ 1 };
+};
+
+struct Kernels {
+    int64_t                              mb{}, nb{}, kb{};
+    spekernel::spe_pack_function_def     pack_a, pack_k, pack_v;
+    spekernel::spe_mmt4d_function_def    gemm;
+    spekernel::spe_softmax_function_def  softmax;
+    spekernel::spe_binary_function_def   scale, add_mask;
+    spekernel::spe_memcpy2d_function_def copy;
+    bool                                 value_nk_view{};
+};
+
+struct Context {
+    Attributes attributes;
+    int64_t    rank, batch, sequence, qk_dimension, value_dimension;
+    DLDataType dtype;
+    int64_t    shapes[4][4];
+    int64_t    mask_count, mask_ranks[2], mask_shapes[2][4], mask_strides_bytes[2][4], broadcast_strides_bytes[2][4];
+    int64_t    strides_bytes[4][4];
+    const Kernels * kernels;
+};
+
+// BindPlan copies attributes and the process-lifetime kernel reference into
+// the prepared context. The Selection itself may be temporary.
+struct Selection {
+    Attributes      attributes;
+    DLDataType      dtype;
+    const Kernels * kernels;
+    bool            swin;
+};
+
+Selection    Select(const Attributes & attributes, DLDataType dtype, uint64_t arch, int64_t vector_bits, bool swin);
+const char * BindPlan(const Selection &                     selection,
+                      const DLTensor *                      inputs,
+                      int64_t                               input_size,
+                      const DLTensor *                      outputs,
+                      int64_t                               output_size,
+                      bool                                  plan_workspace,
+                      workspace_detail::Prepared<Context> * result);
+
+// Default can split one head across a synchronized grid. A zero row count
+// keeps the independent Forward path, including for the whole-operator ABI.
+struct CooperativePlan {
+    int64_t rows{};
+    size_t  packed_q{}, staged_q{}, softmax{}, packed_p{}, local_bytes{}, pad{}, worker_bytes{};
+    size_t  scores{}, shared_bytes{};
+};
+
+CooperativePlan PlanCooperative(const Context &, int64_t workers, size_t capacity);
+void            ForwardCooperative(const Context &,
+                                   const CooperativePlan &,
+                                   const DLTensor * inputs,
+                                   int64_t          input_size,
+                                   const DLTensor * output,
+                                   spert::Context &,
+                                   void * shared,
+                                   void * local);
+
+// Unified metadata, kernel selection, and per-worker workspace preparation
+// shared by Default and contrib/EPC entry points.
+const char * PreparePlan(const DLTensor *,
+                         int64_t,
+                         const DLTensor *,
+                         int64_t,
+                         const char *,
+                         bool                                  swin,
+                         uint64_t                              arch,
+                         int64_t                               vector_bits,
+                         bool                                  plan_workspace,
+                         workspace_detail::Prepared<Context> * result);
+
+int32_t Prepare(SpineCompilerRuntimeContext *,
+                int64_t,
+                const DLTensor *,
+                int64_t,
+                const DLTensor *,
+                int64_t,
+                const char *,
+                bool swin);
+
+void Forward(const Context &,
+             const DLTensor *,
+             int64_t,
+             const DLTensor *,
+             int64_t,
+             int64_t                 worker,
+             int64_t                 workers,
+             spert::SharedBufferView shared,
+             spert::SharedBufferView external);
+
+void Forward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t, bool swin);
+}  // namespace attention_detail
+
 int32_t AttentionPrepare(SpineCompilerRuntimeContext *,
                          int64_t,
                          const DLTensor *,
@@ -17,4 +115,12 @@ int32_t AttentionPrepare(SpineCompilerRuntimeContext *,
                          const char *);
 void    AttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 
+int32_t SwinAttentionPrepare(SpineCompilerRuntimeContext *,
+                             int64_t,
+                             const DLTensor *,
+                             int64_t,
+                             const DLTensor *,
+                             int64_t,
+                             const char *);
+void    SwinAttentionForward(spert::Context *, void *, const DLTensor *, int64_t, const DLTensor *, int64_t);
 }  // namespace mlir::speir::speoperator

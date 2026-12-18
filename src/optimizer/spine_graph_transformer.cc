@@ -110,7 +110,7 @@ void SpineGraphTransformer::FoldShapeOpConstantAttrs(SpineGraph & subgraph) {
         } else if (op == "Slice") {
             attr_name   = "steps";
             param_index = 4;
-        } else if (op == "Squeeze" || op == "Unsqueeze" || op == "ReduceMean") {
+        } else if (op == "Squeeze" || op == "Unsqueeze" || op == "ReduceMean" || op == "ReduceSum") {
             attr_name = "axes";
         } else {
             continue;

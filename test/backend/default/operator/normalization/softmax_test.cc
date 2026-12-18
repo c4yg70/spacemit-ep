@@ -111,8 +111,9 @@ TEST(OperatorSoftmaxRegression, ScalarNonLastAxisIsStableWithStridedRows) {
     std::array<float, 8> output;
     output.fill(9);
     std::array<float, 6> workspace{};
-    mlir::speir::spekernel_ext::scalar::spe_softmax_cn<float>(input.data(), 0, 3 * sizeof(float), output.data(),
-                                                              sizeof(float), 4 * sizeof(float), 2, 2, workspace.data());
+    mlir::speir::spekernel_ext::scalar::spe_softmax_nc<float>(
+        input.data(), 0, { 3 * sizeof(float), sizeof(float) }, output.data(), sizeof(float),
+        { 4 * sizeof(float), sizeof(float) }, 2, 2, workspace.data());
     EXPECT_EQ(output, (std::array<float, 8>{ 9, .5f, .5f, 9, 9, .5f, .5f, 9 }));
 }
 

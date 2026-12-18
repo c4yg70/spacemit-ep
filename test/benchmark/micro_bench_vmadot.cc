@@ -6,8 +6,6 @@
 #include "core/env.h"
 #include "utils/utils.h"
 
-#include "spert.hpp"
-
 static const std::vector<std::string> benchtcm_arg_names = { "Threads", "K" };
 
 namespace {

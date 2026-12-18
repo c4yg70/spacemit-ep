@@ -11,6 +11,8 @@ struct DenseTcmLayout {
     int64_t required_bytes{ 0 };
     // Capacity available to packed A/B after the architecture's reservation.
     int64_t data_capacity{ 0 };
+    // True when `shared_buffer()` is dedicated hardware TCM SRAM (vs cacheable scratch).
+    bool    has_hardware_tcm{ false };
 };
 
 DenseTcmLayout PlaceDenseStorage(int64_t         a_bytes,

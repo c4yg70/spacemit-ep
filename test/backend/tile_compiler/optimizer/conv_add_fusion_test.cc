@@ -4,6 +4,7 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/pir/include/pass/pass_manager.h"
 
@@ -92,9 +93,7 @@ ResidualGraph MakeResidualGraph(bool        reverse         = false,
 cinn::tile_compiler::SpineGraphImportResult OptimizeResidual(ResidualGraph & source,
                                                              bool            native,
                                                              bool            disable_hp = false) {
-    cinn::tile_compiler::SpineGraphImportOptions options;
-    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-    auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
+    auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
     if (native) {
         cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget(), disable_hp);
     } else {
@@ -138,10 +137,8 @@ bool Before(pir::Operation * first, pir::Operation * second) {
 }
 
 void RunResidualPass(cinn::tile_compiler::SpineGraphImportResult & graph, std::unique_ptr<pir::Pass> pass) {
-    pass->SetNotOwned(pir::kGraphOutputsAttr, &graph.outputs);
-    pass->SetNotOwned(pir::kGraphInputsAttr, &graph.inputs);
-    pass->SetNotOwned(pir::kQuantizationInitializersAttr, &graph.initializers);
-    pass->SetNotOwned(pir::kQuantizationContextAttr, &graph.quantization_context);
+    ::pir::PirGraphContext pass_graph{ graph.outputs, &graph.tensor_data, &graph.inputs };
+    pass_graph.Attach(*pass);
     pir::PassManager pm(graph.program->module_op().ir_context());
     pm.AddPass(std::move(pass));
     ASSERT_TRUE(pm.Run(graph.program.get()));
@@ -151,17 +148,28 @@ void RunResidualPass(cinn::tile_compiler::SpineGraphImportResult & graph, std::u
 // and run the actual QDQ/specialization passes, stopping before destructive
 // fusion. Independent source nodes have no guaranteed insertion order.
 cinn::tile_compiler::SpineGraphImportResult PrepareResidual(ResidualGraph & source) {
-    cinn::tile_compiler::SpineGraphImportOptions options;
-    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-    auto graph                = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data, options);
+    auto graph = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
     cinn::tile_compiler::RunPassesFrontendCommon(graph);
-    RunResidualPass(graph, pir::CreateQdqFusionPass([&](const pir::Operation * op, const pir::Operation * q) {
-                        return pir::SupportsDefaultPointwiseQdq(op, q, graph.quantization_context);
-                    }));
-    RunResidualPass(graph, cinn::dialect::ir::CreateOpSpecializationPass(DefaultTestTarget(), false, true));
+    RunResidualPass(graph, pir::CreateExtendedQdqFusionPass({ pir::QdqBinding::ExtendedPointwise }));
+    RunResidualPass(graph,
+                    cinn::dialect::ir::CreateOpSpecializationPass(
+                        DefaultTestTarget(), false, cinn::hlir::framework::DefaultSpecializationOptions().algorithms));
     return graph;
 }
 }  // namespace
+
+TEST(OptimizerPassOptions, DynamicOnlyPassDoesNotRunOrdinaryBinder) {
+    auto       source   = MakeResidualGraph();
+    auto       graph    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
+    const auto original = graph.outputs.front();
+    ASSERT_EQ(original.defining_op()->name(), "pd_op.quantize_linear");
+    RunResidualPass(graph, pir::CreateExtendedQdqFusionPass({}, /*dynamic_matmul=*/true));
+    ASSERT_EQ(graph.outputs.front(), original);
+    // The same candidate must be legal for the ordinary pass.
+    RunResidualPass(graph, pir::CreateQdqFusionPass());
+    EXPECT_EQ(graph.outputs.front().defining_op()->name(), "pd_op.add");
+    EXPECT_TRUE(HasValidSsaOrder(*graph.program->block()));
+}
 
 TEST(OptimizerConvAddFusion, QuantizedPointwiseConvPreservesBothEncodings) {
     for (bool reverse : { false, true }) {
@@ -180,7 +188,7 @@ TEST(OptimizerConvAddFusion, QuantizedPointwiseConvPreservesBothEncodings) {
         const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
         EXPECT_EQ(pir::IntAttr(op, "nb"), narrow ? 16 : 32);
         EXPECT_EQ(pir::IntAttr(op, "kb"), narrow ? 8 : 16);
-        EXPECT_NE(pir::IntAttr(op, "epilogue") & 256, 0);
+        EXPECT_EQ(pir::IntAttr(op, "epilogue"), 480);
     }
 }
 
@@ -196,13 +204,12 @@ TEST(OptimizerConvAddFusion, TargetOptionsControlInplaceFusionAfterSharedFronten
     auto source = MakeResidualGraph();
     for (const bool enable_inplace : { false, true }) {
         SCOPED_TRACE(enable_inplace);
-        auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data);
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
         cinn::tile_compiler::FrontendPassOptions frontend_options;
-        frontend_options.qdq_fusion.default_consumer = true;
+        frontend_options.qdq.bindings = { pir::QdqBinding::ExtendedPointwise };
         cinn::tile_compiler::RunPassesFrontendCommon(imported, frontend_options);
         cinn::hlir::framework::TargetSpecializationOptions target_options;
         target_options.enable_inplace_conv_add = enable_inplace;
-        target_options.default_consumer        = true;
         cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), target_options);
         auto * output = imported.outputs.front().defining_op();
         ASSERT_NE(output, nullptr);
@@ -302,18 +309,36 @@ TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite)
     EXPECT_TRUE(Before(main_conv, fused.front()));
 }
 
-TEST(OptimizerConvAddFusion, DisabledHpKeepsOnlyAvailableTargetEpilogues) {
+TEST(OptimizerConvAddFusion, DisabledHpKeepsOrdinaryResidualFusion) {
     auto       source   = MakeResidualGraph();
     auto       imported = OptimizeResidual(source, true, true);
     const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
-    if (DefaultTestCapabilities().VlenBits() == 256) {
-        EXPECT_TRUE(fused.empty());
-        EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
-    } else {
-        ASSERT_EQ(fused.size(), 1u);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), 16);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
-    }
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), DefaultTestCapabilities().VlenBits() == 256 ? 8 : 16);
+    EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
+}
+
+TEST(OptimizerConvAddFusion, UnsafeFinalAddScaleRejectsHp) {
+    auto source       = MakeResidualGraph();
+    // The Conv requantization scale is safe at 1/8. The final Add encoding lowers it to 1/512.
+    source.data["ys"] = Bytes<float>({ 32.f });
+    auto   imported   = OptimizeResidual(source, true);
+    auto * output     = Output(imported, "y").defining_op();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->name(), "pd_op.conv2d_im2col_mmt4d_with_binary");
+    EXPECT_EQ(pir::IntAttr(output, "epilogue"), 396);
+}
+
+TEST(OptimizerConvAddFusion, SafeScaleAllowsHpThrough256InputChannels) {
+    using cinn::hlir::framework::DecideConvInplaceAddTile;
+    const auto caps     = DefaultTestCapabilities();
+    const auto at_limit = DecideConvInplaceAddTile(caps, 256, true, false);
+    ASSERT_TRUE(at_limit);
+    EXPECT_TRUE(at_limit->hp_epilogue);
+
+    const auto above_limit = DecideConvInplaceAddTile(caps, 257, true, false);
+    ASSERT_TRUE(above_limit);
+    EXPECT_FALSE(above_limit->hp_epilogue);
 }
 
 TEST(OptimizerConvAddFusion, LateViewReaderPreventsDestructiveFusion) {

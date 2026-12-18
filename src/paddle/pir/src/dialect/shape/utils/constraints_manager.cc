@@ -110,10 +110,12 @@ void ConstraintsManager::AddEqCstr(const DimExpr& lhs, const DimExpr& rhs) {
     if (!string_dimexpr.isa<std::string>()) return;
     const auto& [operands] = bc_dimexpr.Get<Broadcast<DimExpr>>();
     for (const auto& operand : *operands) {
-      if (operand == string_dimexpr) return;
-    }
-    for (const auto& operand : *operands) {
-      AddEqCstr(Broadcast<DimExpr>{{operand, string_dimexpr}}, string_dimexpr);
+      if (operand == string_dimexpr) continue;
+      DimExpr pair = SimplifyDimExpr(
+          Broadcast<DimExpr>{List<DimExpr>{operand, string_dimexpr}});
+      if (pair != bc_dimexpr) {
+        AddEqCstr(pair, string_dimexpr);
+      }
     }
   };
   if (lhs.isa<Broadcast<DimExpr>>() && rhs.isa<std::string>())

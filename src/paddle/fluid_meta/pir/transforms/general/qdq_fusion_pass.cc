@@ -1,17 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "paddle/common/conv_transpose_quantization.h"
@@ -20,9 +25,10 @@
 #include "paddle/fluid_meta/pir/transforms/general/clip_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
+#include "paddle/phi_meta/core/dim_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
 
 namespace pir {
@@ -43,11 +49,29 @@ bool IsSourceProvenance(std::string_view key) {
 
 }  // namespace
 
+Operation * DenseRealOutput(Operation * compute, const std::vector<Value> * outputs) {
+    const auto real = compute->result(0);
+    if (!ValueDtype(real).isa<Float32Type>() || real.use_count() != 1 || IsOutput(real, outputs)) return compute;
+    auto * cast = real.first_use().owner();
+    return IsNamed(cast, "pd_op.cast") && cast->num_operands() == 1 && cast->num_results() == 1 &&
+           ValueDtype(cast->result(0)).isa<Float16Type>() && ValueDims(cast->result(0)) == ValueDims(real) ? cast : compute;
+}
+
+float MaxDynamicActivationScale(const Operation * quantizer) {
+    constexpr float max_float = std::numeric_limits<float>::max();
+    // The DQL with a scale floor can compute the full range in double before division by 255.
+    const float full_range = static_cast<float>(2.0 * max_float / 255.0);
+    if (!quantizer) return full_range;
+    const auto floor = quantizer->attribute<FloatAttribute>("min_scale");
+    return floor && floor.data() > 0.f ? std::max(full_range, floor.data()) : max_float / 255.f;
+}
+
 bool EvaluateBias(::pir::Value                bias,
-                  const QuantizationContext & constants,
+                  const TensorDataContext & constants,
                   ::pir::Value *              direct,
                   std::vector<float> *        folded,
                   bool                        allow_extended_dq) {
+    (void)allow_extended_dq;
     if (!bias) {
         return true;
     }
@@ -55,7 +79,20 @@ bool EvaluateBias(::pir::Value                bias,
         *direct = bias;
         return true;
     }
-    auto *              dq = bias.defining_op();
+    ::pir::Value source = bias;
+    bool squeezed_vector = false;
+    if (auto * view = bias.defining_op();
+        (IsNamed(view, "pd_op.squeeze") || IsNamed(view, "pd_op.reshape")) && view->num_operands() >= 1 &&
+        view->operand_source(0) && ValueDims(bias).size() == 1 && ValueDims(bias)[0] > 0) {
+        const auto inner = view->operand_source(0);
+        const auto inner_dims = ValueDims(inner);
+        if (!inner_dims.empty() && inner_dims.back() == ValueDims(bias)[0] &&
+            std::all_of(inner_dims.begin(), inner_dims.end() - 1, [](int64_t d) { return d == 1; })) {
+            source = inner;
+            squeezed_vector = true;
+        }
+    }
+    auto *              dq = source.defining_op();
     std::vector<double> values;
     if (IsNamed(dq, "pd_op.dequantize_linear")) {
         if (dq->num_operands() != 3) {
@@ -70,14 +107,14 @@ bool EvaluateBias(::pir::Value                bias,
         const auto dtype = ValueDtype(dq->operand_source(0));
         const auto scale_dtype = ValueDtype(dq->operand_source(1));
         if ((!dtype.isa<::pir::Int32Type>() && !dtype.isa<::pir::Int8Type>() &&
-             !(allow_extended_dq && dtype.isa<::pir::Int16Type>())) ||
+             !dtype.isa<::pir::UInt8Type>() && !dtype.isa<::pir::Int16Type>()) ||
             ValueDtype(dq->operand_source(2)) != dtype ||
-            (!scale_dtype.isa<::pir::Float32Type>() &&
-             !(allow_extended_dq && scale_dtype.isa<::pir::Float16Type>()))) {
+            (!scale_dtype.isa<::pir::Float32Type>() && !scale_dtype.isa<::pir::Float16Type>())) {
             throw std::invalid_argument("bias DQ storage or scale dtype is unsupported by this consumer");
         }
+        const auto source_dims = ValueDims(source);
         if ((scales.size() != 1 && scales.size() != values.size()) || scales.size() != zps.size() ||
-            ValueDims(bias).size() != 1) {
+            (!squeezed_vector && source_dims.size() != 1)) {
             throw std::invalid_argument("bias DQ broadcast must be scalar or channel vector");
         }
         const auto quantize_type = paddle::dialect::QuantizationType(dq);
@@ -89,7 +126,8 @@ bool EvaluateBias(::pir::Value                bias,
         }
         if (quantize_type == "perchannel") {
             const auto axis = paddle::dialect::QuantizationAxis(dq->attributes());
-            if (axis != 0 && axis != -1) {
+            const auto channel_axis = static_cast<int64_t>(source_dims.size()) - 1;
+            if (axis != channel_axis && axis != -1) {
                 throw std::invalid_argument("bias DQ axis must select its channel dimension");
             }
         }
@@ -99,8 +137,8 @@ bool EvaluateBias(::pir::Value                bias,
                 throw std::invalid_argument("invalid bias DQ scale");
             }
             values[i] = (values[i] - zps[j]) * scales[j];
-            if (allow_extended_dq && ValueDtype(bias).isa<::pir::Float16Type>()) {
-                // Fold the original DQ result before widening the Conv bias.
+            if (ValueDtype(source).isa<::pir::Float16Type>()) {
+                // Fold the original DQ result before widening the dense bias.
                 values[i] = static_cast<float>(phi::dtype::float16(static_cast<float>(values[i])));
             }
         }
@@ -110,8 +148,14 @@ bool EvaluateBias(::pir::Value                bias,
         // an initializer. Known DQ biases still use the folding path above.
         *direct = bias;
         return true;
-    } else if (ValueDtype(bias).isa<::pir::Float16Type>()) {
-        values = constants.Read(bias);
+    } else if (ValueDtype(source).isa<::pir::Float16Type>()) {
+        values = constants.Read(source);
+        if (values.empty()) {
+            // Non-initializer FP16 bias (e.g. Cast/Reshape/elementwise over constants
+            // hoisted to module_init): keep SSA dependency and widen to FP32 at consumer.
+            *direct = bias;
+            return true;
+        }
     } else if (ValueDtype(bias).isa<::pir::Int32Type>()) {
         throw std::invalid_argument("QDQ bias requires real-domain f32 or an explicit bias dequantize operation");
     } else {
@@ -124,10 +168,24 @@ bool EvaluateBias(::pir::Value                bias,
     return true;
 }
 
+bool HasPackedMatmulWeight(Value weight, Value zero_point, const TensorDataContext & constants) {
+    if (!constants.IsInitializer(weight) || !phi::IsFixedPositiveMatrix(ValueDims(weight))) return false;
+    if (!ValueDtype(weight).isa<Int8Type>() || !zero_point || !ValueDtype(zero_point).isa<Int8Type>()) return true;
+    // An asymmetric RHS needs row corrections from A in addition to column
+    // corrections from B. The unpacked matrix implementation computes both.
+    const auto zeros = constants.Read(zero_point);
+    return std::all_of(zeros.begin(), zeros.end(), [](double value) { return value == 0; });
+}
+
 namespace {
 
 bool IsConv(const Operation * op) {
     return op && (op->name() == "pd_op.conv1d" || op->name() == "pd_op.conv2d" || op->name() == "pd_op.conv2d_expand" || op->name() == "pd_op.conv3d");
+}
+
+bool IsConvTranspose(const Operation * op) {
+    return IsNamed(op, "pd_op.conv1d_transpose") || IsNamed(op, "pd_op.conv2d_transpose") ||
+           IsNamed(op, "pd_op.conv3d_transpose");
 }
 
 bool HasQuantizeConsumer(Operation * op) {
@@ -137,7 +195,7 @@ bool HasQuantizeConsumer(Operation * op) {
     return false;
 }
 
-bool ConvBoundarySupported(const Operation * boundary, const QuantizationContext & constants, bool weight,
+bool ConvBoundarySupported(const Operation * boundary, const TensorDataContext & constants, int64_t weight_axis,
                            bool allow_half_scale = false, bool allow_division_dtype = false) {
     if (!boundary || boundary->num_operands() != 3 || boundary->num_results() != 1) return false;
     const bool quantize = boundary->name() == "pd_op.quantize_linear";
@@ -169,17 +227,228 @@ bool ConvBoundarySupported(const Operation * boundary, const QuantizationContext
     const auto shape = ValueDims(boundary->operand_source(1));
     if (scales.empty() || scales.size() != zps.size() || shape != ValueDims(boundary->operand_source(2)) ||
         std::any_of(scales.begin(), scales.end(), [](double v) { return !std::isfinite(v) || v <= 0; })) return false;
-    if (weight && std::any_of(zps.begin(), zps.end(), [](double v) { return v != 0; })) return false;
     const auto mode = paddle::dialect::QuantizationType(boundary);
     if (mode == "pertensor") return scales.size() == 1 && (shape.empty() || shape == std::vector<int64_t>{1});
-    if (!weight || mode != "perchannel" || shape.size() != 1) return false;
+    if (weight_axis < 0 || mode != "perchannel" || shape.size() != 1) return false;
     const auto dims = ValueDims(integer);
     auto axis = paddle::dialect::QuantizationAxis(boundary->attributes());
     if (axis < 0) axis += dims.size();
-    return axis == 0 && !dims.empty() && dims[0] == static_cast<int64_t>(scales.size());
+    return axis == weight_axis && axis < static_cast<int64_t>(dims.size()) && dims[axis] == static_cast<int64_t>(scales.size());
 }
 
-bool ValidateConvQdq(const Operation * compute, const Operation * q, const QuantizationContext & constants) {
+bool HasNonzeroWeightZeroPoint(const Operation * dq, const TensorDataContext & constants) {
+    if (!dq || dq->num_operands() != 3) return false;
+    const auto zeros = constants.Read(dq->operand_source(2));
+    return std::any_of(zeros.begin(), zeros.end(), [](double z) { return z != 0; });
+}
+
+// Check only the values actually present in the immutable weight tensor.
+bool WeightDecodePreservesRealValues(const Operation * wdq, const TensorDataContext & constants, size_t weight_axis) {
+    const bool half = ValueDtype(wdq->result(0)).isa<Float16Type>();
+    const auto exact = [half](float value) {
+        return std::isfinite(value) && (!half || static_cast<float>(phi::dtype::float16(value)) == value);
+    };
+    const auto scales = constants.Read(wdq->operand_source(1));
+    if (scales.empty()) return false;
+    if (!half) {
+        // In the usual FP32 range every signed weight decodes to a finite
+        // value, independent of the (potentially large) initializer payload.
+        if (std::all_of(scales.begin(), scales.end(), [](double s) { return std::isfinite(128.f * float(s)); })) return true;
+    }
+    const auto weight = wdq->operand_source(0);
+    const auto dims = ValueDims(weight);
+    const auto weights = constants.Int8Data(weight);
+    if (weights.empty()) return false;
+    size_t inner = 1;
+    for (size_t axis = weight_axis + 1; axis < dims.size(); ++axis) inner *= dims[axis];
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const auto channel = scales.size() == 1 ? 0 : (i / inner) % scales.size();
+        if (!exact(static_cast<float>(weights[i]) * static_cast<float>(scales[channel]))) return false;
+    }
+    return true;
+}
+
+bool ActivationDecodePreservesRealValues(const Operation * xdq, const TensorDataContext & constants) {
+    const auto scales = constants.Read(xdq->operand_source(1)), zeros = constants.Read(xdq->operand_source(2));
+    if (scales.empty() || scales.size() != zeros.size()) return false;
+    for (size_t i = 0; i < scales.size(); ++i) {
+        const float xs = static_cast<float>(scales[i]);
+        const int xz = static_cast<int>(zeros[i]);
+        if (ValueDtype(xdq->result(0)).isa<Float16Type>()) {
+            for (int code = -128; code <= 127; ++code) {
+                const float value = (code - xz) * xs;
+                if (!std::isfinite(value) || static_cast<float>(phi::dtype::float16(value)) != value) return false;
+            }
+        } else if (!std::isfinite(std::max(128 + xz, 127 - xz) * xs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DecodesPreserveRealValues(const Operation * xdq, const Operation * wdq,
+                               const TensorDataContext & constants, size_t weight_axis) {
+    return ActivationDecodePreservesRealValues(xdq, constants) &&
+           WeightDecodePreservesRealValues(wdq, constants, weight_axis);
+}
+
+// The split DEQUANT applies the weight scale to the centered dot before the live activation scale.
+bool ScaledInt32FitsFloat(double weight_scale) {
+    return -double(std::numeric_limits<int32_t>::min()) * weight_scale <= std::numeric_limits<float>::max();
+}
+
+bool CombinedDenseScaleSafe(float activation_scale, double weight_scale) {
+    const float product = activation_scale * static_cast<float>(weight_scale);
+    return std::isfinite(product) && product > 0.f;
+}
+
+bool ValidateConvTransposeQdq(const Operation * compute, const Operation * q, const TensorDataContext & constants,
+                              bool quantize_activation = false) {
+    if (!IsConvTranspose(compute) || compute->num_operands() != 9 || compute->num_results() != 1 ||
+        !compute->operand_source(0) || !compute->operand_source(1)) return false;
+    const auto real = ValueDtype(compute->result(0));
+    if (!real.isa<Float32Type>() && (q || !real.isa<Float16Type>())) return false;
+    for (uint32_t slot = 3; slot < 9; ++slot) if (compute->operand_source(slot)) return false;
+    if (const auto activation = compute->attribute("activation")) {
+        const auto value = activation.dyn_cast<StrAttribute>();
+        if (!value || (!value.AsString().empty() && value.AsString() != "None")) return false;
+    }
+
+    auto * xdq = compute->operand_source(0).defining_op();
+    auto * wdq = compute->operand_source(1).defining_op();
+    if (!IsNamed(wdq, "pd_op.dequantize_linear") ||
+        !ConvBoundarySupported(wdq, constants, 1, !q) || !constants.IsInitializer(wdq->operand_source(0)) ||
+        HasNonzeroWeightZeroPoint(wdq, constants) ||
+        ValueDtype(wdq->result(0)) != real || ValueDtype(compute->operand_source(0)) != real) return false;
+
+    const auto dims = ValueDims(wdq->operand_source(0));
+    const auto out = ValueDims(compute->result(0));
+    if (dims.size() < 3 || dims.size() > 5 || out.size() != dims.size() ||
+        ValueDims(compute->operand_source(0)).size() != dims.size() ||
+        dims != ValueDims(wdq->result(0))) return false;
+    if (const auto bias = compute->operand_source(2)) {
+        if (ValueDims(bias) != std::vector<int64_t>{out.back()} ||
+            (!ValueDtype(bias).isa<Float32Type>() && !ValueDtype(bias).isa<Float16Type>())) return false;
+    }
+    const auto ws = constants.Read(wdq->operand_source(1));
+    double input_zp = ::common::conv_transpose::kWorstCaseInputZeroPoint;
+    if (quantize_activation) {
+        if (q || !WeightDecodePreservesRealValues(wdq, constants, 1) ||
+            !std::all_of(ws.begin(), ws.end(), ScaledInt32FitsFloat)) return false;
+    } else {
+        if (!IsNamed(xdq, "pd_op.dequantize_linear")) return false;
+        if (q) {
+            if (!IsPerTensorBoundary(const_cast<Operation *>(q), constants) || !IsPerTensorBoundary(xdq, constants)) return false;
+        } else if (!ConvBoundarySupported(xdq, constants, -1, true) || !DecodesPreserveRealValues(xdq, wdq, constants, 1)) return false;
+        if (ValueDims(xdq->operand_source(0)) != ValueDims(xdq->result(0))) return false;
+        const auto ys = q ? constants.Read(q->operand_source(1)) : std::vector<double>{1.0};
+        if (!::common::conv_transpose::QuantizedScaleSafe(constants.Read(xdq->operand_source(1)), ws, ys) &&
+            (q || !std::all_of(ws.begin(), ws.end(), ScaledInt32FitsFloat))) return false;
+        input_zp = constants.Read(xdq->operand_source(2)).front();
+    }
+    const std::vector<int64_t> unit(dims.size() - 2, 1);
+    const auto strides = ReadIntegerArrayAttr(compute->attribute("strides"));
+    const auto dilations = ReadIntegerArrayAttr(compute->attribute("dilations"));
+    const auto groups = ReadIntegerAttr(compute->attribute("groups"));
+    if ((compute->HasAttribute("strides") && !strides) || (compute->HasAttribute("dilations") && !dilations) ||
+        (compute->HasAttribute("groups") && !groups)) return false;
+    return ::common::conv_transpose::Int32AccumulationSafe(
+               constants.Int8Data(wdq->operand_source(0)), dims, groups.value_or(1), strides.value_or(unit),
+               dilations.value_or(unit), input_zp);
+}
+
+
+uint32_t DenseViewDataInputs(const Operation * op) {
+    if (IsNamed(op, "pd_op.concat")) return op->num_operands();
+    const bool view = paddle::dialect::IsQuantizationTransparentOp(op) || IsNamed(op, "pd_op.assign") ||
+           IsNamed(op, "pd_op.copy") || IsNamed(op, "pd_op.cast") || IsNamed(op, "pd_op.tile") ||
+           IsNamed(op, "pd_op.split");
+    return view ? 1 : 0;
+}
+
+// Only a value that depends on an unbound block argument needs a frame-specific
+// encoding. Constant expressions can still be visible before constant folding.
+bool DependsOnRuntimeInput(Value value, const TensorDataContext & constants) {
+    std::vector<Value> pending{value};
+    std::unordered_set<Value> seen;
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (!current || constants.IsInitializer(current) || !seen.insert(current).second) continue;
+        const auto * producer = current.defining_op();
+        if (!producer) return true;
+        for (const auto input : producer->operands_source()) pending.push_back(input);
+    }
+    return false;
+}
+
+// An explicit Q on any output branch fixes the rounding boundary, including
+// when a layout conversion separates the quantizer and its producer.
+bool FeedsExplicitQuantizer(Value result) {
+    std::vector<Value> pending{result};
+    std::unordered_set<Value> seen;
+    while (!pending.empty()) {
+        auto value = pending.back();
+        pending.pop_back();
+        if (!seen.insert(value).second) continue;
+        for (auto use = value.use_begin(); use != value.use_end(); ++use) {
+            auto * consumer = use->owner();
+            if (use->index() == 0 &&
+                (IsNamed(consumer, "pd_op.quantize_linear") || IsNamed(consumer, "pd_op.dynamic_quantize_linear")))
+                return true;
+            if (use->index() < DenseViewDataInputs(consumer))
+                for (auto result : consumer->results()) pending.push_back(result);
+        }
+    }
+    return false;
+}
+
+Operation * SignedDynamicEncoding(Value activation) {
+    auto * dq = activation.defining_op();
+    if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3 || !dq->operand_source(0) ||
+        !dq->operand_source(1) || !dq->operand_source(2) || !ValueDtype(activation).isa<Float32Type>()) return nullptr;
+    auto * quantize = dq->operand_source(0).defining_op();
+    if (!IsNamed(quantize, "pd_op.dynamic_quantize_linear") || quantize->num_results() != 3 ||
+        !ValueDtype(quantize->result(0)).isa<Int8Type>() || !ValueDtype(quantize->result(1)).isa<Float32Type>() ||
+        !ValueDtype(quantize->result(2)).isa<Int8Type>() || !ValueDims(quantize->result(1)).empty() ||
+        !ValueDims(quantize->result(2)).empty() || ValueDims(quantize->result(0)) != ValueDims(activation) ||
+        paddle::dialect::QuantizationType(dq) != "pertensor") return nullptr;
+    for (uint32_t i = 0; i < 3; ++i) if (dq->operand_source(i) != quantize->result(i)) return nullptr;
+    return quantize;
+}
+
+bool CanQuantizeDenseActivation(const Operation * compute, const TensorDataContext & constants) {
+    const auto activation = compute->operand_source(0);
+    if (!activation || (!ValueDtype(activation).isa<Float32Type>() && !ValueDtype(activation).isa<Float16Type>()) ||
+        !DependsOnRuntimeInput(activation, constants) ||
+        FeedsExplicitQuantizer(compute->result(0))) return false;
+    std::vector<Value> pending{activation};
+    std::unordered_set<Value> seen;
+    while (!pending.empty()) {
+        const auto value = pending.back();
+        pending.pop_back();
+        if (!value || !seen.insert(value).second) continue;
+        const auto * producer = value.defining_op();
+        if (!producer) continue;
+        if (IsNamed(producer, "pd_op.dequantize_linear") || IsNamed(producer, "pd_op.dynamic_quantize_linear"))
+            return false;
+        const auto count = DenseViewDataInputs(producer);
+        for (uint32_t i = 0; i < count; ++i) pending.push_back(producer->operand_source(i));
+    }
+    return true;
+}
+
+auto QuantizeDenseActivation(Operation * compute, Block & block) {
+    Builder builder(compute->ir_context(), &block, Block::Iterator(*compute));
+    const auto min_scale = std::nextafter(1.f / std::numeric_limits<float>::max(),
+                                          std::numeric_limits<float>::infinity());
+    return builder.Build<paddle::dialect::DynamicQuantizeLinearOp>(compute->operand_source(0),
+        AttributeMap{{"dtype", paddle::dialect::DataTypeAttribute::get(compute->ir_context(), phi::DataType::INT8)},
+                     {"min_scale", FloatAttribute::get(compute->ir_context(), min_scale)}});
+}
+
+bool ValidateConvQdq(const Operation * compute, const Operation * q, const TensorDataContext & constants,
+                     bool extended_real_output, bool quantize_activation) {
     if (!IsConv(compute) || compute->num_operands() != 9 || compute->num_results() != 1) return false;
     const auto real_dtype = ValueDtype(compute->result(0));
     if (!real_dtype.isa<Float32Type>() && !real_dtype.isa<Float16Type>()) return false;
@@ -194,9 +463,19 @@ bool ValidateConvQdq(const Operation * compute, const Operation * q, const Quant
     for (uint32_t slot : { 0u, 1u }) {
         const auto input = compute->operand_source(slot);
         const auto * dq = input ? input.defining_op() : nullptr;
-        if (!ConvBoundarySupported(dq, constants, slot == 1) || ValueDtype(input) != real_dtype ||
+        if (slot == 0 && quantize_activation) {
+            if (!input || !extended_real_output || q || ValueDtype(input) != real_dtype) return false;
+            if (SignedDynamicEncoding(input)) {
+                if (FeedsExplicitQuantizer(compute->result(0))) return false;
+            } else if (!CanQuantizeDenseActivation(compute, constants)) return false;
+            const auto dims = ValueDims(input);
+            if (dims.size() != rank || std::any_of(dims.begin(), dims.end(), [](int64_t d) { return d <= 0; }))
+                return false;
+            continue;
+        }
+        if (!ConvBoundarySupported(dq, constants, slot == 1 ? 0 : -1, extended_real_output && !q) || ValueDtype(input) != real_dtype ||
             ValueDims(input).size() != rank || ValueDims(input) != ValueDims(dq->operand_source(0))) return false;
-        if (slot == 1 && (!constants.IsInitializer(dq->operand_source(0)) || constants.Read(dq->operand_source(0)).empty()))
+        if (slot == 1 && (HasNonzeroWeightZeroPoint(dq, constants) || constants.Int8Data(dq->operand_source(0)).empty()))
             return false;
     }
     const auto xdims = ValueDims(compute->operand_source(0));
@@ -233,20 +512,34 @@ bool ValidateConvQdq(const Operation * compute, const Operation * q, const Quant
         if (wdims[axis] > max_reduction / reduction) return false;
         reduction *= wdims[axis];
     }
-    if (q && (!ConvBoundarySupported(q, constants, false) || !real_dtype.isa<Float32Type>() ||
+    if (q && (!ConvBoundarySupported(q, constants, -1) || !real_dtype.isa<Float32Type>() ||
               q->operand_source(0) != compute->result(0) || ValueDims(q->result(0)) != ValueDims(compute->result(0)))) return false;
     const auto * xdq = compute->operand_source(0).defining_op();
     const auto * wdq = compute->operand_source(1).defining_op();
+    if (quantize_activation) {
+        const auto scales = constants.Read(wdq->operand_source(1));
+        const auto bias = compute->operand_source(2);
+        return WeightDecodePreservesRealValues(wdq, constants, 0) &&
+               (!bias || ((ValueDtype(bias).isa<Float32Type>() || ValueDtype(bias).isa<Float16Type>()) &&
+                          ValueDims(bias) == std::vector<int64_t>{wdims[0]})) &&
+               std::all_of(scales.begin(), scales.end(), ScaledInt32FitsFloat);
+    }
+    if (!q && !DecodesPreserveRealValues(xdq, wdq, constants, 0)) return false;
     const float xs = constants.Read(xdq->operand_source(1))[0];
     const float ys = q ? constants.Read(q->operand_source(1))[0] : 1.0f;
-    for (double weight_scale : constants.Read(wdq->operand_source(1))) {
-        const float combined = xs * static_cast<float>(weight_scale) / ys;
-        if (!std::isfinite(combined) || combined <= 0) return false;
-    }
+    const auto weight_scales = constants.Read(wdq->operand_source(1));
+    const bool safe = std::all_of(weight_scales.begin(), weight_scales.end(), [=](double scale) {
+        if (!q) return CombinedDenseScaleSafe(xs, scale);
+        const float combined = xs * static_cast<float>(scale) / ys;
+        return std::isfinite(combined) && combined > 0.f;
+    });
+    if (!safe && (q || !extended_real_output || !std::all_of(weight_scales.begin(), weight_scales.end(), ScaledInt32FitsFloat)))
+        return false;
     std::vector<double> real_bias(wdims[0], 0);
     const auto bias = compute->operand_source(2);
     if (bias) {
         if (ValueDims(bias) != std::vector<int64_t>{ ValueDims(compute->operand_source(1))[0] }) return false;
+        if (!q && extended_real_output) return ValueDtype(bias).isa<Float32Type>() || ValueDtype(bias).isa<Float16Type>();
         const auto * dq = bias.defining_op();
         if (!constants.IsInitializer(bias)) {
             if (!dq || dq->name() != "pd_op.dequantize_linear" || dq->num_operands() != 3) return false;
@@ -261,74 +554,173 @@ bool ValidateConvQdq(const Operation * compute, const Operation * q, const Quant
             })) return false;
     }
     if (q) {
-        const auto weights = constants.Read(wdq->operand_source(0));
-        const auto weight_scales = constants.Read(wdq->operand_source(1));
+        TensorDataContext::Int8Statistics statistics;
         const auto weight_zeros = constants.Read(wdq->operand_source(2));
         const auto xzero = static_cast<int32_t>(constants.Read(xdq->operand_source(2))[0]);
         const auto yzero = static_cast<int32_t>(constants.Read(q->operand_source(2))[0]);
         for (int64_t channel = 0; channel < wdims[0]; ++channel) {
             const size_t encoding = weight_scales.size() == 1 ? 0 : channel;
-            int64_t raw_l1 = 0, centered_sum = 0;
             const auto weight_zero = static_cast<int32_t>(weight_zeros[encoding]);
-            for (int64_t i = 0; i < reduction; ++i) {
-                const auto weight = static_cast<int32_t>(weights[channel * reduction + i]);
-                raw_l1 += std::abs(weight);
-                centered_sum += weight - weight_zero;
-            }
             const float scale = xs * static_cast<float>(weight_scales[encoding]) / ys;
             const float bias = static_cast<float>(real_bias[channel]) / ys;
-            if (!::common::conv_quantization::Int32RequantizationSafe(
-                    raw_l1, centered_sum, reduction, xzero, weight_zero, scale, bias, yzero)) return false;
+            const auto safe = [&](int64_t l1, int64_t centered_sum) {
+                return ::common::conv_quantization::Int32RequantizationSafe(
+                    l1, centered_sum, reduction, xzero, weight_zero, scale, bias, yzero);
+            };
+            // The epilogue bound is monotone in raw L1 and |centered sum|.
+            // An inconclusive upper bound must not reject a sparse channel.
+            if (!weight_zero && safe(128 * reduction, 128 * reduction)) continue;
+            if (!statistics) statistics = constants.ReduceInt8(wdq->operand_source(0), 0);
+            const auto & actual = (*statistics)[channel];
+            if (!safe(actual.l1, actual.sum - weight_zero * reduction)) return false;
         }
     }
     return true;
 }
 
+bool CanFuseConv(const Operation * compute, const Operation * output, const TensorDataContext & constants,
+                 bool extended_real_output, bool quantize_activation) {
+    try {
+        if (IsConvTranspose(compute)) {
+            if (!(output || extended_real_output) || !ValidateConvTransposeQdq(compute, output, constants, quantize_activation))
+                return false;
+            return !quantize_activation || SignedDynamicEncoding(compute->operand_source(0)) ||
+                   CanQuantizeDenseActivation(compute, constants);
+        }
+        return ValidateConvQdq(compute, output, constants, extended_real_output, quantize_activation);
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+Value WidenDenseScale(Value scale, Block & block, TensorDataContext & constants) {
+    if (!ValueDtype(scale).isa<Float16Type>()) return scale;
+    const auto values = constants.Read(scale);
+    return constants.RegisterF32(&block, ValueDims(scale), {values.begin(), values.end()});
+}
+
+Value ApplyDeferredDenseScale(Operation * compute, Block & block, Value dot, Value scale, Value bias, Type output_dtype) {
+    Builder builder(compute->ir_context(), &block, Block::Iterator(*compute));
+    auto real = builder.Build<paddle::dialect::MultiplyOp>(dot, scale).result(0);
+    if (bias) {
+        const auto format = compute->attribute<StrAttribute>("data_format");
+        if (format && format.AsString().rfind("NC", 0) == 0) {
+            std::vector<int64_t> shape(ValueDims(dot).size(), 1);
+            shape[1] = ValueDims(bias)[0];
+            bias = builder.Build<paddle::dialect::ReshapeOp>(bias, shape).result(0);
+        }
+        real = builder.Build<paddle::dialect::AddOp>(real, bias).result(0);
+    }
+    if (output_dtype.isa<Float16Type>())
+        real = builder.Build<paddle::dialect::CastOp>(real, phi::DataType::FLOAT16).result(0);
+    return real;
+}
+
+// Rewrites usually erase the candidate and its producers. Only a dense
+// real-output binding can also erase a following private FP16 cast.
+void EraseDensePair(Operation * compute, Operation * output, Block::Iterator * next) {
+    if (output != compute) {
+        // Compare operations, since a nested user may belong to a different list.
+        if (next && *next != compute->GetParent()->end() && &**next == output) ++*next;
+        output->Erase();
+    }
+    compute->Erase();
+}
+
 bool TryFuseConv(Operation * compute, Operation * q, Block & block, std::vector<Value> * outputs,
-                 QuantizationContext & constants, std::vector<Value> * initializers) {
-    if (!SupportsConvQdq(compute, q, constants)) return false;
+                 TensorDataContext & constants, Block::Iterator * next, bool extended_real_output = false,
+                 bool quantize_activation = false) {
+    if (!CanFuseConv(compute, q, constants, extended_real_output, quantize_activation)) return false;
     if (q && (compute->result(0).use_count() != 1 || IsOutput(compute->result(0), outputs))) return false;
+    bool split_scale = false;
+    if (extended_real_output && !q) {
+        const auto activation = compute->operand_source(0);
+        const auto ws = constants.Read(compute->operand_source(1).defining_op()->operand_source(1));
+        const float xs = quantize_activation ? MaxDynamicActivationScale(SignedDynamicEncoding(activation)) :
+                                               constants.Read(activation.defining_op()->operand_source(1)).front();
+        split_scale = !std::all_of(ws.begin(), ws.end(), [=](double w) {
+            return quantize_activation ? DynamicDenseScaleSafe(w, xs) : CombinedDenseScaleSafe(xs, w);
+        });
+    }
     std::vector<Value> operands(9);
+    const auto bias = compute->operand_source(2);
+    std::vector<float> folded;
+    if (extended_real_output && !q) {
+        // No output quantizer rescales this bias. Preserve the real operand,
+        // including the rounding of an explicit DQ and runtime dependencies.
+        operands[2] = bias;
+    } else if (!EvaluateBias(bias, constants, &operands[2], &folded, !q)) {
+        return false;
+    }
+    // Commit only after both encodings, the accumulator bound and bias are valid.
+    // Keep runtime real bias as an SSA dependency. Widening a half bias preserves
+    // any rounding in its producer before the F32 finalizer consumes it.
+    if (!folded.empty()) {
+        operands[2] = constants.RegisterF32(&block, ValueDims(bias), folded);
+    } else if (operands[2] && ValueDtype(operands[2]).isa<Float16Type>()) {
+        operands[2] = CreateOpBefore(compute, block, "pd_op.cast", {operands[2]},
+            {{"dtype", paddle::dialect::DataTypeAttribute::get(compute->ir_context(), phi::DataType::FLOAT32)}},
+            WithDtype(operands[2], Float32Type::get(compute->ir_context())))->result(0);
+    }
     auto attrs = compute->attributes();
     for (uint32_t slot : { 0u, 1u }) {
+        if (slot == 0 && quantize_activation) {
+            auto * quantize = SignedDynamicEncoding(compute->operand_source(0));
+            if (!quantize) quantize = QuantizeDenseActivation(compute, block).operation();
+            operands[0] = quantize->result(0);
+            operands[3] = quantize->result(1);
+            operands[4] = quantize->result(2);
+            attrs["quantize_type_0"] = StrAttribute::get(compute->ir_context(), "pertensor");
+            continue;
+        }
         const auto * dq = compute->operand_source(slot).defining_op();
         operands[slot] = dq->operand_source(0);
-        operands[3 + slot * 2] = dq->operand_source(1);
+        operands[3 + slot * 2] = WidenDenseScale(dq->operand_source(1), block, constants);
         operands[4 + slot * 2] = dq->operand_source(2);
         const auto suffix = std::to_string(slot);
         const auto mode = paddle::dialect::QuantizationType(dq);
         attrs["quantize_type_" + suffix] = StrAttribute::get(compute->ir_context(), mode);
-        if (mode == "perchannel") attrs["quant_axis_" + suffix] = Int64Attribute::get(compute->ir_context(), 0);
+        if (mode == "perchannel") attrs["quant_axis_" + suffix] = Int64Attribute::get(compute->ir_context(), IsConvTranspose(compute) ? 1 : 0);
         else attrs.erase("quant_axis_" + suffix);
     }
-    std::vector<float> folded;
-    if (!EvaluateBias(compute->operand_source(2), constants, &operands[2], &folded)) return false;
-    if (!folded.empty()) operands[2] = constants.RegisterF32(&block, initializers, ValueDims(compute->operand_source(2)), folded);
     attrs["precision"] = StrAttribute::get(compute->ir_context(), "int8");
     attrs.erase("out_dtype");
     attrs.erase("quantize_type_out");
     attrs.erase("quant_axis_out");
+    auto * output = q ? q : DenseRealOutput(compute, outputs);
+    const auto result = output->result(0);
     if (q) {
         operands[7] = q->operand_source(1);
         operands[8] = q->operand_source(2);
         attrs["quantize_type_out"] = StrAttribute::get(compute->ir_context(), "pertensor");
-    } else {
-        attrs["out_dtype"] = paddle::dialect::DataTypeAttribute::get(compute->ir_context(),
-            ValueDtype(compute->result(0)).isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
     }
-    const auto result = (q ? q : compute)->result(0);
-    auto * fused = CreateOpBefore(q ? q : compute, block, compute->name(), operands, attrs, result.type());
+    Value deferred_scale;
+    const auto real_bias = operands[2];
+    if (split_scale) {
+        // Apply the activation scale after the weight-scaled dot to preserve its FP32 range.
+        deferred_scale = operands[3];
+        operands[3] = constants.RegisterF32(&block, {}, {1.f});
+        operands[2] = Value{};
+    }
+    const auto type = deferred_scale ? WithDtype(result, Float32Type::get(compute->ir_context())) : result.type();
+    if (!q) {
+        attrs["out_dtype"] = paddle::dialect::DataTypeAttribute::get(compute->ir_context(),
+            !deferred_scale && ValueDtype(result).isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
+    }
+    auto * fused = CreateOpBefore(q ? q : compute, block, compute->name(), operands, attrs, type);
     CopySourceProvenance(compute->result(0), fused->result(0));
-    ReplaceValueAndOutputs(result, fused->result(0), outputs);
-    if (q) q->Erase();
-    compute->Erase();
+    Value real = fused->result(0);
+    if (deferred_scale)
+        real = ApplyDeferredDenseScale(compute, block, real, deferred_scale, real_bias, ValueDtype(result));
+    ReplaceValueAndOutputs(result, real, outputs);
+    EraseDensePair(compute, output, next);
     return true;
 }
 
 // Authorized dense-bias approximation: remove the private pre-bias rounding,
 // then let the ordinary binder select the Add's final output encoding.
 bool TryFoldSingleMatmulBias(Operation * q, Block & block, std::vector<Value> * outputs,
-                            QuantizationContext & constants, std::vector<Value> * initializers) {
+                            TensorDataContext & constants) {
     auto ordinary_boundary = [](Operation * op) {
         if (!op || op->num_operands() != 3 || op->num_results() != 1 || !op->operand_source(0) ||
             ValueDims(op->operand_source(0)) != ValueDims(op->result(0))) return false;
@@ -400,7 +792,8 @@ bool TryFoldSingleMatmulBias(Operation * q, Block & block, std::vector<Value> * 
         auto * lhs = mm->operand_source(0).defining_op();
         auto * rhs = mm->operand_source(1).defining_op();
         if (!IsNamed(lhs, "pd_op.dequantize_linear") || !IsNamed(rhs, "pd_op.dequantize_linear") ||
-            !ordinary_boundary(lhs) || !ordinary_boundary(rhs) || !constants.IsInitializer(rhs->operand_source(0)) ||
+            !ordinary_boundary(lhs) || !ordinary_boundary(rhs) ||
+            !HasPackedMatmulWeight(rhs->operand_source(0), rhs->operand_source(2), constants) ||
             !IsPerTensorBoundary(lhs, constants) || !ValidateQuantization(rhs, constants, trans_b ? 0 : 1, true)) continue;
         if (!ValueDtype(mm->result(0)).isa<Float32Type>() || !ValueDtype(lhs->result(0)).isa<Float32Type>() ||
             !ValueDtype(rhs->result(0)).isa<Float32Type>() || !ValueDtype(dq->result(0)).isa<Float32Type>()) continue;
@@ -413,10 +806,14 @@ bool TryFoldSingleMatmulBias(Operation * q, Block & block, std::vector<Value> * 
              !ValueDtype(bias_dq->operand_source(0)).isa<Int8Type>())) continue;
         Value direct;
         std::vector<float> folded;
-        if (!EvaluateBias(bias, constants, &direct, &folded) ||
-            std::any_of(folded.begin(), folded.end(), [](float v) { return !std::isfinite(v); })) continue;
+        try {
+            if (!EvaluateBias(bias, constants, &direct, &folded) ||
+                std::any_of(folded.begin(), folded.end(), [](float v) { return !std::isfinite(v); })) continue;
+        } catch (const std::invalid_argument &) {
+            continue;
+        }
         // All graph and constant validation precedes this commit point.
-        if (!folded.empty()) direct = constants.RegisterF32(&block, initializers, ValueDims(bias), folded);
+        if (!folded.empty()) direct = constants.RegisterF32(&block, ValueDims(bias), folded);
         auto operands = mm->operands_source();
         operands[2] = direct;
         auto * fused = CreateOpBefore(add, block, mm->name(), operands, mm->attributes(), mm->result(0).type());
@@ -454,7 +851,7 @@ bool HasConfigurableOutputEncoding(::pir::Operation * op) {
 
 ::pir::Operation * ExclusiveConcatProducer(::pir::Value input,
                                            const std::vector<::pir::Value> * outputs,
-                                           const QuantizationContext & constants) {
+                                           const TensorDataContext & constants) {
     auto * dq = input.defining_op();
     if (!IsNamed(dq, "pd_op.dequantize_linear") || !IsPerTensorBoundary(dq, constants) ||
         input.use_count() != 1 || IsOutput(input, outputs)) return {};
@@ -506,7 +903,7 @@ bool HasConfigurableOutputEncoding(::pir::Operation * op) {
 bool TryLegalizeConcat(::pir::Operation * concat,
                        ::pir::Block & block,
                        const std::vector<::pir::Value> * outputs,
-                       const QuantizationContext & constants) {
+                       const TensorDataContext & constants) {
     if (!IsNamed(concat, "pd_op.concat") || concat->num_results() != 1 || !concat->num_operands() ||
         !ValueDtype(concat->result(0)).isa<::pir::Float32Type>() || IsOutput(concat->result(0), outputs)) {
         return false;
@@ -570,7 +967,7 @@ bool TryLegalizeConcat(::pir::Operation * concat,
 
 bool TryLegalizeSplit(::pir::Operation * split,
                       ::pir::Block & block,
-                      const QuantizationContext & constants) {
+                      const TensorDataContext & constants) {
     if (!IsNamed(split, "pd_op.split") || !split->num_operands() || !split->num_results()) return false;
     auto * dq = split->operand_source(0).defining_op();
     if (!IsNamed(dq, "pd_op.dequantize_linear") || !IsPerTensorBoundary(dq, constants) ||
@@ -596,9 +993,9 @@ bool TryLegalizeSplit(::pir::Operation * split,
 }
 
 bool EvaluateSeWeight(::pir::Operation *                 dq,
-                      const QuantizationContext &        constants,
-                      std::vector<phi::dtype::float16> * folded) {
-    const auto values = constants.Read(dq->operand_source(0));
+                      const TensorDataContext &        constants,
+                      TensorDataContext::ConstantWriter * folded) {
+    const auto values = constants.Int8Data(dq->operand_source(0));
     const auto scales = constants.Read(dq->operand_source(1));
     const auto zps    = constants.Read(dq->operand_source(2));
     if (values.empty() || scales.empty() || zps.empty()) {
@@ -609,7 +1006,8 @@ bool EvaluateSeWeight(::pir::Operation *                 dq,
         throw std::invalid_argument("SE weight must have a static logical output-channel axis");
     }
     const size_t channel_size = values.size() / dims[0];
-    folded->reserve(values.size());
+    if (values.size() > std::numeric_limits<size_t>::max() / sizeof(phi::dtype::float16)) return false;
+    *folded = TensorDataContext::ConstantWriter(values.size() * sizeof(phi::dtype::float16));
     for (size_t i = 0; i < values.size(); ++i) {
         const size_t channel = scales.size() == 1 ? 0 : i / channel_size;
         const float  real =
@@ -618,12 +1016,12 @@ bool EvaluateSeWeight(::pir::Operation *                 dq,
         if (!std::isfinite(static_cast<float>(value))) {
             throw std::invalid_argument("SE dequantized weight must be finite in fp16");
         }
-        folded->push_back(value);
+        std::memcpy(folded->data() + i * sizeof(value), &value, sizeof(value));
     }
     return true;
 }
 
-bool ValidateSeGateEncoding(::pir::Operation * se, const QuantizationContext & constants) {
+bool ValidateSeGateEncoding(::pir::Operation * se, const TensorDataContext & constants) {
     const auto scale = se->operand_source(7);
     const auto zp    = se->operand_source(8);
     if (!scale || !zp) {
@@ -652,7 +1050,7 @@ bool ValidateSeGateEncoding(::pir::Operation * se, const QuantizationContext & c
 bool TryFuseRequantize(::pir::Operation *          q,
                        ::pir::Block &              block,
                        std::vector<::pir::Value> * outputs,
-                       const QuantizationContext & constants) {
+                       const TensorDataContext & constants) {
     if (!IsNamed(q, "pd_op.quantize_linear") || q->num_operands() != 3 || q->num_results() != 1) {
         return false;
     }
@@ -694,9 +1092,8 @@ bool TryFuseRequantize(::pir::Operation *          q,
 // Default owns this FP16-intermediate contract. Auxiliary real outputs are
 // observable semantics, so leave their original floating normalization intact.
 bool TryFuseExtendedNormalization(Operation * compute, Operation * q, Block & block,
-                                  std::vector<Value> * outputs, QuantizationContext & constants,
-                                  std::vector<Value> * initializers) {
-    if (!initializers || !compute || !paddle::dialect::IsExtendedNormalization(compute->name()) ||
+                                  std::vector<Value> * outputs, TensorDataContext & constants) {
+    if (!compute || !paddle::dialect::IsExtendedNormalization(compute->name()) ||
         compute->num_results() == 0 || compute->result(0).use_count() != 1 || IsOutput(compute->result(0), outputs)) return false;
     for (uint32_t i = 1; i < compute->num_results(); ++i) {
         if (compute->result(i).use_count() || IsOutput(compute->result(i), outputs)) return false;
@@ -752,7 +1149,7 @@ bool TryFuseExtendedNormalization(Operation * compute, Operation * q, Block & bl
     const auto scale = [&](Value value) {
         if (ValueDtype(value).isa<Float32Type>()) return value;
         const auto v = constants.Read(value);
-        return constants.RegisterF32(&block, initializers, ValueDims(value), {float(v[0])});
+        return constants.RegisterF32(&block, ValueDims(value), {float(v[0])});
     };
     size_t param = base;
     for (size_t i = 0; i < dqs.size(); ++i) {
@@ -817,10 +1214,10 @@ bool QuantizableLayerNorm(Operation * op) {
 // Default keeps the floating source domain explicit. Promote immutable half
 // scales only after all validation; the runtime encoding ABI stays F32/I8.
 bool TryFuseDefaultPointwise(Operation * q, Block & block, std::vector<Value> * outputs,
-                             QuantizationContext & constants, std::vector<Value> * initializers,
+                             TensorDataContext & constants,
                              bool * commit_started) {
     auto * compute = q->operand_source(0).defining_op();
-    if (!initializers || !SupportsDefaultPointwiseQdq(compute, q, constants)) return false;
+    if (!SupportsDefaultPointwiseQdq(compute, q, constants)) return false;
     for (auto use = q->result(0).use_begin(); use != q->result(0).use_end(); ++use) {
         auto * dq = use->owner();
         if (IsNamed(dq, "pd_op.dequantize_linear") && !EncodingMatches(q, dq, q->result(0), &constants)) return false;
@@ -852,7 +1249,7 @@ bool TryFuseDefaultPointwise(Operation * q, Block & block, std::vector<Value> * 
     for (size_t i = 0; i < boundaries.size(); ++i) {
         auto scale = boundaries[i]->operand_source(1);
         if (ValueDtype(scale).isa<Float16Type>()) {
-            scale = constants.RegisterF32(&block, initializers, ValueDims(scale),
+            scale = constants.RegisterF32(&block, ValueDims(scale),
                                            { static_cast<float>(constants.Read(scale)[0]) });
         }
         operands[data_count + 2 * i] = scale;
@@ -872,48 +1269,46 @@ bool TryFuseDefaultPointwise(Operation * q, Block & block, std::vector<Value> * 
 bool TryFuse(::pir::Operation *          q,
              ::pir::Block &              block,
              std::vector<::pir::Value> * outputs,
-             QuantizationContext &       constants,
-             std::vector<::pir::Value> * initializers,
+             TensorDataContext &       constants,
              bool *                      commit_started,
-             bool                        consumer_scoped = false) {
-    if (!IsNamed(q, "pd_op.quantize_linear") || q->num_operands() != 3) {
-        return false;
-    }
+             const std::set<QdqBinding> * extensions = nullptr) {
+    if (!IsNamed(q, "pd_op.quantize_linear") || q->num_operands() != 3) return false;
     auto * compute = q->operand_source(0).defining_op();
-    // Default pointwise and extended normalization preserve explicit division rounding.
-    if (q->HasAttribute("quantize_dtype") &&
-        (!consumer_scoped || !compute ||
-         !(::common::pointwise_quantization::DefaultUnaryKind(compute->name()) ||
-           ::common::pointwise_quantization::DefaultBinaryKind(compute->name()) ||
-           paddle::dialect::IsExtendedNormalization(compute->name())))) return false;
-    if (compute && paddle::dialect::IsExtendedNormalization(compute->name())) {
-        return consumer_scoped && TryFuseExtendedNormalization(compute, q, block, outputs, constants, initializers);
+    if (!compute) return false;
+    const auto name = compute->name();
+    // Extended normalization can have additional statistics results. Its
+    // matcher validates their visibility before binding the primary output.
+    if (paddle::dialect::IsExtendedNormalization(name)) {
+        return extensions && extensions->count(QdqBinding::Normalization) &&
+               TryFuseExtendedNormalization(compute, q, block, outputs, constants);
     }
-    const bool pointwise_clip = IsNamed(compute, "pd_op.clip") && SupportsDefaultPointwiseQdq(compute, q, constants);
-    if (IsNamed(compute, "pd_op.clip") && !pointwise_clip) return false;
-    if (!compute || compute->num_results() != 1 || compute->result(0).use_count() != 1 ||
-        IsOutput(compute->result(0), outputs)) {
-        return false;
-    }
-    const auto   name  = compute->name();
+    if (compute->num_results() != 1 || compute->result(0).use_count() != 1 ||
+        IsOutput(compute->result(0), outputs)) return false;
     const bool pointwise = ::common::pointwise_quantization::DefaultUnaryKind(name) ||
                            ::common::pointwise_quantization::DefaultBinaryKind(name);
-    if (consumer_scoped && pointwise)
-        return TryFuseDefaultPointwise(q, block, outputs, constants, initializers, commit_started);
-
-    if ((name == "pd_op.mean" || name == "pd_op.sum") &&
-        (!consumer_scoped || !SupportsDefaultReductionQdq(compute, q, constants))) return false;
-    // IR encoding slots describe syntax. Each execution consumer has its own
-    // explicit pointwise capability; schema expansion cannot widen TileCompiler.
-    if ((::common::pointwise_quantization::DefaultUnaryKind(name) ||
-         ::common::pointwise_quantization::DefaultBinaryKind(name)) &&
-        !(consumer_scoped ? SupportsDefaultPointwiseQdq(compute, q, constants) :
-                            SupportsTileCompilerPointwiseQdq(compute, q, constants))) return false;
+    if (extensions && pointwise) {
+        return extensions->count(QdqBinding::ExtendedPointwise) &&
+               TryFuseDefaultPointwise(q, block, outputs, constants, commit_started);
+    }
+    // Only the two families above preserve explicit division rounding.
+    if (q->HasAttribute("quantize_dtype")) return false;
+    bool runtime_matmul = false;
+    if (name == "pd_op.mean" || name == "pd_op.sum") {
+        if (!extensions || !extensions->count(QdqBinding::Reduction) ||
+            !SupportsDefaultReductionQdq(compute, q, constants)) return false;
+    } else if (extensions) {
+        runtime_matmul = extensions->count(QdqBinding::RuntimeMatmul) &&
+                         SupportsRuntimeMatmulQdq(compute, q, constants);
+        if (!runtime_matmul) return false;
+    }
+    const bool pointwise_clip = name == "pd_op.clip";
+    if (pointwise_clip && !SupportsDefaultPointwiseQdq(compute, q, constants)) return false;
+    if (pointwise && !SupportsTileCompilerPointwiseQdq(compute, q, constants)) return false;
     if (paddle::dialect::IsLocalMaxPool(name) || name == "pd_op.poolnd_global_max") {
         return false;  // Transport DQ through MaxPool; never fuse output requantization into it.
     }
     if (name == "pd_op.conv1d" || name == "pd_op.conv3d") {
-        const bool fused = TryFuseConv(compute, q, block, outputs, constants, initializers);
+        const bool fused = TryFuseConv(compute, q, block, outputs, constants, /*next=*/nullptr);
         if (fused && commit_started) *commit_started = true;
         return fused;
     }
@@ -925,11 +1320,9 @@ bool TryFuse(::pir::Operation *          q,
         for (const auto & item : compute->attributes()) {
             const auto & key = item.first;
             if (key == "sym_shape_str" || key.rfind("spine.", 0) == 0) continue;
-            if (consumer_scoped && IsSourceProvenance(key)) continue;
             const auto value = item.second.dyn_cast<StrAttribute>();
             if (key == "precision" && value && value.AsString() == "float") continue;
             if (key == "approximate" && value && (value.AsString() == "none" || value.AsString() == "tanh")) continue;
-            if (consumer_scoped && key == "approximate" && item.second.isa<BoolAttribute>()) continue;
             return false;
         }
     }
@@ -953,7 +1346,7 @@ bool TryFuse(::pir::Operation *          q,
         return false;
     }
 
-    const bool transpose = (name == "pd_op.conv1d_transpose" || name == "pd_op.conv2d_transpose" || name == "pd_op.conv3d_transpose");
+    const bool transpose = IsConvTranspose(compute);
     const bool                      dense      = name == "pd_op.conv2d" || name == "pd_op.conv2d_expand" || name == "pd_op.matmul" || transpose;
     const bool                      se         = name == "pd_op.se_module";
     const bool                      unary      = count == 5 || paddle::dialect::IsLocalAveragePool(name);
@@ -969,60 +1362,15 @@ bool TryFuse(::pir::Operation *          q,
         }
         dqs.push_back(dq);
     }
-    const bool runtime_matmul = name == "pd_op.matmul" && !constants.IsInitializer(dqs[1]->operand_source(0));
-    const bool scoped_runtime_matmul = consumer_scoped && runtime_matmul && SupportsRuntimeMatmulQdq(compute, q, constants);
-    if (runtime_matmul && !scoped_runtime_matmul) return false;
-    if (transpose) {
-        const auto native_boundary = [](Operation * boundary) {
-            if (!boundary || boundary->num_operands() != 3 || boundary->num_results() != 1) return false;
-            const auto integer = boundary->name() == "pd_op.quantize_linear" ?
-                boundary->result(0) : boundary->operand_source(0);
-            return ValueDtype(integer).isa<Int8Type>() &&
-                ValueDtype(boundary->operand_source(1)).isa<Float32Type>() &&
-                ValueDtype(boundary->operand_source(2)).isa<Int8Type>();
-        };
-        if (!native_boundary(q) || !native_boundary(dqs[0]) || !native_boundary(dqs[1])) return false;
-        // Unsupported but valid QDQ keeps the real-domain algorithm. Do this
-        // before the generic validator, which rejects non-symmetric weights.
-        if (!ValueDtype(compute->result(0)).isa<Float32Type>() ||
-            !IsPerTensorBoundary(q, constants) || !IsPerTensorBoundary(dqs[0], constants) ||
-            !ValueDtype(dqs[0]->result(0)).isa<Float32Type>() ||
-            !ValueDtype(dqs[1]->result(0)).isa<Float32Type>() ||
-            !constants.IsInitializer(dqs[1]->operand_source(0))) return false;
-        const auto wd = ValueDims(dqs[1]->operand_source(0));
-        if (wd.size() < 3 || wd.size() > 5) return false;
-        const auto qt = paddle::dialect::QuantizationType(dqs[1]);
-        auto axis = qt == "perchannel" ? paddle::dialect::QuantizationAxis(dqs[1]->attributes()) : 1;
-        if (axis < 0) axis += wd.size();
-        if (qt != "pertensor" && (qt != "perchannel" || axis != 1)) return false;
-        const auto wz = constants.Read(dqs[1]->operand_source(2));
-        if (wz.empty() || std::any_of(wz.begin(), wz.end(), [](double v) { return v != 0; })) return false;
-        const auto xs = constants.Read(dqs[0]->operand_source(1));
-        const auto xz = constants.Read(dqs[0]->operand_source(2));
-        const auto ws = constants.Read(dqs[1]->operand_source(1));
-        const auto ys = constants.Read(q->operand_source(1));
-        if (!::common::conv_transpose::QuantizedScaleSafe(xs, ws, ys)) return false;
-        auto ints = [&](const char * key, std::vector<int64_t> fallback) {
-            auto attr = compute->attribute(key).dyn_cast<ArrayAttribute>();
-            if (!attr) return fallback;
-            std::vector<int64_t> result;
-            for (auto v : attr.AsVector()) {
-                if (auto i = v.dyn_cast<Int64Attribute>()) result.push_back(i.data());
-                else if (auto i = v.dyn_cast<Int32Attribute>()) result.push_back(i.data());
-                else return std::vector<int64_t>{};
-            }
-            return result;
-        };
-        int64_t groups = 1;
-        if (auto attr = compute->attribute("groups")) {
-            if (auto i = attr.dyn_cast<Int64Attribute>()) groups = i.data();
-            else if (auto i = attr.dyn_cast<Int32Attribute>()) groups = i.data();
-            else return false;
-        }
-        if (xz.size() != 1 || !::common::conv_transpose::Int32AccumulationSafe(
-                constants.Read(dqs[1]->operand_source(0)), wd, groups,
-                ints("strides", std::vector<int64_t>(wd.size() - 2, 1)), ints("dilations", std::vector<int64_t>(wd.size() - 2, 1)), xz[0])) return false;
-    }
+    // The extension matcher above admits only an unpacked RHS. Shared
+    // MatMul instead requires the persistent weight preparation contract.
+    if (name == "pd_op.matmul" && !runtime_matmul &&
+        !HasPackedMatmulWeight(dqs[1]->operand_source(0), dqs[1]->operand_source(2), constants)) return false;
+    if (transpose && !ValidateConvTransposeQdq(compute, q, constants)) return false;
+    // A valid asymmetric signed convolution retains both decodes and the
+    // original bias. Other dense kernels keep their own weight contracts.
+    if (IsConv(compute) && ConvBoundarySupported(dqs[1], constants, 0, true) &&
+        constants.IsInitializer(dqs[1]->operand_source(0)) && HasNonzeroWeightZeroPoint(dqs[1], constants)) return false;
     if (layer_norm && (!IsPerTensorBoundary(q, constants) || !IsPerTensorBoundary(dqs[0], constants) ||
         ValueDims(dqs[0]->operand_source(0)) != ValueDims(dqs[0]->result(0)) ||
         ValueDims(q->result(0)) != ValueDims(compute->result(0)))) return false;
@@ -1038,7 +1386,7 @@ bool TryFuse(::pir::Operation *          q,
         }
     }
     for (size_t i = 0; i < dqs.size(); ++i) {
-        const bool weight = (dense || se) && i > 0 && !scoped_runtime_matmul;
+        const bool weight = (dense || se) && i > 0 && !runtime_matmul;
         int64_t    axis   = weight ? (transpose ? 1 : 0) : -1;
         if (name == "pd_op.matmul" && weight) {
             const auto trans = compute->attribute("transB");
@@ -1053,7 +1401,8 @@ bool TryFuse(::pir::Operation *          q,
             return false;
         }
     }
-    std::vector<std::vector<phi::dtype::float16>> folded_weights(2);
+    using Writer = TensorDataContext::ConstantWriter;
+    Writer folded_weights[]{Writer(0), Writer(0)};
     if (se) {
         if (!ValidateSeGateEncoding(compute, constants) || !EvaluateSeWeight(dqs[1], constants, &folded_weights[0]) ||
             !EvaluateSeWeight(dqs[2], constants, &folded_weights[1])) {
@@ -1091,7 +1440,11 @@ bool TryFuse(::pir::Operation *          q,
                     throw std::invalid_argument("QDQ Conv/SE bias must have one value per logical output channel");
                 }
             }
-            if (!EvaluateBias(bias, constants, &operands[slot], &folded_biases[slot])) {
+            try {
+                if (!EvaluateBias(bias, constants, &operands[slot], &folded_biases[slot])) {
+                    return false;
+                }
+            } catch (const std::invalid_argument &) {
                 return false;
             }
         }
@@ -1105,15 +1458,20 @@ bool TryFuse(::pir::Operation *          q,
     // A rejected SE candidate must not accumulate orphaned FC1 bias constants.
     for (size_t slot = 0; slot < folded_biases.size(); ++slot) {
         if (!folded_biases[slot].empty()) {
-            operands[slot] = constants.RegisterF32(&block, initializers, ValueDims(compute->operand_source(slot)),
+            operands[slot] = constants.RegisterF32(&block, ValueDims(compute->operand_source(slot)),
                                                    folded_biases[slot]);
+        } else if (operands[slot] && ValueDtype(operands[slot]).isa<Float16Type>()) {
+            operands[slot] = CreateOpBefore(
+                compute, block, "pd_op.cast", {operands[slot]},
+                {{"dtype", paddle::dialect::DataTypeAttribute::get(compute->ir_context(), phi::DataType::FLOAT32)}},
+                WithDtype(operands[slot], Float32Type::get(compute->ir_context())))->result(0);
         }
     }
     if (se) {
-        for (size_t i = 0; i < folded_weights.size(); ++i) {
+        for (size_t i = 0; i < 2; ++i) {
             const size_t slot = data_slots[i + 1];
-            operands[slot]    = constants.RegisterF16(&block, initializers, ValueDims(compute->operand_source(slot)),
-                                                      folded_weights[i]);
+            const auto type = qdq::WithDtype(compute->operand_source(slot), Float16Type::get(compute->ir_context()));
+            operands[slot] = constants.RegisterBuffer(block, type, std::move(folded_weights[i]).Finish());
         }
     }
     size_t param = (dense || layer_norm) ? 3 : se ? 5 : paddle::dialect::IsLocalAveragePool(name) ? 2 : unary ? 1 : 2;
@@ -1159,7 +1517,7 @@ bool TryFuse(::pir::Operation *          q,
 }  // namespace
 
 bool SupportsDefaultReductionQdq(const Operation * compute, const Operation * output,
-                                 const QuantizationContext & constants) {
+                                 const TensorDataContext & constants) {
     if (!compute || (compute->name() != "pd_op.mean" && compute->name() != "pd_op.sum") ||
         compute->num_operands() != 1 || compute->num_results() != 1 || !output ||
         output->name() != "pd_op.quantize_linear" ||
@@ -1170,7 +1528,7 @@ bool SupportsDefaultReductionQdq(const Operation * compute, const Operation * ou
            ValueDtype(dq->result(0)).isa<Float32Type>();
 }
 
-bool SupportsRuntimeMatmulQdq(const Operation * compute, const Operation * output, const QuantizationContext & constants) {
+bool SupportsRuntimeMatmulQdq(const Operation * compute, const Operation * output, const TensorDataContext & constants) {
     if (!compute || compute->name() != "pd_op.matmul" || compute->num_operands() != 9 ||
         compute->num_results() != 1 || !output || output->name() != "pd_op.quantize_linear") return false;
     auto * q = const_cast<Operation *>(output);
@@ -1181,8 +1539,8 @@ bool SupportsRuntimeMatmulQdq(const Operation * compute, const Operation * outpu
     for (size_t slot : {size_t(0), size_t(1)}) {
         auto * dq = compute->operand_source(slot).defining_op();
         if (!IsNamed(dq, "pd_op.dequantize_linear") || !IsPerTensorBoundary(dq, constants) ||
-            ValueDtype(dq->result(0)) != real_type || ValueDims(dq->operand_source(0)).size() < 2) return false;
-        if (slot == 1 && constants.IsInitializer(dq->operand_source(0))) return false;
+            ValueDtype(dq->result(0)) != real_type || ValueDims(dq->operand_source(0)).empty()) return false;
+        if (slot == 1 && HasPackedMatmulWeight(dq->operand_source(0), dq->operand_source(2), constants)) return false;
         scales.push_back(constants.Read(dq->operand_source(1)).front());
     }
     for (const char * name : {"alpha", "beta"}) {
@@ -1196,16 +1554,20 @@ bool SupportsRuntimeMatmulQdq(const Operation * compute, const Operation * outpu
         const auto dims = ValueDims(bias), result = ValueDims(compute->result(0));
         if (dims.size() != 1 || result.empty() || dims[0] < 0 || dims[0] != result.back()) return false;
         Value direct; std::vector<float> folded;
-        if (!EvaluateBias(bias, constants, &direct, &folded)) return false;
+        try {
+            if (!EvaluateBias(bias, constants, &direct, &folded)) return false;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
     }
     return true;
 }
 
 static bool ValidatePointwiseQdq(const Operation * compute, const Operation * output,
-                                 const QuantizationContext & constants, bool default_backend) {
+                                 const TensorDataContext & constants, bool allow_bridge) {
     if (!compute || !output || compute->num_results() != 1) return false;
     const auto & kind = compute->name();
-    const bool supported_kind = default_backend ?
+    const bool supported_kind = allow_bridge ?
         (::common::pointwise_quantization::DefaultUnaryKind(kind) || ::common::pointwise_quantization::DefaultBinaryKind(kind)) :
         (::common::pointwise_quantization::TileCompilerUnaryKind(kind) || ::common::pointwise_quantization::TileCompilerBinaryKind(kind));
     if (!supported_kind) return false;
@@ -1214,8 +1576,8 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
         const size_t data_count = unary ? 1 : 2;
         const auto compute_dtype = ValueDtype(compute->result(0));
         if (compute->num_operands() < data_count ||
-            (!compute_dtype.isa<Float32Type>() && !(default_backend && compute_dtype.isa<Float16Type>())) ||
-            !ConvBoundarySupported(output, constants, false, default_backend, default_backend) || output->name() != "pd_op.quantize_linear" ||
+            (!compute_dtype.isa<Float32Type>() && !(allow_bridge && compute_dtype.isa<Float16Type>())) ||
+            !ConvBoundarySupported(output, constants, -1, allow_bridge, allow_bridge) || output->name() != "pd_op.quantize_linear" ||
             output->operand_source(0) != compute->result(0) ||
             ValueDims(output->result(0)) != ValueDims(compute->result(0))) return false;
         ::common::pointwise_quantization::ClipBounds clip_bounds;
@@ -1271,7 +1633,7 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
         for (size_t slot = 0; slot < data_count; ++slot) {
             const auto value = compute->operand_source(slot);
             const auto * dq = value ? value.defining_op() : nullptr;
-            if (!ConvBoundarySupported(dq, constants, false, default_backend) || dq->name() != "pd_op.dequantize_linear" ||
+            if (!ConvBoundarySupported(dq, constants, -1, allow_bridge) || dq->name() != "pd_op.dequantize_linear" ||
                 ValueDtype(value) != compute_dtype || ValueDims(value) != ValueDims(dq->operand_source(0))) return false;
             scales[slot] = static_cast<float>(constants.Read(dq->operand_source(1))[0]);
             if (slot == 0) input_zero = static_cast<int>(constants.Read(dq->operand_source(2))[0]);
@@ -1283,7 +1645,7 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
             const float half_scale = static_cast<float>(phi::dtype::float16(output_scale));
             if (!std::isfinite(half_scale) || half_scale <= 0) return false;
         }
-        if (default_backend)
+        if (allow_bridge)
             return ::common::pointwise_quantization::ValidEncoding(scales[0], scales[1], output_scale, output_zero, !unary);
         if (kind == "pd_op.clip")
             return ::common::pointwise_quantization::NativeClipEncodingSupported(
@@ -1295,249 +1657,247 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
     }
 }
 
-bool SupportsDefaultPointwiseQdq(const Operation * compute, const Operation * output, const QuantizationContext & constants) {
+bool SupportsDefaultPointwiseQdq(const Operation * compute, const Operation * output, const TensorDataContext & constants) {
     return ValidatePointwiseQdq(compute, output, constants, true);
 }
 
-bool SupportsTileCompilerPointwiseQdq(const Operation * compute, const Operation * output, const QuantizationContext & constants) {
+bool SupportsTileCompilerPointwiseQdq(const Operation * compute, const Operation * output, const TensorDataContext & constants) {
     return ValidatePointwiseQdq(compute, output, constants, false);
 }
 
-bool SupportsConvQdq(const Operation * compute, const Operation * output, const QuantizationContext & constants) {
-    try {
-        return ValidateConvQdq(compute, output, constants);
-    } catch (const std::invalid_argument &) {
-        return false;
-    }
+bool IsQdqConvolution(const Operation * op) {
+    return IsConv(op) || IsConvTranspose(op);
 }
 
-static bool SupportsDynamicMatmulQdq(const Operation * mm, const QuantizationContext & constants) {
-    if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
-        !mm->operand_source(0) || !mm->operand_source(1) ||
-        !ValueDtype(mm->result(0)).isa<Float32Type>()) return false;
-    for (uint32_t slot = 3; slot < 9; ++slot) if (mm->operand_source(slot)) return false;
-    for (const auto & [key, attr] : mm->attributes()) {
-        if (key == "sym_shape_str" || key.rfind("spine.", 0) == 0 || IsSourceProvenance(key)) continue;
-        if (key == "precision" && attr.isa<StrAttribute>() &&
-            attr.dyn_cast<StrAttribute>().AsString() == "float") continue;
-        if (key == "out_dtype" && attr.isa<paddle::dialect::DataTypeAttribute>() &&
-            attr.dyn_cast<paddle::dialect::DataTypeAttribute>().data() == phi::DataType::FLOAT32) continue;
-        if (key == "transB" && attr.isa<BoolAttribute>()) continue;
-        if (key == "transA" && attr.isa<BoolAttribute>() && !attr.dyn_cast<BoolAttribute>().data()) continue;
-        return false;
-    }
-    auto * lhs = mm->operand_source(0).defining_op();
-    auto * rhs = mm->operand_source(1).defining_op();
-    for (auto * dq : { lhs, rhs }) {
-        if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3 || dq->num_results() != 1 ||
-            !dq->operand_source(0) || !dq->operand_source(1) || !dq->operand_source(2) ||
-            !ValueDtype(dq->result(0)).isa<Float32Type>() || !ValueDtype(dq->operand_source(0)).isa<Int8Type>() ||
-            !ValueDtype(dq->operand_source(1)).isa<Float32Type>() || !ValueDtype(dq->operand_source(2)).isa<Int8Type>() ||
-            ValueDims(dq->result(0)) != ValueDims(dq->operand_source(0))) {
-            return false;
-        }
-    }
-    auto * dynq = lhs->operand_source(0).defining_op();
-    if (!IsNamed(dynq, "pd_op.dynamic_quantize_linear") || dynq->num_results() != 3 ||
-        !ValueDims(lhs->operand_source(1)).empty() || !ValueDims(lhs->operand_source(2)).empty()) return false;
-    for (uint32_t i = 0; i < 3; ++i) if (lhs->operand_source(i) != dynq->result(i)) return false;
+bool SupportsConvQdq(const Operation * compute, const Operation * output, const TensorDataContext & constants,
+                     bool extended_real_output) {
+    return CanFuseConv(compute, output, constants, extended_real_output, false);
+}
 
-    const auto weight = rhs->operand_source(0);
-    const auto dims = ValueDims(weight);
-    const auto transposed = mm->attribute<BoolAttribute>("transB");
-    const bool trans_b = transposed && transposed.data();
-    if (!constants.IsInitializer(weight) || !constants.IsInitializer(rhs->operand_source(1)) ||
-        !constants.IsInitializer(rhs->operand_source(2)) || dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) return false;
-    const int64_t columns = dims[trans_b ? 0 : 1];
-    const auto lhs_dims = ValueDims(lhs->result(0));
-    const auto reduction = dims[trans_b ? 1 : 0];
-    if (lhs_dims.size() < 2 || (lhs_dims.back() >= 0 && lhs_dims.back() != reduction)) return false;
-    const auto bias = mm->operand_source(2);
-    if (bias && (!ValueDtype(bias).isa<Float32Type>() || ValueDims(bias) != std::vector<int64_t>{ columns })) return false;
-    try {
-        if (paddle::dialect::QuantizationType(lhs) != "pertensor" ||
-            !ValidateQuantization(rhs, constants, trans_b ? 0 : 1, true)) return false;
-    } catch (const std::invalid_argument &) {
-        return false;
-    }
-    // A centered INT8 input has magnitude at most 255. The column L1 bound
-    // also covers the raw partial sums and correction independently.
-    const auto weights = constants.Read(weight);
-    if (weights.size() / columns != static_cast<size_t>(reduction) || weights.size() % columns != 0) return false;
-    std::vector<int64_t> magnitudes(columns);
-    for (size_t i = 0; i < weights.size(); ++i) {
-        auto & magnitude = magnitudes[trans_b ? i / reduction : i % columns];
-        magnitude += std::abs(static_cast<int64_t>(weights[i]));
-        if (magnitude > std::numeric_limits<int32_t>::max() / 255) return false;
-    }
-    // Default DynQ accepts a finite F32 scale and reciprocal. Preflight the
-    // full range so multiplying by a constant weight scale remains nonzero
-    // and finite in the existing F32 dequantization epilogue.
+// The prepared FP32 multiplier is dynamic_scale * weight_scale. The dynamic
+// quantizer requires both its scale and reciprocal to be finite for every frame.
+bool DynamicDenseScaleSafe(double scale, float max_activation_scale) {
     constexpr float max_float = std::numeric_limits<float>::max();
-    const auto scales = constants.Read(rhs->operand_source(1));
-    return std::all_of(scales.begin(), scales.end(), [](double scale) {
-        return scale >= double(std::numeric_limits<float>::denorm_min()) * max_float &&
-               scale * double(max_float / 255.f) <= max_float;
+    return scale >= double(std::numeric_limits<float>::denorm_min()) * max_float &&
+           scale * double(max_activation_scale) <= max_float;
+}
+
+bool MatmulInt32AccumulationSafe(Value weight, bool transposed, const TensorDataContext & constants) {
+    if (!weight || !ValueDtype(weight).isa<Int8Type>() || !constants.IsInitializer(weight)) return false;
+    const auto dims = ValueDims(weight);
+    if (dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) return false;
+    if (constants.Int8Data(weight).empty()) return false;
+    const auto reduction = dims[transposed ? 1 : 0];
+    // A centered activation has magnitude at most 255. For most weights the
+    // dtype bound proves all raw dot products and corrections without a scan.
+    constexpr int64_t limit = std::numeric_limits<int32_t>::max() / 255;
+    if (reduction <= limit / 128) return true;
+    const auto statistics = constants.ReduceInt8(weight, transposed ? 0 : 1);
+    return std::all_of(statistics->begin(), statistics->end(), [](const auto & channel) {
+        return channel.l1 <= limit;
     });
 }
 
-static void BindDynamicMatmulQdq(Operation * mm, Block & block, std::vector<Value> * outputs) {
-    const auto real = mm->result(0);
-    auto * output = mm;
-    // Keep the ONNX composite FP32 contract. A private conversion can use the
-    // INT8 kernel's final FP16 store after the same FP32 DEQUANT epilogue.
-    if (ValueDtype(real).isa<Float32Type>() && real.use_count() == 1 && !IsOutput(real, outputs)) {
-        auto * user = real.first_use().owner();
-        if (IsNamed(user, "pd_op.cast") && user->num_operands() == 1 && user->num_results() == 1 &&
-            ValueDtype(user->result(0)).isa<Float16Type>() && ValueDims(real) == ValueDims(user->result(0))) {
-            output = user;
-        }
+static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> * outputs,
+                              TensorDataContext & constants, Block::Iterator & next,
+                              bool real_matmul, bool dynamic_matmul) {
+    if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
+        !mm->operand_source(0) || !mm->operand_source(1)) return false;
+    const auto real = mm->result(0), activation = mm->operand_source(0);
+    const auto dtype = ValueDtype(real);
+    if ((!dtype.isa<Float16Type>() && !dtype.isa<Float32Type>()) ||
+        ValueDtype(activation) != dtype || ValueDtype(mm->operand_source(1)) != dtype) return false;
+    for (uint32_t slot = 3; slot < 9; ++slot) if (mm->operand_source(slot)) return false;
+    for (const auto & [key, attr] : mm->attributes()) {
+        if (key == "sym_shape_str" || key.rfind("spine.", 0) == 0 || IsSourceProvenance(key)) continue;
+        if (key == "precision" && attr.isa<StrAttribute>() && attr.dyn_cast<StrAttribute>().AsString() == "float") continue;
+        if (key == "out_dtype" && attr.isa<paddle::dialect::DataTypeAttribute>() &&
+            attr.dyn_cast<paddle::dialect::DataTypeAttribute>().data() ==
+                (dtype.isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32)) continue;
+        if ((key == "transA" || key == "transB") && attr.isa<BoolAttribute>()) continue;
+        if ((key == "alpha" || key == "beta") && attr.isa<FloatAttribute>() && attr.dyn_cast<FloatAttribute>().data() == 1.f) continue;
+        return false;
     }
+    auto * lhs = activation.defining_op();
+    auto * rhs = mm->operand_source(1).defining_op();
+    if (!IsNamed(rhs, "pd_op.dequantize_linear") || rhs->num_operands() != 3 || !rhs->operand_source(0)) return false;
+    const auto weight = rhs->operand_source(0);
+    const auto a = ValueDims(activation), b = ValueDims(weight);
+    if (a.empty() || b.empty() || b != ValueDims(mm->operand_source(1))) return false;
+    const auto ta = mm->attribute<BoolAttribute>("transA"), tb = mm->attribute<BoolAttribute>("transB");
+    const bool trans_a = ta && ta.data(), trans_b = tb && tb.data();
+    if ((trans_a && a.size() == 1) || (trans_b && b.size() == 1)) return false;
+    const auto n_axis = b.size() == 1 ? 0 : b.size() - (trans_b ? 2 : 1);
+    const auto columns = b.size() == 1 ? 1 : b[n_axis];
+    const auto rhs_k = b.size() == 1 ? b[0] : b[b.size() - (trans_b ? 1 : 2)];
+    const auto lhs_k = a[a.size() - (trans_a ? 2 : 1)];
+    if (rhs_k >= 0 && lhs_k >= 0 && rhs_k != lhs_k) return false;
+    const auto k = rhs_k >= 0 ? rhs_k : lhs_k;
+    auto bias = mm->operand_source(2);
+    if (bias && (columns < 0 || ValueDims(bias) != std::vector<int64_t>{ columns } ||
+                 (!ValueDtype(bias).isa<Float16Type>() && !ValueDtype(bias).isa<Float32Type>()))) return false;
+
+    auto * dynamic_q = SignedDynamicEncoding(activation);
+    const bool quantize = !IsNamed(lhs, "pd_op.dequantize_linear");
+    const bool live = quantize || dynamic_q;
+    if ((live && !dynamic_matmul) || (!dynamic_q && !real_matmul)) return false;
+    if (!ConvBoundarySupported(rhs, constants, n_axis, real_matmul)) return false;
+    const bool packed = HasPackedMatmulWeight(weight, rhs->operand_source(2), constants);
+    if (!real_matmul && (!packed || trans_a)) return false;
+    if (packed) {
+        if (!MatmulInt32AccumulationSafe(weight, trans_b, constants) ||
+            !WeightDecodePreservesRealValues(rhs, constants, n_axis)) return false;
+    } else {
+        // A and B may both change. The runtime kernel computes both zero-point
+        // corrections for a uniform RHS zero point and one scale per column.
+        const auto zeros = constants.Read(rhs->operand_source(2));
+        if ((b.size() == 1 && paddle::dialect::QuantizationType(rhs) != "pertensor") ||
+            std::adjacent_find(zeros.begin(), zeros.end(), std::not_equal_to<double>()) != zeros.end() || k < 0 ||
+            k > INT32_MAX / (4 * 128 * 128) || !ActivationDecodePreservesRealValues(rhs, constants)) return false;
+    }
+    if (quantize && !CanQuantizeDenseActivation(mm, constants)) return false;
+    if (!live && (!ConvBoundarySupported(lhs, constants, -1, true) ||
+                  !ActivationDecodePreservesRealValues(lhs, constants))) return false;
+
+    const auto ws = constants.Read(rhs->operand_source(1));
+    bool split;
+    if (live) {
+        const float max_scale = MaxDynamicActivationScale(dynamic_q);
+        split = !std::all_of(ws.begin(), ws.end(), [=](double w) { return DynamicDenseScaleSafe(w, max_scale); });
+    } else {
+        const float sx = constants.Read(lhs->operand_source(1)).front();
+        split = !std::all_of(ws.begin(), ws.end(), [=](double w) { return CombinedDenseScaleSafe(sx, w); });
+    }
+    if (split && !std::all_of(ws.begin(), ws.end(), ScaledInt32FitsFloat)) return false;
+
+    auto * output = DenseRealOutput(mm, outputs);
+    const auto result = output->result(0);
     auto operands = mm->operands_source();
-    auto attrs = mm->attributes();
-    const auto * lhs = operands[0].defining_op();
-    const auto * rhs = operands[1].defining_op();
-    for (uint32_t i = 0; i < 2; ++i) {
-        const auto * dq = i == 0 ? lhs : rhs;
-        operands[i] = dq->operand_source(0);
-        operands[3 + 2 * i] = dq->operand_source(1);
-        operands[4 + 2 * i] = dq->operand_source(2);
+    if (quantize) dynamic_q = QuantizeDenseActivation(mm, block).operation();
+    operands[0] = live ? dynamic_q->result(0) : lhs->operand_source(0);
+    const auto sx = live ? dynamic_q->result(1) : WidenDenseScale(lhs->operand_source(1), block, constants);
+    operands[3] = split ? constants.RegisterF32(&block, {}, {1.f}) : sx;
+    operands[4] = live ? dynamic_q->result(2) : lhs->operand_source(2);
+    operands[1] = weight;
+    operands[5] = WidenDenseScale(rhs->operand_source(1), block, constants);
+    operands[6] = rhs->operand_source(2);
+    if (bias && ValueDtype(bias).isa<Float16Type>()) {
+        Builder builder(mm->ir_context(), &block, Block::Iterator(*mm));
+        bias = builder.Build<paddle::dialect::CastOp>(bias, phi::DataType::FLOAT32).result(0);
     }
+    operands[2] = split ? Value{} : bias;
+    auto attrs = mm->attributes();
     auto * ctx = mm->ir_context();
     attrs["precision"] = StrAttribute::get(ctx, "int8");
     attrs["out_dtype"] = paddle::dialect::DataTypeAttribute::get(ctx,
-        ValueDtype(output->result(0)).isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
+        !split && ValueDtype(result).isa<Float16Type>() ? phi::DataType::FLOAT16 : phi::DataType::FLOAT32);
     attrs["quantize_type_0"] = StrAttribute::get(ctx, "pertensor");
     const auto rhs_mode = paddle::dialect::QuantizationType(rhs);
     attrs["quantize_type_1"] = StrAttribute::get(ctx, rhs_mode);
-    if (rhs_mode == "perchannel") {
-        attrs["quant_axis_1"] = Int64Attribute::get(ctx, paddle::dialect::QuantizationAxis(rhs->attributes()));
-    }
-    auto * fused = CreateOpBefore(mm, block, mm->name(), operands, attrs, output->result(0).type());
-    CopySourceProvenance(real, fused->result(0));
-    ReplaceValueAndOutputs(output->result(0), fused->result(0), outputs);
-    if (output != mm) output->Erase();
-    mm->Erase();
+    if (rhs_mode == "perchannel") attrs["quant_axis_1"] = Int64Attribute::get(ctx, n_axis);
+    Value fused = CreateOpBefore(mm, block, mm->name(), operands, attrs,
+                        split ? WithDtype(result, Float32Type::get(ctx)) : result.type())->result(0);
+    CopySourceProvenance(real, fused);
+    if (split) fused = ApplyDeferredDenseScale(mm, block, fused, sx, bias, ValueDtype(result));
+    ReplaceValueAndOutputs(result, fused, outputs);
+    EraseDensePair(mm, output, &next);
+    return true;
 }
 
 bool TryFuseQdq(::pir::Operation *          q,
                 ::pir::Block &              block,
                 std::vector<::pir::Value> * outputs,
-                QuantizationContext &       constants,
-                std::vector<::pir::Value> * initializers,
+                TensorDataContext &       constants,
                 bool *                      commit_started) {
     if (commit_started) {
         *commit_started = false;
     }
-    return TryFuse(q, block, outputs, constants, initializers, commit_started);
+    return TryFuse(q, block, outputs, constants, commit_started);
 }
 
-QdqFusionPass::QdqFusionPass(QdqFusionPredicate accepts_quantized, bool dynamic_matmul)
-    : ::pir::Pass("qdq_fusion_pass", 2), accepts_quantized_(std::move(accepts_quantized)),
+QdqFusionPass::QdqFusionPass() : ::pir::Pass("qdq_fusion_pass", 2) {}
+
+QdqFusionPass::QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul)
+    : ::pir::Pass("qdq_fusion_pass", 2), extended_(true), bindings_(std::move(bindings)),
       dynamic_matmul_(dynamic_matmul) {}
 
-void QdqFusionPass::Run(::pir::Operation * op) {
-    if (!Has(kQuantizationContextAttr)) {
-        return;
-    }
-    auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-    auto * outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
-    auto * initializers =
-        Has(kQuantizationInitializersAttr) ? &Get<std::vector<::pir::Value>>(kQuantizationInitializersAttr) : nullptr;
-    auto & block = op->dyn_cast<::pir::ModuleOp>().block();
-    // A target-scoped binder cannot introduce other operation families via
-    // dequantize transport, requantization or composite bias fusion.
-    if (accepts_quantized_) {
-        bool changed;
-        do {
-            changed = false;
-            for (auto & candidate : block) {
-                if (!IsNamed(&candidate, "pd_op.quantize_linear") || candidate.num_operands() != 3) continue;
-                auto * compute = candidate.operand_source(0).defining_op();
-                if (compute && accepts_quantized_(compute, &candidate) &&
-                    (IsConv(compute) ? TryFuseConv(compute, &candidate, block, outputs, constants, initializers) :
-                                      TryFuse(&candidate, block, outputs, constants, initializers, nullptr, true))) {
-                    changed = true;
-                    break;
-                }
-            }
-        } while (changed);
-        do {
-            changed = false;
-            for (auto & candidate : block) {
-                if (dynamic_matmul_ && SupportsDynamicMatmulQdq(&candidate, constants)) {
-                    BindDynamicMatmulQdq(&candidate, block, outputs);
-                    changed = true;
-                    break;
-                }
-                if (IsConv(&candidate) && !HasQuantizeConsumer(&candidate) && accepts_quantized_(&candidate, nullptr) &&
-                    TryFuseConv(&candidate, nullptr, block, outputs, constants, initializers)) {
-                    changed = true;
-                    break;
-                }
-            }
-        } while (changed);
-        return;
-    }
-    // Fold only single-path dense bias before producer Qs are bound to INT8.
+// Advance before rewriting so erasing the candidate is safe. Keep the
+// phase boundary: revisit newly inserted or newly enabled earlier matches
+// only after finishing the current sweep.
+template <typename Rewrite>
+static void SweepToFixpoint(Block & block, Rewrite rewrite) {
     bool changed;
     do {
         changed = false;
-        for (auto & candidate : block) {
-            if (TryFoldSingleMatmulBias(&candidate, block, outputs, constants, initializers)) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
-    // Restart after a successful rewrite: no snapshot can retain erased ops.
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryFuseQdq(&candidate, block, outputs, constants, initializers) ||
-                (IsConv(&candidate) && !HasQuantizeConsumer(&candidate) &&
-                 TryFuseConv(&candidate, nullptr, block, outputs, constants, initializers))) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
-    // The remaining explicit DQ->Q boundaries are real requantizations: no
-    // operator above could consume them, so this is the end of the pass. The
-    // rewrite only removes operations, so it cannot open a new fusion or
-    // transport opportunity and needs no second fixpoint round.
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryFuseRequantize(&candidate, block, outputs, constants)) {
-                changed = true;
-                break;
-            }
+        for (auto next = block.begin(); next != block.end();) {
+            auto * candidate = &*next++;
+            if (rewrite(candidate, next)) changed = true;
         }
     } while (changed);
 }
 
-std::unique_ptr<::pir::Pass> CreateQdqFusionPass(QdqFusionPredicate accepts_quantized, bool dynamic_matmul) {
-    return std::make_unique<QdqFusionPass>(std::move(accepts_quantized), dynamic_matmul);
+void QdqFusionPass::Run(::pir::Operation * op) {
+    if (!::pir::GraphTensors(*this)) {
+        return;
+    }
+    auto & constants = *::pir::GraphTensors(*this);
+    auto * outputs   = ::pir::GraphOutputs(*this);
+    auto & block = op->dyn_cast<::pir::ModuleOp>().block();
+    if (extended_) {
+        // Bind explicit output encodings first. A scoped pass never performs
+        // the shared binder's bias approximation or requantization cleanup.
+        if (!bindings_.empty()) {
+            SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+                return TryFuse(candidate, block, outputs, constants, nullptr, &bindings_);
+            });
+        }
+        const bool real_matmul = bindings_.count(QdqBinding::RealMatmul);
+        const bool real_conv = bindings_.count(QdqBinding::RealConv);
+        if (!real_matmul && !dynamic_matmul_ && !real_conv) return;
+        SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
+            if ((real_matmul || dynamic_matmul_) &&
+                TryBindRealMatmul(candidate, block, outputs, constants, next, real_matmul, dynamic_matmul_)) {
+                return true;
+            }
+            return real_conv && IsQdqConvolution(candidate) && !HasQuantizeConsumer(candidate) &&
+                   (TryFuseConv(candidate, nullptr, block, outputs, constants, &next, /*extended_real_output=*/true) ||
+                    TryFuseConv(candidate, nullptr, block, outputs, constants, &next, true, /*quantize_activation=*/true));
+        });
+        return;
+    }
+    // Fold only single-path dense bias before producer Qs are bound to INT8.
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryFoldSingleMatmulBias(candidate, block, outputs, constants);
+    });
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
+        return TryFuseQdq(candidate, block, outputs, constants) ||
+               (IsConv(candidate) && !HasQuantizeConsumer(candidate) &&
+                TryFuseConv(candidate, nullptr, block, outputs, constants, &next));
+    });
+    // Only the DQ->Q boundaries left after binding may become requantizations.
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryFuseRequantize(candidate, block, outputs, constants);
+    });
+}
+
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass() {
+    return std::make_unique<QdqFusionPass>();
+}
+
+std::unique_ptr<::pir::Pass> CreateExtendedQdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul) {
+    return std::make_unique<QdqFusionPass>(std::move(bindings), dynamic_matmul);
 }
 
 QdqLegalizePass::QdqLegalizePass() : ::pir::Pass("qdq_legalize_pass", 2) {}
 
 void QdqLegalizePass::Run(::pir::Operation * op) {
-    if (!Has(kQuantizationContextAttr)) return;
-    const auto & constants = Get<QuantizationContext>(kQuantizationContextAttr);
-    auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    if (!::pir::GraphTensors(*this)) return;
+    const auto & constants = *::pir::GraphTensors(*this);
+    auto * outputs = ::pir::GraphOutputs(*this);
     auto & block = op->dyn_cast<::pir::ModuleOp>().block();
-    bool changed;
-    do {
-        changed = false;
-        for (auto & candidate : block) {
-            if (TryLegalizeConcat(&candidate, block, outputs, constants) || TryLegalizeSplit(&candidate, block, constants)) {
-                changed = true;
-                break;
-            }
-        }
-    } while (changed);
+    SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
+        return TryLegalizeConcat(candidate, block, outputs, constants) || TryLegalizeSplit(candidate, block, constants);
+    });
 }
 
 std::unique_ptr<::pir::Pass> CreateQdqLegalizePass() {

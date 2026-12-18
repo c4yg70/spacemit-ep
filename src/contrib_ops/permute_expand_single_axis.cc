@@ -40,17 +40,10 @@
 //     interior overwrite in program order, so no grid barrier is needed and no
 //     two workers touch the same byte.
 //
-// TWO ENTRY POINTS. `PermuteExpandSingleAxisPrepare` runs once per region compile
-// on the host thread, before any storage exists, so its descriptors carry metadata
-// only (base == nullptr): it derives the row geometry and resolves the two kernel
-// functions into the site's context. `PermuteExpandSingleAxisForward` then runs
-// once per worker and reads that context instead of re-deriving both. The context
-// is raw allocator memory that is never constructed and never destroyed, so it
-// holds POINTERS to the kernel definitions -- a std::function member would need a
-// destructor the ABI never runs -- and nothing that depends on a storage address.
-//
-// The operator allocates nothing else -- not DDR, not the shared buffer -- so it
-// cannot perturb the region's own scratch budget.
+// Select resolves the process-wide kernels. BindPlan copies the geometry and
+// kernel handles into a value that both callers can retain. Default stores
+// that value directly. TileCompiler stores it in its allocator-owned site.
+// Forward partitions rows and borrows current bindings on each launch.
 #include "contrib_ops/permute_expand_single_axis.h"
 
 #include "contrib_ops/tensor_layout.h"
@@ -68,45 +61,25 @@
 #include "riscv_vector.h"
 #endif
 
+#include "core/core.h"
 #include "spe_kernel_cxx_helper.h"
-#include "spert.hpp"
-// Provides SPINE_CACHE_LINE and, through it, the SpineCoreInfo lookup that maps
-// the Spert backend to the kernel registry's `march` word.
-#include "core/cpu_utils.h"
 
 namespace mlir::speir::speoperator {
 
 namespace {
 
 namespace sk = mlir::speir::spekernel;
+using permute_expand_detail::Geometry;
+using permute_expand_detail::Selection;
 
 [[noreturn]] void Fail(const char * reason) {
     std::fprintf(stderr, "PermuteExpandSingleAxisForward: %s\n", reason);
     std::abort();
 }
 
-uint64_t March() {
-    SpineArchInfoDef arch{};
-    SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(spert::backend_info().core_arch_id));
-    return arch.value;
-}
-
-// The kernel registry lookup is a process-wide constant (arch and element width
-// never change here), so it happens once rather than once per operator call.
-// Element width is one byte: this operator is int8 by contract.
-const sk::spe_fill_n_function_def & FillKernel() {
-    static const sk::spe_fill_n_function_def kernel = sk::get_spe_fill_n_function(March(), sizeof(int8_t));
-    return kernel;
-}
-
-const sk::spe_permute_function_def & PermuteKernel() {
-    static const sk::spe_permute_function_def kernel = sk::get_spe_permute_function(March(), sizeof(int8_t));
-    return kernel;
-}
-
 bool ReadFeatureView(const DLTensor & tensor, bool live, bool output, int64_t (&pitches)[4], DLTensor & view) {
     if (tensor.ndim != 4 || tensor.dtype != ::spacemit::core::dtype::kInt8 || bool(tensor.data) != live ||
-        !tensor_detail::ReadByteStrides(tensor, pitches, output)) {
+        !tensor_detail::ReadByteStrides(tensor, pitches, output && !live)) {
         return false;
     }
     // Int8 uses one byte per element, including the pitches passed to SPE.
@@ -131,19 +104,8 @@ bool ValidFillDescriptor(const DLTensor & value, bool live) {
     return true;
 }
 
-struct Geometry {
-    int64_t n{ 0 }, c{ 0 }, h{ 0 }, w{ 0 };  // input, NCHW
-    int64_t oh{ 0 }, ow{ 0 }, ca{ 0 };       // output, NHWC
-    int64_t pad_h{ 0 }, pad_left{ 0 };
-    int64_t in_strides[4]{}, out_strides[4]{};
-};
-
-// Returns nullptr on success, or a diagnostic. Prepare is the only caller: it
-// reports a diagnostic as a non-zero status (the host reports it, the compile
-// thread must not abort) and stores the result in the site's context. Forward
-// consumes that geometry through MatchesPreparedGeometry instead of deriving it
-// again, so the region's shapes are validated once per compile, not once per
-// launch per worker.
+// Derive and validate each row mapping at bind time. Forward checks the
+// live descriptors against that snapshot with MatchesPreparedGeometry.
 const char * DeriveGeometry(const DLTensor & in, const DLTensor & out, Geometry * geometry) {
     Geometry g;
     g.n  = in.shape[0];
@@ -183,30 +145,6 @@ const char * DeriveGeometry(const DLTensor & in, const DLTensor & out, Geometry 
     std::copy_n(out.strides, 4, g.out_strides);
     *geometry = g;
     return nullptr;
-}
-
-// Everything a site needs that depends only on descriptor METADATA and on
-// process-wide constants. It is raw allocator memory: never constructed, never
-// destroyed, so only trivially copyable members are legal -- which is why the two
-// kernels are held as POINTERS to the process-wide std::function objects rather
-// than by value -- and it must never hold a storage address (the buffers are
-// rebound between launches; the region's shapes are not, which is what makes the
-// cached geometry valid).
-struct PermuteExpandContext {
-    int64_t                              version;
-    Geometry                             geometry;
-    const sk::spe_fill_n_function_def *  fill_n;
-    const sk::spe_permute_function_def * permute;
-};
-
-constexpr int64_t kPermuteExpandContextVersion = 1;
-
-// A site that has not been prepared yet, or whose context was built by a version
-// this Forward does not understand, must not run. Forward validates the marker
-// before it reads anything else, so a stale or foreign context cannot be used.
-bool UsableContext(const void * operator_ctx) {
-    const auto & context = static_cast<const workspace_detail::Site<PermuteExpandContext> *>(operator_ctx)->context;
-    return context.version == kPermuteExpandContextVersion && context.fill_n && context.permute;
 }
 
 #if defined(__riscv_v)
@@ -261,17 +199,17 @@ bool WordFormAvailable(const Geometry & g, const DLTensor & out) {
 // One worker's rows, each written EXACTLY ONCE. The padded row is three
 // contiguous runs when pixels are compact. Pitched pixels use their actual
 // byte mapping for the same logical padding and interior lanes.
-void Run(const DLTensor &             in,
-         const DLTensor &             out,
-         int8_t                       fill,
-         const Geometry &             g,
-         const PermuteExpandContext & context,
-         int64_t                      begin,
-         int64_t                      end) {
+void Run(const DLTensor &  in,
+         const DLTensor &  out,
+         int8_t            fill,
+         const Geometry &  g,
+         const Selection & selection,
+         int64_t           begin,
+         int64_t           end) {
     auto *       src     = static_cast<uint8_t *>(in.data);
     auto *       dst     = static_cast<uint8_t *>(out.data);
-    const auto & fill_n  = *context.fill_n;
-    const auto & permute = *context.permute;
+    const auto & fill_n  = *selection.fill_n;
+    const auto & permute = *selection.permute;
 #if defined(__riscv_v)
     const bool word_form = rvv::WordFormAvailable(g, out);
 #endif
@@ -332,18 +270,55 @@ bool MatchesPreparedGeometry(const DLTensor & in, const DLTensor & out, const Ge
            std::equal(out.strides, out.strides + 4, g.out_strides);
 }
 
-void Worker(const DLTensor *             inputs,
-            int64_t                      input_size,
-            const DLTensor *             outputs,
-            int64_t                      output_size,
-            const PermuteExpandContext & context,
-            int64_t                      worker_id,
-            int64_t                      worker_count) {
+}  // namespace
+
+namespace permute_expand_detail {
+Selection Select() {
+    // The target is fixed for this whole operator. Context copies only the
+    // addresses of these process-lifetime, one-byte kernel definitions.
+    static const auto fill    = sk::get_spe_fill_n_function(workspace_detail::DefaultBackendArch(), sizeof(int8_t));
+    static const auto permute = sk::get_spe_permute_function(workspace_detail::DefaultBackendArch(), sizeof(int8_t));
+    return { &fill, &permute };
+}
+
+const char * BindPlan(const Selection & selection,
+                      const DLTensor *  inputs,
+                      int64_t           input_size,
+                      const DLTensor *  outputs,
+                      int64_t           output_size,
+                      Context &         result) {
+    if (!inputs || !outputs || input_size != 2 || output_size != 1) {
+        return "expected two inputs and one output";
+    }
+    if (!selection.fill_n || !*selection.fill_n || !selection.permute || !*selection.permute) {
+        return "one-byte kernels are unavailable on this target";
+    }
+    DLTensor in{}, out{};
+    int64_t  in_pitches[4]{}, out_pitches[4]{};
+    if (!ReadFeatureView(inputs[0], false, false, in_pitches, in) ||
+        !ReadFeatureView(outputs[0], false, true, out_pitches, out) || !ValidFillDescriptor(inputs[1], false)) {
+        return "invalid metadata-only descriptor";
+    }
+    Geometry derived{};
+    if (const char * reason = DeriveGeometry(in, out, &derived)) {
+        return reason;
+    }
+    result = { derived, selection };
+    return nullptr;
+}
+
+void Forward(const Context &  context,
+             const DLTensor * inputs,
+             int64_t          input_size,
+             const DLTensor * outputs,
+             int64_t          output_size,
+             int64_t          worker_id,
+             int64_t          worker_count) {
+    if (!context.selection.fill_n || !context.selection.permute) {
+        Fail("invalid prepared context");
+    }
     if (!inputs || !outputs || input_size != 2 || output_size != 1) {
         Fail("the operator takes the feature and the fill value and returns one tensor");
-    }
-    if (worker_count <= 0 || worker_id < 0 || worker_id >= worker_count) {
-        Fail("invalid worker identity");
     }
     DLTensor in{}, out{};
     int64_t  in_pitches[4]{}, out_pitches[4]{};
@@ -367,22 +342,11 @@ void Worker(const DLTensor *             inputs,
     int8_t fill = 0;
     std::memcpy(&fill, inputs[1].data, sizeof(fill));
 
-    const int64_t total     = g.n * g.oh;
-    const int64_t quotient  = total / worker_count;
-    const int64_t remainder = total % worker_count;
-    const int64_t begin     = worker_id * quotient + std::min(worker_id, remainder);
-    const int64_t end       = begin + quotient + (worker_id < remainder ? 1 : 0);
-    Run(in, out, fill, g, context, begin, end);
+    const auto [begin, end] = workspace_detail::PartitionWork(g.n * g.oh, worker_id, worker_count);
+    Run(in, out, fill, g, context.selection, begin, end);
 }
+}  // namespace permute_expand_detail
 
-}  // namespace
-
-// Prepare ABI: (rt_ctx, site, inputs, input_size, outputs, output_size). Runs once
-// per region compile on the host thread, before any launch and before the region's
-// outputs and intermediates have storage. Allocates this site's context on first
-// use and re-fills it on every call, so a re-Prepare after a shape change
-// refreshes the geometry. It never releases the context: the generated Init does,
-// at the next generation boundary.
 int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
                                        int64_t                       site,
                                        const DLTensor *              inputs,
@@ -390,35 +354,17 @@ int32_t PermuteExpandSingleAxisPrepare(SpineCompilerRuntimeContext * rt_ctx,
                                        const DLTensor *              outputs,
                                        int64_t                       output_size,
                                        const char *                  attributes) {
-    // The ABI hands every whole operator its serialized attributes; this one is
-    // fully described by its two descriptors, so there is nothing here to parse.
-    // A parameter this operator later grows belongs in this text, next to the
-    // validation that reads it.
+    // Shape inference has encoded the complete padding and alignment in the descriptors.
     (void) attributes;
-    if (rt_ctx == nullptr || rt_ctx->contrib_operator_ctx == nullptr || rt_ctx->alloc_fn == nullptr ||
-        rt_ctx->free_fn == nullptr || site < 0 || site >= rt_ctx->contrib_operator_ctx_count) {
+    if (!workspace_detail::ValidSiteSlot(rt_ctx, site)) {
         return -1;
     }
-    if (inputs == nullptr || outputs == nullptr || input_size != 2 || output_size != 1) {
-        return -1;
-    }
-    DLTensor in{}, out{};
-    int64_t  in_pitches[4]{}, out_pitches[4]{};
-    if (!ReadFeatureView(inputs[0], false, false, in_pitches, in) ||
-        !ReadFeatureView(outputs[0], false, true, out_pitches, out) || !ValidFillDescriptor(inputs[1], false)) {
-        std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: invalid metadata-only descriptor\n");
-        return -1;
-    }
-    Geometry derived{};
-    if (const char * reason = DeriveGeometry(in, out, &derived)) {
+    permute_expand_detail::Context context{};
+    if (const char * reason = permute_expand_detail::BindPlan(permute_expand_detail::Select(), inputs, input_size,
+                                                              outputs, output_size, context)) {
         std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: %s\n", reason);
         return -1;
     }
-    if (!FillKernel() || !PermuteKernel()) {
-        std::fprintf(stderr, "PermuteExpandSingleAxisPrepare: one-byte kernels are unavailable on this target\n");
-        return -1;
-    }
-    const PermuteExpandContext context{ kPermuteExpandContextVersion, derived, &FillKernel(), &PermuteKernel() };
     return workspace_detail::Prepare(rt_ctx, site, context, 0);
 }
 
@@ -431,12 +377,12 @@ void PermuteExpandSingleAxisForward(spert::Context * ctx,
                                     int64_t          input_size,
                                     const DLTensor * outputs,
                                     int64_t          output_size) {
-    if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || !operator_ctx ||
-        !UsableContext(operator_ctx)) {
-        Fail("a real Spert Context, a prepared site context and a one-dimensional worker grid are required");
+    const workspace_detail::Site<permute_expand_detail::Context> * site = nullptr;
+    int64_t                                                        id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(ctx, operator_ctx, &site, &id, &workers)) {
+        Fail(error);
     }
-    const auto & site = *static_cast<const workspace_detail::Site<PermuteExpandContext> *>(operator_ctx);
-    Worker(inputs, input_size, outputs, output_size, site.context, ctx->program_id(0), ctx->grid_dim(0));
+    permute_expand_detail::Forward(site->context, inputs, input_size, outputs, output_size, id, workers);
 }
 
 }  // namespace mlir::speir::speoperator

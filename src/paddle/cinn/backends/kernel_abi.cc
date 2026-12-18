@@ -6,10 +6,11 @@
 #include <sstream>
 #include <string>
 
+#include "core/pointwise_ops.h"
 #include "paddle/cinn/ir/ir.h"
 #include "paddle/common/enforce.h"
 #include "spe_kernel_cxx.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 
 namespace cinn::backends {
 
@@ -157,17 +158,31 @@ SpeKernelNs SelectDwV2(SpeKernelTarget arch, const ir::Call * op) {
                                    IntAttr(op, "spe.sh", 1), IntAttr(op, "spe.sw", 1), IntAttr(op, "spe.dh", 1),
                                    IntAttr(op, "spe.dw", 1), IntAttr(op, "spe.epilogue_type", 0));
 }
+SpeKernelNs SelectDwCommon(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeConv2dDwNcCommonNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
+                                       IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.epilogue_type", 0));
+}
+SpeKernelNs SelectPoolV2(SpeKernelTarget arch, const ir::Call * op, bool average, bool quantized_average) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", quantized_average ? "int8_t" : "float"));
+    const int nb = IntAttr(op, "spe.nb", 1);
+    const int kh = IntAttr(op, "spe.kh", 1), kw = IntAttr(op, "spe.kw", 1);
+    const int sh = IntAttr(op, "spe.sh", 1), sw = IntAttr(op, "spe.sw", 1);
+    const int dh = IntAttr(op, "spe.dh", 1), dw = IntAttr(op, "spe.dw", 1);
+    const int epilogue = IntAttr(op, "spe.epilogue_type", 0);
+    // Default can still choose a runtime-geometry ND window. EmitC needs
+    // the exact fixed template, including scalar-only AvgPool instances.
+    PADDLE_ENFORCE_EQ((!average || quantized_average == (dtype == static_cast<int>(SpeKernelDType::kInt8))) &&
+                          SupportsSpePool2dNcV2(average, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue),
+                      true, ::common::errors::InvalidArgument("unavailable SPE Pool2D instance for {}", op->name));
+    const auto select = quantized_average ? SelectSpePool2dAvgQuantizeNcV2Ns :
+                        average ? SelectSpePool2dAvgNcV2Ns : SelectSpePool2dMaxNcV2Ns;
+    return select(arch, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue);
+}
 SpeKernelNs SelectPoolAvgV2(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpePool2dAvgNcV2Ns(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
-                                    IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kh", 1), IntAttr(op, "spe.kw", 1),
-                                    IntAttr(op, "spe.sh", 1), IntAttr(op, "spe.sw", 1), IntAttr(op, "spe.dh", 1),
-                                    IntAttr(op, "spe.dw", 1), IntAttr(op, "spe.epilogue_type", 0));
+    return SelectPoolV2(arch, op, true, false);
 }
 SpeKernelNs SelectPoolMaxV2(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpePool2dMaxNcV2Ns(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
-                                    IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kh", 1), IntAttr(op, "spe.kw", 1),
-                                    IntAttr(op, "spe.sh", 1), IntAttr(op, "spe.sw", 1), IntAttr(op, "spe.dh", 1),
-                                    IntAttr(op, "spe.dw", 1), IntAttr(op, "spe.epilogue_type", 0));
+    return SelectPoolV2(arch, op, false, false);
 }
 SpeKernelNs SelectGather(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeGatherNs(arch, IntAttr(op, "spe.element_bytes", 0),
@@ -186,6 +201,10 @@ SpeKernelNs SelectReduceAvgCn(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceAvgCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
+SpeKernelNs SelectReduceSumCn(SpeKernelTarget arch, const ir::Call * op) {
+    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
+    return SelectSpeReduceSumCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+}
 SpeKernelNs SelectReduceMaxCn(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceMaxCnNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
@@ -194,17 +213,35 @@ SpeKernelNs SelectReduceAvgNc(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceAvgNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
-SpeKernelNs SelectReduceAvgNcExt(SpeKernelTarget arch, const ir::Call * op) {
+SpeKernelNs SelectReduceSumNc(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceAvgNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
+    return SelectSpeReduceSumNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
 }
 SpeKernelNs SelectReduceMaxNc(SpeKernelTarget arch, const ir::Call * op) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
     return SelectSpeReduceMaxNcNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
 }
-SpeKernelNs SelectReduceMaxNcExt(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceMaxNcExtNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
+SpeKernelNs SelectReduceNcExt(SpeKernelTarget arch, const ir::Call * op) {
+    const auto dtype = StringAttr(op, "spe.dtype", "float");
+    return SelectSpeReduceNcExtNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+                                  SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectReduceCnExt(SpeKernelTarget arch, const ir::Call * op) {
+    const auto dtype = StringAttr(op, "spe.dtype", "float");
+    return SelectSpeReduceCnExtNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+                                  SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectReduceQuantizeNc(SpeKernelTarget arch, const ir::Call * op) {
+    const auto dtype = StringAttr(op, "spe.dtype", "int8_t");
+    return SelectSpeReduceQuantizeNcNs(arch, SpeKernelDTypeId(dtype),
+                                       SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+                                       SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectReduceQuantizeCn(SpeKernelTarget arch, const ir::Call * op) {
+    const auto dtype = StringAttr(op, "spe.dtype", "int8_t");
+    return SelectSpeReduceQuantizeCnNs(arch, SpeKernelDTypeId(dtype),
+                                       SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+                                       SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
 }
 SpeKernelNs SelectSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeSoftmaxNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
@@ -337,20 +374,42 @@ SpeKernelNs SelectLayernormQuantizeNc(SpeKernelTarget arch, const ir::Call * op)
 SpeKernelNs SelectLayernormNc(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeLayernormNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
-SpeKernelNs SelectReduceAvgQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpeReduceAvgQuantizeNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype")),
-        SpeKernelDTypeId(StringAttr(op, "spe.out_dtype")), IntAttr(op, "spe.epilogue_type"));
-}
 SpeKernelNs SelectPoolAvgQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpePool2dAvgQuantizeNcV2Ns(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int8_t")),
-        IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kh", 1), IntAttr(op, "spe.kw", 1),
-        IntAttr(op, "spe.sh", 1), IntAttr(op, "spe.sw", 1), IntAttr(op, "spe.dh", 1),
-        IntAttr(op, "spe.dw", 1), IntAttr(op, "spe.epilogue_type", 0));
+    return SelectPoolV2(arch, op, true, true);
 }
 
 SpeKernelNs SelectCast2D(SpeKernelTarget arch, const ir::Call * op) {
     const auto dtype = StringAttr(op, "spe.dtype", "float");
     return SelectSpeCast2DNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)));
+}
+SpeKernelNs SelectClip2D(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeClip2DNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
+}
+SpeKernelNs SelectLogicalUnary2D(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeLogicalUnary2DNs(arch, SpeKernelLogicalOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectLogicalBinary2D(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeLogicalBinary2DNs(arch, SpeKernelLogicalOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectBitwiseUnary2D(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeBitwiseUnary2DNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int32_t")),
+                                     SpeKernelBitwiseOpId(StringAttr(op, "spe.semantic", "")));
+}
+SpeKernelNs SelectBitwiseBinary2D(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeBitwiseBinary2DNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int32_t")),
+                                      SpeKernelBitwiseOpId(StringAttr(op, "spe.semantic", "")));
+}
+std::string SpeLogicalOpEnum(const std::string & semantic) {
+    const auto * op = ::spacemit::core::FindPointwise(semantic);
+    PADDLE_ENFORCE_EQ(op && op->family == ::spacemit::core::PointwiseFamily::kLogical, true,
+                      ::common::errors::InvalidArgument("unsupported SPE logical op %s", semantic));
+    return std::string("mlir::speir::spekernel_ext::spe_logical_op::") + op->opcode;
+}
+std::string SpeBitwiseOpEnum(const std::string & semantic) {
+    const auto * op = ::spacemit::core::FindPointwise(semantic);
+    PADDLE_ENFORCE_EQ(op && op->family == ::spacemit::core::PointwiseFamily::kBitwise, true,
+                      ::common::errors::InvalidArgument("unsupported SPE bitwise op %s", semantic));
+    return std::string("mlir::speir::spekernel_ext::spe_bitwise_op::") + op->opcode;
 }
 SpeKernelNs SelectUnary2D(SpeKernelTarget arch, const ir::Call * op) {
     const auto dtype = StringAttr(op, "spe.dtype", "float");
@@ -397,6 +456,12 @@ std::string Template(const ir::Call * op) {
     std::ostringstream out;
     if (fn == "spe_cast_2d" || fn == "spe_quantize_2d" || fn == "spe_dequantize_2d" || fn == "spe_requantize_2d")
         out << dtype << ", " << out_dtype;
+    else if (fn == "spe_clip_2d")
+        out << dtype;
+    else if (fn == "spe_logical_unary_2d" || fn == "spe_logical_binary_2d")
+        out << SpeLogicalOpEnum(StringAttr(op, "spe.semantic", ""));
+    else if (fn == "spe_bitwise_unary_2d" || fn == "spe_bitwise_binary_2d")
+        out << dtype << ", " << SpeBitwiseOpEnum(StringAttr(op, "spe.semantic", ""));
     else if (fn == "spe_unary_2d" || fn == "spe_unary_2d_quantize")
         out << dtype << ", " << out_dtype << ", " << SpeUnaryOpEnum(StringAttr(op, "spe.semantic", ""));
     else if (fn == "spe_binary_2d" || fn == "spe_binary_2d_quantize")
@@ -413,9 +478,16 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_pack") out << bytes << ", " << bytes << ", " << IntAttr(op, "spe.mb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << BoolToken(IntAttr(op, "spe.perm_inner", 0)) << ", " << BoolToken(IntAttr(op, "spe.perm_outer", 0));
     else if (fn == "spe_conv2d_direct_pack") out << dtype << ", " << IntAttr(op, "spe.mb", 16) << ", " << IntAttr(op, "spe.kb", 8);
     else if (fn == "spe_pool2d_avg_quantize_nc" || fn == "spe_pool2d_avg_nc" || fn == "spe_pool2d_max_nc" || fn == "spe_conv2d_dw_nc") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kh", 1) << ", " << IntAttr(op, "spe.kw", 1) << ", " << IntAttr(op, "spe.sh", 1) << ", " << IntAttr(op, "spe.sw", 1) << ", " << IntAttr(op, "spe.dh", 1) << ", " << IntAttr(op, "spe.dw", 1) << ", " << EpilogueToken(op);
+    else if (fn == "spe_conv2d_dw_nc_common") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << EpilogueToken(op);
     else if (fn == "spe_layernorm_nc" || fn == "spe_layernorm_quantize_nc") out << dtype;
-    else if (fn == "spe_reduce_avg_cn" || fn == "spe_reduce_avg_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_MINMAXCLIP";
-    else if (fn == "spe_reduce_max_cn" || fn == "spe_reduce_max_nc") out << dtype << ", " << dtype << ", EPILOGUE_TYPE_NONE";
+    else if (fn == "spe_reduce_nc" || fn == "spe_reduce_cn" ||
+             fn == "spe_reduce_quantize_nc" || fn == "spe_reduce_quantize_cn")
+        out << dtype << ", " << out_dtype << ", " << SpeReduceOpEnum(StringAttr(op, "spe.semantic", ""));
+    else if (fn == "spe_reduce_avg_cn" || fn == "spe_reduce_avg_nc" ||
+             fn == "spe_reduce_sum_cn" || fn == "spe_reduce_sum_nc")
+        out << dtype << ", " << dtype << ", EPILOGUE_TYPE_MINMAXCLIP";
+    else if (fn == "spe_reduce_max_cn" || fn == "spe_reduce_max_nc")
+        out << dtype << ", " << dtype << ", EPILOGUE_TYPE_NONE";
     else if (fn == "spe_softmax_nc" || fn == "spe_softmax_cn" || fn == "spe_log_softmax_nc" || fn == "spe_log_softmax_cn") out << dtype;
     else if (fn == "spe_mv") {
         out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << EpilogueToken(op);
@@ -437,7 +509,6 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_conv2d_dw_pack_weight") out << dtype;
     else if (fn == "spe_col_scale" || fn == "spe_colsum_colscale_hp") out << dtype << ", " << out_dtype;
     else if (fn == "spe_colsum") out << dtype << ", " << StringAttr(op, "spe.out_dtype", "int32_t");
-    else if (fn == "spe_reduce_avg_quantize_nc") out << dtype << ", " << out_dtype << ", " << EpilogueToken(op);
     else if (fn == "spe_quantize") out << dtype << ", " << out_dtype;
     else if (fn == "spe_quantize_with_scale_type") out << dtype << ", float, " << out_dtype;
     else if (fn == "spe_dequantize") out << dtype << ", " << out_dtype;
@@ -457,6 +528,11 @@ const KernelAbi kEntries[] = {
     { "spekernel_ext", "spe_conv2d_transpose_finalize", SelectTransposeFinalize, Template, 9, 9 },
     // Explicit byte offsets/pitches, independent dtypes and two-axis shapes.
     { "spekernel_ext", "spe_cast_2d", SelectCast2D, Template, 8, 8 },
+    { "spekernel_ext", "spe_clip_2d", SelectClip2D, Template, 10, 10 },
+    { "spekernel_ext", "spe_logical_unary_2d", SelectLogicalUnary2D, Template, 8, 8 },
+    { "spekernel_ext", "spe_logical_binary_2d", SelectLogicalBinary2D, Template, 13, 13 },
+    { "spekernel_ext", "spe_bitwise_unary_2d", SelectBitwiseUnary2D, Template, 8, 8 },
+    { "spekernel_ext", "spe_bitwise_binary_2d", SelectBitwiseBinary2D, Template, 13, 13 },
     { "spekernel_ext", "spe_unary_2d", SelectUnary2D, Template, 9, 9 },
     { "spekernel_ext", "spe_binary_2d", SelectBinary2D, Template, 13, 13 },
     { "spekernel_ext", "spe_unary_2d_quantize", SelectUnary2DQuantize, Template, 13, 13 },
@@ -486,8 +562,10 @@ const KernelAbi kEntries[] = {
     { "spekernel", "spe_binary", SelectBinary, Template, 12, 12 },
     { "spekernel", "spe_unary", SelectUnary, Template, 8, 8 },
     { "spekernel", "spe_reduce_avg_cn", SelectReduceAvgCn, Template, 10, 10 },
+    { "spekernel", "spe_reduce_sum_cn", SelectReduceSumCn, Template, 10, 10 },
     { "spekernel", "spe_reduce_max_cn", SelectReduceMaxCn, Template, 10, 10 },
     { "spekernel", "spe_reduce_avg_nc", SelectReduceAvgNc, Template, 10, 10 },
+    { "spekernel", "spe_reduce_sum_nc", SelectReduceSumNc, Template, 10, 10 },
     { "spekernel", "spe_reduce_max_nc", SelectReduceMaxNc, Template, 10, 10 },
     { "spekernel_ext", "spe_log_softmax_nc", SelectLogSoftmaxNc, Template, 9, 9 },
     { "spekernel_ext", "spe_log_softmax_cn", SelectLogSoftmaxCn, Template, 9, 9 },
@@ -509,7 +587,6 @@ const KernelAbi kEntries[] = {
     { "spekernel_ext", "spe_colsum_colscale_hp", SelectColsumColscaleHp, Template, 14, 14, true },
     { "spekernel_ext", "spe_col_scale", SelectColScale, Template, 6, 6 },
     { "spekernel_ext", "spe_colsum", SelectColsum, Template, 7, 7, true },
-    { "spekernel_ext", "spe_reduce_avg_quantize_nc", SelectReduceAvgQuantize, Template, 14, 14 },
     { "spekernel_ext", "spe_pool2d_avg_quantize_nc", SelectPoolAvgQuantize, Template, 16, 16 },
     { "spekernel_ext", "spe_conv2d_direct_pack", SelectDirectPack, Template, 10, 10 },
     { "spekernel_ext", "spe_im2col_2d_nc", SelectIm2col, Template, 11, 11 },
@@ -520,14 +597,15 @@ const KernelAbi kEntries[] = {
     // while the pad slot carries the shared zero vector; avg 12 with
     // count_include_pad, max 11).
     { "spekernel_ext", "spe_conv2d_dw_nc", SelectDwV2, Template, 14, 14 },
+    { "spekernel_ext", "spe_conv2d_dw_nc_common", SelectDwCommon, Template, 20, 20 },
     { "spekernel_ext", "spe_pool2d_avg_nc", SelectPoolAvgV2, Template, 12, 12 },
     { "spekernel_ext", "spe_pool2d_max_nc", SelectPoolMaxV2, Template, 11, 11 },
     { "spekernel_ext", "spe_mv", SelectMv, Template, 7, 7 },
-    // NHWC [N,C] -> [1,C] global average. This intentionally shares the
-    // legacy function spelling with the core row; scope is part of the ABI
-    // key and selects the extension's channel-vectorized implementation.
-    { "spekernel_ext", "spe_reduce_avg_nc", SelectReduceAvgNcExt, Template, 10, 10 },
-    { "spekernel_ext", "spe_reduce_max_nc", SelectReduceMaxNcExt, Template, 10, 10 },
+    // NC reduces [n,c] over rows, CN reduces [c,n] over the trailing axis.
+    { "spekernel_ext", "spe_reduce_nc", SelectReduceNcExt, Template, 8, 8 },
+    { "spekernel_ext", "spe_reduce_cn", SelectReduceCnExt, Template, 8, 8 },
+    { "spekernel_ext", "spe_reduce_quantize_nc", SelectReduceQuantizeNc, Template, 12, 12 },
+    { "spekernel_ext", "spe_reduce_quantize_cn", SelectReduceQuantizeCn, Template, 12, 12 },
     // Precise sigmoid/swish (Sigmoid/Swish x f32/f16; see doc/tile_compiler/
     // spe_kernel.md). Same 8-arg OP_DECL_UNARY shape as the spekernel row —
     // the selector is what routes those four instantiations to the ext
@@ -561,7 +639,7 @@ float SpeFloatAttr(const ir::Call * op, const char * key, float fallback) {
     return std::get<float>(it->second);
 }
 int SpeElementBytes(const std::string & dtype) {
-    if (dtype == "int8_t" || dtype == "uint8_t") return 1;
+    if (dtype == "bool" || dtype == "int8_t" || dtype == "uint8_t") return 1;
     if (dtype == "int16_t" || dtype == "uint16_t") return 2;
     if (dtype == "int32_t" || dtype == "uint32_t") return 4;
     if (dtype == "int64_t" || dtype == "uint64_t") return 8;
@@ -576,33 +654,23 @@ int SpeRequiredIntAttr(const ir::Call * op, const char * key) {
     return IntAttr(op, key);
 }
 std::string SpeUnaryOpEnum(const std::string & semantic) {
-    if (semantic == "pd_op.sin") return "spe_unary_op::Sin";
-    if (semantic == "pd_op.cos") return "spe_unary_op::Cos";
-    if (semantic == "pd_op.neg") return "spe_unary_op::Neg";
-    if (semantic == "pd_op.softplus") return "spe_unary_op::Softplus";
-    if (semantic == "pd_op.log") return "spe_unary_op::Log";
-    if (semantic == "pd_op.erf") return "spe_unary_op::Erf";
-    if (semantic == "pd_op.sqrt") return "spe_unary_op::Sqrt";
-    if (semantic == "pd_op.tanh") return "spe_unary_op::Tanh";
-    if (semantic == "pd_op.sigmoid") return "spe_unary_op::Sigmoid";
-    if (semantic == "pd_op.relu") return "spe_unary_op::Relu";
-    if (semantic == "pd_op.exp") return "spe_unary_op::Exp";
-    if (semantic == "pd_op.clip") return "spe_unary_op::Clip";
-    if (semantic == "pd_op.swish") return "spe_unary_op::Swish";
-    if (semantic == "pd_op.hard_sigmoid") return "spe_unary_op::HardSigmoid";
-    if (semantic == "pd_op.hard_swish") return "spe_unary_op::HardSwish";
-    if (semantic == "pd_op.gelu") return "spe_unary_op::GeluErf";
     if (semantic == "pd_op.gelu_tanh") return "spe_unary_op::GeluTanh";
-    return "spe_unary_op::UNARY_NONE";
+    const auto * op = ::spacemit::core::FindPointwise(semantic);
+    return op && op->tile_elementwise && op->family == ::spacemit::core::PointwiseFamily::kUnary ?
+               std::string("spe_unary_op::") + op->opcode : "spe_unary_op::UNARY_NONE";
 }
 std::string SpeBinaryOpEnum(const std::string & semantic) {
-    if (semantic == "pd_op.prelu") return "spe_binary_op::PReLU";
-    if (semantic == "pd_op.pow") return "spe_binary_op::POW";
-    if (semantic == "pd_op.add") return "spe_binary_op::ADD";
-    if (semantic == "pd_op.subtract") return "spe_binary_op::SUB";
-    if (semantic == "pd_op.multiply") return "spe_binary_op::MUL";
-    if (semantic == "pd_op.divide") return "spe_binary_op::DIV";
-    return "spe_binary_op::BINARY_NONE";
+    if (semantic == "pd_op.geglu_tanh") return "spe_binary_op::GegluTanh";
+    const auto * op = ::spacemit::core::FindPointwise(semantic);
+    return op && op->family == ::spacemit::core::PointwiseFamily::kBinary ?
+               std::string("spe_binary_op::") + op->opcode : "spe_binary_op::BINARY_NONE";
+}
+std::string SpeReduceOpEnum(const std::string & semantic) {
+    if (semantic == "pd_op.sum") return "spe_reduce_op::ReduceSum";
+    if (semantic == "pd_op.mean") return "spe_reduce_op::ReduceMean";
+    if (semantic == "pd_op.max") return "spe_reduce_op::ReduceMax";
+    if (semantic == "pd_op.min") return "spe_reduce_op::ReduceMin";
+    PADDLE_THROW(::common::errors::InvalidArgument("unsupported SPE reduce op %s", semantic));
 }
 
 const KernelAbi * GetKernelAbi(std::string_view name_space, std::string_view func_name) {
@@ -623,6 +691,10 @@ const KernelAbi * GetKernelAbi(std::string_view func_name) {
     return nullptr;
 }
 
-std::string MakeTemplate(const ir::Call * op) { return Template(op); }
+std::string MakeTemplate(const ir::Call * op) {
+    const auto scope = StringAttr(op, "spe.name_space");
+    const auto * abi = scope.empty() ? nullptr : GetKernelAbi(scope, StringAttr(op, "spe.func_name", op->name));
+    return abi && abi->template_maker ? abi->template_maker(op) : Template(op);
+}
 
 }  // namespace cinn::backends

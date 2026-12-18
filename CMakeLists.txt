@@ -41,7 +41,7 @@ option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
 option(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT "build with memory optimization" ON)
 option(SPACEMIT_EP_BUILD_WITH_LLAMACPP "build with llamacpp" OFF)
-option(SPACEMIT_EP_BUILD_WITH_MLIR
+option(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
        "build with in-process MLIR (spine-mlir) lowering" OFF)
 # The EPC runtime is always built; its wheel remains independently selectable.
 # On first configure the wheel default follows the general Python option.
@@ -50,9 +50,13 @@ option(SPACEMIT_EP_BUILD_EPC_PYTHON "build standalone EPC Python wheel"
 
 set(SPACEMIT_EP_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR})
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+set(SPACEMIT_EP_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}/spacemit_ep")
 file(READ "${SPACEMIT_EP_ROOT_DIR}/VERSION_NUMBER" SPACEMIT_EP_VERSION)
 string(STRIP "${SPACEMIT_EP_VERSION}" SPACEMIT_EP_VERSION)
 string(REGEX MATCH "^[0-9]+" SPACEMIT_EP_SOVERSION "${SPACEMIT_EP_VERSION}")
+string(REGEX MATCH "^[0-9]+(\\.[0-9]+)*" SPACEMIT_EP_CMAKE_VERSION
+             "${SPACEMIT_EP_VERSION}")
 set(SPACEMIT_PUBLIC_INCLUDE_DIRS
     ${CMAKE_CURRENT_BINARY_DIR}/include ${SPACEMIT_EP_ROOT_DIR}/include
     ${SPACEMIT_EP_ROOT_DIR}/src)
@@ -62,8 +66,34 @@ include(cmake/spacemit_targets.cmake)
 option(SPACEMIT_BUILD_OHOS
        "OpenHarmony (musl) build: enable the EP's dlopen-safety link flags" OFF)
 
-if(NOT DEFINED ONNXRUNTIME_INSTALL_DIR)
-  message(FATAL_ERROR "ONNXRUNTIME_INSTALL_DIR must be set.")
+set(ONNXRUNTIME_INSTALL_DIR
+    ""
+    CACHE PATH "Installed ONNX Runtime SDK prefix (auto-fetched when empty)")
+if(NOT ONNXRUNTIME_INSTALL_DIR)
+  include(cmake/spacemit_dependencies.cmake)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)" AND SPACEMIT_BUILD_OHOS)
+    set(_ort_sdk_dep onnxruntime_rv64_ohos)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)")
+    set(_ort_sdk_dep onnxruntime_rv64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_ort_sdk_dep onnxruntime_x86_64)
+  else()
+    message(
+      FATAL_ERROR
+        "No prebuilt ONNX Runtime SDK for ${CMAKE_SYSTEM_PROCESSOR} "
+        "(SPACEMIT_BUILD_OHOS=${SPACEMIT_BUILD_OHOS}); "
+        "set ONNXRUNTIME_INSTALL_DIR explicitly.")
+  endif()
+  FetchContent_Declare(
+    onnxruntime_sdk
+    URL "${DEP_URL_${_ort_sdk_dep}}"
+    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}")
+  FetchContent_MakeAvailable(onnxruntime_sdk)
+  set(ONNXRUNTIME_INSTALL_DIR
+      "${onnxruntime_sdk_SOURCE_DIR}"
+      CACHE PATH "Installed ONNX Runtime SDK prefix (auto-fetched when empty)"
+            FORCE)
+  unset(_ort_sdk_dep)
 endif()
 
 unset(ONNXRUNTIME_INCLUDE_DIR CACHE)
@@ -137,19 +167,64 @@ set(ONNX_LIB onnx onnx_proto)
 set(ONNXRUNTIME_LIB onnxruntime)
 
 # --------------------------------------------------------------------------- #
+# Paddle headers live under src/ (which is in SPACEMIT_PUBLIC_INCLUDE_DIRS), so
+# targets across src/ and test/ may include them without linking paddle_common.
+if(SPACEMIT_BUILD_OHOS)
+  # OpenHarmony uses musl libc, which does not ship <execinfo.h>.
+  add_compile_definitions(PADDLE_WITH_MUSL)
+endif()
+# Upstream Paddle dtype headers specialize std::is_{pod,floating_point,signed,
+# unsigned} for float16/bfloat16/float8/complex. Clang 20+ with libc++ diagnoses
+# these as -Winvalid-specialization errors unless explicitly disabled.
+check_cxx_compiler_flag("-Winvalid-specialization"
+                        SPACEMIT_HAS_INVALID_SPECIALIZATION_FLAG)
+if(SPACEMIT_HAS_INVALID_SPECIALIZATION_FLAG)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-invalid-specialization>)
+endif()
+
 add_subdirectory(src)
 
-install(FILES include/spacemit_ep_plugin.h
-              ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
+        DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
 
-install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
-              src/llm/spine_vision_engine.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
+  install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
+                src/llm/spine_vision_engine.h
+          DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
+endif()
 
 # Install the public core/context and EPC runtime headers.
 spine_install_core_headers()
-install(FILES include/spacemit_epc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/spacemit_epc.h
+        DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
+
+# ── CMake package config and pkg-config files (mirrors ORT SDK layout) ──
+set(SPACEMIT_EP_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/spacemit_ep")
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/spacemit_epConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfig.cmake"
+  INSTALL_DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfigVersion.cmake"
+  VERSION "${SPACEMIT_EP_CMAKE_VERSION}"
+  COMPATIBILITY SameMajorVersion)
+
+install(
+  EXPORT spacemit_epTargets
+  FILE spacemit_epTargets.cmake
+  NAMESPACE spacemit_ep::
+  DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/spacemit_epConfigVersion.cmake"
+        DESTINATION "${SPACEMIT_EP_CMAKE_INSTALL_DIR}")
+
+foreach(_pc_name IN ITEMS spacemit_ep spacemit_core spacemit_epc_runtime)
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/${_pc_name}.pc.in"
+                 "${CMAKE_CURRENT_BINARY_DIR}/${_pc_name}.pc" @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_pc_name}.pc"
+          DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+endforeach()
+unset(_pc_name)
 
 # --------------------------------------------------------------------------- #
 # The internal export sink is needed by the EP even without product tools.
@@ -186,8 +261,11 @@ if(SPACEMIT_EP_BUILD_PYTHON)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
     DEPENDS onnxruntime_ep_spacemit spacemit_core spacemit_ep_python_dir)
 
-  install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/dist
-          DESTINATION ${CMAKE_INSTALL_PREFIX}/python)
+  install(
+    DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/dist/
+    DESTINATION python
+    FILES_MATCHING
+    PATTERN "onnxruntime_ep_spacemit*.whl")
 endif()
 
 if(SPACEMIT_EP_BUILD_EPC_PYTHON)
@@ -213,6 +291,7 @@ endif()
 install(
   FILES doc/samples/README.md
         doc/samples/README_CN.md
+        samples/CMakeLists.txt
         samples/onnxruntime_ep_demo.cc
         samples/onnxruntime_ep_demo.py
         samples/onnxruntime_custom_op_demo.cc
@@ -226,28 +305,10 @@ install(
 install(FILES tools/epc_imagenet_test/create_imagenet_test_list.py
         DESTINATION tools/epc_imagenet_test)
 
-install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
-              src/llm/spine_vision_engine.cc
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/samples)
-
-install(FILES samples/CMakeLists.txt DESTINATION ${CMAKE_INSTALL_PREFIX})
-
-# ── Plugin SDK (demo sources for external plugin development) ──
-install(
-  FILES samples/plugin/CMakeLists.txt
-        doc/plugin/PLUGIN.md
-        samples/plugin/plugin_main.cc
-        samples/plugin/gelu_op.h
-        samples/plugin/gelu_op.cc
-        samples/plugin/layernorm_op.h
-        samples/plugin/layernorm_op.cc
-        samples/plugin/qgelu_op.h
-        samples/plugin/qgelu_op.cc
-  DESTINATION ${CMAKE_INSTALL_PREFIX}/plugin)
-
-install(FILES test/plugin_test_model.py test/test_files/ln_qgelu.onnx
-              test/test_files/qdq_blk.onnx
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/plugin/test_files)
+if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
+  install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
+                src/llm/spine_vision_engine.cc DESTINATION samples)
+endif()
 
 # Build-tree and installed kits share the same architecture-specific layout.
 include(cmake/spine_ccpkg.cmake)

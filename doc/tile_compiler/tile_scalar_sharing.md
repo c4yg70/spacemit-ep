@@ -1,127 +1,65 @@
-# Scalar sharing in final forward IR
+# 最终前向 IR 中的标量共享
 
-Repeated coordinate expressions can share IR handles while still expanding at
-every use in generated C++. Row-pointer arrays amplify this expansion. The
-final forward pipeline therefore materializes eligible scalar expressions as
-ordinary local `Let` statements before rendering C++.
+重复的坐标表达式即使共用 IR 句柄，在生成的 C++ 中仍可能在每个使用点展开。行指针数组会进一步放大这种重复。
+因此，最终前向流水线在生成 C++ 前，将符合条件的标量表达式物化为普通的局部 `Let` 语句。
 
-`spe::ShareTileScalars` runs once on the composed forward function, before
-`AddFunctionWithoutOptim`. Before scalar sharing,
-`RegionLoweredFuncComposer::ComposeWithMetadata` remaps worker references in
-each group, including nested arguments of kernel-call `Evaluate` statements.
-It remaps loop endpoints and output-ordinal bounds on declarations and uses
-together so they describe the same range. It then inserts instrumentation.
-No generic optimizer runs after scalar sharing.
-The pass synchronizes `body_block` and expression `body` and rechecks the
-existing ordinal/counter contract when it changes the function. Initialization
-is not passed through this transformation: its
-downstream collector accepts only its existing loop/kernel-call grammar and
-producer ordering. Init-only registry entries are also ineligible.
+`spe::ShareTileScalars` 在组合后的前向函数上运行一次，位于 `AddFunctionWithoutOptim` 之前。
+共享前，`RegionLoweredFuncComposer::ComposeWithMetadata` 先重映射各组的工作线程引用，包括内核调用 `Evaluate` 语句的嵌套参数。
+循环端点和输出序号边界在声明与使用处同步映射，确保两处描述同一范围，随后插入检测代码。标量共享之后不再运行通用优化器。
+该 pass 同步 `body_block` 与表达式 `body`，修改函数时重新检查已有的序号和计数器约定。
+初始化函数不做此变换，因为下游收集器仅接受原有循环、内核调用语法和生产者顺序。仅用于 Init 的注册项也不参与共享。
 
-## Evaluation and scope rule
+## 求值与作用域规则
 
-Each registered kernel-call `Evaluate` is an independent region. A nonleaf
-scalar expression may be shared only when it occurs at least twice and one
-original occurrence is necessarily evaluated whenever that statement executes.
-The complete emitted argument evaluation must use the closed effect-free
-grammar below. The kernel itself remains the sole effect after its arguments.
-This rule relies on a defined execution of the original mandatory occurrence;
-it does not assume that all integer arithmetic is nontrapping.
+每条已注册的内核调用 `Evaluate` 各自构成独立区域。非叶标量表达式至少出现两次，且每次执行该语句时必然求值其中一个原始出现点，才可共享。
+生成的全部实参求值都须符合下述封闭的无副作用语法。参数求值后，唯一的副作用来自内核本身。规则以原始必求值点的执行有明确定义为前提，不假设所有整数运算都不会触发异常。
 
-Mandatory evaluation propagates through eager arithmetic, comparisons, casts,
-Not and Min/Max, and through every array element. And/Or propagate it only to
-their left operand; Select propagates it only to its condition. A complete
-Boolean or Select tree may itself qualify, but its initializer retains its
-internal conditional evaluation. Eligibility is computed from the original
-statement before inserting any bindings.
+立即求值的算术、比较、类型转换、Not、Min/Max 以及每个数组元素都会传递必求值条件。And/Or 仅传给左操作数，Select 仅传给条件。
+完整布尔树或 Select 树本身可能满足共享条件，但初始化表达式仍保留内部的条件求值。所有资格判定都在插入绑定前基于原语句完成。
 
-The pass never moves work outside an enclosing loop or branch, or across a
-call, store, preparation step, epilogue update, profiling event, or barrier.
-Current scalar For, Let and parameter declarations resolve variable identity.
-An unbound, ambiguous, unsupported or differently typed use makes the statement
-ineligible. Same-name copied uses may resolve to one declaration; sibling
-scopes have independent bindings and sharing state. Generated names are fresh
-ordinary scalars with no ordinal tag or invented bounds. Dependencies are
-declared before their users. When a repeated parent is selected, its children
-are counted once for that initializer, avoiding redundant child bindings that
-only represented duplicated copies of the parent.
+该 pass 不将计算移出外层循环或分支，也不跨越调用、存储、准备步骤、尾处理更新、性能分析事件或屏障。变量身份由当前作用域内的标量 For、Let 和参数声明确定。
+存在未绑定、有歧义、不支持或类型不一致的引用时，整条语句不参与共享。同名的引用副本可解析到同一声明，兄弟作用域的绑定与共享状态彼此独立。
+新生成的名称对应普通标量，无序号标记，也不附加推测的边界。依赖先于使用者声明。
+选中重复的父表达式后，其初始化表达式中的子项只计一次，避免因父表达式重复而生成多余的子项绑定。
 
-## Scalar types and actual C++ evaluation
+## 标量类型与 C++ 实际求值
 
-The initial grammar accepts exact scalar Bool, Int32 and Int64 IR types and
-their supported arithmetic/comparison/Cast/Select nodes. It excludes narrow and
-unsigned integers, vectors, floating arithmetic, C++ qualifiers/handles and
-custom types. This is conservative: an Int16 IR binary operation commonly
-executes as promoted C++ `int`, so introducing a typed Int16 local could create
-a new truncation.
+初版仅接受 IR 类型恰为标量 Bool、Int32、Int64 的表达式及其支持的算术、比较、Cast 和 Select 节点。
+排除窄整数、无符号整数、向量、浮点运算、C++ 限定符、句柄和自定义类型。
+这样限制是因为 Int16 的 IR 二元运算在 C++ 中通常会提升为 `int`，引入 Int16 类型的局部量可能造成额外截断。
 
-Eligibility also checks the expression's actual emitted signed width. Ordinary
-For counters render as `int32_t` even when their IR Var is Int64. The outer
-parallel worker renders as `ptrdiff_t`; the explicit target must be 64-bit for
-this initial pass. For example, two serial counters added together execute in
-32 bits, while adding an Int64 literal executes in 64 bits. Only a candidate
-whose IR type matches its emitted scalar category/width receives a local.
-The signed 64-bit C++ spellings used by literals, `ptrdiff_t` and `int64_t` can
-have different integer ranks; within this closed signed scalar grammar their
-equal width preserves the value conversions. Unknown types remain unchanged.
+还需核对生成代码中表达式实际使用的有符号位宽。普通 For 计数器即使在 IR 中是 Int64 的 Var，也生成为 `int32_t`。
+外层并行工作线程索引生成为 `ptrdiff_t`，初版要求显式目标为 64 位。例如两个串行计数器相加按 32 位执行，加上 Int64 字面量则按 64 位执行。
+仅当 IR 类型与生成的标量类别和位宽一致时才创建局部量。
+字面量、`ptrdiff_t` 和 `int64_t` 在 C++ 中对应的有符号 64 位类型的整数转换等级可能不同，但在这套封闭的有符号标量语法内，同位宽能保持数值转换结果。
+未知类型保持原样。
 
-Modulo has an additional emitter constraint. The C emitter recognizes a
-constant power-of-two divisor and prints a bitmask. Replacing that divisor with
-a local could instead print `%` and change negative-input behavior. Therefore
-the pass accepts only a positive literal divisor representable in Int32,
-preserves that exact divisor leaf, and accounts for the bitmask's emitted
-width. Other modulo forms leave the whole statement unchanged. The pass does
-not normalize arithmetic, repair undefined expressions, or change existing
-compile-time proof diagnostics.
+取模还受代码生成器约束。C 生成器识别常量的二次幂除数并输出位掩码。如果将除数换成局部量，生成器可能改用 `%`，改变负输入的行为。
+因此只接受 Int32 可表示的正整数字面量除数，原样保留该叶节点，并考虑生成位掩码的位宽。其他取模形式使整条语句保持原样。
+该 pass 不做算术规范化，不修复未定义表达式，也不改变已有的编译期证明诊断。
 
-## Structural wrappers and guarded addresses
+## 结构封装与受条件保护的地址
 
-The outer call must match the namespace-aware kernel registry and its read
-arity. Its explicit read arguments are evaluated; write arguments retain
-their original metadata. Unknown nested Calls, Loads and other effects make
-the entire statement ineligible, including when they appear in a lazy arm.
+最外层调用须匹配含命名空间的内核注册项及其读参数个数。显式读参数参与求值，写参数保留原元数据。未知的嵌套 Call、Load 和其他副作用即使只出现在惰性分支内，也会使整条语句失去共享资格。
 
-Known Tensor/Buffer bindings are nonextractable address leaves. The admitted
-address computation is the existing `Add(tensor, scalar_offset)` form. The
-`spe_array` wrapper retains its type, element order and full-expression
-lifetime. `spe_row_ptr` retains its original conditional address construction:
-only its condition supplies mandatory facts; no address is formed for an
-invalid row. Static pad/null/fill wrappers remain opaque.
+已知 Tensor/Buffer 绑定是不可提取的地址叶节点。地址运算只允许现有的 `Add(tensor, scalar_offset)` 形式。
+`spe_array` 封装保留类型、元素顺序和完整表达式的生命周期。
+`spe_row_ptr` 保留原来的条件地址构造，只有条件本身提供必求值信息，无效行不构造地址。静态填充、空指针和填充值封装保持不透明。
 
-An exact scalar descendant inside a guarded pointer offset may be replaced
-only after an independent mandatory occurrence in that same statement has
-made it eligible. A pointer-only scalar expression cannot qualify. Neither the
-pointer base, pointer addition nor conditional/null structure is extracted or
-moved. The transformed row pointer still evaluates its address only in its
-original valid arm.
+受保护指针偏移中的标量子表达式，必须在同一语句中另有独立的必求值点，且两者精确匹配，才可替换。仅在指针中出现的标量表达式不符合条件。
+指针基址、指针加法及条件和空指针结构均不提取或移动。变换后的行指针仍只在原有的有效分支内求地址。
 
-Epilogues have distinct statement and argument semantics. A prior statement
-materializes the `make_epilogue` / `epilogue_update` chain, including any Loads
-and field updates. At kernel argument position, the emitter uses only the
-address identified by `spe.epilogue_name`. Such an argument is an opaque leaf
-only when a valid same-name declaration chain lexically dominates it. The
-original statement and argument-chain handles remain unchanged; their children
-are not copied, rewritten or mistakenly evaluated again. Branch-local
-declarations cannot establish bindings in sibling or enclosing scopes.
+尾处理在语句位置和参数位置的语义不同。前置语句物化 `make_epilogue` / `epilogue_update` 链，包含其中的 Load 和字段更新。
+作为内核参数时，生成器只使用 `spe.epilogue_name` 指定的地址。只有词法作用域中存在支配该参数的有效同名声明链，才能将其视为不透明叶节点。
+原语句和参数链句柄保持不变，不复制、改写或重复求值其子节点。分支内的声明不能在兄弟或外层作用域建立绑定。
 
-## Representation and verification
+## 表示与验证
 
-Statement-local interning keys contain the node kind, exact admitted IR type,
-emitted scalar category, raw index flag, literal value, resolved declaration
-identity and child IDs. It does not use printed text, algebraic equality or
-generic `IRCompare`. Unsupported argument syntax retains the original statement.
-Replacement preserves the original operation grouping and types; private node
-shells avoid constructors that would promote or fold shared caller-owned
-children in place. The pass does not mutate original expression trees.
+语句内的驻留键由节点种类、允许的精确 IR 类型、生成的标量类别、原始索引标志、字面值、解析后的声明身份及子节点 ID 组成。
+匹配不依赖打印文本、代数等价或通用 `IRCompare`。参数语法不支持时保留原语句。
+替换保持原有运算分组和类型，使用私有节点外壳，避免构造函数原地提升或折叠调用方持有的共享子节点。原表达式树不会被修改。
 
-The dedicated scalar-sharing suite has been removed; the pass is now covered
-indirectly by the E2E model blocks whose epilogues and prepared values exercise
-it. The contract below is unchanged. It used to exercise lazy
-division/overflow, masked addresses, explicit effects, epilogue address binding,
-declaration resolution, sibling and statement boundaries, narrow types, serial
-counter promotion, modulo emission, original tree preservation, dependency
-ordering, both function representations and init
-grammar. Full-model validation must additionally compare the original kernel
-calls after expanding only the introduced locals, retain numerical diagnostics,
-and measure both the added IR-pass cost and external compilation savings with
-fresh artifacts. Smaller source alone is not a runtime or performance proof.
+专用标量共享测试集已移除，目前由涉及尾处理和预备值的端到端模型块间接覆盖。验证要求不变。
+原测试覆盖惰性除法与溢出、掩码地址、显式副作用、尾处理地址绑定、声明解析、兄弟作用域与语句边界、窄类型、串行计数器提升、取模代码生成、原树保留、依赖顺序、两种函数表示及初始化语法。
+整模型验证还需仅展开新引入的局部量后与原内核调用对比，保留数值诊断，并用新构建的产物同时测量 IR 处理新增开销和外部编译节省的时间。
+仅凭源码缩短不能证明运行正确或性能提升。

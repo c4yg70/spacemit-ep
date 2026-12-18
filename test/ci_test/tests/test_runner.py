@@ -211,6 +211,7 @@ def test_native_accuracy_runner_registers_the_library_without_legacy_flags():
     assert "-X" not in argv
     assert argv[argv.index("-r") + 1] == "2"
     assert "session.qdqisint8allowed|1" in argv[argv.index("-C") + 1]
+    assert "optimization.disable_specified_optimizers|WeightBiasQuantization" in argv[argv.index("-C") + 1].split()
     assert "--cosine" not in argv
 
 
@@ -233,6 +234,7 @@ def test_native_performance_runner_cannot_silently_use_cpu_without_plugin_regist
     assert argv[argv.index("--plugin_eps") + 1] == "SpacemiTExecutionProvider"
     assert "-e" not in argv
     assert "--plugin_ep_force_cpu_allocator" not in argv
+    assert "optimization.disable_specified_optimizers|WeightBiasQuantization" in argv[argv.index("-C") + 1].split()
     assert "--cosine" not in argv
 
 
@@ -429,4 +431,280 @@ def test_performance_shape_override_reaches_native_input_generator():
         "input_shapes": {"image": [1, 3, 640, 640]},
     }}
     argv = build_command(case, "package", "model.onnx")
+    assert "-I" in argv
     assert argv[argv.index("--data_shape") + 1] == "image:[1,3,640,640]"
+
+
+def test_performance_uses_dataset_values_and_uploads_them_with_the_model(tmp_path):
+    content = configuration()
+    model = content["models"]["model"]
+    model["model_path"] = "speech/model/int8/model.onnx"
+    config = model["performance"][0]
+    config["use_dataset_inputs"] = True
+    config["input_shapes"] = {"tokens": [1, 16]}
+    model["performance"] = [config]
+    dataset = tmp_path / "speech" / "model" / "int8" / "test_case_0"
+    dataset.mkdir(parents=True)
+    (dataset.parent / "model.onnx").write_bytes(b"model")
+    (dataset / "input_0.pb").write_bytes(b"tokens")
+
+    class DatasetDevice(FakeDevice):
+        def upload_path(self, local, relative):
+            assert local == dataset.parent
+            return super().upload_path(local, relative)
+
+    FakeDevice.responses = [(0, PERFORMANCE)]
+    assert main("performance", invocation(tmp_path, content), device_factory=DatasetDevice) == 0
+    command = FakeDevice.instances[0].calls[0]["argv"]
+    assert "-I" not in command
+    assert command[command.index("--data_shape") + 1] == "tokens:[1,16]"
+    assert Path(command[-1]).name == "model.onnx"
+
+
+def test_input_shapes_allowed_only_for_ort_default_performance(tmp_path):
+    from types import SimpleNamespace
+    from common.runner import _case_input, _resolve_epc_inputs
+
+    model = tmp_path / "m.onnx"
+    model.write_bytes(b"onnx")
+    args = SimpleNamespace(
+        remote_modelzoo_root="/remote/mz",
+        remote_test_data_root="/remote/mz",
+        modelzoo_root=tmp_path,
+        test_data_root=None,
+    )
+    prepared = {"cores": 8, "uploaded": {}, "compiled_bundles": {}}
+    perf_case = {
+        "suite": "performance",
+        "model_path": "m.onnx",
+        "test_config": {
+            "threads": 4, "executors": 1,
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    assert _case_input(perf_case, args, None, prepared) == "/remote/mz/m.onnx"
+
+    acc_case = {
+        "suite": "accuracy",
+        "model_path": "m.onnx",
+        "test_config": {
+            "threads": 4, "executors": 1, "data_path": ".",
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    with pytest.raises(ValueError, match="ort_default performance"):
+        _case_input(acc_case, args, None, prepared)
+
+    epc_case = {
+        "suite": "performance",
+        "backend": "epc_tile",
+        "model_path": "m.onnx",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "executors": 1,
+            "input_shapes": {"hidden_states": [1, 128, 896]},
+        },
+    }
+    with pytest.raises(ValueError, match="fixed-shape"):
+        _resolve_epc_inputs(epc_case, args, None, prepared, tmp_path)
+
+
+def test_epc_command_and_metric_parsers():
+    from common.runner import parse_epc_accuracy, parse_epc_performance
+
+    perf_case = {
+        "suite": "performance",
+        "backend": "epc_tile",
+        "test_config": {"backend": "epc_tile", "threads": 4, "mode": "times", "iterations": 100, "concurrency": 1},
+    }
+    perf_argv = build_command(perf_case, "package", "/remote/epc_model_k3_t4")
+    assert perf_argv == [
+        "package/bin/epc_model_runner",
+        "--model", "/remote/epc_model_k3_t4",
+        "--runs", "100",
+        "--warmup", "10",
+        "-c", "1",
+    ]
+    perf_metrics = parse_epc_performance(
+        "ctx 0        min 3.100  mean 3.500  median 3.400  p90 3.900  max 4.200 ms  (100 runs, 10 warmup)\n"
+        "wall         350.000 ms\n"
+        "peak ws     128.5 MiB (VmHWM)\n"
+    )
+    assert perf_metrics["p50_latency_ms"] == 3.4
+    assert perf_metrics["avg_latency_ms"] == 3.5
+    assert perf_metrics["p90_latency_ms"] == 3.9
+    assert perf_metrics["working_set_mib"] == 128.5
+    assert perf_metrics["completed_requests"] == 100
+
+    acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0, "atol": 0, "cosine": 0.999,
+        },
+    }
+    acc_argv = build_command(acc_case, "package", "/remote/bundle", data_path="/remote/data")
+    assert acc_argv == [
+        "package/bin/epc_test_runner",
+        "--epc_model", "/remote/bundle",
+        "--dataset", "/remote/data",
+        "--context", "1",
+        "--atol", "nan",
+        "--rtol", "nan",
+    ]
+    fp16_acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0.001, "atol": 0.001, "cosine": 0.999,
+        },
+    }
+    assert build_command(fp16_acc_case, "package", "/remote/bundle", data_path="/remote/data")[-4:] == [
+        "--atol", "nan", "--rtol", "nan",
+    ]
+    fp32_acc_case = {
+        "suite": "accuracy",
+        "backend": "epc_tile",
+        "test_config": {
+            "backend": "epc_tile", "threads": 4, "concurrency": 1,
+            "rtol": 0.0001, "atol": 0.0001,
+        },
+    }
+    assert build_command(fp32_acc_case, "package", "/remote/bundle", data_path="/remote/data")[-4:] == [
+        "--atol", "0.0001", "--rtol", "0.0001",
+    ]
+    acc_metrics = parse_epc_accuracy("OK samples=5 compared=5 failed=0 unchecked=0\n")
+    assert acc_metrics == {"models": 1, "total": 5, "succeeded": 5, "failed": 0, "not_implemented": 0}
+
+
+def _write_prebuilt_bundle(path):
+    path.mkdir(parents=True)
+    for name in ("model.json", "model.so", "weights.safetensors"):
+        (path / name).write_bytes(b"prebuilt-" + name.encode())
+
+
+@pytest.mark.parametrize("flags, t4_source, compiled_threads", [
+    ([], "compiled", ["4", "8"]),
+    (["--no-rebuild-epc-tile"], "prebuilt", ["8"]),
+])
+def test_epc_tile_bundle_selection_and_run_cache(tmp_path, flags, t4_source, compiled_threads):
+    modelzoo = tmp_path / "modelzoo"
+    onnx_file = modelzoo / "classification" / "net" / "fp16" / "net.fp16.onnx"
+    onnx_file.parent.mkdir(parents=True)
+    onnx_file.write_bytes(b"onnx-bytes")
+
+    # Fake host epc_cli script that publishes a bundle when invoked
+    fake_epc_cli = tmp_path / "fake_epc_cli.py"
+    fake_epc_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "threads = sys.argv[sys.argv.index('--threads') + 1]\n"
+        "with pathlib.Path(__file__).with_suffix('.log').open('a') as log:\n"
+        "    print(threads, file=log)\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for name in ('model.json', 'model.so', 'weights.safetensors'):\n"
+        "    (out / name).write_bytes(f'compiled-{threads}-{name}'.encode())\n",
+        encoding="utf-8",
+    )
+    fake_epc_cli.chmod(0o755)
+
+    # Prebuilt t4 exists; t8 is absent and must be compiled on demand.
+    prebuilt = onnx_file.parent / "epc_model_k3_t4"
+    _write_prebuilt_bundle(prebuilt)
+
+    document = {
+        "schema_version": 1,
+        "models": {
+            "net_fp16": {
+                "model_path": "classification/net/fp16/net.fp16.onnx",
+                "data_type": "fp16",
+                "accuracy": [],
+                "performance": [
+                    {
+                        "id": "epc_tile_k3_t4",
+                        "backend": "epc_tile",
+                        "target": "k3",
+                        "threads": 4,
+                        "bundle_path": "classification/net/fp16/epc_model_k3_t4",
+                        "mode": "times",
+                        "iterations": 10,
+                        "samples": 1,
+                        "timeout_seconds": 30,
+                    },
+                    {
+                        "id": "epc_tile_k3_t8",
+                        "backend": "epc_tile",
+                        "target": "k3",
+                        "threads": 8,
+                        "bundle_path": "classification/net/fp16/epc_model_k3_t8",
+                        "mode": "times",
+                        "iterations": 10,
+                        "samples": 1,
+                        "timeout_seconds": 30,
+                    },
+                ],
+            }
+        },
+    }
+    # A second case with the same compile inputs must not invoke epc_cli again.
+    configs = document["models"]["net_fp16"]["performance"]
+    configs.append(dict(configs[0], id="t4_again"))
+    FakeDevice.responses = [
+        (0, "ctx 0 min 1.0 mean 1.2 median 1.1 p90 1.3 max 1.4 ms (10 runs, 10 warmup)\nwall 12.0 ms\npeak ws 32.0 MiB (VmHWM)\n"),
+        (0, "ctx 0 min 0.8 mean 0.9 median 0.9 p90 1.0 max 1.1 ms (10 runs, 10 warmup)\nwall 9.0 ms\npeak ws 36.0 MiB (VmHWM)\n"),
+    ]
+    FakeDevice.responses.append(FakeDevice.responses[0])
+    cases_path = tmp_path / "cases.json"
+    cases_path.write_text(json.dumps(document), encoding="utf-8")
+    pkg = tmp_path / "ort.tar.gz"
+    pkg.write_bytes(b"package")
+    argv = [
+        "--cases", str(cases_path),
+        "--output-dir", str(tmp_path / "report"),
+        "--target", "k3",
+        "--backend", "epc_tile",
+        "--device", "k3=board",
+        "--remote-work-root", "/remote/work",
+        "--modelzoo-root", str(modelzoo),
+        "--execute-pkg", str(pkg),
+        "--epc-cli", str(fake_epc_cli),
+        *flags,
+    ]
+    assert main("performance", argv, device_factory=FakeDevice) == 0
+    report = results(tmp_path)
+    by_id = {c["config_id"]: c for c in report["cases"]}
+    assert all(case["status"] == "PASS" for case in report["cases"])
+    assert fake_epc_cli.with_suffix(".log").read_text().splitlines() == compiled_threads
+    assert (prebuilt / "model.so").read_bytes() == b"prebuilt-model.so"
+    assert by_id["epc_tile_k3_t4"]["bundle_source"] == by_id["t4_again"]["bundle_source"] == t4_source
+    assert by_id["epc_tile_k3_t4"]["bundle_sha256"] == by_id["t4_again"]["bundle_sha256"]
+    assert by_id["epc_tile_k3_t8"]["bundle_source"] == "compiled"
+    assert by_id["epc_tile_k3_t4"]["bundle_sha256"] != by_id["epc_tile_k3_t8"]["bundle_sha256"]
+
+
+def test_epc_tile_rebuild_failure_does_not_fall_back_or_block_prebuilt_mlir(tmp_path):
+    document = configuration()
+    document["models"]["model"]["accuracy"] = [
+        {"id": backend, "backend": backend, "target": "k3", "threads": 4, "timeout_seconds": 10,
+         "bundle_path": backend, "data_path": "golden", "repeat": 1, "rtol": 0, "atol": 0}
+        for backend in ("epc_tile", "epc_mlir")
+    ]
+    for backend in ("epc_tile", "epc_mlir"):
+        _write_prebuilt_bundle(tmp_path / backend)
+    compiler = tmp_path / "epc_cli"
+    compiler.write_text("#!/bin/sh\nexit 3\n")
+    compiler.chmod(0o755)
+    argv = invocation(tmp_path, document) + [
+        "--backend", "epc_tile", "--backend", "epc_mlir", "--rebuild-epc-tile",
+        "--epc-cli", str(compiler), "--remote-test-data-root", "datasets",
+    ]
+    FakeDevice.responses = [(0, "OK samples=2 compared=2 failed=0 unchecked=0\n")]
+
+    assert main("accuracy", argv, device_factory=FakeDevice) == 2
+    tile, mlir = results(tmp_path)["cases"]
+    assert tile["status"] == "ERROR" and not tile["executed"]
+    assert "epc_cli compilation failed (exit 3)" in tile["message"]
+    assert mlir["status"] == "PASS" and mlir["bundle_source"] == "prebuilt"
+    assert len(FakeDevice.instances[0].calls) == 1

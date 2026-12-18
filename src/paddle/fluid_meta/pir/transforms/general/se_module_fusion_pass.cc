@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/se_module_fusion_pass.h"
 
 #include <string>
@@ -10,7 +11,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include <algorithm>
@@ -83,7 +84,8 @@ bool IsGlobalAvgPool(::pir::Operation * op) {
     const auto input = ValueDims(op->operand_source(0));
     const auto output = ValueDims(op->result(0));
     if (input.size() != 4 || output.size() != 4 ||
-        std::any_of(input.begin(), input.end(), [](int64_t d) { return d <= 0; }) ||
+        (input[0] != -1 && input[0] <= 0) ||
+        std::any_of(input.begin() + 1, input.end(), [](int64_t d) { return d <= 0; }) ||
         output != std::vector<int64_t>{ input[0], 1, 1, input[3] } ||
         ValueDtype(op->operand_source(0)) != ValueDtype(op->result(0))) return false;
     if (IsNamed(op, "pd_op.poolnd_global_avg")) {
@@ -121,7 +123,7 @@ std::string ActivationKind(::pir::Operation * op) {
 // Exporters can encode ReLU in a signed INT8 QDQ with zero_point=-128:
 // its real lower bound is exactly zero. Preserve that activation while
 // promoting away rounding and the upper saturation bound inside SE.
-bool EncodedRelu(::pir::Value wrapped, ::pir::Value real, const QuantizationContext * constants) {
+bool EncodedRelu(::pir::Value wrapped, ::pir::Value real, const TensorDataContext * constants) {
     if (!constants) return false;
     auto * dq = wrapped.defining_op();
     if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3 || dq->num_results() != 1) return false;
@@ -138,14 +140,14 @@ bool EncodedRelu(::pir::Value wrapped, ::pir::Value real, const QuantizationCont
            zero == std::vector<double>{ -128 };
 }
 
-bool ConstantRealParameter(::pir::Value value, const QuantizationContext * constants) {
+bool ConstantRealParameter(::pir::Value value, const TensorDataContext * constants) {
     auto * producer = value.defining_op();
     if (IsNamed(producer, "pd_op.dequantize_linear")) {
         if (!constants || producer->num_operands() != 3) return false;
         // The binder evaluates these parameters with their own encoding. Only
         // activation QDQ is bypassed by the half-interior precision policy.
         for (auto operand : producer->operands_source()) {
-            if (!constants->IsInitializer(operand) || constants->Read(operand).empty()) return false;
+            if (!constants->IsInitializer(operand) || !constants->HasNonemptyPayload(operand)) return false;
         }
         return true;
     }
@@ -153,7 +155,7 @@ bool ConstantRealParameter(::pir::Value value, const QuantizationContext * const
 }
 
 // Pointwise real-domain FC with constant OIHW weights and bias, including DQ.
-bool IsSeFcConv(::pir::Operation * op, const QuantizationContext * constants) {
+bool IsSeFcConv(::pir::Operation * op, const TensorDataContext * constants) {
     if (!IsNamed(op, "pd_op.conv2d") || !EmptyExtraOperands(op, 3) ||
         !NoActivationEpilogue(op) || !StringIs(op, "data_format", "NHWC") || !StringIs(op, "weight_format", "OIHW", true) ||
         !StringIs(op, "precision", "float", true) || !IntegerIs(op, "group", 1) ||
@@ -177,8 +179,7 @@ bool IsSeFcConv(::pir::Operation * op, const QuantizationContext * constants) {
 bool TryFuseSEModule(::pir::Operation *          mul,
                      ::pir::Block &              block,
                      std::vector<::pir::Value> * outputs,
-                     QuantizationContext *       constants,
-                     std::vector<::pir::Value> * initializers) {
+                     TensorDataContext *       constants, bool bind_qdq) {
     if (!IsNamed(mul, "pd_op.multiply") || !EmptyExtraOperands(mul, 2) ||
         !StringIs(mul, "precision", "float", true)) {
         return false;
@@ -205,7 +206,7 @@ bool TryFuseSEModule(::pir::Operation *          mul,
             IsNamed(gate_dq, "pd_op.dequantize_linear") ? gate_dq->operand_source(0).defining_op() : nullptr;
         const bool has_gate_encoding =
             IsNamed(gate_q, "pd_op.quantize_linear") && ValueDtype(gate_q->result(0)).isa<::pir::Int8Type>();
-        if (has_gate_encoding && gate_q->HasAttribute("quantize_dtype")) continue;
+        if (has_gate_encoding && (!bind_qdq || gate_q->HasAttribute("quantize_dtype"))) continue;
         if (IsNamed(input_side.defining_op(), "pd_op.dequantize_linear") && !has_gate_encoding) {
             continue;
         }
@@ -254,6 +255,9 @@ bool TryFuseSEModule(::pir::Operation *          mul,
             std::any_of(to_erase.begin(), to_erase.end(), [](::pir::Operation * op) {
                 return IsNamed(op, "pd_op.quantize_linear") || IsNamed(op, "pd_op.dequantize_linear");
             });
+        // Floating SE preserves a symbolic batch and binds it in Forward.
+        // Encoded SE requires static specialization for its FP16 parameters.
+        if (encoded && ValueDims(gap->operand_source(0)).front() < 0) continue;
         if (encoded && (!has_gate_encoding || !is_dq(input_side) || !is_dq(conv1->operand_source(1)) ||
                         !is_dq(conv2->operand_source(1)))) {
             continue;
@@ -298,7 +302,7 @@ bool TryFuseSEModule(::pir::Operation *          mul,
             // source chain unless the ordinary QDQ binder can commit int8 SE.
             const bool observable = outputs &&
                 std::find(outputs->begin(), outputs->end(), mul->result(0)) != outputs->end();
-            if (!constants || !initializers || observable || mul->result(0).use_count() != 1) {
+            if (!constants || observable || mul->result(0).use_count() != 1) {
                 continue;
             }
             output_q = mul->result(0).use_begin()->owner();
@@ -311,12 +315,13 @@ bool TryFuseSEModule(::pir::Operation *          mul,
         if (fused == nullptr) {
             return false;
         }
+        CopySourceProvenance(mul->result(0), fused->result(0));
         if (output_q) {
             output_q->operand(0).set_source(fused->result(0));
             bool committed      = false;
             bool commit_started = false;
             try {
-                committed = TryFuseQdq(output_q, block, outputs, *constants, initializers, &commit_started);
+                committed = TryFuseQdq(output_q, block, outputs, *constants, &commit_started);
             } catch (...) {
                 // The binder may have erased output_q/fused once commit starts.
                 // Never dereference them to pretend a commit failure rolled back.
@@ -349,21 +354,19 @@ bool TryFuseSEModule(::pir::Operation *          mul,
 
 }  // namespace
 
-SEModuleFusionPass::SEModuleFusionPass() : ::pir::Pass("se_module_fusion_pass", 2) {}
+SEModuleFusionPass::SEModuleFusionPass(bool bind_qdq) : ::pir::Pass("se_module_fusion_pass", 2), bind_qdq_(bind_qdq) {}
 
 void SEModuleFusionPass::Run(::pir::Operation * op) {
     auto           module_op = op->dyn_cast<::pir::ModuleOp>();
     ::pir::Block & block     = module_op.block();
-    auto *         outputs   = Has(kGraphOutputsAttr) ? &Get<std::vector<::pir::Value>>(kGraphOutputsAttr) : nullptr;
+    auto *         outputs   = ::pir::GraphOutputs(*this);
 
-    auto * constants = Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
-    auto * initializers = Has(kQuantizationInitializersAttr) ?
-        &Get<std::vector<::pir::Value>>(kQuantizationInitializersAttr) : nullptr;
+    auto * constants = ::pir::GraphTensors(*this);
     bool   changed;
     do {
         changed = false;
         for (auto & candidate : block) {
-            if (TryFuseSEModule(&candidate, block, outputs, constants, initializers)) {
+            if (TryFuseSEModule(&candidate, block, outputs, constants, bind_qdq_)) {
                 changed = true;
                 break;
             }
@@ -371,8 +374,8 @@ void SEModuleFusionPass::Run(::pir::Operation * op) {
     } while (changed);
 }
 
-std::unique_ptr<::pir::Pass> CreateSEModuleFusionPass() {
-    return std::make_unique<SEModuleFusionPass>();
+std::unique_ptr<::pir::Pass> CreateSEModuleFusionPass(bool bind_qdq) {
+    return std::make_unique<SEModuleFusionPass>(bind_qdq);
 }
 
 }  // namespace pir

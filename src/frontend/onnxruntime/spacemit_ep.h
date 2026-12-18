@@ -28,15 +28,21 @@ struct OrtKernelContext;
 namespace onnxruntime {
 namespace spacemit {
 
+// Fingerprint the original imported graph before backend legalization.
+uint64_t GraphModelHash(const ::spacemit::framework::SpineGraph & graph);
+
 /// SpacemiT execution provider, implemented as a standard ONNX Runtime plugin EP.
 ///
 /// The previous implementation derived from onnxruntime::IExecutionProvider, an ORT-internal
 /// interface that a plugin library cannot link against. This class owns an OrtEp instance and
 /// implements the OrtEp C vtable declared in onnxruntime_ep_c_api.h.
 ///
-/// The engine-facing work is unchanged: GetCapability still selects nodes through
-/// the backend-independent SpineOpManager whitelist. Compile imports each fused
-/// SpineGraph, validates the chosen backend, then constructs its SpineGraphExecutor.
+/// GetCapability determines ORT subgraph admission directly from Default
+/// capability (independent of the selected backend, plus user disable filters
+/// and partition self-containment checks) so unsupported or boundary-broken
+/// nodes fall back cleanly to ORT. Compile validates each fused SpineGraph
+/// against the selected backend through CheckAndLegalizeGraph before
+/// constructing its executor.
 class SpacemitEp : public OrtEp {
   public:
     SpacemitEp(const OrtApi & ort_api, const OrtEpApi & ep_api, const SpaceMITExecutionProviderInfo & info);
@@ -111,9 +117,9 @@ class SpacemitEp : public OrtEp {
     /// Per-fused-node data owned by this EP, referenced by the OrtNodeComputeInfo this EP
     /// returns from Compile.
     struct ComputeInfoHandle {
-        OrtNodeComputeInfo vtable{};
-        SpacemitEp *       ep = nullptr;
-        std::string        fused_node_name;
+        OrtNodeComputeInfo                 vtable{};
+        SpacemitEp *                       ep = nullptr;
+        std::unique_ptr<NodeFunctionState> state;
     };
 
     const OrtApi &                ort_api_;
@@ -121,16 +127,15 @@ class SpacemitEp : public OrtEp {
     SpaceMITExecutionProviderInfo info_;
     SpineOpManager                op_manager_;
 
-    std::unordered_map<std::string, std::unique_ptr<NodeFunctionState>> node_function_states_;
-
     /// Kept alive for as long as ORT holds the OrtNodeComputeInfo pointers returned by Compile.
     std::vector<std::unique_ptr<ComputeInfoHandle>> compute_info_handles_;
 
     std::unique_ptr<::spacemit::core::SpineProfile>                       spine_profile_{ nullptr };
     std::unordered_map<std::thread::id, ::spacemit::core::SpineTimePoint> spine_profile_start_points_;
 
-    /// Plugin libraries loaded by this EP instance, released after owned executors die.
-    std::vector<std::pair<std::string, std::string>> loaded_plugins_;
+    /// Whole-model ONNX I/O order captured unconditionally in GetCapability for downstream consumers.
+    std::vector<std::string> model_inputs_;
+    std::vector<std::string> model_outputs_;
 };
 
 }  // namespace spacemit

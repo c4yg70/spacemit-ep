@@ -127,27 +127,75 @@ std::shared_ptr<const ONNX_NAMESPACE::TensorProto> NormalizeInitializerData(
     return normalized;
 }
 
-int ConvertToOnnxDataType(DLDataType data_type) {
+// Unsupported declarations can belong to nodes that stay on ORT. Decode
+// without throwing while building the source graph, before partitioning.
+DLDataType DeclaredDType(int data_type) {
+    switch (data_type) {
+        case ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED:
+            return core::dtype::kUndefined;
+        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
+            return core::dtype::kFloat16;
+        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
+            return core::dtype::kFloat32;
+        case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
+            return core::dtype::kFloat64;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT64:
+            return core::dtype::kInt64;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
+            return core::dtype::kUInt64;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT32:
+            return core::dtype::kInt32;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
+            return core::dtype::kUInt32;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT16:
+            return core::dtype::kInt16;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
+            return core::dtype::kUInt16;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT8:
+            return core::dtype::kInt8;
+        case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
+            return core::dtype::kUInt8;
+        case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
+            return core::dtype::kBool;
+        default:
+            return core::dtype::kUndefined;
+    }
+}
+
+}  // namespace
+
+int SpineTensor::ConvertToOnnxDataType(DLDataType data_type) {
     switch (core::DTypeKey(data_type)) {
         case core::DTypeKey(core::dtype::kFloat16):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
         case core::DTypeKey(core::dtype::kFloat32):
             return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+        case core::DTypeKey(core::dtype::kFloat64):
+            return ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
         case core::DTypeKey(core::dtype::kInt64):
             return ONNX_NAMESPACE::TensorProto_DataType_INT64;
+        case core::DTypeKey(core::dtype::kUInt64):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT64;
         case core::DTypeKey(core::dtype::kInt32):
             return ONNX_NAMESPACE::TensorProto_DataType_INT32;
+        case core::DTypeKey(core::dtype::kUInt32):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT32;
         case core::DTypeKey(core::dtype::kInt16):
             return ONNX_NAMESPACE::TensorProto_DataType_INT16;
+        case core::DTypeKey(core::dtype::kUInt16):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT16;
         case core::DTypeKey(core::dtype::kInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_INT8;
         case core::DTypeKey(core::dtype::kUInt8):
             return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
+        case core::DTypeKey(core::dtype::kBool):
+            return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
         default:
             return ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
     }
 }
 
+namespace {
 void FillTypeFromTensor(const SpineTensor & tensor, ONNX_NAMESPACE::TypeProto * type_proto) {
     auto * tensor_type = type_proto->mutable_tensor_type();
     auto   data_type   = core::dtype::kUndefined;
@@ -156,16 +204,25 @@ void FillTypeFromTensor(const SpineTensor & tensor, ONNX_NAMESPACE::TypeProto * 
     } catch (...) {
         data_type = core::dtype::kUndefined;
     }
-    tensor_type->set_elem_type(ConvertToOnnxDataType(data_type));
+    tensor_type->set_elem_type(SpineTensor::ConvertToOnnxDataType(data_type));
 
+    if (!tensor.HasKnownRank()) {
+        tensor_type->clear_shape();
+        return;
+    }
     auto * shape_proto = tensor_type->mutable_shape();
     shape_proto->clear_dim();
-    const auto dims = tensor.Dim();
+    const auto * declared_shape = tensor.GetShape();
+    const auto   dims           = tensor.Dim();
     for (size_t i = 0; i < dims.size(); ++i) {
         auto * dim_proto = shape_proto->add_dim();
         auto   dim_value = dims[i];
         if (dim_value < 0) {
-            dim_proto->set_dim_param("unk_" + std::to_string(i));
+            if (declared_shape != nullptr && static_cast<int>(i) < declared_shape->dim_size() &&
+                declared_shape->dim(static_cast<int>(i)).has_dim_param() &&
+                !declared_shape->dim(static_cast<int>(i)).dim_param().empty()) {
+                dim_proto->set_dim_param(declared_shape->dim(static_cast<int>(i)).dim_param());
+            }
         } else {
             dim_proto->set_dim_value(dim_value);
         }
@@ -185,6 +242,7 @@ void FillValueInfoFromTensor(const SpineTensor * tensor, ONNX_NAMESPACE::ValueIn
 SpineTensor SpineNode::empty_tensor_ = SpineTensor("");
 
 void SpineTensor::SetDeclaredType(ONNX_NAMESPACE::TypeProto type) {
+    declared_dtype_ = DeclaredDType(type.tensor_type().elem_type());
     arg_type_proto_ = std::make_unique<ONNX_NAMESPACE::TypeProto>(std::move(type));
 }
 
@@ -195,6 +253,7 @@ const std::string & SpineTensor::Name() const {
 }
 
 void SpineTensor::CopyDeclaredTypeFrom(const SpineTensor & source) {
+    declared_dtype_ = source.declared_dtype_;
     arg_type_proto_ =
         source.arg_type_proto_ ? std::make_unique<ONNX_NAMESPACE::TypeProto>(*source.arg_type_proto_) : nullptr;
 }
@@ -205,95 +264,82 @@ const ONNX_NAMESPACE::TensorShapeProto * SpineTensor::GetShape() const {
     }
 
     const auto & tensor_type = arg_type_proto_->tensor_type();
-    if (tensor_type.elem_type() != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED && tensor_type.has_shape()) {
-        return &tensor_type.shape();
+    return tensor_type.has_shape() ? &tensor_type.shape() : nullptr;
+}
+
+const SpineDims * SpineTensor::ShapeOverride() const {
+    if (runtime_info_.dtype != core::dtype::kUndefined) {
+        return &runtime_info_.shape;
     }
-    return nullptr;
+    return explicit_shape_ ? &*explicit_shape_ : nullptr;
+}
+
+bool SpineTensor::HasKnownRank() const {
+    return ShapeOverride() || GetShape();
+}
+
+size_t SpineTensor::Rank() const {
+    if (const auto * dims = ShapeOverride()) {
+        return dims->size();
+    }
+    const auto * declared = GetShape();
+    return declared ? declared->dim_size() : 0;
+}
+
+int64_t SpineTensor::DimAt(size_t axis) const {
+    if (const auto * dims = ShapeOverride()) {
+        SPINE_EXPECT(axis < dims->size(), "Invalid axis {} for {}", axis, Name());
+        return (*dims)[axis];
+    }
+    const auto * declared = GetShape();
+    SPINE_EXPECT(declared && axis < static_cast<size_t>(declared->dim_size()), "Invalid axis {} for {}", axis, Name());
+    const auto & dim = declared->dim(static_cast<int>(axis));
+    return dim.has_dim_value() ? dim.dim_value() : core::kSpineDynamicDim;
 }
 
 SpineDims SpineTensor::Dim() const {
-    if (runtime_info_.dtype != core::dtype::kUndefined) {
-        return runtime_info_.shape;
+    if (const auto * dims = ShapeOverride()) {
+        return *dims;
     }
-
-    if (!declared_info_.shape.empty() || !arg_type_proto_) {
-        return declared_info_.shape;
-    }
-
-    const auto onnx_type = arg_type_proto_->tensor_type().elem_type();
-    if (onnx_type == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED) {
-        return declared_info_.shape;
-    }
-    const auto * shape_proto = GetShape();
-    if (!shape_proto) {
-        std::cerr << "nullptr shape for " << onnx_type << ": " << tensor_name_;
-        return {};
-    }
-    SpineDims    shape;
-    const auto & dims = shape_proto->dim();
-    for (const auto & dim : dims) {
-        bool has_dim_value = dim.value_case() == dim.kDimValue;
-        if (!has_dim_value) {
-            std::cerr << "Dynamic shape for " << onnx_type << ": " << tensor_name_;
-            shape.push_back(::spacemit::core::kSpineDynamicDim);
-        } else {
-            shape.push_back(dim.dim_value());
+    SpineDims shape;
+    if (const auto * declared = GetShape()) {
+        shape.reserve(declared->dim_size());
+        for (const auto & dim : declared->dim()) {
+            shape.push_back(dim.has_dim_value() ? dim.dim_value() : core::kSpineDynamicDim);
         }
-    }
-    // Internal storage represents an imported scalar as one element.
-    if (shape.empty()) {
-        shape.push_back(1);
     }
     return shape;
 }
 
 DLDataType SpineTensor::ConvertToDType(int data_type) {
-    switch (data_type) {
-        case ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED:
-            return core::dtype::kUndefined;
-        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
-            return core::dtype::kFloat16;
-        case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
-            return core::dtype::kFloat32;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT64:
-            return core::dtype::kInt64;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT32:
-            return core::dtype::kInt32;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT16:
-            return core::dtype::kInt16;
-        case ONNX_NAMESPACE::TensorProto_DataType_INT8:
-            return core::dtype::kInt8;
-        case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
-            return core::dtype::kUInt8;
-        case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
-            return core::dtype::kUInt8;
-        default:
-            SPINE_THROW_EX("Unsupported data type: {}", data_type);
-    }
+    const auto type = DeclaredDType(data_type);
+    SPINE_EXPECT(type != core::dtype::kUndefined || data_type == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED,
+                 "Unsupported data type: {}", data_type);
+    return type;
 }
 
 DLDataType SpineTensor::Type() const {
     if (runtime_info_.dtype != core::dtype::kUndefined) {
         return runtime_info_.dtype;
-    } else if (declared_info_.dtype != core::dtype::kUndefined) {
-        return declared_info_.dtype;
-    } else if (arg_type_proto_ == nullptr) {
-        SPINE_THROW_EX("Invoke SpineTensor's arg_type_proto_ not initialized yet.{}", this->Name());
     }
-    auto data_type = arg_type_proto_->tensor_type().elem_type();
-    return SpineTensor::ConvertToDType(data_type);
+    // Older builders supplied a byte carrier alongside the ONNX BOOL declaration.
+    if (explicit_dtype_ != core::dtype::kUndefined &&
+        !(explicit_dtype_ == core::dtype::kUInt8 && declared_dtype_ == core::dtype::kBool)) {
+        return explicit_dtype_;
+    }
+    SPINE_EXPECT(arg_type_proto_, "Missing tensor type for {}", Name());
+    SPINE_EXPECT(declared_dtype_ != core::dtype::kUndefined ||
+                     arg_type_proto_->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED,
+                 "Unsupported data type: {}", arg_type_proto_->tensor_type().elem_type());
+    return declared_dtype_;
 }
 
-bool SpineTensor::IsDynamic() {
-    if (Dim().size() == 0) {
+bool SpineTensor::IsDynamic() const {
+    if (!HasKnownRank()) {
         return true;
     }
-    for (auto dim : Dim()) {
-        if (dim == ::spacemit::core::kSpineDynamicDim) {
-            return true;
-        }
-    }
-    return false;
+    const auto dims = Dim();
+    return std::any_of(dims.begin(), dims.end(), [](int64_t dim) { return dim < 0; });
 }
 
 bool SpineTensor::IsConstant() const {
@@ -542,13 +588,15 @@ SpineGraph::SpineGraph(const SpineGraph & other) :
             continue;
         }
 
-        auto cloned_tensor            = std::make_unique<SpineTensor>();
-        cloned_tensor->declared_info_ = tensor->declared_info_;
-        cloned_tensor->runtime_info_  = tensor->runtime_info_;
-        cloned_tensor->tensor_name_   = tensor->tensor_name_;
+        auto cloned_tensor             = std::make_unique<SpineTensor>();
+        cloned_tensor->explicit_shape_ = tensor->explicit_shape_;
+        cloned_tensor->explicit_dtype_ = tensor->explicit_dtype_;
+        cloned_tensor->runtime_info_   = tensor->runtime_info_;
+        cloned_tensor->tensor_name_    = tensor->tensor_name_;
         cloned_tensor->CopyDeclaredTypeFrom(*tensor);
         cloned_tensor->isConstant_    = tensor->isConstant_;
         cloned_tensor->isGraphOutput_ = tensor->isGraphOutput_;
+        cloned_tensor->isInitializer_ = tensor->isInitializer_;
 
         tensor_map.emplace(tensor.get(), cloned_tensor.get());
         graph_tensors_.emplace(tensor_name, std::move(cloned_tensor));
@@ -731,11 +779,8 @@ SpineNode * SpineGraph::GetSpineNode(size_t node_index) const {
 }
 
 SpineTensor * SpineGraph::GetSpineTensor(const std::string & tensor_name) const {
-    if (graph_tensors_.count(tensor_name)) {
-        return graph_tensors_.at(tensor_name).get();
-    } else {
-        return nullptr;
-    }
+    const auto it = graph_tensors_.find(tensor_name);
+    return it == graph_tensors_.end() ? nullptr : it->second.get();
 }
 
 size_t SpineGraph::GetMaxNodeIndex() const {
@@ -765,16 +810,12 @@ std::vector<SpineTensor *> SpineGraph::GetGraphInitializers() const {
 }
 
 bool SpineGraph::IsInitializer(const std::string & name) const {
-    for (auto * t : initializers_) {
-        if (t != nullptr && t->Name() == name) {
-            return true;
-        }
-    }
-    return false;
+    const auto * tensor = GetSpineTensor(name);
+    return tensor && tensor->isInitializer_;
 }
 
 bool SpineGraph::HasInitializer(const std::string & name) const {
-    return initializer_data_.count(name) != 0 || IsInitializer(name);
+    return IsInitializer(name) || initializer_data_.count(name) != 0;
 }
 
 SpineTensorInfo SpineGraph::Initializer::GetTensorInfo() const {
@@ -783,11 +824,21 @@ SpineTensorInfo SpineGraph::Initializer::GetTensorInfo() const {
                            SpineDims(data->dims().begin(), data->dims().end()));
 }
 
-const std::string & SpineGraph::Initializer::RawData() const {
-    SPINE_EXPECT(data && data->has_raw_data(), "initializer has no raw payload");
-    SPINE_EXPECT(static_cast<size_t>(GetTensorInfo().GetMemSize()) == data->raw_data().size(),
-                 "initializer {} raw size mismatch", data->name());
-    return data->raw_data();
+std::string_view SpineGraph::Initializer::RawData() const {
+    SPINE_EXPECT(data && (borrowed || data->has_raw_data()), "initializer has no raw payload");
+    const auto bytes = borrowed.value_or(data->raw_data());
+    SPINE_EXPECT(static_cast<size_t>(GetTensorInfo().GetMemSize()) == bytes.size(), "initializer {} raw size mismatch",
+                 data->name());
+    return bytes;
+}
+
+ConstantBuffer SpineGraph::Initializer::Buffer() const {
+    const auto   raw = RawData();
+    const auto * ptr = reinterpret_cast<const uint8_t *>(raw.data());
+    if (borrowed) {
+        return ByteView(ptr, raw.size());
+    }
+    return OwnedSlice(std::shared_ptr<const uint8_t>(data, ptr), raw.size(), 0, raw.size());
 }
 
 const SpineGraph::Initializer * SpineGraph::GetInitializer(const std::string & name) const {
@@ -807,14 +858,42 @@ void SpineGraph::AddInitializerData(std::shared_ptr<const ONNX_NAMESPACE::Tensor
     }
 }
 
+void SpineGraph::AddBorrowedInitializer(std::shared_ptr<ONNX_NAMESPACE::TensorProto> metadata, std::string_view bytes) {
+    const auto & name   = metadata->name();
+    auto *       tensor = GetSpineTensor(name);
+    SPINE_EXPECT(tensor && !metadata->has_raw_data(), "Invalid initializer view: {}", name);
+    // Some shape and encoding readers still require a TensorProto. Materialize
+    // only a requested parameter, never the matrix just to register it in PIR.
+    Initializer entry{ metadata, true,
+                       [metadata, bytes]() {
+                           if (!metadata->has_raw_data()) {
+                               metadata->set_raw_data(bytes.data(), bytes.size());
+                           }
+                           return metadata.get();
+                       },
+                       bytes };
+    SPINE_EXPECT(initializer_data_.emplace(name, std::move(entry)).second, "Duplicate initializer: {}", name);
+    AddGraphInitializers(tensor);
+}
+
+void SpineGraph::AddDeferredInitializer(SpineTensor & tensor, InitializerReader read) {
+    SPINE_EXPECT(read && GetSpineTensor(tensor.Name()) == &tensor &&
+                     initializer_data_.emplace(tensor.Name(), Initializer{ nullptr, true, std::move(read) }).second,
+                 "Invalid initializer declaration: {}", tensor.Name());
+    AddGraphInitializers(&tensor);
+}
+
 const ONNX_NAMESPACE::TensorProto * SpineGraph::GetConstantInitializer(const std::string & name) const {
-    const auto it = initializer_data_.find(name);
-    return it != initializer_data_.end() && it->second.is_constant ? it->second.data.get() : nullptr;
+    const auto * init = GetInitializer(name);
+    if (!init || !init->is_constant) {
+        return nullptr;
+    }
+    return init->read ? init->read() : init->data.get();
 }
 
 bool SpineGraph::GetInitializedTensor(const std::string & name, const ONNX_NAMESPACE::TensorProto *& value) const {
-    const auto it = initializer_data_.find(name);
-    value         = it == initializer_data_.end() ? nullptr : it->second.data.get();
+    const auto * init = GetInitializer(name);
+    value             = init && !init->is_constant ? init->data.get() : GetConstantInitializer(name);
     return value != nullptr;
 }
 
@@ -831,7 +910,12 @@ void SpineGraph::CopyInitializerFrom(const SpineGraph & source, const std::strin
 
 void SpineGraph::ReleaseCompileTimeInitializerData() {
     for (auto & [name, initializer] : initializer_data_) {
-        initializer.data.reset();
+        // An overridable input still needs its default on later calls.
+        if (initializer.is_constant) {
+            initializer.data.reset();
+            initializer.read = {};
+            initializer.borrowed.reset();
+        }
     }
 }
 
@@ -846,13 +930,50 @@ void SpineGraph::AddGraphOutputs(SpineTensor * tensor) {
 }
 
 void SpineGraph::AddGraphInitializers(SpineTensor * tensor) {
-    if (IsInitializer(tensor->Name())) {
+    auto * registered = GetSpineTensor(tensor->Name());
+    if (registered && registered->isInitializer_) {
         return;
     }
+    SPINE_EXPECT(registered == tensor, "Initializer must belong to this graph: {}", tensor->Name());
     initializers_.push_back(tensor);
+    tensor->isInitializer_ = true;
     if (!tensor->IsConstant()) {
         tensor->SetConstant();
     }
+}
+
+namespace {
+void ReorderTensorPorts(std::vector<SpineTensor *> & ports, const std::vector<std::string> & order) {
+    if (ports.size() != order.size() || ports.size() < 2) {
+        return;
+    }
+    std::unordered_map<std::string, SpineTensor *> by_name;
+    by_name.reserve(ports.size());
+    for (auto * tensor : ports) {
+        if (!tensor || !by_name.emplace(tensor->Name(), tensor).second) {
+            return;
+        }
+    }
+    std::vector<SpineTensor *> reordered;
+    reordered.reserve(order.size());
+    for (const auto & name : order) {
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second == nullptr) {
+            return;
+        }
+        reordered.push_back(it->second);
+        it->second = nullptr;
+    }
+    ports = std::move(reordered);
+}
+}  // namespace
+
+void SpineGraph::ReorderGraphInputs(const std::vector<std::string> & order) {
+    ReorderTensorPorts(inputs_, order);
+}
+
+void SpineGraph::ReorderGraphOutputs(const std::vector<std::string> & order) {
+    ReorderTensorPorts(outputs_, order);
 }
 
 void SpineGraph::RemoveNode(size_t node_index) {
@@ -1049,21 +1170,9 @@ bool SpineGraph::EraseTensorIfUnreferenced(const std::string & tensor_name) {
     }
 
     // Check graph initializers.
-    for (auto * init : initializers_) {
-        if (init == tensor) {
-            return false;
-        }
+    if (IsInitializer(tensor_name)) {
+        return false;
     }
-
-    // Safe to erase. Also remove from inputs_/outputs_/initializers_ lists
-    // (RemoveTensor already handles this, but we do it here to be thorough).
-    inputs_.erase(std::remove_if(inputs_.begin(), inputs_.end(), [&](SpineTensor * t) { return t == tensor; }),
-                  inputs_.end());
-    outputs_.erase(std::remove_if(outputs_.begin(), outputs_.end(), [&](SpineTensor * t) { return t == tensor; }),
-                   outputs_.end());
-    initializers_.erase(
-        std::remove_if(initializers_.begin(), initializers_.end(), [&](SpineTensor * t) { return t == tensor; }),
-        initializers_.end());
 
     initializer_data_.erase(tensor_name);
     graph_tensors_.erase(it);

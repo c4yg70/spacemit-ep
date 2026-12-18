@@ -140,7 +140,7 @@ class SpineMlirBuilder {
 
     mlir::Value MakeEmpty(mlir::RankedTensorType type);
 
-    // Emit linalg.transpose applying `perm` to `src`.
+    // Apply perm to src, using a reshape when a vector only moves singleton axes.
     mlir::Value Transpose(mlir::Value src, llvm::ArrayRef<int64_t> perm);
 
     // Pad the spatial dims (dims 1..rank-2) of NHWC `src` with `pad_begin`/

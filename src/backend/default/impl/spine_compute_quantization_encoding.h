@@ -14,28 +14,24 @@ class QuantizationEncoding {
     QuantizationEncoding(const OperatorItem &                 item,
                          const std::vector<SpineTensorInfo> & inputs,
                          const SpineTensorInfo &              output,
-                         const NativeKernelOptions &          options,
                          DLDataType                           integer_type,
                          std::string_view                     kind) :
-        kind_(kind),
-        arch_(options.arch),
-        encoding_specs_(inputs),
+        input_count_(inputs.size()),
+        output_type_(output.dtype),
         integer_type_(integer_type),
+        axis_(item.GetIntAttribute("axis", item.GetIntAttribute("quant_axis", 1))),
+        has_zero_(item.HasInput(2)),
         constant_encoding_(item.IsConstantInput(1) && (!item.HasInput(2) || item.IsConstantInput(2))) {
-        if (item.OpType() != kind_) {
+        if (item.OpType() != kind) {
             SPINE_THROW_INVALID_ARGUMENT("incorrect Q/DQ operation for selected dispatch");
         }
-        ValidateMetadata(item, inputs, output);
-        scale_type_ = inputs[1].dtype;
-        channels_   = Product(inputs[1].shape);
-        axis_       = item.GetIntAttribute("axis", item.GetIntAttribute("quant_axis", 1));
-        has_zero_   = item.HasInput(2);
-        input_      = inputs[0];
-        output_     = output;
+        ValidateMetadata(item, inputs);
+        scale_type_  = inputs[1].dtype;
+        scale_shape_ = inputs[1].shape;
+        channels_    = Product(scale_shape_);
         if (constant_encoding_ && (!item.GetInput(1).data || (has_zero_ && !item.GetInput(2).data))) {
             SPINE_THROW_INVALID_ARGUMENT("Q/DQ encoding is unbound at initialization");
         }
-        Schedule(item, inputs, output, options);
     }
 
     template <typename Predicate> void ValidateScales(const OperatorItem & item, Predicate valid) const {
@@ -50,44 +46,37 @@ class QuantizationEncoding {
         }
     }
 
-    void Schedule(const OperatorItem &                 item,
-                  const std::vector<SpineTensorInfo> & inputs,
+    void Schedule(const std::vector<SpineTensorInfo> & inputs,
                   const SpineTensorInfo &              output,
                   const NativeKernelOptions &          options) {
         ValidateOptions(options);
-        ValidateMetadata(item, inputs, output);
-        if (item.OpType() != kind_ || options.arch != arch_ || inputs.size() != encoding_specs_.size() ||
-            inputs[0].dtype != input_.dtype || output.dtype != output_.dtype || item.HasInput(2) != has_zero_ ||
-            item.GetIntAttribute("axis", item.GetIntAttribute("quant_axis", 1)) != axis_) {
-            SPINE_THROW_INVALID_ARGUMENT("Q/DQ redispatch cannot change operation, dtype or kernel architecture");
+        if (inputs.size() != input_count_ || inputs[1].shape != scale_shape_ ||
+            (has_zero_ && inputs[2].shape != scale_shape_)) {
+            SPINE_THROW_INVALID_ARGUMENT("Q/DQ redispatch cannot change encoding shape");
         }
-        for (size_t i = 1; i < inputs.size(); ++i) {
-            if (item.HasInput(i) &&
-                (inputs[i].dtype != encoding_specs_[i].dtype || inputs[i].shape != encoding_specs_[i].shape)) {
-                SPINE_THROW_INVALID_ARGUMENT("Q/DQ redispatch cannot change encoding metadata");
-            }
+        if (inputs[0].shape != output.shape) {
+            SPINE_THROW_INVALID_ARGUMENT("Q/DQ requires matching input and output shapes");
         }
         TensorBytes(inputs[0]);
         TensorBytes(output);
-        input_         = inputs[0];
-        output_        = output;
-        input_layout_  = Layout(input_);
-        output_layout_ = Layout(output_);
+        const auto & shape = inputs[0].shape;
+        input_layout_      = Layout(inputs[0]);
+        output_layout_     = Layout(output);
         rows_.Schedule(input_layout_, output_layout_);
-        count_   = Product(input_.shape);
+        count_   = Product(shape);
         workers_ = options.workers;
         inner_   = count_;
         if (channels_ != 1) {
             int64_t axis = axis_;
             if (axis < 0) {
-                axis += input_.shape.size();
+                axis += static_cast<int64_t>(shape.size());
             }
-            if (axis < 0 || axis >= static_cast<int64_t>(input_.shape.size()) || input_.shape[axis] != channels_) {
+            if (axis < 0 || axis >= static_cast<int64_t>(shape.size()) || shape[axis] != channels_) {
                 SPINE_THROW_INVALID_ARGUMENT("invalid Q/DQ channel axis");
             }
             inner_ = 1;
-            for (size_t i = axis + 1; i < input_.shape.size(); ++i) {
-                inner_ = Multiply(inner_, input_.shape[i]);
+            for (size_t i = axis + 1; i < shape.size(); ++i) {
+                inner_ = Multiply(inner_, shape[i]);
             }
         }
     }
@@ -95,7 +84,7 @@ class QuantizationEncoding {
     void ValidateBindings(const std::vector<DLTensor *> & inputs, void * output, bool validated) const {
         if (!validated) {
             ValidateElementwiseAlias(detail::BufferData(inputs[0]), input_layout_, output, output_layout_,
-                                     output_.dtype);
+                                     output_type_);
         }
         if (!detail::BufferData(inputs[0]) || !detail::BufferData(inputs[1]) ||
             (has_zero_ && !detail::BufferData(inputs[2])) || !output) {
@@ -128,12 +117,6 @@ class QuantizationEncoding {
         }
     }
 
-    DLDataType InputType() const { return input_.dtype; }
-
-    DLDataType OutputType() const { return output_.dtype; }
-
-    DLDataType IntegerType() const { return integer_type_; }
-
     int64_t Count() const { return count_; }
 
     int64_t Workers() const { return workers_; }
@@ -148,18 +131,16 @@ class QuantizationEncoding {
     }
 
   private:
-    void ValidateMetadata(const OperatorItem &                 item,
-                          const std::vector<SpineTensorInfo> & inputs,
-                          const SpineTensorInfo &              output) const {
+    void ValidateMetadata(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) const {
         if (inputs.size() < 2 || !item.HasInput(0) || !item.HasInput(1) ||
             (inputs[1].dtype != core::dtype::kFloat32 && inputs[1].dtype != core::dtype::kFloat16) ||
-            inputs[0].shape != output.shape || item.GetIntAttribute("block_size", 0) != 0) {
-            SPINE_THROW_INVALID_ARGUMENT("Default Q/DQ requires F32/F16 non-blocked encoding and matching shapes");
+            item.GetIntAttribute("block_size", 0) != 0) {
+            SPINE_THROW_INVALID_ARGUMENT("Default Q/DQ requires F32/F16 non-blocked encoding");
         }
-        if (!constant_encoding_ && (kind_ != "pd_op.dequantize_linear" || inputs[1].dtype != core::dtype::kFloat32 ||
-                                    !inputs[1].shape.empty())) {
+        const bool scalar_scale = inputs[1].shape.empty() || inputs[1].shape == core::SpineDims{ 1 };
+        if (!constant_encoding_ && (item.OpType() != "pd_op.dequantize_linear" || !scalar_scale)) {
             SPINE_THROW_INVALID_ARGUMENT(
-                "Default runtime Q/DQ encoding requires DequantizeLinear with a scalar F32 scale");
+                "Default runtime Q/DQ encoding requires DequantizeLinear with a scalar F32/F16 scale");
         }
         for (size_t i = 3; i < inputs.size(); ++i) {
             if (item.HasInput(i)) {
@@ -175,16 +156,16 @@ class QuantizationEncoding {
         }
     }
 
-    const std::string                  kind_;
-    const uint64_t                     arch_;
-    const std::vector<SpineTensorInfo> encoding_specs_;
-    const DLDataType                   integer_type_;
-    const bool                         constant_encoding_;
-    DLDataType                         scale_type_{ core::dtype::kFloat32 };
-    SpineTensorInfo                    input_, output_;
-    TensorLayout                       input_layout_, output_layout_;
-    PhysicalRowSchedule                rows_;
-    int64_t                            axis_{ 1 }, channels_{ 1 }, count_{ 0 }, inner_{ 0 }, workers_{ 1 };
-    bool                               has_zero_{ false };
+    const size_t     input_count_;
+    const DLDataType output_type_, integer_type_;
+    const int64_t    axis_;
+    const bool       has_zero_, constant_encoding_;
+    DLDataType       scale_type_;
+    core::SpineDims  scale_shape_;
+    int64_t          channels_;
+
+    TensorLayout        input_layout_, output_layout_;
+    PhysicalRowSchedule rows_;
+    int64_t             count_{ 0 }, inner_{ 0 }, workers_{ 1 };
 };
 }  // namespace spacemit::operator_impl::detail

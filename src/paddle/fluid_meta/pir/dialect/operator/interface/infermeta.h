@@ -65,9 +65,12 @@ namespace dialect {
 
 /// Recompute the result types of an op from its name + operand types +
 /// attributes. Returns an empty vector if the op is unsupported.
+/// The optional mutable map receives the concrete padding aliases derived
+/// during this inference. Callers must explicitly commit those attributes.
 std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
                                         const std::vector<::pir::Value> & inputs,
-                                        const ::pir::AttributeMap &       attrs);
+                                        const ::pir::AttributeMap &       attrs,
+                                        ::pir::AttributeMap *             refined = nullptr);
 
 }  // namespace dialect
 }  // namespace paddle

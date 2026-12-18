@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
+#include "spert_arch_info.h"
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>
@@ -173,6 +173,99 @@ TEST(NormalizationNc, SkipPreservesSumPrecisionAndIndependentOptionalOutputs) {
     CheckSkip<float, _spe_fp16_>();
     CheckSkip<_spe_fp16_, float>();
     CheckSkip<_spe_fp16_, _spe_fp16_>();
+}
+
+TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
+    auto verify = []<typename T>(int64_t in_step, int64_t out_step) {
+        constexpr int64_t n = 3, c = 131;
+        const int64_t     in_row = c * in_step + 3, out_row = c * out_step + 5;
+        std::vector<T>    x(n * in_row, T(0)), skip(n * c), pre(c), gamma(c), beta(c);
+        std::vector<T>    y_ref(n * out_row, T(17)), y_test(n * out_row, T(17));
+        for (int64_t i = 0; i < c; ++i) {
+            gamma[i] = T(0.8f + (i % 7) * 0.05f);
+            beta[i]  = T(-0.15f + (i % 5) * 0.04f);
+            pre[i]   = T(((i % 3) - 1) * 0.0625f);
+            for (int64_t r = 0; r < n; ++r) {
+                x[r * in_row + i * in_step] = T(((r * 17 + i * 11) % 29 - 14) * 0.125f);
+                skip[r * c + i]             = T(((r * 5 + i * 3) % 13 - 6) * 0.0625f);
+            }
+        }
+        const float tol = sizeof(T) == 2 ? 2e-3f : 3e-6f;
+        auto        cmp = [&]() {
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                EXPECT_NEAR(float(y_test[i]), float(y_ref[i]), tol);
+            }
+        };
+
+        std::fill(y_ref.begin(), y_ref.end(), T(17));
+        ext::scalar::spe_rms_norm_nc<T, T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
+                                           y_ref.data(), 0, out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
+        for (auto kernel : KERNELS(spe_rms_norm_nc, T, T)) {
+            std::fill(y_test.begin(), y_test.end(), T(17));
+            kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), y_test.data(), 0,
+                   out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
+            cmp();
+        }
+
+        std::vector<float> inv_ref(n), inv_test(n);
+        std::fill(y_ref.begin(), y_ref.end(), T(17));
+        ext::scalar::spe_simplified_layer_norm_nc<T, T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T),
+                                                        gamma.data(), y_ref.data(), 0, out_row * sizeof(T),
+                                                        out_step * sizeof(T), inv_ref.data(), n, c, 1e-5f);
+        for (auto kernel : KERNELS(spe_simplified_layer_norm_nc, T, T)) {
+            std::fill(y_test.begin(), y_test.end(), T(17));
+            kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), y_test.data(), 0,
+                   out_row * sizeof(T), out_step * sizeof(T), inv_test.data(), n, c, 1e-5f);
+            cmp();
+            for (int64_t r = 0; r < n; ++r) {
+                EXPECT_NEAR(inv_test[r], inv_ref[r], 2e-6f);
+            }
+        }
+
+        std::vector<T> res_ref(n * c), res_test(n * c);
+        std::fill(y_ref.begin(), y_ref.end(), T(17));
+        ext::scalar::spe_skip_simplified_layer_norm_nc<T, T>(
+            x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), skip.data(), pre.data(), y_ref.data(),
+            0, out_row * sizeof(T), out_step * sizeof(T), res_ref.data(), nullptr, inv_ref.data(), n, c, 1e-5f);
+        for (auto kernel : KERNELS(spe_skip_simplified_layer_norm_nc, T, T)) {
+            std::fill(y_test.begin(), y_test.end(), T(17));
+            kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), skip.data(), pre.data(),
+                   y_test.data(), 0, out_row * sizeof(T), out_step * sizeof(T), res_test.data(), nullptr,
+                   inv_test.data(), n, c, 1e-5f);
+            cmp();
+            for (size_t i = 0; i < res_ref.size(); ++i) {
+                EXPECT_NEAR(float(res_test[i]), float(res_ref[i]), tol);
+            }
+        }
+
+        std::fill(y_ref.begin(), y_ref.end(), T(17));
+        ext::scalar::spe_instance_norm_nc<T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
+                                             beta.data(), y_ref.data(), 0, out_row * sizeof(T), out_step * sizeof(T), n,
+                                             c, 1e-5f);
+        for (auto kernel : KERNELS(spe_instance_norm_nc, T)) {
+            std::fill(y_test.begin(), y_test.end(), T(17));
+            kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
+                   out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
+            cmp();
+        }
+
+        std::fill(y_ref.begin(), y_ref.end(), T(17));
+        ext::scalar::spe_group_norm_nc<T, false>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
+                                                 beta.data(), y_ref.data(), 0, out_row * sizeof(T),
+                                                 out_step * sizeof(T), n, c, 1e-5f);
+        for (auto kernel : KERNELS(spe_group_norm_nc, T, false)) {
+            std::fill(y_test.begin(), y_test.end(), T(17));
+            kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
+                   out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
+            cmp();
+        }
+    };
+    for (int64_t in_step : { 1, 2 }) {
+        for (int64_t out_step : { 1, 2 }) {
+            verify.template operator()<float>(in_step, out_step);
+            verify.template operator()<_spe_fp16_>(in_step, out_step);
+        }
+    }
 }
 
 template <typename T> void CheckInstance() {
@@ -459,10 +552,133 @@ TEST(NormalizationSpatial, GroupCompactAffineRetainsVersionBoundaries) {
     CheckSpatial<_spe_fp16_, true, true, true>();
 }
 
+TEST(NormalizationSpatial, ContiguousAndStridedInnerPitchesMatchScalarAcrossLargeSpatial) {
+    auto verify = []<typename T>(bool group, bool channel_last, int64_t in_step, int64_t out_step) {
+        const int64_t  spatial = 257, channels = 8, groups = group ? 4 : channels;
+        const int64_t  xs    = channel_last ? channels * in_step + 3 : in_step;
+        const int64_t  xc    = channel_last ? in_step : spatial * in_step + 5;
+        const int64_t  ys    = channel_last ? channels * out_step + 7 : out_step;
+        const int64_t  yc    = channel_last ? out_step : spatial * out_step + 11;
+        const int64_t  xspan = (spatial - 1) * xs + (channels - 1) * xc + 1;
+        const int64_t  yspan = (spatial - 1) * ys + (channels - 1) * yc + 1;
+        std::vector<T> x(xspan, T(0)), y_ref(yspan, T(13)), y_test(yspan, T(13));
+        std::vector<T> gamma(channels), beta(channels);
+        for (int64_t c = 0; c < channels; ++c) {
+            gamma[c] = T(0.75f + 0.05f * c);
+            beta[c]  = T(-0.2f + 0.03f * c);
+            for (int64_t sp = 0; sp < spatial; ++sp) {
+                x[sp * xs + c * xc] = T(((sp * 13 + c * 7) % 31 - 15) * 0.125f);
+            }
+        }
+        std::vector<float> scratch(ext::SpatialNormWorkspaceElements(channels));
+        if (group) {
+            ext::scalar::spe_group_norm_spatial<T, false, false>(
+                x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_ref.data(), 0, ys * sizeof(T),
+                yc * sizeof(T), spatial, channels, groups, 1e-5f, scratch.data());
+            for (auto kernel : KERNELS(spe_group_norm_spatial, T, false, false)) {
+                std::fill(y_test.begin(), y_test.end(), T(13));
+                kernel(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
+                       ys * sizeof(T), yc * sizeof(T), spatial, channels, groups, 1e-5f, scratch.data());
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    EXPECT_NEAR(float(y_test[i]), float(y_ref[i]), sizeof(T) == 2 ? 2e-3f : 3e-6f);
+                }
+            }
+        } else {
+            ext::scalar::spe_instance_norm_spatial<T>(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(),
+                                                      beta.data(), y_ref.data(), 0, ys * sizeof(T), yc * sizeof(T),
+                                                      spatial, channels, 1e-5f, scratch.data());
+            for (auto kernel : KERNELS(spe_instance_norm_spatial, T)) {
+                std::fill(y_test.begin(), y_test.end(), T(13));
+                kernel(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
+                       ys * sizeof(T), yc * sizeof(T), spatial, channels, 1e-5f, scratch.data());
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    EXPECT_NEAR(float(y_test[i]), float(y_ref[i]), sizeof(T) == 2 ? 2e-3f : 3e-6f);
+                }
+            }
+        }
+    };
+    for (bool group : { false, true }) {
+        for (bool channel_last : { false, true }) {
+            for (int64_t in_step : { 1, 2 }) {
+                for (int64_t out_step : { 1, 2 }) {
+                    verify.template operator()<float>(group, channel_last, in_step, out_step);
+                    verify.template operator()<_spe_fp16_>(group, channel_last, in_step, out_step);
+                }
+            }
+        }
+    }
+}
+
 TEST(NormalizationSpatial, WorkspaceSizeIsCheckedBeforeBytesOverflow) {
     EXPECT_EQ(ext::SpatialNormWorkspaceElements(0), 0);
     EXPECT_EQ(ext::SpatialNormWorkspaceElements(11), 22);
     EXPECT_THROW(ext::SpatialNormWorkspaceElements(INT64_MAX), std::overflow_error);
+}
+
+template <typename T> void CheckBatchNormSpatial() {
+    const int64_t      spatial = 5, channels = 19;
+    std::vector<float> alpha(channels), beta(channels);
+    for (int64_t c = 0; c < channels; ++c) {
+        alpha[c] = 0.75f + float(c % 5) * 0.25f;
+        beta[c]  = float((c % 7) - 3) * 0.125f;
+    }
+    for (const bool in_nhwc : { true, false }) {
+        for (const bool out_nhwc : { true, false }) {
+            const int64_t      xc = in_nhwc ? 1 : spatial + 2, xs = in_nhwc ? channels + 3 : 1;
+            const int64_t      yc = out_nhwc ? 1 : spatial + 4, ys = out_nhwc ? channels + 5 : 1;
+            std::vector<T>     x(2 + (spatial - 1) * xs + (channels - 1) * xc + 1, T(11.f));
+            std::vector<T>     y(3 + (spatial - 1) * ys + (channels - 1) * yc + 1, T(17.f));
+            std::vector<float> expected(spatial * channels);
+            for (int64_t sp = 0; sp < spatial; ++sp) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    const T v                   = T(float(((sp * 17 + c * 11) % 37) - 18) / 8.f);
+                    x[2 + sp * xs + c * xc]     = v;
+                    expected[sp * channels + c] = float(T(alpha[c] * float(v) + beta[c]));
+                }
+            }
+            const auto original = x;
+            for (auto kernel : KERNELS(spe_batch_norm_spatial, T)) {
+                std::fill(y.begin(), y.end(), T(17.f));
+                kernel(x.data(), 2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), alpha.data(), beta.data(), y.data(),
+                       3 * sizeof(T), ys * sizeof(T), yc * sizeof(T), spatial, channels);
+                std::vector<bool> active(y.size(), false);
+                for (int64_t sp = 0; sp < spatial; ++sp) {
+                    for (int64_t c = 0; c < channels; ++c) {
+                        const auto idx = 3 + sp * ys + c * yc;
+                        active[idx]    = true;
+                        EXPECT_NEAR(float(y[idx]), expected[sp * channels + c], sizeof(T) == 2 ? .002 : 1e-6);
+                    }
+                }
+                for (size_t i = 0; i < y.size(); ++i) {
+                    if (!active[i]) {
+                        EXPECT_EQ(float(y[i]), 17.f);
+                    }
+                }
+                EXPECT_EQ(x, original);
+                if (in_nhwc == out_nhwc) {
+                    kernel(x.data(), 2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), alpha.data(), beta.data(), x.data(),
+                           2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), spatial, channels);
+                    for (int64_t sp = 0; sp < spatial; ++sp) {
+                        for (int64_t c = 0; c < channels; ++c) {
+                            EXPECT_NEAR(float(x[2 + sp * xs + c * xc]), expected[sp * channels + c],
+                                        sizeof(T) == 2 ? .002 : 1e-6);
+                        }
+                    }
+                    x = original;
+                }
+                // Empty geometry must touch no buffers.
+                kernel(nullptr, 0, sizeof(T), sizeof(T), nullptr, nullptr, nullptr, 0, sizeof(T), sizeof(T), 0,
+                       channels);
+                kernel(nullptr, 0, sizeof(T), sizeof(T), nullptr, nullptr, nullptr, 0, sizeof(T), sizeof(T), spatial,
+                       0);
+            }
+        }
+    }
+}
+
+TEST(NormalizationSpatial, BatchNormSpatialPreservesAffineAcrossLayoutsAndPitches) {
+    CheckBatchNormSpatial<float>();
+    CheckBatchNormSpatial<_spe_fp16_>();
 }
 
 #undef KERNELS

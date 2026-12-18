@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/pool_global_canonicalize_pass.h"
 
 #include <algorithm>
@@ -93,7 +94,7 @@ class PoolGlobalCanonicalizePass : public Pass {
   public:
     PoolGlobalCanonicalizePass() : Pass("pool_global_canonicalize_pass", 2) {}
     void Run(Operation * module) override {
-        auto * outputs = Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
+        auto * outputs = ::pir::GraphOutputs(*this);
         auto & block = module->dyn_cast<ModuleOp>().block();
         for (auto it = block.begin(); it != block.end();) {
             auto * op = &*it++;

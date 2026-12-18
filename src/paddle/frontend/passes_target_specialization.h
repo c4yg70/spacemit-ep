@@ -3,14 +3,18 @@
 #pragma once
 #include <string>
 #include "paddle/cinn/common/target.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
 namespace cinn::tile_compiler { struct SpineGraphImportResult; }
 namespace cinn::hlir::framework {
 struct TargetSpecializationOptions {
     std::string dump_ir_prefix;
     bool disable_float16_epilogue{false};
     bool enable_inplace_conv_add{false};
-    bool default_consumer{false};
+    dialect::ir::OpSpecializationPolicy algorithms;
 };
+
+TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_epilogue = false);
+TargetSpecializationOptions TileSpecializationOptions(bool disable_float16_epilogue, const std::string & dump_ir_prefix);
 
 // Shared target-specific specialization and constant preparation. Symbolic
 // dimensions remain legal; static-only rules skip ineligible operations.

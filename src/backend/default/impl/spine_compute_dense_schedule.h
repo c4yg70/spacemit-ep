@@ -15,7 +15,7 @@ struct DenseSchedule {
     int64_t        m_tile{ 0 }, n_tile{ 0 }, m_threads{ 1 }, n_threads{ 1 };
     int64_t        group_teams{ 1 }, team_workers{ 1 };
     DenseLoopOrder order{ DenseLoopOrder::MN };
-    int64_t        a_bytes{ 0 }, b_bytes{ 0 }, bias_bytes{ 0 }, a_cache_bytes{ 0 };
+    int64_t        a_bytes{ 0 }, b_bytes{ 0 }, bias_bytes{ 0 }, a_cache_bytes{ 0 }, shared_a_bytes{ 0 };
     int64_t        a_offset{ 0 }, bias_offset{ 0 }, a_cache_offset{ 0 };
     int64_t        worker_bytes{ 0 }, workspace_bytes{ 0 };
     DenseTcmLayout tcm;
@@ -33,6 +33,8 @@ DenseSchedule    MakeDenseSchedule(int64_t                     m,
                                    const DenseMetadataSize &   metadata_size,
                                    bool                        with_im2col,
                                    const ConvKernelConfig &    config,
-                                   const NativeKernelOptions & options);
+                                   const NativeKernelOptions & options,
+                                   bool                        allow_shared_packed_a = false,
+                                   bool                        allow_a_cache         = false);
 DenseWorkerRange GetDenseWorkerRange(const DenseSchedule & schedule, int64_t worker);
 }  // namespace spacemit::operator_impl::detail

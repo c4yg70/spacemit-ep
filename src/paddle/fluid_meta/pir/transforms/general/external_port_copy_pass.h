@@ -33,7 +33,7 @@ namespace pir {
 
 /// Materializes caller-port edges of pd_op.concat / pd_op.split with pd_op.copy.
 /// `inputs` are the graph input values; graph outputs travel through the
-/// standard `kGraphOutputsAttr` attachment, which the pass updates in place when
+/// standard `PirGraphContext` attachment, which the pass updates in place when
 /// it re-points an output handle at a materializing copy.
 class ExternalPortCopyPass : public ::pir::Pass {
   public:

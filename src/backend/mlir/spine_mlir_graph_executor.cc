@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "backend/mlir/spine_mlir_graph_executor.h"
+#include "backend/mlir/spine_mlir_aot.h"
+#include "epc_cli/spine_epc_sink.h"
 
 #include "backend/mlir/spine_mlir_env.h"
 #include "backend/mlir/spine_mlir_readable_dump.h"
@@ -9,6 +11,7 @@
 #include "backend/mlir/spine_mlir_shape_inference.h"
 #include "core/env.h"
 #include "framework/spine_graph_executor.h"
+#include "utils/process_runner.h"
 #include "utils/utils.h"
 
 #include <dlfcn.h>
@@ -23,8 +26,6 @@ using ::spacemit::framework::SpineGraph;
 using ::spacemit::framework::SpineGraphExecutor;
 
 namespace {
-
-extern "C" void * spine_malloc(size_t size) noexcept;
 
 std::filesystem::path GetMlirCacheDir() {
     auto cache_dir =
@@ -77,11 +78,25 @@ std::string ShellQuote(const std::string & value) {
     return quoted;
 }
 
-void RunCommand(const std::string & command, const std::string & action, const std::string & node_name) {
-    int rc = std::system(command.c_str());
-    if (rc != 0) {
-        SPINE_THROW_EX("SpineMlir node {} failed to {}: command rc={}, command={}", node_name, action, rc, command);
+void RunCommand(const std::vector<std::string> & argv, const std::string & action, const std::string & node_name) {
+    // No shell: argv reaches execvp verbatim, PATH lookup applies as usual.
+    const auto result = ::spacemit::utils::RunProcess(argv);
+    if (!result.exited || result.exit_code != 0) {
+        std::string command;
+        for (const auto & arg : argv) {
+            command += (command.empty() ? "" : " ") + ShellQuote(arg);
+        }
+        SPINE_THROW_EX("SpineMlir node {} failed to {}: {}", node_name, action,
+                       result.exited ? fmt::format("exit code {}, command={}", result.exit_code, command) :
+                                       fmt::format("terminated by signal {}, command={}", result.signal, command));
     }
+}
+
+// Exit status of a probe command: 0 when the tool ran successfully, non-zero
+// otherwise (including tool-not-found, which execvp reports as exit 127).
+int ProbeCommand(const std::vector<std::string> & argv) {
+    const auto result = ::spacemit::utils::RunProcess(argv);
+    return result.exited ? result.exit_code : 128 + result.signal;
 }
 
 bool RemoveTrailingLocation(std::string & line) {
@@ -102,7 +117,7 @@ void RemoveUnknownLocations(std::string & line) {
 
 void PromoteCurrentSharedObjectSymbols() {
     Dl_info info{};
-    if (dladdr(reinterpret_cast<void *>(&spine_malloc), &info) == 0 || info.dli_fname == nullptr) {
+    if (dladdr(reinterpret_cast<void *>(&PromoteCurrentSharedObjectSymbols), &info) == 0 || info.dli_fname == nullptr) {
         return;
     }
 
@@ -181,9 +196,12 @@ bool SimplifyReadableMlirDump(const std::string & path, std::string & error) {
 }
 
 SpineMlirGraphExecutor::SpineMlirGraphExecutor(std::unique_ptr<framework::SpineGraph>  graph,
-                                               const framework::SpineExecutorOptions & options) :
-    framework::SpineGraphExecutor(std::move(graph), options) {
-    SPINE_EXPECT(GetThreadNum() <= INT_MAX, "MLIR thread count exceeds the compiler ABI range");
+                                               const framework::SpineExecutorOptions & options,
+                                               const SpineMlirExecutorOptions &        mlir_options) :
+    framework::SpineGraphExecutor(std::move(graph), options),
+    mlir_options_(mlir_options) {
+    SPINE_EXPECT(GetThreadNum() >= 1 && GetThreadNum() <= INT_MAX,
+                 "MLIR thread count must be at least 1 and below the compiler ABI range, got {}", GetThreadNum());
 }
 
 SpineMlirGraphExecutor::~SpineMlirGraphExecutor() {
@@ -213,8 +231,20 @@ void SpineMlirGraphExecutor::Compile() {
         for (const auto & binding : GetRuntimeInputs()) {
             const auto & name   = ordered_inputs_[binding.index];
             const auto & tensor = *binding.tensor;
-            SPINE_EXPECT(tensor.IsPresent(), "MLIR missing runtime input {}", name);
-            inputs.emplace(name, MlirShapeInput{ tensor.Info(), tensor.GetBufferRaw() });
+            if (mlir_options_.epc_sink) {
+                // A runtime input may already have a default value. Its bytes cannot
+                // establish a static shape because callers may override that value.
+                const auto * port = subgraph_->GetSpineTensor(name);
+                SPINE_EXPECT(port && port->HasKnownRank() && !port->Dim().empty(),
+                             "MLIR EPC input {} requires a known positive rank", name);
+                inputs.emplace(name, MlirShapeInput{
+                                         { port->Type(), port->Dim() },
+                                         nullptr
+                });
+            } else {
+                SPINE_EXPECT(tensor.IsPresent(), "MLIR missing runtime input {}", name);
+                inputs.emplace(name, MlirShapeInput{ tensor.Info(), tensor.GetBufferRaw() });
+            }
             input_names.push_back(name);
         }
         auto       signature = InputSignature();
@@ -234,7 +264,7 @@ void SpineMlirGraphExecutor::Compile() {
         for (const auto & name : runtime_outputs_) {
             SPINE_EXPECT(infos.count(name), "MLIR output {} metadata is unavailable", name);
         }
-        BuildAndLoadModule();
+        BuildModule(infos);
         for (const auto & name : runtime_outputs_) {
             const auto found = infos.find(name);
             Output(name).Reset(found->second);
@@ -254,7 +284,7 @@ void SpineMlirGraphExecutor::Compile() {
     }
 }
 
-void SpineMlirGraphExecutor::BuildAndLoadModule() {
+void SpineMlirGraphExecutor::BuildModule(const MlirTensorInfos & infos) {
     SpineMlirBuilder::Options options;
     // spine-mlir requires the four-digit hexadecimal target identifier.
     options.arch_id     = fmt::format("0x{:04X}", static_cast<uint16_t>(GetCoreArchID()));
@@ -267,61 +297,79 @@ void SpineMlirGraphExecutor::BuildAndLoadModule() {
     const auto       module =
         builder.BuildModule(*subgraph_, constant_index_map_, runtime_inputs_, runtime_outputs_, mlir_entry_symbol_);
     SPINE_EXPECT(module && builder.ok(), "MLIR graph {} failed to build: {}", GetGraphName(), builder.error());
-    CompileMlirSo(module);
-    LoadMlirSo();
+    CompileMlirSo(module, infos);
+    if (!mlir_options_.epc_sink) {
+        LoadMlirSo();
+    }
 }
 
-void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module) {
+void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module, const MlirTensorInfos & infos) {
     auto cache_dir = GetMlirCacheDir();
     auto base_name = mlir_entry_symbol_;
 
-    mlir_module_path_ = (cache_dir / fmt::format("{}.mlir", base_name)).string();
-    auto llvm_mlir    = (cache_dir / fmt::format("{}_llvm_dialect.mlir", base_name)).string();
-    auto llvm_ir      = (cache_dir / fmt::format("{}.ll", base_name)).string();
-    auto asm_path     = (cache_dir / fmt::format("{}.s", base_name)).string();
-    mlir_so_path_     = (cache_dir / fmt::format("{}.so", base_name)).string();
+    mlir_module_path_     = (cache_dir / fmt::format("{}.mlir", base_name)).string();
+    auto       llvm_mlir  = (cache_dir / fmt::format("{}_llvm_dialect.mlir", base_name)).string();
+    auto       llvm_ir    = (cache_dir / fmt::format("{}.ll", base_name)).string();
+    const auto llc_output = (cache_dir / (base_name + (mlir_options_.epc_sink ? ".o" : ".s"))).string();
+    mlir_so_path_         = (cache_dir / fmt::format("{}.so", base_name)).string();
 
-    SPINE_LOG(INFO, "SpineMlir node {} compile so paths mlir {} llvm_mlir {} llvm_ir {} asm {} so {}", GetGraphName(),
-              mlir_module_path_, llvm_mlir, llvm_ir, asm_path, mlir_so_path_);
+    SPINE_LOG(INFO, "SpineMlir node {} compile so paths mlir {} llvm_mlir {} llvm_ir {} llc output {} so {}",
+              GetGraphName(), mlir_module_path_, llvm_mlir, llvm_ir, llc_output, mlir_so_path_);
     DumpMlirModule(module, mlir_module_path_, GetGraphName());
 
-    auto spine_graph_opt = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-        SPACEMIT_EP_MLIR_GRAPH_OPT, "spine-graph-opt");
-    auto mlir_translate = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-        SPACEMIT_EP_MLIR_TRANSLATE, "mlir-translate");
-    auto llc       = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(SPACEMIT_EP_MLIR_LLC, "llc");
-    auto riscv_cxx = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-        SPACEMIT_EP_MLIR_RISCV_CXX, "riscv64-unknown-linux-gnu-g++");
+    auto         spine_graph_opt = ResolveMlirTool(SPACEMIT_EP_MLIR_GRAPH_OPT, "spine-graph-opt");
+    auto         mlir_translate  = ResolveMlirTool(SPACEMIT_EP_MLIR_TRANSLATE, "mlir-translate");
+    auto         llc             = ResolveMlirTool(SPACEMIT_EP_MLIR_LLC, "llc");
+    const char * target_name     = core::SpineCoreArchName(GetCoreArchID());
+    SPINE_EXPECT(target_name != nullptr, "SpineMlir node {} has unsupported target arch 0x{:04X}", GetGraphName(),
+                 static_cast<uint16_t>(GetCoreArchID()));
+    const std::string target_flag  = std::string("-mtarget=") + target_name;
+    // The device C++ compiler comes from the shared SPACEMIT_EPC_DEVICE_CXX
+    // provider option (SPACEMIT_EPC_DEVICE_CXX env var as fallback, same as
+    // TileCompiler); the default is the standard toolchain binary name.
+    const std::string riscv_cxx    = !mlir_options_.device_cxx.empty() ?
+                                         mlir_options_.device_cxx :
+                                         ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
+                                          core::SPACEMIT_EPC_DEVICE_CXX, "riscv64-unknown-linux-gnu-g++");
+    // Target ISA for the compile/link steps; the shared SPACEMIT_EPC_DEVICE_MARCH
+    // provider option overrides the backend's default rv64gcv selection.
+    const std::string target_march = !mlir_options_.device_march.empty() ? mlir_options_.device_march : "rv64gcv";
 
     auto pipeline =
-        ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(SPACEMIT_EP_MLIR_PIPELINE, "base");
-    auto pipeline_flag = pipeline == "ref" ? "--spine-graph-e2e-ref-pipeline" : "--spine-graph-e2e-pipeline";
-    RunCommand(
-        fmt::format("{} {} --mlir-print-debuginfo --mlir-print-local-scope {} -o {}", ShellQuote(spine_graph_opt),
-                    pipeline_flag, ShellQuote(mlir_module_path_), ShellQuote(llvm_mlir)),
-        "lower MLIR module", GetGraphName());
-    RunCommand(fmt::format("{} --mlir-to-llvmir {} -o {}", ShellQuote(mlir_translate), ShellQuote(llvm_mlir),
-                           ShellQuote(llvm_ir)),
-               "translate MLIR module to LLVM IR", GetGraphName());
+        ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(SPACEMIT_EP_MLIR_PIPELINE, "ref");
+    std::string pipeline_flag = pipeline == "ref" ? "--spine-graph-e2e-ref-pipeline" : "--spine-graph-e2e-pipeline";
+    if (mlir_options_.epc_sink && GetCoreArchID() == SpineCoreArchID::CoreArchA100 && pipeline != "ref") {
+        // Probe the selected tool on an empty module; older builds reject this pipeline option.
+        const auto table_pipeline = pipeline_flag + "=midend-enable-exact-gelu-table=true";
+        if (ProbeCommand({ spine_graph_opt, target_flag, table_pipeline, "/dev/null", "-o", "/dev/null" }) == 0) {
+            pipeline_flag = table_pipeline;
+        }
+    }
+    RunCommand({ spine_graph_opt, target_flag, pipeline_flag, "--mlir-print-debuginfo", "--mlir-print-local-scope",
+                 mlir_module_path_, "-o", llvm_mlir },
+               "lower MLIR module", GetGraphName());
+    RunCommand({ mlir_translate, "--mlir-to-llvmir", llvm_mlir, "-o", llvm_ir }, "translate MLIR module to LLVM IR",
+               GetGraphName());
     std::string readable_error;
     if (!SimplifyReadableMlirDump(llvm_mlir, readable_error)) {
         SPINE_LOG(WARNING, "SpineMlir node {} could not simplify readable IR: {}", GetGraphName(), readable_error);
     }
 
-    std::string direct_compile =
-        fmt::format("{} -x c++ {} -c -o /dev/null >/dev/null 2>&1", ShellQuote(riscv_cxx), ShellQuote(llvm_ir));
-    if (std::system(direct_compile.c_str()) == 0) {
-        RunCommand(fmt::format("{} -march=rv64gcv -O2 -fPIC -shared {} -o {}", ShellQuote(riscv_cxx),
-                               ShellQuote(llvm_ir), ShellQuote(mlir_so_path_)),
+    if (!mlir_options_.epc_sink && ProbeCommand({ riscv_cxx, "-x", "c++", llvm_ir, "-c", "-o", "/dev/null" }) == 0) {
+        RunCommand({ riscv_cxx, "-march=" + target_march, "-O2", "-fPIC", "-shared", llvm_ir, "-o", mlir_so_path_ },
                    "compile MLIR LLVM IR to shared object", GetGraphName());
     } else {
-        // Match the CI invocation in test/integration/Codegen/common/build_comm_test.sh
-        // (spacemit-a100 CPU + SpacemiT matrix extension 2.0). K3 AI cores are
-        // VLEN=1024 (Zvl1024b), which matches spacemit-a100; spacemit-x100 is
-        // VLEN=256 and would cause llc to legalize scalable-vector PHI for the
-        // wrong VLEN ("Don't know how to legalize this scalable vector type")
-        // and cap InsertVSETVLI decisions. xsmtvdotii enables smt.vfwmadot /
-        // smt.vpack.
+        // Keep LLVM's CPU/VLEN and matrix ISA consistent with the graph target.
+        // LLVM models K1's A60 as x60 plus the first matrix extension.
+        const bool        a100     = GetCoreArchID() == SpineCoreArchID::CoreArchA100;
+        const bool        a60      = GetCoreArchID() == SpineCoreArchID::CoreArchA60;
+        const std::string cpu      = a100 ? "spacemit-a100" : a60 ? "spacemit-x60" : "spacemit-x100";
+        std::string       features = "64bit,a,b,c,d,f,i,m,v,zfh,zvfh,zicbop,zicbom,zicboz";
+        if (a100) {
+            features += ",xsmtvdotii";
+        } else if (a60) {
+            features += ",xsmtvdot";
+        }
         //
         // Host-thread memcpy safety comes from spine-mlir's HostMemcpyToLibcall
         // pass, which rewrites every constant-size llvm.memcpy inside
@@ -330,14 +378,27 @@ void SpineMlirGraphExecutor::CompileMlirSo(mlir::ModuleOp module) {
         // and uses runtime vl, so it is correct on both GP cores (VLEN=256)
         // and AI cores (VLEN=1024). The only intrinsic left in the module has
         // a runtime length, which llc cannot inline into static granules.
-        RunCommand(fmt::format("{} -O3 --float-abi=hard --relocation-model=pic --march=riscv64 "
-                               "--mattr=64bit,a,b,c,d,f,i,m,v,zfh,zvfh,zicbop,zicbom,zicboz,xsmtvdotii "
-                               "-mcpu=spacemit-a100 {} -o {}",
-                               ShellQuote(llc), ShellQuote(llvm_ir), ShellQuote(asm_path)),
-                   "compile MLIR LLVM IR to assembly", GetGraphName());
-        RunCommand(fmt::format("{} -march=rv64gcv -O2 -fPIC -shared {} -o {}", ShellQuote(riscv_cxx),
-                               ShellQuote(asm_path), ShellQuote(mlir_so_path_)),
-                   "compile MLIR assembly to shared object", GetGraphName());
+        RunCommand({ llc, "-O3", "--float-abi=hard", "--relocation-model=pic", "--march=riscv64", "--mattr=" + features,
+                     "-mcpu=" + cpu, "-filetype=" + std::string(mlir_options_.epc_sink ? "obj" : "asm"), llvm_ir, "-o",
+                     llc_output },
+                   "compile MLIR LLVM IR", GetGraphName());
+        if (mlir_options_.epc_sink) {
+            epc::SpineEpcArtifacts artifacts;
+            artifacts.region_id        = options_.model_hash;
+            artifacts.symbol_hex       = fmt::format("{:016x}", artifacts.region_id);
+            artifacts.grid_size        = static_cast<uint32_t>(GetThreadNum());
+            artifacts.arch             = GetCoreInfoU64();
+            artifacts.core_arch_id     = static_cast<uint64_t>(GetCoreArchID());
+            artifacts.target_core_arch = target_name;
+            artifacts.kernel_caps      = "rvv";
+            artifacts.march            = target_march;
+            ExportMlirEpcBundle(*mlir_options_.epc_sink, *subgraph_, constant_index_map_, runtime_inputs_,
+                                runtime_outputs_, infos, llc_output, mlir_entry_symbol_, riscv_cxx,
+                                mlir_options_.ccpkg_dir, std::move(artifacts));
+            return;
+        }
+        RunCommand({ riscv_cxx, "-march=" + target_march, "-O2", "-fPIC", "-shared", llc_output, "-o", mlir_so_path_ },
+                   "link MLIR shared object", GetGraphName());
     }
 }
 
@@ -348,7 +409,7 @@ void SpineMlirGraphExecutor::LoadMlirSo() {
 
     // A shape change creates a new module and fresh runtime allocations.
     UnloadMlirSo();
-    resources_                   = std::make_unique<SpineMlirRuntimeResources>(options_);
+    resources_                   = std::make_unique<SpineMlirRuntimeResources>();
     runtime_ctx_.abi_version     = SPINE_MLIR_ABI_VERSION;
     runtime_ctx_.executor_handle = reinterpret_cast<int64_t>(resources_.get());
 
@@ -424,6 +485,9 @@ absl::Status SpineMlirGraphExecutor::RunSynchronous(spert::Stream & stream) {
 }
 
 absl::Status SpineMlirGraphExecutor::Predict() {
+    if (mlir_options_.epc_sink) {
+        return absl::FailedPreconditionError("MLIR EPC export cannot run inference");
+    }
     Compile();
     if (!mlir_run_fn_) {
         return absl::FailedPreconditionError("MLIR graph inputs have not been bound");

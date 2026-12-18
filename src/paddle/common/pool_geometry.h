@@ -6,6 +6,28 @@
 
 namespace cinn::common {
 
+inline bool SamePadding(const std::string & algorithm) {
+    return algorithm == "SAME" || algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER";
+}
+
+// Shared by Conv, Pool and the producer of an expanded convolution window.
+// Return false if the input or kernel extent is still symbolic.
+inline bool ResolveSamePadding(int64_t input, int64_t kernel, int64_t stride, int64_t dilation,
+                               bool lower, int64_t & output, int64_t & begin, int64_t & end) {
+    const auto limit = std::numeric_limits<int64_t>::max();
+    if (stride <= 0 || dilation <= 0 || kernel == 0 || (kernel > 0 && kernel - 1 > (limit - 1) / dilation))
+        SPINE_THROW_INVALID_ARGUMENT("Invalid SAME window geometry");
+    if (input < 0 || kernel < 0) return false;
+    const auto effective = (kernel - 1) * dilation + 1;
+    output = input / stride + (input % stride != 0);
+    // Avoid overflowing (output - 1) * stride + effective near INT64_MAX.
+    const auto remainder = input % stride;
+    const auto total = !output ? int64_t{0} : std::max<int64_t>(0, effective - (remainder ? remainder : stride));
+    begin = total / 2 + (lower && total % 2);
+    end = total - begin;
+    return true;
+}
+
 // Shared by semantic/algorithm shape inference and native runtime scheduling.
 // Negative input extents stay symbolic; rank and window attributes are concrete.
 struct PoolNdGeometry {
@@ -26,7 +48,7 @@ inline PoolNdGeometry ResolvePoolNdGeometry(const std::vector<int64_t> & input,
         (!paddings.empty() && paddings.size() != rank && paddings.size() != 2 * rank)) {
         SPINE_THROW_INVALID_ARGUMENT("PoolND requires one to three spatial axes and consistent window attributes");
     }
-    const bool same = algorithm == "SAME" || algorithm == "SAME_UPPER" || algorithm == "SAME_LOWER";
+    const bool same = SamePadding(algorithm);
     if (!same && algorithm != "NOTSET" && algorithm != "EXPLICIT" && algorithm != "VALID") {
         SPINE_THROW_INVALID_ARGUMENT("unsupported PoolND padding algorithm: {}", algorithm);
     }
@@ -48,16 +70,8 @@ inline PoolNdGeometry ResolvePoolNdGeometry(const std::vector<int64_t> & input,
         }
         if (input[axis] >= 0) {
             if (same) {
-                const auto size     = input[axis] / stride + (input[axis] % stride != 0);
-                result.output[axis] = size;
-                if (size > 0) {
-                    if (size - 1 > (limit - effective) / stride) {
-                        SPINE_THROW_OVERFLOW("PoolND SAME coverage overflows");
-                    }
-                    const auto total = std::max<int64_t>(0, (size - 1) * stride + effective - input[axis]);
-                    begin            = total / 2 + ((algorithm == "SAME_LOWER") && (total % 2));
-                    end              = total - begin;
-                }
+                ResolveSamePadding(input[axis], k, stride, dilation, algorithm == "SAME_LOWER",
+                                   result.output[axis], begin, end);
             } else {
                 if (input[axis] > limit - begin - end) {
                     SPINE_THROW_OVERFLOW("PoolND padded extent overflows");

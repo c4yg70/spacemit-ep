@@ -6,57 +6,40 @@
 
 namespace spacemit::operator_impl {
 namespace {
-enum class ViewKind { Flatten, Reshape, Squeeze, Unsqueeze, Assign };
-
 class SpineViewDispatch final : public ComputeDispatch {
   public:
-    explicit SpineViewDispatch(ViewKind kind) : kind_(kind) {}
-
-    std::string_view Name() const override {
-        switch (kind_) {
-            case ViewKind::Flatten:
-                return "flatten";
-            case ViewKind::Reshape:
-                return "reshape";
-            case ViewKind::Squeeze:
-                return "squeeze";
-            case ViewKind::Unsqueeze:
-                return "unsqueeze";
-            case ViewKind::Assign:
-                return "assign";
-        }
-        SPINE_THROW_INVALID_ARGUMENT("Default unknown view operation");
+    SpineViewDispatch(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs, DLDataType dtype) :
+        kind_(item.OpType()),
+        dtype_(dtype),
+        start_axis_(kind_ == "pd_op.flatten" ? item.GetIntAttribute("start_axis", 0) : 0),
+        stop_axis_(kind_ == "pd_op.flatten" ? item.GetIntAttribute("stop_axis", -1) : -1),
+        allow_zero_(kind_ == "pd_op.reshape" && item.GetBoolAttribute("allowzero", false)),
+        parameter_input_(item.HasInput(1)),
+        shape_derived_(kind_ == "pd_op.reshape" && parameter_input_ && !item.IsConstantInput(1)),
+        argument_(ReadArgument(item, inputs)) {
+        const auto bytes = core::DTypeBytes(dtype_);
+        SPINE_EXPECT(bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8,
+                     "Default view requires 1/2/4/8-byte elements");
     }
+
+    std::string_view Name() const override { return std::string_view(kind_).substr(6); }
 
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
-        const bool parameter = kind_ == ViewKind::Reshape || kind_ == ViewKind::Squeeze || kind_ == ViewKind::Unsqueeze;
-        ValidateDataSlots(item, parameter && item.HasInput(1) ? 2 : 1);
+        ValidateDataSlots(item, parameter_input_ ? 2 : 1);
         detail::ValidateOptions(options);
-        if (inputs.empty() || inputs[0].dtype != output.dtype) {
-            SPINE_THROW_INVALID_ARGUMENT("Default view dtype mismatch");
-        }
-        TensorBytes(inputs[0]);
-        TensorBytes(output);
         core::SpineDims expected;
-        if (kind_ == ViewKind::Flatten) {
-            const auto start = item.GetIntAttribute("start_axis", 0);
-            const auto stop  = item.GetIntAttribute("stop_axis", -1);
-            if (initialized_ && (start != start_axis_ || stop != stop_axis_)) {
-                SPINE_THROW_INVALID_ARGUMENT("Default Flatten redispatch changes axis range");
-            }
-            start_axis_     = start;
-            stop_axis_      = stop;
+        if (kind_ == "pd_op.flatten") {
             const auto rank = static_cast<int64_t>(inputs[0].shape.size());
             if (rank == 0) {
-                if ((start != 0 && start != -1) || (stop != 0 && stop != -1)) {
+                if ((start_axis_ != 0 && start_axis_ != -1) || (stop_axis_ != 0 && stop_axis_ != -1)) {
                     SPINE_THROW_INVALID_ARGUMENT("Default scalar Flatten has an invalid axis range");
                 }
                 expected = { 1 };
             } else {
-                const auto first = NormalizeAxis(start, rank), last = NormalizeAxis(stop, rank);
+                const auto first = NormalizeAxis(start_axis_, rank), last = NormalizeAxis(stop_axis_, rank);
                 if (first > last) {
                     SPINE_THROW_INVALID_ARGUMENT("Default Flatten axis range is reversed");
                 }
@@ -65,52 +48,25 @@ class SpineViewDispatch final : public ComputeDispatch {
                     detail::Product({ inputs[0].shape.begin() + first, inputs[0].shape.begin() + last + 1 }));
                 expected.insert(expected.end(), inputs[0].shape.begin() + last + 1, inputs[0].shape.end());
             }
-        } else if (kind_ == ViewKind::Reshape) {
-            const bool allow_zero = item.GetBoolAttribute("allowzero", false);
-            if (initialized_ && allow_zero != allow_zero_) {
-                SPINE_THROW_INVALID_ARGUMENT("Default Reshape redispatch changes allowzero");
-            }
-            allow_zero_      = allow_zero;
-            const auto shape = item.GetShapeDerivedInput(1);
-            if (initialized_ && shape.has_value() != shape_derived_) {
-                SPINE_THROW_INVALID_ARGUMENT("Default Reshape redispatch changes its shape source");
-            }
-            shape_derived_ = shape.has_value();
-            if (shape) {
-                SPINE_EXPECT(item.HasInput(1) && !item.HasAttribute("shape") && inputs.size() == 2 &&
-                                 inputs[1].dtype == core::dtype::kInt64 &&
-                                 inputs[1].shape == core::SpineDims{ static_cast<int64_t>(shape->size()) },
-                             "Default shape-derived Reshape requires its Shape64 integer vector");
-                // Shape64 has not executed yet. Its source's current inferred
-                // type provides geometry without reading a stale runtime buffer.
-                expected = *shape;
-                for (size_t i = 0; i < expected.size(); ++i) {
-                    if (!allow_zero_ && expected[i] == 0) {
-                        SPINE_EXPECT(i < inputs[0].shape.size(), "Default Reshape zero axis exceeds input rank");
-                        expected[i] = inputs[0].shape[i];
-                    }
-                }
+        } else if (kind_ == "pd_op.reshape") {
+            if (shape_derived_) {
+                SPINE_EXPECT(!item.HasAttribute("shape") && inputs.size() == 2 &&
+                                 inputs[1].shape == core::SpineDims{ static_cast<int64_t>(output.shape.size()) },
+                             "Default shape-derived Reshape requires its integer shape vector");
+                // Bound inference validated this frame's target before layout
+                // planning. Reinterpreting final zero extents would copy axes twice.
+                expected = output.shape;
             } else {
-                ReadArgument(item, inputs, "shape", true);
                 expected = ReshapeShape(inputs[0].shape);
             }
-        } else if (kind_ == ViewKind::Assign) {
+        } else if (kind_ == "pd_op.assign") {
             expected = inputs[0].shape;
         } else {
-            ReadArgument(item, inputs, "axis", kind_ == ViewKind::Unsqueeze);
             expected = AxesShape(inputs[0].shape);
         }
-        const auto bytes = core::DTypeBytes(output.dtype);
-        if (output.shape != expected || TensorBytes(inputs[0]) != TensorBytes(output) ||
-            (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)) {
-            SPINE_THROW_INVALID_ARGUMENT("Default view requires matching logical geometry and 1/2/4/8-byte elements");
+        if (output.shape != expected || TensorBytes(inputs[0]) != TensorBytes(output)) {
+            SPINE_THROW_INVALID_ARGUMENT("Default view requires matching logical geometry");
         }
-        if (initialized_ && dtype_ != output.dtype) {
-            SPINE_THROW_INVALID_ARGUMENT("Default view redispatch changes dtype");
-        }
-        initialized_   = true;
-        dtype_         = output.dtype;
-        bytes_         = bytes;
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
         same_mapping_  = input_layout_.SameMapping(output_layout_, dtype_);
@@ -156,51 +112,41 @@ class SpineViewDispatch final : public ComputeDispatch {
         return axis;
     }
 
-    void ReadArgument(const OperatorItem &                 item,
-                      const std::vector<SpineTensorInfo> & inputs,
-                      const char *                         name,
-                      bool                                 required) {
-        const bool has_input = item.HasInput(1);
-        if (has_input) {
-            if (item.HasAttribute(name) || inputs.size() < 2 || !item.IsConstantInput(1) ||
-                (inputs[1].dtype != core::dtype::kInt64 && inputs[1].dtype != core::dtype::kInt32) ||
-                inputs[1].shape.size() != 1) {
-                SPINE_THROW_INVALID_ARGUMENT("Default view requires one immutable integer parameter vector");
+    core::SpineDims ReadArgument(const OperatorItem & item, const std::vector<SpineTensorInfo> & inputs) const {
+        if (kind_ == "pd_op.flatten" || kind_ == "pd_op.assign") {
+            ValidateDataSlots(item, 1);
+            return {};
+        }
+        if (shape_derived_) {
+            return {};
+        }
+        const char * name = kind_ == "pd_op.reshape" ? "shape" : "axis";
+        if (!parameter_input_) {
+            if (kind_ != "pd_op.squeeze" && !item.HasAttribute(name)) {
+                SPINE_THROW_INVALID_ARGUMENT("Default view is missing its immutable shape/axis parameter");
             }
-            TensorBytes(inputs[1]);
-        } else if (required && !item.HasAttribute(name)) {
-            SPINE_THROW_INVALID_ARGUMENT("Default view is missing its immutable shape/axis parameter");
+            return item.GetIntsAttribute(name);
         }
-        if (initialized_) {
-            if (has_input != parameter_input_ ||
-                (has_input && (inputs[1].shape[0] != static_cast<int64_t>(argument_.size()) ||
-                               inputs[1].dtype != parameter_dtype_)) ||
-                (!has_input && item.GetIntsAttribute(name) != argument_)) {
-                SPINE_THROW_INVALID_ARGUMENT("Default view redispatch changes immutable shape/axis parameters");
-            }
-            return;
+        if (item.HasAttribute(name) || inputs.size() < 2 || !item.IsConstantInput(1) || inputs[1].shape.size() != 1) {
+            SPINE_THROW_INVALID_ARGUMENT("Default view requires one immutable integer parameter vector");
         }
-        parameter_input_ = has_input;
-        if (!has_input) {
-            argument_ = item.GetIntsAttribute(name);
-            return;
-        }
-        parameter_dtype_  = inputs[1].dtype;
+        TensorBytes(inputs[1]);
         const auto & view = item.GetInput(1);
         if (view.ndim != 1 || (inputs[1].shape[0] && !view.data)) {
             SPINE_THROW_INVALID_ARGUMENT("Default view parameter vector has no storage");
         }
-        // These values are scheduling geometry; tensor storage remains with its external owner.
-        argument_.resize(inputs[1].shape[0]);
-        for (size_t i = 0; i < argument_.size(); ++i) {
-            argument_[i] = parameter_dtype_ == core::dtype::kInt64 ? static_cast<const int64_t *>(view.data)[i] :
-                                                                     static_cast<const int32_t *>(view.data)[i];
+        // OperatorItem validates immutable storage and metadata on every bind.
+        core::SpineDims argument(inputs[1].shape[0]);
+        for (size_t i = 0; i < argument.size(); ++i) {
+            argument[i] = inputs[1].dtype == core::dtype::kInt64 ? static_cast<const int64_t *>(view.data)[i] :
+                                                                   static_cast<const int32_t *>(view.data)[i];
         }
+        return argument;
     }
 
     core::SpineDims AxesShape(const core::SpineDims & input) const {
         auto       axes    = argument_;
-        const bool squeeze = kind_ == ViewKind::Squeeze;
+        const bool squeeze = kind_ == "pd_op.squeeze";
         const auto rank    = static_cast<int64_t>(input.size() + (squeeze ? 0 : axes.size()));
         for (auto & axis : axes) {
             axis = NormalizeAxis(axis, rank);
@@ -232,7 +178,7 @@ class SpineViewDispatch final : public ComputeDispatch {
         return expected;
     }
 
-    core::SpineDims ReshapeShape(const core::SpineDims & input) {
+    core::SpineDims ReshapeShape(const core::SpineDims & input) const {
         auto    expected = argument_;
         int64_t inferred = -1;
         for (size_t i = 0; i < expected.size(); ++i) {
@@ -270,33 +216,26 @@ class SpineViewDispatch final : public ComputeDispatch {
         return expected;
     }
 
-    TensorLayout    input_layout_, output_layout_;
-    ViewKind        kind_;
-    bool            same_mapping_{ false }, shape_derived_{ false };
-    bool            parameter_input_{ false }, allow_zero_{ false }, initialized_{ false };
-    core::SpineDims argument_;
-    DLDataType      dtype_{ core::dtype::kFloat32 }, parameter_dtype_{ core::dtype::kInt64 };
-    int64_t         start_axis_{ 0 }, stop_axis_{ -1 }, bytes_{ 0 }, count_{ 0 }, workers_{ 1 };
+    const std::string     kind_;
+    const DLDataType      dtype_;
+    const int64_t         start_axis_, stop_axis_;
+    const bool            allow_zero_, parameter_input_, shape_derived_;
+    const core::SpineDims argument_;
+
+    TensorLayout input_layout_, output_layout_;
+    bool         same_mapping_{ false };
+    int64_t      count_{ 0 }, workers_{ 1 };
 };
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateFlattenDispatch() {
-    return std::make_unique<SpineViewDispatch>(ViewKind::Flatten);
-}
-
-std::unique_ptr<ComputeDispatch> CreateReshapeDispatch() {
-    return std::make_unique<SpineViewDispatch>(ViewKind::Reshape);
-}
-
-std::unique_ptr<ComputeDispatch> CreateSqueezeDispatch() {
-    return std::make_unique<SpineViewDispatch>(ViewKind::Squeeze);
-}
-
-std::unique_ptr<ComputeDispatch> CreateUnsqueezeDispatch() {
-    return std::make_unique<SpineViewDispatch>(ViewKind::Unsqueeze);
-}
-
-std::unique_ptr<ComputeDispatch> CreateAssignDispatch() {
-    return std::make_unique<SpineViewDispatch>(ViewKind::Assign);
+std::unique_ptr<ComputeDispatch> CreateViewDispatch(const OperatorItem &                 item,
+                                                    const std::vector<SpineTensorInfo> & inputs,
+                                                    const SpineTensorInfo &              output,
+                                                    const NativeKernelOptions &) {
+    if (item.HasInput(1) &&
+        (inputs.size() < 2 || (inputs[1].dtype != core::dtype::kInt64 && inputs[1].dtype != core::dtype::kInt32))) {
+        SPINE_THROW_INVALID_ARGUMENT("Default view requires an integer shape or axis vector");
+    }
+    return std::make_unique<SpineViewDispatch>(item, inputs, output.dtype);
 }
 }  // namespace spacemit::operator_impl

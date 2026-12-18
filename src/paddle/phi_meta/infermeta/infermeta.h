@@ -58,7 +58,8 @@ void ConvInferMeta(const MetaTensor & x,
                      int groups,
                      const std::string & data_format,
                      MetaTensor * out,
-                     const std::string & padding_algorithm = "NOTSET");
+                     const std::string & padding_algorithm = "NOTSET",
+                     std::vector<int64_t> * resolved_pads = nullptr);
 void Conv2dInferMeta(const MetaTensor & x,
                      const MetaTensor & w,
                      const std::vector<int64_t> & strides,

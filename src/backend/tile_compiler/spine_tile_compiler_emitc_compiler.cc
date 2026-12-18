@@ -14,7 +14,7 @@ namespace {
 template <typename T> T Load(void * handle, const std::string & name) {
     void * symbol = ::dlsym(handle, name.c_str());
     if (!symbol) {
-        throw std::runtime_error(std::string("missing generated symbol ") + name);
+        SPINE_THROW_EX("missing generated symbol {}", name);
     }
     T result{};
     static_assert(sizeof(T) == sizeof(symbol));
@@ -34,7 +34,6 @@ SpineTileCompilerEmitCArtifact::SpineTileCompilerEmitCArtifact(SpineTileCompiler
     forward_march_(std::move(other.forward_march_)),
     unit_(std::move(other.unit_)),
     handle_(std::exchange(other.handle_, nullptr)),
-    init_handle_(std::exchange(other.init_handle_, nullptr)),
     initialize_(std::exchange(other.initialize_, nullptr)),
     prepare_(std::exchange(other.prepare_, nullptr)),
     forward_(std::exchange(other.forward_, nullptr)) {}
@@ -48,7 +47,6 @@ SpineTileCompilerEmitCArtifact & SpineTileCompilerEmitCArtifact::operator=(
         forward_march_      = std::move(other.forward_march_);
         unit_               = std::move(other.unit_);
         handle_             = std::exchange(other.handle_, nullptr);
-        init_handle_        = std::exchange(other.init_handle_, nullptr);
         initialize_         = std::exchange(other.initialize_, nullptr);
         prepare_            = std::exchange(other.prepare_, nullptr);
         forward_            = std::exchange(other.forward_, nullptr);
@@ -61,12 +59,6 @@ SpineTileCompilerEmitCArtifact::~SpineTileCompilerEmitCArtifact() {
 }
 
 void SpineTileCompilerEmitCArtifact::Reset() noexcept {
-    // The two handles are the same one when the units were linked together, and
-    // a handle is closed exactly once.
-    if (init_handle_ != nullptr && init_handle_ != handle_) {
-        ::dlclose(init_handle_);
-    }
-    init_handle_ = nullptr;
     if (handle_ != nullptr) {
         ::dlclose(handle_);
     }
@@ -81,12 +73,12 @@ void SpineTileCompilerEmitCArtifact::Reset() noexcept {
 void WriteSource(const std::filesystem::path & path, const std::string & text) {
     std::ofstream out(path);
     if (!out) {
-        throw std::runtime_error("cannot create generated TileCompiler source " + path.string());
+        SPINE_THROW_EX("cannot create generated TileCompiler source {}", path.string());
     }
     out << text;
     out.flush();
     if (!out) {
-        throw std::runtime_error("cannot write generated TileCompiler source " + path.string());
+        SPINE_THROW_EX("cannot write generated TileCompiler source {}", path.string());
     }
 }
 
@@ -95,8 +87,13 @@ void WriteSource(const std::filesystem::path & path, const std::string & text) {
 void CompileUnit(const SpineEmitCToolchain &   toolchain,
                  const std::filesystem::path & source,
                  const std::filesystem::path & object) {
-    RunSpineCompiler(toolchain, { "-std=c++17", "-fPIC", "-O2", "-c", "-I", toolchain.include, source.string(), "-o",
-                                  object.string() });
+    std::vector<std::string> args;
+    if (toolchain.machine == "riscv64_ohos") {
+        args.insert(args.end(), { "-D__OHOS__", "-stdlib=libc++", "-Wno-unused-command-line-argument" });
+    }
+    args.insert(args.end(), { "-std=c++17", "-fPIC", "-O2", "-c", "-I", toolchain.include, source.string(), "-o",
+                              object.string() });
+    RunSpineCompiler(toolchain, args);
     VerifySpineElfMachine(object, toolchain.machine);
 }
 
@@ -104,7 +101,12 @@ void LinkUnit(const SpineEmitCToolchain &                toolchain,
               const std::vector<std::filesystem::path> & objects,
               const std::filesystem::path &              shared_object,
               bool                                       local_runtime) {
-    std::vector<std::string> args{ "-shared", "-Wl,-z,defs" };
+    std::vector<std::string> args;
+    if (toolchain.machine == "riscv64_ohos") {
+        args.insert(args.end(), { "-fuse-ld=lld", "-stdlib=libc++", "-static-libgcc", "-static-libstdc++",
+                                  "-Wl,--push-state,-Bstatic", "-lgcc", "-lc++", "-lc++abi", "-Wl,--pop-state" });
+    }
+    args.insert(args.end(), { "-shared", "-Wl,-z,defs" });
     for (const auto & object : objects) {
         args.push_back(object.string());
     }
@@ -181,22 +183,19 @@ SpineTileCompilerEmitCArtifact CompileSpineTileCompilerEmitC(cinn::backends::Spi
         LinkUnit(forward_toolchain, { init_object, forward_object }, forward_so, true);
     }
 
-    if (!resolved.cross) {
-        artifact.handle_ = ::dlopen(forward_so.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!artifact.handle_) {
-            throw std::runtime_error(::dlerror());
-        }
-    }
-    artifact.init_handle_ = options.split_units ? ::dlopen(init_so.c_str(), RTLD_NOW | RTLD_LOCAL) : artifact.handle_;
-    if (!artifact.init_handle_) {
-        throw std::runtime_error(::dlerror());
+    // Even on a native build the loader for the shipped Forward DSO belongs
+    // to the device runtime. Only the combined JIT unit executes in-process.
+    const auto & local_so = options.split_units ? init_so : forward_so;
+    artifact.handle_      = ::dlopen(local_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!artifact.handle_) {
+        SPINE_THROW_EX("{}", ::dlerror());
     }
     const auto hex = Hex(region_id);
-    if (!resolved.cross) {
+    if (!options.split_units) {
         using ABIVersion       = uint32_t (*)();
         const auto abi_version = Load<ABIVersion>(artifact.handle_, "SpineTileCompilerABIVersion_" + hex);
         if (abi_version() != mlir::speir::kSpineCompilerRuntimeABIVersion) {
-            throw std::runtime_error("generated TileCompiler ABI version mismatch");
+            SPINE_THROW_EX("generated TileCompiler ABI version mismatch");
         }
         artifact.prepare_ =
             Load<SpineTileCompilerEmitCArtifact::Prepare>(artifact.handle_, "SpineTileCompilerForwardPrepare_" + hex);
@@ -204,7 +203,7 @@ SpineTileCompilerEmitCArtifact CompileSpineTileCompilerEmitC(cinn::backends::Spi
             Load<SpineTileCompilerEmitCArtifact::Forward>(artifact.handle_, "SpineTileCompilerForward_" + hex);
     }
     artifact.initialize_ =
-        Load<SpineTileCompilerEmitCArtifact::Initialize>(artifact.init_handle_, "SpineTileCompilerInit_" + hex);
+        Load<SpineTileCompilerEmitCArtifact::Initialize>(artifact.handle_, "SpineTileCompilerInit_" + hex);
     return artifact;
 }
 }  // namespace spacemit::backend

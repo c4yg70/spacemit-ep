@@ -13,7 +13,11 @@ namespace spacemit::operator_impl {
 
 class OperatorItem;
 
-// Dispatches own kernel selection, scalar configuration and scheduling only.
+// Factories fix kernel selection and immutable configuration only. The caller
+// must bind geometry with ReDispatch before querying WorkspaceBytes or running.
+// First bind and subsequent binds use the same scheduling path. OperatorItem
+// guards the effective target, slot presence and dtypes. Direct low-level
+// callers must keep those properties fixed across all binds.
 // Tensor inputs (including packed weights and epilogues) belong to the external
 // prerun/runtime memory plan. Run receives the owning item's stable descriptor vectors directly.
 // Operand/result slots are fixed before dispatch initialization; Run does not
@@ -59,6 +63,16 @@ std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &,
                                                           const std::vector<SpineTensorInfo> &,
                                                           const SpineTensorInfo &,
                                                           const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGridSampleDispatch(const OperatorItem &,
+                                                          const std::vector<SpineTensorInfo> &,
+                                                          const SpineTensorInfo &,
+                                                          const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateCompareDispatch(const std::string &,
+                                                       const SpineTensorInfo &,
+                                                       const SpineTensorInfo &,
+                                                       const SpineTensorInfo &,
+                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateWhereDispatch(const SpineTensorInfo &, const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateResizeDispatch(const OperatorItem &,
                                                       const std::vector<SpineTensorInfo> &,
                                                       const SpineTensorInfo &,
@@ -79,6 +93,10 @@ std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &
                                                             const std::vector<SpineTensorInfo> &,
                                                             const SpineTensorInfo &,
                                                             const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateBatchNormDispatch(const OperatorItem &,
+                                                         const std::vector<SpineTensorInfo> &,
+                                                         const SpineTensorInfo &,
+                                                         const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &,
                                                          const std::vector<SpineTensorInfo> &,
                                                          const SpineTensorInfo &,
@@ -91,6 +109,18 @@ std::unique_ptr<ComputeDispatch> CreateGatherDispatch(const OperatorItem &,
                                                       const std::vector<SpineTensorInfo> &,
                                                       const SpineTensorInfo &,
                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateGatherElementsDispatch(const OperatorItem &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const SpineTensorInfo &,
+                                                              const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateLogicalDispatch(const OperatorItem &,
+                                                       const std::vector<SpineTensorInfo> &,
+                                                       const SpineTensorInfo &,
+                                                       const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateBitwiseDispatch(const OperatorItem &,
+                                                       const std::vector<SpineTensorInfo> &,
+                                                       const SpineTensorInfo &,
+                                                       const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem &,
                                                    const std::vector<SpineTensorInfo> &,
                                                    const SpineTensorInfo &,
@@ -123,6 +153,10 @@ std::unique_ptr<ComputeDispatch> CreateUnaryDispatch(const OperatorItem &,
                                                      const std::vector<SpineTensorInfo> &,
                                                      const SpineTensorInfo &,
                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateClipDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateBinaryDispatch(const std::string &         kind,
                                                       const SpineTensorInfo &     lhs,
                                                       const SpineTensorInfo &     rhs,
@@ -183,7 +217,10 @@ std::unique_ptr<ComputeDispatch> CreateGlobalPoolDispatch(const OperatorItem &,
                                                           const SpineTensorInfo &,
                                                           const NativeKernelOptions &);
 
-std::unique_ptr<ComputeDispatch> CreatePermuteExpandDispatch();
+std::unique_ptr<ComputeDispatch> CreatePermuteExpandDispatch(const OperatorItem &,
+                                                             const std::vector<SpineTensorInfo> &,
+                                                             const SpineTensorInfo &,
+                                                             const NativeKernelOptions &);
 
 std::unique_ptr<ComputeDispatch> CreatePermuteDispatch(const OperatorItem &,
                                                        const std::vector<SpineTensorInfo> &,
@@ -203,11 +240,25 @@ std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &
                                                             const SpineTensorInfo &,
                                                             const NativeKernelOptions &);
 
-std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string &);
-std::unique_ptr<ComputeDispatch> CreateColSumDispatch();
-std::unique_ptr<ComputeDispatch> CreateColScaleDispatch();
-std::unique_ptr<ComputeDispatch> CreateAssignValueDispatch(std::vector<uint8_t>);
-std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const std::string &);
+std::unique_ptr<ComputeDispatch> CreatePreparationDispatch(const std::string &,
+                                                           DLDataType,
+                                                           std::vector<uint8_t> literal = {});
+std::unique_ptr<ComputeDispatch> CreateColSumDispatch(const OperatorItem &,
+                                                      const std::vector<SpineTensorInfo> &,
+                                                      const SpineTensorInfo &,
+                                                      const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateColScaleDispatch(const OperatorItem &,
+                                                        const std::vector<SpineTensorInfo> &,
+                                                        const SpineTensorInfo &,
+                                                        const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateColsumColscaleHpDispatch(const OperatorItem &,
+                                                                const std::vector<SpineTensorInfo> &,
+                                                                const std::vector<SpineTensorInfo> &,
+                                                                const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreatePreparationPackDispatch(const OperatorItem &,
+                                                               const std::vector<SpineTensorInfo> &,
+                                                               const SpineTensorInfo &,
+                                                               const NativeKernelOptions &);
 
 std::unique_ptr<ComputeDispatch> CreateRequantizationDispatch(const OperatorItem &,
                                                               const std::vector<SpineTensorInfo> &,
@@ -237,6 +288,10 @@ std::unique_ptr<ComputeDispatch> CreateDynamicQuantizeDispatch(const OperatorIte
                                                                const std::vector<SpineTensorInfo> &,
                                                                const std::vector<SpineTensorInfo> &,
                                                                const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateLstmRecurrenceDispatch(const OperatorItem &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const std::vector<SpineTensorInfo> &,
+                                                              const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateDepthToSpaceDispatch(const OperatorItem &,
                                                             const std::vector<SpineTensorInfo> &,
                                                             const SpineTensorInfo &,
@@ -257,10 +312,9 @@ std::unique_ptr<ComputeDispatch> CreateSplitDispatch(const OperatorItem &       
                                                      const std::vector<SpineTensorInfo> & outputs,
                                                      const NativeKernelOptions &          options);
 
-std::unique_ptr<ComputeDispatch> CreateFlattenDispatch();
-std::unique_ptr<ComputeDispatch> CreateReshapeDispatch();
+std::unique_ptr<ComputeDispatch> CreateViewDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateShape64Dispatch();
-std::unique_ptr<ComputeDispatch> CreateSqueezeDispatch();
-std::unique_ptr<ComputeDispatch> CreateUnsqueezeDispatch();
-std::unique_ptr<ComputeDispatch> CreateAssignDispatch();
 }  // namespace spacemit::operator_impl

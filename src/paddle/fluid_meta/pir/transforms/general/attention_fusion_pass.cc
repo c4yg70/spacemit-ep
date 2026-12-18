@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_registry.h"
 
 namespace pir {
@@ -72,7 +74,7 @@ bool OneElement(Value value) {
 
 // Scalar broadcasting views change no bytes. Prove their axes/shape rather than
 // treating an arbitrary producer with a one-element result as a constant.
-bool ScalarView(Operation * op, const QuantizationContext * constants) {
+bool ScalarView(Operation * op, const TensorDataContext * constants) {
     if (!op || op->num_results() != 1 || op->num_operands() < 1 || op->num_operands() > 2 ||
         !OneElement(op->operand_source(0)) || !OneElement(op->result(0)) ||
         ValueDtype(op->operand_source(0)) != ValueDtype(op->result(0))) return false;
@@ -107,7 +109,7 @@ bool ScalarView(Operation * op, const QuantizationContext * constants) {
     return squeeze ? input_rank == output_rank + axes.size() : output_rank == input_rank + axes.size();
 }
 
-Value ScalarInitializer(Value value, const QuantizationContext * constants) {
+Value ScalarInitializer(Value value, const TensorDataContext * constants) {
     if (!constants || !OneElement(value)) return {};
     while (!constants->IsInitializer(value)) {
         auto * view = value.defining_op();
@@ -120,7 +122,7 @@ Value ScalarInitializer(Value value, const QuantizationContext * constants) {
 // Only exact power-of-two divisors may move from Div into a multiply scale.
 // General reciprocal rounding is an observable arithmetic change.
 bool MatchScale(Value * value, float * scale, std::vector<Operation *> * chain,
-                const QuantizationContext * constants) {
+                const TensorDataContext * constants) {
     auto * op = value->defining_op();
     const bool divide = IsNamed(op, "pd_op.divide");
     if (!divide && !IsNamed(op, "pd_op.multiply")) return true;
@@ -169,7 +171,7 @@ Dims HeadPermutation(bool key, bool collapsed) {
 // Shared split proof for direct floating views and views separated by retained
 // scalar pointwise boundaries. Equal element counts alone do not prove heads.
 bool PackedSplitInput(Value split, bool collapsed, int64_t B, int64_t H, int64_t S, int64_t D,
-                       Value * raw, const QuantizationContext * constants) {
+                       Value * raw, const TensorDataContext * constants) {
     if (!static_tensor::Reshape(split.defining_op(), constants)) return false;
     if (ValueDims(split) != (collapsed ? Dims{S,H,D} : Dims{B,S,H,D})) return false;
     *raw = split.defining_op()->operand_source(0);
@@ -182,7 +184,7 @@ bool PackedSplitInput(Value split, bool collapsed, int64_t B, int64_t H, int64_t
 // form, B=1 makes [S,1,E] and [1,S,E] order-preserving views of the same bytes.
 bool PackedInput(Value value, bool key, bool collapsed, int64_t B, int64_t H, int64_t S, int64_t D,
                  Value * raw, float * scale, bool scaled_after_transpose,
-                 std::vector<Operation *> * chain, const QuantizationContext * constants) {
+                 std::vector<Operation *> * chain, const TensorDataContext * constants) {
     auto * trans = value.defining_op();
     if (!Transpose(trans, HeadPermutation(key, collapsed))) return false;
     auto split = trans->operand_source(0);
@@ -205,7 +207,7 @@ AttributeMap ShapeAttrs(IrContext * ctx, const Dims & shape) {
 
 // Per-tensor encoding validation is shared by internal QDQ omission and exact
 // relocation of external boundaries through proved head-layout permutations.
-bool ScalarEncoding(Operation * op, const QuantizationContext * constants, std::vector<double> * encoding) {
+bool ScalarEncoding(Operation * op, const TensorDataContext * constants, std::vector<double> * encoding) {
     const bool quantize = IsNamed(op, "pd_op.quantize_linear");
     if ((!quantize && !IsNamed(op, "pd_op.dequantize_linear")) || !constants ||
         op->num_operands() != 3 || op->num_results() != 1 || !op->operand_source(0)) return false;
@@ -241,7 +243,7 @@ bool ScalarEncoding(Operation * op, const QuantizationContext * constants, std::
 // Only the private score/probability pairs are deliberately omitted. This is
 // the Attention approximation policy, not a general QDQ identity rule.
 bool InternalQdq(Value value, Value * source, std::vector<Operation *> * chain,
-                 const std::vector<Value> * outputs, const QuantizationContext * constants) {
+                 const std::vector<Value> * outputs, const TensorDataContext * constants) {
     if (!value || !Private(value, outputs)) return false;
     auto * dq = value.defining_op();
     std::vector<double> dq_encoding, q_encoding;
@@ -266,7 +268,7 @@ struct QdqCore {
 };
 
 bool MatchQdqCore(Operation * pv, const std::vector<Value> * outputs,
-                  const QuantizationContext * constants, QdqCore * core) {
+                  const TensorDataContext * constants, QdqCore * core) {
     if (!PlainMatmul(pv)) return false;
     Value probability;
     if (!InternalQdq(pv->operand_source(0), &probability, &core->chain, outputs, constants)) return false;
@@ -322,7 +324,7 @@ bool PointwiseBoundaryOp(Operation * op) {
 // Validation is independent of ownership. Ordinary peeling still requires a
 // private chain; the channel-major matcher separately proves every shared use.
 bool MatchPointwiseBoundary(Value value, PointwiseBoundary * boundary,
-                             const QuantizationContext * constants) {
+                             const TensorDataContext * constants) {
     auto * op = value.defining_op();
     uint32_t slot = 0;
     if (IsNamed(op, "pd_op.quantize_linear") || IsNamed(op, "pd_op.dequantize_linear")) {
@@ -360,7 +362,7 @@ bool MatchPointwiseBoundary(Value value, PointwiseBoundary * boundary,
 }
 
 bool PeelPointwiseBoundary(Value * value, std::vector<PointwiseBoundary> * boundary,
-                           const std::vector<Value> * outputs, const QuantizationContext * constants) {
+                           const std::vector<Value> * outputs, const TensorDataContext * constants) {
     if (!*value) return false;
     while (PointwiseBoundaryOp(value->defining_op())) {
         PointwiseBoundary item;
@@ -372,7 +374,7 @@ bool PeelPointwiseBoundary(Value * value, std::vector<PointwiseBoundary> * bound
 }
 
 // Evaluate the same scalar initializer/DQ policy for input and score scales.
-bool ConstantScale(Value scalar, const QuantizationContext * constants, float * result) {
+bool ConstantScale(Value scalar, const TensorDataContext * constants, float * result) {
     if (!constants) return false;
     float real;
     if (constants->IsInitializer(scalar)) {
@@ -398,7 +400,7 @@ bool ConstantScale(Value scalar, const QuantizationContext * constants, float * 
 // The input-scale approximation is narrower than general boundary replay:
 // one constant Multiply and its complete private post-scale QDQ pairs only.
 bool AbsorbInputScale(std::vector<PointwiseBoundary> * boundary, float * scale,
-                      const QuantizationContext * constants) {
+                      const TensorDataContext * constants) {
     if (!constants) return false;
     size_t multiply = boundary->size();
     for (size_t i = 0; i < boundary->size(); ++i) {
@@ -454,7 +456,7 @@ void EraseDeadChain(std::vector<Operation *> chain) {
 }
 
 bool TryFuseQdqPacked(Operation * candidate, Block & block, std::vector<Value> * outputs,
-                      const QuantizationContext * constants) {
+                      const TensorDataContext * constants) {
     if (!IsNamed(candidate, "pd_op.reshape") || !static_tensor::Reshape(candidate, constants)) return false;
     auto merged = candidate->operand_source(0);
     std::vector<PointwiseBoundary> output_boundary;
@@ -542,7 +544,7 @@ bool TryFuseQdqPacked(Operation * candidate, Block & block, std::vector<Value> *
 }
 
 bool TryFuseQdqCore(Operation * pv, Block & block, std::vector<Value> * outputs,
-                    const QuantizationContext * constants) {
+                    const TensorDataContext * constants) {
     QdqCore core;
     if (!MatchQdqCore(pv, outputs, constants, &core)) return false;
     auto * ctx = pv->ir_context();
@@ -574,7 +576,7 @@ bool TryFuseQdqCore(Operation * pv, Block & block, std::vector<Value> * outputs,
 // Optional pairs are omitted only at the explicitly authorized internal
 // score/probability boundaries. A malformed DQ must not look like no boundary.
 bool OptionalInternalQdq(Value * value, std::vector<Operation *> * chain,
-                         const std::vector<Value> * outputs, const QuantizationContext * constants) {
+                         const std::vector<Value> * outputs, const TensorDataContext * constants) {
     if (!IsNamed(value->defining_op(), "pd_op.dequantize_linear")) return true;
     Value source;
     if (!InternalQdq(*value, &source, chain, outputs, constants)) return false;
@@ -593,7 +595,7 @@ struct TransposedCore {
 // Mathematical proof shared by packed-layout absorption and a headed fallback.
 // Source values and the PV result may be observed; only omitted internals are private.
 bool MatchTransposedCore(Operation * pv, const std::vector<Value> * outputs,
-                         const QuantizationContext * constants, TransposedCore * core) {
+                         const TensorDataContext * constants, TransposedCore * core) {
     Dims permutation;
     std::vector<Operation *> chain;
     const bool trans_b = MatmulWithTranspose(pv, true);
@@ -661,7 +663,7 @@ bool MatchTransposedCore(Operation * pv, const std::vector<Value> * outputs,
 }
 
 bool TryFuseTransposedOutput(Operation * candidate, Block & block, std::vector<Value> * outputs,
-                              const QuantizationContext * constants) {
+                              const TensorDataContext * constants) {
     Dims permutation;
     if (!Transpose(candidate, {0,3,1,2}) || !static_tensor::Permutation(candidate, &permutation)) return false;
     std::vector<PointwiseBoundary> output_boundary;
@@ -723,7 +725,7 @@ struct ChannelMajorClosure {
 };
 
 bool ChannelMajorUses(Value source, Operation * core_use, const TransposedCore & core,
-                       const QuantizationContext * constants, const std::vector<Value> * outputs,
+                       const TensorDataContext * constants, const std::vector<Value> * outputs,
                        ChannelMajorClosure * closure) {
     if (outputs && std::find(outputs->begin(),outputs->end(),source)!=outputs->end()) return false;
     if (source.use_empty()) return false;
@@ -775,7 +777,7 @@ bool ChannelMajorUses(Value source, Operation * core_use, const TransposedCore &
 // Move a proved channel-major QKV/layout closure to per-head channel-last
 // splits. Unknown observers retain the existing headed fallback instead.
 bool TryFuseChannelMajorPacked(Operation * pv, Block & block, std::vector<Value> * outputs,
-                                const QuantizationContext * constants) {
+                                const TensorDataContext * constants) {
     TransposedCore core;
     if (!MatchTransposedCore(pv,outputs,constants,&core)) return false;
     Dims permutation;
@@ -903,7 +905,7 @@ bool TryFuseChannelMajorPacked(Operation * pv, Block & block, std::vector<Value>
 }
 
 bool TryFuseTransposedCore(Operation * pv, Block & block, std::vector<Value> * outputs,
-                            const QuantizationContext * constants) {
+                            const TensorDataContext * constants) {
     TransposedCore core;
     if (!MatchTransposedCore(pv, outputs, constants, &core)) return false;
     auto * ctx = pv->ir_context();
@@ -971,9 +973,123 @@ bool FloatingAdd(Operation * op) {
     return true;
 }
 
+bool MaskRespectsStaticSingletons(const Dims & mask_shape, const Dims & score_shape) {
+    if (mask_shape.size() > score_shape.size()) return false;
+    const size_t offset = score_shape.size() - mask_shape.size();
+    for (size_t i = 0; i < mask_shape.size(); ++i) {
+        if (score_shape[offset + i] == 1 && mask_shape[i] != 1) return false;
+    }
+    return true;
+}
+
+bool ReadSymbolicShape(ShapeConstraintIRAnalysis & analysis, Value value, std::vector<symbol::DimExpr> * out) {
+    if (!value) return false;
+    try {
+        const auto & entry = analysis.GetShapeOrDataForValue(value);
+        if (!entry.isa<symbol::TensorShapeOrDataDimExprs>()) return false;
+        *out = entry.shape();
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+bool StaticDimEquals(const symbol::DimExpr & expr, int64_t expected) {
+    return expr.isa<int64_t>() && expr.Get<int64_t>() == expected;
+}
+
+void CollectBroadcastAtoms(const symbol::DimExpr & expr, std::vector<symbol::DimExpr> * atoms) {
+    if (expr.isa<symbol::Broadcast<symbol::DimExpr>>()) {
+        for (const auto & item : *expr.Get<symbol::Broadcast<symbol::DimExpr>>().operands) {
+            CollectBroadcastAtoms(item, atoms);
+        }
+        return;
+    }
+    atoms->push_back(expr);
+}
+
+// If `analysis.IsEqual(upper_broadcast, target)` holds (e.g. MatMul contracts
+// `prob[..., S]` with `V[..., S, Dv]`), and `target_atoms <= expr_atoms <=
+// upper_atoms` under broadcast inclusion, then target <= expr <= upper == target
+// proves `expr == target`.
+bool BroadcastSqueezeEquals(ShapeConstraintIRAnalysis & analysis,
+                            const symbol::DimExpr &     expr,
+                            const symbol::DimExpr &     target,
+                            const symbol::DimExpr &     upper_broadcast) {
+    if (analysis.IsEqual(expr, target)) return true;
+    if (!analysis.IsEqual(upper_broadcast, target)) return false;
+    std::vector<symbol::DimExpr> target_atoms, expr_atoms, upper_atoms;
+    CollectBroadcastAtoms(target, &target_atoms);
+    CollectBroadcastAtoms(expr, &expr_atoms);
+    CollectBroadcastAtoms(upper_broadcast, &upper_atoms);
+    const auto subset_of = [&](const std::vector<symbol::DimExpr> & sub,
+                               const std::vector<symbol::DimExpr> & sup) {
+        for (const auto & a : sub) {
+            bool found = false;
+            for (const auto & b : sup) {
+                if (analysis.IsEqual(a, b)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    };
+    return subset_of(target_atoms, expr_atoms) && subset_of(expr_atoms, upper_atoms);
+}
+
+bool MatchDynamicNativeSymbolicShapes(ShapeConstraintIRAnalysis & analysis,
+                                      Value q, Value k, Value v, Value score, Value prob, Value pv_out,
+                                      bool trans_b, int64_t H, int64_t D, int64_t Dv, bool masked) {
+    std::vector<symbol::DimExpr> sym_q, sym_k, sym_v, sym_score, sym_prob, sym_pv;
+    if (!ReadSymbolicShape(analysis, q, &sym_q) || !ReadSymbolicShape(analysis, k, &sym_k) ||
+        !ReadSymbolicShape(analysis, v, &sym_v) || !ReadSymbolicShape(analysis, score, &sym_score) ||
+        !ReadSymbolicShape(analysis, prob, &sym_prob) || !ReadSymbolicShape(analysis, pv_out, &sym_pv)) {
+        return false;
+    }
+    if (sym_q.size() != 4 || sym_k.size() != 4 || sym_v.size() != 4 ||
+        sym_score.size() != 4 || sym_prob.size() != 4 || sym_pv.size() != 4) {
+        return false;
+    }
+    const auto & sym_B  = sym_q[0];
+    const auto   seq_eq = [&](const symbol::DimExpr & expr) {
+        return BroadcastSqueezeEquals(analysis, expr, sym_v[2], sym_prob[3]);
+    };
+    if (!StaticDimEquals(sym_q[1], H) || !seq_eq(sym_q[2]) || !StaticDimEquals(sym_q[3], D)) return false;
+    if (trans_b) {
+        if (!analysis.IsEqual(sym_k[0], sym_B) || !StaticDimEquals(sym_k[1], H) ||
+            !seq_eq(sym_k[2]) || !StaticDimEquals(sym_k[3], D)) {
+            return false;
+        }
+    } else {
+        if (!analysis.IsEqual(sym_k[0], sym_B) || !StaticDimEquals(sym_k[1], H) ||
+            !StaticDimEquals(sym_k[2], D) || !seq_eq(sym_k[3])) {
+            return false;
+        }
+    }
+    if (!analysis.IsEqual(sym_v[0], sym_B) || !StaticDimEquals(sym_v[1], H) ||
+        !StaticDimEquals(sym_v[3], Dv)) {
+        return false;
+    }
+    if (!analysis.IsEqual(sym_score[0], sym_B) || !StaticDimEquals(sym_score[1], H) ||
+        !seq_eq(sym_score[2]) || !seq_eq(sym_score[3])) {
+        return false;
+    }
+    if (!StaticDimEquals(sym_prob[1], H) || !seq_eq(sym_prob[3]) ||
+        !StaticDimEquals(sym_pv[1], H) || !StaticDimEquals(sym_pv[3], Dv)) {
+        return false;
+    }
+    if (!masked) {
+        return analysis.IsEqual(sym_prob[0], sym_B) && seq_eq(sym_prob[2]) &&
+               analysis.IsEqual(sym_pv[0], sym_B) && seq_eq(sym_pv[2]);
+    }
+    return analysis.IsEqual(sym_pv[0], sym_prob[0]) && analysis.IsEqual(sym_pv[2], sym_prob[2]);
+}
+
 // This bounded score walk reuses the existing core matcher. Only an exact
 // leading singleton insertion/Add/removal may bridge a five-dimensional view.
-bool MatchAttentionScores(Value value, int remaining, const QuantizationContext * constants,
+bool MatchAttentionScores(Value value, int remaining, const TensorDataContext * constants,
                           AttentionScores * result) {
     const auto shape = ValueDims(value);
     if (shape.size() != 4) return false;
@@ -1015,9 +1131,13 @@ bool MatchAttentionScores(Value value, int remaining, const QuantizationContext 
         }
         if (ValueDims(previous) != shape || ValueDtype(previous) != dtype ||
             ValueDtype(add->result(0)) != dtype) continue;
+        const bool dynamic_scores = shape[0] < 0 || shape[2] < 0 || shape[3] < 0;
+        if (restore && dynamic_scores) continue;
+        if (!MaskRespectsStaticSingletons(mask_shape, shape)) continue;
         try {
-            paddle::dialect::ValidateAttentionMask(mask.type(),dtype,ValueDims(add->result(0)));
-            paddle::dialect::ValidateAttentionMask(MakeTensorType(add->ir_context(),dtype,mask_shape),dtype,shape);
+            paddle::dialect::ValidateAttentionMask(mask.type(), dtype, ValueDims(add->result(0)), !dynamic_scores);
+            paddle::dialect::ValidateAttentionMask(MakeTensorType(add->ir_context(), dtype, mask_shape), dtype, shape,
+                                                   !dynamic_scores);
         } catch (const std::invalid_argument &) { continue; }
         AttentionScores candidate;
         if (!MatchAttentionScores(previous,remaining-1,constants,&candidate)) continue;
@@ -1036,7 +1156,7 @@ bool MatchAttentionScores(Value value, int remaining, const QuantizationContext 
 }
 
 bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
-             const QuantizationContext * constants) {
+             const TensorDataContext * constants) {
     Operation * pv = candidate;
     Operation * merge_transpose = nullptr;
     const bool packed = IsNamed(candidate, "pd_op.reshape");
@@ -1078,7 +1198,13 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     const bool collapsed = qs.size() == 3;
     if (qs.size() != 4 && !(packed && collapsed)) return false;
     const int64_t B = collapsed ? 1 : qs[0], H = qs[qs.size()-3], S = qs[qs.size()-2], D = qs.back();
-    if (B <= 0 || H <= 0 || S <= 0 || D <= 0 || H > INT64_MAX / D || B > INT64_MAX / S) return false;
+    const bool dynamic_4d = !packed && qs.size() == 4 && (B < 0 || S < 0);
+    if (H <= 0 || D <= 0 || H > INT64_MAX / D) return false;
+    if (!dynamic_4d) {
+        if (B <= 0 || S <= 0 || B > INT64_MAX / S) return false;
+    } else if (B == 0 || S == 0) {
+        return false;
+    }
     const Dims key_shape = trans_b ? qs : collapsed ? Dims{H,D,S} : Dims{B,H,D,S};
     const Dims score_shape = collapsed ? Dims{H,S,S} : Dims{B,H,S,S};
     const auto vs = ValueDims(v);
@@ -1087,6 +1213,16 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     if (ValueDims(k) != key_shape || ValueDims(pv->result(0)) != vs ||
         ValueDims(score) != score_shape || ValueDims(softmax->result(0)) != score_shape) return false;
     if (!SoftmaxOnLastAxis(softmax, score_shape.size())) return false;
+    ShapeConstraintIRAnalysis * shape_analysis = nullptr;
+    if (dynamic_4d) {
+        auto * program = candidate->GetParentProgram();
+        if (!program) return false;
+        shape_analysis = &ShapeAnalysisManager::Instance().Get(program);
+        if (!MatchDynamicNativeSymbolicShapes(*shape_analysis, q, k, v, score, softmax->result(0), pv->result(0),
+                                              trans_b, H, D, vs.back(), !scores.masks.empty())) {
+            return false;
+        }
+    }
     chain.push_back(softmax);
     chain.push_back(qk);
     Value raw_q=q, raw_k, raw_v=v;
@@ -1110,6 +1246,18 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
             if (scores.masks.empty() && !key_scaled_after_transpose &&
                 !MatchScale(&raw_k, &k_scale, &chain, constants)) return false;
             if (ValueDims(raw_k) != qs) return false;
+            if (shape_analysis) {
+                std::vector<symbol::DimExpr> sym_q, sym_raw_k, sym_v, sym_prob;
+                if (!ReadSymbolicShape(*shape_analysis, q, &sym_q) ||
+                    !ReadSymbolicShape(*shape_analysis, raw_k, &sym_raw_k) ||
+                    !ReadSymbolicShape(*shape_analysis, v, &sym_v) ||
+                    !ReadSymbolicShape(*shape_analysis, softmax->result(0), &sym_prob) || sym_raw_k.size() != 4 ||
+                    !shape_analysis->IsEqual(sym_raw_k[0], sym_q[0]) || !StaticDimEquals(sym_raw_k[1], H) ||
+                    !BroadcastSqueezeEquals(*shape_analysis, sym_raw_k[2], sym_v[2], sym_prob[3]) ||
+                    !StaticDimEquals(sym_raw_k[3], D)) {
+                    return false;
+                }
+            }
             chain.push_back(trans);
         } else {
             // MatMul already proves K is [B,H,D,S]. Its producer need not
@@ -1140,14 +1288,20 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     const bool swin = scores.masks.size() == 2;
     // Validate before creating mask views or replacing any observable value.
     try {
-        if (swin) paddle::dialect::ValidateSwinAttention(input_types,attrs);
-        else paddle::dialect::ValidateAttention(input_types,attrs);
+        if (swin) paddle::dialect::ValidateSwinAttention(input_types, attrs, !dynamic_4d);
+        else paddle::dialect::ValidateAttention(input_types, attrs, !dynamic_4d);
     } catch (const std::invalid_argument &) { return false; }
     std::vector<Value> args{raw_q,raw_k,raw_v};
     if (transpose_native_key) {
         AttributeMap permutation{{"perm",ArrayAttribute::get(ctx,{Int64Attribute::get(ctx,0),
             Int64Attribute::get(ctx,1),Int64Attribute::get(ctx,3),Int64Attribute::get(ctx,2)})}};
         args[1] = CreateOpBefore(candidate,block,"pd_op.transpose",{raw_k},permutation,input_types[1])->result(0);
+        if (shape_analysis) {
+            std::vector<symbol::DimExpr> sym_q;
+            if (ReadSymbolicShape(*shape_analysis, q, &sym_q)) {
+                shape_analysis->SetShapeOrDataForValue(args[1], symbol::TensorShapeOrDataDimExprs(std::move(sym_q)));
+            }
+        }
     }
     for (auto & arg : args) {
         if (packed && ValueDims(arg)!=fused_shape) {
@@ -1171,6 +1325,12 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
     }
     auto * fused=CreateOpBefore(candidate,block,swin ? "pd_op.swin_attention" : "pd_op.attention",args,attrs,fused_type);
     Value result=fused->result(0);
+    if (shape_analysis) {
+        std::vector<symbol::DimExpr> sym_v;
+        if (ReadSymbolicShape(*shape_analysis, raw_v, &sym_v)) {
+            shape_analysis->SetShapeOrDataForValue(result, symbol::TensorShapeOrDataDimExprs(std::move(sym_v)));
+        }
+    }
     if (ValueDims(candidate->result(0))!=fused_shape) {
         auto * view=CreateOpBefore(candidate,block,"pd_op.reshape",{result},
                                    ShapeAttrs(ctx,ValueDims(candidate->result(0))),candidate->result(0).type());
@@ -1198,7 +1358,7 @@ bool TryFuse(Operation * candidate, Block & block, std::vector<Value> * outputs,
 }
 // A native head tensor has an explicit head/channel boundary. Its exact
 // transpose + merge establishes packed rows even when those views are shared.
-void DeclareNativeHeadMergeRoles(Operation * view, const QuantizationContext * constants) {
+void DeclareNativeHeadMergeRoles(Operation * view, const TensorDataContext * constants) {
     if (!static_tensor::Reshape(view, constants)) return;
     auto * transpose = view->operand_source(0).defining_op();
     Dims permutation;
@@ -1230,21 +1390,37 @@ void DeclareNativeHeadMergeRoles(Operation * view, const QuantizationContext * c
 // Native masked inputs are already canonical Q/K/V. Try one private scalar
 // stage without making a failed scale proof reject an otherwise valid core.
 void AbsorbMaskedInputScales(Operation * op, const std::vector<Value> * outputs,
-                             const QuantizationContext * constants) {
+                             const TensorDataContext * constants) {
     if (!((IsNamed(op,"pd_op.attention") && op->num_operands() == 4) ||
           (IsNamed(op,"pd_op.swin_attention") && op->num_operands() == 5))) return;
     const char * names[] = {"q_scale","k_scale","v_scale"};
     for (uint32_t i = 0; i < 3; ++i) {
         const auto attr = op->attribute(names[i]);
         if (attr && (!attr.isa<FloatAttribute>() || attr.dyn_cast<FloatAttribute>().data() != 1.0f)) continue;
-        auto input = op->operand_source(i);
-        if (!Private(input,outputs)) continue;
+        // Walk through private transpose ops (scalar multiplication commutes
+        // bit-for-bit with pure element permutation).
+        Operation * consumer = op;
+        uint32_t    slot     = i;
+        Value       input    = op->operand_source(i);
+        for (int depth = 0; depth < 2; ++depth) {
+            if (!Private(input, outputs)) break;
+            auto * producer = input.defining_op();
+            if (IsNamed(producer, "pd_op.transpose") && producer->num_operands() == 1 &&
+                producer->operand_source(0)) {
+                consumer = producer;
+                slot     = 0;
+                input    = producer->operand_source(0);
+                continue;
+            }
+            break;
+        }
+        if (!Private(input, outputs)) continue;
         float scale = 1.0f;
         std::vector<Operation *> matched;
         if (!MatchScale(&input,&scale,&matched,constants) || matched.size() != 1 || scale == 1.0f) continue;
         // A nonunit attribute records this independent rounding stage. Leave
         // unit factors in SSA so another invocation cannot peel a second one.
-        op->operand(i).set_source(input);
+        consumer->operand(slot).set_source(input);
         op->set_attribute(names[i],FloatAttribute::get(op->ir_context(),scale));
         matched[0]->Erase();
     }
@@ -1254,8 +1430,8 @@ void AbsorbMaskedInputScales(Operation * op, const std::vector<Value> * outputs,
 AttentionFusionPass::AttentionFusionPass() : ::pir::Pass("attention_fusion_pass",2) {}
 void AttentionFusionPass::Run(Operation * op) {
     auto & block=op->dyn_cast<ModuleOp>().block();
-    auto * outputs=Has(kGraphOutputsAttr) ? &Get<std::vector<Value>>(kGraphOutputsAttr) : nullptr;
-    auto * constants=Has(kQuantizationContextAttr) ? &Get<QuantizationContext>(kQuantizationContextAttr) : nullptr;
+    auto * outputs=::pir::GraphOutputs(*this);
+    auto * constants=::pir::GraphTensors(*this);
     bool changed;
     do {
         changed=false;

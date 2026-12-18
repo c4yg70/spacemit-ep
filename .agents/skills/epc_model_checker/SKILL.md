@@ -24,8 +24,8 @@ test_case_1/
   input_1.npy
 ```
 
-仍可读取历史模型目录的 `checker/case_N` 布局。将模型、bundle 及数据集摘要和验证状态
-记入 `doc/tile_compiler/model_benchmark.md`。
+仍可读取历史模型目录的 `checker/case_N` 布局。测量与验证结果记录在 modelzoo 的
+`_benchmarks/<run-id>/` 证据目录；`doc/tile_compiler/model_benchmark.md` 只定义协议规范。
 
 新增用例时：
 
@@ -51,7 +51,7 @@ test_case_1/
 | 两者都有 | ONNX 执行结果；忽略数据集参考输出 |
 
 至少指定一个模型。ONNX 默认走 CPU；`--spacemit` 才启用 EP，
-`--attr 'KEY|VALUE KEY|VALUE'` 只在启用 EP 时传给 provider。
+`--options 'KEY|VALUE KEY|VALUE'` 只在启用 EP 时传给 provider。
 `-x` 是 ORT intra-op 线程数；`--context` 是独立会话数，尽量等分样本，
 每个会话在自己的线程中运行。验证多进程部署时，让每个进程创建自己的会话，
 并分别记录运行结果。

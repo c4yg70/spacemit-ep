@@ -11,7 +11,7 @@
 namespace pir::qdq {
 
 inline bool ValidateQuantization(::pir::Operation *          op,
-                                 const QuantizationContext & constants,
+                                 const TensorDataContext & constants,
                                  int64_t                     channel_axis,
                                  bool                        weight) {
     // Existing shared epilogues/transport use reciprocal-F32 arithmetic.
@@ -23,7 +23,7 @@ inline bool ValidateQuantization(::pir::Operation *          op,
     auto integer = op->name() == "pd_op.quantize_linear" ? op->result(0) : op->operand_source(0);
     if (!ValueDtype(integer).isa<::pir::Int8Type>() || !ValueDtype(op->operand_source(1)).isa<::pir::Float32Type>() ||
         !ValueDtype(op->operand_source(2)).isa<::pir::Int8Type>()) {
-        throw std::invalid_argument("QDQ activation/weight requires i8 storage, f32 scale and i8 zero point");
+        return false;
     }
     const auto scale = constants.Read(op->operand_source(1));
     const auto zp    = constants.Read(op->operand_source(2));
@@ -63,7 +63,7 @@ inline bool ValidateQuantization(::pir::Operation *          op,
     return true;
 }
 
-inline bool IsIdentityRoundTrip(::pir::Operation * dq, const QuantizationContext & constants) {
+inline bool IsIdentityRoundTrip(::pir::Operation * dq, const TensorDataContext & constants) {
     // Check the complete i8 domain using f32 DQ and Q arithmetic. Equal
     // encodings alone do not prove identity when an extreme scale overflows.
     const float scale = static_cast<float>(constants.Read(dq->operand_source(1)).front());
@@ -87,7 +87,7 @@ inline ::pir::DenseTensorType WithDtype(::pir::Value value, ::pir::Type dtype) {
     return ::pir::DenseTensorType::get(type.ir_context(), dtype, type.dims(), type.data_layout(), type.lod(), type.offset());
 }
 
-inline bool IsPerTensorBoundary(::pir::Operation * op, const QuantizationContext & constants) {
+inline bool IsPerTensorBoundary(::pir::Operation * op, const TensorDataContext & constants) {
     if (!op || op->num_operands() != 3 || op->num_results() != 1) return false;
     const auto integer = IsNamed(op, "pd_op.quantize_linear") ? op->result(0) : op->operand_source(0);
     // These rewrites consume signed INT8 encodings. Other valid Q/DQ types

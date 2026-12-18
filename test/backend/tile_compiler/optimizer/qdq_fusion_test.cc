@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
+#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/frontend/frontend_optimize.h"
+#include "paddle/pir/include/pass/pass_manager.h"
 #include <limits>
 
 namespace spacemit::optimizer_test {
@@ -25,6 +28,99 @@ void ExpectEncoding(const OptimizedGraph & graph, pir::Operation * operation, si
 }
 }  // namespace
 
+TEST(OptimizerWeightProof, UsesTheLogicalReductionBeforeReadingCodes) {
+    pir::TensorDataContext    constants;
+    auto *                    context = pir::IrContext::Instance();
+    pir::Program              program(context);
+    // K=65793 admits every signed byte. With one more row a sparse
+    // matrix still fits, but a column of -128 must be rejected.
+    constexpr int64_t         limit = INT32_MAX / 255 / 128;
+    const std::vector<int8_t> worst((limit + 1) * 2, -128);
+    const auto                weight = [&](int64_t k) {
+        auto type = pir::DenseTensorType::get(context, pir::Int8Type::get(context), common::make_ddim({ k, 2 }));
+        return constants.RegisterBuffer(
+            *program.block(), type,
+            pir::TensorDataContext::ByteView(reinterpret_cast<const uint8_t *>(worst.data()),
+                                                            static_cast<size_t>(k * 2)));
+    };
+    const auto bounded = weight(limit);
+    EXPECT_TRUE(pir::MatmulInt32AccumulationSafe(bounded, false, constants));
+    EXPECT_FALSE(constants.FindInt8Statistics(bounded, 1));
+    const auto dense = weight(limit + 1);
+    // The signed view must borrow the original bytes and preserve negative codes.
+    EXPECT_EQ(constants.Int8Data(dense).data(), worst.data());
+    EXPECT_FALSE(pir::MatmulInt32AccumulationSafe(dense, false, constants));
+    const auto stats = constants.FindInt8Statistics(dense, 1);
+    ASSERT_TRUE(stats);
+    EXPECT_EQ((*stats)[0].sum, -128 * (limit + 1));
+    EXPECT_EQ((*stats)[0].l1, 128 * (limit + 1));
+    EXPECT_EQ(constants.ReduceInt8(dense, 1), stats);
+    constants.RemoveInitializer(dense);
+    EXPECT_FALSE(constants.FindInt8Statistics(dense, 1));
+
+    auto type = pir::DenseTensorType::get(context, pir::Int8Type::get(context), common::make_ddim({ 2, limit + 1 }));
+    std::vector<uint8_t> sparse(worst.size());
+    sparse.back()  = 128;
+    const auto rhs = constants.RegisterConstant(*program.block(), type, std::move(sparse));
+    EXPECT_TRUE(pir::MatmulInt32AccumulationSafe(rhs, true, constants));
+    // Replacing even an equal-size value must invalidate the old proof.
+    ASSERT_TRUE(constants.FindInt8Statistics(rhs, 0));
+    std::vector<uint8_t> replacement(worst.size());
+    std::fill(replacement.begin() + limit + 1, replacement.end(), 128);
+    constants.ReplaceConstant(rhs, std::move(replacement));
+    EXPECT_FALSE(constants.FindInt8Statistics(rhs, 0));
+    EXPECT_FALSE(pir::MatmulInt32AccumulationSafe(rhs, true, constants));
+}
+
+namespace {
+OptimizedGraph QuantizedConvForProof(int64_t reduction, int8_t code, float scale, float bias) {
+    SpineGraphTestBuilder builder("conv_weight_proof");
+    InitializerData       data;
+    // The Conv1D QDQ binder validates the requantization range before fusion.
+    const SpineDims       x{ 1, 4, reduction / 4 }, w{ 2, reduction / 4, 4 }, y{ 1, 1, 2 };
+    builder.AddInput("x", x, core::dtype::kInt8);
+    builder.AddInitializer("w", w, core::dtype::kInt8);
+    builder.AddInitializer("b", { 2 }, core::dtype::kFloat32);
+    data["w"] = Bytes(std::vector<int8_t>(2 * reduction, code));
+    data["b"] = Bytes<float>({ bias, bias });
+    AddEncoding(builder, data, "x", 1.f, -128);
+    AddEncoding(builder, data, "w", scale, 0);
+    AddEncoding(builder, data, "y", 1.f, 0);
+    builder.AddTensor("dx", x, core::dtype::kFloat32);
+    builder.AddTensor("dw", w, core::dtype::kFloat32);
+    builder.AddTensor("out", y, core::dtype::kFloat32);
+    builder.AddOutput("y", y, core::dtype::kInt8);
+    builder.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "dx" });
+    builder.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "dw" });
+    builder.AddNode("conv", "Conv", { "dx", "dw", "b" }, { "out" }).OpDomain() = framework::kMSInternalNHWCDomain;
+    builder.AddNode("q", "QuantizeLinear", { "out", "y_scale", "y_zero" }, { "y" });
+    return OptimizedGraph(builder.Build(), data);
+}
+}  // namespace
+
+TEST(OptimizerWeightProof, InconclusiveConvRangeRetainsSafeSparseRequantization) {
+    for (const int8_t code : { 0, -128 }) {
+        auto graph = QuantizedConvForProof(2304, code, 64.f, 0.f);
+        // 64 * 256 * 128 * 2304 exceeds INT32_MAX. Only the sparse
+        // instance can remove the original output quantization.
+        EXPECT_EQ(graph.Forward("pd_op.quantize_linear").empty(), code == 0);
+    }
+}
+
+TEST(OptimizerWeightProof, HpFallsBackOnlyWhenActualFoldedBiasOverflows) {
+    const auto caps = DefaultTestCapabilities();
+    for (const int8_t code : { 0, 127 }) {
+        auto       graph = QuantizedConvForProof(1024, code, 1.f / 256.f, 10000.f);
+        const auto convs = graph.Forward("pd_op.conv1d_im2col_mmt4d");
+        ASSERT_EQ(convs.size(), 1u);
+        // Scale alone is eligible. The correction raises the dense bias
+        // to 75024, whereas zero weights leave the FP16 bias finite.
+        const bool hp = caps.HasIme2() && caps.VlenBits() == 1024 && code == 0;
+        EXPECT_EQ(graph.Prepared("pd_op.colsum_colscale_hp").size(), hp ? 1u : 0u);
+        EXPECT_EQ(graph.Prepared("pd_op.col_sum").size(), hp ? 0u : 1u);
+    }
+}
+
 TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNormalization) {
     for (const int precision :
          { int(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16), int(ONNX_NAMESPACE::TensorProto_DataType_DOUBLE) }) {
@@ -37,7 +133,7 @@ TEST(OptimizerQdqImport, RejectsExplicitUnsupportedDivisionPrecisionBeforePirNor
         node.SetSinceVersion(23);
         node.AddAttribute("precision", precision);
         auto graph = builder.Build();
-        EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, data), std::exception);
+        EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data), std::exception);
     }
 }
 
@@ -68,7 +164,7 @@ TEST(OptimizerQdqImport, ResolvesDivisionPrecisionWithoutOverwritingPirComputati
                     q.AddAttribute("precision", precision);
                 }
                 auto   graph    = builder.Build();
-                auto   imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+                auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
                 auto * op       = imported.outputs[0].defining_op();
                 ASSERT_EQ(op->name(), "pd_op.quantize_linear");
                 EXPECT_FALSE(op->HasAttribute("precision"));
@@ -99,9 +195,9 @@ TEST(OptimizerQdqImport, DequantizeDefaultOutputTypeMustMatchScaleButExplicitOve
         dq.AddAttribute("output_dtype", output_dtype);
         auto graph = builder.Build();
         if (!output_dtype) {
-            EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, data), std::exception);
+            EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data), std::exception);
         } else {
-            const auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            const auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             EXPECT_TRUE(pir::ValueDtype(imported.outputs[0]).isa<pir::Float16Type>());
         }
     }
@@ -161,10 +257,8 @@ TEST(OptimizerQdqFusion, DefaultPointwiseConsumesProvenanceWithoutLosingObserved
         node.AddAttribute("source_opset", 13);
         builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
         builder.MarkOutput("decoded");
-        auto                                         graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto graph    = builder.Build();
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
         const std::string expected  = std::string(kind) == "Sigmoid" ? "pd_op.sigmoid" : "pd_op.gelu";
         pir::Operation *  pointwise = nullptr;
@@ -211,10 +305,8 @@ TEST(OptimizerQdqFusion, DefaultPointwiseKeepsUnsupportedBoundariesAndSharedCons
                         { "x", mode == 0 ? "runtime_scale" : "input_scale", "input_zero" }, { "decoded" });
         builder.AddNode("pointwise", "Sigmoid", { "decoded" }, { "real" });
         builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
-        auto                                         graph = builder.Build();
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        auto graph    = builder.Build();
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         if (mode == 2) {
             for (auto & op : *imported.program->block()) {
                 if (op.name() == "pd_op.sigmoid") {
@@ -310,10 +402,8 @@ TEST(OptimizerQdqFusion, BackendPointwiseCapabilitiesAreIndependent) {
             }
             builder.AddNode("pointwise", test.onnx, operands, { "real" });
             builder.AddNode("encode", "QuantizeLinear", { "real", "output_scale", "output_zero" }, { "y" });
-            auto                                         graph = builder.Build();
-            cinn::tile_compiler::SpineGraphImportOptions options;
-            options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-            auto imported             = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+            auto graph    = builder.Build();
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             if (use_default) {
                 cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
             } else {
@@ -634,6 +724,175 @@ INSTANTIATE_TEST_SUITE_P(AllRanks,
                          });
 }  // namespace
 
+namespace {
+void RunQdqPass(cinn::tile_compiler::SpineGraphImportResult & graph, std::unique_ptr<pir::Pass> pass) {
+    pir::PirGraphContext bindings{ graph.outputs, &graph.tensor_data };
+    pir::PassManager     pm(graph.program->module_op().ir_context());
+    pm.AddPass(bindings.Bind(std::move(pass)));
+    ASSERT_TRUE(pm.Run(graph.program.get()));
+    ASSERT_TRUE(HasValidSsaOrder(*graph.program->block()));
+}
+}  // namespace
+
+TEST(OptimizerQdqFusion, AdjacentAndSeparatedCastKeepTheNextCandidate) {
+    using namespace core::dtype;
+    RealOutputConvGraph source(1, kFloat32);
+    source.builder.AddInput("a", { 2, 3 }, kFloat32);
+    source.builder.AddInitializer("b", { 3, 2 }, kInt8);
+    source.data["b"] = Bytes<int8_t>({ 2, -1, 3, 4, 5, -6 });
+    source.builder.AddOutput("dot", { 2, 2 }, kFloat32);
+    auto & dot     = source.builder.AddNode("dot", "DynamicQuantizeMatMul", { "a", "b", "x_scale" }, { "dot" });
+    dot.OpDomain() = "com.microsoft";
+    dot.SetSinceVersion(1);
+    auto original = source.builder.Build();
+    for (auto [adjacent, shared] : {
+             std::pair{ true,  false },
+             std::pair{ false, false },
+             std::pair{ true,  true  }
+    }) {
+        SCOPED_TRACE(::testing::Message() << "adjacent=" << adjacent << " shared=" << shared);
+        auto         graph = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, source.data);
+        auto *       block = graph.program->block();
+        pir::Builder builder(graph.program->module_op().ir_context());
+        // Fix the order independently of the importer. The first rewrite can
+        // erase the very next op, or a later cast beyond another live match.
+        auto         conv = graph.outputs[0], mm = graph.outputs[1];
+        conv.defining_op()->MoveTo(block, block->end());
+        mm.defining_op()->MoveTo(block, block->end());
+        builder.SetInsertionPointToBlockEnd(block);
+        auto half_mm = builder.Build<paddle::dialect::CastOp>(mm, phi::DataType::FLOAT16).result(0);
+        if (adjacent) {
+            builder.SetInsertionPointAfter(conv.defining_op());
+        }
+        auto half_conv = builder.Build<paddle::dialect::CastOp>(conv, phi::DataType::FLOAT16).result(0);
+        graph.outputs  = { half_conv, half_mm };
+        if (shared) {
+            builder.SetInsertionPointToBlockEnd(block);
+            graph.outputs.push_back(builder.Build<paddle::dialect::CopyOp>(mm).result(0));
+        }
+        ASSERT_TRUE(HasValidSsaOrder(*block));
+        RunQdqPass(graph, pir::CreateExtendedQdqFusionPass({ pir::QdqBinding::RealConv }, true));
+        ASSERT_EQ(graph.outputs[0].defining_op()->name(), "pd_op.conv1d");
+        auto matrix = graph.outputs[1];
+        if (shared) {
+            ASSERT_EQ(matrix.defining_op()->name(), "pd_op.cast");
+            matrix = matrix.defining_op()->operand_source(0);
+            EXPECT_EQ(matrix, graph.outputs[2].defining_op()->operand_source(0));
+        }
+        ASSERT_EQ(matrix.defining_op()->name(), "pd_op.matmul");
+        EXPECT_EQ(pir::ValueDtype(matrix).isa<pir::Float32Type>(), shared);
+        EXPECT_TRUE(pir::ValueDtype(graph.outputs[0]).isa<pir::Float16Type>());
+        EXPECT_TRUE(pir::ValueDtype(graph.outputs[1]).isa<pir::Float16Type>());
+        for (auto result : { graph.outputs[0], matrix }) {
+            EXPECT_EQ(result.defining_op()->attribute<pir::StrAttribute>("precision").AsString(), "int8");
+        }
+    }
+}
+
+TEST(OptimizerQdqFusion, ChainedRequantizationPreservesObservedEdges) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("chained_requantization");
+    InitializerData       data;
+    AddEncoding(builder, data, "a", .25f, 0);
+    AddEncoding(builder, data, "b", .5f, 1);
+    builder.AddInput("x", { 2 }, kInt8);
+    builder.AddTensor("real", { 2 }, kFloat32);
+    builder.AddOutput("same", { 2 }, kInt8);
+    builder.AddOutput("changed", { 2 }, kInt8);
+    builder.AddOutput("observed", { 2 }, kFloat32);
+    builder.AddOutput("encoded", { 2 }, kInt8);
+    builder.AddTensor("half", { 2 }, kFloat16);
+    builder.AddOutput("rounded", { 2 }, kInt8);
+    builder.AddNode("dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "real" });
+    builder.AddNode("identity", "QuantizeLinear", { "real", "a_scale", "a_zero" }, { "same" });
+    builder.AddNode("requant", "QuantizeLinear", { "real", "b_scale", "b_zero" }, { "changed" });
+    builder.AddNode("export", "DequantizeLinear", { "same", "a_scale", "a_zero" }, { "observed" });
+    builder.AddNode("last", "QuantizeLinear", { "observed", "b_scale", "b_zero" }, { "encoded" });
+    auto & half = builder.AddNode("half_dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "half" });
+    half.SetSinceVersion(23);
+    half.AddAttribute("output_dtype", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+    builder.AddNode("half_q", "QuantizeLinear", { "half", "b_scale", "b_zero" }, { "rounded" });
+    auto original = builder.Build();
+    auto graph    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, data);
+    RunQdqPass(graph, pir::CreateQdqFusionPass());
+    EXPECT_EQ(graph.outputs[0], graph.inputs[0]);
+    auto * requant = graph.outputs[1].defining_op();
+    ASSERT_EQ(requant->name(), "pd_op.requantize_linear");
+    EXPECT_EQ(requant->operand_source(0), graph.inputs[0]);
+    EXPECT_EQ(graph.tensor_data.Read(requant->operand_source(1)), (std::vector<double>{ .25 }));
+    EXPECT_EQ(graph.tensor_data.Read(requant->operand_source(3)), (std::vector<double>{ .5 }));
+    EXPECT_EQ(graph.outputs[2].defining_op()->operand_source(0), graph.inputs[0]);
+    ASSERT_EQ(graph.outputs[3].defining_op()->name(), "pd_op.quantize_linear");
+    EXPECT_EQ(graph.outputs[3].defining_op()->operand_source(0), graph.outputs[2]);
+    // The requantize kernel cannot reproduce a private FP16 rounding step.
+    auto * rounded = graph.outputs[4].defining_op();
+    ASSERT_EQ(rounded->name(), "pd_op.quantize_linear");
+    EXPECT_TRUE(pir::ValueDtype(rounded->operand_source(0)).isa<pir::Float16Type>());
+}
+
+TEST(OptimizerQdqFusion, LegalizationKeepsTheEarliestDominatingEncoding) {
+    using namespace core::dtype;
+    SpineGraphTestBuilder builder("late_concat_encoding");
+    InitializerData       data;
+    AddEncoding(builder, data, "a", .25f, 0);
+    AddEncoding(builder, data, "b", .5f, 1);
+    builder.AddInput("x", { 4 }, kInt8);
+    builder.AddTensor("real", { 4 }, kFloat32);
+    builder.AddTensor("l", { 2 }, kFloat32);
+    builder.AddTensor("r", { 2 }, kFloat32);
+    builder.AddTensor("joined", { 4 }, kFloat32);
+    builder.AddOutput("lq", { 2 }, kInt8);
+    builder.AddOutput("rq", { 2 }, kInt8);
+    builder.AddOutput("first", { 4 }, kInt8);
+    builder.AddOutput("second", { 4 }, kInt8);
+    builder.AddNode("dq", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "real" });
+    builder.AddNode("split", "Split", { "real" }, { "l", "r" }).AddAttribute("axis", 0);
+    builder.AddNode("left", "QuantizeLinear", { "l", "a_scale", "a_zero" }, { "lq" });
+    builder.AddNode("right", "QuantizeLinear", { "r", "b_scale", "b_zero" }, { "rq" });
+    builder.AddNode("concat", "Concat", { "l", "r" }, { "joined" }).AddAttribute("axis", 0);
+    builder.AddNode("q1", "QuantizeLinear", { "joined", "b_scale", "b_zero" }, { "first" });
+    builder.AddNode("q2", "QuantizeLinear", { "joined", "b_scale", "b_zero" }, { "second" });
+    auto original = builder.Build();
+    for (bool observed : { false, true }) {
+        SCOPED_TRACE(observed);
+        auto   graph = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*original, data);
+        auto * block = graph.program->block();
+        auto * first = graph.outputs[2].defining_op(), *second = graph.outputs[3].defining_op();
+        first->MoveTo(block, block->end());
+        second->MoveTo(block, block->end());
+        auto joined = first->operand_source(0);
+        if (observed) {
+            graph.outputs.push_back(joined);
+        }
+        // Distinct but equal encodings. Only the first copy dominates both Qs.
+        pir::Builder ir(graph.program->module_op().ir_context());
+        for (auto * q : { first, second }) {
+            ir.set_insertion_point(q);
+            auto scale = ir.Build<paddle::dialect::CopyOp>(q->operand_source(1)).result(0);
+            graph.tensor_data.DeclareInitializer(scale);
+            graph.tensor_data.ReplaceConstant(scale, Bytes<float>({ .5f }));
+            q->operand(1).set_source(scale);
+        }
+        ASSERT_TRUE(HasValidSsaOrder(*block));
+        RunQdqPass(graph, pir::CreateQdqLegalizePass());
+        EXPECT_EQ(graph.outputs[0].defining_op()->operand_source(0).defining_op()->name(), "pd_op.split");
+        EXPECT_EQ(graph.outputs[1].defining_op()->operand_source(0).defining_op()->name(), "pd_op.dequantize_linear");
+        EXPECT_EQ(first->operand_source(0), second->operand_source(0));
+        if (observed) {
+            EXPECT_EQ(first->operand_source(0), graph.outputs.back());
+        } else {
+            auto * concat = first->operand_source(0).defining_op();
+            for (auto input : concat->operands_source()) {
+                ASSERT_EQ(input.defining_op()->name(), "pd_op.dequantize_linear");
+                EXPECT_EQ(input.defining_op()->operand_source(1), first->operand_source(1));
+            }
+        }
+        auto size = block->size();
+        RunQdqPass(graph, pir::CreateQdqLegalizePass());
+        EXPECT_EQ(block->size(), size);
+    }
+}
+
 TEST(OptimizerQdqFusion, RealOutputConvPreservesExportedDecodeAndSharedResult) {
     RealOutputConvGraph source(2, core::dtype::kFloat32);
     source.builder.AddOutput("negative", source.output_shape, core::dtype::kFloat32);
@@ -745,6 +1004,52 @@ TEST(OptimizerQdqFusion, PropagatedClipEncodingKeepsConvAndDepthwiseQuantized) {
     }
 }
 
+TEST(OptimizerQdqFusion, RealOutputConvTransposeChecksOverlapAndPreservesAnObservedQuantizer) {
+    for (const auto & [stride, add_quantizer] : {
+             std::pair<int, bool>{ 1, false },
+              { 4, false },
+              { 4, true  }
+    }) {
+        SCOPED_TRACE(::testing::Message() << "stride=" << stride << " quantizer=" << add_quantizer);
+        constexpr int64_t     channels = 20000;
+        const SpineDims       input{ 1, 5, channels }, weight{ channels, 1, 4 }, output{ 1, 4 * stride + 4, 1 };
+        SpineGraphTestBuilder builder("conv_transpose_real_overlap");
+        InitializerData       data;
+        builder.AddInput("x", input, core::dtype::kInt8);
+        builder.AddInitializer("w", weight, core::dtype::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(channels * 4, 127));
+        AddEncoding(builder, data, "x", .125f, -128);
+        AddEncoding(builder, data, "w", .25f, 0);
+        builder.AddTensor("xr", input, core::dtype::kFloat32);
+        builder.AddTensor("wr", weight, core::dtype::kFloat32);
+        builder.AddOutput("real", output, core::dtype::kFloat32);
+        builder.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xr" });
+        builder.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wr" });
+        auto & conv     = builder.AddNode("conv", "ConvTranspose", { "xr", "wr" }, { "real" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("strides", SpineDims{ stride });
+        if (add_quantizer) {
+            AddEncoding(builder, data, "y", .5f, 1);
+            builder.AddOutput("codes", output, core::dtype::kInt8);
+            builder.AddNode("quantize", "QuantizeLinear", { "real", "y_scale", "y_zero" }, { "codes" });
+        }
+        auto graph  = builder.Build();
+        auto shared = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        cinn::tile_compiler::RunPassesFrontendCommon(shared);
+        EXPECT_TRUE(pir::ValueDtype(shared.outputs.front().defining_op()->operand_source(0)).isa<pir::Float32Type>());
+
+        OptimizedGraph optimized(std::move(graph), data, true);
+        const auto     algorithms = optimized.Forward("pd_op.conv1d_transpose_mmt4d");
+        ASSERT_EQ(algorithms.size(), 1U);
+        // At unit stride the four tap bounds can overlap above INT32_MAX.
+        // A separate Q observing the real output must also retain its boundary.
+        EXPECT_EQ(pir::ValueDtype(algorithms.front()->operand_source(0)).isa<pir::Int8Type>(),
+                  stride == 4 && !add_quantizer);
+        EXPECT_TRUE(pir::ValueDtype(algorithms.front()->result(0)).isa<pir::Float32Type>());
+        EXPECT_EQ(optimized.Forward("pd_op.quantize_linear").size(), size_t(add_quantizer));
+    }
+}
+
 TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBoundary) {
     for (int rank : { 1, 3 }) {
         for (int8_t weight_zero : { int8_t(0), int8_t(1) }) {
@@ -831,7 +1136,7 @@ TEST(OptimizerQdqFusion, ConvTransposeNdKeepsWeightAxisAndNativePreparationBound
             for (auto extent : weight) {
                 count *= extent;
             }
-            auto imported = cinn::tile_compiler::SpineGraphImporter::Import(
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
                 *graph, {
                             { "w", Bytes(std::vector<float>(count, .125f)) }
             });

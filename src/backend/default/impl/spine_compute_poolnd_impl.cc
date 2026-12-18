@@ -3,11 +3,12 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_pool_schedule.h"
+#include "backend/default/impl/spine_pool_encoding.h"
 #include "backend/default/operator_item.h"
+#include "core/core.h"
 #include "paddle/common/pool_geometry.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
-#include "spine_kernel_artifacts.h"
 #include <tuple>
 
 namespace spacemit::operator_impl {
@@ -60,11 +61,18 @@ PoolNdConfig ReadConfig(const OperatorItem & item) {
         item.GetStringAttribute("activation", "None") != "None") {
         SPINE_THROW_INVALID_ARGUMENT("unsupported Default PoolND semantics or attribute rank");
     }
-    // Resolve symbolic extents once to validate immutable attributes without
-    // depending on the current input shape.
-    ::cinn::common::ResolvePoolNdGeometry(core::SpineDims(rank, -1), config.kernel, config.strides, config.pads,
-                                          config.dilations, config.ceil, config.algorithm);
     return config;
+}
+
+int64_t WindowTaps(const PoolNdConfig & config) {
+    // Check the fixed window without resolving any activation dimensions.
+    ::cinn::common::ResolvePoolNdGeometry(core::SpineDims(config.rank, -1), config.kernel, config.strides, config.pads,
+                                          config.dilations, config.ceil, config.algorithm);
+    const auto taps = detail::Product(config.kernel);
+    if (taps > INT64_MAX / 255) {
+        SPINE_THROW_OVERFLOW("PoolND I8 accumulator bound exceeded");
+    }
+    return taps;
 }
 
 template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDispatch {
@@ -75,63 +83,56 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
   public:
     SpinePoolNdWindowDispatch(const OperatorItem &                 item,
                               const std::vector<SpineTensorInfo> & inputs,
-                              const SpineTensorInfo &              output,
                               const NativeKernelOptions &          options) :
         config_(ReadConfig(item)),
-        dtype_(output.dtype),
-        arch_(options.arch),
-        vector_bits_(options.vector_bits) {
+        taps_(WindowTaps(config_)),
+        encoding_(std::is_same_v<T, int8_t> ? detail::ReadPoolEncoding(item, inputs, 2, config_.average) :
+                                              detail::PoolEncoding{}),
+        kernels_(SelectKernels(options.arch)) {
         if (inputs.size() != 6 || !item.HasInput(0)) {
             SPINE_THROW_INVALID_ARGUMENT("local PoolND requires the six-slot operand schema");
         }
-        if constexpr (std::is_same_v<T, int8_t>) {
-            for (size_t index = 2; index < 6; ++index) {
-                if (!item.HasInput(index) || !item.IsConstantInput(index) || !item.GetInput(index).data ||
-                    detail::Product(inputs[index].shape) != 1 ||
-                    inputs[index].dtype != (index % 2 ? core::dtype::kInt8 : core::dtype::kFloat32)) {
-                    SPINE_THROW_INVALID_ARGUMENT("PoolND encodings must be immutable per-tensor I8 scalars");
-                }
-            }
-            input_scale_  = *static_cast<const float *>(item.GetInput(2).data);
-            input_zp_     = *static_cast<const int8_t *>(item.GetInput(3).data);
-            output_scale_ = *static_cast<const float *>(item.GetInput(4).data);
-            output_zp_    = *static_cast<const int8_t *>(item.GetInput(5).data);
-            if (!std::isfinite(input_scale_) || input_scale_ <= 0 || !std::isfinite(output_scale_) ||
-                output_scale_ <= 0 ||
-                (!config_.average && (input_scale_ != output_scale_ || input_zp_ != output_zp_))) {
-                SPINE_THROW_INVALID_ARGUMENT("invalid PoolND quantization encoding");
-            }
-        }
+    }
+
+  private:
+    struct Kernels {
+        Max      maximum{};
+        Avg      average{};
+        QuantAvg quantized{};
+    };
+
+    Kernels SelectKernels(uint64_t arch) const {
+        Kernels    kernels;
         const auto dtype = static_cast<int>(std::is_same_v<T, float>  ? artifacts::SpeKernelDType::kFloat32 :
                                             std::is_same_v<T, int8_t> ? artifacts::SpeKernelDType::kInt8 :
                                                                         artifacts::SpeKernelDType::kFloat16);
-        const auto ns    = !config_.average          ? artifacts::SelectSpePoolNdMaxNcNs(arch_, dtype) :
-                           std::is_same_v<T, int8_t> ? artifacts::SelectSpePoolNdAvgQuantizeNcNs(arch_, dtype) :
-                                                       artifacts::SelectSpePoolNdAvgNcNs(arch_, dtype);
+        const auto ns    = !config_.average          ? artifacts::SelectSpePoolNdMaxNcNs(arch, dtype) :
+                           std::is_same_v<T, int8_t> ? artifacts::SelectSpePoolNdAvgQuantizeNcNs(arch, dtype) :
+                                                       artifacts::SelectSpePoolNdAvgNcNs(arch, dtype);
         if (ns.arch != artifacts::SpeKernelArch::kScalar && ns.arch != artifacts::SpeKernelArch::kRvv) {
             SPINE_THROW_INVALID_ARGUMENT("PoolND reduction artifact unavailable");
         }
         if (config_.average) {
             if constexpr (std::is_same_v<T, int8_t>) {
-                quantized_ = ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>;
+                kernels.quantized = ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
                 if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                    quantized_ = ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>;
+                    kernels.quantized = ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>;
                 }
 #endif
             } else {
-                average_ = ext::scalar::spe_poolnd_avg_nc<T>;
+                kernels.average = ext::scalar::spe_poolnd_avg_nc<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
                 if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                    average_ = ext::rvv::spe_poolnd_avg_nc<T>;
+                    kernels.average = ext::rvv::spe_poolnd_avg_nc<T>;
                 }
 #endif
             }
         } else {
-            maximum_ = ext::scalar::spe_poolnd_max_nc<T>;
+            kernels.maximum = ext::scalar::spe_poolnd_max_nc<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                maximum_ = ext::rvv::spe_poolnd_max_nc<T>;
+                kernels.maximum = ext::rvv::spe_poolnd_max_nc<T>;
             }
 #endif
         }
@@ -140,9 +141,10 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
             SPINE_THROW_INVALID_ARGUMENT("PoolND selected an uncompiled RVV dispatch");
         }
 #endif
-        ReDispatch(item, inputs, output, options);
+        return kernels;
     }
 
+  public:
     std::string_view Name() const override {
         if constexpr (std::is_same_v<T, int8_t>) {
             switch (config_.rank) {
@@ -171,15 +173,12 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        if (ReadConfig(item).Key() != config_.Key() || inputs.size() != 6 || inputs[0].dtype != dtype_ ||
-            output.dtype != dtype_ || options.arch != arch_ || options.vector_bits != vector_bits_ ||
+        if (ReadConfig(item).Key() != config_.Key() || inputs.size() != 6 ||
             inputs[0].shape.size() != config_.rank + 2 || output.shape.size() != config_.rank + 2) {
-            SPINE_THROW_INVALID_ARGUMENT("PoolND redispatch changes selected semantics or dtype");
+            SPINE_THROW_INVALID_ARGUMENT("PoolND redispatch changes selected semantics or rank");
         }
         input_layout_    = detail::Layout(inputs[0]);
         output_layout_   = detail::Layout(output);
-        input_bytes_     = input_layout_.span;
-        output_bytes_    = output_layout_.span;
         const auto & in  = inputs[0].shape;
         const auto & out = output.shape;
         channels_        = in.back();
@@ -189,13 +188,9 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
         core::SpineDims spatial(in.begin() + 1, in.end() - 1);
         const auto      geometry = ::cinn::common::ResolvePoolNdGeometry(
             spatial, config_.kernel, config_.strides, config_.pads, config_.dilations, config_.ceil, config_.algorithm);
-        pads_          = geometry.paddings;
-        input_volume_  = detail::Product(spatial);
-        output_volume_ = detail::Product(geometry.output);
-        taps_          = detail::Product(config_.kernel);
-        if (taps_ > INT64_MAX / 255) {
-            SPINE_THROW_OVERFLOW("PoolND I8 accumulator bound exceeded");
-        }
+        pads_                = geometry.paddings;
+        input_volume_        = detail::Product(spatial);
+        output_volume_       = detail::Product(geometry.output);
         int64_t leading_rows = 1;
         for (int64_t axis = 0; axis < config_.rank; ++axis) {
             if (spatial[axis] <= 0 || out[axis + 1] != geometry.output[axis]) {
@@ -231,7 +226,7 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
                                            options.workers);
         workers_  = options.workers;
         shared_mem_bytes_ = options.shared_mem_bytes;
-        worker_bytes_     = output_bytes_ ? detail::Align(detail::Multiply(taps_, sizeof(const T *))) : 0;
+        worker_bytes_     = output_layout_.span ? detail::Align(detail::Multiply(taps_, sizeof(const T *))) : 0;
         workspace_bytes_  = detail::Multiply(worker_bytes_, workers_);
     }
 
@@ -242,21 +237,20 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
              int64_t                         worker_num,
              spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
-        if (!output_bytes_) {
+        if (!output_layout_.span) {
             return;
         }
         const auto * input  = static_cast<const T *>(detail::BufferData(inputs[0]));
         auto *       output = static_cast<T *>(detail::BufferData(outputs[0]));
-        const auto   a = reinterpret_cast<uintptr_t>(input), b = reinterpret_cast<uintptr_t>(output);
         if (!input || !output ||
-            (!bindings_validated_ && ((a <= b && b - a < input_bytes_) || (b < a && a - b < output_bytes_)))) {
+            (!bindings_validated_ && LayoutsOverlap(input, input_layout_.span, output, output_layout_.span))) {
             SPINE_THROW_INVALID_ARGUMENT("PoolND requires non-null nonoverlapping input/output bindings");
         }
         auto * local = context && shared_mem_bytes_ >= static_cast<size_t>(worker_bytes_) &&
                                context->shared_buffer().size >= static_cast<size_t>(worker_bytes_) ?
                            static_cast<uint8_t *>(context->shared_buffer().data) :
                            nullptr;
-        if (local && reinterpret_cast<uintptr_t>(local) % core::kSpineMemoryAlignment) {
+        if (local && reinterpret_cast<uintptr_t>(local) % SPINE_CACHE_LINE) {
             local = nullptr;
         }
         if (!local) {
@@ -331,13 +325,13 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
                         const auto step =
                             run > 1 ? config_.strides.back() * (input_layout_.strides[config_.rank] / sizeof(T)) : 0;
                         for (int64_t index = 0; index < run; ++index) {
-                            if (maximum_) {
-                                maximum_(pointers, destination, valid, count);
+                            if (kernels_.maximum) {
+                                kernels_.maximum(pointers, destination, valid, count);
                             } else if constexpr (std::is_same_v<T, int8_t>) {
-                                quantized_(pointers, destination, valid, count, divisor, input_scale_, input_zp_,
-                                           output_scale_, output_zp_);
+                                kernels_.quantized(pointers, destination, valid, count, divisor, encoding_.input_scale,
+                                                   encoding_.input_zero, encoding_.output_scale, encoding_.output_zero);
                             } else {
-                                average_(pointers, destination, valid, count, divisor);
+                                kernels_.average(pointers, destination, valid, count, divisor);
                             }
                             if (index + 1 < run) {
                                 for (int64_t tap = 0; tap < valid; ++tap) {
@@ -353,21 +347,17 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
     }
 
   private:
+    const PoolNdConfig         config_;
+    const int64_t              taps_;
+    const detail::PoolEncoding encoding_;
+    const Kernels              kernels_;
+
     TensorLayout           input_layout_, output_layout_;
-    const PoolNdConfig     config_;
-    const DLDataType       dtype_;
-    const uint64_t         arch_;
-    const int64_t          vector_bits_;
-    Max                    maximum_{};
-    Avg                    average_{};
-    QuantAvg               quantized_{};
     detail::Pool2DSchedule schedule_;
     core::SpineDims        pads_;
     std::array<int64_t, 3> input_{}, output_{};
-    float                  input_scale_{ 1 }, output_scale_{ 1 };
-    int32_t                input_zp_{}, output_zp_{};
-    size_t                 input_bytes_{}, output_bytes_{}, workspace_bytes_{}, shared_mem_bytes_{};
-    int64_t                input_volume_{}, output_volume_{}, channels_{}, taps_{}, workers_{ 1 }, worker_bytes_{};
+    size_t                 workspace_bytes_{}, shared_mem_bytes_{};
+    int64_t                input_volume_{}, output_volume_{}, channels_{}, workers_{ 1 }, worker_bytes_{};
 };
 }  // namespace
 
@@ -377,11 +367,11 @@ std::unique_ptr<ComputeDispatch> CreatePoolNdWindowDispatch(const OperatorItem &
                                                             const NativeKernelOptions &          options) {
     switch (core::DTypeKey(output.dtype)) {
         case core::DTypeKey(core::dtype::kFloat32):
-            return std::make_unique<SpinePoolNdWindowDispatch<float>>(item, inputs, output, options);
+            return std::make_unique<SpinePoolNdWindowDispatch<float>>(item, inputs, options);
         case core::DTypeKey(core::dtype::kFloat16):
-            return std::make_unique<SpinePoolNdWindowDispatch<_spe_fp16_>>(item, inputs, output, options);
+            return std::make_unique<SpinePoolNdWindowDispatch<_spe_fp16_>>(item, inputs, options);
         case core::DTypeKey(core::dtype::kInt8):
-            return std::make_unique<SpinePoolNdWindowDispatch<int8_t>>(item, inputs, output, options);
+            return std::make_unique<SpinePoolNdWindowDispatch<int8_t>>(item, inputs, options);
         default:
             SPINE_THROW_INVALID_ARGUMENT("PoolND supports only F32/F16/static I8");
     }

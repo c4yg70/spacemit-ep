@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "poolnd_quantization.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#include "spine_arch_info.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_ext_common_inner.h"
+#include "spert_arch_info.h"
 #include <array>
 #include <cfenv>
 #include <cmath>
@@ -11,8 +11,8 @@
 #include <limits>
 #include <vector>
 #ifdef POOLND_TEST_RVV
+#include "core/core.h"
 #include "rvv/quantized_average.h"
-#include "spert.hpp"
 #endif
 
 namespace {
@@ -181,11 +181,11 @@ TEST(PoolNdKernel, PrivateFinalRoundIsIndependentOfFloatingEnvironment) {
         volatile float values[]{ -3.5f, -2.5f, -1.5f, -.5f, .5f, 1.5f, 2.5f, 3.5f };
         const int      expected[]{ -1, 1, 1, 3, 3, 5, 5, 7 };
         for (int i = 0; i < 8; ++i) {
-            EXPECT_EQ(ext::QuantizePoolNdInt8(values[i], 3), expected[i]);
+            EXPECT_EQ(ext::QuantizeInt8Rne(values[i], 3), expected[i]);
         }
-        EXPECT_EQ(ext::QuantizePoolNdInt8(std::numeric_limits<float>::quiet_NaN(), 3), 3);
-        EXPECT_EQ(ext::QuantizePoolNdInt8(std::numeric_limits<float>::infinity(), 3), 127);
-        EXPECT_EQ(ext::QuantizePoolNdInt8(-std::numeric_limits<float>::infinity(), 3), -128);
+        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::quiet_NaN(), 3), 3);
+        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::infinity(), 3), 127);
+        EXPECT_EQ(ext::QuantizeInt8Rne(-std::numeric_limits<float>::infinity(), 3), -128);
     }
     restore();
 }

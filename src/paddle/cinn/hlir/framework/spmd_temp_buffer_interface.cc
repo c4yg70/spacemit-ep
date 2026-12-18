@@ -498,7 +498,7 @@ class LayernormTempBufferInterface : public SpmdTempBufferInterface {
     }
 };
 
-// Both normalization variants use the public float workspace contract. CN
+// Both normalization variants use the public float workspace contract. NC
 // batches one trailing axis rather than flattening a possibly pitched suffix;
 // its effective column bound must match LowerSoftmax exactly.
 class SoftmaxTempBufferInterface : public SpmdTempBufferInterface {
@@ -525,15 +525,16 @@ class SoftmaxTempBufferInterface : public SpmdTempBufferInterface {
         }
         PADDLE_ENFORCE_EQ(axis >= 0 && axis < rank, true,
                           ::common::errors::InvalidArgument("softmax axis {} is out of range", axis));
-        const int64_t c = in_shape[static_cast<std::size_t>(axis)];
-        int64_t n = 1;
-        if (axis < rank - 1) {
+        const bool nc = axis != rank - 1;
+        const int64_t n = in_shape[static_cast<std::size_t>(axis)];
+        int64_t c = 1;
+        if (nc) {
             const auto tile = op.attribute("column_tile").dyn_cast<::pir::Int64Attribute>().data();
             PADDLE_ENFORCE_GT(tile, 0,
                               ::common::errors::InvalidArgument("softmax column tile must be positive"));
-            n = std::min(tile, in_shape.back());
+            c = std::min(tile, in_shape.back());
         }
-        const int64_t elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(axis == rank - 1, n, c);
+        const int64_t elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(nc, c, n);
         PADDLE_ENFORCE_LE(elements, std::numeric_limits<int64_t>::max() / sizeof(float),
                           ::common::errors::InvalidArgument("softmax workspace byte size overflows"));
         budget.temp_buffer_size = elements * sizeof(float);
@@ -587,9 +588,11 @@ struct SpmdTempBufferInterfaceRegistrar {
         // prepare plan (see DeclareDwConvSchedule's whole-weight rule), so it
         // registers the conv interface below.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "sigmoid", "tanh", "exp", "clip",
-               "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos", "pow", "prelu", "reduce_mean", "quantize_linear", "dequantize_linear",
-               "requantize_linear",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+               "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
+               "quantize_linear", "dequantize_linear", "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer
                "pool2d_avg", "pool2d_max", "poolnd_global_avg", "poolnd_global_max",
@@ -600,8 +603,8 @@ struct SpmdTempBufferInterfaceRegistrar {
                "matmul_mmt4d_constant", "matmul_mmt4d", "matmul",
                // data movement / atomic boundaries: full-tensor, no staging
                "permute_single_axis", "reshape", "flatten", "squeeze", "unsqueeze", "split", "concat", "slice",
-               // Gather copies output stripes directly from its boundary source, no staging
-               "gather", "col_scale", "colsum_colscale_hp" }) {
+               // Gather / GatherElements copy output stripes directly from their boundary source, no staging
+               "gather", "gather_elements", "col_scale", "colsum_colscale_hp" }) {
             RegisterSpmdTempBufferInterface(name, std::make_unique<IdentitySpmdTempBufferInterface>());
         }
         RegisterSpmdTempBufferInterface("conv2d", std::make_unique<ConvSpmdTempBufferInterface>());

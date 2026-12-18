@@ -10,4 +10,4 @@ file(GLOB __SPINE_UTILS_SRCS__ CONFIGURE_DEPENDS "*.cc")
 spine_add_static_library(${TARGET_NAME} ${__SPINE_UTILS_SRCS__}
                          ${CMAKE_SOURCE_DIR}/src/core/spine_memory_planner.cc)
 
-target_link_libraries(${TARGET_NAME} PRIVATE ${SPINE_ARCH_LIB} Threads::Threads)
+target_link_libraries(${TARGET_NAME} PRIVATE Threads::Threads)

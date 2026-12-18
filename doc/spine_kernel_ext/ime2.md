@@ -1,16 +1,10 @@
-# IME2 extension kernels
+# IME2 扩展内核
 
-`spe_conv2d_direct_pack<T,MB,KB>` exports FP16 M16K8 and int8 M16K16.
-Both reuse public IME2 pack/pack_slide for valid image rows and RVV fill for
-invalid rows. The scalar padding value is expanded to a full channel row
-before calling the public pack kernels, including M/K tails.
+`spe_conv2d_direct_pack<T,MB,KB>` 在 IME2 VLENB128 上导出 FP16 M16K8 和 INT8 M16K16 两种特化。
+两者都使用与数据类型对应的 IME2 `spe_pack_v2` 和 `spe_pack_slide_v2` 处理可读取的图像行。
+RVV 填充操作负责整行填充和开头需要完整填充的 M 块。三种调用使用相同的标量填充值，M/K 尾块也不例外。
+详见[直接卷积的特征打包约定](../okf-helper/references/nn.md#spe_conv2d_direct_pack)。
 
-See [OKF direct feature pack](../okf-helper/references/nn.md#spe_conv2d_direct_pack)
-for the layout and padding contract. The RVV copy unit test compares both
-IME2 types against scalar on a SPERT compute worker.
-
-`spe_mv<T,nb,kb,epilogue_type,perm_inner>` exposes FP16 NONE/MINMAXCLIP
-specializations with `perm_inner=false`: `(nb,kb)=(1,1)` for row-major or
-`(32,8)` for packed `[nc,kc,nb,kb]`. Runtime arguments and arithmetic are unchanged.
-The four-argument template has been removed; callers must pass `false` explicitly.
-See [OKF MV](../okf-helper/references/nn.md#spe_mv) for the layout contract.
+`spe_mv<T,nb,kb,epilogue_type,perm_inner>` 提供 `perm_inner=false` 的 FP16 NONE/MINMAXCLIP 特化。
+`(nb,kb)=(1,1)` 对应行优先布局，`(32,8)` 对应打包布局 `[nc,kc,nb,kb]`。运行时参数和算术运算保持不变。
+四参数模板已移除，调用方必须显式传入 `false`。布局约定详见 [OKF MV](../okf-helper/references/nn.md#spe_mv)。

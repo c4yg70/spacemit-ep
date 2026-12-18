@@ -3,6 +3,10 @@
 
 #pragma once
 
+// fmt 11.2.0's header-only format.h defines _LIBCPP_REMOVE_TRANSITIVE_INCLUDES
+// and calls unqualified malloc/free without including <stdlib.h>.
+#include <stdlib.h>
+
 // The single definition of the project's exception macros. They live in
 // spacemit::core rather than in utils/utils.h so that the core layer (and the
 // standalone runtime built on it) can fail loud without pulling in absl: fmt is

@@ -3,6 +3,7 @@
 
 #include "paddle/cinn/backends/spe_kernel_emitc_prologue.h"
 
+#include <optional>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -11,19 +12,36 @@ namespace cinn {
 namespace backends {
 namespace {
 
-// func_name -> template declaration body (trailing semicolon included). The
+// (func_name, optional scope) -> template declaration body (trailing semicolon included). The
 // signature must match the retained explicit instantiation bit-for-bit or the
 // JIT object fails to link; keep in sync with spe_kernel_func_types.h /
 // spe_kernel_ext.h / the kEntries registry.
 struct KernelDecl {
     std::string_view func_name;
     std::string_view decl;
+    // Public and extension kernels can have the same name with different ABIs.
+    std::optional<SpeKernelScope> scope{};
 };
 
 constexpr KernelDecl kKernelDecls[] = {
     { "spe_cast_2d",
       "template <typename I, typename O>\n"
       "void spe_cast_2d(void * in, int64_t in_offset, int64_t in_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1);" },
+    { "spe_clip_2d",
+      "template <typename T>\n"
+      "void spe_clip_2d(void * in, int64_t in_offset, int64_t in_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, T minimum, T maximum);" },
+    { "spe_logical_unary_2d",
+      "template <mlir::speir::spekernel_ext::spe_logical_op op>\n"
+      "void spe_logical_unary_2d(void * in, int64_t in_offset, int64_t in_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1);" },
+    { "spe_logical_binary_2d",
+      "template <mlir::speir::spekernel_ext::spe_logical_op op>\n"
+      "void spe_logical_binary_2d(void * lhs, int64_t lhs_offset, int64_t lhs_stride, void * rhs, int64_t rhs_offset, int64_t rhs_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, int64_t x2, int64_t x3);" },
+    { "spe_bitwise_unary_2d",
+      "template <typename T, mlir::speir::spekernel_ext::spe_bitwise_op op>\n"
+      "void spe_bitwise_unary_2d(void * in, int64_t in_offset, int64_t in_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1);" },
+    { "spe_bitwise_binary_2d",
+      "template <typename T, mlir::speir::spekernel_ext::spe_bitwise_op op>\n"
+      "void spe_bitwise_binary_2d(void * lhs, int64_t lhs_offset, int64_t lhs_stride, void * rhs, int64_t rhs_offset, int64_t rhs_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, int64_t x2, int64_t x3);" },
     { "spe_unary_2d",
       "template <typename I, typename O, spe_unary_op op>\n"
       "void spe_unary_2d(void * in, int64_t in_offset, int64_t in_stride, void * out, int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, void * config);" },
@@ -92,11 +110,6 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_unary_quantize(MEMREF_ARGDEF_STRIDEN(I, in, 1), MEMREF_ARGDEF_STRIDEN(O, out, 1),\n"
       "                        int64_t size, void * config, float in_scale, int32_t in_zero_point,\n"
       "                        float out_scale, int32_t out_zero_point);" },
-    { "spe_reduce_avg_quantize_nc",
-      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
-      "void spe_reduce_avg_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
-      "                                MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t n, int64_t c, int64_t c_start,\n"
-      "                                float in_scale, int32_t in_zero_point, float out_scale, int32_t out_zero_point, void * epilogue);" },
     { "spe_pool2d_avg_quantize_nc",
       "template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh,\n"
       "          size_t dw, size_t epilogue_type>\n"
@@ -154,6 +167,11 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_reduce_avg_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_sum_cn",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_sum_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
     { "spe_reduce_max_cn",
       "template <typename in_type, typename out_type, size_t epilogue_type>\n"
       "void spe_reduce_max_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
@@ -177,6 +195,11 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_reduce_avg_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
       "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
       "                       int64_t n_start, void * epilogue);" },
+    { "spe_reduce_sum_nc",
+      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
+      "void spe_reduce_sum_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "                       int64_t n_start, void * epilogue);" },
     { "spe_reduce_max_nc",
       "template <typename in_type, typename out_type, size_t epilogue_type>\n"
       "void spe_reduce_max_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
@@ -184,24 +207,36 @@ constexpr KernelDecl kKernelDecls[] = {
       "                       int64_t n_start, void * epilogue);" },
     { "spe_log_softmax_nc",
       "template <typename T>\n"
-      "void spe_log_softmax_nc(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
-      "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
     { "spe_log_softmax_cn",
       "template <typename T>\n"
-      "void spe_log_softmax_cn(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
-      "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
+    { "spe_softmax_nc",
+      "template <typename T>\n"
+      "void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
+    { "spe_softmax_cn",
+      "template <typename T>\n"
+      "void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
+      SpeKernelScope::kSpeKernelExt },
     { "spe_softmax_nc",
       "template <typename T>\n"
       "void spe_softmax_nc(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
       "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "                    void * softmax_buffer);",
+      SpeKernelScope::kSpeKernel },
     { "spe_softmax_cn",
       "template <typename T>\n"
       "void spe_softmax_cn(void * input, int64_t input_offset, int64_t input_stride, void * output,\n"
       "                    int64_t output_offset, int64_t output_stride, int64_t n, int64_t c,\n"
-      "                    void * softmax_buffer);" },
+      "                    void * softmax_buffer);",
+      SpeKernelScope::kSpeKernel },
     { "spe_mmt4d",
       "template <typename lhs_type, typename rhs_type, typename out_type, typename kernel_block,\n"
       "          bool blockwise_output, size_t epilogue_type>\n"
@@ -315,6 +350,14 @@ constexpr KernelDecl kKernelDecls[] = {
       "                         int64_t input_row_count, int64_t valid_w_begin, int64_t valid_w_end,\n"
       "                         int64_t iw_stride, int64_t cin, int64_t oh, int64_t ow,\n"
       "                         int64_t oh_stride, int64_t ow_stride, void * epilogue, void * pad);" },
+    { "spe_conv2d_dw_nc_common",
+      "template <typename T, size_t nb, size_t epilogue_type>\n"
+      "void spe_conv2d_dw_nc_common(const T * const * input_rows, void * weight, void * out,\n"
+      "                             int64_t input_row_count, int64_t valid_w_begin, int64_t valid_w_end,\n"
+      "                             int64_t iw_stride, int64_t cin, int64_t oh, int64_t ow,\n"
+      "                             int64_t oh_stride, int64_t ow_stride, int64_t kh, int64_t kw,\n"
+      "                             int64_t sh, int64_t sw, int64_t dh, int64_t dw,\n"
+      "                             void * epilogue, void * pad);" },
     { "spe_pool2d_avg_nc",
       "template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh,\n"
       "          size_t dw, size_t epilogue_type>\n"
@@ -370,34 +413,30 @@ constexpr KernelDecl kKernelDecls[] = {
       "                                         int64_t ic_expand, int64_t kh, int64_t kw,\n"
       "                                         int64_t kw_expand, int64_t oc, int64_t nc_start,\n"
       "                                         int64_t nc_count, void * pad);" },
+    { "spe_reduce_nc",
+      "template <typename in_type, typename out_type, spe_reduce_op op>\n"
+      "void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n);" },
+    { "spe_reduce_cn",
+      "template <typename in_type, typename out_type, spe_reduce_op op>\n"
+      "void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n);" },
+    { "spe_reduce_quantize_nc",
+      "template <typename in_type, typename out_type, spe_reduce_op op>\n"
+      "void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "    float in_scale, int32_t in_zero_point, float out_scale, int32_t out_zero_point);" },
+    { "spe_reduce_quantize_cn",
+      "template <typename in_type, typename out_type, spe_reduce_op op>\n"
+      "void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
+      "    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t c, int64_t n,\n"
+      "    float in_scale, int32_t in_zero_point, float out_scale, int32_t out_zero_point);" },
 };
 
-// Public and extension `_nc` kernels share C++ types but different layout
-// contracts. Keep their parameter names scoped as well as their ABI lookup.
-constexpr KernelDecl kExtensionKernelDecls[] = {
-    { "spe_reduce_avg_nc",
-      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
-      "void spe_reduce_avg_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
-      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t n, int64_t c,\n"
-      "                       int64_t c_start, void * epilogue);" },
-    { "spe_reduce_max_nc",
-      "template <typename in_type, typename out_type, size_t epilogue_type>\n"
-      "void spe_reduce_max_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
-      "                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2), int64_t n, int64_t c,\n"
-      "                       int64_t c_start, void * epilogue);" },
-};
-
-std::string_view FindKernelDecl(std::string_view func_name, SpeKernelScope scope) {
-    if (scope == SpeKernelScope::kSpeKernelExt) {
-        for (const auto & entry : kExtensionKernelDecls) {
-            if (entry.func_name == func_name) {
-                return entry.decl;
-            }
-        }
-    }
+std::string FindKernelDecl(const std::string & func_name, SpeKernelScope scope) {
     for (const auto & entry : kKernelDecls) {
-        if (entry.func_name == func_name) {
-            return entry.decl;
+        if (entry.func_name == func_name && (!entry.scope || *entry.scope == scope)) {
+            return std::string(entry.decl);
         }
     }
     return {};
@@ -466,12 +505,24 @@ std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses) {
         "struct spe_kernel_block_m16n16k16 { static constexpr size_t mb = 16; static constexpr size_t nb = 16; static constexpr size_t kb = 16; };\n"
         "}  // namespace mlir::speir::spekernel\n\n";
 
-    // Resize nearest-mode token the resize2d template parameter names.
+    // Resize nearest-mode and logical/bitwise op tokens named by ext kernel templates.
     out +=
         "namespace mlir::speir::spekernel_ext {\n"
         "enum class spe_resize2d_nearest_mode : size_t {\n"
         "    NEAREST_MODE_FLOOR              = 0,\n"
         "    NEAREST_MODE_ROUND_PREFER_FLOOR = 1,\n"
+        "};\n"
+        "enum class spe_logical_op : int64_t {\n"
+        "    Not = 0,\n"
+        "    And = 1,\n"
+        "    Or  = 2,\n"
+        "    Xor = 3,\n"
+        "};\n"
+        "enum class spe_bitwise_op : int64_t {\n"
+        "    Not = 0,\n"
+        "    And = 1,\n"
+        "    Or  = 2,\n"
+        "    Xor = 3,\n"
         "};\n"
         "}  // namespace mlir::speir::spekernel_ext\n\n";
 
@@ -480,7 +531,7 @@ std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses) {
     int current_scope = -1;
     int current_arch  = -1;
     for (const auto & [scope, arch, func_name] : ordered) {
-        const std::string_view decl = FindKernelDecl(func_name, static_cast<SpeKernelScope>(scope));
+        const std::string decl = FindKernelDecl(func_name, static_cast<SpeKernelScope>(scope));
         if (decl.empty()) {
             continue;
         }

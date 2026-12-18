@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "core/memory.h"
+#include "core/core.h"
 #include "spacemit_ep_core.h"
 #include "utils/utils.h"
 
@@ -17,7 +17,24 @@ class RuntimeMemoryPlan {
         size_t     end;
     };
 
-    void Plan(const std::vector<Allocation> & allocations);
+    // A placement belongs to an ordered list of allocation sizes and lifetimes.
+    // It never borrows descriptors or physical storage from the active plan.
+    class Placement {
+        friend class RuntimeMemoryPlan;
+
+        struct Slot {
+            size_t arena, offset;
+            size_t bytes, begin, end;
+        };
+
+        std::vector<Slot>   slots_;
+        std::vector<size_t> block_bytes_;
+        size_t              bytes_{ 0 };
+    };
+
+    static Placement Build(const std::vector<Allocation> & allocations);
+    void             Apply(const std::vector<Allocation> & allocations, const Placement & placement);
+    void             Plan(const std::vector<Allocation> & allocations);
 
     size_t Bytes() const { return bytes_; }
 
@@ -29,8 +46,8 @@ class RuntimeMemoryPlan {
 
   private:
     struct Block {
-        std::unique_ptr<void, decltype(&core::SpineMemoryFree)> storage{ nullptr, &core::SpineMemoryFree };
-        size_t                                                  capacity{ 0 };
+        std::unique_ptr<void, decltype(&spert::Free)> storage{ nullptr, &spert::Free };
+        size_t                                        capacity{ 0 };
     };
 
     std::vector<Block>  blocks_;

@@ -19,9 +19,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "backend/tile_compiler/spine_tile_compiler_emitc_compiler.h"
 #include "backend/tile_compiler/spine_tile_compiler_graph_executor.h"
 #include "contrib_ops/permute_expand_single_axis.h"
-#include "core/memory.h"
+#include "core/core.h"
 #include "framework/spine_graph.h"
 #include "paddle/cinn/common/target.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
@@ -37,8 +38,7 @@
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
 #include "spacemit_ep_core.h"
-#include "spert.hpp"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
 #include "spine_model_test_builder.h"
 
@@ -212,14 +212,14 @@ PlannedGraph PlanGraph(const SpineGraph &                                       
                        const std::unordered_map<std::string, std::vector<uint8_t>> & payloads,
                        int                                                           num_threads       = 8,
                        bool                                                          enable_group_dump = false) {
-    auto imported = SpineGraphImporter::Import(graph, payloads);
+    auto imported = SpineGraphImporter::ImportForAnalysis(graph, payloads);
     RunPassesFrontendCommon(imported);
     const auto option = HostOption(num_threads);
     framework::RunPassesTargetSpecialization(imported, option);
     auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     ::cinn::dialect::ir::RunGroupCluster(imported.program.get(), imported.outputs, option.target, option.num_threads,
                                          roles);
-    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.initializers,
+    auto plan = framework::RunSpineBufferization(*imported.program, imported.inputs, imported.constant_bindings.sources,
                                                  imported.outputs, roles, enable_group_dump);
     plan.Verify();
     return { std::move(imported), std::move(roles), std::move(plan) };
@@ -236,6 +236,114 @@ int64_t TotalForwardCopyBytes(const framework::SpineBufferizationResult & plan) 
         }
     }
     return bytes;
+}
+
+TEST(TileCompilerTarget, InitUsesFinalSourcesAfterFolding) {
+    const auto            f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder b("init_source_order");
+    b.AddInput("x", { 1, 4 }, f32);
+    for (auto name : { "a", "factor", "b" }) {
+        b.AddInitializer(name, { 1, 4 }, f32);
+    }
+    b.AddTensor("bias", { 1, 4 }, f32);
+    b.AddTensor("sum", { 1, 4 }, f32);
+    b.AddOutput("y", { 1, 4 }, f32);
+    b.AddNode("fold", "Add", { "a", "b" }, { "bias" });
+    b.AddNode("add", "Add", { "x", "bias" }, { "sum" });
+    b.AddNode("mul", "Mul", { "sum", "factor" }, { "y" });
+    auto       graph = b.Build();
+    const auto bytes = [&](float value) {
+        auto buf = HostTensorBuffer::Make("", f32, { 1, 4 });
+        WriteTyped(buf, std::vector<float>(4, value));
+        return buf.bytes;
+    };
+    const std::unordered_map<std::string, std::vector<uint8_t>> payloads{
+        { "a",      bytes(2) },
+        { "factor", bytes(3) },
+        { "b",      bytes(5) }
+    };
+
+    // The two live sources have identical sizes. Only their order distinguishes
+    // (x + 7) * 3 from (x + 3) * 7. The original a and b must not hold slots.
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, payloads);
+    RunPassesFrontendCommon(imported);
+    framework::RunPassesTargetSpecialization(imported, HostOption());
+    const auto & sources = imported.constant_bindings.sources;
+    ASSERT_EQ(sources.size(), 2u);
+    EXPECT_EQ(imported.tensor_data.SourceName(sources[0]), "factor");
+    EXPECT_EQ(imported.tensor_data.Read(sources[1]), std::vector<double>(4, 7));
+
+    auto x = HostTensorBuffer::Make("x", f32, { 1, 4 });
+    WriteTyped(x, std::vector<float>{ 1, 2, 3, 4 });
+    const auto output = ExecuteGraph(std::move(graph), payloads, { x }, 1, 71);
+    ASSERT_EQ(output.size(), 1u);
+    EXPECT_EQ(ReadTyped<float>(output.front()), (std::vector<float>{ 24, 27, 30, 33 }));
+}
+
+TEST(TileCompilerTarget, DelayedReplicaKeepsSourceOnlyUntilItsInit) {
+    const auto            f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder b("tile_weight_lifetime");
+    b.AddInput("x", { 1, 4 }, f32);
+    b.AddInitializer("w", { 1, 4 }, f32);
+    b.AddOutput("y", { 1, 4 }, f32);
+    b.AddNode("add", "Add", { "x", "w" }, { "y" });
+    auto graph = b.Build();
+    auto w     = HostTensorBuffer::Make("w", f32, { 1, 4 });
+    WriteTyped(w, std::vector<float>{ 2, 3, 4, 5 });
+    AttachInitializers(*graph, {
+                                   { "w", w.bytes }
+    });
+    std::weak_ptr<const ONNX_NAMESPACE::TensorProto> source = graph->GetInitializer("w")->data;
+    auto                                             second = std::make_unique<SpineGraph>(*graph);
+    SpineExecutorOptions                             options;
+    options.num_threads = 1;
+    options.model_hash  = 73;
+    SpineCoreInfo::GetSpineCoreArchInfo(options.core_arch_info, SpineCoreArchID(spert::backend_info().core_arch_id));
+    ::spacemit::backend::SpineTileCompilerExecutorOptions compile_options;
+    compile_options.tile_compiler_ccpkg_dir = DiscoverCcpkgDir();
+    SpineTileCompilerGraphExecutor first(std::move(graph), options, compile_options);
+    SpineTileCompilerGraphExecutor late(std::move(second), options, compile_options);
+    auto                           run = [&](SpineTileCompilerGraphExecutor & executor, float data) {
+        auto x = HostTensorBuffer::Make("x", f32, { 1, 4 });
+        auto y = HostTensorBuffer::Make("y", f32, { 1, 4 });
+        WriteTyped(x, std::vector<float>(4, data));
+        executor.BindInputs({ &x.tensor });
+        executor.PrepareForRun();
+        ASSERT_EQ(executor.GetGraph().GetConstantInitializer("w"), nullptr);
+        executor.BindOutputs({ &y.tensor });
+        ASSERT_TRUE(executor.Predict().ok());
+        EXPECT_EQ(ReadTyped<float>(y), (std::vector<float>{ data + 2, data + 3, data + 4, data + 5 }));
+    };
+    run(first, 0);
+    EXPECT_FALSE(source.expired());
+    run(late, 1);
+    EXPECT_TRUE(source.expired());
+    // Both sessions can run again without consulting the expired graph payload.
+    run(first, 3);
+    run(late, 7);
+}
+
+TEST(TileCompilerTarget, NativeEpcResolvesOnlyHostInit) {
+    // Resolve both toolchains for this host first. Splitting the units then
+    // models native EPC even on x86 where the usual EPC toolchain is cross.
+    ::spacemit::backend::SpineEmitCCompileOptions options;
+    options.ccpkg_dir                   = DiscoverCcpkgDir();
+    options.resolved                    = ::spacemit::backend::ResolveSpineEmitCToolchains(options);
+    options.split_units                 = true;
+    constexpr uint64_t               id = 42;
+    ::cinn::backends::SpineEmitCUnit unit;
+    unit.header_name = "epc.h";
+    unit.init_source = "#include <stdint.h>\nextern \"C\" int SpineTileCompilerInit_" +
+                       ::cinn::backends::SpineEmitCHexId(id) + "(void *, const void * const *, int64_t) { return 17; }";
+    // An attempt to resolve the device ABI in this process must fail.
+    unit.forward_source = "void device_only() {}";
+    const auto artifact =
+        ::spacemit::backend::CompileSpineTileCompilerEmitC(std::move(unit), "native_epc", id, options);
+    EXPECT_TRUE(std::filesystem::is_regular_file(artifact.SharedObject()));
+    EXPECT_EQ(artifact.GetPrepare(), nullptr);
+    EXPECT_EQ(artifact.GetForward(), nullptr);
+    ASSERT_NE(artifact.GetInitialize(), nullptr);
+    EXPECT_EQ(artifact.GetInitialize()(nullptr, nullptr, 0), 17);
 }
 
 TEST(TileCompilerZeroCopyTest, CopyRegionsBypassIntermediateStorageAndPreserveAnchors) {
@@ -770,7 +878,7 @@ TEST(TileCompilerZeroCopyTest, PermuteMoveRedirectsIntoPitchedConcatForFloatAndI
 // channel strides, and confirm execution leaves the adjacent 4 channels untouched.
 TEST(TileCompilerZeroCopyTest, PermuteExpandSingleAxisAllowsChannelConcatPitchAndPreservesNeighbors) {
     auto graph    = BuildExpandHead(3, 3, { 1, 1, 1, 1 });
-    auto imported = SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto imported = SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     RunPassesFrontendCommon(imported);
     framework::RunPassesTargetSpecialization(imported, HostOption(4));
     const auto producers = FindOps(*imported.program, "pd_op.permute_expand_single_axis");
@@ -847,10 +955,10 @@ TEST(TileCompilerZeroCopyTest, PermuteExpandSingleAxisAllowsChannelConcatPitchAn
     rt.contrib_operator_ctx                            = &site_slot;
     rt.contrib_operator_ctx_count                      = 1;
     rt.alloc_fn                                        = [](int64_t, int64_t size, int64_t) noexcept -> void * {
-        return ::spacemit::core::SpineMemoryAlloc(static_cast<size_t>(size));
+        return spert::Alloc(static_cast<size_t>(size));
     };
     rt.free_fn = [](int64_t, void * ptr, int64_t) noexcept {
-        ::spacemit::core::SpineMemoryFree(ptr);
+        spert::Free(ptr);
     };
 
     const int32_t rc =

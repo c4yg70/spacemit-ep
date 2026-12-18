@@ -363,6 +363,35 @@ int64_t EvaluateScratchFootprint(const LoopScheduleProblem & problem,
 std::vector<std::pair<std::string, int64_t>> EvaluateScratchFootprintByBuffer(
     const LoopScheduleProblem & problem, const LoopScheduleDecision & decision);
 
+/// One op-local scratch buffer's byte size and phase interval within its op's
+/// lowered statement sequence (`[0, phase_count - 1]`).
+struct ScheduledScratchInterval {
+    int64_t bytes{ 0 };
+    int64_t birth_phase{ 0 };
+    int64_t death_phase{ 0 };
+};
+
+/// Rule-derived multi-phase scratch structure of one scheduled operation,
+/// mirroring ApplyLoopSchedule + SpmdAllocTempBuffersPass::WalkOps:
+/// - Each call with empty `loop_deps` sits in `outermost` as its own sequential
+///   top-level statement (its own epoch `0, 1, ..., P-1`).
+/// - All calls with non-empty `loop_deps` sit inside one outermost compute `For`
+///   nest, sharing one conservative epoch `P`.
+/// `input_last_phase` is the last phase that reads an in-group TCM feature
+/// tensor (operand 0), and `output_first_phase` is the first phase that writes
+/// the op's output tensor.
+struct ScheduledOpPhases {
+    int64_t                               phase_count{ 1 };
+    int64_t                               input_last_phase{ 0 };
+    int64_t                               output_first_phase{ 0 };
+    std::vector<ScheduledScratchInterval> buffers;
+};
+
+/// Derive an op's multi-phase scratch intervals and input/output phase anchors
+/// directly from `problem.calls` and `EvaluateScratchFootprintByBuffer`.
+ScheduledOpPhases EvaluateScratchPhases(const LoopScheduleProblem &  problem,
+                                        const LoopScheduleDecision & decision);
+
 /// Build the tile-body nest: wrap each `calls` entry in the loop layers derived
 /// by the placement rule, outermost element axes to innermost block axes.
 ///

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/tile_compiler/spine_tile_compiler_runtime.h"
+#include "core/core.h"
 
 #include <unistd.h>
 
@@ -15,7 +16,8 @@ extern "C" void spine_dump_tensor(int64_t, int64_t, const char *, const void *, 
 #include "framework/spine_graph.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "paddle/pir/include/core/builtin_type.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 #include "utils/utils.h"
 
 namespace spacemit::backend {
@@ -61,13 +63,17 @@ void * AllocateRuntimeBuffer(int64_t handle, int64_t id, int64_t size, int64_t t
 core::SpineTensorDesc BuildTensorDesc(const SpineTileCompilerSession::Binding & binding) {
     SPINE_EXPECT(binding.tensor != nullptr, "TileCompiler binding {0} has no tensor", binding.name);
     SPINE_EXPECT(binding.name.find(char{ 0 }) == std::string::npos, "TileCompiler EPC tensor name contains a NUL");
-    auto view        = binding.tensor->View();
-    view.data        = nullptr;
+    auto view = binding.tensor->View();
+    view.data = nullptr;
+    // Preserve the EPC byte descriptor for logical BOOL ports.
+    if (view.dtype == core::dtype::kBool) {
+        view.dtype = core::dtype::kUInt8;
+    }
     const auto bytes = ::spacemit::epc::EpcCompactTensorBytes(view);
     SPINE_EXPECT(bytes && bytes == static_cast<size_t>(binding.tensor->Info().GetMemSize()),
                  "TileCompiler boundary tensor {0} has invalid EPC geometry or dtype {1}", binding.name,
                  core::DTypeName(view.dtype));
-    return { binding.name.c_str(), bytes, core::kSpineMemoryAlignment, view };
+    return { binding.name.c_str(), bytes, SPINE_CACHE_LINE, view };
 }
 
 void FreeRuntimeBuffer(int64_t, int64_t, void *) noexcept {}
@@ -78,12 +84,12 @@ void FreeRuntimeBuffer(int64_t, int64_t, void *) noexcept {}
 // stay paired -- an operator that allocates through one hook and releases through
 // the other would corrupt the executor's managed table.
 void * AllocateRuntimeBufferPlain(int64_t handle, int64_t size, int64_t type) noexcept {
-    if (handle == 0 || size <= 0) {
+    if (handle == 0 || size <= 0 || static_cast<uint64_t>(size) > SIZE_MAX) {
         return nullptr;
     }
     try {
         return reinterpret_cast<SpineTileCompilerRuntime *>(handle)->Executor().AllocateData(
-            static_cast<size_t>(size), static_cast<::spacemit::core::SpineMemoryType>(type));
+            static_cast<size_t>(size), static_cast<spert::MemType>(type));
     } catch (...) {
         return nullptr;
     }
@@ -94,8 +100,8 @@ void FreeRuntimeBufferPlain(int64_t handle, void * buffer, int64_t type) noexcep
         return;
     }
     try {
-        reinterpret_cast<SpineTileCompilerRuntime *>(handle)->Executor().ReleaseData(
-            buffer, static_cast<::spacemit::core::SpineMemoryType>(type));
+        reinterpret_cast<SpineTileCompilerRuntime *>(handle)->Executor().ReleaseData(buffer,
+                                                                                     static_cast<spert::MemType>(type));
     } catch (...) {
     }
 }
@@ -163,11 +169,8 @@ void SpineTileCompilerRuntime::Initialize() {
     DumpPirProgram(*session_->imported.program, dump_stem);
     session_->lowered = std::make_unique<cinn::hlir::framework::TileCompilerLowerResult>(
         cinn::hlir::framework::TileCompilerLowerWithMetadata(session_->imported, option));
-    // Every DefaultLegacy operator checks its staging buffer against
-    // GetSharedMemSize() before using the TCM; the TileCompiler path must do the
-    // same. Generated code addresses scratch as `ctx->shared_buffer().data +
-    // offset`, so a footprint larger than the shared buffer writes straight past
-    // it and corrupts the heap. Fail loudly instead of scribbling.
+    // Generated code addresses scratch as ctx->shared_buffer().data + offset.
+    // Reject plans that would write past a worker's shared buffer.
     const std::size_t scratch_bytes = session_->lowered->local_scratch_bytes;
     const std::size_t shared_bytes  = executor.GetSharedMemSize();
     SPINE_EXPECT(scratch_bytes <= shared_bytes,
@@ -181,7 +184,10 @@ void SpineTileCompilerRuntime::Initialize() {
 }
 
 void SpineTileCompilerRuntime::BuildAndCompile() {
-    initializer_ptrs_.clear();
+    // Use precisely the order frozen for bufferization's external_index.
+    // Specialization can introduce new constants or remove their last uses.
+    const auto & imported = session_->imported;
+    const auto & sources  = imported.constant_bindings.sources;
     input_ptrs_.clear();
     output_ptrs_.clear();
     cinn::backends::SpineEmitCHostConfig host_config;
@@ -192,7 +198,7 @@ void SpineTileCompilerRuntime::BuildAndCompile() {
     host_config.kernel_capabilities = compile_options_.resolved->device.capabilities;
     host_config.init_arch = SpineEmitCHostMachine() == "x86_64" ? 0 : cinn::backends::HostArch(host_config.arch);
     host_config.input_tensor_count       = static_cast<int64_t>(session_->runtime_inputs.size());
-    host_config.initializer_tensor_count = static_cast<int64_t>(session_->initializers.size());
+    host_config.initializer_tensor_count = static_cast<int64_t>(sources.size());
     host_config.output_tensor_count      = static_cast<int64_t>(session_->runtime_outputs.size());
     host_config.enable_group_profiling   = executor_->GetCompileOptions()->enable_group_profiling;
     host_config.enable_group_dump        = executor_->GetCompileOptions()->enable_group_dump;
@@ -217,19 +223,23 @@ void SpineTileCompilerRuntime::BuildAndCompile() {
     runtime_.free_with_id_fn  = &FreeRuntimeBuffer;
     runtime_.alloc_fn         = &AllocateRuntimeBufferPlain;
     runtime_.free_fn          = &FreeRuntimeBufferPlain;
-    initializer_ptrs_.reserve(session_->initializers.size());
-    for (const auto & initializer : session_->initializers) {
-        SPINE_EXPECT(initializer.tensor != nullptr, "TileCompiler initializer {0} is not bound", initializer.name);
-        const void * buffer = initializer.tensor->GetBufferRaw();
-        SPINE_EXPECT(buffer != nullptr || initializer.tensor->Info().GetMemSize() == 0,
-                     "TileCompiler initializer {0} has no buffer", initializer.name);
-        initializer_ptrs_.push_back(buffer);
+    std::vector<const void *> weights;
+    weights.reserve(sources.size());
+    for (const auto value : sources) {
+        const auto type = value.type().dyn_cast<::pir::DenseTensorType>();
+        SPINE_EXPECT(type && type.dims().size() >= 0, "TileCompiler initializer requires a ranked dense type");
+        const framework::SpineTensorInfo info(cinn::tile_compiler::PirTypeToDType(type.dtype()),
+                                              ::common::vectorize<int64_t>(type.dims()));
+        const auto                       payload = imported.tensor_data.Find(value);
+        SPINE_EXPECT(payload && static_cast<size_t>(info.GetMemSize()) == payload->size() &&
+                         (payload->empty() || payload->data()),
+                     "TileCompiler missing or invalid initializer at slot {}", weights.size());
+        weights.push_back(payload->data());
     }
-    prepared_    = false;
-    initialized_ = false;
-    const int init_status =
-        artifact_.GetInitialize()(&runtime_, initializer_ptrs_.empty() ? nullptr : initializer_ptrs_.data(),
-                                  static_cast<int64_t>(initializer_ptrs_.size()));
+    prepared_             = false;
+    initialized_          = false;
+    const int init_status = artifact_.GetInitialize()(&runtime_, weights.empty() ? nullptr : weights.data(),
+                                                      static_cast<int64_t>(weights.size()));
     SPINE_EXPECT(init_status == 0, "SpineTileCompilerInit failed with status {0}", init_status);
     initialized_ = true;
     if (epc_mode_) {
@@ -301,7 +311,7 @@ void SpineTileCompilerRuntime::Prepare() {
     if (session_->inferred_shape_key != session_->dispatched_shape_key) {
         SPINE_THROW_EX("SpineTileCompiler shape change is not supported after dispatch");
     }
-    SPINE_EXPECT(artifact_.GetPrepare() != nullptr, "cross-compiled EPC artifacts cannot execute on the host");
+    SPINE_EXPECT(artifact_.GetPrepare() != nullptr, "EPC export cannot prepare device execution");
     const int prepare_status = artifact_.GetPrepare()(&runtime_);
     SPINE_EXPECT(prepare_status == 0, "SpineTileCompilerForwardPrepare failed with status {0}", prepare_status);
     prepared_ = true;

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/column_preparation_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
-#include "backend/default/operator_def.h"
 #include "backend/default/operator_item.h"
 #include "spe_kernel_ext.h"
 
@@ -36,6 +35,14 @@ void ValidateColumnBindings(const std::array<TensorLayout, N> & layouts,
 
 class SpineColSumDispatch final : public ComputeDispatch {
   public:
+    explicit SpineColSumDispatch([[maybe_unused]] uint64_t arch) {
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+        if (SpineArchInfoDef{ arch }.fields.core_ext_info.fields.rvv) {
+            kernel_ = ext::rvv::spe_colsum<int8_t, int32_t>;
+        }
+#endif
+    }
+
     std::string_view Name() const override { return "col_sum"; }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -46,8 +53,8 @@ class SpineColSumDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() == 2 && item.HasInput(0) && item.HasInput(1),
                      "Default col_sum requires packed weights and zero point");
         packed_ = detail::PackedCorrectionShape(inputs[0], item.GetStringAttribute("weight_format"));
-        detail::RequirePreparationType(inputs[1], core::dtype::kInt8, 1);
-        SPINE_EXPECT(output.dtype == core::dtype::kInt32 && output.shape == core::SpineDims({ packed_[0], packed_[3] }),
+        detail::RequirePreparationScalar(inputs[1]);
+        SPINE_EXPECT(output.shape == core::SpineDims({ packed_[0], packed_[3] }),
                      "Default col_sum output must preserve padded channel blocks");
         inputs_ = { detail::Layout(inputs[0]), detail::Layout(inputs[1]) };
         output_ = detail::Layout(output);
@@ -55,11 +62,6 @@ class SpineColSumDispatch final : public ComputeDispatch {
         weight_block_stride_ = inputs_[0].count / packed_[0];
         result_block_stride_ = output_.strides[0] / sizeof(int32_t);
         workers_             = options.workers;
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        kernel_ = SpineArchInfoDef{ options.arch }.fields.core_ext_info.fields.rvv ?
-                      ext::rvv::spe_colsum<int8_t, int32_t> :
-                      ext::scalar::spe_colsum<int8_t, int32_t>;
-#endif
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -95,6 +97,14 @@ class SpineColSumDispatch final : public ComputeDispatch {
 
 class SpineColScaleDispatch final : public ComputeDispatch {
   public:
+    explicit SpineColScaleDispatch([[maybe_unused]] uint64_t arch) {
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+        if (SpineArchInfoDef{ arch }.fields.core_ext_info.fields.rvv) {
+            kernel_ = ext::rvv::spe_col_scale<float, float>;
+        }
+#endif
+    }
+
     std::string_view Name() const override { return "col_scale"; }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -105,22 +115,15 @@ class SpineColScaleDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() == 3 && item.HasInput(0) && item.HasInput(1) && item.HasInput(2),
                      "Default col_scale requires input, weight and output scales");
         channels_ = item.GetIntAttribute("channels");
-        SPINE_EXPECT(
-            channels_ > 0 && output.dtype == core::dtype::kFloat32 && output.shape == core::SpineDims{ channels_ },
-            "Default invalid col_scale result");
-        detail::RequirePreparationType(inputs[0], core::dtype::kFloat32, 1);
-        detail::RequirePreparationType(inputs[2], core::dtype::kFloat32, 1);
+        SPINE_EXPECT(channels_ > 0 && output.shape == core::SpineDims{ channels_ }, "Default invalid col_scale result");
+        detail::RequirePreparationScalar(inputs[0]);
+        detail::RequirePreparationScalar(inputs[2]);
         broadcast_ = detail::Product(inputs[1].shape) == 1;
-        SPINE_EXPECT(inputs[1].dtype == core::dtype::kFloat32 && (broadcast_ || inputs[1].shape == output.shape),
+        SPINE_EXPECT(broadcast_ || inputs[1].shape == output.shape,
                      "Default col_scale requires scalar or per-channel weight scale");
         inputs_  = { detail::Layout(inputs[0]), detail::Layout(inputs[1]), detail::Layout(inputs[2]) };
         output_  = detail::Layout(output);
         workers_ = options.workers;
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        kernel_ = SpineArchInfoDef{ options.arch }.fields.core_ext_info.fields.rvv ?
-                      ext::rvv::spe_col_scale<float, float> :
-                      ext::scalar::spe_col_scale<float, float>;
-#endif
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -154,6 +157,14 @@ class SpineColScaleDispatch final : public ComputeDispatch {
 
 class SpineColsumColscaleHpDispatch final : public ComputeDispatch {
   public:
+    explicit SpineColsumColscaleHpDispatch([[maybe_unused]] uint64_t arch) {
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+        if (SpineArchInfoDef{ arch }.fields.core_ext_info.fields.rvv) {
+            kernel_ = ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>;
+        }
+#endif
+    }
+
     std::string_view Name() const override { return "colsum_colscale_hp"; }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -177,33 +188,26 @@ class SpineColsumColscaleHpDispatch final : public ComputeDispatch {
         blocks_per_group_   = detail::CeilDivide(channels_per_group_, packed_[3]);
         SPINE_EXPECT(detail::Multiply(groups_, blocks_per_group_) == packed_[0],
                      "Default HP packed group count mismatch");
-        SPINE_EXPECT(inputs[1].dtype == core::dtype::kFloat32 && inputs[1].shape == core::SpineDims{ channels },
-                     "Default HP bias must use logical F32 channels");
-        detail::RequirePreparationType(inputs[2], core::dtype::kFloat32, 1);
-        detail::RequirePreparationType(inputs[4], core::dtype::kFloat32, 1);
-        detail::RequirePreparationType(inputs[5], core::dtype::kInt8, 1);
-        detail::RequirePreparationType(inputs[6], core::dtype::kInt8, 1);
+        SPINE_EXPECT(inputs[1].shape == core::SpineDims{ channels }, "Default HP bias must use logical F32 channels");
+        detail::RequirePreparationScalar(inputs[2]);
+        detail::RequirePreparationScalar(inputs[4]);
+        detail::RequirePreparationScalar(inputs[5]);
+        detail::RequirePreparationScalar(inputs[6]);
         scale_count_ = detail::Product(inputs[3].shape);
-        SPINE_EXPECT(inputs[3].dtype == core::dtype::kFloat32 &&
-                         (scale_count_ == 1 || inputs[3].shape == core::SpineDims{ channels }),
+        SPINE_EXPECT(scale_count_ == 1 || inputs[3].shape == core::SpineDims{ channels },
                      "Default HP weight scale must be scalar or a logical channel vector");
         for (size_t i = 0; i < inputs_.size(); ++i) {
             SPINE_EXPECT(item.HasInput(i), "Default HP correction requires all seven operands");
             inputs_[i] = detail::Layout(inputs[i]);
         }
         for (size_t i = 0; i < outputs_.size(); ++i) {
-            SPINE_EXPECT(outputs[i].dtype == core::dtype::kFloat16 && outputs[i].shape == core::SpineDims{ channels },
+            SPINE_EXPECT(outputs[i].shape == core::SpineDims{ channels },
                          "Default HP results must be FP16 logical channel vectors");
             outputs_[i] = detail::Layout(outputs[i]);
         }
         SPINE_EXPECT(inputs_[0].Compact(), "Default HP correction requires compact packed weights");
         weight_block_stride_ = inputs_[0].count / packed_[0];
         workers_             = options.workers;
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-        kernel_ = SpineArchInfoDef{ options.arch }.fields.core_ext_info.fields.rvv ?
-                      ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_> :
-                      ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>;
-#endif
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -274,28 +278,39 @@ class SpineColsumColscaleHpDispatch final : public ComputeDispatch {
     };
 };
 
-class ColsumColscaleHpItem final : public OperatorItem {
-  public:
-    using OperatorItem::OperatorItem;
-
-  protected:
-    std::unique_ptr<ComputeDispatch> CreateDispatch(const std::vector<SpineTensorInfo> &,
-                                                    const std::vector<SpineTensorInfo> &,
-                                                    const NativeKernelOptions &) override {
-        return std::make_unique<SpineColsumColscaleHpDispatch>();
-    }
-};
 }  // namespace
 
-std::unique_ptr<ComputeDispatch> CreateColSumDispatch() {
-    return std::make_unique<SpineColSumDispatch>();
+std::unique_ptr<ComputeDispatch> CreateColSumDispatch(const OperatorItem &,
+                                                      const std::vector<SpineTensorInfo> & inputs,
+                                                      const SpineTensorInfo &              output,
+                                                      const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 2 && inputs[0].dtype == core::dtype::kInt8 && inputs[1].dtype == core::dtype::kInt8 &&
+                     output.dtype == core::dtype::kInt32,
+                 "Default col_sum requires INT8 weights and zero point with INT32 sums");
+    return std::make_unique<SpineColSumDispatch>(options.arch);
 }
 
-std::unique_ptr<ComputeDispatch> CreateColScaleDispatch() {
-    return std::make_unique<SpineColScaleDispatch>();
+std::unique_ptr<ComputeDispatch> CreateColScaleDispatch(const OperatorItem &,
+                                                        const std::vector<SpineTensorInfo> & inputs,
+                                                        const SpineTensorInfo &              output,
+                                                        const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 3 && inputs[0].dtype == core::dtype::kFloat32 &&
+                     inputs[1].dtype == core::dtype::kFloat32 && inputs[2].dtype == core::dtype::kFloat32 &&
+                     output.dtype == core::dtype::kFloat32,
+                 "Default col_scale requires FP32 scales");
+    return std::make_unique<SpineColScaleDispatch>(options.arch);
 }
 
-std::unique_ptr<OperatorItem> CreateColsumColscaleHpItem(void * handle, IRHandleType type) {
-    return std::make_unique<ColsumColscaleHpItem>(handle, type);
+std::unique_ptr<ComputeDispatch> CreateColsumColscaleHpDispatch(const OperatorItem &,
+                                                                const std::vector<SpineTensorInfo> & inputs,
+                                                                const std::vector<SpineTensorInfo> & outputs,
+                                                                const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 7 && outputs.size() == 2 && inputs[0].dtype == core::dtype::kInt8 &&
+                     inputs[1].dtype == core::dtype::kFloat32 && inputs[2].dtype == core::dtype::kFloat32 &&
+                     inputs[3].dtype == core::dtype::kFloat32 && inputs[4].dtype == core::dtype::kFloat32 &&
+                     inputs[5].dtype == core::dtype::kInt8 && inputs[6].dtype == core::dtype::kInt8 &&
+                     outputs[0].dtype == core::dtype::kFloat16 && outputs[1].dtype == core::dtype::kFloat16,
+                 "Default HP correction requires INT8 weights/zero points, FP32 bias/scales and FP16 results");
+    return std::make_unique<SpineColsumColscaleHpDispatch>(options.arch);
 }
 }  // namespace spacemit::operator_impl

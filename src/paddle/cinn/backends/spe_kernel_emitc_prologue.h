@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 namespace cinn {
 namespace backends {

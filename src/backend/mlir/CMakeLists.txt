@@ -3,14 +3,15 @@
 
 # Independent graph executor, in-process module builder and per-op lowerings.
 # The optional target exports the reverse allocation ABI used by JIT modules.
-# Its parent adds this directory only when SPACEMIT_EP_BUILD_WITH_MLIR is ON.
+# Its parent adds this directory only when SPACEMIT_EP_BUILD_WITH_SPINE_MLIR is
+# ON.
 
 # --------------------------------------------------------------------------- #
 # In-process MLIR: spine-mlir submodule + prebuilt LLVM/MLIR toolchain. All
 # MLIR-specific setup (submodule, find_package, include dirs, link helper) is
 # kept local to this directory so the top-level CMakeLists stays backend-
 # agnostic.
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   if(NOT DEFINED SPINE_MLIR_ROOT)
     set(SPINE_MLIR_ROOT "${CMAKE_SOURCE_DIR}/thirdparty/spine-mlir")
   endif()
@@ -23,9 +24,9 @@ if(SPACEMIT_EP_BUILD_WITH_MLIR)
   if(NOT DEFINED SPINE_MLIR_LLVM_DIR)
     message(
       FATAL_ERROR
-        "SPINE_MLIR_LLVM_DIR is required when SPACEMIT_EP_BUILD_WITH_MLIR=ON. "
+        "SPINE_MLIR_LLVM_DIR is required when SPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON. "
         "Point it at the prebuilt LLVM/MLIR toolchain directory, e.g.:\n"
-        "  cmake -DSPACEMIT_EP_BUILD_WITH_MLIR=ON "
+        "  cmake -DSPACEMIT_EP_BUILD_WITH_SPINE_MLIR=ON "
         "-DSPINE_MLIR_LLVM_DIR=/path/to/llvm-pre-build/...-release-cross ..")
   endif()
   if(NOT DEFINED SPINE_MLIR_BUILD)
@@ -35,6 +36,14 @@ if(SPACEMIT_EP_BUILD_WITH_MLIR)
     set(LLVM_INSTALL_PATH
         "${SPINE_MLIR_LLVM_DIR}"
         CACHE PATH "" FORCE)
+    # The SpeIR static archives are linked into libonnxruntime_ep_spacemit.so at
+    # build time and have no post-install consumer, so skip installing them. The
+    # spine-mlir text tools still install into the top-level bin (their rules
+    # live in the submodule); scripts/build.sh moves them to
+    # tools/spine_mlir/bin after the install step.
+    set(LLVM_INSTALL_TOOLCHAIN_ONLY
+        ON
+        CACHE BOOL "" FORCE)
     set(SPEIR_BUILD_TOOLS
         ON
         CACHE BOOL "" FORCE)
@@ -114,11 +123,22 @@ spine_add_static_library(${TARGET_NAME} ${__SPINE_MLIR_IMPL_SRCS__})
 target_include_directories(${TARGET_NAME} PRIVATE ${SPINE_KERNEL_SRC_DIR}/inc
                                                   ${SPINE_KERNEL_SRC_DIR}/src)
 
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   target_include_directories(${TARGET_NAME} PRIVATE ${SPINE_MLIR_INCLUDE_DIRS})
   target_include_directories(${TARGET_NAME} PUBLIC ${SPINE_MLIR_ROOT}/include
                                                    ${SPINE_MLIR_BUILD}/include)
   add_dependencies(${TARGET_NAME} mlir-headers)
+  # Ship the matching MLIR entry ABI with the target headers used by the bundle
+  # linker.
+  set(_mlir_abi_dir "speir/Runtime/ABI")
+  configure_file(
+    "${SPINE_MLIR_ROOT}/include/${_mlir_abi_dir}/SpineMlir.h"
+    "${SPINE_CCPKG_BUILD_DIR}/include/${_mlir_abi_dir}/SpineMlir.h" COPYONLY)
+  install(
+    FILES "${SPINE_MLIR_ROOT}/include/${_mlir_abi_dir}/SpineMlir.h"
+    DESTINATION "ccpkg/include/${_mlir_abi_dir}"
+    COMPONENT SpineCcpkg)
+  target_link_libraries(${TARGET_NAME} PRIVATE spine_epc_export)
 endif()
 target_link_libraries(${TARGET_NAME} PRIVATE spine_framework
                                              spine_compiled_runtime spine_utils)
@@ -137,7 +157,7 @@ target_link_libraries(${TARGET_NAME} PRIVATE spine_framework
 # LinalgExtDialect (etc.) from spine_mlir_* are already in the undefined-symbol
 # table when SpeIRMidend.a is scanned.
 function(spine_link_mlir target_name)
-  if(NOT SPACEMIT_EP_BUILD_WITH_MLIR)
+  if(NOT SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
     return()
   endif()
   target_link_libraries(

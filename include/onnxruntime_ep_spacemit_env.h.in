@@ -44,8 +44,8 @@ inline void RegisterSpacemiTEpLibrary(Ort::Env & env, const char * library_path 
 /// RegisterSpacemiTEpLibrary must have succeeded for `env` before this call. Reuse
 /// that registration when configuring additional sessions with the same environment.
 ///
-/// Missing ORT session settings default to int8 QDQ enabled and inter/intra-op
-/// spinning disabled. Existing settings are preserved; callers may override them
+/// Default settings enable int8 QDQ, disable inter/intra-op spinning and preserve
+/// floating QDQ weights and bias. Existing settings take precedence. Override them
 /// with AddConfigEntry before creating the session. `provider_options` contains
 /// EP options only, including overrides for the device's default thread counts.
 /// Returns `session_options` so further ORT configuration can be chained.
@@ -62,6 +62,7 @@ inline Ort::SessionOptions & AppendSpacemiTEpToSessionOptions(
                 }
             };
             set_default(kOrtSessionOptionsQDQIsInt8Allowed, "1");
+            set_default(kOrtSessionOptionsDisableSpecifiedOptimizers, "WeightBiasQuantization");
             set_default(kOrtSessionOptionsConfigAllowInterOpSpinning, "0");
             set_default(kOrtSessionOptionsConfigAllowIntraOpSpinning, "0");
 

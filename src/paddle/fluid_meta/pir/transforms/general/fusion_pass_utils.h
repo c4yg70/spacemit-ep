@@ -14,25 +14,25 @@
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/quantization_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 
 namespace pir {
 
-inline bool IsNamed(::pir::Operation * op, const char * name) {
+inline bool IsNamed(const ::pir::Operation * op, const char * name) {
     return op != nullptr && op->name() == name;
 }
 
 // Quantization parameters may be distinct initializers with equal encodings.
 // Unknown runtime values compare equal only when they are the same SSA value.
-inline bool SameParameter(::pir::Value a, ::pir::Value b, const QuantizationContext * constants) {
+inline bool SameParameter(::pir::Value a, ::pir::Value b, const TensorDataContext * constants) {
     if (a == b) {
         return true;
     }
     if (!a || !b || a.type() != b.type() || constants == nullptr) {
         return false;
     }
-    const auto * ad = constants->Find(a);
-    const auto * bd = constants->Find(b);
+    const auto ad = constants->Find(a);
+    const auto bd = constants->Find(b);
     return ad && bd && *ad == *bd;
 }
 
@@ -41,7 +41,7 @@ inline bool SameParameter(::pir::Value a, ::pir::Value b, const QuantizationCont
 inline bool EncodingMatches(::pir::Operation *          a,
                              ::pir::Operation *          b,
                              ::pir::Value                integer,
-                             const QuantizationContext * constants) {
+                             const TensorDataContext * constants) {
     if (a->num_operands() != 3 || b->num_operands() != 3 ||
         !SameParameter(a->operand_source(1), b->operand_source(1), constants) ||
         !SameParameter(a->operand_source(2), b->operand_source(2), constants)) {
@@ -68,7 +68,7 @@ inline bool EncodingMatches(::pir::Operation *          a,
 
 // ORT may duplicate a DQ for each consumer's node unit. Compare that pure
 // conversion without merging nodes or crossing another QDQ boundary.
-inline bool SameDequantizedValue(::pir::Value a, ::pir::Value b, const QuantizationContext * constants) {
+inline bool SameDequantizedValue(::pir::Value a, ::pir::Value b, const TensorDataContext * constants) {
     if (a == b) {
         return true;
     }
@@ -86,7 +86,7 @@ inline bool SameDequantizedValue(::pir::Value a, ::pir::Value b, const Quantizat
 // Cross matching QDQ only inside an authorized composite.
 inline ::pir::Value SkipQdq(::pir::Value                     value,
                             std::vector<::pir::Operation *> * wrap,
-                            const QuantizationContext *       constants = nullptr) {
+                            const TensorDataContext *       constants = nullptr) {
     auto * dq = value.defining_op();
     if (!IsNamed(dq, "pd_op.dequantize_linear") || dq->num_operands() != 3) {
         return value;

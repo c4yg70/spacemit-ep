@@ -14,25 +14,37 @@
 #include <stdexcept>
 
 #include "spe_kernel_data_types.h"
+#include "spe_kernel_func_types.h"
 #include "spe_kernel_op_types.h"
 
 namespace mlir::speir::spekernel_ext {
 
-// RVV FP16 NC row-max batching requires eight float
-// slots after the C-element workspace. This is a shared allocation contract
-// for Softmax and LogSoftmax, independent of dtype and selected architecture.
-inline constexpr int64_t kSoftmaxNcRowBatch = 8;
+// The reduction axis is always N. NC reduces the rows of [N,C], CN
+// reduces the columns of [C,N]. Both accept (c, n) in that order and write
+// c results. Offsets and strides are bytes. out_stride[0] steps results.
+// Ordinary kernels use contiguous inner rows and contiguous outputs.
+// Quantized kernels additionally support positive strided input and output.
+// The caller positions the views and supplies positive c and n.
+// Quantized kernels center the complete integer sum before one conversion.
+// Floating outputs of quantized average ignore out_scale and out_zero_point.
+// See declarations in scalar and rvv namespaces below.
 
-inline int64_t SoftmaxWorkspaceElements(bool nc, int64_t n, int64_t c) {
-    if (n <= 0 || c <= 0) {
+// Softmax and LogSoftmax reduce N for each of C independent distributions.
+// NC reduces rows of [N,C] and reserves C floats before its staged [N,C] tile.
+// CN reduces columns of [C,N] and reuses one N-element row. RVV FP16 Softmax
+// keeps one batch of row maxima after this row.
+inline constexpr int64_t kSoftmaxCnRowBatch = 8;
+
+inline int64_t SoftmaxWorkspaceElements(bool nc, int64_t c, int64_t n) {
+    if (c <= 0 || n <= 0) {
         return 0;
     }
     constexpr int64_t limit = std::numeric_limits<int64_t>::max();
-    const int64_t     extra = nc ? kSoftmaxNcRowBatch : 1;
-    if (c > limit - extra || (!nc && n > limit / (c + extra))) {
+    const int64_t     extra = nc ? 1 : kSoftmaxCnRowBatch;
+    if (n > limit - extra || (nc && c > limit / (n + extra))) {
         throw std::overflow_error("Softmax workspace element count overflows int64_t");
     }
-    return nc ? c + extra : n * (c + extra);
+    return nc ? c * (n + extra) : n + extra;
 }
 
 // Quantized LayerNorm workspace contains three C-element FP16 segments:
@@ -70,9 +82,52 @@ enum class spe_resize2d_nearest_mode : size_t {
     NEAREST_MODE_ROUND_PREFER_FLOOR = 1,
 };
 
+enum class spe_logical_op : int64_t {
+    Not = 0,
+    And = 1,
+    Or  = 2,
+    Xor = 3,
+};
+
+enum class spe_bitwise_op : int64_t {
+    Not = 0,
+    And = 1,
+    Or  = 2,
+    Xor = 3,
+};
+
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
 
 // Rank-independent compact valid-tap pooling. Counts are elements; every
 // active tap addresses `channels` contiguous elements. Padding is omitted.
@@ -108,56 +163,47 @@ void spe_gather(const void * data,
                 int64_t      output_step,
                 int64_t      count);
 
-// Stable log-softmax. Offsets and row pitches are bytes. Non-null workspace
-// holds SoftmaxWorkspaceElements(nc, n, c) float-aligned float elements and
-// must be disjoint from input/output. Null retains the streaming ABI for old
-// callers. Empty geometry touches no buffer, including workspace.
-// Centered logits occupy the first C floats (NC) or follow N reserved floats
-// (CN). The final eight NC slots / initial N CN slots remain unused here;
-// they preserve the shared Softmax allocation contract.
-// NC: n independent rows of c contiguous elements. CN: c reduction rows,
-// each containing n independent contiguous columns.
-template <typename T>
-void spe_log_softmax_nc(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
-                        int64_t c,
-                        void *  workspace);
-template <typename T>
-void spe_log_softmax_cn(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
-                        int64_t c,
-                        void *  workspace);
+// Select opaque 1/2/4/8-byte elements using a byte mask. Each broadcast flag
+// fixes that input at element zero. Other inputs and output are contiguous.
+// Caller proves the ranges and natural alignment. Output may alias an input
+// at the same element positions. Nonpositive count accesses no buffers.
+template <size_t ElementBytes>
+void spe_where_1d(const uint8_t * condition,
+                  const void *    x,
+                  const void *    y,
+                  void *          output,
+                  int64_t         count,
+                  bool            condition_broadcast,
+                  bool            x_broadcast,
+                  bool            y_broadcast);
 
-// Stable Softmax follows the same NC/CN geometries and workspace rules.
+// Offsets and both strides are bytes. Input and output have independent
+// row pitches and contiguous inner axes. NC reduces rows, CN reduces columns.
+// Non-null workspace holds SoftmaxWorkspaceElements(nc, c, n) float-aligned
+// floats, disjoint from input/output. Empty geometry touches no buffer.
 template <typename T>
-void spe_softmax_nc(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c,
+                        int64_t n,
+                        void *  workspace);
+template <typename T>
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c,
+                        int64_t n,
+                        void *  workspace);
+template <typename T>
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 template <typename T>
-void spe_softmax_cn(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.
@@ -233,6 +279,68 @@ void spe_cast_2d(void *  in,
                  int64_t out_stride,
                  int64_t x0,
                  int64_t x1);
+
+template <typename T>
+void spe_clip_2d(void *  in,
+                 int64_t in_offset,
+                 int64_t in_stride,
+                 void *  out,
+                 int64_t out_offset,
+                 int64_t out_stride,
+                 int64_t x0,
+                 int64_t x1,
+                 T       minimum,
+                 T       maximum);
+
+template <spe_logical_op op>
+void spe_logical_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <spe_logical_op op>
+void spe_logical_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
 
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
@@ -311,8 +419,9 @@ void spe_requantize_2d(void *  in,
 //   - dwconv contributes `pad == nullptr ? 0 : pad[c]` (the per-input-channel
 //     window fill value; nullptr is the literal-zero fast path) times the tap
 //     weight;
-//   - avg contributes 0 to the sum; it enters the divisor only when
-//     count_include_pad == 1;
+//   - avg contributes real zero to the sum and enters the divisor only when
+//     count_include_pad == 1. NONE preserves the signed mean. The historical
+//     MINMAXCLIP template denotes only ReLU, with no runtime bound slots;
 //   - max is ignored entirely. Floating max starts at -infinity, ignores NaN
 //     against a numeric accumulator and prefers +0 over -0; integer max starts
 //     at its dtype minimum. An all-padding/all-NaN floating window yields -inf.
@@ -335,6 +444,28 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
                       int64_t           ow_stride,
                       void *            epilogue,
                       void *            pad);
+
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T * const * input_rows,
+                             void *            weight,
+                             void *            out,
+                             int64_t           input_row_count,
+                             int64_t           valid_w_begin,
+                             int64_t           valid_w_end,
+                             int64_t           iw_stride,
+                             int64_t           cin,
+                             int64_t           oh,
+                             int64_t           ow,
+                             int64_t           oh_stride,
+                             int64_t           ow_stride,
+                             int64_t           kh,
+                             int64_t           kw,
+                             int64_t           sh,
+                             int64_t           sw,
+                             int64_t           dh,
+                             int64_t           dw,
+                             void *            epilogue,
+                             void *            pad);
 
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,
@@ -659,40 +790,25 @@ void spe_resize2d_nearest_nc(void *                 in,
                              std::array<int64_t, 2> i_stride,
                              std::array<int64_t, 2> o_stride);
 
-// NHWC global-average reduction: input [N, C] -> output [1, C].
-// n is the reduction-window element count, c is the channel count.
-// Strides and offsets are bytes; c_start does not offset positioned pointers.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
-                       int64_t                        c,
-                       int64_t                        c_start,
-                       void *                         epilogue);
-
-// NHWC [spatial, channels] -> [1, channels], matching spe_reduce_avg_nc.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
-                       int64_t                        c,
-                       int64_t                        c_start,
-                       void *                         epilogue);
-
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;
 // X/Y pitches are independent. Affine is compact C (Instance/Group21) or G
 // (Group18/20), never expanded over S. Complete groups are indivisible.
 // Nonempty calls require float-aligned SpatialNormWorkspaceElements(C) scratch,
 // disjoint from operands. Exact same-view X/Y alias is allowed; partial overlap
 // or output/affine alias is not. Empty S/C touches no buffers. No Q/DQ is owned.
+template <typename T>
+void spe_batch_norm_spatial(void *        x,
+                            int64_t       x_offset,
+                            int64_t       x_spatial_stride,
+                            int64_t       x_channel_stride,
+                            const float * alpha,
+                            const float * beta,
+                            void *        y,
+                            int64_t       y_offset,
+                            int64_t       y_spatial_stride,
+                            int64_t       y_channel_stride,
+                            int64_t       spatial,
+                            int64_t       channels);
 template <typename T>
 void spe_instance_norm_spatial(void *  x,
                                int64_t x_offset,
@@ -887,6 +1003,47 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext::rvv {
 
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c,
+                   int64_t n);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c,
+                            int64_t n,
+                            float   in_scale,
+                            int32_t in_zero_point,
+                            float   out_scale,
+                            int32_t out_zero_point);
+
+template <typename T, size_t mb, size_t kb>
+void spe_conv2d_direct_pack(void *                 data_im,
+                            void *                 data_col,
+                            std::array<int64_t, 2> i_size,
+                            std::array<int64_t, 2> i_stride,
+                            std::array<int64_t, 2> o_start,
+                            std::array<int64_t, 3> o_size,
+                            int64_t                pad_t,
+                            int64_t                pad_l,
+                            int64_t                input_channels,
+                            void *                 pad);
+
 // Rank-independent compact valid-tap pooling. Counts are elements; every
 // active tap addresses `channels` contiguous elements. Padding is omitted.
 // No alias, scratch or retained storage. Empty tap tables may be null.
@@ -918,52 +1075,43 @@ void spe_gather(const void * data,
                 int64_t      output_step,
                 int64_t      count);
 
-// Stable log-softmax. Offsets and row pitches are bytes. If provided,
-// workspace follows SoftmaxWorkspaceElements(nc, n, c) and is float-aligned.
-// NC: n independent rows of c contiguous elements. CN: c reduction rows,
-// each containing n independent contiguous columns.
-template <typename T>
-void spe_log_softmax_nc(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
-                        int64_t c,
-                        void *  workspace);
-template <typename T>
-void spe_log_softmax_cn(void *  input,
-                        int64_t input_offset,
-                        int64_t input_stride,
-                        void *  output,
-                        int64_t output_offset,
-                        int64_t output_stride,
-                        int64_t n,
-                        int64_t c,
-                        void *  workspace);
+template <size_t ElementBytes>
+void spe_where_1d(const uint8_t * condition,
+                  const void *    x,
+                  const void *    y,
+                  void *          output,
+                  int64_t         count,
+                  bool            condition_broadcast,
+                  bool            x_broadcast,
+                  bool            y_broadcast);
 
-// Stable Softmax uses the same workspace and geometries described above.
-// Null workspace and unaligned tensors use the scalar path.
+// Offsets and both strides are bytes. Input and output have independent
+// row pitches and contiguous inner axes. NC reduces rows, CN reduces columns.
+// Non-null workspace holds SoftmaxWorkspaceElements(nc, c, n) float-aligned
+// floats, disjoint from input/output. Empty geometry touches no buffer.
 template <typename T>
-void spe_softmax_nc(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c,
+                        int64_t n,
+                        void *  workspace);
+template <typename T>
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c,
+                        int64_t n,
+                        void *  workspace);
+template <typename T>
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 template <typename T>
-void spe_softmax_cn(void *  input,
-                    int64_t input_offset,
-                    int64_t input_stride,
-                    void *  output,
-                    int64_t output_offset,
-                    int64_t output_stride,
-                    int64_t n,
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
                     int64_t c,
+                    int64_t n,
                     void *  workspace);
 
 // Pointwise 2D views: byte offsets/row pitches, contiguous columns.
@@ -1039,6 +1187,68 @@ void spe_cast_2d(void *  in,
                  int64_t out_stride,
                  int64_t x0,
                  int64_t x1);
+
+template <typename T>
+void spe_clip_2d(void *  in,
+                 int64_t in_offset,
+                 int64_t in_stride,
+                 void *  out,
+                 int64_t out_offset,
+                 int64_t out_stride,
+                 int64_t x0,
+                 int64_t x1,
+                 T       minimum,
+                 T       maximum);
+
+template <spe_logical_op op>
+void spe_logical_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <spe_logical_op op>
+void spe_logical_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_unary_2d(void *  in,
+                          int64_t in_offset,
+                          int64_t in_stride,
+                          void *  out,
+                          int64_t out_offset,
+                          int64_t out_stride,
+                          int64_t x0,
+                          int64_t x1);
+
+template <typename T, spe_bitwise_op op>
+void spe_bitwise_binary_2d(void *  lhs,
+                           int64_t lhs_offset,
+                           int64_t lhs_stride,
+                           void *  rhs,
+                           int64_t rhs_offset,
+                           int64_t rhs_stride,
+                           void *  out,
+                           int64_t out_offset,
+                           int64_t out_stride,
+                           int64_t x0,
+                           int64_t x1,
+                           int64_t x2,
+                           int64_t x3);
 
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
@@ -1203,6 +1413,28 @@ void spe_conv2d_dw_nc(const T * const * input_rows,
                       void *            epilogue,
                       void *            pad);
 
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T * const * input_rows,
+                             void *            weight,
+                             void *            out,
+                             int64_t           input_row_count,
+                             int64_t           valid_w_begin,
+                             int64_t           valid_w_end,
+                             int64_t           iw_stride,
+                             int64_t           cin,
+                             int64_t           oh,
+                             int64_t           ow,
+                             int64_t           oh_stride,
+                             int64_t           ow_stride,
+                             int64_t           kh,
+                             int64_t           kw,
+                             int64_t           sh,
+                             int64_t           sw,
+                             int64_t           dh,
+                             int64_t           dw,
+                             void *            epilogue,
+                             void *            pad);
+
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,
                        void *            out,
@@ -1361,36 +1593,25 @@ void spe_tile_cpy_nc(void *                    in,
                      std::array<int64_t, rank> tile_start,
                      std::array<int64_t, rank> tile_size);
 
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
-                       int64_t                        c,
-                       int64_t                        c_start,
-                       void *                         epilogue);
-
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_nc(void *                         in,
-                       int64_t                        in_offset,
-                       const std::array<int64_t, 2> & in_stride,
-                       void *                         out,
-                       int64_t                        out_offset,
-                       const std::array<int64_t, 2> & out_stride,
-                       int64_t                        n,
-                       int64_t                        c,
-                       int64_t                        c_start,
-                       void *                         epilogue);
-
 // Direct spatial [S,C] view. Activation offsets/pitches are positive bytes;
 // X/Y pitches are independent. Affine is compact C (Instance/Group21) or G
 // (Group18/20), never expanded over S. Complete groups are indivisible.
 // Nonempty calls require float-aligned SpatialNormWorkspaceElements(C) scratch,
 // disjoint from operands. Exact same-view X/Y alias is allowed; partial overlap
 // or output/affine alias is not. Empty S/C touches no buffers. No Q/DQ is owned.
+template <typename T>
+void spe_batch_norm_spatial(void *        x,
+                            int64_t       x_offset,
+                            int64_t       x_spatial_stride,
+                            int64_t       x_channel_stride,
+                            const float * alpha,
+                            const float * beta,
+                            void *        y,
+                            int64_t       y_offset,
+                            int64_t       y_spatial_stride,
+                            int64_t       y_channel_stride,
+                            int64_t       spatial,
+                            int64_t       channels);
 template <typename T>
 void spe_instance_norm_spatial(void *  x,
                                int64_t x_offset,
@@ -1683,46 +1904,6 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 float             out_scale,
                                 int32_t           out_zero_point);
 
-// Input is i8 [window elements, channels]. n is the window element count,
-// c is the channel count; c_start does not offset positioned pointers. The output channel stride is out_stride[0], as in the
-// existing reduce_avg_nc ABI. All memref offsets/strides are bytes.
-// Only i8->i8 MINMAXCLIP_REQUANT and i8->f16/f32 MINMAXCLIP_DEQUANT exist.
-// Floating outputs ignore out_scale/zp. Optional spe_epilogue_params_t<float>
-// clips the real-domain average before conversion; nullptr means no clipping.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
-// Same byte-strided row reduction contract, but no average division.
-// Only i8 -> i8 MINMAXCLIP_REQUANT; complete sum before final requantization.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 namespace mlir::speir::spekernel_ext::rvv {
@@ -1780,45 +1961,5 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 int32_t           in_zero_point,
                                 float             out_scale,
                                 int32_t           out_zero_point);
-
-// Input is i8 [window elements, channels]. n is the window element count,
-// c is the channel count; c_start does not offset positioned pointers. The output channel stride is out_stride[0], as in the
-// existing reduce_avg_nc ABI. All memref offsets/strides are bytes.
-// Only i8->i8 MINMAXCLIP_REQUANT and i8->f16/f32 MINMAXCLIP_DEQUANT exist.
-// Floating outputs ignore out_scale/zp. Optional spe_epilogue_params_t<float>
-// clips the real-domain average before conversion; nullptr means no clipping.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
-
-// Same byte-strided row reduction contract, but no average division.
-// Only i8 -> i8 MINMAXCLIP_REQUANT; complete sum before final requantization.
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_quantize_nc(void *                         in,
-                                int64_t                        in_offset,
-                                const std::array<int64_t, 2> & in_stride,
-                                void *                         out,
-                                int64_t                        out_offset,
-                                const std::array<int64_t, 2> & out_stride,
-                                int64_t                        n,
-                                int64_t                        c,
-                                int64_t                        c_start,
-                                float                          in_scale,
-                                int32_t                        in_zero_point,
-                                float                          out_scale,
-                                int32_t                        out_zero_point,
-                                void *                         epilogue = nullptr);
 
 }  // namespace mlir::speir::spekernel_ext::rvv

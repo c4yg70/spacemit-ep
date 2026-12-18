@@ -1,196 +1,147 @@
-通用kernel ref实现
+通用内核的标量参考实现
 
-QDQ support uses signed i8 boundaries and f32 quantization parameters:
+QDQ 使用有符号 i8 边界和 f32 量化参数。
 
-- Per-tensor Q/DQ, binary/unary quantization and floating unary use the 2D
-  extensions; per-axis Q/DQ retains the public spekernel APIs.
-- `spe_pool2d_quantize_nc.cc`: average pooling with real-zero padding and
-  include/exclude-pad divisors, NB32/NB128. MaxPool reuses the existing i8 API.
-- `spe_reduce_avg_quantize_nc.cc`: i8 spatial reduction to i8 with MINMAXCLIP_REQUANT,
-  or f32/fp16 with MINMAXCLIP_DEQUANT; optional real-domain clip.
-- `spe_reduce_max_nc.cc`: NHWC spatial maximum for f32, fp16 and signed i8;
-  same byte-stride contract as the extension `spe_reduce_avg_nc`, with no
-  encoding conversion.
-- `spe_col_scale.cc`: f32 input × weight / output scale, with scalar weight
-  scale broadcast to the full logical output-channel vector.
-- `spe_colsum.cc`: canonical five-dimensional packed weight correction with
-  element NC strides and i64 intermediate arithmetic.
-- `spe_colsum_colscale_hp.cc`: grouped packed i8 weights and f32 quantization
-  parameters to dense logical fp16 HP bias/scale. Folds the checked i32 input
-  zero-point correction and output zero point into bias; group channel padding
-  is excluded from both output vectors. Scalar preparation works on every target.
-- Existing DW/MV kernels support the f32 REQUANT epilogue; existing pack,
-  im2col and tile-copy templates have signed i8 instantiations. Public direct
-  and MMT4D i8 computation uses m16n32k16 through the quantized artifact selectors.
+- 逐张量 Q/DQ、二元和一元量化以及浮点一元算子使用二维扩展。逐轴 Q/DQ 沿用公开的 spekernel API。
+- 窗口 AveragePool 在 `NONE` 模式下保留带符号均值。
+  原有 `MINMAXCLIP` 模板仅应用 `mean < 0 ? 0 : mean`，保留 NaN 和负零。有界 Clip 仍显式执行。
+  i8 NB32/NB128 变体以实数零填充，按计入或排除填充确定除数，先舍入再加输出零点。
+- `spe_reduce.cc` 为全部 11 种数值类型实现输入输出同类型的 Sum、Avg、Min 和 Max。两种布局都接收 `c,n`，沿 N 归约。
+  单个连续 NC 列沿用 CN 行遍历。整数求和按输出位宽回绕，整数平均用有符号 128 位累加器并向零截断。
+- `spe_reduce_quantize.cc` 将有符号 I8 累加到 I64，最后转换一次。仅 Avg 除以 n，也支持 F16/F32 实数输出。
+  参见[共享字节步长约定](../okf-helper/references/nn.md#extension-reductions)。
+- `spe_col_scale.cc` 按 f32 计算输入缩放系数乘权重缩放系数再除以输出缩放系数。标量权重缩放系数广播到完整的逻辑输出通道向量。
+- `spe_colsum.cc` 对规范的五维打包权重做校正，NC 步长以元素计，中间运算用 i64。
+- `spe_colsum_colscale_hp.cc` 将分组打包的 i8 权重和 f32 量化参数转换为按逻辑通道紧密排列的 fp16 HP 偏置和缩放系数。
+  将经范围检查的 i32 输入零点校正值和输出零点折入偏置。两个输出向量都不包含组内通道填充。所有目标均支持标量预处理。
+- 已有 DW/MV 内核支持 f32 REQUANT 尾处理。打包、im2col 和分块复制模板都有有符号 i8 实例。
+  公开的 Direct 和 MMT4D i8 计算通过量化产物选择器使用 m16n32k16。
 
-The unit target `spacemit_spekernel_ext_quantization_unit_test` covers these
-contracts, including odd output zero points, nonzero input padding, physical
-strides and packed tails. See `doc/okf-helper/references/nn.md` and `unary.md`
-for the callable ABI and supported combinations.
+单测目标 `spacemit_spekernel_ext_quantization_unit_test` 覆盖上述约定，包括奇数输出零点、非零输入填充、物理步长及打包尾部。
+可调用的 ABI 和支持组合见 `doc/okf-helper/references/nn.md` 和 `unary.md`。
 
-- `spe_conv2d_dw_nc`: NB32/NB64 references for fp32/fp16 ADD_BIAS_MINMAXCLIP
-  and i8 ADD_BIAS_MINMAXCLIP_REQUANT; 3x3 s1/s2, 5x5 s1/s2, 7x7 s1 and 3x3 s1 d2.
-  Both widths use the same row-table, packed-weight and channel-tail contracts.
+- `spe_conv2d_dw_nc` 提供 NB16/32/64/128 参考实现，支持 fp32/fp16 ADD_BIAS_MINMAXCLIP 与 i8 ADD_BIAS_MINMAXCLIP_REQUANT。
+  窗口组合有 3×3 s1/s2、5×5 s1/s2、7×7 s1 及 3×3 s1 d2。
+  `spe_conv2d_dw_nc_common` 为任意正值运行时参数 `(kh, kw, sh, sw, dh, dw)` 导出对应的 NB16/32/64/128 参考实现。
+  两者共用行表、打包权重和通道尾部约定。
 
-## Pointwise 2D families
+## 二维逐元素算子族
 
-The eight pointwise 2D families own their migrated scalar arithmetic, with byte offsets and independent byte row pitches. Binary supports both axes of broadcasting. See [the complete OKF contract](../okf-helper/references/pointwise_2d.md) for exact instances, encoding order, alias and compatibility constraints.
-Scalar unary quantization builds its LUT once per rectangle; ordinary binary reads the old output only for MUL_ADD. No public row-dispatch wrappers are used.
+各二维逐元素算子族分别实现迁移后的标量运算，使用字节偏移和独立的字节行距。二元算子支持两个轴上的广播。
+具体实例、编码顺序、别名及兼容约束见[完整 OKF 约定](../okf-helper/references/pointwise_2d.md)。
+标量一元量化每个矩形只构建一次 LUT，普通二元算子仅在 MUL_ADD 时读取原输出。不使用公开的逐行派发封装。
+`spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 实例，均严格要求输入同形（拒绝广播），并在 FP32 域完成 `gelu(x) * gate` / `swish(x) * gate` 后窄化一次到输出类型。
 
-`spe_cast_2d<int32_t/int64_t, bool>` writes one byte per output, with `0` for
-zero and `1` for nonzero. Input and output keep independent byte pitches.
+`spe_cast_2d<int32_t/int64_t, bool>` 每个输出写一个字节，零写 `0`，非零写 `1`。输入输出的字节行距彼此独立。
 
-## Stable Softmax and LogSoftmax
+## 数值稳定的 Softmax 和 LogSoftmax
 
-`spe_log_softmax.cc` provides the FP32 and FP16 scalar instances of Softmax
-and LogSoftmax in NC and CN layouts. Each uses byte offsets, independent row
-pitches and an optional workspace sized by `SoftmaxWorkspaceElements(nc,n,c)`.
-NC reserves `c+8` floats and CN reserves `n*(c+1)` floats. The final eight NC
-slots and first `n` CN slots remain unused by scalar. Workspace is float-aligned
-and disjoint from input and output.
+`spe_log_softmax.cc` 提供 FP32 和 FP16 的 Softmax 与 LogSoftmax 标量实例。
+两者均使用字节偏移，每个操作数有两个字节步长，内维连续，行距各自独立。参数 `(c,n)` 表示 `c` 个长度为 `n` 的独立分布。
+NC 对 `[n,c]` 逐列归约，CN 对 `[c,n]` 逐行归约。
+可选工作区容纳 `SoftmaxWorkspaceElements(nc,c,n)` 个 float。NC 预留 `c*(n+1)` 个，CN 预留 `n+8` 个。
+标量路径不使用 NC 开头的 `c` 个槽和 CN 末尾的八个槽。工作区按 float 对齐且不与输入输出重叠。
+当 `c == 1` 且两个行距均为 `sizeof(T)` 时，NC 按一行 CN 计算，仍保留第一个工作区槽。
 
-Softmax stages shifted exponentials and LogSoftmax stages centered logits.
-Maximum, sum and logarithm use double arithmetic. Scratch stores values in
-FP32 before the final output conversion. LogSoftmax computes directly from the
-centered logits, so finite log probabilities survive FP16 probability
-underflow. Empty calls leave all buffers untouched.
-[Softmax contract](../okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) ·
-[LogSoftmax contract](../okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)
+Softmax 暂存减去最大值后的指数结果，LogSoftmax 暂存中心化的 logits。
+最大值、求和与对数使用 double 运算，最终转换输出前以 FP32 暂存。
+LogSoftmax 直接从中心化 logits 计算，即使 FP16 概率下溢，也能保留有限的对数概率。空调用不访问任何缓冲区。
+参见 [Softmax 约定](../okf-helper/references/nn.md#spe_softmax_nc--spe_softmax_cn) 和 [LogSoftmax 约定](../okf-helper/references/nn.md#spe_log_softmax_nc--spe_log_softmax_cn)。
 
-## LayerNorm workspace
+## LayerNorm 工作区
 
-`spe_layernorm_nc<float/_spe_fp16_>` has a trailing reserved `void *workspace`
-parameter, currently unused and nullable. `spe_layernorm_quantize_nc<int8_t>`
-uses caller-provided 3*C-half workspace for S8 -> FP16 -> S8: data[C] is
-reused across rows, gamma[C]/beta[C] hold FP16 affine converted once per call.
-The existing FP16 LayerNorm retains FP32 statistics, without heap allocation. Input/output use independent byte
-row/channel strides and per-tensor encodings; gamma/beta remain dense FP32.
-See the OKF LayerNorm entries for allocation, alias and rounding contracts.
-The quantized addition has not been execution-tested.
+`spe_layernorm_nc<float/_spe_fp16_>` 末尾预留 `void *workspace`，目前未使用，允许为空。
+`spe_layernorm_quantize_nc<int8_t>` 使用调用方提供的 3*C 个 half 的工作区完成 S8 → FP16 → S8。
+data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的 FP16 仿射参数。
+已有 FP16 LayerNorm 保留 FP32 统计量，不分配堆内存。
+输入输出使用独立的字节行步长、通道步长和逐张量编码，gamma/beta 保持紧密存储的 FP32。分配、别名及舍入约定见 OKF LayerNorm 条目。
+新增量化路径尚未执行测试。
 
-`spe_dequantize_2d<int8_t,_spe_fp16_>` directly writes FP16 using FP32 scale
-and independent byte row pitches, without an FP32 intermediate tensor/Cast.
+`spe_dequantize_2d<int8_t,_spe_fp16_>` 使用 FP32 缩放系数和独立的字节行距，直接写入 FP16，无需 FP32 中间张量或 Cast。
 
-## ConvTranspose and packing
+## ConvTranspose 与打包
 
-- `spe_conv2d_expand_mmt4d_pack_weight<int8_t,NB,KB,false>` exports NB16/KB8
-  and NB32/KB16. Both zero-extend OIHW channels/width into the requested C4
-  reduction before packing; they share the existing padding and tail contract.
-- `spe_conv2d_mmt4d_pack_weight` also exports K1's NB16/KB8 tuples: FP32
-  and FP16 with transposed inner tiles, INT8 with normal inner tiles. These
-  reuse the same grouped OIHW-to-KH/KW/IC reference and pad each group's N/K
-  tails independently. Artifact selection validates the exact exported tuple;
-  native preparation never selects an AI-core kernel for these weights.
-- FP32 `(NB,KB,perm_inner)=(1,1,false)` preserves input-channel order for
-  Default's single-output pointwise reduction. Its prepared weights remain
-  externally owned persistent buffers; this tuple does not advertise a public
-  NB1 matrix-compute kernel or change TileCompiler's matrix selection.
+- `spe_conv2d_expand_mmt4d_pack_weight<int8_t,NB,KB,false>` 导出 NB16/KB8 和 NB32/KB16。
+  两者在打包前都将 OIHW 的通道和宽度补零扩展至所需的 C4 归约形式，沿用原有填充和尾部约定。
+- `spe_conv2d_mmt4d_pack_weight` 也导出 K1 的 NB16/KB8 组合。
+  FP32、FP16 使用转置的内部块，INT8 使用普通内部块。三者共用分组 OIHW 到 KH/KW/IC 的参考实现，各组 N/K 尾部分别填充。
+  选择产物时严格校验已导出的组合。本机预处理这些权重时不会选择 AI 核内核。
+- FP32 的 `(NB,KB,perm_inner)=(1,1,false)` 组合为 Default 单输出逐元素归约保留输入通道顺序。
+  预处理权重仍放在外部持有的持久缓冲区中。此组合不对外提供 NB1 矩阵计算内核，也不改变 TileCompiler 的矩阵选择。
 
-- `spe_col2im_2d_nc<in_type,out_type,...>`: K2S2, K3S3, K4S4, K8S8, K1X4S1X1 and K1X8S1X8;
-  `spe_col2im_2d_nc_common<in_type,out_type>` covers runtime geometry and dilation.
-  Both support exactly F16/F16, F16/F32, F32/F32 and I32/I32 with independent
-  source/accumulator element pitches. F16/F16 rounds each ordered contribution;
-  F16/F32 preserves FP32 accumulation; I32/I32 never converts through float and
-  requires every partial sum to fit signed I32.
-- `spe_conv2d_transpose_mmt4d_pack_weight<T,32,8,perm_inner>` reads grouped IOHW
-  directly and pads each tap/channel block independently, in both inner orders.
-- `spe_conv2d_transpose_finalize<T>` performs optional FP32 bias, clipping and one
-  output cast, including bias-only pixels and pitched output.
+- `spe_col2im_2d_nc<in_type,out_type,...>` 覆盖 K2S2、K3S3、K4S4、K8S8、K1X4S1X1 和 K1X8S1X8。
+  `spe_col2im_2d_nc_common<in_type,out_type>` 覆盖运行时几何参数和膨胀率。
+  两者均只支持 F16/F16、F16/F32、F32/F32 和 I32/I32，源与累加器的间距独立且以元素计。
+  F16/F16 按顺序对每次累加舍入，F16/F32 保留 FP32 累加，I32/I32 全程不经浮点转换，且每个部分和都必须在有符号 I32 范围内。
+- `spe_conv2d_transpose_mmt4d_pack_weight<T,32,8,perm_inner>` 直接读取分组 IOHW，分别填充每个卷积核位置和通道块，支持两种内部顺序。
+- `spe_conv2d_transpose_finalize<T>` 支持可选的 FP32 偏置、裁剪和一次输出类型转换，也处理仅含偏置的像素及带行距的输出。
 
-- `spe_conv2d_transpose_mmt4d_pack_weight<int8_t,32,16,false>` packs grouped
-  IOHW with independent symmetric zero tails. RVV uses strided byte loads.
-- Non-template `spe_conv2d_transpose_finalize_quantize` has nine parameters:
-  I32 acc, optional F32 normalized bias, F32 scale, I8 output, output size,
-  acc/output element pitches, active channels and I8 output zero point.
-  It uses separate F32 multiply/add, RNE before integer zero point, then safe
-  I8 saturation. Output holes are finalized once. RVV uses I32 vector adds,
-  F32 vector multiply/add and explicit RNE conversion with dynamic VL.
+- `spe_conv2d_transpose_mmt4d_pack_weight<int8_t,32,16,false>` 将分组 IOHW 打包，各尾部独立对称补零。RVV 使用跨步字节加载。
+- 非模板函数 `spe_conv2d_transpose_finalize_quantize` 有九个参数，依次为 I32 累加器、可选的 F32 归一化偏置、F32 缩放系数、I8 输出、输出大小、累加器和输出的元素间距、有效通道数及 I8 输出零点。
+  F32 乘加分开执行，先按 RNE 舍入，再加整数零点，最后安全饱和到 I8。输出空洞只做一次最终处理。
+  RVV 使用 I32 向量加法、F32 向量乘加和动态 VL 下的显式 RNE 转换。
 
-Feature packing uses public `spekernel::spe_pack`; the 2/4-byte 8x8 RVV
-instances support dynamic VL and strided K views in spine-kernel.
-Matrix compute uses public FP16 `spe_mmt4d` (16x32x8) or FP32
-`spe_mmt4d_transb` (8x32x8), with matching col dtype and public scalar fallback.
-Native INT8 uses public `spe_mmt4d_quantize` I8/I8/I32 m16n32k16/NONE with
-per-tap column correction, followed by I32 col2im and one finalize. Public
-16x16 byte feature pack receives a full Kp row filled with input zero point.
-See [the OKF contract](../okf-helper/references/convtranspose.md).
+特征打包使用公开的 `spekernel::spe_pack`。spine-kernel 中 2/4 字节的 8×8 RVV 实例支持动态 VL 和跨步 K 视图。
+矩阵计算使用公开的 FP16 `spe_mmt4d`（16×32×8）或 FP32 `spe_mmt4d_transb`（8×32×8），col 数据类型与之匹配，可回退到公开标量实现。
+原生 INT8 使用公开的 `spe_mmt4d_quantize` I8/I8/I32 m16n32k16/NONE，对每个卷积核位置做列校正，再执行 I32 col2im 和一次最终处理。
+公开的 16×16 字节特征打包接收以输入零点填满的整行 Kp。
+参见 [OKF 约定](../okf-helper/references/convtranspose.md)。
 
-The existing two-type `spe_quantize_2d<I,O>` uses per-tensor rounding: multiply by the f32
-reciprocal, round to nearest even, add integer zero point, then saturate.
-This differs from the legacy public Q order for odd-zero-point halfway values.
-The existing six instances and byte pitches are unchanged; i32 output widens
-the zero-point shift before saturation. See the pointwise_2d OKF reference.
-The separate `spe_quantize_2d<I,O,Division>` overload adds all eight combinations
-of F32/F16 input, I8/U8 output and F32/F16 division. Both operands and quotient
-use Division rounding before integer RNE/add-zp/saturation. Explicit F32 also
-uses actual division. The 10-argument byte-pitch ABI is identical, and old
-two-template symbols remain available for generated TileCompiler calls.
+现有双类型 `spe_quantize_2d<I,O>` 按逐张量规则先乘 f32 倒数，再按最近偶数舍入、加整数零点并饱和。
+对于奇数零点的中点值，这与旧公开 Q 的运算顺序不同。原六种实例和字节间距不变。i32 输出在饱和前扩宽零点平移运算。
+详见 pointwise_2d 的 OKF 参考。
+独立重载 `spe_quantize_2d<I,O,Division>` 新增 F32/F16 输入、I8/U8 输出和 F32/F16 除法的全部八种组合。
+两个操作数和商均按 Division 类型舍入，再执行整数 RNE、加零点和饱和。显式 F32 同样执行实际除法。
+十参数的字节间距 ABI 相同，旧双模板参数符号仍可供 TileCompiler 生成的调用使用。
 
-## Gather stripes
+## Gather 条带
 
-`spe_gather.cc` supplies all eight combinations of opaque 1/2/4/8-byte data and
-INT32/INT64 indices. It copies one output stripe using signed element strides,
-normalizes negative indices after range checks, and permits unaligned storage.
-The caller supplies valid, representable spans and disjoint output writes;
-zero count touches no pointers. No internal worker partition or scratch is used.
-The scalar implementation is selected without target RVV capability. The RVV
-implementation follows the same semantics using RVV byte copies. Both coalesce
-unit-stride, invariant-index stripes into one checked copy; other geometry
-retains the element loop. The public count remains an element count.
-`spacemit_spekernel_ext_gather_unit_test` covers kernel semantics and exact
-artifact selection. See [the Gather ABI](../okf-helper/references/gather.md).
+`spe_gather.cc` 提供 1/2/4/8 字节不透明数据与 INT32/INT64 索引的八种组合。
+按带符号元素步长复制一条输出，在范围检查后归一化负索引，允许存储未对齐。调用方保证访问区间有效且可表示，并保证输出写入互不重叠。计数为零时不访问指针。
+内部不划分线程，也不使用临时空间。目标不支持 RVV 时选用标量实现。RVV 实现按相同语义复制字节。
+两者都将单位步长、索引不变的条带合并为一次带检查的复制，其余情况保留逐元素循环。公开的计数单位仍为元素。
+`spacemit_spekernel_ext_gather_unit_test` 覆盖内核语义和精确的产物选择。
+参见 [Gather ABI](../okf-helper/references/gather.md)。
 
-- `spe_conv2d_direct_pack_weight` exports INT8 NB16/KB8 for K1 as well as
-  INT8 NB32/KB16 and FP16 NB32/KB8. Every tuple keeps KH/KW inside each
-  channel block and pads group-local N/K tails independently.
+## Where 数据块
 
-The 2D scalar instance set includes FP32/FP16 Celu and UINT8-to-FP16
-Dequantize for Default compatibility. Celu reuses its existing scalar formula;
-U8 DQ computes with FP32 scale/math and narrows the result once. Both use scalar
-fallback on RVV targets. See the pointwise_2d OKF reference for exact selection.
+`spe_where_1d` 依据单字节条件选择 1/2/4/8 字节的不透明元素。每个输入在块内保持不变或每次前进一个元素。
+常量条件选择一次连续复制或重复填充一个元素，变化的条件逐元素选择来源。标量和 RVV 实例共用输出对齐与别名约定。
+参见 [Where ABI](../okf-helper/references/where.md)。
 
-- `spe_poolnd_nc.cc`: rank-independent compact valid-tap max (F32/F16/I8),
-  average (F32/F16) and quantized average (I8). Geometry and explicit declared-pad
-  divisor belong to the caller. INT8 uses I64 corrected accumulation and a new
-  private mode-independent final RNE helper; existing quantization helpers are
-  unchanged. No allocation, scratch or retained tap storage. Empty average emits
-  real zero, floating maximum seeds -infinity. See OKF nn.md for the exact ABI.
+- `spe_conv2d_direct_pack_weight` 导出 K1 的 INT8 NB16/KB8，以及 INT8 NB32/KB16 和 FP16 NB32/KB8。
+  每种组合都将 KH/KW 保留在各通道块内，分别填充组内 N/K 尾部。
+- `spe_conv2d_direct_pack` 对 INT8 M8K8、INT8 M16K16 及 FP16 M16K8 使用分类型的标量打包和滑移。
+  所有空间或通道尾部都使用调用方的标量填充值，包括图像外的完整块。
+  参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_conv2d_direct_pack)。
 
-## Spatial Resize
+为兼容 Default，二维标量实例包含 FP32/FP16 Celu 和 UINT8 到 FP16 的 Dequantize。
+Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。两者在 RVV 目标上均回退到标量实现。
+精确选择规则见 pointwise_2d 的 OKF 参考。
 
-`spe_resize1d.cc` reuses the 2D ABI through a singleton H axis.
-`spe_resize3d.cc` adds nearest and trilinear sampling with element pitches,
-global coordinates and explicit input views. FP32, FP16 and INT8 have explicit NB32 instances for both coordinate modes and both nearest modes.
-The existing 2D ABI is unchanged. See [the full contract](../okf-helper/references/resize.md).
+- `spe_poolnd_nc.cc` 对紧凑排列的有效采样点执行与秩无关的最大池化（F32/F16/I8）、平均池化（F32/F16）和量化平均池化（I8）。
+  调用方提供几何参数及按声明填充显式确定的除数。INT8 使用校正后的 I64 累加和不受舍入模式影响的私有最终 RNE 函数，已有量化辅助函数不变。
+  不分配内存、不用临时空间、不保留采样点存储。平均池化的空窗口输出实数零，浮点最大值以负无穷初始化。准确 ABI 见 OKF 的 nn.md。
 
-- `spe_reduce_sum_quantize_nc<int8_t,int8_t,MINMAXCLIP_REQUANT>`: complete
-  centered sum with the average family's byte-stride ABI, no divisor. I64
-  scalar accumulation; RVV uses proved-safe I32 lanes and falls back to I64
-  before overflow or for noncontiguous columns. One final RNE/saturation.
+## 空间 Resize
 
-`spe_norm_nc.cc` retains the `spe_layernorm_nc`, `spe_rms_norm_nc`,
-`spe_simplified_layer_norm_nc`, `spe_skip_simplified_layer_norm_nc`,
-`spe_instance_norm_nc` and `spe_group_norm_nc` public floating entries through
-one typed row engine and private `spe_norm_policy.h` specializations. RMS narrows normalized
-values before affine; Simplified/Skip retain FP32 intermediates; Instance uses
-centered two-pass variance; Group preserves opset 18/20 or 21 raw-moment rounding
-while accumulating both moments in one input pass. LayerNorm preserves FMA
-square accumulation, double variance arithmetic and the C=1 FP32 special case.
-Only Simplified/Skip expose optional statistics, and only Skip accepts residual
-operands/outputs. No workspace or Q/DQ is part of these entries; Default dispatch
-owns conversion and staging. See the [normalization contract](../okf-helper/references/normalization.md).
+`spe_resize1d.cc` 通过长度为 1 的 H 轴复用二维 ABI。
+`spe_resize3d.cc` 增加最近邻和三线性采样，使用元素间距、全局坐标及显式输入视图。
+FP32、FP16 和 INT8 在两种坐标模式及两种最近邻模式下都有显式 NB32 实例。原有二维 ABI 不变。
+参见[完整约定](../okf-helper/references/resize.md)。
+
+`spe_norm_nc.cc` 通过统一的类型化逐行引擎和 `spe_kernel_ext_common_inner.h` 中的策略特化保留 `spe_layernorm_nc`、`spe_rms_norm_nc`、`spe_simplified_layer_norm_nc`、`spe_skip_simplified_layer_norm_nc`、`spe_instance_norm_nc` 和 `spe_group_norm_nc` 浮点公开入口。
+RMS 先窄化归一化结果再做仿射变换。Simplified/Skip 保留 FP32 中间值，Instance 采用两遍中心化方差。
+Group 一次遍历输入累加两个矩，保留 opset 18/20 或 21 的原点矩舍入语义。
+LayerNorm 保留 FMA 平方累加、double 方差运算及 C=1 的 FP32 特例。
+仅 Simplified/Skip 提供可选统计量，仅 Skip 接受残差操作数和输出。入口不含工作区或 Q/DQ，转换与暂存由 Default 派发层负责。
+参见[归一化约定](../okf-helper/references/normalization.md)。
 
 
-## Compact-affine spatial normalization
+## 使用紧凑仿射参数的空间归一化
 
-`spe_norm_spatial.cc` adds `spe_instance_norm_spatial<T>` and
-`spe_group_norm_spatial<T,input_precision,group_affine>` for F32/F16 positive byte
-`[S,C]` views with independent X/Y pitches. Affine is compact C/G, and the checked
-`SpatialNormWorkspaceElements(C)` contract reserves two C-element FP32 arrays per
-call; there is no allocation or Q/DQ in a kernel. Instance retains centered
-variance; Group retains raw moments, division and all version-specific narrowing.
-Existing NC ABIs remain unchanged and share the private affine/output policy.
-The scalar traversal is the semantic reference for region ownership, compact
-affine indexing, checked byte views and exact intermediate narrowing. Independent
-naive-reference tests exercise both matrix orientations and padding guards.
-See the [spatial API contract](../okf-helper/references/normalization.md#compact-affine-spatial-entries).
+`spe_norm_spatial.cc` 新增 `spe_instance_norm_spatial<T>` 和 `spe_group_norm_spatial<T,input_precision,group_affine>`，支持具有独立 X/Y 间距的 F32/F16 正字节步长 `[S,C]` 视图。
+仿射参数按 C/G 紧凑排列，经检查的 `SpatialNormWorkspaceElements(C)` 约定每次调用预留两个长度为 C 的 FP32 数组。
+内核不分配内存，不执行 Q/DQ。Instance 保留中心化方差，Group 保留原点矩、除法及各版本的窄化行为。已有 NC ABI 不变，共用内部仿射和输出策略。
+标量遍历定义区域归属、紧凑仿射索引、字节视图检查及中间值精确窄化的参考语义。独立的朴素参考测试覆盖两种矩阵方向及填充保护。
+参见[空间 API 约定](../okf-helper/references/normalization.md#compact-affine-spatial-entries)。

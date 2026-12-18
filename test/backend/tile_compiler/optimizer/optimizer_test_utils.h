@@ -18,6 +18,16 @@ using core::SpineDims;
 using onnxruntime::spacemit::SpineGraphTestBuilder;
 using InitializerData = std::unordered_map<std::string, std::vector<uint8_t>>;
 
+inline pir::TensorDataContext::Payloads SnapshotConstants(const pir::TensorDataContext & context) {
+    pir::TensorDataContext::Payloads result;
+    for (auto value : context.Initializers()) {
+        if (const auto bytes = context.Find(value)) {
+            result[value] = pir::TensorDataContext::Bytes(bytes->begin(), bytes->end());
+        }
+    }
+    return result;
+}
+
 // Scheduled pass fixtures must remain valid before testing a rewrite. These
 // flat imported blocks have only block arguments and earlier results in scope.
 inline ::testing::AssertionResult HasValidSsaOrder(const pir::Block & block) {
@@ -63,9 +73,7 @@ struct OptimizedGraph {
                             const InitializerData &                data             = {},
                             bool                                   default_consumer = false) :
         graph(std::move(source)) {
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-        imported                  = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data, options);
+        imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         if (default_consumer) {
             cinn::tile_compiler::FrontendOptimizer::Optimize(imported, DefaultTestTarget());
         } else {
@@ -121,7 +129,7 @@ struct OptimizedGraph {
     }
 
     std::vector<double> PreparedData(pir::Value value) const {
-        return imported.quantization_context.Read(PreparedSource(value));
+        return imported.tensor_data.Read(PreparedSource(value));
     }
 
     void ExpectInitIndependentOfInputs() const {

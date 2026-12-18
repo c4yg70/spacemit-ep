@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <vector>
 #if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {
@@ -38,8 +38,8 @@ template <typename O> void CheckReduce() {
             for (int32_t zp : { -128, -17, 0, 127 }) {
                 for (int64_t stride : { 1, 2 }) {
                     SCOPED_TRACE(::testing::Message() << n << "/" << c << "/" << zp << "/" << stride);
-                    const int64_t       pitch = c * stride + 7;
-                    std::vector<int8_t> input(3 + n * pitch, 99);
+                    const int64_t       nc_pitch = c * stride + 7, cn_pitch = n * stride + 7;
+                    std::vector<int8_t> nc(3 + n * nc_pitch, 99), cn(3 + c * cn_pitch, 99);
                     std::vector<O>      expected(2 * c + 2, static_cast<O>(77));
                     std::vector<O>      actual = expected;
                     const int32_t       ozp    = -3;
@@ -48,7 +48,8 @@ template <typename O> void CheckReduce() {
                         int64_t sum = 0;
                         for (int64_t i = 0; i < n; ++i) {
                             int8_t v                           = static_cast<int8_t>((i * 37 + ch * 13) % 256 - 128);
-                            input[3 + i * pitch + ch * stride] = v;
+                            nc[3 + i * nc_pitch + ch * stride] = v;
+                            cn[3 + ch * cn_pitch + i * stride] = v;
                             sum += int64_t(v) - zp;
                         }
                         // Independent centered-sum oracle; powers-of-two scales
@@ -61,24 +62,20 @@ template <typename O> void CheckReduce() {
                             expected[1 + ch * stride] = static_cast<O>(value);
                         }
                     }
-                    auto check = [&](auto kernel) {
+                    auto check = [&](auto kernel, std::vector<int8_t> & input, int64_t pitch) {
                         std::fill(actual.begin(), actual.end(), static_cast<O>(77));
                         Run([&] {
-                            kernel(input.data(), 3, std::array<int64_t, 2>{ pitch, stride }, actual.data(), sizeof(O),
-                                   std::array<int64_t, 2>{ stride * sizeof(O), sizeof(O) }, n, c, 11, iscale, zp,
-                                   oscale, ozp, nullptr);
+                            kernel(input.data(), 3, { pitch, stride }, actual.data(), sizeof(O),
+                                   { stride * int64_t(sizeof(O)), sizeof(O) }, c, n, iscale, zp, oscale, ozp);
                         });
                         EXPECT_EQ(actual, expected);
                     };
-                    check(ext::scalar::spe_reduce_avg_quantize_nc<int8_t, O,
-                                                                  (std::is_same_v<O, int8_t> ?
-                                                                       EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                       EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)>);
+                    using mlir::speir::spekernel::spe_reduce_op;
+                    check(ext::scalar::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
+                    check(ext::scalar::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
 #if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
-                    check(ext::rvv::spe_reduce_avg_quantize_nc<int8_t, O,
-                                                               (std::is_same_v<O, int8_t> ?
-                                                                    EPILOGUE_TYPE_MINMAXCLIP_REQUANT :
-                                                                    EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)>);
+                    check(ext::rvv::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
+                    check(ext::rvv::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
 #endif
                 }
             }
@@ -96,35 +93,6 @@ TEST(QuantizedAverageTest, ReduceFloat32ChannelsAndWindows) {
 
 TEST(QuantizedAverageTest, ReduceFloat16ChannelsAndWindows) {
     CheckReduce<_spe_fp16_>();
-}
-
-// Clipping is in real units for both epilogues, before the output encoding.
-template <typename O, size_t EPI> void CheckReduceClip() {
-    int8_t                                               input[] = { -10, -2, 6, -6, 2, 10 };
-    mlir::speir::spekernel::spe_epilogue_params_t<float> clip{};
-    clip.parameters.MinMaxClip.f_min_value = -1.0f;
-    clip.parameters.MinMaxClip.f_max_value = 1.0f;
-    auto check                             = [&](auto kernel) {
-        O output[3];
-        Run([&] {
-            kernel(input, 0, { 3, 1 }, output, 0, { sizeof(O), sizeof(O) }, 2, 3, 0, 0.5f, 0, 0.25f, 3, &clip);
-        });
-        for (int c = 0; c < 3; ++c) {
-            const float real     = static_cast<float>(c - 1);
-            const O     expected = std::is_same_v<O, int8_t> ? static_cast<O>(real / 0.25f + 3) : static_cast<O>(real);
-            EXPECT_EQ(output[c], expected);
-        }
-    };
-    check(ext::scalar::spe_reduce_avg_quantize_nc<int8_t, O, EPI>);
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
-    check(ext::rvv::spe_reduce_avg_quantize_nc<int8_t, O, EPI>);
-#endif
-}
-
-TEST(QuantizedAverageTest, ClipsRealAverageBeforeRequantizationOrDequantization) {
-    CheckReduceClip<int8_t, EPILOGUE_TYPE_MINMAXCLIP_REQUANT>();
-    CheckReduceClip<float, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>();
-    CheckReduceClip<_spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP_DEQUANT>();
 }
 
 template <int NB, int KH, int KW, int SH, int SW, int DH, int DW, size_t EPI> void CheckPool() {
@@ -193,6 +161,26 @@ TEST(QuantizedAverageTest, PoolK2S2D1PaddingAndChannelTail) {
     CheckPool<32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
     CheckPool<128, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<128, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
+}
+
+TEST(QuantizedAverageTest, DilatedReluUsesTheOutputZeroPointForNegativeAndEmptyWindows) {
+    // The row starts at column 1. Dilation 2 selects column 2 only.
+    // The two channels average to -2 and 5.5 in the real domain.
+    const int8_t   row[]  = { 99, 99, -7, 8 };
+    const int8_t * rows[] = { nullptr, nullptr, row, nullptr, nullptr };
+    const auto     check  = [&](auto kernel, int8_t negative) {
+        std::array<int8_t, 4> output{ 77, 77, 77, 77 };
+        ::Run([&] { kernel(rows, output.data() + 1, 5, 1, 3, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
+        EXPECT_EQ(output, (std::array<int8_t, 4>{ 77, negative, 33, 77 }));
+        ::Run([&] { kernel(rows, output.data() + 1, 5, 1, 1, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
+        EXPECT_EQ(output, (std::array<int8_t, 4>{ 77, 11, 11, 77 }));
+    };
+    check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
+    check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
+#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+    check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
+    check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
+#endif
 }
 
 TEST(QuantizedAverageTest, PoolK3S1D1PaddingAndChannelTail) {

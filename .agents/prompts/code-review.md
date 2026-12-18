@@ -1,24 +1,36 @@
 ---
-description: SpacemiT-EP 代码评审：交叉核对 capability、dispatch 和注册的一致性、布局与 dtype、内存安全、文档同步，输出证据化 PASS/FAIL。适用「review」「评审」「检查改动」「看看这段改动」
-argument-hint: "<改动范围或 diff>"
+description: 只读评审变更、复审历史意见、核对 TileCompiler 方案或实现。适用于 MR、提交范围、工作区或设计稿。
+argument-hint: "<范围、意图、旧意见或设计稿>"
 ---
 
-对「$@」执行 SpacemiT-EP 代码评审。
-委派机制见 `.agents/shared/delegation.md`；运行目录、产物命名与收尾见 `.agents/shared/run.md`。
-本次运行目录：`.agents/workspace/review-<slug>-<yyyymmdd>/`（`<slug>` 为改动的简短英文标识）。
+# 代码评审与复审
 
-## 流程
-委派 `qa-inspector` 做证据化评审，任务包含改动范围（文件列表或 `git diff`）与以下核对清单：
-1. capability ↔ dispatch ↔ kernel 注册三者一致
-2. 布局（NHWC）、dtype、stride 单位（字节/元素）、对齐/alias/pad/epilogue 内存安全
-3. 是否遵循 SpineOperator 三步法 / 优化 pass 固定顺序 / 现有命名与命名空间约定
-4. 按规则 3 核对文档。TileCompiler 更新 `doc/tile_compiler/`，kernel 更新 `doc/okf-helper/`，ONNX 支持更新 `doc/supported_operators.md`，PIR schema 更新 `doc/pir_op_def.md`
-5. 测试意图（规则 9）：用例是否编码了「为什么」，而非只测行为
+遵循 `.agents/shared/run.md` 和 `.agents/shared/delegation.md`。边界评审目录 `.agents/workspace/review-<slug>-<yyyymmdd>/`，独立 Tile 架构审查用 `.agents/workspace/tc-review-<slug>-<yyyymmdd>/`。保持只读。用户要求按意见修复时先界定新的修复范围。
 
-## 输出
-`qa-inspector` 产出 `<run-dir>/review.md`：逐条问题（`文件:行号` + 复现/证据）+ 总体 PASS/FAIL。
-你汇总为评审报告，突出会阻断合入的问题与可后续跟进的问题。
+## 1. 锁定版本
 
-## 错误处理
-- 无 diff 信息时先取 `git diff --stat` 与 `git status` 确定范围，再委派。
-- 评审只读：不修代码，除非用户明确要求「按评审修复」。
+- 确认意图和必须保持的行为。取得目标分支与源分支的最新 SHA，记录 base、merge-base、head。MR 以共同祖先到 head 确定分支引入内容，用户指定两端净变化或合并前后比较时按指定范围。远端无法核实时声明快照限制。
+- 分列提交差异、暂存差异、未暂存差异、未跟踪相关文件和子模块。干净工作区不能排除已提交变更。不得用本地 `git diff` 代替 MR 范围。评审结束再查 base 和 head 是否变化，变动后更新受影响结论。明确冻结的历史比较单独标注。
+- 设计稿无 diff 时记录稿件版本、变更意图、相关现行契约和待证明事项。
+
+使用 [OpenCodeReview](../../doc/ocr_review.md) 时，主 Agent 先用 `ocr delegate preview` 对照 Git 范围，补查删除项及被过滤的文件。按 [SECURITY.md](../../SECURITY.md) 保护敏感信息。OCR 仅提供文件级线索，主 Agent 负责跨文件判断、核销旧意见和确认独立复核结果。
+
+## 2. 沿执行路径审查
+
+从实际调用者追到准入、PIR、pass、分区、dispatch、schedule、CodeGen、kernel、运行时与 fallback，只检查实际涉及的层次。核对 dtype、shape 和尾部、不同后端、状态重绑、内存别名、参数单位及线程同步。与 base 对照，明确历史问题、本次新增问题或本次让旧缺陷新近可达的条件。
+
+使用 `qa-inspector` 做边界评审，涉及编译器策略或架构时按 `.agents/shared/risk.md` 追加 `tile-compiler-architect`。按[证据协议](../shared/evidence.md)核实结论。核对受影响的设计文档、算子支持表、PIR schema 和 API 文档。检查职责归属和通用规则。提出复用时说明哪些逻辑可共享、哪些语义必须独立以及代价。跳过纯风格偏好。
+
+## 3. 核实和复审
+
+选能让旧实现失败或展示行为差异的最小例子，核实命中、关键边界和不应命中的反例。静态、编译、CI、硬件与性能分开报告。已有意见逐项记录旧 ID、最新位置、当前判定和依据（已解决、部分解决、仍存在、已失效、证据不足）。已失效的旧意见说明变更原因。独立复核不能改源码让用例通过。
+
+## 4. 可行动输出
+
+按影响排序，一条只取一个分类。相同根因合并。是否阻断单列并说明对应验收条件。
+
+- [明确问题] 文件:行号 → 触发条件 → 已证实后果 → 最小修复
+- [验证缺口] 文件:行号 → 缺失的触发或证据 → 结论限制 → 最小补证方法
+- [设计建议] 文件:行号 → 当前适用条件 → 维护或性能代价 → 更简单的选择与取舍
+
+没有明确问题时直接说明，并交代未验证范围。区分“未发现明确问题”和“已完成全部验收”。汇总当前版本、关键证据、旧意见核销和剩余限制。只读评审可建议经验候选，但不写入经验库。

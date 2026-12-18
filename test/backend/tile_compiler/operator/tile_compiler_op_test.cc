@@ -11,6 +11,7 @@
 // validation contracts use small lowered IR fixtures directly.
 
 #include "paddle/common/conv_transpose_quantization.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -31,10 +32,12 @@
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "paddle/cinn/backends/codegen_c_spine_ir.h"
 #include "paddle/cinn/backends/kernel_abi.h"
+#include "paddle/cinn/backends/spe_kernel_emitc_prologue.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_group_cluster_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_matmul_rows_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_prepack_hoist_pass.h"
+#include "paddle/cinn/hlir/framework/operator_call.h"
 #include "paddle/cinn/hlir/framework/spine_group_cost_model.h"
 #include "paddle/cinn/hlir/framework/spine_group_lowering.h"
 #include "paddle/cinn/hlir/framework/spine_loop_schedule_analysis.h"
@@ -47,6 +50,7 @@
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
 #include "paddle/cinn/ir/stmt_visitors.h"
 #include "paddle/cinn/ir/tensor.h"
+#include "paddle/cinn/ir/utils/ir_compare.h"
 #include "paddle/cinn/ir/utils/ir_copy.h"
 #include "paddle/cinn/ir/utils/ir_nodes_collector.h"
 #include "paddle/cinn/ir/utils/stmt_converter.h"
@@ -55,6 +59,7 @@
 #include "paddle/cinn/pass/pass_manager.h"
 #include "paddle/cinn/utils/task_pool.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/common_subexpression_elimination_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
@@ -63,10 +68,12 @@
 #include "paddle/frontend/passes_frontend_common.h"
 #include "paddle/frontend/spine_graph_importer.h"
 #include "paddle/pir/include/core/program.h"
+#include "paddle/pir/include/dialect/control_flow/ir/cf_dialect.h"
+#include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 #include "paddle/pir/include/pass/pass_manager.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spine_graph_test_builder.h"
-#include "spine_kernel_artifacts.h"
 #include "spine_model_test_builder.h"
 
 namespace onnxruntime::spacemit {
@@ -81,10 +88,22 @@ framework::TileCompilerOption K3Option(uint32_t runtime_threads) {
     return option;
 }
 
+TEST(TileCompilerGridSampleTest, BuilderDerivesSpatialExtentsFromGridForWholeOperator) {
+    auto * ctx = ::pir::IrContext::Instance();
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(ctx);
+    ::pir::Builder builder(ctx, program.block());
+    const auto x    = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), { 2, 4, 3, 5 }));
+    const auto grid = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float32Type::get(ctx), { 2, 1, 7, 2 }));
+    const auto sample = builder.Build<::paddle::dialect::GridSampleOp>(x, grid);
+    EXPECT_EQ(::pir::ValueDims(sample.result(0)), (::spacemit::core::SpineDims{ 2, 4, 1, 7 }));
+    EXPECT_NO_THROW(::cinn::hlir::framework::ValidateWholeOperator(*sample.operation()));
+}
+
 TEST(TileCompilerConvTransposeTest, IntegerSafetyAccountsForDilationStridePhaseOverlap) {
     using ::common::conv_transpose::Int32AccumulationSafe;
     const ::spacemit::core::SpineDims shape{ 70000, 1, 1, 4 };
-    const std::vector<double>         weights(70000 * 4, 127);
+    const std::vector<int8_t>         weights(70000 * 4, 127);
     // One tap per phase fits; four overlapping taps do not. A full-kernel
     // bound would unnecessarily reject the non-overlapping native algorithm.
     EXPECT_TRUE(Int32AccumulationSafe(weights, shape, 1, { 1, 4 }, { 1, 1 }, 0));
@@ -143,7 +162,8 @@ TEST(TileCompilerConvTransposeTest, SpecializationKeepsPerTapGroupedWeightAndFlo
     ::pir::PassManager        manager(ctx);
     const auto                target = K3Option(4).target;
     auto                      pass   = ::cinn::dialect::ir::CreateOpSpecializationPass(target);
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &outputs);
+    ::pir::PirGraphContext    pass_graph{ outputs };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(&program));
     auto * specialized = outputs[0].defining_op();
@@ -756,6 +776,78 @@ TEST(TileCompilerConvTransposeTest, LowerKeepsAccumulationBeforeOnePitchedFinali
     }
 }
 
+TEST(TileCompilerReductionAbiTest, ExtensionAndPublicDeclarationsStayDistinct) {
+    namespace abi = ::cinn::backends;
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+
+    struct ReduceCase {
+        std::string stem;
+        std::string semantic;
+        std::string enum_name;
+        bool        quantized;
+    };
+
+    const std::vector<ReduceCase> cases = {
+        { "spe_reduce_",          "pd_op.sum",  "spe_reduce_op::ReduceSum",  false },
+        { "spe_reduce_",          "pd_op.mean", "spe_reduce_op::ReduceMean", false },
+        { "spe_reduce_",          "pd_op.max",  "spe_reduce_op::ReduceMax",  false },
+        { "spe_reduce_",          "pd_op.min",  "spe_reduce_op::ReduceMin",  false },
+        { "spe_reduce_quantize_", "pd_op.sum",  "spe_reduce_op::ReduceSum",  true  },
+        { "spe_reduce_quantize_", "pd_op.mean", "spe_reduce_op::ReduceMean", true  },
+    };
+    for (const std::string axis : { "nc", "cn" }) {
+        for (const auto & item : cases) {
+            const auto name = item.stem + axis;
+            SCOPED_TRACE(name + "/" + item.semantic);
+            const auto * entry = abi::GetKernelAbi("spekernel_ext", name);
+            ASSERT_NE(entry, nullptr);
+            EXPECT_EQ(entry->min_reads, item.quantized ? 12U : 8U);
+            EXPECT_EQ(entry->max_reads, entry->min_reads);
+            const std::string input  = item.quantized ? "int8_t" : "uint64_t";
+            const std::string output = item.quantized && item.semantic == "pd_op.mean" ? "_spe_fp16_" : input;
+            const auto   expr = spe::MakeSpeCall(name, std::vector<ir::Expr>(entry->min_reads, ir::Expr(int64_t(0))),
+                                                 {
+            },
+                                                 { { "spe.name_space", std::string("spekernel_ext") },
+                                                   { "spe.semantic", item.semantic },
+                                                   { "spe.dtype", input },
+                                                   { "spe.out_dtype", output } });
+            const auto * call = expr.As<ir::Call>();
+            EXPECT_EQ(abi::MakeTemplate(call), input + ", " + output + ", " + item.enum_name);
+            const auto ns = entry->selector(0, call);
+            EXPECT_EQ(ns.scope, abi::SpeKernelScope::kSpeKernelExt);
+            const auto decl = abi::SpeKernelEmitCDecls({
+                { ns, name }
+            });
+            EXPECT_NE(decl.find("template <typename in_type, typename out_type, spe_reduce_op op>\nvoid " + name + "("),
+                      std::string::npos);
+            EXPECT_NE(
+                decl.find(item.quantized ? "float out_scale, int32_t out_zero_point);" : "int64_t c, int64_t n);"),
+                std::string::npos);
+            EXPECT_EQ(decl.find("epilogue"), std::string::npos);
+        }
+        // Third-party entries keep their op-named signature and runtime epilogue.
+        const auto   name = "spe_reduce_avg_" + axis;
+        const auto * core = abi::GetKernelAbi("spekernel", name);
+        ASSERT_NE(core, nullptr);
+        EXPECT_EQ(core->min_reads, 10U);
+        EXPECT_EQ(core->max_reads, 10U);
+        const auto expr =
+            spe::MakeSpeCall(name, std::vector<ir::Expr>(10, ir::Expr(int64_t(0))),
+                             {
+        },
+                             { { "spe.name_space", std::string("spekernel") }, { "spe.dtype", std::string("float") } });
+        const auto * call = expr.As<ir::Call>();
+        EXPECT_EQ(abi::MakeTemplate(call), "float, float, EPILOGUE_TYPE_MINMAXCLIP");
+        const auto decl = abi::SpeKernelEmitCDecls({
+            { core->selector(0, call), name }
+        });
+        EXPECT_NE(decl.find("size_t epilogue_type>\nvoid " + name + "("), std::string::npos);
+        EXPECT_NE(decl.find("int64_t n_start, void * epilogue);"), std::string::npos);
+    }
+}
+
 // Dispatch depends on the physical view, not an NHWC label or a model shape.
 TEST(TileCompilerMeanTest, PhysicalChannelContiguitySelectsExtension) {
     namespace ir  = ::cinn::ir;
@@ -768,7 +860,7 @@ TEST(TileCompilerMeanTest, PhysicalChannelContiguitySelectsExtension) {
         const ::spacemit::core::SpineDims output_shape =
             trailing ? std::vector<int64_t>{ 2, 5, 1 } : std::vector<int64_t>{ 2, 1, 7 };
         auto               graph    = BuildMeanBlock(ModelPrecision::kF32, shape, axes);
-        auto               imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto               imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::pir::Operation * op       = nullptr;
         for (auto & candidate : *imported.program->block()) {
             if (candidate.name() == "pd_op.mean") {
@@ -814,20 +906,379 @@ TEST(TileCompilerMeanTest, PhysicalChannelContiguitySelectsExtension) {
         const auto body  = spe::LowerMean(invocation, {});
         const auto calls = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * e) {
             const auto * call = e->As<ir::Call>();
-            return call && call->name.find("spe_reduce_avg_") == 0;
+            return call && (call->name == "spe_reduce_nc" || call->name == "spe_reduce_cn");
         });
         ASSERT_EQ(calls.size(), 1U);
         const auto * call = calls.begin()->As<ir::Call>();
-        EXPECT_EQ(call->name, layout == 0 || trailing ? "spe_reduce_avg_nc" : "spe_reduce_avg_cn");
-        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.name_space")), layout == 0 ? "spekernel_ext" : "spekernel");
-        ASSERT_EQ(call->read_args.size(), 10U);
-        EXPECT_EQ(call->read_args[6].as_int64(), trailing ? 7 : 5);
-        EXPECT_EQ(call->read_args[7].as_int64(), layout == 0 ? 3 : 1);
+        EXPECT_EQ(call->name, trailing ? "spe_reduce_cn" : "spe_reduce_nc");
+        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.name_space")), "spekernel_ext");
+        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.semantic")), "pd_op.mean");
+        EXPECT_EQ(call->attrs.count("spe.epilogue_type"), 0U);
+        ASSERT_EQ(call->read_args.size(), 8U);
+        ASSERT_EQ(call->write_args.size(), 2U);
+        EXPECT_TRUE(ir::ir_utils::IRCompare(call->read_args[3], call->write_args[0]));
+        EXPECT_TRUE(ir::ir_utils::IRCompare(call->read_args[4], call->write_args[1]));
+        EXPECT_EQ(call->read_args[6].as_int64(), layout == 0 ? 3 : 1);
+        EXPECT_EQ(call->read_args[7].as_int64(), trailing ? 7 : 5);
         if (layout == 0) {
             const auto * strides = call->read_args[2].As<ir::Call>();
             ASSERT_NE(strides, nullptr);
             EXPECT_EQ(strides->read_args[0].as_int64(), 10 * sizeof(float));
             EXPECT_EQ(strides->read_args[1].as_int64(), sizeof(float));
+        }
+    }
+}
+
+TEST(TileCompilerOptimizer, WindowRowsShortCircuitEmptyWidthsBeforeComputingPointers) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+    const auto e  = [](int64_t v) {
+        return ir::Expr(v);
+    };
+    const spe::WindowGeometry geometry{ 3, 3, 1, 1, 2, 2 };
+    const auto                tensor = spe::MakeTempTensor("row_table", { e(3), e(5), e(7) }, ::cinn::common::F32());
+    const spe::WindowRowTableFrame frame{ ir::Expr(tensor), e(35), e(2), e(7) };
+    // On either side of the image even a vertically valid row has no
+    // readable first column. A partially overlapping view must stay live.
+    for (const int64_t left : { -6, -1, 6 }) {
+        const auto   table = spe::BuildWindowRowTable(geometry, frame, e(-1), e(left), e(3), e(5), e(1), e(1), "float");
+        const auto * rows  = table.input_rows.As<ir::Call>();
+        ASSERT_NE(rows, nullptr);
+        ASSERT_EQ(rows->read_args.size(), 5U);
+        EXPECT_EQ(table.input_row_count.as_int64(), 5);
+        EXPECT_EQ(table.iw_stride.as_int64(), 7);
+        EXPECT_EQ(framework::SimplifyTileExpr(table.valid_w_begin).as_int64(), left == -6 ? 5 : left == -1 ? 1 : 0);
+        EXPECT_EQ(framework::SimplifyTileExpr(table.valid_w_end).as_int64(), left == 6 ? 0 : 5);
+        for (size_t i = 0; i < 5; ++i) {
+            const auto * row = rows->read_args[i].As<ir::Call>();
+            ASSERT_NE(row, nullptr);
+            ASSERT_EQ(row->name, "spe_row_ptr");
+            const auto valid = framework::SimplifyTileExpr(row->read_args.at(0));
+            ASSERT_NE(valid.As<ir::UIntImm>(), nullptr);
+            EXPECT_EQ(valid.As<ir::UIntImm>()->value != 0, left == -1 && i > 0 && i < 4);
+        }
+    }
+}
+
+TEST(TileCompilerOptimizer, DepthwiseTailPositionsPadAtGlobalChannelForFixedAndCommonKernels) {
+    namespace ir         = ::cinn::ir;
+    namespace spe        = ::cinn::hlir::spe;
+    using Dims           = ::spacemit::core::SpineDims;
+    constexpr int64_t nb = 32, channels = nb + 1, prefix = 3;
+    const Dims        image{ 1, 3, 5, channels }, packed{ 2, 3, 3, nb }, bias{ channels }, pad{ 2 * nb };
+    ::paddle::dialect::RegisterOperatorDialect();
+    auto * ctx = ::pir::IrContext::Instance();
+    ctx->GetOrRegisterDialect<::pir::ControlFlowDialect>();
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    for (const int64_t dilation_w : { 1, 2 }) {
+        SCOPED_TRACE(dilation_w);
+        ::pir::Program program(ctx);
+        ::pir::Builder builder(ctx, program.block());
+        const auto     arg = [&](const Dims & shape) {
+            return program.block()->AddArg(::pir::MakeTensorType(ctx, f32, shape));
+        };
+        auto init = builder.Build<::paddle::dialect::ModuleInitOp>(
+            std::vector<::pir::Type>{ ::pir::MakeTensorType(ctx, f32, pad) });
+        ::pir::Builder             prepare(ctx, init.body());
+        std::vector<::phi::Scalar> fills(2 * nb, ::phi::Scalar(1.f));
+        fills[nb] = ::phi::Scalar(7.f);
+        const auto values =
+            prepare.Build<::paddle::dialect::AssignValueOp>(pad, ::phi::DataType::FLOAT32, fills, ::phi::CPUPlace());
+        prepare.Build<::pir::YieldOp>(std::vector<::pir::Value>{ values.result(0) });
+        const auto op = builder.Build<::paddle::dialect::Conv2dDwOp>(
+            arg(image), arg(packed), arg(bias), ::pir::Value{}, ::pir::Value{}, init.result(0), image, 8, nb, "NHWC",
+            Dims{ 1, 1 }, Dims{ 1, dilation_w, 1, dilation_w }, Dims{ 1, dilation_w }, Dims{ 3, 3 },
+            EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+        const auto bind = [](const char * name, const Dims & shape, int64_t before = 0) {
+            std::vector<ir::Expr> capacity, origin(shape.size(), ir::Expr(int64_t(0)));
+            for (auto extent : shape) {
+                capacity.emplace_back(extent);
+            }
+            capacity[0] = ir::Expr(shape[0] + before);
+            origin[0]   = ir::Expr(-before);
+            return spe::BindTileStorageView(spe::MakeTempTensor(name, capacity, ::cinn::common::F32()),
+                                            spe::Residency::kDdr, framework::LogicalDomain(shape), origin,
+                                            framework::LogicalDomain(shape));
+        };
+        spe::TileOutput output;
+        output.storage                  = bind("dw_out", image);
+        output.iteration_region         = output.storage.logical_domain;
+        output.iteration_region.axes[3] = { ir::Expr(nb), ir::Expr(int64_t(1)) };
+        output.defined_region = output.storage.available_region = output.iteration_region;
+        const framework::LogicalShapeTable shapes{
+            { op.operand_source(0), image  },
+            { op.operand_source(1), packed },
+            { op.operand_source(2), bias   },
+            { init.result(0),       pad    },
+            { op.result(0),         image  }
+        };
+        const auto access =
+            framework::GetSpmdParallelInterface("conv2d_dw")->DescribeTileAccess(*op.operation(), shapes);
+        std::vector<std::optional<size_t>> slots(op.num_operands());
+        slots[0]        = 0;
+        slots[1]        = 1;
+        slots[2]        = 2;
+        slots[5]        = 3;
+        auto invocation = spe::MakeOpTileInvocation(
+            op.operation(), slots,
+            { bind("dw_in", image), bind("dw_weight", packed), bind("dw_bias", bias), bind("dw_pad", pad, prefix) },
+            { output }, access);
+        spe::VerifyInvocationCoverage(&invocation, {}, {});
+        spe::TileLoweringContext lowering;
+        lowering.schedule_budget = 393216;
+        const auto body          = spe::LowerDwConv(invocation, lowering);
+        const auto calls         = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * e) {
+            const auto * call = e->As<ir::Call>();
+            return call && (call->name == "spe_conv2d_dw_nc" || call->name == "spe_conv2d_dw_nc_common");
+        });
+        ASSERT_EQ(calls.size(), 1U);
+        const auto * call = calls.begin()->As<ir::Call>();
+        EXPECT_EQ(call->name, dilation_w == 1 ? "spe_conv2d_dw_nc" : "spe_conv2d_dw_nc_common");
+        ASSERT_EQ(call->read_args.size(), dilation_w == 1 ? 14U : 20U);
+        const auto * pad_ptr = call->read_args.back().As<ir::Add>();
+        ASSERT_NE(pad_ptr, nullptr);
+        EXPECT_EQ(pad_ptr->a().as_tensor()->name, "dw_pad");
+        auto offset = ir::ir_utils::IRCopy(pad_ptr->b());
+        // The tail worker starts at local block zero but owns global channel
+        // NB. Only the physical prefix and this channel belong in the offset.
+        ::cinn::optim::ReplaceVarWithExpr(&offset, ir::Var("ocb"), ir::Expr(int64_t(0)));
+        EXPECT_EQ(framework::SimplifyTileExpr(offset).as_int64(), prefix + nb);
+    }
+}
+
+TEST(TileCompilerReductionAbiTest, NchwQuantizedPoolUsesTrailingSpatialRowsAtChannelOffset) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+    using Dims    = ::spacemit::core::SpineDims;
+    ::paddle::dialect::RegisterOperatorDialect();
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Program program(ctx);
+    ::pir::Builder builder(ctx, program.block());
+    const Dims     input{ 1, 5, 2, 3 }, output{ 1, 5, 1, 1 };
+    const auto     i8  = ::pir::Int8Type::get(ctx);
+    const auto     f32 = ::pir::Float32Type::get(ctx);
+    const auto     arg = [&](::pir::Type type, const Dims & shape) {
+        return program.block()->AddArg(::pir::MakeTensorType(ctx, type, shape));
+    };
+    const auto op = builder.Build<::paddle::dialect::PoolNdGlobalAvgOp>(
+        arg(i8, input), output, 32, "NCHW", arg(f32, { 1 }), arg(i8, { 1 }), arg(f32, { 1 }), arg(i8, { 1 }), "int8");
+    const auto bind = [](const std::string & name, const Dims & shape, ::cinn::common::Type type) {
+        std::vector<ir::Expr> extents;
+        for (auto dim : shape) {
+            extents.emplace_back(dim);
+        }
+        return spe::BindTileStorageView(
+            spe::MakeTempTensor(name, extents, type), spe::Residency::kDdr, framework::LogicalDomain(shape),
+            std::vector<ir::Expr>(shape.size(), ir::Expr(int64_t(0))), framework::LogicalDomain(shape));
+    };
+    framework::LogicalShapeTable shapes{
+        { op.result(0), output }
+    };
+    std::vector<spe::TileStorageView> views;
+    for (size_t slot = 0; slot < op.num_operands(); ++slot) {
+        const Dims shape = slot == 0 ? input : Dims{ 1 };
+        shapes.emplace(op.operand_source(slot), shape);
+        views.push_back(
+            bind("pool_" + std::to_string(slot), shape, slot % 2 ? ::cinn::common::F32() : ::cinn::common::I8()));
+    }
+    spe::TileOutput out;
+    out.storage                  = bind("pool_out", output, ::cinn::common::I8());
+    out.iteration_region         = out.storage.logical_domain;
+    out.iteration_region.axes[1] = { ir::Expr(int64_t(2)), ir::Expr(int64_t(3)) };
+    out.defined_region = out.storage.available_region = out.iteration_region;
+    const auto access =
+        framework::GetSpmdParallelInterface("poolnd_global_avg")->DescribeTileAccess(*op.operation(), shapes);
+    auto invocation = spe::MakeOpTileInvocation(op.operation(), { 0, 1, 2, 3, 4 }, views, { out }, access);
+    spe::VerifyInvocationCoverage(&invocation, {}, {});
+    const auto body  = spe::LowerPoolNdGlobalAvg(invocation, {});
+    const auto calls = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * expr) {
+        const auto * call = expr->As<ir::Call>();
+        return call && call->name == "spe_reduce_quantize_cn";
+    });
+    ASSERT_EQ(calls.size(), 1U);
+    const auto * call = calls.begin()->As<ir::Call>();
+    EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.semantic")), "pd_op.mean");
+    ASSERT_EQ(call->read_args.size(), 12U);
+    const auto first = [](const ir::Expr & expr) {
+        auto e = ir::ir_utils::IRCopy(expr);
+        for (const auto * var : { "n", "ci" }) {
+            ::cinn::optim::ReplaceVarWithExpr(&e, ir::Var(var), ir::Expr(int64_t(0)));
+        }
+        return framework::SimplifyTileExpr(e).as_int64();
+    };
+    EXPECT_EQ(first(call->read_args[1]), 2 * 6);
+    EXPECT_EQ(first(call->read_args[4]), 2);
+    EXPECT_EQ(first(call->read_args[6]), 3);
+    EXPECT_EQ(first(call->read_args[7]), 6);
+    const auto * strides = call->read_args[2].As<ir::Call>();
+    ASSERT_NE(strides, nullptr);
+    EXPECT_EQ(first(strides->read_args[0]), 6);
+    EXPECT_EQ(first(strides->read_args[1]), 1);
+}
+
+TEST(TileCompilerOptimizer, QuantizedGlobalAverageEmitsNcReductionAbi) {
+    namespace abi       = ::cinn::backends;
+    namespace ir        = ::cinn::ir;
+    const auto option   = K3Option(1);
+    const auto graph    = BuildPoolChannelTail(ModelPrecision::kQdqInt8, true, true);
+    auto       imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
+        *graph, BuildPoolChannelTailInitializerData(*graph));
+    ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    const auto   lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+    const auto * entry   = abi::GetKernelAbi("spekernel_ext", "spe_reduce_quantize_nc");
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->min_reads, 12U);
+    EXPECT_EQ(entry->max_reads, 12U);
+    size_t reductions = 0;
+    for (const auto & function : lowered.module->functions) {
+        const auto is_average = [](const ir::Expr * expr) {
+            const auto * call = expr->As<ir::Call>();
+            return call && call->name == "spe_reduce_quantize_nc";
+        };
+        const auto calls = function->body_block.defined() ?
+                               ir::ir_utils::CollectIRNodes(function->body_block, is_average) :
+                               ir::ir_utils::CollectIRNodes(function->body, is_average);
+        for (const auto & expression : calls) {
+            ++reductions;
+            const auto * call = expression.As<ir::Call>();
+            EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.semantic")), "pd_op.mean");
+            EXPECT_EQ(call->attrs.count("spe.epilogue_type"), 0U);
+            ASSERT_EQ(call->read_args.size(), 12U);
+            ASSERT_EQ(call->write_args.size(), 2U);
+            EXPECT_TRUE(ir::ir_utils::IRCompare(call->read_args[3], call->write_args[0]));
+            EXPECT_TRUE(ir::ir_utils::IRCompare(call->read_args[4], call->write_args[1]));
+            EXPECT_EQ(framework::SimplifyTileExpr(call->read_args[7]).as_int64(), 9);
+            EXPECT_TRUE(call->read_args[8].type().is_float(32));
+            EXPECT_TRUE(call->read_args[9].type().is_int(32));
+            EXPECT_TRUE(call->read_args[10].type().is_float(32));
+            EXPECT_TRUE(call->read_args[11].type().is_int(32));
+        }
+    }
+    EXPECT_GT(reductions, 0U);
+    abi::SpineEmitCHostConfig config;
+    config.region_id                = 1;
+    config.grid_size                = option.num_threads;
+    config.input_tensor_count       = imported.inputs.size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
+    config.output_tensor_count      = imported.outputs.size();
+    SpineArchInfoDef arch{};
+    arch.fields.vector_info              = 128;
+    arch.fields.core_ext_info.fields.rvv = 1;
+    config.arch                          = arch.value;
+    for (const bool rvv : { false, true }) {
+        config.kernel_capabilities = rvv ? abi::kSpeKernelRvv : 0;
+        abi::CodeGenCSpine emitter(option.target);
+        const auto         unit = emitter.CompileSpine(lowered.module, abi::BuildSpineEmitCRequest(lowered, config));
+        const std::string  ns   = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+        EXPECT_NE(unit.forward_source.find(ns + "spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>("),
+                  std::string::npos);
+        EXPECT_EQ(unit.forward_source.find("spe_reduce_quantize_cn"), std::string::npos);
+    }
+}
+
+TEST(TileCompilerSumTest, LoweringAndEmitCSelectSumKernelsByLayout) {
+    namespace codegen = ::cinn::backends;
+    const auto option = K3Option(2);
+    for (bool fp16 : { false, true }) {
+        const auto   dtype   = fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const char * storage = fp16 ? "_spe_fp16_" : "float";
+        for (const int axis : { 1, 2 }) {
+            SCOPED_TRACE(axis);
+            SCOPED_TRACE(storage);
+            const ::spacemit::core::SpineDims in_shape{ 2, 5, 7 };
+            const ::spacemit::core::SpineDims out_shape =
+                axis == 2 ? ::spacemit::core::SpineDims{ 2, 5, 1 } : ::spacemit::core::SpineDims{ 2, 1, 7 };
+            SpineGraphTestBuilder builder("reduce_sum_emitc");
+            builder.AddInput("x", in_shape, dtype);
+            builder.AddInitializer("axes", { 1 }, ::spacemit::core::dtype::kInt64);
+            builder.AddOutput("y", out_shape, dtype);
+            auto & node = builder.AddNode("sum", "ReduceSum", { "x", "axes" }, { "y" });
+            node.SetSinceVersion(13);
+            node.AddAttribute("keepdims", 1);
+            auto graph = builder.Build();
+            auto axes  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+            axes->set_name("axes");
+            axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+            axes->add_dims(1);
+            axes->add_int64_data(axis);
+            graph->AddInitializerData(axes, true);
+
+            // Opset < 13 cannot spell ReduceSum axes as input 1.
+            node.SetSinceVersion(11);
+            EXPECT_ANY_THROW(::spacemit::backend::SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph));
+            node.SetSinceVersion(13);
+            EXPECT_NO_THROW(::spacemit::backend::SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph));
+            EXPECT_TRUE(::spacemit::backend::SpineTileCompilerCapability::Support(node));
+
+            std::unordered_map<std::string, std::vector<uint8_t>> constants;
+            const auto &                                          raw = graph->Initializers().at("axes").RawData();
+            constants.emplace("axes", std::vector<uint8_t>(raw.begin(), raw.end()));
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, constants);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+            const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            config.arch                          = arch.value;
+            const bool        trailing           = axis == 2;
+            const std::string kernel             = trailing ? "spe_reduce_cn" : "spe_reduce_nc";
+            for (bool rvv : { false, true }) {
+                SCOPED_TRACE(rvv);
+                config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+                codegen::CodeGenCSpine emitter(option.target);
+                const auto             unit =
+                    emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+                const std::string ns = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+                EXPECT_NE(unit.forward_source.find(ns + kernel + "<" + storage + ", " + storage +
+                                                   ", spe_reduce_op::ReduceSum>("),
+                          std::string::npos);
+            }
+        }
+    }
+}
+
+TEST(TileCompilerClipTest, FloatingClipLowersAndEmitsSpeClip2D) {
+    namespace codegen = ::cinn::backends;
+    const auto option = K3Option(1);
+    for (const bool fp16 : { false, true }) {
+        const auto   dtype   = fp16 ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        const char * storage = fp16 ? "_spe_fp16_" : "float";
+        SCOPED_TRACE(storage);
+        SpineGraphTestBuilder builder("clip_float_emitc");
+        builder.AddInput("x", { 2, 5, 7 }, dtype);
+        builder.AddInput("lo", { 1 }, dtype);
+        builder.AddOutput("y", { 2, 5, 7 }, dtype);
+        builder.AddNode("clip", "Clip", { "x", "lo" }, { "y" }).SetSinceVersion(13);
+        auto graph    = builder.Build();
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+        codegen::SpineEmitCHostConfig config;
+        config.region_id                = 1;
+        config.grid_size                = option.num_threads;
+        config.input_tensor_count       = imported.inputs.size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
+        config.output_tensor_count      = imported.outputs.size();
+        SpineArchInfoDef arch{};
+        arch.fields.vector_info              = 128;
+        arch.fields.core_ext_info.fields.rvv = 1;
+        config.arch                          = arch.value;
+        for (const bool rvv : { false, true }) {
+            SCOPED_TRACE(rvv);
+            config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+            codegen::CodeGenCSpine emitter(option.target);
+            const auto unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+            const std::string ns = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+            EXPECT_NE(unit.forward_source.find(ns + "spe_clip_2d<" + storage + ">("), std::string::npos);
+            EXPECT_EQ(unit.forward_source.find("spe_unary_2d"), std::string::npos);
         }
     }
 }
@@ -857,7 +1308,7 @@ TEST(TileCompilerAxisRoleTest, LayerNormResidualKeepsChannelCoordinatesAndFullRo
     builder.AddNode("ln", "LayerNormalization", { "x", "gamma", "beta" }, { "normalized" }).AddAttribute("axis", -1);
     builder.AddNode("residual", "Add", { "normalized", "x" }, { "y" });
     auto       graph    = builder.Build();
-    auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto       imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     const auto roles    = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
     for (auto & op : *imported.program->block()) {
         if (op.name() != "pd_op.layer_norm" && op.name() != "pd_op.add") {
@@ -878,7 +1329,7 @@ TEST(TileCompilerLayerNormParameterTest, OwnsEverySuffixAxis) {
     builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("normalize", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto         graph    = builder.Build();
-    auto         imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto         imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     const auto & op       = imported.program->block()->front();
     ASSERT_EQ(op.name(), "pd_op.layer_norm");
     EXPECT_EQ(framework::GetSpmdParallelInterface("layer_norm")->FullOutputAxes(op), (std::vector<int64_t>{ 1, 2 }));
@@ -904,7 +1355,7 @@ TEST(TileCompilerLayerNormParameterTest, BroadcastViewsPreserveChannelAlignment)
         node.AddAttribute("axis", 2);
         node.AddAttribute("epsilon", 1e-5f);
         auto graph    = builder.Build();
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         if (!aligned) {
             EXPECT_THROW(::cinn::tile_compiler::RunPassesFrontendCommon(imported), std::invalid_argument);
             continue;
@@ -967,7 +1418,7 @@ TEST(TileCompilerLayerNormStorageTest, RequiresOnePhysicalSuffixStepForReadsAndW
     builder.AddOutput("y", { 2, 3, 5 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("ln", "LayerNormalization", { "x", "gamma" }, { "y" }).AddAttribute("axis", 1);
     auto         graph    = builder.Build();
-    auto         imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto         imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     const auto & op       = imported.program->block()->front();
     for (bool output : { false, true }) {
         EXPECT_TRUE(spe::AcceptsSectionStorage(op, 0, output, ::cinn::common::F32(), { 2, 3, 5 }, { 80, 10, 2 }));
@@ -998,7 +1449,7 @@ TEST(TileCompilerLayerNormParameterTest, SuffixCallsKeepByteAbiAndRejectEveryPar
         builder.AddNode("ln", "LayerNormalization", { "x", "gamma" }, { "y" })
             .AddAttribute("axis", static_cast<int>(axis));
         auto       graph    = builder.Build();
-        auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto       imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         auto *     op       = &imported.program->block()->front();
         const auto bind     = [](const char * name, const Dims & dims, int64_t prefix_padding) {
             std::vector<ir::Expr> capacity, origin(dims.size(), ir::Expr(int64_t(0)));
@@ -1086,7 +1537,7 @@ TEST(TileCompilerLayerNormStorageTest, MaterializesPitchedSuffixAndDeclinesPitch
             builder.AddNode("ln", "LayerNormalization", { "piece", "gamma" }, { "y" }).AddAttribute("axis", 2);
         }
         auto graph    = builder.Build();
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         const auto   lowered = framework::TileCompilerLowerWithMetadata(imported, K3Option(3));
         const auto & buffers = lowered.bufferization;
@@ -1137,7 +1588,7 @@ TEST(TileCompilerFrontendPreparationTest, DirectConvAdmitsFeatureOnlyResidency) 
         conv.AddAttribute("pads", std::vector<int64_t>{ 1, 1, 1, 1 });
         conv.AddAttribute("strides", std::vector<int64_t>{ 1, 1 });
         auto graph    = builder.Build();
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         framework::RunPassesTargetSpecialization(imported, K3Option(4));
         size_t direct = 0, im2col = 0;
@@ -1680,7 +2131,7 @@ TEST(TileCompilerRuntimeMatmulBoundaryTest, EqualBatchExtentsReachKernelLowering
     builder.AddOutput("out", { 2, 17, 11 }, ::spacemit::core::dtype::kFloat16);
     builder.AddNode("matmul", "MatMul", { "lhs", "rhs" }, { "out" });
     auto graph    = builder.Build();
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     auto lowered      = framework::TileCompilerLowerWithMetadata(imported, K3Option(1));
     bool found_kernel = false;
@@ -1766,7 +2217,7 @@ TEST(TileCompilerRuntimeMatmulBiasTest, SpecializationUsesLogicalColumnsAndFloat
                 gemm.AddAttribute("transA", static_cast<int>(tx));
                 gemm.AddAttribute("transB", static_cast<int>(ty));
                 auto graph    = builder.Build();
-                auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+                auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
                 for (const auto & op : *imported.program->block()) {
                     if (op.name() == "pd_op.matmul") {
                         ASSERT_TRUE(op.attribute("transA").isa<::pir::BoolAttribute>());
@@ -1802,7 +2253,7 @@ TEST(TileCompilerRuntimeMatmulBiasTest, BroadcastMatrixBiasIsNotAPerColumnVector
     builder.AddOutput("out", { 3, 35 }, ::spacemit::core::dtype::kFloat32);
     builder.AddNode("mm", "Gemm", { "lhs", "rhs", "bias" }, { "out" });
     auto graph    = builder.Build();
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     EXPECT_ANY_THROW(framework::RunPassesTargetSpecialization(imported, K3Option(4)));
 }
@@ -1995,7 +2446,7 @@ TEST(TileCompilerMatmulRowsTest, SharedWeightsAmortizePaddedRowsWithoutLosingEpi
              ::spacemit::core::SpineDims{ 2,   19, 13  }
     }) {
         auto graph    = BuildConstantMatmulRows(ModelPrecision::kF16, shape, 35, true);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         size_t frontend_matrices = 0;
         for (auto & op : *imported.program->block()) {
@@ -2035,7 +2486,7 @@ TEST(TileCompilerMatmulRowsTest, RankTwoDoesNotAcquireViewBoundaries) {
              ::spacemit::core::SpineDims{ 32,  13  }
     }) {
         auto graph    = BuildConstantMatmulRows(ModelPrecision::kF16, shape, 35);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         framework::RunPassesTargetSpecialization(imported, K3Option(4));
         auto expected   = shape;
@@ -2058,7 +2509,7 @@ TEST(TileCompilerMatmulRowsTest, OnlyTargetPaddingSavingsJustifyViewBoundaries) 
         for (const auto rows : { int64_t{ 16 }, int64_t{ 15 }, int64_t{ 9 } }) {
             SCOPED_TRACE(rows);
             auto graph    = BuildConstantMatmulRows(precision, { 2, rows, 13 }, 35);
-            auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             for (auto & op : *imported.program->block()) {
                 if (op.name() == "pd_op.matmul") {
@@ -2091,7 +2542,7 @@ TEST(TileCompilerMatmulRowsTest, UnsupportedInputsRetainTheirOriginalContract) {
     for (int scenario = 0; scenario < 6; ++scenario) {
         SCOPED_TRACE(scenario);
         auto               graph    = BuildConstantMatmulRows(ModelPrecision::kF16, { 2, 19, 13 }, 35);
-        auto               imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto               imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         ::pir::Operation * mm       = nullptr;
         for (auto & op : *imported.program->block()) {
             if (op.name() == "pd_op.matmul") {
@@ -2107,18 +2558,18 @@ TEST(TileCompilerMatmulRowsTest, UnsupportedInputsRetainTheirOriginalContract) {
             shape.back() = 35;
             mm->result(0).set_type(::pir::MakeTensorType(ctx, ::pir::ValueDtype(mm->result(0)), shape));
         } else if (scenario == 3) {
-            imported.quantization_context.initializers.erase(mm->operand_source(1));
+            imported.tensor_data.RemoveInitializer(mm->operand_source(1));
         } else if (scenario == 4) {
             mm->set_attribute("transA", ::pir::BoolAttribute::get(ctx, true));
         } else {
             // An explicit nonfloating encoding must not enter this float rewrite.
             mm->set_attribute("precision", ::pir::StrAttribute::get(ctx, "int8"));
         }
-        const auto         original = mm->result(0);
-        ::pir::PassManager manager(ctx);
-        auto               pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+        const auto             original = mm->result(0);
+        ::pir::PassManager     manager(ctx);
+        auto                   pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         manager.AddPass(std::move(pass));
         ASSERT_TRUE(manager.Run(imported.program.get()));
         EXPECT_EQ(imported.outputs[0], original);
@@ -2127,7 +2578,7 @@ TEST(TileCompilerMatmulRowsTest, UnsupportedInputsRetainTheirOriginalContract) {
 
 TEST(TileCompilerMatmulRowsTest, ClipBoundsRetainDefinitionOrder) {
     auto   graph      = BuildConstantMatmulRows(ModelPrecision::kF16, { 2, 19, 13 }, 35, true);
-    auto   imported   = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto   imported   = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     auto & block      = *imported.program->block();
     auto * activation = imported.outputs[0].defining_op();
     ASSERT_EQ(activation->name(), "pd_op.relu");
@@ -2141,10 +2592,10 @@ TEST(TileCompilerMatmulRowsTest, ClipBoundsRetainDefinitionOrder) {
                               {}, activation->result(0).type());
     imported.outputs[0] = clip->result(0);
     activation->Erase();
-    ::pir::PassManager manager(ctx);
-    auto               pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
-    pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+    ::pir::PassManager     manager(ctx);
+    auto                   pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(imported.program.get()));
     bool   saw_bound = false;
@@ -2171,18 +2622,18 @@ TEST(TileCompilerMatmulRowsTest, OnlyColumnBiasSurvivesRowCollapse) {
              ::spacemit::core::SpineDims{ 2, 19, 35 }
     }) {
         auto   graph    = BuildConstantMatmulRows(ModelPrecision::kF16, { 2, 19, 13 }, 35);
-        auto   imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        auto   imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         auto * mm       = imported.outputs[0].defining_op();
         ASSERT_EQ(mm->name(), "pd_op.matmul");
         auto * ctx = mm->ir_context();
         auto   bias =
             imported.program->block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Float16Type::get(ctx), bias_shape));
         mm->operand(2).set_source(bias);
-        const auto         original = mm->result(0);
-        ::pir::PassManager manager(ctx);
-        auto               pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &imported.quantization_context);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &imported.outputs);
+        const auto             original = mm->result(0);
+        ::pir::PassManager     manager(ctx);
+        auto                   pass = ::cinn::dialect::ir::CreateMatmulRowsPass(K3Option(4).target);
+        ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+        pass_graph.Attach(*pass);
         manager.AddPass(std::move(pass));
         ASSERT_TRUE(manager.Run(imported.program.get()));
         if (bias_shape.size() > 1) {
@@ -2198,7 +2649,7 @@ TEST(TileCompilerMatmulRowsTest, OnlyColumnBiasSurvivesRowCollapse) {
 TEST(TileCompilerMatmulRowsTest, RestoredRoleDeclarationsAreChecked) {
     using Role    = ::paddle::dialect::AxisRole;
     auto graph    = BuildConstantMatmulRows(ModelPrecision::kF16, { 2, 19, 13 }, 35);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     framework::RunPassesTargetSpecialization(imported, K3Option(4));
     auto * restored = imported.outputs[0].defining_op();
@@ -2229,16 +2680,62 @@ TEST(TileCompilerMatmulRowsTest, RestoredRoleDeclarationsAreChecked) {
     EXPECT_FALSE(::paddle::dialect::GetReshapeResultRoles(matrix->operand_source(0).defining_op()).has_value());
 }
 
+TEST(TileCompilerMatmulRowsTest, SequenceFirstProducerPreservesSpatialRoleAcrossResidualAdd) {
+    using Role                = ::paddle::dialect::AxisRole;
+    const auto            f32 = ::spacemit::core::dtype::kFloat32;
+    SpineGraphTestBuilder builder("sequence_first_matmul_rows_residual");
+    builder.AddInput("x4", { 1, 1, 197, 768 }, f32);
+    builder.AddTensor("x_bsc", { 1, 197, 768 }, f32);
+    builder.AddTensor("x_act", { 1, 197, 768 }, f32);
+    builder.AddTensor("x_sbc", { 197, 1, 768 }, f32);
+    builder.AddTensor("proj", { 197, 1, 768 }, f32);
+    builder.AddTensor("skip", { 197, 1, 768 }, f32);
+    builder.AddOutput("y", { 197, 1, 768 }, f32);
+    builder.AddInitializer("weight", { 768, 768 }, f32);
+    auto & sq = builder.AddNode("sq", "Squeeze", { "x4" }, { "x_bsc" });
+    sq.SetSinceVersion(11);
+    sq.AddAttribute("axes", std::vector<int64_t>{ 1 });
+    builder.AddNode("act", "Relu", { "x_bsc" }, { "x_act" });
+    builder.AddNode("to_sbc", "Transpose", { "x_act" }, { "x_sbc" })
+        .AddAttribute("perm", std::vector<int64_t>{ 1, 0, 2 });
+    builder.AddNode("mm", "MatMul", { "x_sbc", "weight" }, { "proj" });
+    builder.AddNode("skip_t", "Transpose", { "x_bsc" }, { "skip" })
+        .AddAttribute("perm", std::vector<int64_t>{ 1, 0, 2 });
+    builder.AddNode("residual", "Add", { "proj", "skip" }, { "y" });
+
+    auto graph    = builder.Build();
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+    ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    framework::RunPassesTargetSpecialization(imported, K3Option(4));
+
+    auto * add = imported.outputs[0].defining_op();
+    ASSERT_NE(add, nullptr);
+    ASSERT_EQ(add->name(), "pd_op.add");
+    auto * restored = add->operand_source(0).defining_op();
+    ASSERT_NE(restored, nullptr);
+    ASSERT_EQ(restored->name(), "pd_op.reshape");
+    EXPECT_FALSE(::paddle::dialect::GetReshapeResultRoles(restored).has_value())
+        << "single non-singleton row prefix [197, 1, 768] must not overwrite spatial axis 0 with a batch fallback";
+    auto * folded = restored->operand_source(0).defining_op();
+    ASSERT_NE(folded, nullptr);
+    ASSERT_TRUE(folded->isa<::paddle::dialect::MatmulMmt4dConstantOp>());
+    EXPECT_EQ(::pir::ValueDims(folded->result(0)), (::spacemit::core::SpineDims{ 197, 768 }));
+
+    const auto roles = ::cinn::dialect::ir::RunAxisRoleAnalysis(imported.program.get());
+    EXPECT_EQ(roles.at(add)[0], Role::kSpatial);
+    EXPECT_EQ(roles.at(add)[2], Role::kChannel);
+}
+
 // These frontend normal forms follow index order and broadcast semantics, not
 // a model name or a kernel tile size.
 class FrontendCanonicalGraph {
   public:
-    using Dims                     = std::vector<int64_t>;
-    ::pir::IrContext *         ctx = ::pir::IrContext::Instance();
-    ::pir::Program             program{ ctx };
-    ::pir::QuantizationContext constants;
-    std::vector<::pir::Value>  outputs, initializers;
-    ::pir::Type                dtype;
+    using Dims                    = std::vector<int64_t>;
+    ::pir::IrContext *        ctx = ::pir::IrContext::Instance();
+    ::pir::Program            program{ ctx };
+    ::pir::TensorDataContext  constants;
+    std::vector<::pir::Value> outputs;
+    ::pir::Type               dtype;
 
     explicit FrontendCanonicalGraph(bool fp16 = false) :
         dtype(fp16 ? ::pir::Type(::pir::Float16Type::get(ctx)) : ::pir::Type(::pir::Float32Type::get(ctx))) {
@@ -2254,20 +2751,20 @@ class FrontendCanonicalGraph {
             for (float value : data) {
                 values.emplace_back(value);
             }
-            return constants.RegisterF16(program.block(), &initializers, dims, values);
+            return constants.RegisterF16(program.block(), dims, values);
         }
-        return constants.RegisterF32(program.block(), &initializers, dims, data);
+        return constants.RegisterF32(program.block(), dims, data);
     }
 
     ::pir::Value Sections(bool constant) {
         auto value = program.block()->AddArg(::pir::MakeTensorType(ctx, ::pir::Int64Type::get(ctx), { 3 }));
         if (constant) {
-            const int64_t widths[] = { 2, 3, 4 };
-            auto &        bytes    = constants.data[value];
+            const int64_t        widths[] = { 2, 3, 4 };
+            std::vector<uint8_t> bytes;
             bytes.resize(sizeof(widths));
             std::memcpy(bytes.data(), widths, sizeof(widths));
-            constants.initializers.insert(value);
-            initializers.push_back(value);
+            constants.DeclareInitializer(value);
+            constants.ReplaceConstant(value, std::move(bytes));
         }
         return value;
     }
@@ -2326,7 +2823,7 @@ class FrontendCanonicalGraph {
         return result;
     }
 
-    void Optimize() { ::cinn::tile_compiler::RunPassesFrontendStructure(&program, outputs, &constants, &initializers); }
+    void Optimize() { ::cinn::tile_compiler::RunPassesFrontendStructure(&program, { outputs, &constants }); }
 };
 
 TEST(TileCompilerSegmentedReadTest, CoverageAndPhysicalBindingsAreCertifiedTogether) {
@@ -2577,9 +3074,10 @@ TEST(TileCompilerFrontendMatmulTransposeTest, SharedTransposeRemainsForItsOtherC
     },
                                              { { 2, 7, 11 } });
     g.outputs                         = { first->result(0), second->result(0), observer->result(0) };
-    ::pir::PassManager manager(g.ctx);
-    auto               pass = ::pir::CreateMatmulTransposeFoldPass();
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+    ::pir::PassManager     manager(g.ctx);
+    auto                   pass = ::pir::CreateMatmulTransposeFoldPass();
+    ::pir::PirGraphContext pass_graph{ g.outputs };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(&g.program));
     EXPECT_EQ(first->operand_source(1), rhs);
@@ -2599,9 +3097,10 @@ TEST(TileCompilerFrontendMatmulTransposeTest, ExportedTransposeRemainsAfterItsMa
     },
                                              { { 3, 11 } });
     g.outputs                         = { transposed, mm->result(0) };
-    ::pir::PassManager manager(g.ctx);
-    auto               pass = ::pir::CreateMatmulTransposeFoldPass();
-    pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+    ::pir::PassManager     manager(g.ctx);
+    auto                   pass = ::pir::CreateMatmulTransposeFoldPass();
+    ::pir::PirGraphContext pass_graph{ g.outputs };
+    pass_graph.Attach(*pass);
     manager.AddPass(std::move(pass));
     ASSERT_TRUE(manager.Run(&g.program));
     EXPECT_EQ(mm->operand_source(1), rhs);
@@ -2628,7 +3127,7 @@ TEST(TileCompilerFrontendMatmulTransposeTest, RejectsBatchPermutation) {
 
 TEST(TileCompilerScratchLivenessTest, ProjectionFixtureRetainsTheCanonicalBiasAndResidualBoundary) {
     auto graph    = BuildNormalizedGeluProjection(ModelPrecision::kF16, { 2, 16, 19 }, 11);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
         *graph, BuildNormalizedGeluProjectionInitializerData(ModelPrecision::kF16, 19, 11));
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     framework::RunPassesTargetSpecialization(imported, K3Option(4));
@@ -2700,7 +3199,10 @@ TEST(TileCompilerScratchLivenessTest, ProgramOrderRetainsHaloAndLongLivedResidua
 
 TEST(TileCompilerScheduleBudgetTest, FragmentedLocalWinnerRetainsTheCompleteUniformCandidate) {
     namespace spe = ::cinn::hlir::spe;
-    ConstantScheduleFixture fixture(17, 1025, 1025);
+    // Geometry chosen so the local-headroom winner still fragments above TCM
+    // even under the two-order (largest-first + bottleneck-pressure) allocator,
+    // exercising RunGroupCluster's fallback to the complete uniform candidate.
+    ConstantScheduleFixture fixture(19, 624, 624);
     auto *                  ctx   = ::pir::IrContext::Instance();
     auto *                  block = fixture.program.block();
     auto *                  first = fixture.op.operation();
@@ -3055,10 +3557,11 @@ TEST(TileCompilerFrontendCanonicalTest, QdqSplitRowsPreserveBranchPrecisionAndEn
     for (bool extra_batch : { false, true }) {
         SCOPED_TRACE(extra_batch);
         QdqSplitRowsGraph source(extra_batch);
-        auto              imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
         std::unordered_map<std::string, ::pir::Value> parameters;
-        for (size_t i = 0; i < imported.initializers.size(); ++i) {
-            parameters.emplace(imported.initializer_names[i], imported.initializers[i]);
+        for (size_t i = 0; i < imported.tensor_data.Initializers().size(); ++i) {
+            parameters.emplace(imported.tensor_data.SourceName(imported.tensor_data.Initializers()[i]),
+                               imported.tensor_data.Initializers()[i]);
         }
         const auto find = [&](const char * name) {
             std::vector<::pir::Operation *> result;
@@ -3069,10 +3572,10 @@ TEST(TileCompilerFrontendCanonicalTest, QdqSplitRowsPreserveBranchPrecisionAndEn
             }
             return result;
         };
-        const auto original_data = imported.quantization_context.data;
+        const auto original_data = imported.tensor_data;
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         for (const auto & parameter : parameters) {
-            EXPECT_EQ(imported.quantization_context.data.at(parameter.second), original_data.at(parameter.second));
+            EXPECT_EQ(imported.tensor_data.Find(parameter.second), original_data.Find(parameter.second));
         }
         ASSERT_EQ(find("pd_op.matmul").size(), 1U);
         auto * mm = find("pd_op.matmul")[0];
@@ -3146,14 +3649,14 @@ TEST(TileCompilerFrontendCanonicalTest, IntegerSplitRowsRejectUnsupportedAddMeta
         FrontendCanonicalGraph g;
         g.dtype                     = ::pir::Int8Type::get(g.ctx);
         const auto integer_constant = [&](const FrontendCanonicalGraph::Dims & dims) {
-            const auto value = g.Arg(dims);
-            auto &     bytes = g.constants.data[value];
+            const auto           value = g.Arg(dims);
+            std::vector<uint8_t> bytes;
             bytes.assign(std::accumulate(dims.begin(), dims.end(), int64_t(1), std::multiplies<int64_t>()), uint8_t(1));
-            g.constants.initializers.insert(value);
-            g.initializers.push_back(value);
+            g.constants.DeclareInitializer(value);
+            g.constants.ReplaceConstant(value, std::move(bytes));
             return value;
         };
-        const auto          scale = g.constants.RegisterF32(g.program.block(), &g.initializers, { 1 }, { .125f });
+        const auto          scale = g.constants.RegisterF32(g.program.block(), { 1 }, { .125f });
         const auto          zero = integer_constant({ 1 }), x = g.Arg({ 1, 7, 5 }), inner = g.View(x, { 7, 1, 5 });
         ::pir::AttributeMap attrs{
             { "precision", ::pir::StrAttribute::get(g.ctx, "int8") }
@@ -3209,11 +3712,11 @@ TEST(TileCompilerFrontendCanonicalTest, IntegerSplitRowsRejectUnsupportedAddMeta
         if (variant == "perchannel") {
             invalid->set_attribute("quantize_type_0", ::pir::StrAttribute::get(g.ctx, "perchannel"));
         }
-        const auto         outputs = g.outputs;
-        ::pir::PassManager manager(g.ctx);
-        auto               pass = ::pir::CreateMatmulViewFoldPass();
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &g.constants);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+        const auto             outputs = g.outputs;
+        ::pir::PassManager     manager(g.ctx);
+        auto                   pass = ::pir::CreateMatmulViewFoldPass();
+        ::pir::PirGraphContext pass_graph{ g.outputs, &g.constants };
+        pass_graph.Attach(*pass);
         manager.AddPass(std::move(pass));
         ASSERT_TRUE(manager.Run(&g.program));
         if (variant == "legacy") {
@@ -3397,9 +3900,9 @@ TEST(TileCompilerFrontendCanonicalTest, SplitBiasConcatenatesInResultOrder) {
         auto *     add  = g.Op("pd_op.add", { bias, split->result(i) }, { ::pir::ValueDims(split->result(i)) });
         g.outputs.push_back(add->result(0));
     }
-    const auto initializer_count = g.initializers.size();
+    const auto initializer_count = g.constants.Initializers().size();
     g.Optimize();
-    EXPECT_EQ(g.initializers.size(), initializer_count) << "frontend must retain the preparation DAG";
+    EXPECT_EQ(g.constants.Initializers().size(), initializer_count) << "frontend must retain the preparation DAG";
     EXPECT_TRUE(g.Find("pd_op.add").empty());
     const auto matrices = g.Find("pd_op.matmul");
     ASSERT_EQ(matrices.size(), 1U);
@@ -3434,9 +3937,10 @@ TEST(TileCompilerFrontendCanonicalTest, PrepackOwnsOnlyConstantConcatClosures) {
              { { 2, 5 } }
              )->result(0)
         };
-        ::pir::PassManager pm(g.ctx);
-        auto               pass = ::cinn::dialect::ir::CreatePrepackHoistPass(g.initializers);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+        ::pir::PassManager     pm(g.ctx);
+        auto                   pass = ::cinn::dialect::ir::CreatePrepackHoistPass(g.constants.Initializers());
+        ::pir::PirGraphContext pass_graph{ g.outputs };
+        pass_graph.Attach(*pass);
         pm.AddPass(std::move(pass));
         ASSERT_TRUE(pm.Run(&g.program));
         EXPECT_EQ(g.Find("pd_op.concat").size(), runtime ? 1U : 0U);
@@ -3454,10 +3958,10 @@ TEST(TileCompilerFrontendCanonicalTest, FusedBiasConcatAndCastStayInInit) {
     for (auto precision : { ModelPrecision::kF16, ModelPrecision::kF32 }) {
         auto       graph                 = BuildFrontendCanonicalLinear(precision);
         // Membership and type/shape are sufficient: frontend must not read bytes.
-        auto       imported              = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
-        const auto original_initializers = imported.initializers.size();
+        auto       imported              = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        const auto original_initializers = imported.tensor_data.Initializers().size();
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
-        EXPECT_EQ(imported.initializers.size(), original_initializers);
+        EXPECT_EQ(imported.tensor_data.Initializers().size(), original_initializers);
         size_t frontend_concats = 0;
         for (auto & op : *imported.program->block()) {
             frontend_concats += op.name() == "pd_op.concat";
@@ -3552,7 +4056,7 @@ class InitViewGraph {
             arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
         config.arch                     = arch.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.initializers.size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         return config;
     }
@@ -3562,20 +4066,22 @@ TEST(TileCompilerInitViewTest, PreparedViewChainsShareOwnedStorageAndLifetime) {
     InitViewGraph g;
     const auto    input = g.Arg({ 1, 5, 8 }), gamma = g.Arg({ 1, 8, 1 });
     const auto    first = g.Arg({ 1, 4, 1 }), last = g.Arg({ 1, 4, 1 });
-    g.imported.inputs       = { input };
-    g.imported.initializers = { gamma, first, last };
-    const auto scale        = g.View(gamma, { 8 });
-    const auto prepared     = g.Op("pd_op.concat",
-                                   {
+    g.imported.inputs = { input };
+    g.imported.tensor_data.DeclareInitializer(gamma);
+    g.imported.tensor_data.DeclareInitializer(first);
+    g.imported.tensor_data.DeclareInitializer(last);
+    const auto scale    = g.View(gamma, { 8 });
+    const auto prepared = g.Op("pd_op.concat",
+                               {
                                    first, last
     },
-                                   { 1, 8, 1 }, { { "axis", ::pir::Int64Attribute::get(g.context, 1) } });
-    const auto matrix       = g.View(prepared, { 2, 4 });
-    const auto bias         = g.View(matrix, { 8 });
-    g.imported.outputs      = {
+                               { 1, 8, 1 }, { { "axis", ::pir::Int64Attribute::get(g.context, 1) } });
+    const auto matrix   = g.View(prepared, { 2, 4 });
+    const auto bias     = g.View(matrix, { 8 });
+    g.imported.outputs  = {
         g.Op("pd_op.layer_norm", { input, scale, bias, {}, {}, {}, {} },
          { 1, 5, 8 },
-                  { { "axis", ::pir::Int64Attribute::get(g.context, 2) },
+              { { "axis", ::pir::Int64Attribute::get(g.context, 2) },
                                   { "epsilon", ::pir::FloatAttribute::get(g.context, 1e-5f) },
                                   { "precision", ::pir::StrAttribute::get(g.context, "float") } }
          )
@@ -3607,15 +4113,15 @@ TEST(TileCompilerInitViewTest, PreparedViewChainsShareOwnedStorageAndLifetime) {
 TEST(TileCompilerInitViewTest, BorrowedViewFeedsRealPreparation) {
     InitViewGraph g;
     const auto    input = g.Arg({ 1, 5, 8 }, true), raw = g.Arg({ 1, 8, 1 });
-    g.imported.inputs       = { input };
-    g.imported.initializers = { raw };
-    const auto view         = g.View(raw, { 8 });
-    const auto prepared     = g.CastHalf(view);
-    g.imported.outputs      = { g.Op("pd_op.add", { input, prepared }, { 1, 5, 8 }, {}, true) };
-    const auto   option     = K3Option(1);
-    auto         lowered    = framework::TileCompilerLowerWithMetadata(g.imported, option);
-    const auto & plan       = lowered.bufferization;
-    const auto & alias      = plan.View(plan.ViewId(view));
+    g.imported.inputs = { input };
+    g.imported.tensor_data.DeclareInitializer(raw);
+    const auto view      = g.View(raw, { 8 });
+    const auto prepared  = g.CastHalf(view);
+    g.imported.outputs   = { g.Op("pd_op.add", { input, prepared }, { 1, 5, 8 }, {}, true) };
+    const auto   option  = K3Option(1);
+    auto         lowered = framework::TileCompilerLowerWithMetadata(g.imported, option);
+    const auto & plan    = lowered.bufferization;
+    const auto & alias   = plan.View(plan.ViewId(view));
     EXPECT_TRUE(plan.Copies(view.defining_op()).empty());
     ASSERT_EQ(plan.Buffer(alias.buffer_id).owner, framework::SpineBufferOwner::kInitializer);
     EXPECT_EQ(alias.offset_bytes, 0);
@@ -3633,18 +4139,19 @@ TEST(TileCompilerInitViewTest, AliasReadsRequireCompletedProducer) {
     namespace ir = ::cinn::ir;
     InitViewGraph g;
     const auto    input = g.Arg({ 1, 5, 8 }, true), first = g.Arg({ 1, 4, 1 }), last = g.Arg({ 1, 4, 1 });
-    g.imported.inputs       = { input };
-    g.imported.initializers = { first, last };
-    const auto root         = g.Op("pd_op.concat",
-                                   {
+    g.imported.inputs = { input };
+    g.imported.tensor_data.DeclareInitializer(first);
+    g.imported.tensor_data.DeclareInitializer(last);
+    const auto root    = g.Op("pd_op.concat",
+                              {
                                first, last
     },
-                                   { 1, 8, 1 }, { { "axis", ::pir::Int64Attribute::get(g.context, 1) } });
-    const auto alias        = g.View(root, { 8 });
-    const auto cast         = g.CastHalf(alias);
-    g.imported.outputs      = { g.Op("pd_op.add", { input, cast }, { 1, 5, 8 }, {}, true) };
-    const auto option       = K3Option(1);
-    auto       lowered      = framework::TileCompilerLowerWithMetadata(g.imported, option);
+                              { 1, 8, 1 }, { { "axis", ::pir::Int64Attribute::get(g.context, 1) } });
+    const auto alias   = g.View(root, { 8 });
+    const auto cast    = g.CastHalf(alias);
+    g.imported.outputs = { g.Op("pd_op.add", { input, cast }, { 1, 5, 8 }, {}, true) };
+    const auto option  = K3Option(1);
+    auto       lowered = framework::TileCompilerLowerWithMetadata(g.imported, option);
     ASSERT_TRUE(lowered.bufferization.Copies(alias.defining_op()).empty());
     const auto      config  = g.Config(option);
     const auto      request = ::cinn::backends::BuildSpineEmitCRequest(lowered, config);
@@ -3718,7 +4225,7 @@ TEST(TileCompilerInitViewTest, IncompatibleForwardReshapeRetainsCopy) {
     builder.AddNode("consume", "MatMul", { "flat", "weight" }, { "out" });
     auto          graph = builder.Build();
     InitViewGraph g;
-    g.imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    g.imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(g.imported);
     const auto option  = K3Option(1);
     auto       lowered = framework::TileCompilerLowerWithMetadata(g.imported, option);
@@ -3869,7 +4376,7 @@ TEST(TileCompilerFrontendCanonicalTest, AnnotatedTransposedBiasedLinearViewsFold
                             { { 197, 768 } });
             g.outputs.push_back(observer->result(0));
         }
-        const auto initializers = g.initializers;
+        const auto initializers = g.constants.Initializers();
         for (int iteration = 0; iteration < 2; ++iteration) {
             g.Optimize();
             const auto matrices = g.Find("pd_op.matmul");
@@ -3885,7 +4392,7 @@ TEST(TileCompilerFrontendCanonicalTest, AnnotatedTransposedBiasedLinearViewsFold
             EXPECT_EQ(::pir::ValueDims(natural->result(0)), (::spacemit::core::SpineDims{ 1, 197, 768 }));
             EXPECT_TRUE(::pir::ValueDtype(natural->result(0)).isa<::pir::Float16Type>());
             EXPECT_EQ(g.outputs[0], natural->result(0));
-            EXPECT_EQ(g.initializers, initializers);
+            EXPECT_EQ(g.constants.Initializers(), initializers);
             EXPECT_EQ(g.Find("pd_op.reshape").size(), shared_inner ? 1U : 0U);
             if (shared_inner) {
                 EXPECT_EQ(observer->operand_source(0), inner);
@@ -4253,10 +4760,10 @@ TEST(TileCompilerFrontendCanonicalTest, SharedLinearRestoresFoldOnlyAsACompleteE
         // Drive this pass directly: an earlier CSE must not hide its all-use
         // obligation, including live output handles and a multi-use restore.
         for (int iteration = 0; iteration < 2; ++iteration) {
-            ::pir::PassManager manager(g.ctx);
-            auto               pass = ::pir::CreateMatmulViewFoldPass();
-            pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &g.constants);
-            pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+            ::pir::PassManager     manager(g.ctx);
+            auto                   pass = ::pir::CreateMatmulViewFoldPass();
+            ::pir::PirGraphContext pass_graph{ g.outputs, &g.constants };
+            pass_graph.Attach(*pass);
             manager.AddPass(std::move(pass));
             ASSERT_TRUE(manager.Run(&g.program));
             ASSERT_EQ(g.Find("pd_op.matmul").size(), 1U);
@@ -4298,12 +4805,12 @@ TEST(TileCompilerFrontendCanonicalTest, FlattenedMultiBatchRolesRequireReversibl
             ::paddle::dialect::SetReshapeResultRoles(outer.defining_op(),
                                                      { Role::kSpatial, Role::kBatch, Role::kChannel });
         }
-        g.outputs                 = { outer };
-        const auto         before = ::paddle::dialect::GetReshapeResultRoles(outer.defining_op());
-        ::pir::PassManager manager(g.ctx);
-        auto               pass = ::pir::CreateMatmulViewFoldPass();
-        pass->SetNotOwned<::pir::QuantizationContext>(::pir::kQuantizationContextAttr, &g.constants);
-        pass->SetNotOwned<std::vector<::pir::Value>>(::pir::kGraphOutputsAttr, &g.outputs);
+        g.outputs                     = { outer };
+        const auto             before = ::paddle::dialect::GetReshapeResultRoles(outer.defining_op());
+        ::pir::PassManager     manager(g.ctx);
+        auto                   pass = ::pir::CreateMatmulViewFoldPass();
+        ::pir::PirGraphContext pass_graph{ g.outputs, &g.constants };
+        pass_graph.Attach(*pass);
         manager.AddPass(std::move(pass));
         ASSERT_TRUE(manager.Run(&g.program));
         EXPECT_EQ(g.outputs[0], outer);
@@ -4351,9 +4858,9 @@ TEST(TileCompilerFrontendCanonicalTest, SplitBiasRequiresCompletePrivateConstant
         if (scenario == 5) {
             mm->operand(2).set_source(g.Constant({ 6 }, std::vector<float>(6, 0.25f)));
         }
-        const auto before = g.initializers.size();
+        const auto before = g.constants.Initializers().size();
         g.Optimize();
-        EXPECT_EQ(g.initializers.size(), before) << "rejected patterns must not register partial bias data";
+        EXPECT_EQ(g.constants.Initializers().size(), before) << "rejected patterns must not register partial bias data";
         EXPECT_EQ(g.Find("pd_op.add").size(), scenario == 0 ? 1U : 2U);
     }
 }
@@ -4372,15 +4879,15 @@ TEST(TileCompilerFrontendCanonicalTest, FullFrontendPipelineIsIdempotent) {
         data.resize(values.size() * sizeof(float));
         std::memcpy(data.data(), values.data(), data.size());
     }
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, payloads);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, payloads);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     const auto count             = imported.program->block()->size();
     const auto outputs           = imported.outputs;
-    const auto initializer_count = imported.initializers.size();
+    const auto initializer_count = imported.tensor_data.Initializers().size();
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     EXPECT_EQ(imported.program->block()->size(), count);
     EXPECT_EQ(imported.outputs, outputs);
-    EXPECT_EQ(imported.initializers.size(), initializer_count);
+    EXPECT_EQ(imported.tensor_data.Initializers().size(), initializer_count);
 }
 
 TEST(TileCompilerCostModelTest, LocalScheduleAndGroupCostRankTheSameTraffic) {
@@ -4426,7 +4933,7 @@ TEST(TileCompilerCostModelTest, CalibratedRatesFollowDtypeAndImplementation) {
     for (auto precision : { ModelPrecision::kQdqInt8, ModelPrecision::kF16, ModelPrecision::kF32 }) {
         SCOPED_TRACE(static_cast<int>(precision));
         auto graph    = BuildConvClassifier(precision, 16);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(
             *graph, precision == ModelPrecision::kQdqInt8 ? BuildQdqModelInitializerData(*graph) :
                                                             std::unordered_map<std::string, std::vector<uint8_t>>{});
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
@@ -4457,8 +4964,9 @@ TEST(TileCompilerCostModelTest, SmallWeightsDoNotEndSpatialFusionSearch) {
              ::spacemit::core::SpineDims{ 1, 512, 640, 16 },
              ::spacemit::core::SpineDims{ 1, 257, 320, 16 }
     }) {
-        auto graph    = BuildQuantizedSpatialConvChain(shape);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+        auto graph = BuildQuantizedSpatialConvChain(shape);
+        auto imported =
+            ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         const auto lowered = framework::TileCompilerLowerWithMetadata(imported, K3Option(4));
         size_t     fused   = 0;
@@ -4480,8 +4988,9 @@ TEST(TileCompilerCostModelTest, SmallWeightsDoNotEndSpatialFusionSearch) {
 }
 
 TEST(TileCompilerCostModelTest, EscapingSpatialProducerKeepsHaloOwnershipBoundary) {
-    auto graph    = BuildQuantizedSpatialConvChain({ 1, 257, 320, 16 }, true);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, BuildQdqModelInitializerData(*graph));
+    auto graph = BuildQuantizedSpatialConvChain({ 1, 257, 320, 16 }, true);
+    auto imported =
+        ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, BuildQdqModelInitializerData(*graph));
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     const auto lowered      = framework::TileCompilerLowerWithMetadata(imported, K3Option(4));
     size_t     convolutions = 0;
@@ -4500,7 +5009,7 @@ class TileCompilerDepthToSpaceStorageTest : public ::testing::Test {
         namespace ir  = ::cinn::ir;
         namespace spe = ::cinn::hlir::spe;
         auto graph    = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "CRD", true);
-        imported      = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+        imported      = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         for (auto & candidate : *imported.program->block()) {
             if (candidate.name() == "pd_op.depth_to_space") {
                 op = &candidate;
@@ -4599,8 +5108,8 @@ TEST(TileCompilerGatherLoweringTest, RetainedLastAxisUsesRemainingWorkerBudget) 
     const int64_t        indices[]{ 1, 0 };
     std::vector<uint8_t> bytes(sizeof(indices));
     std::memcpy(bytes.data(), indices, sizeof(indices));
-    auto   imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                                  { "indices", bytes }
+    auto   imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                                             { "indices", bytes }
     });
     auto   lowered  = framework::TileCompilerLowerWithMetadata(imported, K3Option(8));
     size_t gathers  = 0;
@@ -4627,10 +5136,11 @@ TEST(TileCompilerGatherLoweringTest, CoalescesOnlyPhysicallyContiguousRetainedSu
         const int64_t        indices[]{ 1, 0 };
         std::vector<uint8_t> bytes(sizeof(indices));
         std::memcpy(bytes.data(), indices, sizeof(indices));
-        auto               imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                                      { "indices", bytes }
+        auto imported =
+            ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                                     { "indices", bytes }
         });
-        ::pir::Operation * op       = nullptr;
+        ::pir::Operation * op = nullptr;
         for (auto & candidate : *imported.program->block()) {
             if (candidate.name() == "pd_op.gather") {
                 op = &candidate;
@@ -4687,8 +5197,8 @@ TEST(TileCompilerGatherLoweringTest, ScalarIndexStillPartitionsIndependentOutput
     std::vector<uint8_t> bytes(sizeof(index));
     std::memcpy(bytes.data(), &index, sizeof(index));
     auto   graph    = builder.Build();
-    auto   imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                                  { "indices", bytes }
+    auto   imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                                             { "indices", bytes }
     });
     // Exercise the native backend contract directly: frontend optimization now
     // canonicalizes this proven scalar initializer into Slice + Reshape.
@@ -4713,7 +5223,7 @@ TEST(TileCompilerGatherLoweringTest, ScalarIndexStillPartitionsIndependentOutput
 
 TEST(TileCompilerDepthToSpaceTest, AtomicPlanOwnsOneFullOutput) {
     auto graph    = BuildDepthToSpace(::spacemit::core::dtype::kFloat32, 2, "CRD", true);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph);
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     const auto lowered = framework::TileCompilerLowerWithMetadata(imported, K3Option(4));
     size_t     count   = 0;
@@ -4859,6 +5369,44 @@ TEST(SpePermuteScheduleTest, VectorDirectAttributeRejectsInvalidContracts) {
     call->attrs["spe.permute_vector_only"] = int{ 1 };
     call->attrs["spe.dtype"]               = std::string("float");
     EXPECT_ANY_THROW(entry->selector(0, call));
+}
+
+TEST(SpePermuteScheduleTest, EightByteMatrixTransposeEmitsPublicSpePermuteKernel) {
+    namespace codegen = ::cinn::backends;
+    for (const auto & [dtype, name] : {
+             std::pair{ ::spacemit::core::dtype::kFloat64, "f64" },
+             std::pair{ ::spacemit::core::dtype::kInt64,   "i64" }
+    }) {
+        SpineGraphTestBuilder builder(std::string("permute_8b_") + name);
+        builder.AddInput("x", { 2, 11, 13 }, dtype);
+        builder.AddOutput("y", { 2, 13, 11 }, dtype);
+        builder.AddNode("tr", "Transpose", { "x" }, { "y" }).AddAttribute("perm", std::vector<int>{ 0, 2, 1 });
+        auto graph = builder.Build();
+        EXPECT_NO_THROW(::spacemit::backend::SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph));
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        const auto option  = K3Option(2);
+        const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+        codegen::SpineEmitCHostConfig config;
+        config.region_id                = 1;
+        config.grid_size                = option.num_threads;
+        config.input_tensor_count       = imported.inputs.size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
+        config.output_tensor_count      = imported.outputs.size();
+        SpineArchInfoDef arch{};
+        arch.fields.vector_info              = 128;
+        arch.fields.core_ext_info.fields.rvv = 1;
+        config.arch                          = arch.value;
+        for (bool rvv : { false, true }) {
+            config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+            codegen::CodeGenCSpine emitter(option.target);
+            const auto unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+            const std::string expected = rvv ? "spekernel::rvv::spe_permute<8>(" : "spekernel::scalar::spe_permute<8>(";
+            EXPECT_NE(unit.forward_source.find(expected), std::string::npos) << unit.forward_source;
+            EXPECT_EQ(unit.forward_source.find("spe_memcpy2d<8>("), std::string::npos) << unit.forward_source;
+        }
+    }
 }
 
 // Whole-op family policy is stable across candidate tilings; it is not a
@@ -5177,6 +5725,84 @@ TEST(TileCompilerOpTest, LogSoftmaxAdmissionMatchesSingleAxisLowering) {
     }
 }
 
+TEST(TileCompilerOpTest, SoftmaxDeclarationsDistinguishPublicAndExtensionScopes) {
+    namespace abi = ::cinn::backends;
+    for (const std::string name : { "spe_softmax_nc", "spe_softmax_cn" }) {
+        SCOPED_TRACE(name);
+        const auto decl      = abi::SpeKernelEmitCDecls({
+            { { abi::SpeKernelScope::kSpeKernel, abi::SpeKernelArch::kScalar },    name },
+            { { abi::SpeKernelScope::kSpeKernelExt, abi::SpeKernelArch::kScalar }, name }
+        });
+        const auto signature = [&](const std::string & scope) {
+            const auto begin = decl.find("namespace mlir::speir::" + scope + "::scalar {");
+            return begin == std::string::npos ? std::string{} : decl.substr(begin, decl.find('}', begin) - begin);
+        };
+        EXPECT_NE(
+            signature("spekernel").find("void " + name + "(void * input, int64_t input_offset, int64_t input_stride,"),
+            std::string::npos);
+        EXPECT_NE(signature("spekernel_ext").find("void " + name + "(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),"),
+                  std::string::npos);
+    }
+}
+
+TEST(TileCompilerOpTest, SoftmaxPreservesIndependentPitchesAndReductionExtent) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+    const ::spacemit::core::SpineDims shape{ 3, 7 };
+    const auto                        bind = [&](const char * name, int64_t pitch) {
+        return spe::BindTileStorageView(
+            spe::MakeTempTensor(name, { ir::Expr(shape[0]), ir::Expr(pitch) }, ::cinn::common::F32()),
+            spe::Residency::kDdr, framework::LogicalDomain(shape), std::vector<ir::Expr>(2, ir::Expr(int64_t(0))),
+            framework::LogicalDomain(shape));
+    };
+    for (int axis : { 0, 1 }) {
+        SCOPED_TRACE(axis);
+        auto   graph    = BuildSoftmaxSingleOp(ModelPrecision::kF32, shape, axis);
+        auto   imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        auto & op       = imported.program->block()->front();
+        ASSERT_EQ(op.name(), "pd_op.softmax");
+        // Limit the NC call to two columns, with a one-column tail.
+        framework::TargetCapabilities caps;
+        caps.per_core_tcm_bytes = 2 * (shape[0] + 1) * sizeof(float);
+        if (axis == 0) {
+            const auto tile = framework::DecideSoftmaxColumnTile(caps, shape[0], shape[1]);
+            ASSERT_EQ(tile, 2);
+            op.set_attribute("column_tile", ::pir::Int64Attribute::get(op.ir_context(), tile));
+        }
+        const auto      input = bind("softmax_input", 9);
+        spe::TileOutput output;
+        output.storage          = bind("softmax_output", 11);
+        output.iteration_region = output.defined_region = output.storage.logical_domain;
+        const framework::LogicalShapeTable shapes{
+            { op.operand_source(0), shape },
+            { op.result(0),         shape }
+        };
+        const auto access     = framework::GetSpmdParallelInterface("softmax")->DescribeTileAccess(op, shapes);
+        auto       invocation = spe::MakeOpTileInvocation(&op, { size_t(0) }, { input }, { output }, access);
+        spe::VerifyInvocationCoverage(&invocation, {}, {});
+        const auto body  = spe::LowerSoftmax(invocation, {});
+        const auto calls = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * e) {
+            const auto * call = e->As<ir::Call>();
+            return call && (call->name == "spe_softmax_nc" || call->name == "spe_softmax_cn");
+        });
+        ASSERT_EQ(calls.size(), 1U);
+        const auto * call = calls.begin()->As<ir::Call>();
+        ASSERT_EQ(call->read_args.size(), 9U);
+        for (size_t slot : { 2u, 5u }) {
+            const auto * strides = call->read_args[slot].As<ir::Call>();
+            ASSERT_NE(strides, nullptr);
+            ASSERT_EQ(strides->read_args.size(), 2U);
+            EXPECT_EQ(strides->read_args[0].as_int64(), (slot == 2 ? 9 : 11) * sizeof(float));
+            EXPECT_EQ(strides->read_args[1].as_int64(), sizeof(float));
+        }
+        EXPECT_EQ(call->read_args[7].as_int64(), shape[axis]);
+        const int64_t floats = axis == 0 ? 2 * (shape[0] + 1) : shape[1] + 8;
+        EXPECT_EQ(call->read_args[8].as_tensor()->shape[0].as_int64(), floats);
+        const auto budget = framework::GetSpmdTempBufferInterface("softmax")->GetBudget(shape, op);
+        EXPECT_EQ(budget.temp_buffer_size, floats * sizeof(float));
+    }
+}
+
 TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
     namespace codegen = ::cinn::backends;
     const auto option = K3Option(3);
@@ -5193,7 +5819,7 @@ TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
             node.SetSinceVersion(13);
             node.AddAttribute("axis", axis);
             const auto graph    = builder.Build();
-            auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+            auto       imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
             ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
             const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
 
@@ -5201,13 +5827,13 @@ TEST(TileCompilerOpTest, SoftmaxEmitCResolvesExtensionForBothLayouts) {
             config.region_id                = 1;
             config.grid_size                = option.num_threads;
             config.input_tensor_count       = imported.inputs.size();
-            config.initializer_tensor_count = imported.initializers.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
             config.output_tensor_count      = imported.outputs.size();
             SpineArchInfoDef arch{};
             arch.fields.vector_info              = 128;
             arch.fields.core_ext_info.fields.rvv = 1;
             config.arch                          = arch.value;
-            const std::string kernel             = axis == 2 ? "spe_softmax_nc" : "spe_softmax_cn";
+            const std::string kernel             = axis == 2 ? "spe_softmax_cn" : "spe_softmax_nc";
             for (bool rvv : { false, true }) {
                 SCOPED_TRACE(rvv);
                 config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
@@ -5230,7 +5856,7 @@ TEST(TileCompilerOpTest, DepthwiseEmitsTargetBoundChannelBlock) {
         const auto data     = precision == ModelPrecision::kQdqInt8 ?
                                   BuildQdqModelInitializerData(*graph) :
                                   std::unordered_map<std::string, std::vector<uint8_t>>{};
-        auto       imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+        auto       imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
 
@@ -5239,7 +5865,7 @@ TEST(TileCompilerOpTest, DepthwiseEmitsTargetBoundChannelBlock) {
         config.grid_size                = option.num_threads;
         config.arch                     = caps.arch_info.value;
         config.input_tensor_count       = imported.inputs.size();
-        config.initializer_tensor_count = imported.initializers.size();
+        config.initializer_tensor_count = imported.constant_bindings.sources.size();
         config.output_tensor_count      = imported.outputs.size();
         ::cinn::backends::CodeGenCSpine codegen(option.target);
         const auto                      unit =
@@ -5261,7 +5887,7 @@ TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
     node.SetSinceVersion(11);
     node.AddAttribute("axis", 1);
     auto graph    = builder.Build();
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     ASSERT_EQ(imported.program->block()->size(), 3u);
     EXPECT_EQ(imported.program->block()->front().name(), "pd_op.reshape");
     EXPECT_EQ(imported.program->block()->back().name(), "pd_op.reshape");
@@ -5291,12 +5917,13 @@ TEST(TileCompilerOpTest, LegacyLogSoftmaxViewsReachSingleAxisLoweringAndEmitC) {
         arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
     config.arch                     = arch.value;
     config.input_tensor_count       = imported.inputs.size();
-    config.initializer_tensor_count = imported.initializers.size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
     config.output_tensor_count      = imported.outputs.size();
     ::cinn::backends::CodeGenCSpine codegen(option.target);
     const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
-    EXPECT_NE(unit.forward_source.find("spe_log_softmax_nc"), std::string::npos);
-    EXPECT_EQ(unit.forward_source.find("spe_softmax_nc"), std::string::npos);
+    EXPECT_NE(unit.forward_source.find("spe_log_softmax_cn"), std::string::npos);
+    EXPECT_EQ(unit.forward_source.find("spe_softmax_cn"), std::string::npos);
+    EXPECT_EQ(unit.forward_source.find("BindContribOperatorWorkspace"), std::string::npos);
 }
 
 TEST(TileCompilerResizeTest, OnlyTwoDimensionalResizeIsAdmitted) {
@@ -5322,8 +5949,8 @@ TEST(TileCompilerResizeTest, RenamedTwoDimensionalOpKeepsExistingLower) {
     const float          scales[]{ 1.f, float(spec.h_scale), float(spec.w_scale), 1.f };
     std::vector<uint8_t> bytes(sizeof(scales));
     std::memcpy(bytes.data(), scales, sizeof(scales));
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {
-                                                                                  { "scales", bytes }
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {
+                                                                                             { "scales", bytes }
     });
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     auto option = K3Option(3);
@@ -5339,7 +5966,7 @@ TEST(TileCompilerResizeTest, RenamedTwoDimensionalOpKeepsExistingLower) {
 // what the frontend external-port pass exists to prevent.
 TEST(TileCompilerOpTest, CallerPortCopiesGetTheirOwnTiledGroup) {
     auto graph    = BuildExternalPortConcatBlock(ModelPrecision::kF32);
-    auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
     ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
     auto option = K3Option(4);
     framework::RunPassesTargetSpecialization(imported, option);
@@ -5572,6 +6199,209 @@ TEST(TileCompilerOpTest, EmptyScratchClearsReportedPeak) {
     EXPECT_EQ(peak_bytes, 0U) << "a function without scratch must report zero even with a reused sink";
 }
 
+// Full-span resident constants (e.g. group_prepare weights/biases) conflict
+// with every other buffer and must pack contiguously at offset 0 rather than
+// landing mid-arena between transient buffers and fragmenting holes.
+TEST(TileCompilerOpTest, UniversalResidentConstantsPackWithoutMidArenaWall) {
+    const std::vector<framework::SpmdScratchInterval> per_tensor = {
+        { "c_w0", 96256,  0, 3 },
+        { "c_w1", 96256,  0, 3 },
+        { "t_a",  102400, 1, 1 },
+        { "t_b",  94208,  1, 1 },
+        { "t_d",  122880, 3, 3 },
+        { "t_e",  77824,  3, 3 },
+    };
+    const std::vector<framework::SpmdScratchInterval> lumped = {
+        { "const_lumped", 192512, 0, 3 },
+        { "t_a",          102400, 1, 1 },
+        { "t_b",          94208,  1, 1 },
+        { "t_d",          122880, 3, 3 },
+        { "t_e",          77824,  3, 3 },
+    };
+    const auto per_tensor_plan = framework::SimulateSpmdAllocation(per_tensor);
+    const auto lumped_plan     = framework::SimulateSpmdAllocation(lumped);
+    EXPECT_EQ(per_tensor_plan.peak_bytes, 393216)
+        << "universal-conflict resident priority must prevent smaller constants from forming a mid-arena wall";
+    EXPECT_EQ(per_tensor_plan.peak_bytes, lumped_plan.peak_bytes);
+    const int64_t o0 = per_tensor_plan.offset_by_name.at("c_w0");
+    const int64_t o1 = per_tensor_plan.offset_by_name.at("c_w1");
+    EXPECT_EQ(std::min(o0, o1), 0);
+    EXPECT_EQ(std::max(o0, o1), 96256);
+}
+
+// When largest-first fragments a non-universal multi-epoch bottleneck above the
+// simultaneous-live lower bound, the deterministic bottleneck-pressure-first
+// order must eliminate the wasted gap.
+TEST(TileCompilerOpTest, BottleneckPressurePlacementAvoidsTwoEpochFragmentation) {
+    // None of these intervals is universal (min_death = 1, max_birth = 3).
+    // Simultaneous live bytes peak at epoch 2 = 393,216 B. Largest-first places
+    // var_116 [0,1] (107,520) and dc_pack [1,2] (101,376) ahead of epoch-2
+    // buffers, leaving a 9,216 B gap and pushing peak to 402,432 B.
+    const std::vector<framework::SpmdScratchInterval> intervals = {
+        { "residual",  98304,  0, 2 },
+        { "var_116",   107520, 0, 1 },
+        { "dc_pack",   101376, 1, 2 },
+        { "var_117",   98304,  2, 3 },
+        { "dc_weight", 95232,  2, 2 },
+        { "tail",      65536,  3, 3 },
+    };
+    const auto plan = framework::SimulateSpmdAllocation(intervals);
+    EXPECT_EQ(plan.peak_bytes, 393216)
+        << "bottleneck-pressure-first order must pack the 2-epoch bottleneck to its exact simultaneous-live bound";
+}
+
+// Rule-derived EvaluateScratchPhases must model preamble-hoisted calls (empty
+// loop_deps) as separate sequential phases ahead of the compute loop, matching
+// ApplyLoopSchedule + ComputeSpmdScratchLayout on both buffer lifetimes and
+// per-tensor Level-A residency.
+TEST(TileCompilerScratchLivenessTest, MultiPhaseEvaluateScratchPhasesMatchesLoweringLayout) {
+    namespace ir  = ::cinn::ir;
+    namespace spe = ::cinn::hlir::spe;
+
+    // 2D materialized 1x1 conv schedule: epilogue_init, bias_stage, and pack
+    // have empty loop_deps (hoisted to preamble); weight_copy and compute sit
+    // inside the (n, ocb) compute loop.
+    ir::Var                    n("n"), ocb("ocb");
+    std::vector<spe::LoopAxis> axes = {
+        { n,   ir::Expr(int64_t{ 1 }),  0  },
+        { ocb, ir::Expr(int64_t{ 64 }), 32 },
+    };
+    spe::SpeCallDecl pack_call{ ir::Expr(),     {},   { "temp_pack" }, {}, { 101376 }, {}, spe::kPackWriteCost,
+                                spe::kCallPack, false };
+    pack_call.tcm_tensor_reads = {
+        spe::ExternalReadAccess{ 98304, {} }
+    };
+    std::vector<spe::SpeCallDecl> calls = {
+        { ir::Expr(), {},         {},                     {},                                  {},        {}, 1, spe::kCallEpilogueInit, false },
+        { ir::Expr(), {},         { "bias_pad" },         {},                                  { 64 },    {}, 1, spe::kCallBiasStage,    false },
+        pack_call,
+        { ir::Expr(), { ocb },    { "mmt4d_weight_tcm" }, {},                                  { 95232 }, {}, 1, spe::kCallWeightCopy,   false },
+        { ir::Expr(), { n, ocb }, {},                     { "temp_pack", "mmt4d_weight_tcm" }, {},        {}, 1, spe::kCallCompute,      true  },
+    };
+    std::vector<spe::ScratchFootprint> footprints = {
+        { "bias_pad",         256,    {}, {} },
+        { "temp_pack",        101376, {}, {} },
+        { "mmt4d_weight_tcm", 95232,  {}, {} },
+    };
+    const auto problem = spe::DeclareLoopSchedule(calls, axes, footprints);
+    const auto phases  = spe::EvaluateScratchPhases(problem, spe::LoopScheduleDecision{});
+    ASSERT_EQ(phases.phase_count, 4);
+    EXPECT_EQ(phases.input_last_phase, 2) << "pack reads in-group input in preamble phase 2";
+    EXPECT_EQ(phases.output_first_phase, 3) << "compute writes output in loop phase 3";
+    ASSERT_EQ(phases.buffers.size(), 3U);
+    EXPECT_EQ(phases.buffers[0].birth_phase, 1);
+    EXPECT_EQ(phases.buffers[0].death_phase, 3) << "preamble-written bias_pad stays live through compute";
+    EXPECT_EQ(phases.buffers[1].birth_phase, 2);
+    EXPECT_EQ(phases.buffers[1].death_phase, 3) << "temp_pack bridges preamble pack and compute loop";
+    EXPECT_EQ(phases.buffers[2].birth_phase, 3);
+    EXPECT_EQ(phases.buffers[2].death_phase, 3) << "loop-local weight does not overlap preamble input read";
+
+    // Build a 3-op PIR chain [producer -> conv_2d -> consumer] whose
+    // intermediate tensors are 98,304 B each (1x384x128 fp16), plus a pair of
+    // unaligned prepared constants (96 B + 96 B -> per-tensor 2 * 128 = 256 B
+    // vs lumped 192 B).
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx     = ::pir::IrContext::Instance();
+    auto *         block   = program.block();
+    const auto     f16     = ::pir::Float16Type::get(ctx);
+    const auto     type    = ::pir::DenseTensorType::get(ctx, f16, ::common::make_ddim({ 1, 384, 128 }));
+    auto           arg0    = block->AddArg(type);
+    const auto     mk_relu = [&](::pir::Value input) {
+        ::pir::AttributeMap       attrs;
+        std::vector<::pir::Value> ins{ input };
+        ::paddle::dialect::NormalizeQuantizationOperands("pd_op.relu", &ins, &attrs, ctx);
+        auto * op = ::pir::Operation::Create(ins, attrs, { type }, ctx->GetRegisteredOpInfo("pd_op.relu"));
+        block->push_back(op);
+        return op;
+    };
+    auto *                                    prod = mk_relu(arg0);
+    auto *                                    mid  = mk_relu(prod->result(0));
+    auto *                                    cons = mk_relu(mid->result(0));
+    const std::vector<::pir::Operation *>     ops{ prod, mid, cons };
+    std::vector<framework::OperationTilePlan> plans;
+    for (auto * op : ops) {
+        framework::OperationTilePlan plan;
+        plan.source_op     = op;
+        plan.output_shape  = { 1, 384, 128 };
+        plan.tile_count    = 1;
+        plan.parallel_grid = 1;
+        plans.push_back(plan);
+    }
+    const std::vector<spe::ScheduledOpPhases> op_phases = {
+        spe::ScheduledOpPhases{},
+        phases,
+        spe::ScheduledOpPhases{},
+    };
+    // Per-tensor prepared constants (96 B + 96 B) round up individually to 128 + 128 = 256 B.
+    const std::vector<std::vector<int64_t>> prepared_per_tensor = {
+        {},
+        { 96, 96 },
+        {}
+    };
+    const int64_t multi_phase_peak =
+        framework::EvaluateUnifiedFootprint(ops, plans, op_phases, 393216, nullptr, 0, &prepared_per_tensor);
+
+    // Lower the exact same 3-op chain using ApplyLoopSchedule for the middle op
+    // and verify ComputeSpmdScratchLayout produces the identical byte peak.
+    const auto mk_buf = [](const std::string & name, int64_t bytes) {
+        const std::vector<ir::Expr> shape{ ir::Expr(bytes) };
+        auto                        t = ir::_Tensor_::Make(name, ::cinn::common::Int(8), shape, shape);
+        t->WithBuffer();
+        return t;
+    };
+    auto       c0       = mk_buf("tcm_prepared_0", 96);
+    auto       c1       = mk_buf("tcm_prepared_1", 96);
+    auto       var_in   = mk_buf("var_in", 98304);
+    auto       var_out  = mk_buf("var_out", 98304);
+    auto       bias_pad = mk_buf("bias_pad", 256);
+    auto       t_pack   = mk_buf("temp_pack", 101376);
+    auto       t_weight = mk_buf("mmt4d_weight_tcm", 95232);
+    const auto mk_call  = [](const std::string & fn, const std::vector<ir::Expr> & reads,
+                            const std::vector<ir::Expr> & writes) {
+        return ir::Call::Make(::cinn::common::Void(), fn, reads, writes, ir::CallType::Intrinsic);
+    };
+    std::vector<spe::SpeCallDecl> lowered_calls = calls;
+    lowered_calls[0].call                       = mk_call("epilogue_init", {}, {});
+    lowered_calls[1].call                       = mk_call("bias_stage", {}, { bias_pad });
+    lowered_calls[2].call                       = mk_call("spe_pack", { var_in }, { t_pack });
+    lowered_calls[3].call                       = mk_call("weight_copy", {}, { t_weight });
+    lowered_calls[4].call                   = mk_call("compute", { t_pack, t_weight, bias_pad, c0, c1 }, { var_out });
+    const ir::stmt::BlockRef       mid_body = spe::ApplyLoopSchedule(lowered_calls, axes, spe::LoopScheduleDecision{});
+    std::vector<ir::stmt::StmtRef> dispatch_stmts;
+    dispatch_stmts.push_back(ir::stmt::Evaluate(mk_call("prod_op", {}, { var_in })));
+    for (const auto & stmt : mid_body->stmts()) {
+        dispatch_stmts.push_back(stmt);
+    }
+    dispatch_stmts.push_back(ir::stmt::Evaluate(mk_call("cons_op", { var_out }, {})));
+    const ir::stmt::IfThenElse tile_guard(ir::Expr(true), ir::stmt::BlockRef(dispatch_stmts),
+                                          ir::stmt::BlockRef(std::vector<ir::stmt::StmtRef>{}));
+    const ir::stmt::For        tile_loop(ir::Var("tile_inner"), ir::Expr(0), ir::Expr(2), ir::ForType::Serial,
+                                         ir::DeviceAPI::Host, ir::stmt::BlockRef({ tile_guard }));
+    const ir::stmt::BlockRef   full_body({
+        ir::stmt::Evaluate(mk_call("prep_0", {}, { c0 })),
+        ir::stmt::Evaluate(mk_call("prep_1", {}, { c1 })),
+        tile_loop,
+    });
+    const auto                 lowered_plan = ::cinn::optim::ComputeSpmdScratchLayout(
+        { c0->buffer, c1->buffer, var_in->buffer, var_out->buffer, bias_pad->buffer, t_pack->buffer, t_weight->buffer },
+        full_body);
+    EXPECT_EQ(multi_phase_peak, lowered_plan.peak_bytes)
+        << "multi-phase EvaluateUnifiedFootprint must match ApplyLoopSchedule + ComputeSpmdScratchLayout exactly";
+
+    // Contrast with legacy single-epoch modeling: var_in and var_out falsely
+    // overlap with weight_tcm at the middle op, inflating the single-epoch peak.
+    const std::vector<std::vector<int64_t>> single_epoch_b = {
+        {},
+        { 256, 101376, 95232 },
+        {}
+    };
+    const std::vector<int64_t> lumped_a = { 0, 192, 0 };
+    const int64_t              single_epoch_peak =
+        framework::EvaluateUnifiedFootprint(ops, plans, single_epoch_b, 393216, nullptr, 0, &lumped_a);
+    EXPECT_GT(single_epoch_peak, lowered_plan.peak_bytes);
+}
+
 // Keep real source operations from the shared graph builder, but construct
 // the actual lowered writes separately from the metadata being checked.
 class TileCompilerKernelWriteTest : public ::testing::Test {
@@ -5579,7 +6409,7 @@ class TileCompilerKernelWriteTest : public ::testing::Test {
     void SetUp() override {
         namespace ir = ::cinn::ir;
         auto graph   = BuildElementwiseBlock(ModelPrecision::kF32);
-        imported     = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, {});
+        imported     = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
         for (auto & op : *imported.program->block()) {
             if (op.name() == "pd_op.add" || op.name() == "pd_op.tanh") {
                 compute_ops.push_back(&op);
@@ -5670,6 +6500,167 @@ TEST_F(TileCompilerKernelWriteTest, EveryOperationRequiresItsOwnLoop) {
     } catch (const std::exception & error) {
         EXPECT_NE(std::string(error.what()).find("missing operation tile loop"), std::string::npos) << error.what();
     }
+}
+
+TEST(SpeIm2colScheduleTest, Pointwise1x1MaterializesWhenPrepareCapacityIsZero) {
+    namespace spe = ::cinn::hlir::spe;
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Builder builder(ctx, program.block());
+    const auto     arg = [&](::spacemit::core::SpineDims shape, ::pir::Type dtype) {
+        return program.block()->AddArg(::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(shape)));
+    };
+    const auto i8  = ::pir::Int8Type::get(ctx);
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    const auto i32 = ::pir::Int32Type::get(ctx);
+    // Stage-3 ResNet-50 1x1 s1 conv1 shape: [1, 14, 14, 1024] -> [1, 14, 14, 256],
+    // OC-tiled across 4 workers (nominal OC tile = 64).
+    auto       op  = builder.Build<::paddle::dialect::Conv2dIm2colMmt4dOp>(
+        arg({ 1, 14, 14, 1024 }, i8), arg({ 8, 64, 32, 16 }, i8), arg({ 256 }, f32), ::pir::Value{}, ::pir::Value{},
+        ::pir::Value{}, std::vector<int64_t>{ 1, 14, 14, 256 }, 16, 32, 16, 140, "NHWC", std::vector<int64_t>{ 1, 1 },
+        std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 1, 1 }, 1, false,
+        arg({ 256 }, f32), arg({ 8, 32 }, i32), arg({ 1 }, i8), "int8");
+
+    framework::OperationTilePlan plan;
+    plan.source_op    = op.operation();
+    plan.output_shape = { 1, 14, 14, 256 };
+    plan.tile_axes    = {
+        { 3, 256, 64, 4 }
+    };
+    plan.tile_count    = 4;
+    plan.parallel_grid = 4;
+
+    // prepare_capacity == 0 disables whole-weight preparation (typical for
+    // OC-split tiles), yet 2D full-window materialization must still be offered
+    // so SolveLoopScheduleCandidates arbitrates it against operation_budget.
+    const auto declared = framework::DeclareLoopSchedule(*op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    ASSERT_EQ(declared->problem.axes.size(), 4U);
+    ASSERT_EQ(declared->alternatives.size(), 1U);
+    EXPECT_EQ(declared->alternatives.front().axes.size(), 2U);
+
+    std::vector<spe::LoopScheduleProblem> problems{ declared->problem, declared->alternatives.front() };
+    // Full 384 KB budget fits temp_pack (13*64*16*16 = 212992 B) + weight (65536 B) = 278528 B.
+    const auto                            full_sel = spe::SolveLoopScheduleCandidates(problems, 393216);
+    ASSERT_TRUE(full_sel.result.solved);
+    EXPECT_EQ(full_sel.problem_index, 1U) << "2D materialized schedule should win when it fits operation_budget";
+
+    // Tighter budget (128 KB) cannot fit 2D temp_pack, so solver falls back cleanly to 4-axis.
+    const auto tight_sel = spe::SolveLoopScheduleCandidates(problems, 131072);
+    ASSERT_TRUE(tight_sel.result.solved);
+    EXPECT_EQ(tight_sel.problem_index, 0U) << "4-axis schedule must win when 2D exceeds operation_budget";
+}
+
+TEST(SpeIm2colScheduleTest, Pointwise1x1WTiledRejects2DMaterialization) {
+    namespace spe = ::cinn::hlir::spe;
+    using ::cinn::ir::Expr;
+    ::paddle::dialect::RegisterOperatorDialect();
+    ::pir::Program program(::pir::IrContext::Instance());
+    auto *         ctx = ::pir::IrContext::Instance();
+    ::pir::Builder builder(ctx, program.block());
+    const auto     arg = [&](::spacemit::core::SpineDims shape, ::pir::Type dtype) {
+        return program.block()->AddArg(::pir::DenseTensorType::get(ctx, dtype, ::common::make_ddim(shape)));
+    };
+    const auto i8  = ::pir::Int8Type::get(ctx);
+    const auto f32 = ::pir::Float32Type::get(ctx);
+    const auto i32 = ::pir::Int32Type::get(ctx);
+    auto       op  = builder.Build<::paddle::dialect::Conv2dIm2colMmt4dOp>(
+        arg({ 1, 14, 14, 256 }, i8), arg({ 4, 16, 32, 16 }, i8), arg({ 128 }, f32), ::pir::Value{}, ::pir::Value{},
+        ::pir::Value{}, std::vector<int64_t>{ 1, 14, 14, 128 }, 16, 32, 16, 140, "NHWC", std::vector<int64_t>{ 1, 1 },
+        std::vector<int64_t>{ 0, 0, 0, 0 }, std::vector<int64_t>{ 1, 1 }, std::vector<int64_t>{ 1, 1 }, 1, false,
+        arg({ 128 }, f32), arg({ 4, 32 }, i32), arg({ 1 }, i8), "int8");
+
+    // W-tiled multi-row window (W=7 < in_w=14, H=14 > 1): rows are not contiguous in NHWC.
+    framework::OperationTilePlan plan;
+    plan.source_op    = op.operation();
+    plan.output_shape = { 1, 14, 14, 128 };
+    plan.tile_axes    = {
+        { 2, 14, 7, 2 }
+    };
+    plan.tile_count    = 2;
+    plan.parallel_grid = 2;
+
+    const auto declared = framework::DeclareLoopSchedule(*op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared->problem.axes.size(), 4U);
+    EXPECT_TRUE(declared->alternatives.empty()) << "W-tiled multi-row 1x1 s1 must not expose 2D materialized candidate";
+
+    const std::vector<Expr>    ext{ Expr(int64_t{ 1 }), Expr(int64_t{ 14 }), Expr(int64_t{ 7 }), Expr(int64_t{ 128 }) };
+    const std::vector<int64_t> nom{ 1, 14, 7, 128 };
+    EXPECT_ANY_THROW(spe::DeclareConv2dIm2colMmt4dSchedule(op, 256, ext, nom, 1, 393216, 0, false, false, true));
+}
+
+TEST(SpeDirectConvScheduleTest, MaterializedAlternativesAvailableWhenPrepareCapacityIsZero) {
+    namespace spe = ::cinn::hlir::spe;
+    DirectScheduleFixture        fixture(64, 128, /*quantized=*/true);
+    framework::OperationTilePlan plan;
+    plan.source_op     = fixture.op.operation();
+    plan.output_shape  = { 1, 7, 35, 128 };
+    plan.tile_count    = 1;
+    plan.parallel_grid = 1;
+
+    const auto declared =
+        framework::DeclareLoopSchedule(*fixture.op.operation(), plan, spe::FeatureSource::kDdr, 0, 393216, 0);
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared->problem.axes.size(), 4U);
+    // Expect 4-axis(staged) as primary, plus 2D(staged), 4-axis(ddr), 2D(ddr) as alternatives.
+    ASSERT_EQ(declared->alternatives.size(), 3U);
+    std::size_t count_2d = 0;
+    for (const auto & alt : declared->alternatives) {
+        if (alt.axes.size() == 2U) {
+            ++count_2d;
+        }
+    }
+    EXPECT_EQ(count_2d, 2U);
+}
+
+TEST(TileCompilerOpTest, WholeOperatorForwardPrepareEmitsSharedWorkspaceBinding) {
+    SpineGraphTestBuilder builder("whole_op_shared_workspace_codegen");
+    builder.AddInput("x", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("cos", { 1, 7, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddInput("sin", { 1, 7, 4 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddTensor("h", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    builder.AddOutput("y", { 1, 2, 7, 8 }, ::spacemit::core::dtype::kFloat32);
+    auto & rot0 = builder.AddNode("rot0", "RotaryEmbedding", { "x", "cos", "sin" }, { "h" });
+    rot0.SetSinceVersion(23);
+    rot0.AddAttribute("num_heads", 2);
+    rot0.AddAttribute("interleaved", 1);
+    auto & rot1 = builder.AddNode("rot1", "RotaryEmbedding", { "h", "cos", "sin" }, { "y" });
+    rot1.SetSinceVersion(23);
+    rot1.AddAttribute("num_heads", 2);
+    rot1.AddAttribute("interleaved", 0);
+
+    auto graph    = builder.Build();
+    auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
+    ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+    const auto option  = K3Option(4);
+    const auto lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+
+    ::cinn::backends::SpineEmitCHostConfig config;
+    config.region_id = 1;
+    config.grid_size = option.num_threads;
+    SpineArchInfoDef arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(
+        arch, SpineCoreArchID(spert::backend_info(option.target.backend_handle()).core_arch_id));
+    config.arch                     = arch.value;
+    config.input_tensor_count       = imported.inputs.size();
+    config.initializer_tensor_count = imported.constant_bindings.sources.size();
+    config.output_tensor_count      = imported.outputs.size();
+    ::cinn::backends::CodeGenCSpine codegen(option.target);
+    const auto unit = codegen.CompileSpine(lowered.module, ::cinn::backends::BuildSpineEmitCRequest(lowered, config));
+
+    const auto        site0_pos = unit.forward_source.find("RotaryEmbeddingPrepare(runtime, 0ll,");
+    const auto        site1_pos = unit.forward_source.find("RotaryEmbeddingPrepare(runtime, 1ll,");
+    const std::string bind_call = "mlir::speir::speoperator::BindContribOperatorWorkspace(runtime, " +
+                                  std::to_string(::cinn::backends::kContribOperatorWorkspace) + "ll)";
+    const auto bind_pos = unit.forward_source.find(bind_call);
+    ASSERT_NE(site0_pos, std::string::npos);
+    ASSERT_NE(site1_pos, std::string::npos);
+    ASSERT_NE(bind_pos, std::string::npos);
+    EXPECT_LT(site0_pos, site1_pos);
+    EXPECT_LT(site1_pos, bind_pos);
+    EXPECT_EQ(unit.forward_source.find("BindContribOperatorWorkspace", bind_pos + bind_call.size()), std::string::npos);
 }
 
 }  // namespace

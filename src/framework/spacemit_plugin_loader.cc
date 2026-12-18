@@ -39,7 +39,7 @@ void PluginLibrary::Load() {
     handle_ = dlopen(path_.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle_) {
         const char * error = dlerror();
-        throw std::runtime_error("Failed to load plugin: " + path_ + ", error: " + (error ? error : "unknown"));
+        SPINE_THROW_EX("Failed to load plugin: {}, error: {}", path_, (error ? error : "unknown"));
     }
 
     // ========================================================================
@@ -49,16 +49,13 @@ void PluginLibrary::Load() {
     auto get_abi_version = reinterpret_cast<GetAbiVersionFunc>(dlsym(handle_, "SpacemitPluginGetAbiVersion"));
     if (!get_abi_version) {
         Unload();
-        throw std::runtime_error("Plugin missing SpacemitPluginGetAbiVersion: " + path_);
+        SPINE_THROW_EX("Plugin missing SpacemitPluginGetAbiVersion: {}", path_);
     }
 
     uint32_t plugin_abi = get_abi_version();
     if (plugin_abi != kSpacemitEpAbiVersion) {
         Unload();
-        std::ostringstream oss;
-        oss << "ABI version mismatch: plugin=" << plugin_abi << ", EP=" << kSpacemitEpAbiVersion << " (" << path_
-            << ")";
-        throw std::runtime_error(oss.str());
+        SPINE_THROW_EX("ABI version mismatch: plugin={}, EP={} ({})", plugin_abi, kSpacemitEpAbiVersion, path_);
     }
 
     // ========================================================================
@@ -68,13 +65,13 @@ void PluginLibrary::Load() {
     auto get_metadata = reinterpret_cast<GetMetadataFunc>(dlsym(handle_, "SpacemitPluginGetMetadata"));
     if (!get_metadata) {
         Unload();
-        throw std::runtime_error("Plugin missing SpacemitPluginGetMetadata: " + path_);
+        SPINE_THROW_EX("Plugin missing SpacemitPluginGetMetadata: {}", path_);
     }
 
     const auto * meta = get_metadata();
     if (!meta || !meta->name || !meta->version || !meta->min_ep_version) {
         Unload();
-        throw std::runtime_error("Plugin metadata incomplete: " + path_);
+        SPINE_THROW_EX("Plugin metadata incomplete: {}", path_);
     }
 
     plugin_name_    = meta->name;
@@ -85,10 +82,8 @@ void PluginLibrary::Load() {
     // 空字符串表示插件没有最低版本要求，跳过检查
     if (!min_ep_version_.empty() && !SemVerLessEqual(min_ep_version_, kSpacemitEpVersion)) {
         Unload();
-        std::ostringstream oss;
-        oss << "Plugin '" << plugin_name_ << "' requires EP >= " << min_ep_version_ << ", but current EP is "
-            << kSpacemitEpVersion << " (" << path_ << ")";
-        throw std::runtime_error(oss.str());
+        SPINE_THROW_EX("Plugin '{}' requires EP >= {}, but current EP is {} ({})", plugin_name_, min_ep_version_,
+                       kSpacemitEpVersion, path_);
     }
 
     // ========================================================================
@@ -98,7 +93,7 @@ void PluginLibrary::Load() {
     InitFunc init_func = reinterpret_cast<InitFunc>(dlsym(handle_, "SpacemitPluginInit"));
     if (!init_func) {
         Unload();
-        throw std::runtime_error("Plugin missing SpacemitPluginInit: " + path_);
+        SPINE_THROW_EX("Plugin missing SpacemitPluginInit: {}", path_);
     }
 
     // 创建 registrar 并传入插件，收集算子注册
@@ -110,7 +105,7 @@ void PluginLibrary::Load() {
     } catch (const std::exception & e) {
         registry.RollbackPlugin(plugin_name_);
         Unload();
-        throw std::runtime_error(std::string("Plugin init failed: ") + e.what() + " (" + path_ + ")");
+        SPINE_THROW_EX("Plugin init failed: {} ({})", e.what(), path_);
     }
 
     std::cerr << "[SpacemiT-EP] loaded plugin '" << plugin_name_ << "' v" << plugin_version_ << " from " << path_;

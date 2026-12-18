@@ -1,14 +1,12 @@
-# 神经网络与扩展 Kernel
+# 神经网络与扩展内核
 
-本页描述矩阵乘法以及卷积、池化等 `spekernel_ext` 计算 kernel。公共
-`spekernel` memref 的 offset 和 stride 都是**字节**；扩展计算 kernel 的几何
-stride 通常按元素计数，不能混用。
+本页描述矩阵乘法以及卷积、池化等 `spekernel_ext` 计算内核。公共 `spekernel` memref 的偏移量和步长都以**字节**计，扩展计算内核的几何步长通常按元素计，不能混用。
 
 ### `spe_mmt4d`
 
-- 状态（Status）：注册的 block 与 epilogue 组合为 `stable`
-- Scope：`spekernel`
-- 证据：声明、scalar/IME2 实现、block 注册和 epilogue 组合已交叉核对
+- 状态（Status）为 `stable`，适用于已注册的分块与后处理组合。
+- 作用域（Scope）为 `spekernel`。
+- 已交叉核对声明、scalar/IME2 实现、分块注册信息和后处理组合。
 
 #### 架构（Arch）
 
@@ -25,7 +23,7 @@ stride 通常按元素计数，不能混用。
   template void spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(...);
   template void spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false, EPILOGUE_TYPE_MULSCALAR>(...);
   ```
-IME2 需要对应的目标扩展；不匹配时才考虑 scalar fallback.
+IME2 需要对应的目标扩展，不匹配时才考虑回退到 scalar。
 #### 模板参数（Template）
 
 ```cpp
@@ -42,25 +40,22 @@ void spe_mmt4d(void *lhs, int64_t lhs_offset,
                void *epilogue);
 ```
 
-`kernel_block` 提供编译期 `mb`、`nb`、`kb`，例如
-`spe_kernel_block_m16n32k8`。`blockwise_output` 控制输出分块模式。
-`epilogue_type` 是 epilogue 位掩码，精确组合必须已注册。
+`kernel_block` 提供编译期 `mb`、`nb`、`kb`，例如 `spe_kernel_block_m16n32k8`。
+`blockwise_output` 控制输出分块模式。`epilogue_type` 是后处理位掩码，精确组合必须已注册。
 
 #### 接口（API）
 
-offset 和 stride 单位都是字节。输入必须按以下 packed 形状解释：
+偏移量和步长都以字节计。输入必须按以下打包形状解释。
 
 ```text
 lhs[mc, kc, mb, kb] @ rhs[nc, kc, nb, kb] = out[m, n]
 ```
 
-其中 `mb`、`nb`、`kb` 来自 `kernel_block`，`mc`、`nc`、`kc` 分别是 M、N、K
-方向的 block 数量；通常 `kc = ceil(k / kb)`。`mc` 和 `nc` 必须覆盖有效输出范围，
-即 `m <= mc * mb`、`n <= nc * nb`。LHS/RHS 的前两维是 block 维，后两维是
-tile 内维度；不要把 RHS 误读为 `[kc, nc, kb, nb]`。
+其中 `mb`、`nb`、`kb` 来自 `kernel_block`，`mc`、`nc`、`kc` 分别是 M、N、K 方向的块数，通常 `kc = ceil(k / kb)`。
+`mc` 和 `nc` 必须覆盖有效输出范围，即 `m <= mc * mb`、`n <= nc * nb`。LHS/RHS 的前两维是分块维度，后两维是块内维度。
+不要把 RHS 误读为 `[kc, nc, kb, nb]`。
 
-当 LHS、RHS 和输出使用同一类型 `T` 时，LHS/RHS 的 stride 是 packed block
-间距，约束为：
+当 LHS、RHS 和输出使用同一类型 `T` 时，LHS/RHS 的步长是打包块的间距，须满足下列约束。
 
 ```text
 lhs_stride[0] >= kc * mb * kb * sizeof(T)
@@ -69,10 +64,9 @@ rhs_stride[0] >= kc * nb * kb * sizeof(T)
 rhs_stride[1] = nb * kb * sizeof(T)
 ```
 
-第一维允许更大的字节间距，以容纳外层 padding；第二维必须正好跨过一个完整
-packed tile。若模板使用混合类型，将每个 `sizeof(T)` 替换为对应的
-`sizeof(lhs_type)`、`sizeof(rhs_type)` 或 `sizeof(out_type)`。输出是 dense、
-行优先的 `[m, n]`，其 stride 约束为：
+第一维允许更大的字节间距，以容纳外层填充。第二维必须正好跨过一个完整的打包块。
+若模板使用混合类型，将每个 `sizeof(T)` 替换为对应的 `sizeof(lhs_type)`、`sizeof(rhs_type)` 或 `sizeof(out_type)`。
+输出为稠密、行优先的 `[m, n]`，其步长须满足下列约束。
 
 ```text
 row_bytes >= n * sizeof(T)
@@ -80,18 +74,15 @@ out_stride[0] = mb * row_bytes
 out_stride[1] = row_bytes
 ```
 
-这里第一项是相邻 M block 的字节跨度，第二项是 block 内相邻行的字节跨度；
-列方向隐式连续。输出可以带行 padding，例如 Attention 合头直接写回
-`[B,S,H*D]` 时使用 `row_bytes=H*D*sizeof(T)`。调用方仍需为所有 packed block
-（包括 K 尾块）分配足够空间。
+这里第一项是相邻 M 块的字节跨度，第二项是块内相邻行的字节跨度，列方向隐式连续。
+输出可以带行填充，例如 Attention 合头直接写回 `[B,S,H*D]` 时使用 `row_bytes=H*D*sizeof(T)`。
+调用方仍须为所有打包块（包括 K 尾块）分配足够空间。
 
-末尾的 `epilogue` 解释为
-`spe_epilogue_params_t<float> *`，不是裸 bias 指针。bias 的 stride 也是
-字节，并按 `n_start / nb` 选择对应 block。`m_start` 和 `n_start` 用于指示
-当前输出 tile 在全局 M/N 范围内的起点，必须符合调用方的 tile 对齐约束。
-以上描述 `blockwise_output=false` 的 dense 输出 ABI；不能把普通二维
-`{row_bytes, sizeof(T)}` stride 直接传入。`blockwise_output=true` 的特化有独立的
-分块输出布局，必须按对应实现核对；转置 RHS 使用另一个条目。
+末尾的 `epilogue` 解释为 `spe_epilogue_params_t<float> *`，不能传入裸偏置指针。
+偏置的步长也以字节计，并按 `n_start / nb` 选择对应块。
+`m_start` 和 `n_start` 指示当前输出 tile 在全局 M/N 范围内的起点，必须符合调用方的 tile 对齐约束。
+以上描述 `blockwise_output=false` 的稠密输出 ABI，不能直接传入普通二维步长 `{row_bytes, sizeof(T)}`。
+`blockwise_output=true` 的特化有独立的分块输出布局，必须按对应实现核对。转置 RHS 另见对应条目。
 
 #### 参考语义（ref）
 
@@ -107,7 +98,7 @@ for each M block mc_i in [0, mc):
     store only rows < m and columns < n into dense out[m, n]
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 using Block = spe_kernel_block_m16n32k8;
@@ -128,38 +119,34 @@ spe_mmt4d<float, float, float, Block, false,
     m, n, k, 0, 0, &epilogue_params);
 ```
 
-此例中 `lhs` 的逻辑形状为 `[mc, kc, 16, 8]`，`rhs` 的逻辑形状为
-`[nc, kc, 32, 8]`；若 `m` 或 `n` 小于一个完整 block，仍必须满足
-`m <= mc * 16`、`n <= nc * 32`，并为尾部 block 提供完整存储。
+此例中 `lhs` 的逻辑形状为 `[mc, kc, 16, 8]`，`rhs` 的逻辑形状为 `[nc, kc, 32, 8]`。
+若 `m` 或 `n` 小于一个完整块，仍必须满足 `m <= mc * 16`、`n <= nc * 32`，并为尾块提供完整存储。
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-block 类型是性能契约的核心。应先按目标架构选择 block，再一次性 pack 操作数。
-IME2 和其他目标的 block 组合不同，不能在 pack 之后随意复用。
+分块类型是性能约定的核心。应先按目标架构选择分块，再一次性打包操作数。IME2 和其他目标的分块组合不同，打包后不能随意复用。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- 末尾指针是 epilogue 结构体，不是 bias。
-- 字节 stride 错误会让 tile 地址整体偏移。
-- 不得交换 LHS/RHS 的 block 维；LHS 必须是 `[mc, kc, mb, kb]`，RHS 必须是
-  `[nc, kc, nb, kb]`。
-- `lhs_stride[0]`、`rhs_stride[0]` 只能大于或等于各自的最小值；对应的
-  `stride[1]` 和输出 `out_stride[1]` 必须分别等于完整 packed tile 大小和
-  block 内相邻输出行的字节跨度；`out_stride[0]` 则跨过 `mb` 行。
-- `m <= mc * mb`、`n <= nc * nb` 是有效范围约束；越界 lane 不属于输出结果，
-  但尾部 packed tile 仍需分配完整空间。
-- `m_start`、`n_start` 会影响 bias 选择。
-- codegen 阶段应使用已经固化的几何属性，不能读取已经失效的 shape 对象。
+- 末尾指针须指向后处理结构体，不能直接指向偏置。
+- 字节步长错误会让 tile 地址整体偏移。
+- 不得交换 LHS/RHS 的分块维度。LHS 必须是 `[mc, kc, mb, kb]`，RHS 必须是 `[nc, kc, nb, kb]`。
+- `lhs_stride[0]`、`rhs_stride[0]` 只能大于或等于各自的最小值。
+  对应的 `stride[1]` 和输出 `out_stride[1]` 必须分别等于完整打包块大小和块内相邻输出行的字节跨度。
+  `out_stride[0]` 则跨过 `mb` 行。
+- `m <= mc * mb`、`n <= nc * nb` 是有效范围约束。越界的向量元素不属于输出结果，但尾部打包块仍需分配完整空间。
+- `m_start`、`n_start` 会影响偏置选择。
+- 代码生成阶段应使用已经固化的几何属性，不能读取已经失效的 shape 对象。
 
 #### 证据
 
-声明、block 定义、epilogue 语义和注册调度结果已完成交叉核对。
+声明、分块定义、后处理语义和注册调度结果已完成交叉核对。
 
 ### `spe_mmt4d_transb`
 
 - 状态（Status）：注册的 scalar/RVV 组合为 `stable`
-- Scope：`spekernel`
-- 证据：转置 RHS 实现、block 组合和注册调度结果已交叉核对
+- 作用域（Scope）为 `spekernel`。
+- 已交叉核对转置 RHS 实现、分块组合和注册调度结果。
 
 #### 架构（Arch）
 
@@ -178,7 +165,7 @@ IME2 和其他目标的 block 组合不同，不能在 pack 之后随意复用�
   template void spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>(...);
   template void spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false, EPILOGUE_TYPE_NONE>(...);
   ```
-向量宽度必须与已登记的 block 组合一致.
+向量宽度必须与已登记的分块组合一致。
 #### 模板参数（Template）
 
 模板参数和运行时签名与 `spe_mmt4d` 相同，函数名替换为
@@ -186,10 +173,11 @@ IME2 和其他目标的 block 组合不同，不能在 pack 之后随意复用�
 
 #### 接口（API）
 
-offset 和 stride 仍是字节。RHS 的 packed 布局为 `[nc,kc,kb,nb]`，
-普通 `spe_mmt4d` 的 `[nc,kc,nb,kb]` 缓冲区不能直接复用。
-`blockwise_output=false` 的输出仍使用 `{mb*row_bytes,row_bytes}`；
-列方向连续，支持三维 Attention 合头输出的跨 head 行跨度。
+偏移量和步长仍以字节计。RHS 的打包布局为 `[nc,kc,kb,nb]`，普通 `spe_mmt4d` 的 `[nc,kc,nb,kb]` 缓冲区不能直接复用。
+`rvv` 的部分 transb 特化按固定步长跨 NC 块。
+例如 FP32 的 m8n32k8 要求相邻 NC 块的字节间距为 `ceil(k/kb)*kb*nb*sizeof(float)`。
+Default 打包提供这种紧凑 RHS。
+`blockwise_output=false` 的输出仍使用 `{mb*row_bytes,row_bytes}`，列方向连续，支持三维 Attention 合头输出跨多个头的行跨度。
 
 #### 参考语义（ref）
 
@@ -198,7 +186,7 @@ accumulate lhs[mc,kc] * rhs_transposed[nc,kc]
 apply epilogue and store output tiles
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_epilogue_params_t<float> neutral{};
@@ -208,28 +196,84 @@ spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8,
     out, 0, out_stride, m, n, k, 0, 0, &neutral);
 ```
 
-Some public RVV NONE implementations still read fields of the epilogue
-structure. Always pass a valid neutral object; NONE does not imply nullptr is
-safe for every registered matrix instance.
+部分公共 RVV NONE 实现仍会读取后处理结构体中的字段。务必传入有效且不改变结果的对象。即使指定 NONE，也不能假定所有已注册的矩阵实例都允许传入 nullptr。
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
 当生产者已经生成转置 RHS 时，直接使用此变体可以避免额外转置；否则转置成本
 可能抵消计算收益。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - 普通 RHS 和转置 RHS 布局不可混用。
-- epilogue 和字节 stride 规则与 `spe_mmt4d` 相同。
+- 后处理和字节步长规则与 `spe_mmt4d` 相同。
 
 #### 证据
 
 转置 RHS 语义、模板组合和目标调度结果已完成交叉核对。
 
+### MMT4D v2
+
+`spe_kernel_cxx_v2.h` 提供直接调用和工厂入口，`spe_kernel_func_types_v2.h` 集中定义函数签名。
+`get_spe_mmt4d_function_v2<Lhs,Rhs,Out>(march, epilogue)` 从三个 `PackedPtr` 类型取得
+元素类型、MB/NB/KB、RHS 块内顺序和输出布局。它按 RHS 类型选择普通矩阵或 transb。
+量化矩阵使用独立的 `get_spe_mmt4d_quantize_function_v2`。
+普通矩阵工厂返回 `spe_mmt4d_function_def`，量化工厂返回 `spe_mmt4d_quantize_function_def`。两者的 memref 签名相同，同一变量可以持有不同块的入口。
+普通矩阵使用 scalar 或 IME2，transb 使用 scalar 或 RVV，量化矩阵使用 scalar、IME1 或 IME2。
+工厂按架构、VLEN 和 epilogue 查询对应的 v2 实例，找不到实例时返回空。
+浮点实现统一放在 `src/<arch>/spe_mmt4d_v2.cc`。scalar 的同一乘加循环按 RHS 布局处理普通矩阵和 transb，
+RVV 提供 transb，IME2 提供普通矩阵。量化实现位于 `spe_mmt4d_quantize_v2.cc`。
+scalar 在同一张 `func_table` 中登记两种 RHS 顺序。各架构的 `spe_kernel_helper.h` 将 v2 工厂声明集中在一起。
+`inc/spe_kernel_cxx_v2.h` 按 scalar、RVV、IME1、IME2 集中列出各架构支持的直接入口。函数类型和声明宏在 `inc/spe_kernel_func_types_v2.h`，内核共用的字节寻址与量化块映射在 `src/spe_kernel_common_inner_v2.h`。
+
+`spe_mmt4d_v2` 和 `spe_mmt4d_quantize_v2` 的直接入口使用相同的参数顺序。
+LHS、RHS、输出三个 `PackedPtr` 各自后跟一个 `STATIC_RANGE_ARGS(..., 2)`，
+即 `const std::array<int64_t, 2>&`，元素是有符号字节步长。最后依次传 M、N、K、epilogue 的行列起点和参数指针。
+两个直接入口的模板参数依次为 LHS、RHS、输出视图类型和 epilogue 位掩码。
+两者的函数指针类型同为 `spekernel::spe_mmt4d_v2_function_def<Lhs,Rhs,Out>*`。
+顶层同名函数调用已编译的 scalar 实例。块尺寸、RHS 顺序、输出布局和 epilogue 的组合必须有对应实现。
+等价的折叠布局和更强的对齐沿用同一个实例。运行时需要探测支持情况时使用工厂。
+已知目标架构时也可以在对应架构命名空间内直调已提供的实例。
+旧调用方通过 `spe_mmt4d_entry_v2<Lhs,Rhs,Out,Kernel>` 传入原有 15 个 memref 实参。
+它将每个有符号字节 offset 加到基址上，构造视图，并将原来的三组步长直接传给指定的 `Kernel`。
+RVV transb 在 RHS 的 N 块紧凑时可连续处理多个块。非紧凑或反向的 N 块按传入的字节步长分别定位。
+IME1 的 requant 内核按 RHS、输出和元数据的实际步长一次处理多个 N 块。
+DEQUANT 汇编每次接收一个 N 块。HP requant 在 bias 指针为空且 bias 块步长非零时也逐块调用，保持空 bias 语义。
+scalar 的普通整元素量化路径先完成整数点积及行列零点修正，再转为 FP32。requant 在转换到整数输出前作饱和处理。
+scalar 浮点内核分别使用 LHS、RHS 的 K 块字节步长。要求紧凑 K 块的架构内核使用单个 tile 的字节数作为 K 块步长。
+对于普通整元素输入，LHS 使用逻辑轴 (M,K)，RHS 使用
+(N,K)。transb 在行优先块网格中使用 `TileLayout<C<kb>,R<nb>>`，物理布局为
+`[nc,kc,kb,nb]`。相邻同轴折叠可以使用上游类型库的等价转换。
+
+平铺输出用 `Tile2D<1,1>`。对行主序 `C[M,N]`，列连续，物理行距
+`P >= N * sizeof(T)`，传入 `out_stride = {MB * P, P}`。两个步长分别跨 M 块和块内一行。原有
+`blockwise_output=true` 使用完整的 MB×NB 输出块，两个步长分别跨 M 块和 N 块。
+固定 8×8 的 repack 系列有自己的 v1 接口。亚字节类型的 tile 尺寸按存储单元
+书写，x4×x4 输入沿 K 成对，x8×x4 的 RHS 沿 N 成对。原有 K 尾块、对齐、
+全局 `m_start/n_start` 以及 `spe_epilogue_params_t` 的要求同样适用于 v2。
+
+以下调用直接计算一个 8×32 的输出块。RHS 的每个 8×32 小块按 K、N 顺序存储。
+
+```cpp
+#include "spe_kernel_cxx_v2.h"
+
+using namespace mlir::speir;
+namespace sk = mlir::speir::spekernel;
+void multiply_tile(ConstPackedPtr<float, Tile2D<8, 8>> lhs,
+                   ConstPackedPtr<float, TileLayout<C<8>, R<32>>> rhs,
+                   PackedPtr<float, Tile2D<1, 1>> out) {
+    sk::spe_mmt4d_v2<ConstPackedPtr<float, Tile2D<8, 8>>,
+                     ConstPackedPtr<float, TileLayout<C<8>, R<32>>>,
+                     PackedPtr<float, Tile2D<1, 1>>, EPILOGUE_TYPE_NONE>(
+        lhs, {lhs.tile_bytes, lhs.tile_bytes}, rhs, {rhs.tile_bytes, rhs.tile_bytes},
+        out, {8 * 32 * sizeof(float), 32 * sizeof(float)}, 8, 32, 8, 0, 0, nullptr);
+}
+```
+
 ### `spe_permute`
 
-- 状态（Status）：元素字节数 1、2、4 的注册组合为 `stable`
-- Scope：`spekernel`
+- 状态（Status）：元素字节数 1、2、4、8 的注册组合为 `stable`
+- 作用域（Scope）为 `spekernel`。
 - 证据：二维 permute 声明、目标特化和注册信息已交叉核对
 
 #### 架构（Arch）
@@ -241,12 +285,14 @@ safe for every registered matrix instance.
   template void spe_permute<1>(...);
   template void spe_permute<2>(...);
   template void spe_permute<4>(...);
+  template void spe_permute<8>(...);
   ```
 - `rvv`：
   ```cpp
   template void spe_permute<1>(...);
   template void spe_permute<2>(...);
   template void spe_permute<4>(...);
+  template void spe_permute<8>(...);
   ```
 - `ime2`：
   ```cpp
@@ -268,9 +314,7 @@ void spe_permute(void *in, int64_t in_offset,
 
 #### 接口（API）
 
-offset 和 stride 单位是字节。`in_size` 是二维输入范围；具体排列由上层
-调度契约决定。`cache_buffer` 是实现 scratch，是否允许为空必须遵循调用方
-契约。
+偏移量和步长以字节计。`in_size` 是二维输入范围，具体排列由上层调度约定决定。`cache_buffer` 是实现使用的临时缓冲区，是否允许为空须遵循调用方约定。
 
 #### 参考语义（ref）
 
@@ -280,22 +324,21 @@ for each source coordinate:
   write the permuted coordinate using out_stride
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_permute<sizeof(float)>(in, 0, in_stride, out, 0, out_stride,
                            {rows, cols}, cache_buffer);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-使用已注册的元素宽度和目标特化；如果消费者可以直接接受目标布局，应避免额外
-生成中间 transpose。
+使用已注册的元素宽度和目标特化。如果消费者可以直接接受目标布局，应避免额外生成中间转置操作。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - `element_bytes` 必须与实际对象表示一致。
-- stride 仍是字节，即使周围的扩展 API 使用元素 stride。
+- 即使周围的扩展 API 使用元素步长，此处的步长仍以字节计。
 
 #### 证据
 
@@ -307,7 +350,7 @@ spe_permute<sizeof(float)>(in, 0, in_stride, out, 0, out_stride,
 ### `spe_im2col_2d_nc`
 
 - 状态（Status）：已列出的 RVV 几何/dtype 组合为 `stable`
-- Scope：`spekernel_ext`
+- 作用域（Scope）为 `spekernel_ext`。
 - 证据：scalar 参考、RVV 特化和几何注册信息已交叉核对
 
 #### 架构（Arch）
@@ -327,19 +370,12 @@ spe_permute<sizeof(float)>(in, 0, in_stride, out, 0, out_stride,
   template void spe_im2col_2d_nc<float, 7, 7, 2, 2>(...);
   template void spe_im2col_2d_nc<int8_t, 1, 1, 1, 1>(...);
   ```
-RVV int8 supports `(kh,kw,sh,sw)` tuples `(1,1,1,1)`, `(1,1,2,2)`,
-`(3,3,1,1)`, `(3,3,2,2)`, `(5,5,1,1)`, `(5,5,2,2)`, `(7,7,2,2)`,
-`(1,3,1,1)`, `(3,1,1,1)`, `(1,7,1,1)`, `(7,1,1,1)`. It coalesces contiguous window-row columns into wide byte-vector copies
-and combines padding runs; 1x1 stride-one copies the whole output row at once.
-Single-column windows reuse input rows across adjacent output windows.
-Grouped channels retain per-pixel vector copies, selected from the physical
-pixel stride. The floating implementations keep their existing window-reuse
-algorithms. Grouped channels and row pitch remain supported. Artifact selection requires an exact geometry match.
-The fixed-geometry ABI also requires an explicit scalar instance, checked by
-`IsSpeIm2col2dNcSpecialized`. A namespace selector's scalar fallback does not
-guarantee that a template symbol exists. Unit dilation alone is insufficient:
-unlisted geometries use `spe_im2col_2d_nc_common`, with runtime geometry and the
-same element-stride and local-output-buffer contracts.
+RVV int8 支持的 `(kh,kw,sh,sw)` 组合包括 `(1,1,1,1)`、`(1,1,2,2)`、`(3,3,1,1)`、`(3,3,2,2)`、`(5,5,1,1)`、`(5,5,2,2)`、`(7,7,2,2)`、`(1,3,1,1)`、`(3,1,1,1)`、`(1,7,1,1)`、`(7,1,1,1)`。
+它将窗口行中连续的列合并为宽字节向量复制，并合并连续填充段。1x1 且步幅为一时，一次复制整条输出行。单列窗口在相邻输出窗口之间复用输入行。
+分组通道仍按像素进行向量复制，由物理像素步长决定。浮点实现保留现有窗口复用算法。仍支持分组通道和自定义行距。artifact 选择要求几何配置精确匹配。
+固定几何 ABI 还要求存在显式 scalar 实例，由 `IsSpeIm2col2dNcSpecialized` 检查。
+命名空间选择器能回退到 scalar 并不保证相应模板符号存在。
+仅膨胀率为一还不够，未列出的几何配置使用 `spe_im2col_2d_nc_common`，在运行时指定几何参数，遵循相同的元素步长和局部输出缓冲区约定。
 #### 模板参数（Template）
 
 ```cpp
@@ -355,23 +391,19 @@ void spe_im2col_2d_nc(
     void *pad);
 ```
 
-`T` 通常为 `float` 或 `_spe_fp16_`。`kh`、`kw`、`sh`、`sw`
-在编译期固定，dilation 固定为 1。`group_channels` 是每个 group 的输入
-通道数；group 为 1 时等于 `input_channels`。
+`T` 通常为 `float` 或 `_spe_fp16_`。`kh`、`kw`、`sh`、`sw` 在编译期固定，膨胀率固定为 1。
+`group_channels` 是每组的输入通道数，组数为 1 时等于 `input_channels`。
 
 #### 接口（API）
 
-`data_im` 是 NHWC 输入平面 `[ih, iw, input_channels]`，batch 维由外层循环负责。
-`i_size` 为 `{ih, iw}`；`i_stride` 为
-`{ih_stride, iw_stride}`，单位是元素，连续 NHWC 通常为
-`{iw * input_channels, input_channels}`。`o_start` 是全局输出平面的起点，
-`o_size` 是当前 tile 的 `{oh, ow}`。`data_col` 必须连续，逻辑形状为
-`[oh*ow, kh*kw*group_channels]`。`pad` 可为空，默认填零。
-输入 H/W 可以带 stride，但输出 scratch 必须按约定连续。alias 不属于公共保证。
-Split 通道视图的 `iw_stride` 可以大于逻辑 `input_channels`；连续拷贝多个
-窗口列必须同时满足 `group_channels == input_channels` 和
-`iw_stride == input_channels`，否则按每个像素的物理 stride 分别 gather。
-scalar 模板及 common 形式均遵循此规则。
+`data_im` 是 NHWC 输入平面 `[ih, iw, input_channels]`，批次维由外层循环负责。
+`i_size` 为 `{ih, iw}`，`i_stride` 为 `{ih_stride, iw_stride}`，单位是元素，连续 NHWC 通常为 `{iw * input_channels, input_channels}`。
+`o_start` 是全局输出平面的起点，`o_size` 是当前 tile 的 `{oh, ow}`。
+`data_col` 必须连续，逻辑形状为 `[oh*ow, kh*kw*group_channels]`。`pad` 可为空，默认填零。
+输入 H/W 可以跨步，但输出临时缓冲区必须按约定连续。公共接口不保证支持别名。
+拆分通道视图的 `iw_stride` 可以大于逻辑 `input_channels`。
+连续复制多个窗口列必须同时满足 `group_channels == input_channels` 和 `iw_stride == input_channels`，否则按每个像素的物理步长分别收集。
+scalar 模板及通用形式均遵循此规则。
 
 #### 参考语义（ref）
 
@@ -384,7 +416,7 @@ for each local output (lh, lw):
       write pad value
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 std::array<int64_t, 2> i_size{ih, iw};
@@ -395,49 +427,41 @@ spe_im2col_2d_nc<float, 3, 3, 1, 1>(
     pad_top, pad_left, ic / groups, ic, nullptr);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-group 为 1 且横向 dilation 为 1 时，可以对连续水平区间使用批量复制；分组
-场景只收集 `group_channels` 个通道。RVV 特化避免了运行时几何分派。
+组数为 1 且横向膨胀率为 1 时，可以对连续水平区间使用批量复制。分组场景只收集 `group_channels` 个通道。RVV 特化避免了运行时按几何配置派发。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- `i_stride` 是元素单位；不要传入公共 memref 的字节 stride。
-- `data_col` 必须覆盖所有输出像素、kernel tap 和 padding 元素。
-- 此特化只支持 dilation 1；其他 dilation 应使用通用形式并重新核对状态。
+- `i_stride` 以元素计，不要传入公共 memref 的字节步长。
+- `data_col` 必须覆盖所有输出像素、卷积核采样点和填充元素。
+- 此特化只支持膨胀率为 1 的情况。其他膨胀率应使用通用形式并重新核对状态。
 
 #### 证据
 
-scalar 参考语义、RVV 特化范围、padding 行为和调度键已完成交叉核对。
+scalar 参考语义、RVV 特化范围、填充行为和调度键已完成交叉核对。
 
 ### `spe_im2col_2d_nc_common`
 
 - 状态（Status）：`stable`
-- Scope：`spekernel_ext`
-- Evidence: 17 参数 ABI 注册、标量导出与选择器已交叉核对；rvv 实例与标量参考在
-  K3 上逐位一致（`spacemit_spekernel_ext_rvv_copy_unit_test`，含 dilation/分组视图/
-  pad/尾块），并在 qemu 上跑过 419 万组几何的逐位对拍。
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对 17 参数 ABI 注册、标量导出与选择器。
+  rvv 实例与标量参考在 K3 上逐位一致（`spacemit_spekernel_ext_rvv_copy_unit_test`，含膨胀、分组视图、填充和尾块），并在 QEMU 上对 419 万组几何配置做过逐位比对。
 
-The common ABI is the lowering fallback for dilated convolutions and for
-geometries absent from the fixed-template inventory. Scalar and rvv instances are
-exported for FP32, FP16 and int8; the artifact selector is dtype-keyed (the
-geometry is a runtime argument) and picks rvv whenever the target carries it,
-with the scalar reference as the fallback.
+通用 ABI 是膨胀卷积和固定模板集之外的几何配置所用的 lowering 回退路径。FP32、FP16 和 int8 均导出 scalar 和 rvv 实例。
+artifact 选择器以 dtype 为键，几何配置由运行时参数指定。目标包含 rvv 实例时优先选用，回退路径为 scalar 参考实现。
 
-**性能边界（重要）**：rvv 实例按运行时几何在内部分派两种主体，收益方向相反，见
-`doc/benchmark.md`：
+**性能边界（重要）** 取决于几何配置。rvv 实例内部按运行时几何参数派发到两种实现，收益方向相反，见 `doc/benchmark.md`。
 
-- **patch extraction**（`K == S`、无 dilation、无 padding、单 group）：窗口正好平铺输入，
-  内核按「源顺序」走一遍（源是单条顺序流），K3 实测比参考快 **1.49~1.95x**（K=4/8/16/32）。
-- **其余几何**（dilation、重叠或带 padding 的窗口、拆分通道视图）：退化为逐 run 拷贝，
-  K3 实测比参考的逐 run `memcpy` **慢约 10%**。
+- **图像块提取**（`K == S`、无膨胀、无填充、单组）的窗口正好铺满输入，内核按源数据顺序遍历一次，形成单条顺序流。
+  K3 实测相对参考实现的加速比为 **1.49~1.95x**（K=4/8/16/32）。
+- **其余几何配置**（膨胀、重叠或带填充的窗口、拆分通道视图）退化为逐段复制，K3 实测比参考实现的逐段 `memcpy` **慢约 10%**。
 
-选择器是 dtype 唯一键控、无法按几何分流，所以这是一个整体取舍：K=S 类几何占主导的模型净赚，
-只有 dilation 类几何的模型净亏约 10%。
+选择器仅以 dtype 为键，无法按几何配置分流。因此整体取舍是 K=S 类几何占主导的模型有净收益，仅有膨胀类几何的模型损失约 10%。
 
 #### 架构（Arch）
 
-几何全部是 runtime 参数，dtype 就是实例化的全部 surface：
+所有几何参数均在运行时指定，因此只有 dtype 决定实例化组合。
 
 - `scalar`（语义参考）：
   ```cpp
@@ -451,15 +475,13 @@ with the scalar reference as the fallback.
   template <> void spe_im2col_2d_nc_common<_spe_fp16_>(...);
   template <> void spe_im2col_2d_nc_common<int8_t>(...);
   ```
-与 scalar 逐位一致（纯 gather/搬运）。两个主体：
-  - **tiled**（`dh == dw == 1 && pad_t == pad_l == 0 && kh == sh && kw == sw` 且通道块像素内连续
-    且整个 tile 在界内）：对每个输出行，按 tap 行 → 输出像素的顺序走源，源指针每步前进一个
-    `kw*group_channels`，即整条源行是顺序读；目标每步跨一个像素块 `kh*kw*group_channels`。
-    没有 clamp、没有 pad 段、没有越界判断。
-  - **guarded**（其余）：`dw == 1` 且通道块像素内连续时，内点整行 tap 一次宽拷贝（走
-    `spekernel::rvv::spe_memcpy`，worker 侧搬移的内核 ABI）、边界像素带左右 padding 段；
-    否则每个 tap 一次通道向量拷贝；输入行越界时整行 tap 一次填 pad。
-  两种主体都不做垂直行复用：几何是 runtime，行缓存需要 ABI 没有的 scratch。
+仅收集和搬运数据，与 scalar 逐位一致。内部有两种实现。
+  - **分块路径（tiled）** 要求 `dh == dw == 1 && pad_t == pad_l == 0 && kh == sh && kw == sw`、通道块在像素内连续且整个 tile 位于界内。
+    对每个输出行，按采样点行 → 输出像素的顺序遍历源，源指针每步前进一个 `kw*group_channels`，整条源行顺序读取。
+    目标每步跨一个像素块 `kh*kw*group_channels`。无截断、填充段或越界判断。
+  - **带边界检查的路径（guarded）** 用于其余情况。
+    `dw == 1` 且通道块在像素内连续时，内部点的一整行采样点只做一次宽复制（使用 `spekernel::rvv::spe_memcpy`，即工作线程侧搬移所用的内核 ABI），边界像素含左右填充段。
+    否则每个采样点做一次通道向量复制。输入行越界时一次填充整行采样点。两种实现都不复用垂直方向的行。几何参数在运行时确定，行缓存需要的临时缓冲区不在此 ABI 中。
 
 #### 模板参数（Template）
 
@@ -478,8 +500,7 @@ void spe_im2col_2d_nc_common(
 
 #### 接口（API）
 
-内存布局和 stride 契约与特化形式相同；dilation 改为运行时参数，tap 的输入坐标
-使用 `khi * dh` 和 `kwi * dw`。scalar 参考中 `pad` 可为空并默认填零。
+内存布局和步长约定与特化形式相同。膨胀率改为运行时参数，采样点的输入坐标使用 `khi * dh` 和 `kwi * dw`。scalar 参考实现中 `pad` 可为空，默认填零。
 
 #### 参考语义（ref）
 
@@ -489,7 +510,7 @@ col = output_col * sw + kwi * dw - pad_l
 gather valid group channels, otherwise write pad value
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_im2col_2d_nc_common<float>(
@@ -497,28 +518,25 @@ spe_im2col_2d_nc_common<float>(
     kh, kw, sh, sw, dh, dw, pad_t, pad_left, ic, ic, nullptr);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-通用形式失去编译期特化，收益完全取决于几何：`K == S` 的 patch extraction 是它的主场景
-（K3 实测快 1.49~1.95x），其余几何慢约 10%。两条曲线都在 `doc/benchmark.md`
-（`spe_im2col_patch_*` / `spe_im2col_common_*`）里；引用收益时必须指明是哪一类几何。
+通用形式没有编译期特化，收益完全取决于几何配置。主要场景是 `K == S` 的图像块提取（K3 实测加速比为 1.49~1.95x），其余几何配置慢约 10%。
+两条曲线都在 `doc/benchmark.md`（`spe_im2col_patch_*` / `spe_im2col_common_*`）里，引用收益时必须指明是哪一类几何配置。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- 收益分几何：`K == S` 赚 1.49~1.95x，其余几何亏约 10%；不要笼统宣称「rvv 通用形式更快」。
-- stride 仍是元素单位，不能与公共 kernel 的字节 stride 混淆。
+- 收益因几何配置而异。`K == S` 的加速比为 1.49~1.95x，其余几何配置慢约 10%。不要笼统宣称“rvv 通用形式更快”。
+- 步长仍以元素计，不能与公共内核的字节步长混淆。
 
 #### 证据
 
-通用几何、dilation、padding 和默认调度行为已完成核对。
+通用几何配置、膨胀率、填充和默认调度行为已完成核对。
 
 ### `spe_conv2d_dw_nc` / `spe_pool2d_avg_nc` / `spe_pool2d_max_nc`
 
-- 状态（Status）：已列出的 scalar 参考 + RVV 特化为 `stable`（K3 实测：行表单测 15/15、
-  tile compiler e2e 31/31）
-- Scope：`spekernel_ext`
-- 证据：行表 ABI 契约、三种 staging（DDR 帧 / DDR 行缓冲 / TCM 直连）、dilation、
-  avg include/exclude-pad 除数、RVV interior/edge 与 artifact 注册已交叉核对
+- 已列出的 scalar 参考实现和 RVV 特化状态（Status）为 `stable`（K3 实测行表单元测试 15/15、TileCompiler 端到端测试 31/31）。
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对行表 ABI 约定、三种暂存方式（DDR 整帧 / DDR 行缓冲 / TCM 直连）、膨胀率、平均池化计入或排除填充时的除数、RVV 内部和边界路径以及 artifact 注册。
 
 #### 模板参数（Template）
 
@@ -532,20 +550,31 @@ void spe_conv2d_dw_nc(const T *const *input_rows, void *weight, void *out,
                          int64_t oh, int64_t ow,
                          int64_t oh_stride, int64_t ow_stride,
                          void *epilogue, void *pad);
-// pad：[cin] 逐通道窗口填充值（nullptr = 字面 0；QDQ zero-point 轮之前的
-// 编译态恒为 nullptr）。dw arity 14。
+template <typename T, size_t nb, size_t epilogue_type>
+void spe_conv2d_dw_nc_common(const T *const *input_rows, void *weight, void *out,
+                             int64_t input_row_count,
+                             int64_t valid_w_begin, int64_t valid_w_end,
+                             int64_t iw_stride, int64_t cin,
+                             int64_t oh, int64_t ow,
+                             int64_t oh_stride, int64_t ow_stride,
+                             int64_t kh, int64_t kw,
+                             int64_t sh, int64_t sw,
+                             int64_t dh, int64_t dw,
+                             void *epilogue, void *pad);
+// pad 指向当前通道块的第一项，nullptr 表示存储值 0。
+// dw arity 14，dw_common arity 20（将 kh/kw/sh/sw/dh/dw
+// 移至运行时参数，支持任意 dilation 与非对称几何）。
 // spe_pool2d_avg_nc：尾部多 int64_t count_include_pad（arity 12）；
 // spe_pool2d_max_nc：无 epilogue（arity 11）。
 ```
 
 #### 接口（API）
 
-输入是**行表**：`input_rows[i]` 指向逻辑窗口行 `i` 的 `valid_w_begin` 列元素，
-整行图像 padding 时为 `nullptr`；`input_row_count` 是表长（kernel 只读
-`[0, (oh-1)*sh+(kh-1)*dh+1)`）。tap `(ohi,khi,kwi)` 读行 `ohi*sh+khi*dh`、列
-`owi*sw+kwi*dw`，有效当且仅当行非空且列在 `[valid_w_begin, valid_w_end)`；
-kernel 从行基址偏移 `(col-valid_w_begin)*iw_stride` 取数。**无效 tap 从不触碰内存**。
-kernel 不接收 residency/staging 信息——DDR 帧、环形行缓冲、TCM 直连由调用方归一成行表。
+输入是**行表**。`input_rows[i]` 指向逻辑窗口行 `i` 的 `valid_w_begin` 列元素，整行图像均为填充时为 `nullptr`。
+`input_row_count` 是表长（内核仅读取 `[0, (oh-1)*sh+(kh-1)*dh+1)`）。
+采样点 `(ohi,khi,kwi)` 读取行 `ohi*sh+khi*dh`、列 `owi*sw+kwi*dw`，当且仅当行非空且列位于 `[valid_w_begin, valid_w_end)` 时有效。
+内核从行基址偏移 `(col-valid_w_begin)*iw_stride` 取数。**无效采样点从不访问内存**。
+内核不接收驻留位置或暂存方式信息，调用方将 DDR 整帧、环形行缓冲、TCM 直连统一表示为行表。
 
 #### 参考语义（ref）
 
@@ -558,93 +587,73 @@ max:    有效 tap 取 max；浮点 seed = -infinity，整数 seed = dtype minim
         （pool 尚无 pad 向量，padding 语义不变）。
 ```
 
-#### AveragePool epilogue contract
+#### AveragePool 后处理约定
 
-Every listed scalar/RVV average-pool geometry exports both
-`EPILOGUE_TYPE_NONE` (preserve the signed average) and
-`EPILOGUE_TYPE_MINMAXCLIP` (legacy ReLU on the average). The selector and retained
-symbols distinguish these template instantiations. Plain ONNX AveragePool uses
-`NONE`; padding/divisor selection never implies activation. Both instances use
-the same twelve runtime arguments and element-unit strides.
+每种已列出的 scalar/RVV 平均池化几何配置都导出 `EPILOGUE_TYPE_NONE`（保留有符号平均值）和 `EPILOGUE_TYPE_MINMAXCLIP`（对平均值应用旧版 ReLU）。
+选择器和保留的符号会区分这两个模板实例。普通 ONNX AveragePool 使用 `NONE`。填充和除数选择与激活无关。
+两个实例使用相同的十二个运行时参数，步长以元素计。ReLU 在缩窄前执行有序比较 `mean < 0 ? 0 : mean`，NaN 和舍入为负零的平均值会原样通过。
+接口没有运行时边界参数，有界 Clip 仍作为显式操作保留。有效列区间为空时，编译器生成空行指针。
 
-The scalar fallback additionally exports k3s2d1 average pooling with
-`float, NB=32` and `_spe_fp16_, NB=64`, for both epilogues. These match the
-compiler's dtype-selected channel blocks. This geometry remains on scalar
-when RVV is enabled; it has no corresponding RVV specialization. The standalone
-FP32/FP16 E2E cases validate its include/exclude-pad behavior on x86 only.
+scalar 回退路径还导出 k3s2d1 平均池化的 `float, NB=32` 和 `_spe_fp16_, NB=64` 实例，均支持两种后处理。
+这与编译器按 dtype 选择的通道块大小相匹配。这种几何配置没有对应的 RVV 特化，启用 RVV 后仍走 scalar。
+独立的 FP32/FP16 端到端用例仅在 x86 上验证了计入和排除填充时的行为。
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-Floating AveragePool uses whole-call RVV interior / edge paths; DWConv also
-provides per-position hybrid paths. The FP16 3x3/s1/d1 interior path shares ten
-union-column loads across eight adjacent outputs with f16mf2 loads and f32m1
-accumulators. Channel strip-mining keeps the eighteen live vector groups within
-the register budget at any VLEN. Each output retains ordered FP32 tap addition,
-FP32 division and a single FP16 output conversion; edge divisors are unchanged.
-Floating DW exports NB16/32/64/128 for FP32/FP16 with ADD_BIAS_MINMAXCLIP
-for 3x3/s1,s2, 5x5/s1,s2, 7x7/s1 and 3x3/s1/d2. The RVV selector and kernel
-reject a packed NB above `min(128, 2 * VLEN_bits / element_bits)`. Within a
-valid NB, live `cin` selects FP32 m1/m2 for 8/4 adjacent outputs, or FP16
-mf2/m1/m2 with widening FP32 accumulation for 8/4/2 outputs. Packed tap
-pitch remains NB for channel tails.
+浮点 AveragePool 按整次调用选择 RVV 内部或边界路径。DWConv 另提供按位置拆分的混合路径。
+FP16 3x3/s1/d1 内部路径让八个相邻输出共享十个并集列的加载，使用 f16mf2 加载和 f32m1 累加器。
+通过分段处理通道，在任意 VLEN 下都能将十八个活跃向量寄存器组控制在寄存器预算内。
+每个输出仍按顺序以 FP32 累加采样点、以 FP32 做除法并只转换一次至 FP16 输出。边界除数不变。
+浮点 DW 对 FP32/FP16 导出 NB16/32/64/128，后处理为 ADD_BIAS_MINMAXCLIP，支持 3x3/s1,s2、5x5/s1,s2、7x7/s1 和 3x3/s1/d2。
+RVV 选择器和内核均拒绝打包 NB 大于 `min(128, 2 * VLEN_bits / element_bits)` 的情况。
+NB 有效时，依据实际 `cin` 选择 FP32 m1/m2 并处理 8/4 个相邻输出，或选择 FP16 mf2/m1/m2 并扩宽至 FP32 累加，处理 8/4/2 个输出。
+即使有通道尾部，打包的采样点步长仍为 NB。
 
-For signed DW REQUANT, see [quantized depthwise](#dense-depthwise-and-matrix-vector-requantization).
-MaxPool classifies each output row and runs the existing paired interior loop
-on its fully valid contiguous column interval. Only left/right fringes and
-rows containing missing taps use the edge loop. This applies to f32/f16/i8
-without changing the row-table ABI. The floating measurements below are
-historical and do not describe current int8 performance.
-（K3, 16x16x32, kernel 时间）：
+有符号 DW REQUANT 见[量化逐通道卷积](#dense-depthwise-and-matrix-vector-requantization)。
+MaxPool 对每个输出行分类，在完全有效的连续列区间内沿用已有的成对内部循环。仅左右边缘及缺少采样点的行使用边界循环。
+此规则适用于 f32/f16/i8，行表 ABI 不变。下列浮点数据来自历史测量，不能代表当前 int8 性能。测量环境为 K3、16x16x32，记录内核耗时。
 
-- interior（整调用全有效：全行非空 + `valid_w_begin==0` + 全列跨度）：max f32 5.67us /
-  max f16 8.70us / avg f32 24.6us / avg f16 39.5us / dw f32 6.19us / dw f16 8.58us——与
-  v1 dense-frame kernel 持平（max f32 5.76 / avg f16 42.5），pool 在列格点对齐
-  （`sw%dw==0`）时相邻输出列共享 tap 列加载。
-- hybrid（整调用不满足 interior 时的逐位置切分）：**密集性是逐输出位置的性质**——输出列
-  `owi` 密集 iff 其整个 tap 列跨度落在 `[valid_w_begin, valid_w_end)` 内，输出行 `ohi`
-  密集 iff 其 kh 个行表项全非空。每行的密集中段走 interior 的列级联（行指针按
-  `-valid_w_begin*iw_stride` 重定基到窗口列 0），仅左右边界列与含 null 行的行走 edge
-  路径。SAME padding 使编译器折叠的整行调用恒有 `valid_w_begin>0`，此前整调用全落
-  edge（MobileNetV2 dwconv 单算子比 default impl 慢 2-4x 的根因），切分后恢复
-  1.0-2.5x。
-- edge（null 行 + 截断列范围）：max f32 19.4us / dw f32 25.8us——有效 kwi 区间算术推导，
-  无 tap 数组；相比 interior 的开销是边界语义正确性的代价（v1 无 edge 路径，
-  以零填充当数据计算）。
+- 内部路径（interior）要求整次调用全部有效，即所有行非空、`valid_w_begin==0` 且覆盖完整列跨度。
+  最大池化 f32 5.67us / f16 8.70us，平均池化 f32 24.6us / f16 39.5us，逐通道卷积 f32 6.19us / f16 8.58us，与 v1 稠密整帧内核持平（最大池化 f32 5.76，平均池化 f16 42.5）。
+  池化在列格点对齐（`sw%dw==0`）时，相邻输出列共享采样列加载。
+- 混合路径（hybrid）在整次调用不满足内部路径条件时按位置切分。**密集性是逐输出位置的性质**。
+  输出列 `owi` 密集，当且仅当其整个采样列跨度落在 `[valid_w_begin, valid_w_end)` 内。
+  输出行 `ohi` 密集，当且仅当其 kh 个行表项全部非空。
+  每行的密集中段走内部路径的列级联，行指针按 `-valid_w_begin*iw_stride` 重新定位到窗口列 0。仅左右边界列和含空行的行走边界路径。
+  SAME 填充使编译器折叠的整行调用恒有 `valid_w_begin>0`，此前整次调用都走边界路径，导致 MobileNetV2 的逐通道卷积单算子比 Default 实现慢 2-4x，切分后恢复到 1.0-2.5x。
+- 边界路径（edge）处理空行和截断的列范围。最大池化 f32 为 19.4us，逐通道卷积 f32 为 25.8us。通过算术推导有效 kwi 区间，无采样点数组。
+  比内部路径多出的开销用于保证边界语义正确。v1 没有边界路径，将填充零当作数据计算。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- TileCompiler 发射的行表是静态 `std::array<const T*, N>`（调用点临时量经 `.data()`
-  交出 decayed 指针，临时量生命周期覆盖整个调用表达式）；native dispatch 则在
-  ReDispatch 中规划每 worker 的运行时行表容量。一个指针指一行 `[W, C]` 输入，
-  N 由调用的输出行数决定（`(oh-1)·sh+(kh-1)·dh+1`，可超过 kernel h）；调用方必须保证
-  `input_row_count` 覆盖几何触达的行数。
-- interior 判定的**行需求从 `oh` 推导、列需求从 `ow` 推导**（`WindowFullyValid`）。
-  历史版本两者都从 `ow` 推导，`oh != ow` 的全有效窗口（含编译器发射的 oh==1 宽调用与
-  多行宽块调用）被误判 non-interior 而落入 edge 路径——数值正确但慢数倍。
-  Max 的 RVV kernel 在每行内切分 interior/edge；浮点 Avg 的 `WindowFullyValid`
-  仍是整调用判定，且要求 `valid_w_begin == 0`。因此 Avg 调用方应分离 padding
-  边界，并将内部行指针重定位到首窗口的输入列；不能只传负的 begin 而期望进入
-  interior。INT8 Avg 按窗口收集有效 tap，不使用这项整调用快路径判断。
-- **weight 是一个 padded `[kh, kw, nb]` 通道块**（packed weight 的逐块平面，尾块补零）：
-  kernel tap 步长为模板 `nb`、只读每 tap 前 `cin` 个通道。per-block staging 拷整块
-  （不能按 `c_count` 截断，否则尾块 tap 交错排错——144 通道形状曾整尾块算错，
-  被后继 1x1 投影稀释而长期未被发现）。
-- `iw_stride` 是相邻逻辑 W 列的元素 stride（staged 帧 = c_count；直连视图 = 物理 W stride），
-  与 v1 的 gather stride 含义不同。
-- dilation（`dh/dw`）是模板参；selector 以完整有效几何键控，膨胀调用不会落到 dense-tap 实例。
+- TileCompiler 生成的行表为静态 `std::array<const T*, N>`。
+  调用点的临时量经 `.data()` 传出退化后的指针，临时量的生命周期覆盖整个调用表达式。原生派发在 ReDispatch 中为每个工作线程规划运行时行表容量。
+  每个指针指向一行 `[W, C]` 输入，N 由调用的输出行数决定（`(oh-1)·sh+(kh-1)·dh+1`，可超过卷积核高度）。
+  调用方必须保证 `input_row_count` 覆盖几何配置触及的行数。
+- 判定能否使用内部路径时，**所需行数从 `oh` 推导，所需列数从 `ow` 推导**（`WindowFullyValid`）。
+  历史版本两者都从 `ow` 推导，使 `oh != ow` 的全有效窗口（含编译器生成的 oh==1 宽调用和多行宽块调用）被误判并进入边界路径，数值正确但慢数倍。
+  Max 的 RVV 内核在每行内切分内部和边界路径。
+  浮点 Avg 的 `WindowFullyValid` 仍按整次调用判定，且要求 `valid_w_begin == 0`。
+  因此 Avg 调用方应分离填充边界，并将内部行指针重定位到首个窗口对应的输入列。仅传入负的 begin 无法进入内部路径。
+  INT8 Avg 按窗口收集有效采样点，不使用这项整次调用快速路径判断。
+- **权重是补齐后的 `[kh, kw, nb]` 通道块**（打包权重的逐块平面，尾块补零）。
+  内核采样点步长为模板参数 `nb`，只读每个采样点的前 `cin` 个通道。逐块暂存时须复制整块，不能按 `c_count` 截断，否则尾块的采样点会交错排错。
+  144 通道的形状曾出现整个尾块计算错误，因后继的 1x1 投影稀释了误差而长期未被发现。
+- `iw_stride` 是相邻逻辑 W 列之间的元素步长（暂存帧取 c_count，直连视图取物理 W 步长），与 v1 的收集步长含义不同。
+- 膨胀率（`dh/dw`）是模板参数，选择器以完整有效几何配置为键，膨胀调用不会落到稠密采样点实例。
+  对于上述 6 组固定几何配置以外的任意正整数 `(kh, kw, sh, sw, dh, dw)`（含任意 `dilation` 和非对称几何配置），`SupportsSpeConv2dDwNcCommon` / `SelectSpeConv2dDwNcCommonNs` 路由到 `spe_conv2d_dw_nc_common<T, nb, epilogue_type>`。
+  RVV 按水平有效采样点区间 `[k_lo, k_hi)` 保持不变的连续段分解执行，在段内将填充贡献提到循环外，使用无边界分支的多输出向量块。
 
 #### 证据
 
-scalar 参考与 RVV 特化对独立 naive 实现逐点对拍（dense/W-strided/ring 行布局、
-null 行、include/exclude-pad、-inf 输入、通道尾块、stride 2 / dilation 2 几何）；
-tile compiler e2e（DDR 帧 / 行缓冲 / TCM 直连三路 staging）在 K3 实测通过。
+scalar 参考实现和 RVV 特化均与独立的朴素实现逐点比较，覆盖稠密行、W 轴跨步行、环形行布局、空行、计入或排除填充、-inf 输入、通道尾块，以及步幅 2 或膨胀率 2 的几何配置。
+TileCompiler 的端到端测试（DDR 整帧、行缓冲和 TCM 直连三种暂存方式）在 K3 实测通过。
 
 ### `spe_conv2d_dw_nc`
 
-- 状态（Status）：已列出的 RVV `nb=32` 组合为 `stable`（**v1 legacy**：tile compiler
-  已迁移到 v2 行表 ABI，此 kernel 只为已存在的 v1 生成物保留）
-- Scope：`spekernel_ext`
-- 证据：depthwise 参考、RVV 特化、epilogue 和注册信息已交叉核对
+- 已列出的 RVV `nb=32` 组合状态（Status）为 `stable`（**旧版 v1**，TileCompiler 已迁移到 v2 行表 ABI，此内核仅为已有的 v1 生成物保留）。
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对逐通道卷积参考实现、RVV 特化、后处理和注册信息。
 
 #### 架构（Arch）
 
@@ -674,16 +683,15 @@ void spe_conv2d_dw_nc(void *in, void *weight, void *out,
                       void *epilogue);
 ```
 
-`nb` 是向量/通道 block；`cin` 是运行时实际通道数，不能超过 `nb`。
-`weight` 按 padded `[kh, kw, nb]` 保存当前通道块（packed weight 的逐块平面，尾块补零）；kernel tap 步长为模板 `nb`，只读每 tap 前 `cin` 个通道。
+`nb` 是向量或通道块大小，`cin` 是运行时实际通道数，不能超过 `nb`。
+`weight` 按补齐后的 `[kh, kw, nb]` 布局保存当前通道块（打包权重的逐块平面，尾块补零）。
+内核采样点步长为模板参数 `nb`，只读每个采样点的前 `cin` 个通道。
 
 #### 接口（API）
 
-输入是已经准备好的 `[ih, iw, cin]` receptive field，输出是
-`[oh, ow, cout]` 视图。四个 H/W stride 都是元素单位。epilogue 指针解释为
-`spe_epilogue_params_t<float> *`；bias 为 f32，可以为空，clip 边界从
-`MinMaxClip` 读取。epilogue 为空表示无 bias 且不限制范围。内部使用 float
-累加，写回时转换为 `T`。
+输入是已准备好的 `[ih, iw, cin]` 感受野，输出是 `[oh, ow, cout]` 视图。四个 H/W 步长都以元素计。
+后处理指针解释为 `spe_epilogue_params_t<float> *`。偏置为 f32，可以为空，限幅边界从 `MinMaxClip` 读取。
+后处理指针为空表示无偏置且不限制范围。内部使用 float 累加，写回时转换为 `T`。
 
 #### 参考语义（ref）
 
@@ -695,7 +703,7 @@ for each output pixel and channel c:
   output[pixel, c] = cast<T>(acc)
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1,
@@ -705,29 +713,27 @@ spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1,
     iw * 32, 32, ow * 32, 32, &epilogue_params);
 ```
 
-边界和 padding 应先由 `spe_tile_cpy_nc` 处理；该计算 kernel 不做边界判断。
+边界和填充应预先由 `spe_tile_cpy_nc` 处理，此计算内核不做边界判断。
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-RVV 将通道循环向量化，并支持尾部通道的 `cin` 截断。显式输入/输出
-stride 允许在完整 tensor 视图和 tile-local scratch 之间切换。
+RVV 将通道循环向量化，按 `cin` 截断尾部通道。显式输入输出步长允许在完整张量视图与 tile 局部临时缓冲区之间切换。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- stride 是元素单位，不是字节。
+- 步长以元素计，不能使用字节数。
 - `cin` 是当前 tile 的实际尾部大小；不能对所有 tile 都传 `nb`。
-- 一个 epilogue 组合通过运行时字段覆盖 bias-only、clip 和 bias-plus-clip，不存在
-  独立的 `ADD_BIAS` 特化。
+- 同一后处理组合通过运行时字段覆盖仅加偏置、仅限幅、加偏置并限幅三种形式，不存在独立的 `ADD_BIAS` 特化。
 
 #### 证据
 
-depthwise 计算、尾部通道、epilogue 和 padding 前置条件已完成核对。
+逐通道卷积计算、尾部通道、后处理和填充前置条件已完成核对。
 
 ### `spe_pool2d_avg_nc`
 
 - 状态（Status）：已列出的 RVV 组合为 `stable`；通用形式为 `unverified`
-- Scope：`spekernel_ext`
-- 证据：平均池化参考、RVV 组合、stride 和 epilogue 已交叉核对
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对平均池化参考实现、RVV 组合、步长和后处理。
 
 #### 架构（Arch）
 
@@ -757,9 +763,8 @@ void spe_pool2d_avg_nc(void *in, void *out,
 
 #### 接口（API）
 
-输入是已经准备好的 dense receptive field，输出是 NHWC tile。H/W stride 使用
-元素个数。平均值除以精确的 `kh * kw`；padding 已由前置 tile 阶段填零，
-不会因为边界窗口而改变除数。当前 RVV 的 clip 组合会按其运行时字段执行裁剪。
+输入是已准备好的稠密感受野，输出是 NHWC tile。H/W 步长以元素计。平均值严格以 `kh * kw` 为除数。
+填充区域已由前置 tile 阶段填零，边界窗口不会改变除数。当前 RVV 的限幅组合会按运行时字段执行裁剪。
 
 #### 参考语义（ref）
 
@@ -770,7 +775,7 @@ for output pixel and channel:
   optionally clamp
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>(
@@ -778,26 +783,25 @@ spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>(
     iw * 32, 32, ow * 32, 32);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-RVV 在通道维度上使用向量化，并在 3x3 路径中合并相邻输出列。dense tile 让内层
-循环不需要重复判断边界。
+RVV 在通道维度上向量化，并在 3x3 路径中合并相邻输出列。稠密 tile 使内层循环无需重复判断边界。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
-- stride 是元素单位。
-- padding 是零填充，不是边界窗口减少除数。
+- 步长以元素计。
+- 填充区补零，边界窗口不减少除数。
 - 通用运行时几何必须重新确认注册信息。
 
 #### 证据
 
-平均池化的除数、padding、clip 和目标特化已完成核对。
+平均池化的除数、填充、限幅和目标特化已完成核对。
 
 ### `spe_pool2d_max_nc`
 
-- 状态（Status）：已列出的 RVV 组合为 `stable`；通用形式为 `unverified`（**v1 legacy**：编译器已迁移 v2 行表 ABI）
-- Scope：`spekernel_ext`
-- 证据：最大池化参考、RVV 组合、stride 和 epilogue 已交叉核对
+- 已列出的 RVV 组合状态（Status）为 `stable`，通用形式为 `unverified`（**旧版 v1**，编译器已迁移至 v2 行表 ABI）。
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对最大池化参考实现、RVV 组合、步长和后处理。
 
 #### 架构（Arch）
 
@@ -815,13 +819,11 @@ RVV 在通道维度上使用向量化，并在 3x3 路径中合并相邻输出�
   ```
 #### 模板参数（Template）
 
-模板参数与 `spe_pool2d_avg_nc` 相同，函数名改为
-`spe_pool2d_max_nc`，并使用已登记的 max-pool epilogue 组合。
+模板参数与 `spe_pool2d_avg_nc` 相同，函数名改为 `spe_pool2d_max_nc`，并使用已登记的最大池化后处理组合。
 
 #### 接口（API）
 
-H/W stride 使用元素个数。输入是 dense receptive field；输出为每个窗口的最大值。
-某些 epilogue 组合会额外执行零截断，具体由模板位掩码决定。
+H/W 步长以元素计。输入是稠密感受野，输出为每个窗口的最大值。某些后处理组合会额外执行零截断，具体由模板位掩码决定。
 
 #### 参考语义（ref）
 
@@ -832,7 +834,7 @@ optionally acc = max(acc, 0)
 store acc
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_pool2d_max_nc<float, 32, 3, 3, 2, 2, EPILOGUE_TYPE_NONE>(
@@ -840,131 +842,70 @@ spe_pool2d_max_nc<float, 32, 3, 3, 2, 2, EPILOGUE_TYPE_NONE>(
     iw * 32, 32, ow * 32, 32);
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-RVV 向量化通道维度；dense tile 让内层循环不需要边界判断。
+RVV 向量化通道维度，稠密 tile 使内层循环无需边界判断。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - `EPILOGUE_TYPE_NONE` 和带零截断的组合是不同模板特化。
-- 不要把公共 kernel 的字节 stride 直接传给这里的元素 stride 参数。
+- 不要把公共内核的字节步长直接传给这里的元素步长参数。
 
 #### 证据
 
-最大值语义、零截断、stride 单位和目标特化已完成核对。
+最大值语义、零截断、步长单位和目标特化已完成核对。
 
-### `spe_reduce_max_nc`
+<a id="extension-reductions"></a>
 
-- Status: `stable`; scalar and RVV exports cover all three types below.
-- Scope: `spekernel_ext`.
-- Registered types: matching `float`, `_spe_fp16_`, or `int8_t` input/output;
-  `EPILOGUE_TYPE_NONE` only.
+### 扩展归约
 
-```cpp
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_nc(
-    MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
-    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-    int64_t n, int64_t c, int64_t c_start, void *epilogue);
-```
-
-This follows the extension `spe_reduce_avg_nc` layout: input `[spatial,channel]`
-to output `[1,channel]`, with `n=window_elements` and `c=channel_count`. Offsets and strides
-are bytes; channels are contiguous (`in_stride[1]=sizeof(T)`), spatial rows may
-have a larger pitch, and `out_stride[0]=sizeof(T)`. Positive `c` and `n` are
-required. `c_start` does not offset already positioned pointers; epilogue is
-unused. The first spatial row seeds the maximum, preserving negative values
-and infinities. Floating comparisons follow `fmax`; int8 uses signed integer
-comparison, without dequantization, scale, zero point, or requantization.
-No scratch or special alignment is required beyond the element alignment;
-input/output must not overlap. NHWC GlobalMaxPool selects this extension;
-NCHW keeps the public `_nc` implementation with its different layout contract.
-
-### `spe_reduce_avg_nc`
-
-- 状态（Status）：float/fp16 的 `EPILOGUE_TYPE_MINMAXCLIP` 组合为 `stable`
-- Scope：`spekernel_ext`
-- 证据：声明、scalar/RVV 实现、artifact/ABI 注册与 NHWC lowering 一致；RVV
-  已通过 A100 QEMU 执行
-- 语义分类：nn
-
-#### 架构（Arch）
-
-- `scalar`：float/fp16；按通道逐个计算，作为参考实现。
-- `rvv`：float/fp16；沿连续通道维向量化，在空间规约维逐行累加。fp16 加载后
-  扩展到 f32，最终写回时窄化一次。
-
-两种架构均显式实例化：
+`spekernel_ext::scalar` 和 `spekernel_ext::rvv` 共用一套接口。以下两种签名分别以普通归约和量化归约为例，操作类型通过 `mlir::speir::spekernel::spe_reduce_op` 模板参数指定。各输入、输出 memref 依次展开为基址、字节偏移和两个字节步长组成的数组引用。
 
 ```cpp
-template void spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>(...);
-template void spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(...);
+template <typename in_type, typename out_type, mlir::speir::spekernel::spe_reduce_op op>
+void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                   MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                   int64_t c, int64_t n);
+
+template <typename in_type, typename out_type, mlir::speir::spekernel::spe_reduce_op op>
+void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
+                            MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
+                            int64_t c, int64_t n, float in_scale,
+                            int32_t in_zero_point, float out_scale,
+                            int32_t out_zero_point);
 ```
 
-#### 模板参数（Template）
+| 布局 | 输入 | 归约 N | 输出 |
+| --- | --- | --- | --- |
+| `_nc` | `[n,c]` | 每列累积 n 行 | c 个值 |
+| `_cn` | `[c,n]` | 每行累积 n 列 | c 个值 |
 
-- `in_type` / `out_type`：必须相同，已实现 `float` 和 `_spe_fp16_`。
-- `epilogue_type`：仅实现 `EPILOGUE_TYPE_MINMAXCLIP`。
+始终先传输出元素数 `c`，再传归约长度 `n`，两者为正。分块起点由调用者在字节偏移中定位一次。输出 `i` 写入 `out_offset + i * out_stride[0]`。要求存储有效、自然对齐且读写范围分离。无需工作区或内核间同步。旧版扩展核调用需重新编译，包括引用它们的 EPC bundle。第三方 `spekernel` 的按操作命名接口（`spe_reduce_{sum,avg,max}_{nc,cn}`）独立维护。
 
-#### 接口（API）
+**普通归约**包含 `spe_reduce_{nc,cn}<T, T, op>`，其中 `op` 为 `ReduceSum`、`ReduceMean`、`ReduceMin` 或 `ReduceMax`。四种操作均支持 F16、F32、F64 以及有符号和无符号 8/16/32/64 位整数。内轴连续，输入行跨度按 `in_stride[0]`，输出连续。整数 Sum 按元素位宽取模。整数 Mean 在足够宽的累加器中求和后向零截断。浮点 Min/Max 以数据作初值，单侧 NaN 取数值，全 NaN 输出 NaN。浮点 Sum/Mean 的标量参考用 double 累加，RVV 对 F16 使用 F32 累加，向量归约顺序可能带来舍入差异。
+
+**量化归约**包含 `spe_reduce_quantize_{nc,cn}<I, O, op>`，其中 `op` 为 `ReduceMean` 或 `ReduceSum`。输入为 I8，输出 I8。`ReduceMean` 另支持 F16、F32 输出。先完整累加，减 `n * in_zero_point`，`ReduceMean` 再计入除数 n。输出 I8 时将输入 scale、除数和输出 scale 合并后乘以中心化的和，按最近偶数舍入，再加输出零点并饱和。实数输出忽略输出编码。编码 scale 为有限正数，零点在 I8 范围内。必须满足 `255*n <= INT64_MAX`。通用正步长或较长归约由标量 I64 处理，RVV 要求连续内轴、连续输出和 `255*n <= INT32_MAX`。
+
+当 `c == 1` 且 `in_stride[0] == sizeof(in_type)` 时，NC 的单列在内存中等价于 CN 的单行。普通归约在核内复用 CN 计算。量化归约沿用原有向量化条件和标量回退，符合条件时 RVV 复用 CN。浮点求和与平均的累加顺序及舍入可能随之变化。
+
+RVV 的 F16/F32 Sum 和 Mean 在 NC 沿输出方向分片，双链累加并预载完整行组。CN 交错处理两行，在尾条保留有效部分和。I8 量化归约对每个 I16 通道最多累加 256 项，扩宽到 I32 后合并。分块不改变入参、量化顺序或调用者的内存要求，末行后无需额外可读空间。测量方法见[归约基准](../../spine_kernel_ext/benchmark.md#rvv-reduction-matrix)。
+
+如下非方阵可以区分两个方向。
 
 ```cpp
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_nc(
-    MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
-    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-    int64_t n, int64_t c, int64_t c_start, void *epilogue);
+float x[]{1, 2, 3, 10, 20, 30}, columns[3], rows[2];
+namespace ref = mlir::speir::spekernel_ext::scalar;
+using mlir::speir::spekernel::spe_reduce_op;
+ref::spe_reduce_nc<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, columns, 0, {4, 4}, 3, 2);
+ref::spe_reduce_cn<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, rows, 0, {4, 4}, 2, 3);
+// columns = {11,22,33}, rows = {6,60}.
 ```
 
-Input is `[N,C]`, output is `[1,C]`: `n` is the reduction-window element
-count and `c` is the channel count. Arguments remain ordered as window size,
-channel count, channel start. Offsets and strides are bytes. Channels must be
-contiguous (`in_stride[1] == sizeof(in_type)`), and
-`out_stride[0] == sizeof(out_type)`; `in_stride[0]` may include row padding.
-`c_start` does not offset already positioned pointers. A null epilogue disables
-clipping; otherwise it points to `spe_epilogue_params_t<float>`.
-
-#### 参考语义（ref）
-
-```text
-for channel in [0,c):
-  sum = 0
-  for reduce_index in [0,n):
-    sum += in[reduce_index, channel]
-  out[channel] = clip(sum / n)
-```
-
-#### 示例（example）
-
-```cpp
-spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>(
-    in, in_offset, {full_channels * sizeof(float), sizeof(float)},
-    out, out_offset, {sizeof(float), sizeof(float)},
-    spatial_size, channel_count, 0, epilogue);
-```
-
-#### 性能说明（Performance notes）
-
-RVV 一次处理一组连续通道，并复用同一个 f32 向量累加器遍历全部空间行；这与
-NHWC 的连续维一致，避免逐通道的 strided reduction。
-
-#### 已知陷阱（Known pitfalls）
-
-- The extension uses `n=window_elements`, `c=channel_count`; public kernels
-  retain their own separately scoped contract.
-- 该扩展 ABI 与第三方同名 kernel 位于不同命名空间；调度必须同时指定
-  `spekernel_ext` scope。
-- 名称查询不能区分两个同名实现；codegen 必须使用 `(scope, func_name)` ABI key。
-
-#### 证据
-
-声明、scalar/RVV 实现、f32/fp16 数值测试、artifact selector、namespace-aware
-ABI、NHWC lowering、x86 执行和 riscv64/A100 QEMU 执行已完成核对。
+`spe_kernel_ext.h` 直接提供函数模板声明。`spe_kernel_ext_common_inner.h` 保存实现间共享的类型清单、布局规则与实例化。`src/{scalar,rvv}/spe_reduce.cc` 与 `spe_reduce_quantize.cc` 实现计算。`spe_kernel_artifacts.cc` 在选择 ISA 前检查 dtype 与 `op` 组合。测试见 `spe_kernel_ext_reduce_test.cc`、`spe_reduce_quantize_test.cc` 和 `spine_kernel_artifacts_test.cc`。
 
 ### `spe_mv`
 
-Scope: `spekernel_ext`. FP32/FP16 accumulation is FP32. Bias is nullable and
-uses the compute dtype `T`, unlike MMT4D's FP32 bias epilogue.
+作用域为 `spekernel_ext`。FP32/FP16 都以 FP32 累加。偏置可为空，使用计算类型 `T`，与 MMT4D 后处理使用 FP32 偏置的约定不同。
 
 ```cpp
 // One signature for scalar, RVV and IME2; perm_inner is always explicit.
@@ -973,58 +914,48 @@ void spe_mv(void *vec, void *weight, void *bias, void *out,
             int64_t k, int64_t m, void *epilogue);
 ```
 
-`vec[k]`, optional `bias[m]` and `out[m]` have their true logical sizes.
-Weights have `nc=ceil(m/nb)` and `kc=ceil(k/8)` blocks when packed. The
-`Conv2dMmt4dPackWeightOp` initializer retains a leading singleton group axis.
-The supported floating epilogues are NONE and MINMAXCLIP; clip reads
-`spe_epilogue_params_t<float>`. A null clip parameter uses `T`'s value range.
+`vec[k]`、可选的 `bias[m]` 和 `out[m]` 均按实际逻辑大小存储。
+打包权重分别有 `nc=ceil(m/nb)` 和 `kc=ceil(k/8)` 个块。
+`Conv2dMmt4dPackWeightOp` 初始化器保留长度为一的前导分组轴。支持的浮点后处理为 NONE 和 MINMAXCLIP。
+限幅从 `spe_epilogue_params_t<float>` 读取参数，参数为空时使用 `T` 的取值范围。
 
-| Layout | FP32 | FP16 |
+| 布局 | FP32 | FP16 |
 | --- | --- | --- |
-| Row-major `[m,k]`, `1,1,...,false` | RVV / scalar | IME2 / RVV / scalar |
-| `[nc,kc,32,8]`, `32,8,...,false` | Not registered | IME2 / scalar |
-| `[nc,kc,8,16]`, `16,8,...,true` | RVV / scalar | Not registered |
-| `[nc,kc,8,32]`, `32,8,...,true` | Not registered | RVV / scalar |
+| 行优先 `[m,k]`，`1,1,...,false` | RVV / scalar | IME2 / RVV / scalar |
+| `[nc,kc,32,8]`，`32,8,...,false` | 未注册 | IME2 / scalar |
+| `[nc,kc,8,16]`，`16,8,...,true` | RVV / scalar | 未注册 |
+| `[nc,kc,8,32]`，`32,8,...,true` | 未注册 | RVV / scalar |
 
-IME2 selection requires its registered VLEN=1024 artifact. Shared SE
-specialization chooses the FP16 inner-K pack for an IME2/VLEN1024 target,
-otherwise the 32x8 transposed-inner pack. FP32 uses the 16x8 transposed-inner pack.
-This decision depends only on the target; downstream artifact selection must
-preserve the prepared layout, including any scalar fallback. Both native and
-TileCompiler consumers validate full packed geometry and propagate the
-layout explicitly. `perm_inner=false` denotes row-major for `nb=kb=1` and
-inner-K for packed weights; `true` denotes packed inner-N. IME2 exposes only
-`false` specializations. The four-argument template and its symbols are removed;
-all clients and generated modules must rebuild using the explicit fifth argument.
+选用 IME2 需要已注册的 VLEN=1024 artifact。
+共享的 SE 特化在 IME2/VLEN1024 目标上为 FP16 选择 K 为最内层的打包布局，否则选择 32x8 内层转置打包。
+FP32 使用 16x8 内层转置打包。此决定只依赖目标，后续 artifact 选择必须保持已准备的布局，包括回退到 scalar 时。
+原生和 TileCompiler 调用方均验证完整打包几何配置并显式传递布局。
+`perm_inner=false` 在 `nb=kb=1` 时表示行优先，对打包权重则表示最内层为 K。`true` 表示打包权重最内层为 N。
+IME2 仅提供 `false` 特化。四参数模板及其符号已移除，所有客户端和生成的模块都必须显式传入第五个参数后重新构建。
 
-For logical weight `[n,i]`, true-layout addressing is
-`(((n/nb)*kc+i/8)*8+i%8)*nb+n%nb`. RVV broadcasts one input scalar over
-contiguous output-channel lanes, uses widening FMA for FP16, then adds bias
-and optionally clips. It reads only true K and writes only true M, without
-runtime weight repacking or padding requirements on input/bias/output.
-Four independent K accumulators hide FMA latency. Cores whose FP32 VLMAX covers the dtype-specific NB
-use LMUL=1; narrower cores use LMUL=4 for the same logical block. Both consume exactly the same stored layout.
+对逻辑权重 `[n,i]`，perm_inner 为 true 时的寻址公式是 `(((n/nb)*kc+i/8)*8+i%8)*nb+n%nb`。
+RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 使用扩宽 FMA，之后加偏置并按需限幅。
+只读取有效 K、写入有效 M，无需在运行时重新打包权重，输入、偏置和输出也无需填充。四个独立的 K 累加器隐藏 FMA 延迟。
+若核心的 FP32 VLMAX 能覆盖对应 dtype 的 NB，则使用 LMUL=1。更窄的核心使用 LMUL=4 处理同一逻辑块。两者使用完全相同的存储布局。
 
 ```cpp
 rvv::spe_mv<float, 16, 8, EPILOGUE_TYPE_NONE, true>(
     vec, packed_weight, bias, out, k, m, nullptr);
 ```
 
-Contract tests: `spe_kernel_ext_packed_mv_test.cc` covers independent logical
-references, K/M tails, bias, clip, and output guards for scalar/RVV. Artifact
-selection tests keep the old-layout negative case. SE integration checks init
-pack and forward `spe.perm_inner` agreement. Benchmarks compare row-major and
-packed MV under identical geometry and measurement rules.
+接口约定测试 `spe_kernel_ext_packed_mv_test.cc` 覆盖 scalar/RVV 的独立逻辑参考、K/M 尾部、偏置、限幅和输出保护区。
+artifact 选择测试保留旧布局的反例。SE 集成测试检查初始化打包与前向 `spe.perm_inner` 是否一致。
+基准测试在相同几何配置和测量规则下比较行优先与打包布局的 MV。
 
 ### `spe_tile_cpy_nc`
 
-- 状态（Status）：rank 2 的 float/fp16 组合为 `stable`
-- Scope：`spekernel_ext`
-- 证据：边界复制、padding、rank 2 实现和目标组合已交叉核对
+- 二维 float/fp16 组合的状态（Status）为 `stable`。
+- 作用域（Scope）为 `spekernel_ext`。
+- 已交叉核对边界复制、填充、二维实现和目标组合。
 
 #### 架构（Arch）
 
-按架构列出 rank 2 显式实例；`...` 表示完整 ABI 参数列表。
+按架构列出二维显式实例，`...` 表示完整 ABI 参数列表。
 
 - `scalar`：
   ```cpp
@@ -1050,10 +981,9 @@ void spe_tile_cpy_nc(void *in, void *out, void *pad,
 
 #### 接口（API）
 
-rank 2 时，`in` 是已经定位到通道起点的 NHWC 输入，`out` 是
-dense `[tile_h, tile_w, out_channel]`。`in_size`、`in_stride`、
-`tile_start` 和 `tile_size` 都是元素坐标/数量。`pad` 可为空，默认填零。
-越界的 H/W 位置填充 pad，合法位置复制连续的 `out_channel` 个通道。
+二维情况下，`in` 是已定位到通道起点的 NHWC 输入，`out` 为稠密的 `[tile_h, tile_w, out_channel]`。
+`in_size`、`in_stride`、`tile_start` 和 `tile_size` 都表示以元素计的坐标或数量。`pad` 可为空，默认填零。
+H/W 越界位置使用填充值，合法位置复制连续的 `out_channel` 个通道。
 
 #### 参考语义（ref）
 
@@ -1063,7 +993,7 @@ for local h,w:
   else: fill output channel block with pad
 ```
 
-#### 示例（example）
+#### 示例
 
 ```cpp
 spe_tile_cpy_nc<float, 2>(
@@ -1073,37 +1003,33 @@ spe_tile_cpy_nc<float, 2>(
     {tile_h, tile_w});
 ```
 
-#### 性能说明（Performance notes）
+#### 性能说明
 
-先用该 kernel 把边界处理转换为 dense tile，再调用 depthwise convolution 或 pooling，
-可以让后续计算内层循环避免边界分支。
+先用该内核处理边界并生成稠密 tile，再调用逐通道卷积或池化，可让后续计算的内层循环避免边界分支。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 
 - `in_stride` 是元素单位。
-- `out_channel` 同时决定复制通道数和 dense 输出行宽，必须与后续计算 kernel
-  的尾部约束一致。
-- `tile_start` 可以为负值，这正是产生 padding 的方式。
+- `out_channel` 同时决定复制通道数和稠密输出行宽，必须与后续计算内核的尾部约束一致。
+- `tile_start` 可以为负值，这正是产生填充的方式。
 
 #### 证据
 
-边界坐标、padding 默认值、输出布局和 rank 限制已完成核对。
+边界坐标、默认填充值、输出布局和秩限制已完成核对。
 
 ### `spe_layernorm_nc`
 
-The floating implementation shares compile-time normalization policies in private
-`spe_norm_policy.h`; its public entry point and paired-row RVV specialization
-remain unchanged. See [the shared implementation](normalization.md).
+浮点实现采用 `spe_kernel_ext_common_inner.h` 中定义的编译期归一化策略。详见[共享实现](normalization.md)。
 - 状态（Status）：`stable`
-- Scope：`spekernel_ext`
+- 作用域（Scope）为 `spekernel_ext`。
 - 证据：`inc/spe_kernel_ext.h` 声明、`src/scalar/spe_norm_nc.cc` 与 `src/rvv/spe_norm_nc.cc` 实现、
-  `spine_kernel_artifacts.cc` 对 `float` / `_spe_fp16_` 两个实参在 scalar 与 rvv 两个命名空间下的注册一致
+  `spe_kernel_artifacts.cc` 对 `float` / `_spe_fp16_` 两个实参在 scalar 与 rvv 两个命名空间下的注册一致
 - 语义分类：nn
 
 #### 架构（Arch）
 - `scalar`：`template void spe_layernorm_nc<float>(...)`、`< _spe_fp16_ >(...)`
 - `rvv`：同两种模板实参；两行并行归约并共享 gamma / beta，奇数末行单独处理。输入、输出按各自通道步长选择连续或跨步访存；f16 载入即加宽到 f32、写回时收窄。
-- 调度与 fallback：按 dtype 在 scalar / rvv 之间选择；无 IME 路径
+- 按 dtype 在 scalar / rvv 之间调度与回退，无 IME 路径。
 
 #### 模板参数（Template）
 - `in_type`：`float` 或 `_spe_fp16_`（`static_assert` 限定）。gamma / beta 与输入同类型，归约与归一化在 f32 上做。
@@ -1118,13 +1044,12 @@ void spe_layernorm_nc(void *  in,     int64_t in_offset,     int64_t in_row_stri
                       int64_t n,      int64_t c,             float   epsilon, void * workspace);
 ```
 - 输入输出：`n` 行 × `c` 通道的二维视图。核内不假设哪个轴是哪个——一行是调用方拍平出来的。
-- stride 与 offset 单位：**全部字节**。`in_chan_stride` / `out_chan_stride` 必须为正。
-- 连续性：`strided`。通道步长正是同一个核同时服务两种布局的方式：channels-last 取元素大小
-  （如 f32 的 4），channels-first 取归约维长度。
+- 所有步长与偏移量**均以字节计**。`in_chan_stride` / `out_chan_stride` 必须为正。
+- 连续性为 `strided`。同一内核通过通道步长支持两种布局。通道在末尾时取元素大小（如 f32 为 4），通道在前时取归约维长度。
 - 对齐与有效范围：`n > 0`、`c > 0`、`epsilon >= 0`。
 - gamma / beta：各 `c` 个元素的**稠密**每通道向量，所有行共享；`beta == nullptr` 表示不加偏置。
-- scratch: trailing `workspace` is reserved, currently unused and may be null. No pad or epilogue.
-- 别名：支持输入输出地址、offset、各 stride 完全相同的原地调用；不支持部分重叠、逻辑行重叠，或输出覆盖 gamma / beta。
+- 末尾的工作区参数 `workspace` 为保留参数，目前未使用，可为空。无填充或后处理参数。
+- 支持输入输出地址、偏移量、各步长完全相同的原地调用。不支持部分重叠、逻辑行重叠或输出覆盖 gamma / beta。
 
 #### 参考语义（ref）
 ```text
@@ -1133,16 +1058,16 @@ for row in [0, n):
     var  = sum_c(x[row, c]^2) / c - mean^2
     y[row, c] = (x[row, c] - mean) / sqrt(var + eps) * gamma[c] + (beta ? beta[c] : 0)
 ```
-采用 spine-kernel NC 实现的 `E[x^2] - mean^2` 算法：同一遍累加 FP32 sum / square-sum，
-乘 FP32 `1/c` 得到两个 moment。`c > 1` 时，以 double 计算方差相减、加 epsilon、sqrt 与倒数，
-逆标准差再转回 FP32，归一化和仿射运算为 FP32。RVV 使用有序向量归约；scalar 的累加顺序不同，
-不承诺逐位相同。`c == 1` 跟随 upstream scalar fallback，方差与 sqrt 使用 FP32；
-输入及平方均有限、正 epsilon 时输出 beta（无 beta 时为零），零 epsilon 可产生 NaN。
+采用 spine-kernel NC 实现的 `E[x^2] - mean^2` 算法。
+在一次遍历中用 FP32 累加总和与平方和，再乘 FP32 的 `1/c` 得到两个矩。
+`c > 1` 时，方差相减、加 epsilon、开平方与求倒数均用双精度计算，标准差的倒数再转回 FP32。归一化和仿射运算使用 FP32。
+RVV 使用有序向量归约，scalar 的累加顺序不同，不承诺逐位相同。`c == 1` 时沿用上游 scalar 回退逻辑，方差与平方根使用 FP32。
+若输入及平方均有限且 epsilon 为正，输出为 beta（无 beta 时为零）。epsilon 为零时可能产生 NaN。
 
 此实现不再承诺中心化方差的数值稳定性：大均值、小方差输入可能丢失方差信息，
 舍入所得负方差不做截断，可能产生 NaN。与 ONNX 中心化算子链存在浮点数值差异。
 
-#### 示例（example）
+#### 示例
 ```cpp
 // channels-last [1,197,768] axis=2：rows = 197，row_pitch = 768*sizeof(T)，chan_stride = sizeof(T)
 spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 768 * 4, 4, g, 0, b, 0, y, 0, 768 * 4, 4, 197, 768, 1e-6f, nullptr);
@@ -1150,54 +1075,58 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 768 * 4, 4, g, 0, b, 0, y, 0, 
 spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 4, 197 * 4, 197, 768, 1e-6f, nullptr);
 ```
 
-#### 性能说明（Performance notes）
-- 每行读取两遍（moment 归约、归一化写回），写一遍，不分配 scratch；连续通道使用 `vle/vse`，跨步通道使用 `vlse/vsse`。两行并行隐藏归约依赖并复用仿射参数。
+#### 性能说明
+- 每行读取两遍（矩归约、归一化写回），写入一遍，不分配临时缓冲区。连续通道使用 `vle/vse`，跨步通道使用 `vlse/vsse`。两行并行以隐藏归约依赖并复用仿射参数。
 
-#### 已知陷阱（Known pitfalls）
+#### 已知陷阱
 - `E[x^2] - mean^2` 的消减误差是上游算法的数值限制；不能用中心化平方和参考要求大均值输入逐位一致。
 - gamma / beta 必须是稠密的 `c` 元素缓冲，带步长的每通道参数不被支持。
 - `in` 与 `out` 不得部分重叠（写回会覆盖尚未读到的行数据）。
 
 #### 证据
-- 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spine_kernel_artifacts.cc`）三者已交叉核对。
+- 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spe_kernel_artifacts.cc`）三者已交叉核对。
 
 ## spe_conv2d_direct_pack
 
-- **Scope / status:** `spekernel_ext`, scalar and IME2 FP16 `mb=16, kb=8`
-  and int8 `mb=16, kb=16`. IME2 selection requires vector_info=128.
-- **Layout:** NHWC input to `[packed_h, mc, kc, mb, kb]`; image strides are in elements.
-- **Padding contract:** `pad` points to one scalar value; null means zero. The
-  wrapper handles invalid image rows and left/right/channel tails. IME2's
-  underlying `spe_pack` / `spe_pack_slide` may read a complete input-channel
-  row through their padding pointer, so the wrapper materializes a repeated
-  scalar row before calling them. Passing a stack scalar directly to those
-  wide-vector kernels is unsafe, even for block-aligned channel counts.
-- **Temporary storage:** the IME2 wrapper owns a per-call padding row of
-  `max(input_channels, 1)` elements. It is reused across all packed height
-  slices and released when the call returns.
-- **Verification:** the copy unit test's
-  `Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker` compares scalar
-  and IME2 on a SPERT worker, covering 64/72/128 channels, both horizontal
-  boundaries, invalid height rows, null padding and nonzero scalar padding.
+**作用域**为 `spekernel_ext`，**状态**为 `stable`。选择特化实例时，必须满足下表中的目标能力和向量寄存器宽度要求。
 
-### QDQ extension kernels
+| 元素类型 | MB × KB | 可用实现 |
+| --- | --- | --- |
+| INT8 | 8 × 8 | scalar, RVV VLENB32 |
+| INT8 | 16 × 16 | scalar, RVV VLENB32, IME2 VLENB128 |
+| FP16 | 16 × 8 | scalar, IME2 VLENB128 |
 
-- Status: `stable` for the explicit scalar combinations below. Their declarations,
-  implementations and artifact selectors agree; host contract tests cover the
-  arithmetic and memory layouts. No RVV performance claim is implied.
-- Scope: `spekernel_ext`; namespace `mlir::speir::spekernel_ext::scalar`.
-- Semantics: signed i8 activations and weights, f32 scales, explicit zero points.
-  Quantization rounds the normalized real value to nearest even **before** adding
-  the output zero point, then saturates to i8. An odd zero point therefore must
-  not be folded inside the rounding expression. The caller uses the default
-  round-to-nearest floating-point environment.
+```cpp
+template <typename T, size_t mb, size_t kb>
+void spe_conv2d_direct_pack(void *data_im, void *data_col,
+                            std::array<int64_t, 2> i_size, std::array<int64_t, 2> i_stride,
+                            std::array<int64_t, 2> o_start, std::array<int64_t, 3> o_size,
+                            int64_t pad_t, int64_t pad_l, int64_t input_channels, void *pad);
+```
+
+`data_im` 指向一个 NHWC 平面，`i_size = {ih, iw}`，通道连续，H/W 步长以元素计。
+`data_col` 拥有独立连续的 `[kh, mc, kc, mb, kb]` 缓冲区，`o_size = {kh, mc, kc}`。
+打包后的元素 `[y, m, k, i, j]` 从图像坐标 `(o_start[0] - pad_t + y, o_start[1] - pad_l + m*mb + i, k*kb + j)` 读取。
+越界位置使用单个 `T` 类型的填充值，由 `pad` 指向，指针为空时填零。这也适用于额外物理块的所有向量元素。输出为空时两个缓冲区都不访问。
+窗口内没有可读输入时，只填充输出。
+
+包装函数将字节步长和两个物理块数传给对应架构、相应类型的 `spe_pack_v2` 或 `spe_pack_slide_v2`。
+左侧需要完全填充的块直接填充，因此滑动打包只处理余下的部分块。每个实例使用一个标量填充值，不分配临时缓冲区。
+
+<a id="qdq-extension-kernels"></a>
+
+### QDQ 扩展内核
+
+- 下列显式 scalar 组合状态为 `stable`。其声明、实现和 artifact 选择器一致，主机端的接口约定测试覆盖算术运算和内存布局。此处不给出 RVV 性能结论。
+- 作用域为 `spekernel_ext`，命名空间为 `mlir::speir::spekernel_ext::scalar`。
+- 激活和权重采用有符号 i8，缩放系数为 f32，显式指定零点。量化时，**先**将归一化实数值舍入到最近整数，等距取偶数，再加输出零点，最后饱和到 i8。
+  因此不得将奇数零点折叠进舍入表达式。调用方使用默认的就近舍入浮点环境。
 
 #### spe_col_scale
 
-- Status: `stable`; Scope: `spekernel_ext`; Arch: `scalar`, `rvv`.
-- Template: `<typename in_type, typename out_type>`; the registered pair is
-  `<float,float>`, matching the compiler's f32 scale contract. Other dtype
-  selections fail explicitly.
+- 状态为 `stable`，作用域为 `spekernel_ext`，支持 `scalar`、`rvv`。
+- 模板参数为 `<typename in_type, typename out_type>`，已注册的组合为 `<float,float>`，符合编译器的 f32 缩放系数约定。
+  选择其他 dtype 会显式失败。
 
 ```cpp
 template <typename in_type, typename out_type>
@@ -1205,41 +1134,28 @@ void spe_col_scale(void *in_scale, void *weight_scale, void *out_scale,
                    void *col_scale, int64_t channels, int64_t weight_scale_count);
 ```
 
-The encoding scale pointers each contain one element. `weight_scale_count` is
-one or `channels`; the latter is a contiguous logical output-channel vector.
-`col_scale` owns `channels` contiguous output elements. Counts are elements;
-there are no implicit offsets, strides or padding. Pointers are already
-positioned and aligned to their dtype; output must not overlap any input.
-Input/output encoding scales must be positive and finite. The middle operand
-may instead be signed or zero f32 bias: `spe_col_scale(1, bias, out_scale, ...)`
-computes bias normalization with the same arithmetic and storage contract.
-The kernel does not apply positivity checks to that middle operand.
-No scratch, epilogue or config is needed.
+各编码缩放系数指针都指向一个元素。`weight_scale_count` 为 1 或 `channels`，后者表示按逻辑输出通道连续存储的向量。
+`col_scale` 拥有 `channels` 个连续的输出元素。所有计数都以元素为单位，无隐式偏移、步长或填充。
+指针已定位且按各自 dtype 对齐，输出不得与任何输入重叠。输入输出编码的缩放系数须为有限正数。中间操作数也可为带符号或为零的 f32 偏置。
+`spe_col_scale(1, bias, out_scale, ...)` 按相同的运算和存储约定对偏置做归一化。内核不会检查中间操作数是否为正。
+无需临时缓冲区、后处理参数或配置。
 
 ```text
 product = f32(in_scale[0] * weight_scale[weight_scale_count == 1 ? 0 : c])
 col_scale[c] = f32(product / out_scale[0])
 ```
 
-For example, `<float,float>` with `channels=64, weight_scale_count=1` replicates
-the combined scalar scale across 64 channels. The three tensor dependencies
-remain explicit in PIR. Constant-fed calls execute in module_init; nonconstant
-calls execute once per forward invocation. Default can call the RVV entry
-point directly for both scale modes. The per-channel path multiplies and divides
-in f32, and the broadcast path computes one f32 result and copies it with
-vector stores. EmitC continues to select the scalar entry point through
-`SelectSpeColScaleNs`.
+例如 `<float,float>` 在 `channels=64, weight_scale_count=1` 时，将组合后的标量缩放系数复制到 64 个通道。
+PIR 中显式保留三项张量依赖。全部输入为常量时在 module_init 中执行，含非常量时每次前向调用执行一次。
+两种缩放模式下 Default 均可直接调用 RVV 入口。逐通道路径以 f32 做乘法和除法，广播路径计算一个 f32 结果再通过向量存储复制。
+EmitC 仍通过 `SelectSpeColScaleNs` 选择 scalar 入口。
 
 #### spe_colsum_colscale_hp
 
-- Status: `stable` declaration, explicit instance and selector; execution
-  validation is separate. Scope: `spekernel_ext`. Semantic class: utility.
-- Arch: `scalar`, `rvv` under `mlir::speir::spekernel_ext`. Default may call the
-  RVV entry point on supported CPUs. EmitC selects scalar through
-  `SelectSpeColsumColscaleHpNs(arch, in_dtype, out_dtype)`.
-- Template: `<typename T, typename C>`; the registered pair is
-  `<int8_t,_spe_fp16_>`. The caller may prepare constants once or invoke it
-  for dynamic bias/scale parameters when their values change.
+- 声明、显式实例和选择器的状态为 `stable`，执行另行验证。作用域为 `spekernel_ext`，语义分类为辅助工具。
+- 架构为 `scalar`、`rvv`，位于 `mlir::speir::spekernel_ext` 下。CPU 支持时 Default 可调用 RVV 入口。
+  EmitC 通过 `SelectSpeColsumColscaleHpNs(arch, in_dtype, out_dtype)` 选择 scalar。
+- 模板参数为 `<typename T, typename C>`，注册的组合为 `<int8_t,_spe_fp16_>`。调用方可以一次性准备常量，也可在动态偏置或缩放系数变化时再次调用。
 
 ```cpp
 template <typename T, typename C>
@@ -1251,28 +1167,19 @@ void spe_colsum_colscale_hp(
     T in_zp, T out_zp);
 ```
 
-**Layout and ownership.** `shape` is
-`[groups*ceil(channels_per_group/NB), K0, K1, NB, K2]` with positive extents.
-Each NC block is contiguous; `in_nc_stride` is in input elements and must be
-at least `K0*K1*NB*K2`. Groups own consecutive NC blocks. This is a restricted
-strided layout, not an arbitrary-stride view. Base pointers already contain
-any offset and must have their dtype alignment. All packed K-padding must be
-zero; N-padding inside each group's last block is ignored. Input buffers must
-cover the described blocks; integer extent/offset overflow is rejected.
+**布局与所有权** 由 `shape` 描述，其值为 `[groups*ceil(channels_per_group/NB), K0, K1, NB, K2]`，各维尺寸均为正。
+每个 NC 块内部连续，`in_nc_stride` 以输入元素计，至少为 `K0*K1*NB*K2`。各组占有连续的 NC 块。
+这是受限的跨步布局，不支持任意步长的视图。基址指针已计入所有偏移量，并须按各自 dtype 对齐。
+所有打包后的 K 维填充均须为零，每组最后一块的 N 维填充会被忽略。输入缓冲区须覆盖所描述的块。尺寸或偏移量发生整数溢出时拒绝执行。
 
-`bias` is nullable F32 `[groups*channels_per_group]` in logical channel order;
-null denotes zero. `in_scale` and `out_scale` point to positive finite F32
-scalars. `weight_scale` contains either one positive finite F32 value or a
-logical F32 vector of `groups*channels_per_group` elements; select this with
-`weight_scale_count`. Positivity/finiteness is the caller's obligation.
-`hp_bias` and `hp_scale` each own exactly `groups*channels_per_group` contiguous
-FP16 elements, with **no per-group NB padding**. Outputs must not overlap any
-input or each other. The caller provides no scratch, epilogue or config buffer.
-If the kernel throws while processing a later channel, earlier outputs may be
-written.
+`bias` 为可空的 F32 `[groups*channels_per_group]`，按逻辑通道顺序存储，空指针表示零。
+`in_scale` 和 `out_scale` 指向有限的正 F32 标量。
+`weight_scale` 包含一个有限的正 F32 值，或一个含 `groups*channels_per_group` 个元素的 F32 逻辑向量，由 `weight_scale_count` 选择。
+调用方须保证缩放系数为正且有限。
+`hp_bias` 和 `hp_scale` 各占用恰好 `groups*channels_per_group` 个连续的 FP16 元素，**各组不按 NB 填充**。
+两个输出不得与任何输入重叠，彼此也不能重叠。调用方无需提供临时、后处理或配置缓冲区。若处理后续通道时内核抛出异常，前面的输出可能已写入。
 
-**Reference semantics.** For each logical channel `c`, sum packed weights only
-along the K axes of its group's block/lane:
+**参考语义** 规定，对每个逻辑通道 `c`，仅沿所属组中对应块和向量元素的 K 轴求打包权重之和。
 
 ```text
 sumW = i64(sum(weight[c, all packed K]))
@@ -1286,28 +1193,21 @@ hp_bias[c] = fp16(f32(corrected_bias + f32(out_zp)))
 hp_scale[c] = fp16(scale)
 ```
 
-The correction product is rounded to F32 before addition; it must not contract
-into a fused multiply-add. Bias uses the F32 scale, not the already narrowed
-`hp_scale`. Both zero points are folded for HP_REQUANT, whose compute kernel
-does not consume the ordinary correction/output-zero-point fields.
+修正项的乘积必须在加法之前舍入到 F32，不能合并为融合乘加。偏置计算使用 F32 缩放系数，不用已缩窄的 `hp_scale`。
+HP_REQUANT 将两个零点均折叠到参数中，其计算内核不使用普通修正项和输出零点字段。
 
-**Example.** Two groups, five logical channels per group, NB=4, and a contiguous
-packed reduction `[2,2,3]` use `shape={4,2,2,4,3}`, `in_nc_stride=48`,
-`groups=2`, `channels_per_group=5`, and `weight_scale_count=10`; allocate ten
-FP16 values for each output, rather than sixteen padded values. Pass the chosen
-input/output signed zero points directly to
-`scalar::spe_colsum_colscale_hp<int8_t,_spe_fp16_>(...)`.
+**示例** 中有两组，每组五个逻辑通道，NB=4，连续打包的归约维度为 `[2,2,3]`。
+使用 `shape={4,2,2,4,3}`、`in_nc_stride=48`、`groups=2`、`channels_per_group=5` 和 `weight_scale_count=10`。
+每个输出分配十个 FP16 值，无需填充到十六个。
+将选定的有符号输入和输出零点直接传给 `scalar::spe_colsum_colscale_hp<int8_t,_spe_fp16_>(...)`。
 
-**Performance and pitfalls.** RVV reuses the packed column reduction in bounded
-channel slices, applies separate F32 arithmetic instructions, and narrows both
-outputs to FP16. It skips reading the weights when the input zero point is zero.
-If the conservative correction bound exceeds i32, the scalar implementation
-checks the actual values and preserves the channel write order on overflow.
-Callers pad compute epilogue buffers after logical preparation, separately for
-each group. Tests cover group and channel tails, K padding, NC stride gaps,
-broadcast scale, missing bias, F32 rounding, and correction overflow.
+**性能与注意事项** 涉及分块、舍入和溢出处理。RVV 在大小受限的通道切片中复用打包列归约，分别执行 F32 算术指令，并将两个输出缩窄到 FP16。
+输入零点为零时跳过权重读取。若修正项的保守界限超出 i32，scalar 实现检查实际值并在溢出时保持通道写入顺序。
+调用方完成逻辑参数准备后，按组分别填充计算所用的后处理缓冲区。测试覆盖分组和通道尾部、K 填充、NC 步长间隙、广播缩放系数、无偏置、F32 舍入及修正项溢出。
 
-#### Quantized average pooling and reduction
+<a id="quantized-average-pooling-and-reduction"></a>
+
+#### 量化平均池化与归约
 
 ```cpp
 // Same geometry template parameters and row-table contract as avg_nc.
@@ -1316,68 +1216,35 @@ spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>(
     channels, oh, ow, oh_stride, ow_stride, count_include_pad,
     input_scale, input_zero_point, output_scale, output_zero_point);
 
-// Offsets and strides are bytes. n is window elements; c is channels.
-spe_reduce_avg_quantize_nc<int8_t, OutputType, EPI>(
+// NC reads [n,c] and returns c values. Both scales and zero points are explicit.
+spe_reduce_quantize_nc<int8_t, OutputType, mlir::speir::spekernel::spe_reduce_op::ReduceMean>(
     in, in_offset, in_stride, out, out_offset, out_stride,
-    n, c, c_start, input_scale, input_zero_point, output_scale, output_zero_point, epilogue);
+    c, n, input_scale, input_zero_point, output_scale, output_zero_point);
 ```
 
-- Reduction exports only i8->i8 `EPILOGUE_TYPE_MINMAXCLIP_REQUANT` and
-  i8->fp16/fp32 `EPILOGUE_TYPE_MINMAXCLIP_DEQUANT`. The selector rejects other
-  input/output/epilogue combinations. Floating output ignores output scale/zp.
-  Optional `spe_epilogue_params_t<float>*` clips in real units before output
-  conversion; null means no additional clip. Its MinMaxClip fields supply
-  bounds; quantization parameters remain explicit scalar arguments.
-- Both scalar and RVV export every average-pool/reduction combination listed
-  below. RVV uses contiguous channel vectors, signed widening to i32, and one
-  prepared scale multiplication after accumulation. Reduction keeps scalar
-  fallback for noncontiguous channels/output and windows exceeding
-  `INT32_MAX / 255`, so the existing strided ABI and int64 range remain valid.
-- Preparation computes `scale=(input_scale/divisor)/output_scale` and
-  `colsum=valid_count*input_zero_point`. Floating reduction outputs omit the
-  output-scale division. The inner loop sums raw codes; the epilogue applies
-  `(sum-colsum)*scale`, rounds to nearest even, adds output zp, then saturates.
-  This combined-scale evaluation is shared by scalar and RVV; floating-point
-  reassociation can differ from successive per-channel divisions at rounding
-  boundaries. Output zp is never included inside rounding.
-- Window pooling accumulates raw codes in i16 (the largest exported window
-  has 49 taps), then widens to i32 before compensation. A compile-time bound
-  prevents overflowing that raw sum when adding geometry exports.
-- Window pooling prepares parameters for each possible valid-tap count once
-  per call, and builds valid tap pointers once per output pixel, outside the
-  channel loop. Include-pad uses the full kernel area as divisor but still
-  uses only valid taps for colsum. No caller-provided scratch is required.
-- Pool geometry strides are elements, and row pointers already include their
-  channel-block offsets. Missing rows/columns never read memory. Invalid taps
-  contribute real zero; they enter the average divisor only with include-pad.
-  Accumulation widens before subtracting the input zero point. An entirely empty
-  window yields encoded real zero.
-- Pool `NB` is 32 or 128; supported `(KH,KW,SH,SW,DH,DW)` tuples are
-  `(2,2,2,2,1,1)`, `(3,3,1,1,1,1)`, `(3,3,2,2,1,1)`,
-  `(5,5,1,1,1,1)`, `(5,5,2,2,1,1)`, `(7,7,2,2,1,1)`,
-  `(3,3,1,1,2,2)`. `EPI` is NONE or MINMAXCLIP; MINMAXCLIP denotes a real-domain
-  zero lower bound, matching the existing pool ABI.
-- Reduction `OutputType` is `int8_t`, `float` or `_spe_fp16_`. Floating outputs
-  return the real-domain average and ignore output scale/zero point. Input is
-  logically `[n,c]`: `n` is the reduction-window element count and `c` is
-  the channel count. Output channel `i` is stored at
-  `out + out_offset + i*out_stride[0]`; `c_start` does not further offset an
-  already positioned tile. A positive reduction count is required.
-- MaxPool reuses `spe_pool2d_max_nc<int8_t,NB,...,NONE>` with the same listed
-  geometries and NB choices. It preserves integer encoding, skips padding and
-  emits -128 for an all-padding window. Any encoding change is a separate
-  compiler operation; there is no separate MaxPool quantization ABI.
-  The scalar and RVV exports both cover NB32/NB128 with 2x2/s2, 3x3/s1,
-  3x3/s2, 5x5/s1, 5x5/s2, 7x7/s2 (dilation1), and 3x3/s1/dilation2.
-  `SelectSpePool2dMaxNcV2Ns` selects only those fourteen RVV tuples when RVV
-  is available; other requests retain scalar extension fallback. The RVV path
-  reuses the interior/edge loops with signed i8 M1 comparisons and runtime
-  channel VL. Strides remain elements, and only the active channels are
-  written. No float conversion or scale/zero-point arithmetic is performed.
-- Selectors: `SelectSpePool2dAvgQuantizeNcV2Ns` and
-  `SelectSpeReduceAvgQuantizeNcNs` select scalar extension implementations.
+- 两种布局和归约转换规则见[扩展归约](#extension-reductions)。窗口池化保留独立的行表 ABI。
+- 池化准备阶段计算 `scale=(input_scale/divisor)/output_scale` 和 `colsum=valid_count*input_zero_point`。
+  归约输出为浮点数时省略除以输出缩放系数的步骤。
+  内层循环对原始编码求和，再应用 `(sum-colsum)*scale`，按最近整数舍入且等距取偶数，加上输出零点，最后饱和。
+  scalar 和 RVV 共用这一合并缩放系数的计算方式。浮点运算重新结合后，与逐通道连续做除法在舍入边界上的结果可能不同。输出零点始终在舍入之后加入。
+- 窗口池化以 i16 累加原始编码（导出的最大窗口有 49 个采样点），再扩宽为 i32 进行补偿。新增几何配置的导出实例时，编译期限值可防止原始和溢出。
+- 窗口池化每次调用为每种可能的有效采样点数量准备一次参数，并在通道循环外为每个输出像素构造一次有效采样点指针。计入填充时使用完整卷积核面积作为除数，但列和仍仅计算有效采样点。调用方无需提供临时缓冲区。
+- 池化的几何步长以元素计，行指针已包含通道块偏移量。缺失的行和列不会触发内存读取。无效采样点贡献实数零，仅在计入填充时参与平均值除数的计算。减去输入零点前先扩宽累加结果。完全为空的窗口输出实数零对应的编码。
+- 池化 `NB` 为 32 或 128。
+  支持的 `(KH,KW,SH,SW,DH,DW)` 组合为 `(2,2,2,2,1,1)`、`(3,3,1,1,1,1)`、`(3,3,2,2,1,1)`、`(5,5,1,1,1,1)`、`(5,5,2,2,1,1)`、`(7,7,2,2,1,1)`、`(3,3,1,1,2,2)`。
+  `EPI` 为 NONE 或 MINMAXCLIP。MINMAXCLIP 表示在实数域以零为下界，因此窗口结果为负或窗口为空时输出零点。
+  通用 Clip 边界需另加一个操作。
+- MaxPool 复用 `spe_pool2d_max_nc<int8_t,NB,...,NONE>`，支持上文列出的相同几何配置和 NB 取值。
+  它保留整数编码、跳过填充，全填充窗口输出 -128。任何编码变换都由编译器单独安排，没有独立的 MaxPool 量化 ABI。
+  scalar 和 RVV 均导出 NB32/NB128 与 2x2/s2、3x3/s1、3x3/s2、5x5/s1、5x5/s2、7x7/s2（膨胀率 1）及 3x3/s1/膨胀率 2 的组合。
+  RVV 可用时，`SelectSpePool2dMaxNcV2Ns` 仅对这十四种组合选择 RVV，其他请求保留扩展 scalar 回退路径。
+  RVV 路径复用内部和边界循环，使用有符号 i8 M1 比较和运行时通道 VL。步长仍以元素计，仅写入有效通道。不做浮点转换或缩放系数、零点运算。
+- `SelectSpePool2dAvgQuantizeNcV2Ns` 选择行表平均池化实现。
+  `SelectSpeReduceQuantizeNcNs` 按目标、dtype 组合和 `spe_reduce_op` 选择 NC 归约。
 
-#### Packed weight column correction
+<a id="packed-weight-column-correction"></a>
+
+#### 打包权重的列修正
 
 ```cpp
 template <typename InputType, typename ColsumType = int32_t>
@@ -1386,249 +1253,183 @@ void spe_colsum(void *in, void *out, std::array<int64_t,5> in_shape,
                 int64_t nb, InputType zero_point);
 ```
 
-- Registered combination: `<int8_t,int32_t>` in `scalar` and `rvv`.
-  Default can use RVV directly. `SelectSpeColsumNs` selects scalar for EmitC.
-- Layout: `[NC,K0,K1,NB,K2]`, contiguous inside each NC block. The three K axes
-  are reduced, and output is `[NC,NB]` containing `-zero_point * sum(weight)`.
-  Both base pointers already include offsets. NC strides count elements of the
-  corresponding input/output dtype, so an output stride of NB means NB i32
-  elements. `nb` cannot exceed `in_shape[3]`.
-- Normalized views are zero-copy: MMT4D `[NC,KC,1,NB,KB]`, direct
-  `[NC,KC,KH*KW,NB,KB]`, depthwise `[NC,1,KH*KW,NB,1]`, and ConvTranspose
-  `[G*T*NC,KC,1,NB,KB]` from contiguous `[G,T,NC,KC,NB,KB]`. The latter
-  preserves independent per-group/per-tap correction. Padded channels remain
-  zero because weight packing writes zeros there. Only the first `nb` columns
-  of each block are written. The scalar path uses i64 and rejects corrections
-  outside i32. RVV widens partial sums and uses the scalar path if the geometry
-  and zero point cannot bound all corrections to i32. A zero point of zero
-  produces zero corrections without traversing the weights.
+- `<int8_t,int32_t>` 已在 `scalar` 和 `rvv` 中注册。Default 可直接使用 RVV。`SelectSpeColsumNs` 为 EmitC 选择 scalar。
+- 布局为 `[NC,K0,K1,NB,K2]`，每个 NC 块内部连续。
+  沿三个 K 轴归约，输出为 `[NC,NB]`，内容为 `-zero_point * sum(weight)`。两个基址指针均已计入偏移量。
+  NC 步长以相应输入或输出 dtype 的元素计，因此输出步长 NB 表示 NB 个 i32 元素。`nb` 不得超过 `in_shape[3]`。
+- 统一后的视图无需复制数据。
+  MMT4D 为 `[NC,KC,1,NB,KB]`，直接卷积为 `[NC,KC,KH*KW,NB,KB]`，逐通道卷积为 `[NC,1,KH*KW,NB,1]`，ConvTranspose 为 `[G*T*NC,KC,1,NB,KB]`，由连续的 `[G,T,NC,KC,NB,KB]` 得到。
+  最后一种视图保留各组、各采样点独立的修正。由于权重打包时已写零，填充通道保持为零。每块只写前 `nb` 列。
+  scalar 路径使用 i64，拒绝超出 i32 的修正项。
+  RVV 扩宽部分和，若根据几何配置和零点无法保证所有修正项均在 i32 范围内，则使用 scalar 路径。零点为零时，直接生成全零修正项，不遍历权重。
 
-#### Exact signed INT8 matrix accumulation for ConvTranspose
+#### ConvTranspose 的有符号 INT8 矩阵精确累加
 
-Public `spe_mmt4d_quantize<int8_t,int8_t,int32_t,spe_kernel_block_m16n32k16,
-false,EPILOGUE_TYPE_NONE>` is retained and selectable for scalar/IME2. It keeps
-the full dot and `MMT4D.cols_sum` correction in I32 without bias, scaling or
-output clipping. `cols_sum_stride_0` and all public matrix memref pitches are
-bytes. The extension pipeline scatters these per-tap I32 columns, then performs
-one output quantization. See the [ConvTranspose contract](convtranspose.md).
-No other integer-output block or epilogue is admitted by this selector.
+保留公共 `spe_mmt4d_quantize<int8_t,int8_t,int32_t,spe_kernel_block_m16n32k16,
+false,EPILOGUE_TYPE_NONE>`，可选择 scalar/IME2。完整点积和 `MMT4D.cols_sum` 修正均保持 I32，不加偏置、不缩放，也不对输出限幅。`cols_sum_stride_0` 和所有公共矩阵 memref 步长都以字节计。扩展流水线分散写入这些逐采样点的 I32 列，再做一次输出量化。详见 [ConvTranspose 约定](convtranspose.md)。该选择器不接受其他整数输出分块或后处理组合。
 
-#### IME1 INT8 matrix with FP16 output
+<a id="ime1-int8-matrix-with-fp16-output"></a>
 
-- **Scope / status:** public `spekernel`, scalar reference and IME1 specialization.
-- **Tuple:** `spe_mmt4d_quantize<int8_t,int8_t,_spe_fp16_,spe_kernel_block_m8n16k8,false,EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>`.
-- **Target:** IME1 with VLEN256. `SelectSpeMmt4dQuantizeNs` selects this exact
-  tuple, retaining the narrow packing; builds without IME1 use its scalar reference.
-- **Layout:** packed A `[MC,KC,8,8]`, B `[NC,KC,16,8]`; K panels are internally
-  contiguous. Packed A/B effective addresses and outer tile pitches must be
-  four-byte aligned for the existing `vle32.v` loads; FP32/INT32 epilogue arrays
-  are four-byte aligned and FP16 output addresses/pitches are two-byte aligned.
-  All public offsets, outer tile strides and output row strides are bytes.
-  Output N is contiguous FP16. `out_stride[0]` advances eight-row blocks
-  and `out_stride[1]` advances rows inside a block.
-- **Epilogue:** `spe_epilogue_params_t<float>` owns FP32 scale and optional FP32
-  bias pointers, INT32 column corrections and optional INT32 row corrections.
-  Apply integer dot/corrections, FP32 multiply, bias and floating clipping, then
-  one FP16 conversion. DEQUANT ignores output zero point; this is not an HP epilogue.
-- **Tails / memory:** packed K rounds up to 8; A/B and provided corrections cover
-  complete 8-row/16-column panels. Only valid M/N outputs are written, preserving
-  output pitch gaps. No output padding or intermediate FP32 output is required.
-  Operands/output must be disjoint. Optional null bias/row correction stay null
-  across tiles, even when their unused stride fields are nonzero.
-- **Subranges:** block-aligned `m_start`/`n_start` select epilogue panels;
-  callers independently position packed tensor bases/offsets. No extra scratch
-  is required. F32/unsigned F32 siblings retain their original instructions.
+#### 输出 FP16 的 IME1 INT8 矩阵运算
 
-#### Dense, depthwise and matrix-vector requantization
+- **作用域与状态** 为公共 `spekernel` 中的 scalar 参考实现和 IME1 特化。
+- **模板参数组合** 为 `spe_mmt4d_quantize<int8_t,int8_t,_spe_fp16_,spe_kernel_block_m8n16k8,false,EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>`。
+- **目标架构** 为 VLEN256 的 IME1。`SelectSpeMmt4dQuantizeNs` 仅选择精确匹配的组合，保留窄块打包方式。
+  未启用 IME1 的构建使用对应的 scalar 参考实现。
+- **布局** 采用打包的 A `[MC,KC,8,8]` 和 B `[NC,KC,16,8]`，K 分块内部连续。
+  为满足已有 `vle32.v` 加载要求，打包后的 A/B 有效地址和外层 tile 步长须按四字节对齐。
+  FP32/INT32 后处理数组按四字节对齐，FP16 输出地址和步长按两字节对齐。所有公共偏移量、外层 tile 步长和输出行步长都以字节计。
+  输出 N 方向为连续的 FP16。`out_stride[0]` 跨过一个八行块，`out_stride[1]` 跨过块内一行。
+- **后处理** 使用 `spe_epilogue_params_t<float>`，其中包含 FP32 缩放系数指针和可选的 FP32 偏置指针、INT32 列修正和可选的 INT32 行修正。
+  依次执行整数点积与修正、FP32 乘法、加偏置和浮点限幅，最后只转换一次到 FP16。DEQUANT 忽略输出零点，此处不使用 HP 后处理。
+- **尾部与内存** 方面，打包后的 K 向上补齐到 8 的倍数。A/B 及传入的修正项覆盖完整的 8 行或 16 列分块。
+  只写入有效 M/N 输出，保留输出行距中的间隙。无需填充输出或生成中间 FP32 输出。操作数与输出必须互不重叠。
+  可选的偏置和行修正指针为空时，跨 tile 后仍须为空，即使未使用的步长字段非零也一样。
+- **子区间** 通过块对齐的 `m_start`/`n_start` 选择后处理分块，调用方分别定位打包张量的基址和偏移量。无需额外的临时缓冲区。F32 和无符号 F32 相关实例保留原有指令。
 
-Default inplace ConvAdd retains the existing signed-I8 matrix artifacts:
-VLEN256/IME1 `m8n16k8` HP480, VLEN1024/IME2 `m16n32k16` ordinary396 and
-`m32n32k16` HP480, with scalar fallbacks for the same exact tuples. They read
-the residual from the output address, so caller alias planning must establish
-that address before execution. Bias and column scale are in real units; ordinary
-bias/scale are F32 with separate I32 correction, HP payloads are F16 with
-correction folded into bias. `InplaceAddOrMul` supplies residual scale/zero point,
-reciprocal final output scale and final zero point. Pre-Add clipping reads
-`MinMaxClip.f_min_value/f_max_value`, including the IME2 HP480 wrapper. Ordinary
-HP224 retains encoded integer clip fields. HP480 applies fixed `[-128,127]`
-saturation after final quantization, independently of its real pre-Add clip.
-IME2 full-column HP tiles bound both sixteen-row residual loads by logical M.
-For partial N, strided byte vector loads read only valid columns and rows, then
-zero-extension/shift/OR reconstructs the same eight-byte-per-row register segments.
-Matrix computation and the epilogue stay on IME2, without scalar tail fallback
-or output padding requirements. Ordinary IME2 residual row loading uses the remaining M count independently
-of N/VL, including the single ninth row. No residual staging buffer is introduced.
-The preparation and native eligibility
-contract is [Default inplace ConvAdd](../../tile_compiler/qdq_representation.md#default-inplace-convadd).
+<a id="dense-depthwise-and-matrix-vector-requantization"></a>
 
-- Public `spekernel::{scalar,ime2}` provides
-  `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
-  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` and
-  `spe_direct_conv2d_quantize_channel` with the same dtype/block, slide_h=1,
-  3x3/s1 or 3x3/s2, dilation 1. The corresponding quantized selectors select
-  public IME2 only when the build and target support it, otherwise public scalar.
-  The i8 K block is 16; the f16 direct K block remains 8.
-- The same selector admits the existing `m16n32k16` signed INT8-input,
-  FP16/FP32-output `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT` (138) instances.
-  Bias and scale payloads are FP32 even for FP16 output; the computation is
-  `(accumulator + column_correction) * scale + real_bias`, then floating clip
-  and output conversion. TileCompiler retains/selects the actual output dtype,
-  with no output zero point. FP32 DEQUANT now preserves null bias across N
-  blocks and null row-sum across M blocks, matching the existing FP16 guards.
-  This path is build/EPC checked only; numerical and K3 performance validation
-  was not performed.
-- The quantized MMT4D artifact selector also admits the existing INT8 HP
-  instance `m32n32k16` with `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`
-  (`HP_REQUANT | HP_ADD_BIAS | MinMaxClip`, 224). Blocking and epilogue are
-  matched together: INT8 output uses m16/140 or m32/224, with N32/K16. IME2 retains both
-  symbols; its existing 32x16 byte A-pack is already available. Expanded Conv
-  fused packs retain and select both m16 and m32, k16, for 3x4/6x8/7x8,
-  stride2/dilation1, using the existing four-channel expansion contract.
-  Default and TileCompiler share the internal INT8 HP scale policy: all F32
-  `Ws*Is/Os` values must be in `[2^-8, max_binary16/(127*127*K)]`, inclusive,
-  with original per-group logical K before physical expansion. This is a
-  numerical eligibility check before selecting the matched block/epilogue,
-  not a kernel ABI change. Missing compile-time scale proof declines Tile HP;
-  its existing constant-parameter validation still rejects runtime encodings.
-  HP INT8 uses a `spe_epilogue_params_t<float>` container but reads FP16 bias
-  and scale payloads. Correction and output zero point must be folded into
-  the FP16 bias. TileCompiler calls `spe_colsum_colscale_hp` to prepare
-  `(correction*scale_f32 + bias/output_scale) + output_zp` in F32 before
-  the final half cast, and to produce the half scale in the same call.
-  It omits separate correction/zp inputs for HP. FP16 HP uses half bias and a
-  half parameter container. Both use two-byte parameter strides and per-group
-  tail padding. HP arithmetic follows the existing half kernel contract and
-  need not match ordinary F32 REQUANT bitwise. Scalar HP bias selection uses
-  a typed half zero for absent bias; an integer zero would promote the host's
-  half wrapper to integer and discard fractional bias in both ordinary and
-  in-place-add HP epilogues. The host scalar path multiplies and adds the half
-  parameters in F32; native RISC-V half scalar and IME2 round the scaled
-  accumulator and bias addition to half before integer conversion.
-- Extension scalar and RVV depthwise provide i8 REQUANT for NB16/32/64/128, 3x3/s1,s2,
-  5x5/s1,s2, 7x7/s1 and 3x3/s1/d2. Its packed weight is `[KH,KW,NB]` for one channel
-  block; `0 < cin <= NB`. Invalid image taps use the supplied per-channel i8
-  feature-zero-point pad vector; null pad contributes literal integer zero.
-  RVV loads channel scale, colsum and f32 bias once per channel chunk, then
-  reuses them across spatial outputs. Fully valid 3x3/5x5 unit-horizontal-dilation
-  interiors share union input columns and packed weights across four adjacent
-  outputs. Inputs and weights sign-extend to i16 before widening multiply-add
-  into exact i32 accumulators. Checked output pairs and a single odd tail retain
-  padding semantics. RVV rejects packed NB above `min(128, 2 * VLEN_bits / 8)`.
-  A live block covered by i32m1 uses i8mf4/i16mf2/i32m1; larger live blocks
-  use i8mf2/i16m1/i32m2. Four m2 sums use eight vector registers. The channel
-  loop keeps the packed NB weight pitch when it splits work across vectors.
-  Arbitrary colsum values near the i32 limits use scalar i64 fallback, keeping
-  the existing accumulator range. The requantizing epilogue uses f32 FMA as
-  in the scalar RISC-V build, nearest-even rounding before output zp, and
-  encoded integer clipping. Floating DW continues to use its existing
-  interior/hybrid/edge implementation. No caller scratch or ABI change is needed.
-- Extension scalar `spe_mv<int8_t,NB,KB,REQUANT,false>` supports `(NB,KB)=(1,1)`,
-  `(32,8)`, `(32,16)`. `(1,1)` reads row-major `[M,K]`; packed variants read
-  `[ceil(M/NB),ceil(K/KB),NB,KB]`. The vector has only K logical elements;
-  padded vector lanes are never read. Only M outputs are stored.
-- Ordinary requantizing epilogues use `spe_epilogue_params_t<float>`:
-  `MMT4D.cols_sum` is i32 correction, `ReQuantAndDeQuant.scale` is
-  `F_scale*W_scale/Out_scale`, `AddBias.bias` is f32 `Bias_real/Out_scale`,
-  and `ReQuantAndDeQuant.zero_point` is separate output zp. The formula is
-  `round_even((dot+correction)*scale+bias)+out_zp`. `MinMaxClip.min_value`
-  and `max_value` are integer encoded-domain bounds. Public dense parameter
-  strides are bytes between channel blocks; DW/MV pointers already address
-  this call's first channel and their lane arrays are contiguous. MV's separate
-  non-null bias argument overrides `AddBias.bias`, and is f32 for i8 REQUANT;
-  the existing floating MV bias remains the floating data dtype.
-- Scalar i8 movement kernels cover direct feature pack `<int8_t,16,16>`,
-  direct weight pack `<int8_t,16,8>` / `<int8_t,32,16>`, MMT4D weight pack `<int8_t,32,8/16,
-  true/false>`, depthwise pack, im2col/common im2col and rank-2 tile copy.
-  Their existing element-stride, scalar-pad and packed-layout contracts apply.
+#### 稠密矩阵、逐通道卷积与矩阵向量乘法的再量化
+
+Default 原地 ConvAdd 使用以下有符号 I8 矩阵实现。
+VLEN256/IME1 支持 `m8n16k8` 的 ordinary396 和 HP480，VLEN1024/IME2 支持 `m16n32k16` 的 ordinary396 和 `m32n32k16` 的 HP480，均有参数完全相同的 scalar 回退实现。
+它们从输出地址读取残差，因此调用方必须在执行前通过别名规划确定该地址。偏置和列缩放系数使用实数域单位。
+普通路径采用 F32 偏置和缩放系数，另有独立的 I32 修正项。HP 参数使用 F16，修正项折叠到偏置中。
+`InplaceAddOrMul` 提供残差缩放系数和零点、最终输出缩放系数的倒数及最终零点。
+Add 前的限幅使用 `MinMaxClip.f_min_value/f_max_value`，包括 IME2 HP480 包装函数。
+普通 HP224 仍用整数编码域的限幅字段。HP480 在最终量化后固定饱和到 `[-128,127]`，与 Add 前的实数域限幅相互独立。
+
+对 ordinary396，IME1 和 IME2 将残差缩放系数和输出缩放系数的倒数合并为一个 FP32 乘数，并将两个零点折叠为一个偏移量。
+对已限幅的 Conv 值和原始残差编码执行两次 FP32 融合乘加，再一次舍入并饱和到 INT8。
+scalar 参考实现在实数域加入解码后的残差，再应用最终缩放系数，在半整数附近的舍入结果可能不同。
+普通 IME1 后处理只读取逻辑残差行和列，包括不完整的 `m8n16` tile 和行距带填充的输出。
+IME2 的全列 HP tile 对两次十六行残差加载都按逻辑 M 限制范围。
+N 不满时，使用跨步字节向量加载，只读取有效行列，再通过零扩展、移位和按位或重建相同的每行八字节寄存器片段。
+矩阵计算和后处理均在 IME2 上执行，尾部不回退到 scalar，也无需填充输出。
+普通 IME2 的残差行加载独立于 N/VL，使用剩余 M 计数，也覆盖仅剩第九行的情况。未增加残差暂存缓冲区。
+准备和原生路径适用条件见 [Default 原地 ConvAdd](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
+
+- 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
+  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1 或 3x3/s2，膨胀率为 1。对应量化选择器仅在构建和目标均支持时选择公共 IME2，否则选择公共 scalar。i8 的 K 块为 16，f16 直接卷积的 K 块仍为 8。
+- 同一选择器还支持已有的 `m16n32k16` 有符号 INT8 输入、FP16/FP32 输出的 `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`（138）实例。
+  即使输出为 FP16，偏置和缩放系数也使用 FP32。
+  先计算 `(accumulator + column_correction) * scale + real_bias`，再做浮点限幅和输出转换。
+  TileCompiler 保留并选择实际输出 dtype，无输出零点。
+  FP32 DEQUANT 现在会跨 N 块保留空偏置指针、跨 M 块保持行和指针为空，与已有 FP16 保护逻辑一致。
+  此路径仅通过构建和 EPC 检查，未做数值或 K3 性能验证。
+- 量化 MMT4D artifact 选择器也接受已有 INT8 HP 实例 `m32n32k16` 和 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`（`HP_REQUANT | HP_ADD_BIAS | MinMaxClip`，224）的组合。
+  分块与后处理必须一起匹配，INT8 输出使用 m16/140 或 m32/224，均为 N32/K16。
+  IME2 保留两个符号，已有的 32x16 字节 A 打包实现也可直接使用。
+  扩宽卷积的融合打包保留并选择 m16 和 m32 两种 k16 实例，支持 3x4/6x8/7x8、步幅 2、膨胀率 1，沿用四通道扩宽约定。
+  Default 和 TileCompiler 共用内部 INT8 HP 缩放策略，所有 F32 `Ws*Is/Os` 值必须落在闭区间 `[2^-8, max_binary16/(127*127*K)]` 内，K 使用物理扩宽前各组的原始逻辑 K。
+  此项数值条件在选择匹配的分块和后处理前检查，内核 ABI 不变。无法在编译期证明缩放系数满足条件时，Tile 不启用 HP，已有的常量参数校验仍会拒绝运行时编码。
+  HP INT8 使用 `spe_epilogue_params_t<float>` 容器，但读取 FP16 偏置和缩放系数。
+  修正项与输出零点都必须折叠到 FP16 偏置中。
+  TileCompiler 调用 `spe_colsum_colscale_hp` 在 F32 中计算 `(correction*scale_f32 + bias/output_scale) + output_zp`，最后转为半精度，并在同一次调用中生成半精度缩放系数。
+  HP 路径省略独立的修正项和零点输入。FP16 HP 使用半精度偏置和半精度参数容器。两者的参数步长均为两字节，各组分别填充尾部。
+  HP 运算遵循已有的半精度内核约定，不要求与普通 F32 REQUANT 逐位一致。scalar HP 在偏置缺失时使用半精度零。
+  若用整数零，主机的半精度包装类型会提升为整数，导致普通和原地加法的 HP 后处理均丢失偏置的小数部分。主机 scalar 路径用 F32 对半精度参数做乘法和加法。
+  原生 RISC-V 半精度标量和 IME2 则在整数转换前，分别将缩放后的累加值和加偏置的结果舍入到半精度。
+- 扩展 scalar 和 RVV 逐通道卷积为 NB16/32/64/128、3x3/s1,s2、5x5/s1,s2、7x7/s1、3x3/s1/d2 提供 i8 REQUANT。
+  单个通道块的打包权重为 `[KH,KW,NB]`，要求 `0 < cin <= NB`。
+  无效图像采样点使用传入的逐通道 i8 特征零点填充向量，填充指针为空时贡献整数零。
+  RVV 对每段通道只加载一次通道缩放系数、列和与 f32 偏置，再在多个空间输出间复用。
+  对横向膨胀率为一且完全有效的 3x3/5x5 内部区域，四个相邻输出共享输入列并集和打包权重。
+  输入和权重先符号扩展到 i16，再通过扩宽乘加写入精确的 i32 累加器。需要边界检查的成对输出和奇数尾部单个输出均保留填充语义。
+  RVV 拒绝打包 NB 超过 `min(128, 2 * VLEN_bits / 8)` 的配置。
+  有效块可由 i32m1 覆盖时使用 i8mf4/i16mf2/i32m1，更大的有效块使用 i8mf2/i16m1/i32m2。四个 m2 累加和占用八个向量寄存器。
+  通道循环跨多个向量拆分工作时，仍保留打包权重的 NB 步长。对于接近 i32 极值的任意列和，回退到 scalar i64，保持已有的累加器范围。
+  再量化后处理与 RISC-V scalar 构建一样使用 f32 FMA，先舍入到最近整数且等距取偶数，再加输出零点并在整数编码域限幅。
+  浮点 DW 沿用现有内部、混合和边界实现。调用方无需临时缓冲区，ABI 不变。
+- 扩展 scalar `spe_mv<int8_t,NB,KB,REQUANT,false>` 支持 `(NB,KB)=(1,1)`、`(32,8)`、`(32,16)`。
+  `(1,1)` 读取行优先的 `[M,K]`，打包变体读取 `[ceil(M/NB),ceil(K/KB),NB,KB]`。向量仅含 K 个逻辑元素，不读取填充位置。
+  只写回 M 个输出。
+- 普通再量化后处理使用 `spe_epilogue_params_t<float>`。
+  `MMT4D.cols_sum` 是 i32 修正项，`ReQuantAndDeQuant.scale` 为 `F_scale*W_scale/Out_scale`，`AddBias.bias` 是 f32 类型的 `Bias_real/Out_scale`，`ReQuantAndDeQuant.zero_point` 是独立的输出零点。
+  公式为 `round_even((dot+correction)*scale+bias)+out_zp`。
+  `MinMaxClip.min_value` 和 `max_value` 是整数编码域的界限。公共稠密矩阵的参数步长为通道块间的字节数。
+  DW/MV 指针已指向本次调用的首个通道，通道数组连续。MV 单独传入的非空偏置参数优先于 `AddBias.bias`，在 i8 REQUANT 中使用 f32。
+  已有浮点 MV 的偏置仍使用相应的浮点数据类型。
+- scalar i8 数据搬移内核覆盖直接特征打包 `<int8_t,8,8>` / `<int8_t,16,16>`、直接权重打包 `<int8_t,16,8>` / `<int8_t,32,16>`、MMT4D 权重打包 `<int8_t,32,8/16,
+  true/false>`、逐通道卷积打包、im2col/通用 im2col 和二维 tile 复制。沿用已有元素步长、标量填充和打包布局约定。
 
 ## spe_softmax_nc / spe_softmax_cn
 
-The `spekernel_ext::scalar` and `spekernel_ext::rvv` namespaces each provide
-both kernels for `float` and `_spe_fp16_`. Default and TileCompiler use
-`SelectSpeSoftmaxExtNs(target, dtype)` for both layouts. The selector requires
-FP16 or FP32 and selects RVV when both the target and the compiled package
-support it.
+`spekernel_ext::scalar` 和 `spekernel_ext::rvv` 命名空间均为 `float` 和 `_spe_fp16_` 提供这两个内核。
+Default 和 TileCompiler 对两种布局都使用 `SelectSpeSoftmaxExtNs(target, dtype)`。
+选择器要求 FP16 或 FP32，在目标与编译包都支持 RVV 时选择 RVV。
 
-Both functions use the same signature.
+两种扩展布局均遵循 [Reduce 约定](#extension-reductions)。N 是归约轴，C 是独立分布的个数，输出与输入同形。
+归约轴不是最后一轴时，NC 对 `[n,c]` 按列处理。归约轴是最后一轴时，CN 对 `[c,n]` 按行处理。内轴长度为一或行距变化都不会影响布局选择。
 
 ```cpp
 template <typename T>
-void spe_softmax_nc(void* input, int64_t input_offset, int64_t input_stride,
-                    void* output, int64_t output_offset, int64_t output_stride,
-                    int64_t n, int64_t c, void* workspace);
+void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                    int64_t c, int64_t n, void* workspace);
+template <typename T>
+void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                    int64_t c, int64_t n, void* workspace);
 ```
 
-Offsets and row strides use bytes. NC has `n` independent rows with `c`
-contiguous elements per row. CN has `c` reduction rows with `n` independent
-contiguous columns. Input and output row pitches are independent. Exact
-in-place calls use identical input and output geometry. Other calls require
-disjoint input and output storage. A call with a nonpositive extent touches
-no buffer.
+每个 memref 由基址指针、字节偏移量和类型为 `const std::array<int64_t, 2>&` 的字节步长数组组成。
+输入输出的行距相互独立，内层步长均等于 `sizeof(T)`。完全原地调用的几何配置须相同，其他情况下存储须互不重叠。任何维度非正时均不访问缓冲区。
 
-`SoftmaxWorkspaceElements(nc, n, c)` returns the shared Softmax and
-LogSoftmax workspace size in floats. NC reserves `c+8` and CN reserves
-`n*(c+1)`. RVV FP16 NC uses the final eight slots for its row-max batch.
-Nonempty workspace must be float-aligned and disjoint from the tensors.
-Callers check that the element-to-byte conversion fits their allocation
-type. The extension RVV entries use scalar for unaligned tensor geometry
-or a null workspace. The scalar null-workspace path recomputes shifted
-exponentials during the final write.
+`SoftmaxWorkspaceElements(nc, c, n)` 以 float 元素数返回 Softmax 和 LogSoftmax 共用的工作区大小。
+NC 预留 `c*(n+1)`，CN 预留 `n+8`。RVV FP16 CN 用最后八个位置批量处理行最大值。非空工作区必须按 float 对齐，并与张量存储分离。
+调用方须检查从元素数换算得到的字节数能否用分配类型表示。张量几何参数未对齐或工作区为空指针时，RVV Softmax 使用 scalar。
+工作区为空指针时，scalar 在最终写回时重新计算减去最大值后的指数。
 
-- The extension kernels subtract the distribution maximum before exponentiation.
-  Scalar uses widened arithmetic. RVV keeps the existing vector exponential
-  approximation and FP16 NC row batching. The approximation clamps shifted
-  values, so nonfinite input behavior can differ between RVV and scalar.
-- TileCompiler shares the Softmax/LogSoftmax schedule: when reduction is on
-  the last axis, NC batches rows along the preceding axis; otherwise CN
-  batches only the final axis into TCM-bounded column blocks. Every other
-  independent axis remains an explicit loop with its original byte pitch.
-  Blocks and outer iterations reuse workspace, and tail blocks pass their
-  actual column count. New TileCompiler regions emit these extended Softmax
-  entries. Existing EPC bundles may continue to call the original
-  `spekernel` symbols.
-- Default partitions the flattened independent `(outer, inner-column)` domain
-  across workers. Each CN call owns complete distributions and keeps the full
-  physical row pitch. Its column span follows the `(c+1)*sizeof(float)` scratch
-  cost and available worker-local shared capacity, rather than one vector
-  length. It borrows aligned shared memory when it fits and retains an
-  explicitly planned executor workspace fallback, including one column when
-  shared memory is absent or too small. NC retains its `c+8` contract.
+对 Softmax 和 LogSoftmax，`c == 1` 的 NC tile 只有在两个行距均等于 `sizeof(T)` 时才可使用 CN 单行计算。
+调用仍使用 NC 工作区，`n` 个暂存值之前预留一个 float，且无需 FP16 行批处理。任一操作数存在行间隙时仍按列遍历。
+
+例如，两行三列的 FP32 tile 可以沿任一方向归一化。输出的每一行都有一个额外的填充元素。
+
+```cpp
+namespace ref = mlir::speir::spekernel_ext::scalar;
+float x[]{1, 2, 3, 10, 20, 30}, y[8], scratch[11];
+ref::spe_softmax_nc<float>(x, 0, {12,4}, y, 0, {16,4}, 3, 2, scratch);
+ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
+```
+
+- 两种布局均在求指数前减去该分布的最大值。scalar 采用扩宽运算。RVV 保留向量指数近似和 FP16 CN 行批处理。
+  近似计算会截断移位后的值，因此非有限输入在 RVV 和 scalar 下的行为可能不同。
+- TileCompiler 对 Softmax 和 LogSoftmax 使用相同调度。CN 沿前一轴批量处理行，NC 只将最后一轴按 TCM 容量分成列块。
+  其他独立轴保持显式循环。各块和外层迭代复用工作区。尾部传入实际的 `c`。
+- Default 将独立分布划分给各工作线程。每次 NC 调用都保留归约行的完整字节行距。
+  列范围取决于每列 `(n+1)*sizeof(float)` 的开销和线程本地共享容量。空间足够时借用对齐的共享内存，同时保留至少容纳一列的外部工作区作为回退。
+  CN 在各行间复用 `n+8` 个 float 元素。
+
+若使用旧版 `spekernel_ext` 的 Softmax 或 LogSoftmax ABI，须重新构建扩展并重新导出 EPC 包。
+独立的公共 `spekernel` Softmax 仍接收标量行距，保留原始布局名称。相应调用须保留在各自作用域内。
 
 ### spe_conv2d_direct_pack_weight
 
-- Status: explicit scalar instances; target execution verification is separate.
-- Scope: `spekernel_ext`; layout transformation, common-core preparation only.
-- Arch: scalar for FP16/NB32/KB8 and INT8/NB16/KB8 or NB32/KB16.
-  Artifact selection rejects tuples without an explicit instance.
-- API:
+- 已提供显式 scalar 实例，目标机执行另行验证。
+- 作用域为 `spekernel_ext`，属于布局转换，仅在通用核准备阶段使用。
+- FP16/NB32/KB8 和 INT8/NB16/KB8 或 NB32/KB16 使用 scalar。artifact 选择器拒绝无显式实例的组合。
+- 接口声明如下。
   ```cpp
   template <typename T, size_t nb, size_t kb>
   void spe_conv2d_direct_pack_weight(void *weight, void *packed,
       int64_t oc, int64_t ic, int64_t kh, int64_t kw, int64_t group,
       int64_t nc_start, int64_t nc_count, void *pad);
   ```
-- Input is contiguous OIHW with `ic` per group and full `oc`. Output is
-  `[group, ceil((oc/group)/nb), ceil(ic/kb), kh, kw, nb, kb]`.
-  Geometry and block indices are in elements; buffers require dtype alignment
-  and must not overlap. `nc_start`/`nc_count` are local output-channel blocks
-  within each group. Tail channels receive the scalar `pad` value, or zero
-  when `pad == nullptr`. No scratch buffer is needed.
-- Prerun owns the output. Runtime DirectConv consumes this address directly;
-  TCM copies are transient placement, not a second persistent weight tensor.
-- Example: `spe_conv2d_direct_pack_weight<int8_t,16,8>(w,p,38,11,3,3,2,0,2,nullptr)`
-  preserves separate padded channel tails for both groups.
-- Evidence: declaration, scalar instantiation and artifact tuples agree.
+- 输入是连续的 OIHW，`ic` 为每组输入通道数，`oc` 为完整输出通道数。
+  输出为 `[group, ceil((oc/group)/nb), ceil(ic/kb), kh, kw, nb, kb]`。几何参数和块索引按元素计。
+  缓冲区须按 dtype 对齐且互不重叠。`nc_start`/`nc_count` 为各组内的局部输出通道块起点和数量。
+  尾部通道使用标量 `pad` 填充，`pad == nullptr` 时填零。无需临时缓冲区。
+- Prerun 持有输出。运行时 DirectConv 直接使用该地址。复制到 TCM 的数据仅临时驻留，不会形成第二份持久权重张量。
+- 例如 `spe_conv2d_direct_pack_weight<int8_t,16,8>(w,p,38,11,3,3,2,0,2,nullptr)` 为两组分别保留各自补齐的通道尾部。
+- 声明、scalar 实例和 artifact 参数组合一致。
 
 ### spe_conv2d_mmt4d_pack_weight
 
-- **Scope / Status:** `spekernel_ext`; explicit scalar instances and artifact
-  selection agree. New K1 tuples require separate build/execution verification.
-- **Arch:** scalar on every target, including common-core preparation. There is
-  no RVV/IME preparation specialization for this family.
-- **Template tuples `(T, NB, KB, perm_inner)`:** FP32 `(1,1,false)`, `(16,8,true)` and
-  `(32,8,true)`; FP16 `(16,8,true)` and `(32,8,false/true)`; INT8 `(16,8,false)`
-  and NB32 with KB8/KB16 in either inner order. Artifact selection rejects
-  other tuples instead of claiming a scalar symbol exists.
+- **作用域** 为 `spekernel_ext`。显式 scalar 实例和 artifact 选择结果一致。新增 K1 组合须单独验证构建和执行。
+- **架构** 在所有目标上均使用 scalar，包括通用核准备阶段。此类内核没有 RVV/IME 准备阶段的特化。
+- **模板参数组合 `(T, NB, KB, perm_inner)`** 中，FP32 支持 `(1,1,false)`、`(16,8,true)` 和 `(32,8,true)`，FP16 支持 `(16,8,true)` 和 `(32,8,false/true)`，INT8 支持 `(16,8,false)`，以及 NB32 搭配 KB8/KB16 的任一内层顺序。
+  artifact 选择器拒绝其他组合，不会假定存在对应 scalar 符号。
 
 ```cpp
 template <typename T, size_t nb, size_t kb, bool perm_inner>
@@ -1637,34 +1438,27 @@ void spe_conv2d_mmt4d_pack_weight(void *weight, void *packed,
     int64_t nc_start, int64_t nc_count, void *pad);
 ```
 
-`weight` is contiguous OIHW. `ic` is the per-group input-channel count; `oc`
-is the full output-channel count and must be divisible by positive `group`.
-All geometry/count arguments use elements. The reduction order is KH, KW, IC,
-matching NHWC im2col. Set `NC=ceil((oc/group)/nb)` and
-`KC=ceil((kh*kw*ic)/kb)`. The destination is contiguous
-`[group, NC, KC, nb, kb]`, or `[group, NC, KC, kb, nb]` when `perm_inner`
-is true. Every group owns a distinct padded N domain.
+`weight` 为连续的 OIHW。`ic` 是每组输入通道数。`oc` 是完整的输出通道数，必须能被正整数 `group` 整除。所有几何参数和计数参数按元素计。
+归约顺序为 KH、KW、IC，与 NHWC im2col 一致。
+令 `NC=ceil((oc/group)/nb)`、`KC=ceil((kh*kw*ic)/kb)`。
+目标布局为连续的 `[group, NC, KC, nb, kb]`，或采用内层转置的 `[group, NC, KC, kb, nb]`（`perm_inner` 为 true 时）。
+每组的 N 维填充区域相互独立。
 
-`nc_start/nc_count` select N blocks within each group; the caller provides the
-full destination allocation and a valid subrange. Both N and K tails use the
-typed scalar at `pad`, or zero when `pad` is null. Input/output must be
-disjoint and naturally aligned for T; no workspace is needed. The caller
-validates positive geometry and representable products. For a whole weight,
-pass `nc_start=0` and `nc_count=NC`. This pack changes channel/tap order as
-well as tiling, so a plain two-dimensional `spe_pack` over OIHW is insufficient.
-The FP32 `(1,1,false)` tuple is also the Default single-output pointwise
-convolution preparation contract: with group one and unit spatial kernel,
-`[1,1,C,1,1]` contains C contiguous immutable weights. Its existence does not
-register a public MMT4D matrix kernel with NB1 or enable TileCompiler lowering
-of that tuple.
+`nc_start/nc_count` 选择每组内的 N 块，调用方提供完整的目标存储和有效子区间。N 和 K 尾部都用 `pad` 处的相应类型标量填充。
+`pad` 为空时填零。输入与输出须互不重叠并按 T 自然对齐，无需工作区。调用方校验几何参数为正且乘积可表示。
+处理完整权重时，传入 `nc_start=0` 和 `nc_count=NC`。
+这种打包除了分块，还改变通道及采样点的顺序，因此仅对 OIHW 使用普通二维 `spe_pack` 无法满足要求。
+FP32 `(1,1,false)` 组合也用于 Default 单输出逐点卷积的准备阶段。
+组数为一、空间卷积核为单位大小时，`[1,1,C,1,1]` 含 C 个连续且不可变的权重。
+存在这一组合不代表已注册 NB1 的公共 MMT4D 矩阵内核，也不代表 TileCompiler 支持对该组合做 lowering。
 
 ### spe_conv2d_expand_mmt4d_pack_weight
 - 状态（Status）：`experimental`
-- Scope：`spekernel_ext`
+- 作用域（Scope）为 `spekernel_ext`。
 - 语义分类：nn
 
 #### 架构（Arch）
-- scalar reference；调用方可在支持的目标架构上复用该 ABI。
+- 提供 scalar 参考实现，调用方可在支持的目标架构上复用该 ABI。
 - 当前显式实例：`int8_t, nb=16, kb=8, perm_inner=false`（K1）与 `int8_t, nb=32, kb=16, perm_inner=false`（K3）。
 
 #### 接口（API）
@@ -1676,128 +1470,85 @@ void spe_conv2d_expand_mmt4d_pack_weight(void *weight, void *packed,
     void *pad);
 ```
 - `weight` 是连续 OIHW `[oc,ic,kh,kw]`，`packed` 是 `[nc,kc,nb,kb]`（`perm_inner=false`）或内层转置布局。
-- reduction 顺序为 `(h, expanded_w, expanded_c)`；新增 channel/width lane 恒填零，只有 K/OC 尾块使用 `pad`（空指针时为零）。
-- 几何 stride 以元素计；输入输出均为连续缓冲区，尾部 K/M block 使用 `pad` 填充。
+- 归约顺序为 `(h, expanded_w, expanded_c)`。新增的通道和宽度位置恒填零，只有 K/OC 尾块使用 `pad`（空指针时为零）。
+- 几何步长以元素计。输入输出均为连续缓冲区，尾部 K/M 块使用 `pad` 填充。
 
-### Native INT8 ConvExpand composition
+### 原生 INT8 ConvExpand 的内核组合
 
-`SpineConvExpandMmt4dDispatch` consumes prepared C4 NHWC activations and packed
-weights. The public `spekernel::spe_im2col_pack_2d` selector precedes quantized
-MMT4D. This path passes zero for `pad_left`, `pad_right`, `pad_top`, and
-`pad_bottom` because the activation already contains the spatial padding.
-The weights require symmetric zero points. Shared prerun weight preparation
-uses `spe_conv2d_expand_mmt4d_pack_weight` on the common core, with K1 NB16/KB8
-or K3 NB32/KB16. The width alignment is KB/4: narrow 3x4, 6x6 and 7x8 fused
-packs exist in scalar. The 3x4 and 6x6 RVV versions use the runtime
-vector length, and the 7x8 RVV instance uses VLEN256. Wide 3x4, 6x8 and 7x8 have
-IME2 instances. A K1 INT8 matrix keeps m8n16k8 and never substitutes m16n32k16
-to obtain a scalar fallback. Its ordinary DEQUANT supports FP16/FP32 output;
-ConvExpand still admits integer-output artifacts only.
+`SpineConvExpandMmt4dDispatch` 使用准备好的 C4 NHWC 激活和打包权重。
+在量化 MMT4D 之前，先通过公共 `spekernel::spe_im2col_pack_2d` 选择器选择实现。
+由于激活已含空间填充，这一路径为 `pad_left`、`pad_right`、`pad_top` 和 `pad_bottom` 均传入零。权重要求对称零点。
+共用的运行前权重准备逻辑在通用核上使用 `spe_conv2d_expand_mmt4d_pack_weight`，K1 采用 NB16/KB8，K3 采用 NB32/KB16。
+宽度按 KB/4 对齐。窄块 3x4、6x6 和 7x8 融合打包均有 scalar 实现。
+3x4 和 6x6 的 RVV 版本使用运行时向量长度，7x8 的 RVV 实例使用 VLEN256。宽块 3x4、6x8 和 7x8 均有 IME2 实例。
+K1 INT8 矩阵始终保留 m8n16k8，不会为了回退到 scalar 而改用 m16n32k16。
+其普通 DEQUANT 支持 FP16/FP32 输出，ConvExpand 仍只接受整数输出的 artifact。
 
-IME2 fused-pack fast paths consume complete output rows. The intrinsic tail
-also reads a full M block even when fewer logical outputs remain. A caller
-may read an externally prepared C4 input directly when the call's logical M
-is divisible by MB, W pitch equals logical C bytes, and the complete access
-window lies within that image. The fused pack encodes its logical channel count
-in that pitch, so a wider physical W pitch requires bounded window staging too.
-Otherwise it must allocate and initialize staging for
-`ceil(ceil(logical_m / mb) * mb / output_width)` output rows, converted to input
-window height by stride/kernel geometry. Fill extra rows with the input zero
-point, while passing only the logical output count to the pack and MMT4D calls.
-The scalar implementation's tail checks do not prove IME2 memory safety.
-Native scheduling prices M in output pixels, including the actual epilogue
-reservation, then rounds execution to complete output rows and rechecks the
-physical A footprint against TCM. Scoring rows as pixels underestimates A by
-the output width and is not a valid capacity model.
+IME2 融合打包快速路径处理完整输出行。即使剩余逻辑输出不足一块，内建函数的尾部路径也会读取完整的 M 块。
+仅当调用的逻辑 M 可被 MB 整除、W 步长等于逻辑 C 的字节数、且完整访问窗口位于图像内时，调用方才可直接读取外部准备的 C4 输入。
+融合打包通过该步长表示逻辑通道数，因此更宽的物理 W 步长也需要按窗口边界暂存数据。
+不符合直读条件时，须为 `ceil(ceil(logical_m / mb) * mb / output_width)` 个输出行分配并初始化暂存区，并按步幅和卷积核几何配置换算为输入窗口高度。
+额外行以输入零点填充，打包和 MMT4D 调用只传入逻辑输出数量。scalar 实现的尾部检查不能证明 IME2 访存安全。
+原生调度按输出像素数估算 M 的开销，计入实际的后处理预留空间，再将执行范围向上取整到完整输出行，并根据 TCM 容量重新检查 A 的物理占用。
+若把行数当作像素数评分，A 的估算值将只有实际值的 1/输出宽度，不能用于容量规划。
 
-### Public narrow fused im2col-pack
+<a id="public-narrow-fused-im2col-pack"></a>
 
-`spekernel::rvv::spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` implements the
-same public signature and `[MC,KC,8,8]` layout as its scalar reference for
-`KH, KW = (3,4)` or `(6,6)`. The public getter and `SelectSpeIm2colPack2dNs`
-select both instances for RVV independently of vector length. The outer
-C++ wrappers handle geometry and boundaries. An inline
-assembly inner kernel in `asm/spe_im2col_pack_inner_kernel.h` strip-mines its
-byte spans using the actual VL. For an already padded NHWC activation, commonly
-C4, pass zero for all four spatial padding arguments. The public ABI places
-`pad_left`, `pad_right`, `pad_top`, and `pad_bottom` after `output_shape` and
-before `output_start`. Offsets and strides are bytes:
-input strides give physical row and pixel pitches; `out_stride[0]` gives the
-MC pitch. The shared scalar/RVV layout packs the whole window in K order
-(kernel row, kernel column, channel), then pads K to a multiple of 8. Use
-compact 64-byte KC panels (`out_stride[1]=64`) with the 3x4 C4 RVV fast path.
-The 6x6 C4 RVV path honors both the MC pitch and the KC pitch.
+### 公共窄块融合 im2col 打包
 
-Arbitrary valid output starts/counts can cross image rows. Complete C4/s2 MB8
-panels within one output row use RVV assembly. Each kernel row contributes two
-64-byte KC panels for 3x4 or three for 6x6. The 6x6 path uses the scalar
-reference for explicit spatial padding. Other pixel pitches, row-crossing
-blocks and partial MBs also use the scalar reference, including K-tail
-padding. Unused final MB lanes use the supplied
-signed-byte pad without reading extra input windows. Byte loads/stores impose
-no alignment requirement. This narrow implementation does not relax the
-separate IME2 complete-window staging contract above. Input/output must be
-disjoint, geometry and allocation arithmetic valid, and every logical source
-window reachable in the supplied padded input.
+`spekernel::rvv::spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` 与其 scalar 参考实现使用相同的公共签名和 `[MC,KC,8,8]` 布局，支持 `KH, KW = (3,4)` 或 `(6,6)`。
+公共获取函数和 `SelectSpeIm2colPack2dNs` 在 RVV 上选择这两个实例时均不限制向量长度。外层 C++ 包装函数处理几何参数和边界。
+`asm/spe_im2col_pack_inner_kernel.h` 中的内联汇编内核按实际 VL 分段处理字节区间。
+对已填充的 NHWC 激活（通常为 C4），四个空间填充参数均传零。
+在公共 ABI 中，`pad_left`、`pad_right`、`pad_top`、`pad_bottom` 位于 `output_shape` 之后、`output_start` 之前。
+偏移量和步长以字节计。输入步长表示物理行距和像素间距，`out_stride[0]` 表示 MC 间距。
+scalar/RVV 共用的布局按 K 顺序（卷积核行、卷积核列、通道）打包整个窗口，再将 K 补齐为 8 的倍数。
+3x4 C4 RVV 快速路径应使用紧凑的 64 字节 KC 分块（`out_stride[1]=64`）。6x6 C4 RVV 路径同时遵循 MC 和 KC 间距。
+
+任意合法的输出起点和数量均可跨图像行。位于同一输出行内的完整 C4/s2 MB8 分块使用 RVV 汇编。
+每个卷积核行对 3x4 贡献两个 64 字节 KC 分块，对 6x6 贡献三个。6x6 路径有显式空间填充时使用 scalar 参考实现。
+其他像素间距、跨行块和不完整的 MB 也使用 scalar 参考实现，包括 K 尾部填充。
+最后一个 MB 中未使用的向量元素用传入的有符号字节填充值补齐，不读取额外输入窗口。字节加载和存储无对齐要求。此窄块实现不放宽上文独立的 IME2 完整窗口暂存约定。
+输入与输出必须分离，几何计算和内存分配运算均须有效，所提供的填充后输入必须覆盖所有逻辑源窗口。
 
 ## spe_log_softmax_nc / spe_log_softmax_cn
 
-- Status: `stable` for the explicit FP32 and FP16 scalar/RVV instance sets;
-  the workspace changes have only been statically reviewed, without build,
-  unit-test or hardware execution in this change.
-- Scope: `spekernel_ext`; semantic family: normalization.
-- Arch: `mlir::speir::spekernel_ext::scalar` and `...::rvv`. The selectors
-  `SelectSpeLogSoftmaxNcNs` and `SelectSpeLogSoftmaxCnNs` accept only `float`
-  and `_spe_fp16_`, selecting RVV when both the build and requested target
-  enable RVV, otherwise scalar.
-- Template: `T` is both input and output storage, with explicit instances for
-  `float` and `_spe_fp16_`.
+- FP32 和 FP16 的 scalar/RVV 实例集合均为 `stable`。
+- 作用域为 `spekernel_ext`，语义分类为归一化。
+- 架构命名空间为 `mlir::speir::spekernel_ext::scalar` 和 `...::rvv`。
+  选择器 `SelectSpeLogSoftmaxNcNs` 和 `SelectSpeLogSoftmaxCnNs` 只接受 `float` 与 `_spe_fp16_`。
+  构建和请求的目标均启用 RVV 时选择 RVV，否则选择 scalar。
+- 模板参数 `T` 同时指定输入和输出存储类型，显式实例包括 `float` 和 `_spe_fp16_`。
 
-Default also selects scalar/RVV NC/CN instances through `SpineSoftmaxDispatch`
-for LogSoftmax. Its existing worker partitioning supplies independent complete
-distributions and the shared FP32 workspace. It preserves explicit Cast/QDQ
-boundaries and does not fuse quantized LogSoftmax. Default and TileCompiler use the architecture selectors described above.
-The operator applies legacy ONNX flatten-from-axis semantics before opset 13,
-and single-axis semantics from opset 13 onward.
+Default 也通过 `SpineSoftmaxDispatch` 为 LogSoftmax 选择 scalar/RVV 的 NC/CN 实例。
+已有的工作线程划分提供相互独立的完整分布和共享的 FP32 工作区。保留显式 Cast/QDQ 边界，不融合量化 LogSoftmax。
+Default 和 TileCompiler 使用上述架构选择器。opset 13 之前，算子使用旧 ONNX 从指定轴起展平的语义。
+从 opset 13 起采用单轴语义。
 
 ```cpp
 template <typename T>
-void spe_log_softmax_nc(void* input, int64_t input_offset, int64_t input_stride,
-                       void* output, int64_t output_offset, int64_t output_stride,
-                       int64_t n, int64_t c, void* workspace);
+void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c, int64_t n, void* workspace);
 template <typename T>
-void spe_log_softmax_cn(void* input, int64_t input_offset, int64_t input_stride,
-                       void* output, int64_t output_offset, int64_t output_stride,
-                       int64_t n, int64_t c, void* workspace);
+void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                        int64_t c, int64_t n, void* workspace);
 ```
 
-Offsets and row pitches are bytes. NC represents `n` independent rows, each
-with `c` contiguous reduction elements. CN represents `c` reduction rows, each
-with `n` contiguous independent columns. Input and output row pitches are
-independent. A CN column block shifts both base offsets, passes its actual
-column count as `n`, and retains the original full row pitches.
+此处遵循[扩展 Softmax ABI](#spe_softmax_nc--spe_softmax_cn)，包括旧调用方须重新构建的要求。
+两种布局都采用字节偏移量和独立的字节行距，内轴连续。CN 计算 `c` 个独立行，每行 `n` 个连续元素。
+NC 计算 `c` 个连续且相互独立的列，每列跨 `n` 个归约行。NC 列块分别调整基址偏移量，用 `c` 传入实际列数，并保留原始完整行距。
 
-Unaligned bases and row gaps are valid. The scalar implementation uses
-byte-addressed loads/stores; RVV checks both effective base addresses and both
-row pitches for element alignment and delegates to scalar if any is unaligned.
-Independent positive, zero, or negative input row pitches are permitted when
-the addressed storage is valid; output row pitches must also satisfy the
-disjoint-cell requirement below. All addressed elements and signed address
-arithmetic must fit the caller's live storage. Output cells must be disjoint. Exact in-place
-execution with identical input/output geometry is supported; shifted or
-partially overlapping input/output is unsupported. Nonpositive `n` or `c`
-performs no memory access, including workspace. A non-null workspace must be
-float-aligned, disjoint from input/output, and contain at least
-`SoftmaxWorkspaceElements(nc,n,c)` floats. NC uses the first `c` floats for
-centered logits; the final eight slots are reserved and unused by LogSoftmax.
-CN reserves the first `n` floats and uses the following `c*n` for centered
-logits in `[c,n]` order. These unused slots preserve the shared Softmax
-allocation contract. FP16 and FP32 use the same FP32 scratch layout. A null pointer
-retains the original streaming path for existing EPC callers. No internal
-dynamic allocation, pad, config or epilogue is required; the function ABI
-and runtime compatibility version are unchanged.
+允许基址未对齐，也允许行间隙。scalar 实现按字节寻址加载和存储。RVV 检查两个有效基址和两个行距是否按元素对齐，任一未对齐则交给 scalar。
+只要寻址的存储有效，输入行距可独立取正、零或负值，输出行距还须满足下文的单元互不重叠要求。所有被寻址的元素和有符号地址运算都必须处于调用方有效存储范围内。
+各输出单元必须互不重叠。输入输出几何配置完全相同时支持原地执行，不支持错位或部分重叠的输入输出。`n` 或 `c` 非正时不访问任何内存，包括工作区。
+工作区指针非空时，须按 float 对齐，与输入输出分离，且至少容纳 `SoftmaxWorkspaceElements(nc,c,n)` 个 float。
+CN 使用前 `n` 个 float 存放中心化 logits，最后八个位置留空。
+NC 预留前 `c` 个 float，随后用 `n*c` 个 float 按 `[n,c]` 顺序存放中心化 logits。
+FP16 和 FP32 使用相同的 FP32 临时存储布局。传入空指针时选择流式路径。无需内部动态分配、填充值、配置或后处理。
 
-For each independent distribution, the scalar reference computes:
+标量参考实现对每个独立分布进行如下计算。
 
 ```text
 m = max(double(X))
@@ -1805,63 +1556,36 @@ s = sum(exp(double(X) - m))
 Y = T(double(X) - m - log(s))
 ```
 
-The scalar null-workspace reference uses double intermediates and one final
-conversion to T. With workspace, it retains double maximum, exponential sum
-and logarithm calculations but rounds the centered logits to FP32 for the
-output pass; this may differ from the streaming path in final rounding.
-RVV widens FP16 to FP32 before arithmetic and narrows only the final result.
-NC vectorizes the contiguous reduction axis: FP32 maximum and per-vector
-exponential sums feed a double scalar sum and logarithm. CN vectorizes the
-independent contiguous columns and traverses the reduction rows with FP32
-compensated summation. Its logarithm decomposes the FP32 sum into exponent and
-mantissa, then uses the odd atanh series through degree eleven.
+工作区为空时，scalar 参考实现使用双精度中间值，最后转换为 T 一次。
+有工作区时，最大值、指数和与对数仍使用双精度，但中心化 logits 会先舍入为 FP32 再供输出阶段使用，因此最终舍入结果可能与流式路径不同。
+RVV 在运算前将 FP16 扩宽至 FP32，仅对最终结果缩窄。CN 对连续归约轴向量化。最大值和各向量的指数和以 FP32 计算，随后用双精度标量求和及计算对数。
+NC 对独立连续的列向量化，在遍历归约行时使用 FP32 补偿求和。计算对数时将 FP32 和分解为指数和尾数，再使用展开到十一阶的 atanh 奇次幂级数。
 
-Both RVV layouts use FP32 range reduction and a degree-seven exponential
-polynomial. Exponential contributions whose shifted logits are below -87 are
-omitted from the denominator (each is below approximately 1.65e-38, while the
-denominator contains an exact 1). The original logits and final outputs are
-not clamped. Both layouts evaluate the stable log-softmax expression directly;
-neither takes the logarithm of rounded FP16 Softmax probabilities. Thus large
-FP16 gaps retain finite log probabilities when those results are representable.
+两种 RVV 布局都使用 FP32 范围缩减和七阶指数多项式。
+移位后的 logits 小于 -87 时，对应指数项不计入分母（每项约低于 1.65e-38，而分母含有一个精确的 1）。原始 logits 和最终输出不做限幅。
+两种布局都直接计算数值稳定的 log-softmax 表达式，不会对已舍入的 FP16 Softmax 概率取对数。
+因此当 FP16 数值差距很大时，只要结果可表示，仍能得到有限的对数概率。
 
-RVV does not promise bitwise equality with the double scalar reference or a
-universal output ULP bound. FP32 intermediate rounding and vector reduction
-order can change the final result; near-zero FP16 subnormal outputs require
-an absolute-error comparison rather than only relative error. Numerical tests
-must cover finite gaps, reduction tails and both layouts against a widened
-reference without relaxing the model-level acceptance tolerance.
+RVV 不保证与双精度 scalar 参考实现逐位相同，也不给出通用的输出 ULP 上界。FP32 中间舍入和向量归约顺序均可能影响最终结果。
+接近零的 FP16 次正规输出须比较绝对误差，不能仅比较相对误差。数值测试须对照扩宽精度的参考实现，覆盖有限值差距、归约尾部和两种布局，不得放宽模型级验收容差。
 
-All implementations preserve the following nonfinite classifications: a NaN
-or positive infinity in a distribution propagates NaNs; an all-negative-infinity
-distribution also yields NaNs. A negative-infinity element among otherwise
-finite values yields negative infinity at that element. RVV explicitly restores
-NaNs after math operations that would otherwise discard them. This does not
-add a nonfinite-input guarantee to the compiler's existing normalization contract.
+所有实现都保留以下非有限值分类行为。分布中有 NaN 或正无穷时传播 NaN。全部为负无穷的分布也产生 NaN。如果其余值都有限，则负无穷元素对应的输出为负无穷。
+RVV 在可能丢弃 NaN 的数学运算后显式恢复 NaN。这并未给编译器现有的归一化约定增加对非有限输入的保证。
 
-Example: allocate `SoftmaxWorkspaceElements(true,3,5)` floats (13), then
-`spe_log_softmax_nc<float>(x, 0, 5*sizeof(float), y, 0,
-5*sizeof(float), 3, 5, workspace)` computes three independent five-element
-log-softmax distributions. Passing `nullptr` remains supported. CN with the same logical matrix instead passes
-`n=5, c=3` and reduces each of its five columns.
+对紧凑的三行五列 FP32 矩阵，按行归一化时分配 `SoftmaxWorkspaceElements(false,3,5)` 个 float（13 个），并调用 `spe_log_softmax_cn<float>(x, 0, {20,4}, y, 0, {20,4}, 3, 5, workspace)`。
+按列归一化时调用 `spe_log_softmax_nc<float>(x, 0, {20,4}, y, 0, {20,4}, 5, 3, workspace)`，工作区为 `SoftmaxWorkspaceElements(true,5,3)` 个 float（20 个）。
+两者均接受 `nullptr`。
 
-The workspace path reads input for maximum and exponential sum, staging
-centered FP32 logits during the latter. The output pass reads scratch rather
-than input and avoids recomputing the subtraction of the maximum. The null
-path makes three input traversals: maximum, exponential sum, and output.
-RVV uses runtime vector lengths and handles tails without padding; no
-throughput or speedup is claimed without a benchmark. The direct
-`spacemit_spekernel_ext_log_softmax_unit_test` covers the memory and numerical
-contracts, exact workspace capacity with canaries, null compatibility and
-artifact selection. These cases have not been executed for this change.
-TileCompiler normalization E2E coverage
-includes orthogonal axes and large finite FP16 gaps.
+工作区路径读取输入求最大值和指数和，在求指数和时暂存中心化的 FP32 logits。输出阶段直接读取临时缓冲区，无需再读输入或重新减去最大值。
+工作区为空时遍历输入三次，分别求最大值、求指数和、计算输出。RVV 使用运行时向量长度，无需填充便可处理尾部。没有基准测试时不给出吞吐量或加速比。
+直接测试 `spacemit_spekernel_ext_log_softmax_unit_test` 覆盖内存和数值约定、带保护标记的精确工作区容量、空指针兼容性和 artifact 选择。
+TileCompiler 归一化端到端测试覆盖正交轴和差距较大的有限 FP16 值。
 
 ### `spe_layernorm_quantize_nc`
 
-- Status: registered scalar/RVV INT8 instances; execution and performance unverified.
-- Scope: `spekernel_ext`; category: normalization; no IME specialization.
-- Template: `in_type=int8_t` for both input and output. Gamma and optional beta
-  are dense FP32 C-element vectors shared by all rows.
+- 已注册 scalar/RVV INT8 实例，执行和性能尚未验证。
+- 作用域为 `spekernel_ext`，分类为归一化，无 IME 特化。
+- 模板参数 `in_type=int8_t` 同时用于输入和输出。gamma 和可选的 beta 是所有行共用的稠密 FP32 向量，各有 C 个元素。
 
 ```cpp
 template <typename in_type>
@@ -1874,45 +1598,27 @@ void spe_layernorm_quantize_nc(
     void *workspace);
 ```
 
-All offsets and strides are bytes; channel strides are positive and row views
-must not overlap. Both encodings are per-tensor, with finite positive FP32 scales
-and signed INT8 zero points. Epsilon is nonnegative. Empty n/c touches no buffer.
-Workspace contains `LayernormQuantizeWorkspaceElements(c)` half-aligned FP16
-elements (3*C elements / 6*C bytes, with checked overflow), laid out as
-`data[C], gamma[C], beta[C]`. It is disjoint from all operands,
-and is private to each concurrent caller. Exact input/output alias with identical
-views is supported; partial overlap and output/affine alias are unsupported.
+所有偏移量和步长都以字节计。通道步长为正，行视图不得重叠。输入输出均采用逐张量编码，缩放系数为有限的正 FP32 值，零点为有符号 INT8。epsilon 非负。
+n 或 c 为空时不访问缓冲区。
+工作区含 `LayernormQuantizeWorkspaceElements(c)` 个按半精度对齐的 FP16 元素（3*C 个元素 / 6*C 字节，已检查溢出），布局为 `data[C], gamma[C], beta[C]`。
+工作区与所有操作数分离，每个并发调用方独享一份。支持视图完全相同的输入输出共用存储。不支持部分重叠或输出与仿射参数共用存储。
 
-Convert external FP32 gamma/beta to their FP16 segments once per call (skip a
-null beta). Each row follows S8 -> FP16 DQ -> FP32 statistics/affine -> FP16
-LN result -> S8 Q. Scalar calls `spe_layernorm_nc<_spe_fp16_>` in place.
-RVV fuses this into two channel passes:
+每次调用将外部 FP32 的 gamma/beta 转换到各自的 FP16 区段一次，beta 为空时跳过。
+每行按 S8 → FP16 反量化 → FP32 统计和仿射变换 → FP16 LN 结果 → S8 量化的顺序执行。
+scalar 原地调用 `spe_layernorm_nc<_spe_fp16_>`。RVV 将上述操作融合为两次通道遍历。
 
-1. DQ, narrow to FP16 and store `data[C]`, then widen the rounded FP16 values
-   in registers to accumulate FP32 sum and square-sum.
-2. Read `data[C]`, apply FP32 normalization/affine, narrow the result to FP16
-   and widen in registers for Q, writing S8 directly without storing the LN
-   result back into workspace.
+1. 反量化后缩窄至 FP16 并存入 `data[C]`，然后在寄存器中扩宽已舍入的 FP16 值，以 FP32 累加总和与平方和。
+2. 读取 `data[C]`，执行 FP32 归一化和仿射变换，将结果缩窄到 FP16，再在寄存器中扩宽以量化，直接写入 S8，不将 LN 结果写回工作区。
 
-RVV retains the standalone half kernel's VLMAX e32m4 lane accumulation and
-ordered reduction, including tail-undisturbed accumulators. For C > 1, moment
-variance subtraction, epsilon, sqrt and reciprocal use double; C = 1 retains
-FP32 statistics, with no variance clamp. Both FP16 rounding boundaries and the
-floating kernel's moment variance and reduction-order limitations apply.
-Q uses reciprocal output-scale multiplication, nearest-even rounding, output
-zero-point addition and saturation to [-128,127]. NaN maps to the output zero
-point. Scalar requires the default RNE floating-point environment; RVV
-explicitly requests RNE conversion, including C = 1.
+RVV 保留独立半精度内核的 VLMAX e32m4 逐向量元素累加和有序归约，包括尾部保持不变的累加器。
+C > 1 时，矩法方差的减法、加 epsilon、求平方根和倒数使用双精度。C = 1 时统计量仍用 FP32，不对方差做截断。
+两处 FP16 舍入边界、浮点内核的矩法方差限制和归约顺序限制均适用。
+量化先乘输出缩放系数的倒数，再按最近整数舍入且等距取偶数，随后加输出零点并饱和到 [-128,127]。NaN 映射到输出零点。
+scalar 要求默认的 RNE 浮点环境。RVV 显式要求 RNE 转换，包括 C = 1 时。
 
-Both implementations reuse one C-half data row across all N rows, without
-hidden heap allocations or full-tile intermediate tensors. RVV specializes
-unit input/output channel strides independently and retains general positive
-byte-stride paths. Its two passes reduce data-row workspace traffic from 10*C
-to 4*C bytes, excluding affine and external S8 accesses, and remove the per-row
-standalone LN call. This is a static traffic count, not a measured speedup.
-The precision path includes half rounding for data and affine; it is not
-numerically equivalent to the former FP32 internal path. Execution and K3
-performance of the fused implementation have not been validated.
+两种实现均在全部 N 行间复用一行含 C 个半精度值的数据，无隐藏堆分配或整块中间张量。RVV 分别对输入和输出的单位通道步长进行特化，并保留通用的正字节步长路径。
+两次遍历将数据行的工作区访存量从 10*C 降至 4*C 字节（不含仿射和外部 S8 访问），并移除了逐行调用独立 LN 的开销。
+这是静态访存量统计，不能视为实测加速比。该精度路径对数据和仿射参数均进行半精度舍入，与先前内部 FP32 路径的数值结果不等价。融合实现的执行和 K3 性能尚未验证。
 
 ```cpp
 std::vector<_spe_fp16_> workspace(spekernel_ext::LayernormQuantizeWorkspaceElements(c));
@@ -1921,88 +1627,64 @@ spekernel_ext::rvv::spe_layernorm_quantize_nc<int8_t>(
     input_scale, input_zp, output_scale, output_zp, workspace.data());
 ```
 
-### Quantized MMT4D optional bias across column blocks
+### 量化 MMT4D 跨列块的可选偏置
 
-The IME2 signed INT8 `m16n32k16`, `ADD_BIAS_MINMAXCLIP_REQUANT` kernel accepts
-`AddBias.bias == nullptr`. An absent bias remains null for every N block,
-including the K32 fast path; `bias_stride_0` applies only to a present bias.
-This preserves the existing optional-bias ABI for multi-block QKV projections
-and other bias-free quantized matrix multiplies. A nonzero bias stride must not
-turn the null sentinel into a low address that the inner kernel dereferences.
+IME2 有符号 INT8 `m16n32k16`、`ADD_BIAS_MINMAXCLIP_REQUANT` 内核接受 `AddBias.bias == nullptr`。
+缺少偏置时，所有 N 块的偏置指针都保持为空，包括 K32 快速路径。`bias_stride_0` 只在存在偏置时应用。
+这样可为多块 QKV 投影及其他无偏置量化矩阵乘法保留既有的可选偏置 ABI。非零偏置步长不能将空指针哨兵变成会被内部内核解引用的低地址。
 
-### Direct convolution physical tail and existing K1 packing
+IME2 单分块快速路径要求偏置存在、输出零点为零并使用完整的 INT8 限幅区间。完整和不完整的 K 分块都支持可选的 INT32 行修正。
+`rows_sum` 存在时，内核在执行点积前将行修正和列修正加入累加器。
+每处理一个 16 行块，将行修正地址前进 `rows_sum_stride_0` 字节，每个 N 分块都从同一 M 起点重新开始。最后一个 M 块只读取有效行。
+空指针选择仅做列修正的变体，不加载行修正项。
 
-The scalar `spe_conv2d_direct_pack<int8_t,8,8>` instance provides the existing
-K1 feature layout; the signature and element-unit geometric strides match the
-16x16 INT8 and 16x8 FP16 instances. Unregistered dtype/block tuples are rejected.
-Quantized Direct2D artifact selection checks input/output dtype, MB/NB/KB,
-KH/KW, SH/SW and epilogue together. K1 m8n16k8 supports ordinary REQUANT INT8
-and DEQUANT FP32; K3 m16n32k16 supports ordinary REQUANT. The 5x5 K3 artifact
-has no scalar fallback. Its IC1 implementation requires complete M16 tiles
-and an output channel pitch equal to the call's N; callers that cannot prove
-these conditions must choose another algorithm before freezing dispatch.
+### 直接卷积的物理尾部与已有 K1 打包方式
 
-The default physical-panel contract is as follows. For
-Direct2D D1, let MR=MB/SW and MC_window=ceil((MR*SW+KW-1)/MB). Every packed
-input row needs `ceil(W/MR)-1+MC_window` panels, filled through the complete
-capacity. K1 1xKW consumes `ceil(W/8)+ceil((KW-1)/8)` panels. K3 Direct1D
-KW3/7/11 consumes `ceil(W/16)+1` panels for each nonempty dilation residue.
-An MC panel occupies `KC*MB*KB*sizeof(input)` bytes. Workspace, TCM budgeting,
-residue/row pitches and pack output sizes must use the same physical extent.
-Fill extra panels with the input zero point, without reading beyond the real
-activation. A fixed trailing guard does not replace per-row physical panels.
+scalar 和 RVV VLENB32 的 `spe_conv2d_direct_pack<int8_t,8,8>` 提供 K1 特征布局。
+其签名和以元素计的几何步长与 16x16 INT8、16x8 FP16 实例一致。未注册的 dtype 和分块组合会被拒绝。
+量化 Direct2D 的 artifact 选择同时检查输入输出 dtype、MB/NB/KB、KH/KW、SH/SW 以及后处理。
+K1 m8n16k8 支持普通 REQUANT INT8 和 DEQUANT FP32，K3 m16n32k16 支持普通 REQUANT。
+5x5 K3 实现没有 scalar 回退路径。其 IC1 实现要求完整的 M16 tile，且输出通道步长等于本次调用的 N。
+调用方若无法证明这些条件成立，须在固定派发前选择其他算法。
 
-The existing IME1 INT8 3x3 stride-two kernel (m8n16k8, VLEN256,
-`new_version=0`, MR=4) also admits compact logical rows:
-`logical_MC=ceil(((W-1)*2+3)/8)`, while its full-lane reach is
-`physical_MC=ceil(W/4)+1`. Each KC reads 32 bytes from the current panel,
-another 32 bytes at +32, and 32 bytes from the next panel, advancing by
-64 bytes; the terminal KC does not preload another activation block. Reads
-past a compact logical row only contribute to output lanes omitted by the
-real M store bound. Intermediate rows may therefore share that readable span
-with the following row. The final row must have a readable guard of at least
-`(physical_MC-logical_MC)*KC*8*8` bytes. The native dispatch retains Default's
-4 KiB guard floor and grows it with KC, including it in scoring, TCM placement
-and DDR allocation. This exception applies only to the proven IME1 k3s2 ABI;
-it does not change the physical-panel requirements of unproven Direct tuples.
+默认物理分块约定如下。对 Direct2D D1，令 MR=MB/SW、MC_window=ceil((MR*SW+KW-1)/MB)。
+每个打包输入行需要 `ceil(W/MR)-1+MC_window` 个分块，须填满全部容量。
+K1 1xKW 使用 `ceil(W/8)+ceil((KW-1)/8)` 个分块。
+K3 Direct1D KW3/7/11 的每个非空膨胀余数类使用 `ceil(W/16)+1` 个分块。
+一个 MC 分块占 `KC*MB*KB*sizeof(input)` 字节。工作区、TCM 预算、各余数类和行的步长以及打包输出尺寸都须使用相同物理范围。
+额外分块用输入零点填充，不得超出实际激活范围读取。固定的末尾保护区不能取代逐行物理分块。
 
-IME2/VLEN1024 FP16 m16n32k8 3x3 D1, equal stride 1 or 2, with
-ADD_BIAS_MINMAXCLIP also admits compact rows. Let `P=KC*16*8*2`,
-`MR=16/SW`, `L=ceil(((W-1)*SW+3)/16)` and
-`PH=(output_tile_height-1)*SH+3`. Packing writes `PH*L*P` bytes. The
-activation load's exclusive upper bound is
-`(PH-1)*L*P + (ceil(W/MR)+1)*P - 128`: each KC reads the current panel's
-two 128-byte halves and the next panel's first half; terminal KC has no further
-activation preload. Only unstored M lanes consume loads beyond the logical
-row. The existing IME1 bound is analogous with `P=KC*8*8` and a 32-byte half.
+现有 IME1 INT8 3x3 步幅 2 的内核（m8n16k8、VLEN256、`new_version=0`、MR=4）也允许紧凑的逻辑行，即 `logical_MC=ceil(((W-1)*2+3)/8)`，而全部向量元素的访问范围为 `physical_MC=ceil(W/4)+1`。
+每个 KC 从当前分块读取 32 字节，在 +32 处再读 32 字节，并从下一分块读取 32 字节，每次推进 64 字节。最后一个 KC 不再预加载另一个激活块。
+越过紧凑逻辑行的读取只影响实际 M 写回边界以外不会写入的输出元素。因此中间行可与下一行共享这段可读空间。
+最后一行的可读保护区至少为 `(physical_MC-logical_MC)*KC*8*8` 字节。
+原生派发保留 Default 的 4 KiB 保护区下限，并随 KC 增大，将其计入评分、TCM 放置和 DDR 分配。
+此例外仅适用于已验证的 IME1 k3s2 ABI，不改变其他尚未验证的 Direct 组合的物理分块要求。
 
-For these proven compact-row tuples, the terminal read span may overlap a
-following read-only B buffer. Pack only the logical A payload, then initialize
-B before invoking the kernel. A/B/metadata write regions remain disjoint and
-the complete read extent remains within the allocated TCM range. One NB weight
-panel covers the actual extra activation reads; it need not cover an arbitrary
-guard allocation floor. Native placement therefore reserves
-`max(A_payload+guard, A_payload+B_bytes+placed_metadata_bytes)` bytes, not the
-sum of overlapping read and write ranges. DDR fallback retains a standalone
-guard. The new runtime packed-A cache is confined to these compact-row tuples.
-Copies must exclude the guard and use the actual short tile's payload size;
-copying the readable tail back into A can corrupt B.
+IME2/VLEN1024 FP16 m16n32k8 3x3 D1 在两个方向步幅相同且为 1 或 2、后处理为 ADD_BIAS_MINMAXCLIP 时也允许紧凑行。
+令 `P=KC*16*8*2`、`MR=16/SW`、`L=ceil(((W-1)*SW+3)/16)` 和 `PH=(output_tile_height-1)*SH+3`。
+打包写入 `PH*L*P` 字节。激活加载的上界（不含）为 `(PH-1)*L*P + (ceil(W/MR)+1)*P - 128`。
+每个 KC 读取当前分块中各 128 字节的两个半块，以及下一分块的前半块，最后一个 KC 不再预加载激活。只有不会写回的 M 向量元素才使用越过逻辑行的加载结果。
+已有的 IME1 边界与此类似，其中 `P=KC*8*8`，半块为 32 字节。
+
+对这些已验证的紧凑行组合，末尾可读范围可与后续只读 B 缓冲区重叠。只打包 A 的逻辑数据，然后在调用内核前初始化 B。
+A/B/元数据的写入区域仍相互分离，完整读取范围须落在已分配的 TCM 内。一个 NB 权重分块足以覆盖实际额外读取的激活数据，无需覆盖任意设定的保护区分配下限。
+因此原生放置预留 `max(A_payload+guard, A_payload+B_bytes+placed_metadata_bytes)` 字节，不能将重叠的读写范围直接相加。
+DDR 回退路径保留独立保护区。新增的运行时打包 A 缓存仅用于这些紧凑行组合。复制时须排除保护区，使用实际短 tile 的数据大小。
+若将可读尾部一并复制回 A，可能破坏 B。
 
 ## spe_poolnd_max_nc / spe_poolnd_avg_nc / spe_poolnd_avg_quantize_nc
 
-- Status: `experimental`; scalar/RVV declarations, explicit instances and artifact
-  selectors are present. Hardware verification is reported separately; a successful
-  cross build does not establish a hardware pass.
-- Scope: `spekernel_ext`; semantic category: pooling channel reduction.
-- Arch: `mlir::speir::spekernel_ext::{scalar,rvv}`. RVV requires RV64 vector
-  execution and FP16 vector support for half instances; no IME requirement.
-- Template: only `T`. Maximum exports `float`, `_spe_fp16_`, `int8_t`;
-  average exports `float`, `_spe_fp16_`; quantized average exports `int8_t`.
-  Rank/window geometry and NB are not template parameters.
+- 状态为 `experimental`。已有 scalar/RVV 声明、显式实例和 artifact 选择器。硬件验证另行报告，交叉编译成功不能视为硬件验证通过。
+- 作用域为 `spekernel_ext`，语义分类为池化中的逐通道归约。
+- 架构命名空间为 `mlir::speir::spekernel_ext::{scalar,rvv}`。RVV 要求支持 RV64 向量执行，半精度实例还要求支持 FP16 向量。无 IME 要求。
+- 唯一的模板参数为 `T`。
+  最大池化导出 `float`、`_spe_fp16_`、`int8_t`，平均池化导出 `float`、`_spe_fp16_`，量化平均池化导出 `int8_t`。
+  秩、窗口几何参数和 NB 均不作为模板参数。
 
 ### API
 
-The declarations below are identical in the scalar and RVV namespaces:
+scalar 和 RVV 命名空间的声明相同。
 
 ```cpp
 template <typename T>
@@ -2018,30 +1700,20 @@ void spe_poolnd_avg_quantize_nc(const T * const * input_taps, T * output,
                                 float output_scale, int32_t output_zero_point);
 ```
 
-One call reduces a window into one output spatial position and a contiguous
-channel stripe. Every active tap already addresses its first channel. The tap
-addresses may be unrelated; each points to `channels` readable elements. Output
-has `channels` writable elements, with no overlap with the input. All counts are
-**elements**; this ABI has no stride or offset fields. Callers calculate checked
-byte addresses and channel offsets exactly once. Data requires ordinary T
-alignment; no vector alignment or rounded channel allocation is required.
+一次调用将一个窗口归约为一个输出空间位置上的一段连续通道。每个有效采样点都已指向其首个通道。
+采样点地址之间可以没有关联，每个地址指向 `channels` 个可读元素。输出包含 `channels` 个可写元素，不得与输入重叠。
+所有计数以**元素**为单位，此 ABI 没有步长或偏移量字段。调用方只计算一次字节地址和通道偏移量，并进行检查。
+数据满足 T 的常规对齐要求即可，无需按向量对齐或补齐通道分配。
 
-`valid_taps`, `channels`, and `divisor` are nonnegative. An active tap is nonnull;
-when `valid_taps == 0`, the table itself may be null. With zero channels, output
-may also be null and no data is accessed. The table and activations remain alive
-only for the synchronous call. There is no retained state, heap allocation,
-scratch, padding row or epilogue pointer. The caller owns the pointer table, its
-workspace and all input/output storage.
+`valid_taps`、`channels` 和 `divisor` 均非负。有效采样点指针非空，`valid_taps == 0` 时，表本身可以为空。
+通道数为零时，输出也可为空，不访问任何数据。指针表和激活数据只需在同步调用期间保持有效。内核不保留状态、不分配堆内存，也无需临时缓冲区、填充行或后处理指针。
+指针表、表的工作区和全部输入输出存储均由调用方持有。
 
-The caller enumerates only actual input samples. Exclude-pad average passes
-`divisor = valid_taps`. Include-pad passes the number of sampled coordinates
-inside the **declared padded input domain**, independently on every axis;
-positions beyond that domain introduced solely by ceil do not increase the
-count. Dilation affects sampled coordinates, not a dense padded bounding box.
-The kernel needs no rank or geometry to interpret that explicit divisor. Max
-never inserts padding values into the active table.
+调用方只枚举真实的输入采样点。不计入填充的平均池化传入 `divisor = valid_taps`。
+计入填充时，在各轴上分别判断采样坐标是否位于**声明的填充后输入域**内，传入该域内的采样点数量。仅因向上取整而在该域之外新增的位置不计数。
+膨胀率影响的是采样坐标，不按稠密的填充包围框计数。内核直接使用显式传入的除数，无需知道秩或几何配置。最大池化绝不在有效采样点表中插入填充值。
 
-### Reference semantics
+### 参考语义
 
 ```text
 maximum: seed = -infinity (floating) / -128 (INT8)
@@ -2054,34 +1726,23 @@ INT8 average:
   result = saturate_INT8(RNE(normalized) + output_zero_point)
 ```
 
-Floating maximum ignores NaN when compared with its numeric seed or another
-numeric value; an all-NaN or empty window produces -infinity. This is the chosen
-seeded fmax contract, not a claim about unspecified provider-specific ONNX NaN
-payload behavior. Floating average propagates NaN through ordinary sum
-arithmetic and accumulates F16 inputs in F32 before narrowing. An empty/zero-
-divisor average safely emits real zero, or the INT8 output zero point. Native
-operator admission independently rejects empty divisors for actual outputs.
+浮点最大池化在 NaN 与数值初始值或其他数值比较时忽略 NaN。全为 NaN 或空窗口的结果为 -infinity。
+这是此处选定的带初始值 fmax 约定，不能据此推断不同 ONNX 执行提供程序未明确规定的 NaN 载荷行为。
+浮点平均池化按普通求和规则传播 NaN，F16 输入先以 F32 累加再缩窄。窗口为空或除数为零时，平均池化安全输出实数零或 INT8 输出零点。
+原生算子的接入检查会独立拒绝实际输出中除数为空的情况。
 
-INT8 scales are finite and positive and zero points lie in [-128,127]. The caller
-must bound `valid_taps <= INT64_MAX / 255` before launch to keep raw sum,
-correction and corrected accumulation representable. RVV widens to INT64; it
-does not inherit the small-window INT16 restriction of older2D average kernels.
-The final conversion rounds to nearest-even **before** adding the output zero
-point. NaN normalized values map to encoded real zero, infinities saturate.
-The new scalar private helper uses bounded floor/half/parity arithmetic; RVV
-uses explicit RNE conversion. Neither changes the caller's floating environment
-or alters the old shared quantization helper. Preceding FP32 normalization still
-uses the existing SPE calling environment; arbitrary fenv modes are not promised
-to produce identical full-pipeline FP32 arithmetic.
+INT8 缩放系数为有限正数，零点位于 [-128,127]。
+调用方在启动前须保证 `valid_taps <= INT64_MAX / 255`，使原始和、修正项及修正后的累加值均可表示。
+RVV 扩宽至 INT64，不沿用旧二维平均池化内核中的小窗口 INT16 限制。最终转换时**先**按最近整数舍入且等距取偶数，再加输出零点。
+归一化后的 NaN 映射到实数零对应的编码，无穷值饱和。新的 scalar 私有辅助函数结合有界向下取整、半值判断和奇偶判断，RVV 使用显式 RNE 转换。
+两者均不改变调用方的浮点环境或旧的共享量化辅助函数。
+前面的 FP32 归一化仍使用既有的 SPE 调用环境，不保证任意 fenv 模式下整条流水线的 FP32 运算完全相同。
 
-### Selection and example
+### 选择与示例
 
-`SelectSpePoolNdMaxNcNs(target,dtype)`, `SelectSpePoolNdAvgNcNs(target,dtype)` and
-`SelectSpePoolNdAvgQuantizeNcNs(target,dtype)` select the exact dtype inventory
-above and throw for an unregistered dtype. Selectors choose RVV when the target
-package and hardware profile contain it, otherwise scalar. Native callers use
-compiled-library capabilities; cross-compilation callers must supply the actual
-target package capabilities. A selector result does not execute a kernel.
+`SelectSpePoolNdMaxNcNs(target,dtype)`、`SelectSpePoolNdAvgNcNs(target,dtype)` 和 `SelectSpePoolNdAvgQuantizeNcNs(target,dtype)` 精确选择上文列出的 dtype，遇到未注册的 dtype 则抛出异常。
+目标包和硬件配置都支持 RVV 时选择 RVV，否则选择 scalar。原生调用方使用已编译库的能力，交叉编译调用方必须提供实际目标包的能力。
+取得选择结果并不会执行内核。
 
 ```cpp
 const float a[] = {-5, -2}, b[] = {-3, -4};
@@ -2091,25 +1752,21 @@ float out[2];
 scalar::spe_poolnd_avg_nc<float>(taps, out, 2, 2, 3);
 ```
 
-RVV vectorizes channels with dynamic VL and handles the tail without overreading.
-No measured performance claim is made. Window enumeration/scheduling is owned
-by the caller; these primitives do not replace existing2D row-table fast paths.
-Declaration, explicit-instance and selector inventory are cross-checked by the
-shipped-core-linked `PoolNdKernel.*` tests; device validation remains separate.
+RVV 以动态 VL 对通道向量化，处理尾部时不会越界读取。此处没有实测性能结论。窗口枚举和调度由调用方负责，这些原语不取代现有二维行表快速路径。
+链接实际发布的核心库的 `PoolNdKernel.*` 测试会交叉检查声明、显式实例和选择器集合。设备验证仍单独进行。
 
-## Spatial Resize
+## 空间维度 Resize
 
-See [the complete Resize contract](resize.md) for NWC/NHWC/NDHWC signatures,
-explicit scalar/RVV instances, element pitches, global/view geometry and backend
-boundaries. Default supports 1D/2D/3D; TileCompiler lowers only `pd_op.resize2d`.
+NWC/NHWC/NDHWC 签名、显式 scalar/RVV 实例、元素步长、全局与视图几何配置以及后端边界见[完整的 Resize 约定](resize.md)。
+Default 支持 1D/2D/3D，TileCompiler 仅对 `pd_op.resize2d` 执行 lowering。
 
 ### `spe_reduce`
 
-- Status: `stable` for the listed source-verified instances; device execution is separate evidence.
-- Scope: `spekernel`; semantic category: nn.
-- Arch: scalar and RVV through `get_spe_reduce_function(arch, Tin, Tout, op)`.
-- Relevant instances: F32/F16 to the same dtype for ReduceMean/ReduceSum/ReduceMax/ReduceMinMax;
-  F32/F16/I8 to I64 for ArgMax/ArgMin. Other instance sets are not implied by this entry.
+- 所列实例已经源码核对，状态为 `stable`。设备执行证据另计。
+- 作用域为 `spekernel`，语义分类为 nn。
+- 通过 `get_spe_reduce_function(arch, Tin, Tout, op)` 选择 scalar 或 RVV。
+- 本条目涉及的实例包括 ReduceMean/ReduceSum/ReduceMax/ReduceMinMax 的 F32/F16 同类型输入输出，以及 ArgMax/ArgMin 的 F32/F16/I8 输入和 I64 输出。
+  不能据此推断还有其他实例集合。
 
 ```cpp
 template <typename in_type, typename out_type, spe_reduce_op op>
@@ -2118,21 +1775,14 @@ void spe_reduce(void *in, int64_t in_offset, int64_t in_stride_0,
                 int64_t in_size);
 ```
 
-Offsets and strides are **bytes**, but this interface is restricted to contiguous
-vectors: `in_stride_0=sizeof(Tin)` and `out_stride_0=sizeof(Tout)`. A non-last
-logical axis must be gathered before calling it. Count must be positive; one
-output element is written except ReduceMinMax, which writes two contiguous
-values in minimum/maximum order. Storage must be naturally aligned and disjoint.
-The kernel owns no scratch or payload.
+偏移量和步长均以**字节**计，但此接口仅支持连续向量，即 `in_stride_0=sizeof(Tin)`、`out_stride_0=sizeof(Tout)`。
+若逻辑轴不是最后一轴，须在调用前收集数据。计数必须为正。除 ReduceMinMax 按最小值、最大值的顺序写入两个连续值外，其他操作只写一个输出元素。
+存储须自然对齐且彼此分离。内核不持有临时缓冲区或数据存储。
 
-Arg returns the first extremum index. Last-index semantics can reverse the
-logical gather order and map the returned I64 index with exact integer
-`count-1-index` metadata arithmetic. The existing F16 RVV Arg path initializes
-finite extrema; Default selects its scalar tuple for infinity/extreme tie
-correctness. Generic F16 RVV Mean materializes a half sum before division and
-can overflow even when the final average is representable; Default does not
-use that tuple for general Mean. The extension Avg NC below retains wide
-accumulation until final conversion.
+Arg 返回首个极值的索引。若需最后一个极值索引，可反向收集逻辑元素，并用精确的整数元数据运算 `count-1-index` 映射返回的 I64 索引。
+现有 F16 RVV Arg 路径使用有限的极值初值。为正确处理无穷值和极值并列情况，Default 选择其 scalar 实例。
+通用 F16 RVV Mean 在除法前会先生成半精度和，即使最终平均值可表示也可能溢出，因此 Default 不将该组合用于通用 Mean。
+下述扩展 Avg NC 保持宽精度累加直至最终转换。
 
 ```cpp
 int64_t index;
@@ -2140,16 +1790,14 @@ auto argmax = get_spe_reduce_function(arch, typeid(float), typeid(int64_t), spe_
 argmax(contiguous_input, 0, sizeof(float), &index, 0, sizeof(index), count);
 ```
 
-MinMax is used over contiguous physical runs before scalar summary merging in
-DynamicQuantizeLinear. It is not an all-element nonfinite validator: NaN handling
-can depend on position and architecture. Finite input remains the caller's
-precondition. No throughput claim follows from source registration.
+DynamicQuantizeLinear 先对物理连续区段调用 MinMax，再用标量合并各段统计结果。
+MinMax 无法校验所有元素是否有限，NaN 的处理可能随位置和架构变化。调用方仍须保证输入为有限值。源码注册信息无法证明吞吐量。
 
 ### `spe_reduce_sum_cn`
 
-- Status: `stable` for the F32/F16 MINMAXCLIP instances; hardware validation is separate.
-- Scope: `spekernel`; semantic category: nn.
-- Arch: the public selector currently returns the existing scalar implementation.
+- F32/F16 MINMAXCLIP 实例的状态为 `stable`，硬件另行验证。
+- 作用域为 `spekernel`，语义分类为 nn。
+- 公共架构选择器当前返回已有的 scalar 实现。
 
 ```cpp
 template <typename in_type, typename out_type, size_t epilogue_type>
@@ -2160,19 +1808,15 @@ void spe_reduce_sum_cn(void *in, int64_t in_offset,
                       int64_t c, int64_t n, int64_t n_start, void *epilogue);
 ```
 
-Matching F32 or F16 input/output and `EPILOGUE_TYPE_MINMAXCLIP` are the relevant
-registered tuples. Input is `[c,n]`: reduce the first dimension, leaving a
-contiguous vector of `n` outputs. Input row pitch may include gaps;
-`in_stride[1]=sizeof(T)` and `out_stride[0]=sizeof(T)`. Both counts are positive;
-`n_start` does not move already positioned pointers. Offsets and strides are
-bytes, storage is naturally aligned, input/output do not alias, and no scratch
-is required. The scalar sum accumulates in double and converts once.
+相关注册组合为输入输出同为 F32 或 F16，且后处理为 `EPILOGUE_TYPE_MINMAXCLIP`。
+输入为 `[c,n]`，沿第一维归约，得到含 `n` 个输出的连续向量。
+输入行距可包含间隙，`in_stride[1]=sizeof(T)` 且 `out_stride[0]=sizeof(T)`。两个计数均为正。
+`n_start` 不会移动已定位的指针。偏移量和步长按字节计，存储自然对齐，输入输出无别名，无需临时缓冲区。scalar 求和以双精度累加，只转换一次。
 
-A null epilogue uses finite dtype clip bounds. To preserve infinities, provide
-`spe_epilogue_params_t<float>` with MinMaxClip bounds `-infinity,+infinity`.
-Public CN's `[reduced,surviving]` argument order matches extension Avg/Max NC's
-`[n,c]` physical layout, despite the opposite naming. Do not exchange their
-argument names without checking the exact declaration.
+后处理指针为空时，使用 dtype 的有限值上下界限幅。
+若要保留无穷值，须提供 `spe_epilogue_params_t<float>`，将 MinMaxClip 上下界设为 `-infinity,+infinity`。
+公共 CN 的参数顺序 `[reduced,surviving]` 与扩展 Avg/Max NC 的物理布局 `[n,c]` 一致，尽管名称顺序相反。
+未核实精确声明前，不要互换它们的参数名。
 
 ```cpp
 spe_epilogue_params_t<float> bounds{};
@@ -2183,27 +1827,4 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
     {sizeof(float), sizeof(float)}, reduction_rows, channels, 0, &bounds);
 ```
 
-Declarations, implementations and selectors were cross-checked. No new kernel
-ABI or instance is introduced by Default's native reduction consumers.
-
-
-## Quantized sum reduction
-
-- Scope: `spekernel_ext`; status: scalar reference and RVV registered.
-- Template: `spe_reduce_sum_quantize_nc<int8_t,int8_t,EPILOGUE_TYPE_MINMAXCLIP_REQUANT>`.
-- API matches `spe_reduce_avg_quantize_nc` above: byte input/output offsets and
-  two byte strides, `n,c,c_start,in_scale,in_zp,out_scale,out_zp,epilogue`.
-  It sums `n` rows independently for each of `c` columns, without division.
-  Output column pitch is `out_stride[0]`; `c_start` never repositions pointers.
-- Positive strides must address valid, nonoverlapping input/output storage;
-  n must be positive with `255*n` representable in int64. No workspace or
-  thread coordination. Channels may tail at arbitrary widths.
-- Scalar accumulates signed int64 and applies the input zero-point correction
-  once. RVV uses I32 lanes only when `255*n <= INT32_MAX`, contiguous channels
-  and contiguous output; otherwise it calls the scalar I64 reference. Both
-  normalize the complete sum once, clip in the real domain if a float epilogue
-  is supplied, round nearest-even and saturate to signed I8. Null epilogue means
-  no real-domain clipping. Encodings require finite positive scales and I8 zps.
-- `SelectSpeReduceSumQuantizeNcNs` accepts only the registered I8/I8 REQUANT tuple.
-  Existing average and max kernels are unchanged; quantized Mean reuses average,
-  while encoding-preserving Max uses the existing signed-I8 maximum.
+已交叉核对声明、实现和选择器。Default 原生归约调用方未引入新的内核 ABI 或实例。

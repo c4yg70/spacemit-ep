@@ -1,404 +1,237 @@
-# Tile storage coordinates and invocation binding
+# 分块存储坐标与调用绑定
 
-Production lowering consumes `OpTileInvocation` and `TileLoweringContext`.
-Logical geometry comes from tensor types, with execution windows in `GroupWindowPlan`
-described in [tile_geometry.md](tile_geometry.md). This document specifies how
-those facts bind to existing storage and become verified kernel arguments.
-The former `TileTensor` core-relative offsets, global-origin recovery, and
-per-family window reconstruction are no longer the production model.
+实际 lowering 使用 `OpTileInvocation` 与 `TileLoweringContext`。
+逻辑几何取自张量类型，执行窗口由 `GroupWindowPlan` 给出，详见 [tile_geometry.md](tile_geometry.md)。
+本文说明如何将这些信息绑定到已有存储并形成经过验证的内核参数。
+现行实现已不再使用旧 `TileTensor` 相对核心区的偏移、全局原点反推或各算子族单独重建窗口的方式。
 
-PIR `DenseTensorType` dimensions remain logical even inside grouped regions.
-A single `GroupWindowPlan` supplies scratch capacity before placeholder creation
-and is reused for storage binding and coverage. Bufferized DDR and alias tensors
-retain their full storage descriptors. Extract read demand never changes a PIR
-tensor's logical type.
+即使在分组区域内，PIR `DenseTensorType` 的维度仍表示逻辑形状。
+创建占位符前，由同一份 `GroupWindowPlan` 提供临时空间容量，随后复用于存储绑定和覆盖验证。
+已完成 bufferization 的 DDR 张量及别名张量保留完整存储描述符。Extract 读取需求不会改变 PIR 张量的逻辑类型。
 
-## Storage coordinates
+## 存储坐标
 
-`TileStorageView` describes an already-bound tensor view. It neither allocates
-storage nor owns bufferization decisions.
+`TileStorageView` 描述已经绑定的张量视图，不负责分配存储或决定如何进行 bufferization。
 
-| Field | Meaning |
+| 字段 | 含义 |
 |---|---|
-| `tensor` | Existing physical view and its base address |
-| `residency` | DDR, per-worker prepared TCM, or per-worker scratch TCM lifetime |
-| `origin` | Logical coordinate represented by physical element zero on each axis |
-| `strides_elements` | Actual physical strides, in elements |
-| `capacity_shape` | Static physical allocation dimensions |
-| `logical_domain` | Complete image-valid domain of this value |
-| `available_region` | Logical data actually available to this invocation |
+| `tensor` | 已有物理视图及其基址 |
+| `residency` | 驻留位置与生命周期，分为 DDR、每线程预处理 TCM 和每线程临时 TCM |
+| `origin` | 各轴上物理元素零所代表的逻辑坐标 |
+| `strides_elements` | 以元素计的实际物理步长 |
+| `capacity_shape` | 静态物理分配维度 |
+| `logical_domain` | 该值在图像内的完整有效域 |
+| `available_region` | 当前调用实际可用的逻辑数据 |
 
-For a logical point `q`, offsets relative to the existing view base are:
+逻辑点 `q` 相对于现有视图基址的偏移计算如下。
 
 ```text
 element_offset(q) = sum((q[a] - origin[a]) * strides_elements[a])
 byte_offset(q) = element_offset(q) * dtype_bytes
 ```
 
-A scratch view with origin `-1` stores logical element `0` in physical slot `1`.
-Its negative logical origin is not a negative buffer offset. Slice and Concat
-sections retain their own logical zero; the bound tensor already includes the
-backing offset. Neither `ElemOffset` nor `ByteOffset` adds that view offset again.
-Different layouts use their own axis mappings and strides, without borrowing
-another tensor's origin or channel index.
+原点为 `-1` 的临时视图将逻辑元素 `0` 放在物理槽位 `1`。逻辑原点为负不代表缓冲区偏移为负。
+Slice 和 Concat 的各段保留自身的逻辑零点，绑定的张量已含底层存储偏移。`ElemOffset` 和 `ByteOffset` 都不会再次叠加视图偏移。
+各布局分别使用自身的轴映射和步长，不借用其他张量的原点或通道索引。
 
-`TileStorageStrides` reads existing view strides or derives dense strides from
-the static allocation shape. An active tail never changes them. Static span and
-byte arithmetic reject signed int64 overflow. `ElemOffset` and `ByteOffset` are
-arithmetic interfaces, not proofs of availability; callers must establish the
-required storage and read containment before use.
+`TileStorageStrides` 读取已有视图的步长，或按静态分配形状推导紧密步长。活跃尾块不会改变步长。静态跨度和字节运算拒绝有符号 int64 溢出。
+`ElemOffset` 和 `ByteOffset` 仅计算偏移，使用前调用方须证明存储足够且读取范围被包含。
 
-`BindTileStorageView` keeps rank-zero PIR values explicit: logical domain,
-origin, capacity shape and strides all have zero axes, while the CINN backing
-tensor is exactly `[1]`. The scalar occupies one element. A physical rank-one
-tail of length one retains its logical axis and never becomes a scalar.
+`BindTileStorageView` 显式保留零秩 PIR 值。逻辑域、原点、容量形状与步长均为零轴，CINN 底层张量形状恰为 `[1]`。标量占一个元素。
+长度为 1 的一维物理尾块保留原逻辑轴，不变成标量。
 
-This storage contract preserves the existing supported operator set. Scalar
-parameters and init-internal scalar values are supported (for example, a
-constant scalar DQ result used as a Clip bound for rank-two runtime data).
-Runtime DATA and graph-output domains still use the existing rank-one through
-rank-four axis-role contract. A scalar init result exported as a graph output
-requires a runtime Copy and is subject to that same restriction. The scalar
-storage adapter does not add a new rank-zero SPMD planning path.
+该存储约定保持已有算子支持范围。支持标量参数及初始化内部的标量值，例如用常量标量 DQ 结果作为二维运行时数据的 Clip 边界。
+运行时 DATA 和图输出域仍使用一至四维的轴角色约定。标量初始化结果作为图输出时需要运行时 Copy，同样受此限制。标量存储适配器不新增零秩 SPMD 规划路径。
 
-`Validate` checks ranks, logical domain, static positive strides/capacities, and
-region consistency. Static contradictions fail. Any symbolic return value is a
-mandatory precondition. `Contains` checks physical storage coverage;
-`RequireAvailableRegion` additionally checks actual readable data and rejects
-missing real input with `InsufficientDefinedRegion`. Unknown facts do not imply
-validity.
+`Validate` 检查秩、逻辑域、静态正步长和容量及区域一致性。静态矛盾直接失败，返回的符号条件必须全部成立。
+`Contains` 检查物理存储覆盖，`RequireAvailableRegion` 还检查实际可读数据，缺少真实输入时返回 `InsufficientDefinedRegion`。
+未知条件不能视为有效。
 
-## Binding planned regions
+## 绑定计划区域
 
-`BucketLower` reads each member's frozen operation plan and logical result
-metadata, reconstructs the shared `GroupWindowPlan`, and instantiates its regions
-at `worker * parallel_loop_size + inner`. It checks the frozen canonical grid
-against dispatch and the scratch capacity against the physical allocation.
+`BucketLower` 读取各成员的固定算子计划和逻辑结果元数据，重建共用的 `GroupWindowPlan`，并在 `worker * parallel_loop_size + inner` 处实例化各区域。
+它还核对固定的规范网格与 dispatch 一致，并核对临时空间容量与物理分配相符。
 
-| Binding | Origin and capacity | Available data |
+| 绑定对象 | 原点与容量 | 可用数据 |
 |---|---|---|
-| Boundary input or existing constant | Logical zero; existing complete view capacity | Complete logical domain |
-| Prepared operand | Logical zero; prepared static layout, including any ABI padding | Complete logical operand domain after preparation |
-| Internal scratch | Materialized region beginning; planned static capacity | Producer's defined region |
-| Escaping DDR output read inside its group | Logical zero; complete DDR view capacity | Only this invocation's producer-defined region |
+| 边界输入或已有常量 | 逻辑零点，已有完整视图容量 | 完整逻辑域 |
+| 预处理操作数 | 逻辑零点，预处理后的静态布局，含 ABI 要求的填充 | 预处理后的完整操作数逻辑域 |
+| 内部临时空间 | 物化区起点，计划中的静态容量 | 生产者的定义区 |
+| 同组内读取的组外可见 DDR 输出 | 逻辑零点，完整 DDR 视图容量 | 仅本次调用中生产者的定义区 |
 
-DDR residency alone does not prove that a value has been written. In particular,
-an escaping output's complete allocation cannot supply a neighbor worker's
-unfinished halo. Scratch capacity may include positions outside the logical
-image, but those positions do not become semantic-valid input data.
+驻留在 DDR 不能证明数据已写入。即使组外输出已有完整分配，也无法提供相邻工作线程尚未写完的 halo。临时空间容量可能包含逻辑图像外的位置，这些位置不属于语义有效输入。
 
-`TileOutput` adds separate `iteration_region`, `defined_region`, and optional
-`owned_region` to its storage binding. Iteration controls emitted work; defined
-records image-valid results; owned limits disjoint escaping writes. The binder
-proves output containment and consistency, including equality of the producer's
-available and defined regions and the escaping owned region where present.
-Each result slot uses its own geometry and capacity. Every output binding sets
-its storage availability to that result's defined region, including non-escaping
-results backed by an existing DDR view. This output-role rule does not restrict
-a boundary input's complete read domain. Atomic multi-result groups execute once
-on one active worker, with complete per-result regions; every result has empty
-output availability on inactive workers, even when a result has no consumers.
+`TileOutput` 除了存储绑定，还分别记录 `iteration_region`、`defined_region` 和可选的 `owned_region`。
+迭代区决定生成的工作量，定义区记录图像内的有效结果，归属区使组外写入互不重叠。绑定器证明输出的包含关系与一致性，包括生产者可用区、定义区以及存在时的组外归属区相等。
+各结果槽使用自己的几何信息与容量。所有输出绑定均将存储可用区设为该结果的定义区，包括使用已有 DDR 视图且仅在组内使用的结果。
+此规则只针对输出，不限制边界输入的完整可读域。原子多结果组在一个活跃线程上执行一次，每个结果都有完整区域。未激活线程上的每个结果即使没有消费者，其输出可用区也为空。
 
-## Original operand slots
+## 原始操作数槽位
 
-`SpineLoweredOp::operand_argument_indices` maps original PIR operand slots to
-the runtime input segment. `MakeOpTileInvocation` preserves every slot, including
-attributes and absent operands, and preserves every result slot. Two uses of
-the same SSA value remain separate operand entries. No tensor-name lookup or
-coordinate inference occurs in this factory.
+`SpineLoweredOp::operand_argument_indices` 将原 PIR 操作数槽位映射到运行时输入段。
+`MakeOpTileInvocation` 保留每个槽位，包括属性、缺省操作数和全部结果槽。同一 SSA 值的两次使用仍为两个独立条目。
+该工厂不查找张量名，也不推导坐标。
 
-A `LoweringOperand` contains its original index, `kTensor`/`kAttribute`/`kAbsent`
-kind, an optional storage binding, explicit accesses, and optional `copy_sources`
-for an implemented segmented tile-copy input. Symmetrically, `TileOutput` carries
-optional `copy_destinations` for an implemented segmented tile-copy output.
-Those physical leaves cover the logical operand/output with disjoint rectangles;
-the original binding remains a logical descriptor. Only ops admitted by
-`SupportsSegmentedTileCopyInput` / `SupportsSegmentedTileCopyOutput` (such as
-group-local TCM concat and general-axis permute) may use these plans (see
-`bufferization.md`). `RequireTensorOperand`,
-`RequireOperandAccess`, and `RequireOutput` check those identities. An access ID
-identifies one use within the operation; multiple accesses may refer to the
-same tensor slot. Attribute and absent slots have no tensor accesses.
+`LoweringOperand` 包含原始索引、`kTensor`/`kAttribute`/`kAbsent` 类型、可选存储绑定、显式访问，以及分段分块复制输入可选的 `copy_sources`。
+对应地，`TileOutput` 可携带分段复制输出的 `copy_destinations`。
+这些物理叶节点以互不重叠的矩形覆盖逻辑操作数或输出，原绑定作为逻辑描述符保留。
+只有 `SupportsSegmentedTileCopyInput` / `SupportsSegmentedTileCopyOutput` 允许的算子（如组内 TCM concat 和通用轴置换）可使用此计划，详见 `bufferization.md`。
+`RequireTensorOperand`、`RequireOperandAccess` 和 `RequireOutput` 检查相关标识。
+访问 ID 标识算子内的一次使用，多次访问可指向同一张量槽。属性槽和缺省槽不含张量访问。
 
-`VerifyOpTileInvocation` checks this structure, logical shape and dtype identity,
-result ranks, access ranks, and mapped-axis validity. It does not replace storage
-or semantic coverage verification. Production `LowerOpMulti(invocation, ctx)`
-and each family lowerer consume the explicit invocation. Context contains target,
-frozen scheduling, budget, and preparation state, not a geometry/name map.
+`VerifyOpTileInvocation` 检查上述结构、逻辑形状和数据类型是否一致、结果及访问的秩和映射轴是否合法。存储和语义覆盖仍须独立验证。
+实际 `LowerOpMulti(invocation, ctx)` 及各族 lowering 直接使用显式调用。
+上下文包含目标、固定调度、预算和准备状态，不存放几何或名称映射表。
 
-## Output blocks and physical spans
+## 输出块与物理跨度
 
-`MakeOutputAxisBlock(output_interval, ordinal, step)` uses nonnegative ordinals:
+`MakeOutputAxisBlock(output_interval, ordinal, step)` 使用非负序号。
 
 ```text
 logical_begin = output.begin + ordinal * step
 active_count = max(0, min(step, output.size - ordinal * step))
 ```
 
-Logical halo beginnings belong in `output.begin`, never in the ordinal. Empty
-or exhausted output intervals have zero count. Static overflow is rejected;
-symbolic ordinal bounds must also justify the arithmetic. Output addressing
-uses the resulting absolute logical point and that output's own storage origin.
+逻辑 halo 起点计入 `output.begin`，不计入序号。输出区间为空或已遍历完时，计数为零。静态溢出直接拒绝，符号序号的边界也必须足以证明运算合法。输出按得到的绝对逻辑点及自身存储原点寻址。
 
-Static allocation and schedule capacity remain independent of active counts.
-DDR schedule capacity comes from the frozen nominal plan; scratch uses its
-materialized capacity. The convolution declarers receive static
-`nominal_extent` explicitly. Runtime Max/Min clipping is not parsed to recover
-capacity, and an active tail does not reselect the frozen macro step.
+静态分配与调度容量独立于活跃计数。DDR 调度容量取自固定的标称计划，临时空间使用物化容量。卷积声明器显式接收静态 `nominal_extent`。
+不解析运行时 Max/Min 裁剪来反推容量，活跃尾块也不重新选择已固定的宏步长。
 
-Pointwise lowering uses `MakePointwiseLoopNest`, `NormalizePointwiseSpan`, and
-`NormalizePointwiseOutput`. A vector suffix is legal only when every input's
-explicit mapping and actual strides agree with a linear span or a scalar
-broadcast, and the output span is contiguous. A repeated sub-vector stays behind
-an outer loop. Per-axis quantization parameters keep their axis outside a vector
-that would otherwise cross encodings. Noncontiguous views remain legal scalar
-spans. `CanCoalesceAxes` is a conservative continuity/containment query; physical
-continuity alone never certifies semantic availability.
+逐元素 lowering 使用 `MakePointwiseLoopNest`、`NormalizePointwiseSpan` 和 `NormalizePointwiseOutput`。
+仅当每个输入的显式映射与实际步长均符合线性跨度或标量广播，且输出跨度连续时，才允许向量后缀。重复的子向量保留外层循环。
+若向量会跨越多种编码，则逐轴量化参数所在轴留在向量外。非连续视图仍可使用标量跨度。
+`CanCoalesceAxes` 保守判断连续性和包含关系，物理连续本身无法证明语义可用性。
 
-## Window normalization and kernel ABI
+## 窗口规范化与内核 ABI
 
-`NormalizeWindow2D` takes an input storage view, the exact operand access, an
-output block, explicit input H/W axes, and input-axis-aligned fixed coordinates.
-It derives all input geometry from the shared access descriptor:
+`NormalizeWindow2D` 接收输入存储视图、精确的操作数访问、输出块、显式输入 H/W 轴以及与输入轴对齐的固定坐标。输入几何信息全部从共享访问描述符推导。
 
 ```text
 requested_region = RequiredInputRegion(access, output_block, logical_shape)
 semantic_valid_region = requested_region intersect logical_domain
-required read condition: semantic_valid_region is contained in available_region
+读取前提为 semantic_valid_region ⊆ available_region
 ```
 
-The requested first tap is frame zero. `valid_h/w_begin` and `valid_h/w_end`
-measure semantic-valid positions in that requested frame. `base` points at the
-first valid H/W position for the fixed batch/channel coordinates, and
-`start_h/w` are the negated valid beginnings. The returned H/W strides and
-`base_offset_elements` are in elements. Family adapters perform explicit byte
-conversion only where their existing ABI requires bytes.
+以请求的第一个采样点作为坐标系零点。`valid_h/w_begin` 与 `valid_h/w_end` 表示该坐标系内的语义有效位置范围。
+`base` 指向固定批次和通道坐标下首个有效 H/W 位置，`start_h/w` 为有效起点的相反数。
+返回的 H/W 步长与 `base_offset_elements` 以元素计。各算子族的适配器仅在已有 ABI 要求时显式换算为字节。
 
-An all-padding window has no input data: it returns a null base and well-formed
-empty bounds without forming an out-of-object pointer. For a symbolic empty
-case, legal integer coordinates are selected before offset formation, and
-`spe_row_ptr` emits short-circuit pointer selection. The pointer condition is
-semantic `has_data` only. Missing image-valid data cannot be converted to a null
-pointer or padding by adding `required_guard` to that condition.
+全填充窗口没有输入数据，返回空基址和合法空区间，不构造对象外指针。对可能为空的符号情形，计算偏移前先选择合法整数坐标，`spe_row_ptr` 生成短路指针选择。
+指针条件只使用语义上的 `has_data`。不能通过在条件中加入 `required_guard` 将缺失的图像内有效数据转成空指针或填充。
 
-The helper's `required_guard` includes storage validation, readable semantic
-data, and the selected fixed-coordinate point. It is a mandatory proof
-obligation, never a runtime padding mask. The same separation applies to
-pointwise span/output guards.
+辅助函数的 `required_guard` 包括存储校验、语义数据可读性和选定的固定坐标点。这是必须证明的条件，不能充当运行时填充掩码。逐元素跨度和输出的保护条件也遵循同样的区分。
 
-Im2col, direct-convolution packing, depthwise convolution, and pooling adapt
-this common frame to their existing gather, pack, or row-table ABI. The precise
-valid span is retained on 1x1 paths, including leading halo and full padding.
-Pad policy remains explicit in the family adapter: zero/default null padding,
-pad-fill vectors, and pooling semantics retain their existing contracts.
-Full pad vectors retain their original operand slot and access identity.
+Im2col、直接卷积打包、逐通道卷积和池化将该公共坐标系适配到各自已有的 gather、pack 或行表 ABI。
+1×1 路径也保留精确有效范围，含前置 halo 和全填充情况。各族适配器显式确定填充策略，零值或默认空指针填充、填充向量和池化语义均沿用原约定。
+完整填充向量保留原操作数槽位和访问标识。
 
-`MakeSpeCall` carries complete ordered reads, writes, and attributes. Element
-pointers, byte offsets, element/byte strides, physical output row offsets, and
-logical epilogue channel coordinates remain distinct ABI quantities. CodeGenCSpine
-renders those explicit arguments; it does not recover geometry from tensor
-names, shapes, or kernel names. See [spe_kernel.md](spe_kernel.md) for each call's
-units and [bufferization.md](bufferization.md) for existing view-base ownership.
+`MakeSpeCall` 携带完整有序的读取、写入和属性。元素指针、字节偏移、元素或字节步长、物理输出行偏移及逻辑尾处理通道坐标是各自独立的 ABI 量。
+CodeGenCSpine 直接生成显式参数，不从张量名、形状或内核名反推几何。
+各调用单位见 [spe_kernel.md](spe_kernel.md)，已有视图基址归属见 [bufferization.md](bufferization.md)。
 
-## Coverage certificate and emitted loop verification
+## 覆盖证书与生成循环的验证
 
-The driver calls `VerifyInvocationCoverage` after all storage/output bindings
-and prepared replacements are fixed. It proves storage, ownership, and every
-complete operand access over the frozen worker/inner grid. Empty/inactive tiles
-remain empty in this proof. Before per-tile replay, the existing exact integer
-range prover may establish the predicate over the complete frozen grid box.
-Only a true result with representable integer subexpressions and no unresolved
-symbols bypasses replay. Boolean short-circuit truth alone cannot hide a
-per-tile division error or overflow. Unknown results keep the original replay
-and rejection behavior. The resulting `TileInvocationCoverage` is opaque;
-callers cannot manufacture validity by setting a boolean flag.
+所有存储和输出绑定及预处理替换确定后，驱动程序调用 `VerifyInvocationCoverage`，在固定的 worker/inner 网格上证明存储、归属及每次操作数完整访问均有效。
+空分块和未激活分块在证明中仍为空。逐块回放前，现有精确整数范围证明器可先在整个固定网格的包围盒上证明谓词。
+仅当结果为真、整数子表达式均可表示且无未解析符号时才跳过回放。仅凭布尔短路得到真值不能掩盖某一块上的除法错误或溢出。结果未知时保留原回放和拒绝逻辑。
+生成的 `TileInvocationCoverage` 是不透明对象，调用方不能设置一个布尔标志就使其有效。
 
-`VerifyOperandAccess` consumes the certificate for the exact operation, slot,
-and access and checks the current output/access facts against its independent
-raw fact snapshot. It includes logical/physical regions, whole-region empty
-flags, optional ownership, all access descriptor fields, and the actual backing
-Tensor shape/dtype and Buffer stride presence/values. Scalar expression trees
-are compared exactly, including signed widths, raw index flags, nested children,
-and every variable name/tag/bound/flag; generic index algebra is not an exact
-stale-binding test. Strong Tensor/Buffer handles preserve identity lifetime,
-while independent value snapshots detect mutations through those same handles.
-This avoids rebuilding and simplifying already-proved output/access guards at
-every use. Changed facts require reverification even when they would simplify
-to the same guard. Unsupported initial snapshot syntax keeps the complete
-previous guard comparison for that invocation. A later unsupported node in an
-exact certificate is stale, not a reason to downgrade its checks. Reuse is
-limited to the same frozen lowering and symbolic-shape constraint context;
-certificates are not retained across contexts.
+`VerifyOperandAccess` 使用对应算子、槽位和访问的精确证书，将当前输出和访问信息与独立保存的原始快照比较。
+快照包括逻辑和物理区域、整个区域的空标志、可选归属、全部访问描述字段，以及实际底层 Tensor 的形状、数据类型和 Buffer 步长是否存在及其取值。
+标量表达式树须精确比较有符号位宽、原始索引标志、嵌套子节点及每个变量的名称、标签、边界和标志。通用索引代数无法精确判断绑定是否过期。
+Tensor/Buffer 强引用维持对象身份，独立值快照检测通过同一句柄发生的修改。这样无需在每个使用点重建和化简已证明的输出与访问保护条件。
+信息变化后即使能化简为相同条件，也须重新验证。初始快照不支持某种语法时，整个调用沿用原有的完整条件比较。精确证书后续遇到不支持的节点即过期，不得降低检查要求。
+证书只在同一固定 lowering 和符号形状约束上下文内复用，不跨上下文保留。
 
-Segmented copy sources (`copy_sources`) and segmented copy destinations
-(`copy_destinations`) additionally have independent physical-binding snapshots
-including their logical domain and dtype.
-The verifier proves complete disjoint coverage and checks every leaf before
-certification. At use, leaf count and each physical binding must still match,
-even if an unrelated expression disabled the whole-invocation snapshot. The
-ordinary guard-comparison fallback therefore remains available without dropping
-the segmented source/destination checks.
+分段复制源（`copy_sources`）和目标（`copy_destinations`）还分别保存独立的物理绑定快照，含逻辑域及数据类型。
+签发证书前，验证器须证明覆盖完整且彼此不重叠，并检查每个叶节点。使用时，即使无关表达式禁用了整个调用的快照，叶节点数和各物理绑定仍须匹配。
+因此可回退到常规保护条件比较，同时保留分段源和目标检查。
 
-`VerifyBlockAccess` and `VerifyPointwiseAccess` additionally
-require normalized block predicates to hold within the complete proven access.
-Static false or unresolved symbolic predicates fail. One normalization call may
-reuse its own storage validation and whole-region emptiness expressions while
-its inputs are unchanged; every new public call validates its inputs again.
-This local reuse does not cache or bypass the independent proof snapshot check.
-The production verifier
-does not turn an unknown predicate into an unchecked assumption or padding.
+`VerifyBlockAccess` 和 `VerifyPointwiseAccess` 还要求规范化后的块谓词在已证明的完整访问范围内成立。
+静态为假或无法解析的符号谓词都会失败。一次规范化调用中，输入未变时可复用自身的存储校验和整个区域的判空表达式。每次新的公开调用都重新校验输入。
+局部复用不会缓存或跳过独立的证明快照检查。实际验证器不会将未知谓词视作成立或当成填充。
 
-Remaining output-block variables may contribute range facts only when created
-as tagged pure ordinals by `MakeOutputAxisBlock`, with declared range
-`[0, ceil(output.size / step))`. Composite expressions receive no guessed bounds,
-and manually bounded ordinary variables cannot justify an access guard.
-`IsTileOutputOrdinal` identifies the permitted proof facts after frozen-grid
-substitution.
+剩余输出块变量只有在由 `MakeOutputAxisBlock` 创建为带标记的纯序号且声明范围为 `[0, ceil(output.size / step))` 时，才能提供范围信息。
+复合表达式不推测边界，手工设置边界的普通变量无法证明访问保护条件。固定网格替换后，`IsTileOutputOrdinal` 识别允许用于证明的信息。
 
-These declarations must match the emitted program. Before optimization,
-`VerifyTileOrdinalScopes` checks each operation before the enclosing worker
-loops exist. `VerifyTileLoopBounds` then verifies the complete group, including
-worker preparation, and each initialization body. Only actual enclosing `For`
-ranges supply worker bounds; ordinary variable annotations do not.
-Every runtime use of a tagged ordinal must be dominated by a matching lexical
-`For` with the same identity facts. CINN loops execute `[min, extent)`, where
-`extent` is the exclusive end. Actual loop bounds must fit the declared range
-or be provably empty; unknown containment, free uses, conflicting shadowing,
-and same-name impostors fail. Let/Schedule bindings cannot redefine an active
-ordinal. Tensor/buffer metadata is not a runtime use. Both IR variable-copy
-paths preserve the tag. No ordinal proof range is stored in the lowering context.
+声明必须与生成程序一致。优化前，`VerifyTileOrdinalScopes` 在外层工作线程循环尚未建立时检查各算子。
+随后 `VerifyTileLoopBounds` 检查完整分组（含线程预处理）及每个初始化函数体。工作线程边界只取自实际外层 `For` 范围，不使用普通变量注解。
+带标记序号的每个运行时使用点都须由身份信息一致的词法 `For` 支配。CINN 循环执行 `[min, extent)`，其中 `extent` 是不包含的上界。
+实际循环须落在声明范围内或可证为空。无法确定包含关系、自由使用、遮蔽冲突及同名冒用均失败。Let/Schedule 绑定不能重定义活跃序号。
+张量及缓冲区元数据不算运行时使用。两条 IR 变量复制路径均保留标记。lowering 上下文不存储序号证明范围。
 
-Within one verifier visit, an actual enclosing `For` may remember successful
-bounds comparisons for the exact Var objects already used in its body. Every
-use still checks lexical domination; the first comparison is never skipped.
-The remembered uses expire with that For and are not shared with sibling loops
-or later verifier calls. Both operation-scope and complete-group verification
-remain mandatory. Reuse requires folding to leave the original metadata intact:
-before every folding entry point, new bounds are checked as pure scalar trees,
-including all nested Var bounds. Unsupported nodes, unusual Var expression
-fields, or cycles permanently disable reuse for that visit and clear earlier
-successes before the original validation continues. This preserves the previous
-path for arbitrary public IR, whose generic copying may share mutable metadata.
+一次验证遍历中，实际外层 `For` 可以记住循环体已使用的具体 Var 对象通过的边界比较。每次使用仍检查词法支配，首次比较不可跳过。
+记录随该 For 结束而失效，不与兄弟循环或后续验证调用共享。算子作用域和完整组验证都不可省略。复用要求折叠不改动原始元数据。
+每次进入折叠前，先检查新边界是否为纯标量树，包括所有嵌套 Var 的边界。
+遇到不支持的节点、异常 Var 表达式字段或环时，本次遍历永久停用复用并清除已有成功记录，再按原方式继续验证。
+这样可兼容任意公开 IR，其通用复制操作可能共享可变元数据。
 
-The current C emitter declares every For counter as `int32_t`, even when its
-IR variable has int64 type. The verifier therefore also checks every actual
-For minimum is representable and its exclusive end is at most `INT32_MAX`.
-Conservative bounds through Min/Max, Select, and supported integer arithmetic
-may prove a symbolic tail; a missing finite bound fails. This is the existing
-backend counter limit, not an expansion of the kernel ABI.
+当前 C 生成器将每个 For 计数器声明为 `int32_t`，即使其 IR 变量为 int64。
+验证器还检查每个实际 For 的下界能否表示，以及不含上界的终点是否不超过 `INT32_MAX`。
+利用 Min/Max、Select 和受支持整数运算的保守边界可证明符号尾块。缺少有限边界时验证失败。这是现有后端的计数器限制，内核 ABI 未扩展。
 
-Planned storage copies use `VerifyStorageCopyCoverage` before `LowerStorageCopy`.
-They remain explicit bufferization effects rather than synthetic op descriptors.
-Low-level APIs may return guards, but every production caller must discharge
-them; there is no implicit runtime-assertion fallback for unknown coverage.
+计划中的存储复制先经 `VerifyStorageCopyCoverage` 验证，再执行 `LowerStorageCopy`。
+这些复制仍是显式的 bufferization 操作，不构造虚拟算子描述符。底层 API 可以返回保护条件，但所有实际调用方必须证明条件成立。
+覆盖未知时不会隐式回退为运行时断言。
 
-## Initialization and worker preparation
+## 初始化与工作线程预处理
 
-`LowerInit` binds full logical domains at origin zero and invokes the same slot
-factory and lowering dispatch. Preparation-only operators have explicit full
-runtime reads; literal fills have zero tensor accesses. Shared copy/cast/arithmetic
-operators retain their explicit mappings over the full output. Initialization
-has no worker tile loop, and descriptor construction does not advertise a
-worker tiling path for init-only pack operations.
+`LowerInit` 在零原点绑定完整逻辑域，使用相同的槽位工厂和 lowering 派发。只参与准备的算子显式完整读取运行时输入，字面量填充没有张量访问。
+共用的复制、类型转换和算术算子在完整输出上保留显式映射。初始化不包含工作线程分块循环，构造描述符时不会为仅初始化使用的打包算子声明线程分块路径。
 
-EmitC resolves each init Tensor slot to a pointer of that Tensor's element type,
-as it does for Forward. A Tensor-plus-offset expression therefore advances in
-elements even though initializer and constant-buffer tables store `void*`.
-Explicit kernel memref offsets, strides, and `spe_memcpy` lengths retain their
-existing byte units; the pointer cast does not change the public kernel ABI.
+与 Forward 一样，EmitC 将每个 Init Tensor 槽解析为对应元素类型的指针。
+因此，尽管初始化器和常量缓冲区表保存 `void*`，张量加偏移表达式仍按元素前进。
+显式内核 memref 偏移、步长和 `spe_memcpy` 长度仍以字节计，指针转换不改变公开内核 ABI。
 
-Compatible Init shape aliases retain their own logical shape and element
-strides while sharing the explicit origin's identical dtype, byte base and span.
-An Init read may therefore use the origin producer's constant pointer slot;
-Forward retains the alias view's own slot. Readiness follows the explicit
-origin and completed producer epoch, never a coincident arena offset. Init-only
-raw initializer aliases must retain byte offset zero and bind the actual
-initializer index; a Forward-visible view first materializes into owned storage.
+兼容的 Init 形状别名保留自身逻辑形状和元素步长，与显式来源共享完全相同的数据类型、字节基址和跨度。
+因此 Init 读取可使用来源生产者的常量指针槽，Forward 则保留别名视图自己的槽位。
+就绪状态由显式来源和已完成的生产者阶段决定，不能凭内存区偏移碰巧相同来判断。仅供 Init 使用的原始初始化器别名必须保持零字节偏移并绑定实际初始化器索引。
+Forward 可见的视图须先物化到自有存储。
 
-Group preparation keeps the existing frozen capacity selection and lifetime:
-whole weights, bias, and scalar/quantization operands selected by
-`DerivePreparePlan` are copied once per worker before the inner tile loop. The
-replacement is keyed by operation and original operand slot. The invocation
-binds the actual prepared tensor with `kTcmPrepared`, its own static layout,
-origin zero, and complete logical availability. Lowerers consume that bound
-original operand slot directly. Logical shape and padded physical
-capacity stay separate, and the existing ABI tail-storage policy is retained.
+组预处理沿用固定的容量选择与生命周期。`DerivePreparePlan` 选中的完整权重、偏置、标量及量化操作数在内层分块循环前由每个线程复制一次。
+替换以算子和原操作数槽为键。调用将实际预处理张量绑定为 `kTcmPrepared`，使用自身静态布局，原点为零，完整逻辑域均可用。
+lowering 直接读取已绑定的原操作数槽。逻辑形状和含填充的物理容量分开记录，保留现有 ABI 尾部存储策略。
 
-Matmul's unaligned-N bias preparation still reads the complete bias vector,
-so the descriptor keeps a full bias envelope even for a narrow output N tile.
-Packed RHS similarly keeps its full backing envelope while schedule facts price
-actual block traffic. SE's GAP and gate retain separate accesses on slot 0:
-GAP requires the complete boundary input, and worker batch ranges must stay
-within its logical N domain. Its prepare reads are not restricted to the current
-output tile. Existing once-per-worker preparation, frozen budgets, and kernel
-algorithms remain independent of storage-coordinate normalization.
+MatMul 的 N 未对齐时，偏置预处理仍读取整个向量。因此即使输出 N 分块很窄，描述符仍保留完整偏置范围。
+打包的右操作数同样保留完整底层存储范围，调度按实际块流量计价。SE 在槽 0 上分别记录 GAP 和门控访问。
+GAP 要求完整边界输入，各线程批次范围须位于逻辑 N 域内，预处理读不限于当前输出分块。每线程一次的预处理、固定预算和内核算法均独立于存储坐标规范化。
 
-## Validation scope
+## 验证范围
 
-The geometry, storage, invocation, pointwise and window-plan suites have been
-removed. Their independent examples (origins, physical strides, byte overflow,
-semantic padding versus unavailable real data, slot gaps and repeated operands,
-result identities, empty tails, ordinal-loop bounds) no longer have a unit-test
-entry point; the contract they specified is documented here and is exercised
-only indirectly by the E2E model blocks. `TileCompilerOpTest` additionally
-asserts the caller-port copy grouping. Helper tests never certified emitted ABI
-arguments or a complete model run, so no validated property is lost at that
-level. Integrated build, code-generation, kernel, and hardware checks are
-separate validation steps; this document records no passing result for an
-unexecuted run. Use [the build and verification skill](../../.agents/skills/build-verify/SKILL.md) for current test entry points.
+几何、存储、调用、逐元素和窗口计划测试集已移除。
+原有的原点、物理步长、字节溢出、语义填充与真实数据缺失、槽位空缺和重复操作数、结果标识、空尾块及序号循环边界等独立示例不再有单测入口。
+相应约定由本文记录，仅由端到端模型块间接验证。`TileCompilerOpTest` 另检查调用方端口的复制分组。
+原辅助函数测试本来就无法证明生成的 ABI 参数或整模型运行正确，因此这一层的验证范围未减少。集成构建、代码生成、内核及硬件检查分别进行。
+本文不对未经执行的测试作通过结论。当前测试入口见[构建和验证指南](../../.agents/skills/build-verify/SKILL.md)。
 
-## Pointwise 2D covered regions
+## 二维逐元素覆盖区域
 
-`MakePointwise2DLoopNest` separates the contiguous column boundary from the
-remaining outer-loop boundary. The first-row `loop.output_block` supplies an
-address anchor only. `covered_block` retains all folded extents and is mapped
-through every operand's `RequiredInputRegion`; availability, physical storage
-and output defined-region guards cover the complete rectangle. Requantize and
-Copy retain their established row partition but obtain the same full block via
-`PointwiseCoveredBlock`. No first-row proof certifies a multirow call.
-Each operand has its own element offset/row pitch, converted to bytes only at
-ABI assembly. Broadcast is a logical singleton dimension, never a zero pitch
-or a tail-size inference. Unknown affine equalities retain outer loops.
+`MakePointwise2DLoopNest` 将连续列边界和其余外层循环边界分开。首行的 `loop.output_block` 仅提供寻址基准。
+`covered_block` 保留所有折叠维度，并通过每个操作数的 `RequiredInputRegion` 做映射。
+可用性、物理存储及输出定义区的保护条件覆盖整个矩形。
+Requantize 和 Copy 仍按原方式分行，通过 `PointwiseCoveredBlock` 取得同样的完整块。首行证明不能覆盖多行调用。
+各操作数的元素偏移和行距独立，仅在组装 ABI 时换算为字节。广播由长度为 1 的逻辑维度表示，不能用零间距或尾块大小推断。仿射等式无法证明时保留外层循环。
 
 
-Ordinary pointwise concat producers use the lowering-owned
-`SupportsStridedPointwiseOutput` capability. Unary/binary and cast lowering,
-including per-tensor Q/DQ, may write any static positive-rank row-major pitched
-view with a contiguous innermost axis. The check uses the actual inner address
-span (including row gaps), rejects overlap and arithmetic overflow, and is
-independent of axis roles. Per-axis Q/DQ retains the previous layout path.
-Consumer layout checks, external/shared ownership, complete invocation coverage,
-and allocation/lifetime verification still apply. This output capability does
-not add frontend rank support or extend Split/Slice family reconstruction or
-reshape inversion.
+普通逐元素 concat 生产者使用 lowering 提供的 `SupportsStridedPointwiseOutput` 能力。
+一元、二元及 Cast（包括逐张量 Q/DQ）可以写入任意静态正秩、内轴连续的行主序带间距视图。
+检查依据实际内部地址跨度（含行间隙），拒绝重叠与算术溢出，与轴角色无关。逐轴 Q/DQ 沿用原布局路径。
+仍须检查消费者布局、外部或共享所有权、完整调用覆盖以及分配和生命周期。
+此输出能力不扩大前端支持的秩，也不扩展 Split/Slice 族重建或 reshape 逆变换。
 
-For several dequantizations followed by a concat along the decoder's position
-axis, each dequantization can inherit the concat destination's layout and its
-section offset, so bufferization emits no concat copy action and allocation
-starts the common root lifetime at the earliest redirected writer. The section
-is a row range in the position-major (NWC) layout the operator now prefers and a
-column range of every row in the channel-major (NCW) one: the first redirects on
-the concat's own strides and a leading row offset, the second additionally on the
-row pitch, which is why only the channel-major form needs the pitched-writer
-capability. Each branch's scale, zero point and logical extent stay independent
-of the shared physical layout either way.
+多个反量化后沿解码器位置轴 concat 时，各反量化可继承 concat 目标布局及其分段偏移。
+此时 bufferization 无需生成 concat 复制操作，公共根存储的生命周期从第一个重定向写入者开始。
+算子当前优先选用位置优先布局（NWC），每段占一组连续的行，写入时沿用 concat 步长并加上起始行偏移。
+通道优先布局（NCW）中，每段占每行的一段列，还需考虑行距，因此仅该布局需要支持带间距的写入。两种情况下，各分支的缩放系数、零点和逻辑范围均独立于共享物理布局。
 
 
-### Permute frame coalescing
+### Permute 坐标系合并
 
-A byte-transpose staging frame first proves the complete frozen output region
-and its bijectively mapped available input region. For one adjacent prefix H
-and matrix M=W, both actual storage views must satisfy
-`stride_H = W_active * stride_W`; active W must cover the full logical width.
-Then `t` maps to `(H_begin+t/W, W_begin+t%W)` and both byte addresses equal
-the original rectangle base plus `t*stride_W`. The emission frame is
-rank-preserving `[H,W]->[1,H*W]`, retaining all original axis names, origins and
-worker ownership. The bound view's logical W coordinate is not enlarged;
-flat `t` is a separately justified byte displacement.
+字节转置的暂存坐标系先证明固定的完整输出区域及与之一一映射的可用输入区域。
+对于相邻前缀轴 H 和矩阵维度 M=W，两个实际存储视图都必须满足 `stride_H = W_active * stride_W`，有效 W 须覆盖完整逻辑宽度。
+此时 `t` 映射到 `(H_begin+t/W, W_begin+t%W)`，两侧字节地址都等于各自原矩形基址加 `t*stride_W`。
+生成时按 `[H,W]->[1,H*W]` 保持秩不变，保留原有轴名、原点和线程归属。绑定视图的逻辑 W 坐标范围不扩大，扁平索引 `t` 表示另行证明的字节位移。
 
-A 128-wide kernel block can cross an old W boundary. Its proof is the complete
-original rectangle plus the linear subinterval and bijection, never the first
-row alone. Unknown strides, partial widths, row gaps or an unsupported
-singleton relation prevent coalescing while retaining the valid staged path.
-The current implementation always retains the original frame for W=1: the
-previously irrelevant non-unit W stride must not become a contiguous scatter.
+宽度为 128 的内核块可以跨过原 W 边界。证明须覆盖整个原始矩形、线性子区间和双射关系，不能只验证首行。
+步长未知、宽度不完整、行间有空隙或单例轴关系不受支持时，不合并，仍保留合法暂存路径。
+当前实现在 W=1 时始终保留原坐标系，避免将原本无关的非单位 W 步长误当作连续散写。

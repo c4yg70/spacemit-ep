@@ -1,9 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_graph_executor.h"
+#include "core/core.h"
 
+#include <atomic>
+#include <exception>
+#include <map>
+#include <mutex>
+
+#include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/tensor_layout.h"
-#include "core/memory.h"
+#include "framework/constant_buffer.h"
 #include "spacemit_ep_core.h"
 
 #include "backend/default/native_kernel.h"
@@ -13,13 +20,17 @@
 #include "backend/default/tensor_layout_plan.h"
 #include "paddle/cinn/common/target.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
+#include "paddle/common/shape_expression.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/frontend/frontend_optimize.h"
+#include "paddle/frontend/passes_infer_shape.h"
 #include "paddle/frontend/spine_graph_importer.h"
+#include "paddle/pir/include/core/block_argument.h"
 #include "paddle/pir/include/core/builder.h"
-#include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
+#include "paddle/pir/include/core/ir_mapping.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_op.h"
 
 namespace spacemit::operator_impl {
@@ -57,86 +68,123 @@ struct BufferRecord {
     }
 };
 
-// Keep SSA allocations in program order. Blocks are independent of value
-// lifetimes: until a memory optimizer is introduced, no two results share a
-// slot. Large tensors receive their own block rather than spanning groups.
-struct SequentialMemory {
-    struct Block {
-        std::unique_ptr<void, decltype(&core::SpineMemoryFree)> storage{ nullptr, &core::SpineMemoryFree };
-        size_t                                                  capacity{ 0 };
-    };
+// Forward owns the slices through its constant table. Index the full
+// allocations, including alignment gaps, once for all executor replicas.
+struct ConstantMemory {
+    std::map<uintptr_t, size_t> ranges;
+    size_t                      adopted_bytes{ 0 };
 
-    std::vector<Block>  blocks;
-    std::vector<size_t> used_bytes;
-    size_t              bytes{ 0 };
-
-    bool Overlaps(const void * base, size_t span) const {
-        for (const auto & block : blocks) {
-            if (LayoutsOverlap(base, span, block.storage.get(), block.capacity)) {
-                return true;
-            }
+    void Track(const framework::OwnedSlice & slice) {
+        if (!slice.Capacity()) {
+            return;
         }
-        return false;
+        const auto [it, added] = ranges.emplace(reinterpret_cast<uintptr_t>(slice.Base()), slice.Capacity());
+        SPINE_EXPECT(it->second == slice.Capacity(), "Inconsistent constant block extent");
+        if (added && slice.IsStandalone()) {
+            adopted_bytes += slice.Capacity();
+        }
     }
 
-    void Plan(const std::vector<BufferRecord *> & records) {
-        constexpr size_t group_bytes = 8 * 1024 * 1024;
-        constexpr size_t alignment   = core::kSpineMemoryAlignment;
-
-        struct Slot {
-            BufferRecord * record;
-            size_t         block;
-            size_t         offset;
-        };
-
-        std::vector<Slot> slots;
-        used_bytes.clear();
-        bytes = 0;
-        for (auto * record : records) {
-            if (record->Bytes() == 0) {
-                record->view.data = nullptr;
-                continue;
-            }
-            SPINE_EXPECT(record->Bytes() <= static_cast<size_t>(INT64_MAX) - alignment + 1,
-                         "Default memory size overflow");
-            const size_t aligned = (record->Bytes() + alignment - 1) / alignment * alignment;
-            if (used_bytes.empty() || aligned > group_bytes || used_bytes.back() > group_bytes - aligned) {
-                used_bytes.push_back(0);
-            }
-            slots.push_back({ record, used_bytes.size() - 1, used_bytes.back() });
-            used_bytes.back() += aligned;
-            SPINE_EXPECT(bytes <= static_cast<size_t>(INT64_MAX) - aligned, "Default memory size overflow");
-            bytes += aligned;
+    bool Overlaps(const void * base, size_t span) const {
+        if (!span) {
+            return false;
         }
-        if (blocks.size() < used_bytes.size()) {
-            blocks.resize(used_bytes.size());
+        const auto address = reinterpret_cast<uintptr_t>(base);
+        auto       next    = ranges.upper_bound(address);
+        if (next != ranges.end() && next->first - address < span) {
+            return true;
         }
-        for (size_t i = 0; i < used_bytes.size(); ++i) {
-            if (blocks[i].capacity < used_bytes[i]) {
-                auto * storage = core::SpineMemoryAlloc(used_bytes[i]);
-                SPINE_EXPECT(storage, "Default memory allocation failed");
-                blocks[i].storage.reset(storage);
-                blocks[i].capacity = used_bytes[i];
-            }
+        if (next == ranges.begin()) {
+            return false;
         }
-        for (const auto & slot : slots) {
-            slot.record->view.data = static_cast<uint8_t *>(blocks[slot.block].storage.get()) + slot.offset;
-        }
+        const auto & previous = *std::prev(next);
+        return address - previous.first < previous.second;
     }
 };
 
+using ConstantSlices = std::unordered_map<BufferRecord *, framework::OwnedSlice>;
+
+// Group new outputs in program order. Keep each slice's true block owner
+// so an adopted fold and a newly packed tensor can coexist in one program.
+void AllocateConstants(const std::vector<BufferRecord *> & records, ConstantSlices & slices) {
+    constexpr size_t    group_bytes = 8 * 1024 * 1024;
+    constexpr size_t    alignment   = SPINE_CACHE_LINE;
+    std::vector<size_t> capacities;
+
+    struct Slot {
+        BufferRecord * record;
+        size_t         block;
+        size_t         offset;
+    };
+
+    std::vector<Slot> slots;
+    for (auto * record : records) {
+        const auto bytes = record->Bytes();
+        if (!bytes) {
+            record->view.data = nullptr;
+            slices.emplace(record, framework::OwnedSlice(nullptr, 0, 0, 0));
+            continue;
+        }
+        SPINE_EXPECT(bytes <= static_cast<size_t>(INT64_MAX) - alignment + 1, "Default memory size overflow");
+        const size_t aligned = (bytes + alignment - 1) / alignment * alignment;
+        if (capacities.empty() || aligned > group_bytes || capacities.back() > group_bytes - aligned) {
+            capacities.push_back(0);
+        }
+        slots.push_back({ record, capacities.size() - 1, capacities.back() });
+        capacities.back() += aligned;
+    }
+    std::vector<std::shared_ptr<uint8_t>> blocks;
+    blocks.reserve(capacities.size());
+    for (size_t capacity : capacities) {
+        auto * ptr = static_cast<uint8_t *>(spert::Alloc(capacity));
+        SPINE_EXPECT(ptr, "Default memory allocation failed");
+        blocks.emplace_back(ptr, &spert::Free);
+    }
+    for (const auto & slot : slots) {
+        const auto & block     = blocks[slot.block];
+        slot.record->view.data = block.get() + slot.offset;
+        slices.emplace(slot.record,
+                       framework::OwnedSlice(block, capacities[slot.block], slot.offset, slot.record->Bytes()));
+    }
+}
+
+void ReadRuntimeIntInput(const SpineGraphIOTensor & tensor, std::vector<int64_t> * values) {
+    SPINE_EXPECT(tensor.IsPresent(), "Default runtime shape input is missing");
+    const auto & info = tensor.Info();
+    SPINE_EXPECT((info.dtype == core::dtype::kInt64 || info.dtype == core::dtype::kInt32) && info.shape.size() <= 1,
+                 "Default runtime shape input must be a scalar or 1D INT32/INT64 tensor");
+    const int64_t count = info.ElementCount();
+    SPINE_EXPECT(count >= 0 && static_cast<size_t>(count) <= ::common::shape_expr::kMaxElements,
+                 "Default runtime shape input exceeds supported length");
+    const void * raw = tensor.GetBufferRaw();
+    SPINE_EXPECT(count == 0 || raw != nullptr, "Default runtime shape input has no storage");
+    values->resize(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+        (*values)[static_cast<size_t>(i)] = info.dtype == core::dtype::kInt64 ? static_cast<const int64_t *>(raw)[i] :
+                                                                                static_cast<const int32_t *>(raw)[i];
+    }
+}
+
 }  // namespace
+
+// The template has no init region or borrowed source bytes. Its results
+// retain diagnostic properties pointing into the stripped source graph.
+struct SpineDefaultGraphExecutor::CompiledPartition {
+    std::unique_ptr<framework::SpineGraph> source;
+    ConstantMemory                         storage;
+    frontend::SpineGraphImportResult       forward;
+    std::vector<size_t>                    shape_value_inputs;
+    bool                                   is_static = false;
+};
 
 struct SpineDefaultGraphExecutor::Impl {
     // Declaration order keeps IR and buffer records alive through item destruction.
     frontend::SpineGraphImportResult                              imported;
-    SequentialMemory                                              persistent_memory;
     RuntimeMemoryPlan                                             runtime_memory;
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)>       workspace{ nullptr, &core::SpineMemoryFree };
+    std::unique_ptr<void, decltype(&spert::Free)>                 workspace{ nullptr, &spert::Free };
     size_t                                                        workspace_capacity{ 0 };
     std::unordered_map<pir::Value, std::unique_ptr<BufferRecord>> buffers;
-    std::vector<std::unique_ptr<OperatorItem>>                    items, preparation_items;
-    bool                                                          preparation_complete{ false };
+    std::vector<std::unique_ptr<OperatorItem>>                    items;
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      inputs;
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      outputs;
     std::vector<pir::Value>                                       output_sources;
@@ -155,59 +203,155 @@ struct SpineDefaultGraphExecutor::Impl {
     bool                        dispatched{ false };
     bool                        ready{ false };
 
+    // The active plan lends its metadata and dispatches to the stable SSA records
+    // and items. Inactive plans never retain an arena, workspace or caller address.
+    struct TensorState {
+        pir::Type    type;
+        TensorLayout layout;
+        SpineDims    strides;
+        DLDataType   dtype{};
+        int64_t      offset{ 0 };
+    };
+
+    struct ShapePlan {
+        std::vector<int64_t>                          signature;
+        std::vector<TensorState>                      tensors;
+        std::vector<pir::Attribute>                   paddings;
+        std::vector<std::unique_ptr<ComputeDispatch>> dispatches;
+        RuntimeMemoryPlan::Placement                  placement;
+        size_t                                        workspace_bytes{ 0 };
+        size_t                                        last_used{ 0 };
+    };
+
+    std::vector<std::pair<pir::Value, BufferRecord *>>    runtime_values;
+    std::vector<std::pair<pir::Operation *, std::string>> padding_attrs;
+    std::vector<ShapePlan>                                plans{ 1 };
+    size_t                                                active{ 0 }, generation{ 0 }, cache_hits{ 0 };
+
+    void IndexShapeState() {
+        for (auto value : layout_plan.Values()) {
+            auto & record = Record(value);
+            if (!record.prepared) {
+                runtime_values.emplace_back(value, &record);
+            }
+        }
+        // Bound inference writes concrete pads on semantic and specialized convolutions.
+        for (auto & op : *imported.program->block()) {
+            if (op.HasAttribute("padding_algorithm") || op.HasAttribute("logical_paddings")) {
+                padding_attrs.emplace_back(&op, "paddings");
+                padding_attrs.emplace_back(&op, "pads");
+            }
+        }
+    }
+
+    void SaveShape(ShapePlan & plan) {
+        plan.tensors.clear();
+        plan.tensors.reserve(runtime_values.size());
+        for (auto & [value, record] : runtime_values) {
+            plan.tensors.push_back({ value.type(), std::move(record->layout), std::move(record->strides_elements),
+                                     record->view.dtype, record->offset });
+            record->view = {};
+        }
+        plan.paddings.clear();
+        for (const auto & [op, key] : padding_attrs) {
+            plan.paddings.push_back(op->attribute(key));
+        }
+    }
+
+    void RestoreShape(ShapePlan & plan) {
+        for (size_t i = 0; i < runtime_values.size(); ++i) {
+            auto & [value, record] = runtime_values[i];
+            auto & saved           = plan.tensors[i];
+            value.set_type(saved.type);
+            record->layout           = std::move(saved.layout);
+            record->strides_elements = std::move(saved.strides);
+            record->offset           = saved.offset;
+            record->view             = core::MakeTensor(nullptr, saved.dtype, record->layout.shape.size(),
+                                                        record->layout.shape.data(), record->strides_elements.data());
+        }
+        for (size_t i = 0; i < padding_attrs.size(); ++i) {
+            const auto & [op, key] = padding_attrs[i];
+            if (plan.paddings[i]) {
+                op->set_attribute(key, plan.paddings[i]);
+            } else {
+                op->erase_attribute(key);
+            }
+        }
+    }
+
+    bool SwitchPlan(const std::vector<int64_t> & key, size_t capacity, const NativeKernelOptions & options) {
+        ready = false;
+        if (plans.size() == 1) {
+            IndexShapeState();
+        }
+        auto & previous = plans[active];
+        SaveShape(previous);
+        previous.dispatches.resize(executable_items.size());
+        for (size_t i = 0; i < executable_items.size(); ++i) {
+            executable_items[i]->SwapDispatch(previous.dispatches[i]);
+        }
+
+        auto target =
+            std::find_if(plans.begin(), plans.end(), [&](const auto & plan) { return plan.signature == key; });
+        const bool hit = target != plans.end();
+        if (!hit && plans.size() < capacity) {
+            // Until the first eviction, slot zero still contains the original binding.
+            // Select under the original kernel contract without scheduling
+            // that shape. BindForwardPlan will bind the requested shape once.
+            RestoreShape(plans.front());
+            for (auto * item : executable_items) {
+                item->SelectForNewPlan(options);
+            }
+            SaveShape(plans.front());
+            active = plans.size();
+            plans.emplace_back();
+            return false;
+        }
+        if (hit) {
+            RestoreShape(*target);
+            ++cache_hits;
+        } else {
+            target = std::min_element(plans.begin(), plans.end(),
+                                      [](const auto & a, const auto & b) { return a.last_used < b.last_used; });
+            target->tensors.clear();
+        }
+        active = static_cast<size_t>(target - plans.begin());
+        for (size_t i = 0; i < executable_items.size(); ++i) {
+            executable_items[i]->SwapDispatch(target->dispatches[i]);
+        }
+        return hit;
+    }
+
     BufferRecord & Record(pir::Value value) {
         auto it = buffers.find(value);
         SPINE_EXPECT(it != buffers.end(), "Default operand has no buffer record");
         return *it->second;
     }
 
+    BufferRecord & DefineConstant(pir::Value value) {
+        const auto type = value.type().dyn_cast<pir::DenseTensorType>();
+        SPINE_EXPECT(type && type.dims().size() >= 0, "Default constant requires a known rank");
+        auto & record = buffers[value];
+        record        = std::make_unique<BufferRecord>();
+        record->Update(value,
+                       TensorLayout(common::vectorize<int64_t>(type.dims()), frontend::PirTypeToDType(type.dtype())));
+        record->constant = true;
+        return *record;
+    }
+
     void UpdateRecords() {
-        auto       layouts = layout_plan.Resolve();
-        const auto update  = [&](pir::Value value, TensorLayout layout, int64_t offset = 0) {
-            if (!value) {
-                return;
-            }
-            auto & record = buffers[value];
-            if (!record) {
-                record = std::make_unique<BufferRecord>();
-            }
-            record->Update(value, std::move(layout), offset);
-            const auto * data = imported.quantization_context.Find(value);
-            record->constant  = record->constant || data != nullptr;
-            if (data) {
-                SPINE_EXPECT(data->size() == record->Bytes(), "Default constant payload size mismatch");
-                SPINE_EXPECT(!record->prepared || record->view.data == data->data(),
-                              "Default initializer storage changed after preparation");
-            }
-        };
+        auto layouts = layout_plan.Resolve();
         for (auto value : layout_plan.Values()) {
             auto & resolved = layouts.at(value);
-            update(value, std::move(resolved.layout), resolved.offset);
-        }
-        for (auto & op : *imported.program->block()) {
-            if (auto init = op.dyn_cast<paddle::dialect::ModuleInitOp>()) {
-                for (auto & prepared : *init.body()) {
-                    for (auto value : prepared.results()) {
-                        const auto type = value.type().dyn_cast<pir::DenseTensorType>();
-                        update(value, TensorLayout(common::vectorize<int64_t>(type.dims()),
-                                                   frontend::PirTypeToDType(type.dtype())));
-                        Record(value).constant = true;
-                    }
-                }
-                for (auto value : op.results()) {
-                    Record(value).constant = true;
-                }
-            }
+            Record(value).Update(value, std::move(resolved.layout), resolved.offset);
         }
         for (const auto & binding : inputs) {
-            auto & record    = Record(binding.first);
-            record.input     = true;
-            record.view.data = nullptr;
+            Record(binding.first).view.data = nullptr;
         }
     }
 
-    std::unique_ptr<OperatorItem> CreateItem(pir::Operation & operation) {
-        auto                    item = OperatorManager::CreateOperator(&operation, IRHandleType::kPirOperation);
+    std::unique_ptr<OperatorItem> CreateItem(const pir::Operation & operation) {
+        auto                    item = OperatorManager::CreateOperator(operation);
         std::vector<DLTensor *> input_views, output_views;
         std::vector<bool>       constants;
         for (uint32_t i = 0; i < operation.num_operands(); ++i) {
@@ -235,116 +379,205 @@ struct SpineDefaultGraphExecutor::Impl {
             const auto root   = pir::InplaceStorageRoot(output);
             output_sources[i] = pir::ExactViewRoot(output);
             auto * producer   = root.defining_op();
-            if (!seen.insert(root).second || graph_inputs.count(root) || imported.quantization_context.Find(root) ||
+            if (!seen.insert(root).second || graph_inputs.count(root) || imported.tensor_data.Find(root) ||
                 (producer && producer->isa<paddle::dialect::ModuleInitOp>())) {
                 output = builder.Build<paddle::dialect::CopyOp>(output).result(0);
             }
         }
     }
 
-    void BindConstants() {
-        for (auto & [value, record] : buffers) {
-            const auto * data = imported.quantization_context.Find(value);
-            if (!data) {
-                continue;
-            }
-            SPINE_EXPECT(record->constant && data->size() == record->Bytes(),
-                         "Default initializer payload size mismatch");
-            record->view.data = const_cast<uint8_t *>(data->data());
-            record->prepared  = true;
+    void BindConstants(const std::vector<pir::Value> & values) {
+        for (auto value : values) {
+            auto &     record = DefineConstant(value);
+            const auto data   = imported.tensor_data.Find(value);
+            SPINE_EXPECT(data && data->size() == record.Bytes(), "Default initializer payload size mismatch");
+            record.view.data = const_cast<uint8_t *>(data->data());
+            record.prepared  = true;
         }
     }
 
     void CreateItems() {
-        SPINE_EXPECT(items.empty() && preparation_items.empty(), "Default item lists are immutable");
-        std::unordered_set<pir::Value> constants;
-        for (auto value : imported.initializers) {
-            if (imported.quantization_context.Find(value)) {
-                constants.insert(value);
+        BindConstants(imported.tensor_data.Initializers());
+        for (auto value : layout_plan.Values()) {
+            if (!buffers.count(value)) {
+                buffers.emplace(value, std::make_unique<BufferRecord>());
             }
         }
-        bool found_init = false;
-        for (auto & operation : *imported.program->block()) {
-            auto init = operation.dyn_cast<paddle::dialect::ModuleInitOp>();
-            if (!init) {
-                SPINE_EXPECT(operation.num_regions() == 0, "Default does not support this executable region: {}",
-                             operation.name());
-                items.push_back(CreateItem(operation));
-                items.back()->SetBindingsValidated();
-                if (!layout_plan.AliasOnly(&operation)) {
-                    executable_items.push_back(items.back().get());
-                }
+        for (const auto & input : inputs) {
+            Record(input.first).input = true;
+        }
+        for (auto & op : *imported.program->block()) {
+            SPINE_EXPECT(op.num_regions() == 0, "Unexpected region in Default forward: {}", op.name());
+            items.push_back(CreateItem(op));
+            items.back()->SetBindingsValidated();
+            if (!layout_plan.AliasOnly(&op)) {
+                executable_items.push_back(items.back().get());
+            }
+        }
+    }
+
+    struct ConstantSlot {
+        pir::Value            value;
+        framework::OwnedSlice buffer;
+    };
+
+    // An ORT borrow cannot be passed to this interface.
+    static frontend::SpineGraphImportResult CloneForward(const frontend::SpineGraphImportResult & source,
+                                                         const std::vector<ConstantSlot> &        slots) {
+        frontend::SpineGraphImportResult result;
+        result.program            = std::make_unique<pir::Program>(source.program->module_op().ir_context());
+        result.input_names        = source.input_names;
+        result.output_names       = source.output_names;
+        result.symbolic_dim_names = source.symbolic_dim_names;
+        auto &         block      = *result.program->block();
+        pir::IrMapping mapping;
+        for (auto input : source.inputs) {
+            auto argument = block.AddArg(input.type());
+            for (const auto & [key, attr] : input.dyn_cast<pir::BlockArgument>().attributes()) {
+                argument.dyn_cast<pir::BlockArgument>().set_attribute(key, attr);
+            }
+            result.inputs.push_back(argument);
+            mapping.Add(input, argument);
+        }
+        for (const auto & slot : slots) {
+            const auto type = slot.value.type().dyn_cast<pir::DenseTensorType>();
+            const auto name = source.tensor_data.IsInitializer(slot.value) ? source.tensor_data.SourceName(slot.value) :
+                                                                             std::string{};
+            mapping.Add(slot.value, result.tensor_data.RegisterBuffer(block, type, slot.buffer, name));
+        }
+        for (auto & op : *source.program->block()) {
+            if (op.isa<paddle::dialect::ModuleInitOp>()) {
                 continue;
             }
-            SPINE_EXPECT(!found_init, "Default requires at most one module_init");
-            found_init  = true;
-            auto * body = init.body();
-            SPINE_EXPECT(!body->empty() && body->back().isa<pir::YieldOp>(),
-                         "Default module_init requires a yield terminator");
+            auto * copy = op.Clone(mapping, pir::CloneOptions::All());
+            block.push_back(copy);
+            for (uint32_t i = 0; i < op.num_results(); ++i) {
+                pir::CopySourceProvenance(op.result(i), copy->result(i));
+            }
+        }
+        for (auto value : source.outputs) {
+            result.outputs.push_back(mapping.Lookup(value));
+        }
+        return result;
+    }
+
+    void PrepareConstants(CompiledPartition & partition, const NativeKernelOptions & options) {
+        const auto & bindings = imported.constant_bindings;
+        BindConstants(bindings.sources);
+        std::unordered_set<pir::Value> constants(bindings.sources.begin(), bindings.sources.end());
+        ConstantSlices                 slices;
+        std::vector<BufferRecord *>    persistent;
+        const auto                     adopt = [&](pir::Value source, BufferRecord & output) {
+            const auto * buffer = imported.tensor_data.LookupBuffer(source);
+            const auto * owned  = buffer ? std::get_if<framework::OwnedSlice>(buffer) : nullptr;
+            if (!owned || !owned->IsStandalone() || owned->View().size() != output.Bytes() ||
+                reinterpret_cast<uintptr_t>(owned->View().data()) % SPINE_CACHE_LINE != 0) {
+                return false;
+            }
+            output.view.data = const_cast<uint8_t *>(owned->View().data());
+            slices.emplace(&output, *owned);
+            return true;
+        };
+        std::vector<pir::Value> copies;
+        for (auto value : bindings.direct) {
+            auto & record = Record(value);
+            if (!adopt(value, record)) {
+                copies.push_back(value);
+                persistent.push_back(&record);
+            }
+        }
+        std::unordered_map<pir::Value, size_t>     last_read;
+        std::vector<std::unique_ptr<OperatorItem>> preparation;
+        std::vector<RuntimeMemoryPlan::Allocation> temporary;
+        std::unordered_map<pir::Value, size_t>     temporary_slots;
+        if (bindings.init) {
+            auto * body  = bindings.init->dyn_cast<paddle::dialect::ModuleInitOp>().body();
             auto & yield = body->back();
-            SPINE_EXPECT(yield.num_operands() == operation.num_results(),
-                         "Default module_init yield/result arity mismatch");
-            for (auto & prepared : *body) {
-                if (&prepared == &yield) {
+            std::unordered_map<pir::Value, pir::Value> exports;
+            for (const auto & [outer, inner] : bindings.exports) {
+                exports.emplace(inner, outer);
+            }
+            const auto writable = pir::InplaceStorageRoots(*imported.program->block());
+            for (auto & op : *body) {
+                if (&op == &yield) {
                     break;
                 }
-                SPINE_EXPECT(cinn::dialect::ir::HasConstantPreparationInputs(&prepared, constants),
-                             "Default module_init contains nonconstant or impure operation {}", prepared.name());
-                preparation_items.push_back(CreateItem(prepared));
-                for (auto result : prepared.results()) {
-                    constants.insert(result);
+                SPINE_EXPECT(cinn::dialect::ir::HasConstantPreparationInputs(&op, constants),
+                             "Impure or nonconstant preparation: {}", op.name());
+                for (auto value : op.results()) {
+                    DefineConstant(value);
+                    constants.insert(value);
                 }
-            }
-            for (uint32_t i = 0; i < operation.num_results(); ++i) {
-                const auto source = yield.operand_source(i);
-                SPINE_EXPECT(source && source.defining_op() && source.defining_op()->GetParent() == body &&
-                                 constants.count(source),
-                             "Default module_init must export materialized preparation results");
-                const auto & from = Record(source);
-                const auto & to   = Record(operation.result(i));
-                SPINE_EXPECT(to.layout.shape == from.layout.shape && to.view.dtype == from.view.dtype,
-                             "Default module_init result metadata mismatch");
-                constants.insert(operation.result(i));
-            }
-        }
-    }
-
-    void PrepareConstants(const NativeKernelOptions & options) {
-        SPINE_EXPECT(!preparation_complete, "Default preparation is immutable");
-        std::vector<BufferRecord *> planned;
-        for (auto & operation : *imported.program->block()) {
-            if (auto init = operation.dyn_cast<paddle::dialect::ModuleInitOp>()) {
-                for (auto & prepared : *init.body()) {
-                    for (auto value : prepared.results()) {
-                        planned.push_back(&Record(value));
+                // Only a read-only, layout-preserving initialization Copy can
+                // inherit the source allocation. Forward output writes stay explicit.
+                if (op.isa<paddle::dialect::CopyOp>() && exports.count(op.result(0)) &&
+                    !writable.count(exports.at(op.result(0))) && op.operand_source(0).type() == op.result(0).type() &&
+                    imported.tensor_data.IsInitializer(op.operand_source(0)) &&
+                    adopt(op.operand_source(0), Record(op.result(0)))) {
+                    continue;
+                }
+                const size_t step = preparation.size();
+                for (auto input : op.operands_source()) {
+                    if (input && imported.tensor_data.IsInitializer(input)) {
+                        last_read[input] = step;
+                    }
+                    if (auto it = temporary_slots.find(input); it != temporary_slots.end()) {
+                        temporary[it->second].end = step + 1;
                     }
                 }
+                for (auto value : op.results()) {
+                    auto & record = Record(value);
+                    if (exports.count(value)) {
+                        persistent.push_back(&record);
+                    } else {
+                        temporary_slots.emplace(value, temporary.size());
+                        temporary.push_back({ &record.view, record.Bytes(), step, step + 1 });
+                    }
+                }
+                preparation.push_back(CreateItem(op));
             }
         }
-        persistent_memory.Plan(planned);
-        // All wrappers and stable memrefs already exist. Initializing each
-        // dispatch immediately before its prerun makes earlier prepared tensor
-        // contents available to dispatches that read constant metadata.
-        for (auto & item : preparation_items) {
+        AllocateConstants(persistent, slices);
+        for (auto value : copies) {
+            auto & record = Record(value);
+            if (record.Bytes()) {
+                std::memcpy(record.view.data, imported.tensor_data.Find(value)->data(), record.Bytes());
+            }
+        }
+        RuntimeMemoryPlan scratch;
+        scratch.Plan(temporary);
+        for (size_t i = 0; i < preparation.size(); ++i) {
+            auto & item = preparation[i];
             item->Prerun(options);
-        }
-        for (auto * record : planned) {
-            record->prepared = true;
-        }
-        for (auto & operation : *imported.program->block()) {
-            if (auto init = operation.dyn_cast<paddle::dialect::ModuleInitOp>()) {
-                auto & yield = init.body()->back();
-                for (uint32_t i = 0; i < operation.num_results(); ++i) {
-                    auto & record    = Record(operation.result(i));
-                    record.view.data = Record(yield.operand_source(i)).view.data;
-                    record.prepared  = true;
+            const auto inputs_used = item->Operation().operands_source();
+            item.reset();
+            for (auto value : inputs_used) {
+                auto it = last_read.find(value);
+                if (it != last_read.end() && it->second == i) {
+                    imported.tensor_data.ReleasePayload(value);
+                    Record(value).view.data = nullptr;
+                    last_read.erase(it);
                 }
             }
         }
-        preparation_complete = true;
+        std::vector<ConstantSlot> slots;
+        const auto                publish = [&](pir::Value value, pir::Value source) {
+            const auto & slice = slices.at(&Record(source));
+            partition.storage.Track(slice);
+            slots.push_back({ value, slice });
+        };
+        for (auto value : bindings.direct) {
+            publish(value, value);
+        }
+        for (const auto & [value, source] : bindings.exports) {
+            publish(value, source);
+        }
+        partition.forward = CloneForward(imported, slots);
     }
 
-    void PlanRuntimeMemory() {
+    enum class PlacementMode { Transient, Build, Restore };
+
+    void PlanRuntimeMemory(PlacementMode mode) {
         external_aliases.clear();
         readonly_boundaries.clear();
         std::vector<Binding>                       internal_aliases;
@@ -372,7 +605,17 @@ struct SpineDefaultGraphExecutor::Impl {
                 planned.push_back({ &anchor->view, static_cast<size_t>(anchor->layout.span), group.begin, group.end });
             }
         }
-        runtime_memory.Plan(planned);
+        // Groups have stable ordering. A placement retains only block sizes
+        // and relative offsets. Always rebind the current owners and aliases.
+        if (mode == PlacementMode::Transient) {
+            runtime_memory.Plan(planned);
+        } else {
+            auto & placement = plans[active].placement;
+            if (mode == PlacementMode::Build) {
+                placement = RuntimeMemoryPlan::Build(planned);
+            }
+            runtime_memory.Apply(planned, placement);
+        }
         BindAliases(internal_aliases);
         for (const auto & binding : internal_aliases) {
             binding.member->layout.ValidateBase(binding.member->view.data);
@@ -392,7 +635,9 @@ SpineDefaultGraphExecutor::SpineDefaultGraphExecutor(std::unique_ptr<framework::
                                                      const framework::SpineExecutorOptions & options,
                                                      const SpineDefaultExecutorOptions &     compile_options) :
     framework::SpineGraphExecutor(std::move(graph), options),
-    compile_options_(compile_options) {}
+    compile_options_(compile_options) {
+    SPINE_EXPECT(compile_options_.shape_bucket_size > 0, "Default shape bucket size must be positive");
+}
 
 SpineDefaultGraphExecutor::~SpineDefaultGraphExecutor() = default;
 
@@ -406,24 +651,148 @@ NativeKernelOptions SpineDefaultGraphExecutor::KernelOptions() const {
 }
 
 void SpineDefaultGraphExecutor::Compile() {
+    SPINE_EXPECT(!partition_, "Default partition was already compiled");
+    auto partition = std::make_shared<CompiledPartition>();
+    {
+        Impl compiler;
+        compiler.imported = frontend::SpineGraphImporter::Import(*subgraph_);
+        frontend::FrontendOptimizer::Optimize(
+            compiler.imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),
+            compile_options_.disable_float16_epilogue, compile_options_.dense_accuracy_level);
+        compiler.PrepareConstants(*partition, KernelOptions());
+    }
+    const auto &                           forward = partition->forward;
+    std::unordered_map<pir::Value, size_t> input_index;
+    bool                                   fixed = true;
+    for (size_t i = 0; i < forward.inputs.size(); ++i) {
+        input_index.emplace(forward.inputs[i], i);
+        fixed &= !subgraph_->GetSpineTensor(forward.input_names.at(i))->IsDynamic();
+    }
+    std::unordered_set<size_t> shape_input_indices;
+    for (auto & op : *forward.program->block()) {
+        if (op.name() != "pd_op.reshape" || op.HasAttribute("shape") || op.num_operands() != 2 ||
+            !op.operand_source(1)) {
+            continue;
+        }
+        std::vector<pir::Value>        stack{ op.operand_source(1) };
+        std::unordered_set<pir::Value> visited;
+        while (!stack.empty()) {
+            const auto value = stack.back();
+            stack.pop_back();
+            if (!value || !visited.insert(value).second) {
+                continue;
+            }
+            if (const auto it = input_index.find(value); it != input_index.end()) {
+                shape_input_indices.insert(it->second);
+                continue;
+            }
+            auto * prod = value.defining_op();
+            if (!prod || prod->name() == "pd_op.shape64") {
+                continue;
+            }
+            for (auto operand : prod->operands_source()) {
+                if (operand) {
+                    stack.push_back(operand);
+                }
+            }
+        }
+    }
+    partition->shape_value_inputs.assign(shape_input_indices.begin(), shape_input_indices.end());
+    std::sort(partition->shape_value_inputs.begin(), partition->shape_value_inputs.end());
+    partition->is_static = fixed && partition->shape_value_inputs.empty();
+    MaybeDumpSubgraph();
+    subgraph_->ReleaseCompileTimeInitializerData();
+    partition->source = std::move(subgraph_);
+    subgraph_         = std::make_unique<framework::SpineGraph>(*partition->source);
+    partition_        = std::move(partition);
+    Instantiate();
+}
+
+std::unique_ptr<SpineDefaultGraphExecutor> SpineDefaultGraphExecutor::CreateReplica(
+    const std::string &                     name,
+    const framework::SpineExecutorOptions & options) const {
+    SPINE_EXPECT(partition_, "Cannot replicate an uncompiled Default partition");
+    auto graph = std::make_unique<framework::SpineGraph>(*partition_->source);
+    graph->SetName(name);
+    auto executor = std::make_unique<SpineDefaultGraphExecutor>(std::move(graph), options, compile_options_);
+    executor->SetOrderedInputs(ordered_inputs_);
+    executor->SetOrderedOutputs(ordered_outputs_);
+    executor->partition_ = partition_;
+    executor->Instantiate();
+    return executor;
+}
+
+void SpineDefaultGraphExecutor::Instantiate() {
+    const auto &                    forward = partition_->forward;
+    std::vector<Impl::ConstantSlot> slots;
+    for (auto value : forward.tensor_data.Initializers()) {
+        const auto * buffer = forward.tensor_data.LookupBuffer(value);
+        SPINE_EXPECT(buffer && std::holds_alternative<framework::OwnedSlice>(*buffer), "Missing persistent constant");
+        slots.push_back({ value, std::get<framework::OwnedSlice>(*buffer) });
+    }
+    auto next      = std::make_unique<Impl>();
+    next->imported = Impl::CloneForward(forward, slots);
+    next->MaterializeOutputAliases();
+    next->layout_plan.Analyze(next->imported);
+    for (size_t i = 0; i < next->imported.inputs.size(); ++i) {
+        next->inputs.emplace_back(next->imported.inputs[i], &Input(next->imported.input_names.at(i)));
+    }
+    next->CreateItems();
+    impl_ = std::move(next);
+    if (partition_->is_static) {
+        PrepareShape({}, true);
+    }
+}
+
+void SpineDefaultGraphExecutor::PrepareForRun() {
+    SPINE_EXPECT(partition_, "Default partition must be compiled before binding inputs");
+    if (partition_->is_static) {
+        for (const auto & binding : impl_->inputs) {
+            const auto & record = impl_->Record(binding.first);
+            SPINE_EXPECT(binding.second->IsPresent() && binding.second->Info().shape == record.layout.shape &&
+                             binding.second->Info().dtype == record.view.dtype,
+                         "Default input differs from the compiled static shape");
+        }
+        return;
+    }
     try {
         if (!impl_) {
-            CompileProgram();
+            Instantiate();
         }
-        const auto key = InputSignature();
-        if (impl_->ready && key == input_signature_) {
+        for (const auto & binding : impl_->inputs) {
+            SPINE_EXPECT(binding.second->IsPresent(), "Default runtime input missing");
+        }
+        auto                   key = InputSignature();
+        // Capture only the value-dependent shape ports. Shape inference must use
+        // the same bytes that determined this invocation's signature.
+        std::vector<SpineDims> snapshot(partition_->shape_value_inputs.size());
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            auto & values = snapshot[i];
+            ReadRuntimeIntInput(*impl_->inputs[partition_->shape_value_inputs[i]].second, &values);
+            key.push_back(static_cast<int64_t>(values.size()));
+            key.insert(key.end(), values.begin(), values.end());
+        }
+        if (impl_->ready && key == impl_->plans[impl_->active].signature) {
             return;
         }
-        ReCompile();
-        if (!impl_->dispatched) {
-            KernelDispatch();
+        if (impl_->ready && compile_options_.shape_bucket_size > 1 &&
+            impl_->SwitchPlan(key, compile_options_.shape_bucket_size, KernelOptions())) {
+            RefreshOutputs();
+            // Arena blocks may have moved or been released. The shared
+            // workspace never shrinks across successful bindings.
+            impl_->PlanRuntimeMemory(Impl::PlacementMode::Restore);
+            SPINE_EXPECT(impl_->workspace_capacity >= impl_->plans[impl_->active].workspace_bytes,
+                         "Default cached workspace exceeds the retained capacity");
+            impl_->ready = true;
+        } else {
+            PrepareShape(snapshot, false);
         }
-        KernelReDispatch();
-        input_signature_ = key;
-        MaybeDumpSubgraph();
+        auto & plan    = impl_->plans[impl_->active];
+        plan.signature = std::move(key);
+        plan.last_used = ++impl_->generation;
     } catch (const std::exception & error) {
         ResetCompiledState();
-        SPINE_THROW_EX("Default compilation failed for graph {}: {}", GetGraphName(), error.what());
+        SPINE_THROW_EX("Default shape preparation failed for graph {}: {}", GetGraphName(), error.what());
     } catch (...) {
         ResetCompiledState();
         throw;
@@ -431,91 +800,39 @@ void SpineDefaultGraphExecutor::Compile() {
 }
 
 void SpineDefaultGraphExecutor::ResetCompiledState() {
-    // Shape inference and redispatch mutate the plan in place. Discard it on
-    // failure so the next request starts with the original source graph.
+    // A failed shape pass may have mutated types and pads. Rebuild only
+    // this replica from the frozen forward template on the next request.
     impl_.reset();
-    input_signature_.clear();
     for (const auto & name : GetOrderedOutputs()) {
         Output(name).Clear();
     }
 }
 
-void SpineDefaultGraphExecutor::CompileProgram() {
-    auto * region = subgraph_.get();
-    // Validate source contracts before folding/CSE can erase the operation
-    // carrying them. An old axis-broadcast schema is not trailing broadcast.
-    for (const auto * node : region->GetSpineNodes()) {
-        const auto & kind = node->OpType();
-        const bool   binary =
-            kind == "Add" || kind == "Mul" || kind == "Sub" || kind == "Div" || kind == "Pow" || kind == "PRelu";
-        const auto & attrs = node->Attributes();
-        SPINE_EXPECT(!binary || !((kind != "PRelu" && node->SinceVersion() > 0 && node->SinceVersion() < 7) ||
-                                  attrs.count("axis") || attrs.count("broadcast")),
-                     "Default does not support legacy axis broadcast at {} ({}, version {})", node->Name(), kind,
-                     node->SinceVersion());
-        SPINE_EXPECT(!attrs.count("activation") && !attrs.count("fused_activation"),
-                     "Default source graph must leave activation fusion to the PIR frontend at {} ({})", node->Name(),
-                     kind);
-        SPINE_EXPECT(kind == "Gelu" ||
-                         ((kind == "SkipSimplifiedLayerNormalization" || kind == "DynamicQuantizeMatMul") &&
-                          node->OpDomain() == framework::kMSDomain) ||
-                         node->OpDomain().empty() || node->OpDomain() == "ai.onnx" ||
-                         node->OpDomain() == "com.ms.internal.nhwc",
-                     "Default unsupported source domain {} at {}", node->OpDomain(), node->Name());
-    }
-    auto                                                  next = std::make_unique<Impl>();
-    std::unordered_map<std::string, std::vector<uint8_t>> constants;
-    for (const auto & [name, source] : subgraph_->Initializers()) {
-        if (!source.is_constant) {
-            continue;
-        }
-        const auto & bytes = source.RawData();
-        constants.emplace(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
-    }
-    frontend::SpineGraphImportOptions options;
-    options.activation_layout            = frontend::ActivationLayout::kChannelsLast;
-    options.preserve_logical_scalar      = true;
-    options.preserve_logical_cast_output = true;
-    next->imported                       = frontend::SpineGraphImporter::Import(*region, constants, options);
-    frontend::FrontendOptimizer::Optimize(
-        next->imported, cinn::common::MakeSpacemiTTarget(GetBackendHandle(), cinn::common::Target::OS::Linux),
-        compile_options_.disable_float16_epilogue);
-    next->MaterializeOutputAliases();
-    next->layout_plan.Analyze(next->imported);
-    // Add provenance only after structural passes: existing TileCompiler
-    // matchers have strict attribute schemas. IDs survive address reuse safely.
-    auto * ir_context = next->imported.program->module_op().ir_context();
-    for (auto & op : *next->imported.program->block()) {
-        const auto source = next->imported.operation_sources.find(op.id());
-        if (source == next->imported.operation_sources.end()) {
-            continue;
-        }
-        const auto * node = source->second;
-        op.set_attribute("source_name", pir::StrAttribute::get(ir_context, node->Name()));
-        op.set_attribute("source_domain", pir::StrAttribute::get(ir_context, node->OpDomain()));
-        op.set_attribute("source_opset", pir::Int64Attribute::get(ir_context, node->SinceVersion()));
-    }
-    for (size_t i = 0; i < next->imported.inputs.size(); ++i) {
-        const auto & name  = next->imported.input_names.at(i);
-        auto &       input = Input(name);
-        SPINE_EXPECT(input.IsPresent(), "Default missing runtime input {}", name);
-        next->inputs.emplace_back(next->imported.inputs[i], &input);
-    }
-    impl_ = std::move(next);
-}
-
-void SpineDefaultGraphExecutor::ReCompile() {
+void SpineDefaultGraphExecutor::PrepareShape(const std::vector<core::SpineDims> & snapshot, bool use_declared_shapes) {
     SPINE_EXPECT(impl_, "Default is not compiled");
     impl_->ready   = false;
     auto * context = impl_->imported.program->module_op().ir_context();
-    for (const auto & binding : impl_->inputs) {
-        const auto & info  = binding.second->Info();
+    for (size_t i = 0; i < impl_->inputs.size(); ++i) {
+        const auto & binding = impl_->inputs[i];
+        const auto * port    = subgraph_->GetSpineTensor(impl_->imported.input_names[i]);
+        const auto   info  = use_declared_shapes ? SpineTensorInfo(port->Type(), port->Dim()) : binding.second->Info();
         auto         value = binding.first;
-        value.set_type(pir::DenseTensorType::get(context, frontend::DTypeToPirType(info.dtype, context),
-                                                 common::make_ddim(info.shape)));
+        const auto   elem_type = frontend::DTypeToPirType(info.dtype, context);
+        value.set_type(pir::DenseTensorType::get(context, elem_type, common::make_ddim(info.shape)));
     }
-    frontend::FrontendOptimizer::InferShape(impl_->imported.program.get());
+    {
+        auto runtime = impl_->imported.tensor_data.ScopeRuntimeData();
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            runtime.BindInt64(impl_->inputs[partition_->shape_value_inputs[i]].first, snapshot[i]);
+        }
+        frontend::RunPassesInferShape(impl_->imported, frontend::ShapePhase::kBound, &runtime);
+    }
     impl_->UpdateRecords();
+    RefreshOutputs();
+    BindForwardPlan();
+}
+
+void SpineDefaultGraphExecutor::RefreshOutputs() {
     impl_->outputs.clear();
     for (auto & entry : impl_->buffers) {
         entry.second->external_output = nullptr;
@@ -534,37 +851,32 @@ void SpineDefaultGraphExecutor::ReCompile() {
     }
 }
 
-void SpineDefaultGraphExecutor::KernelDispatch() {
-    impl_->ready = false;
-    impl_->BindConstants();
-    impl_->CreateItems();
+void SpineDefaultGraphExecutor::BindForwardPlan() {
+    impl_->ready       = false;
     const auto options = KernelOptions();
-    impl_->PrepareConstants(options);
+    const bool first   = !impl_->dispatched;
+    impl_->PlanRuntimeMemory(compile_options_.shape_bucket_size > 1 ? Impl::PlacementMode::Build :
+                                                                      Impl::PlacementMode::Transient);
+    size_t workspace_bytes = 0;
     for (auto * item : impl_->executable_items) {
-        item->KernelDispatch(options);
-    }
-    impl_->dispatched = true;
-}
-
-void SpineDefaultGraphExecutor::KernelReDispatch() {
-    SPINE_EXPECT(impl_ && impl_->dispatched, "Default has no dispatch list");
-    impl_->ready = false;
-    impl_->PlanRuntimeMemory();
-    const auto options         = KernelOptions();
-    size_t     workspace_bytes = 0;
-    for (auto * item : impl_->executable_items) {
-        item->KernelReDispatch(options);
+        if (first) {
+            item->KernelDispatch(options);
+        } else {
+            item->KernelReDispatch(options);
+        }
         workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
     }
     // Workers synchronize between items, so their scratch lifetimes do not overlap.
     if (workspace_bytes > impl_->workspace_capacity) {
-        auto * workspace = core::SpineMemoryAlloc(workspace_bytes);
+        auto * workspace = spert::Alloc(workspace_bytes);
         SPINE_EXPECT(workspace, "Default workspace allocation failed");
         impl_->workspace.reset(workspace);
         impl_->workspace_capacity = workspace_bytes;
     }
-    impl_->prepared_workers = GetThreadNum();
-    impl_->ready            = true;
+    impl_->plans[impl_->active].workspace_bytes = workspace_bytes;
+    impl_->prepared_workers                     = options.workers;
+    impl_->dispatched                           = true;
+    impl_->ready                                = true;
 }
 
 void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
@@ -581,7 +893,7 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
                      "Default input is unbound or undersized");
         record.layout.ValidateBase(data);
         SPINE_EXPECT(!impl_->runtime_memory.Overlaps(data, record.layout.span) &&
-                         !impl_->persistent_memory.Overlaps(data, record.layout.span),
+                         !partition_->storage.Overlaps(data, record.layout.span),
                      "Default input overlaps executor-owned storage");
         record.view.data = data;
     }
@@ -598,7 +910,7 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
         auto * data = binding.second->GetBufferRaw();
         record.layout.ValidateBase(data);
         SPINE_EXPECT(!impl_->runtime_memory.Overlaps(data, record.layout.span) &&
-                         !impl_->persistent_memory.Overlaps(data, record.layout.span),
+                         !partition_->storage.Overlaps(data, record.layout.span),
                      "Default output overlaps executor-owned storage");
         record.view.data = data;
     }
@@ -637,19 +949,38 @@ absl::Status SpineDefaultGraphExecutor::Predict() {
     spert::Stream stream(GetBackendHandle(), static_cast<uint32_t>(GetThreadNum()));
     const auto    start =
         options_.profile ? options_.profile->StartPoint(options_.profile_thread_offset) : core::GetTimeNow();
-    auto future = stream.launch(spert::Grid(static_cast<uint32_t>(GetThreadNum())), [this](spert::Context * context) {
+    std::atomic<bool>  failed{ false };
+    std::mutex         error_mutex;
+    std::exception_ptr first_error;
+    auto future = stream.launch(spert::Grid(static_cast<uint32_t>(GetThreadNum())), [&](spert::Context * context) {
         const auto worker = static_cast<int64_t>(context->program_id(0));
         for (auto * item : impl_->executable_items) {
-            const auto lane  = options_.profile_thread_offset + worker;
-            const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
-            item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
-            if (options_.profile) {
-                options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
+            if (!failed.load(std::memory_order_acquire)) {
+                try {
+                    const auto lane  = options_.profile_thread_offset + worker;
+                    const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
+                    item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
+                    if (options_.profile) {
+                        options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!first_error) {
+                        first_error = std::current_exception();
+                    }
+                }
             }
             context->sync();
+            if (failed.load(std::memory_order_acquire)) {
+                break;
+            }
         }
     });
     SPINE_EXPECT(future.valid() && future.sync() == spert::Status::Ok, "Default launch failed");
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
     if (options_.profile) {
         options_.profile->EndPoint(core::SpineEventCategory::SESSION_EVENT, GetGraphName(), start, {},
                                    options_.profile_thread_offset);
@@ -670,17 +1001,22 @@ const OperatorItem & SpineDefaultGraphExecutor::OperatorAt(size_t index) const {
     return *impl_->items.at(index);
 }
 
-size_t SpineDefaultGraphExecutor::PreparationOperatorCount() const {
-    return impl_ ? impl_->preparation_items.size() : 0;
-}
-
-const OperatorItem & SpineDefaultGraphExecutor::PreparationOperatorAt(size_t index) const {
-    SPINE_EXPECT(impl_, "Default is not compiled");
-    return *impl_->preparation_items.at(index);
-}
-
 size_t SpineDefaultGraphExecutor::OperatorCount() const {
     return impl_ ? impl_->items.size() : 0;
+}
+
+size_t SpineDefaultGraphExecutor::PreparedConstantCount() const {
+    return partition_ ? partition_->forward.tensor_data.Initializers().size() : 0;
+}
+
+const void * SpineDefaultGraphExecutor::PreparedConstantData(size_t index) const {
+    SPINE_EXPECT(partition_, "Default is not compiled");
+    const auto & data = partition_->forward.tensor_data;
+    return data.Find(data.Initializers().at(index)).value().data();
+}
+
+size_t SpineDefaultGraphExecutor::AdoptedConstantBytes() const {
+    return partition_ ? partition_->storage.adopted_bytes : 0;
 }
 
 size_t SpineDefaultGraphExecutor::TemporaryBytes() const {
@@ -693,6 +1029,10 @@ std::vector<size_t> SpineDefaultGraphExecutor::TemporaryBlockBytes() const {
 
 size_t SpineDefaultGraphExecutor::WorkspaceBytes() const {
     return impl_ ? impl_->workspace_capacity : 0;
+}
+
+size_t SpineDefaultGraphExecutor::ShapeCacheHits() const {
+    return impl_ ? impl_->cache_hits : 0;
 }
 
 }  // namespace spacemit::operator_impl

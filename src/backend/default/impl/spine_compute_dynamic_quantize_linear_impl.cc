@@ -11,19 +11,19 @@ namespace sk = mlir::speir::spekernel;
 
 class DynamicQuantizeDispatch final : public ComputeDispatch {
   public:
-    DynamicQuantizeDispatch(const OperatorItem &,
+    DynamicQuantizeDispatch(const OperatorItem &                 item,
                             const std::vector<SpineTensorInfo> & inputs,
                             const std::vector<SpineTensorInfo> & outputs,
                             const NativeKernelOptions &          options) :
         input_dtype_(inputs.at(0).dtype),
         dtype_(outputs.at(0).dtype),
-        arch_(options.arch) {
-        SPINE_EXPECT(dtype_ == core::dtype::kInt8 || dtype_ == core::dtype::kUInt8,
-                     "DynamicQuantizeLinear requires U8 or I8 output");
-        minmax_   = sk::get_spe_reduce_function(arch_, detail::FloatingType(input_dtype_),
-                                                detail::FloatingType(input_dtype_), sk::spe_reduce_op::ReduceMinMax);
-        quantize_ = detail::SelectQuantize2D(arch_, input_dtype_, dtype_, core::dtype::kFloat32);
-        copy_     = sk::get_spe_memcpy_function(arch_);
+        min_scale_(item.GetFloatAttribute("min_scale", 0.f)),
+        minmax_(sk::get_spe_reduce_function(options.arch,
+                                            detail::FloatingType(input_dtype_),
+                                            detail::FloatingType(input_dtype_),
+                                            sk::spe_reduce_op::ReduceMinMax)),
+        quantize_(detail::SelectQuantize2D(options.arch, input_dtype_, dtype_)),
+        copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(minmax_ && quantize_ && copy_, "DynamicQuantizeLinear kernels unavailable");
     }
 
@@ -36,11 +36,9 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                     const std::vector<SpineTensorInfo> & outputs,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 && inputs[0].dtype == input_dtype_ &&
-                         outputs[0].dtype == dtype_ && outputs[1].dtype == core::dtype::kFloat32 &&
-                         outputs[2].dtype == dtype_ && outputs[0].shape == inputs[0].shape &&
-                         outputs[1].shape.empty() && outputs[2].shape.empty() && options.arch == arch_,
-                     "DynamicQuantizeLinear output contract mismatch");
+        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 &&
+                         outputs[0].shape == inputs[0].shape && outputs[1].shape.empty() && outputs[2].shape.empty(),
+                     "DynamicQuantizeLinear output geometry mismatch");
         input_ = detail::Layout(inputs[0]);
         SPINE_EXPECT(input_.count > 0, "DynamicQuantizeLinear requires nonempty input");
         for (size_t i = 0; i < output_.size(); ++i) {
@@ -110,13 +108,24 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
                 low  = std::min(low, value.low);
                 high = std::max(high, value.high);
             }
-            const float scale = low == high ? 1.f : (high - low) / 255.f;
-            valid &= std::isfinite(scale) && scale > 0 && std::isfinite(1.f / scale);
+            float scale = low == high ? 1.f : (high - low) / 255.f;
+            if (min_scale_ > 0.f) {
+                // An implicit dense encoding must keep a finite reciprocal even
+                // for subnormal activations. Preserve ordinary FP32 rounding.
+                if (valid && !std::isfinite(scale)) {
+                    scale = static_cast<float>((static_cast<double>(high) - low) / 255.0);
+                }
+                scale = std::max(scale, min_scale_);
+            }
+            const bool  scale_ok  = std::isfinite(scale) && scale > 0.f;
+            const float inv_scale = scale_ok ? static_cast<float>(1.0 / static_cast<double>(scale)) : 0.f;
+            valid &= scale_ok && std::isfinite(inv_scale);
             slot(0).valid = valid;
             if (valid) {
-                // Rebase the rounded U8 encoding to I8. Shifting the float
-                // before rounding can lose precision near half integers.
-                const auto unsigned_zero = int32_t(std::nearbyintf(std::clamp(-low / scale, 0.f, 255.f)));
+                // Rebase the rounded U8 encoding to I8 using the same reciprocal
+                // factor as spe_quantize_2d so the minimum endpoint maps consistently
+                // to qmin and avoids half-integer tie drift vs element quantization.
+                const auto unsigned_zero = int32_t(std::nearbyintf(std::clamp(-low * inv_scale, 0.f, 255.f)));
                 const auto zero          = unsigned_zero - (dtype_ == core::dtype::kInt8 ? 128 : 0);
                 copy_(detail::BufferData(outputs[1]), &scale, sizeof(scale));
                 if (dtype_ == core::dtype::kInt8) {
@@ -158,15 +167,16 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
         bool  valid;
     };
 
-    DLDataType                  input_dtype_, dtype_;
-    uint64_t                    arch_;
+    const DLDataType                  input_dtype_, dtype_;
+    const float                       min_scale_;
+    const sk::spe_reduce_function_def minmax_;
+    const detail::Quantize2DFunction  quantize_;
+    const sk::spe_memcpy_function_def copy_;
+    const int64_t                     slot_bytes_{ detail::Align(sizeof(Summary)) };
+
     TensorLayout                input_;
     std::array<TensorLayout, 3> output_;
     int64_t                     workers_{ 1 };
-    const int64_t               slot_bytes_{ detail::Align(sizeof(Summary)) };
-    sk::spe_reduce_function_def minmax_;
-    sk::spe_memcpy_function_def copy_;
-    detail::Quantize2DFunction  quantize_{ nullptr };
 };
 }  // namespace
 
@@ -174,6 +184,10 @@ std::unique_ptr<ComputeDispatch> CreateDynamicQuantizeDispatch(const OperatorIte
                                                                const std::vector<SpineTensorInfo> & inputs,
                                                                const std::vector<SpineTensorInfo> & outputs,
                                                                const NativeKernelOptions &          options) {
+    SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && outputs.size() == 3 &&
+                     (outputs[0].dtype == core::dtype::kInt8 || outputs[0].dtype == core::dtype::kUInt8) &&
+                     outputs[1].dtype == core::dtype::kFloat32 && outputs[2].dtype == outputs[0].dtype,
+                 "DynamicQuantizeLinear requires U8/I8 data, F32 scale and matching zero point");
     return std::make_unique<DynamicQuantizeDispatch>(item, inputs, outputs, options);
 }
 }  // namespace spacemit::operator_impl

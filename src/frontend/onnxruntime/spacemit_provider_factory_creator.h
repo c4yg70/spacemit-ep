@@ -7,16 +7,15 @@
 #include "utils/utils.h"
 
 #include "backend/spine_executor_factory.h"
+#include "core/core.h"
 #include "core/cpu_utils.h"
 #include "frontend/onnxruntime/onnxruntime_wraptypes.h"
-#include "spert.hpp"
 
 namespace onnxruntime {
 
 namespace spacemit {
 // The spert backend name a core arch was resolved from, or nullptr when this
-// build has no name for it. Declared next to the forward mapping so the two
-// cannot drift apart.
+// build has no name for it. Uses the shared mapping in core/cpu_utils.h.
 const char * SpineCoreArchName(SpineCoreArchID arch);
 }  // namespace spacemit
 
@@ -32,17 +31,15 @@ class SpaceMITExecutionProviderInfo {
     static ProviderOptions ToProviderOptions(const SpaceMITExecutionProviderInfo & info);
 
     std::vector<std::string> disable_op_types{};
-    std::vector<std::string> disable_passes{};
     std::vector<int>         intra_thread_affinity{};
     std::vector<std::string> disable_op_names{};
 
     bool    disable_float16_epilogue{ false };
     bool    disable_tls_release{ false };
     bool    dump_subgraphs{ false };
-    bool    is_qdq_model{ false };
     bool    use_global_thread_pool{ false };
-    bool    enable_blocklayout{ false };
-    int64_t dense_accuracy_level{ 0 };
+    int64_t dense_accuracy_level{ 1 };
+    int64_t shape_bucket_size{ ::spacemit::operator_impl::SpineDefaultExecutorOptions::kDefaultShapeBucketSize };
     // TileCompiler host-side compile fan-out; 0 = auto (see env.h).
     int64_t tile_compiler_compile_threads{ 0 };
 
@@ -55,10 +52,8 @@ class SpaceMITExecutionProviderInfo {
     std::string dump_tensors_prefix;
     std::string debug_profile_prefix;
     std::string spert_backend;
-    std::string plugin_lib_path;
-    // Non-empty puts the session in EPC export mode: the whole model must land
-    // on the TileCompiler region and the artifacts are handed to the registered
-    // export sink. See doc/tile_compiler/spine_epc_runtime.md.
+    // Non-empty requires the selected compiler backend to export a single
+    // whole-model region through the EPC sink.
     std::string epc_dir;
 
     ::spacemit::backend::SpineImplBackendKind impl_backend{ ::spacemit::backend::SpineImplBackendKind::kDefaultImpl };

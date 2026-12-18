@@ -1,16 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/operator_manager.h"
 #include "backend/default/runtime_memory_plan.h"
 #include "backend/default/spine_default_graph_executor.h"
 #include "backend/default/tensor_layout.h"
 #include "backend/spine_executor_factory.h"
-#include "core/memory.h"
+#include "core/core.h"
+#include "pir_item_fixture.h"
 #include "spacemit_ep_core.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "spine_graph_test_builder.h"
+#include <algorithm>
+#include <cstring>
+#include <future>
 #include <gtest/gtest.h>
+#include <memory>
+#include <vector>
 
 namespace spacemit::test::internal_layout {
 namespace {
@@ -71,6 +78,7 @@ class Buffer {
             case core::DTypeKey(core::dtype::kInt8):
                 Store<int8_t>(i, value);
                 break;
+            case core::DTypeKey(core::dtype::kBool):
             case core::DTypeKey(core::dtype::kUInt8):
                 Store<uint8_t>(i, value);
                 break;
@@ -96,6 +104,7 @@ class Buffer {
                 return Load<_spe_fp16_>(i);
             case core::DTypeKey(core::dtype::kInt8):
                 return Load<int8_t>(i);
+            case core::DTypeKey(core::dtype::kBool):
             case core::DTypeKey(core::dtype::kUInt8):
                 return Load<uint8_t>(i);
             case core::DTypeKey(core::dtype::kInt16):
@@ -152,24 +161,6 @@ class Buffer {
     std::vector<bool>        logical_;
 };
 
-std::unique_ptr<Item> Wire(framework::SpineNode &          node,
-                           std::initializer_list<Buffer *> inputs,
-                           std::initializer_list<Buffer *> outputs,
-                           std::initializer_list<size_t>   constants = {}) {
-    auto item = operator_impl::OperatorManager::CreateOperator(&node, operator_impl::IRHandleType::kSpineNode);
-    for (auto * buffer : inputs) {
-        item->GetInputs().push_back(buffer ? &buffer->view : nullptr);
-    }
-    for (auto * buffer : outputs) {
-        item->GetOutputs().push_back(buffer ? &buffer->view : nullptr);
-    }
-    item->GetConstantInputs().assign(inputs.size(), false);
-    for (auto index : constants) {
-        item->GetConstantInputs().at(index) = true;
-    }
-    return item;
-}
-
 operator_impl::NativeKernelOptions Options(int64_t workers = 3) {
     operator_impl::NativeKernelOptions options;
     const auto                         info = spert::backend_info(spert::default_backend());
@@ -194,8 +185,8 @@ void RunItems(std::vector<std::unique_ptr<Item>> &       items,
         }
         workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
     }
-    std::unique_ptr<void, decltype(&core::SpineMemoryFree)> workspace(
-        workspace_bytes ? core::SpineMemoryAlloc(workspace_bytes) : nullptr, &core::SpineMemoryFree);
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(workspace_bytes ? spert::Alloc(workspace_bytes) : nullptr,
+                                                            &spert::Free);
     ASSERT_TRUE(!workspace_bytes || workspace);
     spert::Stream stream(spert::default_backend(), static_cast<uint32_t>(options.workers));
     auto future = stream.launch(spert::Grid(static_cast<uint32_t>(options.workers)), [&](spert::Context * context) {
@@ -246,24 +237,19 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileGraph(std::unique_ptr<fram
         graph->AddInitializerData(std::move(data), true);
     }
     backend::SpineExecutorConfiguration config;
-    config.kind             = backend::SpineImplBackendKind::kDefaultImpl;
-    config.runtime.allocate = [](void *, size_t bytes) {
-        return core::SpineMemoryAlloc(bytes);
-    };
-    config.runtime.release = [](void *, void * data) {
-        core::SpineMemoryFree(data);
-    };
-    config.runtime.num_threads             = 3;
-    const auto options                     = Options();
-    config.runtime.core_arch_info.value    = options.arch;
-    auto                          executor = backend::CreateSpineGraphExecutor(std::move(graph), config);
+    config.kind                         = backend::SpineImplBackendKind::kDefaultImpl;
+    config.runtime.num_threads          = 3;
+    const auto options                  = Options();
+    config.runtime.core_arch_info.value = options.arch;
+    auto executor                       = backend::CreateSpineGraphExecutor(std::move(graph), config);
+    executor->Compile();
     std::vector<const DLTensor *> bindings;
     for (const auto & name : executor->GetOrderedInputs()) {
         const auto found = inputs.find(name);
         bindings.push_back(found == inputs.end() ? nullptr : &found->second->view);
     }
     executor->BindInputs(bindings);
-    executor->Compile();
+    executor->PrepareForRun();
     return executor;
 }
 
@@ -295,12 +281,12 @@ void RunDispatch(operator_impl::ComputeDispatch &           dispatch,
                  Buffer &                                   output,
                  const operator_impl::NativeKernelOptions & options) {
     struct Deleter {
-        void operator()(uint8_t * p) const { core::SpineMemoryFree(p); }
+        void operator()(uint8_t * p) const { spert::Free(p); }
     };
 
     constexpr size_t                  guard = 64;
     const auto                        bytes = dispatch.WorkspaceBytes();
-    std::unique_ptr<uint8_t, Deleter> storage(static_cast<uint8_t *>(core::SpineMemoryAlloc(bytes + 2 * guard)));
+    std::unique_ptr<uint8_t, Deleter> storage(static_cast<uint8_t *>(spert::Alloc(bytes + 2 * guard)));
     std::fill(storage.get(), storage.get() + bytes + 2 * guard, uint8_t(0xa5));
     std::vector<DLTensor *> outputs{ &output.view };
     spert::Stream           stream(spert::default_backend(), static_cast<uint32_t>(options.workers));
@@ -411,14 +397,9 @@ TEST(GraphBoundaryLayout, WholeGraphPortsRemainCompact) {
     builder.AddOutput("y", shape, core::dtype::kFloat32);
     builder.AddNode("relu", "Relu", { "x" }, { "y" });
     backend::SpineExecutorConfiguration config;
-    config.kind             = backend::SpineImplBackendKind::kDefaultImpl;
-    config.runtime.allocate = [](void *, size_t bytes) {
-        return core::SpineMemoryAlloc(bytes);
-    };
-    config.runtime.release = [](void *, void * data) {
-        core::SpineMemoryFree(data);
-    };
-    auto                  executor = backend::CreateSpineGraphExecutor(builder.Build(), config);
+    config.kind   = backend::SpineImplBackendKind::kDefaultImpl;
+    auto executor = backend::CreateSpineGraphExecutor(builder.Build(), config);
+    executor->Compile();
     std::array<float, 64> input{}, output{};
     for (size_t i = 0; i < 24; ++i) {
         input[i] = static_cast<float>(static_cast<int>(i) - 12);
@@ -427,7 +408,7 @@ TEST(GraphBoundaryLayout, WholeGraphPortsRemainCompact) {
     EXPECT_THROW(executor->BindInputs({ &x }), std::exception);
     x.strides = nullptr;
     executor->BindInputs({ &x });
-    executor->Compile();
+    executor->PrepareForRun();
     auto y = core::MakeTensor(output.data(), core::dtype::kFloat32, shape.size(), shape.data(), pitches.data());
     EXPECT_THROW(executor->BindOutputs({ &y }), std::exception);
     y.strides = nullptr;
@@ -460,6 +441,175 @@ std::unique_ptr<framework::SpineGraphExecutor> CompileArenaBoundaryGraph(Buffer 
                             { "x", &x }
     },
                         {});
+}
+
+TEST(DefaultPartition, StaticReplicasShareOneCopyBeforeConcurrentFirstRun) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("static_replicas");
+    builder.AddInput("x", { 4 }, dtype);
+    builder.AddInitializer("bias", { 4 }, dtype);
+    builder.AddTensor("a", { 4 }, dtype);
+    builder.AddOutput("y", { 4 }, dtype);
+    builder.AddNode("add", "Add", { "x", "bias" }, { "a" }).SetSinceVersion(13);
+    builder.AddNode("mul", "Mul", { "a", "bias" }, { "y" }).SetSinceVersion(13);
+    auto graph = builder.Build();
+    auto bias  = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+    bias->set_name("bias");
+    bias->set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT);
+    bias->add_dims(4);
+    const float values[]{ 1, 2, 3, 4 };
+    bias->set_raw_data(values, sizeof(values));
+    std::weak_ptr<const ONNX_NAMESPACE::TensorProto> source = bias;
+    graph->AddInitializerData(std::move(bias), true);
+    auto executors = backend::CompilePartition(std::move(graph), {}, { "x" }, { "y" }, 2);
+    EXPECT_TRUE(source.expired());
+    using Default      = operator_impl::SpineDefaultGraphExecutor;
+    const auto & first = dynamic_cast<const Default &>(*executors[0]);
+    ASSERT_EQ(first.PreparedConstantCount(), 1u);
+    EXPECT_EQ(first.AdoptedConstantBytes(), 0u);
+    const void * constant = first.PreparedConstantData(0);
+    ASSERT_NE(constant, nullptr);
+    for (const auto & executor : executors) {
+        auto & instance = dynamic_cast<const Default &>(*executor);
+        EXPECT_EQ(instance.GetOutputInfo("y").shape, Dims{ 4 });
+        EXPECT_GT(instance.TemporaryBytes(), 0u);
+        EXPECT_EQ(FindItem(instance, "pd_op.add").GetInput(1).data, constant);
+        EXPECT_EQ(FindItem(instance, "pd_op.multiply").GetInput(1).data, constant);
+    }
+    EXPECT_NE(FindItem(first, "pd_op.add").GetOutput(0).data, FindItem(*executors[1], "pd_op.add").GetOutput(0).data);
+    auto run = [&](size_t i) {
+        auto &       executor     = *executors[i];
+        const auto * intermediate = FindItem(executor, "pd_op.add").GetOutput(0).data;
+        Buffer       a(dtype, { 4 }), b(dtype, { 4 }), y(dtype, { 4 });
+        for (auto * x : { &a, &b }) {
+            for (int j = 0; j < 4; ++j) {
+                x->Set(j, (x == &a ? 1 : 10) + i);
+            }
+            executor.BindInputs({ &x->view });
+            executor.PrepareForRun();
+            executor.BindOutputs({ &y.view });
+            ASSERT_TRUE(executor.Predict().ok());
+            EXPECT_EQ(FindItem(executor, "pd_op.add").GetOutput(0).data, intermediate);
+            for (int j = 0; j < 4; ++j) {
+                EXPECT_EQ(y.Get(j), (x->Get(j) + values[j]) * values[j]);
+            }
+        }
+    };
+    auto first_run = std::async(std::launch::async, run, 0);
+    run(1);
+    first_run.get();
+    Buffer wrong(dtype, { 5 });
+    executors[0]->BindInputs({ &wrong.view });
+    EXPECT_THROW(executors[0]->PrepareForRun(), std::exception);
+}
+
+TEST(DefaultPartition, FoldedConstantIsAdoptedAndProtectedAcrossReplicas) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("folded_partition");
+    builder.AddInput("x", { 4 }, dtype);
+    builder.AddInitializer("a", { 4 }, dtype);
+    builder.AddInitializer("b", { 4 }, dtype);
+    builder.AddTensor("sum", { 4 }, dtype);
+    builder.AddOutput("w", { 4 }, dtype);
+    builder.AddOutput("y", { 4 }, dtype);
+    builder.AddNode("sum", "Add", { "a", "b" }, { "sum" }).SetSinceVersion(13);
+    builder.AddNode("relu", "Relu", { "sum" }, { "w" });
+    builder.AddNode("output", "Mul", { "w", "x" }, { "y" }).SetSinceVersion(13);
+    auto        graph = builder.Build();
+    const float data[]{ -1, 2, 3, -4 };
+    for (auto name : { "a", "b" }) {
+        auto source = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        source->set_name(name);
+        source->set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT);
+        source->add_dims(4);
+        source->set_raw_data(data, sizeof(data));
+        graph->AddInitializerData(std::move(source), true);
+    }
+    auto   executors = backend::CompilePartition(std::move(graph), {}, { "x" }, { "w", "y" }, 2);
+    auto & first     = dynamic_cast<operator_impl::SpineDefaultGraphExecutor &>(*executors[0]);
+    auto & second    = dynamic_cast<operator_impl::SpineDefaultGraphExecutor &>(*executors[1]);
+    // The folded output must retain its independent writer allocation, not a second Copy slot.
+    EXPECT_EQ(first.PreparedConstantCount(), 1u);
+    EXPECT_EQ(first.AdoptedConstantBytes(), sizeof(data));
+    const void * weights = first.PreparedConstantData(0);
+    EXPECT_EQ(second.PreparedConstantData(0), weights);
+    Buffer x(dtype, { 4 }), w(dtype, { 4 }), y(dtype, { 4 });
+    for (int i = 0; i < 4; ++i) {
+        x.Set(i, 3);
+    }
+    first.BindInputs({ &x.view });
+    first.PrepareForRun();
+    auto overlap = y.view;
+    overlap.data = static_cast<uint8_t *>(const_cast<void *>(weights)) + sizeof(float);
+    first.BindOutputs({ &w.view, &overlap });
+    EXPECT_THROW((void) first.Predict(), std::exception);
+    first.BindOutputs({ &w.view, &y.view });
+    ASSERT_TRUE(first.Predict().ok());
+    w.Set(1, -1000);
+    executors[0].reset();
+    second.BindInputs({ &x.view });
+    second.PrepareForRun();
+    second.BindOutputs({ &w.view, &y.view });
+    ASSERT_TRUE(second.Predict().ok());
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(w.Get(i), std::max(0.f, 2 * data[i]));
+        EXPECT_EQ(y.Get(i), 3 * w.Get(i));
+    }
+}
+
+TEST(DefaultPartition, DynamicFailureReusesPackedStorageAfterFirstReplicaDies) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("dynamic_packed");
+    builder.AddInput("x", { -1, 2 }, dtype);
+    builder.AddInitializer("w", { 2, 2 }, dtype);
+    builder.AddOutput("y", { -1, 2 }, dtype);
+    builder.AddNode("mm", "MatMul", { "x", "w" }, { "y" }).SetSinceVersion(13);
+    auto graph = builder.Build();
+    auto w     = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+    w->set_name("w");
+    w->set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT);
+    w->add_dims(2);
+    w->add_dims(2);
+    const float weights[]{ 1, 0, 0, 2 };
+    w->set_raw_data(weights, sizeof(weights));
+    std::weak_ptr<const ONNX_NAMESPACE::TensorProto> source = w;
+    graph->AddInitializerData(std::move(w), true);
+    backend::SpineExecutorConfiguration config;
+    config.runtime.core_arch_info.value   = Options().arch;
+    config.default_impl.shape_bucket_size = 1;
+    auto executors                        = backend::CompilePartition(std::move(graph), config, { "x" }, { "y" }, 2);
+    EXPECT_TRUE(source.expired());
+    using Default         = operator_impl::SpineDefaultGraphExecutor;
+    auto &       executor = dynamic_cast<Default &>(*executors[1]);
+    const auto & first    = dynamic_cast<const Default &>(*executors[0]);
+    EXPECT_EQ(executor.TemporaryBytes(), 0u);
+    EXPECT_EQ(executor.WorkspaceBytes(), 0u);
+    EXPECT_THROW(executor.GetOutputInfo(0), std::exception);
+    ASSERT_GT(first.PreparedConstantCount(), 0u);
+    const auto * prepared = FindItem(first, "pd_op.matmul_mmt4d_constant").GetInput(1).data;
+    ASSERT_NE(prepared, nullptr);
+    EXPECT_EQ(prepared, FindItem(executor, "pd_op.matmul_mmt4d_constant").GetInput(1).data);
+    executors[0].reset();
+    for (int64_t rows : { 1, 3, 1 }) {
+        Buffer x(dtype, { rows, 2 }), y(dtype, { rows, 2 });
+        for (int64_t i = 0; i < x.Count(); ++i) {
+            x.Set(i, i + 1);
+        }
+        executor.BindInputs({ &x.view });
+        executor.PrepareForRun();
+        EXPECT_EQ(prepared, FindItem(executor, "pd_op.matmul_mmt4d_constant").GetInput(1).data);
+        executor.BindOutputs({ &y.view });
+        ASSERT_TRUE(executor.Predict().ok());
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            EXPECT_EQ(y.Get(i), x.Get(i) * (1 + i % 2));
+        }
+        if (rows == 3) {
+            Buffer invalid(dtype, { 1, 3 });
+            executor.BindInputs({ &invalid.view });
+            EXPECT_THROW(executor.PrepareForRun(), std::exception);
+            EXPECT_THROW(executor.GetOutputInfo(0), std::exception);
+        }
+    }
 }
 
 TEST(DefaultTensorLayoutPlan, ExternalOutputCannotOverlapInternalArena) {
@@ -524,9 +674,9 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotBorrowPersistentPreparationStor
     },
                                          { { "a", &a }, { "b", &b } });
     const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
-    ASSERT_GT(owner.PreparationOperatorCount(), 0u);
+    ASSERT_GT(owner.PreparedConstantCount(), 0u);
     auto alias = x.view;
-    alias.data = owner.PreparationOperatorAt(0).GetOutput(0).data;
+    alias.data = const_cast<void *>(owner.PreparedConstantData(0));
     executor->BindInputs({ &alias });
     executor->BindOutputs({ &y.view });
     EXPECT_THROW(executor->Predict(), std::exception);
@@ -576,6 +726,142 @@ TEST(DefaultTensorLayoutPlan, ChannelSplitKeepsSiblingReadersAndInputUnchanged) 
     z.ExpectGuards();
 }
 
+TEST(DefaultShapeCache, RevisitPromotesTheWholeInputSignatureAndRebindsArenaStorage) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_lru");
+    builder.AddInput("a", { 1 }, dtype);
+    builder.AddInput("b", { -1 }, dtype);
+    builder.AddTensor("sum", { -1 }, dtype);
+    builder.AddOutput("y", { -1 }, dtype);
+    builder.AddNode("add", "Add", { "a", "b" }, { "sum" }).SetSinceVersion(13);
+    builder.AddNode("neg", "Neg", { "sum" }, { "y" });
+    operator_impl::SpineDefaultExecutorOptions options;
+    options.shape_bucket_size = 2;
+    operator_impl::SpineDefaultGraphExecutor executor(builder.Build(), {}, options);
+    executor.Compile();
+
+    // Only b changes shape. A, B, A, C must evict B even though A was inserted first.
+    // B also forces the temporary arena to grow before A is restored with fresh data.
+    Buffer a(dtype, { 1 });
+    size_t frame = 0;
+    for (auto [length, hits] : std::vector<std::pair<int64_t, size_t>>{
+             { 3,   0 },
+             { 513, 0 },
+             { 3,   1 },
+             { 7,   1 },
+             { 7,   1 },
+             { 3,   2 },
+             { 513, 2 }
+    }) {
+        SCOPED_TRACE(frame);
+        Buffer b(dtype, { length }), y(dtype, { length });
+        a.Set(0, ++frame);
+        for (int64_t i = 0; i < length; ++i) {
+            b.Set(i, i * 2);
+        }
+        executor.BindInputs({ &a.view, &b.view });
+        executor.PrepareForRun();
+        EXPECT_EQ(executor.ShapeCacheHits(), hits);
+        ASSERT_EQ(executor.GetOutputInfo("y").shape, Dims{ length });
+        executor.BindOutputs({ &y.view });
+        ASSERT_TRUE(executor.Predict().ok());
+        for (int64_t i = 0; i < length; ++i) {
+            EXPECT_EQ(y.Get(i), -a.Get(0) - b.Get(i));
+        }
+        y.ExpectGuards();
+    }
+}
+
+TEST(DefaultShapeCache, RestoresSamePaddingAndPreparedWeightsAcrossEqualOutputWidths) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_conv_pads");
+    builder.AddInput("x", { 1, 1, -1, 1 }, dtype);
+    builder.AddInitializer("w", { 1, 1, 1, 3 }, dtype);
+    builder.AddOutput("y", { 1, 1, -1, 1 }, dtype);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
+    conv.AddAttribute("strides", Dims{ 1, 2 });
+    Buffer weights(dtype, { 1, 1, 1, 3 }), initial(dtype, { 1, 1, 5, 1 });
+    for (int i = 0; i < 3; ++i) {
+        weights.Set(i, 1);
+    }
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &initial }
+    };
+    auto         executor = CompileGraph(builder.Build(), inputs,
+                                         {
+                                     { "w", &weights }
+    });
+    const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    ASSERT_GT(owner.PreparedConstantCount(), 0u);
+    const auto * prepared = owner.PreparedConstantData(0);
+    const auto   original = owner.DumpProgram();
+    // Both widths produce three values, but the odd input needs a leading zero.
+    for (int64_t width : { 6, 5 }) {
+        Buffer x(dtype, { 1, 1, width, 1 }), y(dtype, { 1, 1, 3, 1 });
+        for (int64_t i = 0; i < width; ++i) {
+            x.Set(i, i + 1);
+        }
+        executor->BindInputs({ &x.view });
+        executor->PrepareForRun();
+        executor->BindOutputs({ &y.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(owner.PreparedConstantData(0), prepared);
+        EXPECT_EQ(y.Get(0), width == 5 ? 3 : 6);
+        EXPECT_EQ(y.Get(1), width == 5 ? 9 : 12);
+        EXPECT_EQ(y.Get(2), width == 5 ? 9 : 11);
+    }
+    EXPECT_EQ(owner.ShapeCacheHits(), 1u);
+    EXPECT_EQ(owner.DumpProgram(), original);
+}
+
+TEST(DefaultShapeCache, IndependentContribContextsSurviveRevisitAndEviction) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("shape_contrib_context");
+    builder.AddInput("raw", { 1, 9, -1 }, dtype);
+    builder.AddInitializer("projection", { 2 }, dtype);
+    builder.AddInput("offset", { 1, 2, 1 }, dtype);
+    builder.AddInput("scale", { 1, 1 }, dtype);
+    builder.AddOutput("y", { 1, 5, -1 }, dtype);
+    auto & decode =
+        builder.AddNode("decode", "YoloDecode", { "raw", "projection", "offset", "offset", "scale" }, { "y" });
+    decode.OpDomain() = "spacemit_functions";
+    decode.SetSinceVersion(1);
+    decode.AddAttribute("num_class", 1);
+    decode.AddAttribute("reg_max", 2);
+    Buffer projection(dtype, { 2 }), offset(dtype, { 1, 2, 1 }), scale(dtype, { 1, 1 }), first(dtype, { 1, 9, 2 });
+    projection.Set(0, 1);
+    projection.Set(1, 3);
+    offset.Set(0, 0);
+    offset.Set(1, 0);
+    const std::map<std::string, Buffer *> inputs{
+        { "raw",    &first  },
+        { "offset", &offset },
+        { "scale",  &scale  }
+    };
+    auto executor = CompileGraph(builder.Build(), inputs,
+                                 {
+                                     { "projection", &projection }
+    });
+    // The contrib site owns the feature count. Sharing it with another plan would
+    // leave the tail unwritten or overwrite the next frame's smaller output.
+    for (int64_t n : { 7, 2, 3, 4, 5, 6, 2 }) {
+        Buffer raw(dtype, { 1, 9, n }), output(dtype, { 1, 5, n });
+        for (int64_t i = 0; i < raw.Count(); ++i) {
+            raw.Set(i, 0);
+        }
+        scale.Set(0, n);
+        executor->BindInputs({ &raw.view, &offset.view, &scale.view });
+        executor->PrepareForRun();
+        executor->BindOutputs({ &output.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(output.Get(4 * n - 1), 4 * n);
+        EXPECT_EQ(output.Get(5 * n - 1), .5);
+        output.ExpectGuards();
+    }
+}
+
 TEST(DefaultTensorLayoutPlan, InvalidBroadcastDoesNotPoisonExecutor) {
     const auto dtype = core::dtype::kFloat32;
     Builder    builder("recover_dynamic_broadcast");
@@ -601,12 +887,12 @@ TEST(DefaultTensorLayoutPlan, InvalidBroadcastDoesNotPoisonExecutor) {
     EXPECT_EQ(y.Get(0), 11);
 
     executor->BindInputs({ &a.view, &incompatible.view });
-    EXPECT_THROW(executor->Compile(), std::exception);
+    EXPECT_THROW(executor->PrepareForRun(), std::exception);
     EXPECT_THROW(executor->GetOutputInfo(0), std::exception);
 
     a.Set(0, 3);
     executor->BindInputs({ &a.view, &b.view });
-    ASSERT_NO_THROW(executor->Compile());
+    ASSERT_NO_THROW(executor->PrepareForRun());
     executor->BindOutputs({ &y.view });
     ASSERT_TRUE(executor->Predict().ok());
     EXPECT_EQ(y.Get(0), 13);
@@ -677,7 +963,7 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
                                          {});
     const auto & item     = FindItem(*executor, "pd_op.concat");
     const auto * stable   = &item.GetInput(0);
-    for (int64_t rows : { 2, 2, 3 }) {
+    for (int64_t rows : { 2, 2, 3, 2 }) {
         Buffer x(core::dtype::kFloat32, { rows, 2 }), z(core::dtype::kFloat32, { rows, 3 }),
             y(core::dtype::kFloat32, { rows, 5 });
         for (int64_t i = 0; i < x.Count(); ++i) {
@@ -687,7 +973,7 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
             z.Set(i, i + 1);
         }
         executor->BindInputs({ &x.view, &z.view });
-        executor->Compile();
+        executor->PrepareForRun();
         executor->BindOutputs({ &y.view });
         ASSERT_TRUE(executor->Predict().ok());
         EXPECT_EQ(&item.GetInput(0), stable);
@@ -1005,25 +1291,16 @@ TEST(DefaultInternalLayout, PitchedPointwiseChainKeepsCompactPortsAndIndependent
             if (shape.size() == 4) {
                 rhs_shape.back() = shape.back();
             }
-            Buffer  input(dtype, shape), rhs(dtype, rhs_shape), output(dtype, shape), other(dtype, shape);
-            Buffer  a(dtype, shape), b(dtype, rhs_shape), u(dtype, shape), y(dtype, shape);
-            Builder builder("internal_pitched_pointwise_chain");
-            builder.AddInput("x", shape, dtype);
-            builder.AddInput("rhs", rhs_shape, dtype);
-            for (const auto * name : { "a", "u", "y" }) {
-                builder.AddTensor(name, shape, dtype);
-            }
-            builder.AddTensor("b", rhs_shape, dtype);
-            builder.AddOutput("out", shape, dtype);
-            builder.AddOutput("other", shape, dtype);
+            Buffer   input(dtype, shape), rhs(dtype, rhs_shape), output(dtype, shape), other(dtype, shape);
+            Buffer   a(dtype, shape), b(dtype, rhs_shape), u(dtype, shape), y(dtype, shape);
+            PirItems ops;
             std::vector<std::unique_ptr<Item>> items;
-            items.push_back(Wire(builder.AddNode("copy_x", "pd_op.copy", { "x" }, { "a" }), { &input }, { &a }));
-            items.push_back(Wire(builder.AddNode("copy_rhs", "pd_op.copy", { "rhs" }, { "b" }), { &rhs }, { &b }));
-            items.push_back(Wire(builder.AddNode("relu", "pd_op.relu", { "a" }, { "u" }), { &a }, { &u }));
-            items.push_back(Wire(builder.AddNode("sub", "pd_op.subtract", { "u", "b" }, { "y" }), { &u, &b }, { &y }));
-            items.push_back(
-                Wire(builder.AddNode("other", "pd_op.add", { "a", "u" }, { "other" }), { &a, &u }, { &other }));
-            items.push_back(Wire(builder.AddNode("export", "pd_op.copy", { "y" }, { "out" }), { &y }, { &output }));
+            items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &a.view }));
+            items.push_back(ops.Wire("pd_op.copy", { &rhs.view }, { &b.view }));
+            items.push_back(ops.Wire("pd_op.relu", { &a.view }, { &u.view }));
+            items.push_back(ops.Wire("pd_op.subtract", { &u.view, &b.view }, { &y.view }));
+            items.push_back(ops.Wire("pd_op.add", { &a.view, &u.view }, { &other.view }));
+            items.push_back(ops.Wire("pd_op.copy", { &y.view }, { &output.view }));
             const auto options = Options();
             for (int frame = 0; frame < 5; ++frame) {
                 SCOPED_TRACE(frame);
@@ -1077,24 +1354,17 @@ TEST(DefaultInternalLayout, PitchedPerAxisQuantizeDequantizeKeepsSeparateStorage
                 for (int64_t i = 0; i < input.Count(); ++i) {
                     input.Set(i, (i * 7 % 41 - 20) / 8.0);
                 }
-                Builder builder("internal_pitched_per_axis_qdq");
-                builder.AddInput("input", shape, dtype);
-                builder.AddTensor("x", shape, dtype);
-                builder.AddTensor("q", shape, integer);
-                builder.AddTensor("dq", shape, dtype);
-                builder.AddInitializer("scale", { channels }, core::dtype::kFloat32);
-                builder.AddInitializer("zero", { channels }, integer);
-                builder.AddOutput("output", shape, dtype);
-                auto & encode = builder.AddNode("q", "pd_op.quantize_linear", { "x", "scale", "zero" }, { "q" });
-                encode.AddAttribute("axis", axis);
-                auto & decode = builder.AddNode("dq", "pd_op.dequantize_linear", { "q", "scale", "zero" }, { "dq" });
-                decode.AddAttribute("axis", axis);
+                PirItems                ops;
+                const pir::AttributeMap axis_attr = {
+                    { "axis", ops.builder.int64_attr(axis) }
+                };
                 std::vector<std::unique_ptr<Item>> items;
-                items.push_back(Wire(builder.AddNode("in", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-                items.push_back(Wire(encode, { &x, &scale, &zero }, { &q }, { 1, 2 }));
-                items.push_back(Wire(decode, { &q, &scale, &zero }, { &dq }, { 1, 2 }));
-                items.push_back(
-                    Wire(builder.AddNode("out", "pd_op.copy", { "dq" }, { "output" }), { &dq }, { &output }));
+                items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+                items.push_back(ops.Wire("pd_op.quantize_linear", { &x.view, &scale.view, &zero.view }, { &q.view },
+                                         { 1, 2 }, axis_attr));
+                items.push_back(ops.Wire("pd_op.dequantize_linear", { &q.view, &scale.view, &zero.view }, { &dq.view },
+                                         { 1, 2 }, axis_attr));
+                items.push_back(ops.Wire("pd_op.copy", { &dq.view }, { &output.view }));
                 const auto before = input.Snapshot(), scale_before = scale.Snapshot(), zero_before = zero.Snapshot();
                 RunItems(items, Options());
                 for (int64_t i = 0; i < input.Count(); ++i) {
@@ -1131,30 +1401,28 @@ TEST(DefaultInternalLayout, PitchedRequantizeRetainsFlatArithmeticAcrossScratchB
             input.Set(i, value);
             pitched.Set(i, value);
         }
-        Builder builder("requantize_flat_arithmetic");
-        builder.AddInput("x", shape, dtype);
-        builder.AddOutput("y", shape, dtype);
-        for (const auto * name : { "xs", "ys" }) {
-            builder.AddInitializer(name, {}, core::dtype::kFloat32);
-        }
-        for (const auto * name : { "xz", "yz" }) {
-            builder.AddInitializer(name, {}, dtype);
-        }
-        auto & node = builder.AddNode("requant", "pd_op.requantize_linear", { "x", "xs", "xz", "ys", "yz" }, { "y" });
-        auto   reference = Wire(node, { &input, &xs, &xz, &ys, &yz }, { &expected }, { 1, 2, 3, 4 });
-        auto   item      = Wire(node, { &pitched, &xs, &xz, &ys, &yz }, { &actual }, { 1, 2, 3, 4 });
-        auto   options   = Options();
-        auto   oracle    = operator_impl::CreateRequantizationDispatch(*reference, Specs(reference->GetInputs()),
-                                                                       Spec(&expected.view), options);
+        PirItems ops;
+        auto reference = ops.Wire("pd_op.requantize_linear", { &input.view, &xs.view, &xz.view, &ys.view, &yz.view },
+                                  { &expected.view }, { 1, 2, 3, 4 });
+        auto item      = ops.Wire("pd_op.requantize_linear", { &pitched.view, &xs.view, &xz.view, &ys.view, &yz.view },
+                                  { &actual.view }, { 1, 2, 3, 4 });
+        auto options   = Options();
+        const auto reference_inputs = Specs(reference->GetInputs());
+        const auto reference_output = Spec(&expected.view);
+        auto       oracle =
+            operator_impl::CreateRequantizationDispatch(*reference, reference_inputs, reference_output, options);
+        oracle->ReDispatch(*reference, reference_inputs, reference_output, options);
         RunDispatch(*oracle, reference->GetInputs(), expected, options);
         // This ratio/zero-point pair distinguishes signed RVV's FP16 four-row
         // mode from its original FP32 single-row mode. Compare against that
         // same architecture's compact flat call, not a different scalar formula.
+        const auto inputs   = Specs(item->GetInputs());
+        const auto output   = Spec(&actual.view);
+        auto       dispatch = operator_impl::CreateRequantizationDispatch(*item, inputs, output, options);
         for (size_t budget : { size_t(0), size_t(128), size_t(4096) }) {
             SCOPED_TRACE(budget);
             options.shared_mem_bytes = budget;
-            auto dispatch            = operator_impl::CreateRequantizationDispatch(*item, Specs(item->GetInputs()),
-                                                                                   Spec(&actual.view), options);
+            dispatch->ReDispatch(*item, inputs, output, options);
             RunDispatch(*dispatch, item->GetInputs(), actual, options);
             for (int64_t i = 0; i < actual.Count(); ++i) {
                 ASSERT_EQ(actual.Get(i), expected.Get(i)) << i;
@@ -1171,25 +1439,69 @@ TEST(DefaultInternalLayout, PitchedPermuteExpandFillsChannelsWithoutTouchingPixe
     input.Set(0, 11);
     input.Set(1, -13);
     fill.Set(0, -7);
-    Builder builder("internal_permute_expand_pitch");
-    builder.AddInput("x", input.Shape(), core::dtype::kInt8);
-    builder.AddInitializer("fill", { 1 }, core::dtype::kInt8);
-    builder.AddTensor("expanded", internal.Shape(), core::dtype::kInt8);
-    builder.AddOutput("y", output.Shape(), core::dtype::kInt8);
-    auto & expand = builder.AddNode("expand", "pd_op.permute_expand_single_axis", { "x", "fill" }, { "expanded" });
-    expand.AddAttribute("from", 1);
-    expand.AddAttribute("to", 3);
-    expand.AddAttribute("channel_align", 4);
-    expand.AddAttribute("paddings", Dims{ 0, 0, 0, 0 });
+    PirItems                           ops;
     std::vector<std::unique_ptr<Item>> items;
-    items.push_back(Wire(expand, { &input, &fill }, { &internal }, { 1 }));
-    items.push_back(Wire(builder.AddNode("out", "pd_op.copy", { "expanded" }, { "y" }), { &internal }, { &output }));
+    const pir::AttributeMap            attrs{
+                   { "from",          ops.builder.int64_attr(1) },
+                   { "to",            ops.builder.int64_attr(3) },
+                   { "channel_align", ops.builder.int64_attr(4) },
+                   { "paddings",      ops.Ints({ 0, 0, 0, 0 })  }
+    };
+    items.push_back(
+        ops.Wire("pd_op.permute_expand_single_axis", { &input.view, &fill.view }, { &internal.view }, { 1 }, attrs));
+    items.push_back(ops.Wire("pd_op.copy", { &internal.view }, { &output.view }));
     RunItems(items, Options());
     for (int64_t i = 0; i < output.Count(); ++i) {
         EXPECT_EQ(output.Get(i), i % 4 == 0 ? input.Get(i / 4) : -7);
     }
     internal.ExpectGuards();
     output.ExpectGuards();
+}
+
+TEST(DefaultInternalLayout, PitchedWhereUsesIndependentBroadcastAndOutputPitches) {
+    constexpr auto dtype = core::dtype::kInt32;
+    Buffer         condition(core::dtype::kBool, { 2, 1, 5 }, 2), x(dtype, { 2, 3, 1 }, 3), y(dtype, { 3, 5 }, 5);
+    Buffer         output(dtype, { 2, 3, 5 }, 7);
+    for (int64_t i = 0; i < condition.Count(); ++i) {
+        condition.Set(i, i % 3 == 1);
+    }
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, 100 + i);
+    }
+    for (int64_t i = 0; i < y.Count(); ++i) {
+        y.Set(i, -100 - i);
+    }
+
+    PirItems                           ops;
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(ops.Wire("pd_op.where", { &condition.view, &x.view, &y.view }, { &output.view }));
+    RunItems(items, Options(4));
+
+    const auto width = output.Shape().back();
+    const auto plane = y.Count();
+    for (int64_t i = 0; i < output.Count(); ++i) {
+        const auto mask_index = (i / plane) * width + i % width;
+        EXPECT_EQ(output.Get(i), condition.Get(mask_index) ? x.Get(i / width) : y.Get(i % plane));
+    }
+    output.ExpectGuards();
+}
+
+TEST(DefaultInternalLayout, WhereRedispatchRejectsSameWidthTypeChanges) {
+    constexpr auto dtype         = core::dtype::kInt32;
+    constexpr auto changed_dtype = core::dtype::kFloat32;
+    const Dims     shape{ 2 };
+    Buffer         condition(core::dtype::kBool, shape), x(dtype, shape), y(dtype, shape), output(dtype, shape);
+    Buffer changed_x(changed_dtype, shape), changed_y(changed_dtype, shape), changed_output(changed_dtype, shape);
+
+    PirItems   ops;
+    auto       item    = ops.Wire("pd_op.where", { &condition.view, &x.view, &y.view }, { &output.view });
+    const auto options = Options();
+    item->KernelDispatch(options);
+
+    item->GetInputs()[1]  = &changed_x.view;
+    item->GetInputs()[2]  = &changed_y.view;
+    item->GetOutputs()[0] = &changed_output.view;
+    EXPECT_THROW(item->KernelReDispatch(options), std::runtime_error);
 }
 
 TEST(DefaultInternalLayout, NarrowUnaryStagesDenseInputThroughWorkerScratch) {
@@ -1223,28 +1535,22 @@ TEST(DefaultInternalLayout, NarrowUnaryStagesDenseInputThroughWorkerScratch) {
                 const auto value = (i * 13) % 256 - 128;
                 input.Set(i, dtype == core::dtype::kInt8 ? value : value / 16.0);
             }
-            Builder builder("narrow_unary_scratch");
-            builder.AddInput("x", shape, dtype);
-            builder.AddOutput("y", shape, dtype);
-            const bool               quantized = dtype == core::dtype::kInt8;
-            std::vector<std::string> names{ "x" };
-            if (quantized) {
-                for (const auto * name : { "in_scale", "out_scale" }) {
-                    builder.AddInitializer(name, {}, core::dtype::kFloat32);
-                }
-                for (const auto * name : { "in_zero", "out_zero" }) {
-                    builder.AddInitializer(name, {}, core::dtype::kInt8);
-                }
-                names.insert(names.end(), { "in_scale", "in_zero", "out_scale", "out_zero" });
-            }
-            auto & node = builder.AddNode("unary", "pd_op.swish", names, { "y" });
-            auto   item = quantized ? Wire(node, { &input, &in_scale, &in_zero, &out_scale, &out_zero }, { &actual },
-                                           { 1, 2, 3, 4 }) :
-                                      Wire(node, { &input }, { &actual });
+            PirItems   ops;
+            const bool quantized = dtype == core::dtype::kInt8;
+            auto       item      = quantized ?
+                                       ops.Wire("pd_op.swish",
+                                                { &input.view, &in_scale.view, &in_zero.view, &out_scale.view, &out_zero.view },
+                                                { &actual.view }, { 1, 2, 3, 4 }) :
+                                       ops.Wire("pd_op.swish", { &input.view }, { &actual.view });
             const auto make_dispatch =
                 quantized ? operator_impl::CreateUnaryInt8Dispatch : operator_impl::CreateUnaryDispatch;
+            // Selecting without a scratch budget must still allow staging at bind time.
+            options.shared_mem_bytes = 0;
+            const auto specs         = Specs(item->GetInputs());
+            const auto output        = Spec(&actual.view);
+            auto       dispatch      = make_dispatch(*item, specs, output, options);
             options.shared_mem_bytes = 3 * columns * bytes;
-            auto dispatch            = make_dispatch(*item, Specs(item->GetInputs()), Spec(&actual.view), options);
+            dispatch->ReDispatch(*item, specs, output, options);
             ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
             const auto              before = input.Snapshot();
             std::vector<DLTensor *> reference{ &expected.view }, outputs{ &actual.view };
@@ -1307,30 +1613,22 @@ TEST(DefaultInternalLayout, NarrowBinaryStagesOnlyPitchedOperandsAndResult) {
                     lhs.Set(i, (i * 13) % 256 - 128);
                     rhs.Set(i, (i * 29) % 193 - 96);
                 }
-                Builder builder("narrow_binary_scratch");
-                builder.AddInput("lhs", shape, dtype);
-                builder.AddInput("rhs", shape, dtype);
-                builder.AddOutput("y", shape, dtype);
-                const bool quantized = dtype == core::dtype::kInt8;
-                if (quantized) {
-                    builder.AddInitializer("scale", {}, core::dtype::kFloat32);
-                    builder.AddInitializer("zero", {}, core::dtype::kInt8);
-                }
-                const std::vector<std::string> names =
-                    quantized ?
-                        std::vector<std::string>{ "lhs", "rhs", "scale", "zero", "scale", "zero", "scale", "zero" } :
-                        std::vector<std::string>{ "lhs", "rhs" };
-                auto & node = builder.AddNode("binary", "pd_op.add", names, { "y" });
-                auto   item = quantized ? Wire(node, { &lhs, &rhs, &scale, &zero, &scale, &zero, &scale, &zero },
-                                               { &actual }, { 2, 3, 4, 5, 6, 7 }) :
-                                          Wire(node, { &lhs, &rhs }, { &actual });
+                PirItems   ops;
+                const bool quantized     = dtype == core::dtype::kInt8;
+                auto       item          = quantized ? ops.Wire("pd_op.add",
+                                                                { &lhs.view, &rhs.view, &scale.view, &zero.view, &scale.view,
+                                                                  &zero.view, &scale.view, &zero.view },
+                                                                { &actual.view }, { 2, 3, 4, 5, 6, 7 }) :
+                                                       ops.Wire("pd_op.add", { &lhs.view, &rhs.view }, { &actual.view });
+                options.shared_mem_bytes = 0;
+                const auto specs         = Specs(item->GetInputs());
+                const auto output        = Spec(&actual.view);
+                auto       dispatch =
+                    quantized ? operator_impl::CreateInt8BinaryDispatch(*item, specs, output, options) :
+                                      operator_impl::CreateBinaryDispatch("pd_op.add", specs[0], specs[1], output, options);
                 // Split the work into tiles and leave a singleton tail.
                 options.shared_mem_bytes = 12 * columns * bytes;
-                const auto specs         = Specs(item->GetInputs());
-                auto       dispatch      = quantized ?
-                                               operator_impl::CreateInt8BinaryDispatch(*item, specs, Spec(&actual.view), options) :
-                                               operator_impl::CreateBinaryDispatch("pd_op.add", specs[0], specs[1],
-                                                                                   Spec(&actual.view), options);
+                dispatch->ReDispatch(*item, specs, output, options);
                 ASSERT_EQ(dispatch->WorkspaceBytes(), 0u);
                 const auto              lhs_before = lhs.Snapshot();
                 const auto              rhs_before = rhs.Snapshot();
@@ -1380,27 +1678,18 @@ TEST(DefaultInternalLayout, PitchedInt8NativeAndFloatingBridgesKeepEachOperandMa
         for (int64_t i = 0; i < rhs.Count(); ++i) {
             rhs.Set(i, nonlinear ? (i % 3 + 2) * 4 : i % 7 - 3);
         }
-        Builder builder("internal_pitched_int8_pointwise");
-        builder.AddInput("input", shape, core::dtype::kInt8);
-        builder.AddInput("rhs", rhs_shape, core::dtype::kInt8);
-        for (const auto * name : { "x", "u", "y" }) {
-            builder.AddTensor(name, shape, core::dtype::kInt8);
-        }
-        builder.AddTensor("r", rhs_shape, core::dtype::kInt8);
-        builder.AddInitializer("s", {}, core::dtype::kFloat32);
-        builder.AddInitializer("z", {}, core::dtype::kInt8);
-        builder.AddOutput("output", shape, core::dtype::kInt8);
-        auto & unary =
-            builder.AddNode("unary", nonlinear ? "pd_op.sin" : "pd_op.relu", { "x", "s", "z", "s", "z" }, { "u" });
-        auto &                             binary = builder.AddNode("binary", nonlinear ? "pd_op.pow" : "pd_op.add",
-                                                                    { "u", "r", "s", "z", "s", "z", "s", "z" }, { "y" });
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(builder.AddNode("copy_x", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-        items.push_back(Wire(builder.AddNode("copy_r", "pd_op.copy", { "rhs" }, { "r" }), { &rhs }, { &r }));
-        items.push_back(Wire(unary, { &x, &scale, &zero, &scale, &zero }, { &u }, { 1, 2, 3, 4 }));
+        items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+        items.push_back(ops.Wire("pd_op.copy", { &rhs.view }, { &r.view }));
+        items.push_back(ops.Wire(nonlinear ? "pd_op.sin" : "pd_op.relu",
+                                 { &x.view, &scale.view, &zero.view, &scale.view, &zero.view }, { &u.view },
+                                 { 1, 2, 3, 4 }));
         items.push_back(
-            Wire(binary, { &u, &r, &scale, &zero, &scale, &zero, &scale, &zero }, { &y }, { 2, 3, 4, 5, 6, 7 }));
-        items.push_back(Wire(builder.AddNode("export", "pd_op.copy", { "y" }, { "output" }), { &y }, { &output }));
+            ops.Wire(nonlinear ? "pd_op.pow" : "pd_op.add",
+                     { &u.view, &r.view, &scale.view, &zero.view, &scale.view, &zero.view, &scale.view, &zero.view },
+                     { &y.view }, { 2, 3, 4, 5, 6, 7 }));
+        items.push_back(ops.Wire("pd_op.copy", { &y.view }, { &output.view }));
         RunItems(items, Options());
         for (int64_t i = 0; i < output.Count(); ++i) {
             const double expected_unary =
@@ -1434,15 +1723,11 @@ TEST(DefaultInternalLayout, PitchedCastKeepsIndependentByteWidths) {
         for (int64_t i = 0; i < input.Count(); ++i) {
             input.Set(i, i % 31);
         }
-        Builder builder("internal_pitched_cast");
-        builder.AddInput("input", shape, pair.first);
-        builder.AddTensor("x", shape, pair.first);
-        builder.AddTensor("y", shape, pair.second);
-        builder.AddOutput("output", shape, pair.second);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(builder.AddNode("in", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-        items.push_back(Wire(builder.AddNode("cast", "pd_op.cast", { "x" }, { "y" }), { &x }, { &y }));
-        items.push_back(Wire(builder.AddNode("out", "pd_op.copy", { "y" }, { "output" }), { &y }, { &output }));
+        items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+        items.push_back(ops.Wire("pd_op.cast", { &x.view }, { &y.view }));
+        items.push_back(ops.Wire("pd_op.copy", { &y.view }, { &output.view }));
         RunItems(items, Options());
         for (int64_t i = 0; i < output.Count(); ++i) {
             EXPECT_EQ(output.Get(i), input.Get(i));
@@ -1461,26 +1746,24 @@ std::unique_ptr<Dispatch> DenseDispatch(const Item &                            
                                         const SpecType &                           output,
                                         const operator_impl::NativeKernelOptions & options) {
     using namespace operator_impl;
-    const auto kind = item.OpType();
+    const auto kind   = item.OpType();
+    auto       create = CreateConvMmt4dDispatch;
     if (kind == "pd_op.matmul_mmt4d") {
-        return CreateMatmulMmt4dDispatch(item, inputs, output, options);
+        create = CreateMatmulMmt4dDispatch;
+    } else if (kind == "pd_op.matmul_mmt4d_constant") {
+        create = CreateMatmulMmt4dConstantDispatch;
+    } else if (kind == "pd_op.conv1d_direct") {
+        create = CreateConv1dDirectDispatch;
+    } else if (kind == "pd_op.conv2d_direct") {
+        create = CreateConv2dDirectDispatch;
+    } else if (kind == "pd_op.conv2d_dw") {
+        create = CreateAlgorithmDepthwiseDispatch;
+    } else if (kind == "pd_op.conv2d_expand_im2col_mmt4d") {
+        create = CreateConvExpandMmt4dDispatch;
     }
-    if (kind == "pd_op.matmul_mmt4d_constant") {
-        return CreateMatmulMmt4dConstantDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv1d_direct") {
-        return CreateConv1dDirectDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_direct") {
-        return CreateConv2dDirectDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_dw") {
-        return CreateAlgorithmDepthwiseDispatch(item, inputs, output, options);
-    }
-    if (kind == "pd_op.conv2d_expand_im2col_mmt4d") {
-        return CreateConvExpandMmt4dDispatch(item, inputs, output, options);
-    }
-    return CreateConvMmt4dDispatch(item, inputs, output, options);
+    auto dispatch = create(item, inputs, output, options);
+    dispatch->ReDispatch(item, inputs, output, options);
+    return dispatch;
 }
 
 const Item & DenseItem(const framework::SpineGraphExecutor & executor) {
@@ -1500,6 +1783,33 @@ void FillPattern(Buffer & buffer, double factor, int64_t zero = 0) {
     for (int64_t i = 0; i < buffer.Count(); ++i) {
         buffer.Set(i, ((i * 7 + i / 11) % 9 - 4) * factor + zero);
     }
+}
+
+TEST(DefaultInternalLayout, LegacyInt8MatrixBlockKeepsInt32OutputAndBothKTilePitches) {
+    // Existing PIR can carry 16x8x8 even when the current planner prefers another block.
+    constexpr int mb = 16, nb = 8, kb = 8;
+    constexpr int lhs_pitch = mb * kb + 5, rhs_pitch = nb * kb + 3;
+    auto matrix = operator_impl::detail::SelectMmt4dKernel(0, core::dtype::kInt8, core::dtype::kInt32, mb, nb, kb,
+                                                           false, EPILOGUE_TYPE_NONE);
+    ASSERT_TRUE(matrix);
+    std::array<int8_t, lhs_pitch + mb * kb> lhs{};
+    std::array<int8_t, rhs_pitch + nb * kb> rhs{};
+    lhs[0]              = 100;
+    lhs[kb]             = -100;
+    lhs[lhs_pitch]      = 3;
+    lhs[lhs_pitch + kb] = 4;
+    rhs[0]              = 2;
+    rhs[kb]             = -3;
+    rhs[rhs_pitch]      = 5;
+    rhs[rhs_pitch + kb] = 7;
+    std::array<int32_t, nb>                              cols{};
+    mlir::speir::spekernel::spe_epilogue_params_t<float> epilogue{};
+    epilogue.parameters.MMT4D.cols_sum = cols.data();
+    std::array<int32_t, 6> out;
+    out.fill(-999);
+    matrix(lhs.data(), 0, { 2 * lhs_pitch, lhs_pitch }, rhs.data(), 0, { 2 * rhs_pitch, rhs_pitch }, out.data(),
+           sizeof(int32_t), { mb * 3 * sizeof(int32_t), 3 * sizeof(int32_t) }, 2, 2, kb + 1, 0, 0, &epilogue);
+    EXPECT_EQ(out, (std::array<int32_t, 6>{ -999, 215, -279, -999, -180, 328 }));
 }
 
 TEST(DefaultInternalLayout, PitchedMatmulKeepsIndependentOperandsBroadcastAndPreparedRhs) {
@@ -1720,6 +2030,53 @@ TEST(DefaultInternalLayout, PitchedRuntimeMatmulTransposesKeepInt8RowAndColumnCo
     CheckTransposedRuntimeMatmul(core::dtype::kInt8);
 }
 
+TEST(DefaultInternalLayout, RuntimeMatmulKeepsAsymmetricRequantizationAcrossKBlocks) {
+    // Start with two panels so a kernel chosen only for the initial K would lose the
+    // per-row correction on IME2 when the same dispatch reaches a single panel.
+    constexpr int64_t kb = 16;
+    const auto        i8 = core::dtype::kInt8;
+    Buffer            a(i8, { 2, kb + 1 }), b(i8, { kb + 1, 1 }), y(i8, { 2, 1 });
+    Buffer bias(core::dtype::kFloat32, { 1 }), scale(core::dtype::kFloat32, { 1 }), zero(i8, { 1 }), rhs_zp(i8, { 1 });
+    bias.Set(0, 1);
+    scale.Set(0, 1);
+    zero.Set(0, 0);
+    rhs_zp.Set(0, 1);
+
+    PirItems                ops;
+    const pir::AttributeMap attrs{
+        { "mb",         ops.builder.int64_attr(16)                                        },
+        { "nb",         ops.builder.int64_attr(32)                                        },
+        { "kb",         ops.builder.int64_attr(kb)                                        },
+        { "transA",     ops.builder.bool_attr(false)                                      },
+        { "transB",     ops.builder.bool_attr(false)                                      },
+        { "perm_inner", ops.builder.bool_attr(false)                                      },
+        { "precision",  ops.builder.str_attr("int8")                                      },
+        { "epilogue",   ops.builder.int64_attr(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) }
+    };
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(ops.Wire(
+        "pd_op.matmul_mmt4d",
+        { &a.view, &b.view, &bias.view, &scale.view, &zero.view, &scale.view, &rhs_zp.view, &scale.view, &zero.view },
+        { &y.view }, { 3, 4, 5, 6, 7, 8 }, attrs));
+    bool initialize = true;
+    for (int64_t k : std::array<int64_t, 5>{ kb + 1, kb, kb - 1, 0, 2 * kb }) {
+        SCOPED_TRACE(k);
+        a.Reset({ 2, k }, 0);
+        b.Reset({ k, 1 }, 0);
+        for (int64_t j = 0; j < k; ++j) {
+            a.Set(j, 1);
+            a.Set(k + j, 2);
+            b.Set(j, 2);
+        }
+        RunItems(items, Options(1), initialize);
+        initialize = false;
+        // With B - zero_point = 1 the two row sums differ, including at the K tail.
+        EXPECT_EQ(y.Get(0), 1 + k);
+        EXPECT_EQ(y.Get(1), 1 + 2 * k);
+        y.ExpectGuards();
+    }
+}
+
 struct SpecializedConvCase {
     DLDataType dtype, output_type;
     int        rank;
@@ -1908,6 +2265,58 @@ TEST(DefaultInternalLayout, PitchedDirect2dFp16PreservesInputAndOutputSpatialPit
     }
 }
 
+TEST(DefaultInternalLayout, Direct2dUpdatesSamePaddingAtEqualOutputSize) {
+    const auto dtype = core::dtype::kFloat16;
+    Builder    builder("direct_same_padding");
+    builder.AddInput("x", { 1, -1, -1, 6 }, dtype);
+    builder.AddInitializer("w", { 9, 6, 3, 3 }, dtype);
+    builder.AddOutput("y", { 1, -1, -1, 9 }, dtype);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
+    conv.AddAttribute("strides", Dims{ 2, 2 });
+    Buffer weight(dtype, { 9, 6, 3, 3 }), input(dtype, { 1, 5, 5, 6 });
+    for (int64_t i = 0; i < weight.Count(); ++i) {
+        weight.Set(i, i == 0 ? 1 : 0);
+    }
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &input }
+    };
+    const std::map<std::string, Buffer *> constants{
+        { "w", &weight }
+    };
+    auto executor = CompileGraph(builder.Build(), inputs, constants);
+    if (DenseItem(*executor).OpType() != "pd_op.conv2d_direct") {
+        GTEST_SKIP() << "The current target does not select FP16 Direct2D";
+    }
+    // The top-left tap sees padding on an odd side and data on an even side.
+    // All four cases have the same output shape and use the same packed weights.
+    for (const auto & hw : {
+             Dims{ 5, 5 },
+             Dims{ 5, 6 },
+             Dims{ 6, 5 },
+             Dims{ 6, 6 }
+    }) {
+        SCOPED_TRACE(::testing::PrintToString(hw));
+        input.Reset({ 1, hw[0], hw[1], 6 }, 0);
+        for (int64_t i = 0; i < input.Count(); ++i) {
+            input.Set(i, 1);
+        }
+        Buffer output(dtype, { 1, 3, 3, 9 });
+        executor->BindInputs({ &input.view });
+        executor->PrepareForRun();
+        executor->BindOutputs({ &output.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                const bool padded = (row == 0 && hw[0] == 5) || (col == 0 && hw[1] == 5);
+                EXPECT_EQ(output.Get((row * 3 + col) * 9), padded ? 0 : 1);
+            }
+        }
+        output.ExpectGuards();
+    }
+}
+
 TEST(DefaultInternalLayout, PitchedExpandedConvPreservesCapturedSourceConvolution) {
     EXPECT_TRUE(CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kInt8, 2, 3, 9, 1, 3, 2, 1, true },
                                      "pd_op.conv2d_expand_im2col_mmt4d"));
@@ -1974,37 +2383,34 @@ TEST(DefaultInternalLayout, PitchedLocalPoolRanksAndGlobalReductionPreserveHoles
                 scale.Set(0, .25);
                 zero.Set(0, 0);
                 FillCoordinates(input);
-                Builder builder("internal_pool_pitches");
-                builder.AddInput("input", shape, dtype);
-                builder.AddTensor("x", shape, dtype);
-                builder.AddTensor("local", shape, dtype);
-                builder.AddOutput("global", global_shape, dtype);
-                builder.AddInitializer("s", {}, core::dtype::kFloat32);
-                builder.AddInitializer("z", {}, core::dtype::kInt8);
-                auto & pool =
-                    builder.AddNode("pool", "pd_op.pool" + std::to_string(rank) + "d_" + (average ? "avg" : "max"),
-                                    { "x", "", "s", "z", "s", "z" }, { "local" });
-                pool.AddAttribute("kernel_size", Dims(rank, 3));
-                pool.AddAttribute("paddings", Dims(rank * 2, 1));
-                pool.AddAttribute("strides", Dims(rank, 1));
-                pool.AddAttribute("count_include_pad", 0);
-                pool.AddAttribute("mb", 4);
-                pool.AddAttribute("nb", 32);
-                const auto format = rank == 1 ? "NWC" : rank == 2 ? "NHWC" : "NDHWC";
-                pool.AddAttribute("data_format", std::string(format));
-                auto & reduce =
-                    builder.AddNode("global", average ? "pd_op.poolnd_global_avg" : "pd_op.poolnd_global_max",
-                                    { "x", "s", "z", "s", "z" }, { "global" });
-                reduce.AddAttribute("data_format", std::string(format));
+                PirItems   ops;
+                const auto pool_kind   = "pd_op.pool" + std::to_string(rank) + "d_" + (average ? "avg" : "max");
+                const auto global_kind = average ? "pd_op.poolnd_global_avg" : "pd_op.poolnd_global_max";
+                const auto format      = ops.builder.str_attr(rank == 1 ? "NWC" : rank == 2 ? "NHWC" : "NDHWC");
+                const pir::AttributeMap pool_attrs = {
+                    { "kernel_size", ops.Ints(Dims(rank, 3)) },
+                    { "paddings", ops.Ints(Dims(rank * 2, 1)) },
+                    { "strides", ops.Ints(Dims(rank, 1)) },
+                    { "count_include_pad", ops.builder.int64_attr(0) },
+                    { "mb", ops.builder.int64_attr(4) },
+                    { "nb", ops.builder.int64_attr(32) },
+                    { "data_format", format }
+                };
+                const pir::AttributeMap global_attrs{
+                    { "data_format", format }
+                };
                 std::vector<std::unique_ptr<Item>> items;
-                items.push_back(Wire(builder.AddNode("copy", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
+                items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
                 if (dtype == core::dtype::kInt8) {
-                    items.push_back(
-                        Wire(pool, { &x, nullptr, &scale, &zero, &scale, &zero }, { &local }, { 2, 3, 4, 5 }));
-                    items.push_back(Wire(reduce, { &x, &scale, &zero, &scale, &zero }, { &global }, { 1, 2, 3, 4 }));
+                    items.push_back(ops.Wire(pool_kind,
+                                             { &x.view, nullptr, &scale.view, &zero.view, &scale.view, &zero.view },
+                                             { &local.view }, { 2, 3, 4, 5 }, pool_attrs));
+                    items.push_back(ops.Wire(global_kind, { &x.view, &scale.view, &zero.view, &scale.view, &zero.view },
+                                             { &global.view }, { 1, 2, 3, 4 }, global_attrs));
                 } else {
-                    items.push_back(Wire(pool, { &x, nullptr, nullptr, nullptr, nullptr, nullptr }, { &local }));
-                    items.push_back(Wire(reduce, { &x }, { &global }));
+                    items.push_back(ops.Wire(pool_kind, { &x.view, nullptr, nullptr, nullptr, nullptr, nullptr },
+                                             { &local.view }, {}, pool_attrs));
+                    items.push_back(ops.Wire(global_kind, { &x.view }, { &global.view }, {}, global_attrs));
                 }
                 CompactReference reference;
                 for (int frame = 0; frame < 4; ++frame) {
@@ -2037,18 +2443,16 @@ TEST(DefaultInternalLayout, PitchedResizeRanksUseSeparateInputAndOutputSpatialPi
             result.push_back(channels);
             Buffer input(dtype, shape), x(dtype, shape), y(dtype, result);
             FillCoordinates(input);
-            Builder builder("internal_resize_pitches");
-            builder.AddInput("input", shape, dtype);
-            builder.AddTensor("x", shape, dtype);
-            builder.AddOutput("y", result, dtype);
-            auto & op = builder.AddNode("resize", "pd_op.resize" + std::to_string(rank) + "d", { "x" }, { "y" });
-            op.AddAttribute("mode", std::string("nearest"));
-            op.AddAttribute("nearest_mode", std::string("floor"));
-            op.AddAttribute("coordinate_transformation_mode", std::string("asymmetric"));
-            op.AddAttribute("out_shape", result);
+            PirItems                           ops;
             std::vector<std::unique_ptr<Item>> items;
-            items.push_back(Wire(builder.AddNode("copy", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-            items.push_back(Wire(op, { &x }, { &y }));
+            items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+            const pir::AttributeMap attrs{
+                { "mode",                           ops.builder.str_attr("nearest")    },
+                { "nearest_mode",                   ops.builder.str_attr("floor")      },
+                { "coordinate_transformation_mode", ops.builder.str_attr("asymmetric") },
+                { "out_shape",                      ops.Ints(result)                   }
+            };
+            items.push_back(ops.Wire("pd_op.resize" + std::to_string(rank) + "d", { &x.view }, { &y.view }, {}, attrs));
             for (int frame = 0; frame < 4; ++frame) {
                 x.Reset(frame == 1 || frame == 2 ? 2 : 0);
                 y.Reset(frame == 1 ? 5 : frame == 2 ? 11 : 0);
@@ -2082,18 +2486,16 @@ TEST(DefaultInternalLayout, ShortResizeRowsPreserveChannelTailsAndPixelHoles) {
         const Dims    shape{ 1, 1, 13, channels }, result{ 1, 2, 26, channels };
         Buffer        input(dtype, shape), x(dtype, shape), y(dtype, result);
         FillCoordinates(input);
-        Builder builder("short_resize_rows");
-        builder.AddInput("input", shape, dtype);
-        builder.AddTensor("x", shape, dtype);
-        builder.AddOutput("y", result, dtype);
-        auto & op = builder.AddNode("resize", "pd_op.resize2d", { "x" }, { "y" });
-        op.AddAttribute("mode", std::string("nearest"));
-        op.AddAttribute("nearest_mode", std::string("floor"));
-        op.AddAttribute("coordinate_transformation_mode", std::string("asymmetric"));
-        op.AddAttribute("out_shape", result);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(builder.AddNode("copy", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-        items.push_back(Wire(op, { &x }, { &y }));
+        items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+        const pir::AttributeMap attrs{
+            { "mode",                           ops.builder.str_attr("nearest")    },
+            { "nearest_mode",                   ops.builder.str_attr("floor")      },
+            { "coordinate_transformation_mode", ops.builder.str_attr("asymmetric") },
+            { "out_shape",                      ops.Ints(result)                   }
+        };
+        items.push_back(ops.Wire("pd_op.resize2d", { &x.view }, { &y.view }, {}, attrs));
         // Capacity edges exercise direct reads, channel splitting and a full
         // source pixel. No task may become empty when a tile cannot be staged.
         const auto bytes      = core::DTypeBytes(dtype);
@@ -2121,13 +2523,10 @@ TEST(DefaultInternalLayout, ShortResizeRowsPreserveChannelTailsAndPixelHoles) {
 }
 
 TEST(DefaultInternalLayout, Shape64WritesCurrentRuntimeMetadataAfterRedispatch) {
-    Buffer  input(core::dtype::kFloat32, { 2, 3, 7 }), shape(core::dtype::kInt64, { 3 });
-    Builder builder("runtime_shape_metadata");
-    builder.AddInput("x", input.Shape(), input.Type());
-    builder.AddOutput("shape", shape.Shape(), shape.Type());
-    auto &                             op = builder.AddNode("shape", "pd_op.shape64", { "x" }, { "shape" });
+    Buffer                             input(core::dtype::kFloat32, { 2, 3, 7 }), shape(core::dtype::kInt64, { 3 });
+    PirItems                           ops;
     std::vector<std::unique_ptr<Item>> items;
-    items.push_back(Wire(op, { &input }, { &shape }));
+    items.push_back(ops.Wire("pd_op.shape64", { &input.view }, { &shape.view }));
     for (int frame = 0; frame < 2; ++frame) {
         if (frame) {
             input.Reset({ 3, 2, 5 }, 11);
@@ -2161,40 +2560,32 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
                     gamma.Set(i, .75 + i % 3 * .125);
                     beta.Set(i, (i % 5 - 2) * .125);
                 }
-                Builder builder("internal_normalization_pitches");
-                builder.AddInput("input", shape, dtype);
-                builder.AddTensor("x", shape, dtype);
-                builder.AddOutput("y", shape, dtype);
-                builder.AddInput("gamma", affine, dtype);
-                builder.AddInput("beta", affine, dtype);
-                if (mode == 3) {
-                    builder.AddTensor("flat_x", collapsed, dtype);
-                    builder.AddTensor("flat_y", collapsed, dtype);
-                }
-                auto & op =
-                    builder.AddNode("normalize",
-                                    layernorm ? "pd_op.layer_norm" :
-                                    mode >= 2 ? "pd_op.log_softmax" :
-                                                "pd_op.softmax",
-                                    layernorm ? std::vector<std::string>{ "x", "gamma", "beta", "", "", "", "" } :
-                                                std::vector<std::string>{ mode == 3 ? "flat_x" : "x" },
-                                    { mode == 3 ? "flat_y" : "y" });
-                op.AddAttribute("axis", mode == 3 ? -1 : axis);
-                op.AddAttribute("epsilon", 1e-5f);
+                PirItems                ops;
+                const auto              normalize_kind = layernorm ? "pd_op.layer_norm" :
+                                                         mode >= 2 ? "pd_op.log_softmax" :
+                                                                     "pd_op.softmax";
+                const pir::AttributeMap norm_attrs     = {
+                    { "axis",    ops.builder.int64_attr(mode == 3 ? -1 : axis) },
+                    { "epsilon", ops.builder.float_attr(1e-5f)                 }
+                };
                 std::vector<std::unique_ptr<Item>> items;
-                items.push_back(Wire(builder.AddNode("copy", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
+                items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
                 if (mode == 3) {
-                    auto & before = builder.AddNode("collapse", "pd_op.reshape", { "x" }, { "flat_x" });
-                    before.AddAttribute("shape", collapsed);
-                    auto & after = builder.AddNode("restore", "pd_op.reshape", { "flat_y" }, { "y" });
-                    after.AddAttribute("shape", shape);
-                    items.push_back(Wire(before, { &x }, { &flat_x }));
-                    items.push_back(Wire(op, { &flat_x }, { &flat_y }));
-                    items.push_back(Wire(after, { &flat_y }, { &y }));
+                    const pir::AttributeMap collapse_attrs{
+                        { "shape", ops.Ints(collapsed) }
+                    };
+                    items.push_back(ops.Wire("pd_op.reshape", { &x.view }, { &flat_x.view }, {}, collapse_attrs));
+                    items.push_back(ops.Wire(normalize_kind, { &flat_x.view }, { &flat_y.view }, {}, norm_attrs));
+                    const pir::AttributeMap view_attrs{
+                        { "shape", ops.Ints(shape) }
+                    };
+                    items.push_back(ops.Wire("pd_op.reshape", { &flat_y.view }, { &y.view }, {}, view_attrs));
                 } else {
-                    items.push_back(layernorm ?
-                                        Wire(op, { &x, &gamma, &beta, nullptr, nullptr, nullptr, nullptr }, { &y }) :
-                                        Wire(op, { &x }, { &y }));
+                    items.push_back(
+                        layernorm ? ops.Wire(normalize_kind,
+                                             { &x.view, &gamma.view, &beta.view, nullptr, nullptr, nullptr, nullptr },
+                                             { &y.view }, {}, norm_attrs) :
+                                    ops.Wire(normalize_kind, { &x.view }, { &y.view }, {}, norm_attrs));
                 }
                 CompactReference reference;
                 for (int frame = 0; frame < 4; ++frame) {
@@ -2223,6 +2614,135 @@ TEST(DefaultInternalLayout, PitchedSoftmaxAxesAndLayerNormSuffixPreserveReductio
     }
 }
 
+TEST(DefaultInternalLayout, LstmRecurrenceUsesOnlyAvailableWorkerScratch) {
+    constexpr auto    dtype      = core::dtype::kFloat32;
+    constexpr int64_t h          = 4;
+    constexpr size_t  gate_bytes = 2 * 4 * h * sizeof(float), r_bytes = 4 * h * h * sizeof(float);
+    constexpr size_t  total = gate_bytes + r_bytes, guard = 64;
+    auto              options = Options(1);
+    Buffer            xw(dtype, { 3, 1, 4 * h }), r(dtype, { 4 * h, h });
+    Buffer            y(dtype, { 3, 1, 1, h }), yh(dtype, { 1, 1, h }), yc(dtype, { 1, 1, h });
+    Buffer            ref_y(dtype, y.Shape()), ref_h(dtype, yh.Shape()), ref_c(dtype, yc.Shape());
+    for (int64_t i = 0; i < xw.Count(); ++i) {
+        xw.Set(i, (i % 11 - 4) * 0.125);
+    }
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 7 - 2) * 0.0625);
+    }
+    PirItems ops;
+    auto     item   = ops.Wire("pd_op.lstm_recurrence", { &xw.view, &r.view }, { &y.view, &yh.view, &yc.view }, { 1 });
+    auto     inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
+    auto     dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    dispatch->ReDispatch(*item, inputs, outputs, options);
+    std::unique_ptr<void, decltype(&spert::Free)> workspace(spert::Alloc(dispatch->WorkspaceBytes()), &spert::Free);
+    ASSERT_TRUE(workspace);
+    std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
+    spert::Stream           stream(spert::default_backend(), 1);
+    auto                    future = stream.launch(spert::Grid(1), [&](spert::Context * context) {
+        dispatch->Run(item->GetInputs(), reference, workspace.get(), 0, 1, nullptr);
+        const auto shared = context->shared_buffer();
+        ASSERT_TRUE(shared);
+        ASSERT_GE(shared.size, total + guard);
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(shared.data) % SPINE_CACHE_LINE, 0u);
+        auto * bytes = static_cast<uint8_t *>(shared.data);
+        for (size_t budget : { gate_bytes - 1, gate_bytes, total - 1, total, total }) {
+            SCOPED_TRACE(budget);
+            options.shared_mem_bytes = budget;
+            dispatch->ReDispatch(*item, inputs, outputs, options);
+            // Another item may overwrite the entire worker buffer between inferences.
+            std::fill_n(bytes, total + guard, uint8_t{ 0xa5 });
+            dispatch->Run(item->GetInputs(), item->GetOutputs(), workspace.get(), 0, 1, context);
+            const auto untouched = [](uint8_t byte) {
+                return byte == 0xa5;
+            };
+            const bool used_gates = !std::all_of(bytes, bytes + gate_bytes, untouched);
+            EXPECT_EQ(used_gates, budget >= gate_bytes);
+            if (budget == total) {
+                EXPECT_EQ(std::memcmp(bytes + gate_bytes, r.view.data, r_bytes), 0);
+            }
+            const size_t end = budget == total ? total : used_gates ? gate_bytes : 0;
+            EXPECT_TRUE(std::all_of(bytes + end, bytes + total + guard, untouched));
+            EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
+            EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
+            EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
+        }
+    });
+    ASSERT_TRUE(future.valid());
+    ASSERT_EQ(future.sync(), spert::Status::Ok);
+}
+
+// Three logical workers on one physical core force cooperative barriers to
+// reuse worker-local TCM. No borrowed scratch or cached R may survive a yield.
+TEST(DefaultInternalLayout, LstmRecurrenceReacquiresScratchAfterCooperativeBarriers) {
+    constexpr auto    dtype = core::dtype::kFloat32;
+    constexpr int64_t h     = 7;
+    Buffer            xw(dtype, { 4, 2, 4 * h }), r(dtype, { 4 * h, h });
+    Buffer            y(dtype, { 4, 1, 2, h }), yh(dtype, { 1, 2, h }), yc(dtype, { 1, 2, h });
+    Buffer            ref_y(dtype, y.Shape()), ref_h(dtype, yh.Shape()), ref_c(dtype, yc.Shape());
+    for (int64_t i = 0; i < xw.Count(); ++i) {
+        xw.Set(i, (i % 13 - 6) * 0.125);
+    }
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 11 - 5) * 0.0625);
+    }
+    PirItems ops;
+    auto     item    = ops.Wire("pd_op.lstm_recurrence", { &xw.view, &r.view }, { &y.view, &yh.view, &yc.view }, { 1 });
+    auto     options = Options(3);
+    auto     inputs = Specs(item->GetInputs()), outputs = Specs(item->GetOutputs());
+    auto     dispatch = operator_impl::CreateLstmRecurrenceDispatch(*item, inputs, outputs, options);
+    std::vector<DLTensor *> reference{ &ref_y.view, &ref_h.view, &ref_c.view };
+    spert::Stream           stream(spert::default_backend(), 1);
+    const auto              capacity = options.shared_mem_bytes;
+    for (size_t budget : { size_t(0), capacity }) {
+        options.shared_mem_bytes = budget;
+        dispatch->ReDispatch(*item, inputs, outputs, options);
+        std::unique_ptr<void, decltype(&spert::Free)> workspace(spert::Alloc(dispatch->WorkspaceBytes()), &spert::Free);
+        ASSERT_TRUE(workspace);
+        auto future = stream.launch(spert::Grid(3), [&](spert::Context * context) {
+            dispatch->Run(item->GetInputs(), budget ? item->GetOutputs() : reference, workspace.get(),
+                          context->program_id(0), 3, context);
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+    }
+    EXPECT_EQ(y.Snapshot(), ref_y.Snapshot());
+    EXPECT_EQ(yh.Snapshot(), ref_h.Snapshot());
+    EXPECT_EQ(yc.Snapshot(), ref_c.Snapshot());
+}
+
+TEST(DefaultInternalLayout, PitchedLstmRecurrenceBindingsKeepIndependentRowsAndGuards) {
+    constexpr auto                     dtype = core::dtype::kFloat32;
+    Buffer                             xw(dtype, { 3, 2, 8 }), r(dtype, { 8, 2 }), h(dtype, { 1, 2, 2 });
+    Buffer                             y(dtype, { 3, 1, 2, 2 }), yh(dtype, { 1, 2, 2 }), yc(dtype, { 1, 2, 2 });
+    PirItems                           ops;
+    std::vector<std::unique_ptr<Item>> items;
+    items.push_back(ops.Wire("pd_op.lstm_recurrence", { &xw.view, &r.view, nullptr, &h.view },
+                             { &y.view, &yh.view, &yc.view }, { 1, 2 }));
+    for (int64_t i = 0; i < r.Count(); ++i) {
+        r.Set(i, (i % 5 - 2) * 0.0625);
+    }
+
+    CompactReference reference;
+    for (int frame = 0; frame < 2; ++frame) {
+        xw.Reset(frame * 3);
+        h.Reset(frame * 5);
+        y.Reset(frame * 7);
+        yh.Reset(frame * 11);
+        yc.Reset(frame * 13);
+        for (int64_t i = 0; i < xw.Count(); ++i) {
+            xw.Set(i, (i % 11 - 5) * 0.125);
+        }
+        for (int64_t i = 0; i < h.Count(); ++i) {
+            h.Set(i, (i - 2) * 0.25);
+        }
+        const auto xw_before = xw.Snapshot(), h_before = h.Snapshot();
+        RunItems(items, Options(), frame == 0);
+        reference.Check(frame, { &y, &yh, &yc });
+        xw.ExpectUnchanged(xw_before);
+        h.ExpectUnchanged(h_before);
+    }
+}
+
 TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGaps) {
     for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
         Buffer a(dtype, { 2, 13, 3 }, 3), b(dtype, { 2, 13, 5 }, 7), output(dtype, { 2, 13, 8 }, 11);
@@ -2232,14 +2752,12 @@ TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGap
         for (int64_t i = 0; i < b.Count(); ++i) {
             b.Set(i, i % 101 - 50);
         }
-        Builder builder("pitched_concat_rectangles");
-        builder.AddInput("a", a.Shape(), dtype);
-        builder.AddInput("b", b.Shape(), dtype);
-        builder.AddOutput("y", output.Shape(), dtype);
-        auto & node = builder.AddNode("concat", "pd_op.concat", { "a", "b" }, { "y" });
-        node.AddAttribute("axis", -1);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(node, { &a, &b }, { &output }));
+        const pir::AttributeMap            axis_attr{
+                       { "axis", ops.builder.int64_attr(-1) }
+        };
+        items.push_back(ops.Wire("pd_op.concat", { &a.view, &b.view }, { &output.view }, {}, axis_attr));
         RunItems(items, Options());
         for (int64_t row = 0; row < 26; ++row) {
             for (int64_t column = 0; column < 8; ++column) {
@@ -2256,16 +2774,15 @@ TEST(DefaultInternalLayout, PitchedConcatCopiesRectanglesWithoutCrossingBatchGap
 TEST(DefaultInternalLayout, PitchedMatrixPermutePreservesIndependentBatchStridesAndTileTails) {
     for (const auto dtype : { core::dtype::kInt8, core::dtype::kFloat16, core::dtype::kFloat32 }) {
         SCOPED_TRACE(core::DTypeName(dtype));
-        const Dims input_shape{ 2, 65, 67 }, output_shape{ 2, 67, 65 };
-        Builder    builder("pitched_matrix_permute");
-        builder.AddInput("x", input_shape, dtype);
-        builder.AddOutput("y", output_shape, dtype);
-        auto & node = builder.AddNode("permute", "pd_op.permute_single_axis", { "x" }, { "y" });
-        node.AddAttribute("from", 2);
-        node.AddAttribute("to", 1);
+        const Dims                         input_shape{ 2, 65, 67 }, output_shape{ 2, 67, 65 };
+        PirItems                           ops;
         Buffer                             input(dtype, input_shape, 3), output(dtype, output_shape, 7);
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(node, { &input }, { &output }));
+        const pir::AttributeMap            permute_attrs{
+                       { "from", ops.builder.int64_attr(2) },
+                       { "to",   ops.builder.int64_attr(1) }
+        };
+        items.push_back(ops.Wire("pd_op.permute_single_axis", { &input.view }, { &output.view }, {}, permute_attrs));
         for (int frame = 0; frame < 2; ++frame) {
             input.Reset(frame ? 5 : 3);
             output.Reset(frame ? 11 : 7);
@@ -2298,35 +2815,27 @@ TEST(DefaultInternalLayout, PitchedSplitConcatReverseSliceAndPermuteKeepLogicalC
         for (int64_t i = 0; i < input.Count(); ++i) {
             input.Set(i, i % 127 - 63);
         }
-        Builder builder("internal_movement_pitches");
-        builder.AddInput("input", shape, dtype);
-        builder.AddTensor("x", shape, dtype);
-        builder.AddTensor("a", first, dtype);
-        builder.AddTensor("b", second, dtype);
-        builder.AddTensor("joined", shape, dtype);
-        builder.AddTensor("sliced", second, dtype);
-        builder.AddTensor("moved", permuted, dtype);
-        builder.AddOutput("output", permuted, dtype);
-        auto & split = builder.AddNode("split", "pd_op.split", { "x" }, { "a", "b" });
-        split.AddAttribute("axis", 1);
-        auto & concat = builder.AddNode("concat", "pd_op.concat", { "b", "a" }, { "joined" });
-        concat.AddAttribute("axis", 1);
-        auto & slice = builder.AddNode("slice", "pd_op.slice", { "joined" }, { "sliced" });
-        slice.AddAttribute("axes", Dims{ 1 });
-        slice.AddAttribute("starts", Dims{ 4 });
-        slice.AddAttribute("ends", Dims{ -6 });
-        slice.AddAttribute("strides", Dims{ -2 });
-        auto & permute = builder.AddNode("permute", "pd_op.permute_single_axis", { "sliced" }, { "moved" });
-        permute.AddAttribute("from", 0);
-        permute.AddAttribute("to", 1);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(builder.AddNode("copy_in", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
-        items.push_back(Wire(split, { &x }, { &a, &b }));
-        items.push_back(Wire(concat, { &b, &a }, { &joined }));
-        items.push_back(Wire(slice, { &joined }, { &sliced }));
-        items.push_back(Wire(permute, { &sliced }, { &moved }));
-        items.push_back(
-            Wire(builder.AddNode("copy_out", "pd_op.copy", { "moved" }, { "output" }), { &moved }, { &output }));
+        items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
+        const pir::AttributeMap axis_attr{
+            { "axis", ops.builder.int64_attr(1) }
+        };
+        items.push_back(ops.Wire("pd_op.split", { &x.view }, { &a.view, &b.view }, {}, axis_attr));
+        items.push_back(ops.Wire("pd_op.concat", { &b.view, &a.view }, { &joined.view }, {}, axis_attr));
+        const pir::AttributeMap slice_attrs{
+            { "axes",    ops.Ints({ 1 })  },
+            { "starts",  ops.Ints({ 4 })  },
+            { "ends",    ops.Ints({ -6 }) },
+            { "strides", ops.Ints({ -2 }) }
+        };
+        items.push_back(ops.Wire("pd_op.slice", { &joined.view }, { &sliced.view }, {}, slice_attrs));
+        const pir::AttributeMap permute_attrs{
+            { "from", ops.builder.int64_attr(0) },
+            { "to",   ops.builder.int64_attr(1) }
+        };
+        items.push_back(ops.Wire("pd_op.permute_single_axis", { &sliced.view }, { &moved.view }, {}, permute_attrs));
+        items.push_back(ops.Wire("pd_op.copy", { &moved.view }, { &output.view }));
         const auto before = input.Snapshot();
         for (int frame = 0; frame < 4; ++frame) {
             SCOPED_TRACE(frame);
@@ -2364,20 +2873,16 @@ void SetAdapterValues(Buffer & buffer, double offset = 0) {
 
 TEST(DefaultInternalLayout, PitchedAttentionForwardsAllOperandAndResultDescriptors) {
     for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
-        Buffer  q(dtype, { 2, 2, 5, 3 }), k(dtype, { 2, 2, 5, 3 }), v(dtype, { 2, 2, 5, 4 });
-        Buffer  mask(dtype, { 1, 2, 5, 5 }), y(dtype, { 2, 2, 5, 4 });
-        Builder builder("internal_attention_pitches");
-        builder.AddTensor("q", q.Shape(), dtype);
-        builder.AddTensor("k", k.Shape(), dtype);
-        builder.AddTensor("v", v.Shape(), dtype);
-        builder.AddTensor("mask", mask.Shape(), dtype);
-        builder.AddTensor("y", y.Shape(), dtype);
-        auto & node = builder.AddNode("attention", "pd_op.attention", { "q", "k", "v", "mask" }, { "y" });
-        node.AddAttribute("q_num_heads", 2);
-        node.AddAttribute("kv_num_heads", 2);
-        node.AddAttribute("qk_scale", .5f);
+        Buffer                             q(dtype, { 2, 2, 5, 3 }), k(dtype, { 2, 2, 5, 3 }), v(dtype, { 2, 2, 5, 4 });
+        Buffer                             mask(dtype, { 1, 2, 5, 5 }), y(dtype, { 2, 2, 5, 4 });
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(node, { &q, &k, &v, &mask }, { &y }));
+        const pir::AttributeMap            attrs{
+                       { "q_num_heads",  ops.builder.int64_attr(2)   },
+                       { "kv_num_heads", ops.builder.int64_attr(2)   },
+                       { "qk_scale",     ops.builder.float_attr(.5f) }
+        };
+        items.push_back(ops.Wire("pd_op.attention", { &q.view, &k.view, &v.view, &mask.view }, { &y.view }, {}, attrs));
         CompactReference reference;
         for (int frame = 0; frame < 4; ++frame) {
             const bool pitched = frame == 1 || frame == 2;
@@ -2409,24 +2914,15 @@ TEST(DefaultInternalLayout, PitchedYoloDecodeForwardsBroadcastOperandsAndResult)
         Buffer divisor(dtype, { 1 }), scale(dtype, { 1, 7 }), y(dtype, { 2, 7, 7 });
         SetAdapterValues(weight, .25);
         divisor.Set(0, 2);
-        Builder builder("internal_decode_pitches");
-        for (const auto & [name, buffer] : std::map<std::string, Buffer *>{
-                 { "raw",     &raw     },
-                 { "weight",  &weight  },
-                 { "left",    &left    },
-                 { "right",   &right   },
-                 { "divisor", &divisor },
-                 { "scale",   &scale   },
-                 { "y",       &y       }
-        }) {
-            builder.AddTensor(name, buffer->Shape(), dtype);
-        }
-        auto & node = builder.AddNode("decode", "pd_op.yolo_decode",
-                                      { "raw", "weight", "left", "right", "divisor", "scale" }, { "y" });
-        node.AddAttribute("classnum", 3);
-        node.AddAttribute("gridnum", 4);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(node, { &raw, &weight, &left, &right, &divisor, &scale }, { &y }, { 1 }));
+        const pir::AttributeMap            attrs{
+                       { "classnum", ops.builder.int64_attr(3) },
+                       { "gridnum",  ops.builder.int64_attr(4) }
+        };
+        items.push_back(ops.Wire("pd_op.yolo_decode",
+                                 { &raw.view, &weight.view, &left.view, &right.view, &divisor.view, &scale.view },
+                                 { &y.view }, { 1 }, attrs));
         CompactReference reference;
         const auto       before_weight = weight.Snapshot();
         for (int frame = 0; frame < 4; ++frame) {
@@ -2469,40 +2965,20 @@ TEST(DefaultInternalLayout, PitchedSEUsesWholeSpatialReductionBeforeFinalGating)
         for (auto * buffer : { &w0, &b0, &w1, &b1 }) {
             SetAdapterValues(*buffer);
         }
-        Builder builder("internal_se_pitches");
-        for (const auto & [name, buffer] : std::map<std::string, Buffer *>{
-                 { "x",  &x  },
-                 { "w0", &w0 },
-                 { "b0", &b0 },
-                 { "w1", &w1 },
-                 { "b1", &b1 },
-                 { "y",  &y  }
-        }) {
-            builder.AddTensor(name, buffer->Shape(), buffer->Type());
-        }
-        std::vector<std::string> names{ "x", "w0", "b0", "w1", "b1" };
-        if (dtype == core::dtype::kInt8) {
-            for (const auto & [name, buffer] : std::map<std::string, Buffer *>{
-                     { "xs", &xs },
-                     { "xz", &xz },
-                     { "gs", &gs },
-                     { "gz", &gz },
-                     { "ys", &ys },
-                     { "yz", &yz }
-            }) {
-                builder.AddInitializer(name, buffer->Shape(), buffer->Type());
-            }
-            names.insert(names.end(), { "xs", "xz", "gs", "gz", "ys", "yz" });
-        }
-        auto & node = builder.AddNode("se", "pd_op.se_module", names, { "y" });
-        node.AddAttribute("c0", 5);
-        node.AddAttribute("c1", 7);
-        node.AddAttribute("precision", dtype == core::dtype::kInt8 ? "int8" : "float");
+        PirItems                ops;
+        const pir::AttributeMap se_attrs = {
+            { "c0",        ops.builder.int64_attr(5)                                            },
+            { "c1",        ops.builder.int64_attr(7)                                            },
+            { "precision", ops.builder.str_attr(dtype == core::dtype::kInt8 ? "int8" : "float") }
+        };
         std::vector<std::unique_ptr<Item>> items;
         items.push_back(dtype == core::dtype::kInt8 ?
-                            Wire(node, { &x, &w0, &b0, &w1, &b1, &xs, &xz, &gs, &gz, &ys, &yz }, { &y },
-                                 { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) :
-                            Wire(node, { &x, &w0, &b0, &w1, &b1 }, { &y }, { 1, 2, 3, 4 }));
+                            ops.Wire("pd_op.se_module",
+                                     { &x.view, &w0.view, &b0.view, &w1.view, &b1.view, &xs.view, &xz.view, &gs.view,
+                                       &gz.view, &ys.view, &yz.view },
+                                     { &y.view }, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, se_attrs) :
+                            ops.Wire("pd_op.se_module", { &x.view, &w0.view, &b0.view, &w1.view, &b1.view },
+                                     { &y.view }, { 1, 2, 3, 4 }, se_attrs));
         CompactReference reference;
         for (int frame = 0; frame < 4; ++frame) {
             const bool pitched = frame == 1 || frame == 2;
@@ -2534,18 +3010,16 @@ TEST(DefaultInternalLayout, PitchedGatherAndIncompatibleReshapeMaterializeLogica
         indices.Set(0, 4);
         indices.Set(1, -4);
         indices.Set(2, 2);
-        Builder builder("internal_gather_view_pitches");
-        builder.AddTensor("x", x.Shape(), dtype);
-        builder.AddInitializer("indices", indices.Shape(), indices.Type());
-        builder.AddTensor("gathered", gathered.Shape(), dtype);
-        builder.AddTensor("y", y.Shape(), dtype);
-        auto & gather = builder.AddNode("gather", "pd_op.gather", { "x", "indices" }, { "gathered" });
-        gather.AddAttribute("axis", 1);
-        auto & reshape = builder.AddNode("reshape", "pd_op.reshape", { "gathered" }, { "y" });
-        reshape.AddAttribute("shape", y.Shape());
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(gather, { &x, &indices }, { &gathered }, { 1 }));
-        items.push_back(Wire(reshape, { &gathered }, { &y }));
+        const pir::AttributeMap            gather_attrs{
+                       { "axis", ops.builder.int64_attr(1) }
+        };
+        items.push_back(ops.Wire("pd_op.gather", { &x.view, &indices.view }, { &gathered.view }, { 1 }, gather_attrs));
+        const pir::AttributeMap view_attrs{
+            { "shape", ops.Ints(y.Shape()) }
+        };
+        items.push_back(ops.Wire("pd_op.reshape", { &gathered.view }, { &y.view }, {}, view_attrs));
         for (int frame = 0; frame < 4; ++frame) {
             const bool pitched = frame == 1 || frame == 2;
             x.Reset(pitched ? 3 : 0);
@@ -2580,27 +3054,18 @@ TEST(DefaultInternalLayout, SkipNormalizationQuantizationPreservesPitchedBroadca
     sz.Set(0, -5);
     ys.Set(0, .03125);
     yz.Set(0, -7);
-    Builder builder("skip_norm_quantized_layout");
-    builder.AddInput("x", original, core::dtype::kInt8);
-    builder.AddInput("skip", skip_shape, core::dtype::kInt8);
-    builder.AddInput("gamma", affine, core::dtype::kFloat32);
-    builder.AddInput("bias", affine, core::dtype::kFloat32);
-    builder.AddOutput("y", original, core::dtype::kInt8);
-    for (const auto * name : { "xs", "ss", "ys" }) {
-        builder.AddInput(name, {}, core::dtype::kFloat32);
-    }
-    for (const auto * name : { "xz", "sz", "yz" }) {
-        builder.AddInput(name, {}, core::dtype::kInt8);
-    }
-    auto & node = builder.AddNode("normalize", "pd_op.skip_simplified_layer_norm",
-                                  { "x", "skip", "gamma", "bias", "xs", "xz", "ss", "sz", "ys", "yz" }, { "y" });
-    node.AddAttribute("axis", -1);
-    node.AddAttribute("epsilon", 1e-4f);
-    node.AddAttribute("precision", std::string("int8"));
-    node.AddAttribute("output_mask", 1);
+    PirItems                           ops;
     std::vector<std::unique_ptr<Item>> items;
-    items.push_back(
-        Wire(node, { &x, &skip, &gamma, &bias, &xs, &xz, &ss, &sz, &ys, &yz }, { &y }, { 4, 5, 6, 7, 8, 9 }));
+    const pir::AttributeMap            attrs{
+                   { "axis",        ops.builder.int64_attr(-1)    },
+                   { "epsilon",     ops.builder.float_attr(1e-4f) },
+                   { "precision",   ops.builder.str_attr("int8")  },
+                   { "output_mask", ops.builder.int64_attr(1)     }
+    };
+    items.push_back(ops.Wire(
+        "pd_op.skip_simplified_layer_norm",
+        { &x.view, &skip.view, &gamma.view, &bias.view, &xs.view, &xz.view, &ss.view, &sz.view, &ys.view, &yz.view },
+        { &y.view }, { 4, 5, 6, 7, 8, 9 }, attrs));
     const auto narrow = [](float value) {
         return float(_spe_fp16_(value));
     };
@@ -2678,45 +3143,37 @@ TEST(DefaultInternalLayout, ExtendedNormalizationRefreshesPitchedSuffixAndGroupR
         yz.Set(0, -7);
         const auto xs_snapshot = xs.Snapshot(), xz_snapshot = xz.Snapshot(), ys_snapshot = ys.Snapshot(),
                    yz_snapshot = yz.Snapshot();
-        Builder builder("extended_normalization_layout_refresh");
-        builder.AddInput("input", original, test.dtype);
-        builder.AddTensor("x", original, test.dtype);
-        builder.AddTensor("y", original, test.dtype);
-        builder.AddOutput("output", original, test.dtype);
-        builder.AddInput("gamma", affine, affine_dtype);
-        builder.AddInput("beta", affine, affine_dtype);
-        for (const auto name : { "xs", "ys" }) {
-            builder.AddInput(name, {}, core::dtype::kFloat32);
-        }
-        for (const auto name : { "xz", "yz" }) {
-            builder.AddInput(name, {}, core::dtype::kInt8);
-        }
-        const auto operands =
-            test.grouped ? (quantized ? std::vector<std::string>{ "x", "gamma", "beta", "xs", "xz", "ys", "yz" } :
-                                        std::vector<std::string>{ "x", "gamma", "beta", "", "", "", "" }) :
-                           std::vector<std::string>{ "x", "gamma", "", "", "", "" };
-        auto & norm =
-            builder.AddNode("normalize", test.grouped ? "pd_op.group_norm" : "pd_op.rms_norm", operands, { "y" });
-        norm.AddAttribute("axis", 2);
-        norm.AddAttribute("epsilon", 1e-4f);
-        norm.AddAttribute("stash_type", 1);
-        norm.AddAttribute("precision", std::string(quantized ? "int8" : "float"));
+        PirItems          ops;
+        const auto        norm_kind  = test.grouped ? "pd_op.group_norm" : "pd_op.rms_norm";
+        pir::AttributeMap norm_attrs = {
+            { "axis",       ops.builder.int64_attr(2)                          },
+            { "epsilon",    ops.builder.float_attr(1e-4f)                      },
+            { "stash_type", ops.builder.int64_attr(1)                          },
+            { "precision",  ops.builder.str_attr(quantized ? "int8" : "float") }
+        };
         if (test.grouped) {
-            norm.AddAttribute("channel_axis", 3);
-            norm.AddAttribute("groups", 2);
-            norm.AddAttribute("group_affine", 0);
-            norm.AddAttribute("round_normalized", 1);
+            norm_attrs.insert({
+                { "channel_axis",     ops.builder.int64_attr(3) },
+                { "groups",           ops.builder.int64_attr(2) },
+                { "group_affine",     ops.builder.int64_attr(0) },
+                { "round_normalized", ops.builder.int64_attr(1) }
+            });
         }
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(builder.AddNode("copy_in", "pd_op.copy", { "input" }, { "x" }), { &input }, { &x }));
+        items.push_back(ops.Wire("pd_op.copy", { &input.view }, { &x.view }));
         if (quantized) {
-            items.push_back(Wire(norm, { &x, &gamma, &beta, &xs, &xz, &ys, &yz }, { &y }, { 3, 4, 5, 6 }));
+            items.push_back(ops.Wire(norm_kind,
+                                     { &x.view, &gamma.view, &beta.view, &xs.view, &xz.view, &ys.view, &yz.view },
+                                     { &y.view }, { 3, 4, 5, 6 }, norm_attrs));
         } else if (test.grouped) {
-            items.push_back(Wire(norm, { &x, &gamma, &beta, nullptr, nullptr, nullptr, nullptr }, { &y }));
+            items.push_back(ops.Wire(norm_kind,
+                                     { &x.view, &gamma.view, &beta.view, nullptr, nullptr, nullptr, nullptr },
+                                     { &y.view }, {}, norm_attrs));
         } else {
-            items.push_back(Wire(norm, { &x, &gamma, nullptr, nullptr, nullptr, nullptr }, { &y }));
+            items.push_back(ops.Wire(norm_kind, { &x.view, &gamma.view, nullptr, nullptr, nullptr, nullptr },
+                                     { &y.view }, {}, norm_attrs));
         }
-        items.push_back(Wire(builder.AddNode("copy_out", "pd_op.copy", { "y" }, { "output" }), { &y }, { &output }));
+        items.push_back(ops.Wire("pd_op.copy", { &y.view }, { &output.view }));
         const auto * x_descriptor = &x.view;
         const auto * y_descriptor = &y.view;
         for (int frame = 0; frame < 4; ++frame) {
@@ -2796,17 +3253,15 @@ TEST(DefaultInternalLayout, SpatialNormalizationRefreshesDirectAndGatherPlans) {
         for (const bool channel_last : { false, true }) {
             const Dims original = channel_last ? Dims{ 2, 3, 5, 10 } : Dims{ 2, 10, 3, 5 };
             Buffer     x(dtype, original), y(dtype, original), gamma(dtype, { 10 }), beta(dtype, { 10 });
-            Builder    builder("spatial_norm_plan_refresh");
-            builder.AddInput("x", original, dtype);
-            builder.AddInput("gamma", { 10 }, dtype);
-            builder.AddInput("beta", { 10 }, dtype);
-            builder.AddOutput("y", original, dtype);
-            auto & node =
-                builder.AddNode("norm", "pd_op.instance_norm", { "x", "gamma", "beta", "", "", "", "" }, { "y" });
-            node.AddAttribute("channel_axis", channel_last ? -1 : 1);
-            node.AddAttribute("epsilon", 1e-5f);
+            PirItems   ops;
             std::vector<std::unique_ptr<Item>> items;
-            items.push_back(Wire(node, { &x, &gamma, &beta, nullptr, nullptr, nullptr, nullptr }, { &y }));
+            const pir::AttributeMap            attrs{
+                           { "channel_axis", ops.builder.int64_attr(channel_last ? -1 : 1) },
+                           { "epsilon",      ops.builder.float_attr(1e-5f)                 }
+            };
+            items.push_back(ops.Wire("pd_op.instance_norm",
+                                     { &x.view, &gamma.view, &beta.view, nullptr, nullptr, nullptr, nullptr },
+                                     { &y.view }, {}, attrs));
             for (int frame = 0; frame < 4; ++frame) {
                 const Dims    shape   = frame == 2 ? (channel_last ? Dims{ 3, 7, 10 } : Dims{ 3, 10, 7 }) : original;
                 const int64_t spatial = frame == 2 ? 7 : 15;
@@ -2864,28 +3319,17 @@ TEST(DefaultInternalLayout, SuffixNormalizationClipsBatchesAtAffineAndStatisticB
             gamma(core::dtype::kFloat16, affine_shape), bias(core::dtype::kFloat16, affine_shape),
             y(core::dtype::kFloat16, shape), mean(core::dtype::kFloat32, stat_shape),
             inverse(core::dtype::kFloat32, stat_shape), residual(core::dtype::kFloat16, shape);
-        Builder builder("suffix_affine_reuse");
-        for (const auto & entry : std::map<std::string, Buffer *>{
-                 { "x",        &x        },
-                 { "skip",     &skip     },
-                 { "gamma",    &gamma    },
-                 { "bias",     &bias     },
-                 { "y",        &y        },
-                 { "mean",     &mean     },
-                 { "inverse",  &inverse  },
-                 { "residual", &residual }
-        }) {
-            builder.AddTensor(entry.first, entry.second->Shape(), entry.second->Type());
-        }
-        auto & node = builder.AddNode("norm", "pd_op.skip_simplified_layer_norm",
-                                      { "x", "skip", "gamma", "bias", "", "", "", "", "", "" },
-                                      { "y", "mean", "inverse", "residual" });
-        node.AddAttribute("axis", -1);
-        node.AddAttribute("epsilon", 1e-5f);
-        node.AddAttribute("output_mask", 15);
+        PirItems                           ops;
         std::vector<std::unique_ptr<Item>> items;
-        items.push_back(Wire(node, { &x, &skip, &gamma, &bias, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
-                             { &y, &mean, &inverse, &residual }));
+        const pir::AttributeMap            attrs{
+                       { "axis",        ops.builder.int64_attr(-1)    },
+                       { "epsilon",     ops.builder.float_attr(1e-5f) },
+                       { "output_mask", ops.builder.int64_attr(15)    }
+        };
+        items.push_back(ops.Wire(
+            "pd_op.skip_simplified_layer_norm",
+            { &x.view, &skip.view, &gamma.view, &bias.view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
+            { &y.view, &mean.view, &inverse.view, &residual.view }, {}, attrs));
         for (int frame = 0; frame < 2; ++frame) {
             x.Reset(pitched ? 3 : 0);
             skip.Reset(0);

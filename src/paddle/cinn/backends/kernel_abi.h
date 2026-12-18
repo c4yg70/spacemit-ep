@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-#include "spine_kernel_ext/inc/spine_kernel_artifacts.h"
+#include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
 namespace cinn::ir {
 struct Call;
@@ -23,6 +23,7 @@ int SpeElementBytes(const std::string & dtype);
 int SpeRequiredIntAttr(const ir::Call * op, const char * key);
 std::string SpeUnaryOpEnum(const std::string & semantic);
 std::string SpeBinaryOpEnum(const std::string & semantic);
+std::string SpeReduceOpEnum(const std::string & semantic);
 
 using NsSelector = SpeKernelNs (*)(SpeKernelTarget arch, const ir::Call * op);
 using TemplateMaker = std::string (*)(const ir::Call * op);

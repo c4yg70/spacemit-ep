@@ -19,43 +19,47 @@ if(NOT SPINE_KERNEL_ENABLE_IME2
   set(SPINE_KERNEL_EXT_IME2_SRCS)
 endif()
 
+# Embed the upstream runtime objects so the EP, EPC and JIT share one runtime.
 add_library(
   ${TARGET_NAME} SHARED
-  src/spine_kernel_artifacts.cc
+  src/spe_kernel_artifacts.cc
   ${SPINE_KERNEL_EXT_SCALAR_SRCS}
   ${SPINE_KERNEL_EXT_RVV_SRCS}
   ${SPINE_KERNEL_EXT_IME2_SRCS}
+  ../contrib_ops/grid_sample.cc
   ../contrib_ops/rotary_embedding.cc
   ../contrib_ops/attention.cc
   ../contrib_ops/attention_impl.cc
   ../contrib_ops/swin_attention.cc
+  ../contrib_ops/whole_operator_workspace.cc
   ../contrib_ops/yolo_decode.cc
   ../contrib_ops/permute_expand_single_axis.cc
-  $<TARGET_OBJECTS:spacemit_spert_objects>)
+  $<TARGET_OBJECTS:spert_objs>)
 spine_configure_core_target(${TARGET_NAME})
 
 target_include_directories(
   ${TARGET_NAME}
-  PUBLIC ${CMAKE_CURRENT_LIST_DIR}/inc ${SPINE_KERNEL_SRC_DIR}/inc
-         ${SPERT_INCLUDE_DIR} ${CMAKE_CURRENT_LIST_DIR}/..
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/inc>
+         $<BUILD_INTERFACE:${SPINE_KERNEL_SRC_DIR}/inc>
+         $<BUILD_INTERFACE:${SPERT_INCLUDE_DIR}>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/..>
          $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/spacemit_ep>
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${SPINE_KERNEL_SRC_DIR}/src
-          ${SPINE_KERNEL_SRC_DIR}/utils ${SPINE_ARCH_INCLUDE_DIR})
+          ${SPINE_KERNEL_SRC_DIR}/utils)
 target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
-# The common core layer is whole-archived so that every one of its objects (the
-# memory pool singleton in particular) is part of this DSO rather than being
-# pulled in object-by-object. MIMALLOC_LIB follows it on the line because the
-# pool's allocator is mimalloc; fmt is header-only (FMT_HEADER_ONLY).
+# Include the shared runtime utilities even when only generated code uses them.
 target_link_libraries(
   ${TARGET_NAME}
+  PUBLIC $<BUILD_INTERFACE:spine::tensor_types>
   PRIVATE -Wl,--whole-archive
           ${SPINE_KERNEL_TARGET}
           -Wl,--no-whole-archive
-          $<TARGET_PROPERTY:spert,LINK_LIBRARIES>
+          Threads::Threads
+          ${CMAKE_DL_LIBS}
           -Wl,--whole-archive
           spacemit_core_common
-          -Wl,--no-whole-archive
-          ${MIMALLOC_LIB})
+          -Wl,--no-whole-archive)
 
 # Keep the SPE module's virtual-PC period independent of extension text growth.
 # Supported K1/K3 instruction caches span at most 64 KiB / 4 ways per index
@@ -91,6 +95,7 @@ set_target_properties(
   ${TARGET_NAME} PROPERTIES VERSION ${SPACEMIT_EP_VERSION}
                             SOVERSION ${SPACEMIT_EP_SOVERSION})
 set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN")
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   target_compile_definitions(${TARGET_NAME}
@@ -108,8 +113,17 @@ if(SPINE_KERNEL_ENABLE_RVV
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME2=1)
 endif()
 
-install(
-  TARGETS ${TARGET_NAME}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(PROJECT_NAME STREQUAL "onnxruntime_ep_spacemit")
+  install(
+    TARGETS ${TARGET_NAME}
+    EXPORT spacemit_epTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+else()
+  install(
+    TARGETS ${TARGET_NAME}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

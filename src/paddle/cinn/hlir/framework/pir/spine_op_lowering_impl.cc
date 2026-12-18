@@ -829,7 +829,7 @@ ir::LoweredFunc SpineOpLowererImpl::LowerInit(
         const auto access = GetSpmdParallelInterface(CompatibleInfo::OpName(sub))->DescribeTileAccess(sub, shapes);
         auto invocation = spe::MakeOpTileInvocation(sub_op, input_slots, bound_inputs, outputs, access);
         spe::VerifyInvocationCoverage(&invocation, {}, {});
-        const auto body = spe::LowerOpMulti(invocation, tile_ctx);
+        auto body = spe::LowerOpMulti(invocation, tile_ctx);
         const auto & copies = buffers_.Copies(sub_op);
         auto statements = body->stmts();
         const bool has_body = !statements.empty();

@@ -1,8 +1,12 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **177 个 `pd_op.*`**。其中 **130** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **183 个 `pd_op.*`**。其中 **136** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
+
+Default 与 TileCompiler 共用逻辑张量类型。`kBool` 与 `BoolType`、`kUInt8` 与 `UInt8Type` 分别双向转换。
+`Cast.to` 与输出类型冲突时，导入错误包含源节点名。标量在 PIR 中保留空维度，未知秩使用未设置的 `DDim`。
+`Squeeze([1])` 的结果是标量，其 `Shape` 输出为长度零的 INT64 向量。标量执行 `Flatten(axis=0)` 得到 `[1,1]`。
 
 `com.microsoft::DynamicQuantizeMatMul` v1 在导入时将左输入接到
 `pd_op.dynamic_quantize_linear` 和 `pd_op.dequantize_linear`。左侧 DQ 使用动态量化产生的 INT8
@@ -25,6 +29,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.add_n` | `x[]` → `out` | 无 | 对输入列表逐元素求和。 |
 | `pd_op.atan2` | `x, y` → `out` | 无 | 以 `x` 为纵坐标、`y` 为横坐标，求带象限的角。 |
 | `pd_op.bitwise_and` | `x, y` → `out` | 无 | 逐元素按位与。 |
+| `pd_op.bitwise_not` | `x` → `out` | 无 | 逐元素按位取反。 |
 | `pd_op.bitwise_or` | `x, y` → `out` | 无 | 逐元素按位或。 |
 | `pd_op.bitwise_xor` | `x, y` → `out` | 无 | 逐元素按位异或。 |
 | `pd_op.cast` | `x` → `out` | `dtype: DataType` | 逐元素转为目标 `dtype`，保持形状。 |
@@ -42,6 +47,8 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.floor` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向下取整。 |
 | `pd_op.floor_divide` | `x, y` → `out` | 无 | 逐元素相除后向下取整。 |
 | `pd_op.gelu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `approximate: bool = false`, `precision: str = "float"` | 高斯误差线性激活。YAML 的 `approximate` 为布尔值，Default 执行使用字符串 `"none"`（erf 公式）或 `"tanh"`。 [Default 一元算子] |
+| `pd_op.geglu` | `x, gate` → `out` | `approximate: str = "none"` | 融合 GeGLU：`gelu(x, approximate) * gate`。`approximate` 须为 `"none"` 或 `"tanh"`；仅支持非量化同类型 FP32/FP16 且要求 `x`、`gate`、`out` 严格同形（不支持广播）。Default 与 TileCompiler 均支持。 |
+| `pd_op.swiglu` | `x, gate` → `out` | 无 | 融合 SwiGLU：`swish(x) * gate = (x * sigmoid(x)) * gate`。仅支持非量化同类型 FP32/FP16 且要求 `x`、`gate`、`out` 严格同形（不支持广播）。Default 与 TileCompiler 均支持。 |
 | `pd_op.greater_than` | `x, y` → `out` | 无 | 逐元素大于比较。 |
 | `pd_op.greater_equal` | `x, y` → `out` | 无 | 逐元素大于等于比较。 |
 | `pd_op.hard_sigmoid` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `slope: float = 0.2`, `offset: float = 0.5`, `precision: str = "float"` | 将 `slope * x + offset` 限制在 `[0, 1]`。 |
@@ -53,6 +60,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.less_equal` | `x, y` → `out` | 无 | 逐元素小于等于比较。 |
 | `pd_op.log` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然对数。 |
 | `pd_op.logical_and` | `x, y` → `out` | 无 | 逐元素逻辑与。 |
+| `pd_op.logical_not` | `x` → `out` | 无 | 逐元素逻辑非。 |
 | `pd_op.logical_or` | `x, y` → `out` | 无 | 逐元素逻辑或。 |
 | `pd_op.logical_xor` | `x, y` → `out` | 无 | 逐元素逻辑异或。 |
 | `pd_op.maximum` | `x, y` → `out` | 无 | 按广播规则取两个值的较大值。 |
@@ -78,7 +86,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.swish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x * sigmoid(x)`。Default 的推理属性 `beta` 可将 sigmoid 的输入改为 `beta * x`，缺省为 `1`。 [Default 一元算子] |
 | `pd_op.tan` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正切。 |
 | `pd_op.tanh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正切。 |
-| `pd_op.where` | `condition, x, y` → `out` | 无 | 按布尔 `condition` 在 `x`、`y` 中逐元素选择。 |
+| `pd_op.where` | `condition, x, y` → `out` | 无 | 三个输入按尾轴进行多向广播，按布尔 `condition` 在同型的 `x`、`y` 中逐元素选择，保持数据类型。 |
 
 ### 归约与归一化
 
@@ -95,7 +103,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.reduce_as` | `x, target` → `out` | 无 | 归约广播产生的维度，将结果形状匹配到 `target`。 |
 | `pd_op.sum` | `x` → `out` | `axis: IntArray = {}`\*, `dtype: DataType = DataType::UNDEFINED`, `keepdim: bool = false` | 沿 `axis` 求和，`dtype` 指定结果类型，可带 INT8 输入和输出编码。 |
 | `pd_op.variance` | `x` → `out` | `axis: int64_t[] = {}`, `keepdim: bool = false` | 沿 `axis` 求方差。 |
-| `pd_op.batch_norm` | `x, scale, bias, mean, variance` → `out` | `epsilon: float = 1e-5`, `momentum: float = 0.9`, `is_test: bool = true`, `use_global_stats: bool = false` | 使用给定均值、方差、缩放和偏置完成推理批归一化。 |
+| `pd_op.batch_norm` | `x, scale, bias, mean, variance` → `out` | `epsilon: float = 1e-5`, `momentum: float = 0.9`, `is_test: bool = true`, `use_global_stats: bool = false`, `channel_axis: int64_t = -1` | 沿 `channel_axis` 使用给定均值、方差、缩放和偏置完成推理批归一化。 |
 | `pd_op.group_norm` | `x, scale, bias, x_scale, x_zp, out_scale, out_zp` → `y` | `epsilon: float = 1e-5`, `groups: int64_t = 1`, `channel_axis: int64_t = -1`, `group_affine: int64_t = 0`, `round_normalized: int64_t = 1`, `stash_type: int64_t = 1`, `precision: str = "float"` | 按组归一化空间和通道，`group_affine` 选择按组或按通道的仿射参数。 |
 | `pd_op.instance_norm` | `x, scale, bias, x_scale, x_zp, out_scale, out_zp` → `y` | `epsilon: float = 1e-5`, `channel_axis: int64_t = -1`, `stash_type: int64_t = 1`, `precision: str = "float"` | 对每个实例的各通道分别归一化，再施加仿射参数。 |
 | `pd_op.layer_norm` | `x, scale, bias?, x_scale?, x_zp?, out_scale?, out_zp?` → `out` | `epsilon: double = 1e-5`, `axis: int64_t = -1`, `precision: str = "float"`, `stash_type: int = 1` | 归一化从 `axis` 起的轴后缀，乘 `scale` 并可加 `bias`。推理接口返回主结果。 |
@@ -111,7 +119,7 @@ MatMul 绑定原节点的结果和来源信息。
 | --- | --- | --- | --- |
 | `pd_op.arange` | 无 → `out` | `start: Scalar`\*, `end: Scalar`\*, `step: Scalar`\*, `dtype: DataType = DataType::INT64` | 用 `start`、`end`、`step` 生成一维半开区间序列。 |
 | `pd_op.assign` | `x` → `out` | 无 | 赋值/恒等语义。ONNX `Identity` 导入为此操作。 |
-| `pd_op.assign_value` | 无 → `out` | `shape: int64_t[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 生成静态张量。单值广播到所有元素，完整列表按逻辑顺序写入。INT64 值以整数保留。 |
+| `pd_op.assign_value` | 无 → `out` | `shape: int64_t[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 生成静态张量。单值广播到所有元素，完整列表按逻辑顺序写入。INT64/UINT64 以无损 64 位整数保留。常量 shape 的 ONNX `ConstantOfShape` 导入为此操作。 |
 | `pd_op.assign_value_` | `output` → `out` | `shape: int[]`, `dtype: DataType`, `values: Scalar[]`, `place: Place = {}` | 带已有 `output` 操作数的赋值形式，YAML 声明写入 `output`。 |
 | `pd_op.data` | 无 → `out` | `name: str`, `shape: IntArray`\*, `dtype: DataType`, `place: Place` | 用名称、形状、类型和位置描述一个数据输入。 |
 | `pd_op.empty` | 无 → `out` | `shape: IntArray`\*, `dtype: DataType = DataType::FLOAT32`, `place: Place = CPUPlace()` | 分配指定形状、类型和位置的未初始化张量。 |
@@ -135,9 +143,10 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.tile` | `x` → `out` | `repeat_times: int64_t[]` | 每轴重复整个输入区间，`out[d] = x[d] * repeat_times[d]`。重复次数非负，长度等于输入秩。支持重复次数可静态确定的 ONNX Expand。 |
 | `pd_op.pad` | `x` → `out` | `paddings: int[]`, `mode: str`\*, `pad_value: Scalar`\*, `pad_value_bits: int64_t`\* | 按逐轴 `[begin, end]` 成对裁剪和填充。`constant` 模式使用同型标量，省略时填零。浮点常量也可用 `pad_value_bits` 传递其 IEEE 位模式，两种填充值属性互斥。另支持 `edge` 和 `reflect`，反射宽度小于裁剪后的轴长。 |
 | `pd_op.gather` | `x, index` → `out` | `axis: int64_t = 0`, `index_is_scalar: bool = false` | 沿 `axis` 选取 INT32 或 INT64 索引指定的元素。标量索引由 `index_is_scalar` 表达。 |
+| `pd_op.gather_elements` | `x, index` → `out` | `axis: int64_t = 0` | 与输入同秩的逐元素索引采集：在 `axis` 维用 `index` 对应位置的值（支持负索引）替换坐标，输出形状与 `index` 相同。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |
-| `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true` | 按坐标网格重采样，属性控制插值、边界和坐标对齐。 |
+| `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true`, `data_format: str = "NCHW"` | 二维双线性或最近邻采样。X 和 out 同为 NCHW 或 NHWC，out 的批次、通道和类型取自 X，高宽取自 `grid[N,Hout,Wout,2]`。网格尾轴为 (x,y)。ONNX 导入显式写入其缺省值 `align_corners=false`。 |
 | `pd_op.depth_to_space` | `x` → `out` | `blocksize: int64_t`, `mode: str = "DCR"`, `data_format: str = "NCHW"`, `out_shape: int64_t[] = {}` | 按 `blocksize` 把通道数据重排到两个空间轴，排列由 `mode` 选择。 |
 | `pd_op.resize1d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在一维空间轴上重采样，目标尺寸来自 `out_shape`。 |
 | `pd_op.resize2d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NHWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在二维空间轴上重采样，目标尺寸来自 `out_shape`。 |
@@ -164,6 +173,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.dequantize_linear` | `x, scale, zero_point` → `out` | `quant_axis: int = -1`, `bit_length: int = 8`, `round_type: int = 0`, `data_format: str = "NCHW"`, `dtype: DataType = DataType::FLOAT32` | 将整数解码为 `(x - zero_point) * scale`。InferMeta 缺省 `dtype` 时跟随 `scale` 的类型。 |
 | `pd_op.requantize_linear` | `x, in_scale, in_zero_point, out_scale, out_zero_point` → `out` | 无 | 保持实值语义，将输入整数编码转换为输出整数编码。 |
 | `pd_op.dynamic_quantize_linear` | `x` → `out, scale, zero_point` | `dtype: DataType = DataType::UINT8` | 根据输入极值计算每张量编码，同时返回量化数据、F32 标量 scale 和整数标量 zero point。形状推断接收 F16/F32 输入，输出存储为 U8 或 I8。 |
+| `pd_op.lstm_recurrence` | `xw, r, bias?, initial_h?, initial_c? → y, y_h, y_c` | 无 | 单向前向 LSTM 递推，只做逐步 R·h、门计算和状态更新。`xw` 是输入投影 X·W 的结果 `[S,B,4H]`，由独立的 `pd_op.matmul` 产生，FP32 或 FP16。`r` 为行主序 `[4H,H]`，支持 FP32 或 FP16（按 `r` 自身元素类型派发对应 `spe_mv`，K3 上 FP16 `r` 走 IME2 `vfwmadot` 矩阵引擎），可选 FP32 bias 为 ONNX 原始 `[1,8H]`（Wb 与 Rb 两半在门 epilogue 相加）。初态为 `[1,B,H]`，dtype 与 `xw` 一致。固定输出 `[S,1,B,H]` 和两份 `[1,B,H]`，dtype 与 `xw` 一致，门序为 ONNX 的 IOFC。算子内部门计算与细胞态更新保持 FP32；FP16 `r` 仅在 `R·h` 投影前将当前 `h` 转为 FP16、投影后将 `R·h` 转回 FP32。本算子不携带属性，也不读取 X 和 W，不做持久化权重预处理，内部拷贝、清零与门运算均通过已注册的 SPE kernel 执行。并行：batch 不少于 worker 数时按 batch 行切分，各 worker 原地更新自己的行，无需步间同步；否则（典型为 batch=1）按隐藏列切分，每个 worker 计算自己列对应的 R 行（行主序 `[4H,H]` 中四个门各取同一段列）和门更新，隐藏状态双缓冲，每个时间步一次栅栏。门投影相加、两半 bias 合并及输出门相乘复用已注册的 FP32 二元 kernel；bias 合并复用已消费的 recurrent_gates 临时区，保持原加法顺序和 cell 更新表达式。每个 worker 优先用本核 TCM 存放门临时量（及 FP16 `r` 所需的 `h`/`R·h` 小缓冲）；剩余容量能容纳该 worker 负责的全部 R 行，且同一无同步区间内有多次投影时，才复制这些行复用。同步可能迁移执行核，因此每步同步完成后重新获取 TCM；权重缓存只能在同一步的 batch 行之间复用，或在无需同步时跨时间步复用。无可用 TCM 时使用原 DDR 工作区和权重。两种切分的逐元素运算相同，结果与 worker 数无关。 |
 
 ### 注意力、位置编码与模型复合算子
 

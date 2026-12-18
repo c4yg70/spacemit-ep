@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/pir/include/pass/pass_manager.h"
 
@@ -85,7 +86,7 @@ TEST(OptimizerNormalizationQdq, SingleOutputFamiliesDoNotCarryAuxiliaryOutputCon
                 builder.AddNode("q", "QuantizeLinear", { "real_y", "s", "z" }, { "y" });
             }
             auto       graph           = builder.Build();
-            auto       imported        = cinn::tile_compiler::SpineGraphImporter::Import(*graph, data);
+            auto       imported        = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
             const auto assert_contract = [&] {
                 size_t count = 0;
                 for (auto & op : *imported.program->block()) {
@@ -136,7 +137,7 @@ TEST(OptimizerNormalizationQdq, DefaultBindsHalfEncodingsOnlyWhenAuxiliaryResult
 
 TEST(OptimizerNormalizationQdq, RejectsNonScalarEncodingWithoutRegisteringFoldedConstants) {
     auto             source   = NormalizationQdq(false);
-    auto             imported = cinn::tile_compiler::SpineGraphImporter::Import(*source.graph, source.data);
+    auto             imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
     pir::Operation * q        = nullptr;
     for (auto & op : *imported.program->block()) {
         if (op.name() == "pd_op.quantize_linear") {
@@ -147,16 +148,14 @@ TEST(OptimizerNormalizationQdq, RejectsNonScalarEncodingWithoutRegisteringFolded
     auto scale = q->operand_source(1);
     scale.set_type(pir::MakeTensorType(imported.program->module_op().ir_context(),
                                        pir::Float16Type::get(pir::IrContext::Instance()), { 1, 1 }));
-    const auto       count = imported.initializers.size(), operations = imported.program->block()->size();
+    const auto       count = imported.tensor_data.Initializers().size(), operations = imported.program->block()->size();
     pir::PassManager pm(imported.program->module_op().ir_context());
-    auto             pass = pir::CreateQdqFusionPass(
-        [](const pir::Operation * op, const pir::Operation *) { return op->name() == "pd_op.simplified_layer_norm"; });
-    pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
-    pass->SetNotOwned<pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
-    pass->SetNotOwned<std::vector<pir::Value>>(pir::kQuantizationInitializersAttr, &imported.initializers);
+    auto             pass = pir::CreateExtendedQdqFusionPass({ pir::QdqBinding::Normalization });
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     pm.AddPass(std::move(pass));
     pm.Run(imported.program.get());
-    EXPECT_EQ(imported.initializers.size(), count);
+    EXPECT_EQ(imported.tensor_data.Initializers().size(), count);
     EXPECT_EQ(imported.program->block()->size(), operations);
     EXPECT_EQ(imported.outputs[0].defining_op(), q);
 }

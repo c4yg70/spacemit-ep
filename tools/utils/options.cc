@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "options.h"
+#include "provider_options.h"
 #include <charconv>
 #include <cmath>
 #include <iostream>
@@ -75,17 +76,9 @@ Options ParseOptions(int argc, char ** argv, bool imagenet) {
             auto n = ParseIndex(value);
             Require(n > 0 && n <= std::numeric_limits<int>::max(), "intra threads must be positive and fit int");
             o.intra_threads = static_cast<int>(n);
-        } else if (key == "--attr") {
+        } else if (key == "--options") {
             std::istringstream stream(value);
-            std::string        pair;
-            while (stream >> pair) {
-                auto pos = pair.find('|');
-                Require(pos != std::string::npos && pos > 0 && pos + 1 < pair.size() &&
-                            pair.find('|', pos + 1) == std::string::npos,
-                        "Invalid provider option: " + pair);
-                Require(o.attrs.emplace(pair.substr(0, pos), pair.substr(pos + 1)).second,
-                        "Duplicate provider option: " + pair.substr(0, pos));
-            }
+            tools::ReadProviderOptions(stream, o.attrs);
         } else if (!imagenet && key == "--output_dir") {
             o.output_dir = value;
         } else if (!imagenet && key == "--atol") {
@@ -110,7 +103,7 @@ Options ParseOptions(int argc, char ** argv, bool imagenet) {
     Require((o.atol >= 0 && o.rtol >= 0) || (std::isnan(o.atol) && std::isnan(o.rtol)),
             "atol and rtol must both be nonnegative finite numbers or both nan");
     Require(!o.spacemit || !o.onnx_model.empty(), "--spacemit requires --onnx_model");
-    Require(o.attrs.empty() || o.spacemit, "--attr requires --spacemit (provider options apply only to ONNX)");
+    Require(o.attrs.empty() || o.spacemit, "--options requires --spacemit (provider options apply only to ONNX)");
     return o;
 }
 
@@ -119,7 +112,7 @@ void PrintUsage(bool imagenet) {
               << " --epc_model BUNDLE --onnx_model MODEL --dataset DIR --context N\n"
               << "  Supply one model" << (imagenet ? ".\n" : " or both (ONNX is reference).\n")
               << "  --spacemit       Enable SpaceMIT EP for ONNX (default: CPU)\n"
-              << "  --attr 'KEY|VALUE KEY|VALUE'  EP provider options\n"
+              << "  --options 'KEY|VALUE KEY|VALUE'  EP provider options\n"
               << "  -x N             ORT intra-op threads (default: 1)\n"
               << "  --context N      Independent sessions (default: 1)\n";
     if (imagenet) {

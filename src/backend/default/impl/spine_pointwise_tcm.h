@@ -2,24 +2,64 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/spine_binary_broadcast_schedule.h"
 #include "backend/default/impl/spine_physical_row_schedule.h"
-#include "backend/default/impl/tensor_copy_utils.h"
-#include "spert.hpp"
+#include "backend/default/impl/spine_pointwise_view.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl::detail {
 class PointwiseTcmStaging {
   public:
-    void Prepare(DLDataType dtype, const NativeKernelOptions & options, bool enabled = true) {
-        const SpineArchInfoDef arch{ options.arch };
-        const bool k1 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA60 && options.vector_bits == 256;
-        const bool k3 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
-        // Use the measured pointwise limit of one vector register.
-        row_limit_bytes_ =
-            enabled && (k1 || k3) && HasNativeCore(arch.fields.core_arch_id) ? options.vector_bits / 8 : 0;
-        capacity_ = options.shared_mem_bytes;
-        bytes_    = core::DTypeBytes(dtype);
-        copy_     = row_limit_bytes_ && capacity_ ? SelectTensorCopy(dtype, options.arch) : nullptr;
+    PointwiseTcmStaging(DLDataType dtype, const NativeKernelOptions & options, bool eligible = true) :
+        bytes_(core::DTypeBytes(dtype)),
+        row_limit_bytes_(eligible ? RowLimit(options) : 0),
+        // Bind the optional copy independently of the first frame's TCM budget.
+        copy_(row_limit_bytes_ ? mlir::speir::spekernel::get_spe_memcpy2d_function(options.arch, bytes_) : nullptr) {}
+
+    void Schedule(const NativeKernelOptions & options, bool enabled = true) {
+        capacity_ = enabled && copy_ ? options.shared_mem_bytes : 0;
+    }
+
+    // Staging only compacts rectangles whose broadcasts and widths are
+    // unchanged. The same typed ABI adapter serves both execution paths.
+    template <class Kernel, class... Args>
+    void ComputeUnary(Kernel                                 kernel,
+                      const PhysicalRowSchedule::Rectangle & rect,
+                      const void *                           input,
+                      void *                                 output,
+                      spert::Context *                       context,
+                      Args... args) const {
+        const auto staged = RunUnary(rect, output, context, [&](int64_t offset, void * scratch, int64_t count) {
+            const auto pitch = count * bytes_;
+            CallUnary2D(kernel, { input, offset, pitch }, { scratch, 0, pitch }, 1, count, args...);
+        });
+        if (!staged) {
+            CallUnary2D(kernel, { input, rect.input_offset, rect.input_pitch },
+                        { output, rect.output_offset, rect.output_pitch }, rect.rows, rect.columns, args...);
+        }
+    }
+
+    template <class Kernel, class... Args>
+    void ComputeBinary(Kernel                                     kernel,
+                       const BinaryBroadcastSchedule::Rectangle & rect,
+                       void *                                     lhs,
+                       void *                                     rhs,
+                       void *                                     output,
+                       spert::Context *                           context,
+                       Args... args) const {
+        const auto staged =
+            RunBinary(rect, lhs, rhs, output, context, [&](void * a, void * b, void * scratch, int64_t count) {
+                const auto pitch = count * bytes_;
+                CallBinary2D(kernel, { a, 0, pitch }, { b, 0, pitch }, { scratch, 0, pitch }, 1, count, 1, count,
+                             args...);
+            });
+        if (!staged) {
+            CallBinary2D(kernel, InputView::FromElements(lhs, rect.lhs_offset, rect.lhs_pitch, bytes_),
+                         InputView::FromElements(rhs, rect.rhs_offset, rect.rhs_pitch, bytes_),
+                         OutputView::FromElements(output, rect.output_offset, rect.output_pitch, bytes_), rect.lhs_rows,
+                         rect.lhs_cols, rect.rhs_rows, rect.rhs_cols, args...);
+        }
     }
 
     template <typename Compute>
@@ -28,7 +68,7 @@ class PointwiseTcmStaging {
                   spert::Context *                       context,
                   Compute                                compute) const {
         const auto row_bytes = rectangle.columns * bytes_;
-        if (!copy_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
+        if (!capacity_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
             rectangle.input_pitch != row_bytes || rectangle.output_pitch <= row_bytes) {
             return false;
         }
@@ -59,7 +99,7 @@ class PointwiseTcmStaging {
                    spert::Context *                           context,
                    Compute                                    compute) const {
         const auto row_bytes = rectangle.cols * bytes_;
-        if (!copy_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
+        if (!capacity_ || !context || rectangle.rows < 2 || row_bytes > row_limit_bytes_ ||
             rectangle.lhs_rows != rectangle.rows || rectangle.rhs_rows != rectangle.rows ||
             rectangle.lhs_cols != rectangle.cols || rectangle.rhs_cols != rectangle.cols) {
             return false;
@@ -109,6 +149,14 @@ class PointwiseTcmStaging {
     }
 
   private:
+    static int64_t RowLimit(const NativeKernelOptions & options) {
+        const SpineArchInfoDef arch{ options.arch };
+        const bool k1 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA60 && options.vector_bits == 256;
+        const bool k3 = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
+        // Use the measured pointwise limit of one vector register.
+        return (k1 || k3) && HasNativeCore(arch.fields.core_arch_id) ? options.vector_bits / 8 : 0;
+    }
+
     static bool HasNativeCore(SpineCoreArchID target) {
         // The generic runtime can advertise either device's core and VLEN.
         static const auto cores = [] {
@@ -122,8 +170,8 @@ class PointwiseTcmStaging {
         });
     }
 
-    mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
-    int64_t                                           row_limit_bytes_{ 0 }, bytes_{ 0 };
-    size_t                                            capacity_{ 0 };
+    const int64_t                                           bytes_, row_limit_bytes_;
+    const mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
+    size_t                                                  capacity_{ 0 };
 };
 }  // namespace spacemit::operator_impl::detail

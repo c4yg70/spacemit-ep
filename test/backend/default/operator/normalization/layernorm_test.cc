@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
 #include <gtest/gtest.h>
 
@@ -178,6 +179,67 @@ TEST(OperatorLayerNormGeometry, ReusesDispatchAcrossOuterShapeChanges) {
     const auto actual = RunGraphSequence(builder.Build(), inputs, initializers, 3, "layernorm");
     for (size_t i = 0; i < actual.size(); ++i) {
         ExpectTensorNear(actual[i].at("y"), core::dtype::kFloat32, inputs[i].at("x").shape, expected[i], 2e-6);
+    }
+}
+
+TEST(OperatorLayerNormGeometry, AdmitsAndExecutesSymbolicSuffixMatchingStaticAffine) {
+    GraphBuilder builder("layernorm_symbolic_suffix");
+    TensorMap    initializers;
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat16);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat16);
+    constexpr int64_t   channels = 16;
+    std::vector<double> gamma(channels), beta(channels);
+    for (int64_t i = 0; i < channels; ++i) {
+        gamma[i] = 0.75 + (i % 5) / 16.0;
+        beta[i]  = (static_cast<int>(i % 7) - 3) / 32.0;
+    }
+    AddInitializer(builder, initializers, "gamma", core::dtype::kFloat16, { channels }, gamma);
+    AddInitializer(builder, initializers, "beta", core::dtype::kFloat16, { channels }, beta);
+    auto & op = builder.AddNode("layernorm", "LayerNormalization", { "x", "gamma", "beta" }, { "y" });
+    op.AddAttribute("axis", -1);
+    op.AddAttribute("epsilon", 1e-5f);
+    auto graph = builder.Build();
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+    const auto                       g = Values(initializers.at("gamma"));
+    const auto                       b = Values(initializers.at("beta"));
+    std::vector<TensorMap>           inputs;
+    std::vector<std::vector<double>> expected;
+    for (const Dims shape : {
+             Dims{ 2, 3, channels },
+             Dims{ 1, 5, channels },
+             Dims{ 2, 3, channels }
+    }) {
+        std::vector<double> raw(core::ShapeSize(shape));
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = (static_cast<int>((i * 11) % 37) - 18) / 8.0;
+        }
+        const auto          in      = MakeTensor(core::dtype::kFloat16, shape, raw);
+        const auto          decoded = Values(in);
+        std::vector<double> ref(decoded.size());
+        for (size_t row = 0; row < decoded.size() / channels; ++row) {
+            double mean = 0.0, var = 0.0;
+            for (int64_t c = 0; c < channels; ++c) {
+                mean += decoded[row * channels + c];
+            }
+            mean /= channels;
+            for (int64_t c = 0; c < channels; ++c) {
+                const double diff = decoded[row * channels + c] - mean;
+                var += diff * diff;
+            }
+            var /= channels;
+            for (int64_t c = 0; c < channels; ++c) {
+                ref[row * channels + c] = (decoded[row * channels + c] - mean) / std::sqrt(var + 1e-5) * g[c] + b[c];
+            }
+        }
+        inputs.push_back({
+            { "x", in }
+        });
+        expected.push_back(std::move(ref));
+    }
+    const auto actual = RunGraphSequence(std::move(graph), inputs, initializers, 2, "layernorm");
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ExpectTensorNear(actual[i].at("y"), core::dtype::kFloat16, inputs[i].at("x").shape, expected[i], 0.002, 1e-5);
     }
 }
 

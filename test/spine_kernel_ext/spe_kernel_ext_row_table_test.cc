@@ -22,8 +22,9 @@
 #include <vector>
 
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_utils.h"
 #if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 
 namespace {
@@ -831,6 +832,33 @@ TEST_P(RowTableKernelTest, Max5x5S1) {
     ROW_TABLE_TYPED_BODY(Max5x5S1For);
 }
 
+TEST(RowTableKernelAbiTest, AvgEpilogueUsesOrderedReluWithoutImplicitUpperBound) {
+    namespace ext = mlir::speir::spekernel_ext;
+    EXPECT_FALSE(ext::AveragePoolEpilogue(ext::EpilogueKind::kClamp).has_value());
+    // The only nonzero tap is the centre. Division by nine rounds the
+    // negative subnormal to -0, observable only if ReLU uses an ordered <.
+    float  image[3][12]{};
+    auto * center = image[1] + 4;
+    center[0]     = -18.f;
+    center[1]     = 27.f;
+    center[2]     = std::numeric_limits<float>::quiet_NaN();
+    center[3]     = -std::numeric_limits<float>::denorm_min();
+    for (const bool edge : { false, true }) {
+        const float * rows[] = { edge ? nullptr : image[0], edge ? center : image[1], edge ? nullptr : image[2] };
+        const auto check = [&](auto kernel, float negative) {
+            float output[4]{};
+            kernel(rows, output, 3, edge ? 1 : 0, edge ? 2 : 3, 4, 4, 1, 1, 4, 4, 1);
+            EXPECT_EQ(output[0], negative);
+            EXPECT_EQ(output[1], 3.f);
+            EXPECT_TRUE(std::isnan(output[2]));
+            EXPECT_EQ(output[3], 0.f);
+            EXPECT_TRUE(std::signbit(output[3]));
+        };
+        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>, -2.f);
+        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>, 0.f);
+    }
+}
+
 TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {
     // The ABI does not cap oh at 1: a two-output-row call reads rows
     // [0, (oh-1)*sh + (kh-1)*dh + 1) of the table. The oh/wi macro-stepped
@@ -1078,6 +1106,225 @@ TEST(RowTableKernelAbiTest, SignedInt8MaxDoesNotReadOrWritePastTailAllocation) {
     }
     EXPECT_EQ(output[-1], 77);
     EXPECT_EQ(munmap(mapping, 4 * page), 0);
+}
+
+template <typename T, size_t NB>
+void CheckDwConvCommonCase(int64_t kh,
+                           int64_t kw,
+                           int64_t sh,
+                           int64_t sw,
+                           int64_t dh,
+                           int64_t dw,
+                           int64_t oh,
+                           int64_t ow,
+                           int64_t pad_t,
+                           int64_t pad_l,
+                           int64_t cin,
+                           bool    with_pad) {
+    const int64_t ih            = oh * sh;
+    const int64_t iw            = ow * sw;
+    const int64_t row_count     = (oh - 1) * sh + (kh - 1) * dh + 1;
+    const int64_t iw_stride     = cin + 3;
+    const int64_t ow_stride     = cin + 2;
+    const int64_t oh_stride     = ow * ow_stride + 5;
+    const int64_t valid_w_begin = pad_l;
+    const int64_t valid_w_end   = pad_l + iw;
+
+    std::vector<T>         input(static_cast<size_t>(ih * iw * iw_stride + cin));
+    std::vector<T>         weights(static_cast<size_t>(kh * kw * NB));
+    std::vector<T>         pad_vec(static_cast<size_t>(cin));
+    std::vector<float>     bias(static_cast<size_t>(cin));
+    std::vector<const T *> rows(static_cast<size_t>(row_count), nullptr);
+
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<T>(0.03f * static_cast<float>((static_cast<int>(i) * 17) % 29 - 14));
+    }
+    for (int64_t r = 0; r < row_count; ++r) {
+        const int64_t y = r - pad_t;
+        rows[r]         = y >= 0 && y < ih ? input.data() + y * iw * iw_stride : nullptr;
+    }
+    for (int64_t tap = 0; tap < kh * kw; ++tap) {
+        for (int64_t c = 0; c < static_cast<int64_t>(NB); ++c) {
+            weights[static_cast<size_t>(tap * static_cast<int64_t>(NB) + c)] =
+                c < cin ? static_cast<T>(0.05f * static_cast<float>(((tap * 7 + c * 11) % 19) - 9)) : static_cast<T>(0);
+        }
+    }
+    for (int64_t c = 0; c < cin; ++c) {
+        pad_vec[c] = static_cast<T>(0.1f * static_cast<float>((c % 5) - 2));
+        bias[c]    = 0.15f * static_cast<float>((c % 7) - 3);
+    }
+
+    mlir::speir::spekernel::spe_epilogue_params_t<float> epi{};
+    epi.parameters.AddBias.bias           = bias.data();
+    epi.parameters.MinMaxClip.f_min_value = -2.5f;
+    epi.parameters.MinMaxClip.f_max_value = 2.5f;
+
+    std::vector<T> actual(static_cast<size_t>(oh * oh_stride), static_cast<T>(0));
+    std::vector<T> expected(actual.size(), static_cast<T>(0));
+
+    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows.data(), weights.data(), expected.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
+        oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
+    kernel_ns::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows.data(), weights.data(), actual.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
+        oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
+
+    const float tol = std::is_same_v<T, float> ? 1e-5f : 2e-3f;
+    for (int64_t h = 0; h < oh; ++h) {
+        for (int64_t w = 0; w < ow; ++w) {
+            for (int64_t c = 0; c < cin; ++c) {
+                const size_t idx = static_cast<size_t>(h * oh_stride + w * ow_stride + c);
+                EXPECT_NEAR(static_cast<float>(actual[idx]), static_cast<float>(expected[idx]), tol)
+                    << "h=" << h << " w=" << w << " c=" << c;
+            }
+        }
+    }
+}
+
+TEST(RowTableKernelAbiTest, DwConvCommonArbitraryDilationAndAsymmetricGeometry) {
+    auto run_all = []() {
+        for (bool with_pad : { false, true }) {
+            CheckDwConvCommonCase<float, 16>(5, 5, 1, 1, 2, 2, 4, 15, 4, 4, 13, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 16, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 9, with_pad);
+            CheckDwConvCommonCase<float, 16>(3, 5, 2, 1, 2, 3, 3, 11, 2, 6, 16, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(5, 5, 1, 1, 2, 2, 4, 32, 4, 4, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 21, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 5, 1, 2, 3, 2, 3, 11, 3, 4, 19, with_pad);
+        }
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+            CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+            CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+        }
+#else
+        CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+        CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+#endif
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_all(); });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run_all();
+#endif
+}
+
+TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKAndKx1Geometries) {
+    auto run_all = []() {
+        for (bool with_pad : { false, true }) {
+            // 1xK unit-stride unit-dilation: K=1, 7 (<8 tail), 8 (exact cycle),
+            // 11 (1 cycle + tail), 21 (2 cycles + tail), plus narrow ow < kw and null rows.
+            CheckDwConvCommonCase<float, 16>(1, 1, 1, 1, 1, 1, 2, 19, 0, 0, 13, with_pad);
+            CheckDwConvCommonCase<float, 16>(1, 7, 1, 1, 1, 1, 3, 25, 1, 3, 16, with_pad);
+            CheckDwConvCommonCase<float, 16>(1, 8, 1, 1, 1, 1, 2, 23, 0, 4, 15, with_pad);
+            CheckDwConvCommonCase<float, 16>(1, 11, 1, 1, 1, 1, 2, 29, 0, 5, 16, with_pad);
+            CheckDwConvCommonCase<float, 16>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 11, with_pad);
+            CheckDwConvCommonCase<float, 16>(1, 21, 1, 1, 1, 1, 2, 9, 0, 10, 16, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 7, 1, 1, 1, 1, 3, 35, 1, 3, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 8, 1, 1, 1, 1, 2, 27, 0, 4, 17, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 11, 1, 1, 1, 1, 2, 33, 0, 5, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 21, 1, 1, 1, 1, 2, 11, 0, 10, 29, with_pad);
+
+            // Kx1 vertical strip: K=7, 11, 21 with top/bottom null rows, sw=1/2,
+            // dh=1/2, horizontal pad_l > 0, all-null row, and kh > 64 fallback.
+            CheckDwConvCommonCase<float, 16>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 16, with_pad);
+            CheckDwConvCommonCase<float, 16>(11, 1, 1, 2, 2, 1, 4, 19, 5, 2, 13, with_pad);
+            CheckDwConvCommonCase<float, 16>(21, 1, 1, 1, 1, 1, 4, 35, 10, 0, 15, with_pad);
+            CheckDwConvCommonCase<float, 16>(65, 1, 1, 1, 1, 1, 2, 19, 32, 0, 16, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(11, 1, 1, 1, 1, 1, 5, 37, 5, 1, 19, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(21, 1, 1, 1, 1, 1, 5, 39, 10, 0, 32, with_pad);
+            CheckDwConvCommonCase<_spe_fp16_, 32>(7, 1, 1, 1, 1, 1, 1, 19, 20, 0, 24, with_pad);
+        }
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+            for (bool with_pad : { false, true }) {
+                // Exercises F32M2Ops, F16M1M2Ops (cin=48/64), and F16M2M4Ops (cin=97/128).
+                CheckDwConvCommonCase<float, 64>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 48, with_pad);
+                CheckDwConvCommonCase<float, 64>(21, 1, 1, 1, 1, 1, 3, 27, 10, 0, 48, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 64>(1, 11, 1, 1, 1, 1, 2, 35, 0, 5, 64, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 64>(21, 1, 1, 1, 1, 1, 3, 29, 10, 0, 64, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 128>(1, 7, 1, 1, 1, 1, 2, 23, 0, 3, 128, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 97, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, with_pad);
+            }
+        }
+#else
+        CheckDwConvCommonCase<_spe_fp16_, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, false);
+        CheckDwConvCommonCase<_spe_fp16_, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 128, true);
+        CheckDwConvCommonCase<_spe_fp16_, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, false);
+#endif
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_all(); });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run_all();
+#endif
+}
+
+TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
+    // Place the last valid column of a 1xK input row flush against a PROT_NONE
+    // guard page so any speculative ring-buffer over-read or edge over-read
+    // faults immediately.
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GE(page_size, 4096);
+    const size_t page    = static_cast<size_t>(page_size);
+    void *       mapping = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    ASSERT_EQ(mprotect(static_cast<char *>(mapping) + page, page, PROT_NONE), 0);
+
+    auto run_guard = [&]() {
+        constexpr size_t  kNb  = 32;
+        constexpr int64_t kCin = 32;
+        for (int64_t kw : { int64_t{ 1 }, int64_t{ 7 }, int64_t{ 8 }, int64_t{ 11 }, int64_t{ 21 } }) {
+            for (int64_t pad_l : { int64_t{ 0 }, kw / 2 }) {
+                const int64_t iw    = 24;
+                const int64_t ow    = pad_l == 0 ? (iw - kw + 1) : iw;
+                auto *        input = reinterpret_cast<_spe_fp16_ *>(static_cast<char *>(mapping) + page) - iw * kCin;
+                for (int64_t i = 0; i < iw * kCin; ++i) {
+                    input[i] = static_cast<_spe_fp16_>(0.02f * static_cast<float>((i % 13) - 6));
+                }
+                std::vector<_spe_fp16_> weights(static_cast<size_t>(kw * kNb), static_cast<_spe_fp16_>(0.1f));
+                std::vector<_spe_fp16_> actual(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
+                std::vector<_spe_fp16_> expected(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
+                const _spe_fp16_ *      rows[1] = { input };
+
+                mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb,
+                                                                            EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                    rows, weights.data(), expected.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin, 1,
+                    kw, 1, 1, 1, 1, nullptr, nullptr);
+                kernel_ns::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                    rows, weights.data(), actual.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin, 1,
+                    kw, 1, 1, 1, 1, nullptr, nullptr);
+
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    EXPECT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), 2e-3f)
+                        << "kw=" << kw << " pad_l=" << pad_l << " i=" << i;
+                }
+            }
+        }
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_guard(); });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run_guard();
+#endif
+    EXPECT_EQ(munmap(mapping, 2 * page), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(F32, RowTableKernelTest, ::testing::Values(kF32));

@@ -9,7 +9,7 @@
 #include <limits>
 #include <vector>
 #if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
-#include "spert.hpp"
+#include "core/core.h"
 #endif
 namespace {
 namespace ext  = mlir::speir::spekernel_ext;
@@ -147,6 +147,101 @@ TEST(QuantizedDepthwiseTest, K7S1D1PackedTailPaddingAndRequantization) {
 TEST(QuantizedDepthwiseTest, K3S1D2PackedTailPaddingAndRequantization) {
     CheckGeometry<32, 3, 3, 1, 1, 2, 2>();
     CheckGeometry<64, 3, 3, 1, 1, 2, 2>();
+}
+
+template <int NB>
+void CheckCommonGeometry(int kh, int kw, int sh, int sw, int dh, int dw, int oh, int ow, int pad_t, int pad_l) {
+    const int ih = oh * sh;
+    const int iw = ow * sw;
+    for (int cin : { 1, 7, NB - 1, NB }) {
+        for (bool with_pad : { false, true }) {
+            SCOPED_TRACE(::testing::Message()
+                         << "common nb=" << NB << " k=" << kh << "x" << kw << " s=" << sh << "x" << sw << " d=" << dh
+                         << "x" << dw << " cin=" << cin << " ow=" << ow << " pad=" << with_pad);
+            const int                   row_count     = (oh - 1) * sh + (kh - 1) * dh + 1;
+            const int                   pitch         = cin + 5;
+            const int                   out_pitch     = cin + 3;
+            const int                   out_row_pitch = ow * out_pitch + 7;
+            const int                   begin         = pad_l;
+            const int                   end           = pad_l + iw;
+            std::vector<int8_t>         input(ih * iw * pitch + cin, 99), weights(kh * kw * NB, 117), pad(cin);
+            std::vector<int32_t>        correction(cin, 0);
+            std::vector<float>          scale(cin), bias(cin);
+            std::vector<const int8_t *> rows(row_count, nullptr);
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = static_cast<int8_t>((i * 41 + 11) % 256 - 128);
+            }
+            for (int r = 0; r < row_count; ++r) {
+                const int y = r - pad_t;
+                rows[r]     = y >= 0 && y < ih ? input.data() + 1 + y * iw * pitch : nullptr;
+            }
+            for (int c = 0; c < cin; ++c) {
+                pad[c]   = static_cast<int8_t>(c % 3 == 0 ? -128 : (c % 3 == 1 ? 127 : -17));
+                scale[c] = 0.00013f * (c % 8 + 1);
+                bias[c]  = 0.25f * (c % 7) - 1.5f;
+                for (int tap = 0; tap < kh * kw; ++tap) {
+                    int8_t weight         = c == 0 ? -128 : static_cast<int8_t>((tap * 19 + c * 31) % 256 - 128);
+                    weights[tap * NB + c] = weight;
+                    correction[c] -= int32_t(pad[c]) * weight;
+                }
+            }
+            Epilogue epi{};
+            epi.parameters.MMT4D.cols_sum               = correction.data();
+            epi.parameters.ReQuantAndDeQuant.scale      = scale.data();
+            epi.parameters.ReQuantAndDeQuant.zero_point = -5;
+            epi.parameters.AddBias.bias                 = bias.data();
+            epi.parameters.MinMaxClip.min_value         = -110;
+            epi.parameters.MinMaxClip.max_value         = 115;
+            std::vector<int8_t> expected(oh * out_row_pitch + 2, 77), actual(expected);
+            for (int h = 0; h < oh; ++h) {
+                for (int w = 0; w < ow; ++w) {
+                    for (int c = 0; c < cin; ++c) {
+                        int64_t dot = correction[c];
+                        for (int y = 0; y < kh; ++y) {
+                            for (int x = 0; x < kw; ++x) {
+                                const int      ri  = h * sh + y * dh;
+                                const int      col = w * sw + x * dw;
+                                const int8_t * row = ri >= 0 && ri < row_count ? rows[ri] : nullptr;
+                                int            val = row && col >= begin && col < end ? row[(col - begin) * pitch + c] :
+                                                                                        (with_pad ? pad[c] : 0);
+                                dot += int64_t(val) * weights[(y * kw + x) * NB + c];
+                            }
+                        }
+                        const float normalized                              = std::fma(float(dot), scale[c], bias[c]);
+                        expected[1 + h * out_row_pitch + w * out_pitch + c] = Encode(normalized, -5, -110, 115);
+                    }
+                }
+            }
+            auto check = [&](auto kernel) {
+                std::fill(actual.begin(), actual.end(), 77);
+                RunKernel([&] {
+                    kernel(rows.data(), weights.data(), actual.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
+                           out_row_pitch, out_pitch, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad.data() : nullptr);
+                });
+                EXPECT_EQ(expected, actual);
+            };
+            check(ext::scalar::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+            check(ext::rvv::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+#endif
+        }
+    }
+}
+
+TEST(QuantizedDepthwiseTest, CommonArbitraryDilationAndAsymmetricGeometry) {
+    CheckCommonGeometry<32>(5, 5, 1, 1, 2, 2, 4, 15, 4, 4);
+    CheckCommonGeometry<64>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6);
+    CheckCommonGeometry<64>(3, 3, 1, 1, 12, 12, 4, 17, 12, 12);
+    // Large ASPP dilation where no output column has all 3 taps in bounds.
+    CheckCommonGeometry<64>(3, 3, 1, 1, 18, 18, 4, 32, 18, 18);
+    CheckCommonGeometry<32>(3, 5, 2, 1, 3, 2, 3, 11, 3, 4);
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+    if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+        CheckCommonGeometry<128>(3, 3, 1, 1, 18, 18, 2, 32, 18, 18);
+    }
+#else
+    CheckCommonGeometry<128>(3, 3, 1, 1, 18, 18, 2, 32, 18, 18);
+#endif
 }
 
 TEST(QuantizedDepthwiseTest, HalfTiesNonfiniteBiasAndWideCorrection) {

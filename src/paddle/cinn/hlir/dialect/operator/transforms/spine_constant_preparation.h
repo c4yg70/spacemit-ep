@@ -24,15 +24,17 @@ inline bool IsConstantPreparationOp(::pir::Operation * op) {
     if (op->name() == "pd_op.dequantize_linear") {
         // An unfused real-valued Conv can still have constant quantized
         // weights. Keep their DQ and pack in the same init-time closure.
-        // Public DQ also supports constant i32 bias preparation. The caller
-        // still requires the entire operand closure to be constant.
+        // Public DQ also supports constant i32 bias preparation, u8 storage
+        // (DynamicQuantizeLSTM weights) and an f16 scale on i8 weights. The
+        // caller still requires the entire operand closure to be constant.
         if (op->num_regions() != 0 || op->num_results() != 1 || op->num_operands() != 3) {
             return false;
         }
         const auto out = dtype(op->result(0));
         const auto integer = dtype(op->operand_source(0));
-        return (integer.isa<::pir::Int8Type>() || integer.isa<::pir::Int32Type>()) &&
-               dtype(op->operand_source(1)).isa<::pir::Float32Type>() &&
+        const auto scale = dtype(op->operand_source(1));
+        return (integer.isa<::pir::Int8Type>() || integer.isa<::pir::UInt8Type>() || integer.isa<::pir::Int32Type>()) &&
+               (scale.isa<::pir::Float32Type>() || (integer.isa<::pir::Int8Type>() && scale.isa<::pir::Float16Type>())) &&
                dtype(op->operand_source(2)) == integer &&
                (out.isa<::pir::Float32Type>() || out.isa<::pir::Float16Type>());
     }
@@ -67,6 +69,7 @@ inline bool IsConstantPreparationOp(::pir::Operation * op) {
                                                         "pd_op.assign",
                                                         "pd_op.reshape",
                                                         "pd_op.flatten",
+                                                        "pd_op.permute_single_axis",
                                                         "pd_op.squeeze",
                                                         "pd_op.unsqueeze",
                                                         "pd_op.concat",

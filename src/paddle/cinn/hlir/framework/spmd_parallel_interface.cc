@@ -143,6 +143,28 @@ class GatherSpmdParallelInterface : public SpmdParallelInterface {
     bool RequiresBoundaryFeatureInput(const ::pir::Operation &) const override { return true; }
 };
 
+class GatherElementsSpmdParallelInterface : public SpmdParallelInterface {
+  public:
+    OpTileAccess DescribeTileAccess(const ::pir::Operation & op, const LogicalShapeTable & shapes) const override {
+        auto result = DescribeFullOperands(op, shapes);
+        PADDLE_ENFORCE_EQ(result.tensor_reads.size(), 2U,
+                          ::common::errors::InvalidArgument("GatherElements requires data and indices"));
+        const auto & data    = LogicalShape(shapes, op.operand_source(0));
+        const auto & indices = LogicalShape(shapes, op.operand_source(1));
+        PADDLE_ENFORCE_EQ(data.size(), indices.size(),
+                          ::common::errors::InvalidArgument("GatherElements data and index ranks differ"));
+        const int64_t axis = ::paddle::dialect::GatherAxis(op.attributes(), data.size());
+        for (int64_t d = 0; d < static_cast<int64_t>(data.size()); ++d) {
+            if (d != axis) {
+                result.tensor_reads[0].input_axes[d] = MappedAxis(d);
+            }
+            result.tensor_reads[1].input_axes[d] = MappedAxis(d);
+        }
+        return result;
+    }
+    bool RequiresBoundaryFeatureInput(const ::pir::Operation &) const override { return true; }
+};
+
 // Resize gathers from the full spatial image. Rational output-to-input maps
 // are not integer-affine halo maps, so the feature stays a DDR boundary;
 // batch and channel still follow the output tile without replication.
@@ -828,8 +850,10 @@ struct SpmdInterfaceRegistrar {
         // old silent fallback. Names are CompatibleInfo::OpName-resolved
         // ("pd_op.add" -> "elementwise_add"), the same key the lookup uses.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "sigmoid", "tanh", "exp", "clip",
-               "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos", "pow", "prelu" }) {
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+               "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<IdentitySpmdParallelInterface>());
         }
         for (const char * name : { "reduce_sum", "reduce_mean", "reduce_max", "reduce_min", "reduce_prod" }) {
@@ -889,6 +913,7 @@ struct SpmdInterfaceRegistrar {
         RegisterSpmdParallelInterface("slice", std::make_unique<ForbiddenMergeSpmdParallelInterface>());
         // Gather sources stay boundary reads; independent output coordinates can split.
         RegisterSpmdParallelInterface("gather", std::make_unique<GatherSpmdParallelInterface>());
+        RegisterSpmdParallelInterface("gather_elements", std::make_unique<GatherElementsSpmdParallelInterface>());
         RegisterSpmdParallelInterface("concat", std::make_unique<ConcatSpmdParallelInterface>());
         // Both normalization variants share complete-distribution ownership.
         RegisterSpmdParallelInterface("softmax", std::make_unique<SoftmaxSpmdParallelInterface>());

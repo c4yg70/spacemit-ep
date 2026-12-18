@@ -27,11 +27,11 @@ C++ 示例加载 EP 并运行 ONNX 模型，默认使用全零输入。发布包
 `./bin/onnxruntime_ep_demo`，也可运行重新编译的程序。
 
 ```bash
-"$BUILD_DIR/samples/onnxruntime_ep_demo" --onnx_model "$MODEL" \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5 --concurrency 2
+"$BUILD_DIR/samples/onnxruntime_ep_demo" --model "$MODEL" \
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5 --concurrency 2
 ```
 
-`--concurrency` 向同一个 Session 提交多个并发请求。动态输入可用
+`-c` / `--concurrency` 向同一个 Session 提交多个并发请求。动态输入可用
 `--input_shapes '1,3,224,224;1,3,32,32'` 按模型输入顺序指定形状。对于单个 float32 NCHW
 输入，`--image` 可读取按通道排列的原始图像字节，通过 `--mean` 和 `--std` 指定逐通道
 归一化参数。如果模型只有一个 float32 输出，且包含 1000 或 1001 个分数，示例可打印
@@ -42,8 +42,8 @@ ImageNet 类别名。
 示例从已安装的 Python 包加载 EP，逐次发起推理请求。
 
 ```bash
-python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL" \
-  --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5
+python3 samples/onnxruntime_ep_demo.py --model "$MODEL" \
+  --options 'SPACEMIT_EP_INTRA_THREAD_NUM|4' -x 1 --runs 5
 ```
 
 ## onnxruntime_custom_op_demo
@@ -58,13 +58,12 @@ python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL" \
 ```
 
 Python 应用可以通过 `SessionOptions.register_custom_ops_library()` 加载同一个库。
-SpacemiT EP 算子插件见 [插件 SDK 示例](../plugin/README.md)。
 
 ## epc_model_runner
 
 使用为部署目标编译的 EPC bundle。示例通过独立 EPC 运行时加载模型，`--info` 可查看
 编译后的输入输出签名。按签名中的张量名称和大小准备小端原始输入文件，省略的输入由
-示例填零。
+示例按固定的字节序列填充。
 
 ```bash
 "$BUILD_DIR/samples/epc_model_runner" --model "$EPC_BUNDLE" --info

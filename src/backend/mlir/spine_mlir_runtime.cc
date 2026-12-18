@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/mlir/spine_mlir_runtime.h"
-#include "spert_abi.h"
 
 namespace spacemit::backend {
 MlirMemref::MlirMemref(const framework::SpineGraphIOTensor & tensor) {
@@ -43,22 +42,3 @@ extern "C" __attribute__((visibility("default"))) void * spine_alloc_with_id(int
 // Generated modules cache allocation IDs. Their buffers remain valid until the
 // module is unloaded and the backend destroys its runtime resources.
 extern "C" __attribute__((visibility("default"))) void spine_free_with_id(int64_t, int64_t, void *, int64_t) noexcept {}
-
-extern "C" __attribute__((visibility("default"))) void * spine_malloc(uint64_t size) noexcept {
-    if (!size) {
-        return nullptr;
-    }
-    try {
-        auto * data = spacemit::core::SpineMemoryAlloc(size);
-        if (data) {
-            std::memset(data, 0, size);
-        }
-        return data;
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-extern "C" __attribute__((visibility("default"))) void spine_free(void * data) noexcept {
-    spacemit::core::SpineMemoryFree(data);
-}

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/operator_item.h"
+#include "spe_kernel_artifacts.h"
+#include "spe_kernel_ext.h"
 
 namespace spacemit::operator_impl {
 namespace {
@@ -11,25 +13,16 @@ bool SupportsRowTable(const OperatorItem & item, DLDataType dtype) {
     const auto k = item.GetIntsAttribute("kernel_size"), s = item.GetIntsAttribute("strides", { 1, 1 }),
                d  = item.GetIntsAttribute("dilations", { 1, 1 });
     const auto nb = item.GetIntAttribute("nb");
-    if (item.GetBoolAttribute("ceil_mode") || k.size() != 2 || s.size() != 2 || d.size() != 2 || k[0] != k[1] ||
-        s[0] != s[1] || d[0] != d[1]) {
+    if (item.GetBoolAttribute("ceil_mode") || k.size() != 2 || s.size() != 2 || d.size() != 2) {
         return false;
     }
-    if (dtype == core::dtype::kInt8) {
-        return (nb == 32 || nb == 128) &&
-               ((d[0] == 1 && ((k[0] == 2 && s[0] == 2) || ((k[0] == 3 || k[0] == 5) && (s[0] == 1 || s[0] == 2)) ||
-                               (k[0] == 7 && s[0] == 2))) ||
-                (k[0] == 3 && s[0] == 1 && d[0] == 2));
-    }
-    if (!average) {
-        return (dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16) && nb == 32 &&
-               ((d[0] == 1 && ((k[0] == 3 && (s[0] == 1 || s[0] == 2)) || (k[0] == 5 && s[0] == 1))) ||
-                (k[0] == 3 && s[0] == 1 && d[0] == 2));
-    }
-    return (nb == 32 && k[0] == 3 && s[0] == 1 && (d[0] == 1 || d[0] == 2)) ||
-           (d[0] == 1 && s[0] == 2 &&
-            ((dtype == core::dtype::kFloat32 && nb == 32 && (k[0] == 2 || k[0] == 3 || k[0] == 7)) ||
-             (dtype == core::dtype::kFloat16 && nb == 64 && (k[0] == 3 || k[0] == 7))));
+    using cinn::backends::SpeKernelDType;
+    const auto kind = dtype == core::dtype::kInt8    ? SpeKernelDType::kInt8 :
+                      dtype == core::dtype::kFloat16 ? SpeKernelDType::kFloat16 :
+                      dtype == core::dtype::kFloat32 ? SpeKernelDType::kFloat32 :
+                                                       SpeKernelDType::kUnknown;
+    return cinn::backends::SupportsSpePool2dNcV2(average, static_cast<int>(kind), nb, k[0], k[1], s[0], s[1], d[0],
+                                                 d[1], EPILOGUE_TYPE_NONE);
 }
 
 }  // namespace

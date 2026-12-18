@@ -25,8 +25,7 @@ int64_t PadSource(const common::PadAxis & axis, int64_t index, common::PadMode m
 
 class SpinePadDispatch final : public ComputeDispatch {
   public:
-    SpinePadDispatch(const OperatorItem & item, DLDataType dtype) :
-        dtype_(dtype),
+    SpinePadDispatch(const OperatorItem & item, DLDataType dtype, uint64_t arch) :
         mode_(common::ParsePadMode(item.GetStringAttribute("mode", "constant"))),
         paddings_(item.GetIntsAttribute("paddings")) {
         if (mode_ != common::PadMode::kConstant) {
@@ -35,30 +34,32 @@ class SpinePadDispatch final : public ComputeDispatch {
         if (item.HasAttribute("pad_value_bits")) {
             const auto bits = item.GetIntAttribute("pad_value_bits");
             SPINE_EXPECT(!item.HasAttribute("pad_value") && bits >= 0 &&
-                             ((dtype_ == core::dtype::kFloat32 && bits <= UINT32_MAX) ||
-                              (dtype_ == core::dtype::kFloat16 && bits <= UINT16_MAX)),
+                             ((dtype == core::dtype::kFloat32 && bits <= UINT32_MAX) ||
+                              (dtype == core::dtype::kFloat16 && bits <= UINT16_MAX)),
                          "Pad requires one valid floating-point fill encoding");
-            if (dtype_ == core::dtype::kFloat32) {
+            if (dtype == core::dtype::kFloat32) {
                 SetFill(static_cast<uint32_t>(bits));
             } else {
                 SetFill(static_cast<uint16_t>(bits));
             }
-        } else if (dtype_ == core::dtype::kFloat32) {
+        } else if (dtype == core::dtype::kFloat32) {
             SetFill(item.GetFloatAttribute("pad_value", 0.f));
-        } else if (dtype_ == core::dtype::kFloat16) {
+        } else if (dtype == core::dtype::kFloat16) {
             SetFill(static_cast<_spe_fp16_>(item.GetFloatAttribute("pad_value", 0.f)));
-        } else if (dtype_ == core::dtype::kInt64) {
+        } else if (dtype == core::dtype::kInt64) {
             SetFill(item.GetIntAttribute("pad_value", 0));
-        } else if (dtype_ == core::dtype::kInt32) {
+        } else if (dtype == core::dtype::kInt32) {
             SetFill(static_cast<int32_t>(item.GetIntAttribute("pad_value", 0)));
-        } else if (dtype_ == core::dtype::kInt8) {
+        } else if (dtype == core::dtype::kInt8) {
             SetFill(static_cast<int8_t>(item.GetIntAttribute("pad_value", 0)));
-        } else if (dtype_ == core::dtype::kBool) {
+        } else if (dtype == core::dtype::kBool) {
             SetFill(static_cast<uint8_t>(item.GetBoolAttribute("pad_value", false)));
         } else {
-            SPINE_EXPECT(dtype_ == core::dtype::kUInt8, "Pad fill dtype is unsupported");
+            SPINE_EXPECT(dtype == core::dtype::kUInt8, "Pad fill dtype is unsupported");
             SetFill(static_cast<uint8_t>(item.GetIntAttribute("pad_value", 0)));
         }
+        fill_kernel_ = mlir::speir::spekernel::get_spe_fill_n_function(arch, core::DTypeBytes(dtype));
+        SPINE_EXPECT(fill_kernel_, "Pad fill kernel is unavailable");
     }
 
     std::string_view Name() const override { return "pad"; }
@@ -68,8 +69,7 @@ class SpinePadDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0) && inputs[0].dtype == dtype_ && output.dtype == dtype_,
-                     "Pad requires one tensor with the same input and output dtype");
+        SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0), "Pad requires one input tensor");
         const auto rank = inputs[0].shape.size();
         SPINE_EXPECT(rank && output.shape.size() == rank && paddings_.size() == 2 * rank, "Pad rank mismatch");
         axes_.resize(rank);
@@ -82,10 +82,6 @@ class SpinePadDispatch final : public ComputeDispatch {
         source_      = detail::Layout(inputs[0]);
         destination_ = detail::Layout(output);
         workers_     = options.workers;
-        if (mode_ == common::PadMode::kConstant) {
-            fill_kernel_ = mlir::speir::spekernel::get_spe_fill_n_function(options.arch, destination_.element_bytes);
-            SPINE_EXPECT(fill_kernel_, "Pad fill kernel is unavailable");
-        }
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -151,7 +147,6 @@ class SpinePadDispatch final : public ComputeDispatch {
   private:
     template <typename T> void SetFill(T value) { std::memcpy(&fill_, &value, sizeof(value)); }
 
-    DLDataType                                      dtype_;
     common::PadMode                                 mode_;
     core::SpineDims                                 paddings_;
     std::vector<common::PadAxis>                    axes_;
@@ -164,8 +159,8 @@ class SpinePadDispatch final : public ComputeDispatch {
 
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem & item,
                                                    const std::vector<SpineTensorInfo> &,
-                                                   const SpineTensorInfo & output,
-                                                   const NativeKernelOptions &) {
-    return std::make_unique<SpinePadDispatch>(item, output.dtype);
+                                                   const SpineTensorInfo &     output,
+                                                   const NativeKernelOptions & options) {
+    return std::make_unique<SpinePadDispatch>(item, output.dtype, options.arch);
 }
 }  // namespace spacemit::operator_impl

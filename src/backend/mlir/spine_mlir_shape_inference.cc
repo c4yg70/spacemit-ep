@@ -39,6 +39,9 @@ class ShapeInference {
   public:
     ShapeInference(framework::SpineGraph & graph, const MlirShapeInputs & inputs) : graph_(graph) {
         for (const auto & [name, tensor] : graph.Initializers()) {
+            if (!tensor.is_constant) {
+                continue;
+            }
             const auto info = tensor.GetTensorInfo();
             infos_.emplace(name, info);
             values_.emplace(name, MlirShapeInput{ info, tensor.RawData().data() });

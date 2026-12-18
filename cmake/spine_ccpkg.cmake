@@ -1,10 +1,12 @@
 # The generated source uses these type/runtime headers and DLPack. Kernel
 # declarations are emitted inline, so aggregate kernel headers stay out.
 set(_spine_ccpkg_headers
+    ${SPINE_TENSOR_TYPES_HEADERS}
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
     ${SPERT_INCLUDE_DIR}/spert.hpp
     ${SPERT_INCLUDE_DIR}/spert_engine.hpp
+    ${SPERT_INCLUDE_DIR}/spert_abi.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")
@@ -18,9 +20,16 @@ foreach(_file IN LISTS SPINE_DLPACK_FILES)
   configure_file("${_file}" "${SPINE_CCPKG_BUILD_DIR}/include/dlpack/${_name}"
                  COPYONLY)
 endforeach()
+configure_file(
+  "${spine-tensor-types_SOURCE_DIR}/LICENSE"
+  "${SPINE_CCPKG_BUILD_DIR}/include/spine-tensor-types/LICENSE" COPYONLY)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv)")
-  set(_spine_machine riscv64)
+  if(SPACEMIT_BUILD_OHOS)
+    set(_spine_machine riscv64_ohos)
+  else()
+    set(_spine_machine riscv64)
+  endif()
 else()
   set(_spine_machine x86_64)
 endif()
@@ -55,6 +64,10 @@ install(
   FILES ${SPINE_DLPACK_FILES}
   DESTINATION ccpkg/include/dlpack
   COMPONENT SpineCcpkg)
+install(
+  FILES "${spine-tensor-types_SOURCE_DIR}/LICENSE"
+  DESTINATION ccpkg/include/spine-tensor-types
+  COMPONENT SpineCcpkg)
 install(TARGETS spacemit_core LIBRARY DESTINATION ccpkg/lib/${_spine_machine}
                                       COMPONENT SpineCcpkg)
 install(
@@ -80,7 +93,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     list(APPEND _spine_device_args "-D${_option}:BOOL=${${_option}}")
   endforeach()
   # Source overrides may share read-only downloads, never a dependency's build.
-  foreach(_dep DLPACK FMT MIMALLOC)
+  foreach(_dep DLPACK FMT)
     if(FETCHCONTENT_SOURCE_DIR_${_dep})
       list(
         APPEND
@@ -102,6 +115,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     -DSPACEMIT_EP_BUILD_BENCHMARKS:BOOL=OFF
     -DSPINE_RUNTIME_SOURCE_DIR:PATH=${SPINE_RUNTIME_SOURCE_DIR}
     -DSPINE_KERNEL_SRC_DIR:PATH=${SPINE_KERNEL_SRC_DIR}
+    "-DFETCHCONTENT_SOURCE_DIR_SPINE-TENSOR-TYPES:PATH=${spine-tensor-types_SOURCE_DIR}"
     -DCMAKE_BUILD_TYPE:STRING=$<CONFIG>
     -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${SPACEMIT_EP_ROOT_DIR}/cmake/linux_riscv64.toolchain.cmake
     -DCMAKE_INSTALL_PREFIX:PATH=${CMAKE_BINARY_DIR}/ccpkg-riscv64/staging)
@@ -131,6 +145,78 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/lib/riscv64"
     DESTINATION ccpkg/lib
     COMPONENT SpineCcpkg)
+
+  # Optional OpenHarmony RISC-V device core kit. When RISCV_OHOS_ROOT_PATH is
+  # supplied (via -D or environment), build ccpkg/lib/riscv64_ohos alongside the
+  # Linux glibc riscv64 kit.
+  if(NOT RISCV_OHOS_ROOT_PATH AND DEFINED ENV{RISCV_OHOS_ROOT_PATH})
+    file(TO_CMAKE_PATH "$ENV{RISCV_OHOS_ROOT_PATH}" RISCV_OHOS_ROOT_PATH)
+  endif()
+  set(RISCV_OHOS_ROOT_PATH
+      "${RISCV_OHOS_ROOT_PATH}"
+      CACHE
+        PATH
+        "Optional OHOS RISC-V toolchain root for building ccpkg/lib/riscv64_ohos"
+  )
+  if(RISCV_OHOS_ROOT_PATH)
+    set(_spine_ohos_args)
+    foreach(
+      _option
+      SPACEMIT_EP_KERNEL_DEBUG_PROFILE SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
+      SPACEMIT_EP_BUILD_WITH_MEMORY_OPT SPINE_KERNEL_ENABLE_RVV
+      SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
+      list(APPEND _spine_ohos_args "-D${_option}:BOOL=${${_option}}")
+    endforeach()
+    foreach(_dep DLPACK FMT)
+      if(FETCHCONTENT_SOURCE_DIR_${_dep})
+        list(
+          APPEND
+          _spine_ohos_args
+          "-DFETCHCONTENT_SOURCE_DIR_${_dep}:PATH=${FETCHCONTENT_SOURCE_DIR_${_dep}}"
+        )
+      endif()
+    endforeach()
+    list(
+      APPEND
+      _spine_ohos_args
+      "-DRISCV_OHOS_ROOT_PATH:PATH=${RISCV_OHOS_ROOT_PATH}"
+      -DSPACEMIT_BUILD_OHOS:BOOL=ON
+      -DSPACEMIT_EP_BUILD_TESTS:BOOL=OFF
+      -DSPACEMIT_EP_BUILD_BENCHMARKS:BOOL=OFF
+      -DSPINE_RUNTIME_SOURCE_DIR:PATH=${SPINE_RUNTIME_SOURCE_DIR}
+      -DSPINE_KERNEL_SRC_DIR:PATH=${SPINE_KERNEL_SRC_DIR}
+      "-DFETCHCONTENT_SOURCE_DIR_SPINE-TENSOR-TYPES:PATH=${spine-tensor-types_SOURCE_DIR}"
+      -DCMAKE_BUILD_TYPE:STRING=$<CONFIG>
+      -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${SPACEMIT_EP_ROOT_DIR}/cmake/oh_riscv64.toolchain.cmake
+      -DCMAKE_INSTALL_PREFIX:PATH=${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/staging
+    )
+    ExternalProject_Add(
+      spine_ccpkg_riscv64_ohos
+      SOURCE_DIR "${SPACEMIT_EP_ROOT_DIR}/cmake/spine_ccpkg_runtime"
+      BINARY_DIR "${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/runtime-build"
+      PREFIX "${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/project"
+      CMAKE_ARGS ${_spine_ohos_args}
+      BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target spacemit_core
+                    --config $<CONFIG>
+      BUILD_ALWAYS TRUE
+      BUILD_JOB_SERVER_AWARE TRUE
+      INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config $<CONFIG>
+                      --component SpineCcpkg
+      COMMAND
+        ${CMAKE_COMMAND}
+        "-DCORE_LIBRARY=${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/staging/ccpkg/lib/riscv64_ohos/libspacemit_core.so"
+        "-DKIT_LIB=${SPINE_CCPKG_BUILD_DIR}/lib/riscv64_ohos" -P
+        "${CMAKE_CURRENT_LIST_DIR}/spine_ccpkg_copy_core.cmake"
+      COMMAND
+        ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_BINARY_DIR}/ccpkg-riscv64-ohos/staging/ccpkg/lib/riscv64_ohos/target.txt"
+        "${SPINE_CCPKG_BUILD_DIR}/lib/riscv64_ohos/target.txt")
+    add_dependencies(spine_ccpkg spine_ccpkg_riscv64_ohos)
+    install(
+      DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/lib/riscv64_ohos"
+      DESTINATION ccpkg/lib
+      COMPONENT SpineCcpkg)
+  endif()
 endif()
 
 # Explicit compiler/test target builds need the kit as well as the default ALL.

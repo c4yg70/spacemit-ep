@@ -13,19 +13,8 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
                             const std::vector<SpineTensorInfo> & inputs,
                             const SpineTensorInfo &              output,
                             const NativeKernelOptions &          options) :
-        encoding_(item,
-                  inputs,
-                  output,
-                  options,
-                  inputs.empty() ? core::dtype::kInt8 : inputs[0].dtype,
-                  "pd_op.dequantize_linear") {
-        const auto integer = encoding_.IntegerType();
-        if ((integer != core::dtype::kInt8 && integer != core::dtype::kUInt8 && integer != core::dtype::kInt16 &&
-             integer != core::dtype::kInt32) ||
-            (output.dtype != core::dtype::kFloat32 && output.dtype != core::dtype::kFloat16)) {
-            SPINE_THROW_INVALID_ARGUMENT("unsupported Dequantize data dtype");
-        }
-        kernel_ = detail::SelectDequantize2D(options.arch, integer, output.dtype);
+        encoding_(item, inputs, output, inputs.front().dtype, "pd_op.dequantize_linear"),
+        kernel_(detail::SelectDequantize2D(options.arch, inputs.front().dtype, output.dtype)) {
         if (!kernel_) {
             SPINE_THROW_INVALID_ARGUMENT("Dequantize kernel is unavailable");
         }
@@ -36,11 +25,11 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
 
     std::string_view Name() const override { return "dequantize"; }
 
-    void ReDispatch(const OperatorItem &                 item,
+    void ReDispatch(const OperatorItem &,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
-        encoding_.Schedule(item, inputs, output, options);
+        encoding_.Schedule(inputs, output, options);
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -78,8 +67,8 @@ class SpineDequantizeDispatch final : public ComputeDispatch {
     }
 
   private:
-    detail::QuantizationEncoding encoding_;
-    detail::Dequantize2DFunction kernel_;
+    detail::QuantizationEncoding       encoding_;
+    const detail::Dequantize2DFunction kernel_;
 };
 }  // namespace
 
@@ -87,6 +76,12 @@ std::unique_ptr<ComputeDispatch> CreateDequantizeDispatch(const OperatorItem &  
                                                           const std::vector<SpineTensorInfo> & inputs,
                                                           const SpineTensorInfo &              output,
                                                           const NativeKernelOptions &          options) {
+    const auto integer = inputs.empty() ? core::dtype::kUndefined : inputs[0].dtype;
+    if ((integer != core::dtype::kInt8 && integer != core::dtype::kUInt8 && integer != core::dtype::kInt16 &&
+         integer != core::dtype::kInt32) ||
+        (output.dtype != core::dtype::kFloat32 && output.dtype != core::dtype::kFloat16)) {
+        SPINE_THROW_INVALID_ARGUMENT("unsupported Dequantize data dtype");
+    }
     return std::make_unique<SpineDequantizeDispatch>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

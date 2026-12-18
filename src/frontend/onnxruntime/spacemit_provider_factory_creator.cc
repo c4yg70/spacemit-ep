@@ -47,25 +47,15 @@ std::string VecIntToStr(const std::vector<int> & str_vec) {
     return VecToStr<int>(str_vec, [](const int v) { return std::to_string(v); });
 }
 
-static const std::unordered_map<std::string, SpineCoreArchID> spine_core_arch_mapping_ = {
-    { "spacemit-k1",      SpineCoreArchID::CoreArchA60  },
-    { "spacemit-k3",      SpineCoreArchID::CoreArchA100 },
-    { "spacemit-k3-x100", SpineCoreArchID::CoreArchX100 },
-};
-
 const char * SpineCoreArchName(SpineCoreArchID arch) {
-    for (const auto & [name, mapped] : spine_core_arch_mapping_) {
-        if (mapped == arch) {
-            return name.c_str();
-        }
-    }
-    return nullptr;
+    return ::spacemit::core::SpineCoreArchName(arch);
 }
 
 SpineCoreArchID ParseSpertBackend(const std::string & prefer_core_arch) {
-    auto it = spine_core_arch_mapping_.find(prefer_core_arch);
-    if (it != spine_core_arch_mapping_.end()) {
-        return it->second;
+    for (const auto & target : ::spacemit::core::kSpineCoreTargets) {
+        if (target.name == prefer_core_arch) {
+            return target.arch;
+        }
     }
     SPINE_THROW_EX("Unsupported prefer core arch id: {0}", prefer_core_arch);
 }
@@ -76,9 +66,14 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         const char * value = std::getenv(removed);
         SPINE_EXPECT(!po.count(removed) && (!value || !*value),
                      "{} has been removed; use provider option "
-                     "SPACEMIT_EP_IMPL_BACKEND=default/default_legacy/tile_compiler/mlir",
+                     "SPACEMIT_EP_IMPL_BACKEND=default/tile_compiler/mlir",
                      removed);
     }
+    // An explicit empty session value clears a process-wide plugin path.
+    constexpr auto plugin_key = "SPACEMIT_EP_PLUGIN_LIB";
+    const auto     plugin     = po.find(plugin_key);
+    const char *   path       = plugin == po.end() ? std::getenv(plugin_key) : plugin->second.c_str();
+    SPINE_EXPECT(!path || !*path, "{} is unsupported because no backend executes operator plugins", plugin_key);
     if (const auto it = po.find(::spacemit::core::SPACEMIT_EP_IMPL_BACKEND); it != po.end()) {
         impl_backend = ::spacemit::backend::ParseSpineBackend(it->second);
     }
@@ -140,15 +135,6 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         disable_float16_epilogue = std::stoi(it->second) > 0;
     }
 
-    enable_blocklayout = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
-                             ::spacemit::core::SPACEMIT_EP_ENABLE_BLOCKLAYOUT, 0) > 0;
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_ENABLE_BLOCKLAYOUT); it != po.end()) {
-        enable_blocklayout = std::stoi(it->second) > 0;
-    }
-    if (core_arch_info.fields.core_arch_id != SpineCoreArchID::CoreArchA100) {
-        enable_blocklayout = false;
-    }
-
     // disable_tls_release
     int64_t default_tls_release_int = 0;
     if (core_arch_info.fields.core_arch_id == SpineCoreArchID::CoreArchA100) {
@@ -190,15 +176,6 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
                                         ::spacemit::core::SPACEMIT_EP_DISABLE_OP_TYPE_FILTER, ""),
                                     disable_op_types);
 
-    // disable_passes
-    disable_passes.clear();
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_DISABLE_PASSES_FILTER); it != po.end()) {
-        spacemit::ParseCustomDisabelOps(it->second, disable_passes);
-    }
-    spacemit::ParseCustomDisabelOps(::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-                                        ::spacemit::core::SPACEMIT_EP_DISABLE_PASSES_FILTER, ""),
-                                    disable_passes);
-
     // disable_op_names
     disable_op_names.clear();
     if (auto it = po.find(::spacemit::core::SPACEMIT_EP_DISABLE_OP_NAME_FILTER); it != po.end()) {
@@ -208,11 +185,27 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
                                         ::spacemit::core::SPACEMIT_EP_DISABLE_OP_NAME_FILTER, ""),
                                     disable_op_names);
 
-    // set accurate level of dynam_quant matmul
-    dense_accuracy_level = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
-        ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL, 0);
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL); it != po.end()) {
-        dense_accuracy_level = std::stoi(it->second);
+    // Shared frontend dense/attention accuracy policy (0 = FP32 attention, 1 = FP16 attention).
+    dense_accuracy_level      = 1;
+    const auto   accuracy_key = ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL;
+    const auto   accuracy_it  = po.find(accuracy_key);
+    const char * accuracy_env = accuracy_it == po.end() ? std::getenv(accuracy_key) : nullptr;
+    const char * accuracy_val = accuracy_it != po.end() ?
+                                    accuracy_it->second.c_str() :
+                                    (accuracy_env && accuracy_env[0] != '\0' ? accuracy_env : nullptr);
+    if (accuracy_val != nullptr) {
+        std::istringstream input(accuracy_val);
+        SPINE_EXPECT(
+            (input >> dense_accuracy_level) && input.eof() && (dense_accuracy_level == 0 || dense_accuracy_level == 1),
+            "{} requires 0 or 1, got '{}'", accuracy_key, accuracy_val);
+    }
+
+    const auto bucket_key = ::spacemit::core::SPACEMIT_SHAPE_BUCKET_SIZE;
+    const auto bucket_it  = po.find(bucket_key);
+    if (const auto * value = bucket_it == po.end() ? std::getenv(bucket_key) : bucket_it->second.c_str()) {
+        std::istringstream input(value);
+        SPINE_EXPECT((input >> shape_bucket_size) && input.eof() && shape_bucket_size > 0,
+                     "{} requires a positive integer, got '{}'", bucket_key, value);
     }
 
     // TileCompiler compile-time fan-out. Unlike the runtime knobs above this one
@@ -246,26 +239,69 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         }
         return !current_value.empty() ? current_value : legacy_value;
     };
-    tile_compiler_cxx       = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,
-                                              ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
-    tile_compiler_march     = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH,
-                                              ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
-    const char * kit_env    = std::getenv(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
-    tile_compiler_ccpkg_dir = kit_env ? kit_env : "";
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR); it != po.end()) {
-        tile_compiler_ccpkg_dir = it->second;
+    // The device C++ compiler is shared by every backend (JIT and EPC): the
+    // canonical key is SPACEMIT_EPC_DEVICE_CXX; the TILE_COMPILER spellings are
+    // legacy aliases (the short TILE_COMPILER_CXX form being the older one).
+    tile_compiler_cxx           = device_override(::spacemit::core::SPACEMIT_EPC_DEVICE_CXX,
+                                                  ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX);
+    const auto legacy_short_cxx = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,
+                                                  ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
+    if (tile_compiler_cxx.empty() && !legacy_short_cxx.empty()) {
+        tile_compiler_cxx = legacy_short_cxx;
     }
-    // Plugin library path: env var is the baseline, provider_options overrides
-    plugin_lib_path = ::spacemit::utils::ParseEnvironmentVariableWithDefault<std::string>(
-        ::spacemit::core::SPACEMIT_EP_PLUGIN_LIB, "");
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_PLUGIN_LIB); it != po.end()) {
-        plugin_lib_path = it->second;
+    if (!tile_compiler_cxx.empty() && !legacy_short_cxx.empty() && tile_compiler_cxx != legacy_short_cxx) {
+        SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_CXX,
+                       ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_CXX);
     }
-    SPINE_EXPECT(epc_dir.empty() || impl_backend == ::spacemit::backend::SpineImplBackendKind::kTileCompiler,
-                 "EPC export requires SPACEMIT_EP_IMPL_BACKEND=tile_compiler");
-    SPINE_EXPECT(
-        plugin_lib_path.empty() || impl_backend == ::spacemit::backend::SpineImplBackendKind::kDefaultLegacyImpl,
-        "legacy operator plugins require SPACEMIT_EP_IMPL_BACKEND=default_legacy");
+    // The device ISA override is shared by both backends: the canonical key is
+    // SPACEMIT_EPC_DEVICE_MARCH; the TILE_COMPILER spellings are legacy
+    // aliases (the short TILE_COMPILER_MARCH being the older one).
+    tile_compiler_march           = device_override(::spacemit::core::SPACEMIT_EPC_DEVICE_MARCH,
+                                                    ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH);
+    const auto legacy_short_march = device_override(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH,
+                                                    ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
+    if (tile_compiler_march.empty() && !legacy_short_march.empty()) {
+        tile_compiler_march = legacy_short_march;
+    }
+    if (!tile_compiler_march.empty() && !legacy_short_march.empty() && tile_compiler_march != legacy_short_march) {
+        SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_MARCH,
+                       ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_MARCH);
+    }
+    // ccpkg is shared by every backend (JIT and EPC): the canonical key is
+    // SPACEMIT_EPC_DEVICE_CCPKG_DIR; the TILE_COMPILER spelling is a legacy
+    // alias. Same-priority conflicts are rejected like the CXX/MARCH aliases.
+    const auto resolve_ccpkg_dir = [&po]() -> std::string {
+        const char * canonical_env = std::getenv(::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR);
+        const char * legacy_env    = std::getenv(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        const auto   canonical_po  = po.find(::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR);
+        const auto   legacy_po     = po.find(::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        if (canonical_po != po.end() && legacy_po != po.end() && canonical_po->second != legacy_po->second) {
+            SPINE_THROW_EX("conflicting provider options {} and {}", ::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR,
+                           ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        }
+        if (canonical_env && legacy_env && std::string(canonical_env) != std::string(legacy_env)) {
+            SPINE_THROW_EX("conflicting environment variables {} and {}",
+                           ::spacemit::core::SPACEMIT_EPC_DEVICE_CCPKG_DIR,
+                           ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR);
+        }
+        if (canonical_po != po.end()) {
+            return canonical_po->second;
+        }
+        if (legacy_po != po.end()) {
+            return legacy_po->second;
+        }
+        if (canonical_env) {
+            return canonical_env;
+        }
+        return legacy_env ? legacy_env : "";
+    };
+    tile_compiler_ccpkg_dir = resolve_ccpkg_dir();
+    if (!epc_dir.empty()) {
+        using ::spacemit::backend::SpineImplBackendKind;
+        SPINE_EXPECT(impl_backend == SpineImplBackendKind::kTileCompiler ||
+                         impl_backend == SpineImplBackendKind::kSpineMLIRCompiler,
+                     "EPC export requires SPACEMIT_EP_IMPL_BACKEND=tile_compiler or mlir");
+    }
 }
 
 int64_t SpaceMITExecutionProviderInfo::InterThreadNum() const {
@@ -302,7 +338,6 @@ ProviderOptions SpaceMITExecutionProviderInfo::ToProviderOptions(const SpaceMITE
         { ::spacemit::core::SPACEMIT_EP_INTRA_THREAD_AFFINITY,          spacemit::VecIntToStr(info.intra_thread_affinity)        },
         { ::spacemit::core::SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD,        info.use_global_thread_pool ? "true" : "false"           },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE,       info.disable_float16_epilogue ? "true" : "false"         },
-        { ::spacemit::core::SPACEMIT_EP_ENABLE_BLOCKLAYOUT,             info.enable_blocklayout ? "true" : "false"               },
         { ::spacemit::core::SPERT_BACKEND,                              info.spert_backend                                       },
         { ::spacemit::core::SPACEMIT_EP_EPC_DIR,                        info.epc_dir                                             },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_TLS_RELEASE,            info.disable_tls_release ? "true" : "false"              },
@@ -310,15 +345,14 @@ ProviderOptions SpaceMITExecutionProviderInfo::ToProviderOptions(const SpaceMITE
         { ::spacemit::core::SPACEMIT_EP_DUMP_TENSORS,                   info.dump_tensors_prefix                                 },
         { ::spacemit::core::SPACEMIT_EP_DEBUG_PROFILE,                  info.debug_profile_prefix                                },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_OP_TYPE_FILTER,         spacemit::VecStrToStr(info.disable_op_types)             },
-        { ::spacemit::core::SPACEMIT_EP_DISABLE_PASSES_FILTER,          spacemit::VecStrToStr(info.disable_passes)               },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_OP_NAME_FILTER,         spacemit::VecStrToStr(info.disable_op_names)             },
         { ::spacemit::core::SPACEMIT_EP_DENSE_ACCURACY_LEVEL,           std::to_string(info.dense_accuracy_level)                },
+        { ::spacemit::core::SPACEMIT_SHAPE_BUCKET_SIZE,                 std::to_string(info.shape_bucket_size)                   },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_COMPILE_THREADS,
          std::to_string(info.tile_compiler_compile_threads)                                                                      },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX,       info.tile_compiler_cxx                                   },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_MARCH,     info.tile_compiler_march                                 },
         { ::spacemit::core::SPACEMIT_EP_TILE_COMPILER_DEVICE_CCPKG_DIR, info.tile_compiler_ccpkg_dir                             },
-        { ::spacemit::core::SPACEMIT_EP_PLUGIN_LIB,                     info.plugin_lib_path                                     },
     };
     return options;
 }

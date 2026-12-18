@@ -3,7 +3,7 @@
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_normalization_rows.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
-#include "spine_kernel_artifacts.h"
+#include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
 namespace {
@@ -264,43 +264,54 @@ SpatialKernel SelectSpatialPolicy(uint64_t arch, DLDataType dtype, bool precisio
 
 template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch {
     using Policy = NormPolicy<kind>;
+    using Kernel = std::conditional_t<Policy::spatial, SpatialKernel, NormKernel>;
 
   public:
     SpineNormDispatch(const OperatorItem &                 item,
                       const std::vector<SpineTensorInfo> & inputs,
-                      const std::vector<SpineTensorInfo> & outputs,
+                      const SpineTensorInfo &              output,
                       const NativeKernelOptions &          options) :
-        arch_(options.arch),
-        input_dtype_(inputs[0].dtype),
-        output_dtype_(outputs[0].dtype),
-        affine_dtype_(inputs[Policy::gamma].dtype),
-        quantized_(input_dtype_ == core::dtype::kInt8),
+        quantized_(inputs[0].dtype == core::dtype::kInt8),
         bias_(Policy::has_bias && item.HasInput(Policy::bias)),
         axis_(item.GetIntAttribute(Policy::spatial ? "channel_axis" : "axis", -1)),
         epsilon_(item.GetFloatAttribute("epsilon", Policy::epsilon)),
         output_mask_(Policy::output_bits == 1 ? 1 : item.GetIntAttribute("output_mask", 1)),
         groups_(item.GetIntAttribute("groups", 1)),
         group_affine_(item.GetIntAttribute("group_affine", 0) != 0),
-        input_precision_(item.GetIntAttribute("round_normalized", 1) == 0) {
+        input_precision_(item.GetIntAttribute("round_normalized", 1) == 0),
+        qdq_(ReadEncoding(item, inputs, options.arch)),
+        kernel_(SelectKernel(options.arch, inputs[0].dtype, output.dtype)) {
         SPINE_EXPECT(std::isfinite(epsilon_) && epsilon_ >= 0, "Normalization epsilon must be finite and nonnegative");
         const auto stash = item.GetIntAttribute("stash_type", 1);
         SPINE_EXPECT(kind == NormKind::kLayer ? (stash == 0 || stash == 1) : stash == 1,
                      "Normalization accumulation precision unsupported");
-        if (quantized_) {
-            qdq_.Initialize(item, inputs, Policy::base_slots, Policy::data_count, affine_dtype_, arch_);
-        }
-        const auto input  = quantized_ ? core::dtype::kFloat16 : input_dtype_;
-        const auto output = quantized_ ? core::dtype::kFloat16 : output_dtype_;
-        if constexpr (Policy::spatial) {
-            spatial_kernel_ = input == core::dtype::kFloat16 ?
-                                  SelectSpatialPolicy<kind, _spe_fp16_>(arch_, input, input_precision_, group_affine_) :
-                                  SelectSpatialPolicy<kind, float>(arch_, input, input_precision_, group_affine_);
-        } else {
-            kernel_ = SelectNorm<kind>(arch_, input, output);
-        }
-        ReDispatch(item, inputs, outputs, options);
     }
 
+  private:
+    detail::NormalizationQdq ReadEncoding(const OperatorItem &                 item,
+                                          const std::vector<SpineTensorInfo> & inputs,
+                                          uint64_t                             arch) const {
+        detail::NormalizationQdq qdq;
+        if (quantized_) {
+            qdq.Initialize(item, inputs, Policy::base_slots, Policy::data_count, inputs[Policy::gamma].dtype, arch);
+        }
+        return qdq;
+    }
+
+    Kernel SelectKernel(uint64_t arch, DLDataType input, DLDataType output) const {
+        if (quantized_) {
+            input = output = core::dtype::kFloat16;
+        }
+        if constexpr (Policy::spatial) {
+            return input == core::dtype::kFloat16 ?
+                       SelectSpatialPolicy<kind, _spe_fp16_>(arch, input, input_precision_, group_affine_) :
+                       SelectSpatialPolicy<kind, float>(arch, input, input_precision_, group_affine_);
+        } else {
+            return SelectNorm<kind>(arch, input, output);
+        }
+    }
+
+  public:
     std::string_view Name() const override { return quantized_ ? Policy::int8_name : Policy::name; }
 
     size_t WorkspaceBytes() const override { return scratch_.WorkspaceBytes(); }
@@ -321,39 +332,10 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
                                                             kind == NormKind::kSimplified     ? 2u :
                                                                                                 1u),
                      "Normalization output arity invalid");
-        SPINE_EXPECT(item.OpType() == Policy::op && options.arch == arch_ && inputs[0].dtype == input_dtype_ &&
-                         outputs[0].dtype == output_dtype_ && inputs[0].shape == outputs[0].shape &&
-                         inputs[Policy::gamma].dtype == affine_dtype_ &&
-                         (affine_dtype_ == core::dtype::kFloat16 || affine_dtype_ == core::dtype::kFloat32) &&
+        SPINE_EXPECT(item.OpType() == Policy::op && inputs[0].shape == outputs[0].shape &&
                          item.GetIntAttribute(Policy::spatial ? "channel_axis" : "axis", -1) == axis_ &&
                          item.GetFloatAttribute("epsilon", Policy::epsilon) == epsilon_,
                      "Normalization redispatch changed its kernel contract");
-        SPINE_EXPECT(quantized_ ? output_dtype_ == core::dtype::kInt8 : affine_dtype_ == output_dtype_,
-                     "Normalization affine/output dtype mismatch");
-        if constexpr (kind == NormKind::kLayer) {
-            SPINE_EXPECT(inputs.size() == 7 && affine_dtype_ == (quantized_ ? core::dtype::kFloat32 : input_dtype_) &&
-                             output_dtype_ == input_dtype_,
-                         "LayerNorm requires seven normalized slots and matching dtypes");
-        }
-        if constexpr (Policy::has_bias) {
-            SPINE_EXPECT(
-                bias_ == item.HasInput(Policy::bias) && (!bias_ || inputs[Policy::bias].dtype == affine_dtype_),
-                "Normalization bias contract changed");
-            if constexpr (Policy::spatial) {
-                SPINE_EXPECT(bias_, "Spatial normalization requires bias");
-            }
-        }
-        if constexpr (kind == NormKind::kSkipSimplified) {
-            SPINE_EXPECT(inputs[1].dtype == input_dtype_ && (quantized_ || input_dtype_ == output_dtype_),
-                         "SkipSimplifiedLayerNorm data and output dtypes must match");
-        }
-        if (quantized_) {
-            qdq_.Validate(item, inputs);
-        } else {
-            for (size_t slot = Policy::base_slots; slot < inputs.size(); ++slot) {
-                SPINE_EXPECT(!item.HasInput(slot), "Floating normalization cannot consume Q/DQ encodings");
-            }
-        }
         for (size_t slot = 0; slot < Policy::base_slots; ++slot) {
             operands_[slot] = item.HasInput(slot) ? detail::Layout(inputs[slot]) : TensorLayout{};
         }
@@ -580,7 +562,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
                 call.output_pitch         = (rows_.ChannelLast() ? channels : 1) * call.output_bytes;
                 call.output_channel_pitch = (rows_.ChannelLast() ? 1 : rows_.SpatialElements()) * call.output_bytes;
             }
-            spatial_kernel_({ call, rows_.SpatialElements(), count * channels, count, At(scratch, spatial_offset_) });
+            kernel_({ call, rows_.SpatialElements(), count * channels, count, At(scratch, spatial_offset_) });
             if (quantized_) {
                 qdq_.encode(call.output, 0, rows_.Columns() * int64_t(sizeof(_spe_fp16_)), output, 0, rows_.Columns(),
                             1, rows_.Columns(), qdq_.scales[Policy::data_count], qdq_.zeros[Policy::data_count]);
@@ -601,8 +583,7 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
             const auto statistics = kind == NormKind::kSimplified ? 1u : 2u;
             for (size_t slot = 1; slot <= statistics; ++slot) {
                 if (output_mask_ & (int64_t(1) << slot)) {
-                    SPINE_EXPECT(outputs.size() > slot && outputs[slot].dtype == core::dtype::kFloat32,
-                                 "Normalization statistics must be FP32");
+                    SPINE_EXPECT(outputs.size() > slot, "Normalization statistics output missing");
                     statistics_[slot - 1] = detail::Layout(outputs[slot]);
                     SPINE_EXPECT(statistics_[slot - 1].count == rows_.Count(),
                                  "Normalization statistics shape mismatch");
@@ -610,9 +591,8 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
             }
             if constexpr (kind == NormKind::kSkipSimplified) {
                 if (output_mask_ & 8) {
-                    SPINE_EXPECT(
-                        outputs.size() == 4 && outputs[3].dtype == input_dtype_ && outputs[3].shape == outputs[0].shape,
-                        "Normalization residual shape or dtype mismatch");
+                    SPINE_EXPECT(outputs.size() == 4 && outputs[3].shape == outputs[0].shape,
+                                 "Normalization residual shape mismatch");
                     residual_layout_ = detail::Layout(outputs[3]);
                 }
             }
@@ -655,15 +635,14 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
                    nullptr;
     }
 
-    const uint64_t                         arch_;
-    const DLDataType                       input_dtype_, output_dtype_, affine_dtype_;
-    const bool                             quantized_, bias_;
-    const int64_t                          axis_;
-    const float                            epsilon_;
-    const int64_t                          output_mask_, groups_;
-    const bool                             group_affine_, input_precision_;
-    NormKernel                             kernel_{ nullptr };
-    SpatialKernel                          spatial_kernel_{ nullptr };
+    const bool                     quantized_, bias_;
+    const int64_t                  axis_;
+    const float                    epsilon_;
+    const int64_t                  output_mask_, groups_;
+    const bool                     group_affine_, input_precision_;
+    const detail::NormalizationQdq qdq_;
+    const Kernel                   kernel_;
+
     detail::NormalizationRows::SpatialView input_matrix_, output_matrix_;
     bool                                   spatial_direct_{ false };
     int64_t                                spatial_offset_{ 0 }, spatial_groups_{ 1 };
@@ -672,57 +651,104 @@ template <NormKind kind> class SpineNormDispatch final : public ComputeDispatch 
     std::array<TensorLayout, 2>            statistics_;
     detail::NormalizationRows              rows_;
     detail::NormalizationScratch           scratch_;
-    detail::NormalizationQdq               qdq_;
     int64_t                                workers_{ 1 };
     std::array<int64_t, 4>                 stage_offsets_{};
     std::array<int64_t, 2>                 decoded_offsets_{}, half_affine_{};
     int64_t                                output_offset_{ 0 }, computed_offset_{ 0 }, residual_offset_{ 0 };
 };
+
+template <NormKind kind>
+std::unique_ptr<ComputeDispatch> CreateNorm(const OperatorItem &                 item,
+                                            const std::vector<SpineTensorInfo> & inputs,
+                                            const SpineTensorInfo &              output,
+                                            const NativeKernelOptions &          options) {
+    using Policy = NormPolicy<kind>;
+    SPINE_EXPECT(inputs.size() > Policy::gamma && item.HasInput(0) && item.HasInput(Policy::gamma),
+                 "Normalization requires data and scale");
+    const auto input = inputs[0].dtype, affine = inputs[Policy::gamma].dtype;
+    const bool quantized = input == core::dtype::kInt8;
+    SPINE_EXPECT((affine == core::dtype::kFloat16 || affine == core::dtype::kFloat32) &&
+                     (quantized ? output.dtype == core::dtype::kInt8 : affine == output.dtype),
+                 "Normalization affine/output dtype mismatch");
+    if constexpr (kind == NormKind::kLayer) {
+        SPINE_EXPECT(
+            inputs.size() == 7 && affine == (quantized ? core::dtype::kFloat32 : input) && output.dtype == input,
+            "LayerNorm requires seven normalized slots and matching dtypes");
+    }
+    if constexpr (Policy::has_bias) {
+        const bool bias = item.HasInput(Policy::bias);
+        SPINE_EXPECT(!bias || (inputs.size() > Policy::bias && inputs[Policy::bias].dtype == affine),
+                     "Normalization bias dtype mismatch");
+        if constexpr (Policy::spatial) {
+            SPINE_EXPECT(bias, "Spatial normalization requires bias");
+            SPINE_EXPECT(input == output.dtype, "Spatial normalization requires matching data and output types");
+        }
+    }
+    if constexpr (kind == NormKind::kSkipSimplified) {
+        SPINE_EXPECT(item.HasInput(1) && inputs[1].dtype == input && output.dtype == input,
+                     "SkipSimplifiedLayerNorm data and output dtypes must match");
+    }
+    if (!quantized) {
+        for (size_t slot = Policy::base_slots; slot < inputs.size(); ++slot) {
+            SPINE_EXPECT(!item.HasInput(slot), "Floating normalization cannot consume Q/DQ encodings");
+        }
+    }
+    if constexpr (Policy::output_bits != 1) {
+        const auto mask       = item.GetIntAttribute("output_mask", 1);
+        const auto statistics = kind == NormKind::kSimplified ? 1u : 2u;
+        for (size_t slot = 1; slot <= statistics; ++slot) {
+            if (mask & (int64_t(1) << slot)) {
+                SPINE_EXPECT(item.GetOutput(slot).dtype == core::dtype::kFloat32,
+                             "Normalization statistics must be FP32");
+            }
+        }
+        if constexpr (kind == NormKind::kSkipSimplified) {
+            SPINE_EXPECT(!(mask & 8) || item.GetOutput(3).dtype == input, "Normalization residual dtype mismatch");
+        }
+    }
+    return std::make_unique<SpineNormDispatch<kind>>(item, inputs, output, options);
+}
 }  // namespace
 
 std::unique_ptr<ComputeDispatch> CreateLayerNormDispatch(const OperatorItem &                 item,
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kLayer>>(item, inputs, std::vector<SpineTensorInfo>{ output },
-                                                                 options);
+    return CreateNorm<NormKind::kLayer>(item, inputs, output, options);
 }
 
 std::unique_ptr<ComputeDispatch> CreateRmsNormDispatch(const OperatorItem &                 item,
                                                        const std::vector<SpineTensorInfo> & inputs,
                                                        const SpineTensorInfo &              output,
                                                        const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kRms>>(item, inputs, std::vector<SpineTensorInfo>{ output },
-                                                               options);
+    return CreateNorm<NormKind::kRms>(item, inputs, output, options);
 }
 
 std::unique_ptr<ComputeDispatch> CreateSimplifiedLayerNormDispatch(const OperatorItem &                 item,
                                                                    const std::vector<SpineTensorInfo> & inputs,
                                                                    const std::vector<SpineTensorInfo> & outputs,
                                                                    const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kSimplified>>(item, inputs, outputs, options);
+    return CreateNorm<NormKind::kSimplified>(item, inputs, outputs.at(0), options);
 }
 
 std::unique_ptr<ComputeDispatch> CreateSkipSimplifiedLayerNormDispatch(const OperatorItem &                 item,
                                                                        const std::vector<SpineTensorInfo> & inputs,
                                                                        const std::vector<SpineTensorInfo> & outputs,
                                                                        const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kSkipSimplified>>(item, inputs, outputs, options);
+    return CreateNorm<NormKind::kSkipSimplified>(item, inputs, outputs.at(0), options);
 }
 
 std::unique_ptr<ComputeDispatch> CreateInstanceNormDispatch(const OperatorItem &                 item,
                                                             const std::vector<SpineTensorInfo> & inputs,
                                                             const SpineTensorInfo &              output,
                                                             const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kInstance>>(item, inputs,
-                                                                    std::vector<SpineTensorInfo>{ output }, options);
+    return CreateNorm<NormKind::kInstance>(item, inputs, output, options);
 }
 
 std::unique_ptr<ComputeDispatch> CreateGroupNormDispatch(const OperatorItem &                 item,
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    return std::make_unique<SpineNormDispatch<NormKind::kGroup>>(item, inputs, std::vector<SpineTensorInfo>{ output },
-                                                                 options);
+    return CreateNorm<NormKind::kGroup>(item, inputs, output, options);
 }
 }  // namespace spacemit::operator_impl

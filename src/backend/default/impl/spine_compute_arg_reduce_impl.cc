@@ -12,25 +12,13 @@ class ArgReductionDispatch final : public ComputeDispatch {
   public:
     ArgReductionDispatch(const OperatorItem &                 item,
                          const std::vector<SpineTensorInfo> & inputs,
-                         const SpineTensorInfo &              output,
                          const NativeKernelOptions &          options) :
-        dtype_(inputs.at(0).dtype),
-        arch_(options.arch),
         axis_(item.GetIntAttribute("axis", 0)),
         keep_(item.GetBoolAttribute("keepdims", false)),
-        last_(item.GetBoolAttribute("select_last_index", false)) {
-        const auto kind = item.OpType() == "pd_op.argmax" ? sk::spe_reduce_op::ArgMax : sk::spe_reduce_op::ArgMin;
-        SPINE_EXPECT(dtype_ == core::dtype::kFloat32 || dtype_ == core::dtype::kFloat16 || dtype_ == core::dtype::kInt8,
-                     "Arg reduction requires F32/F16/I8 input");
-        const auto & type = dtype_ == core::dtype::kInt8 ? typeid(int8_t) : detail::FloatingType(dtype_);
-        // The half RVV implementation seeds finite extrema, which loses
-        // first ties for all-infinite input. Preserve semantics with its
-        // existing scalar tuple until that kernel is independently repaired.
-        kernel_ = dtype_ == core::dtype::kFloat16 ? sk::get_spe_reduce_function(0, type, typeid(int64_t), kind) :
-                                                    sk::get_spe_reduce_function(arch_, type, typeid(int64_t), kind);
-        copy_   = sk::get_spe_memcpy_function(arch_);
+        last_(item.GetBoolAttribute("select_last_index", false)),
+        kernel_(SelectKernel(item, inputs.at(0).dtype, options.arch)),
+        copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(kernel_ && copy_, "Arg reduction kernels unavailable");
-        ReDispatch(item, inputs, output, options);
     }
 
     std::string_view Name() const override { return "arg_reduce"; }
@@ -43,11 +31,10 @@ class ArgReductionDispatch final : public ComputeDispatch {
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
         ValidateDataSlots(item, 1);
-        SPINE_EXPECT(
-            inputs[0].dtype == dtype_ && output.dtype == core::dtype::kInt64 && options.arch == arch_ &&
-                item.GetIntAttribute("axis", 0) == axis_ && item.GetBoolAttribute("keepdims", false) == keep_ &&
-                item.GetBoolAttribute("select_last_index", false) == last_ && !item.GetBoolAttribute("flatten", false),
-            "Arg redispatch changed its immutable contract");
+        SPINE_EXPECT(item.GetIntAttribute("axis", 0) == axis_ && item.GetBoolAttribute("keepdims", false) == keep_ &&
+                         item.GetBoolAttribute("select_last_index", false) == last_ &&
+                         !item.GetBoolAttribute("flatten", false),
+                     "Arg redispatch changed its immutable contract");
         input_          = detail::Layout(inputs[0]);
         output_         = detail::Layout(output);
         const auto rank = int64_t(input_.shape.size());
@@ -116,14 +103,25 @@ class ArgReductionDispatch final : public ComputeDispatch {
     }
 
   private:
-    DLDataType                  dtype_;
-    uint64_t                    arch_;
-    int64_t                     axis_;
-    bool                        keep_, last_, contiguous_{ false };
-    TensorLayout                input_, output_;
-    int64_t                     extent_{ 0 }, inner_{ 0 }, workers_{ 1 }, worker_bytes_{ 0 };
-    sk::spe_reduce_function_def kernel_;
-    sk::spe_memcpy_function_def copy_;
+    static sk::spe_reduce_function_def SelectKernel(const OperatorItem & item, DLDataType dtype, uint64_t arch) {
+        const auto kind = item.OpType() == "pd_op.argmax" ? sk::spe_reduce_op::ArgMax : sk::spe_reduce_op::ArgMin;
+        SPINE_EXPECT(dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16 || dtype == core::dtype::kInt8,
+                     "Arg reduction requires F32/F16/I8 input");
+        const auto & type = dtype == core::dtype::kInt8 ? typeid(int8_t) : detail::FloatingType(dtype);
+        // The half RVV implementation seeds finite extrema, which loses
+        // first ties for all-infinite input. Preserve semantics with its
+        // existing scalar tuple until that kernel is independently repaired.
+        return sk::get_spe_reduce_function(dtype == core::dtype::kFloat16 ? 0 : arch, type, typeid(int64_t), kind);
+    }
+
+    const int64_t                     axis_;
+    const bool                        keep_, last_;
+    const sk::spe_reduce_function_def kernel_;
+    const sk::spe_memcpy_function_def copy_;
+
+    TensorLayout input_, output_;
+    bool         contiguous_{ false };
+    int64_t      extent_{ 0 }, inner_{ 0 }, workers_{ 1 }, worker_bytes_{ 0 };
 };
 }  // namespace
 
@@ -131,6 +129,7 @@ std::unique_ptr<ComputeDispatch> CreateArgReduceDispatch(const OperatorItem &   
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    return std::make_unique<ArgReductionDispatch>(item, inputs, output, options);
+    SPINE_EXPECT(output.dtype == core::dtype::kInt64, "Arg reduction requires INT64 output");
+    return std::make_unique<ArgReductionDispatch>(item, inputs, options);
 }
 }  // namespace spacemit::operator_impl

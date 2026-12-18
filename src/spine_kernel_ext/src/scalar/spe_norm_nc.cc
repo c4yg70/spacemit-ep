@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "spe_kernel_ext.h"
-#include "spe_norm_policy.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <cassert>
 #include <type_traits>
 

@@ -33,6 +33,9 @@
 // dependency of the EP, not an ONNX Runtime internal header.
 #include <onnx/onnx_pb.h>
 
+// SPINE_THROW_EX keeps the exception category and message format of ORT_THROW.
+#include "core/spine_exception.h"
+
 namespace onnxruntime {
 
 /// Node identifiers. ORT's NodeIndex is a size_t; the engine only needs the alias.
@@ -89,36 +92,9 @@ enum class AutoPadType {
     SAME_LOWER,
 };
 
-/// Tensor element types used by the plugin bridge. Values match ONNX TensorProto::DataType
-/// so they can be compared with the `data_type` field directly.
-enum class DataType : int32_t {
-    UNDEFINED  = 0,
-    FLOAT32    = 1,
-    UINT8      = 2,
-    INT8       = 3,
-    UINT16     = 4,
-    INT16      = 5,
-    INT32      = 6,
-    INT64      = 7,
-    STRING     = 8,
-    BOOL       = 9,
-    FLOAT16    = 10,
-    DOUBLE     = 11,
-    UINT32     = 12,
-    UINT64     = 13,
-    COMPLEX64  = 14,
-    COMPLEX128 = 15,
-    BFLOAT16   = 16,
-};
-
 }  // namespace onnx
 
 using onnx::AutoPadType;
-using onnx::DataType;
-
-inline std::ostream & operator<<(std::ostream & os, DataType type) {
-    return os << static_cast<int32_t>(type);
-}
 
 namespace onnxruntime {
 
@@ -161,7 +137,7 @@ inline void _appendEnforceArgs(std::ostringstream & oss, const T & first, const 
     do {                                                                  \
         std::ostringstream _ort_throw_oss;                                \
         ::onnxruntime::_appendEnforceArgs(_ort_throw_oss, ##__VA_ARGS__); \
-        throw std::runtime_error(_ort_throw_oss.str());                   \
+        SPINE_THROW_EX("{}", _ort_throw_oss.str());                       \
     } while (false)
 
 #define ORT_UNUSED_PARAMETER(x) (void) (x)

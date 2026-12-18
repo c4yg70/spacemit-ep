@@ -1,139 +1,99 @@
-# SpacemiT-EP 发布包
+<h1 align="center">SpacemiT-EP 发布包使用说明</h1>
 
-本包通过 ONNX Runtime 标准 plugin EP API 加载 SpacemiT EP。版本以包内 `VERSION_NUMBER` 为准；
-当前源码匹配 ONNX Runtime 1.31.1，运行时和 EP 必须使用匹配的架构、系统及 API 版本。
+<p align="center">
+  <strong>面向 SpacemiT K1 / K3 的推理运行库、离线编译工具与开发 SDK</strong>
+</p>
 
-## 目录
+<p align="center">
+  <img src="https://img.shields.io/badge/ONNX%20Runtime-%3E%3D1.31.1-purple" alt="ONNX Runtime >= 1.31.1">
+  <img src="https://img.shields.io/badge/RISC--V-K1%20%2F%20K3-orange?logo=riscv&amp;logoColor=white" alt="RISC-V K1 / K3">
+  <img src="https://img.shields.io/badge/OS-Linux%20%7C%20OpenHarmony%20(OHOS)-0078D4" alt="OS: Linux | OpenHarmony">
+</p>
+
+<p align="center">
+  <a href="#包形态与目录">包形态与目录</a> ·
+  <a href="#default-eager">Default Eager</a> ·
+  <a href="#epc-aot">EPC AOT</a> ·
+  <a href="#构建与集成">构建与集成</a> ·
+  <a href="#旧配置迁移">旧配置迁移</a>
+</p>
+
+---
+
+## 包形态与目录
+
+发布包版本以根目录 `VERSION_NUMBER` 和 `manifest.json` 为准。最低支持 ONNX Runtime 1.31.1（`>= 1.31.1`），运行时、EP 与工具需使用匹配的架构、操作系统及兼容的 Plugin EP API 版本。
+
+### 发布包形态
+
+| 形态 | 包名格式 | `manifest.json` | 适用场景 |
+| --- | --- | --- | --- |
+| **带 ONNX Runtime（默认）** | `spacemit-ort.<platform>.<version>` | `"bundle_ort": true` | 开箱即用，叠加 ONNX Runtime SDK 与 SpacemiT-EP，同时支持 Default Eager 与 EPC AOT |
+| **仅 SpacemiT-EP** | `spacemit-ep.<platform>.<version>` | `"bundle_ort": false` | 配合外部已部署的 ONNX Runtime（`>= 1.31.1`），或仅需独立 EPC AOT 运行时与编译工具 |
+
+`<platform>` 支持 `riscv64`（Linux）、`riscv64.ohos`（OpenHarmony）和 `x86_64`（Linux 主机编译与调试）。
+
+### 目录结构
 
 ```text
 .
 ├── VERSION_NUMBER
+├── LICENSE
 ├── manifest.json
-├── bin/          # onnxruntime_ep_demo、onnx_test_runner；可选 perf 工具
-├── include/      # ORT 公共头文件、生成的 onnxruntime_ep_spacemit_env.h、spacemit_ep_plugin.h
-├── lib/          # libonnxruntime.so、libonnxruntime_ep_spacemit.so 及版本链接
-├── python/       # onnxruntime_ep_spacemit wheel
-├── samples/      # C++ / Python 示例和双语指南
-├── tools/        # NPY 测试用例生成工具
-├── plugin/       # 自定义算子插件模板、demo 与测试模型
-└── scripts/      # 示例构建与运行脚本
+├── cc_env.sh     # 导出 SPACEMIT_EPC_DEVICE_CCPKG_DIR
+├── bin/          # onnxruntime_ep_demo、onnx_test_runner；带 ORT 包另含 onnxruntime_perf_test
+├── include/      # include/spacemit_ep/（EP/EPC/core 公共头）；带 ORT 包另含 include/onnxruntime/
+├── lib/          # 共享库及 SONAME 符号链接、lib/cmake/、lib/pkgconfig/
+├── ccpkg/        # EPC 编译/运行 kit（ccpkg/include、ccpkg/lib/{riscv64,riscv64_ohos,x86_64}）
+├── tools/        # tools/epc_aot/epc_cli、tools/onnx_test_runner/、tools/epc_imagenet_test/
+├── python/       # onnxruntime_ep_spacemit 与 spacemit_epc wheel
+├── samples/      # C++ / Python 示例、CMakeLists.txt 和双语指南
+└── scripts/      # 示例构建脚本及目标平台 toolchain 文件
 ```
 
-`onnxruntime_perf_test` 仅在打包使用的 ORT SDK 提供该工具时包含。
-发布包包含 `libspacemit_core.so` 及其匹配的 SpeRT 运行时，需将包内 `lib/` 放入加载路径。
+发布包内置 `libspacemit_core.so` 及其匹配的 SpeRT 运行时；运行工具或加载共享库时需将包内 `lib/` 加入动态库搜索路径。`onnxruntime_perf_test` 仅在打包所用的 ORT SDK 提供该工具时包含。
 
-## 在目标板运行
+---
 
-以下命令从解压后的发布包根目录执行。将 `MODEL_PATH` 设为 ONNX 模型路径。
-若使用独立部署的 SpeRT，将 `SPERT_LIB_DIR` 指向它的库目录。
+## Default Eager
+
+Default Eager 模式通过 ONNX Runtime 标准 plugin EP API 加载 SpacemiT EP，直接执行 ONNX 模型中已接管的子图；未接管的节点可由 ORT 自动回退到 CPU。
+
+### 快速运行
+
+以下命令从解压后的发布包根目录执行，将 `MODEL_PATH` 设为 ONNX 模型路径。若使用独立部署的 SpeRT，可将 `SPERT_LIB_DIR` 指向其库目录。
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/lib${SPERT_LIB_DIR:+:$SPERT_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SPACEMIT_EP_LIB="$PWD/lib/libonnxruntime_ep_spacemit.so"
-./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
+./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
 ```
 
-`--attr` 使用空格分隔的 `KEY|VALUE` 形式传递 SpacemiT EP 选项。`-x` 设置 ORT intra-op
-线程数，默认 1。`--runs` 设置预热后的计时运行次数。`--profile_prefix` 加上模型名后用于
-ORT profile 和优化模型的输出路径。模型名默认取文件名去除扩展名，可用 `--name` 覆盖。
+- `--options` 使用空格分隔的 `KEY|VALUE` 传递 EP 选项；`-x` 设置 ORT intra-op 线程数（默认 1）；`--runs` 设置预热后的计时次数。
+- `--concurrency N`（或 `-c N`）在同一 Session 内提交并发请求，此时 EP inter 线程数默认为 `N`，也可通过 `--options` 显式覆盖。
+- `--image` 可为单个 `float32` NCHW 输入加载图像，配合逗号分隔的 `--mean` / `--std` 归一化；`--input_shapes "1,3,224,224;1,3,32,32"` 按输入顺序指定动态维度。
+- `--profile_prefix` 加上模型名（默认文件名去扩展名，可用 `--name` 覆盖）作为 ORT profile 和优化模型的输出前缀。
 
-C++ 示例支持在同一会话内提交并发请求。使用 `--concurrency 2` 时，EP inter 线程数默认为 2，
-也可通过 `--attr` 显式设置。
+安装匹配的 ONNX Runtime 与 `onnxruntime-ep-spacemit` wheel 后，也可运行同参数风格的 Python 示例：
 
 ```bash
-./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50 --concurrency 2
+python3 samples/onnxruntime_ep_demo.py --model "$MODEL_PATH" \
+    --options 'SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
 ```
 
-C++ 示例还支持 `--image` 为单个 float32 NCHW 输入加载图像，使用逗号分隔的 `--mean`
-和 `--std` 设置通道归一化。用 `--input_shapes "1,3,224,224;1,3,32,32"`
-按模型输入顺序指定形状。
+### C++ 接入
 
-安装匹配的 ONNX Runtime 和 SpacemiT EP Python 包后，可运行使用相同参数风格的 Python 单路示例。
-
-```bash
-python3 samples/onnxruntime_ep_demo.py --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 50
-```
-
-## onnx_test_runner 精度测试
-
-本包的 `onnx_test_runner` 来自 EP 项目的 `tools/onnx_test_runner`，使用 ORT 公共 SDK。
-`MODEL_DATA_DIR` 内应包含一个 `.onnx` 或 `.ort` 模型，以及 `test_data_set_*` 或 `test_case_*`
-子目录。输入使用从 `0` 连续编号的 `input_N.npy`，参考使用可选的 `output_N.npy`。
-编号按模型 I/O 顺序。尚未迁移的 PB 用例仍可读取。
-
-```bash
-./bin/onnx_test_runner -e cpu "$MODEL_DATA_DIR"
-./bin/onnx_test_runner \
-    -l "$SPACEMIT_EP_LIB" -e SpacemiTExecutionProvider \
-    -i "SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|2" \
-    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0" \
-    -c 2 -r 3 "$MODEL_DATA_DIR"
-```
-
-`-c` 控制同一 Session 并发执行的数据集数，`-r` 控制每组重复次数，每次都比较输出。
-汇总按数据集计数，`Completed runs` 单独记录实际完成的推理次数。
-浮点误差默认为 `atol=rtol=0.001`，可通过 `-a` / `-t` 设置；整数、布尔和字符串精确比较。
-可加 `--cosine` 启用默认阈值 `0.999`，或用 `--cosine 0.9999` 指定阈值。
-启用后，每个浮点输出只需满足“全部元素满足 rtol/atol”或“cosine ≥ 阈值”之一；
-形状和类型仍须一致。cosine 按整个输出张量计算，零范数或非有限数不能靠 cosine 放行。
-失败、不支持或空数据均返回非零。默认允许未接管节点回退 CPU，可通过
-`-C "session.disable_cpu_ep_fallback|1"` 要求全图由 EP 执行。
-仅支持稠密张量数据，不支持 `config.txt` 覆盖或打包的 `inputs.pb/outputs.pb`。
-`-I` 仅推理并在用例内保存 `actual_output_N.npy`。也可以用 `--output_dir DIR`
-把结果保存到指定目录。更多参数见 `-h`。
-
-## ONNX Runtime 性能测试
-
-工具通过标准 plugin 参数注册 EP，不使用旧的内置 provider 入口。先枚举设备：
-
-```bash
-./bin/onnxruntime_perf_test \
-    --plugin_ep_libs "spacemit_ep|$SPACEMIT_EP_LIB" \
-    --list_ep_devices
-```
-
-确认输出中有 `SpacemiTExecutionProvider`，metadata 中的 `version` 与包内版本一致，然后运行：
-
-```bash
-./bin/onnxruntime_perf_test \
-    --plugin_ep_libs "spacemit_ep|$SPACEMIT_EP_LIB" \
-    --plugin_eps SpacemiTExecutionProvider \
-    --plugin_ep_options "SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|1" \
-    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0" \
-    -x 1 -y 1 -m times -r 50 -I "$MODEL_PATH"
-```
-
-| 参数 | 含义 |
-| --- | --- |
-| `--plugin_ep_libs` | `注册名\|共享库路径`，此处注册名为 `spacemit_ep` |
-| `--plugin_eps` | factory 返回的准确 EP 名称：`SpacemiTExecutionProvider` |
-| `--plugin_ep_options` | EP 配置，使用空格分隔的 `key\|value` |
-| `-C` | ORT session 配置，不加 EP 前缀 |
-| `-x` / `-y` | ORT 自身 intra / inter 线程数，与 EP 线程数独立 |
-| `-m times -r 50` | 固定执行 50 次；也可使用 `-m duration -t 10` |
-| `-I` | 生成测试输入，用于性能测试，不做精度比较 |
-| `-f "batch:1"` | 按模型实际使用的动态维度名指定大小 |
-| `-p profile_prefix` | 导出 ORT profile，用于检查节点分配与耗时 |
-
-FP32、FP16、INT8 模型使用相同的调用方式，替换 `MODEL_PATH` 即可。
-省略 `--plugin_ep_options` 时，EP inter 默认为 `1`，intra 默认为 SpeRT 默认 backend 的 `num_cores`。
-用户显式传入的 provider options 优先。未被 EP 接管的节点允许回退到 CPU。
-
-perf 工具不经过 `onnxruntime_ep_spacemit_env.h` 的 C++ 辅助函数，因此需要用 `-C` 显式设置上面的 session 参数。
-若发布包没有 perf 工具，使用构建该包时匹配的 ORT SDK 中的 `bin/onnxruntime_perf_test`。
-
-## C++ 接入
+头文件位于 `include/spacemit_ep/onnxruntime_ep_spacemit_env.h`：
 
 ```cpp
 #include "onnxruntime_ep_spacemit_env.h"
 
 Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "demo");
-spacemit::RegisterSpacemiTEpLibrary(env);  // Once per environment.
+spacemit::RegisterSpacemiTEpLibrary(env);  // 每个 Ort::Env 注册一次
 Ort::SessionOptions options;
 std::unordered_map<std::string, std::string> provider_options{
+    {"SPACEMIT_EP_IMPL_BACKEND", "default"},
     {"SPACEMIT_EP_INTRA_THREAD_NUM", "4"},
 };
 spacemit::AppendSpacemiTEpToSessionOptions(env, options, provider_options)
@@ -142,19 +102,14 @@ spacemit::AppendSpacemiTEpToSessionOptions(env, options, provider_options)
 Ort::Session session(env, "model.onnx", options);
 ```
 
-辅助函数使用公共 ORT API，并返回原来的 `Ort::SessionOptions&`。
-它只为缺失的 session 配置补默认值：int8 QDQ 为 `1`，inter/intra spinning 为 `0`。
-用户通过 `AddConfigEntry` 设置的值优先，可在调用辅助函数之前或之后设置，但必须在创建 Session 之前完成。
-EP 选项通过 `provider_options` 设置，不要把 ORT session 配置放入其中。
+- 辅助函数仅使用公共 ORT API 并返回原 `Ort::SessionOptions&`，自动补齐缺失的 session 默认配置（`session.qdqisint8allowed=1`、`session.inter_op.allow_spinning=0`、`session.intra_op.allow_spinning=0`）。这三项优先使用调用方显式设置的值。
+- 为保留源模型中的浮点偏置，帮助函数将 `optimization.disable_specified_optimizers` 的缺省值设为 `WeightBiasQuantization`。调用方显式提供的列表优先。直接使用 ORT API 时需在创建 Session 前自行配置。
+- EP 配置只传入 `provider_options`，不要将 ORT session 配置混入其中。
+- `RegisterSpacemiTEpLibrary` 默认读取环境变量 `SPACEMIT_EP_LIB`，也可通过第二个参数显式传入共享库路径。头文件同时公开 `SpaceMITPROVIDER_VERSION` 与 `SpaceMITPROVIDER_BUILD_DATE` 宏。
 
-`onnxruntime_ep_spacemit_env.h` 由 `.h.in` 生成，公开版本宏 `SpaceMITPROVIDER_VERSION` 和
-构建日期宏 `SpaceMITPROVIDER_BUILD_DATE`。加载路径默认取 `SPACEMIT_EP_LIB`，也可作为注册函数的第二个参数传入。
+### Python 接入
 
-## Python 接入
-
-Python 发行包名为 `onnxruntime-ep-spacemit`，导入名为 `onnxruntime_ep_spacemit`。
-
-安装目标架构对应的 ONNX Runtime 和 SpacemiT wheel；ONNX Runtime wheel 需单独提供：
+Python 发行包名为 `onnxruntime-ep-spacemit`，导入名为 `onnxruntime_ep_spacemit`。安装目标架构对应的 ONNX Runtime（需单独提供）与包内 wheel：
 
 ```bash
 python3 -m venv .venv
@@ -168,128 +123,232 @@ import onnxruntime_ep_spacemit
 
 ort.register_execution_provider_library("spacemit_ep", onnxruntime_ep_spacemit.get_library_path())
 device = next(d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_ep_spacemit.get_ep_name())
+
 options = ort.SessionOptions()
 options.add_session_config_entry("session.qdqisint8allowed", "1")
+options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
 options.add_session_config_entry("session.inter_op.allow_spinning", "0")
 options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-options.add_provider_for_devices([device], {"SPACEMIT_EP_INTRA_THREAD_NUM": "4"})
+options.add_provider_for_devices(
+    [device],
+    {"SPACEMIT_EP_IMPL_BACKEND": "default", "SPACEMIT_EP_INTRA_THREAD_NUM": "4"},
+)
 session = ort.InferenceSession("model.onnx", sess_options=options)
 
-# Use the actual shapes and types required by the model.
 input_data = np.ones((1, 3, 224, 224), dtype=np.float32)
 outputs = session.run(None, {session.get_inputs()[0].name: input_data})
 ```
 
-导入 `onnxruntime_ep_spacemit` 只提供库路径和 EP 名称查询，不自动注册或修改 ORT。
-配置 `add_provider_for_devices` 后，不要再用 `providers=` 覆盖它。
-Python 扩展无需独立的 `libonnxruntime.so`，EP 仍需匹配的 SpeRT 运行时。
+导入 `onnxruntime_ep_spacemit` 仅提供库路径和 EP 名称查询，不会隐式修改 ORT；配置 `add_provider_for_devices` 后不要再用 `providers=` 覆盖。
 
-## 编译发布包中的示例
+### onnx_test_runner 精度测试
 
-各示例的构建和运行命令见 [samples 指南](samples/README_CN.md)。
-
-宿主机交叉编译 RISC-V 示例：
+`bin/onnx_test_runner` 基于 ORT 公共 SDK 构建。`MODEL_DATA_DIR` 下放置一个 `.onnx` / `.ort` 模型及若干 `test_case_*`（或 `test_data_set_*`）子目录，每组目录内按 I/O 顺序存放 `input_N.npy` 和可选参考 `output_N.npy`（兼容尚未迁移的 `.pb` 用例）。
 
 ```bash
-export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash scripts/build_samples_riscv64.sh
+# CPU 基线参考
+./bin/onnx_test_runner -e cpu "$MODEL_DATA_DIR"
+
+# SpacemiT EP Default 后端验证
+./bin/onnx_test_runner \
+    -l "$SPACEMIT_EP_LIB" -e SpacemiTExecutionProvider \
+    -i "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|2" \
+    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 optimization.disable_specified_optimizers|WeightBiasQuantization" \
+    -a 1e-4 -t 1e-4 -c 2 -r 3 "$MODEL_DATA_DIR"
 ```
 
-x86 发布包可用 `bash scripts/build_samples_local.sh`。
-工具链默认来自包内对应平台的脚本，也可通过 `CMAKE_TOOLCHAIN_FILE` 指定。
+- 浮点默认容差为 `atol=rtol=0.001`，可通过 `-a` / `-t` 调整；整数、布尔和字符串做精确比较。
+- 传入 `--cosine`（默认阈值 `0.999`，或 `--cosine 0.99`）后，每个浮点输出满足「逐元素在 `atol/rtol` 内」或「余弦相似度 ≥ 阈值」其一即通过；零范数或非有限值不可靠 cosine 放行。
+- `-c` 控制并发数据集数，`-r` 控制重复次数；`-I` 仅推理不比对，配合 `--output_dir DIR` 导出实际输出。
+- 默认允许未接管节点回退 CPU，传入 `-C "session.disable_cpu_ep_fallback|1"` 可要求全图由 EP 执行。更多选项见 `-h`。
 
-QEMU 可用于功能调试，性能数据应在目标板上测量：
+### ONNX Runtime 性能测试
+
+`bin/onnxruntime_perf_test` 通过标准 plugin 参数加载 EP。先枚举设备确认版本号匹配：
 
 ```bash
+./bin/onnxruntime_perf_test \
+    --plugin_ep_libs "spacemit_ep|$SPACEMIT_EP_LIB" \
+    --list_ep_devices
+```
+
+确认输出包含 `SpacemiTExecutionProvider` 后执行性能测试：
+
+```bash
+./bin/onnxruntime_perf_test \
+    --plugin_ep_libs "spacemit_ep|$SPACEMIT_EP_LIB" \
+    --plugin_eps SpacemiTExecutionProvider \
+    --plugin_ep_options "SPACEMIT_EP_IMPL_BACKEND|default SPACEMIT_EP_INTRA_THREAD_NUM|4 SPACEMIT_EP_INTER_THREAD_NUM|1" \
+    -C "session.qdqisint8allowed|1 session.inter_op.allow_spinning|0 session.intra_op.allow_spinning|0 optimization.disable_specified_optimizers|WeightBiasQuantization" \
+    -x 1 -y 1 -m times -r 50 -I "$MODEL_PATH"
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `--plugin_ep_libs` | `注册名\|共享库路径`，注册名建议为 `spacemit_ep` |
+| `--plugin_eps` | EP 准确名称：`SpacemiTExecutionProvider` |
+| `--plugin_ep_options` | 空格分隔的 `KEY\|VALUE` EP 配置（省略时默认 inter=1、intra=默认后端核心数） |
+| `-C` | ORT session 配置（perf 工具不经过 C++ 辅助头，需显式传入） |
+| `-x` / `-y` | ORT 自身 intra / inter 线程数，与 EP 线程数独立 |
+| `-m times -r 50` | 固定运行 50 次；也可使用 `-m duration -t 10` |
+| `-I` | 使用生成的输入进行纯性能测试，不做精度比较 |
+| `-f "batch:1"` | 指定动态维度大小 |
+| `-p profile_prefix` | 导出 ORT profile，查看节点分区与耗时 |
+
+若使用的是 `--without-ort` 发布的 `spacemit-ep` 包，请使用外部 ONNX Runtime SDK（`>= 1.31.1`）中的 `bin/onnxruntime_perf_test`。
+
+---
+
+## EPC AOT
+
+EPC AOT 模式使用 TileCompiler 在离线阶段将静态 ONNX 模型编译为独立的 EPC bundle（包含 `model.json`、`model.so` 与 `weights.safetensors`）。设备端仅需 `libspacemit_epc_runtime.so` 与 `libspacemit_core.so`，无需安装或链接 ONNX Runtime。
+
+### 编译工具与 Kit
+
+发布包内置离线编译工具 `tools/epc_aot/epc_cli`、设备侧编译/运行工具包 `ccpkg/` 以及环境脚本 `cc_env.sh`：
+
+- `ccpkg/include/` 包含核心头文件与固定版本的 `dlpack/`。
+- `ccpkg/lib/` 按目标平台存放配套的 `libspacemit_core.so*` 与 `target.txt`：
+  - `x86_64` 包包含 `x86_64`、`riscv64`（若构建时配置了 `RISCV_OHOS_ROOT_PATH`，还包含 `riscv64_ohos`）多套 kit。
+  - `riscv64` 包包含 `riscv64` kit；`riscv64.ohos` 包包含 `riscv64_ohos` kit。
+- `tools/epc_aot/epc_cli` 已配置相对 `$ORIGIN/../../lib` 的运行时库搜索路径，解压后可直接运行；C++ 交叉编译器作为外部依赖单独提供。
+
+**在 x86_64 主机为 K3（Linux glibc）编译：**
+
+```bash
+export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.<version>"
+"$HOST_PACKAGE/tools/epc_aot/epc_cli" \
+    --model "$MODEL_PATH" --output bundle-k3-t4 \
+    --target spacemit-k3 --threads 4 \
+    --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
+```
+
+**在 x86_64 主机为 OpenHarmony（`riscv64_ohos` musl）编译：**
+
+将 `SPACEMIT_EPC_DEVICE_CXX` 指向 OpenHarmony 工具链中的 `riscv64-unknown-linux-musl-clang++`，编译器会根据目标三元组自动选用 `ccpkg/lib/riscv64_ohos` 并按 OpenHarmony 规范链接（生成的 `model.so` 仅依赖 `libspacemit_core.so.2` 与 `libc.so`）：
+
+```bash
+"$HOST_PACKAGE/tools/epc_aot/epc_cli" \
+    --model "$MODEL_PATH" --output bundle-k3-ohos \
+    --target spacemit-k3 --threads 4 \
+    --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_OHOS_ROOT_PATH/bin/riscv64-unknown-linux-musl-clang++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
+```
+
+也可先执行 `source "$HOST_PACKAGE/cc_env.sh"` 以设置 `SPACEMIT_EPC_DEVICE_CCPKG_DIR`。完整参数说明见 `tools/epc_aot/epc_cli --help`。
+
+> 升级主版本或 schema 变更后，请使用匹配版本的发布包重新编译 EPC bundle，并用对应版本的头文件重新构建客户端。
+
+### C++ 独立部署
+
+EPC C/C++ 头文件为 `include/spacemit_ep/spacemit_epc.h`，运行时仅依赖 `libspacemit_epc_runtime.so` 与 `libspacemit_core.so`。包内 `samples/epc_model_runner.cc` 提供了零 ORT 依赖的完整参考实现。
+
+先从发布包构建示例（详见[编译包内示例](#编译包内示例)），随后在目标设备运行：
+
+```bash
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+./build/riscv64/epc_model_runner \
+    --model bundle-k3-t4 \
+    --runs 10 --warmup 2
+```
+
+- 查看 bundle 元信息与 I/O 签名：`--info`
+- 传入原始小端输入文件并导出输出：`--input NAME=input.bin --output-dir out_dir`
+- 多上下文并发验证：`--concurrency 2`
+
+**宿主机 QEMU 功能验证**（性能数据须在目标板实测）：
+
+```bash
+# Linux glibc（riscv64）
 "$RISCV_QEMU_ROOT_PATH/bin/qemu-riscv64" \
     -L "$RISCV_ROOT_PATH/sysroot" \
-    -cpu max,vlen=256,elen=64,vext_spec=v1.0 \
-    ./bin/onnxruntime_ep_demo --onnx_model "$MODEL_PATH" \
-    --attr 'SPACEMIT_EP_INTRA_THREAD_NUM|4' --runs 1
+    -cpu max,vlen=1024,elen=64,vext_spec=v1.0 \
+    -E "LD_LIBRARY_PATH=$PWD/lib" \
+    -E "SPERT_BACKEND=spacemit-k3" \
+    ./build/riscv64/epc_model_runner --model bundle-k3-t4 --runs 1 --warmup 0
+
+# OpenHarmony musl（riscv64.ohos）
+"$RISCV_QEMU_ROOT_PATH/bin/qemu-riscv64" \
+    -cpu max,vlen=1024,elen=64,vext_spec=v1.0 \
+    -E "SPERT_BACKEND=spacemit-k3" \
+    "$RISCV_OHOS_ROOT_PATH/sysroot/lib/libc.so" \
+    --library-path "$PWD/lib:$RISCV_OHOS_ROOT_PATH/sysroot/lib" \
+    ./build/riscv64/epc_model_runner --model bundle-k3-ohos --runs 1 --warmup 0
 ```
 
-## 自定义算子插件
+### Python 独立推理
 
-EP 库与自定义算子插件是两层不同的库。先构建包内示例插件：
+`python/spacemit_epc-*.whl` 提供 `spacemit_epc.InferenceSession`，用于直接加载已编译的 EPC bundle。该包内置 EPC 运行时与核心库，仅依赖 NumPy，无需安装 ONNX Runtime 或 `onnxruntime-ep-spacemit`。
 
 ```bash
-export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash scripts/build_plugin.sh
-```
-
-默认产物为 `build_plugin/libcustom_plugin.so`。
-在目标板运行 `bash scripts/run_plugin_demo.sh`；在宿主机通过 QEMU 运行时还需设置 `RISCV_QEMU_ROOT_PATH`。
-
-接入自定义算子时，通过 `SPACEMIT_EP_PLUGIN_LIB` 让 EP 加载插件；模型包含新的自定义域算子时，
-还需在创建 Session 前通过 `RegisterCustomOpsLibrary` 注册 ORT schema。
-perf 工具对应参数为 `--plugin_ep_options "SPACEMIT_EP_PLUGIN_LIB|共享库路径"` 和 `-R 共享库路径`。
-仅覆盖内置算子 dispatch 时不需要额外注册 schema。
-
-更多说明见[插件快速上手](plugin/README.md)和[插件开发指南](plugin/PLUGIN.md)。
-示例构建配置位于包内的 `plugin/CMakeLists.txt`。
-
-### TileCompiler compiler kit
-
-Release packages include the installed `ccpkg/` and `cc_env.sh`.
-They also include the precompiled
-`bin/epc_cli` for the package architecture. `scripts/build.sh`
-enables tools in both developer and release builds. Packaging fails if an
-EPC/CINN install lacks this CLI; build and install it with
-`SPACEMIT_EP_BUILD_TOOLS=ON` before packaging.
-Source `cc_env.sh` from the extracted package or pass its `ccpkg/` directory to
-the EPC compiler with `--ccpkg-dir`. The x86_64 kit includes both x86_64 and
-riscv64 core libraries; the riscv64 kit includes the riscv64 libraries. Their
-SONAME links and `target.txt` capability records are preserved.
-Both the SDK and kit include the pinned DLPack header and license in their
-`include/dlpack/` directory. The EPC C/C++ SDK is `spacemit_epc.h`.
-Regenerate bundles for schema version 1 and rebuild clients and plugins
-with the headers from the matching release.
-
-The C++ toolchain is a separate dependency. SpeRT is included in the packaged
-core library. Configure the
-external RISC-V toolchain with `RISCV_ROOT_PATH` and pass its compiler through
-`--device-cxx` when cross-compiling EPC bundles.
-EPC validation tools `epc_test_runner` and `epc_imagenet_test` are installed
-to `bin/` when EPC and tools are enabled. The release packaging script does not
-currently copy these tools into release packages.
-
-For example, on an x86_64 host, use the packaged CLI to compile for K3:
-
-```bash
-export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.2.1.0-a2"
-LD_LIBRARY_PATH="$HOST_PACKAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  "$HOST_PACKAGE/bin/epc_cli" \
-  --model model.onnx --output bundle-t4 --threads 4 --core-arch spacemit-k3 \
-  --device-cxx "$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++" \
-  --ccpkg-dir "$HOST_PACKAGE/ccpkg"
-```
-
-Set `HOST_PACKAGE` to the extracted package directory for the release in use.
-The CLI also accepts `--help` to list its options.
-
-
-#### Standalone EPC Python inference
-
-The optional `python/spacemit_epc-*.whl` provides `spacemit_epc.InferenceSession`
-for already compiled EPC bundles. Install the wheel matching the device platform:
-
-```sh
-python3 -m pip install python/spacemit_epc-*.whl
+python3 -m venv .venv
+.venv/bin/python -m pip install python/spacemit_epc-*.whl
 ```
 
 ```python
 import numpy as np
 import spacemit_epc
 
-with spacemit_epc.InferenceSession("bundle") as session:
+with spacemit_epc.InferenceSession("bundle-k3-t4") as session:
     descriptor = session.get_inputs()[0]
     outputs = session.run(None, {descriptor.name: np.load("input_0.npy")})
 ```
 
-This package includes the standalone EPC runtime and core libraries and requires
-NumPy; ONNX Runtime and onnxruntime-ep-spacemit are unnecessary. Inputs must match
-the model's names, shapes and dtypes. Outputs remain valid after another run or session close.
-The compiled bundle determines the worker count (`session.grid_size`). One session
-rejects overlapping calls; use its context manager for deterministic cleanup.
-Build the wheel with `SPACEMIT_EP_BUILD_EPC_PYTHON=ON` and CMake target
-`spacemit_epc_python_wheel`. This is an inference interface, not an ONNX compiler.
+- 输入名称、形状与数据类型须与 bundle 签名严格一致；输出在后续调用或关闭 Session 后依然有效。
+- 线程网格由编译期参数决定（可通过 `session.grid_size` 查询）；单个 Session 拒绝并发重入，建议使用 `with` 上下文管理器确保确定性释放。
+- 该包仅提供推理接口，不包含 ONNX 编译器；离线编译请使用 `tools/epc_aot/epc_cli`。
+
+---
+
+## 构建与集成
+
+### CMake 与 pkg-config 集成
+
+发布包在 `lib/cmake/spacemit_ep/` 下提供标准 CMake Package 配置，在 `lib/pkgconfig/` 下提供可重定位 `.pc` 文件。
+
+**CMake（`find_package`）：**
+
+```cmake
+find_package(spacemit_ep REQUIRED CONFIG)
+
+# 按需链接对应目标：
+#   spacemit_ep::onnxruntime_ep_spacemit  （Default Eager / Plugin EP）
+#   spacemit_ep::spacemit_epc_runtime     （EPC AOT 独立运行时）
+#   spacemit_ep::spacemit_core            （底层 core 与 SpeRT 运行时）
+target_link_libraries(my_app PRIVATE spacemit_ep::spacemit_epc_runtime)
+```
+
+交叉编译时若工具链设置了 `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY`，可通过 `-Dspacemit_ep_DIR=<pkg_root>/lib/cmake/spacemit_ep` 指定包配置目录。
+
+**pkg-config：**
+
+```bash
+export PKG_CONFIG_PATH="$PWD/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --cflags --libs spacemit_epc_runtime   # 可选：spacemit_ep / spacemit_core / spacemit_epc_runtime
+```
+
+### 编译包内示例
+
+各示例的详细说明见 [示例指南](samples/README_CN.md)。
+
+```bash
+# 宿主机交叉编译（自动识别包内 scripts/*.toolchain.cmake）
+# Linux riscv64 使用 RISCV_ROOT_PATH；OpenHarmony riscv64.ohos 使用 RISCV_OHOS_ROOT_PATH
+export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"          # Linux riscv64
+# export RISCV_OHOS_ROOT_PATH="$OHOS_TOOLCHAIN"   # OpenHarmony riscv64.ohos
+bash scripts/build_samples_riscv64.sh
+
+# x86_64 发布包本地编译
+bash scripts/build_samples_local.sh
+```
+
+`spacemit-ort` 包会构建 `epc_model_runner`、`onnxruntime_ep_demo` 和 `onnxruntime_custom_op_demo`；`spacemit-ep`（`--without-ort`）包默认构建不依赖 ORT 的 `epc_model_runner`。如需覆盖默认工具链，可通过 `CMAKE_TOOLCHAIN_FILE` 指定。
+
+---
+
+## 旧配置迁移
+
+`SPACEMIT_EP_IMPL_BACKEND=default_legacy` 已移除。使用内置算子的应用可改为 `default` 或省略该选项。
+请同时清除 Provider Options 和环境变量中的 `SPACEMIT_EP_PLUGIN_LIB`。非空插件路径会导致创建 EP 失败。
+
+发布包已移除算子插件 SDK、示例和执行接口。旧插件无法直接加载，内置算子也不再支持通过插件替换派发。
+自定义算子可改用 ONNX Runtime 的自定义算子 API 实现和注册，参考包内 `samples/onnxruntime_custom_op_demo.cc`。

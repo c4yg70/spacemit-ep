@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "dlpack/dlpack.h"
+#include "spe_kernel_cxx_v2.h"
+
+namespace spacemit::operator_impl::detail {
+
+mlir::speir::spekernel::spe_mmt4d_function_def SelectMmt4dKernel(uint64_t   arch,
+                                                                 DLDataType input_type,
+                                                                 DLDataType output_type,
+                                                                 int64_t    mb,
+                                                                 int64_t    nb,
+                                                                 int64_t    kb,
+                                                                 bool       perm_inner,
+                                                                 size_t     epilogue);
+
+std::type_index PackTileLayout(DLDataType dtype,
+                               int64_t    rows,
+                               int64_t    cols,
+                               bool       perm_inner = false,
+                               bool       perm_outer = false);
+
+}  // namespace spacemit::operator_impl::detail

@@ -251,6 +251,101 @@ std::vector<std::pair<std::string, int64_t>> EvaluateScratchFootprintByBuffer(
     return by_buffer;
 }
 
+ScheduledOpPhases EvaluateScratchPhases(const LoopScheduleProblem &  problem,
+                                        const LoopScheduleDecision & decision) {
+    const auto        by_buffer = EvaluateScratchFootprintByBuffer(problem, decision);
+    ScheduledOpPhases phases;
+    phases.buffers.reserve(by_buffer.size());
+
+    if (problem.calls.empty()) {
+        for (const auto & [name, bytes] : by_buffer) {
+            (void) name;
+            phases.buffers.push_back({ bytes, 0, 0 });
+        }
+        return phases;
+    }
+
+    // Mirror ApplyLoopSchedule + SpmdAllocTempBuffersPass::WalkOps:
+    // every call with empty loop_deps emits a sequential top-level statement
+    // (its own epoch 0..P-1); all calls with non-empty loop_deps sit inside one
+    // compute For nest and share one conservative epoch P.
+    int64_t preamble_count = 0;
+    bool    has_loop_phase = false;
+    for (const SpeCallDecl & call : problem.calls) {
+        if (call.loop_deps.empty()) {
+            ++preamble_count;
+        } else {
+            has_loop_phase = true;
+        }
+    }
+    const int64_t        loop_phase  = preamble_count;
+    const int64_t        phase_count = std::max<int64_t>(1, preamble_count + (has_loop_phase ? 1 : 0));
+    const int64_t        last_phase  = phase_count - 1;
+    std::vector<int64_t> call_phase(problem.calls.size(), 0);
+    int64_t              next_preamble = 0;
+    for (std::size_t c = 0; c < problem.calls.size(); ++c) {
+        if (problem.calls[c].loop_deps.empty()) {
+            call_phase[c] = next_preamble++;
+        } else {
+            call_phase[c] = loop_phase;
+        }
+    }
+
+    int64_t input_last_phase   = -1;
+    int64_t output_first_phase = std::numeric_limits<int64_t>::max();
+    for (std::size_t c = 0; c < problem.calls.size(); ++c) {
+        const SpeCallDecl & call = problem.calls[c];
+        const int64_t       p    = call_phase[c];
+        if (!call.tcm_tensor_reads.empty()) {
+            input_last_phase = std::max(input_last_phase, p);
+        }
+        if (call.id == "compute" || call.writes_disjoint_output || call.compute_ops > 0) {
+            output_first_phase = std::min(output_first_phase, p);
+        }
+    }
+
+    phases.phase_count        = phase_count;
+    phases.input_last_phase   = input_last_phase >= 0 ? input_last_phase : last_phase;
+    phases.output_first_phase = output_first_phase != std::numeric_limits<int64_t>::max()
+                                    ? output_first_phase
+                                    : (has_loop_phase ? loop_phase : 0);
+
+    for (const auto & [name, bytes] : by_buffer) {
+        int64_t first_access = std::numeric_limits<int64_t>::max();
+        int64_t last_access  = -1;
+        bool    has_write    = false;
+        bool    has_read     = false;
+        for (std::size_t c = 0; c < problem.calls.size(); ++c) {
+            const SpeCallDecl & call = problem.calls[c];
+            const int64_t       p    = call_phase[c];
+            if (std::find(call.writes.begin(), call.writes.end(), name) != call.writes.end()) {
+                has_write    = true;
+                first_access = std::min(first_access, p);
+                last_access  = std::max(last_access, p);
+            }
+            if (std::find(call.reads.begin(), call.reads.end(), name) != call.reads.end()) {
+                has_read     = true;
+                first_access = std::min(first_access, p);
+                last_access  = std::max(last_access, p);
+            }
+        }
+        int64_t birth = 0;
+        int64_t death = last_phase;
+        if (has_read) {
+            birth = first_access;
+            death = last_access;
+        } else if (has_write) {
+            // A preamble-written scratch buffer with no explicit reader (e.g.
+            // bias_pad consumed implicitly by the compute epilogue) stays live
+            // through the final phase.
+            birth = first_access;
+            death = std::max(last_access, last_phase);
+        }
+        phases.buffers.push_back({ bytes, birth, death });
+    }
+    return phases;
+}
+
 std::vector<bool> DeriveSwappableAxes(const std::vector<SpeCallDecl> & calls,
                                       const std::vector<LoopAxis> &    axes) {
     const std::size_t n = axes.size();

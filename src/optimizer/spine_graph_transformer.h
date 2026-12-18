@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include "backend/default_legacy/impl/spine_kernel_def.h"
+#include "data_types.hpp"
 #include "framework/spine_graph.h"
-#include "spine_arch_info.h"
+#include "spert_arch_info.h"
 #include "utils/utils.h"
 
 namespace spacemit::optimizer {
@@ -84,7 +84,7 @@ class SpineGraphTransformer {
     // Preserve finite log probabilities without materializing an underflowed Sigmoid.
     static void NormalizeLogSigmoid(SpineGraph & subgraph);
 
-    // ONNX spells Reshape's target shape and Squeeze/Unsqueeze/ReduceMean axes as a
+    // ONNX spells Reshape's target shape and Squeeze/Unsqueeze/ReduceMean/ReduceSum axes as a
     // runtime operand (a constant initializer), while pd_op.reshape / squeeze /
     // unsqueeze carry them as an IntArray attribute that both static InferMeta
     // and symbolic InferSymbolicShape read. Fold a constant shape/axes

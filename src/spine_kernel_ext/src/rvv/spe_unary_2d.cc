@@ -4,8 +4,8 @@
 // Row kernels preserve byte pitches; config preparation is per call.
 
 #include "asm/spe_unary_inner_kernel.h"
-#include "pointwise_2d_geometry.h"
 #include "spe_kernel_ext.h"
+#include "spe_kernel_ext_common_inner.h"
 #include <riscv_vector.h>
 #include <type_traits>
 
@@ -117,29 +117,6 @@ void spe_unary_2d<float, float, spe_unary_op::Sigmoid>(void *  in,
         auto * in_ptr  = reinterpret_cast<float *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
         auto * out_ptr = reinterpret_cast<float *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
         _spe_unary_f32f32_sigmoid(in_ptr, out_ptr, x1);
-    }
-}
-
-template <>
-void spe_unary_2d<float, float, spe_unary_op::Clip>(void *  in,
-                                                    int64_t in_offset,
-                                                    int64_t in_stride,
-                                                    void *  out,
-                                                    int64_t out_offset,
-                                                    int64_t out_stride,
-                                                    int64_t x0,
-                                                    int64_t x1,
-                                                    void *  config) {
-    if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {
-        return;
-    }
-    const spe_unary_config * unary_cfg = (spe_unary_config *) config;
-    const float              minimum   = unary_cfg->parameters.Clip.minimum;
-    const float              maximum   = unary_cfg->parameters.Clip.maximum;
-    for (int64_t row = 0; row < x0; ++row) {
-        auto * in_ptr  = reinterpret_cast<float *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
-        auto * out_ptr = reinterpret_cast<float *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        _spe_unary_f32f32_clip(in_ptr, out_ptr, x1, minimum, maximum);
     }
 }
 
@@ -618,29 +595,6 @@ void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>(void *  in,
 }
 
 template <>
-void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Clip>(void *  in,
-                                                              int64_t in_offset,
-                                                              int64_t in_stride,
-                                                              void *  out,
-                                                              int64_t out_offset,
-                                                              int64_t out_stride,
-                                                              int64_t x0,
-                                                              int64_t x1,
-                                                              void *  config) {
-    if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {
-        return;
-    }
-    const spe_unary_config * unary_cfg = (spe_unary_config *) config;
-    const _spe_fp16_         minimum   = (_spe_fp16_) (unary_cfg->parameters.Clip.minimum);
-    const _spe_fp16_         maximum   = (_spe_fp16_) (unary_cfg->parameters.Clip.maximum);
-    for (int64_t row = 0; row < x0; ++row) {
-        auto * in_ptr  = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
-        auto * out_ptr = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        _spe_unary_f16f16_clip(in_ptr, out_ptr, x1, minimum, maximum);
-    }
-}
-
-template <>
 void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>(void *  in,
                                                                      int64_t in_offset,
                                                                      int64_t in_stride,
@@ -1006,5 +960,103 @@ void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>(void *  in,
         }
     }
 }
+
+namespace {
+template <typename T> void AbsRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
+    if constexpr (std::is_same_v<T, double>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl = __riscv_vsetvl_e64m8(cols - col);
+            __riscv_vse64_v_f64m8(out_ptr + col, __riscv_vfabs_v_f64m8(__riscv_vle64_v_f64m8(in_ptr + col, vl), vl),
+                                  vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e8m8(cols - col);
+            const auto   v   = __riscv_vle8_v_i8m8(in_ptr + col, vl);
+            const auto   neg = __riscv_vrsub_vx_i8m8(v, 0, vl);
+            __riscv_vse8_v_i8m8(out_ptr + col, __riscv_vmax_vv_i8m8(v, neg, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e16m8(cols - col);
+            const auto   v   = __riscv_vle16_v_i16m8(in_ptr + col, vl);
+            const auto   neg = __riscv_vrsub_vx_i16m8(v, 0, vl);
+            __riscv_vse16_v_i16m8(out_ptr + col, __riscv_vmax_vv_i16m8(v, neg, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e32m8(cols - col);
+            const auto   v   = __riscv_vle32_v_i32m8(in_ptr + col, vl);
+            const auto   neg = __riscv_vrsub_vx_i32m8(v, 0, vl);
+            __riscv_vse32_v_i32m8(out_ptr + col, __riscv_vmax_vv_i32m8(v, neg, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e64m8(cols - col);
+            const auto   v   = __riscv_vle64_v_i64m8(in_ptr + col, vl);
+            const auto   neg = __riscv_vrsub_vx_i64m8(v, 0, vl);
+            __riscv_vse64_v_i64m8(out_ptr + col, __riscv_vmax_vv_i64m8(v, neg, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl = __riscv_vsetvl_e8m8(cols - col);
+            __riscv_vse8_v_u8m8(out_ptr + col, __riscv_vle8_v_u8m8(in_ptr + col, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl = __riscv_vsetvl_e16m8(cols - col);
+            __riscv_vse16_v_u16m8(out_ptr + col, __riscv_vle16_v_u16m8(in_ptr + col, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl = __riscv_vsetvl_e32m8(cols - col);
+            __riscv_vse32_v_u32m8(out_ptr + col, __riscv_vle32_v_u32m8(in_ptr + col, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else {
+        static_assert(std::is_same_v<T, uint64_t>);
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl = __riscv_vsetvl_e64m8(cols - col);
+            __riscv_vse64_v_u64m8(out_ptr + col, __riscv_vle64_v_u64m8(in_ptr + col, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    }
+}
+}  // namespace
+
+#define DEFINE_RVV_ABS_2D(T)                                                                                   \
+    template <>                                                                                                \
+    void spe_unary_2d<T, T, spe_unary_op::Abs>(void * in, int64_t in_offset, int64_t in_stride, void * out,    \
+                                               int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, \
+                                               void * config) {                                                \
+        (void) config;                                                                                         \
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {                                                  \
+            return;                                                                                            \
+        }                                                                                                      \
+        for (int64_t row = 0; row < x0; ++row) {                                                               \
+            const auto * in_ptr  = spekernel_ext::pointwise_detail::Row<T>(in, in_offset, in_stride, row);     \
+            auto *       out_ptr = spekernel_ext::pointwise_detail::Row<T>(out, out_offset, out_stride, row);  \
+            AbsRowRvv(in_ptr, out_ptr, x1);                                                                    \
+        }                                                                                                      \
+    }
+
+DEFINE_RVV_ABS_2D(double)
+DEFINE_RVV_ABS_2D(int8_t)
+DEFINE_RVV_ABS_2D(uint8_t)
+DEFINE_RVV_ABS_2D(int16_t)
+DEFINE_RVV_ABS_2D(uint16_t)
+DEFINE_RVV_ABS_2D(int32_t)
+DEFINE_RVV_ABS_2D(uint32_t)
+DEFINE_RVV_ABS_2D(int64_t)
+DEFINE_RVV_ABS_2D(uint64_t)
+
+#undef DEFINE_RVV_ABS_2D
 
 }  // namespace mlir::speir::spekernel_ext::rvv

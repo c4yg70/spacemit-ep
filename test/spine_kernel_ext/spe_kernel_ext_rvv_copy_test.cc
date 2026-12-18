@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
+#include <riscv_vector.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <sys/mman.h>
 #include <type_traits>
@@ -13,10 +16,10 @@
 #include <utility>
 #include <vector>
 
+#include "core/core.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
-#include "spert.hpp"
 
 namespace {
 
@@ -272,69 +275,94 @@ TEST(SpePackPadTest, DirectFeatureUsesPackForInteriorAndRightTail) {
     }
 }
 
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
-// The wide IME2 M-tail path reads a complete channel row from pad_raw.
-// Run on a compute worker: the host's narrow vector path does not expose it.
-TEST(SpePackPadTest, Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker) {
-    spert::Stream stream{ 1 };
-    for (const int64_t ic : { 64, 72, 128 }) {
-        for (const int64_t start_w : { -1, 2 }) {
-            for (const bool explicit_pad : { false, true }) {
-                SCOPED_TRACE(::testing::Message()
-                             << "ic=" << ic << " start_w=" << start_w << " explicit_pad=" << explicit_pad);
-                constexpr int64_t       iw = 23;
-                const int64_t           kc = (ic + 7) / 8;
-                std::vector<_spe_fp16_> input(2 * iw * ic);
-                for (size_t i = 0; i < input.size(); ++i) {
-                    input[i] = TestValue<_spe_fp16_>(i);
+template <typename T, int64_t mb, int64_t kb, typename Pack>
+void CheckDirectFeatureOnWorker(spert::Stream & stream, Pack pack, std::initializer_list<int64_t> channels) {
+    constexpr int64_t ih = 2, iw = 23, kh = 4, mc = 2;
+
+    struct Window {
+        int64_t start_w, pixel_gap, extra_kc;
+    };
+
+    // The first two starts require a whole leading M panel. The last leaves
+    // one readable pixel followed by complete padding across the physical tail.
+    constexpr Window windows[] = {
+        { -mb - 2, 3, 1 },
+        { -mb,     0, 0 },
+        { -3,      0, 0 },
+        { -1,      0, 0 },
+        { 0,       0, 0 },
+        { 2,       3, 0 },
+        { iw - 1,  0, 1 }
+    };
+    for (int64_t ic : channels) {
+        for (const auto & window : windows) {
+            const int64_t  kc      = (ic + kb - 1) / kb + window.extra_kc;
+            const int64_t  w_pitch = ic + window.pixel_gap, h_pitch = iw * w_pitch + 7;
+            std::vector<T> input((ih - 1) * h_pitch + (iw - 1) * w_pitch + ic);
+            for (size_t i = 0; i < input.size(); ++i) {
+                input[i] = TestValue<T>(i);
+            }
+            for (bool explicit_pad : { false, true }) {
+                SCOPED_TRACE(::testing::Message() << "mb=" << mb << " kb=" << kb << " ic=" << ic
+                                                  << " start_w=" << window.start_w << " explicit_pad=" << explicit_pad);
+                T              pad     = static_cast<T>(-17.5f);
+                void *         pad_ptr = explicit_pad ? &pad : nullptr;
+                std::vector<T> expected(kh * mc * kc * mb * kb, explicit_pad ? pad : T{ 0 });
+                for (int64_t h = 0; h < ih; ++h) {
+                    for (int64_t w = 0; w < iw; ++w) {
+                        const int64_t x = w - window.start_w;
+                        if (x < 0 || x >= mc * mb) {
+                            continue;
+                        }
+                        for (int64_t c = 0; c < ic; ++c) {
+                            const int64_t tile                           = ((h + 1) * mc + x / mb) * kc + c / kb;
+                            expected[(tile * mb + x % mb) * kb + c % kb] = input[h * h_pitch + w * w_pitch + c];
+                        }
+                    }
                 }
-                std::vector<_spe_fp16_> expected(4 * 2 * kc * 16 * 8);
-                std::vector<_spe_fp16_> actual(expected.size(), static_cast<_spe_fp16_>(-17.0f));
-                _spe_fp16_              pad     = static_cast<_spe_fp16_>(0.25f);
-                void *                  pad_ptr = explicit_pad ? &pad : nullptr;
-                mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<_spe_fp16_, 16, 8>(
-                    input.data(), expected.data(), { 2, iw }, { iw * ic, ic }, { 0, start_w }, { 4, 2, kc }, 1, 0, ic,
-                    pad_ptr);
+                std::vector<T> actual(expected.size(), static_cast<T>(119.0f));
+                mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<T, mb, kb>(
+                    input.data(), actual.data(), { ih, iw }, { h_pitch, w_pitch }, { 0, window.start_w },
+                    { kh, mc, kc }, 1, 0, ic, pad_ptr);
+                ASSERT_EQ(actual, expected);
+                std::fill(actual.begin(), actual.end(), static_cast<T>(119.0f));
                 LaunchAndSync(stream, [&](spert::Context *) {
-                    mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<_spe_fp16_, 16, 8>(
-                        input.data(), actual.data(), { 2, iw }, { iw * ic, ic }, { 0, start_w }, { 4, 2, kc }, 1, 0, ic,
-                        pad_ptr);
+                    pack(input.data(), actual.data(), { ih, iw }, { h_pitch, w_pitch }, { 0, window.start_w },
+                         { kh, mc, kc }, 1, 0, ic, pad_ptr);
                 });
-                ASSERT_EQ(expected, actual);
+                ASSERT_EQ(actual, expected);
             }
         }
     }
 }
 
+TEST(SpePackPadTest, RvvInt8DirectFeatureMatchesScalarOnWorker) {
+    auto backend = spert::default_backend();
+    if (spert::backend_info(backend).vlen == 128) {
+        backend = spert::backend("spacemit-k3-x100");
+    }
+    spert::Stream stream{ backend, 1 };
+    size_t        vlenb = 0;
+    LaunchAndSync(stream, [&](spert::Context *) { vlenb = __riscv_vlenb(); });
+    ASSERT_EQ(vlenb, 32u);
+    CheckDirectFeatureOnWorker<int8_t, 8, 8>(
+        stream, mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>, { 11, 32 });
+    CheckDirectFeatureOnWorker<int8_t, 16, 16>(
+        stream, mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>, { 17, 64 });
+}
+
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+// Exercise the wide packer's spatial and channel tails with a single padding element.
+TEST(SpePackPadTest, Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker) {
+    spert::Stream stream{ 1 };
+    CheckDirectFeatureOnWorker<_spe_fp16_, 16, 8>(
+        stream, mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<_spe_fp16_, 16, 8>, { 64, 72, 128 });
+}
+
 TEST(SpePackPadTest, Ime2Int8DirectFeatureM16K16MatchesScalarOnWorker) {
     spert::Stream stream{ 1 };
-    for (const int64_t ic : { 3, 16, 17, 64, 72, 128 }) {
-        for (const int64_t start_w : { -3, -1, 0, 2, 22 }) {
-            for (const bool explicit_pad : { false, true }) {
-                SCOPED_TRACE(::testing::Message()
-                             << "ic=" << ic << " start_w=" << start_w << " explicit_pad=" << explicit_pad);
-                constexpr int64_t   iw = 23;
-                const int64_t       kc = (ic + 15) / 16;
-                std::vector<int8_t> input(2 * iw * ic);
-                for (size_t i = 0; i < input.size(); ++i) {
-                    input[i] = TestValue<int8_t>(i);
-                }
-                std::vector<int8_t> expected(4 * 2 * kc * 16 * 16);
-                std::vector<int8_t> actual(expected.size(), static_cast<int8_t>(-17.0f));
-                int8_t              pad     = static_cast<int8_t>(-17);
-                void *              pad_ptr = explicit_pad ? &pad : nullptr;
-                mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<int8_t, 16, 16>(
-                    input.data(), expected.data(), { 2, iw }, { iw * ic, ic }, { 0, start_w }, { 4, 2, kc }, 1, 0, ic,
-                    pad_ptr);
-                LaunchAndSync(stream, [&](spert::Context *) {
-                    mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>(
-                        input.data(), actual.data(), { 2, iw }, { iw * ic, ic }, { 0, start_w }, { 4, 2, kc }, 1, 0, ic,
-                        pad_ptr);
-                });
-                ASSERT_EQ(expected, actual);
-            }
-        }
-    }
+    CheckDirectFeatureOnWorker<int8_t, 16, 16>(
+        stream, mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>, { 3, 16, 17, 64, 72, 128 });
 }
 
 // Compact rows may be read across a row boundary only by invalid output

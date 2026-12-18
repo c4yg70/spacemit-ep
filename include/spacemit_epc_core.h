@@ -7,10 +7,8 @@
 
 #include "spacemit_ep_core.h"
 
-// spe_unary_op / spe_unary_config: the unary-kernel ABI the config factory below
-// fills in. data_types must come first -- op_types uses its _spe_fp16_ and
-// AnyBitSet. Both are shipped in the JIT kit next to this header, so the
-// generated unit gets them through this include rather than by ordering its own.
+// The JIT kit supplies the kernel scalar types and the unary operation ABI
+// used by the config factory below.
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_op_types.h"
 
@@ -141,6 +139,15 @@ static_assert(std::is_trivially_copyable_v<SpineCompilerRuntimeContext>);
 //     Runs once per launch worker, after Prepare, with the slot's value. The context
 //     metadata is read-only here; a worker may write its exclusive planned scratch.
 //     Forward may not write the slot, allocate, or free.
+namespace speoperator {
+// Generic whole-operator shared-workspace binder. Scans every prepared site in
+// runtime->contrib_operator_ctx[0..contrib_operator_ctx_count), allocates at
+// most one id-keyed shared per-worker workspace sized to the maximum demand
+// across sites (via runtime->alloc_with_id_fn using allocation_id), and binds
+// every site to that aligned base and uniform per-worker stride. Returns 0 on
+// success, -1 on contract/validation error, and -2 on allocation failure.
+int32_t BindContribOperatorWorkspace(SpineCompilerRuntimeContext * runtime, int64_t allocation_id);
+}  // namespace speoperator
 
 // Kernel ABI params that take a decayed pointer to per-call runtime data — the
 // v2 window kernels' `const T* const*` input row tables and spe_unary's
@@ -164,8 +171,7 @@ template <typename T> inline std::remove_reference_t<T> * SpineTemp(T && value) 
 //   * the quantized integer kernels (sigmoid / swish / gelu) build a
 //     256-entry table by evaluating their own per-element polynomial once per
 //     int8 code and then gathering, so mode 1 is bit-identical to mode 0 for
-//     an i8 -> i8 site -- see the backend contract in
-//     src/backend/default_legacy/impl/spine_compute_unary_impl.cc;
+//     an i8 -> i8 site.
 //   * the f16/f32 kernels select between two DIFFERENT approximations
 //     (e.g. high- vs low-precision exp), so mode 1 there is a numerical
 //     choice, not a speed-up, and must stay 0 unless a caller asks for it.

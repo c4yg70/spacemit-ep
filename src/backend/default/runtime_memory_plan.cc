@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/runtime_memory_plan.h"
 #include "backend/default/tensor_layout.h"
+#include "core/core.h"
 
 namespace spacemit::operator_impl {
 bool RuntimeMemoryPlan::Overlaps(const void * base, size_t bytes) const {
@@ -13,9 +14,9 @@ bool RuntimeMemoryPlan::Overlaps(const void * base, size_t bytes) const {
     return false;
 }
 
-void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
+RuntimeMemoryPlan::Placement RuntimeMemoryPlan::Build(const std::vector<Allocation> & allocations) {
     constexpr size_t group_bytes = 8 * 1024 * 1024;
-    constexpr size_t alignment   = core::kSpineMemoryAlignment;
+    constexpr size_t alignment   = SPINE_CACHE_LINE;
 
     struct Range {
         size_t offset, size;
@@ -27,23 +28,26 @@ void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
         std::vector<Range> free;
     };
 
-    struct Slot {
-        size_t index, arena, offset, bytes, end;
+    struct LiveRange {
+        size_t arena, offset, bytes, end;
     };
 
-    std::vector<Arena>  arenas;
-    std::vector<Slot>   slots, active;
-    std::vector<size_t> order(allocations.size());
+    Placement placement;
+    placement.slots_.resize(allocations.size());
+    std::vector<Arena>     arenas;
+    std::vector<LiveRange> active;
+    std::vector<size_t>    order(allocations.size());
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b) { return allocations[a].begin < allocations[b].begin; });
     for (auto index : order) {
         const auto & allocation = allocations[index];
-        SPINE_EXPECT(allocation.view && allocation.begin < allocation.end, "invalid runtime allocation lifetime");
+        SPINE_EXPECT(allocation.begin < allocation.end, "invalid runtime allocation lifetime");
         SPINE_EXPECT(allocation.bytes <= static_cast<size_t>(INT64_MAX) - alignment + 1,
                      "runtime allocation size overflow");
+        auto & slot = placement.slots_[index];
+        slot        = { 0, 0, allocation.bytes, allocation.begin, allocation.end };
         if (!allocation.bytes) {
-            allocation.view->data = nullptr;
             continue;
         }
         const auto bytes = (allocation.bytes + alignment - 1) / alignment * alignment;
@@ -104,27 +108,53 @@ void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
         if (selected == arenas.size()) {
             arenas.push_back({ bytes, bytes > group_bytes, {} });
         }
-        Slot slot{ index, selected, offset, arenas[selected].large ? arenas[selected].high : bytes, allocation.end };
-        slots.push_back(slot);
-        active.push_back(slot);
+        slot.arena  = selected;
+        slot.offset = offset;
+        active.push_back({ selected, offset, arenas[selected].large ? arenas[selected].high : bytes, allocation.end });
     }
-    used_bytes_.clear();
-    bytes_ = 0;
-    blocks_.resize(arenas.size());
-    for (size_t i = 0; i < arenas.size(); ++i) {
-        const auto bytes = arenas[i].high;
-        SPINE_EXPECT(bytes_ <= static_cast<size_t>(INT64_MAX) - bytes, "runtime arena size overflow");
-        bytes_ += bytes;
-        used_bytes_.push_back(bytes);
+    placement.block_bytes_.reserve(arenas.size());
+    for (const auto & arena : arenas) {
+        SPINE_EXPECT(placement.bytes_ <= static_cast<size_t>(INT64_MAX) - arena.high, "runtime arena size overflow");
+        placement.bytes_ += arena.high;
+        placement.block_bytes_.push_back(arena.high);
+    }
+    return placement;
+}
+
+void RuntimeMemoryPlan::Apply(const std::vector<Allocation> & allocations, const Placement & placement) {
+    // Check before changing any block. A different lifetime can invalidate
+    // reuse even when its owner needs exactly the same number of bytes.
+    SPINE_EXPECT(allocations.size() == placement.slots_.size(), "runtime placement allocation count changed");
+    for (size_t i = 0; i < allocations.size(); ++i) {
+        const auto & allocation = allocations[i];
+        const auto & slot       = placement.slots_[i];
+        SPINE_EXPECT(allocation.view && allocation.bytes == slot.bytes && allocation.begin == slot.begin &&
+                         allocation.end == slot.end,
+                     "runtime placement allocation mismatch");
+    }
+
+    blocks_.resize(placement.block_bytes_.size());
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        const auto bytes = placement.block_bytes_[i];
         if (blocks_[i].capacity < bytes) {
-            auto * storage = core::SpineMemoryAlloc(bytes);
+            auto * storage = spert::Alloc(bytes);
             SPINE_EXPECT(storage, "runtime arena allocation failed");
             blocks_[i].storage.reset(storage);
             blocks_[i].capacity = bytes;
         }
     }
-    for (const auto & slot : slots) {
-        allocations[slot.index].view->data = static_cast<uint8_t *>(blocks_[slot.arena].storage.get()) + slot.offset;
+    used_bytes_ = placement.block_bytes_;
+    bytes_      = placement.bytes_;
+    // A previous activation may have grown or released a block. Resolve
+    // every address again, including empty owners in a reused descriptor.
+    for (size_t i = 0; i < allocations.size(); ++i) {
+        const auto & slot = placement.slots_[i];
+        allocations[i].view->data =
+            slot.bytes ? static_cast<uint8_t *>(blocks_[slot.arena].storage.get()) + slot.offset : nullptr;
     }
+}
+
+void RuntimeMemoryPlan::Plan(const std::vector<Allocation> & allocations) {
+    Apply(allocations, Build(allocations));
 }
 }  // namespace spacemit::operator_impl

@@ -56,6 +56,8 @@ void PreluInferMeta(const MetaTensor & x, const MetaTensor & alpha, MetaTensor *
 
 void WhereInferMeta(const MetaTensor & cond, const MetaTensor & x, const MetaTensor & y, MetaTensor * out) {
     auto dims = BroadcastDims(BroadcastDims(ToVec(cond.dims()), ToVec(x.dims())), ToVec(y.dims()));
+    // Normalize the imported dynamic-dimension sentinel for PIR shape checks.
+    std::replace_if(dims.begin(), dims.end(), IsDynamicDim, int64_t{-1});
     SetOut(out, dims, x.dtype());
 }
 
@@ -170,7 +172,7 @@ void ConvInferMeta(const MetaTensor & x, const MetaTensor & w,
                    const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
                    const std::vector<int64_t> & dilations, int groups,
                    const std::string & data_format, MetaTensor * out,
-                   const std::string & padding_algorithm) {
+                   const std::string & padding_algorithm, std::vector<int64_t> * resolved_pads) {
     auto in = ToVec(x.dims());
     auto wt = ToVec(w.dims());
     if (in.size() < 3 || in.size() > 5 || wt.size() != in.size() || groups <= 0)
@@ -181,23 +183,35 @@ void ConvInferMeta(const MetaTensor & x, const MetaTensor & w,
         (!dilations.empty() && dilations.size() != spatial) ||
         (!paddings.empty() && paddings.size() != spatial && paddings.size() != 2 * spatial))
         throw std::invalid_argument("ConvInferMeta geometry attribute rank mismatch");
-    std::vector<int64_t> dims(in.size());
-    dims[0] = in[0];
+    const bool same = ::cinn::common::SamePadding(padding_algorithm);
+    std::vector<int64_t> pads(2 * spatial, 0);
+    bool concrete = true;
+    auto dims = in;
     dims[last ? in.size() - 1 : 1] = wt[0];
     for (size_t i = 0; i < spatial; ++i) {
         const size_t axis = last ? i + 1 : i + 2;
         const int64_t stride = strides.empty() ? 1 : strides[i];
         const int64_t dilation = dilations.empty() ? 1 : dilations[i];
-        if (stride <= 0 || dilation <= 0) throw std::invalid_argument("ConvInferMeta nonpositive stride/dilation");
-        if (in[axis] < 0 || wt[i + 2] < 0) { dims[axis] = -1; continue; }
-        int64_t pad = paddings.empty() ? 0 : paddings[i] + paddings[paddings.size() == spatial ? i : i + spatial];
-        if (padding_algorithm == "SAME_UPPER" || padding_algorithm == "SAME_LOWER" || padding_algorithm == "SAME")
-            dims[axis] = (in[axis] + stride - 1) / stride;
-        else {
-            if (padding_algorithm == "VALID") pad = 0;
+        if (stride <= 0 || dilation <= 0 || wt[i + 2] == 0)
+            throw std::invalid_argument("ConvInferMeta requires positive window dimensions");
+        if (in[axis] < 0 || wt[i + 2] < 0) {
+            dims[axis] = -1;
+            concrete = false;
+        } else if (same) {
+            ::cinn::common::ResolveSamePadding(in[axis], wt[i + 2], stride, dilation, padding_algorithm == "SAME_LOWER",
+                                              dims[axis], pads[i], pads[i + spatial]);
+        } else {
+            int64_t pad = 0;
+            if (padding_algorithm != "VALID" && !paddings.empty() &&
+                __builtin_add_overflow(paddings[i], paddings[paddings.size() == spatial ? i : i + spatial], &pad))
+                throw std::overflow_error("Conv padding overflow");
+            const auto limit = std::numeric_limits<int64_t>::max();
+            if (pad < 0 || in[axis] > limit - pad || wt[i + 2] - 1 > (limit - 1) / dilation)
+                throw std::overflow_error("Conv window geometry overflow");
             dims[axis] = OutputSize(in[axis], wt[i + 2], stride, pad, dilation);
         }
     }
+    if (resolved_pads && (padding_algorithm == "VALID" || (same && concrete))) *resolved_pads = std::move(pads);
     SetOut(out, dims, x.dtype());
 }
 
@@ -228,11 +242,12 @@ void ConvTransposeInferMeta(const MetaTensor & x,
         in.erase(in.begin() + 1);
         in.push_back(channels);
     }
+    const bool allow_dynamic = std::any_of(in.begin(), in.end(), [](int64_t dim) { return dim < 0; });
     common::ConvTransposeGeometry geometry;
     if ((!last && !first) ||
         !common::ResolveConvTransposeGeometry(in, wt, strides, dilations, paddings, output_padding,
-                                             output_size, groups, padding_algorithm, &geometry)) {
-        throw std::invalid_argument("ConvTransposeInferMeta requires valid static 1D/2D/3D geometry");
+                                             output_size, groups, padding_algorithm, &geometry, allow_dynamic)) {
+        throw std::invalid_argument("ConvTransposeInferMeta requires valid 1D/2D/3D geometry");
     }
     auto out_dims = geometry.output_shape;
     if (first) {
@@ -244,29 +259,7 @@ void ConvTransposeInferMeta(const MetaTensor & x,
 }
 
 void MatMulInferMeta(const MetaTensor & x, const MetaTensor & y, bool transA, bool transB, MetaTensor * out) {
-    auto xd = ToVec(x.dims());
-    auto yd = ToVec(y.dims());
-    if (xd.empty() || yd.empty()) {
-        SetOut(out, xd, x.dtype());
-        return;
-    }
-    const int64_t xk = transA ? xd[xd.size() - 2] : xd.back();
-    const int64_t yn = transB ? yd[yd.size() - 2] : yd.back();
-    if (xd.size() == 2 && yd.size() == 2) {
-        const int64_t m = transA ? xd[1] : xd[0];
-        const int64_t n = transB ? yd[0] : yn;
-        SetOut(out, { m, n }, x.dtype());
-    } else {
-        // batched matmul: broadcast the batch dims.
-        auto xb = std::vector<int64_t>(xd.begin(), xd.end() - 2);
-        auto yb = std::vector<int64_t>(yd.begin(), yd.end() - 2);
-        auto batch = BroadcastDims(xb, yb);
-        const int64_t m = transA ? xd.back() : xd[xd.size() - 2];
-        const int64_t n = transB ? yd[yd.size() - 2] : yd.back();
-        batch.push_back(m);
-        batch.push_back(n);
-        SetOut(out, batch, x.dtype());
-    }
+    SetOut(out, MatMulOutputDims(ToVec(x.dims()), ToVec(y.dims()), transA, transB), x.dtype());
 }
 
 void GemmInferMeta(const MetaTensor & x, const MetaTensor & y, bool transA, bool transB, MetaTensor * out) {

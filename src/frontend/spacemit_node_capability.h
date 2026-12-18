@@ -145,15 +145,46 @@ class SpineScatterNDNodeCapability : public SpineNodeDefaultCapability {
   private:
 };
 
-class SpineGridSampleNodeCapability : public SpineNodeDefaultCapability {
+class SpineGridSampleNodeCapability : public SpineNodeCapability {
   public:
-    SpineGridSampleNodeCapability(std::vector<ORT_DataType> input_types, std::vector<ORT_DataType> output_types = {}) :
-        SpineNodeDefaultCapability(input_types, output_types) {}
-
     std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
                                        const ::spacemit::framework::SpineGraph & graph) const override;
+};
 
-  private:
+class SpineWhereNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineCompareNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineLogicalNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineBitwiseNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineConstantOfShapeNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
+};
+
+class SpineGatherElementsNodeCapability : public SpineNodeCapability {
+  public:
+    std::pair<bool, int64_t> Supported(const ::spacemit::framework::SpineNode *  node,
+                                       const ::spacemit::framework::SpineGraph & graph) const override;
 };
 
 class SpinePadNodeCapability : public SpineNodeDefaultCapability {

@@ -21,24 +21,22 @@ endif()
 # The ORT adapter is built alongside the engine and standalone runtime.
 
 set(TARGET_NAME onnxruntime_ep_spacemit)
-spine_add_shared_library(
-  ${TARGET_NAME}
-  frontend/onnxruntime/spacemit_ep.cc
-  frontend/onnxruntime/spacemit_ep_lib_entry.cc
-  frontend/onnxruntime/spacemit_provider_factory_creator.cc
-  frontend/onnxruntime/ort_executor_pool.cc)
+spine_add_shared_library(${TARGET_NAME}
+                         frontend/onnxruntime/spacemit_ep_lib_entry.cc)
 
 target_compile_definitions(${TARGET_NAME}
                            PRIVATE SPACEMIT_EP_VERSION="${SPACEMIT_EP_VERSION}")
-target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(
+  ${TARGET_NAME}
+  PRIVATE ${CMAKE_SOURCE_DIR}/include
+  INTERFACE $<INSTALL_INTERFACE:${SPACEMIT_EP_INSTALL_INCLUDEDIR}>)
 
 target_link_libraries(
   ${TARGET_NAME}
   PRIVATE -Wl,--start-group
           spine_optimizer
-          -Wl,--whole-archive
           spine_framework
-          spine_operator
+          -Wl,--whole-archive
           spine_operator_impl
           -Wl,--no-whole-archive
           spine_frontend
@@ -50,41 +48,30 @@ target_link_libraries(
           ${PROTOBUF_LIB}
           ${ABSEIL_LIBS}
           ${SPINE_RUNTIME_TARGET}
-          ${CMAKE_DL_LIBS}
-          ${MIMALLOC_LIB})
-if(SPACEMIT_BUILD_OHOS)
-  # Bind the EP's own references to its own definitions.
-  #
-  # libc++ is linked statically into the EP, so the EP carries its own copy of
-  # std::locale::use_facet, std::ios_base::Init, __stdinbuf::imbue and friends.
-  # libspert carries another copy of the same symbols. When a host dlopen()s
-  # libspert first (llama.cpp 0.1.9 links libspert from libggml-cpu.so) that
-  # copy lands earlier in the global lookup scope, so the EP's *internal*
-  # references are interposed by libspert's libc++: the EP's static
-  # ios_base::Init hands its own std::locale to libspert's use_facet, whose
-  # facet ids belong to a different libc++ instance -> __throw_bad_cast -> abort
-  # while loading the model. Without libspert in the process (e.g. the ROM
-  # llama-server) the references resolve to the EP's own copy and nothing goes
-  # wrong, which is why this only shows up with the newer llama.cpp.
-  # -Bsymbolic-functions keeps function references bound to the definitions
-  # inside the EP, so its libc++ stays self-consistent no matter what is already
-  # loaded.
-  target_link_options(${TARGET_NAME} PRIVATE "LINKER:-Bsymbolic-functions")
-endif()
+          ${CMAKE_DL_LIBS})
+set(SPACEMIT_EP_VERSION_SCRIPT "${CMAKE_SOURCE_DIR}/cmake/spacemit_ep.lds")
+target_link_options(${TARGET_NAME} PRIVATE
+                    "LINKER:--version-script=${SPACEMIT_EP_VERSION_SCRIPT}")
+set_property(
+  TARGET ${TARGET_NAME}
+  APPEND
+  PROPERTY LINK_DEPENDS "${SPACEMIT_EP_VERSION_SCRIPT}")
+spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 # MLIR registries live in the final EP DSO only. Concrete executors are
 # referenced by the factory; no composite-operator registration is needed.
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   target_link_libraries(
     ${TARGET_NAME} PRIVATE -Wl,--whole-archive spine_mlir_impl
                            -Wl,--no-whole-archive)
 endif()
-if(SPACEMIT_EP_BUILD_WITH_MLIR)
+if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
   spine_link_mlir(${TARGET_NAME})
 endif()
 
 install(
   TARGETS ${TARGET_NAME}
+  EXPORT spacemit_epTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

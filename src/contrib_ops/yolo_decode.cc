@@ -1,16 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
-// pd_op.yolo_decode: the fused DFL decode. TWO ENTRY POINTS. YoloDecodePrepare
-// runs once per region compile on the host thread, before any storage exists, so
-// its descriptors carry metadata only (base == nullptr): it validates the
-// metadata schema, decides whether the row-dense fused path applies, and resolves
-// the sigmoid kernel into the site's context. YoloDecodeForward then runs once per
-// worker and reads that context. The context is raw allocator memory that is never
-// constructed and never destroyed, so it holds a POINTER to the process-wide
-// kernel definition -- a std::function member would need a destructor the ABI
-// never runs -- and nothing that depends on a storage address: the worker's
-// staging window into its own shared buffer is computed per call.
+// pd_op.yolo_decode decodes fused DFL boxes. Default and TileCompiler bind
+// geometry against a fixed raw layout and a process-lifetime sigmoid kernel.
+// Forward borrows the current tensor storage and the worker's staging window.
 #include "contrib_ops/yolo_decode.h"
 
 #include "contrib_ops/tensor_layout.h"
@@ -27,11 +20,8 @@
 #include "riscv_vector.h"
 #endif
 
+#include "core/core.h"
 #include "spe_kernel_cxx_helper.h"
-#include "spert.hpp"
-// Provides SPINE_CACHE_LINE and, through it, the SpineCoreInfo lookup that maps
-// the Spert backend to the kernel registry's `march` word.
-#include "core/cpu_utils.h"
 
 namespace mlir::speir::speoperator {
 
@@ -72,7 +62,7 @@ bool ReadOperands(const DLTensor * tensors,
         const int32_t rank    = i < 6 ? kYoloDecodeRanks[i] : 3;
         auto &        operand = i < 6 ? inputs[i] : output;
         if (tensor.ndim != rank || tensor.dtype != dtype || bool(tensor.data) != live ||
-            !tensor_detail::ReadByteStrides(tensor, operand.strides_bytes, i == 6)) {
+            !tensor_detail::ReadByteStrides(tensor, operand.strides_bytes, i == 6 && !live)) {
             return false;
         }
         operand.data  = tensor.data;
@@ -295,19 +285,7 @@ const char * ValidateYoloShapes(const YoloOperand * inputs, const YoloOperand & 
 // --------------------------------------------------------------------------- //
 
 namespace sk = mlir::speir::spekernel;
-
-// Geometry the fused path needs from the validated descriptors.
-struct FusedGeometry {
-    bool    position_major;  // raw axis order: false = NCW, true = NWC
-    int64_t batch;
-    int64_t features;        // F
-    int64_t half;            // G/2 coordinate pairs, from the offset tensors
-    int64_t grid;            // G = 2 * half, box channels of the output
-    int64_t bins;            // X projection bins
-    int64_t classes;         // C
-    int64_t element_bytes;
-    int64_t class_channel;   // grid * bins: first class channel in the raw tensor
-};
+using yolo_decode_detail::FusedGeometry;
 
 // Every vectorizable operand needs its innermost axis dense; a one-wide
 // innermost axis needs no stride at all and is applied as a scalar broadcast.
@@ -345,35 +323,8 @@ bool BuildFusedGeometry(const YoloOperand * inputs,
     return true;
 }
 
-const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype);
-
-// Everything a site can cache that depends only on descriptor METADATA and on
-// process-wide constants, derived once per region compile by
-// YoloDecodePrepare. The per-call cost this removes is the fused-geometry
-// decision and the kernel-registry lookup; the descriptor validation stays in
-// Forward, because it is about the live call's storage, not about metadata.
-//
-// An EMPTY sigmoid kernel is a legal state, not a failure: DecodeRowDense falls
-// back to the scalar reference when the registry has no sigmoid for this dtype
-// and target (always the case in a host build), which is the same math, slower.
-//
-// It is raw allocator memory: never constructed, never destroyed, so only
-// trivially copyable members are legal -- which is why the sigmoid kernel is
-// held as a POINTER to the process-wide std::function rather than by value.
-struct YoloDecodeContext {
-    int64_t                            version;
-    bool                               row_dense;
-    FusedGeometry                      geometry;  // meaningful only when row_dense
-    DLDataType                         dtype;
-    int64_t                            shapes[7][4];
-    int64_t                            strides_bytes[7][4];
-    const sk::spe_unary_function_def * sigmoid;
-};
-
-constexpr int64_t kYoloDecodeContextVersion = 1;
-
-bool CacheMatches(const YoloOperand * inputs, const YoloOperand & output, const YoloDecodeContext & context) {
-    if (context.version != kYoloDecodeContextVersion || !context.sigmoid || inputs[0].dtype != context.dtype) {
+bool CacheMatches(const YoloOperand * inputs, const YoloOperand & output, const yolo_decode_detail::Context & context) {
+    if (!context.sigmoid || inputs[0].dtype != context.dtype) {
         return false;
     }
     for (int i = 0; i <= 6; ++i) {
@@ -966,37 +917,64 @@ void DecodeRowDense(const FusedGeometry &              g,
 // change), so it happens once rather than once per operator call.
 const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype) {
     const auto resolve = [](DLDataType wanted) {
-        SpineArchInfoDef arch{};
-        SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(spert::backend_info().core_arch_id));
         const std::type_info & type = wanted == ::spacemit::core::dtype::kFloat16 ? typeid(_Float16) : typeid(float);
-        return sk::get_spe_unary_function(arch.value, type, type, sk::spe_unary_op::Sigmoid);
+        return sk::get_spe_unary_function(workspace_detail::DefaultBackendArch(), type, type,
+                                          sk::spe_unary_op::Sigmoid);
     };
     static const sk::spe_unary_function_def fp32 = resolve(::spacemit::core::dtype::kFloat32);
     static const sk::spe_unary_function_def fp16 = resolve(::spacemit::core::dtype::kFloat16);
     return dtype == ::spacemit::core::dtype::kFloat16 ? fp16 : fp32;
 }
 
-void YoloDecodeWorker(const DLTensor *                input_tensors,
-                      int64_t                         input_size,
-                      const DLTensor *                output_tensor,
-                      int64_t                         output_size,
-                      const YoloDecodeContext &       context,
-                      int64_t                         worker_id,
-                      int64_t                         worker_count,
-                      const spert::SharedBufferView & shared) {
+}  // namespace
+
+namespace yolo_decode_detail {
+Selection Select(DLDataType dtype, bool position_major) {
+    return { dtype, position_major, &SigmoidKernel(dtype) };
+}
+
+const char * BindPlan(const Selection & selection,
+                      const DLTensor *  inputs,
+                      int64_t           input_size,
+                      const DLTensor *  outputs,
+                      int64_t           output_size,
+                      Context &         state) {
+    YoloOperand operands[6]{}, result{};
+    if (!selection.sigmoid || !ReadOperands(inputs, input_size, outputs, output_size, false, operands, result) ||
+        operands[0].dtype != selection.dtype) {
+        return "invalid metadata-only descriptor or selection";
+    }
+    if (const char * reason = ValidateYoloShapes(operands, result, selection.position_major)) {
+        return reason;
+    }
+    Context context{};
+    context.dtype     = selection.dtype;
+    context.row_dense = BuildFusedGeometry(operands, result, selection.position_major, &context.geometry);
+    context.sigmoid   = selection.sigmoid;
+    for (int i = 0; i <= 6; ++i) {
+        const auto & operand = i < 6 ? operands[i] : result;
+        std::copy_n(operand.shape, operand.rank, context.shapes[i]);
+        std::copy_n(operand.strides_bytes, operand.rank, context.strides_bytes[i]);
+    }
+    state = context;
+    return nullptr;
+}
+
+void Forward(const Context &                 context,
+             const DLTensor *                input_tensors,
+             int64_t                         input_size,
+             const DLTensor *                output_tensor,
+             int64_t                         output_size,
+             int64_t                         worker_id,
+             int64_t                         worker_count,
+             const spert::SharedBufferView & shared) {
     YoloOperand inputs[6]{}, output{};
     if (!ReadOperands(input_tensors, input_size, output_tensor, output_size, true, inputs, output) ||
         !CacheMatches(inputs, output, context)) {
         Fail("the live descriptors do not match the prepared geometry");
     }
-    if (worker_count <= 0 || worker_id < 0 || worker_id >= worker_count) {
-        Fail("invalid worker ordinal or worker count");
-    }
-    const int64_t total     = inputs[0].shape[0] * inputs[0].shape[PositionAxis(context.geometry.position_major)];
-    const int64_t quotient  = total / worker_count;
-    const int64_t remainder = total % worker_count;
-    const int64_t begin     = worker_id * quotient + std::min(worker_id, remainder);
-    const int64_t end       = begin + quotient + (worker_id < remainder ? 1 : 0);
+    const auto [begin, end] = workspace_detail::PartitionWork(
+        inputs[0].shape[0] * inputs[0].shape[PositionAxis(context.geometry.position_major)], worker_id, worker_count);
 
     if (context.row_dense) {
         // Geometry and kernel come from the site's context; the staging view does
@@ -1015,18 +993,9 @@ void YoloDecodeWorker(const DLTensor *                input_tensors,
     }
 }
 
-}  // namespace
+}  // namespace yolo_decode_detail
 
-// Prepare ABI: (rt_ctx, site, inputs, input_size, outputs, output_size). Runs once
-// per region compile on the host thread, before any launch and before the region's
-// outputs and intermediates have storage. Allocates this site's context on first
-// use and re-fills it on every call, so a re-Prepare after a shape change
-// refreshes both the geometry and the kernel. It never releases the context: the
-// generated Init does, at the next generation boundary.
-// ONE ENTRY POINT PAIR. The raw's declared layout reaches the operator through
-// `attributes` (Prepare's trailing argument) rather than through a second symbol:
-// the descriptors stay identical either way, and Prepare is the only place that
-// has to understand the text.
+// The whole-operator entry owns attribute parsing and site storage.
 int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
                           int64_t                       site,
                           const DLTensor *              inputs,
@@ -1034,8 +1003,7 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
                           const DLTensor *              outputs,
                           int64_t                       output_size,
                           const char *                  attributes) {
-    if (rt_ctx == nullptr || rt_ctx->contrib_operator_ctx == nullptr || rt_ctx->alloc_fn == nullptr ||
-        rt_ctx->free_fn == nullptr || site < 0 || site >= rt_ctx->contrib_operator_ctx_count) {
+    if (!workspace_detail::ValidSiteSlot(rt_ctx, site) || !inputs || input_size != 6) {
         return -1;
     }
     YoloDecodeAttributes parsed;
@@ -1043,47 +1011,30 @@ int32_t YoloDecodePrepare(SpineCompilerRuntimeContext * rt_ctx,
         std::fprintf(stderr, "YoloDecodePrepare: %s\n", reason);
         return -1;
     }
-    YoloOperand operands[6]{}, result{};
-    if (!ReadOperands(inputs, input_size, outputs, output_size, false, operands, result)) {
-        std::fprintf(stderr, "YoloDecodePrepare: invalid metadata-only descriptor\n");
-        return -1;
-    }
-    if (const char * reason = ValidateYoloShapes(operands, result, parsed.position_major)) {
+    const auto                  selection = yolo_decode_detail::Select(inputs[0].dtype, parsed.position_major);
+    yolo_decode_detail::Context context{};
+    if (const char * reason =
+            yolo_decode_detail::BindPlan(selection, inputs, input_size, outputs, output_size, context)) {
         std::fprintf(stderr, "YoloDecodePrepare: %s\n", reason);
         return -1;
-    }
-    YoloDecodeContext context{};
-    context.version   = kYoloDecodeContextVersion;
-    context.dtype     = operands[0].dtype;
-    context.row_dense = BuildFusedGeometry(operands, result, parsed.position_major, &context.geometry);
-    context.sigmoid   = &SigmoidKernel(context.dtype);
-    for (int i = 0; i <= 6; ++i) {
-        const auto & operand = i < 6 ? operands[i] : result;
-        std::copy_n(operand.shape, operand.rank, context.shapes[i]);
-        std::copy_n(operand.strides_bytes, operand.rank, context.strides_bytes[i]);
     }
     return workspace_detail::Prepare(rt_ctx, site, context, 0);
 }
 
-// NCW ABI: raw, projection, left offset, right offset, divisor, scale.
-// Every launch worker calls once; the operator owns its N*F partition and reads
-// the prepared site context. Forward itself allocates nothing -- not the shared
-// buffer, not DDR -- and writes nowhere but its output rows, so it cannot
-// interfere with the region's own scratch budget. The one allocation this
-// operator makes is its own site context, and Prepare (on the host thread) makes
-// it.
+// Input order is raw, projection, left offset, right offset, divisor and scale.
 void YoloDecodeForward(spert::Context * ctx,
                        void *           operator_ctx,
                        const DLTensor * inputs,
                        int64_t          input_size,
                        const DLTensor * outputs,
                        int64_t          output_size) {
-    if (ctx == nullptr || ctx->grid_dim(1) != 1 || ctx->grid_dim(2) != 1 || operator_ctx == nullptr) {
-        Fail("a real Spert Context, a prepared site context and a one-dimensional worker grid are required");
+    const workspace_detail::Site<yolo_decode_detail::Context> * site = nullptr;
+    int64_t                                                     id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(ctx, operator_ctx, &site, &id, &workers)) {
+        Fail(error);
     }
-    const auto & site = *static_cast<const workspace_detail::Site<YoloDecodeContext> *>(operator_ctx);
-    YoloDecodeWorker(inputs, input_size, outputs, output_size, site.context, ctx->program_id(0), ctx->grid_dim(0),
-                     ctx->shared_buffer());
+    yolo_decode_detail::Forward(site->context, inputs, input_size, outputs, output_size, id, workers,
+                                ctx->shared_buffer());
 }
 
 }  // namespace mlir::speir::speoperator

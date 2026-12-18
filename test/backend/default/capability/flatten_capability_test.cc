@@ -17,10 +17,9 @@ TEST(DefaultFlattenCapability, RejectsUnknownRankBeforeImport) {
     for (const int axis : { 0, 2 }) {
         SCOPED_TRACE(axis);
         SpineGraphTestBuilder     builder("flatten_unknown_rank");
-        auto &                    input = builder.AddInput("x", {}, core::dtype::kFloat32);
         ONNX_NAMESPACE::TypeProto type;
         type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-        input.SetDeclaredType(std::move(type));  // No shape: this is not a declared scalar.
+        auto & input = builder.AddInput("x", std::move(type));
         builder.AddOutput("y", { 1, 1 }, core::dtype::kFloat32);
         auto & node = builder.AddNode("flatten", "Flatten", { "x" }, { "y" });
         node.AddAttribute("axis", axis);
@@ -30,7 +29,7 @@ TEST(DefaultFlattenCapability, RejectsUnknownRankBeforeImport) {
         EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(node, *graph));
         // The direct importer must enforce the same boundary even when a caller
         // bypasses partitioning. Axis zero must not turn unknown rank into scalar.
-        EXPECT_ANY_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}));
+        EXPECT_ANY_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {}));
     }
 }
 
@@ -52,21 +51,22 @@ TEST(DefaultFlattenCapability, SharesAxisBoundsWithoutRequiringConcreteExtents) 
         { { dynamic, 3, dynamic }, false, {}, true,  { dynamic, dynamic } },
         { { dynamic, 3, dynamic }, false, -4, false, { 1, 1 }             },
         { { dynamic, 3, dynamic }, false, 4,  false, { 1, 1 }             },
-        { { 1 },                   true,  0,  true,  { 1, 1 }             },
-        { { 1 },                   true,  1,  false, { 1, 1 }             },
-        { { 1 },                   true,  {}, false, { 1, 1 }             },
+        { {},                      true,  0,  true,  { 1, 1 }             },
+        { {},                      true,  1,  false, { 1, 1 }             },
+        { {},                      true,  {}, false, { 1, 1 }             },
         { { 1 },                   false, 1,  true,  { 1, 1 }             },
     };
     for (size_t index = 0; index < std::size(cases); ++index) {
         SCOPED_TRACE(index);
         const auto &          test = cases[index];
         SpineGraphTestBuilder builder("flatten_known_rank");
-        auto &                input = builder.AddInput("x", test.input, core::dtype::kFloat32);
         if (test.declared_scalar) {
             ONNX_NAMESPACE::TypeProto type;
             type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
             type.mutable_tensor_type()->mutable_shape();
-            input.SetDeclaredType(std::move(type));
+            builder.AddInput("x", std::move(type));
+        } else {
+            builder.AddInput("x", test.input, core::dtype::kFloat32);
         }
         builder.AddOutput("y", test.output, core::dtype::kFloat32);
         auto & node = builder.AddNode("flatten", "Flatten", { "x" }, { "y" });
@@ -77,10 +77,8 @@ TEST(DefaultFlattenCapability, SharesAxisBoundsWithoutRequiringConcreteExtents) 
         }
         auto graph = builder.Build();
         EXPECT_EQ(operator_impl::IsDefaultNodeSupported(node, *graph), test.accepted);
-        cinn::tile_compiler::SpineGraphImportOptions options;
-        options.preserve_logical_scalar = true;
         if (test.accepted) {
-            auto imported = cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}, options);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {});
             ASSERT_EQ(imported.outputs.size(), 1U);
             const auto actual = pir::ValueDims(imported.outputs.front());
             ASSERT_EQ(actual.size(), test.output.size());
@@ -92,7 +90,7 @@ TEST(DefaultFlattenCapability, SharesAxisBoundsWithoutRequiringConcreteExtents) 
                 }
             }
         } else {
-            EXPECT_ANY_THROW(cinn::tile_compiler::SpineGraphImporter::Import(*graph, {}, options));
+            EXPECT_ANY_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, {}));
         }
     }
 }

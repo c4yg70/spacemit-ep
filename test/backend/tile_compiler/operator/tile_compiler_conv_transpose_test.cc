@@ -307,7 +307,7 @@ TEST_P(TileCompilerNativeConvTransposeTest, IntegerScatterPreservesGroupsTailsAn
     for (int threads : { 1, 4 }) {
         SCOPED_TRACE(threads);
         auto graph    = BuildConvTranspose(ModelPrecision::kQdqInt8, s);
-        auto imported = ::cinn::tile_compiler::SpineGraphImporter::Import(*graph, constants);
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, constants);
         ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
         size_t native = 0;
         for (auto & op : *imported.program->block()) {

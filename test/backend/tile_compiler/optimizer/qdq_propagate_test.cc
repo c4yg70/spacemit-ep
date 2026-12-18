@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_propagate_pass.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/pass/pass_manager.h"
@@ -56,10 +57,10 @@ struct ClipGraph {
 };
 
 void Propagate(cinn::tile_compiler::SpineGraphImportResult & imported) {
-    pir::PassManager pm(imported.program->module_op().ir_context());
-    auto             pass = pir::CreateQdqPropagatePass();
-    pass->SetNotOwned<pir::QuantizationContext>(pir::kQuantizationContextAttr, &imported.quantization_context);
-    pass->SetNotOwned<std::vector<pir::Value>>(pir::kGraphOutputsAttr, &imported.outputs);
+    pir::PassManager       pm(imported.program->module_op().ir_context());
+    auto                   pass = pir::CreateQdqPropagatePass();
+    ::pir::PirGraphContext pass_graph{ imported.outputs, &imported.tensor_data };
+    pass_graph.Attach(*pass);
     pm.AddPass(std::move(pass));
     ASSERT_TRUE(pm.Run(imported.program.get()));
 }
@@ -83,9 +84,7 @@ void ExpectTopologicalOrder(const cinn::tile_compiler::SpineGraphImportResult & 
 }
 
 cinn::tile_compiler::SpineGraphImportResult Import(const framework::SpineGraph & graph, const InitializerData & data) {
-    cinn::tile_compiler::SpineGraphImportOptions options;
-    options.activation_layout = cinn::tile_compiler::ActivationLayout::kChannelsLast;
-    return cinn::tile_compiler::SpineGraphImporter::Import(graph, data, options);
+    return cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(graph, data);
 }
 }  // namespace
 
@@ -151,10 +150,11 @@ TEST(OptimizerQdqPropagate, FloatObserversAndLateEncodingDefinitionsRemainValid)
     pir::Builder builder(imported.program->module_op().ir_context());
     builder.set_insertion_point(output_q);
     for (int i : { 1, 2 }) {
-        const auto parameter                      = output_q->operand_source(i);
-        const auto value                          = builder.Build<paddle::dialect::CopyOp>(parameter).result(0);
-        imported.quantization_context.data[value] = imported.quantization_context.data.at(parameter);
-        imported.quantization_context.initializers.insert(value);
+        const auto parameter = output_q->operand_source(i);
+        const auto value     = builder.Build<paddle::dialect::CopyOp>(parameter).result(0);
+        const auto bytes     = imported.tensor_data.Find(parameter).value();
+        imported.tensor_data.DeclareInitializer(value);
+        imported.tensor_data.ReplaceConstant(value, { bytes.begin(), bytes.end() });
         output_q->operand(i).set_source(value);
     }
     Propagate(imported);
