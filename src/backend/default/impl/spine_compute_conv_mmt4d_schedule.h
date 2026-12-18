@@ -46,4 +46,15 @@ void ForEachConvIm2colSegment(int64_t     groups,
         flat += count;
     }
 }
+
+DenseSchedule MakeConvExpandSchedule(int64_t                     batch,
+                                     int64_t                     output_height,
+                                     int64_t                     output_width,
+                                     int64_t                     n,
+                                     int64_t                     k,
+                                     int64_t                     bias_bytes,
+                                     bool                        compact_output,
+                                     bool                        compact_input_channels,
+                                     const ConvKernelConfig &    config,
+                                     const NativeKernelOptions & options);
 }  // namespace spacemit::operator_impl::detail
