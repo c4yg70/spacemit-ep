@@ -129,6 +129,11 @@ std::vector<ConvExpandCase> ConvExpandCases() {
         cases.push_back({ 1, spatial, spatial, 3, 17, 6, 2 });
         cases.push_back({ 1, spatial, spatial, 3, 65, 7, 3 });
     }
+    // SqueezeNet first Conv (k=3, s=2, p=0 -> 111x111 odd output): exercises
+    // multi-tile full-MB fast paths with a guarded tail at 1 worker and exact
+    // per-worker row partitioning at 4 workers.
+    cases.push_back({ 1, 224, 224, 3, 64, 3, 0, 1 });
+    cases.push_back({ 1, 224, 224, 3, 64, 3, 0, 4 });
     // Full-MB tiles read the external C4 tensor directly. An odd output width
     // and a second image also require guarded partial tiles at batch tails.
     cases.push_back({ 2, 17, 19, 3, 17, 7, 3, 4 });
@@ -143,7 +148,7 @@ INSTANTIATE_TEST_SUITE_P(CapturedPatterns,
                              return "K" + std::to_string(t.kernel) + "S2P" + std::to_string(t.pad) + "_B" +
                                     std::to_string(t.batch) + "_H" + std::to_string(t.height) + "_W" +
                                     std::to_string(t.width) + "_IC" + std::to_string(t.input_channels) + "_OC" +
-                                    std::to_string(t.output_channels);
+                                    std::to_string(t.output_channels) + "_T" + std::to_string(t.workers);
                          });
 }  // namespace
 }  // namespace spacemit::test
