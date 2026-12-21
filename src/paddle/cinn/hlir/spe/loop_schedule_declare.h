@@ -68,6 +68,7 @@
 
 #include "spine_kernel_ext/inc/spe_kernel_artifacts.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -148,6 +149,20 @@ struct Conv2dIm2colMmt4dDecl {
     // weight-copy access facts live in problem.calls[id="weight_copy"] — the apply
     // side reads them by id and never re-declares deps/numel.
 };
+
+// Whether `conv` takes the 1x1 stride-1 zero-padding direct-pack fast path
+// (omitting `temp_im2col`). Shared by DeclareConv2dIm2colMmt4dSchedule and
+// ConvMmt4dTempBufferInterface so static level-B accounting and loop-schedule
+// facts cannot drift apart.
+inline bool IsUnitPointwiseConv2dIm2colMmt4d(const ::paddle::dialect::Conv2dIm2colMmt4dOp & conv) {
+    const auto kernel     = conv.kernel_size();
+    const auto strides    = conv.strides();
+    const auto paddings   = conv.paddings();
+    const bool no_padding = paddings.size() == 4 &&
+                            std::all_of(paddings.begin(), paddings.end(), [](int64_t pad) { return pad == 0; });
+    return kernel.size() == 2 && strides.size() == 2 && kernel[0] == 1 && kernel[1] == 1 && strides[0] == 1 &&
+           strides[1] == 1 && no_padding;
+}
 
 // `input_channels` is the op's input channel count (ic) — the lowering reads it
 // from the input logical domain, the search from the operand's static shape. It
