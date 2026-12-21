@@ -263,6 +263,40 @@ TEST(DefaultShapeBucketOptions, RejectsUnboundedOrMalformedCapacity) {
     }
 }
 
+TEST(DisableQuickGeluOptions, DefaultsToFalseAndHonorsEnvAndProviderOverride) {
+    constexpr auto    key = "SPACEMIT_EP_DISABLE_QUICK_GELU";
+    ScopedEnvironment clear(key, nullptr);
+    EXPECT_FALSE(SpaceMITExecutionProviderInfo{}.disable_quick_gelu);
+    EXPECT_FALSE(::spacemit::operator_impl::SpineDefaultExecutorOptions{}.disable_quick_gelu);
+    EXPECT_FALSE(::spacemit::backend::SpineTileCompilerExecutorOptions{}.disable_quick_gelu);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(SpaceMITExecutionProviderInfo{}).at(key), "false");
+
+    // Provider option "1" overrides unset env.
+    const SpaceMITExecutionProviderInfo po_enable({
+        { key, "1" }
+    });
+    EXPECT_TRUE(po_enable.disable_quick_gelu);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(po_enable).at(key), "true");
+
+    // Env "1" sets disable_quick_gelu, and provider option "0" overrides env "1".
+    ScopedEnvironment env_one(key, "1");
+    EXPECT_TRUE(SpaceMITExecutionProviderInfo{}.disable_quick_gelu);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(SpaceMITExecutionProviderInfo{}).at(key), "true");
+    const SpaceMITExecutionProviderInfo po_override_off({
+        { key, "0" }
+    });
+    EXPECT_FALSE(po_override_off.disable_quick_gelu);
+    EXPECT_EQ(SpaceMITExecutionProviderInfo::ToProviderOptions(po_override_off).at(key), "false");
+
+    // Env "0" keeps QuickGelu enabled, and provider option "1" overrides env "0".
+    ScopedEnvironment env_zero(key, "0");
+    EXPECT_FALSE(SpaceMITExecutionProviderInfo{}.disable_quick_gelu);
+    EXPECT_TRUE(SpaceMITExecutionProviderInfo({
+                                                  { key, "1" }
+    })
+                    .disable_quick_gelu);
+}
+
 TEST(DenseAccuracyLevelOptions, DefaultsToOneAndHonorsEnvAndProviderOverride) {
     constexpr auto    key = "SPACEMIT_EP_DENSE_ACCURACY_LEVEL";
     ScopedEnvironment clear(key, nullptr);
