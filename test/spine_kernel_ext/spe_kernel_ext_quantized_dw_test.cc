@@ -144,6 +144,78 @@ TEST(QuantizedDepthwiseTest, K7S1D1PackedTailPaddingAndRequantization) {
     CheckGeometry<64, 7, 7, 1, 1, 1, 1>();
 }
 
+TEST(QuantizedDepthwiseTest, K7S1P3SmallWidthsZeroVsNonZeroPadAndTails) {
+    // Discriminating 7x7 s=1 p=3 INT8 coverage across small/medium widths,
+    // full top/bottom/left/right borders, tail channels, and nullptr vs
+    // non-null all-zero vs non-zero pad vectors.
+    constexpr int kh = 7, kw = 7, pad_hw = 3, oh = 8, ih = 8;
+    for (int ow : { 1, 2, 3, 5, 7, 8, 16, 32 }) {
+        for (int cin : { 1, 31, 32, 33, 64 }) {
+            for (int pad_mode : { 0, 1, 2 }) {  // 0=nullptr, 1=all-zero, 2=non-zero
+                SCOPED_TRACE(::testing::Message() << "ow=" << ow << " cin=" << cin << " pad_mode=" << pad_mode);
+                const int                   iw            = ow;
+                const int                   row_count     = oh + kh - 1;
+                const int                   pitch         = cin + 3;
+                const int                   out_pitch     = cin + 2;
+                const int                   out_row_pitch = ow * out_pitch + 5;
+                const int                   begin         = pad_hw;
+                const int                   end           = pad_hw + iw;
+                std::vector<int8_t>         input(static_cast<size_t>(ih * iw * pitch + cin), 99);
+                std::vector<int8_t>         weights(static_cast<size_t>(kh * kw * 64), 117);
+                std::vector<int8_t>         pad(static_cast<size_t>(cin), 0);
+                std::vector<int32_t>        correction(static_cast<size_t>(cin), 0);
+                std::vector<float>          scale(static_cast<size_t>(cin));
+                std::vector<float>          bias(static_cast<size_t>(cin));
+                std::vector<const int8_t *> rows(static_cast<size_t>(row_count), nullptr);
+
+                for (size_t i = 0; i < input.size(); ++i) {
+                    input[i] = static_cast<int8_t>((i * 29 + 7) % 256 - 128);
+                }
+                for (int r = 0; r < row_count; ++r) {
+                    const int y = r - pad_hw;
+                    rows[r]     = (y >= 0 && y < ih) ? input.data() + 1 + y * iw * pitch : nullptr;
+                }
+                for (int c = 0; c < cin; ++c) {
+                    pad[c]   = pad_mode == 2 ? static_cast<int8_t>(c % 2 ? 73 : -91) : int8_t{ 0 };
+                    scale[c] = 0.00012f * (c % 7 + 1);
+                    bias[c]  = 0.25f * (c % 5) - 0.5f;
+                    for (int tap = 0; tap < kh * kw; ++tap) {
+                        const int8_t w        = static_cast<int8_t>((tap * 17 + c * 23) % 256 - 128);
+                        weights[tap * 64 + c] = w;
+                        correction[c] -= int32_t(pad[c]) * w;
+                    }
+                }
+                Epilogue epi{};
+                epi.parameters.MMT4D.cols_sum               = correction.data();
+                epi.parameters.ReQuantAndDeQuant.scale      = scale.data();
+                epi.parameters.ReQuantAndDeQuant.zero_point = -3;
+                epi.parameters.AddBias.bias                 = bias.data();
+                epi.parameters.MinMaxClip.min_value         = -105;
+                epi.parameters.MinMaxClip.max_value         = 112;
+
+                std::vector<int8_t> expected(static_cast<size_t>(oh * out_row_pitch + 2), 77);
+                std::vector<int8_t> actual(expected);
+                int8_t *            pad_ptr = pad_mode == 0 ? nullptr : pad.data();
+
+                ext::scalar::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                    rows.data(), weights.data(), expected.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
+                    out_row_pitch, out_pitch, &epi, pad_ptr);
+#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+                RunKernel([&] {
+                    ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                        rows.data(), weights.data(), actual.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
+                        out_row_pitch, out_pitch, &epi, pad_ptr);
+                });
+                EXPECT_EQ(expected, actual);
+#else
+                EXPECT_EQ(expected.front(), 77);
+                EXPECT_EQ(expected.back(), 77);
+#endif
+            }
+        }
+    }
+}
+
 TEST(QuantizedDepthwiseTest, K3S1D2PackedTailPaddingAndRequantization) {
     CheckGeometry<32, 3, 3, 1, 1, 2, 2>();
     CheckGeometry<64, 3, 3, 1, 1, 2, 2>();
