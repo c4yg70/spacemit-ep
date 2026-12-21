@@ -1327,6 +1327,329 @@ TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
     EXPECT_EQ(munmap(mapping, 2 * page), 0);
 }
 
+template <typename T, int64_t NB, int KH, int KW, int SH, int SW, int DH, int DW>
+void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector<int64_t> & channel_list) {
+    Geometry g;
+    g.kh                = KH;
+    g.kw                = KW;
+    g.sh                = SH;
+    g.sw                = SW;
+    g.dh                = DH;
+    g.dw                = DW;
+    const int64_t pad_h = ((KH - 1) * DH) / 2;
+    const int64_t pad_w = ((KW - 1) * DW) / 2;
+
+    // 1. Small and medium widths covering edge-only, narrow (hi-lo < kMaxOut),
+    //    sliding-window + tail + edge, and top/bottom/left/right borders.
+    for (int64_t ow : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 },
+                        int64_t{ 16 }, int64_t{ 32 } }) {
+        const int64_t                iw   = (ow - 1) * SW + 1;
+        // H = 8 with oh = 8 (or scaled by SH) exercises top border rows,
+        // interior rows, and bottom border rows in a single call.
+        const int64_t                oh   = (SH == 1) ? 8 : 4;
+        const int64_t                ih   = (oh - 1) * SH + 1;
+        // Exercise representative channel counts on every width, and the full
+        // tail list on ow in {5, 8, 16, 32} to keep runtime fast while thorough.
+        const std::vector<int64_t> & cins = (ow == 5 || ow == 8 || ow == 16 || ow == 32) ?
+                                                channel_list :
+                                                std::vector<int64_t>{ channel_list.front(), channel_list.back() };
+        for (int64_t cin : cins) {
+            SCOPED_TRACE(::testing::Message()
+                         << "K=" << KH << "x" << KW << " S=" << SH << " NB=" << NB << " cin=" << cin << " ow=" << ow);
+            WindowCase         c = MakeCase(ih, iw, cin, -pad_h, -pad_w, g, cin);
+            std::vector<float> weight(static_cast<size_t>(KH * KW * cin));
+            for (size_t i = 0; i < weight.size(); ++i) {
+                weight[i] = (static_cast<int>((i * 11) % 13) - 6) * 0.125f;
+            }
+            std::vector<float> bias(static_cast<size_t>(cin));
+            std::vector<float> pad_zero(static_cast<size_t>(cin), 0.0f);
+            std::vector<float> pad_nonzero(static_cast<size_t>(cin));
+            std::vector<float> pad_last_only(static_cast<size_t>(cin), 0.0f);
+            for (int64_t ch = 0; ch < cin; ++ch) {
+                bias[static_cast<size_t>(ch)]        = (static_cast<int>(ch % 7) - 3) * 0.25f;
+                pad_nonzero[static_cast<size_t>(ch)] = (static_cast<int>(ch % 5) - 2) * 0.5f + 0.25f;
+            }
+            pad_last_only.back() = -1.25f;
+
+            const float clip[2] = { -4.5f, 4.5f };
+            const auto  table   = BuildRows<T>(c, oh, RequiredW(ow, g), RowLayout::kDense);
+
+            const auto exp_null     = NaiveDwConv(c, weight, bias, oh, ow, clip, nullptr);
+            const auto exp_nonzero  = NaiveDwConv(c, weight, bias, oh, ow, clip, &pad_nonzero);
+            const auto exp_lastonly = NaiveDwConv(c, weight, bias, oh, ow, clip, &pad_last_only);
+            const auto exp_nobias   = NaiveDwConv(c, weight, {}, oh, ow, nullptr, &pad_nonzero);
+
+            // Non-zero pad must materially change at least one border element.
+            if (pad_h > 0 || pad_w > 0) {
+                ASSERT_NE(exp_null, exp_nonzero);
+                ASSERT_NE(exp_null, exp_lastonly);
+            }
+
+            // 1) nullptr pad
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol, nullptr);
+            // 2) non-null all-zero pad (must take HasNonZero()==false skip path and match nullptr)
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol, &pad_zero);
+            // 3) non-null mixed-sign pad (must hoist null-row pad & apply edge-column pad)
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_nonzero, p.tol,
+                                                 &pad_nonzero);
+            // 4) non-null pad with ONLY last channel cin-1 non-zero (discriminates VL in HasNonZero)
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_lastonly, p.tol,
+                                                 &pad_last_only);
+            // 5) bias == nullptr with non-zero pad and unbounded clip
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, {}, nullptr, oh, ow, exp_nobias, p.tol,
+                                                 &pad_nonzero);
+        }
+    }
+
+    // 2. Degenerate boundary cases: simultaneously top+bottom padded short H,
+    //    all-null rows, and empty valid_w span (valid_w_begin == valid_w_end).
+    const int64_t      cin = channel_list.back();
+    std::vector<float> weight(static_cast<size_t>(KH * KW * cin));
+    for (size_t i = 0; i < weight.size(); ++i) {
+        weight[i] = (static_cast<int>((i * 5) % 9) - 4) * 0.25f;
+    }
+    std::vector<float> bias(static_cast<size_t>(cin), 0.375f);
+    std::vector<float> pad_nonzero(static_cast<size_t>(cin));
+    for (int64_t ch = 0; ch < cin; ++ch) {
+        pad_nonzero[static_cast<size_t>(ch)] = (ch % 2 == 0) ? 0.75f : -0.5f;
+    }
+    const float clip[2] = { -5.0f, 5.0f };
+
+    // 2a) Short H=3 with top+bottom null rows simultaneously
+    {
+        WindowCase c        = MakeCase(3, 9, cin, -pad_h, -pad_w, g, cin);
+        const auto table    = BuildRows<T>(c, 3, RequiredW(9, g), RowLayout::kWStrided);
+        const auto exp_zero = NaiveDwConv(c, weight, bias, 3, 9, clip, nullptr);
+        const auto exp_pad  = NaiveDwConv(c, weight, bias, 3, 9, clip, &pad_nonzero);
+        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_zero, p.tol, nullptr);
+        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_pad, p.tol, &pad_nonzero);
+    }
+    // 2b) All-null rows (h0 = -KH - 2)
+    {
+        WindowCase c        = MakeCase(4, 8, cin, -KH - 2, -pad_w, g, cin);
+        const auto table    = BuildRows<T>(c, 2, RequiredW(8, g), RowLayout::kDense);
+        const auto exp_zero = NaiveDwConv(c, weight, bias, 2, 8, clip, nullptr);
+        const auto exp_pad  = NaiveDwConv(c, weight, bias, 2, 8, clip, &pad_nonzero);
+        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_zero, p.tol, nullptr);
+        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_pad, p.tol, &pad_nonzero);
+    }
+    // 2c) Empty valid_w: past left edge (valid_w_begin == valid_w_end == req_w)
+    //     and past right edge (valid_w_begin == valid_w_end == 0).
+    {
+        const int64_t req_w = RequiredW(5, g);
+        for (int64_t w0 : { -req_w - 2, int64_t{ 6 } }) {
+            WindowCase c     = MakeCase(8, 4, cin, 0, w0, g, cin);
+            const auto table = BuildRows<T>(c, 2, req_w, RowLayout::kDense);
+            ASSERT_EQ(table.valid_w_begin, table.valid_w_end);
+            const auto exp_zero = NaiveDwConv(c, weight, bias, 2, 5, clip, nullptr);
+            const auto exp_pad  = NaiveDwConv(c, weight, bias, 2, 5, clip, &pad_nonzero);
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_zero, p.tol, nullptr);
+            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_pad, p.tol, &pad_nonzero);
+        }
+    }
+    // 2d) Strided concat-like output (ow_stride > cin, oh_stride > ow * ow_stride)
+    //     with sentinels in gaps, exercising sliding-window, dense tail, and edges.
+    {
+        const int64_t oh_s      = (SH == 1) ? 8 : 4;
+        const int64_t ih_s      = (oh_s - 1) * SH + 1;
+        const int64_t ow_s      = 19;  // exercises 8/4-wide slide + dense tail + left/right edges
+        const int64_t iw_s      = (ow_s - 1) * SW + 1;
+        const int64_t ow_stride = cin + 5;
+        const int64_t oh_stride = ow_s * ow_stride + 7;
+        WindowCase    c         = MakeCase(ih_s, iw_s, cin, -pad_h, -pad_w, g, cin);
+        const auto    table     = BuildRows<T>(c, oh_s, RequiredW(ow_s, g), RowLayout::kWStrided);
+        const auto    expected  = NaiveDwConv(c, weight, bias, oh_s, ow_s, clip, nullptr);
+
+        std::vector<T> w_packed(static_cast<size_t>(KH * KW * NB), static_cast<T>(0));
+        for (int64_t tap = 0; tap < KH * KW; ++tap) {
+            for (int64_t ch = 0; ch < cin; ++ch) {
+                w_packed[static_cast<size_t>(tap * NB + ch)] =
+                    static_cast<T>(weight[static_cast<size_t>(tap * cin + ch)]);
+            }
+        }
+        std::vector<float>           mutable_bias = bias;
+        spe_epilogue_params_t<float> epi{};
+        epi.parameters.AddBias.bias           = mutable_bias.data();
+        epi.parameters.MinMaxClip.f_min_value = clip[0];
+        epi.parameters.MinMaxClip.f_max_value = clip[1];
+
+        const T        sentinel = ToT<T>(-77.5f);
+        std::vector<T> actual(static_cast<size_t>(oh_s * oh_stride + 2), sentinel);
+        auto           run = [&] {
+            kernel_ns::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                table.rows.data(), w_packed.data(), actual.data() + 1, table.row_count, table.valid_w_begin,
+                table.valid_w_end, table.iw_stride, cin, oh_s, ow_s, oh_stride, ow_stride, &epi, nullptr);
+        };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+        spert::Stream stream{ 1 };
+        ASSERT_TRUE(stream.valid());
+        auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run(); });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+#else
+        run();
+#endif
+        EXPECT_EQ(static_cast<float>(actual.front()), static_cast<float>(sentinel));
+        EXPECT_EQ(static_cast<float>(actual.back()), static_cast<float>(sentinel));
+        for (int64_t h = 0; h < oh_s; ++h) {
+            for (int64_t w = 0; w < ow_s; ++w) {
+                for (int64_t ch = 0; ch < ow_stride; ++ch) {
+                    const size_t idx = static_cast<size_t>(1 + h * oh_stride + w * ow_stride + ch);
+                    if (ch < cin) {
+                        ASSERT_NEAR(static_cast<float>(actual[idx]),
+                                    expected[static_cast<size_t>((h * ow_s + w) * cin + ch)], p.tol)
+                            << "h=" << h << " w=" << w << " ch=" << ch;
+                    } else {
+                        ASSERT_EQ(static_cast<float>(actual[idx]), static_cast<float>(sentinel))
+                            << "clobbered gap h=" << h << " w=" << w << " ch=" << ch;
+                    }
+                }
+            }
+            for (int64_t extra = ow_s * ow_stride; extra < oh_stride; ++extra) {
+                const size_t idx = static_cast<size_t>(1 + h * oh_stride + extra);
+                ASSERT_EQ(static_cast<float>(actual[idx]), static_cast<float>(sentinel))
+                    << "clobbered row pad h=" << h << " extra=" << extra;
+            }
+        }
+    }
+}
+
+template <typename T> void Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidthsFor(const RowTableDtypeParam & p) {
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    const auto vlen = spert::backend_info(spert::default_backend()).vlen;
+    if (vlen == 32) {
+        if constexpr (std::is_same_v<T, float>) {
+            const std::vector<int64_t> cins = { 1, 7, 8, 9, 15, 16 };
+            CheckDw7x7PadAndWidthMatrix<T, 16, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, 16, 3, 3, 1, 1, 1, 1>(p, { 1, 8, 16 });
+            CheckDw7x7PadAndWidthMatrix<T, 16, 5, 5, 1, 1, 1, 1>(p, { 1, 8, 16 });
+            CheckDw7x7PadAndWidthMatrix<T, 16, 3, 3, 2, 2, 1, 1>(p, { 1, 8, 16 });
+        } else {
+            const std::vector<int64_t> cins = { 1, 7, 8, 9, 16, 17, 31, 32 };
+            CheckDw7x7PadAndWidthMatrix<T, 32, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, 32, 3, 3, 1, 1, 1, 1>(p, { 1, 16, 32 });
+            CheckDw7x7PadAndWidthMatrix<T, 32, 5, 5, 1, 1, 1, 1>(p, { 1, 16, 32 });
+            CheckDw7x7PadAndWidthMatrix<T, 32, 3, 3, 2, 2, 1, 1>(p, { 1, 16, 32 });
+        }
+    } else {
+        if constexpr (std::is_same_v<T, float>) {
+            const std::vector<int64_t> cins = { 1, 31, 32, 33, 64 };
+            CheckDw7x7PadAndWidthMatrix<T, 64, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
+            CheckDw7x7PadAndWidthMatrix<T, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
+            CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
+        } else {
+            const std::vector<int64_t> cins = { 1, 31, 32, 33, 64, 65, 96, 128 };
+            CheckDw7x7PadAndWidthMatrix<T, 128, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            CheckDw7x7PadAndWidthMatrix<T, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
+        }
+    }
+#else
+    if constexpr (std::is_same_v<T, float>) {
+        const std::vector<int64_t> cins = { 1, 31, 32, 33, 64 };
+        CheckDw7x7PadAndWidthMatrix<T, 64, 7, 7, 1, 1, 1, 1>(p, cins);
+        CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
+        CheckDw7x7PadAndWidthMatrix<T, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
+        CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
+    } else {
+        const std::vector<int64_t> cins = { 1, 31, 32, 33, 64, 65, 96, 128 };
+        CheckDw7x7PadAndWidthMatrix<T, 128, 7, 7, 1, 1, 1, 1>(p, cins);
+        CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+        CheckDw7x7PadAndWidthMatrix<T, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+        CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
+    }
+#endif
+}
+
+TEST_P(RowTableKernelTest, Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidths) {
+    ROW_TABLE_TYPED_BODY(Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidthsFor);
+}
+
+template <typename T, size_t NB, size_t K>
+void RunDwGuardPageCheck(char * page_end, int64_t cin, int64_t ow, int64_t pad_w, bool has_null_row) {
+    const int64_t iw    = pad_w == 0 ? (ow + static_cast<int64_t>(K) - 1) : ow;
+    auto *        input = reinterpret_cast<T *>(page_end) - iw * cin;
+    for (int64_t i = 0; i < iw * cin; ++i) {
+        input[i] = static_cast<T>(0.02f * static_cast<float>((i % 13) - 6));
+    }
+    const T * rows[K];
+    for (size_t r = 0; r < K; ++r) {
+        rows[r] = (has_null_row && (r == 0 || r == K - 1)) ? nullptr : input;
+    }
+    std::vector<T> weights(K * K * NB, static_cast<T>(0.05f));
+    std::vector<T> actual(static_cast<size_t>(ow * cin), static_cast<T>(0));
+    std::vector<T> expected(static_cast<size_t>(ow * cin), static_cast<T>(0));
+
+    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows, weights.data(), expected.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin,
+        cin, nullptr, nullptr);
+    kernel_ns::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+        rows, weights.data(), actual.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin, cin,
+        nullptr, nullptr);
+
+    const float tol = std::is_same_v<T, float> ? 1e-5f : 5e-3f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), tol)
+            << "K=" << K << " cin=" << cin << " ow=" << ow << " pad_w=" << pad_w << " i=" << i;
+    }
+}
+
+TEST(RowTableKernelAbiTest, Dw7x7S1SlidingWindowDoesNotReadPastRowAllocation) {
+    // Place the last valid column of the input row flush against a PROT_NONE
+    // guard page so any speculative over-read in the sliding-window asm, dense
+    // tail, or multi-output edge block faults immediately.
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GE(page_size, 4096);
+    const size_t page    = static_cast<size_t>(page_size);
+    // Use 4 readable pages so iw=32 * cin=128 * 2 bytes (8 KiB) fits cleanly.
+    const size_t rw_size = 4 * page;
+    void *       mapping = mmap(nullptr, rw_size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    ASSERT_EQ(mprotect(static_cast<char *>(mapping) + rw_size, page, PROT_NONE), 0);
+    char * page_end = static_cast<char *>(mapping) + rw_size;
+
+    auto run_guard = [&]() {
+        for (int64_t ow : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 },
+                            int64_t{ 16 }, int64_t{ 32 } }) {
+            for (bool has_null_row : { false, true }) {
+                RunDwGuardPageCheck<float, 16, 7>(page_end, 13, ow, 3, has_null_row);
+                RunDwGuardPageCheck<float, 16, 7>(page_end, 16, ow, 0, has_null_row);
+                RunDwGuardPageCheck<_spe_fp16_, 32, 7>(page_end, 31, ow, 3, has_null_row);
+                RunDwGuardPageCheck<_spe_fp16_, 32, 5>(page_end, 32, ow, 2, has_null_row);
+                RunDwGuardPageCheck<_spe_fp16_, 32, 3>(page_end, 32, ow, 1, has_null_row);
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+                if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+                    RunDwGuardPageCheck<float, 64, 7>(page_end, 33, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<float, 64, 7>(page_end, 64, ow, 0, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 64, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 97, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 0, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 5>(page_end, 128, ow, 2, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, 128, 3>(page_end, 128, ow, 1, has_null_row);
+                }
+#else
+                RunDwGuardPageCheck<float, 64, 7>(page_end, 64, ow, 3, has_null_row);
+                RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 97, ow, 3, has_null_row);
+                RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 3, has_null_row);
+#endif
+            }
+        }
+    };
+#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+    spert::Stream stream{ 1 };
+    ASSERT_TRUE(stream.valid());
+    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_guard(); });
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(future.sync(), spert::Status::Ok);
+#else
+    run_guard();
+#endif
+    EXPECT_EQ(munmap(mapping, rw_size + page), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(F32, RowTableKernelTest, ::testing::Values(kF32));
 INSTANTIATE_TEST_SUITE_P(F16, RowTableKernelTest, ::testing::Values(kF16));
 

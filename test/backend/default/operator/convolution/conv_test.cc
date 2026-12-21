@@ -661,6 +661,22 @@ std::vector<ConvCase> ConvCases() {
         1, Precision::F32, 3, 2, 1, { 2, 6, 1536, 3, { 1, 1, 1 } },
              1, core::dtype::kFloat32, 8
     });
+    // 2D 7x7 s=1 p=3 depthwise FastVLM-like shapes covering multi-block
+    // channels (96, 128, 192), small/medium widths (8, 16, 32), and F16/F32/INT8.
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({
+            2, precision, 7, 1, 3, { 1, 96, 96, 96, { 1, 16, 16 } },
+                 1, core::dtype::kFloat32, 4
+        });
+        cases.push_back({
+            2, precision, 7, 1, 3, { 1, 192, 192, 192, { 1, 8, 8 } },
+                 1, core::dtype::kFloat32, 4
+        });
+        cases.push_back({
+            2, precision, 7, 1, 3, { 1, 128, 128, 128, { 1, 32, 32 } },
+                 1, core::dtype::kFloat32, 4
+        });
+    }
     return cases;
 }
 
