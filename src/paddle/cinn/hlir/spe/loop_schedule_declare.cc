@@ -321,13 +321,9 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
     const int64_t nb         = conv.nb();
     const int64_t kb         = conv.kb();
     const bool    perm_inner = conv.perm_inner();
-    const auto    strides    = conv.strides();
-    const auto    paddings   = conv.paddings();
     const auto    kernel     = conv.kernel_size();
     const int64_t kh         = kernel[0];
     const int64_t kw         = kernel[1];
-    const int64_t sh         = strides[0];
-    const int64_t sw         = strides[1];
 
     const LayoutAxes ax = LayoutAxes::From(conv.data_format());
     const int64_t    ic = input_channels;
@@ -346,16 +342,12 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
     // Even trailing-only padding produces valid output points whose value
     // includes bias. The direct pack skips image-invalid rows, so every
     // nonzero spatial padding must retain the im2col path that computes them.
-    const bool no_padding = paddings.size() == 4 &&
-        std::all_of(paddings.begin(), paddings.end(), [](int64_t pad) { return pad == 0; });
     // The direct-pack fast path is a property of the GEOMETRY, not of the group
     // count: a grouped 1x1 conv's group is a problem partition, so its A row is
     // still one contiguous channel run -- the group's own -- read from the
     // group's channel origin (see conv_group.h and NormalizeInvocationWindow's
     // channel offset).
-    const bool is_unit_pointwise =
-        kh == 1 && kw == 1 && sh == 1 && sw == 1 && no_padding;
-    const bool is_1x1_s1 = is_unit_pointwise;
+    const bool is_1x1_s1 = IsUnitPointwiseConv2dIm2colMmt4d(conv);
     const bool stage_rhs = !perm_inner;
 
     // Whole-weight prologue staging (capacity rule).

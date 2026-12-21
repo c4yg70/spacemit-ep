@@ -44,6 +44,7 @@
 #include "paddle/cinn/hlir/framework/spine_tile_geometry.h"
 #include "paddle/cinn/hlir/framework/spmd_parallel_interface.h"
 #include "paddle/cinn/hlir/framework/spmd_temp_buffer_analysis.h"
+#include "paddle/cinn/hlir/framework/spmd_temp_buffer_interface.h"
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
 #include "paddle/cinn/hlir/framework/tile_compiler.h"
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
@@ -3385,6 +3386,157 @@ TEST(TileCompilerScheduleBudgetTest, MalformedOrIncompleteStampsFailLoudly) {
     dispatch->set_attribute("operation_schedule_budgets", g.Array({ 0, 32 }));
     EXPECT_ANY_THROW(framework::DecodeOperationScheduleBudgets(*dispatch.operation(), { a, a }, 256));
     EXPECT_ANY_THROW(framework::DecodeOperationScheduleBudgets(*dispatch.operation(), ops, -1));
+}
+
+TEST(TileCompilerScheduleBudgetTest, Conv2dIm2colMmt4dPointwiseOmitsIm2colBudget) {
+    namespace spe = ::cinn::hlir::spe;
+    using ::cinn::ir::Expr;
+    ::paddle::dialect::RegisterOperatorDialect();
+    auto * ctx   = ::pir::IrContext::Instance();
+    auto * iface = framework::GetSpmdTempBufferInterface("conv2d_im2col_mmt4d");
+    ASSERT_NE(iface, nullptr);
+
+    struct Case {
+        const char *         name;
+        std::vector<int64_t> in_shape;
+        std::vector<int64_t> out_shape;
+        ::pir::Type          dtype;
+        int64_t              elem_bytes;
+        int64_t              mb;
+        int64_t              nb;
+        int64_t              kb;
+        std::vector<int64_t> kernel;
+        std::vector<int64_t> strides;
+        std::vector<int64_t> paddings;
+        int64_t              group;
+        bool                 perm_inner;
+        bool                 expected_pointwise;
+        int64_t              expected_temp_bytes;
+        bool                 check_fastvlm_384k_fit;
+    };
+
+    const auto        f16        = ::pir::Float16Type::get(ctx);
+    const auto        f32        = ::pir::Float32Type::get(ctx);
+    constexpr int64_t kTcm384KiB = 384 * 1024;
+
+    const std::vector<Case> cases{
+        // FastVLM K=3072 FP16 IME2 1x1 s1 p0: omitting temp_im2col reduces
+        // static level-B from 384 KiB (fails fits) to 288 KiB (96 KiB headroom).
+        { "fp16_ime2_1x1_s1_p0_k3072",
+         { 1, 16, 16, 3072 },
+         { 1, 16, 16, 768 },
+         f16, 2,
+         16, 32,
+         8, { 1, 1 },
+         { 1, 1 },
+         { 0, 0, 0, 0 },
+         1, false,
+         true,  (384 * 16 * 8 + 384 * 32 * 8) * 2,
+         true  },
+        // Grouped 1x1 s1 p0 FP32 RVV with non-kb-multiple per-group ic=19 (kc=3):
+        // direct-pack fast path still omits temp_im2col (768 B instead of 1376 B).
+        { "fp32_rvv_grouped_1x1_s1_p0",
+         { 1, 8, 8, 38 },
+         { 1, 8, 8, 64 },
+         f32, 4,
+         8,  32,
+         8, { 1, 1 },
+         { 1, 1 },
+         { 0, 0, 0, 0 },
+         2, true,
+         true,  3 * 8 * 8 * 4,
+         false },
+        // Negative: trailing-only non-zero padding must keep temp_im2col.
+        { "fp16_1x1_s1_trailing_pad",
+         { 1, 8, 8, 64 },
+         { 1, 8, 9, 64 },
+         f16, 2,
+         16, 32,
+         8, { 1, 1 },
+         { 1, 1 },
+         { 0, 0, 0, 1 },
+         1, false,
+         false, (16 * 64 + 8 * 16 * 8 + 8 * 32 * 8) * 2,
+         false },
+        // Negative: stride > 1 1x1 conv must keep temp_im2col.
+        { "fp16_1x1_s2_p0",
+         { 1, 16, 16, 64 },
+         { 1, 8, 8, 64 },
+         f16, 2,
+         16, 32,
+         8, { 1, 1 },
+         { 2, 2 },
+         { 0, 0, 0, 0 },
+         1, false,
+         false, (16 * 64 + 8 * 16 * 8 + 8 * 32 * 8) * 2,
+         false },
+        // Negative: 3x3 s1 p0 conv must keep temp_im2col.
+        { "fp16_3x3_s1_p0",
+         { 1, 10, 10, 64 },
+         { 1, 8, 8, 64 },
+         f16, 2,
+         16, 32,
+         8, { 3, 3 },
+         { 1, 1 },
+         { 0, 0, 0, 0 },
+         1, false,
+         false, (16 * 576 + 72 * 16 * 8 + 72 * 32 * 8) * 2,
+         false },
+    };
+
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        ::pir::Program program(ctx);
+        ::pir::Builder builder(ctx, program.block());
+        const auto     arg = [&](::spacemit::core::SpineDims shape) {
+            return program.block()->AddArg(::pir::DenseTensorType::get(ctx, tc.dtype, ::common::make_ddim(shape)));
+        };
+
+        const int64_t               ic           = tc.in_shape[3] / tc.group;
+        const int64_t               K            = tc.kernel[0] * tc.kernel[1] * ic;
+        const int64_t               kc           = (K + tc.kb - 1) / tc.kb;
+        const int64_t               oc           = tc.out_shape[3];
+        const int64_t               nc_per_group = (oc / tc.group + tc.nb - 1) / tc.nb;
+        ::spacemit::core::SpineDims weight_shape =
+            tc.group == 1 ? ::spacemit::core::SpineDims{ nc_per_group, kc, tc.nb, tc.kb } :
+                            ::spacemit::core::SpineDims{ tc.group, nc_per_group, kc, tc.nb, tc.kb };
+
+        auto op = builder.Build<::paddle::dialect::Conv2dIm2colMmt4dOp>(
+            arg(tc.in_shape), arg(weight_shape), arg({ oc }), ::pir::Value{}, ::pir::Value{}, ::pir::Value{},
+            tc.out_shape, tc.mb, tc.nb, tc.kb, /*epilogue=*/0, "NHWC", tc.strides, tc.paddings,
+            std::vector<int64_t>{ 1, 1 }, tc.kernel, tc.group, tc.perm_inner);
+
+        EXPECT_EQ(spe::IsUnitPointwiseConv2dIm2colMmt4d(op), tc.expected_pointwise);
+
+        const auto budget = iface->GetBudget(tc.out_shape, *op.operation());
+        EXPECT_EQ(budget.temp_buffer_size, tc.expected_temp_bytes);
+
+        std::vector<Expr> extent;
+        extent.reserve(tc.out_shape.size());
+        for (int64_t dim : tc.out_shape) {
+            extent.emplace_back(dim);
+        }
+        const auto decl = spe::DeclareConv2dIm2colMmt4dSchedule(
+            op, ic, extent, tc.out_shape, tc.elem_bytes, kTcm384KiB, /*staged_constant_bytes=*/0,
+            /*weight_prepared=*/false, /*feature_in_tcm=*/false, /*a_materialized_replay=*/false);
+        EXPECT_EQ(decl.is_1x1_s1, tc.expected_pointwise);
+        EXPECT_EQ(budget.temp_buffer_size, spe::EvaluateScratchFootprint(decl.problem, {}))
+            << "static level-B budget must match the declarer's base scratch footprint";
+
+        if (tc.check_fastvlm_384k_fit) {
+            framework::OperationTilePlan plan;
+            plan.source_op      = op.operation();
+            plan.output_shape   = tc.out_shape;
+            plan.tile_count     = 1;
+            plan.parallel_grid  = 1;
+            const auto analysis = framework::AnalyzeTempBuffers({ op.operation() }, { plan }, kTcm384KiB);
+            EXPECT_EQ(analysis.constant_total, 0);
+            EXPECT_EQ(analysis.temp_total, tc.expected_temp_bytes);
+            EXPECT_EQ(analysis.total, tc.expected_temp_bytes);
+            EXPECT_TRUE(analysis.fits);
+            EXPECT_EQ(analysis.schedule_available, kTcm384KiB - tc.expected_temp_bytes);
+        }
+    }
 }
 
 TEST(TileCompilerFrontendCanonicalTest, LayoutRoundTripIsAReshapeForArbitraryExtents) {

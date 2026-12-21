@@ -355,7 +355,7 @@ for each nonnegative output ordinal selected by the frozen loop schedule:
 以上为调用顺序，完整 ABI 参数和元素或字节单位以 [SPE 内核说明](spe_kernel.md) 为准。
 物化窗口与 1x1 直接打包的既有容量、连续性及冻结调度限制继续保留。
 
-- 中间值 `temp_im2col[mb,K]` 和 `temp_pack[1,kc,mb,kb]` 是组内暂存区（`MakeTempTensor` 按源算子地址后缀命名，避免同一区域内两个卷积重名），块内偏移为 0。
+- 中间值 `temp_im2col[mb,K]`（仅非 `1x1 s1 p0` 几何分配与计入静态 Level-B 预算；`1x1 s1 p0` 走直接打包路径，不分配 `temp_im2col`）和 `temp_pack[1,kc,mb,kb]` 是组内暂存区（`MakeTempTensor` 按源算子地址后缀命名，避免同一区域内两个卷积重名），块内偏移为 0。
 - im2col 的全部 11/17 个运行时参数由 lowering 显式装配进 `reads`。
   `i_size`/`i_stride`/`o_start`/`o_size` 为 `MakeSpeArray` 数组值，`i_stride` = `{in_ih_stride, in_iw_stride}`，以元素为单位。
   固定几何 ABI 要求膨胀率为一，且产物清单中有 `IsSpeIm2col2dNcSpecialized(dtype, kh, kw, sh, sw)` 报告的显式实例。
