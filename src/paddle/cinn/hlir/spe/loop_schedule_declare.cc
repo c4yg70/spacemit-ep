@@ -1536,6 +1536,115 @@ DwConvDecl DeclareDwConvSchedule(const ::paddle::dialect::Conv2dDwOp & dw,
              weight_full_fits, weight_full_numel, nc_full };
 }
 
+GdwConvDecl DeclareGdwConvSchedule(const ::paddle::dialect::Conv2dGdwOp & gdw,
+                                   const std::vector<ir::Expr> &          extent,
+                                   int64_t                                elem_bytes,
+                                   std::size_t                            tcm_capacity,
+                                   int64_t                                staged_constant_bytes,
+                                   bool                                   weight_prepared,
+                                   bool                                   feature_in_tcm) {
+    const int64_t mb       = gdw.mb();
+    const int64_t nb       = gdw.nb();
+    const int64_t mult     = gdw.multiplier();
+    const int64_t oc_block = nb * mult;
+    const auto    kernel   = gdw.kernel_size();
+    const int64_t kh       = kernel[0];
+    const int64_t kw       = kernel[1];
+    const auto    bias_operand    = gdw.operation()->operand_source(2);
+    const int64_t bias_elem_bytes = TensorElemBytes(bias_operand);
+
+    const LayoutAxes ax = LayoutAxes::From(gdw.data_format());
+
+    // Derive full packed weight count from logical output_channels(), never the
+    // tiled channel extent, so channel-tiled schedules size whole-weight residency
+    // accurately.
+    const int64_t full_oc           = gdw.output_channels();
+    const int64_t nc_full           = full_oc > 0 ? CeilDiv(full_oc, oc_block) : 0;
+    const int64_t weight_full_numel = nc_full * kh * kw * oc_block;
+    const bool    weight_full_fits  = full_oc > 0 &&
+                                      staged_constant_bytes > 0 &&
+                                      staged_constant_bytes <= static_cast<int64_t>(tcm_capacity);
+
+    ir::Var n("n"), oh("oh"), wi("wi"), ocb("ocb");
+
+    int64_t oh_max_scale = 1;
+    const int64_t oh_ext = ConstExtent(extent, ax.h);
+    if (oh_ext > 0) oh_max_scale = oh_ext;
+    int64_t w_max_scale = 1;
+    const int64_t ow_ext = ConstExtent(extent, ax.w);
+    if (ow_ext > 0 && mb > 0) w_max_scale = CeilDiv(ow_ext, mb);
+
+    std::vector<LoopAxis> solve_axes = {
+        { n,   extent[ax.n], 0 },
+        { oh,  extent[ax.h], 1, oh_max_scale },
+        { wi,  extent[ax.w], mb, w_max_scale },
+        { ocb, extent[ax.c], oc_block, /*max_scale=*/1, /*allow_interchange=*/true },
+    };
+    solve_axes[0].output_axis                 = ax.n;
+    solve_axes[1].output_axis                 = ax.h;
+    solve_axes[2].output_axis                 = ax.w;
+    solve_axes[2].allow_macro_steps_with_halo = true;
+    solve_axes[3].output_axis                 = ax.c;
+
+    const std::vector<ir::Var> weight_deps  = weight_full_fits ? std::vector<ir::Var>{} : std::vector<ir::Var>{ ocb };
+    const std::vector<int64_t> weight_numel = weight_full_fits ? std::vector<int64_t>{ weight_full_numel }
+                                                               : std::vector<int64_t>{ kh * kw * oc_block };
+    const std::vector<ir::Var> weight_scale = weight_full_fits ? std::vector<ir::Var>{} : std::vector<ir::Var>{ ocb };
+
+    std::vector<SpeCallDecl> direct_facts = {
+        { ir::Expr(), {}, {}, {}, {}, {}, 1, kCallEpilogueInit, false },
+    };
+    if (!weight_prepared) {
+        direct_facts.push_back({ ir::Expr(), weight_deps, { "gdw_weight_tmp" }, {}, weight_numel, weight_scale, 1,
+                                 kCallWeightCopy, false });
+    }
+    direct_facts.push_back({ ir::Expr(), { ocb }, {}, {}, {}, {}, 1, kCallEpilogueUpdate, false });
+    direct_facts.push_back({ ir::Expr(), { n, oh, wi, ocb }, {}, { "gdw_weight_tmp" }, {}, {}, 1, kCallCompute,
+                             /*writes_disjoint_output=*/true });
+    for (auto & fact : direct_facts) {
+        fact.access_elem_bytes = elem_bytes;
+        if (fact.id == kCallWeightCopy) {
+            fact.ddr_reads = {
+                ExternalReadAccess{ weight_numel.front(),
+                                    weight_full_fits ? std::vector<ir::Var>{} : std::vector<ir::Var>{ ocb } }
+            };
+        } else if (fact.id == kCallCompute) {
+            fact.read_numel = { kh * kw * oc_block };
+            fact.read_scale = { ocb };
+            ExternalReadAccess feature_read{ mb * nb * kh * kw, { oh, wi } };
+            if (feature_in_tcm) {
+                fact.tcm_tensor_reads = { std::move(feature_read) };
+            } else {
+                fact.ddr_reads = { std::move(feature_read) };
+            }
+            if (weight_prepared) {
+                fact.reads.push_back("prepared_bias");
+                fact.read_numel.push_back(oc_block);
+                fact.read_scale.push_back(ocb);
+                fact.read_elem_bytes.resize(fact.reads.size(), 0);
+                fact.read_elem_bytes.back() = bias_elem_bytes;
+            } else {
+                fact.ddr_reads.push_back(ExternalReadAccess{ oc_block, { ocb }, bias_elem_bytes });
+            }
+            fact.compute_ops        = 2 * mb * oc_block * kh * kw;
+            fact.compute_scale_axes = { oh, wi, ocb };
+        }
+    }
+    std::vector<ScratchFootprint> direct_footprints;
+    if (!weight_prepared) {
+        if (weight_full_fits) {
+            direct_footprints.push_back({ "gdw_weight_tmp", weight_full_numel * elem_bytes, {}, {} });
+        } else {
+            direct_footprints.push_back(
+                { "gdw_weight_tmp", kh * kw * oc_block * elem_bytes, { kh * kw * oc_block * elem_bytes }, { ocb } });
+        }
+    }
+
+    return { DeclareDenseSchedule(std::move(direct_facts), solve_axes, std::move(direct_footprints), gdw.operation(),
+                                  oc_block, weight_prepared),
+             weight_full_fits, weight_full_numel, nc_full };
+}
+
 WindowPoolDecl DeclareWindowPoolSchedule(int64_t                       mb,
                                          int64_t                       nb,
                                          const std::vector<int64_t> &  kernel_size,

@@ -216,7 +216,8 @@ class ColSumColScaleHpOp : public pir::Op<ColSumColScaleHpOp, pir::InferSymbolic
 // The feature_zp operand is scalar i8; widening precedes negation/multiplication.
 // Return s32[nc,nb], reducing every packed axis except nc and nb. Supported
 // weight_format strings describe the physical layout explicitly:
-// nc_kh_kw_nb, nc_kc_nb_kb, nc_kc_kb_nb, nc_kc_kh_kw_nb_kb.
+// nc_kh_kw_nb, nc_kh_kw_m_nb, nc_kc_nb_kb, nc_kc_kb_nb, nc_kc_kh_kw_nb_kb.
+// For nc_kh_kw_m_nb, the output is s32[nc, m*nb] in block-deinterleaved order.
 // Packed K/N tails contain zero and contribute zero correction.
 class ColSumOp : public pir::Op<ColSumOp, pir::InferSymbolicShapeInterface> {
   public:
@@ -943,6 +944,95 @@ class Conv2dDwPackWeightOp
                       int64_t                  nb);
 
     int64_t nb() const;
+
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
+// Grouped depthwise conv2d algorithm op (group == C_in, C_out == C_in * M,
+// M in {2, 4}, weight.shape[1] == 1). Unlike Conv2dDwOp, each input channel
+// drives M output channels; packed weight is [NC, KH, KW, M, NB] with
+// NC = ceil(C_in / NB). Deliberately omits the `group` attribute (mirroring
+// Conv2dDwOp) so TCM residency and channel blocking follow the packed NC blocks.
+// Operand layout: (input, packed_weight, bias, min, max, pad, scale, col_sum, out_zp).
+class Conv2dGdwOp
+    : public pir::Op<Conv2dGdwOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+  public:
+    using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
+
+    static const char * name() { return "pd_op.conv2d_gdw"; }
+
+    static constexpr uint32_t attributes_num = 11;
+    static const char *       attributes_name[attributes_num];
+
+    static void Build(pir::Builder &               builder,   // NOLINT
+                      pir::OperationArgument &     argument,  // NOLINT
+                      pir::Value                   input,
+                      pir::Value                   weight,
+                      pir::Value                   bias,
+                      pir::Value                   min,
+                      pir::Value                   max,
+                      pir::Value                   pad,
+                      const std::vector<int64_t> & output_shape,
+                      int64_t                      mb,
+                      int64_t                      nb,
+                      int64_t                      multiplier,
+                      const std::string &          data_format,
+                      const std::vector<int64_t> & strides,
+                      const std::vector<int64_t> & paddings,
+                      const std::vector<int64_t> & dilations,
+                      const std::vector<int64_t> & kernel_size,
+                      int64_t                      epilogue,
+                      pir::Value                   scale     = {},
+                      pir::Value                   col_sum   = {},
+                      pir::Value                   out_zp    = {},
+                      const std::string &          precision = "float");
+
+    int64_t              mb() const;
+    int64_t              nb() const;
+    int64_t              multiplier() const;
+    std::string          data_format() const;
+    std::vector<int64_t> strides() const;
+    std::vector<int64_t> paddings() const;
+    std::vector<int64_t> dilations() const;
+    std::vector<int64_t> kernel_size() const;
+    int64_t              epilogue() const;
+    int64_t              output_channels() const;
+
+    pir::Value scale() const { return operand_source(6); }
+
+    pir::Value col_sum() const { return operand_source(7); }
+
+    pir::Value out_zp() const { return operand_source(8); }
+
+    std::string precision() const;
+
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
+// Pack a grouped depthwise conv weight from [C_out, 1, KH, KW] (2D) or
+// [C_out, 1, KW] (1D) into [NC, KH, KW, multiplier, NB] where
+// C_in = C_out / multiplier and NC = ceil(C_in / NB).
+class Conv2dGdwPackWeightOp
+    : public pir::Op<Conv2dGdwPackWeightOp, pir::InferSymbolicShapeInterface> {
+  public:
+    using Op::Op;
+
+    static const char * name() { return "pd_op.conv2d_gdw_pack_weight"; }
+
+    static constexpr uint32_t attributes_num = 2;
+    static const char *       attributes_name[attributes_num];
+
+    static void Build(pir::Builder &           builder,   // NOLINT
+                      pir::OperationArgument & argument,  // NOLINT
+                      pir::Value               weight,
+                      int64_t                  nb,
+                      int64_t                  multiplier);
+
+    int64_t nb() const;
+    int64_t multiplier() const;
 
     bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
@@ -1852,6 +1942,13 @@ inline std::vector<AxisRole> OutputRolesImpl<Conv2dDwOp>(pir::Operation * op) {
 }
 
 template <>
+inline std::vector<AxisRole> OutputRolesImpl<Conv2dGdwOp>(pir::Operation * op) {
+    const bool nhwc = op->dyn_cast<Conv2dGdwOp>().data_format() == "NHWC";
+    return nhwc ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel}
+                : std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kChannel, AxisRole::kSpatial, AxisRole::kSpatial};
+}
+
+template <>
 inline std::vector<AxisRole> OutputRolesImpl<Pool2DAvgOp>(pir::Operation * op) {
     const bool nhwc = op->dyn_cast<Pool2DAvgOp>().data_format() == "NHWC";
     return nhwc ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel}
@@ -2006,6 +2103,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dDirectOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDirectOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDwOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDwPackWeightOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dGdwOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dGdwPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Pool2DAvgOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Pool2DMaxOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PoolNdGlobalAvgOp)

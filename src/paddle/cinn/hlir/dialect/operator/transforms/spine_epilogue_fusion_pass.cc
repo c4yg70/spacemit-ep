@@ -47,7 +47,8 @@ struct EpilogueSlots {
         if (op->isa<Conv2dDirectOp>() || op->isa<Conv2dIm2colMmt4dOp>()) return EpilogueSlots{true, true};
         if (op->isa<MatmulMmt4dConstantOp>()) return EpilogueSlots{true, false};
         if (op->isa<Conv1dIm2colMmt4dOp>() || op->isa<Conv3dIm2colMmt4dOp>() ||
-            op->isa<Conv2dExpandIm2colMmt4dOp>() || op->isa<Conv1dDirectOp>() || op->isa<Conv2dDwOp>())
+            op->isa<Conv2dExpandIm2colMmt4dOp>() || op->isa<Conv1dDirectOp>() || op->isa<Conv2dDwOp>() ||
+            op->isa<Conv2dGdwOp>())
             return EpilogueSlots{false, true};
         return std::nullopt;
     }

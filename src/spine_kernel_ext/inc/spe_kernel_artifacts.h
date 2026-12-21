@@ -107,6 +107,7 @@ bool        SupportsSpeConv2dDirectPackWeight(int dtype, int nb, int kb);
 bool        SupportsSpeConv2dDirectPack(int dtype, int mb, int kb);
 bool        SupportsSpeConv1dDirectPack(int mb, int kb, int dilation);
 bool        SupportsSpeConv2dDwPackWeight(int dtype);
+bool        SupportsSpeConv2dGdwPackWeight(int dtype);
 bool        SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool perm_inner, bool perm_outer);
 bool        SupportsSpeMmt4d(SpeKernelTarget target,
                              int             dtype,
@@ -150,6 +151,7 @@ SpeKernelNs SelectSpeConv2dDirectPackWeightNs(SpeKernelTarget arch, int dtype, i
 SpeKernelNs SelectSpeConv2dDirectPackNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 SpeKernelNs SelectSpeDirectConv2dNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeConv2dDwPackWeightNs(SpeKernelTarget arch, int dtype);
+SpeKernelNs SelectSpeConv2dGdwPackWeightNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int kw, int sh, int sw);
 // Fixed-geometry ABI is valid only for an explicit scalar instantiation.
 // Other convolution geometries must use the runtime-geometry common ABI.
@@ -221,6 +223,32 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dw,
                                     uint64_t        epilogue_type);
 SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb, uint64_t epilogue_type);
+
+// Grouped depthwise (channel_multiplier in {2, 4}) input-channel blocks.
+// FP32 stays within {16, 32}; FP16 and INT8 cover {16, 32, 64}.
+inline constexpr std::array<int, 3> kGdwChannelBlocks = { 16, 32, 64 };
+
+constexpr bool IsGdwChannelBlock(int64_t nb) {
+    for (int block : kGdwChannelBlocks) {
+        if (nb == block) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr bool IsGdwMultiplier(int64_t mult) {
+    return mult == 2 || mult == 4;
+}
+
+constexpr int64_t GdwChannelCapacity(int64_t vlen_bits, int element_bits) {
+    const int64_t limit = element_bits == 32 ? 32 : 64;
+    const int64_t lanes = vlen_bits / 16;
+    return lanes < limit ? lanes : limit;
+}
+
+bool        SupportsSpeConv2dGdwNc(int dtype, int nb, int mult, uint64_t epilogue_type);
+SpeKernelNs SelectSpeConv2dGdwNcNs(SpeKernelTarget arch, int dtype, int nb, int mult, uint64_t epilogue_type);
 SpeKernelNs SelectSpePool2dAvgNcV2Ns(SpeKernelTarget arch,
                                      int             dtype,
                                      int             nb,

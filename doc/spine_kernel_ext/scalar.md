@@ -24,6 +24,9 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
   窗口组合有 3×3 s1/s2、5×5 s1/s2、7×7 s1 及 3×3 s1 d2。
   `spe_conv2d_dw_nc_common` 为任意正值运行时参数 `(kh, kw, sh, sw, dh, dw)` 导出对应的 NB16/32/64/128 参考实现。
   两者共用行表、打包权重和通道尾部约定。
+- `spe_conv2d_gdw_pack_weight` 与 `spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组 depthwise 卷积。
+  打包将 `[IC*M,1,KH,KW]` 转为 `[NC,KH,KW,M,NB]` 并补零尾块；计算内核复用 20 参运行时几何行表 ABI，导出 FP32 `NB ∈ {16, 32}` 与 FP16/INT8 `NB ∈ {16, 32, 64}`（共 16 个实例）。
+  输出、偏置和量化缩放按逻辑通道 `cc*M+m` 寻址，INT8 `cols_sum` 按块内解交错 `[M, NB]` 寻址。单测目标 `spacemit_spekernel_ext_gdw_unit_test` 覆盖标量参考与产物选择约定。
 
 ## 二维逐元素算子族
 

@@ -1233,6 +1233,596 @@ TEST(TileCompilerExtendedOps, GLULoweringEmitCAndContractRejection) {
                            { 2, 4, 8 }, { 2, 4, 8 }, { { "approximate", ::pir::StrAttribute::get(ctx, "bad") } });
 }
 
+TEST(TileCompilerExtendedOps, Conv2dGdw2dAnd1dAllDtypesMultipliersAndEmitC) {
+    namespace dtype   = ::spacemit::core::dtype;
+    namespace codegen = ::cinn::backends;
+
+    auto ref_gdw_2d_float = [](const std::vector<float> & x, const std::vector<float> & w, const std::vector<float> & b,
+                               int64_t N, int64_t ih, int64_t iw, int64_t cin, int64_t mult, int64_t kh, int64_t kw,
+                               int64_t sh, int64_t sw, int64_t pt, int64_t pl, int64_t pb, int64_t pr, bool relu) {
+        const int64_t      cout = cin * mult;
+        const int64_t      oh   = (ih + pt + pb - kh) / sh + 1;
+        const int64_t      ow   = (iw + pl + pr - kw) / sw + 1;
+        std::vector<float> y(static_cast<size_t>(N * oh * ow * cout), 0.0f);
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t ohi = 0; ohi < oh; ++ohi) {
+                for (int64_t owi = 0; owi < ow; ++owi) {
+                    for (int64_t ic = 0; ic < cin; ++ic) {
+                        for (int64_t m = 0; m < mult; ++m) {
+                            const int64_t oc  = ic * mult + m;
+                            float         acc = b.empty() ? 0.0f : b[oc];
+                            for (int64_t khi = 0; khi < kh; ++khi) {
+                                const int64_t iy = ohi * sh + khi - pt;
+                                if (iy < 0 || iy >= ih) {
+                                    continue;
+                                }
+                                for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                                    const int64_t ix = owi * sw + kwi - pl;
+                                    if (ix < 0 || ix >= iw) {
+                                        continue;
+                                    }
+                                    acc += x[((n * ih + iy) * iw + ix) * cin + ic] * w[(oc * kh + khi) * kw + kwi];
+                                }
+                            }
+                            if (relu) {
+                                acc = std::max(acc, 0.0f);
+                            }
+                            y[((n * oh + ohi) * ow + owi) * cout + oc] = acc;
+                        }
+                    }
+                }
+            }
+        }
+        return y;
+    };
+
+    uint64_t seed = 0x6D000100ULL;
+
+    // 1. 2D Float32 & Float16 E2E JIT + EmitC symbol check across M in {2, 4} (including FastVLM 7x7 s2 M=2 & tails).
+    struct Float2dCase {
+        DLDataType dt;
+        int64_t    ih, iw, cin, mult, kh, kw, sh, sw, pad;
+        int64_t    threads;
+        bool       check_emitc;
+    };
+
+    const std::vector<Float2dCase> float_cases = {
+        { dtype::kFloat32, 16, 16, 48, 2, 7, 7, 2, 2, 3, 4, true  }, // FastVLM-like 7x7 s2 M=2 FP32
+        { dtype::kFloat32, 9,  11, 17, 4, 3, 3, 1, 1, 1, 4, true  }, // Tail C_in=17 M=4 FP32
+        { dtype::kFloat16, 16, 16, 48, 2, 7, 7, 2, 2, 3, 4, true  }, // FastVLM-like 7x7 s2 M=2 FP16
+        { dtype::kFloat16, 9,  10, 19, 4, 3, 3, 1, 1, 1, 4, true  }, // Tail C_in=19 M=4 FP16
+        { dtype::kFloat32, 1,  1,  96, 2, 1, 1, 1, 1, 0, 4, false }, // C-axis SPMD tiling aligned
+        { dtype::kFloat32, 1,  1,  35, 4, 1, 1, 1, 1, 0, 8, false }, // C-axis SPMD tiling tail C_in
+    };
+    for (const auto & tc : float_cases) {
+        const bool    fp16 = tc.dt == dtype::kFloat16;
+        const int64_t cout = tc.cin * tc.mult;
+        const int64_t oh   = (tc.ih + 2 * tc.pad - tc.kh) / tc.sh + 1;
+        const int64_t ow   = (tc.iw + 2 * tc.pad - tc.kw) / tc.sw + 1;
+        SCOPED_TRACE(::testing::Message() << ::spacemit::core::DTypeName(tc.dt) << " " << tc.ih << "x" << tc.iw
+                                          << " cin=" << tc.cin << " M=" << tc.mult << " threads=" << tc.threads);
+
+        auto make_graph = [&]() {
+            SpineGraphTestBuilder b("tc_gdw_2d_float");
+            b.AddInput("x", { 1, tc.ih, tc.iw, tc.cin }, tc.dt);
+            b.AddInitializer("w", { cout, 1, tc.kh, tc.kw }, tc.dt);
+            b.AddInitializer("b", { cout }, tc.dt);
+            b.AddOutput("y", { 1, oh, ow, cout }, tc.dt);
+            auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+            conv.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", static_cast<int>(tc.cin));
+            conv.AddAttribute("kernel_shape", std::vector<int64_t>{ tc.kh, tc.kw });
+            conv.AddAttribute("strides", std::vector<int64_t>{ tc.sh, tc.sw });
+            conv.AddAttribute("pads", std::vector<int64_t>{ tc.pad, tc.pad, tc.pad, tc.pad });
+            return b.Build();
+        };
+
+        std::vector<float> xf(static_cast<size_t>(tc.ih * tc.iw * tc.cin));
+        std::vector<float> wf(static_cast<size_t>(cout * tc.kh * tc.kw));
+        std::vector<float> bf(static_cast<size_t>(cout));
+        for (size_t i = 0; i < xf.size(); ++i) {
+            xf[i] = (static_cast<int>(i * 17 + 3) % 19 - 9) / 16.0f;
+        }
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wf[i] = (static_cast<int>(i * 13 + 5) % 15 - 7) / 32.0f;
+        }
+        for (size_t i = 0; i < bf.size(); ++i) {
+            bf[i] = (static_cast<int>(i * 7 + 1) % 11 - 5) / 64.0f;
+        }
+
+        std::unordered_map<std::string, std::vector<uint8_t>> inits;
+        auto x_buf = HostTensorBuffer::Make("x", tc.dt, { 1, tc.ih, tc.iw, tc.cin });
+        if (fp16) {
+            std::vector<_spe_fp16_> xh(xf.size()), wh(wf.size()), bh(bf.size());
+            for (size_t i = 0; i < xf.size(); ++i) {
+                xh[i] = static_cast<_spe_fp16_>(xf[i]);
+                xf[i] = static_cast<float>(xh[i]);
+            }
+            for (size_t i = 0; i < wf.size(); ++i) {
+                wh[i] = static_cast<_spe_fp16_>(wf[i]);
+                wf[i] = static_cast<float>(wh[i]);
+            }
+            for (size_t i = 0; i < bf.size(); ++i) {
+                bh[i] = static_cast<_spe_fp16_>(bf[i]);
+                bf[i] = static_cast<float>(bh[i]);
+            }
+            WriteTyped(x_buf, xh);
+            inits["w"] = PackBytes(wh);
+            inits["b"] = PackBytes(bh);
+        } else {
+            WriteTyped(x_buf, xf);
+            inits["w"] = PackBytes(wf);
+            inits["b"] = PackBytes(bf);
+        }
+
+        if (tc.check_emitc) {
+            auto g_check = make_graph();
+            AttachInitializers(*g_check, inits);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g_check, inits);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported, ::cinn::tile_compiler::TileFrontendOptions(0));
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            framework::TileCompilerOption option;
+            option.num_threads                    = tc.threads;
+            option.target                         = ::cinn::common::MakeSpacemiTTarget(spert::default_backend());
+            const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            config.arch                     = arch.value;
+            for (const bool rvv : { false, true }) {
+                config.kernel_capabilities = rvv ? codegen::kSpeKernelRvv : 0;
+                codegen::CodeGenCSpine emitter(option.target);
+                const auto             unit =
+                    emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+                const std::string ns = rvv ? "spekernel_ext::rvv::" : "spekernel_ext::scalar::";
+                EXPECT_NE(unit.forward_source.find(ns + "spe_conv2d_gdw_nc<"), std::string::npos)
+                    << unit.forward_source;
+                EXPECT_NE(unit.init_source.find("spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<"),
+                          std::string::npos)
+                    << unit.init_source;
+            }
+        }
+
+        const auto outputs = ExecuteGraph(make_graph(), inits, { x_buf }, tc.threads, ++seed);
+        ASSERT_EQ(outputs.size(), 1u);
+        const auto ref = ref_gdw_2d_float(xf, wf, bf, 1, tc.ih, tc.iw, tc.cin, tc.mult, tc.kh, tc.kw, tc.sh, tc.sw,
+                                          tc.pad, tc.pad, tc.pad, tc.pad, false);
+        if (fp16) {
+            const auto got = ReadTyped<_spe_fp16_>(outputs[0]);
+            ASSERT_EQ(got.size(), ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                EXPECT_NEAR(static_cast<float>(got[i]), ref[i], 4e-3f) << "idx=" << i;
+            }
+        } else {
+            const auto got = ReadTyped<float>(outputs[0]);
+            ASSERT_EQ(got.size(), ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                EXPECT_NEAR(got[i], ref[i], 1e-4f) << "idx=" << i;
+            }
+        }
+    }
+
+    // 2. 2D INT8 E2E JIT across M in {2, 4} with tail C_in, nonzero in_zp & out_zp, per-channel weight scale.
+    for (const int64_t mult : { int64_t(2), int64_t(4) }) {
+        SCOPED_TRACE(::testing::Message() << "INT8 2D M=" << mult);
+        constexpr int64_t ih = 9, iw = 10, cin = 35, kh = 3, kw = 3, sh = 1, sw = 1, pad = 1;
+        const int64_t     cout = cin * mult;
+        const float       xs = 0.125f, ys = 0.125f;
+        const int8_t      xz = 3, yz = -7;
+
+        std::vector<int8_t>  xv(ih * iw * cin), wv(cout * kh * kw);
+        std::vector<int32_t> bv(cout);
+        std::vector<float>   ws(cout), bs(cout);
+        for (size_t i = 0; i < xv.size(); ++i) {
+            xv[i] = static_cast<int8_t>(xz + (static_cast<int>(i * 7 + 1) % 9 - 4));
+        }
+        for (size_t i = 0; i < wv.size(); ++i) {
+            wv[i] = static_cast<int8_t>(static_cast<int>(i * 5 + 3) % 7 - 3);
+        }
+        for (int64_t c = 0; c < cout; ++c) {
+            bv[c] = static_cast<int32_t>((c * 7) % 17 - 8);
+            ws[c] = (c % 2) ? 0.125f : 0.0625f;
+            bs[c] = ws[c] * xs;
+        }
+
+        SpineGraphTestBuilder b("tc_gdw_2d_int8");
+        b.AddInput("x", { 1, ih, iw, cin }, dtype::kInt8);
+        b.AddOutput("y", { 1, ih, iw, cout }, dtype::kInt8);
+        b.AddInitializer("w", { cout, 1, kh, kw }, dtype::kInt8);
+        b.AddInitializer("xs", { 1 }, dtype::kFloat32);
+        b.AddInitializer("xz", { 1 }, dtype::kInt8);
+        b.AddInitializer("ws", { cout }, dtype::kFloat32);
+        b.AddInitializer("wz", { cout }, dtype::kInt8);
+        b.AddInitializer("b", { cout }, dtype::kInt32);
+        b.AddInitializer("bs", { cout }, dtype::kFloat32);
+        b.AddInitializer("bz", { cout }, dtype::kInt32);
+        b.AddInitializer("ys", { 1 }, dtype::kFloat32);
+        b.AddInitializer("yz", { 1 }, dtype::kInt8);
+        b.AddTensor("xr", { 1, ih, iw, cin }, dtype::kFloat32);
+        b.AddTensor("wr", { cout, 1, kh, kw }, dtype::kFloat32);
+        b.AddTensor("br", { cout }, dtype::kFloat32);
+        b.AddTensor("yr", { 1, ih, iw, cout }, dtype::kFloat32);
+        b.AddNode("xdq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+        b.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" }).AddAttribute("axis", 0);
+        b.AddNode("bdq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" }).AddAttribute("axis", 0);
+        auto & conv     = b.AddNode("conv", "Conv", { "xr", "wr", "br" }, { "yr" });
+        conv.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", static_cast<int>(cin));
+        conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kh, kw });
+        conv.AddAttribute("strides", std::vector<int64_t>{ sh, sw });
+        conv.AddAttribute("pads", std::vector<int64_t>{ pad, pad, pad, pad });
+        b.AddNode("yq", "QuantizeLinear", { "yr", "ys", "yz" }, { "y" });
+
+        std::unordered_map<std::string, std::vector<uint8_t>> inits = {
+            { "w", PackBytes(wv) },
+            { "xs", PackBytes<float>({ xs }) },
+            { "xz", PackBytes<int8_t>({ xz }) },
+            { "ws", PackBytes(ws) },
+            { "wz", PackBytes(std::vector<int8_t>(cout, 0)) },
+            { "b", PackBytes(bv) },
+            { "bs", PackBytes(bs) },
+            { "bz", PackBytes(std::vector<int32_t>(cout, 0)) },
+            { "ys", PackBytes<float>({ ys }) },
+            { "yz", PackBytes<int8_t>({ yz }) },
+        };
+        auto emit_check = [&](std::unique_ptr<SpineGraph> g_emit, const std::string & fwd_needle,
+                              const std::string & init_needle, const std::string & extra_needle = {}) {
+            AttachInitializers(*g_emit, inits);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g_emit, inits);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported, ::cinn::tile_compiler::TileFrontendOptions(0));
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            framework::TileCompilerOption option;
+            option.num_threads                    = 4;
+            option.target                         = ::cinn::common::MakeSpacemiTTarget(spert::default_backend());
+            const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            config.arch                     = arch.value;
+            config.kernel_capabilities      = codegen::kSpeKernelRvv;
+            codegen::CodeGenCSpine emitter(option.target);
+            const auto unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+            EXPECT_NE(unit.forward_source.find(fwd_needle), std::string::npos) << unit.forward_source;
+            if (!init_needle.empty()) {
+                EXPECT_NE(unit.init_source.find(init_needle), std::string::npos) << unit.init_source;
+            }
+            if (!extra_needle.empty()) {
+                EXPECT_NE(unit.forward_source.find(extra_needle), std::string::npos) << unit.forward_source;
+            }
+        };
+        auto build_i8 = [&]() {
+            SpineGraphTestBuilder bg("tc_gdw_2d_int8_emit");
+            bg.AddInput("x", { 1, ih, iw, cin }, dtype::kInt8);
+            bg.AddOutput("y", { 1, ih, iw, cout }, dtype::kInt8);
+            bg.AddInitializer("w", { cout, 1, kh, kw }, dtype::kInt8);
+            bg.AddInitializer("xs", { 1 }, dtype::kFloat32);
+            bg.AddInitializer("xz", { 1 }, dtype::kInt8);
+            bg.AddInitializer("ws", { cout }, dtype::kFloat32);
+            bg.AddInitializer("wz", { cout }, dtype::kInt8);
+            bg.AddInitializer("b", { cout }, dtype::kInt32);
+            bg.AddInitializer("bs", { cout }, dtype::kFloat32);
+            bg.AddInitializer("bz", { cout }, dtype::kInt32);
+            bg.AddInitializer("ys", { 1 }, dtype::kFloat32);
+            bg.AddInitializer("yz", { 1 }, dtype::kInt8);
+            bg.AddTensor("xr", { 1, ih, iw, cin }, dtype::kFloat32);
+            bg.AddTensor("wr", { cout, 1, kh, kw }, dtype::kFloat32);
+            bg.AddTensor("br", { cout }, dtype::kFloat32);
+            bg.AddTensor("yr", { 1, ih, iw, cout }, dtype::kFloat32);
+            bg.AddNode("xdq", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+            bg.AddNode("wdq", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" }).AddAttribute("axis", 0);
+            bg.AddNode("bdq", "DequantizeLinear", { "b", "bs", "bz" }, { "br" }).AddAttribute("axis", 0);
+            auto & c     = bg.AddNode("conv", "Conv", { "xr", "wr", "br" }, { "yr" });
+            c.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+            c.AddAttribute("group", static_cast<int>(cin));
+            c.AddAttribute("kernel_shape", std::vector<int64_t>{ kh, kw });
+            c.AddAttribute("strides", std::vector<int64_t>{ sh, sw });
+            c.AddAttribute("pads", std::vector<int64_t>{ pad, pad, pad, pad });
+            bg.AddNode("yq", "QuantizeLinear", { "yr", "ys", "yz" }, { "y" });
+            return bg.Build();
+        };
+        emit_check(build_i8(), "spekernel_ext::rvv::spe_conv2d_gdw_nc<int8_t,",
+                   "spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<int8_t>",
+                   "EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT");
+
+        auto x_buf = HostTensorBuffer::Make("x", dtype::kInt8, { 1, ih, iw, cin });
+        WriteTyped(x_buf, xv);
+        const auto outputs = ExecuteGraph(b.Build(), inits, { x_buf }, 4, ++seed);
+        ASSERT_EQ(outputs.size(), 1u);
+        const auto got = ReadTyped<int8_t>(outputs[0]);
+        ASSERT_EQ(got.size(), static_cast<size_t>(ih * iw * cout));
+        for (int64_t ohi = 0; ohi < ih; ++ohi) {
+            for (int64_t owi = 0; owi < iw; ++owi) {
+                for (int64_t ic = 0; ic < cin; ++ic) {
+                    for (int64_t m = 0; m < mult; ++m) {
+                        const int64_t oc  = ic * mult + m;
+                        int64_t       acc = bv[oc];
+                        for (int64_t khi = 0; khi < kh; ++khi) {
+                            const int64_t iy = ohi + khi - pad;
+                            if (iy < 0 || iy >= ih) {
+                                continue;
+                            }
+                            for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                                const int64_t ix = owi + kwi - pad;
+                                if (ix < 0 || ix >= iw) {
+                                    continue;
+                                }
+                                acc += static_cast<int64_t>(xv[(iy * iw + ix) * cin + ic] - xz) *
+                                       static_cast<int64_t>(wv[(oc * kh + khi) * kw + kwi]);
+                            }
+                        }
+                        const double real = static_cast<double>(acc) * xs * ws[oc];
+                        const int    exp  = static_cast<int>(std::clamp(std::nearbyint(real / ys) + yz, -128.0, 127.0));
+                        EXPECT_NEAR(static_cast<int>(got[(ohi * iw + owi) * cout + oc]), exp, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 1D NWC GDW E2E JIT + EmitC check (FP32 M=2).
+    {
+        constexpr int64_t width = 21, cin = 24, mult = 2, kernel = 7, stride = 2, pad = 3;
+        constexpr int64_t cout    = cin * mult;
+        constexpr int64_t out_w   = (width + 2 * pad - kernel) / stride + 1;
+        auto              make_1d = [&]() {
+            SpineGraphTestBuilder b("tc_gdw_1d_f32");
+            b.AddInput("x", { 1, width, cin }, dtype::kFloat32);
+            b.AddInitializer("w", { cout, 1, kernel }, dtype::kFloat32);
+            b.AddInitializer("b", { cout }, dtype::kFloat32);
+            b.AddOutput("y", { 1, out_w, cout }, dtype::kFloat32);
+            auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+            conv.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", static_cast<int>(cin));
+            conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kernel });
+            conv.AddAttribute("strides", std::vector<int64_t>{ stride });
+            conv.AddAttribute("pads", std::vector<int64_t>{ pad, pad });
+            return b.Build();
+        };
+
+        std::vector<float> xf(width * cin), wf(cout * kernel), bf(cout);
+        for (size_t i = 0; i < xf.size(); ++i) {
+            xf[i] = (static_cast<int>(i * 11 + 2) % 17 - 8) / 8.0f;
+        }
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wf[i] = (static_cast<int>(i * 7 + 5) % 13 - 6) / 16.0f;
+        }
+        for (size_t i = 0; i < bf.size(); ++i) {
+            bf[i] = (static_cast<int>(i * 3) % 9 - 4) / 32.0f;
+        }
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits_1d = {
+            { "w", PackBytes(wf) },
+            { "b", PackBytes(bf) }
+        };
+        {
+            auto g_1d = make_1d();
+            AttachInitializers(*g_1d, inits_1d);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g_1d, inits_1d);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported, ::cinn::tile_compiler::TileFrontendOptions(0));
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            framework::TileCompilerOption option;
+            option.num_threads                    = 4;
+            option.target                         = ::cinn::common::MakeSpacemiTTarget(spert::default_backend());
+            const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            config.arch                     = arch.value;
+            config.kernel_capabilities      = codegen::kSpeKernelRvv;
+            codegen::CodeGenCSpine emitter(option.target);
+            const auto unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+            EXPECT_NE(unit.forward_source.find("spekernel_ext::rvv::spe_conv2d_gdw_nc<float, 16, 2,"),
+                      std::string::npos)
+                << unit.forward_source;
+            EXPECT_NE(unit.init_source.find("spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<float>"),
+                      std::string::npos)
+                << unit.init_source;
+        }
+        auto x_buf = HostTensorBuffer::Make("x", dtype::kFloat32, { 1, width, cin });
+        WriteTyped(x_buf, xf);
+        const auto outputs = ExecuteGraph(make_1d(), inits_1d, { x_buf }, 4, ++seed);
+        const auto got     = ReadTyped<float>(outputs[0]);
+        const auto ref =
+            ref_gdw_2d_float(xf, wf, bf, 1, 1, width, cin, mult, 1, kernel, 1, stride, 0, pad, 0, pad, false);
+        ASSERT_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(got[i], ref[i], 1e-4f);
+        }
+    }
+
+    // 4. Spatial fusion with halo (Conv 1x1 -> Conv2dGdw 3x3 s1 p1 + Clip) + zero-copy Concat strided output,
+    //    verified both structurally in EmitC (single fused kernel + ow_stride == cout*2) and numerically.
+    {
+        constexpr int64_t ih = 8, iw = 8, c0 = 16, cin = 16, mult = 2, cout = cin * mult;
+        auto              make_halo_concat = [&]() {
+            SpineGraphTestBuilder b("tc_gdw_halo_concat");
+            b.AddInput("x", { 1, ih, iw, c0 }, dtype::kFloat32);
+            b.AddInput("side", { 1, ih, iw, cout }, dtype::kFloat32);
+            b.AddInitializer("w1", { cin, c0, 1, 1 }, dtype::kFloat32);
+            b.AddInitializer("w2", { cout, 1, 3, 3 }, dtype::kFloat32);
+            b.AddInitializer("b2", { cout }, dtype::kFloat32);
+            b.AddInitializer("lo", {}, dtype::kFloat32);
+            b.AddInitializer("hi", {}, dtype::kFloat32);
+            b.AddTensor("mid", { 1, ih, iw, cin }, dtype::kFloat32);
+            b.AddTensor("gdw_y", { 1, ih, iw, cout }, dtype::kFloat32);
+            b.AddTensor("clip_y", { 1, ih, iw, cout }, dtype::kFloat32);
+            b.AddOutput("out", { 1, ih, iw, cout * 2 }, dtype::kFloat32);
+            auto & c1     = b.AddNode("c1", "Conv", { "x", "w1" }, { "mid" });
+            c1.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+            auto & c2     = b.AddNode("c2", "Conv", { "mid", "w2", "b2" }, { "gdw_y" });
+            c2.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+            c2.AddAttribute("group", static_cast<int>(cin));
+            c2.AddAttribute("kernel_shape", std::vector<int64_t>{ 3, 3 });
+            c2.AddAttribute("pads", std::vector<int64_t>{ 1, 1, 1, 1 });
+            b.AddNode("clip", "Clip", { "gdw_y", "lo", "hi" }, { "clip_y" });
+            b.AddNode("cat", "Concat", { "clip_y", "side" }, { "out" }).AddAttribute("axis", 3);
+            return b.Build();
+        };
+
+        std::vector<float> xf(ih * iw * c0), sf(ih * iw * cout), w1(cin * c0), w2(cout * 9), b2(cout);
+        for (size_t i = 0; i < xf.size(); ++i) {
+            xf[i] = (static_cast<int>(i * 13 + 1) % 15 - 7) / 8.0f;
+        }
+        for (size_t i = 0; i < sf.size(); ++i) {
+            sf[i] = (static_cast<int>(i * 5 + 3) % 11 - 5) / 8.0f;
+        }
+        for (size_t i = 0; i < w1.size(); ++i) {
+            w1[i] = (static_cast<int>(i * 7 + 2) % 9 - 4) / 16.0f;
+        }
+        for (size_t i = 0; i < w2.size(); ++i) {
+            w2[i] = (static_cast<int>(i * 11 + 5) % 13 - 6) / 16.0f;
+        }
+        for (size_t i = 0; i < b2.size(); ++i) {
+            b2[i] = (static_cast<int>(i * 3 + 1) % 7 - 3) / 16.0f;
+        }
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits_hc = {
+            { "w1", PackBytes(w1)              },
+            { "w2", PackBytes(w2)              },
+            { "b2", PackBytes(b2)              },
+            { "lo", PackBytes<float>({ 0.0f }) },
+            { "hi", PackBytes<float>({ 6.0f }) }
+        };
+
+        {
+            auto g_hc = make_halo_concat();
+            AttachInitializers(*g_hc, inits_hc);
+            auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g_hc, inits_hc);
+            ::cinn::tile_compiler::RunPassesFrontendCommon(imported, ::cinn::tile_compiler::TileFrontendOptions(0));
+            SpineArchInfoDef arch{};
+            arch.fields.vector_info              = 128;
+            arch.fields.core_ext_info.fields.rvv = 1;
+            framework::TileCompilerOption option;
+            option.num_threads                    = 4;
+            option.target                         = ::cinn::common::MakeSpacemiTTarget(spert::default_backend());
+            const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+            codegen::SpineEmitCHostConfig config;
+            config.region_id                = 1;
+            config.grid_size                = option.num_threads;
+            config.input_tensor_count       = imported.inputs.size();
+            config.initializer_tensor_count = imported.constant_bindings.sources.size();
+            config.output_tensor_count      = imported.outputs.size();
+            config.arch                     = arch.value;
+            config.kernel_capabilities      = codegen::kSpeKernelRvv;
+            codegen::CodeGenCSpine emitter(option.target);
+            const auto unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+            EXPECT_NE(unit.forward_source.find("spekernel_ext::rvv::spe_conv2d_gdw_nc<float, 16, 2,"),
+                      std::string::npos)
+                << unit.forward_source;
+            // Zero-copy Concat along C redirects GDW output directly to pitched output (oh_stride=512, ow_stride=64).
+            EXPECT_NE(unit.forward_source.find("512ll, 64ll, 3ll, 3ll"), std::string::npos) << unit.forward_source;
+        }
+
+        auto x_buf = HostTensorBuffer::Make("x", dtype::kFloat32, { 1, ih, iw, c0 });
+        auto s_buf = HostTensorBuffer::Make("side", dtype::kFloat32, { 1, ih, iw, cout });
+        WriteTyped(x_buf, xf);
+        WriteTyped(s_buf, sf);
+        const auto outputs = ExecuteGraph(make_halo_concat(), inits_hc, { x_buf, s_buf }, 4, ++seed);
+        ASSERT_EQ(outputs.size(), 1u);
+        std::vector<float> mid(ih * iw * cin, 0.0f);
+        for (int64_t p = 0; p < ih * iw; ++p) {
+            for (int64_t oc = 0; oc < cin; ++oc) {
+                float acc = 0.0f;
+                for (int64_t ic = 0; ic < c0; ++ic) {
+                    acc += xf[p * c0 + ic] * w1[oc * c0 + ic];
+                }
+                mid[p * cin + oc] = acc;
+            }
+        }
+        auto gdw_ref = ref_gdw_2d_float(mid, w2, b2, 1, ih, iw, cin, mult, 3, 3, 1, 1, 1, 1, 1, 1, true);
+        for (float & v : gdw_ref) {
+            v = std::min(v, 6.0f);
+        }
+        const auto got = ReadTyped<float>(outputs[0]);
+        ASSERT_EQ(got.size(), static_cast<size_t>(ih * iw * cout * 2));
+        for (int64_t p = 0; p < ih * iw; ++p) {
+            for (int64_t c = 0; c < cout; ++c) {
+                EXPECT_NEAR(got[p * cout * 2 + c], gdw_ref[p * cout + c], 1e-4f);
+                EXPECT_NEAR(got[p * cout * 2 + cout + c], sf[p * cout + c], 1e-6f);
+            }
+        }
+    }
+
+    // 5. Asymmetric padding + dilation > 1 on TileCompiler E2E JIT (FP32 M=4 tail C_in=17).
+    {
+        constexpr int64_t     ih = 9, iw = 10, cin = 17, mult = 4, cout = cin * mult;
+        constexpr int64_t     kh = 3, kw = 3, sh = 1, sw = 2, dh = 2, dw = 2;
+        constexpr int64_t     pt = 1, pl = 2, pb = 2, pr = 3;
+        constexpr int64_t     oh = (ih + pt + pb - ((kh - 1) * dh + 1)) / sh + 1;
+        constexpr int64_t     ow = (iw + pl + pr - ((kw - 1) * dw + 1)) / sw + 1;
+        SpineGraphTestBuilder b("tc_gdw_asym_dilated");
+        b.AddInput("x", { 1, ih, iw, cin }, dtype::kFloat32);
+        b.AddInitializer("w", { cout, 1, kh, kw }, dtype::kFloat32);
+        b.AddInitializer("b", { cout }, dtype::kFloat32);
+        b.AddOutput("y", { 1, oh, ow, cout }, dtype::kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+        conv.OpDomain() = ::spacemit::framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", static_cast<int>(cin));
+        conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kh, kw });
+        conv.AddAttribute("strides", std::vector<int64_t>{ sh, sw });
+        conv.AddAttribute("dilations", std::vector<int64_t>{ dh, dw });
+        conv.AddAttribute("pads", std::vector<int64_t>{ pt, pl, pb, pr });
+
+        std::vector<float> xf(ih * iw * cin), wf(cout * kh * kw), bf(cout);
+        for (size_t i = 0; i < xf.size(); ++i) {
+            xf[i] = (static_cast<int>(i * 19 + 3) % 21 - 10) / 16.0f;
+        }
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wf[i] = (static_cast<int>(i * 13 + 7) % 17 - 8) / 32.0f;
+        }
+        for (size_t i = 0; i < bf.size(); ++i) {
+            bf[i] = (static_cast<int>(i * 5 + 1) % 11 - 5) / 32.0f;
+        }
+        auto x_buf = HostTensorBuffer::Make("x", dtype::kFloat32, { 1, ih, iw, cin });
+        WriteTyped(x_buf, xf);
+        const auto outputs = ExecuteGraph(b.Build(),
+                                          {
+                                              { "w", PackBytes(wf) },
+                                              { "b", PackBytes(bf) }
+        },
+                                          { x_buf }, 4, ++seed);
+        const auto got     = ReadTyped<float>(outputs[0]);
+        ASSERT_EQ(got.size(), static_cast<size_t>(oh * ow * cout));
+        for (int64_t ohi = 0; ohi < oh; ++ohi) {
+            for (int64_t owi = 0; owi < ow; ++owi) {
+                for (int64_t ic = 0; ic < cin; ++ic) {
+                    for (int64_t m = 0; m < mult; ++m) {
+                        const int64_t oc  = ic * mult + m;
+                        float         acc = bf[oc];
+                        for (int64_t khi = 0; khi < kh; ++khi) {
+                            const int64_t iy = ohi * sh + khi * dh - pt;
+                            if (iy < 0 || iy >= ih) {
+                                continue;
+                            }
+                            for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                                const int64_t ix = owi * sw + kwi * dw - pl;
+                                if (ix < 0 || ix >= iw) {
+                                    continue;
+                                }
+                                acc += xf[(iy * iw + ix) * cin + ic] * wf[(oc * kh + khi) * kw + kwi];
+                            }
+                        }
+                        EXPECT_NEAR(got[(ohi * ow + owi) * cout + oc], acc, 1e-4f);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(TileCompilerExtendedOps, FloatingGeluPrecisionModeDefaultsToQuickGeluAndHonorsDisableOption) {
     namespace codegen     = ::cinn::backends;
     const auto quick_gelu = [](double x) {

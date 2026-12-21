@@ -649,6 +649,56 @@ MaxPool 对每个输出行分类，在完全有效的连续列区间内沿用已
 scalar 参考实现和 RVV 特化均与独立的朴素实现逐点比较，覆盖稠密行、W 轴跨步行、环形行布局、空行、计入或排除填充、-inf 输入、通道尾块，以及步幅 2 或膨胀率 2 的几何配置。
 TileCompiler 的端到端测试（DDR 整帧、行缓冲和 TCM 直连三种暂存方式）在 K3 实测通过。
 
+### `spe_conv2d_gdw_nc` / `spe_conv2d_gdw_pack_weight`
+
+- 状态（Status）：已列出组合的 scalar 参考实现和 RVV 特化为 `stable`（K3 实测 `spacemit_spekernel_ext_gdw_unit_test` 5/5、TileCompiler AOT EPC 4/4 及 FastVLM 512 FP16 端到端验证通过）。
+- 作用域（Scope）：`spekernel_ext`。
+- 适用于 `group == C_in` 且 `C_out == C_in * mult`（`mult ∈ {2, 4}`，逻辑权重 `[C_in * mult, 1, KH, KW]`）的二维及升维一维分组 depthwise 卷积。
+
+#### 模板参数（Template）
+
+```cpp
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T *const *input_rows, void *weight, void *out,
+                       int64_t input_row_count,
+                       int64_t valid_w_begin, int64_t valid_w_end,
+                       int64_t iw_stride, int64_t cin,
+                       int64_t oh, int64_t ow,
+                       int64_t oh_stride, int64_t ow_stride,
+                       int64_t kh, int64_t kw,
+                       int64_t sh, int64_t sw,
+                       int64_t dh, int64_t dw,
+                       void *epilogue, void *pad);
+
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void *weight, void *packed,
+                                int64_t ic, int64_t kh, int64_t kw,
+                                int64_t nb, int64_t multiplier);
+```
+
+- 导出集合（scalar 与 rvv 各 16 个计算实例，共 32 个）：
+  - `float`：`nb ∈ {16, 32}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP`（`float` 禁用 `nb = 64`）。
+  - `_spe_fp16_`：`nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP`。
+  - `int8_t`：`nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT`。
+- `spe_conv2d_gdw_pack_weight<T>` 仅提供 `scalar` 预处理实现（`float` / `_spe_fp16_` / `int8_t`），`SupportsSpeConv2dGdwPackWeight` / `SelectSpeConv2dGdwPackWeightNs` 在所有目标上均返回 `scalar`。
+- RVV 容量约束：`GdwChannelCapacity(vlen_bits, element_bits)` 按 32 位累加器 `LMUL <= 2` 限制 `nb <= min(element_bits == 32 ? 32 : 64, VLEN_bits / 16)`（例如 VLEN=256 对 FP32/FP16/INT8 均允许 NB16；VLEN=1024 允许 FP32 NB16/32、FP16/INT8 NB16/32/64）。
+
+#### 接口与数据布局（API & Layout）
+
+- 行表契约与 `spe_conv2d_dw_nc_common` 完全一致：20 个运行时参数，步幅以元素计；`cin` 是当前块的实际**输入**通道数（`1 <= cin <= nb`），对应输出通道数为 `cin * mult`；无效采样点绝不解引用 `input_rows`，贡献 `pad == nullptr ? 0 : pad[c]`（`pad` 长度为 `cin`，按输入通道索引）。
+- **权重布局**：`spe_conv2d_gdw_pack_weight` 将逻辑 `[IC * M, 1, KH, KW]`（或一维 `[IC * M, 1, KW]`，视作 `KH = 1`）重排为 `[NC, KH, KW, M, NB]`（`NC = ceil(IC / NB)`），索引满足：
+  `packed[((((b * kh + khi) * kw + kwi) * M + m) * NB) + c] = (b * NB + c < IC) ? weight[((b * NB + c) * M + m) * kh * kw + khi * kw + kwi] : 0`。
+  单次计算调用消费连续的一个 `[KH, KW, M, NB]` 块，采样点步长为 `M * NB`、`m` 轴步长为 `NB`。
+- **输出与尾处理参数布局**：
+  - `out` 指向当前块首个输出通道 `(b * NB) * M`，像素内通道按交错顺序写入：`out[ohi * oh_stride + owi * ow_stride + cc * M + m]`（`0 <= cc < cin`, `0 <= m < M`）。
+  - `epilogue->parameters.AddBias.bias` 与 INT8 `ReQuantAndDeQuant.scale` 按逻辑输出通道寻址（调用方指向块首偏移 `(b * NB) * M`，内核读取 `cc * M + m`）。
+  - INT8 `epilogue->parameters.MMT4D.cols_sum` 由 `pd_op.col_sum(weight_format="nc_kh_kw_m_nb")` 生成，采用与权重一致的块内解交错布局 `[NC, M * NB]`（调用方指向块首偏移 `b * M * NB`，内核读取 `m * NB + cc`）。
+
+#### 已知陷阱
+
+- 必须整块搬运 `[KH, KW, M, NB]` 权重平面，不能按 `cin` 截断，否则破坏尾块内 `m * NB` 与采样点步长。
+- TileCompiler C 轴切分和块对齐均以输出通道粒度 `oc_block = nb * mult` 为单位，保证 `tile_c.begin % (nb * mult) == 0` 且 `tile_c.size % mult == 0`。
+
 ### `spe_conv2d_dw_nc`
 
 - 已列出的 RVV `nb=32` 组合状态（Status）为 `stable`（**旧版 v1**，TileCompiler 已迁移到 v2 行表 ABI，此内核仅为已有的 v1 生成物保留）。

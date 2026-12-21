@@ -40,6 +40,8 @@ class ColSumColScaleHpOp;
 class Conv2dDirectOp;
 class Conv2dDwOp;
 class Conv2dDwPackWeightOp;
+class Conv2dGdwOp;
+class Conv2dGdwPackWeightOp;
 class Conv2dMmt4dPackWeightOp;
 class Conv2dDirectPackWeightOp;
 class MatmulMmt4dPackWeightOp;
@@ -201,6 +203,9 @@ void VerifyBlockAccess(const OpTileInvocation &   invocation,
                        uint32_t                   operand_index,
                        uint32_t                   access_id,
                        const NormalizedWindow2D & normalized);
+
+// Prove an additional lowering invariant on the invocation's frozen coverage grid.
+void VerifyInvocationPredicate(const OpTileInvocation & invocation, const ir::Expr & predicate);
 
 // Target, frozen schedule and preparation state. All geometry belongs to the
 // explicit invocation, never to an operation/tensor-name lookup in context.
@@ -444,6 +449,10 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
 /// spe_conv2d_dw_nc DIRECTLY over the input (row table, no feature staging).
 ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
+/// pd_op.conv2d_gdw: copy the [KH,KW,M,nb] weight block into scratch and run
+/// spe_conv2d_gdw_nc DIRECTLY over the input (row table, no feature staging).
+ir::stmt::BlockRef LowerGdwConv(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+
 /// NHWC Resize: direct full-image gather into a tiled output, no feature staging.
 ir::stmt::BlockRef LowerResize2d(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
@@ -493,6 +502,9 @@ ir::stmt::BlockRef LowerConv2dDirectPackWeight(const OpTileInvocation & invocati
 
 /// pd_op.conv2d_dw_pack_weight: spe_conv2d_dw_pack_weight ([ic,kh,kw] -> [nc,kh,kw,nb]).
 ir::stmt::BlockRef LowerConv2dDwPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+
+/// pd_op.conv2d_gdw_pack_weight: spe_conv2d_gdw_pack_weight ([oc,1,(kh,)kw] -> [nc,kh,kw,m,nb]).
+ir::stmt::BlockRef LowerConv2dGdwPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.matmul_mmt4d_pack_weight: spe_pack (generic, perm selects [nc,kc,nb,kb]).
 ir::stmt::BlockRef LowerMatmulPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);

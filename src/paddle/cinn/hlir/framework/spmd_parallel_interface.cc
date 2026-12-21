@@ -875,6 +875,7 @@ struct SpmdInterfaceRegistrar {
                                       std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("conv2d_direct", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("conv2d_dw", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
+        RegisterSpmdParallelInterface("conv2d_gdw", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d", std::make_unique<PoolSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d_avg", std::make_unique<PoolAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d_max", std::make_unique<PoolAlgorithmSpmdParallelInterface>());
@@ -889,7 +890,8 @@ struct SpmdInterfaceRegistrar {
         RegisterSpmdParallelInterface("matmul_mmt4d_constant", std::make_unique<MatmulMmt4dSpmdParallelInterface>());
         RegisterSpmdParallelInterface("matmul_mmt4d", std::make_unique<MatmulSpmdParallelInterface>());
         for (const char * name : { "conv2d_transpose_mmt4d_pack_weight", "conv2d_mmt4d_pack_weight", "conv2d_direct_pack_weight",
-                                  "conv2d_dw_pack_weight", "matmul_mmt4d_pack_weight", "col_sum", "assign_value" }) {
+                                  "conv2d_dw_pack_weight", "conv2d_gdw_pack_weight", "matmul_mmt4d_pack_weight",
+                                  "col_sum", "assign_value" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<InitPreparationSpmdParallelInterface>());
         }
         // Rank-changing layout ops are atomic: reshape/flatten read their full

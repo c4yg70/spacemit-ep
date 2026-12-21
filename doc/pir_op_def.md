@@ -233,7 +233,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.col_sum` | `packed_weight, feature_zp → correction` | `weight_format: str` | 对已打包的 i8 权重求每个输出通道的 `-feature_zp * sum(weight)` 修正，保留通道块内轴，外层 group/tap 等独立块域展平。结果为 `i32[blocks, nb]`。 |
 | `pd_op.colsum_colscale_hp` | `weight, bias, in_scale, weight_scale, out_scale, in_zp, out_zp → hp_bias, hp_scale` | `channels: i64`、`weight_format: str` | 从已打包 i8 权重及实值 bias/scale 生成两条 `f16[channels]`。scale 为 `in_scale * weight_scale / out_scale`，bias 折入 `-in_zp * sum(weight) * scale + bias / out_scale + out_zp`。输出仅包含逻辑通道。 |
 
-`col_sum` 的 `weight_format` 接收 `"nc_kh_kw_nb"`、`"nc_kc_nb_kb"`、`"nc_kc_kb_nb"`、`"nc_kc_kw_nb_kb"`、`"nc_kc_kh_kw_nb_kb"`。`colsum_colscale_hp` 接收 `"nc_kc_nb_kb"` 和 `"nc_kc_kh_kw_nb_kb"`，支持前置 group 轴，输入和输出 zero point 均为 i8 标量，bias 为逻辑 F32 通道向量。 [Spine 构造与推断] [HP 准备内核] [QDQ 表示]
+`col_sum` 的 `weight_format` 接收 `"nc_kh_kw_nb"`、`"nc_kh_kw_m_nb"`、`"nc_kc_nb_kb"`、`"nc_kc_kb_nb"`、`"nc_kc_kw_nb_kb"`、`"nc_kc_kh_kw_nb_kb"`（其中 `"nc_kh_kw_m_nb"` 对分组 depthwise 权重 `[nc,kh,kw,m,nb]` 归约 `kh,kw` 并输出 `i32[nc, m*nb]`）。`colsum_colscale_hp` 接收 `"nc_kc_nb_kb"` 和 `"nc_kc_kh_kw_nb_kb"`，支持前置 group 轴，输入和输出 zero point 均为 i8 标量，bias 为逻辑 F32 通道向量。 [Spine 构造与推断] [HP 准备内核] [QDQ 表示]
 
 ### 卷积与矩阵乘算法
 
@@ -251,6 +251,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.conv1d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 一维直接卷积，预打包权重保留 `kw` 轴。 |
 | `pd_op.conv2d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 二维直接卷积，预打包权重保留 `kh, kw` 轴。 |
 | `pd_op.conv2d_dw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, epilogue, precision` | 输入通道各自独立的二维 depthwise 卷积，消费 `[nc,kh,kw,nb]` 权重，结果沿用输入元素类型。 |
+| `pd_op.conv2d_gdw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, multiplier, epilogue, precision` | 通道倍增 `multiplier ∈ {2, 4}` 的二维分组 depthwise 卷积（`group == cin`，`cout == cin * multiplier`），消费 `[nc,kh,kw,m,nb]` 权重，结果沿用输入元素类型；一维 NWC 同类卷积通过 `unsqueeze -> conv2d_gdw -> squeeze` 复用。 |
 | `pd_op.conv1d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NWC 上做一维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv2d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NHWC 上做二维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv3d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NDHWC 上做三维分块转置卷积，计算后累加重叠窗口。 |
@@ -261,7 +262,7 @@ MatMul 绑定原节点的结果和来源信息。
 
 ### 预打包权重
 
-所有结果均沿用权重的元素类型。符号 `G` 为组数，`OCg`、`ICg` 为组内通道数。正向卷积的逻辑权重首维为总输出通道数、次维为 `ICg`，转置卷积的逻辑权重首维为总输入通道数、次维为 `OCg`。除 depthwise 和普通 MatMul 的打包外，结果首轴为 `G`，包括单组情形。 [Spine 定义] [Spine 构造与推断]
+所有结果均沿用权重的元素类型。符号 `G` 为组数，`OCg`、`ICg` 为组内通道数。正向卷积的逻辑权重首维为总输出通道数、次维为 `ICg`，转置卷积的逻辑权重首维为总输入通道数、次维为 `OCg`。除 depthwise、grouped depthwise 和普通 MatMul 的打包外，结果首轴为 `G`，包括单组情形。 [Spine 定义] [Spine 构造与推断]
 
 | PIR 名称 | 操作数 → 结果 | 属性 | 语义 |
 | --- | --- | --- | --- |
@@ -271,6 +272,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.conv1d_direct_pack_weight` | `weight → packed_weight` | `nb, kb, group=1` | OIW → `[G,nc,kc,kw,nb,kb]`，K 分块只沿组内输入通道。 |
 | `pd_op.conv2d_direct_pack_weight` | `weight → packed_weight` | `nb, kb, group=1` | OIHW → `[G,nc,kc,kh,kw,nb,kb]`，K 分块只沿组内输入通道。 |
 | `pd_op.conv2d_dw_pack_weight` | `weight → packed_weight` | `nb` | `[IC,1,KH,KW]` 或 `[IC,KH,KW]` → `[ceil(IC/nb),KH,KW,nb]`，通道尾块补零。 |
+| `pd_op.conv2d_gdw_pack_weight` | `weight → packed_weight` | `nb, multiplier` | `[IC*M,1,KH,KW]` 或 `[IC*M,1,KW]`（一维 `KH=1`）→ `[ceil(IC/nb),KH,KW,M,nb]`，`M ∈ {2, 4}`，输入通道尾块补零。 |
 | `pd_op.conv1d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOW → `[G,KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`，每个窗口位置独立分块。 |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOHW → `[G,KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |
 | `pd_op.conv3d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IODHW → `[G,KD*KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |

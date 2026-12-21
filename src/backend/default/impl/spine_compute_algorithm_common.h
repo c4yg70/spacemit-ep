@@ -11,9 +11,10 @@ namespace sk = mlir::speir::spekernel;
 // the shared descriptor shape; no binding-time layout conversion is performed.
 inline ConvKernelConfig AlgorithmConvConfig(const OperatorItem & item) {
     ConvKernelConfig c;
-    c.mb              = item.GetIntAttribute("mb");
-    c.nb              = item.GetIntAttribute("nb");
-    c.kb              = item.GetIntAttribute("kb", item.OpType() == "pd_op.conv2d_dw" ? 1 : 0);
+    c.mb = item.GetIntAttribute("mb");
+    c.nb = item.GetIntAttribute("nb");
+    c.kb =
+        item.GetIntAttribute("kb", (item.OpType() == "pd_op.conv2d_dw" || item.OpType() == "pd_op.conv2d_gdw") ? 1 : 0);
     c.groups          = item.GetIntAttribute("group", 1);
     c.perm_inner      = item.GetBoolAttribute("perm_inner");
     c.kernel          = item.GetIntsAttribute("kernel_size", { 1 });
@@ -64,6 +65,12 @@ inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const
         } else if (kind == "pd_op.conv2d_dw") {
             if (weight.size() != 4 || weight[1] != 1 || input.shape.back() != weight[0]) {
                 SPINE_THROW_INVALID_ARGUMENT("depthwise activation channels differ from immutable weight");
+            }
+        } else if (kind == "pd_op.conv2d_gdw") {
+            const auto mult = item.GetIntAttribute("multiplier");
+            if ((mult != 2 && mult != 4) || weight.size() != 4 || weight[1] != 1 ||
+                weight[0] != Multiply(input.shape.back(), mult)) {
+                SPINE_THROW_INVALID_ARGUMENT("grouped depthwise activation channels differ from immutable weight");
             }
         } else if (kind != "pd_op.conv2d_expand_im2col_mmt4d" &&
                    (weight.size() != config.kernel.size() + 2 ||

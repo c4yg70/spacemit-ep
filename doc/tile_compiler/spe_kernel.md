@@ -917,6 +917,36 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
 
 ---
 
+## spe_conv2d_gdw_nc（kernel-ext，行表分组深度卷积）
+
+`spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组深度卷积（`group == C_in`，`C_out == C_in * mult`），复用与 `spe_conv2d_dw_nc_common` 相同的 20 参数运行时几何行表 ABI（详见 [OKF 分组深度卷积说明](../okf-helper/references/nn.md#spe_conv2d_gdw_nc--spe_conv2d_gdw_pack_weight)）。
+
+### 接口定义
+
+```cpp
+// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::{scalar,rvv}）
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T* const* input_rows,
+                       void* weight, void* out,
+                       int64_t input_row_count,
+                       int64_t valid_w_begin, int64_t valid_w_end,
+                       int64_t iw_stride, int64_t cin,
+                       int64_t oh, int64_t ow,
+                       int64_t oh_stride, int64_t ow_stride,
+                       int64_t kh, int64_t kw,
+                       int64_t sh, int64_t sw,
+                       int64_t dh, int64_t dw,
+                       void* epilogue, void* pad);
+```
+
+### 输入契约与 ir::Call
+
+- 权重块布局为 `[KH, KW, mult, nb]`，每采样点跨度为 `mult * nb`，块内输入通道数 `cin <= nb`（对应写入 `cin * mult` 个连续交错输出通道 `cc * mult + m`）。
+- 导出组合：FP32 `nb ∈ {16, 32}`、FP16/INT8 `nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}`（FP32/FP16 使用 `ADD_BIAS_MINMAXCLIP`，INT8 使用 `ADD_BIAS_MINMAXCLIP_REQUANT`）。
+- `LowerGdwConv` 装配 20 个读参数，模板属性为 `{name_space=spekernel_ext, dtype, nb, mult, epilogue_type}`；`kernel_abi.cc` 经 `SelectGdwNc` 选择 `scalar` 或 `rvv` 命名空间。
+
+---
+
 ## spe_conv2d_dw_nc（kernel-ext，旧版 v1）
 
 > **旧版兼容接口**。编译器路径已全部迁移到 v2 行表 ABI（见上节），本内核及其
@@ -1238,6 +1268,24 @@ for b in [0, nc):
   spe_conv2d_dw_pack_weight<T>(const_cast<void*>(weights[<weight_idx>]),
                                constant_buffer[<index>], ic, kh, kw, nb)
   ```
+
+---
+
+## spe_conv2d_gdw_pack_weight（kernel-ext）
+
+### 接口定义
+
+```cpp
+// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::scalar）
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void* weight,   // [ic * mult, 1, kh, kw]（1D 时 kh = 1）
+                                void* packed,   // [nc, kh, kw, mult, nb]
+                                int64_t ic, int64_t kh, int64_t kw,
+                                int64_t nb, int64_t multiplier);
+```
+
+- 将分组深度卷积权重 `[IC*M, 1, KH, KW]` 重排为 `[NC, KH, KW, M, NB]`（`NC = ceil(IC / NB)`，`M ∈ {2, 4}`，输入通道尾块补零）。
+- `LowerConv2dGdwPackWeight`（仅 `module_init` 路径）装配 7 个运行时参数 `[weight, packed, ic, kh, kw, nb, mult]`，属性 `{name_space=spekernel_ext, dtype}`，由 `SelectGdwPackWeight` 固定选择 `scalar` 命名空间。
 
 ---
 

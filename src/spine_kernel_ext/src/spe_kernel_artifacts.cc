@@ -177,6 +177,15 @@ void RetainScalarKernels() {
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE_COMMON_SCALAR
+#define RETAIN_GDW_SCALAR(T, EPILOGUE, NB, MULT) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
+    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_SCALAR)
+    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_SCALAR)
+    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_SCALAR)
+#undef RETAIN_GDW_SCALAR
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<_spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<int8_t>>();
     SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, scalar)
     SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, scalar)
     RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
@@ -572,6 +581,12 @@ void RetainRvvExtensionKernels() {
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE_COMMON
+#define RETAIN_GDW_RVV(T, EPILOGUE, NB, MULT) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
+    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_RVV)
+    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_RVV)
+    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_RVV)
+#undef RETAIN_GDW_RVV
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
@@ -1337,6 +1352,18 @@ SpeKernelNs SelectSpeConv2dDwPackWeightNs(SpeKernelTarget, int dtype) {
     return Extension();
 }
 
+bool SupportsSpeConv2dGdwPackWeight(int dtype) {
+    return dtype == DType(SpeKernelDType::kFloat32) || dtype == DType(SpeKernelDType::kFloat16) ||
+           dtype == DType(SpeKernelDType::kInt8);
+}
+
+SpeKernelNs SelectSpeConv2dGdwPackWeightNs(SpeKernelTarget, int dtype) {
+    if (!SupportsSpeConv2dGdwPackWeight(dtype)) {
+        throw std::invalid_argument("unregistered grouped depthwise weight dtype");
+    }
+    return Extension();
+}
+
 SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int kw, int sh, int sw) {
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 1, 1, 1, 1),
@@ -1692,6 +1719,28 @@ SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb,
     if (ArchInfo(arch).fields.core_ext_info.fields.rvv &&
         nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
         throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
+    }
+    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+}
+
+bool SupportsSpeConv2dGdwNc(int dtype, int nb, int mult, uint64_t epilogue) {
+    const int bits = DepthwiseElementBits(dtype, epilogue);
+    if (bits == 0 || !IsGdwChannelBlock(nb) || !IsGdwMultiplier(mult)) {
+        return false;
+    }
+    if (bits == 32 && nb > 32) {
+        return false;
+    }
+    return true;
+}
+
+SpeKernelNs SelectSpeConv2dGdwNcNs(SpeKernelTarget arch, int dtype, int nb, int mult, uint64_t epilogue) {
+    if (!SupportsSpeConv2dGdwNc(dtype, nb, mult, epilogue)) {
+        throw std::invalid_argument("unsupported grouped depthwise kernel signature");
+    }
+    const int bits = DepthwiseElementBits(dtype, epilogue);
+    if (ArchInfo(arch).fields.core_ext_info.fields.rvv && nb > GdwChannelCapacity(VectorInfo(arch) * 8, bits)) {
+        throw std::invalid_argument("grouped depthwise NB exceeds the target capacity");
     }
     return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
