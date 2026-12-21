@@ -41,6 +41,7 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_INTER_THREAD_NUM` | 1 | 有 | 每个分区的执行器副本数，解析后限制在 1～4。ORT 设备选项也会提供缺省值，明确设置时请使用 Provider Option。 |
 | `SPERT_BACKEND` | 自动 | 有 | 显式目标值为 `spacemit-k1`、`spacemit-k3` 或 `spacemit-k3-x100`。也可在 generic/QEMU 环境选择模拟目标。 |
 | `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | `0` | 有 | 设为 `1` 时，Default 和 TileCompiler 的目标专化选择常规 epilogue 及匹配的分块。 |
+| `SPACEMIT_EP_DISABLE_QUICK_GELU` | `0` | 有 | 缺省为 `0` 时，Default 和 TileCompiler 的浮点 `Gelu`（`approximate="none"`）使用 QuickGelu（`precision_mode = 1`）；设为 `1` 时回退到精确 `GeluErf`（`precision_mode = 0`）。不影响 `approximate="tanh"` 与量化 `Gelu`。 |
 | `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | 空 | 有 | 按 ONNX op type 从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |

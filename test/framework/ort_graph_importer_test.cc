@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include <cmath>
+#include <cstdlib>
+#include <optional>
+
 #include <gtest/gtest.h>
 
 #include "frontend/onnxruntime/ort_graph_importer.h"
@@ -1054,6 +1058,103 @@ TEST_F(OrtGraphImportTest, ImplicitDependenciesCannotProduceAnIncompletePartitio
     // Until the engine represents capture edges, claiming even the adjacent
     // ordinary node could introduce a cycle across an ORT control-flow node.
     EXPECT_EQ(imported.unsupported_nodes.size(), 2U);
+}
+
+TEST_F(OrtGraphImportTest, DisableQuickGeluPlumbingViaEnvAndProviderOption) {
+    struct ScopedEnv {
+        const char *               name;
+        std::optional<std::string> previous;
+
+        ScopedEnv(const char * n, const char * v) : name(n) {
+            if (const char * old = std::getenv(n)) {
+                previous = old;
+            }
+            if (v) {
+                setenv(n, v, 1);
+            } else {
+                unsetenv(n);
+            }
+        }
+
+        ~ScopedEnv() {
+            if (previous) {
+                setenv(name, previous->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+
+    constexpr auto key  = "SPACEMIT_EP_DISABLE_QUICK_GELU";
+    auto *         x    = Value("x", { 1, 4 });
+    auto *         y    = Value("y", { 1, 4 });
+    graph.inputs        = { x };
+    graph.outputs       = { y };
+    auto * gelu         = Node(0, { x }, { y });
+    gelu->op            = "Gelu";
+    gelu->name          = "gelu_node";
+    const auto * source = reinterpret_cast<const OrtGraph *>(&graph);
+    OrtEpApi     ep_api{};
+    ImportNode   fused;
+    fused.name              = "gelu_unit";
+    fused.inputs            = { x };
+    fused.outputs           = { y };
+    const auto * fused_node = reinterpret_cast<const OrtNode *>(&fused);
+
+    const std::vector<float> input_vals{ -1.0f, 1.0f, 2.0f, -2.0f };
+    const auto               run_with = [&](const char * env_val, std::unordered_map<std::string, std::string> opts) {
+        ScopedEnv env(key, env_val);
+        opts["SPACEMIT_EP_IMPL_BACKEND"]     = "default";
+        opts["SPACEMIT_EP_INTRA_THREAD_NUM"] = "1";
+        SpaceMITExecutionProviderInfo info(opts);
+        SpacemitEp                    provider(api, ep_api, info);
+        OrtNodeComputeInfo *          handle = nullptr;
+        CheckApi(provider.Compile(&provider, &source, &fused_node, 1, &handle, nullptr));
+        EXPECT_NE(handle, nullptr);
+        void * state = nullptr;
+        CheckApi(handle->CreateState(handle, nullptr, &state));
+        auto &             executors = static_cast<SpacemitEp::NodeFunctionState *>(state)->subgraphs_executors;
+        auto &             executor = *executors.at(0);
+        int64_t            dims[]   = { 1, 4 };
+        std::vector<float> in_buf   = input_vals;
+        std::vector<float> out_buf(4, 0.0f);
+        auto in_t = ::spacemit::core::MakeTensor(in_buf.data(), ::spacemit::core::dtype::kFloat32, 2, dims);
+        auto out_t = ::spacemit::core::MakeTensor(out_buf.data(), ::spacemit::core::dtype::kFloat32, 2, dims);
+        executor.BindInputs({ &in_t });
+        executor.PrepareForRun();
+        executor.BindOutputs({ &out_t });
+        EXPECT_TRUE(executor.Predict().ok());
+        handle->ReleaseState(handle, state);
+        provider.ReleaseNodeComputeInfos(&provider, &handle, 1);
+        return out_buf;
+    };
+
+    const auto check_mode = [&](const std::vector<float> & actual, bool expect_quick) {
+        for (size_t i = 0; i < input_vals.size(); ++i) {
+            const float v     = input_vals[i];
+            const float quick = static_cast<float>(v / (1.0 + std::exp(-1.702 * v)));
+            const float exact = static_cast<float>(0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))));
+            EXPECT_NEAR(actual[i], expect_quick ? quick : exact, 2e-5f) << "i=" << i;
+            EXPECT_GT(std::abs(actual[i] - (expect_quick ? exact : quick)), 3e-3f) << "i=" << i;
+        }
+    };
+
+    // Default (unset env, empty PO) -> QuickGelu
+    check_mode(run_with(nullptr, {}), true);
+    // Env var "1" -> exact GeluErf
+    check_mode(run_with("1", {}), false);
+    // Provider option "1" -> exact GeluErf
+    check_mode(run_with(nullptr,
+                        {
+                            { key, "1" }
+    }),
+               false);
+    // Provider option "0" overrides env var "1" -> QuickGelu
+    check_mode(run_with("1",
+                        {
+                            { key, "0" }
+    }),
+               true);
 }
 
 }  // namespace

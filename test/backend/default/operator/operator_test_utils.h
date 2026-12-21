@@ -47,13 +47,15 @@ TensorMap              RunGraph(std::unique_ptr<framework::SpineGraph> graph,
                                 const TensorMap &                      initializers,
                                 int64_t                                workers              = 3,
                                 std::string_view                       expected_dispatch    = {},
-                                int64_t                                dense_accuracy_level = 1);
+                                int64_t                                dense_accuracy_level = 1,
+                                bool                                   disable_quick_gelu   = false);
 std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> graph,
                                         const std::vector<TensorMap> &         input_batches,
                                         const TensorMap &                      initializers,
                                         int64_t                                workers              = 3,
                                         std::string_view                       expected_dispatch    = {},
-                                        int64_t                                dense_accuracy_level = 1);
+                                        int64_t                                dense_accuracy_level = 1,
+                                        bool                                   disable_quick_gelu   = false);
 void                   ExpectTensorNear(const Tensor &              actual,
                                         DType                       dtype,
                                         const Dims &                shape,

@@ -685,10 +685,11 @@ SpineDefaultGraphExecutor::~SpineDefaultGraphExecutor() = default;
 
 NativeKernelOptions SpineDefaultGraphExecutor::KernelOptions() const {
     NativeKernelOptions options;
-    options.arch             = GetCoreInfoU64();
-    options.vector_bits      = spert::backend_info(GetBackendHandle()).vlen * 8;
-    options.workers          = GetThreadNum();
-    options.shared_mem_bytes = GetSharedMemSize();
+    options.arch               = GetCoreInfoU64();
+    options.vector_bits        = spert::backend_info(GetBackendHandle()).vlen * 8;
+    options.workers            = GetThreadNum();
+    options.shared_mem_bytes   = GetSharedMemSize();
+    options.disable_quick_gelu = compile_options_.disable_quick_gelu;
     return options;
 }
 

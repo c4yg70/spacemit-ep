@@ -148,7 +148,8 @@ std::vector<HostTensorBuffer> ExecuteGraph(std::unique_ptr<SpineGraph>          
                                            const std::unordered_map<std::string, std::vector<uint8_t>> & init_payloads,
                                            std::vector<HostTensorBuffer>                                 inputs,
                                            int64_t                                                       num_threads,
-                                           uint64_t                                                      hash_seed) {
+                                           uint64_t                                                      hash_seed,
+                                           bool disable_quick_gelu = false) {
     AttachInitializers(*graph, init_payloads);
     SpineTileCompilerCapability::CheckAndLegalizeGraph(*graph);
     std::vector<std::string>      in_names;
@@ -176,6 +177,7 @@ std::vector<HostTensorBuffer> ExecuteGraph(std::unique_ptr<SpineGraph>          
     SpineCoreInfo::GetSpineCoreArchInfo(options.core_arch_info, SpineCoreArchID(spert::backend_info().core_arch_id));
 
     ::spacemit::backend::SpineTileCompilerExecutorOptions compile_options;
+    compile_options.disable_quick_gelu      = disable_quick_gelu;
     compile_options.tile_compiler_ccpkg_dir = DiscoverCcpkgDir();
     EXPECT_FALSE(compile_options.tile_compiler_ccpkg_dir.empty()) << "ccpkg not found for TileCompiler E2E execution";
 
@@ -1229,6 +1231,121 @@ TEST(TileCompilerExtendedOps, GLULoweringEmitCAndContractRejection) {
                                2, 4, 8
     },
                            { 2, 4, 8 }, { 2, 4, 8 }, { { "approximate", ::pir::StrAttribute::get(ctx, "bad") } });
+}
+
+TEST(TileCompilerExtendedOps, FloatingGeluPrecisionModeDefaultsToQuickGeluAndHonorsDisableOption) {
+    namespace codegen     = ::cinn::backends;
+    const auto quick_gelu = [](double x) {
+        return x / (1.0 + std::exp(-1.702 * x));
+    };
+    const auto exact_gelu = [](double x) {
+        return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
+    };
+    const auto tanh_gelu = [](double x) {
+        const double sqrt_two_over_pi = std::sqrt(2.0 / std::acos(-1.0));
+        return 0.5 * x * (1.0 + std::tanh(sqrt_two_over_pi * (x + 0.044715 * x * x * x)));
+    };
+    const std::vector<float> input_vals{ -2.0f, -1.5f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, -1.0f, 1.0f, 2.0f };
+    uint64_t                 seed = 0x7900ULL;
+
+    auto verify_lowered_mode = [](std::unique_ptr<SpineGraph> graph, bool disable_quick_gelu, int expected_mode,
+                                  const std::string &                                           expected_call_token,
+                                  const std::unordered_map<std::string, std::vector<uint8_t>> & inits = {}) {
+        auto imported = ::cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, inits);
+        ::cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        framework::TileCompilerOption option;
+        option.target = ::cinn::common::MakeSpacemiTTarget(spert::default_backend(), ::cinn::common::Target::OS::Linux);
+        option.num_threads                    = 1;
+        option.disable_quick_gelu             = disable_quick_gelu;
+        const auto                    lowered = framework::TileCompilerLowerWithMetadata(imported, option);
+        codegen::SpineEmitCHostConfig config;
+        config.region_id                = 1;
+        config.grid_size                = 1;
+        config.input_tensor_count       = static_cast<int64_t>(imported.inputs.size());
+        config.initializer_tensor_count = static_cast<int64_t>(imported.constant_bindings.sources.size());
+        config.output_tensor_count      = static_cast<int64_t>(imported.outputs.size());
+        codegen::CodeGenCSpine emitter(option.target);
+        const auto        unit = emitter.CompileSpine(lowered.module, codegen::BuildSpineEmitCRequest(lowered, config));
+        const std::string cfg  = "MakeSpineUnaryConfig(spe_unary_op::GeluErf, 0.0f, 0.0f, 1.0f, 0.0f, " +
+                                std::to_string(expected_mode) + ")";
+        EXPECT_NE(unit.forward_source.find(cfg), std::string::npos) << unit.forward_source;
+        EXPECT_NE(unit.forward_source.find(expected_call_token), std::string::npos) << unit.forward_source;
+    };
+
+    auto run_float = [&]<typename T>(DLDataType dtype, const std::string & approx) {
+        auto build = [&]() {
+            SpineGraphTestBuilder b("tc_gelu_precision_" + approx);
+            b.AddInput("x", { 2, 6 }, dtype);
+            b.AddOutput("y", { 2, 6 }, dtype);
+            b.AddNode("gelu", "Gelu", { "x" }, { "y" }).AddAttribute("approximate", approx);
+            return b.Build();
+        };
+
+        const std::string kernel_tok = approx == "tanh" ? "spe_unary_op::GeluTanh" : "spe_unary_op::GeluErf";
+        verify_lowered_mode(build(), false, approx == "tanh" ? 0 : 1, kernel_tok);
+        verify_lowered_mode(build(), true, 0, kernel_tok);
+
+        auto           in = HostTensorBuffer::Make("x", dtype, { 2, 6 });
+        std::vector<T> typed(input_vals.size());
+        for (size_t i = 0; i < input_vals.size(); ++i) {
+            typed[i] = static_cast<T>(input_vals[i]);
+        }
+        WriteTyped(in, typed);
+        const auto   out_default  = ExecuteGraph(build(), {}, { in }, 2, seed++, /*disable_quick_gelu=*/false);
+        const auto   out_disabled = ExecuteGraph(build(), {}, { in }, 2, seed++, /*disable_quick_gelu=*/true);
+        const auto   v_default    = ReadTyped<T>(out_default[0]);
+        const auto   v_disabled   = ReadTyped<T>(out_disabled[0]);
+        const double tol          = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 2e-5;
+        for (size_t i = 0; i < typed.size(); ++i) {
+            const double xv = static_cast<double>(typed[i]);
+            if (approx == "tanh") {
+                const float exp_v = static_cast<float>(static_cast<T>(tanh_gelu(xv)));
+                EXPECT_NEAR(static_cast<float>(v_default[i]), exp_v, tol + tol * std::abs(exp_v));
+                EXPECT_NEAR(static_cast<float>(v_disabled[i]), exp_v, tol + tol * std::abs(exp_v));
+                EXPECT_EQ(static_cast<float>(v_default[i]), static_cast<float>(v_disabled[i]));
+            } else {
+                const float exp_quick = static_cast<float>(static_cast<T>(quick_gelu(xv)));
+                const float exp_exact = static_cast<float>(static_cast<T>(exact_gelu(xv)));
+                EXPECT_NEAR(static_cast<float>(v_default[i]), exp_quick, tol + tol * std::abs(exp_quick));
+                EXPECT_NEAR(static_cast<float>(v_disabled[i]), exp_exact, tol + tol * std::abs(exp_exact));
+            }
+        }
+        if (approx == "none") {
+            // Discriminating checks at x = -1.0 (index 2), x = 1.0 (index 6), x = 2.0 (index 8).
+            EXPECT_GT(std::abs(static_cast<float>(v_default[2]) - static_cast<float>(v_disabled[2])), 3e-3f);
+            EXPECT_GT(std::abs(static_cast<float>(v_default[6]) - static_cast<float>(v_disabled[6])), 3e-3f);
+            EXPECT_GT(std::abs(static_cast<float>(v_default[8]) - static_cast<float>(v_disabled[8])), 1e-2f);
+        }
+    };
+
+    for (const std::string approx : { "none", "tanh" }) {
+        run_float.template operator()<float>(::spacemit::core::dtype::kFloat32, approx);
+        run_float.template operator()<_spe_fp16_>(::spacemit::core::dtype::kFloat16, approx);
+    }
+
+    // Quantized INT8 Gelu keeps kSpeUnaryTableMode (1) regardless of disable_quick_gelu.
+    for (bool disable : { false, true }) {
+        SpineGraphTestBuilder b("tc_quant_gelu_precision");
+        b.AddInput("x", { 2, 6 }, ::spacemit::core::dtype::kInt8);
+        b.AddInitializer("xs", { 1 }, ::spacemit::core::dtype::kFloat32);
+        b.AddInitializer("xz", { 1 }, ::spacemit::core::dtype::kInt8);
+        b.AddInitializer("ys", { 1 }, ::spacemit::core::dtype::kFloat32);
+        b.AddInitializer("yz", { 1 }, ::spacemit::core::dtype::kInt8);
+        b.AddTensor("x_f32", { 2, 6 }, ::spacemit::core::dtype::kFloat32);
+        b.AddTensor("y_f32", { 2, 6 }, ::spacemit::core::dtype::kFloat32);
+        b.AddOutput("y", { 2, 6 }, ::spacemit::core::dtype::kInt8);
+        b.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_f32" });
+        b.AddNode("gelu", "Gelu", { "x_f32" }, { "y_f32" }).AddAttribute("approximate", std::string("none"));
+        b.AddNode("q", "QuantizeLinear", { "y_f32", "ys", "yz" }, { "y" });
+        auto                                                        graph = b.Build();
+        const std::unordered_map<std::string, std::vector<uint8_t>> inits{
+            { "xs", PackBytes<float>({ 0.0625f })  },
+            { "ys", PackBytes<float>({ 0.03125f }) },
+            { "xz", PackBytes<int8_t>({ 0 })       },
+            { "yz", PackBytes<int8_t>({ 0 })       },
+        };
+        verify_lowered_mode(std::move(graph), disable, 1, "spe_unary_2d_quantize", inits);
+    }
 }
 
 }  // namespace
