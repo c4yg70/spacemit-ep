@@ -467,6 +467,28 @@ void spe_conv2d_dw_nc_common(const T * const * input_rows,
                              void *            epilogue,
                              void *            pad);
 
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T * const * input_rows,
+                       void *            weight,
+                       void *            out,
+                       int64_t           input_row_count,
+                       int64_t           valid_w_begin,
+                       int64_t           valid_w_end,
+                       int64_t           iw_stride,
+                       int64_t           cin,
+                       int64_t           oh,
+                       int64_t           ow,
+                       int64_t           oh_stride,
+                       int64_t           ow_stride,
+                       int64_t           kh,
+                       int64_t           kw,
+                       int64_t           sh,
+                       int64_t           sw,
+                       int64_t           dh,
+                       int64_t           dw,
+                       void *            epilogue,
+                       void *            pad);
+
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,
                        void *            out,
@@ -496,6 +518,15 @@ void spe_pool2d_max_nc(const T * const * input_rows,
 
 template <typename T>
 void spe_conv2d_dw_pack_weight(void * weight, void * packed, int64_t ic, int64_t kh, int64_t kw, int64_t nb);
+
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void *  weight,
+                                void *  packed,
+                                int64_t ic,
+                                int64_t kh,
+                                int64_t kw,
+                                int64_t nb,
+                                int64_t multiplier);
 
 // A grouped conv is `group` INDEPENDENT problems sharing one weight tensor:
 // `ic` is the PER-GROUP input channel count (the weight's own dim 1) and `oc`
@@ -1434,6 +1465,28 @@ void spe_conv2d_dw_nc_common(const T * const * input_rows,
                              int64_t           dw,
                              void *            epilogue,
                              void *            pad);
+
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T * const * input_rows,
+                       void *            weight,
+                       void *            out,
+                       int64_t           input_row_count,
+                       int64_t           valid_w_begin,
+                       int64_t           valid_w_end,
+                       int64_t           iw_stride,
+                       int64_t           cin,
+                       int64_t           oh,
+                       int64_t           ow,
+                       int64_t           oh_stride,
+                       int64_t           ow_stride,
+                       int64_t           kh,
+                       int64_t           kw,
+                       int64_t           sh,
+                       int64_t           sw,
+                       int64_t           dh,
+                       int64_t           dw,
+                       void *            epilogue,
+                       void *            pad);
 
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,

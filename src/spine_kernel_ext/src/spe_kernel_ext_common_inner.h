@@ -806,3 +806,27 @@ inline int64_t DepthwiseNextTapChange(int64_t bound, int64_t k, int64_t owi, int
     VISIT(TYPE, EPILOGUE, 32)                                 \
     VISIT(TYPE, EPILOGUE, 64)                                 \
     VISIT(TYPE, EPILOGUE, 128)
+
+// Grouped depthwise (multiplier in {2, 4}) exports a single runtime-geometry
+// ABI across FP32 (NB 16/32), FP16 (NB 16/32/64), and INT8 (NB 16/32/64).
+#define SPE_GDW_FP32_INSTANCES(VISIT)                      \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 2) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 4) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 2) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 4)
+
+#define SPE_GDW_FP16_INSTANCES(VISIT)                           \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 4) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 4) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 64, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 64, 4)
+
+#define SPE_GDW_INT8_INSTANCES(VISIT)                               \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 16, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 16, 4) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 32, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 32, 4) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 64, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 64, 4)

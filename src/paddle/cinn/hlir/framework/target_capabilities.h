@@ -191,6 +191,13 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, ::pir::Operation *
                               const std::vector<int64_t> & kernel, const std::vector<int64_t> & strides,
                               const std::vector<int64_t> & dilations);
 
+/// Grouped depthwise (M in {2, 4}) packs select an input-channel block within
+/// the target's GDW capacity (FP32 max 32, FP16/INT8 max 64 on K3; max 16 on K1).
+InnerTileNC DecideInnerTileGdw(const TargetCapabilities & caps, ::pir::Operation * op, int64_t input_channels);
+bool SupportsGdwKernel(const TargetCapabilities & caps, ::pir::Operation * op, int64_t input_channels,
+                       int64_t multiplier, const std::vector<int64_t> & kernel,
+                       const std::vector<int64_t> & strides, const std::vector<int64_t> & dilations);
+
 /// Freeze a capacity-bounded NC column block using the shared Softmax /
 /// LogSoftmax float workspace contract for both budget analysis and lower.
 int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns);

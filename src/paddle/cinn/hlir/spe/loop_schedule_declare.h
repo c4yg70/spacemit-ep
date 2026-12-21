@@ -379,6 +379,16 @@ DwConvDecl DeclareDwConvSchedule(const ::paddle::dialect::Conv2dDwOp & dw,
                                  bool                                 weight_prepared       = false,
                                  bool                                 feature_in_tcm        = false);
 
+using GdwConvDecl = DwConvDecl;
+
+GdwConvDecl DeclareGdwConvSchedule(const ::paddle::dialect::Conv2dGdwOp & gdw,
+                                   const std::vector<ir::Expr> &          extent,
+                                   int64_t                                elem_bytes,
+                                   std::size_t                            tcm_capacity,
+                                   int64_t                                staged_constant_bytes = 0,
+                                   bool                                   weight_prepared       = false,
+                                   bool                                   feature_in_tcm        = false);
+
 // ============================================================================
 // Window avg/max pool (NC kernels)
 // ============================================================================

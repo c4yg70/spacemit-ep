@@ -301,6 +301,12 @@ ir::stmt::BlockRef LowerColScale(const OpTileInvocation & invocation, const Tile
 namespace {
 std::vector<ir::Expr> PackedColSumShape(const TileStorageView & weight, const std::string & format) {
     const auto dims = LogicalShape(weight);
+    if (format == "nc_kh_kw_m_nb") {
+        PADDLE_ENFORCE_EQ(dims.size(), 5U,
+                          ::common::errors::InvalidArgument("col_sum nc_kh_kw_m_nb requires rank-5 packed weight"));
+        return { E(dims[0]), E(1), Fold(ir::Mul::Make(E(dims[1]), E(dims[2]))),
+                 Fold(ir::Mul::Make(E(dims[3]), E(dims[4]))), E(1) };
+    }
     const std::size_t base_rank = format == "nc_kc_kh_kw_nb_kb" ? 6U : 4U;
     PADDLE_ENFORCE_EQ(dims.size() >= base_rank &&
         (format == "nc_kc_nb_kb" || dims.size() <= base_rank + 1), true,
@@ -1150,6 +1156,42 @@ ir::stmt::BlockRef LowerConv2dDwPackWeight(const OpTileInvocation & invocation, 
         {
             WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(kh), ir::Expr(kw), ir::Expr(nb)
     },
+        { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
+    return WrapWholeOutput(invocation, call);
+}
+
+ir::stmt::BlockRef LowerConv2dGdwPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
+    (void) ctx;
+    const auto    pack         = invocation.op->dyn_cast<::paddle::dialect::Conv2dGdwPackWeightOp>();
+    const auto &  input_view   = WholeInput(invocation, 0, true);
+    const auto &  output_view  = WholeOutput(invocation);
+    const auto &  weight       = input_view.tensor;
+    const auto    input_shape  = LogicalShape(input_view);
+    const auto    output_shape = LogicalShape(output_view);
+    const int64_t nb           = pack.nb();
+    const int64_t mult         = pack.multiplier();
+
+    PADDLE_ENFORCE_EQ((input_shape.size() == 3U || input_shape.size() == 4U) && input_shape[1] == 1, true,
+                      ::common::errors::InvalidArgument(
+                          "grouped depthwise weight must be [oc,1,kh,kw] or [oc,1,kw]"));
+    PADDLE_ENFORCE_GT(nb, 0, ::common::errors::InvalidArgument("gdw pack nb must be positive"));
+    PADDLE_ENFORCE_EQ(mult == 2 || mult == 4, true,
+                      ::common::errors::InvalidArgument("gdw pack multiplier must be 2 or 4"));
+    PADDLE_ENFORCE_EQ(input_shape[0] > 0 && input_shape[0] % mult == 0, true,
+                      ::common::errors::InvalidArgument("gdw weight oc must be positive and divisible by multiplier"));
+    const int64_t ic = input_shape[0] / mult;
+    const int64_t kh = input_shape.size() == 4U ? input_shape[2] : 1;
+    const int64_t kw = input_shape.back();
+    const int64_t              nc = (ic + nb - 1) / nb;
+    const std::vector<int64_t> expected_output_shape{ nc, kh, kw, mult, nb };
+    PADDLE_ENFORCE_EQ(output_shape == expected_output_shape, true,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight must be [nc,kh,kw,m,nb]"));
+    const std::string dtype = SpeDtypeName(weight->type());
+
+    const ir::Expr call = MakeSpeCall(
+        "spe_conv2d_gdw_pack_weight",
+        { WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(kh), ir::Expr(kw), ir::Expr(nb),
+          ir::Expr(mult) },
         { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
     return WrapWholeOutput(invocation, call);
 }

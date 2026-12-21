@@ -253,8 +253,9 @@ FP16 在 FP32 缩放、加偏置和裁剪后仅缩窄一次，不会换用较宽
 | nc_kc_kb_nb | [nc,kc,kb,nb] | kc,kb | [nc,nb] |
 | nc_kc_kh_kw_nb_kb | [nc,kc,kh,kw,nb,kb] | kc,kh,kw,kb | [nc,nb] |
 | nc_kh_kw_nb | [nc,kh,kw,nb] | kh,kw | [nc,nb] |
+| nc_kh_kw_m_nb | [nc,kh,kw,m,nb] | kh,kw | [nc,m*nb] |
 
-Conv im2col 和 MatMul 共用第一种布局，perm_inner 为 true 时使用第二种。直接卷积和深度卷积分别使用第三、第四种。
+Conv im2col 和 MatMul 共用第一种布局，perm_inner 为 true 时使用第二种。直接卷积、深度卷积和分组深度卷积（`pd_op.conv2d_gdw`）分别使用第三、第四和第五种。其中 `nc_kh_kw_m_nb` 将 `[m, nb]` 保持为块内解交错顺序 `m*nb + c`，与 `spe_conv2d_gdw_nc` 读取 `cols_sum` 的布局直接对齐。
 打包逻辑权重时应用 MatMul 的转置标志，ColSum 只读取最终的物理布局。格式、秩或数据类型无效时拒绝处理，不能仅凭秩推断。
 
 ColSum 在取负和乘法之前先扩宽类型。生成打包准备 DAG 前，特化阶段对原始初始化器以更宽的类型求和，验证结果是否能用 s32 表示。

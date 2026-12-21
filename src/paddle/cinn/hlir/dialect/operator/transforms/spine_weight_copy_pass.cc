@@ -25,6 +25,7 @@ namespace {
 using ::paddle::dialect::CastOp;
 using ::paddle::dialect::Conv2dDirectPackWeightOp;
 using ::paddle::dialect::Conv2dDwPackWeightOp;
+using ::paddle::dialect::Conv2dGdwPackWeightOp;
 using ::paddle::dialect::Conv2dMmt4dPackWeightOp;
 using ::paddle::dialect::CopyOp;
 using ::paddle::dialect::MatmulMmt4dPackWeightOp;
@@ -38,7 +39,7 @@ bool HasPrepackSemantics(::pir::Operation * op) {
     return op->isa<::paddle::dialect::Conv1dTransposeMmt4dPackWeightOp>() ||
            op->isa<::paddle::dialect::Conv3dTransposeMmt4dPackWeightOp>() ||
            op->isa<::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp>() || op->isa<Conv2dMmt4dPackWeightOp>() || op->isa<::paddle::dialect::Conv1dMmt4dPackWeightOp>() || op->isa<::paddle::dialect::Conv3dMmt4dPackWeightOp>() || op->isa<Conv2dDirectPackWeightOp>() ||
-           op->isa<MatmulMmt4dPackWeightOp>() || op->isa<Conv2dDwPackWeightOp>() || op->isa<CastOp>() ||
+           op->isa<MatmulMmt4dPackWeightOp>() || op->isa<Conv2dDwPackWeightOp>() || op->isa<Conv2dGdwPackWeightOp>() || op->isa<CastOp>() ||
            op->isa<CopyOp>() || op->isa<ModuleInitOp>();
 }
 

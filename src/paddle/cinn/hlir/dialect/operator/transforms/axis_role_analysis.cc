@@ -78,6 +78,7 @@ bool IsAnalysisSkipped(const Operation * op) {
            op->name() == "pd_op.parallel_dispatch" || op->name() == "pd_op.conv2d_mmt4d_pack_weight" ||
            (op->name() == "pd_op.conv2d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv1d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv3d_transpose_mmt4d_pack_weight") ||
            op->name() == "pd_op.conv1d_direct_pack_weight" || op->name() == "pd_op.conv2d_direct_pack_weight" || op->name() == "pd_op.conv2d_dw_pack_weight" ||
+           op->name() == "pd_op.conv2d_gdw_pack_weight" ||
            op->name() == "pd_op.matmul_mmt4d_pack_weight" || op->name() == "pd_op.assign_value";
 }
 

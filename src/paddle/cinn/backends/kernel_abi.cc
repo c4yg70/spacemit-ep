@@ -162,6 +162,11 @@ SpeKernelNs SelectDwCommon(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeConv2dDwNcCommonNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
                                        IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.epilogue_type", 0));
 }
+SpeKernelNs SelectGdwNc(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeConv2dGdwNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
+                                  IntAttr(op, "spe.nb", 16), IntAttr(op, "spe.mult", 2),
+                                  IntAttr(op, "spe.epilogue_type", 0));
+}
 SpeKernelNs SelectPoolV2(SpeKernelTarget arch, const ir::Call * op, bool average, bool quantized_average) {
     const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", quantized_average ? "int8_t" : "float"));
     const int nb = IntAttr(op, "spe.nb", 1);
@@ -326,6 +331,9 @@ SpeKernelNs SelectDirectPackWeight(SpeKernelTarget arch, const ir::Call * op) {
 SpeKernelNs SelectDwPackWeight(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeConv2dDwPackWeightNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
+SpeKernelNs SelectGdwPackWeight(SpeKernelTarget arch, const ir::Call * op) {
+    return SelectSpeConv2dGdwPackWeightNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
+}
 
 SpeKernelNs SelectQuantize(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeQuantizeNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
@@ -479,6 +487,7 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_conv2d_direct_pack") out << dtype << ", " << IntAttr(op, "spe.mb", 16) << ", " << IntAttr(op, "spe.kb", 8);
     else if (fn == "spe_pool2d_avg_quantize_nc" || fn == "spe_pool2d_avg_nc" || fn == "spe_pool2d_max_nc" || fn == "spe_conv2d_dw_nc") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kh", 1) << ", " << IntAttr(op, "spe.kw", 1) << ", " << IntAttr(op, "spe.sh", 1) << ", " << IntAttr(op, "spe.sw", 1) << ", " << IntAttr(op, "spe.dh", 1) << ", " << IntAttr(op, "spe.dw", 1) << ", " << EpilogueToken(op);
     else if (fn == "spe_conv2d_dw_nc_common") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << EpilogueToken(op);
+    else if (fn == "spe_conv2d_gdw_nc") out << dtype << ", " << IntAttr(op, "spe.nb", 16) << ", " << IntAttr(op, "spe.mult", 2) << ", " << EpilogueToken(op);
     else if (fn == "spe_layernorm_nc" || fn == "spe_layernorm_quantize_nc") out << dtype;
     else if (fn == "spe_reduce_nc" || fn == "spe_reduce_cn" ||
              fn == "spe_reduce_quantize_nc" || fn == "spe_reduce_quantize_cn")
@@ -506,7 +515,7 @@ std::string Template(const ir::Call * op) {
     else if (fn == "spe_conv2d_mmt4d_pack_weight" || fn == "spe_conv2d_transpose_mmt4d_pack_weight") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << BoolToken(IntAttr(op, "spe.perm_inner", 0));
     else if (fn == "spe_conv2d_expand_mmt4d_pack_weight") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", " << BoolToken(IntAttr(op, "spe.perm_inner", 0));
     else if (fn == "spe_conv2d_direct_pack_weight") out << dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1);
-    else if (fn == "spe_conv2d_dw_pack_weight") out << dtype;
+    else if (fn == "spe_conv2d_dw_pack_weight" || fn == "spe_conv2d_gdw_pack_weight") out << dtype;
     else if (fn == "spe_col_scale" || fn == "spe_colsum_colscale_hp") out << dtype << ", " << out_dtype;
     else if (fn == "spe_colsum") out << dtype << ", " << StringAttr(op, "spe.out_dtype", "int32_t");
     else if (fn == "spe_quantize") out << dtype << ", " << out_dtype;
@@ -598,6 +607,7 @@ const KernelAbi kEntries[] = {
     // count_include_pad, max 11).
     { "spekernel_ext", "spe_conv2d_dw_nc", SelectDwV2, Template, 14, 14 },
     { "spekernel_ext", "spe_conv2d_dw_nc_common", SelectDwCommon, Template, 20, 20 },
+    { "spekernel_ext", "spe_conv2d_gdw_nc", SelectGdwNc, Template, 20, 20 },
     { "spekernel_ext", "spe_pool2d_avg_nc", SelectPoolAvgV2, Template, 12, 12 },
     { "spekernel_ext", "spe_pool2d_max_nc", SelectPoolMaxV2, Template, 11, 11 },
     { "spekernel_ext", "spe_mv", SelectMv, Template, 7, 7 },
@@ -625,6 +635,7 @@ const KernelAbi kEntries[] = {
     { "spekernel_ext", "spe_conv2d_expand_mmt4d_pack_weight", SelectExpandMmt4dPackWeight, Template, 11, 11, true },
     { "spekernel_ext", "spe_conv2d_direct_pack_weight", SelectDirectPackWeight, Template, 10, 10, true },
     { "spekernel_ext", "spe_conv2d_dw_pack_weight", SelectDwPackWeight, Template, 6, 6, true },
+    { "spekernel_ext", "spe_conv2d_gdw_pack_weight", SelectGdwPackWeight, Template, 7, 7, true },
 };
 
 }  // namespace

@@ -610,6 +610,7 @@ struct SpmdTempBufferInterfaceRegistrar {
         RegisterSpmdTempBufferInterface("conv2d", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("depthwise_conv2d", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_dw", std::make_unique<ConvSpmdTempBufferInterface>());
+        RegisterSpmdTempBufferInterface("conv2d_gdw", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_direct", std::make_unique<ConvDirectTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_transpose_mmt4d", std::make_unique<ConvTransposeTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_im2col_mmt4d", std::make_unique<ConvMmt4dTempBufferInterface>());

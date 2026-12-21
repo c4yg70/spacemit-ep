@@ -163,6 +163,8 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 | `pd_op.conv2d_direct` | `dyn_cast<Conv2dDirectOp>` | `spe_conv2d_direct_pack` → `spe_direct_conv2d` |
 | `pd_op.conv2d_dw` | `dyn_cast<Conv2dDwOp>` | `spe_memcpy2d`（权重块）→ 直接构造输入行表 → `spe_conv2d_dw_nc` |
 | `pd_op.conv2d_dw_pack_weight` | `dyn_cast<Conv2dDwPackWeightOp>` | `spe_conv2d_dw_pack_weight` |
+| `pd_op.conv2d_gdw` | `dyn_cast<Conv2dGdwOp>` | `spe_memcpy`（权重块）→ 直接构造输入行表 → `spe_conv2d_gdw_nc` |
+| `pd_op.conv2d_gdw_pack_weight` | `dyn_cast<Conv2dGdwPackWeightOp>` | `spe_conv2d_gdw_pack_weight` |
 | `pd_op.conv2d_mmt4d_pack_weight` | `dyn_cast<Conv2dMmt4dPackWeightOp>` | `spe_conv2d_mmt4d_pack_weight` |
 | `pd_op.conv2d_direct_pack_weight` | `dyn_cast<Conv2dDirectPackWeightOp>` | `spe_conv2d_direct_pack_weight` |
 | `pd_op.pool2d_avg`（窗口） | `dyn_cast<Pool2DAvgOp>` | 直接构造输入行表 → `spe_pool2d_avg_nc` |
@@ -182,6 +184,7 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 > `SpineOpSpecializationPass` 只补充 `mb`/`nb` 和填充准备，保留类型及固定输入槽位。
 > 窗口平均池化和最大池化使用 `_nc` 行表。普通和量化全局池化在 NHWC 下按行归约，在 NCHW 下沿尾轴归约。
 > `pd_op.conv2d_dw` 的权重先由 `Conv2dDwPackWeightOp` 转置并分块成 `[NC,KH,KW,NB]`，
+> `pd_op.conv2d_gdw` 的权重先由 `Conv2dGdwPackWeightOp` 转置并分块成 `[NC,KH,KW,M,NB]`，
 > 再像 mmt4d 打包一样由 `PrepackHoist` 提升至 `pd_op.module_init`。
 
 约定（贯穿全文）：
@@ -629,6 +632,50 @@ spe_conv2d_dw_pack_weight<T>(W, Wp, ic, kh, kw, nb)    # 转置 [ic,kh,kw] → [
 - 初始化时，lowering 将 6 个运行时参数（`W, Wp, ic, kh, kw, nb`）显式装配到 reads。
   代码生成在 `SpineTileCompilerInit` 段使用统一的结构化渲染器，由 HostArch 选择宿主机可安全使用的命名空间。
   `size` 取打包输出缓冲区的元素数乘以元素字节数（即 `nc*kh*kw*nb*elem`）。
+
+---
+
+## pd_op.conv2d_gdw
+
+### 算子概况
+
+```
+input  X    [N, ih, iw, cin]       （NHWC）
+input  Wp   [nc, kh, kw, m, nb]    已 pack 权重（Conv2dGdwPackWeightOp 产出，nc = ceil(cin/nb)）
+input  B    [cout]                 bias（cout = cin * m）
+input  Pad  [nc * nb]              逐输入通道补齐填充值（operand 5，内核从 ic_global 起消费 cin 项），INT8 按输入零点填充，nullptr 表示存储值 0
+output Y    [N, oh, ow, cout]      （group == cin，cout == cin * m，m ∈ {2, 4}）
+
+block = {mb, nb, multiplier}（DecideInnerTileGdw 产出，mb = 8；输出通道分块粒度 oc_block = nb * multiplier）
+epilogue = ADD_BIAS_MINMAXCLIP (float/fp16) or ADD_BIAS_MINMAXCLIP_REQUANT (INT8)
+```
+
+- `DecideInnerTileGdw` 在 `NB ∈ {16, 32, 64}` 中选择输入通道块 `nb`（`float` 上限 32，`fp16`/`int8` 上限 64，同时受 `GdwChannelCapacity(vlen_bits, element_bits)` 约束），特化前通过 `SupportsGdwKernel` 同时校验打包与计算内核产物。
+- 合法性门槛：仅当 `group > 1`、`cin == group`、`cout == cin * m`（`m ∈ {2, 4}`）、逻辑权重次维 `weight.shape[1] == 1`、NHWC（或 1D NWC）布局、非负填充且非 real-output INT8 时特化到 `pd_op.conv2d_gdw`；其他倍率或分组卷积保持在 MMT4D/Direct。
+- 一维 NWC 分组 depthwise 卷积沿 `axis=1` 升维为零拷贝视图 `pd_op.unsqueeze -> pd_op.conv2d_gdw(kh=1, kw=K, sh=1, sw=S, dh=1, dw=D, pads=[0,p0,0,p1]) -> pd_op.squeeze`，权重由 `pd_op.conv2d_gdw_pack_weight` 从 `[IC*M, 1, K]` 直接打包为 `[NC, 1, K, M, NB]`，与 2D 共享后端实现。
+
+### 执行策略
+
+- **通道块粒度与 SPMD 对齐**：输出通道分块粒度为 `oc_block = nb * mult`。`spine_operation_tile_plan` 与 `GroupChannelAlignment` 均返回 `oc_block`，`spmd_parallel_interface` 注册 `ConvAlgorithmSpmdParallelInterface`（C 轴 `kFull`），`spmd_temp_buffer_interface` 注册 `ConvSpmdTempBufferInterface`。
+- **调度声明（`DeclareGdwConvSchedule`）**：`nc_full = ceil(cout / oc_block)`，通过 `DeclareDenseSchedule(..., oc_block, weight_prepared)` 统一规划 `oh`/`wi` 宏步长与 TCM 准备方案（准备候选含权重 `[NC, KH, KW, M, NB]`、逻辑 `[cout]` 偏置/缩放以及 `[NC, M*NB]` `col_sum`）。按块搬运模式在 `LowerGdwConv` 中以 `staged_constant_bytes = 0`（使用块内临时槽 `gdw_weight_tmp`）与声明器保持一致。
+- **循环与行表构造**：与 `LowerDwConv` 同构，支持 `kDdr` 与 `kTcmScratch` 两种特征来源的直接行表读取（零特征复制）；循环轴 `ocb` 以 `oc_block` 步进，输入通道起点 `ic_global = Div(oc_global, mult)`、有效输入通道数 `ic_count = Div(oc_count, mult)`、块索引 `block_idx = Div(oc_global, oc_block)`。
+- **块内谓词证明与步幅校验**：`LowerGdwConv` 校验输入输出通道步幅均为 1 元素，并通过 `VerifyInvocationPredicate` 显式证明 `RegionIsEmpty || (Mod(tile_c.begin, oc_block) == 0 && Mod(tile_c.size, mult) == 0)`，确保块索引与输出/输入通道映射精确整除。
+- **参数装配**：每块通过 `spe_memcpy` 复制完整 `[KH, KW, M, NB]`（未 prepared 时）或直接偏移 `prepared_buf + block_idx * KH * KW * M * NB`，随后装配 20 个运行时参数调用 `spe_conv2d_gdw_nc<T, nb, mult, epilogue>`。
+
+---
+
+## pd_op.conv2d_gdw_pack_weight
+
+### 算子概况
+
+```
+input  W    [ic * m, 1, kh, kw] 或 [ic * m, 1, kw]   分组 depthwise 权重（m ∈ {2, 4}）
+output Wp   [nc, kh, kw, m, nb]                      packed 布局（nc = ceil(ic/nb)，尾块补零）
+```
+
+### 执行策略
+
+- `PrepackHoist` 将其提升到 `pd_op.module_init`，`LowerConv2dGdwPackWeight` 装配 7 个运行时参数 `[W, Wp, ic, kh, kw, nb, mult]` 调用 `spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<T>`（1D 权重以 `kh = 1` 处理）。
 
 ---
 

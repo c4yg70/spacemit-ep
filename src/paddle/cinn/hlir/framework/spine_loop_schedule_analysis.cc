@@ -380,6 +380,35 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         }
         return result;
     }
+    if (const auto gdw = op.dyn_cast<::paddle::dialect::Conv2dGdwOp>()) {
+        const auto    source         = feature_source.value_or(spe::FeatureSource::kDdr);
+        const bool    feature_in_tcm = source == spe::FeatureSource::kTcmScratch;
+        const int64_t staged         = StagedConstantBytes(op, plan);
+        auto          decl           = spe::DeclareGdwConvSchedule(gdw, extent, elem_bytes, prepare_capacity, staged,
+                                                                   /*weight_prepared=*/false, feature_in_tcm);
+        bool          prepared       = false;
+        if (decl.weight_full_fits) {
+            decl     = spe::DeclareGdwConvSchedule(gdw, extent, elem_bytes, prepare_capacity, staged,
+                                                   /*weight_prepared=*/true, feature_in_tcm);
+            prepared = true;
+        }
+        spe::ScheduledOpPlan scheduled_plan;
+        scheduled_plan.source = source;
+        DeclaredSchedule result{ decl.direct_problem, scheduled_plan };
+        result.scheduled_read_operands = { 0 };
+        if (prepared) {
+            result.setup_tcm_write_bytes = staged;
+        } else {
+            result.scheduled_read_operands.push_back(1);
+            result.scheduled_read_operands.push_back(2);
+            if (op.HasAttribute("precision") &&
+                op.attribute("precision").dyn_cast<::pir::StrAttribute>().AsString() == "int8") {
+                result.scheduled_read_operands.push_back(6);
+                result.scheduled_read_operands.push_back(7);
+            }
+        }
+        return result;
+    }
     if (const auto pool = op.dyn_cast<::paddle::dialect::Pool2DAvgOp>()) {
         const auto source = feature_source.value_or(spe::FeatureSource::kDdr);
         auto       decl =
@@ -624,6 +653,15 @@ SpinePreparePlan DerivePreparePlan(const ::pir::Operation & op, const OperationT
             staged += candidate.resident_bytes;
         }
         const auto decl = spe::DeclareDwConvSchedule(dw, extent, elem_bytes, tcm_capacity, staged);
+        prepare.prepared = decl.weight_full_fits;
+        return prepare;
+    }
+    if (const auto gdw = op.dyn_cast<::paddle::dialect::Conv2dGdwOp>()) {
+        int64_t staged = 0;
+        for (const auto & candidate : prepare.candidates) {
+            staged += candidate.resident_bytes;
+        }
+        const auto decl  = spe::DeclareGdwConvSchedule(gdw, extent, elem_bytes, tcm_capacity, staged);
         prepare.prepared = decl.weight_full_fits;
         return prepare;
     }

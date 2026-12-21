@@ -334,7 +334,11 @@ DenseQuantization ResolveDenseQuantization(const OpTileInvocation & invocation,
     // The scale is dense per output channel; the correction is stored BLOCKED
     // ([g*nc, nb]) like the packed weight it is derived from, so the two take
     // different group origins whenever ocg is not a multiple of nb.
-    const int64_t nb = op->attribute("nb").dyn_cast<::pir::Int64Attribute>().data();
+    const int64_t nb_attr = op->attribute("nb").dyn_cast<::pir::Int64Attribute>().data();
+    const int64_t mult    = op->HasAttribute("multiplier")
+                                ? op->attribute("multiplier").dyn_cast<::pir::Int64Attribute>().data()
+                                : 1;
+    const int64_t nb      = nb_attr * mult;
     const ir::Expr channel_begin = ConvGroupChannelBegin(group_index, group.geometry);
     quant.scale      = ParameterPointer(invocation, 6, channel_begin);
     if (!quant.hp) {
@@ -2673,6 +2677,213 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
             call.call = epilogue_update;
         } else if (call.id == kCallCompute) {
             call.call = dwconv_call;
+        }
+    }
+    return ApplyLoopSchedule(calls, selected_problem.axes, decision);
+}
+
+ir::stmt::BlockRef LowerGdwConv(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
+    const auto   gdw         = invocation.op->dyn_cast<::paddle::dialect::Conv2dGdwOp>();
+    const auto & input_view  = BoundOperand(invocation, 0);
+    const auto & input       = input_view.tensor;
+    const auto & weight_view = BoundOperand(invocation, 1);
+    const auto & weight      = weight_view.tensor;
+    const auto & tile_output = RequireOutput(invocation, 0);
+    const auto & out_view    = tile_output.storage;
+    const auto & out         = out_view.tensor;
+
+    const int64_t mb       = gdw.mb();
+    const int64_t nb       = gdw.nb();
+    const int64_t mult     = gdw.multiplier();
+    const int64_t oc_block = nb * mult;
+    PADDLE_ENFORCE_EQ(gdw.data_format(), std::string("NHWC"),
+                      ::common::errors::InvalidArgument("grouped depthwise lowering requires NHWC"));
+    PADDLE_ENFORCE_EQ(backends::IsGdwChannelBlock(static_cast<int>(nb)), true,
+                      ::common::errors::InvalidArgument("grouped depthwise kernels require NB 16, 32 or 64"));
+    PADDLE_ENFORCE_EQ(backends::IsGdwMultiplier(static_cast<int>(mult)), true,
+                      ::common::errors::InvalidArgument("grouped depthwise kernels require multiplier 2 or 4"));
+    const int64_t epilogue = gdw.epilogue();
+
+    const EpilogueBound minb  = ResolveEpilogueBound(invocation, 3);
+    const EpilogueBound maxb  = ResolveEpilogueBound(invocation, 4);
+    const auto          quant = ResolveDenseQuantization(invocation, minb, maxb);
+    PADDLE_ENFORCE_EQ(epilogue, static_cast<int64_t>(::mlir::speir::spekernel_ext::DepthwiseEpilogue(quant.enabled)),
+                      ::common::errors::InvalidArgument("grouped depthwise epilogue does not match its precision"));
+
+    const auto    kernel    = gdw.kernel_size();
+    const auto    strides   = gdw.strides();
+    const auto    paddings  = gdw.paddings();
+    const auto    dilations = gdw.dilations();
+    const int64_t kh        = kernel[0];
+    const int64_t kw        = kernel[1];
+    const int64_t sh        = strides[0];
+    const int64_t sw        = strides[1];
+    const int64_t pt        = paddings[0];
+    const int64_t pl        = paddings[1];
+    const int64_t dil_h     = dilations[0];
+    const int64_t dil_w     = dilations[1];
+
+    const LayoutAxes  ax         = LayoutAxes::From(gdw.data_format());
+    const std::string dtype      = SpeDtypeName(input->type());
+    const int64_t     elem_bytes = input->type().bits() / 8;
+    PADDLE_ENFORCE_EQ(backends::SupportsSpeConv2dGdwNc(backends::SpeKernelDTypeId(dtype), static_cast<int>(nb),
+                                                       static_cast<int>(mult), static_cast<uint64_t>(epilogue)),
+                      true, ::common::errors::InvalidArgument("unavailable SPE GDW kernel instance"));
+    PADDLE_ENFORCE_EQ(input_view.logical_domain.axes.size(), 4U,
+                      ::common::errors::InvalidArgument("grouped depthwise feature image extent must have rank 4"));
+    PADDLE_ENFORCE_EQ(input_view.strides_elements[ax.c].is_constant() &&
+                          input_view.strides_elements[ax.c].as_int64() == 1 &&
+                          out_view.strides_elements[ax.c].is_constant() &&
+                          out_view.strides_elements[ax.c].as_int64() == 1,
+                      true, ::common::errors::InvalidArgument("grouped depthwise requires unit channel stride"));
+
+    const int64_t full_ic = input_view.logical_domain.axes[ax.c].size.as_int64();
+    const int64_t full_oc = out_view.logical_domain.axes[ax.c].size.as_int64();
+    PADDLE_ENFORCE_EQ(full_ic > 0 && full_ic * mult == gdw.output_channels() && full_oc == gdw.output_channels(), true,
+                      ::common::errors::InvalidArgument(
+                          "grouped depthwise full input/output channels mismatch multiplier"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes.size(), 5U,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight must have shape [NC,KH,KW,M,NB]"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes[0].size.as_int64(), (full_ic + nb - 1) / nb,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight NC mismatch"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes[1].size.as_int64(), kh,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight KH mismatch"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes[2].size.as_int64(), kw,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight KW mismatch"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes[3].size.as_int64(), mult,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight multiplier mismatch"));
+    PADDLE_ENFORCE_EQ(weight_view.logical_domain.axes[4].size.as_int64(), nb,
+                      ::common::errors::InvalidArgument("grouped depthwise packed weight NB mismatch"));
+
+    // Prove on the invocation coverage grid that every nonempty channel tile
+    // starts on an oc_block boundary and spans a whole multiple of mult.
+    const auto & tile_c = tile_output.iteration_region.axes[ax.c];
+    const auto   aligned_c = ir::Or::Make(
+        framework::RegionIsEmpty(tile_output.iteration_region),
+        ir::And::Make(ir::EQ::Make(ir::Mod::Make(tile_c.begin, ir::Expr(oc_block)), ir::Expr(int64_t(0))),
+                      ir::EQ::Make(ir::Mod::Make(tile_c.size, ir::Expr(mult)), ir::Expr(int64_t(0)))));
+    VerifyInvocationPredicate(invocation, aligned_c);
+
+    std::vector<ir::Expr> extent(4);
+    for (int a = 0; a < 4; ++a) {
+        extent[a] = tile_output.iteration_region.axes[a].size;
+    }
+
+    const bool weight_prepared = weight_view.residency == Residency::kTcmPrepared;
+    auto       schedule_decl   = DeclareGdwConvSchedule(
+        gdw, extent, elem_bytes, ctx.TcmCapacity(), /*staged_constant_bytes=*/0, weight_prepared,
+        /*feature_in_tcm=*/input_view.residency == Residency::kTcmScratch);
+
+    const auto n   = ScheduledAxis(schedule_decl.direct_problem, "n");
+    const auto oh  = ScheduledAxis(schedule_decl.direct_problem, "oh");
+    const auto wi  = ScheduledAxis(schedule_decl.direct_problem, "wi");
+    const auto ocb = ScheduledAxis(schedule_decl.direct_problem, "ocb");
+
+    const std::string weight_name = TempName("gdw_weight_tmp", gdw.operation());
+
+    ResolveFeatureSource(input_view, ctx);
+
+    LoopScheduleProblem & selected_problem = schedule_decl.direct_problem;
+    ConstrainScratchOutputAxis(selected_problem.axes, out_view, static_cast<std::size_t>(ax.h));
+    const LoopScheduleDecision decision =
+        ctx.external_loop_schedule.has_value() ? *ctx.external_loop_schedule
+                                               : SolveLoopSchedule(schedule_decl.direct_problem, ctx.TcmCapacity());
+
+    const int64_t h_tile = SolvedStep(decision, "oh", 1);
+    const int64_t m_tile = SolvedStep(decision, "wi", mb);
+    const int64_t n_tile = SolvedStep(decision, "ocb", oc_block);
+    PADDLE_ENFORCE_EQ(n_tile, oc_block,
+                      ::common::errors::InvalidArgument("grouped depthwise ocb step must equal nb * multiplier"));
+
+    const auto output_block = MakeWindowOutputBlock(tile_output, ax, ir::Expr(n), ir::Expr(oh), h_tile, ir::Expr(wi),
+                                                    m_tile, ir::Expr(ocb), n_tile);
+    const ir::Expr oc_global = output_block.axes[ax.c].begin;
+    const ir::Expr w_block   = ir::Div::Make(oc_global, ir::Expr(oc_block));
+    const ir::Expr ic_global = ir::Div::Make(oc_global, ir::Expr(mult));
+    const auto     window    = NormalizeInvocationWindow(invocation, output_block, ax, ic_global);
+
+    const bool    weight_full_fits  = weight_prepared || schedule_decl.weight_full_fits;
+    const int64_t weight_full_numel = schedule_decl.weight_full_numel;
+    const auto    weight_tcm =
+        weight_prepared
+            ? weight
+            : MakeTempTensor(weight_name, { ir::Expr(weight_full_fits ? weight_full_numel : kh * kw * oc_block) },
+                             weight->type());
+
+    const ir::Expr h_count = output_block.axes[ax.h].size;
+    const ir::Expr w_count = output_block.axes[ax.w].size;
+    const ir::Expr oc_count =
+        ir::Min::Make(ir::Min::Make(ir::Expr(oc_block),
+                                    ir::Sub::Make(extent[ax.c], ir::Mul::Make(ir::Expr(ocb), ir::Expr(oc_block)))),
+                      ir::Sub::Make(ir::Expr(gdw.output_channels()), oc_global));
+    const ir::Expr cin_count = ir::Div::Make(oc_count, ir::Expr(mult));
+
+    ir::Expr memcpy_call;
+    if (!weight_prepared) {
+        const ir::Expr w_in_off_elem =
+            weight_full_fits ? ir::Expr(int64_t(0)) : ir::Mul::Make(w_block, ir::Expr(kh * kw * oc_block));
+        const ir::Expr w_bytes = weight_full_fits ? ir::Expr(weight_full_numel * elem_bytes)
+                                                  : ir::Expr(kh * kw * oc_block * elem_bytes);
+        memcpy_call = MakeSpeCall(
+            "spe_memcpy",
+            { ir::Expr(weight_tcm), ParameterPointer(invocation, 1, w_in_off_elem), w_bytes },
+            { ir::Expr(weight_tcm) }, { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype } });
+    }
+
+    const ir::Expr out_base  = out_view.ElemOffset(RegionBegin(output_block));
+    const ir::Expr oh_stride = out_view.strides_elements[ax.h];
+    const ir::Expr ow_stride = out_view.strides_elements[ax.w];
+
+    const ir::Expr    min_arg  = EpilogueBoundExpr(minb, dtype, true);
+    const ir::Expr    max_arg  = EpilogueBoundExpr(maxb, dtype, false);
+    const std::string epi_name = TempName("gdwconv_epi", gdw.operation());
+
+    const ir::Expr epilogue_base  = MakeSpeEpilogue("bias_minmax", "float", epi_name);
+    const ir::Expr epilogue_bias  = MakeSpeEpilogueUpdate(epilogue_base, "AddBias.bias", ParameterPointer(invocation, 2));
+    const ir::Expr epilogue_min   = MakeSpeEpilogueUpdate(epilogue_bias, "MinMaxClip.f_min_value", min_arg);
+    const ir::Expr epilogue_float = MakeSpeEpilogueUpdate(epilogue_min, "MinMaxClip.f_max_value", max_arg);
+    const ir::Expr epilogue_init  = QuantizedEpilogue(quant.enabled ? epilogue_bias : epilogue_float, quant, oc_block);
+    const ir::Expr epilogue_bias_update =
+        MakeSpeEpilogueUpdate(epilogue_base, "AddBias.bias", ParameterPointer(invocation, 2, oc_global));
+    const ir::Expr epilogue_update = QuantizedEpilogue(epilogue_bias_update, quant, oc_block, oc_global);
+    const ir::Expr gdw_out_ptr     = ir::Add::Make(ir::Expr(out), out_base);
+
+    const WindowGeometry window_geometry{ kh, kw, sh, sw, dil_h, dil_w, pt, pl };
+    const auto row_table = InvocationWindowRows(invocation, window, window_geometry, h_tile, w_count, dtype);
+    const auto padf      = ResolvePadFillVector(invocation, 5, "pd_op.conv2d_gdw", ic_global);
+
+    const ir::Expr weight_arg =
+        weight_full_fits
+            ? ir::Add::Make(ir::Expr(weight_tcm), ir::Mul::Make(w_block, ir::Expr(kh * kw * oc_block)))
+            : ir::Expr(weight_tcm);
+
+    const ir::Expr gdw_call = MakeSpeCall(
+        "spe_conv2d_gdw_nc",
+        { row_table.input_rows, weight_arg, gdw_out_ptr, row_table.input_row_count, row_table.valid_w_begin,
+          row_table.valid_w_end, row_table.iw_stride, cin_count, h_count, w_count, oh_stride, ow_stride,
+          ir::Expr(kh), ir::Expr(kw), ir::Expr(sh), ir::Expr(sw), ir::Expr(dil_h), ir::Expr(dil_w),
+          epilogue_update, PadFillArgument(padf) },
+        { ir::Expr(out), out_base },
+        { { "spe.name_space", "spekernel_ext" },
+          { "spe.dtype", dtype },
+          { "spe.nb", static_cast<int>(nb) },
+          { "spe.mult", static_cast<int>(mult) },
+          { "spe.epilogue_type", static_cast<int>(epilogue) } });
+
+    auto calls = selected_problem.calls;
+    for (auto & call : calls) {
+        if (call.id == "quant_scale_stage") {
+            call.call = quant.scale_stage;
+            continue;
+        }
+        if (call.id == kCallEpilogueInit) {
+            call.call = epilogue_init;
+        } else if (call.id == kCallWeightCopy) {
+            call.call = memcpy_call;
+        } else if (call.id == kCallEpilogueUpdate) {
+            call.call = epilogue_update;
+        } else if (call.id == kCallCompute) {
+            call.call = gdw_call;
         }
     }
     return ApplyLoopSchedule(calls, selected_problem.axes, decision);

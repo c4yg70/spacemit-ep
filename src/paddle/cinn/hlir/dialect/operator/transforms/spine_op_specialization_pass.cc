@@ -55,6 +55,8 @@ using ::paddle::dialect::Conv2dDirectOp;
 using ::paddle::dialect::Conv2dDirectPackWeightOp;
 using ::paddle::dialect::Conv2dDwOp;
 using ::paddle::dialect::Conv2dDwPackWeightOp;
+using ::paddle::dialect::Conv2dGdwOp;
+using ::paddle::dialect::Conv2dGdwPackWeightOp;
 using ::paddle::dialect::Conv2dExpandIm2colMmt4dOp;
 using ::paddle::dialect::Conv2dIm2colMmt4dOp;
 using ::paddle::dialect::Conv2dMmt4dPackWeightOp;
@@ -819,6 +821,10 @@ class OpSpecializationPass : public ::pir::Pass {
         if (format == "nc_kh_kw_nb") {
             PADDLE_ENFORCE_EQ(shape.size(), 4U, ::common::errors::InvalidArgument("depthwise packed rank mismatch"));
             required = shape[0] * shape[3];
+        } else if (format == "nc_kh_kw_m_nb") {
+            PADDLE_ENFORCE_EQ(shape.size(), 5U,
+                              ::common::errors::InvalidArgument("grouped depthwise packed rank mismatch"));
+            required = shape[0] * shape[4];
         } else if (format == "nc_kc_kw_nb_kb") {
             PADDLE_ENFORCE_EQ(shape.size(), 6U, ::common::errors::InvalidArgument("direct1d packed rank mismatch"));
             required = shape[2] * shape[5];
@@ -1409,6 +1415,55 @@ class OpSpecializationPass : public ::pir::Pass {
                 return;
             }
         }
+        if (spatial == 1 && !real_output_int8 && format == "NWC" && input_type.dtype() == output_dtype &&
+            strides.size() == 1U && dilations.size() == 1U && pads.size() == 2U &&
+            pads[0] >= 0 && pads[1] >= 0 &&
+            input_shape.size() == 3U && output_shape.size() == 3U &&
+            group > 1 && weight_shape[1] == 1 &&
+            weight_shape[0] > 0 && weight_shape[0] % group == 0 &&
+            (weight_shape[0] / group == 2 || weight_shape[0] / group == 4) &&
+            (input_shape[2] < 0 || input_shape[2] == group) && output_shape[2] == weight_shape[0]) {
+            const int64_t mult = weight_shape[0] / group;
+            const std::vector<int64_t> kernel_2d{ 1, kernel[0] };
+            const std::vector<int64_t> strides_2d{ 1, strides[0] };
+            const std::vector<int64_t> dilations_2d{ 1, dilations[0] };
+            const std::vector<int64_t> paddings_2d{ 0, pads[0], 0, pads[1] };
+            if (hlir::framework::SupportsGdwKernel(caps_, conv, group, mult, kernel_2d, strides_2d, dilations_2d)) {
+                auto * ctx = builder.ir_context();
+                const auto view = [&](const char * name, ::pir::Value value) {
+                    const ::pir::AttributeMap attrs{
+                        { "axis", ::pir::ArrayAttribute::get(ctx, { ::pir::Int64Attribute::get(ctx, 1) }) }
+                    };
+                    return builder.Build({ value }, attrs, ::paddle::dialect::InferMetaForOp(name, { value }, attrs),
+                                         ctx->GetRegisteredOpInfo(name))->result(0);
+                };
+                const auto tile     = hlir::framework::DecideInnerTileGdw(caps_, conv, group);
+                const auto input_2d = view("pd_op.unsqueeze", input);
+                auto       pack     = builder.Build<Conv2dGdwPackWeightOp>(weight, tile.nb, mult);
+                const auto prepared = PrepareQuantization(builder, conv, bias, act, 0, group,
+                                                          pack.result(0), "nc_kh_kw_m_nb", false);
+                const std::vector<int64_t> output_shape_2d{ output_shape[0], 1, output_shape[1], output_shape[2] };
+                auto specialized = builder.Build<Conv2dGdwOp>(
+                    input_2d, pack.result(0), prepared.bias, prepared.min, prepared.max, prepared.pad,
+                    output_shape_2d, tile.mb, tile.nb, mult, "NHWC", strides_2d, paddings_2d, dilations_2d,
+                    kernel_2d, DenseEpilogue(/*hp_bias=*/false, prepared.precision),
+                    prepared.scale, prepared.correction, prepared.out_zp, prepared.precision);
+                PreserveAlgorithmGeometry(conv, specialized.operation());
+                specialized->set_attribute(
+                    "logical_weight_shape",
+                    ::pir::ArrayAttribute::get(ctx, {
+                        ::pir::Int64Attribute::get(ctx, weight_shape[0]),
+                        ::pir::Int64Attribute::get(ctx, 1),
+                        ::pir::Int64Attribute::get(ctx, 1),
+                        ::pir::Int64Attribute::get(ctx, weight_shape[2]),
+                    }));
+                ::pir::CopySourceProvenance(conv->result(0), specialized.result(0));
+                const auto output_1d = view("pd_op.squeeze", specialized.result(0));
+                ::pir::ReplaceValueAndOutputs(conv->result(0), output_1d, outputs);
+                conv->Erase();
+                return;
+            }
+        }
         const bool reduction = UseFp32ConvReduction(conv);
         const auto direct = spatial == 1 && !reduction ? hlir::framework::QueryDirectConvCapability(
             caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group, weight_shape[1]) :
@@ -1544,11 +1599,39 @@ class OpSpecializationPass : public ::pir::Pass {
             return;
         }
 
+        const auto input_type = input.type().dyn_cast<DenseTensorType>();
+        const bool grouped_depthwise =
+            !real_output_int8 && data_format == "NHWC" && input_type && input_type.dtype() == output_dtype &&
+            strides.size() == 2U && dilations.size() == 2U && kernel_size.size() == 2U && paddings.size() == 4U &&
+            paddings[0] >= 0 && paddings[1] >= 0 && paddings[2] >= 0 && paddings[3] >= 0 &&
+            group > 1 && filter_shape.size() == 4U && filter_shape[1] == 1 &&
+            filter_shape[0] > 0 && filter_shape[0] % group == 0 &&
+            (filter_shape[0] / group == 2 || filter_shape[0] / group == 4) &&
+            input_shape.size() == 4U && shape.size() == 4U &&
+            (input_shape[3] < 0 || input_shape[3] == group) &&
+            shape[3] == filter_shape[0];
+        if (grouped_depthwise) {
+            const int64_t mult = filter_shape[0] / group;
+            if (hlir::framework::SupportsGdwKernel(caps_, conv, group, mult, kernel_size, strides, dilations)) {
+                const auto tile = hlir::framework::DecideInnerTileGdw(caps_, conv, group);
+                auto       pack = builder.Build<Conv2dGdwPackWeightOp>(filter, tile.nb, mult);
+                const auto prepared = prepare(pack.result(0), "nc_kh_kw_m_nb");
+                auto       specialized = builder.Build<Conv2dGdwOp>(
+                    input, pack.result(0), prepared.bias, prepared.min, prepared.max, prepared.pad, shape, tile.mb,
+                    tile.nb, mult, data_format, strides, paddings, dilations, kernel_size,
+                    DenseEpilogue(/*hp_bias=*/false, prepared.precision),
+                    prepared.scale, prepared.correction, prepared.out_zp, prepared.precision);
+                PreserveAlgorithmGeometry(conv, specialized.operation());
+                ::pir::ReplaceValueAndOutputs(conv->result(0), specialized.result(0), outputs);
+                conv->Erase();
+                return;
+            }
+        }
+
         // The target capability table owns dtype, geometry and packing ABI.
         // The pass adds the debug override and the shared residency floor;
         // int8 specialization remains independent of future int8 execution.
         static const bool direct_disabled = std::getenv("SPINE_DISABLE_DIRECT_CONV") != nullptr;
-        const auto        input_type      = input.type().dyn_cast<DenseTensorType>();
         const auto direct =
             hlir::framework::QueryDirectConvCapability(
                 caps_, input_type.dtype(), output_dtype, kernel_size, strides, dilations, group, filter_shape[1]);

@@ -59,6 +59,8 @@ void RegisterOperatorDialect() {
         dialect->RegisterOp<Conv2dDirectOp>();
         dialect->RegisterOp<Conv2dDwOp>();
         dialect->RegisterOp<Conv2dDwPackWeightOp>();
+        dialect->RegisterOp<Conv2dGdwOp>();
+        dialect->RegisterOp<Conv2dGdwPackWeightOp>();
         dialect->RegisterOp<Pool1DAvgOp>();
         dialect->RegisterOp<Pool1DMaxOp>();
         dialect->RegisterOp<Pool3DAvgOp>();

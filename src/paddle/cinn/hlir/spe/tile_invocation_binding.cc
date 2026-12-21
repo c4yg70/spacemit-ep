@@ -1090,6 +1090,10 @@ void VerifyBlockAccess(const OpTileInvocation & invocation, uint32_t operand_ind
     ProveBlockPredicate(normalized.required_guard, RequireCoverage(invocation));
 }
 
+void VerifyInvocationPredicate(const OpTileInvocation & invocation, const ir::Expr & predicate) {
+    ProveBlockPredicate(predicate, RequireCoverage(invocation));
+}
+
 void VerifyPointwiseAccess(const OpTileInvocation & invocation, uint32_t operand_index, uint32_t access_id,
                            const framework::TensorRegion & output_block, const NormalizedPointwiseSpan & normalized) {
     VerifyOperandAccess(invocation, operand_index, access_id);

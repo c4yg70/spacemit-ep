@@ -197,6 +197,10 @@ std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const Operator
                                                                   const std::vector<SpineTensorInfo> &,
                                                                   const SpineTensorInfo &,
                                                                   const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateAlgorithmGdwDispatch(const OperatorItem &,
+                                                            const std::vector<SpineTensorInfo> &,
+                                                            const SpineTensorInfo &,
+                                                            const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateAlgorithmPoolDispatch(const OperatorItem &,
                                                              const std::vector<SpineTensorInfo> &,
                                                              const SpineTensorInfo &,
