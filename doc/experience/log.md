@@ -1,5 +1,9 @@
 # 经验变更
 
+## 2026-12-21
+
+* 新增 [K3 上 RVV INT8 填充的零步长加载](kernel/rvv-int8-pad-broadcast.md)，记录如何用相同源码、不同工具链和相反方向的卷积窗口定位广播指令变化。
+
 ## 2026-12-17
 
 * 新增 [高秩形状的末轴反例](default/rank-boundaries.md) 和 [协作网格的空分片](default/cooperative-barriers.md)，区分准入、计划选择与实际执行。

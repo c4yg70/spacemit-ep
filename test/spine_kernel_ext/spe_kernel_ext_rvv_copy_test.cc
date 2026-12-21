@@ -674,6 +674,11 @@ TEST(SpeIm2col2dNcRvvTest, Int8K7x1S1x1InteriorBoundaryAndGroups) {
     RunIm2colCase<int8_t, 7, 1, 1, 1>({ 17, 23 }, 43, 19, 7, 9, { 1, 1 }, { 8, 11 }, 2, 3, 23);
 }
 
+TEST(SpeIm2col2dNcRvvTest, Int8VerticalPaddingSpansMultipleVectors) {
+    // One more channel than e8,m8 VLMAX on K3. Exercise both padded edges and an unpaired last row.
+    RunIm2colCase<int8_t, 7, 1, 1, 1>({ 9, 2 }, 1025, 1025, 0, 0, { 0, 0 }, { 9, 2 }, 3, 0, -113);
+}
+
 // The common ABI is the lowering fallback for dilated convolutions and for
 // geometries the fixed-template inventory does not export. These cases pin the
 // rvv body to the scalar reference over the whole runtime-geometry surface:

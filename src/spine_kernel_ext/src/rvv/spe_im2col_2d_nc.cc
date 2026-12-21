@@ -66,9 +66,12 @@ template <> inline void ZeroChannels<_spe_fp16_>(_spe_fp16_ * dst, int64_t count
 }
 
 template <> inline void ZeroChannels<int8_t>(int8_t * dst, int64_t count, int8_t value) {
+    // GCC 15 can fold a per-chunk broadcast into a slow zero-stride load on K3.
+    // Initialize every lane once and limit each store to the remaining channels.
+    const auto pad = __riscv_vmv_v_x_i8m8(value, __riscv_vsetvlmax_e8m8());
     while (count > 0) {
         const size_t vl = __riscv_vsetvl_e8m8(count);
-        __riscv_vse8_v_i8m8(dst, __riscv_vmv_v_x_i8m8(value, vl), vl);
+        __riscv_vse8_v_i8m8(dst, pad, vl);
         dst += vl;
         count -= static_cast<int64_t>(vl);
     }
