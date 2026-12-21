@@ -44,3 +44,6 @@ isl;https://libisl.sourceforge.io/isl-0.25.tar.bz2;67d74a756d0f77ac93eb47cb3ff94
 onnxruntime_rv64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-1.31.1%2Bspacemit.a0.tar.gz;83775958f776c9fd9f37e5688f02716c74332a26
 onnxruntime_rv64_ohos;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-ohos-1.31.1%2Bspacemit.a0.tar.gz;fd13ca387a08850abde16cd7073edca5c0b5d3a0
 onnxruntime_x86_64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-x86_64-1.31.1%2Bspacemit.a0.tar.gz;9503584c8b99135de2ac5de504510ccc051efd25
+spine_runtime_x86_64;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.x86_64.0.7.6.tar.gz;64b42f76d237776ce3ed09681635d09a40073628
+spine_runtime_riscv64;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.0.7.6.tar.gz;8773b6a9709a33ff390fe8b35653f4c72b5b730e
+spine_runtime_riscv64_ohos;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.ohos.0.7.6.tar.gz;3c2cf0b59b8d7035c23a62b920f4da2613b99caa

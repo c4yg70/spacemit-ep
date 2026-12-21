@@ -24,6 +24,11 @@
 
 ### 构建
 
+构建时，CMake 按目标平台下载并校验 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)。
+x86_64 主工程和 RISC-V 子工程分别选择对应的包，OpenHarmony 使用独立的 musl 版本。
+本地开发可传 `-DSPINE_RUNTIME_SOURCE_DIR=/path/to/spine-runtime`，从已初始化子模块的独立源码树构建共享库。
+两种方式都只用于构建。安装和部署时需另外提供 SpeRT，见[发布包使用说明](Release_README.md#包形态与目录)。
+
 EP 使用预编译或已安装的 ONNX Runtime SDK。
 未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake 会按目标平台自动从 `cmake/deps.txt` 下载对应架构的
 预编译 SDK（`rv64`、`rv64-ohos`、`x86_64`）。如需使用本地自定义 SDK，可将 `ONNXRUNTIME_INSTALL_DIR`
@@ -31,7 +36,7 @@ EP 使用预编译或已安装的 ONNX Runtime SDK。
 以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，然后初始化子模块。
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init thirdparty/spine-kernel
 ```
 
 #### RISC-V 64 交叉编译
@@ -113,7 +118,7 @@ bash scripts/release-package-spacemit-ort.sh riscv64 Release
 ```
 
 发布包包含 SDK 头文件、EP/ORT 库、示例和 Python wheel；仅当输入 ORT SDK 带有 perf 工具时，
-才会将它复制到发布包的 `bin/`。发布包同时携带 `libspacemit_core.so`，其中包含匹配的 SpeRT 运行时。
+才会将它复制到发布包的 `bin/`。发布包中的 `libspacemit_core.so` 动态链接外部 `libspert.so.1`。
 
 发布包包含本仓库构建的 [onnx_test_runner](tools/onnx_test_runner/README.md)，
 只依赖 ORT 公共 SDK 和 ONNX/protobuf，支持 CPU 或标准 plugin EP 精度测试，不使用 ORT 内部测试源码。
@@ -163,25 +168,22 @@ Python wheel 仍由 `SPACEMIT_EP_BUILD_PYTHON` 和 `SPACEMIT_EP_BUILD_EPC_PYTHON
 
 ## 外部依赖
 
-SpacemiT 内部依赖通过 `git submodule`（位于 `thirdparty/`）管理；其余第三方库与预编译 ONNX Runtime SDK 通过 `cmake/deps.txt` + FetchContent 管理。
+`spine-kernel` 和可选的 `spine-mlir` 通过 Git 子模块管理。预编译 SpeRT 和 ONNX Runtime SDK 通过 `cmake/deps.txt` + FetchContent 管理。
 
 ### 更新子模块版本
 
 将某个子模块切换到新的 commit / tag / branch。先将 `SUBMODULE_REVISION` 设置为目标版本，
-以下以 `spine-runtime` 为例：
+以下以 `spine-kernel` 为例：
 
 ```bash
-SUBMODULE_PATH=thirdparty/spine-runtime
+SUBMODULE_PATH=thirdparty/spine-kernel
 git -C "$SUBMODULE_PATH" fetch
 git -C "$SUBMODULE_PATH" checkout "$SUBMODULE_REVISION"
 git add "$SUBMODULE_PATH"
 pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 ```
 
-架构信息由 `spine-runtime` 提供。更新其子模块 `spine-tcm` 时，先在 `spine-runtime`
-仓库提交新的嵌套 gitlink，再在本仓库更新并提交 `thirdparty/spine-runtime` gitlink。
-
-同时需更新 `cmake/spacemit_extern.cmake` 中对应的注释（如有）。
+升级 SpeRT 时同步更新 `cmake/deps.txt` 中三个目标包的下载地址和校验值。
 
 关键依赖：
 
@@ -189,7 +191,7 @@ pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 |------|------|------|------|
 | **onnxruntime** | 1.31.1+spacemit.a0 | FetchContent | 预编译 ONNX Runtime SDK（`cmake/deps.txt`） |
 | **spine-kernel** | 内部 | submodule | SpacemiT 高性能 RVV 内核库 |
-| **spine-runtime** | 内部 | submodule | 执行运行时及架构信息（递归包含 spine-tcm） |
+| **spine-runtime** | 0.7.6 | FetchContent | 执行运行时及架构信息，部署时由系统或外部安装提供 |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
 | googletest | 1.17.0 | FetchContent | 单元测试框架 |

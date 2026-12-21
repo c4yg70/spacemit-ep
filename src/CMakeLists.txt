@@ -10,8 +10,7 @@ add_subdirectory(paddle)
 add_subdirectory(backend)
 add_subdirectory(frontend)
 
-# The standalone runtime is independent of CINN and of the EP: it consumes a
-# bundle and libspacemit_core.so and nothing else.
+# The standalone runtime uses core and external SpeRT without CINN or the EP.
 add_subdirectory(epc_runtime)
 
 if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)

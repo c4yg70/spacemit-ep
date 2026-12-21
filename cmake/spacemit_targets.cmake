@@ -186,9 +186,6 @@ function(spine_install_core_headers)
   install(
     FILES ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
           ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
-          ${SPERT_INCLUDE_DIR}/spert.hpp
-          ${SPERT_INCLUDE_DIR}/spert_engine.hpp
-          ${SPERT_INCLUDE_DIR}/spert_abi.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
           ${SPINE_TENSOR_TYPES_HEADERS}

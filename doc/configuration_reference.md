@@ -133,7 +133,7 @@ bundle 格式，运行时不加载）。
 | `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 
 [编译产物导出](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
-[SpeRT 环境配置](../thirdparty/spine-runtime/docs/dev/development.md)
+[SpeRT 0.7.6 发布页](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)
 
 ## ORT SessionOptions
 

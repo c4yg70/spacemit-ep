@@ -28,7 +28,7 @@
 
 | 形态 | 包名格式 | `manifest.json` | 适用场景 |
 | --- | --- | --- | --- |
-| **带 ONNX Runtime（默认）** | `spacemit-ort.<platform>.<version>` | `"bundle_ort": true` | 开箱即用，叠加 ONNX Runtime SDK 与 SpacemiT-EP，同时支持 Default Eager 与 EPC AOT |
+| **带 ONNX Runtime（默认）** | `spacemit-ort.<platform>.<version>` | `"bundle_ort": true` | 叠加 ONNX Runtime SDK 与 SpacemiT-EP，同时支持 Default Eager 与 EPC AOT |
 | **仅 SpacemiT-EP** | `spacemit-ep.<platform>.<version>` | `"bundle_ort": false` | 配合外部已部署的 ONNX Runtime（`>= 1.31.1`），或仅需独立 EPC AOT 运行时与编译工具 |
 
 `<platform>` 支持 `riscv64`（Linux）、`riscv64.ohos`（OpenHarmony）和 `x86_64`（Linux 主机编译与调试）。
@@ -51,7 +51,10 @@
 └── scripts/      # 示例构建脚本及目标平台 toolchain 文件
 ```
 
-发布包内置 `libspacemit_core.so` 及其匹配的 SpeRT 运行时；运行工具或加载共享库时需将包内 `lib/` 加入动态库搜索路径。`onnxruntime_perf_test` 仅在打包所用的 ORT SDK 提供该工具时包含。
+SDK、ccpkg 和两种 Python wheel 均不附带 SpeRT 头文件或库。请安装与平台匹配的 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)。
+Linux 预编译库需要 glibc 2.38 及 GLIBCXX_3.4.30 或更新版本。OpenHarmony 使用文件名带 `.ohos.` 的包。
+运行工具、加载 EP 或使用 Python 时，动态加载器必须能找到外部的 `libspert.so.1`。使用发布包时还需将包内 `lib/` 加入动态库搜索路径。
+`onnxruntime_perf_test` 仅在打包所用的 ORT SDK 提供该工具时包含。
 
 ---
 
@@ -61,7 +64,7 @@ Default Eager 模式通过 ONNX Runtime 标准 plugin EP API 加载 SpacemiT EP�
 
 ### 快速运行
 
-以下命令从解压后的发布包根目录执行，将 `MODEL_PATH` 设为 ONNX 模型路径。若使用独立部署的 SpeRT，可将 `SPERT_LIB_DIR` 指向其库目录。
+以下命令从解压后的发布包根目录执行，将 `MODEL_PATH` 设为 ONNX 模型路径。若 SpeRT 未安装在系统搜索路径中，可将 `SPERT_LIB_DIR` 指向其库目录。
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/lib${SPERT_LIB_DIR:+:$SPERT_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -201,7 +204,7 @@ outputs = session.run(None, {session.get_inputs()[0].name: input_data})
 
 ## EPC AOT
 
-EPC AOT 模式使用 TileCompiler 在离线阶段将静态 ONNX 模型编译为独立的 EPC bundle（包含 `model.json`、`model.so` 与 `weights.safetensors`）。设备端仅需 `libspacemit_epc_runtime.so` 与 `libspacemit_core.so`，无需安装或链接 ONNX Runtime。
+EPC AOT 模式使用 TileCompiler 在离线阶段将静态 ONNX 模型编译为独立的 EPC bundle（包含 `model.json`、`model.so` 与 `weights.safetensors`）。设备端需要 `libspacemit_epc_runtime.so`、`libspacemit_core.so` 和外部 `libspert.so.1`，无需安装或链接 ONNX Runtime。
 
 ### 编译工具与 Kit
 
@@ -211,7 +214,18 @@ EPC AOT 模式使用 TileCompiler 在离线阶段将静态 ONNX 模型编译为�
 - `ccpkg/lib/` 按目标平台存放配套的 `libspacemit_core.so*` 与 `target.txt`：
   - `x86_64` 包包含 `x86_64`、`riscv64`（若构建时配置了 `RISCV_OHOS_ROOT_PATH`，还包含 `riscv64_ohos`）多套 kit。
   - `riscv64` 包包含 `riscv64` kit；`riscv64.ohos` 包包含 `riscv64_ohos` kit。
-- `tools/epc_aot/epc_cli` 已配置相对 `$ORIGIN/../../lib` 的运行时库搜索路径，解压后可直接运行；C++ 交叉编译器作为外部依赖单独提供。
+- `tools/epc_aot/epc_cli` 已配置相对 `$ORIGIN/../../lib` 的运行时库搜索路径。编译器和 SpeRT 开发包由外部提供。
+
+TileCompiler 的主机编译器和设备编译器、MLIR 的设备编译器都需要能找到对应平台的 `spert.hpp` 和 `-lspert`。
+主机可将 SpeRT 前缀下的 `include` 和 `lib` 分别加入 `CPLUS_INCLUDE_PATH` 和 `LIBRARY_PATH`。
+交叉编译时将目标包安装到工具链 sysroot，或让 `SPACEMIT_EPC_DEVICE_CXX` 指向添加目标路径的包装脚本，例如：
+
+```bash
+#!/bin/bash
+exec "$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++" -I"$DEVICE_SPERT/include" -L"$DEVICE_SPERT/lib" "$@"
+```
+
+使用此脚本前，导出 `DEVICE_SPERT` 指向解压后的 RISC-V Linux 包根目录，并导出 `RISCV_ROOT_PATH`。
 
 **在 x86_64 主机为 K3（Linux glibc）编译：**
 
@@ -225,7 +239,7 @@ export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.<version>"
 
 **在 x86_64 主机为 OpenHarmony（`riscv64_ohos` musl）编译：**
 
-将 `SPACEMIT_EPC_DEVICE_CXX` 指向 OpenHarmony 工具链中的 `riscv64-unknown-linux-musl-clang++`，编译器会根据目标三元组自动选用 `ccpkg/lib/riscv64_ohos` 并按 OpenHarmony 规范链接（生成的 `model.so` 仅依赖 `libspacemit_core.so.2` 与 `libc.so`）：
+将 `SPACEMIT_EPC_DEVICE_CXX` 指向 OpenHarmony 工具链中的 `riscv64-unknown-linux-musl-clang++`，编译器会根据目标三元组自动选用 `ccpkg/lib/riscv64_ohos` 并按 OpenHarmony 规范链接（目标端须提供 OpenHarmony 版 `libspert.so.1`）：
 
 ```bash
 "$HOST_PACKAGE/tools/epc_aot/epc_cli" \
@@ -240,7 +254,7 @@ export HOST_PACKAGE="$PWD/spacemit-ort.x86_64.<version>"
 
 ### C++ 独立部署
 
-EPC C/C++ 头文件为 `include/spacemit_ep/spacemit_epc.h`，运行时仅依赖 `libspacemit_epc_runtime.so` 与 `libspacemit_core.so`。包内 `samples/epc_model_runner.cc` 提供了零 ORT 依赖的完整参考实现。
+EPC C/C++ 头文件为 `include/spacemit_ep/spacemit_epc.h`，运行时依赖 `libspacemit_epc_runtime.so`、`libspacemit_core.so` 和外部 SpeRT。包内 `samples/epc_model_runner.cc` 提供了零 ORT 依赖的完整参考实现。
 
 先从发布包构建示例（详见[编译包内示例](#编译包内示例)），随后在目标设备运行：
 
@@ -277,7 +291,7 @@ export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ### Python 独立推理
 
-`python/spacemit_epc-*.whl` 提供 `spacemit_epc.InferenceSession`，用于直接加载已编译的 EPC bundle。该包内置 EPC 运行时与核心库，仅依赖 NumPy，无需安装 ONNX Runtime 或 `onnxruntime-ep-spacemit`。
+`python/spacemit_epc-*.whl` 提供 `spacemit_epc.InferenceSession`，用于直接加载已编译的 EPC bundle。该包内置 EPC 运行时与核心库，依赖 NumPy 和外部 `libspert.so.1`，无需安装 ONNX Runtime 或 `onnxruntime-ep-spacemit`。
 
 ```bash
 python3 -m venv .venv
@@ -304,6 +318,9 @@ with spacemit_epc.InferenceSession("bundle-k3-t4") as session:
 ### CMake 与 pkg-config 集成
 
 发布包在 `lib/cmake/spacemit_ep/` 下提供标准 CMake Package 配置，在 `lib/pkgconfig/` 下提供可重定位 `.pc` 文件。
+
+将 SpeRT 安装前缀加入 `CMAKE_PREFIX_PATH`，或传入 `-Dspine-runtime_DIR=<prefix>/lib/cmake/spine-runtime`。
+使用 pkg-config 时将其 `lib/pkgconfig` 加入 `PKG_CONFIG_PATH`。直接调用 SpeRT 的手写链接命令需增加 `-lspert`。
 
 **CMake（`find_package`）：**
 

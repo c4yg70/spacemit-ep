@@ -6,8 +6,8 @@
 #include "contrib_ops/rotary_embedding.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "contrib_ops/yolo_decode.h"
-#include "sched/internal.h"
 #include "spacemit_ep_core.h"
+#include "spert.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -137,13 +137,6 @@ struct Owner {
         EXPECT_TRUE(blocks.empty());
     }
 };
-
-spert::Context * Worker(spert::detail::Tile & tile, int64_t id, int64_t workers) {
-    tile.pid[0]  = id;
-    tile.gdim[0] = workers;
-    tile.gdim[1] = tile.gdim[2] = 1;
-    return reinterpret_cast<spert::Context *>(&tile);
-}
 
 // Kernel selection describes backend compute cores. Even an explicit no-TCM
 // invocation must execute on those real workers, rather than the host thread.
@@ -357,9 +350,13 @@ template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_r
     }
     if (capacity) {
         GTEST_FLAG_SET(death_test_style, "threadsafe");
-        spert::detail::Tile tile{};
         EXPECT_DEATH(
-            whole::SwinAttentionForward(Worker(tile, 0, capacity + 1), owner.slot, inputs.data(), 5, &result, 1),
+            {
+                spert::Stream stream(spert::default_backend(), 1);
+                LaunchWorkers(stream, capacity + 1, [&](spert::Context * worker) {
+                    whole::SwinAttentionForward(worker, owner.slot, inputs.data(), 5, &result, 1);
+                });
+            },
             "prepared capacity");
     }
 }
@@ -796,9 +793,14 @@ TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoudAndBindValidatesErrors) {
     inputs[0].data = inputs[1].data = inputs[2].data = data.data();
     view.data                                        = out.data();
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    spert::detail::Tile tile{};
-    EXPECT_DEATH(whole::AttentionForward(Worker(tile, 0, 2), owner.slots[0], inputs, 3, &view, 1),
-                 "shared workspace is not bound");
+    EXPECT_DEATH(
+        {
+            spert::Stream stream(spert::default_backend(), 1);
+            LaunchWorkers(stream, 2, [&](spert::Context * worker) {
+                whole::AttentionForward(worker, owner.slots[0], inputs, 3, &view, 1);
+            });
+        },
+        "shared workspace is not bound");
 
     // Mismatched runtime.num_threads vs prepared site workers is rejected.
     owner.fail_managed        = false;

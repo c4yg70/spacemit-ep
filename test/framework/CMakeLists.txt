@@ -15,7 +15,7 @@ spine_add_executable(
 target_include_directories(
   ${TARGET_FRAMEWORK_TEST_NAME}
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../common ${CMAKE_SOURCE_DIR}/include
-          ${SPINE_KERNEL_SRC_DIR}/inc ${SPINE_RUNTIME_SOURCE_DIR}/src)
+          ${SPINE_KERNEL_SRC_DIR}/inc)
 
 target_link_libraries(
   ${TARGET_FRAMEWORK_TEST_NAME}

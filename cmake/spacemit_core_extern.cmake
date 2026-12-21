@@ -33,49 +33,55 @@ onnxruntime_fetchcontent_makeavailable(fmt)
 set(FMT_INCLUDE_DIR ${fmt_SOURCE_DIR}/include)
 
 # --------------------------------------------------------------------------- #
-# Third-party sources are vendored as git submodules under thirdparty/.
 set(SPACEMIT_THIRDPARTY_DIR ${SPACEMIT_EP_ROOT_DIR}/thirdparty)
-
-if(NOT SPINE_RUNTIME_SOURCE_DIR)
-  set(SPINE_RUNTIME_SOURCE_DIR "${SPACEMIT_THIRDPARTY_DIR}/spine-runtime")
-endif()
-cmake_path(ABSOLUTE_PATH SPINE_RUNTIME_SOURCE_DIR BASE_DIRECTORY
-           "${SPACEMIT_EP_ROOT_DIR}" NORMALIZE)
-
-# --------------------------------------------------------------------------- #
-set(SPERT_BUILD_SAMPLES
-    OFF
-    CACHE BOOL "" FORCE)
-set(SPERT_BUILD_TESTS
-    OFF
-    CACHE BOOL "" FORCE)
-set(SPERT_ENABLE_TRACE
-    ON
-    CACHE BOOL "" FORCE)
 find_package(Threads REQUIRED)
-FetchContent_Declare(spine-runtime SOURCE_DIR "${SPINE_RUNTIME_SOURCE_DIR}"
-                                   EXCLUDE_FROM_ALL)
-FetchContent_MakeAvailable(spine-runtime)
-FetchContent_GetProperties(spine-runtime SOURCE_DIR SPINE_RUNTIME_SOURCE_DIR)
-FetchContent_GetProperties(mimalloc SOURCE_DIR SPERT_MIMALLOC_SOURCE_DIR)
-
-# Make sure submodules have been checked out before configuring.
-set(_required_spine_sources
-    "${SPACEMIT_THIRDPARTY_DIR}/spine-kernel" "${SPINE_RUNTIME_SOURCE_DIR}"
-    "${SPINE_RUNTIME_SOURCE_DIR}/thirdparty/spine-tcm")
-foreach(_source IN LISTS _required_spine_sources)
-  if(NOT _source OR NOT EXISTS "${_source}/CMakeLists.txt")
+if(SPINE_RUNTIME_SOURCE_DIR)
+  cmake_path(ABSOLUTE_PATH SPINE_RUNTIME_SOURCE_DIR BASE_DIRECTORY
+             "${SPACEMIT_EP_ROOT_DIR}" NORMALIZE)
+  set(SPERT_BUILD_SAMPLES
+      OFF
+      CACHE BOOL "" FORCE)
+  set(SPERT_BUILD_TESTS
+      OFF
+      CACHE BOOL "" FORCE)
+  set(SPERT_ENABLE_TRACE
+      ON
+      CACHE BOOL "" FORCE)
+  FetchContent_Declare(spine-runtime SOURCE_DIR "${SPINE_RUNTIME_SOURCE_DIR}"
+                                     EXCLUDE_FROM_ALL)
+  FetchContent_MakeAvailable(spine-runtime)
+  FetchContent_GetProperties(mimalloc SOURCE_DIR SPERT_MIMALLOC_SOURCE_DIR)
+  set(SPERT_INCLUDE_DIR "${SPINE_RUNTIME_SOURCE_DIR}/include")
+  set(SPERT_TARGET spert)
+else()
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" AND SPACEMIT_BUILD_OHOS)
+    set(_runtime_dep spine_runtime_riscv64_ohos)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+    set(_runtime_dep spine_runtime_riscv64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"
+         AND NOT SPACEMIT_BUILD_OHOS)
+    set(_runtime_dep spine_runtime_x86_64)
+  else()
     message(
       FATAL_ERROR
-        "${_source} is empty. "
-        "Initialize submodules first: git submodule update --init --recursive")
+        "No prebuilt spine-runtime for ${CMAKE_SYSTEM_PROCESSOR}. Set SPINE_RUNTIME_SOURCE_DIR."
+    )
   endif()
-endforeach()
-unset(_source)
-unset(_required_spine_sources)
-
+  FetchContent_Declare(
+    spine_runtime_sdk
+    URL "${DEP_URL_${_runtime_dep}}"
+    URL_HASH "SHA1=${DEP_SHA1_${_runtime_dep}}")
+  FetchContent_MakeAvailable(spine_runtime_sdk)
+  # The target package is outside the toolchain sysroot.
+  set(spine-runtime_DIR
+      "${spine_runtime_sdk_SOURCE_DIR}/lib/cmake/spine-runtime")
+  find_package(spine-runtime CONFIG REQUIRED NO_DEFAULT_PATH
+               NO_CMAKE_FIND_ROOT_PATH)
+  set(SPERT_INCLUDE_DIR "${spine_runtime_sdk_SOURCE_DIR}/include")
+  set(SPERT_TARGET spine-runtime::spert)
+  unset(_runtime_dep)
+endif()
 set(SPINE_RUNTIME_TARGET spacemit_core)
-set(SPERT_INCLUDE_DIR "${SPINE_RUNTIME_SOURCE_DIR}/include")
 
 # --------------------------------------------------------------------------- #
 set(SPINE_KERNEL_BUILD_BENCHMARKS
@@ -88,6 +94,12 @@ set(SPINE_KERNEL_BUILD_SHARED_LIB
     OFF
     CACHE BOOL "" FORCE)
 if(NOT DEFINED SPINE_KERNEL_SRC_DIR)
+  if(NOT EXISTS "${SPACEMIT_THIRDPARTY_DIR}/spine-kernel/CMakeLists.txt")
+    message(
+      FATAL_ERROR
+        "Initialize spine-kernel: git submodule update --init thirdparty/spine-kernel"
+    )
+  endif()
   FetchContent_Declare(spine-kernel SOURCE_DIR
                                     ${SPACEMIT_THIRDPARTY_DIR}/spine-kernel)
   onnxruntime_fetchcontent_makeavailable(spine-kernel)
