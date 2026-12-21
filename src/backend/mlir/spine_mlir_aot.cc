@@ -251,15 +251,17 @@ void ExportMlirEpcBundle(epc::SpineEpcSink &              sink,
         out.close();
         SPINE_EXPECT(out, "cannot write MLIR EPC shim {}", shim_source);
     }
-    const auto march   = artifacts.march.empty() ? "rv64gcv" : artifacts.march;
-    const auto command = fmt::format("{} -march={} -std=c++17 -O2 -fPIC -shared -Wl,-z,defs -I{} {} {} {} -o {}",
-                                     Quote(riscv_cxx), march, Quote((kit / "include").string()), Quote(shim_source),
-                                     Quote(node_object.string()), Quote(core_lib.string()), Quote(bundle_dso));
+    const auto march = artifacts.march.empty() ? "rv64gcv" : artifacts.march;
+    const auto command =
+        fmt::format("{} -march={} -std=c++17 -O2 -fPIC -shared -Wl,-z,defs -I{} {} {} {} -lspert -o {}",
+                    Quote(riscv_cxx), march, Quote((kit / "include").string()), Quote(shim_source),
+                    Quote(node_object.string()), Quote(core_lib.string()), Quote(bundle_dso));
     // No shell: the link runs through fork + execvp with the arguments
     // passed verbatim (the quoted command above is kept for error messages).
-    const auto result  = ::spacemit::utils::RunProcess(
-        { riscv_cxx, "-march=" + std::string(march), "-std=c++17", "-O2", "-fPIC", "-shared", "-Wl,-z,defs",
-           "-I" + (kit / "include").string(), shim_source, node_object.string(), core_lib.string(), "-o", bundle_dso });
+    const auto result =
+        ::spacemit::utils::RunProcess({ riscv_cxx, "-march=" + std::string(march), "-std=c++17", "-O2", "-fPIC",
+                                        "-shared", "-Wl,-z,defs", "-I" + (kit / "include").string(), shim_source,
+                                        node_object.string(), core_lib.string(), "-lspert", "-o", bundle_dso });
     if (!result.exited) {
         SPINE_THROW_EX("MLIR EPC link terminated by signal {}: {}", result.signal, command);
     }

@@ -53,6 +53,9 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 
 ## 快速开始
 
+请先在主机和设备上安装对应平台的 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)，确保动态加载器能找到 `libspert.so.1`。
+SDK、ccpkg 和 Python wheel 均不含 SpeRT。EPC 编译还需为主机和目标编译器提供 SpeRT 头文件和链接库，见[编译工具与 Kit](doc/Release_README.md#编译工具与-kit)。
+
 ### Default Eager
 
 在目标设备上解压匹配架构与操作系统（Linux / OpenHarmony）的发布包，从包根目录执行。

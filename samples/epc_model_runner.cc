@@ -1,11 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpaceMiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-// Runs a bundle produced by epc_cli, in a process that links
-// neither onnxruntime nor the EP. That is the point of the sample: the only
-// non-system libraries it needs are libspacemit_epc_runtime.so and
-// libspacemit_core.so, which is what makes "compile once, run anywhere the core
-// library resolves" something you can check rather than something you assert.
+// Runs an epc_cli bundle with the EPC runtime, core and external SpeRT.
+// Neither ONNX Runtime nor the EP is required.
 //
 //   epc_model_runner --model <bundle-dir> [options]
 //

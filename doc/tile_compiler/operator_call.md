@@ -511,12 +511,11 @@ EmitC 共用 Prepare 与 Forward 的 `DLTensor` 生成逻辑。
 
 ## spacemit_core 打包与 JIT
 
-`spacemit_core` 统一包含原 SPE 内核及扩展实现、contrib 算子和 SpeRT 运行时对象。
-内核静态库保留 whole-archive 导出策略，Spert 对象以 PIC 编译，确保 JIT 直接使用的 `launch_impl` 和上下文符号也由 core 提供，宿主与 JIT 共用同一运行时实例。
-core 不再间接依赖独立的 `libspert.so`。
+`spacemit_core` 包含 SPE 内核及扩展实现、contrib 算子，内核静态库保留 whole-archive 导出策略。
+core、宿主和 EmitC 生成的共享库动态链接外部 SpeRT，共用同一运行时实例。
+EmitC 链接时传入 `libspacemit_core.so` 路径及 `-lspert`，编译器从外部开发包获取 SpeRT 头文件和库。
 
-EmitC 编译器只接收一个 `core_lib` 并链接 `libspacemit_core.so`，不再分别引用 `spacemit_spekernel` 或 `spert`。
-安装的 JIT 套件中，`ccpkg/lib/<machine>` 包含对应架构的 core、其 SONAME 链接与构建生成的 `target.txt`，`ccpkg/include` 包含 SPE 类型、SpeRT 所需头文件及 `spacemit_ep_core.h`、`spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。
+安装的 JIT 套件中，`ccpkg/lib/<machine>` 包含对应架构的 core、其 SONAME 链接与构建生成的 `target.txt`，`ccpkg/include` 包含 SPE 类型及 `spacemit_ep_core.h`、`spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。
 `cc_env.sh` 仅按安装位置设置套件根目录。
 x86 构建通过内部 `cmake/spine_ccpkg_runtime` 子工程同时准备 x86_64 与 riscv64 的 core。
 设备子构建不查找 ORT、ONNX 或 CINN，riscv64 产品只准备自身架构的套件。

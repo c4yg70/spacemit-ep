@@ -3,11 +3,8 @@
 
 #pragma once
 
-// The bundle's on-disk vocabulary, shared by the producer (tools/epc_cli, links
-// onnxruntime) and the consumer (src/epc_runtime, links nothing but
-// libspacemit_core.so). Header-only and free of any onnxruntime, absl or Paddle
-// include, so the runtime including it is not a reverse dependency -- it is the
-// one definition of the format both ends agree on.
+// Shared by the bundle producer and the standalone runtime. Keep the format
+// independent of ONNX Runtime, absl and Paddle headers.
 
 #include <algorithm>
 #include <cstdint>

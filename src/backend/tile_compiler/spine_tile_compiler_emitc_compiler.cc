@@ -82,8 +82,6 @@ void WriteSource(const std::filesystem::path & path, const std::string & text) {
     }
 }
 
-// The core DSO exports kernels, whole operators, and the Spert runtime.
-// RTLD_LOCAL loading and -z defs make this single-library contract explicit.
 void CompileUnit(const SpineEmitCToolchain &   toolchain,
                  const std::filesystem::path & source,
                  const std::filesystem::path & object) {
@@ -111,6 +109,7 @@ void LinkUnit(const SpineEmitCToolchain &                toolchain,
         args.push_back(object.string());
     }
     args.push_back(toolchain.core_lib);
+    args.push_back("-lspert");
     // Only an in-process artifact may reference its local kit. Shipped Forward
     // DSOs resolve the core SONAME on the deployment machine.
     if (local_runtime) {

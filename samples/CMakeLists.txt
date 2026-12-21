@@ -13,9 +13,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID MATCHES
 endif()
 
 if(DEFINED ONNXRUNTIME_PUBLIC_INCLUDE_DIRS)
-  # The EPC bundle runner is the one sample that links NO onnxruntime: it needs
-  # the runtime library and the core library and nothing else, which is the
-  # property the sample exists to demonstrate.
+  # The bundle runner uses EPC, core and external SpeRT without ORT.
   add_executable(epc_model_runner epc_model_runner.cc)
   spine_configure_target(epc_model_runner)
   target_include_directories(epc_model_runner
@@ -49,12 +47,14 @@ else()
   find_package(Threads REQUIRED)
   if(EXISTS "${SPACEMIT_SDK_ROOT}/include/spacemit_ep/spacemit_epc.h"
      AND EXISTS "${SPACEMIT_SDK_ROOT}/lib/libspacemit_epc_runtime.so")
+    find_package(spine-runtime CONFIG REQUIRED)
     add_executable(epc_model_runner epc_model_runner.cc)
     target_include_directories(epc_model_runner PRIVATE ${_sdk_include_dirs})
     target_link_directories(epc_model_runner PRIVATE "${SPACEMIT_SDK_ROOT}/lib")
     target_link_libraries(
-      epc_model_runner PRIVATE spacemit_epc_runtime spacemit_core
-                               Threads::Threads ${CMAKE_DL_LIBS})
+      epc_model_runner
+      PRIVATE spacemit_epc_runtime spacemit_core spine-runtime::spert
+              Threads::Threads ${CMAKE_DL_LIBS})
   endif()
   if(EXISTS "${SPACEMIT_SDK_ROOT}/include/onnxruntime/onnxruntime_c_api.h"
      OR EXISTS "${SPACEMIT_SDK_ROOT}/include/onnxruntime_c_api.h")

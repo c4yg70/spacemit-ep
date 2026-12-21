@@ -12,7 +12,7 @@ TileCompiler 将 PIR 编译成目标代码。EPC 默认用 TileCompiler 生成 b
 | 产物 | 职责 | 源码入口 |
 | --- | --- | --- |
 | `libonnxruntime_ep_spacemit.so` | ORT 插件，负责设备注册、图导入、分区和后端执行器装配。 | [EP 构建目标](../src/CMakeLists.txt) |
-| `libspacemit_core.so` | 公共内存分配、SpeRT、kernel artifacts 和整算子运行时。EP、生成代码和 EPC runtime 共用此 DSO。 | [core 构建目标](../src/spine_kernel_ext/CMakeLists.txt) |
+| `libspacemit_core.so` | 链接外部 SpeRT，提供 kernel artifacts 和整算子运行时。EP、生成代码和 EPC runtime 共用此 DSO。 | [core 构建目标](../src/spine_kernel_ext/CMakeLists.txt) |
 | `epc_cli` | 通过 ORT 和所选编译后端将完整的静态模型导出为 EPC bundle。 | [EPC 编译工具](../tools/epc_cli/) |
 | `libspacemit_epc_runtime.so` | 独立加载和执行 EPC bundle。运行依赖为 core 和系统库，面向 C、C++ 及 `spacemit_epc` Python 包。 | [EPC runtime 构建目标](../src/epc_runtime/CMakeLists.txt) |
 
@@ -419,7 +419,7 @@ Python 装载方式及运维参数见[配置参考](configuration_reference.md)�
 
 ## 运行时基础设施与内核
 
-- `libspacemit_core.so` 统一承载 SpeRT、SHA-256、profiling 与标准/扩展内核。
+- `libspacemit_core.so` 动态链接外部 `libspert.so.1`，承载 SHA-256、profiling 与标准/扩展内核。
   EP 内部从 [core.h](../src/core/core.h) 引入 SpeRT 公共接口与编译 ABI。
   独立 SDK 客户端直接包含 `spert.hpp`。普通存储用 `spert::Alloc(bytes)`，
   设备内存用 `spert::Alloc(bytes, spert::kMemMMZ)`，两者均用 `spert::Free(ptr)` 释放。

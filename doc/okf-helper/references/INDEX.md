@@ -27,7 +27,7 @@ NC 将 `[n,c]` 中的 n 行按列归约，CN 将 `[c,n]` 中的 n 列按行归�
 
 ## 运行库打包
 
-SPE 内核、扩展内核、Contrib 算子与 SpeRT 运行时统一打包为 `libspacemit_core.so`，TileCompiler JIT 只链接该库。
+SPE 内核、扩展内核、Contrib 算子统一打包为 `libspacemit_core.so`。TileCompiler JIT 同时链接该库和外部 SpeRT。
 既有内核命名空间和 artifact 选择规则不变。
 Contrib 使用独立的 `mlir::speir::speoperator` C++ 调用和以元素计步长的 `DLTensor`，不进入 SPE 内核注册表。
 详见[整算子调用约定](../../tile_compiler/operator_call.md)。
