@@ -151,6 +151,11 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Erf",                                "pd_op.erf"                     },
         { "Floor",                              "pd_op.floor"                   },
         { "Ceil",                               "pd_op.ceil"                    },
+        { "Round",                              "pd_op.round"                   },
+        { "Sign",                               "pd_op.sign"                    },
+        { "Mish",                               "pd_op.mish"                    },
+        { "Shrink",                             "pd_op.shrink"                  },
+        { "ThresholdedRelu",                    "pd_op.thresholded_relu"        },
         { "Clip",                               "pd_op.clip"                    },
         { "Gelu",                               "pd_op.gelu"                    },
         { "LeakyRelu",                          "pd_op.leaky_relu"              },
@@ -1007,6 +1012,33 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         attrs["strides"] = array(steps);
         attrs.erase("steps");
         operands.resize(1);
+    }
+
+    if (pd_op_name == "pd_op.round") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveRound(node), "Unsupported Round schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.sign") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveSign(node), "Unsupported Sign schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.mish") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveMish(node), "Unsupported Mish schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.shrink") {
+        float bias  = 0.0f;
+        float lambd = 0.5f;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveShrink(node, &bias, &lambd),
+                     "Unsupported Shrink schema or geometry at {}", node.Name());
+        attrs["bias"]  = ::pir::FloatAttribute::get(ctx, bias);
+        attrs["lambd"] = ::pir::FloatAttribute::get(ctx, lambd);
+    }
+    if (pd_op_name == "pd_op.thresholded_relu") {
+        float alpha = 1.0f;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveThresholdedRelu(node, &alpha),
+                     "Unsupported ThresholdedRelu schema or geometry at {}", node.Name());
+        attrs["alpha"] = ::pir::FloatAttribute::get(ctx, alpha);
     }
 
     if (pd_op_name == "pd_op.sum_n" || pd_op_name == "pd_op.mean_n" || pd_op_name == "pd_op.max_n" ||

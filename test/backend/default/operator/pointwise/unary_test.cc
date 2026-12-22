@@ -3,6 +3,10 @@
 #include "backend/default/operator_manager.h"
 #include "operator_test_utils.h"
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -13,13 +17,27 @@ constexpr int    kInputZero  = 3;
 constexpr float  kLeakyAlpha = .125f, kHardAlpha = .25f, kHardBeta = .375f;
 constexpr float  kSwishAlpha = .75f, kEluAlpha = .75f, kCeluAlpha = .75f;
 constexpr float  kSeluAlpha = 1.5f, kSeluGamma = 1.125f;
+constexpr float  kShrinkBias = .25f, kShrinkLambd = .75f, kThresholdedAlpha = .75f;
 constexpr double kClipMin = -.75, kClipMax = 1.25;
 
 TEST(OperatorUnaryRegistry, RegistryExcludesTileOnlyAndLoweredVariantNames) {
-    for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "hard_swish", "sigmoid",  "swish", "gelu", "elu",
-                               "celu", "selu",       "clip",         "sqrt",       "rsqrt",    "abs",   "neg",  "exp",
-                               "log",  "erf",        "reciprocal",   "softplus",   "softsign", "sin",   "cos",  "tan",
-                               "sinh", "cosh",       "tanh",         "floor",      "ceil" }) {
+    for (const auto * name : { "relu",         "leaky_relu",
+                               "hard_sigmoid", "hard_swish",
+                               "sigmoid",      "swish",
+                               "gelu",         "elu",
+                               "celu",         "selu",
+                               "clip",         "sqrt",
+                               "rsqrt",        "abs",
+                               "neg",          "exp",
+                               "log",          "erf",
+                               "reciprocal",   "softplus",
+                               "softsign",     "sin",
+                               "cos",          "tan",
+                               "sinh",         "cosh",
+                               "tanh",         "floor",
+                               "ceil",         "round",
+                               "sign",         "mish",
+                               "shrink",       "thresholded_relu" }) {
         EXPECT_TRUE(operator_impl::OperatorManager::Has(std::string("pd_op.") + name)) << name;
     }
     for (const auto * name : { "pd_op.gelu_tanh", "pd_op.unknown" }) {
@@ -45,6 +63,9 @@ std::vector<double> UnaryInputs(const std::string & op) {
             values[0] = 0;
         }
         return values;
+    }
+    if (op == "Round") {
+        return { -3.5, -2.5, -1.5, -0.5, -0.25, 0.0, 0.25, 0.5, 1.5, 2.5, 3.5, -1.75, 1.75 };
     }
     if (op == "Exp") {
         return { -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.125, 1.25 };
@@ -163,6 +184,36 @@ double UnaryReference(const UnaryCase & test, double x) {
     if (op == "Ceil") {
         return std::ceil(x);
     }
+    if (op == "Round") {
+        const double fl = std::floor(x);
+        const double fr = x - fl;
+        if (fr > 0.5) {
+            return fl + 1.0;
+        }
+        if (fr < 0.5) {
+            return fl;
+        }
+        return std::fmod(fl, 2.0) == 0.0 ? fl : fl + 1.0;
+    }
+    if (op == "Sign") {
+        return x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+    }
+    if (op == "Mish") {
+        const double sp = std::max(x, 0.0) + std::log1p(std::exp(-std::abs(x)));
+        return x * std::tanh(sp);
+    }
+    if (op == "Shrink") {
+        if (x < -kShrinkLambd) {
+            return x + kShrinkBias;
+        }
+        if (x > kShrinkLambd) {
+            return x - kShrinkBias;
+        }
+        return 0.0;
+    }
+    if (op == "ThresholdedRelu") {
+        return x > kThresholdedAlpha ? x : 0.0;
+    }
     SPINE_THROW_INVALID_ARGUMENT("missing unary test reference: {}", op);
 }
 
@@ -246,6 +297,13 @@ TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
         if (test.op == "Selu") {
             node.AddAttribute("alpha", kSeluAlpha);
             node.AddAttribute("gamma", kSeluGamma);
+        }
+        if (test.op == "Shrink") {
+            node.AddAttribute("bias", kShrinkBias);
+            node.AddAttribute("lambd", kShrinkLambd);
+        }
+        if (test.op == "ThresholdedRelu") {
+            node.AddAttribute("alpha", kThresholdedAlpha);
         }
         if (test.op == "Gelu" && test.domain != "com.microsoft") {
             node.AddAttribute("approximate", test.approximate);
@@ -582,6 +640,131 @@ TEST(OperatorClipInt, IntegerAndFloat64ClipUseSeparateClipIntDispatch) {
     }
 }
 
+TEST(OperatorUnaryNewOps, IntegerSignShrinkAndFloatBoundarySemantics) {
+    // Sign and Shrink on all 8 integer dtypes (including raw unquantized int8 and 64-bit extremes).
+    auto run_int_sign_shrink = [&]<typename T>(DType dtype, const std::vector<T> & vals) {
+        const Dims shape{ static_cast<int64_t>(vals.size()) };
+        Tensor     in{ dtype, shape, std::vector<uint8_t>(vals.size() * sizeof(T)) };
+        std::memcpy(in.bytes.data(), vals.data(), in.bytes.size());
+
+        // Sign
+        {
+            GraphBuilder b("sign_int");
+            b.AddInput("x", shape, dtype);
+            b.AddOutput("y", shape, dtype);
+            b.AddNode("s", "Sign", { "x" }, { "y" }).SetSinceVersion(13);
+            const auto     out = RunGraph(b.Build(),
+                                          {
+                                          { "x", in }
+            },
+                                          {}, 3, "unary");
+            std::vector<T> got(vals.size());
+            std::memcpy(got.data(), out.at("y").bytes.data(), out.at("y").bytes.size());
+            for (size_t i = 0; i < vals.size(); ++i) {
+                const T ref = vals[i] > T(0) ? T(1) : (vals[i] < T(0) ? static_cast<T>(-1) : T(0));
+                EXPECT_EQ(got[i], ref) << "Sign idx=" << i;
+            }
+        }
+        // Shrink (bias=1.0, lambd=2.0) matching ORT CPU float-cast semantics
+        {
+            GraphBuilder b("shrink_int");
+            b.AddInput("x", shape, dtype);
+            b.AddOutput("y", shape, dtype);
+            auto & n = b.AddNode("sh", "Shrink", { "x" }, { "y" });
+            n.SetSinceVersion(9);
+            n.AddAttribute("bias", 1.0f);
+            n.AddAttribute("lambd", 2.0f);
+            const auto     out = RunGraph(b.Build(),
+                                          {
+                                          { "x", in }
+            },
+                                          {}, 3, "unary");
+            std::vector<T> got(vals.size());
+            std::memcpy(got.data(), out.at("y").bytes.data(), out.at("y").bytes.size());
+            for (size_t i = 0; i < vals.size(); ++i) {
+                const float fv  = static_cast<float>(vals[i]);
+                const T     ref = fv < -2.0f ? static_cast<T>(fv + 1.0f) :
+                                  fv > 2.0f  ? static_cast<T>(fv - 1.0f) :
+                                               static_cast<T>(0.0f);
+                EXPECT_EQ(got[i], ref) << "Shrink idx=" << i;
+            }
+        }
+    };
+
+    run_int_sign_shrink.template operator()<int8_t>(core::dtype::kInt8, { -128, -5, -2, -1, 0, 1, 2, 5, 127 });
+    run_int_sign_shrink.template operator()<uint8_t>(core::dtype::kUInt8, { 0, 1, 2, 3, 10, 128, 255 });
+    run_int_sign_shrink.template operator()<int16_t>(core::dtype::kInt16, { -32768, -100, -2, 0, 2, 100, 32767 });
+    run_int_sign_shrink.template operator()<uint16_t>(core::dtype::kUInt16, { 0, 1, 2, 10, 50000, 65535 });
+    run_int_sign_shrink.template operator()<int32_t>(core::dtype::kInt32, { -100000, -2, -1, 0, 1, 2, 100000 });
+    run_int_sign_shrink.template operator()<uint32_t>(core::dtype::kUInt32, { 0u, 1u, 2u, 100u, 1000000u });
+    run_int_sign_shrink.template operator()<int64_t>(core::dtype::kInt64, { -100000, -2, -1, 0, 1, 2, 100000 });
+    run_int_sign_shrink.template operator()<uint64_t>(core::dtype::kUInt64, { 0ull, 1ull, 2ull, 100ull, 1000000ull });
+
+    const float inf     = std::numeric_limits<float>::infinity();
+    const float nan     = std::numeric_limits<float>::quiet_NaN();
+    const auto  run_f32 = [&](const std::string & op, const std::vector<float> & xs,
+                             const std::function<void(framework::SpineNode &)> & setup = {}) {
+        const Dims   shape{ static_cast<int64_t>(xs.size()) };
+        GraphBuilder b("edge_" + op);
+        b.AddInput("x", shape, core::dtype::kFloat32);
+        b.AddOutput("y", shape, core::dtype::kFloat32);
+        auto & node = b.AddNode("u", op, { "x" }, { "y" });
+        if (setup) {
+            setup(node);
+        }
+        Tensor in{ core::dtype::kFloat32, shape, std::vector<uint8_t>(xs.size() * sizeof(float)) };
+        std::memcpy(in.bytes.data(), xs.data(), in.bytes.size());
+        const auto         out = RunGraph(b.Build(),
+                                           {
+                                      { "x", in }
+        },
+                                           {}, 2, "unary");
+        std::vector<float> got(xs.size());
+        std::memcpy(got.data(), out.at("y").bytes.data(), out.at("y").bytes.size());
+        return got;
+    };
+
+    const auto r = run_f32("Round", { -2.5f, -1.5f, -0.5f, -0.0f, 0.0f, 0.5f, 1.5f, 2.5f, inf, -inf, nan });
+    EXPECT_FLOAT_EQ(r[0], -2.0f);
+    EXPECT_FLOAT_EQ(r[1], -2.0f);
+    EXPECT_FLOAT_EQ(r[2], 0.0f);
+    EXPECT_TRUE(std::signbit(r[2]));
+    EXPECT_TRUE(std::signbit(r[3]));
+    EXPECT_FALSE(std::signbit(r[4]));
+    EXPECT_FALSE(std::signbit(r[5]));
+    EXPECT_FLOAT_EQ(r[6], 2.0f);
+    EXPECT_FLOAT_EQ(r[7], 2.0f);
+    EXPECT_TRUE(std::isinf(r[8]) && !std::signbit(r[8]));
+    EXPECT_TRUE(std::isinf(r[9]) && std::signbit(r[9]));
+    EXPECT_TRUE(std::isnan(r[10]));
+
+    const auto sg = run_f32("Sign", { -inf, -0.5f, -0.0f, 0.0f, 0.5f, inf, nan });
+    EXPECT_FLOAT_EQ(sg[0], -1.0f);
+    EXPECT_FLOAT_EQ(sg[1], -1.0f);
+    EXPECT_FLOAT_EQ(sg[2], 0.0f);
+    EXPECT_FLOAT_EQ(sg[3], 0.0f);
+    EXPECT_FLOAT_EQ(sg[4], 1.0f);
+    EXPECT_FLOAT_EQ(sg[5], 1.0f);
+    EXPECT_FLOAT_EQ(sg[6], 0.0f);
+
+    const auto m = run_f32("Mish", { -50.0f, 0.0f, 50.0f, inf, -inf, nan });
+    EXPECT_NEAR(m[0], 0.0f, 1e-6f);
+    EXPECT_FLOAT_EQ(m[1], 0.0f);
+    EXPECT_NEAR(m[2], 50.0f, 1e-4f);
+    EXPECT_TRUE(std::isinf(m[3]) && !std::signbit(m[3]));
+    EXPECT_TRUE(std::isnan(m[4]));
+    EXPECT_TRUE(std::isnan(m[5]));
+
+    const auto tr = run_f32("ThresholdedRelu", { -1.0f, 1.5f, 1.5001f, inf, -inf, nan },
+                            [](framework::SpineNode & n) { n.AddAttribute("alpha", 1.5f); });
+    EXPECT_FLOAT_EQ(tr[0], 0.0f);
+    EXPECT_FLOAT_EQ(tr[1], 0.0f);
+    EXPECT_FLOAT_EQ(tr[2], 1.5001f);
+    EXPECT_TRUE(std::isinf(tr[3]) && !std::signbit(tr[3]));
+    EXPECT_FLOAT_EQ(tr[4], 0.0f);
+    EXPECT_FLOAT_EQ(tr[5], 0.0f);
+}
+
 std::vector<UnaryCase> UnaryCases() {
     std::vector<UnaryCase> cases;
     for (const auto & shape : {
@@ -590,10 +773,11 @@ std::vector<UnaryCase> UnaryCases() {
     }) {
         for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
             for (const auto * op :
-                 { "Relu", "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",  "Swish", "Gelu", "Elu",
-                   "Celu", "Selu",      "Clip",        "Sqrt",      "RSqrt",    "Abs",   "Neg",  "Exp",
-                   "Log",  "Erf",       "Reciprocal",  "Softplus",  "Softsign", "Sin",   "Cos",  "Tan",
-                   "Sinh", "Cosh",      "Tanh",        "Floor",     "Ceil" }) {
+                 { "Relu", "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",    "Swish",          "Gelu",
+                   "Elu",  "Celu",      "Selu",        "Clip",      "Sqrt",       "RSqrt",          "Abs",
+                   "Neg",  "Exp",       "Log",         "Erf",       "Reciprocal", "Softplus",       "Softsign",
+                   "Sin",  "Cos",       "Tan",         "Sinh",      "Cosh",       "Tanh",           "Floor",
+                   "Ceil", "Round",     "Sign",        "Mish",      "Shrink",     "ThresholdedRelu" }) {
                 if (std::string_view(op) == "Gelu") {
                     for (const auto * domain : { "com.microsoft", "" }) {
                         cases.push_back({ op, "none", precision, shape, domain });

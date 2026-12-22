@@ -92,6 +92,16 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::GeluErf);
         case U::Exp:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Exp);
+        case U::Round:
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Round);
+        case U::Sign:
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Sign);
+        case U::Mish:
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Mish);
+        case U::Shrink:
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Shrink);
+        case U::ThresholdedRelu:
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::ThresholdedRelu);
         case U::Sqrt:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Sqrt);
         case U::Reciprocal:
@@ -328,6 +338,52 @@ Unary2DFunction SelectUnary2D(uint64_t arch, DLDataType dtype, U op) {
                 return SPINE_2D_KERNEL(spe_unary_2d, int64_t, int64_t, U::Abs);
             case core::DTypeKey(core::dtype::kUInt64):
                 return SPINE_2D_KERNEL(spe_unary_2d, uint64_t, uint64_t, U::Abs);
+            default:
+                break;
+        }
+    }
+    if (op == U::Sign) {
+        UNUSED_PARAMETER(ns);
+        switch (core::DTypeKey(dtype)) {
+            case core::DTypeKey(core::dtype::kInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, int8_t, int8_t, U::Sign);
+            case core::DTypeKey(core::dtype::kUInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint8_t, uint8_t, U::Sign);
+            case core::DTypeKey(core::dtype::kInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, int16_t, int16_t, U::Sign);
+            case core::DTypeKey(core::dtype::kUInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint16_t, uint16_t, U::Sign);
+            case core::DTypeKey(core::dtype::kInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, int32_t, int32_t, U::Sign);
+            case core::DTypeKey(core::dtype::kUInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint32_t, uint32_t, U::Sign);
+            case core::DTypeKey(core::dtype::kInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, int64_t, int64_t, U::Sign);
+            case core::DTypeKey(core::dtype::kUInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint64_t, uint64_t, U::Sign);
+            default:
+                break;
+        }
+    }
+    if (op == U::Shrink) {
+        UNUSED_PARAMETER(ns);
+        switch (core::DTypeKey(dtype)) {
+            case core::DTypeKey(core::dtype::kInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, int8_t, int8_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kUInt8):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint8_t, uint8_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, int16_t, int16_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kUInt16):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint16_t, uint16_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, int32_t, int32_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kUInt32):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint32_t, uint32_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, int64_t, int64_t, U::Shrink);
+            case core::DTypeKey(core::dtype::kUInt64):
+                return SPINE_2D_KERNEL(spe_unary_2d, uint64_t, uint64_t, U::Shrink);
             default:
                 break;
         }

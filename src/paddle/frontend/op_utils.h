@@ -109,6 +109,13 @@ bool ResolveDepthToSpace(const ::spacemit::framework::SpineNode & node, DepthToS
 
 // Elementwise operators
 bool ResolveGlu(const ::spacemit::framework::SpineNode & node);
+bool ResolveRound(const ::spacemit::framework::SpineNode & node);
+bool ResolveSign(const ::spacemit::framework::SpineNode & node);
+bool ResolveMish(const ::spacemit::framework::SpineNode & node);
+bool ResolveShrink(const ::spacemit::framework::SpineNode & node,
+                   float *                                  bias  = nullptr,
+                   float *                                  lambd = nullptr);
+bool ResolveThresholdedRelu(const ::spacemit::framework::SpineNode & node, float * alpha = nullptr);
 bool IsNaryElementwiseOp(const std::string & op_type);
 bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node);
 bool IsBitwiseOp(const std::string & op_type);

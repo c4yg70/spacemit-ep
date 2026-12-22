@@ -325,6 +325,26 @@ bool SupportsNaryElementwise(const framework::SpineNode & node, const framework:
     return onnxruntime::spacemit::ResolveNaryElementwise(node);
 }
 
+bool SupportsRound(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveRound(node);
+}
+
+bool SupportsSign(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveSign(node);
+}
+
+bool SupportsMish(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveMish(node);
+}
+
+bool SupportsShrink(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveShrink(node);
+}
+
+bool SupportsThresholdedRelu(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveThresholdedRelu(node);
+}
+
 bool SupportsBinaryArithmetic(const framework::SpineNode & node, const framework::SpineGraph &) {
     if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
         node.OutputCount() != 1) {
@@ -714,6 +734,11 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Mean",                             { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
         { "Max",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
         { "Min",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Round",                            { &SupportsRound, DomainPolicy::kCustom }                 },
+        { "Sign",                             { &SupportsSign, DomainPolicy::kCustom }                  },
+        { "Mish",                             { &SupportsMish, DomainPolicy::kCustom }                  },
+        { "Shrink",                           { &SupportsShrink, DomainPolicy::kCustom }                },
+        { "ThresholdedRelu",                  { &SupportsThresholdedRelu, DomainPolicy::kCustom }       },
         { "SwiGLU",                           { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "GeGLU",                            { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },

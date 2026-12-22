@@ -109,6 +109,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `MaxPool` | 1D/2D/3D、仅值输出、`storage_order=0`、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充，静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，仅四维二维窗口、单输出，`ceil_mode=0`、`storage_order=0`，不提供索引。窗口需匹配目标构件。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
 | `Mean` | opset 6+（opset 8+ 支持多向尾轴广播），支持 `N >= 1` 个同型 FP16/FP32 输入（FP16 按 FP32 累加求均），支持动态维度、标量与空张量；导入为独立 `pd_op.mean_n`。 | — |
 | `Min` | opset 6+（opset 8+ 支持多向尾轴广播，opset 12+ 支持整数），支持 `N >= 1` 个同型输入（FP16/FP32 或全部 8 种整数类型），浮点遵循 PropagateNaN，支持动态维度、标量与空张量；导入为独立 `pd_op.min_n`。 | — |
+| `Mish` | opset 18+，FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | opset 18+，FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Mul` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Neg` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Not` | 输入与输出均为 BOOL 同形，支持动态维度、标量与空张量；非零字节按逻辑真取反输出 `0`/`1`。 | 输入与输出均为 BOOL 同形，静态正尺寸，rank 1–4。 |
@@ -127,10 +128,13 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Resize` | 同型 FP16/FP32 或 INT8。静态 1D/2D/3D，常量全秩 FP32 `scales`，只放大空间轴且倍率为 1–32 的整数。nearest/linear，asymmetric/half_pixel，nearest 仅 floor/round_prefer_floor。 | FP16/FP32 静态四维，执行时 NHWC。常量 FP32 scales 仅沿 H/W 按整数 1–32 放大，N/C 不变。`nearest`/`linear`、`asymmetric`/`half_pixel`。nearest 限 `floor`/`round_prefer_floor`。使用全秩 scales，要求 `antialias=exclude_outside=0`、比例策略为 `stretch`。 |
 | `RMSNormalization` | FP16/FP32，按 `axis` 归一化尾段，scale 可广播到输入形状且与 Y 同型。`stash_type=1`，单 Y 输出，可融合逐张量 INT8 QDQ。 | — |
 | `RotaryEmbedding` | opset 23+ 的三输入形式，FP16/FP32 同型、X 为静态正三维或四维，cos/sin 为正三维。支持分半或交错旋转及偶数宽度的部分前缀，三维 X 须指定 `num_heads`。 | 标准算子版本 23，限 X/cos/sin 三输入、FP16/FP32 同型静态 rank 3/4。缓存为 `[B,S,R/2]`，rank 3 需 `num_heads`，偶数 rotary 前缀可交错或分半旋转。无 position_ids。 |
+| `Round` | opset 11+，FP16/FP32 同型同形，按 RNE（四舍六入五成双）舍入，可融合符合条件的逐张量 INT8 QDQ。 | opset 11+，FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `ScatterND` | — | — |
 | `Selu` | FP16/FP32 同型同形，保留 `alpha` 和 `gamma`，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Shape` | 已知秩输入，输出一维 INT64 形状向量（支持 `start`/`end` 切片属性与动态维度；可与 `Slice`/`Gather`/`Concat`/`Reshape` 组合折叠）。 | — |
+| `Shrink` | opset 9+，支持 FP16/FP32 与全部 8 种整数类型同型同形，保留有限浮点属性 `bias`（默认 `0.0`）与 `lambd`（默认 `0.5`）。FP16/FP32 路径可融合符合条件的逐张量 INT8 QDQ。 | opset 9+，支持 FP16/FP32 与全部 8 种整数类型同型同形，静态正尺寸，rank 1–4，保留 `bias`/`lambd`。 |
 | `Sigmoid` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。匹配的私有 Sigmoid+Mul 可融合 Swish。 |
+| `Sign` | opset 9+，支持 FP16/FP32 与全部 8 种整数类型同型同形（浮点 NaN 输出 `0`）。FP16/FP32 路径可融合符合条件的逐张量 INT8 QDQ。 | opset 9+，支持 FP16/FP32 与全部 8 种整数类型同型同形，静态正尺寸，rank 1–4。 |
 | `SimplifiedLayerNormalization` | ORT 在标准域注册的实验算子。FP16/FP32，按 `axis` 归一化尾段，scale 广播到输入且与 Y 同型，`stash_type=1`。可选 FP32 逆 RMS，辅助输出不可观测时可融合逐张量 INT8 QDQ。 | — |
 | `Sin` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Sinh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
@@ -147,6 +151,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Swish` | opset 24+ 同型同形 FP16/FP32，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | **仅融合**匹配的 Sigmoid + Mul 子图。 |
 | `Tan` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Tanh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。 |
+| `ThresholdedRelu` | opset 10+，FP16/FP32 同型同形，保留有限浮点属性 `alpha`（默认 `1.0`），严格大于 `alpha` 保留原值否则置 `0`，可融合符合条件的逐张量 INT8 QDQ。 | opset 10+，FP16/FP32 同型同形，静态正尺寸，rank 1–4，保留 `alpha`。 |
 | `Tile` | FP32/FP16、INT8/UINT8、INT32/INT64 或 BOOL 同型，使用与输入秩等长的不可变 INT64 `repeats` 向量。每轴重复次数非负。 | — |
 | `Transpose` | 同型支持全部 12 种 1/2/4/8 字节标量类型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64、BOOL），固定且合法的 `perm`，可由单轴搬移、位宽拷贝或形状视图实现。 | 同型支持全部 12 种 1/2/4/8 字节标量类型，有效 perm，省略时反转各轴。1/2/4/8 字节矩阵置换按 `spekernel::spe_permute<1\|2\|4\|8>`（含标量/RVV 实现）做 lowering，一般轴置换走通用拷贝路径。 |
 | `Unsqueeze` | FP16/FP32、INT8/UINT8、INT32/INT64 或 BOOL 同型。常量 axes 属性或输入，支持负轴、动态维度和逻辑标量。 | FP16/FP32、INT8/UINT8、INT32 同型，输入/输出逻辑 rank≤4、静态正尺寸，允许逻辑标量输入。必需 axes 属性或可折叠常量 INT64 轴向量，按结果 rank 归一化并插入不重复单例轴。 |

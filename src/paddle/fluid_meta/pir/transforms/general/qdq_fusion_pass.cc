@@ -1601,6 +1601,8 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
                 (kind == "pd_op.selu" && (key == "alpha" || key == "scale")) ||
                 (kind == "pd_op.hard_sigmoid" && (key == "slope" || key == "offset")) ||
                 (kind == "pd_op.swish" && key == "beta") ||
+                (kind == "pd_op.shrink" && (key == "bias" || key == "lambd")) ||
+                (kind == "pd_op.thresholded_relu" && key == "alpha") ||
                 (kind == "pd_op.clip" && (key == "min" || key == "max"));
             if (kind == "pd_op.clip" && (key == "min" || key == "max")) {
                 // ReadConstantClipBounds already applied operand precedence and

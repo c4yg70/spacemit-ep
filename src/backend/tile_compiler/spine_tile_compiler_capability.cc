@@ -356,6 +356,23 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
         return (op.OpDomain().empty() || op.OpDomain() == "ai.onnx") && op.Attributes().empty() &&
                SupportsFloatPrimitive(op, false);
     }
+    if (op.OpType() == "Round") {
+        return ::onnxruntime::spacemit::ResolveRound(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Mish") {
+        return ::onnxruntime::spacemit::ResolveMish(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "ThresholdedRelu") {
+        return ::onnxruntime::spacemit::ResolveThresholdedRelu(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Sign") {
+        return ::onnxruntime::spacemit::ResolveSign(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
+               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
+    }
+    if (op.OpType() == "Shrink") {
+        return ::onnxruntime::spacemit::ResolveShrink(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
+               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
+    }
     if (op.OpType() == "Add" || op.OpType() == "Sub" || op.OpType() == "Mul" || op.OpType() == "Div") {
         if (op.InputCount() != 2U || op.OutputCount() != 1U || !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0)) {
             return false;
@@ -480,11 +497,16 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Tanh",
         "Clip",
         "Gelu",
+        "Mish",
+        "ThresholdedRelu",
 
         // Guarded standalone primitives also keep unfused normalization/GELU
         // decompositions executable when their intermediates are observable.
         "Abs",
         "Exp",
+        "Round",
+        "Sign",
+        "Shrink",
         "Log",
         "Neg",
         "Softplus",

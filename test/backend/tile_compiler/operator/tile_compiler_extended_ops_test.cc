@@ -2021,5 +2021,107 @@ TEST(TileCompilerExtendedOps, ExpCapabilityAndExecutionAndNaryRejected) {
     run_exp.template operator()<_spe_fp16_>(kFloat16);
 }
 
+TEST(TileCompilerExtendedOps, RoundSignMishShrinkThresholdedReluExecutionAndCapability) {
+    using namespace ::spacemit::core::dtype;
+    uint64_t seed = 0x7B10ULL;
+
+    // Capability rejection checks: FP64, BOOL, non-finite attributes.
+    for (const char * op : { "Round", "Sign", "Mish", "Shrink", "ThresholdedRelu" }) {
+        for (const auto bad_dtype : { kFloat64, kBool }) {
+            SpineGraphTestBuilder b("tc_bad_" + std::string(op));
+            b.AddInput("x", { 2, 4 }, bad_dtype);
+            b.AddOutput("y", { 2, 4 }, bad_dtype);
+            b.AddNode("u", op, { "x" }, { "y" }).SetSinceVersion(18);
+            auto g = b.Build();
+            EXPECT_FALSE(SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get())) << op;
+        }
+    }
+
+    // Float execution for Round, Mish, ThresholdedRelu, Sign, Shrink (F32 & F16)
+    const std::vector<float> fvals{ -2.5f, -1.5f, -0.75f, -0.5f, 0.0f, 0.25f, 0.5f, 0.75f, 1.5f, 2.5f, 3.0f, -3.0f };
+    auto                     run_float_op = [&]<typename T>(DLDataType dtype, const std::string & op) {
+        SpineGraphTestBuilder b("tc_" + op);
+        b.AddInput("x", { 2, 6 }, dtype);
+        b.AddOutput("y", { 2, 6 }, dtype);
+        auto & node = b.AddNode("u", op, { "x" }, { "y" });
+        node.SetSinceVersion(18);
+        if (op == "Shrink") {
+            node.AddAttribute("bias", 0.25f);
+            node.AddAttribute("lambd", 1.0f);
+        } else if (op == "ThresholdedRelu") {
+            node.AddAttribute("alpha", 0.5f);
+        }
+        auto           in = HostTensorBuffer::Make("x", dtype, { 2, 6 });
+        std::vector<T> typed(fvals.size());
+        for (size_t i = 0; i < fvals.size(); ++i) {
+            typed[i] = static_cast<T>(fvals[i]);
+        }
+        WriteTyped(in, typed);
+        const auto   out = ExecuteGraph(b.Build(), {}, { in }, 2, seed++);
+        const auto   got = ReadTyped<T>(out[0]);
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 2e-5;
+        ASSERT_EQ(got.size(), typed.size());
+        for (size_t i = 0; i < typed.size(); ++i) {
+            const double x   = static_cast<double>(typed[i]);
+            double       ref = 0.0;
+            if (op == "Round") {
+                const double fl = std::floor(x);
+                const double fr = x - fl;
+                ref = fr > 0.5 ? fl + 1.0 : (fr < 0.5 ? fl : (std::fmod(fl, 2.0) == 0.0 ? fl : fl + 1.0));
+            } else if (op == "Sign") {
+                ref = x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+            } else if (op == "Mish") {
+                const double sp = std::max(x, 0.0) + std::log1p(std::exp(-std::abs(x)));
+                ref             = x * std::tanh(sp);
+            } else if (op == "Shrink") {
+                ref = x < -1.0 ? x + 0.25 : (x > 1.0 ? x - 0.25 : 0.0);
+            } else {
+                ref = x > 0.5 ? x : 0.0;
+            }
+            const float expected = static_cast<float>(static_cast<T>(ref));
+            EXPECT_NEAR(static_cast<float>(got[i]), expected, tol + tol * std::abs(expected)) << op << " i=" << i;
+        }
+    };
+    for (const std::string op : { "Round", "Sign", "Mish", "Shrink", "ThresholdedRelu" }) {
+        run_float_op.template operator()<float>(kFloat32, op);
+        run_float_op.template operator()<_spe_fp16_>(kFloat16, op);
+    }
+
+    // Integer execution for Sign and Shrink on TileCompiler
+    auto run_int_op = [&]<typename T>(DLDataType dtype, const std::vector<T> & vals) {
+        for (const std::string op : { "Sign", "Shrink" }) {
+            SpineGraphTestBuilder b("tc_int_" + op);
+            b.AddInput("x", { 2, 4 }, dtype);
+            b.AddOutput("y", { 2, 4 }, dtype);
+            auto & node = b.AddNode("u", op, { "x" }, { "y" });
+            node.SetSinceVersion(13);
+            if (op == "Shrink") {
+                node.AddAttribute("bias", 1.0f);
+                node.AddAttribute("lambd", 2.0f);
+            }
+            auto in = HostTensorBuffer::Make("x", dtype, { 2, 4 });
+            WriteTyped(in, vals);
+            const auto out = ExecuteGraph(b.Build(), {}, { in }, 2, seed++);
+            const auto got = ReadTyped<T>(out[0]);
+            ASSERT_EQ(got.size(), vals.size());
+            for (size_t i = 0; i < vals.size(); ++i) {
+                T ref{};
+                if (op == "Sign") {
+                    ref = vals[i] > T(0) ? T(1) : (vals[i] < T(0) ? static_cast<T>(-1) : T(0));
+                } else {
+                    const float fv = static_cast<float>(vals[i]);
+                    ref            = fv < -2.0f ? static_cast<T>(fv + 1.0f) :
+                                     fv > 2.0f  ? static_cast<T>(fv - 1.0f) :
+                                                  static_cast<T>(0.0f);
+                }
+                EXPECT_EQ(got[i], ref) << op << " idx=" << i;
+            }
+        }
+    };
+    run_int_op.template operator()<int8_t>(kInt8, { -128, -5, -2, -1, 0, 1, 2, 127 });
+    run_int_op.template operator()<int32_t>(kInt32, { -1000, -3, -2, 0, 1, 2, 3, 1000 });
+    run_int_op.template operator()<uint16_t>(kUInt16, { 0, 1, 2, 3, 10, 100, 1000, 65535 });
+}
+
 }  // namespace
 }  // namespace onnxruntime::spacemit

@@ -408,6 +408,30 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
                 unary_precision_mode));
         } else if (op->name() == "pd_op.hard_swish") {
             reads.push_back(MakeSpeUnaryConfig("hard_swish", {}, unary_precision_mode));
+        } else if (op->name() == "pd_op.shrink") {
+            const auto read_float = [op](const char * name, float fallback) {
+                const auto attribute = op->attribute(name);
+                if (!attribute) {
+                    return fallback;
+                }
+                const auto value = attribute.dyn_cast<::pir::FloatAttribute>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(value), true,
+                                  ::common::errors::InvalidArgument("shrink attribute must be float"));
+                return value.data();
+            };
+            reads.push_back(MakeSpeUnaryConfig(
+                "shrink", { ir::Expr(read_float("bias", 0.0f)), ir::Expr(read_float("lambd", 0.5f)) },
+                unary_precision_mode));
+        } else if (op->name() == "pd_op.thresholded_relu") {
+            const auto attribute = op->attribute("alpha");
+            float      alpha     = 1.0f;
+            if (attribute) {
+                const auto value = attribute.dyn_cast<::pir::FloatAttribute>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(value), true,
+                                  ::common::errors::InvalidArgument("thresholded_relu alpha attribute must be float"));
+                alpha = value.data();
+            }
+            reads.push_back(MakeSpeUnaryConfig("thresholded_relu", { ir::Expr(alpha) }, unary_precision_mode));
         } else {
             reads.push_back(E(0));
         }

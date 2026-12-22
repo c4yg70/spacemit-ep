@@ -131,6 +131,19 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"place", Kind::kPlace}};
   if (op_name == "pd_op.exp")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.mish")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.round")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.shrink")
+    return {{"bias", Kind::kFloat},
+            {"lambd", Kind::kFloat},
+            {"precision", Kind::kString}};
+  if (op_name == "pd_op.sign")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.thresholded_relu")
+    return {{"alpha", Kind::kFloat},
+            {"precision", Kind::kString}};
   if (op_name == "pd_op.flatten")
     return {{"start_axis", Kind::kInt32},
             {"stop_axis", Kind::kInt32}};
@@ -1142,6 +1155,11 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.data") return 0;
   if (op_name == "pd_op.empty") return 0;
   if (op_name == "pd_op.exp") return 5;
+  if (op_name == "pd_op.mish") return 5;
+  if (op_name == "pd_op.round") return 5;
+  if (op_name == "pd_op.shrink") return 5;
+  if (op_name == "pd_op.sign") return 5;
+  if (op_name == "pd_op.thresholded_relu") return 5;
   if (op_name == "pd_op.full") return 0;
   if (op_name == "pd_op.gather_nd") return 2;
   if (op_name == "pd_op.gather") return 2;
@@ -1283,6 +1301,11 @@ PD_DEFINE_GENERIC_OP(Conv3dOp, "conv3d");
 PD_DEFINE_GENERIC_OP(DataOp, "data");
 PD_DEFINE_GENERIC_OP(EmptyOp, "empty");
 PD_DEFINE_GENERIC_OP(ExpOp, "exp");
+PD_DEFINE_GENERIC_OP(MishOp, "mish");
+PD_DEFINE_GENERIC_OP(RoundOp, "round");
+PD_DEFINE_GENERIC_OP(ShrinkOp, "shrink");
+PD_DEFINE_GENERIC_OP(SignOp, "sign");
+PD_DEFINE_GENERIC_OP(ThresholdedReluOp, "thresholded_relu");
 PD_DEFINE_GENERIC_OP(FlattenOp, "flatten");
 PD_DEFINE_GENERIC_OP(FlipOp, "flip");
 PD_DEFINE_GENERIC_OP(FullOp, "full");
@@ -1438,6 +1461,11 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DataOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EmptyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExpOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MishOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RoundOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ShrinkOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SignOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ThresholdedReluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlattenOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlipOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullOp)
@@ -1581,6 +1609,11 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(DataOp) \
   X(EmptyOp) \
   X(ExpOp) \
+  X(MishOp) \
+  X(RoundOp) \
+  X(ShrinkOp) \
+  X(SignOp) \
+  X(ThresholdedReluOp) \
   X(FlattenOp) \
   X(FlipOp) \
   X(FullOp) \

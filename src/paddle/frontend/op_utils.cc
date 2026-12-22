@@ -1541,6 +1541,104 @@ bool ResolveGlu(const ::spacemit::framework::SpineNode & node) {
            MatchesLogicalShape(y, shape) && MatchesLogicalShape(y, b.Dim());
 }
 
+bool ResolveRound(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Round" || !HasElementwiseInputs(node, 1, 11)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveSign(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Sign" || !HasElementwiseInputs(node, 1, 9)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32 && !IsElementwiseInteger(elem)) ||
+        DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveMish(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Mish" || !HasElementwiseInputs(node, 1, 18)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveShrink(const ::spacemit::framework::SpineNode & node, float * bias, float * lambd) {
+    namespace dtype = ::spacemit::core::dtype;
+    using namespace ::spacemit::framework;
+    if (node.OpType() != "Shrink" || (node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
+        (node.SinceVersion() != 0 && node.SinceVersion() < 9) || node.InputCount() != 1 || node.OutputCount() != 1 ||
+        !node.InputPtr(0) || !node.Input(0).Exists() || !node.Input(0).HasKnownRank() || !node.OutputPtr(0) ||
+        !node.Output(0).Exists()) {
+        return false;
+    }
+    float bias_val  = 0.0f;
+    float lambd_val = 0.5f;
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f())) {
+            return false;
+        }
+        if (name == "bias") {
+            bias_val = attr.f();
+        } else if (name == "lambd") {
+            lambd_val = attr.f();
+        } else {
+            return false;
+        }
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32 && !IsElementwiseInteger(elem)) ||
+        DTypeForCapability(node.Output(0)) != elem || !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (bias) {
+        *bias = bias_val;
+    }
+    if (lambd) {
+        *lambd = lambd_val;
+    }
+    return true;
+}
+
+bool ResolveThresholdedRelu(const ::spacemit::framework::SpineNode & node, float * alpha) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "ThresholdedRelu" || !HasElementwiseInputs(node, 1, 10, "alpha")) {
+        return false;
+    }
+    float alpha_val = 1.0f;
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f())) {
+            return false;
+        }
+        alpha_val = attr.f();
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem ||
+        !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (alpha) {
+        *alpha = alpha_val;
+    }
+    return true;
+}
+
 bool IsNaryElementwiseOp(const std::string & op_type) {
     return op_type == "Sum" || op_type == "Mean" || op_type == "Max" || op_type == "Min";
 }
@@ -2686,6 +2784,11 @@ bool IsShapePreservingOnnxOp(const std::string & op) {
         "Selu",
         "Floor",
         "Ceil",
+        "Round",
+        "Sign",
+        "Mish",
+        "Shrink",
+        "ThresholdedRelu",
         "Reciprocal",
         "Softsign",
         "Tan",

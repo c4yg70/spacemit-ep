@@ -50,6 +50,11 @@ inline sk::spe_unary_config UnaryConfig(const OperatorItem & item, bool quantize
     } else if (kind == "pd_op.clip") {
         config.parameters.Clip.minimum = item.GetFloatAttribute("min", -INFINITY);
         config.parameters.Clip.maximum = item.GetFloatAttribute("max", INFINITY);
+    } else if (kind == "pd_op.shrink") {
+        config.parameters.Shrink.bias  = item.GetFloatAttribute("bias", 0.0f);
+        config.parameters.Shrink.lambd = item.GetFloatAttribute("lambd", 0.5f);
+    } else if (kind == "pd_op.thresholded_relu") {
+        config.parameters.ThresholdedRelu.alpha = item.GetFloatAttribute("alpha", 1.0f);
     }
     // Quantized sigmoid-family kernels use their table implementation.
     // Floating GeluErf defaults to QuickGelu (mode 1) unless disabled.

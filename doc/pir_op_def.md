@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **186 个 `pd_op.*`**。其中 **139** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **191 个 `pd_op.*`**。其中 **144** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -67,6 +67,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.mean_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型浮点张量按广播规则逐元素求算术平均。 |
 | `pd_op.min_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最小值（浮点遵循 PropagateNaN）。 |
 | `pd_op.minimum` | `x, y` → `out` | 无 | 按广播规则取两个值的较小值。 |
+| `pd_op.mish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | Mish 激活：`x * tanh(softplus(x))`。 |
 | `pd_op.multiply` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相乘。 |
 | `pd_op.neg` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取负。 |
 | `pd_op.not_equal` | `x, y` → `out` | 无 | 逐元素不等比较。 |
@@ -75,10 +76,13 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.reciprocal` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素倒数。 |
 | `pd_op.relu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `max(x, 0)`。 |
 | `pd_op.remainder` | `x, y` → `out` | 无 | 逐元素求余。 |
+| `pd_op.round` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向最近偶数（RNE）舍入。 |
 | `pd_op.rsqrt` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算平方根的倒数。 |
 | `pd_op.scale` | `x` → `out` | `scale: Scalar = 1.0`\*, `bias: Scalar = 0.0`\*, `bias_after_scale: bool = true` | 计算 `x * scale + bias`。当 `bias_after_scale=false` 时计算 `(x + bias) * scale`。 |
 | `pd_op.selu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `scale: float = 1.0507009873554804934193349852946`, `alpha: float = 1.6732632423543772848170429916717`, `precision: str = "float"` | 由 `scale` 和 `alpha` 控制的 SELU 激活。 |
+| `pd_op.shrink` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `bias: float = 0.0`, `lambd: float = 0.5`, `precision: str = "float"` | 逐元素软阈值收缩：`x < -lambd` 取 `x + bias`，`x > lambd` 取 `x - bias`，否则 `0`。 |
 | `pd_op.sigmoid` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 logistic sigmoid。 |
+| `pd_op.sign` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素符号函数（正数 `1`、负数 `-1`、零及浮点 NaN 为 `0`）。 |
 | `pd_op.sin` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正弦。 |
 | `pd_op.sinh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正弦。 |
 | `pd_op.softplus` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `beta: double = 1.0`, `threshold: double = 20.0`, `precision: str = "float"` | 带 `beta` 和 `threshold` 的平滑整流。 |
@@ -89,6 +93,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.swish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x * sigmoid(x)`。Default 的推理属性 `beta` 可将 sigmoid 的输入改为 `beta * x`，缺省为 `1`。 [Default 一元算子] |
 | `pd_op.tan` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正切。 |
 | `pd_op.tanh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正切。 |
+| `pd_op.thresholded_relu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `alpha: float = 1.0`, `precision: str = "float"` | 阈值 ReLU：`x > alpha` 保留 `x`，否则输出 `0`。 |
 | `pd_op.where` | `condition, x, y` → `out` | 无 | 三个输入按尾轴进行多向广播，按布尔 `condition` 在同型的 `x`、`y` 中逐元素选择，保持数据类型。 |
 
 ### 归约与归一化
