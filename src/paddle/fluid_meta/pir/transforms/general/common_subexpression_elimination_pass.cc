@@ -3,7 +3,6 @@
 
 #include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
 #include "paddle/fluid_meta/pir/transforms/general/common_subexpression_elimination_pass.h"
-#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
 
@@ -99,7 +98,6 @@ class CommonSubexpressionEliminationPass : public Pass {
                 if (values) current_protected_.insert(values->begin(), values->end());
             }
         }
-        unique_storage_ = InplaceStorageRoots(op->dyn_cast<ModuleOp>().block());
         EliminateInBlock(op->dyn_cast<ModuleOp>().block(), &merged);
         AddStatistics(merged);
     }
@@ -109,9 +107,6 @@ class CommonSubexpressionEliminationPass : public Pass {
     // attributes only, exposes at least one replaceable result, and carries no
     // region: a region may hold control flow the flat key cannot summarize.
     bool IsMergeable(Operation * op) const {
-        for (auto result : op->results()) {
-            if (unique_storage_.count(result)) return false;
-        }
         return op->num_results() != 0 && op->num_regions() == 0 && !op->HasTrait<SideEffectTrait>() &&
                IsReferentiallyTransparent(op);
     }
@@ -191,7 +186,6 @@ class CommonSubexpressionEliminationPass : public Pass {
 
     std::unordered_set<Value> protected_;
     std::unordered_set<Value> current_protected_;
-    std::unordered_set<Value> unique_storage_;
 };
 
 std::unique_ptr<Pass> CreateCommonSubexpressionEliminationPass(std::vector<Value> protected_values) {

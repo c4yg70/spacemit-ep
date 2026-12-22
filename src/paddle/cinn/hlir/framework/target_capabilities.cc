@@ -38,6 +38,16 @@ bool SupportsMatrixTile(const TargetCapabilities & caps, const InnerTile & tile,
     return rhs && (expanded || backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false)) &&
            backends::SupportsSpeMmt4d(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
 }
+
+bool SupportsMatrixAddTile(const TargetCapabilities & caps, const InnerTile & tile, int dtype, int out,
+                           uint64_t epilogue) {
+    const auto target = caps.KernelTarget();
+    const int bytes = dtype == static_cast<int>(backends::SpeKernelDType::kInt8) ? 1 :
+                      dtype == static_cast<int>(backends::SpeKernelDType::kFloat16) ? 2 : 4;
+    return backends::SupportsSpeConv2dMmt4dPackWeight(dtype, tile.nb, tile.kb, tile.perm_inner, false) &&
+           backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false) &&
+           backends::SupportsSpeMmt4dAdd(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
+}
 }  // namespace
 
 double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) const {
@@ -145,10 +155,10 @@ int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reducti
     return std::min(columns, float_capacity / column_elements);
 }
 
-std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
-                                                  int64_t                    input_channels,
-                                                  bool                       hp_scale_safe,
-                                                  bool                       disable_float16_epilogue) {
+std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
+                                           int64_t                    input_channels,
+                                           bool                       hp_scale_safe,
+                                           bool                       disable_float16_epilogue) {
     const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= kHpMaxInputChannels &&
                     hp_scale_safe;
     const int dtype = static_cast<int>(backends::SpeKernelDType::kInt8);
@@ -157,9 +167,9 @@ std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & cap
     const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
         InnerTile tile = wide ? InnerTile{ use_hp ? 32 : 16, 32, 16 } : InnerTile{ 8, 16, 8 };
         tile.hp_epilogue = use_hp;
-        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
-                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-        if (SupportsMatrixTile(caps, tile, dtype, dtype, false, false, epilogue)) return tile;
+        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT :
+                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        if (SupportsMatrixAddTile(caps, tile, dtype, dtype, epilogue)) return tile;
         return {};
     };
     if (hp) {

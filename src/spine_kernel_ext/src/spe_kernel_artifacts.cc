@@ -3847,6 +3847,72 @@ bool SupportsSpeMmt4d(SpeKernelTarget target,
     return lookup(0, type, type, type, { mb, nb, kb }, false, epilogue) != nullptr;
 }
 
+bool SupportsSpeMmt4dAdd(SpeKernelTarget target,
+                         int             dtype,
+                         int             out,
+                         int             mb,
+                         int             nb,
+                         int             kb,
+                         bool            perm_inner,
+                         uint64_t        epilogue) {
+    if (perm_inner || out != dtype || (epilogue & (1u << mlir::speir::spekernel::spe_epilogue_type::InplaceADD))) {
+        return false;
+    }
+    using mlir::speir::ConstPackedPtr;
+    using mlir::speir::PackedPtr;
+    using mlir::speir::Tile2D;
+    using mlir::speir::spekernel::spe_mmt4d_operands_t;
+    if (dtype == DType(SpeKernelDType::kInt8)) {
+        const bool ime1 = mb == 8 && nb == 16 && kb == 8 &&
+                          (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
+                           epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+        const bool ime2_ordinary =
+            mb == 16 && nb == 32 && kb == 16 && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        const bool ime2_hp =
+            mb == 32 && nb == 32 && kb == 16 && epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
+        if (!ime1 && !ime2_ordinary && !ime2_hp) {
+            return false;
+        }
+        if (ime1) {
+            static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };
+            if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+                return true;
+            }
+            return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(
+                       0,
+                       typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                   ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                   PackedPtr<int8_t, Tile2D<1, 1>>>),
+                       epilogue) != nullptr;
+        }
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
+        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+            return true;
+        }
+        const std::type_index operands =
+            ime2_hp ?
+                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>) :
+                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>);
+        return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(0, operands, epilogue) != nullptr;
+    }
+    if (dtype == DType(SpeKernelDType::kFloat16) && mb == 16 && nb == 32 && kb == 8 &&
+        epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP) {
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
+        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+            return true;
+        }
+        return scalar_kernels::get_spe_mmt4d_add_function_v2(
+                   0,
+                   typeid(spe_mmt4d_operands_t<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                               ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                               PackedPtr<_spe_fp16_, Tile2D<1, 1>>>),
+                   epilogue) != nullptr;
+    }
+    return false;
+}
+
 bool SupportsSpeDirectConv2d(SpeKernelTarget target,
                              int             dtype,
                              int             out_dtype,

@@ -134,10 +134,10 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation
 
 // Both targets check HP eligibility against the final Add encoding and input channel count.
 // Both keep the fused Add with an FP32 epilogue when HP is ineligible.
-std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
-                                                  int64_t                    input_channels,
-                                                  bool                       hp_scale_safe,
-                                                  bool                       disable_float16_epilogue);
+std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
+                                           int64_t                    input_channels,
+                                           bool                       hp_scale_safe,
+                                           bool                       disable_float16_epilogue);
 
 /// Direct-convolution Stage-5 algorithm support. Tile and storage width are
 /// selected together so the residency check uses the same dtype as the op.

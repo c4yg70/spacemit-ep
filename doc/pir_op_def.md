@@ -246,7 +246,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.conv1d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将一维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv2d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将二维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv3d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将三维卷积窗口展开后做分块矩阵乘。 |
-| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale, residual_zp, output_scale, output_zp → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合 INT8 卷积和残差相加。结果为与残差同类型同形状的四维 I8 张量，复用残差存储并形成新的 SSA 值。 |
+| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale, residual_zp, output_scale, output_zp → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合 INT8 卷积和残差相加。无副作用，`residual` 只读，输出独立分配的同类型同形状四维 I8 张量，使用不含 `InplaceADD` 的标准 epilogue。 |
 | `pd_op.conv2d_expand_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, precision` | 接收已完成轴移动、补值和通道对齐的 NHWC 输入。要求 `paddings=[0,0,0,0]`，`kernel_size` 是扩展后窗口，结果沿用输入元素类型。 |
 | `pd_op.conv1d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 一维直接卷积，预打包权重保留 `kw` 轴。 |
 | `pd_op.conv2d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 二维直接卷积，预打包权重保留 `kh, kw` 轴。 |

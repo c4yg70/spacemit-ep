@@ -118,7 +118,7 @@ python3 src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
 - 目标专化结合 target、dtype、可证明的几何和 kernel 支持，选择算法 op、分块及 epilogue。
   需要准备权重或编码时，显式生成准备 op，并检查该 op 的 Init 和 Forward 消费闭环。
   静态几何不足时保留可执行的语义路径，或在对应后端能力边界收窄支持。
-- Default 的 QDQ 和原地 ConvAdd 通过已有 consumer 条件启用。扩展它们时先核对带编码的结果
+- Default 的 QDQ 和 ConvAdd 融合通过已有 consumer 条件启用。扩展它们时先核对带编码的结果
   是否有实际消费者。改动共享 op 或 Pass 时检查 TileCompiler 的匹配、形状和 lowering。
   同时保留匹配与拒绝的图用例，确认其他 reader、外部输出和原有浮点路径仍符合契约。
 

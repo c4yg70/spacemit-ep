@@ -1293,7 +1293,7 @@ TEST(DefaultTensorLayoutPlan, InternalMiddleAxisSplitRetainsMaterializedStorage)
     }
 }
 
-TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
+TEST(DefaultTensorLayoutPlan, SplitCanAliasReadOnlyConvAddResidual) {
     const Dims whole{ 1, 1, 2, 6 }, half{ 1, 1, 2, 3 }, weights{ 3, 3, 1, 1 };
     Builder    builder("split_old_version_protection");
     builder.AddInput("x", whole, core::dtype::kFloat32);
@@ -1361,8 +1361,10 @@ TEST(DefaultTensorLayoutPlan, SplitCannotExposeOldSourceToInplaceConvAddWrite) {
     ASSERT_TRUE(executor->Predict().ok());
     const auto & item  = FindItem(*executor, "pd_op.split");
     const auto & fused = FindItem(*executor, "pd_op.conv2d_im2col_mmt4d_with_binary");
-    EXPECT_EQ(fused.GetInput(9).data, fused.GetOutput(0).data);
-    EXPECT_NE(item.GetOutput(0).data, item.GetInput(0).data);
+    EXPECT_NE(fused.GetInput(9).data, fused.GetOutput(0).data);
+    EXPECT_EQ(item.GetOutput(0).data, item.GetInput(0).data);
+    EXPECT_EQ(fused.GetInput(9).strides[2], 6);
+    EXPECT_EQ(fused.GetOutput(0).strides[2], 3);
     for (int64_t i = 0; i < old.Count(); ++i) {
         EXPECT_EQ(old.Get(i), -x.Get(i));
     }

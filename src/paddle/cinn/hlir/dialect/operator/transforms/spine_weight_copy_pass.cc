@@ -12,7 +12,6 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_constant_preparation.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
-#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_op.h"
@@ -76,19 +75,17 @@ class WeightCopyPass : public ::pir::Pass {
 
         ::pir::Builder builder(::pir::IrContext::Instance(), block);
         // CSE already ran before this pass. Materialize each immutable source
-        // once at its first use. PrepackHoist still isolates writable outputs.
+        // once at its first use.
         std::unordered_map<::pir::Value, ::pir::Value> copies;
         const auto materialize = [&](::pir::Value source) {
             auto & copy = copies[source];
             if (!copy) copy = builder.Build<CopyOp>(source).result(0);
             return copy;
         };
-        const auto writable = ::pir::InplaceStorageRoots(*block);
         for (auto * consumer : consumers) {
             // Import and port materialization can already have emitted Copy.
-            // Keep the first dominating copy, unless it must remain writable.
-            if (consumer->isa<CopyOp>() && initializer_set.count(consumer->operand_source(0)) &&
-                !writable.count(consumer->result(0))) {
+            // Keep the first dominating copy.
+            if (consumer->isa<CopyOp>() && initializer_set.count(consumer->operand_source(0))) {
                 const auto [it, inserted] = copies.emplace(consumer->operand_source(0), consumer->result(0));
                 if (!inserted) {
                     ::pir::ReplaceValueAndOutputs(consumer->result(0), it->second, ::pir::GraphOutputs(*this));

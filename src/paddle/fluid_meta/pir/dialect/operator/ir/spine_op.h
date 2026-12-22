@@ -54,7 +54,6 @@ struct SpineEpilogue {
     static constexpr int64_t kHpAddBias   = 64;
     static constexpr int64_t kRelu        = 128;
     static constexpr int64_t kAddBiasRelu = 136;
-    static constexpr int64_t kInplaceAdd  = 256;
 };
 
 // A single SPMD parallel group. All workers execute the same body under one
@@ -381,11 +380,11 @@ class Conv2dIm2colMmt4dOp
 };
 
 
-// Existing nine prepared Conv operands followed by residual, its scale/zp and
-// final scale/zp. Output overwrites residual storage; it is a new value version.
+// Existing nine prepared Conv operands followed by read-only residual, its
+// scale/zp and final scale/zp. Produces an independent SSA output tensor.
 class Conv2dIm2colMmt4dWithBinaryOp
     : public pir::
-          Op<Conv2dIm2colMmt4dWithBinaryOp, pir::SideEffectTrait, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+          Op<Conv2dIm2colMmt4dWithBinaryOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
     using Op::Op;
 
