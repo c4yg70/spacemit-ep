@@ -34,6 +34,7 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
 具体实例、编码顺序、别名及兼容约束见[完整 OKF 约定](../okf-helper/references/pointwise_2d.md)。
 标量一元量化每个矩形只构建一次 LUT，普通二元算子仅在 MUL_ADD 时读取原输出。不使用公开的逐行派发封装。
 `spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 实例，均严格要求输入同形（拒绝广播），并在 FP32 域完成 `gelu(x) * gate` / `swish(x) * gate` 后窄化一次到输出类型。
+此外，`spe_unary_2d` 新增 `Expm1`/`Log1p`/`Round`/`Mish`/`ThresholdedRelu`（FP32/FP16）与 `Sign`/`Shrink`（FP32/FP16 与 8 种整数）；`spe_binary_2d` 新增 `ModFloor`（8 种整数）与 `ModTrunc`（8 种整数与 FP32/FP16）；`spe_bitwise_binary_2d` 新增无符号整数 `ShiftLeft`/`ShiftRight`；新增 `spe_nary_2d.cc` 提供 `Sum`/`Mean`（FP32/FP16）与 `Max`/`Min`（10 种类型，浮点 PropagateNaN）。
 
 `spe_cast_2d<int32_t/int64_t, bool>` 每个输出写一个字节，零写 `0`，非零写 `1`。输入输出的字节行距彼此独立。
 

@@ -46,6 +46,47 @@ template <typename T> T * Row(void * base, int64_t offset, int64_t stride, int64
     return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset + row * stride);
 }
 
+template <typename T> const T * ConstRow(const void * base, int64_t offset, int64_t stride, int64_t row) {
+    return reinterpret_cast<const T *>(static_cast<const uint8_t *>(base) + offset + row * stride);
+}
+
+inline bool ValidateNaryGeometry(const void * const * inputs,
+                                 const int64_t *      in_offsets,
+                                 const int64_t *      in_strides,
+                                 const int64_t *      in_rows,
+                                 const int64_t *      in_cols,
+                                 int64_t              num_inputs,
+                                 void *               out,
+                                 int64_t              out_rows,
+                                 int64_t              out_cols) {
+    if (num_inputs <= 0 || !inputs || !in_offsets || !in_strides || !in_rows || !in_cols) {
+        throw std::invalid_argument("invalid n-ary pointwise arguments");
+    }
+    if (out_rows < 0 || out_cols < 0) {
+        throw std::invalid_argument("negative pointwise extent");
+    }
+    for (int64_t k = 0; k < num_inputs; ++k) {
+        if (in_rows[k] < 0 || in_cols[k] < 0) {
+            throw std::invalid_argument("negative pointwise extent");
+        }
+        if ((in_rows[k] != out_rows && in_rows[k] != 1) || (in_cols[k] != out_cols && in_cols[k] != 1)) {
+            throw std::invalid_argument("incompatible pointwise broadcast");
+        }
+    }
+    if (out_rows == 0 || out_cols == 0) {
+        return false;
+    }
+    if (!out) {
+        throw std::invalid_argument("null n-ary pointwise output buffer");
+    }
+    for (int64_t k = 0; k < num_inputs; ++k) {
+        if (!inputs[k]) {
+            throw std::invalid_argument("null n-ary pointwise input buffer");
+        }
+    }
+    return true;
+}
+
 }  // namespace mlir::speir::spekernel_ext::pointwise_detail
 
 namespace mlir::speir::spekernel_ext {

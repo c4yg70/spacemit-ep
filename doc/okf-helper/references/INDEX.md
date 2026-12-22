@@ -77,7 +77,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable`，显式实例 | scalar/RVV，将 1/2/4/8 字节的元素视作不透明数据，各输入可独立广播 | [Where](where.md) |
 | `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | `stable`，显式 FP32/FP16 实例 | scalar/RVV，二维字节步长，与 Softmax 共用工作区，张量几何参数未对齐时回退到 scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
 | `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16，scalar/RVV，二维字节步长和共享工作区。Default 和 TileCompiler 使用 `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
-| `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` 和融合的 `_2d_quantize` | `spekernel_ext` | `stable`，显式实例集合，硬件验证另计 | scalar/RVV，各自独立的字节行距，二元运算支持双轴广播 | [二维逐元素内核](pointwise_2d.md) |
+| `spe_{unary,binary,nary,cast,clip,logical_unary,logical_binary,bitwise_unary,bitwise_binary,quantize,dequantize,requantize}_2d` 和融合的 `_2d_quantize` | `spekernel_ext` | `stable`，显式实例集合，硬件验证另计 | scalar/RVV，各自独立的字节行距，二元与多输入运算支持双轴广播 | [二维逐元素内核](pointwise_2d.md) |
 | `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_unary) |
 | `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_binary) |
 | `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_cast) |

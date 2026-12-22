@@ -531,10 +531,12 @@ std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses) {
         "    Xor = 3,\n"
         "};\n"
         "enum class spe_bitwise_op : int64_t {\n"
-        "    Not = 0,\n"
-        "    And = 1,\n"
-        "    Or  = 2,\n"
-        "    Xor = 3,\n"
+        "    Not        = 0,\n"
+        "    And        = 1,\n"
+        "    Or         = 2,\n"
+        "    Xor        = 3,\n"
+        "    ShiftLeft  = 4,\n"
+        "    ShiftRight = 5,\n"
         "};\n"
         "}  // namespace mlir::speir::spekernel_ext\n\n";
 

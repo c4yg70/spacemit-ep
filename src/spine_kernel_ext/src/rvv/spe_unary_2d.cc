@@ -6,6 +6,7 @@
 #include "asm/spe_unary_inner_kernel.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
+#include <cstdint>
 #include <riscv_vector.h>
 #include <type_traits>
 
@@ -1058,5 +1059,362 @@ DEFINE_RVV_ABS_2D(int64_t)
 DEFINE_RVV_ABS_2D(uint64_t)
 
 #undef DEFINE_RVV_ABS_2D
+
+namespace {
+
+template <typename T> void RoundRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
+    for (int64_t col = 0; col < cols;) {
+        const size_t vl = __riscv_vsetvl_e32m4(cols - col);
+        vfloat32m4_t vx;
+        if constexpr (std::is_same_v<T, float>) {
+            vx = __riscv_vle32_v_f32m4(in_ptr + col, vl);
+        } else {
+            vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(in_ptr + col, vl), vl);
+        }
+        const auto ax      = __riscv_vfabs_v_f32m4(vx, vl);
+        const auto small   = __riscv_vmflt_vf_f32m4_b8(ax, 8388608.0f, vl);
+        const auto zero    = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        const auto vx_safe = __riscv_vmerge_vvm_f32m4(zero, vx, small, vl);
+        const auto vi      = __riscv_vfcvt_x_f_v_i32m4_rm(vx_safe, __RISCV_FRM_RNE, vl);
+        const auto vf      = __riscv_vfsgnj_vv_f32m4(__riscv_vfcvt_f_x_v_f32m4(vi, vl), vx, vl);
+        const auto vr      = __riscv_vmerge_vvm_f32m4(vx, vf, small, vl);
+        if constexpr (std::is_same_v<T, float>) {
+            __riscv_vse32_v_f32m4(out_ptr + col, vr, vl);
+        } else {
+            __riscv_vse16_v_f16m2(out_ptr + col, __riscv_vfncvt_f_f_w_f16m2(vr, vl), vl);
+        }
+        col += static_cast<int64_t>(vl);
+    }
+}
+
+template <typename T> void ThresholdedReluRowRvv(const T * in_ptr, T * out_ptr, int64_t cols, float alpha) {
+    if constexpr (std::is_same_v<T, float>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl   = __riscv_vsetvl_e32m8(cols - col);
+            const auto   vx   = __riscv_vle32_v_f32m8(in_ptr + col, vl);
+            const auto   keep = __riscv_vmfgt_vf_f32m8_b4(vx, alpha, vl);
+            const auto   zero = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+            __riscv_vse32_v_f32m8(out_ptr + col, __riscv_vmerge_vvm_f32m8(zero, vx, keep, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else {
+        static_assert(std::is_same_v<T, _spe_fp16_>);
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl     = __riscv_vsetvl_e16m4(cols - col);
+            const auto   vx_f16 = __riscv_vle16_v_f16m4(in_ptr + col, vl);
+            const auto   vx_f32 = __riscv_vfwcvt_f_f_v_f32m8(vx_f16, vl);
+            const auto   keep   = __riscv_vmfgt_vf_f32m8_b4(vx_f32, alpha, vl);
+            const auto   zero   = __riscv_vfmv_v_f_f16m4(static_cast<_spe_fp16_>(0.0f), vl);
+            __riscv_vse16_v_f16m4(out_ptr + col, __riscv_vmerge_vvm_f16m4(zero, vx_f16, keep, vl), vl);
+            col += static_cast<int64_t>(vl);
+        }
+    }
+}
+
+template <typename T> void SignRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
+    if constexpr (std::is_same_v<T, float>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e32m8(cols - col);
+            const auto   vx  = __riscv_vle32_v_f32m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmfgt_vf_f32m8_b4(vx, 0.0f, vl);
+            const auto   neg = __riscv_vmflt_vf_f32m8_b4(vx, 0.0f, vl);
+            auto         vr  = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+            vr               = __riscv_vfmerge_vfm_f32m8(vr, 1.0f, pos, vl);
+            vr               = __riscv_vfmerge_vfm_f32m8(vr, -1.0f, neg, vl);
+            __riscv_vse32_v_f32m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
+        const _spe_fp16_ zero_h = static_cast<_spe_fp16_>(0.0f);
+        const _spe_fp16_ pos_h  = static_cast<_spe_fp16_>(1.0f);
+        const _spe_fp16_ neg_h  = static_cast<_spe_fp16_>(-1.0f);
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e16m8(cols - col);
+            const auto   vx  = __riscv_vle16_v_f16m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmfgt_vf_f16m8_b2(vx, zero_h, vl);
+            const auto   neg = __riscv_vmflt_vf_f16m8_b2(vx, zero_h, vl);
+            auto         vr  = __riscv_vfmv_v_f_f16m8(zero_h, vl);
+            vr               = __riscv_vfmerge_vfm_f16m8(vr, pos_h, pos, vl);
+            vr               = __riscv_vfmerge_vfm_f16m8(vr, neg_h, neg, vl);
+            __riscv_vse16_v_f16m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e8m8(cols - col);
+            const auto   vx  = __riscv_vle8_v_i8m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsgt_vx_i8m8_b1(vx, 0, vl);
+            const auto   neg = __riscv_vmslt_vx_i8m8_b1(vx, 0, vl);
+            auto         vr  = __riscv_vmv_v_x_i8m8(0, vl);
+            vr               = __riscv_vmerge_vxm_i8m8(vr, 1, pos, vl);
+            vr               = __riscv_vmerge_vxm_i8m8(vr, -1, neg, vl);
+            __riscv_vse8_v_i8m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e16m8(cols - col);
+            const auto   vx  = __riscv_vle16_v_i16m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsgt_vx_i16m8_b2(vx, 0, vl);
+            const auto   neg = __riscv_vmslt_vx_i16m8_b2(vx, 0, vl);
+            auto         vr  = __riscv_vmv_v_x_i16m8(0, vl);
+            vr               = __riscv_vmerge_vxm_i16m8(vr, 1, pos, vl);
+            vr               = __riscv_vmerge_vxm_i16m8(vr, -1, neg, vl);
+            __riscv_vse16_v_i16m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e32m8(cols - col);
+            const auto   vx  = __riscv_vle32_v_i32m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsgt_vx_i32m8_b4(vx, 0, vl);
+            const auto   neg = __riscv_vmslt_vx_i32m8_b4(vx, 0, vl);
+            auto         vr  = __riscv_vmv_v_x_i32m8(0, vl);
+            vr               = __riscv_vmerge_vxm_i32m8(vr, 1, pos, vl);
+            vr               = __riscv_vmerge_vxm_i32m8(vr, -1, neg, vl);
+            __riscv_vse32_v_i32m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e64m8(cols - col);
+            const auto   vx  = __riscv_vle64_v_i64m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsgt_vx_i64m8_b8(vx, 0, vl);
+            const auto   neg = __riscv_vmslt_vx_i64m8_b8(vx, 0, vl);
+            auto         vr  = __riscv_vmv_v_x_i64m8(0, vl);
+            vr               = __riscv_vmerge_vxm_i64m8(vr, 1, pos, vl);
+            vr               = __riscv_vmerge_vxm_i64m8(vr, -1, neg, vl);
+            __riscv_vse64_v_i64m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e8m8(cols - col);
+            const auto   vx  = __riscv_vle8_v_u8m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsne_vx_u8m8_b1(vx, 0, vl);
+            const auto   vr  = __riscv_vmerge_vxm_u8m8(__riscv_vmv_v_x_u8m8(0, vl), 1, pos, vl);
+            __riscv_vse8_v_u8m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e16m8(cols - col);
+            const auto   vx  = __riscv_vle16_v_u16m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsne_vx_u16m8_b2(vx, 0, vl);
+            const auto   vr  = __riscv_vmerge_vxm_u16m8(__riscv_vmv_v_x_u16m8(0, vl), 1, pos, vl);
+            __riscv_vse16_v_u16m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e32m8(cols - col);
+            const auto   vx  = __riscv_vle32_v_u32m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsne_vx_u32m8_b4(vx, 0, vl);
+            const auto   vr  = __riscv_vmerge_vxm_u32m8(__riscv_vmv_v_x_u32m8(0, vl), 1, pos, vl);
+            __riscv_vse32_v_u32m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    } else {
+        static_assert(std::is_same_v<T, uint64_t>);
+        for (int64_t col = 0; col < cols;) {
+            const size_t vl  = __riscv_vsetvl_e64m8(cols - col);
+            const auto   vx  = __riscv_vle64_v_u64m8(in_ptr + col, vl);
+            const auto   pos = __riscv_vmsne_vx_u64m8_b8(vx, 0, vl);
+            const auto   vr  = __riscv_vmerge_vxm_u64m8(__riscv_vmv_v_x_u64m8(0, vl), 1, pos, vl);
+            __riscv_vse64_v_u64m8(out_ptr + col, vr, vl);
+            col += static_cast<int64_t>(vl);
+        }
+    }
+}
+
+template <typename T> void ShrinkRowRvv(const T * in_ptr, T * out_ptr, int64_t cols, float bias, float lambd) {
+    for (int64_t col = 0; col < cols;) {
+        const size_t vl = __riscv_vsetvl_e32m4(cols - col);
+        vfloat32m4_t vf;
+        if constexpr (std::is_same_v<T, float>) {
+            vf = __riscv_vle32_v_f32m4(in_ptr + col, vl);
+        } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
+            vf = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(in_ptr + col, vl), vl);
+        } else if constexpr (std::is_same_v<T, int8_t>) {
+            vf = __riscv_vfcvt_f_x_v_f32m4(__riscv_vsext_vf4_i32m4(__riscv_vle8_v_i8m1(in_ptr + col, vl), vl), vl);
+        } else if constexpr (std::is_same_v<T, uint8_t>) {
+            vf = __riscv_vfcvt_f_xu_v_f32m4(__riscv_vzext_vf4_u32m4(__riscv_vle8_v_u8m1(in_ptr + col, vl), vl), vl);
+        } else if constexpr (std::is_same_v<T, int16_t>) {
+            vf = __riscv_vfcvt_f_x_v_f32m4(__riscv_vsext_vf2_i32m4(__riscv_vle16_v_i16m2(in_ptr + col, vl), vl), vl);
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            vf = __riscv_vfcvt_f_xu_v_f32m4(__riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(in_ptr + col, vl), vl), vl);
+        } else if constexpr (std::is_same_v<T, int32_t>) {
+            vf = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4(in_ptr + col, vl), vl);
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            vf = __riscv_vfcvt_f_xu_v_f32m4(__riscv_vle32_v_u32m4(in_ptr + col, vl), vl);
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            vf = __riscv_vfncvt_f_x_w_f32m4(__riscv_vle64_v_i64m8(in_ptr + col, vl), vl);
+        } else {
+            static_assert(std::is_same_v<T, uint64_t>);
+            vf = __riscv_vfncvt_f_xu_w_f32m4(__riscv_vle64_v_u64m8(in_ptr + col, vl), vl);
+        }
+        const auto gt  = __riscv_vmfgt_vf_f32m4_b8(vf, lambd, vl);
+        const auto lt  = __riscv_vmflt_vf_f32m4_b8(vf, -lambd, vl);
+        const auto sub = __riscv_vfsub_vf_f32m4(vf, bias, vl);
+        const auto add = __riscv_vfadd_vf_f32m4(vf, bias, vl);
+        auto       vr  = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vr             = __riscv_vmerge_vvm_f32m4(vr, sub, gt, vl);
+        vr             = __riscv_vmerge_vvm_f32m4(vr, add, lt, vl);
+        if constexpr (std::is_same_v<T, float>) {
+            __riscv_vse32_v_f32m4(out_ptr + col, vr, vl);
+        } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
+            __riscv_vse16_v_f16m2(out_ptr + col, __riscv_vfncvt_f_f_w_f16m2(vr, vl), vl);
+        } else if constexpr (std::is_same_v<T, int8_t>) {
+            const auto i16 = __riscv_vncvt_x_x_w_i16m2(__riscv_vfcvt_rtz_x_f_v_i32m4(vr, vl), vl);
+            __riscv_vse8_v_i8m1(out_ptr + col, __riscv_vncvt_x_x_w_i8m1(i16, vl), vl);
+        } else if constexpr (std::is_same_v<T, uint8_t>) {
+            const auto u16 = __riscv_vncvt_x_x_w_u16m2(__riscv_vfcvt_rtz_xu_f_v_u32m4(vr, vl), vl);
+            __riscv_vse8_v_u8m1(out_ptr + col, __riscv_vncvt_x_x_w_u8m1(u16, vl), vl);
+        } else if constexpr (std::is_same_v<T, int16_t>) {
+            __riscv_vse16_v_i16m2(out_ptr + col, __riscv_vncvt_x_x_w_i16m2(__riscv_vfcvt_rtz_x_f_v_i32m4(vr, vl), vl),
+                                  vl);
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            __riscv_vse16_v_u16m2(out_ptr + col, __riscv_vncvt_x_x_w_u16m2(__riscv_vfcvt_rtz_xu_f_v_u32m4(vr, vl), vl),
+                                  vl);
+        } else if constexpr (std::is_same_v<T, int32_t>) {
+            __riscv_vse32_v_i32m4(out_ptr + col, __riscv_vfcvt_rtz_x_f_v_i32m4(vr, vl), vl);
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            __riscv_vse32_v_u32m4(out_ptr + col, __riscv_vfcvt_rtz_xu_f_v_u32m4(vr, vl), vl);
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            __riscv_vse64_v_i64m8(out_ptr + col, __riscv_vfwcvt_rtz_x_f_v_i64m8(vr, vl), vl);
+        } else {
+            static_assert(std::is_same_v<T, uint64_t>);
+            __riscv_vse64_v_u64m8(out_ptr + col, __riscv_vfwcvt_rtz_xu_f_v_u64m8(vr, vl), vl);
+        }
+        col += static_cast<int64_t>(vl);
+    }
+}
+
+template <typename T> void MishRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
+    const auto & c = SpeSigmoidConstants;
+    for (int64_t col = 0; col < cols;) {
+        const size_t vl = __riscv_vsetvl_e32m4(cols - col);
+        vfloat32m4_t vx;
+        if constexpr (std::is_same_v<T, float>) {
+            vx = __riscv_vle32_v_f32m4(in_ptr + col, vl);
+        } else {
+            vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(in_ptr + col, vl), vl);
+        }
+        const auto vz        = __riscv_vfabs_v_f32m4(vx, vl);
+        const auto underflow = __riscv_vmfge_vf_f32m4_b8(vz, c.vdenorm_cutoff, vl);
+        const auto z_clamped = __riscv_vfmin_vf_f32m4(vz, c.vdenorm_cutoff, vl);
+        const auto zc        = __riscv_vfmerge_vfm_f32m4(z_clamped, 0.0f, underflow, vl);
+        const auto vn_biased =
+            __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(zc, c.vminus_log2e, vl), c.vmagic_bias, vl);
+        const auto vs = __riscv_vreinterpret_v_u32m4_f32m4(
+            __riscv_vsll_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(vn_biased), 23, vl));
+        const auto vn = __riscv_vfsub_vf_f32m4(vn_biased, c.vmagic_bias, vl);
+        auto       vt = __riscv_vfmacc_vf_f32m4(zc, c.vln2_hi, vn, vl);
+        vt            = __riscv_vfmacc_vf_f32m4(vt, c.vln2_lo, vn, vl);
+        auto vp       = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(vt, c.vc5, vl), c.vc4, vl);
+        vp            = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(vt, vp, vl), c.vc3, vl);
+        vp            = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(vt, vp, vl), c.vc2, vl);
+        vp            = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(vt, vp, vl), c.vc1, vl);
+        auto vu       = __riscv_vfmacc_vv_f32m4(vs, __riscv_vfmul_vv_f32m4(vs, vt, vl), vp, vl);
+        vu            = __riscv_vfmerge_vfm_f32m4(vu, 0.0f, underflow, vl);
+
+        const auto u2      = __riscv_vfmul_vv_f32m4(vu, vu, vl);
+        const auto two_u   = __riscv_vfadd_vv_f32m4(vu, vu, vl);
+        const auto num_pos = __riscv_vfadd_vf_f32m4(two_u, 1.0f, vl);
+        const auto den_pos = __riscv_vfmacc_vf_f32m4(num_pos, 2.0f, u2, vl);
+        const auto num_neg = __riscv_vfadd_vv_f32m4(u2, two_u, vl);
+        const auto den_neg = __riscv_vfadd_vf_f32m4(num_neg, 2.0f, vl);
+        const auto is_neg  = __riscv_vmflt_vf_f32m4_b8(vx, 0.0f, vl);
+        const auto num     = __riscv_vmerge_vvm_f32m4(num_pos, num_neg, is_neg, vl);
+        const auto den     = __riscv_vmerge_vvm_f32m4(den_pos, den_neg, is_neg, vl);
+        const auto vr      = __riscv_vfmul_vv_f32m4(vx, __riscv_vfdiv_vv_f32m4(num, den, vl), vl);
+        if constexpr (std::is_same_v<T, float>) {
+            __riscv_vse32_v_f32m4(out_ptr + col, vr, vl);
+        } else {
+            __riscv_vse16_v_f16m2(out_ptr + col, __riscv_vfncvt_f_f_w_f16m2(vr, vl), vl);
+        }
+        col += static_cast<int64_t>(vl);
+    }
+}
+
+}  // namespace
+
+#define DEFINE_RVV_SIMPLE_UNARY_2D(T, OP, ROW_FN)                                                             \
+    template <>                                                                                               \
+    void spe_unary_2d<T, T, spe_unary_op::OP>(void * in, int64_t in_offset, int64_t in_stride, void * out,    \
+                                              int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, \
+                                              void * config) {                                                \
+        (void) config;                                                                                        \
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {                                                 \
+            return;                                                                                           \
+        }                                                                                                     \
+        for (int64_t row = 0; row < x0; ++row) {                                                              \
+            const auto * in_ptr  = spekernel_ext::pointwise_detail::Row<T>(in, in_offset, in_stride, row);    \
+            auto *       out_ptr = spekernel_ext::pointwise_detail::Row<T>(out, out_offset, out_stride, row); \
+            ROW_FN(in_ptr, out_ptr, x1);                                                                      \
+        }                                                                                                     \
+    }
+
+#define DEFINE_RVV_THRESHOLDED_RELU_2D(T)                                                                      \
+    template <>                                                                                                \
+    void spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>(void * in, int64_t in_offset, int64_t in_stride,    \
+                                                           void * out, int64_t out_offset, int64_t out_stride, \
+                                                           int64_t x0, int64_t x1, void * config) {            \
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {                                                  \
+            return;                                                                                            \
+        }                                                                                                      \
+        const auto * unary_cfg = static_cast<const spe_unary_config *>(config);                                \
+        const float  alpha     = unary_cfg ? unary_cfg->parameters.ThresholdedRelu.alpha : 1.0f;               \
+        for (int64_t row = 0; row < x0; ++row) {                                                               \
+            const auto * in_ptr  = spekernel_ext::pointwise_detail::Row<T>(in, in_offset, in_stride, row);     \
+            auto *       out_ptr = spekernel_ext::pointwise_detail::Row<T>(out, out_offset, out_stride, row);  \
+            ThresholdedReluRowRvv(in_ptr, out_ptr, x1, alpha);                                                 \
+        }                                                                                                      \
+    }
+
+#define DEFINE_RVV_SHRINK_2D(T)                                                                                   \
+    template <>                                                                                                   \
+    void spe_unary_2d<T, T, spe_unary_op::Shrink>(void * in, int64_t in_offset, int64_t in_stride, void * out,    \
+                                                  int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, \
+                                                  void * config) {                                                \
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {                                                     \
+            return;                                                                                               \
+        }                                                                                                         \
+        const auto * unary_cfg = static_cast<const spe_unary_config *>(config);                                   \
+        const float  bias      = unary_cfg ? unary_cfg->parameters.Shrink.bias : 0.0f;                            \
+        const float  lambd     = unary_cfg ? unary_cfg->parameters.Shrink.lambd : 0.5f;                           \
+        for (int64_t row = 0; row < x0; ++row) {                                                                  \
+            const auto * in_ptr  = spekernel_ext::pointwise_detail::Row<T>(in, in_offset, in_stride, row);        \
+            auto *       out_ptr = spekernel_ext::pointwise_detail::Row<T>(out, out_offset, out_stride, row);     \
+            ShrinkRowRvv(in_ptr, out_ptr, x1, bias, lambd);                                                       \
+        }                                                                                                         \
+    }
+
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Round, RoundRowRvv)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Round, RoundRowRvv)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Mish, MishRowRvv)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Mish, MishRowRvv)
+DEFINE_RVV_THRESHOLDED_RELU_2D(float)
+DEFINE_RVV_THRESHOLDED_RELU_2D(_spe_fp16_)
+
+#define DEFINE_RVV_SIGN_AND_SHRINK_10(T)            \
+    DEFINE_RVV_SIMPLE_UNARY_2D(T, Sign, SignRowRvv) \
+    DEFINE_RVV_SHRINK_2D(T)
+
+DEFINE_RVV_SIGN_AND_SHRINK_10(float)
+DEFINE_RVV_SIGN_AND_SHRINK_10(_spe_fp16_)
+DEFINE_RVV_SIGN_AND_SHRINK_10(int8_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(uint8_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(int16_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(uint16_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(int32_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(uint32_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(int64_t)
+DEFINE_RVV_SIGN_AND_SHRINK_10(uint64_t)
+
+#undef DEFINE_RVV_SIGN_AND_SHRINK_10
+#undef DEFINE_RVV_SHRINK_2D
+#undef DEFINE_RVV_THRESHOLDED_RELU_2D
+#undef DEFINE_RVV_SIMPLE_UNARY_2D
 
 }  // namespace mlir::speir::spekernel_ext::rvv

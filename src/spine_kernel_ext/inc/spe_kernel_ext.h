@@ -90,10 +90,12 @@ enum class spe_logical_op : int64_t {
 };
 
 enum class spe_bitwise_op : int64_t {
-    Not = 0,
-    And = 1,
-    Or  = 2,
-    Xor = 3,
+    Not        = 0,
+    And        = 1,
+    Or         = 2,
+    Xor        = 3,
+    ShiftLeft  = 4,
+    ShiftRight = 5,
 };
 
 }  // namespace mlir::speir::spekernel_ext
@@ -341,6 +343,23 @@ void spe_bitwise_binary_2d(void *  lhs,
                            int64_t x1,
                            int64_t x2,
                            int64_t x3);
+
+// Pointwise N-ary 2D views: byte offsets/row pitches, contiguous columns.
+// Each input k in [0, num_inputs) broadcasts (in_rows[k], in_cols[k]) to
+// (out_rows, out_cols). Sum/Mean support float/_spe_fp16_ (FP32 accumulation);
+// Max/Min support float/_spe_fp16_ (PropagateNaN) and 8 integer types.
+template <typename T, spekernel::spe_nary_op op>
+void spe_nary_2d(const void * const * inputs,
+                 const int64_t *      in_offsets,
+                 const int64_t *      in_strides,
+                 const int64_t *      in_rows,
+                 const int64_t *      in_cols,
+                 int64_t              num_inputs,
+                 void *               out,
+                 int64_t              out_offset,
+                 int64_t              out_stride,
+                 int64_t              out_rows,
+                 int64_t              out_cols);
 
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
@@ -1280,6 +1299,23 @@ void spe_bitwise_binary_2d(void *  lhs,
                            int64_t x1,
                            int64_t x2,
                            int64_t x3);
+
+// Pointwise N-ary 2D views: byte offsets/row pitches, contiguous columns.
+// Each input k in [0, num_inputs) broadcasts (in_rows[k], in_cols[k]) to
+// (out_rows, out_cols). Sum/Mean support float/_spe_fp16_ (FP32 accumulation);
+// Max/Min support float/_spe_fp16_ (PropagateNaN) and 8 integer types.
+template <typename T, spekernel::spe_nary_op op>
+void spe_nary_2d(const void * const * inputs,
+                 const int64_t *      in_offsets,
+                 const int64_t *      in_strides,
+                 const int64_t *      in_rows,
+                 const int64_t *      in_cols,
+                 int64_t              num_inputs,
+                 void *               out,
+                 int64_t              out_offset,
+                 int64_t              out_stride,
+                 int64_t              out_rows,
+                 int64_t              out_cols);
 
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,

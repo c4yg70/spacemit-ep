@@ -73,15 +73,18 @@ int         SpeKernelBinaryOpId(std::string_view semantic);
 int         SpeKernelReduceOpId(std::string_view semantic);
 int         SpeKernelLogicalOpId(std::string_view semantic);
 int         SpeKernelBitwiseOpId(std::string_view semantic);
+int         SpeKernelNaryOpId(std::string_view semantic);
 std::string SpeNs(SpeKernelNs ns);
 
 // Exact supported ext 2D instances; unsupported dtype/op tuples throw.
 bool        SupportsSpeUnary2D(int in_dtype, int out_dtype, int op);
 bool        SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+bool        SupportsSpeNary2D(int dtype, int op);
 bool        SupportsSpeBinary2DQuantize(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
 bool        SupportsSpeQuantize2D(int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeNary2DNs(SpeKernelTarget arch, int dtype, int op);
 SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeClip2DNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogicalUnary2DNs(SpeKernelTarget arch, int op);
