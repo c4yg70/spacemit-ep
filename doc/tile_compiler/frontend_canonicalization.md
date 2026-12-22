@@ -562,7 +562,7 @@ TileCompiler 将推导推迟到输入绑定时，并使用共享绑定器。公�
 Stage2 将已解析的目标和 `TargetSpecializationOptions::algorithms` 传入特化变换。
 MatMul 策略分别控制向量升维、转置 A 的预打包、右操作数矩阵各维必须为固定正值的要求，以及量化初始化器的预打包检查。
 Conv 策略控制 FP32 单输出归约、ConvTranspose 方案和实数输出的 INT8 ConvTranspose。动态激活零点有独立开关。
-`DefaultSpecializationOptions` 还会启用原地 ConvAdd。`TileSpecializationOptions` 转发转储文件前缀。
+`DefaultSpecializationOptions` 还会启用 ConvAdd 融合（`enable_conv_add_fusion`）。`TileSpecializationOptions` 转发转储文件前缀。
 两者都保留调用方的 `disable_float16_epilogue` 设置。
 
 Default 和 TileCompiler 通过 `cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())` 选择前端目标。

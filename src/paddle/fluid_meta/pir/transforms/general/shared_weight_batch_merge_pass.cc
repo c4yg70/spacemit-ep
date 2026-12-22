@@ -22,7 +22,6 @@
 #include "paddle/common/enforce.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
-#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_data_context.h"
@@ -300,17 +299,15 @@ struct OpOperandKeyHash {
 
 class BatchMergeContext {
   public:
-    BatchMergeContext(Block &                            block,
-                      std::vector<Value> *               outputs,
-                      const TensorDataContext *        constants,
-                      const std::unordered_set<Value> &  init_set,
-                      const std::unordered_set<Value> &  unique_storage,
+    BatchMergeContext(Block &                               block,
+                      std::vector<Value> *                  outputs,
+                      const TensorDataContext *             constants,
+                      const std::unordered_set<Value> &     init_set,
                       const SharedWeightBatchMergeOptions & options)
         : block_(block),
           outputs_(outputs),
           constants_(constants),
           init_set_(init_set),
-          unique_storage_(unique_storage),
           options_(options) {
         if (outputs_ != nullptr) {
             output_set_.insert(outputs_->begin(), outputs_->end());
@@ -331,9 +328,6 @@ class BatchMergeContext {
         if (op == nullptr || op->GetParent() != &block_) return false;
         if (op->num_regions() != 0 || op->num_results() == 0 || op->HasTrait<SideEffectTrait>()) return false;
         if (!IsSupportedOpName(op->name())) return false;
-        for (uint32_t r = 0; r < op->num_results(); ++r) {
-            if (unique_storage_.count(op->result(r)) != 0) return false;
-        }
         return true;
     }
 
@@ -1167,7 +1161,6 @@ class BatchMergeContext {
     std::vector<Value> *                   outputs_;
     const TensorDataContext *            constants_;
     const std::unordered_set<Value> &      init_set_;
-    const std::unordered_set<Value> &      unique_storage_;
     const SharedWeightBatchMergeOptions &  options_;
     std::unordered_set<Value>              output_set_;
     std::vector<Operation *>               block_ops_;
@@ -1211,9 +1204,7 @@ class SharedWeightBatchMergePass : public Pass {
             const auto & inits = *::pir::GraphInitializers(*this);
             init_set.insert(inits.begin(), inits.end());
         }
-        const auto unique_storage = InplaceStorageRoots(block);
-
-        BatchMergeContext               merge_ctx(block, outputs, constants, init_set, unique_storage, options_);
+        BatchMergeContext               merge_ctx(block, outputs, constants, init_set, options_);
         std::unordered_set<Operation *> skipped_seeds;
         int64_t                         merged_regions = 0;
         while (merge_ctx.TryMergeOneRegion(&skipped_seeds)) {

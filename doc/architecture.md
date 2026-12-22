@@ -235,7 +235,7 @@ PassManager 借用一个 `PirGraphContext`，从中读取输入、常量和最�
 专化校验完成后，`ConstantBindings` 按原登记顺序保留仍有读者或作为图输出的源，记录直接读取值和
 `cf.yield` 的内外值对应关系，解除无用数据绑定。Tile 的源索引、数量与宿主 Init 地址数组共用此清单。
 Forward 通过常量区槽位访问准备结果，EPC 文件沿用相同偏移。
-Default 在共享流程上启用自己的 QDQ 模式和符合布局约束的原地 ConvAdd。
+Default 在共享流程上启用自己的 QDQ 模式和 ConvAdd 融合。
 TileCompiler 按目标能力与资源条件选择专化和生成代码。静态几何不足时，相关专化规则跳过候选。
 Default 更新运行形状时复用已编译的 PIR 和布局关系。
 [Default 前端入口](../src/paddle/frontend/frontend_optimize.cc) ·
@@ -337,8 +337,7 @@ Prepare 中创建本地状态，通过既有 Forward 接口传入运行数据。
 
 - Split 和 Concat 仅在规范化首轴或末轴上引入新的共享存储。Split 计算继承源 pitch 的偏移视图，
   Concat 在 producer 执行前把它们的输出安排到彼此不重叠的目标 slice。
-- Reshape 的 view 证明检查物理块和末轴连续性。原地 ConvAdd 要求 residual 的精确映射，
-  同时保护仍存活的旧值与外部输出，符号维的占位值不足以证明可复用。
+- Reshape 的 view 证明检查物理块和末轴连续性，符号维的占位值不足以证明可复用。
 - 别名准入按操作提交。遇到冲突的目标、不可移动的输入或常量、无法证明的重叠时，保留物化路径。
   不相交的通道 slice 可具有相交的外接地址跨度，规划器按逻辑写入区域证明其互斥。
 - `RuntimeMemoryPlan::Build` 按布局组顺序记录 owner 的实际跨度和半开生命周期，

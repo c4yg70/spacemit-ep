@@ -162,8 +162,8 @@ Lower 生成一次 `spekernel_ext::scalar::spe_col_scale<float,float>` 调用。
 编码相同的 Relu/Clip 融合可以缩小该区间。
 特化后的最小值和最大值操作数将编码后的边界保存为 F32 标量，lowering 加载并转换这些值，写入整数 MinMaxClip 字段。
 常规再量化尾处理中没有实数域激活函数，输出零点与偏置也相互独立。
-Default 的原地 ConvAdd 则在残差相加前按实数单位裁剪，TileCompiler 未启用该功能。
-详见[独立的准备与别名约定](qdq_representation.md#default-inplace-convadd)。
+Default 的 ConvAdd 融合则在残差相加前按实数单位裁剪，TileCompiler 未启用该功能。
+详见[独立的准备与融合约定](qdq_representation.md#default-inplace-convadd)。
 
 量化 MMT 和 Direct 使用已注册的目标块大小，K1 为 `m8n16k8`，K3 常规路径为 `m16n32k16`，符合条件的 K3 MMT HP 为 `m32n32k16`。
 FP16 Direct 仍使用 `m16n32k8`。目标能力、打包几何参数及保留的 kernel 产物都必须使用一致的块大小。

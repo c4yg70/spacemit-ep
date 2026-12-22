@@ -1341,23 +1341,23 @@ false,EPILOGUE_TYPE_NONE>`，可选择 scalar/IME2。完整点积和 `MMT4D.cols
 
 #### 稠密矩阵、逐通道卷积与矩阵向量乘法的再量化
 
-Default 原地 ConvAdd 使用以下有符号 I8 矩阵实现。
-VLEN256/IME1 支持 `m8n16k8` 的 ordinary396 和 HP480，VLEN1024/IME2 支持 `m16n32k16` 的 ordinary396 和 `m32n32k16` 的 HP480，均有参数完全相同的 scalar 回退实现。
-它们从输出地址读取残差，因此调用方必须在执行前通过别名规划确定该地址。偏置和列缩放系数使用实数域单位。
+Default ConvAdd 融合通过 `spe_mmt4d_add_quantize_v2`（工厂 `get_spe_mmt4d_add_quantize_function_v2`）使用以下有符号 I8 矩阵实现。
+VLEN256/IME1 支持 `m8n16k8` 的标准 ordinary（140：`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT`）和 HP（224：`EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`），VLEN1024/IME2 支持 `m16n32k16` 的 ordinary（140）和 `m32n32k16` 的 HP（224），均有参数完全相同的 scalar 回退实现；epilogue 标志不再包含 `InplaceADD`。
+它们通过独立的只读参数 `out_rhs` / `out_rhs_stride` 读取残差，并写入 `out` / `out_stride`（同时兼容非原地独立步长与完全原地别名），无需强制别名规划。偏置和列缩放系数使用实数域单位。
 普通路径采用 F32 偏置和缩放系数，另有独立的 I32 修正项。HP 参数使用 F16，修正项折叠到偏置中。
-`InplaceAddOrMul` 提供残差缩放系数和零点、最终输出缩放系数的倒数及最终零点。
-Add 前的限幅使用 `MinMaxClip.f_min_value/f_max_value`，包括 IME2 HP480 包装函数。
-普通 HP224 仍用整数编码域的限幅字段。HP480 在最终量化后固定饱和到 `[-128,127]`，与 Add 前的实数域限幅相互独立。
+`spe_epilogue_params_t::parameters.InplaceAddOrMul` 沿用原结构体字段，提供残差缩放系数和零点、最终输出缩放系数的倒数及最终零点。
+Add 前的限幅使用 `MinMaxClip.f_min_value/f_max_value`，包括 IME2 HP 包装函数。
+独立非残差 HP224 仍用整数编码域的限幅字段；带残差的 `spe_mmt4d_add_quantize_v2` HP224 在最终量化后固定饱和到 `[-128,127]`，与 Add 前的实数域限幅相互独立。
 
-对 ordinary396，IME1 和 IME2 将残差缩放系数和输出缩放系数的倒数合并为一个 FP32 乘数，并将两个零点折叠为一个偏移量。
+对 ordinary（140），IME1 和 IME2 将残差缩放系数和输出缩放系数的倒数合并为一个 FP32 乘数，并将两个零点折叠为一个偏移量。
 对已限幅的 Conv 值和原始残差编码执行两次 FP32 融合乘加，再一次舍入并饱和到 INT8。
 scalar 参考实现在实数域加入解码后的残差，再应用最终缩放系数，在半整数附近的舍入结果可能不同。
-普通 IME1 后处理只读取逻辑残差行和列，包括不完整的 `m8n16` tile 和行距带填充的输出。
+普通 IME1 后处理只读取逻辑残差行和列，包括不完整的 `m8n16` tile 和行距带填充的残差或输出。
 IME2 的全列 HP tile 对两次十六行残差加载都按逻辑 M 限制范围。
 N 不满时，使用跨步字节向量加载，只读取有效行列，再通过零扩展、移位和按位或重建相同的每行八字节寄存器片段。
-矩阵计算和后处理均在 IME2 上执行，尾部不回退到 scalar，也无需填充输出。
+矩阵计算和后处理均在 IME2 上执行，尾部不回退到 scalar，也无需填充残差或输出。
 普通 IME2 的残差行加载独立于 N/VL，使用剩余 M 计数，也覆盖仅剩第九行的情况。未增加残差暂存缓冲区。
-准备和原生路径适用条件见 [Default 原地 ConvAdd](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
+准备和原生路径适用条件见 [Default ConvAdd 融合](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
 
 - 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
   EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1 或 3x3/s2，膨胀率为 1。对应量化选择器仅在构建和目标均支持时选择公共 IME2，否则选择公共 scalar。i8 的 K 块为 16，f16 直接卷积的 K 块仍为 8。

@@ -7,7 +7,6 @@
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_dense_quantization.h"
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
-#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "utils/node_helper.h"
@@ -67,7 +66,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
     bool CanApplyOn(::pir::Operation * op) const override { return op->isa<::pir::ModuleOp>(); }
 
     void Run(::pir::Operation * module) override {
-        if (!::pir::GraphOutputs(*this) || !::pir::GraphTensors(*this) || !::pir::GraphInputs(*this)) {
+        if (!::pir::GraphOutputs(*this) || !::pir::GraphTensors(*this) || !::pir::GraphInitializers(*this)) {
             return;
         }
         auto &       block        = module->dyn_cast<::pir::ModuleOp>().block();
@@ -82,10 +81,6 @@ class ConvAddFusionPass final : public ::pir::Pass {
                 }
             }
         }
-        auto immutable = constants;
-        for (auto input : (*::pir::GraphInputs(*this))) {
-            immutable.insert(input);
-        }
         std::vector<::pir::Operation *> adds;
         for (auto & op : block) {
             if (op.name() == "pd_op.add") {
@@ -93,8 +88,8 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
         }
         for (auto * add : adds) {
-            if (!TryFuse(add, 0, block, outputs, context, constants, immutable)) {
-                TryFuse(add, 1, block, outputs, context, constants, immutable);
+            if (!TryFuse(add, 0, block, outputs, context, constants)) {
+                TryFuse(add, 1, block, outputs, context, constants);
             }
         }
     }
@@ -104,9 +99,8 @@ class ConvAddFusionPass final : public ::pir::Pass {
                  size_t                                   side,
                  ::pir::Block &                           block,
                  std::vector<::pir::Value> &              outputs,
-                 const ::pir::TensorDataContext &       context,
-                 const std::unordered_set<::pir::Value> & constants,
-                 const std::unordered_set<::pir::Value> & immutable) const {
+                 const ::pir::TensorDataContext &         context,
+                 const std::unordered_set<::pir::Value> & constants) const {
         if (add->num_operands() != 8 || add->num_results() != 1 || !add->attribute<::pir::StrAttribute>("precision") ||
             add->attribute<::pir::StrAttribute>("precision").AsString() != "int8" || add->HasAttribute("activation") ||
             add->HasAttribute("fused_activation")) {
@@ -157,23 +151,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
         if (!PositiveScalar(recipe->feature_scale, context) || !IntegerZero(recipe->feature_zero, context)) {
             return false;
         }
-        const auto feature = old.operand_source(0);
-        if (!::pir::CanOverwriteBuffer(residual, add, outputs, immutable, { feature })) {
-            return false;
-        }
-        // Moving the Conv read to Add must not cross an already fused write to
-        // that feature's older storage version.
-        bool after_conv = false;
-        for (auto & between : block) {
-            if (&between == conv) {
-                after_conv = true;
-            } else if (&between == add) {
-                break;
-            } else if (after_conv && ::pir::IsInplaceConvAdd(&between) &&
-                       ::pir::InplaceStorageRoot(between.operand_source(9)) == ::pir::InplaceStorageRoot(feature)) {
-                return false;
-            }
-        }
+        const auto feature      = old.operand_source(0);
         const auto xs           = ReadScalar(recipe->feature_scale, context);
         const auto ys           = ReadScalar(add->operand_source(6), context);
         const auto ws           = context.Read(recipe->weight_scale);
@@ -189,7 +167,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
             hp_safe &= ::spacemit::utils::IsInt8HpRequantScaleSafe(
                 static_cast<float>(*xs) * static_cast<float>(scale) / static_cast<float>(*ys), weight_shape[1]);
         }
-        const auto tile = hlir::framework::DecideConvInplaceAddTile(caps_, weight_shape[1], hp_safe, disable_hp_);
+        const auto tile = hlir::framework::DecideConvAddTile(caps_, weight_shape[1], hp_safe, disable_hp_);
         if (!tile || tile->nb != old.nb() || tile->kb != old.kb()) {
             return false;
         }
@@ -219,7 +197,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
         attrs["binary_type"] = ::pir::StrAttribute::get(add->ir_context(), "add");
         const auto flags     = (tile->hp_epilogue ? SpineEpilogue::kHpAddBias | SpineEpilogue::kHpRequant :
                                                     SpineEpilogue::kAddBias | SpineEpilogue::kRequant) |
-                           SpineEpilogue::kRelu | SpineEpilogue::kInplaceAdd;
+                           SpineEpilogue::kRelu;
         attrs["epilogue"] = ::pir::Int64Attribute::get(add->ir_context(), flags);
         std::vector<::pir::Value> operands{ feature,
                                             recipe->packed_weight,

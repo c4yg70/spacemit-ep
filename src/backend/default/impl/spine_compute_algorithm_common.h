@@ -190,12 +190,12 @@ class AlgorithmEpilogue {
         half_bias_ = (flags & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
         half_scale_ =
             (flags & ((1u << sk::spe_epilogue_type::HP_DEQUANT) | (1u << sk::spe_epilogue_type::HP_REQUANT))) != 0;
-        inplace_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary";
-        SPINE_EXPECT(inplace_add == ((flags & (1u << sk::spe_epilogue_type::InplaceADD)) != 0),
-                     "native Conv residual operation and epilogue disagree");
-        if (inplace_add) {
+        residual_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary";
+        SPINE_EXPECT((flags & (1u << sk::spe_epilogue_type::InplaceADD)) == 0,
+                     "native algorithm epilogue must not set InplaceADD");
+        if (residual_add) {
             SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add",
-                         "native inplace Conv Add has an invalid operand contract");
+                         "native Conv Add has an invalid operand contract");
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
         padded_channels         = Multiply(groups, per_group);
@@ -205,13 +205,13 @@ class AlgorithmEpilogue {
         // fixed parameter shapes and the scalar types used by the epilogue.
         parameters_.resize(inputs.size());
         for (size_t i = 1; i < inputs.size(); ++i) {
-            if (!(inplace_add && i == 9)) {
+            if (!(residual_add && i == 9)) {
                 parameters_[i] = { inputs[i].dtype, inputs[i].shape };
             }
             if (item.HasInput(i)) {
                 const bool runtime_quant_param =
                     runtime_dequant_parameters && (i == 5 || i == scale_.slot || i == cols_sum_.slot);
-                if (!item.IsConstantInput(i) && i != 2 && !(inplace_add && i == 9) && !runtime_quant_param) {
+                if (!item.IsConstantInput(i) && i != 2 && !(residual_add && i == 9) && !runtime_quant_param) {
                     SPINE_THROW_INVALID_ARGUMENT("native algorithm parameter {} must be prepared", i);
                 }
                 TensorBytes(inputs[i]);
@@ -252,10 +252,8 @@ class AlgorithmEpilogue {
             SPINE_THROW_INVALID_ARGUMENT("packed dense operand count mismatch");
         }
         for (size_t i = 1; i < inputs.size(); ++i) {
-            if (inplace_add && i == 9) {
-                SPINE_EXPECT(inputs[i].shape == output.shape, "inplace Conv Add requires equal residual/output shapes");
-                SPINE_EXPECT(Layout(inputs[i]).strides == Layout(output).strides,
-                             "inplace Conv Add requires the output physical layout");
+            if (residual_add && i == 9) {
+                SPINE_EXPECT(inputs[i].shape == output.shape, "Conv Add requires equal residual/output shapes");
             } else if (inputs[i].shape != parameters_[i].shape) {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
             }
@@ -340,7 +338,7 @@ class AlgorithmEpilogue {
         ep.parameters.MinMaxClip.f_max_value = max;
         ep.parameters.MinMaxClip.min_value   = static_cast<int32_t>(std::clamp(min, -128.0f, 127.0f));
         ep.parameters.MinMaxClip.max_value   = static_cast<int32_t>(std::clamp(max, -128.0f, 127.0f));
-        if (inplace_add) {
+        if (residual_add) {
             ep.parameters.InplaceAddOrMul.rhs_scale      = Scalar(inputs, 10, 1);
             ep.parameters.InplaceAddOrMul.rhs_zero_point = static_cast<int32_t>(Scalar(inputs, 11, 0));
             ep.parameters.InplaceAddOrMul.out_scale      = 1.0f / Scalar(inputs, 12, 1);
@@ -351,7 +349,7 @@ class AlgorithmEpilogue {
 
     int64_t flags{ 0 }, padded_channels{ 0 }, group_channels{ 0 };
     int64_t logical_group_channels{ 0 };
-    bool    inplace_add{ false };
+    bool    residual_add{ false };
 
     bool HasScalarPad() const { return parameters_[5].shape.empty(); }
 

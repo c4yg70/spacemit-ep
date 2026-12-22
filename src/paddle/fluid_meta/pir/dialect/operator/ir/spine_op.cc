@@ -440,7 +440,7 @@ Types ConvMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attr
     if (name == Conv2dIm2colMmt4dWithBinaryOp::name()) {
         SPINE_EXPECT(inputs.size() == 14 && inputs[9] &&
                      inputs[9].type().cast<DenseTensorType>().dims() == output.dims(),
-                     "inplace Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
+                     "Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
     }
     return AlgorithmResult(inputs[0], ::common::vectorize(output.dims()));
 }
@@ -1109,21 +1109,21 @@ void Conv2dIm2colMmt4dWithBinaryOp::Build(pir::Builder &                  builde
                                           const pir::AttributeMap &       attributes,
                                           pir::Type                       result_type) {
     PADDLE_ENFORCE_EQ(operands.size(), kOperandCount,
-                      ::common::errors::InvalidArgument("inplace Conv Add requires fourteen operands"));
+                      ::common::errors::InvalidArgument("Conv Add requires fourteen operands"));
     const auto binary = attributes.find("binary_type");
     PADDLE_ENFORCE_EQ(binary != attributes.end() && binary->second.isa<pir::StrAttribute>() &&
                           binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
-                      true, ::common::errors::InvalidArgument("inplace Conv binary_type must be add"));
+                      true, ::common::errors::InvalidArgument("Conv Add binary_type must be add"));
     const auto output = result_type.dyn_cast<DenseTensorType>();
     PADDLE_ENFORCE_EQ(output && output.dtype().isa<pir::Int8Type>() && output.dims().size() == 4, true,
-                      ::common::errors::InvalidArgument("inplace Conv Add requires rank-four INT8 output"));
+                      ::common::errors::InvalidArgument("Conv Add requires rank-four INT8 output"));
     for (auto slot : { 0U, 1U, kResidual }) {
         const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
         PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Int8Type>(), true,
-                          ::common::errors::InvalidArgument("inplace Conv Add data must be INT8"));
+                          ::common::errors::InvalidArgument("Conv Add data must be INT8"));
     }
     PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
-                      ::common::errors::InvalidArgument("inplace Conv Add does not broadcast its residual"));
+                      ::common::errors::InvalidArgument("Conv Add does not broadcast its residual"));
     for (auto value : operands) {
         argument.AddInput(value);
     }

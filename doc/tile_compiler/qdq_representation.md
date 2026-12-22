@@ -130,27 +130,27 @@ Tile 根据该列表构建指针数组，供主机端 Init 执行期间使用。
 
 <a id="default-inplace-convadd"></a>
 
-## Default 原地 ConvAdd
+## Default ConvAdd 融合
 
-仅 Default 启用这一 Stage2 改写，执行时机在特化及激活融合之后、分离初始化和前向计算之前。TileCompiler 保留独立的 Conv 和 Add。
+仅 Default 启用这一 Stage2 改写（`TargetSpecializationOptions::enable_conv_add_fusion`），执行时机在特化及激活融合之后、分离初始化和前向计算之前。TileCompiler 保留独立的 Conv 和 Add。
 可执行的 `pd_op.conv2d_im2col_mmt4d_with_binary` 只适用于静态 INT8 NHWC Conv2D，要求分组数为 1，卷积核各维大小、步长和膨胀率均为 1，填充量为零，后接同形状的量化 Add。
 Conv 可位于 Add 的任一输入。偏置可以是常量或规范的零偏置。这不涵盖广播、浮点 Conv、Direct/DW、展开卷积、Conv1D/3D 或 Mul。
 
 槽位 0 至 8 保留上述稠密算子布局，但偏置和列缩放因子按实数单位准备，归一化参数为 `(1,0)`。
-槽位 9 至 13 依次为残差 I8 数据、残差 F32 缩放因子、残差 I8 零点、最终 F32 缩放因子及最终 I8 零点。
-`binary_type` 必须为 `add`。该算子有副作用，结果必须与残差共用存储。只有可写的内部残差符合条件，且其旧视图版本不能再被后续读取或导出观察。
-CSE 在查找和插入时都排除这些已分配实际存储的根对象，DCE 保留副作用及当前导入的端口绑定。最终原生规划器会再次检查是否满足覆盖写入要求。
+槽位 9 至 13 依次为只读残差 I8 数据、残差 F32 缩放因子、残差 I8 零点、最终 F32 缩放因子及最终 I8 零点。
+`binary_type` 必须为 `add`。该算子为纯 SSA 操作（无副作用），通过 `spe_mmt4d_add_quantize_v2` 的独立只读残差参数 `out_rhs` 和独立输出 `out` 执行，不改写残差存储，也不要求残差与输出共享缓冲区或相同的物理行步长。
+因此残差可来自图输入、导出输出、跨分支共享值、视图或与卷积特征同一输入，CSE / DCE / WeightCopy / `TensorLayoutPlan` 均无需针对 ConvAdd 做原地覆写特判。
 
 该变换根据带类型的 `col_scale`、`col_sum` 或同一 `colsum_colscale_hp` 的两个结果，结合原始权重打包算子，还原原始缩放因子、零点和偏置。
 预运行前重新构建受影响的准备操作，不会通过对已舍入的 HP 缓冲区做除法来还原原始参数。原始 Conv 输出编码必须与 Add 对应输入的编码相同。
 Conv 编码后的裁剪边界转换为 Add 前的实数边界 `(code - conv_zp) * conv_scale`。Add 后的激活函数仍在 Add 后执行。
-算术顺序有意沿用旧版融合 ConvAdd 的做法，先裁剪 Conv 的实数结果，再加解码后的残差，最后应用已有的原地量化。中间 Conv 的整数舍入被省略。
+算术顺序沿用融合 ConvAdd 约定，先裁剪 Conv 的实数结果，再加解码后的残差，最后应用最终再量化。中间 Conv 的整数舍入被省略。
 
-启用 HP、Conv 输入通道数在 1 到 256 之间，且每个输出通道的 `input_scale * weight_scale / final_add_scale` 都通过针对逐点卷积逻辑 K 的 [HP 缩放因子检查](#dense-hp-epilogue-contract)时，K1/VLEN256 和 K3/VLEN1024 选择 HP480。
+启用 HP、Conv 输入通道数在 1 到 256 之间，且每个输出通道的 `input_scale * weight_scale / final_add_scale` 都通过针对逐点卷积逻辑 K 的 [HP 缩放因子检查](#dense-hp-epilogue-contract)时，K1/VLEN256 和 K3/VLEN1024 选择标准 HP 尾处理（`EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`，224，不含 `InplaceADD`）。
 K1 的 HP 块为 `8x16x8`，K3 为 `32x32x16`。
-若不符合 HP 条件，两个目标仍融合 Conv 和 Add，使用 FP32 尾处理（396），K1 块为 `8x16x8`，K3 为 `16x32x16`。
-权重打包保留 NB/KB。该变换在准备实数域偏置与列缩放因子前，按最终 Add 编码检查一次 HP 准入条件。融合缓冲区及其别名由 Default 运行时管理。
-残差和输出存储无需补齐到 NB。K3 HP kernel 只加载逻辑 M/N 范围，包括 N 尾部，并在相同输出地址继续执行 IME2。打包特征和权重的填充遵循独立约定。
+若不符合 HP 条件，两个目标仍融合 Conv 和 Add，使用标准 FP32 尾处理（`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT`，140，不含 `InplaceADD`），K1 块为 `8x16x8`，K3 为 `16x32x16`。
+权重打包保留 NB/KB。该变换在准备实数域偏置与列缩放因子前，按最终 Add 编码检查一次 HP 准入条件。
+残差和输出存储无需补齐到 NB，可拥有各自独立的物理行步长。K3 HP kernel 只加载逻辑 M/N 范围，包括 N 尾部，并在独立输出地址写回。打包特征和权重的填充遵循独立约定。
 
 ## 原生 ConvTranspose
 
@@ -437,10 +437,10 @@ Stage2 开始时、特化之前，CINN 行变换可将共享常量右操作数�
 ## 常量准备与阶段终点
 
 `RunPassesTargetSpecialization(imported, target, options)` 是分组前的共享入口。
-`TargetSpecializationOptions` 携带转储前缀、HP 收尾策略、原地 ConvAdd 启用设置和 Default 后端标志。
+`TargetSpecializationOptions` 携带转储前缀、HP 收尾策略、ConvAdd 融合启用设置（`enable_conv_add_fusion`）和 Default 后端标志。
 TileCompilerOption 重载仅负责适配这些参数。
-共享流程依次执行针对目标硬件的行规范化、特化、尾处理融合、可选的原地 ConvAdd、DCE、CSE、初始化器复制和准备操作提升，随后检查 SSA 支配关系、初始化区域 yield 的类型和数量，以及外部输出。
-转储在这些检查完成后进行。Default 启用原地 ConvAdd 及其专属执行能力，TileCompiler 则均不启用。
+共享流程依次执行针对目标硬件的行规范化、特化、尾处理融合、可选的 ConvAdd 融合、DCE、CSE、初始化器复制和准备操作提升，随后检查 SSA 支配关系、初始化区域 yield 的类型和数量，以及外部输出。
+转储在这些检查完成后进行。Default 启用 ConvAdd 融合及其专属执行能力，TileCompiler 则均不启用。
 完整的 lowering 驱动流程在分组前调用该适配器。
 
 提升变换只识别限定范围内的纯操作，包括打包、复制、类型转换、`pd_op.assign_value`、col_sum 和普通加减乘除。

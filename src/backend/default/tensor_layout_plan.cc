@@ -104,10 +104,6 @@ bool TensorLayoutPlan::Reshapeable(pir::Value source, pir::Value destination) co
     if (SingletonViewPath(source, destination)) {
         return true;
     }
-    const auto * op = destination.defining_op();
-    if (pir::IsInplaceConvAdd(op) && op->operand_source(9) == source) {
-        return true;
-    }
     if (!Concrete(source) || !Concrete(destination)) {
         return false;
     }
@@ -173,10 +169,9 @@ bool TensorLayoutPlan::Valid() const {
             }
         }
     }
-    // Every real write must be disjoint from other reads in that item. The
-    // only overlapping executable mapping admitted here is fused ConvAdd's
-    // exact residual; ordinary elementwise operations never acquire in-place
-    // storage as a side effect of joining groups.
+    // Every real write must be disjoint from other reads in that item;
+    // ordinary operations never acquire in-place storage as a side effect of
+    // joining groups.
     for (auto * operation : operations_) {
         if (AliasOnly(operation)) {
             continue;
@@ -187,52 +182,6 @@ bool TensorLayoutPlan::Valid() const {
                 if (!input || Disjoint(input, output)) {
                     continue;
                 }
-                if (!(pir::IsInplaceConvAdd(operation) && i == 9 && Exact(input, output))) {
-                    return false;
-                }
-            }
-        }
-        if (!pir::IsInplaceConvAdd(operation)) {
-            continue;
-        }
-        const auto residual = operation->operand_source(9), result = operation->result(0);
-        if (borrowed_.count(Root(residual))) {
-            return false;
-        }
-        // Track versions through alias-only views/slices, but stop at a real
-        // write. Later readers of the result version are expected; readers of
-        // any overlapping old version must keep the new relationship out.
-        std::unordered_set<pir::Value> new_version{ result };
-        bool                           after = false;
-        for (auto * later : operations_) {
-            if (later == operation) {
-                after = true;
-                continue;
-            }
-            if (!after) {
-                continue;
-            }
-            bool derives_new = false;
-            for (auto input : later->operands_source()) {
-                if (!input) {
-                    continue;
-                }
-                derives_new = derives_new || new_version.count(input);
-                if (!new_version.count(input) && !Disjoint(input, residual)) {
-                    return false;
-                }
-            }
-            if (AliasOnly(later) && derives_new) {
-                for (auto output : later->results()) {
-                    new_version.insert(output);
-                }
-            }
-            if (pir::IsInplaceConvAdd(later) && new_version.count(later->operand_source(9))) {
-                new_version.insert(later->result(0));
-            }
-        }
-        for (auto output : outputs_) {
-            if (!new_version.count(output) && !Disjoint(output, residual)) {
                 return false;
             }
         }
@@ -271,19 +220,17 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
             operations_.push_back(&op);
         }
     }
-    // Preserve the established exact view / ConvAdd contract first. New
-    // slice candidates are transactional and cannot invalidate those versions.
+    // Preserve the established exact view contract first. New slice candidates
+    // are transactional and cannot invalidate those views.
     for (auto * op : operations_) {
         if (pir::IsBufferView(op)) {
             if (Reshapeable(op->operand_source(0), op->result(0))) {
                 recipes_.at(op->result(0)).parent = op->operand_source(0);
                 aliases_.insert(op);
             }
-        } else if (pir::IsInplaceConvAdd(op)) {
-            recipes_.at(op->result(0)).parent = op->operand_source(9);
         }
     }
-    SPINE_EXPECT(Valid(), "Default invalid existing view or inplace residual lifetime");
+    SPINE_EXPECT(Valid(), "Default invalid existing view lifetime");
     for (auto * op : operations_) {
         const bool split = op->name() == "pd_op.split", concat = op->name() == "pd_op.concat";
         if (!split && !concat) {

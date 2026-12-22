@@ -418,8 +418,8 @@ struct SpineDefaultGraphExecutor::Impl {
         builder.SetInsertionPointToBlockEnd(imported.program->block());
         for (size_t i = 0; i < imported.outputs.size(); ++i) {
             auto &     output = imported.outputs[i];
-            const auto root   = pir::InplaceStorageRoot(output);
-            output_sources[i] = pir::ExactViewRoot(output);
+            const auto root   = pir::ExactViewRoot(output);
+            output_sources[i] = root;
             auto * producer   = root.defining_op();
             if (!seen.insert(root).second || graph_inputs.count(root) || imported.tensor_data.Find(root) ||
                 (producer && producer->isa<paddle::dialect::ModuleInitOp>())) {
@@ -539,7 +539,6 @@ struct SpineDefaultGraphExecutor::Impl {
             for (const auto & [outer, inner] : bindings.exports) {
                 exports.emplace(inner, outer);
             }
-            const auto writable = pir::InplaceStorageRoots(*imported.program->block());
             for (auto & op : *body) {
                 if (&op == &yield) {
                     break;
@@ -553,7 +552,7 @@ struct SpineDefaultGraphExecutor::Impl {
                 // Only a read-only, layout-preserving initialization Copy can
                 // inherit the source allocation. Forward output writes stay explicit.
                 if (op.isa<paddle::dialect::CopyOp>() && exports.count(op.result(0)) &&
-                    !writable.count(exports.at(op.result(0))) && op.operand_source(0).type() == op.result(0).type() &&
+                    op.operand_source(0).type() == op.result(0).type() &&
                     imported.tensor_data.IsInitializer(op.operand_source(0)) &&
                     adopt(op.operand_source(0), Record(op.result(0)))) {
                     continue;
