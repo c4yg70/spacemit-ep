@@ -1,10 +1,11 @@
+# Format: name;url1|url2|...;sha1 (list Nexus mirror first, upstream fallback after)
 fmt;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/fmt-11.2.0.tar.gz;bfa4fa35bb24f4ef239067173c373b211f2d8e84
 abseil_cpp;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_abseil_abseil-cpp_archive_refs_tags_20250512.0.zip;3d6ff7e7ce144d9a53a53bef1f1bf79e1da4b8e1
 coremltools;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_apple_coremltools_archive_refs_tags_7.1.zip;f1bab0f30966f2e217d8e01207d518f230a1641a
 cxxopts;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_jarro2783_cxxopts_archive_3c73d91c0b04e2b59462f0a741be8c07024c1bc0.zip;6c6ca7f8480b26c8d00476e0e24b7184717fe4f0
 date;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_HowardHinnant_date_archive_refs_tags_v3.0.1.zip;2dac0c81dc54ebdd8f8d073a75c053b04b56e159
 dlpack;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_dmlc_dlpack_archive_5c210da409e7f1e51ddf445134a4376fdbd70d7d.zip;e499c86e4e5c5268a87661d7ea39c27fae10907c
-spine_tensor_types;https://github.com/spacemit-com/spine-tensor-types/archive/9984de2152bd3b69ebd297fa5ce853901e27ec58.tar.gz;f63dc2a363d85f43a44009504e5cb3b955c7cc88
+spine_tensor_types;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/spine-tensor-types-9984de2152bd3b69ebd297fa5ce853901e27ec58.tar.gz|https://github.com/spacemit-com/spine-tensor-types/archive/9984de2152bd3b69ebd297fa5ce853901e27ec58.tar.gz;f63dc2a363d85f43a44009504e5cb3b955c7cc88
 eigen;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_eigen-mirror_eigen_archive_1d8b82b0740839c0de7f1242a3585e3390ff5f33_eigen-1d8b82b0740839c0de7f1242a3585e3390ff5f33.zip;05b19b49e6fbb91246be711d801160528c135e34
 flatbuffers;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_google_flatbuffers_archive_refs_tags_v23.5.26.zip;59422c3b5e573dd192fead2834d25951f1c1670c
 fp16;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_Maratyszcza_FP16_archive_0a92994d729ff76a58f692d3028ca1b64b145d91.zip;b985f6985a05a1c03ff1bb71190f66d8f98a1494
@@ -39,11 +40,11 @@ cudnn_frontend;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/git
 dawn;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_google_dawn_archive_13c1635a14574ebb7116b56a69f5519301417fda.zip;0aadd28fc385cf7d657d5fc70a352372d2d3c76a
 kleidiai;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_ARM-software_kleidiai_archive_refs_tags_v1.15.0.tar.gz;62ccd24ab60bcef68766440fb42d79071ac2a5d2
 duktape;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/github.com_svaarala_duktape_releases_download_v2.7.0_duktape-2.7.0.tar.xz;8200c8e417dbab7adcc12c4dbdef7651cfc55794
-glog;https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz;31376c7916aee2fc6375994468744123ad6179b9
-isl;https://libisl.sourceforge.io/isl-0.25.tar.bz2;67d74a756d0f77ac93eb47cb3ff947e372e5f3ac
+glog;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/glog-0.6.0.tar.gz|https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz;31376c7916aee2fc6375994468744123ad6179b9
+isl;https://nexus.bianbu.xyz/repository/ai/onnxruntime_build_deps/isl-0.25.tar.bz2|https://libisl.sourceforge.io/isl-0.25.tar.bz2;67d74a756d0f77ac93eb47cb3ff947e372e5f3ac
 onnxruntime_rv64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-1.31.1%2Bspacemit.a0.tar.gz;83775958f776c9fd9f37e5688f02716c74332a26
 onnxruntime_rv64_ohos;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-rv64-ohos-1.31.1%2Bspacemit.a0.tar.gz;fd13ca387a08850abde16cd7073edca5c0b5d3a0
 onnxruntime_x86_64;https://nexus.bianbu.xyz/repository/ai/onnxruntime/onnxruntime-x86_64-1.31.1%2Bspacemit.a0.tar.gz;9503584c8b99135de2ac5de504510ccc051efd25
-spine_runtime_x86_64;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.x86_64.0.7.6.tar.gz;64b42f76d237776ce3ed09681635d09a40073628
-spine_runtime_riscv64;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.0.7.6.tar.gz;8773b6a9709a33ff390fe8b35653f4c72b5b730e
-spine_runtime_riscv64_ohos;https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.ohos.0.7.6.tar.gz;3c2cf0b59b8d7035c23a62b920f4da2613b99caa
+spine_runtime_x86_64;https://nexus.bianbu.xyz/repository/ai/spine-runtime/spine-runtime.x86_64.0.7.6.tar.gz|https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.x86_64.0.7.6.tar.gz;64b42f76d237776ce3ed09681635d09a40073628
+spine_runtime_riscv64;https://nexus.bianbu.xyz/repository/ai/spine-runtime/spine-runtime.riscv64.0.7.6.tar.gz|https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.0.7.6.tar.gz;8773b6a9709a33ff390fe8b35653f4c72b5b730e
+spine_runtime_riscv64_ohos;https://nexus.bianbu.xyz/repository/ai/spine-runtime/spine-runtime.riscv64.ohos.0.7.6.tar.gz|https://github.com/spacemit-com/spine-runtime/releases/download/0.7.6/spine-runtime.riscv64.ohos.0.7.6.tar.gz;3c2cf0b59b8d7035c23a62b920f4da2613b99caa

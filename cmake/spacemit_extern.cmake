@@ -10,7 +10,8 @@ set(JSON_Install
 FetchContent_Declare(
   nlohmann_json
   URL ${DEP_URL_json}
-  URL_HASH SHA1=${DEP_SHA1_json})
+  URL_HASH SHA1=${DEP_SHA1_json}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(nlohmann_json)
 
 # --------------------------------------------------------------------------- #
@@ -18,7 +19,8 @@ FetchContent_Declare(
   date
   URL ${DEP_URL_date}
   URL_HASH SHA1=${DEP_SHA1_date}
-  FIND_PACKAGE_ARGS 3...<4 NAMES date)
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT} FIND_PACKAGE_ARGS
+  3...<4 NAMES date)
 onnxruntime_fetchcontent_makeavailable(date)
 set(DATE_SOURCE_DIR ${date_SOURCE_DIR})
 
@@ -28,7 +30,8 @@ set(BUILD_TESTING OFF)
 FetchContent_Declare(
   safeint
   URL ${DEP_URL_safeint}
-  URL_HASH SHA1=${DEP_SHA1_safeint})
+  URL_HASH SHA1=${DEP_SHA1_safeint}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(safeint)
 FetchContent_GetProperties(safeint)
 add_library(safeint_interface INTERFACE)
@@ -41,7 +44,8 @@ set(BUILD_TESTING OFF)
 FetchContent_Declare(
   abseil_cpp
   URL ${DEP_URL_abseil_cpp}
-  URL_HASH SHA1=${DEP_SHA1_abseil_cpp})
+  URL_HASH SHA1=${DEP_SHA1_abseil_cpp}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(abseil_cpp)
 FetchContent_GetProperties(abseil_cpp)
 set(ABSEIL_SOURCE_DIR ${abseil_cpp_SOURCE_DIR})
@@ -52,7 +56,8 @@ set(ABSEIL_LIBS absl::inlined_vector absl::flat_hash_set absl::flags_parse
 FetchContent_Declare(
   mp11
   URL ${DEP_URL_mp11}
-  URL_HASH SHA1=${DEP_SHA1_mp11})
+  URL_HASH SHA1=${DEP_SHA1_mp11}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(mp11)
 set(MP11_SOURCE_DIR ${mp11_SOURCE_DIR})
 
@@ -61,7 +66,8 @@ FetchContent_Declare(
   GSL
   URL ${DEP_URL_microsoft_gsl}
   URL_HASH SHA1=${DEP_SHA1_microsoft_gsl}
-  FIND_PACKAGE_ARGS 4.0 NAMES Microsoft.GSL)
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT} FIND_PACKAGE_ARGS 4.0
+  NAMES Microsoft.GSL)
 onnxruntime_fetchcontent_makeavailable(GSL)
 set(GSL_TARGET "Microsoft.GSL::GSL")
 set(GSL_INCLUDE_DIR
@@ -76,7 +82,8 @@ if(SPACEMIT_EP_BUILD_TESTS)
     googletest
     URL ${DEP_URL_googletest}
     URL_HASH SHA1=${DEP_SHA1_googletest}
-    FIND_PACKAGE_ARGS NAMES GTest)
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT} FIND_PACKAGE_ARGS
+    NAMES GTest)
   onnxruntime_fetchcontent_makeavailable(googletest)
   set(GTest_INCLUDE_DIR ${googletest_SOURCE_DIR}/googletest/include)
   set(GTest_SOURCE_DIR ${googletest_SOURCE_DIR})
@@ -98,7 +105,8 @@ if(SPACEMIT_EP_BUILD_BENCHMARKS)
     google_benchmark
     URL ${DEP_URL_google_benchmark}
     URL_HASH SHA1=${DEP_SHA1_google_benchmark}
-    FIND_PACKAGE_ARGS NAMES benchmark)
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT} FIND_PACKAGE_ARGS
+    NAMES benchmark)
   onnxruntime_fetchcontent_makeavailable(google_benchmark)
   set(GBench_INCLUDE_DIR ${google_benchmark_SOURCE_DIR}/include)
   set(GBench_SOURCE_DIR ${google_benchmark_SOURCE_DIR})
@@ -122,7 +130,8 @@ set(WITH_GFLAGS
 FetchContent_Declare(
   glog
   URL ${DEP_URL_glog}
-  URL_HASH SHA1=${DEP_SHA1_glog})
+  URL_HASH SHA1=${DEP_SHA1_glog}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(glog)
 set(GLOG_LIB glog::glog)
 
@@ -151,6 +160,7 @@ ExternalProject_Add(
   isl
   URL ${DEP_URL_isl}
   URL_HASH SHA1=${DEP_SHA1_isl}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT}
   CONFIGURE_COMMAND
     ${CMAKE_COMMAND} -E env ${ISL_CONFIGURE_ENV} <SOURCE_DIR>/configure
     ${ISL_CONFIGURE_HOST_ARGS} --prefix=${ISL_INSTALL_DIR} --enable-shared=no
@@ -201,7 +211,8 @@ endif()
 FetchContent_Declare(
   protobuf
   URL ${DEP_URL_protobuf}
-  URL_HASH SHA1=${DEP_SHA1_protobuf})
+  URL_HASH SHA1=${DEP_SHA1_protobuf}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(protobuf)
 
 set(PROTOBUF_INCLUDE_DIR ${protobuf_SOURCE_DIR}/src)
@@ -215,7 +226,8 @@ if(CMAKE_CROSSCOMPILING)
   FetchContent_Declare(
     protoc_binary
     URL ${DEP_URL_protoc_linux_x64}
-    URL_HASH SHA1=${DEP_SHA1_protoc_linux_x64})
+    URL_HASH SHA1=${DEP_SHA1_protoc_linux_x64}
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
   onnxruntime_fetchcontent_makeavailable(protoc_binary)
   if(protoc_binary_SOURCE_DIR)
     set(ONNX_CUSTOM_PROTOC_EXECUTABLE
@@ -227,7 +239,8 @@ endif()
 FetchContent_Declare(
   onnx
   URL ${DEP_URL_onnx}
-  URL_HASH SHA1=${DEP_SHA1_onnx})
+  URL_HASH SHA1=${DEP_SHA1_onnx}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(onnx)
 
 set(ONNX_SOURCE_INCLUDE_DIRS ${onnx_SOURCE_DIR} ${onnx_BINARY_DIR})

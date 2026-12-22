@@ -5,7 +5,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/spacemit_dependencies.cmake)
 FetchContent_Declare(
   dlpack
   URL ${DEP_URL_dlpack}
-  URL_HASH SHA1=${DEP_SHA1_dlpack})
+  URL_HASH SHA1=${DEP_SHA1_dlpack}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(dlpack)
 set(DLPACK_INCLUDE_DIR ${dlpack_SOURCE_DIR}/include)
 set(SPINE_DLPACK_FILES ${DLPACK_INCLUDE_DIR}/dlpack/dlpack.h
@@ -17,7 +18,7 @@ FetchContent_Declare(
   spine-tensor-types
   URL ${DEP_URL_spine_tensor_types}
   URL_HASH SHA1=${DEP_SHA1_spine_tensor_types}
-  EXCLUDE_FROM_ALL)
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT} EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(spine-tensor-types)
 set(SPINE_TENSOR_TYPES_INCLUDE_DIR "${spine-tensor-types_SOURCE_DIR}/include")
 list(APPEND SPACEMIT_PUBLIC_INCLUDE_DIRS "${SPINE_TENSOR_TYPES_INCLUDE_DIR}")
@@ -28,7 +29,8 @@ file(GLOB SPINE_TENSOR_TYPES_HEADERS CONFIGURE_DEPENDS
 FetchContent_Declare(
   fmt
   URL ${DEP_URL_fmt}
-  URL_HASH SHA1=${DEP_SHA1_fmt})
+  URL_HASH SHA1=${DEP_SHA1_fmt}
+  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(fmt)
 set(FMT_INCLUDE_DIR ${fmt_SOURCE_DIR}/include)
 
@@ -69,8 +71,9 @@ else()
   endif()
   FetchContent_Declare(
     spine_runtime_sdk
-    URL "${DEP_URL_${_runtime_dep}}"
-    URL_HASH "SHA1=${DEP_SHA1_${_runtime_dep}}")
+    URL ${DEP_URL_${_runtime_dep}}
+    URL_HASH "SHA1=${DEP_SHA1_${_runtime_dep}}"
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
   FetchContent_MakeAvailable(spine_runtime_sdk)
   # The target package is outside the toolchain sysroot.
   set(spine-runtime_DIR

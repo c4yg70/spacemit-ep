@@ -85,8 +85,9 @@ if(NOT ONNXRUNTIME_INSTALL_DIR)
   endif()
   FetchContent_Declare(
     onnxruntime_sdk
-    URL "${DEP_URL_${_ort_sdk_dep}}"
-    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}")
+    URL ${DEP_URL_${_ort_sdk_dep}}
+    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}"
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
   FetchContent_MakeAvailable(onnxruntime_sdk)
   set(ONNXRUNTIME_INSTALL_DIR
       "${onnxruntime_sdk_SOURCE_DIR}"

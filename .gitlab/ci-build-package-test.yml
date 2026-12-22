@@ -39,7 +39,7 @@
     - git submodule sync -- thirdparty/spine-kernel
     - git submodule update --init thirdparty/spine-kernel
     - |
-      if ! bash scripts/build.sh "$BUILD_PLATFORM" "$BUILD_TYPE" >build.log 2>&1; then
+      if ! bash scripts/build.sh "$BUILD_PLATFORM" "$BUILD_TYPE" -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
@@ -113,7 +113,7 @@ build-riscv64:
     - set -euo pipefail
     - git submodule sync -- thirdparty/spine-kernel
     - git submodule update --init thirdparty/spine-kernel
-    - bash scripts/build.sh riscv64 "$BUILD_TYPE" 2>&1 | tee build.log
+    - bash scripts/build.sh riscv64 "$BUILD_TYPE" -DSPACEMIT_EP_DEPS_SOURCE=NEXUS 2>&1 | tee build.log
     - |
       if [ -d "build/rv64/Release/installed" ]; then
         echo "riscv64 build successful"
@@ -297,7 +297,7 @@ release-riscv64-linux:
       git submodule update --init --recursive -- . ':(exclude)thirdparty/spine-mlir'
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
@@ -360,7 +360,7 @@ release-riscv64-ohos:
     - *release_submodules
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
@@ -402,7 +402,7 @@ release-x86_64-linux:
     - *release_submodules
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh x86_64 Release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh x86_64 Release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1

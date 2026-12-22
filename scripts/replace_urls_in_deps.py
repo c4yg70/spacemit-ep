@@ -34,13 +34,16 @@ def download_file(url, output_path):
     if os.path.exists(output_path):
         os.remove(output_path)
     try:
-        response = requests.get(url, stream=True, verify=False)
+        response = requests.get(url, stream=True, verify=False, timeout=20)
+        response.raise_for_status()
         with open(output_path, 'wb') as f:
             for chunk in response.iter_content(chunk_size=1024):
                 if chunk:
                     f.write(chunk)
         return output_path
-    except:
+    except Exception:
+        if os.path.exists(output_path):
+            os.remove(output_path)
         return None
 
 def main():
@@ -95,19 +98,25 @@ def main():
     with csv_file_path.open("w", newline="", encoding="utf-8") as f:
         depfile_writer = csv.writer(f, delimiter=";")
         for dep in deps:
-            if dep.url.startswith("https://"):
-                new_url = new_dir / dep.url[8:].replace("/", "_")
+            urls = [u for u in dep.url.split("|") if u]
+            remote_urls = [u for u in urls if u.startswith(("http://", "https://"))]
+            if remote_urls:
+                new_url = new_dir / remote_urls[0].split("://", 1)[1].replace("/", "_")
                 if auto_download:
                     if not os.path.exists(new_url.as_posix()):
                         try_count = 0
                         download_file_path = None
                         print("download file {}".format(new_url.as_posix()))
                         while download_file_path is None and try_count < 10:
-                            try:
-                                download_file_path = wget.download(dep.url, out=new_url.as_posix())
-                            except Exception as e:
-                                print("try download {} again. raise error: {}".format(dep.url, e))
-                                download_file_path = download_file(dep.url, new_url.as_posix())
+                            for candidate_url in remote_urls:
+                                try:
+                                    download_file_path = wget.download(candidate_url, out=new_url.as_posix())
+                                except Exception as e:
+                                    print("try download {} again. raise error: {}".format(candidate_url, e))
+                                    download_file_path = download_file(candidate_url, new_url.as_posix())
+                                if download_file_path is not None:
+                                    break
+                            if download_file_path is None:
                                 try_count += 1
                                 time.sleep(10)
                     else:
