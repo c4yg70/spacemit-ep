@@ -116,6 +116,8 @@ bool ResolveShrink(const ::spacemit::framework::SpineNode & node,
                    float *                                  bias  = nullptr,
                    float *                                  lambd = nullptr);
 bool ResolveThresholdedRelu(const ::spacemit::framework::SpineNode & node, float * alpha = nullptr);
+bool ResolveExpm1(const ::spacemit::framework::SpineNode & node);
+bool ResolveLog1p(const ::spacemit::framework::SpineNode & node);
 bool IsNaryElementwiseOp(const std::string & op_type);
 bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node);
 bool ResolveMod(const ::spacemit::framework::SpineNode & node, int64_t * fmod = nullptr);

@@ -77,6 +77,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Equal` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64 或 BOOL），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Erf` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Exp` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
+| `Expm1` | opset 29+，FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | opset 29+，FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Expand` | 不可变 INT64 `shape` 按尾轴广播，目标秩不超过输入秩。重复次数能在导入时确定的广播归一为 `pd_op.tile`，数据类型与 Tile 相同。 | — |
 | `Flatten` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。已知逻辑秩、轴在 `[-rank, rank]` 内，支持符号维度及标量输入 `axis=0`，输出为二维。 | FP16/FP32、INT8/UINT8、INT32 同型视图。输入需已知逻辑 rank，`axis` 可为负或等于 rank，按 ONNX 语义分别合并两段维度。 |
 | `Floor` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
@@ -102,6 +103,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Less` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `LessOrEqual` | opset 12+ 无旧广播属性，两输入同型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Log` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。相同 dtype/shape 的私有 `Log(Sigmoid(x))` 可改写为稳定形式。 |
+| `Log1p` | opset 29+，FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | opset 29+，FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `LogSoftmax` | FP16/FP32 同型同形，已知秩，支持动态或空输入。opset 13+ 按单轴归约，较早版本从指定轴起展平后归约。 | FP16/FP32 同型。算子版本 13 起在单一 `axis` 上归约（默认 -1）。早期版本采用从 `axis` 起展平的语义（默认 1），源尺寸须为静态正值。 |
 | `LSTM` | v7+。单向 forward、layout=0、默认激活、FP32/FP16 同型输入与输出。W/R 为常量，支持可选 bias、初始隐藏和细胞状态及三个可选输出。序列与 batch 维度可动态变化。输入投影降为普通 MatMul，FP16 时以 FP16 MatMul 计算、循环权重 R 保持 FP16 并走 FP16 `spe_mv`，门更新与细胞状态保持 FP32。暂不支持 sequence_lens、peephole、clip 和耦合门。 | — |
 | `MatMul` | 同型 FP16/FP32，A 至少二维。常量 B 为二维，运行时 B 至少二维且批次维右对齐广播。可融合满足编码条件的 INT8 QDQ，运行时 B 的融合使用 FP32 实域和逐张量编码。 | FP16/FP32，矩阵操作数 rank≥2。常量 rank-2 RHS 可预打包，并可参与符合条件的 有符号 INT8 QDQ 融合。运行时 RHS 要求两输入和输出同 rank、各 batch 维逐一相等，浮点计算。 |

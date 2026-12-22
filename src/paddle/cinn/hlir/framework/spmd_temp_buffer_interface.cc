@@ -593,8 +593,9 @@ struct SpmdTempBufferInterfaceRegistrar {
         // registers the conv interface below.
         for (const char * name :
              { "elementwise_add", "subtract", "elementwise_mul", "divide", "mod", "relu", "abs", "sigmoid", "tanh",
-               "exp", "round", "sign", "mish", "shrink", "thresholded_relu",
-               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+               "exp", "expm1", "round", "sign", "mish", "shrink", "thresholded_relu",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "log1p",
+               "neg",
                "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
                "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift",
                "bitwise_right_shift", "reduce_mean", "reduce_sum",

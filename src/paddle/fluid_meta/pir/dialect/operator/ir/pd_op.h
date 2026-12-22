@@ -131,6 +131,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"place", Kind::kPlace}};
   if (op_name == "pd_op.exp")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.expm1")
+    return {{"precision", Kind::kString}};
   if (op_name == "pd_op.mish")
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.round")
@@ -301,6 +303,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"negative_slope", Kind::kDouble},
             {"precision", Kind::kString}};
   if (op_name == "pd_op.log")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.log1p")
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.log_softmax")
     return {{"axis", Kind::kInt32}};
@@ -1160,6 +1164,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.data") return 0;
   if (op_name == "pd_op.empty") return 0;
   if (op_name == "pd_op.exp") return 5;
+  if (op_name == "pd_op.expm1") return 5;
   if (op_name == "pd_op.mish") return 5;
   if (op_name == "pd_op.round") return 5;
   if (op_name == "pd_op.shrink") return 5;
@@ -1197,6 +1202,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.instance_norm") return 7;
   if (op_name == "pd_op.leaky_relu") return 5;
   if (op_name == "pd_op.log") return 5;
+  if (op_name == "pd_op.log1p") return 5;
   if (op_name == "pd_op.prelu") return 8;
   if (op_name == "pd_op.reciprocal") return 5;
   if (op_name == "pd_op.simplified_layer_norm") return 6;
@@ -1309,6 +1315,7 @@ PD_DEFINE_GENERIC_OP(Conv3dOp, "conv3d");
 PD_DEFINE_GENERIC_OP(DataOp, "data");
 PD_DEFINE_GENERIC_OP(EmptyOp, "empty");
 PD_DEFINE_GENERIC_OP(ExpOp, "exp");
+PD_DEFINE_GENERIC_OP(Expm1Op, "expm1");
 PD_DEFINE_GENERIC_OP(MishOp, "mish");
 PD_DEFINE_GENERIC_OP(RoundOp, "round");
 PD_DEFINE_GENERIC_OP(ShrinkOp, "shrink");
@@ -1364,6 +1371,7 @@ PD_DEFINE_GENERIC_OP(GroupNormOp, "group_norm");
 PD_DEFINE_GENERIC_OP(InstanceNormOp, "instance_norm");
 PD_DEFINE_GENERIC_OP(LeakyReluOp, "leaky_relu");
 PD_DEFINE_GENERIC_OP(LogOp, "log");
+PD_DEFINE_GENERIC_OP(Log1pOp, "log1p");
 PD_DEFINE_GENERIC_OP(LogSoftmaxOp, "log_softmax");
 PD_DEFINE_GENERIC_OP(MeanOp, "mean");
 PD_DEFINE_GENERIC_OP(PadOp, "pad");
@@ -1472,6 +1480,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DataOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EmptyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExpOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Expm1Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MishOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RoundOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ShrinkOp)
@@ -1527,6 +1536,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GroupNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::InstanceNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LeakyReluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Log1pOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogSoftmaxOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MeanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PadOp)
@@ -1623,6 +1633,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(DataOp) \
   X(EmptyOp) \
   X(ExpOp) \
+  X(Expm1Op) \
   X(MishOp) \
   X(RoundOp) \
   X(ShrinkOp) \
@@ -1678,6 +1689,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(InstanceNormOp) \
   X(LeakyReluOp) \
   X(LogOp) \
+  X(Log1pOp) \
   X(LogSoftmaxOp) \
   X(MeanOp) \
   X(PadOp) \

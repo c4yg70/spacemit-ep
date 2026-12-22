@@ -189,7 +189,8 @@ phi::MetaTensor MakeMeta(::pir::Value v) {
 
 bool IsUnary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
-        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.log",
+        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.expm1",
+        "pd_op.log",      "pd_op.log1p",
         "pd_op.sqrt",     "pd_op.rsqrt",         "pd_op.abs",        "pd_op.neg",        "pd_op.reciprocal",
         "pd_op.sin",      "pd_op.cos",           "pd_op.tan",        "pd_op.sinh",       "pd_op.cosh",
         "pd_op.erf",      "pd_op.floor",         "pd_op.ceil",       "pd_op.round",      "pd_op.sign",

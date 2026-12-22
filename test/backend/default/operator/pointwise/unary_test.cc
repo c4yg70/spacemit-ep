@@ -21,23 +21,12 @@ constexpr float  kShrinkBias = .25f, kShrinkLambd = .75f, kThresholdedAlpha = .7
 constexpr double kClipMin = -.75, kClipMax = 1.25;
 
 TEST(OperatorUnaryRegistry, RegistryExcludesTileOnlyAndLoweredVariantNames) {
-    for (const auto * name : { "relu",         "leaky_relu",
-                               "hard_sigmoid", "hard_swish",
-                               "sigmoid",      "swish",
-                               "gelu",         "elu",
-                               "celu",         "selu",
-                               "clip",         "sqrt",
-                               "rsqrt",        "abs",
-                               "neg",          "exp",
-                               "log",          "erf",
-                               "reciprocal",   "softplus",
-                               "softsign",     "sin",
-                               "cos",          "tan",
-                               "sinh",         "cosh",
-                               "tanh",         "floor",
-                               "ceil",         "round",
-                               "sign",         "mish",
-                               "shrink",       "thresholded_relu" }) {
+    for (const auto * name : { "relu",  "leaky_relu", "hard_sigmoid", "hard_swish", "sigmoid",  "swish",
+                               "gelu",  "elu",        "celu",         "selu",       "clip",     "sqrt",
+                               "rsqrt", "abs",        "neg",          "exp",        "expm1",    "log",
+                               "log1p", "erf",        "reciprocal",   "softplus",   "softsign", "sin",
+                               "cos",   "tan",        "sinh",         "cosh",       "tanh",     "floor",
+                               "ceil",  "round",      "sign",         "mish",       "shrink",   "thresholded_relu" }) {
         EXPECT_TRUE(operator_impl::OperatorManager::Has(std::string("pd_op.") + name)) << name;
     }
     for (const auto * name : { "pd_op.gelu_tanh", "pd_op.unknown" }) {
@@ -67,8 +56,11 @@ std::vector<double> UnaryInputs(const std::string & op) {
     if (op == "Round") {
         return { -3.5, -2.5, -1.5, -0.5, -0.25, 0.0, 0.25, 0.5, 1.5, 2.5, 3.5, -1.75, 1.75 };
     }
-    if (op == "Exp") {
+    if (op == "Exp" || op == "Expm1") {
         return { -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.125, 1.25 };
+    }
+    if (op == "Log1p") {
+        return { -0.875, -0.75, -0.5, -0.25, -0.125, 0.0, 0.125, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0 };
     }
     if (op == "Tan" || op == "Sinh" || op == "Cosh") {
         const double        step = op == "Tan" ? .125 : .25;
@@ -145,8 +137,14 @@ double UnaryReference(const UnaryCase & test, double x) {
     if (op == "Exp") {
         return std::exp(x);
     }
+    if (op == "Expm1") {
+        return std::expm1(x);
+    }
     if (op == "Log") {
         return std::log(x);
+    }
+    if (op == "Log1p") {
+        return std::log1p(x);
     }
     if (op == "Erf") {
         return std::erf(x);
@@ -763,6 +761,28 @@ TEST(OperatorUnaryNewOps, IntegerSignShrinkAndFloatBoundarySemantics) {
     EXPECT_TRUE(std::isinf(tr[3]) && !std::signbit(tr[3]));
     EXPECT_FLOAT_EQ(tr[4], 0.0f);
     EXPECT_FLOAT_EQ(tr[5], 0.0f);
+
+    // Expm1 & Log1p small-|x| cancellation accuracy, special floats, and opset 29 capability.
+    const auto e1 = run_f32("Expm1", { -1e-6f, -0.0f, 0.0f, 1e-6f, -inf, inf, nan },
+                            [](framework::SpineNode & n) { n.SetSinceVersion(29); });
+    EXPECT_NEAR(e1[0], std::expm1(-1e-6f), 1e-12f);
+    EXPECT_TRUE(std::signbit(e1[1]) && e1[1] == 0.0f);
+    EXPECT_TRUE(!std::signbit(e1[2]) && e1[2] == 0.0f);
+    EXPECT_NEAR(e1[3], std::expm1(1e-6f), 1e-12f);
+    EXPECT_FLOAT_EQ(e1[4], -1.0f);
+    EXPECT_TRUE(std::isinf(e1[5]) && !std::signbit(e1[5]));
+    EXPECT_TRUE(std::isnan(e1[6]));
+
+    const auto l1 = run_f32("Log1p", { -2.0f, -1.0f, -1e-6f, -0.0f, 0.0f, 1e-6f, inf, nan },
+                            [](framework::SpineNode & n) { n.SetSinceVersion(29); });
+    EXPECT_TRUE(std::isnan(l1[0]));
+    EXPECT_TRUE(std::isinf(l1[1]) && std::signbit(l1[1]));
+    EXPECT_NEAR(l1[2], std::log1p(-1e-6f), 1e-12f);
+    EXPECT_TRUE(std::signbit(l1[3]) && l1[3] == 0.0f);
+    EXPECT_TRUE(!std::signbit(l1[4]) && l1[4] == 0.0f);
+    EXPECT_NEAR(l1[5], std::log1p(1e-6f), 1e-12f);
+    EXPECT_TRUE(std::isinf(l1[6]) && !std::signbit(l1[6]));
+    EXPECT_TRUE(std::isnan(l1[7]));
 }
 
 std::vector<UnaryCase> UnaryCases() {
@@ -773,11 +793,12 @@ std::vector<UnaryCase> UnaryCases() {
     }) {
         for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
             for (const auto * op :
-                 { "Relu", "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",    "Swish",          "Gelu",
-                   "Elu",  "Celu",      "Selu",        "Clip",      "Sqrt",       "RSqrt",          "Abs",
-                   "Neg",  "Exp",       "Log",         "Erf",       "Reciprocal", "Softplus",       "Softsign",
-                   "Sin",  "Cos",       "Tan",         "Sinh",      "Cosh",       "Tanh",           "Floor",
-                   "Ceil", "Round",     "Sign",        "Mish",      "Shrink",     "ThresholdedRelu" }) {
+                 { "Relu",  "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",  "Swish",
+                   "Gelu",  "Elu",       "Celu",        "Selu",      "Clip",     "Sqrt",
+                   "RSqrt", "Abs",       "Neg",         "Exp",       "Expm1",    "Log",
+                   "Log1p", "Erf",       "Reciprocal",  "Softplus",  "Softsign", "Sin",
+                   "Cos",   "Tan",       "Sinh",        "Cosh",      "Tanh",     "Floor",
+                   "Ceil",  "Round",     "Sign",        "Mish",      "Shrink",   "ThresholdedRelu" }) {
                 if (std::string_view(op) == "Gelu") {
                     for (const auto * domain : { "com.microsoft", "" }) {
                         cases.push_back({ op, "none", precision, shape, domain });

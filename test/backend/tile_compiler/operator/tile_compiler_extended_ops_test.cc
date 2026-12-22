@@ -2249,5 +2249,59 @@ TEST(TileCompilerExtendedOps, ModAndBitShiftExecutionAndCapability) {
     run_bitshift.template operator()<uint64_t>(kUInt64);
 }
 
+TEST(TileCompilerExtendedOps, Expm1AndLog1pExecutionAndCapability) {
+    using namespace ::spacemit::core::dtype;
+    uint64_t seed = 0x7D10ULL;
+
+    for (const char * op : { "Expm1", "Log1p" }) {
+        // Opset < 29 and FP64 rejected; opset 29 FP32/FP16 accepted.
+        for (const auto & [dtype, opset, expected_ok] : std::vector<std::tuple<DLDataType, int, bool>>{
+                 { kFloat32, 29, true  },
+                 { kFloat16, 29, true  },
+                 { kFloat32, 28, false },
+                 { kFloat64, 29, false },
+                 { kInt32,   29, false }
+        }) {
+            SpineGraphTestBuilder b("tc_cap_" + std::string(op));
+            b.AddInput("x", { 2, 4 }, dtype);
+            b.AddOutput("y", { 2, 4 }, dtype);
+            b.AddNode("u", op, { "x" }, { "y" }).SetSinceVersion(opset);
+            auto g = b.Build();
+            EXPECT_EQ(SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get()), expected_ok)
+                << op << " opset=" << opset;
+        }
+    }
+
+    auto run_op = [&]<typename T>(DLDataType dtype, const std::string & op, const std::vector<float> & vals) {
+        SpineGraphTestBuilder b("tc_" + op);
+        b.AddInput("x", { 2, 4 }, dtype);
+        b.AddOutput("y", { 2, 4 }, dtype);
+        b.AddNode("u", op, { "x" }, { "y" }).SetSinceVersion(29);
+        auto           in = HostTensorBuffer::Make("x", dtype, { 2, 4 });
+        std::vector<T> typed(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            typed[i] = static_cast<T>(vals[i]);
+        }
+        WriteTyped(in, typed);
+        const auto   out = ExecuteGraph(b.Build(), {}, { in }, 2, seed++);
+        const auto   got = ReadTyped<T>(out[0]);
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 1e-6;
+        ASSERT_EQ(got.size(), typed.size());
+        for (size_t i = 0; i < typed.size(); ++i) {
+            const double x = static_cast<double>(typed[i]);
+            const double r = op == "Expm1" ? std::expm1(x) : std::log1p(x);
+            const float  e = static_cast<float>(static_cast<T>(r));
+            EXPECT_NEAR(static_cast<float>(got[i]), e, tol + tol * std::abs(e)) << op << " i=" << i;
+        }
+    };
+
+    const std::vector<float> expm1_vals{ -2.0f, -0.5f, -1e-5f, 0.0f, 1e-5f, 0.25f, 0.75f, 1.5f };
+    const std::vector<float> log1p_vals{ -0.75f, -0.25f, -1e-5f, 0.0f, 1e-5f, 0.5f, 1.5f, 3.0f };
+    run_op.template          operator()<float>(kFloat32, "Expm1", expm1_vals);
+    run_op.template          operator()<_spe_fp16_>(kFloat16, "Expm1", expm1_vals);
+    run_op.template          operator()<float>(kFloat32, "Log1p", log1p_vals);
+    run_op.template          operator()<_spe_fp16_>(kFloat16, "Log1p", log1p_vals);
+}
+
 }  // namespace
 }  // namespace onnxruntime::spacemit

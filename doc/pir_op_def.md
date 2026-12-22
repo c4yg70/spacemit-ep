@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **194 个 `pd_op.*`**。其中 **147** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **196 个 `pd_op.*`**。其中 **149** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -45,6 +45,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.equal` | `x, y` → `out` | 无 | 逐元素相等比较。 |
 | `pd_op.erf` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素误差函数。 |
 | `pd_op.exp` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然指数。 |
+| `pd_op.expm1` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `exp(x) - 1`。 |
 | `pd_op.floor` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向下取整。 |
 | `pd_op.floor_divide` | `x, y` → `out` | 无 | 逐元素相除后向下取整。 |
 | `pd_op.gelu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `approximate: bool = false`, `precision: str = "float"` | 高斯误差线性激活。YAML 的 `approximate` 为布尔值，Default 执行使用字符串 `"none"`（erf 公式）或 `"tanh"`。 [Default 一元算子] |
@@ -60,6 +61,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.less_than` | `x, y` → `out` | 无 | 逐元素小于比较。 |
 | `pd_op.less_equal` | `x, y` → `out` | 无 | 逐元素小于等于比较。 |
 | `pd_op.log` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然对数。 |
+| `pd_op.log1p` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `log(1 + x)`。 |
 | `pd_op.logical_and` | `x, y` → `out` | 无 | 逐元素逻辑与。 |
 | `pd_op.logical_not` | `x` → `out` | 无 | 逐元素逻辑非。 |
 | `pd_op.logical_or` | `x, y` → `out` | 无 | 逐元素逻辑或。 |
