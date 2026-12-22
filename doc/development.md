@@ -159,7 +159,7 @@ git -C thirdparty/spine-kernel status --short
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 在 x86 主机构建中启用可选 MLIR 后端 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
-| `SPACEMIT_EP_DEPS_SOURCE` | `AUTO` | 依赖下载源：`AUTO`（Nexus 优先自动回退外部源）、`NEXUS`（仅使用 Nexus）、`UPSTREAM`（有外部源时仅用外部源） |
+| `SPACEMIT_EP_DEPS_SOURCE` | `AUTO` | 依赖下载源：`AUTO`（Nexus 优先自动回退外部源）、`NEXUS`（仅使用 Nexus）、`UPSTREAM`（仅使用外部源） |
 
 主项目固定构建 CINN 编译器、ONNX Runtime EP 和独立 EPC runtime，配置时自动获取匹配的预编译 ORT SDK（或使用 `ONNXRUNTIME_INSTALL_DIR` 覆盖）。
 x86 构建还需要 RISC-V 工具链，用于编译器运行库包；设备库由内部 `cmake/spine_ccpkg_runtime` 子工程构建，不引入设备 ORT/ONNX/CINN。
@@ -170,7 +170,7 @@ Python wheel 仍由 `SPACEMIT_EP_BUILD_PYTHON` 和 `SPACEMIT_EP_BUILD_EPC_PYTHON
 
 `spine-kernel` 和可选的 `spine-mlir` 通过 Git 子模块管理。预编译 SpeRT、ONNX Runtime SDK 及第三方源码依赖通过 `cmake/deps.txt` + FetchContent/ExternalProject 管理。
 
-`cmake/deps.txt` 采用 `name;url1|url2;sha1` 三列格式，可在第二列通过 `|` 配置多个镜像链接（内网 Nexus 在前，外部源在后）。默认 `SPACEMIT_EP_DEPS_SOURCE=AUTO` 会按序自动回退；内网构建和 GitLab CI 可显式传入 `-DSPACEMIT_EP_DEPS_SOURCE=NEXUS` 仅从 Nexus 拉取，外网环境可传入 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM` 优先仅用外部链接。
+`cmake/deps.txt` 采用 `name;url1|url2;sha1` 三列格式，全部条目均在第二列通过 `|` 同时提供内网 Nexus（在前）与外部源（在后）链接。默认 `SPACEMIT_EP_DEPS_SOURCE=AUTO` 会按序自动回退；内网构建和 GitLab CI 可显式传入 `-DSPACEMIT_EP_DEPS_SOURCE=NEXUS` 仅从 Nexus 拉取，外网环境可传入 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM` 仅从外部源拉取。
 
 ### 更新子模块版本
 

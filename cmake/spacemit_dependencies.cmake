@@ -89,11 +89,13 @@ foreach(ONNXRUNTIME_DEP IN LISTS ONNXRUNTIME_DEPS_LIST)
     endif()
     set(_selected_urls ${_nexus_urls})
   elseif(_spacemit_deps_source STREQUAL "UPSTREAM")
-    if(_upstream_urls)
-      set(_selected_urls ${_upstream_urls})
-    else()
-      set(_selected_urls ${_dep_urls})
+    if(NOT _upstream_urls)
+      message(
+        FATAL_ERROR
+          "Dependency '${ONNXRUNTIME_DEP_NAME}' has no upstream URL in cmake/deps.txt "
+          "(SPACEMIT_EP_DEPS_SOURCE=UPSTREAM)")
     endif()
+    set(_selected_urls ${_upstream_urls})
   endif()
 
   set(DEP_URL_${ONNXRUNTIME_DEP_NAME} ${_selected_urls})
