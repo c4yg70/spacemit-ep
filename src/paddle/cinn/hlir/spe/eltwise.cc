@@ -492,6 +492,23 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     } else if (semantic == "pd_op.swiglu") {
         PADDLE_ENFORCE_EQ(!spans[0].broadcast && !spans[1].broadcast, true,
                           ::common::errors::InvalidArgument("pd_op.swiglu does not support broadcasted spans"));
+    } else if (semantic == "pd_op.mod") {
+        const auto fmod_attr = op->attribute("fmod");
+        int64_t    fmod_val  = 0;
+        if (fmod_attr) {
+            if (auto v = fmod_attr.dyn_cast<::pir::Int64Attribute>()) {
+                fmod_val = v.data();
+            } else if (auto v = fmod_attr.dyn_cast<::pir::Int32Attribute>()) {
+                fmod_val = v.data();
+            } else {
+                PADDLE_THROW(::common::errors::InvalidArgument("pd_op.mod fmod attribute must be integer"));
+            }
+        }
+        PADDLE_ENFORCE_EQ(fmod_val == 0 || fmod_val == 1, true,
+                          ::common::errors::InvalidArgument("pd_op.mod fmod must be 0 or 1"));
+        if (fmod_val == 1) {
+            semantic = "pd_op.mod_trunc";
+        }
     }
     std::map<std::string, ir::attr_t> attrs = {
         {"spe.name_space", use_2d ? "spekernel_ext" : "spekernel" },

@@ -51,6 +51,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Attention` | **仅融合**符合条件的自注意力子图。FP16/FP32，等 Q/KV 头数与序列长度，支持独立 V head 宽度。四维 Q/K/V（含动态 batch/seq、RoPE 广播序列符号及转置前输入缩放）可带一个同型广播加性 mask，Swin 融合携带两个按序相加的同型广播 mask。普通 Attention 可在既有支持范围内[选择协作调度](tile_compiler/operator_call.md#default-attention-schedule)。 | **仅融合**匹配的自注意力原语子图。融合后要求静态形状并满足整算子约束。 |
 | `AveragePool` | 1D/2D/3D、单输出、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充及 `count_include_pad=0/1`，静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，仅四维二维窗口、单输出及 `ceil_mode=0`。有 padding（含 `SAME_*`）须 `count_include_pad=1`。dilation 为 `[1,1]`，也支持 3×3、stride 1、dilation 2 的组合，具体窗口须有目标构件。符合条件的逐张量 INT8 Q/DQ 可融合。 |
 | `BatchNormalization` | opset 7+ 推理模式（`training_mode=0`、单 Y 输出），同型 FP16/FP32 输入输出，支持秩 1 及以上与 NCHW/NHWC（含 ORT `com.ms.internal.nhwc`）。opset 14+ 允许 `scale`/`B` 与 `mean`/`var` 独立使用 FP16/FP32，FP32 累加。 | — |
+| `BitShift` | opset 11+，必需 `direction`（`LEFT`/`RIGHT`），两输入与输出同型，支持 4 种无符号整数类型（UINT8/UINT16/UINT32/UINT64），按尾轴多向广播，移位位数大于等于位宽时输出 `0`，支持动态维度、标量与空张量。 | opset 11+，必需 `direction`（`LEFT`/`RIGHT`），同型 4 种无符号整数类型，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
 | `BitwiseAnd` | opset 18+，两输入与输出同型，支持全部 8 种整数类型（INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），按尾轴多向广播，支持动态维度、标量与空张量。 | opset 18+，同型全部 8 种整数类型，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
 | `BitwiseNot` | opset 18+，输入与输出同型同形，支持全部 8 种整数类型（INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），支持动态维度、标量与空张量。 | opset 18+，同型同形全部 8 种整数类型，静态正尺寸，rank 1–4。 |
 | `BitwiseOr` | opset 18+，两输入与输出同型，支持全部 8 种整数类型（INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），按尾轴多向广播，支持动态维度、标量与空张量。 | opset 18+，同型全部 8 种整数类型，静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
@@ -110,6 +111,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Mean` | opset 6+（opset 8+ 支持多向尾轴广播），支持 `N >= 1` 个同型 FP16/FP32 输入（FP16 按 FP32 累加求均），支持动态维度、标量与空张量；导入为独立 `pd_op.mean_n`。 | — |
 | `Min` | opset 6+（opset 8+ 支持多向尾轴广播，opset 12+ 支持整数），支持 `N >= 1` 个同型输入（FP16/FP32 或全部 8 种整数类型），浮点遵循 PropagateNaN，支持动态维度、标量与空张量；导入为独立 `pd_op.min_n`。 | — |
 | `Mish` | opset 18+，FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | opset 18+，FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
+| `Mod` | opset 10+，属性 `fmod` 取 `0`（默认，floor 取模，支持全部 8 种整数类型）或 `1`（截断取模/`fmod`，支持 FP16/FP32 与全部 8 种整数类型），按尾轴多向广播，整数零除数显式报错、`INT_MIN % -1` 输出 `0`。浮点 `fmod=1` 路径可融合符合条件的逐张量 INT8 QDQ。 | opset 10+，属性 `fmod=0`（8 种整数）或 `fmod=1`（FP16/FP32 与 8 种整数），静态正尺寸，rank 1–4，支持右对齐广播（维度角色须兼容）。 |
 | `Mul` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Neg` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Not` | 输入与输出均为 BOOL 同形，支持动态维度、标量与空张量；非零字节按逻辑真取反输出 `0`/`1`。 | 输入与输出均为 BOOL 同形，静态正尺寸，rank 1–4。 |

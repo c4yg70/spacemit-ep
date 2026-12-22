@@ -850,11 +850,12 @@ struct SpmdInterfaceRegistrar {
         // old silent fallback. Names are CompatibleInfo::OpName-resolved
         // ("pd_op.add" -> "elementwise_add"), the same key the lookup uses.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
-               "round", "sign", "mish", "shrink", "thresholded_relu",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "mod", "relu", "abs", "sigmoid", "tanh",
+               "exp", "round", "sign", "mish", "shrink", "thresholded_relu",
                "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
                "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
-               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor" }) {
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift",
+               "bitwise_right_shift" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<IdentitySpmdParallelInterface>());
         }
         for (const char * name : { "reduce_sum", "reduce_mean", "reduce_max", "reduce_min", "reduce_prod" }) {

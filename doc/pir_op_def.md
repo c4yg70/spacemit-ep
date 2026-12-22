@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **191 个 `pd_op.*`**。其中 **144** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **194 个 `pd_op.*`**。其中 **147** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -28,8 +28,10 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.add` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相加。 |
 | `pd_op.atan2` | `x, y` → `out` | 无 | 以 `x` 为纵坐标、`y` 为横坐标，求带象限的角。 |
 | `pd_op.bitwise_and` | `x, y` → `out` | 无 | 逐元素按位与。 |
+| `pd_op.bitwise_left_shift` | `x, y` → `out` | 无 | 逐元素无符号逻辑左移（移位量大于等于位宽时置 `0`）。 |
 | `pd_op.bitwise_not` | `x` → `out` | 无 | 逐元素按位取反。 |
 | `pd_op.bitwise_or` | `x, y` → `out` | 无 | 逐元素按位或。 |
+| `pd_op.bitwise_right_shift` | `x, y` → `out` | 无 | 逐元素无符号逻辑右移（移位量大于等于位宽时置 `0`）。 |
 | `pd_op.bitwise_xor` | `x, y` → `out` | 无 | 逐元素按位异或。 |
 | `pd_op.cast` | `x` → `out` | `dtype: DataType` | 逐元素转为目标 `dtype`，保持形状。 |
 | `pd_op.ceil` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向上取整。 |
@@ -68,6 +70,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.min_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最小值（浮点遵循 PropagateNaN）。 |
 | `pd_op.minimum` | `x, y` → `out` | 无 | 按广播规则取两个值的较小值。 |
 | `pd_op.mish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | Mish 激活：`x * tanh(softplus(x))`。 |
+| `pd_op.mod` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `fmod: int = 0`, `precision: str = "float"` | 按广播规则逐元素取模；`fmod=0` 为整数 floor 取模，`fmod=1` 为整数截断取模或浮点 `fmod`。 |
 | `pd_op.multiply` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相乘。 |
 | `pd_op.neg` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取负。 |
 | `pd_op.not_equal` | `x, y` → `out` | 无 | 逐元素不等比较。 |

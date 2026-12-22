@@ -592,11 +592,12 @@ struct SpmdTempBufferInterfaceRegistrar {
         // prepare plan (see DeclareDwConvSchedule's whole-weight rule), so it
         // registers the conv interface below.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
-               "round", "sign", "mish", "shrink", "thresholded_relu",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "mod", "relu", "abs", "sigmoid", "tanh",
+               "exp", "round", "sign", "mish", "shrink", "thresholded_relu",
                "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
                "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
-               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift",
+               "bitwise_right_shift", "reduce_mean", "reduce_sum",
                "quantize_linear", "dequantize_linear", "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer

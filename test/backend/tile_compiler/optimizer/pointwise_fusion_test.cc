@@ -60,12 +60,14 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
         check(name, false, true, true, true);
     }
     check("prelu", false, true, false, true);
-    for (const auto * name : { "subtract", "divide", "pow" }) {
+    for (const auto * name : { "subtract", "divide", "mod", "pow" }) {
         check(name, false, true, false, false);
     }
-    for (const auto * name : { "geglu", "swiglu", "quantize_linear", "dequantize_linear", "requantize_linear", "cast",
-                               "copy", "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not",
-                               "bitwise_and", "bitwise_or", "bitwise_xor", "gelu_tanh", "geglu_tanh", "unknown" }) {
+    for (const auto * name :
+         { "geglu",       "swiglu",      "quantize_linear", "dequantize_linear",  "requantize_linear",   "cast",
+           "copy",        "logical_not", "logical_and",     "logical_or",         "logical_xor",         "bitwise_not",
+           "bitwise_and", "bitwise_or",  "bitwise_xor",     "bitwise_left_shift", "bitwise_right_shift", "gelu_tanh",
+           "geglu_tanh",  "mod_trunc",   "unknown" }) {
         check(name, false, false, false, false);
     }
 }
@@ -93,7 +95,7 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
                                "cosh", "floor", "ceil" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kSpecial, false);
     }
-    for (const auto * name : { "add", "subtract", "multiply", "divide", "pow", "prelu", "geglu", "swiglu" }) {
+    for (const auto * name : { "add", "subtract", "multiply", "divide", "mod", "pow", "prelu", "geglu", "swiglu" }) {
         check(name, PointwiseFamily::kBinary, 2, AxisRule::kBroadcast, true);
     }
     for (const auto * name : { "quantize_linear", "dequantize_linear" }) {
@@ -108,11 +110,13 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
     for (const auto * name : { "logical_and", "logical_or", "logical_xor" }) {
         check(name, PointwiseFamily::kLogical, 2, AxisRule::kBroadcast, true);
     }
-    for (const auto * name : { "bitwise_and", "bitwise_or", "bitwise_xor" }) {
+    for (const auto * name :
+         { "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift" }) {
         check(name, PointwiseFamily::kBitwise, 2, AxisRule::kBroadcast, true);
     }
     EXPECT_EQ(core::FindPointwise("pd_op.gelu_tanh"), nullptr);
     EXPECT_EQ(core::FindPointwise("pd_op.geglu_tanh"), nullptr);
+    EXPECT_EQ(core::FindPointwise("pd_op.mod_trunc"), nullptr);
     EXPECT_EQ(core::FindPointwise("pd_op.unknown"), nullptr);
 }
 
@@ -153,6 +157,8 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
              { "subtract",   "SUB"       },
              { "multiply",   "MUL"       },
              { "divide",     "DIV"       },
+             { "mod",        "ModFloor"  },
+             { "mod_trunc",  "ModTrunc"  },
              { "geglu",      "GegluErf"  },
              { "geglu_tanh", "GegluTanh" },
              { "swiglu",     "Swiglu"    }
