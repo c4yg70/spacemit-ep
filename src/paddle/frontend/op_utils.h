@@ -108,6 +108,7 @@ bool ResolveDepthToSpace(const ::spacemit::framework::NodeAttributes & attrs,
 bool ResolveDepthToSpace(const ::spacemit::framework::SpineNode & node, DepthToSpaceConfig * config = nullptr);
 
 // Elementwise operators
+bool ResolveGlu(const ::spacemit::framework::SpineNode & node);
 bool IsBitwiseOp(const std::string & op_type);
 bool ResolveBitwise(const ::spacemit::framework::SpineNode & node);
 bool IsCompareOp(const std::string & op_type);

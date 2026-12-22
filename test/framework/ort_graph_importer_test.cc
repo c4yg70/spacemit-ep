@@ -477,6 +477,41 @@ TEST_F(OrtGraphImportTest, UnsupportedOnnxDtypeFallsBackCleanlyInGetCapability) 
     }
 }
 
+TEST_F(OrtGraphImportTest, StandaloneGluNodesJoinMatMulPartition) {
+    auto * x      = Value("x", { 2, 4 });
+    auto * w      = Value("w", { 4, 7 });
+    auto * b      = Value("b", { 2, 7 });
+    auto * a      = Value("a", { 2, 7 });
+    auto * s      = Value("s", { 2, 7 });
+    auto * y      = Value("y", { 2, 7 });
+    graph.inputs  = { x, w, b };
+    graph.outputs = { y };
+    auto * mm     = Node(0, { x, w }, { a });
+    mm->op        = "MatMul";
+    auto * swi    = Node(1, { a, b }, { s });
+    swi->op       = "SwiGLU";
+    swi->version  = 28;
+    auto * ge     = Node(2, { s, b }, { y });
+    ge->op        = "GeGLU";
+    ge->version   = 29;
+
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    SpaceMITExecutionProviderInfo info;
+    SpacemitEp                    provider(api, ep_api, info);
+    std::vector<const OrtNode *>  claimed;
+    CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                    reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+    EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(mm),
+                                                      reinterpret_cast<const OrtNode *>(swi),
+                                                      reinterpret_cast<const OrtNode *>(ge) }));
+}
+
 TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends) {
     auto *        x      = Value("x", { 2, 4 });
     auto *        w      = Value("w", { 4, 4 });

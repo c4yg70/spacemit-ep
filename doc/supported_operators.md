@@ -38,6 +38,9 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 这些二元算子和 `PRelu` 在 Default 上要求标准 schema 的操作数广播，带旧 `axis` 或 `broadcast` 属性的节点会被拒绝。
 [Default 二元算子校验](../src/backend/default/spine_default_capability.cc)
 
+宿主 ORT 需要能够识别模型使用的标准域算子版本。除直接导入 `SwiGLU` 和 `GeGLU` 外，
+符合条件的旧模型子图仍可通过[激活与乘法融合](tile_compiler/frontend_canonicalization.md)使用相同的计算内核。
+
 | ONNX OP | Default | TileCompiler |
 | --- | --- | --- |
 | `Abs` | 同型同形，支持全部 11 种数值类型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64，不支持 BOOL）。FP16/FP32 路径可融合符合条件的逐张量 INT8 QDQ。 | 同型同形，支持全部 11 种数值类型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64），静态正尺寸，rank 1–4。 |
@@ -79,6 +82,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Gather` | FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64 或 BOOL 同型数据。支持静态/动态与空张量形状，常量或运行时 INT32/INT64 标量或张量索引，支持负轴、负索引与零维标量输出。 | FP16/FP32、INT8/UINT8、INT32 同型数据，静态正尺寸。常量 INT32/INT64 标量或张量索引，支持负轴与合法负索引，结果须为非标量。 |
 | `GatherElements` | 按元素位宽（1/2/4/8 字节）派发，支持全部 12 种标量数据类型（同 `Gather`），INT32/INT64 常量或运行时索引；支持静态/动态与空张量形状、负轴及合法负索引，越界索引显式报错不静默截断。 | 按元素位宽（1/2/4/8 字节）派发，支持全部 12 种标量数据类型，静态正尺寸 rank 1–4，INT32/INT64 常量或运行时索引，支持负轴及合法负索引，越界显式报错。 |
 | `GatherND` | — | — |
+| `GeGLU` | opset 29+，`Gelu(A) * B`，`approximate` 缺省为 `none`，也支持 `tanh`。A、B、Y 为同型 FP16/FP32，必须同形，支持已知秩的动态维度。 | 同样的类型、属性和同形要求，静态正尺寸，rank 1–4。 |
 | `Gelu` | FP16/FP32 同型同形，支持 `approximate=none/tanh`，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持 `approximate=none/tanh`。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Gemm` | 同型 FP16/FP32 二维矩阵，B 恒定，`transA=0`、`alpha=beta=1`，可选 `transB` 和 N 元素列 bias。可融合满足常量权重与编码条件的 INT8 QDQ。 | FP16/FP32 二维矩阵，`alpha=beta=1`、`transA=0`，`transB` 可选。可省略 C，提供时为长度 N 的列偏置向量。常量 RHS 可预打包并参与符合条件的 有符号 INT8 QDQ 融合。 |
 | `GlobalAveragePool` | 秩 3–5，非空空间维，单输出，同型 FP16/FP32。静态逐张量 INT8 QDQ 可使用独立输出编码。 | FP16/FP32，实际降低只支持四维输入。完整且连续的空间平面归约。NHWC 下符合条件的逐张量 INT8 Q/DQ 可融合。 |
@@ -136,6 +140,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Squeeze` | FP16/FP32、INT8/UINT8、INT32/INT64 或 BOOL 同型。axes 为属性或不可变输入，指定轴的运行时长度须为 1，支持动态维度和标量结果。 | FP16/FP32、INT8/UINT8、INT32 同型，输入/输出逻辑 rank≤4、静态正尺寸，可得逻辑标量。axes 属性或可折叠常量 INT64 轴向量，归一化后只能删除唯一的单例轴。省略或空 axes 删除所有单例轴。 |
 | `Sub` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。量化图中的计算保留浮点路径。 |
 | `Sum` | — | — |
+| `SwiGLU` | opset 28+，`Swish(A) * B`，仅支持省略 `alpha` 或显式 `alpha=1.0`。A、B、Y 为同型 FP16/FP32，必须同形，支持已知秩的动态维度。 | 同样的类型、属性和同形要求，静态正尺寸，rank 1–4。 |
 | `Swish` | opset 24+ 同型同形 FP16/FP32，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | **仅融合**匹配的 Sigmoid + Mul 子图。 |
 | `Tan` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Tanh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型逐元素。 |

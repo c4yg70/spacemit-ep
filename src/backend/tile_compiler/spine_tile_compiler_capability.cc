@@ -364,6 +364,9 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
         return (dtype == core::dtype::kFloat16 || dtype == core::dtype::kFloat32) && op.Input(0).Type() == dtype &&
                op.Input(1).Type() == dtype;
     }
+    if (op.OpType() == "SwiGLU" || op.OpType() == "GeGLU") {
+        return ::onnxruntime::spacemit::ResolveGlu(op) && SupportsFloatPrimitive(op, true);
+    }
     if (op.OpType() == "PRelu") {
         // ONNX broadcasts the slope to the data, never the data to the slope.
         return SupportsFloatPrimitive(op, true) && op.Input(0).Dim() == op.Output(0).Dim();
@@ -517,6 +520,8 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Mul",
         "Div",
         "PRelu",
+        "SwiGLU",
+        "GeGLU",
 
         // Matrix operations
         "MatMul",

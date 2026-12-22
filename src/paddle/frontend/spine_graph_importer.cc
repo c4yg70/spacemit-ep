@@ -127,6 +127,8 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Pow",                                "pd_op.pow"                     },
         { "Sum",                                "pd_op.add_n"                   },
         { "PRelu",                              "pd_op.prelu"                   },
+        { "SwiGLU",                             "pd_op.swiglu"                  },
+        { "GeGLU",                              "pd_op.geglu"                   },
         // Unary
         { "Relu",                               "pd_op.relu"                    },
         { "Sigmoid",                            "pd_op.sigmoid"                 },
@@ -1002,6 +1004,13 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         attrs["strides"] = array(steps);
         attrs.erase("steps");
         operands.resize(1);
+    }
+
+    if (pd_op_name == "pd_op.swiglu" || pd_op_name == "pd_op.geglu") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveGlu(node), "Unsupported {} schema or geometry at {}",
+                     node.OpType(), node.Name());
+        // pd_op.swiglu has no alpha attribute. ResolveGlu has already checked the unit value.
+        attrs.erase("alpha");
     }
 
     if (pd_op_name == "pd_op.where") {

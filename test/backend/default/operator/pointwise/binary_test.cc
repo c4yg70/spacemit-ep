@@ -344,6 +344,134 @@ TEST(OperatorBinaryInt64, SupportsAddSubMulDivBroadcastAndRejectsTileCompiler) {
     }
 }
 
+TEST(OperatorBinaryGlu, StandaloneSchemaAndGeometry) {
+    using namespace core::dtype;
+    for (const std::string op : { "SwiGLU", "GeGLU" }) {
+        SCOPED_TRACE(op);
+        const bool   swish   = op == "SwiGLU";
+        const int    version = swish ? 28 : 29;
+        GraphBuilder builder("glu_schema");
+        auto &       a     = builder.AddInput("a", { 2, 7 }, kFloat32);
+        auto &       b     = builder.AddInput("b", { 2, 7 }, kFloat32);
+        auto &       y     = builder.AddOutput("y", { 2, 7 }, kFloat32);
+        auto &       node  = builder.AddNode("glu", op, { "a", "b" }, { "y" });
+        auto         graph = builder.Build();
+        const auto   check = [&](bool expected_default, bool expected_tile) {
+            EXPECT_EQ(operator_impl::IsDefaultNodeSupported(node, *graph), expected_default);
+            EXPECT_EQ(backend::SpineTileCompilerCapability::Support(node), expected_tile);
+        };
+        node.SetSinceVersion(version - 1);
+        check(false, false);
+        node.SetSinceVersion(version);
+        check(true, true);
+        node.OpDomain() = "com.microsoft";
+        check(false, false);
+        node.OpDomain() = "ai.onnx";
+        check(true, true);
+        node.AddAttribute(swish ? "alpha" : "approximate", 1);
+        check(false, false);
+        node.Attributes().clear();
+        if (swish) {
+            node.AddAttribute("alpha", 0.5f);
+        } else {
+            node.AddAttribute("approximate", std::string("fast"));
+        }
+        check(false, false);
+        node.Attributes().clear();
+        node.AddAttribute("axis", 0);
+        check(false, false);
+        node.Attributes().clear();
+        b.SetType(kFloat16);
+        check(false, false);
+        a.SetType(kInt32);
+        b.SetType(kInt32);
+        y.SetType(kInt32);
+        check(false, false);
+        a.SetType(kFloat32);
+        b.SetType(kFloat32);
+        y.SetType(kFloat32);
+        b.SetDim({ 1, 7 });
+        check(false, false);
+        b.SetDim({ 2, 7 });
+        a.SetDim({ -1, 7 });
+        y.SetDim({ 3, 7 });
+        check(false, false);
+        y.SetDim({ -1, 7 });
+        check(true, false);
+        for (auto * tensor : { &a, &b, &y }) {
+            tensor->SetDim({ 1, 2, 3, 4, 5 });
+        }
+        check(true, false);
+    }
+}
+
+TEST(OperatorBinaryGlu, StandaloneNodesPreserveOrderAndAttributes) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const std::string mode : { "swish", "none", "tanh" }) {
+            SCOPED_TRACE(mode);
+            const bool   swish = mode == "swish";
+            GraphBuilder builder("standalone_glu");
+            builder.AddInput("a", { -1, 7 }, dtype);
+            builder.AddInput("b", { -1, 7 }, dtype);
+            builder.AddOutput("y", { -1, 7 }, dtype);
+            auto & node = builder.AddNode("glu", swish ? "SwiGLU" : "GeGLU", { "a", "b" }, { "y" });
+            node.SetSinceVersion(swish ? 28 : 29);
+            if (swish) {
+                node.AddAttribute("alpha", 1.f);
+            } else {
+                node.AddAttribute("approximate", mode);
+            }
+            auto graph = builder.Build();
+            ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+            std::vector<TensorMap> batches;
+            for (const auto & shape : {
+                     Dims{ 2, 7 },
+                     Dims{ 0, 7 },
+                     Dims{ 3, 7 }
+            }) {
+                batches.push_back({
+                    { "a", MakeTensor(dtype, shape, BinaryInputs(mode, shape, false)) },
+                    { "b", MakeTensor(dtype, shape, BinaryInputs(mode, shape, true))  }
+                });
+            }
+            const auto out = RunGraphSequence(std::move(graph), batches, {}, 2, "binary");
+            ASSERT_EQ(out.size(), batches.size());
+            for (size_t n = 0; n < out.size(); ++n) {
+                auto       expected = Values(batches[n].at("a"));
+                const auto b        = Values(batches[n].at("b"));
+                for (size_t i = 0; i < b.size(); ++i) {
+                    const double x    = expected[i];
+                    const double gelu = mode == "tanh" ? std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)) :
+                                                         std::erf(x / std::sqrt(2.0));
+                    expected[i]       = b[i] * (swish ? x / (1 + std::exp(-x)) : 0.5 * x * (1 + gelu));
+                }
+                const double tol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+                ExpectTensorNear(out[n].at("y"), dtype, batches[n].at("a").shape, expected, tol, tol);
+            }
+        }
+    }
+}
+
+TEST(OperatorBinaryGlu, DynamicInputsNeverBroadcast) {
+    GraphBuilder builder("dynamic_glu");
+    builder.AddInput("a", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddInput("b", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddNode("glu", "SwiGLU", { "a", "b" }, { "y" }).SetSinceVersion(28);
+    const auto                   a = MakeTensor(core::dtype::kFloat32, { 2, 7 }, std::vector<double>(14, 1.));
+    const auto                   b = MakeTensor(core::dtype::kFloat32, { 1, 7 }, std::vector<double>(7, 1.));
+    const std::vector<TensorMap> batches{
+        { { "a", a }, { "b", a } },
+        { { "a", a }, { "b", b } }
+    };
+    try {
+        RunGraphSequence(builder.Build(), batches, {}, 2, "binary");
+        FAIL() << "SwiGLU broadcast the second input on re-dispatch";
+    } catch (const std::runtime_error & e) {
+        EXPECT_NE(std::string(e.what()).find("requires identical input shapes"), std::string::npos) << e.what();
+    }
+}
+
 TEST(OperatorBinaryGeGLU, SliceSplitGeGLUDynamicStridedAndRejectsBroadcast) {
     constexpr double kInvSqrt2    = 0.70710678118654752440;
     constexpr double kSqrt2OverPi = 0.79788456080286535588;

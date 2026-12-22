@@ -819,6 +819,11 @@ Default 在 `spine_norm.cc` 中将这些 Item 与 LayerNorm 归为一组，使�
 
 ## Slice 到 Split 规范化与 GeGLU / SwiGLU 融合
 
+标准域独立节点也可直接导入这两个 PIR。共享前端按 `(A, B)` 的顺序保留操作数，激活 A 后乘 B，禁止广播。
+`GeGLU`（opset 29）保留 `approximate`，默认 `none`，可选 `tanh`。
+`SwiGLU`（opset 28）仅接受缺省或值为 1 的浮点 `alpha`，导入时将其移除以匹配 `pd_op.swiglu` 的固定语义。
+Default 在动态维度绑定后复核两路输入与输出同形。TileCompiler 要求静态正尺寸且秩为 1 到 4。
+
 公共前端 `RunStructure` 新增三项与后端无关的通用变换，Default 与 TileCompiler 共用：
 
 - **`slice_to_split_pass`**（位于 `tensor_view_canonicalize_pass` 之后、`concat_slice_elimination_pass` 之前）：将作用于同一源张量、同一规范化轴、单位步长（`strides=[1]`）的一组单轴 `pd_op.slice`（切片轴源维度为静态正值，未切片轴允许为 `-1`）在证明其规范化区间无重叠且完整覆盖 `[0, extent)` 后，按区间升序合并为单个 `pd_op.split`，支持任意顺序排列、重复相同区间共享输出以及定点重扫安全处理嵌套切片。改写会保留外部图输出句柄并同步符号形状（`pd_op.split` 同步支持 1D 形状张量的符号 `data()` 按段传播）；合并为 `pd_op.split` 后，后续 `concat_slice_elimination_pass`、`matmul_split_bias_pass`、`external_port_copy_pass` 与 Default 的末轴/首轴零拷贝跨步视图规划可直接生效。
