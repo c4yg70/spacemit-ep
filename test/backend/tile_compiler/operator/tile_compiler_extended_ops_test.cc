@@ -805,6 +805,40 @@ TEST(TileCompilerExtendedOps, ExecuteGatherElementsAcrossAllFourWidthsAndThreads
                                                  0x710eULL);
 }
 
+TEST(TileCompilerExtendedOps, ExecuteStandaloneGluNodes) {
+    using namespace ::spacemit::core::dtype;
+    const SpineDims       shape{ 2, 7 };
+    SpineGraphTestBuilder builder("tc_standalone_glu");
+    builder.AddInput("a", shape, kFloat32);
+    builder.AddInput("b", shape, kFloat32);
+    builder.AddOutput("swish", shape, kFloat32);
+    builder.AddOutput("erf", shape, kFloat32);
+    builder.AddOutput("tanh", shape, kFloat32);
+    builder.AddNode("swi", "SwiGLU", { "a", "b" }, { "swish" }).SetSinceVersion(28);
+    builder.AddNode("ge", "GeGLU", { "a", "b" }, { "erf" }).SetSinceVersion(29);
+    auto & approx = builder.AddNode("ge_tanh", "GeGLU", { "a", "b" }, { "tanh" });
+    approx.SetSinceVersion(29);
+    approx.AddAttribute("approximate", std::string("tanh"));
+
+    auto                     a = HostTensorBuffer::Make("a", kFloat32, shape);
+    auto                     b = HostTensorBuffer::Make("b", kFloat32, shape);
+    const std::vector<float> x{ -3, -2, -1, -.5, 0, .5, 1, 2, 3, .25, 1.5, 2.5, -1.5, -2.5 };
+    const std::vector<float> gate{ 2, -3, .25, 1, 2, 0, -3, 1, -1, .25, -2, .5, 3, -1 };
+    WriteTyped(a, x);
+    WriteTyped(b, gate);
+    const auto outputs = ExecuteGraph(builder.Build(), {}, { a, b }, 2, 0x71ffULL);
+    ASSERT_EQ(outputs.size(), 3u);
+    const auto swish = ReadTyped<float>(outputs[0]);
+    const auto erf   = ReadTyped<float>(outputs[1]);
+    const auto tanh  = ReadTyped<float>(outputs[2]);
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double v = x[i], product = v * gate[i];
+        EXPECT_NEAR(swish[i], product / (1 + std::exp(-v)), 1e-5);
+        EXPECT_NEAR(erf[i], 0.5 * product * (1 + std::erf(v / std::sqrt(2.0))), 1e-5);
+        EXPECT_NEAR(tanh[i], 0.5 * product * (1 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v))), 1e-5);
+    }
+}
+
 TEST(TileCompilerExtendedOps, ExecuteSliceSplitGeGLUAcrossPrecisionAndVariants) {
     constexpr double  kInvSqrt2    = 0.70710678118654752440;
     constexpr double  kSqrt2OverPi = 0.79788456080286535588;

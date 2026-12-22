@@ -1467,10 +1467,13 @@ bool IsElementwiseInteger(DLDataType type) {
            type == dtype::kInt32 || type == dtype::kUInt32 || type == dtype::kInt64 || type == dtype::kUInt64;
 }
 
-bool HasElementwiseInputs(const ::spacemit::framework::SpineNode & node, size_t count, int min_opset) {
+bool HasElementwiseInputs(const ::spacemit::framework::SpineNode & node, size_t count, int min_opset,
+                          const char * optional_attr = nullptr) {
     using namespace ::spacemit::framework;
+    const auto & attrs = node.Attributes();
     if ((node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
-        (node.SinceVersion() != 0 && node.SinceVersion() < min_opset) || !node.Attributes().empty() ||
+        (node.SinceVersion() != 0 && node.SinceVersion() < min_opset) ||
+        (!attrs.empty() && (!optional_attr || attrs.size() != 1 || !attrs.count(optional_attr))) ||
         node.InputCount() != count || node.OutputCount() != 1 || !node.OutputPtr(0) || !node.Output(0).Exists()) {
         return false;
     }
@@ -1504,6 +1507,39 @@ bool MatchesBroadcastOutput(const ::spacemit::framework::SpineNode & node) {
     return MatchesLogicalShape(node.Output(0), shape);
 }
 }  // namespace
+
+bool ResolveGlu(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    const bool swish = node.OpType() == "SwiGLU";
+    if ((!swish && node.OpType() != "GeGLU") ||
+        !HasElementwiseInputs(node, 2, swish ? 28 : 29, swish ? "alpha" : "approximate")) {
+        return false;
+    }
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (swish) {
+            // Both backends implement x * sigmoid(x) * gate with a fixed coefficient.
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || attr.f() != 1.f) {
+                return false;
+            }
+        } else if (attr.type() != ONNX_NAMESPACE::AttributeProto::STRING ||
+                   (attr.s() != "none" && attr.s() != "tanh")) {
+            return false;
+        }
+    }
+    const auto & a = node.Input(0);
+    const auto & b = node.Input(1);
+    const auto & y = node.Output(0);
+    const auto type = DTypeForCapability(a);
+    if ((type != dtype::kFloat16 && type != dtype::kFloat32) || DTypeForCapability(b) != type ||
+        DTypeForCapability(y) != type) {
+        return false;
+    }
+    // No broadcasting. A symbolic extent in one tensor cannot hide a conflict between the other two.
+    const auto shape = a.Dim();
+    return shape.size() <= ::common::DDim::kMaxRank && MatchesLogicalShape(b, shape) &&
+           MatchesLogicalShape(y, shape) && MatchesLogicalShape(y, b.Dim());
+}
 
 bool IsBitwiseOp(const std::string & op_type) {
     return op_type == "BitwiseNot" || op_type == "BitwiseAnd" || op_type == "BitwiseOr" || op_type == "BitwiseXor";

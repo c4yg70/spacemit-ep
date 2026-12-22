@@ -153,6 +153,10 @@ bool SupportsWhere(const framework::SpineNode & node, const framework::SpineGrap
     return onnxruntime::spacemit::ResolveWhere(node);
 }
 
+bool SupportsGlu(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveGlu(node);
+}
+
 bool SupportsCompare(const framework::SpineNode & node, const framework::SpineGraph &) {
     return onnxruntime::spacemit::ResolveCompare(node);
 }
@@ -702,6 +706,8 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Einsum",                           { &SupportsEinsum, DomainPolicy::kCustom }                },
         { "YoloDecode",                       { &SupportsYoloDecode, DomainPolicy::kCustom }            },
         { "Where",                            { &SupportsWhere, DomainPolicy::kCustom }                 },
+        { "SwiGLU",                           { &SupportsGlu, DomainPolicy::kCustom }                   },
+        { "GeGLU",                            { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },
         { "Greater",                          { &SupportsCompare, DomainPolicy::kCustom }               },
         { "GreaterOrEqual",                   { &SupportsCompare, DomainPolicy::kCustom }               },
